@@ -15,7 +15,7 @@ import { linkRef } from '../ops/external-ref.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { ensureAccount } from './projection.ts';
-import { AUTHORIZATION_SWEEP_MS, PROJECTION_AUTHORIZATION_REJECTED_CASE, PROJECTION_CARD_FLAG, ProjectionCardService } from './projection-cards.ts';
+import { AUTHORIZATION_SWEEP_MS, PROJECTION_AUTHORIZATION_REJECTED_CASE, PROJECTION_CARD_FLAG, ProjectionCardService, sweepSlices } from './projection-cards.ts';
 import { PROJECTION_CATCH_UP_MS } from '../webhooks/crowded.ts';
 
 const PROVIDER = 'sim';
@@ -365,7 +365,10 @@ describe('ProjectionCardService.sweepCard (T-1459 a)', () => {
     const now = atd(30);
     w.poison.add(w.sim.authorize(w.cardRef, usd(900), { at: new Date(now.getTime() - 60 * MIN).toISOString() }));
     w.sim.complete(good);
-    expect(await sweep(w, now)).toMatchObject({ posted: 1, unavailable: 1, rejected: 0 });
+    const r6 = await sweep(w, now);
+    expect(r6).toMatchObject({ posted: 1, unavailable: 1, rejected: 0, slices: sweepSlices(now).length });
+    // T-1464: the failed slice is named by its grid start, the one the poisoned authorization (made 60 minutes before `now`) sits in.
+    expect(r6.failedGridStarts).toEqual([sweepSlices(now).find((x) => x.to.getTime() > now.getTime() - 60 * MIN && x.from.getTime() <= now.getTime() - 60 * MIN)!.gridStart]);
     expect((await rows(w.accountId)).map((r) => r.status)).toEqual(['authorized', 'completed']);
     expect((await db.query(`select 1 from ops.case where payload->>'accountId' = $1`, [w.accountId])).rows).toHaveLength(0);
   });
@@ -377,6 +380,7 @@ describe('ProjectionCardService.sweepCard (T-1459 a)', () => {
     const r = await sweep(w, atd(1));
     expect(r).toMatchObject({ posted: 0, rejected: 0 });
     expect(r.unavailable).toBeGreaterThan(0);
+    expect(r.failedGridStarts).toEqual(sweepSlices(atd(1)).map((x) => x.gridStart));
     expect(await count(w.accountId)).toBe(0);
     expect((await db.query(`select 1 from ops.case where payload->>'accountId' = $1`, [w.accountId])).rows).toHaveLength(0);
   });
@@ -404,6 +408,18 @@ describe('ProjectionCardService.sweepCard (T-1459 a)', () => {
     expect(await seqs(w.accountId)).toEqual([[1, 'authorized', 100n], [2, 'authorized', 150n]]);
     expect(await sweep(w, at(7), svc)).toMatchObject({ posted: 0 });
     expect(await seqs(w.accountId)).toEqual([[1, 'authorized', 100n], [2, 'authorized', 150n]]);
+  });
+});
+
+describe('ops.projection_slice_failure (T-1464)', () => {
+  it('is insert-only for club_app, refuses a slice of no account, and a failure row and a success row are both accepted', async () => {
+    const w = await world();
+    const ins = (account: string, ok: boolean) => db.asRole('club_app', (c) => c.query(`insert into ops.projection_slice_failure (id, account_id, grid_start, run_at, ok) values ($1, $2, $3, $4, $5)`, [uuidv7(T0), account, T0, T0, ok]));
+    await ins(w.accountId, false);
+    await ins(w.accountId, true);
+    await expect(ins(uuidv7(T0), false)).rejects.toThrow(/foreign key/);
+    await expect(db.asRole('club_app', (c) => c.query(`update ops.projection_slice_failure set ok = true where account_id = $1`, [w.accountId]))).rejects.toThrow(/permission denied/);
+    await expect(db.asRole('club_app', (c) => c.query(`delete from ops.projection_slice_failure where account_id = $1`, [w.accountId]))).rejects.toThrow(/permission denied/);
   });
 });
 
