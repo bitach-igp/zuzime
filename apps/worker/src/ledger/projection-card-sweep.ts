@@ -3,6 +3,8 @@
 // minutes by CREATION time, T-1446). The body is `ProjectionCardService.sweepCard` (apps/api); this module decides WHEN and with WHICH port. As in
 // per-diem-notices-job.ts, the port and its provider name are resolved when the run starts, never at boot: with `ledger.projection` or
 // `ledger.projection.cardAuthorizations` off nothing is resolved and no vendor is called, and a worker with no `member-card` binding answers zeros and never throws.
+// Scope (T-1463): the job is registered with `scope: 'club'` (jobs.ts), because a run sweeps every projection account (T-1459 dropped the market filter); the club lock (advisory lock, lock.ts) means
+// never two runs at once across the club. Each worker still has its own 6-hour timer, so runs that do not overlap may each read the vendor (follow-ups in specs/tasks/T-1463.md).
 //
 // Bounded: 31 days (AUTHORIZATION_SWEEP_MS) in at most 6 slices a card, one pass over every projection account a run, no retry inside a run. A VALIDATION_FAILED slice is a
 // case (apps/api), never a loop. No overlap: the Scheduler times the next run from the END of the last, the advisory lock skips a run another worker holds, and this class
@@ -22,7 +24,7 @@ const PAGE = 200;
 export interface ProjectionCardSweepJobDeps {
   db: Database;
   flags: FeatureFlags;
-  /** Called when a run starts, only with both flags on: the market's `member-card` binding, or `undefined` when none is bound. */
+  /** Called when a run starts, only with both flags on: the `member-card` binding of the worker that runs it (club scope, T-1463), or `undefined` when none is bound. */
   port: () => unknown;
   /** The `ops.external_ref` provider name of that binding; called with the port. */
   provider: () => string;
