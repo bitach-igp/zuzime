@@ -17,3 +17,12 @@ Steps (from repo root, PowerShell on Windows unless stated):
 14. docker rm -f t1464-pg
 Expected: step 4 applies ledger 0053 with `ok` (0052 and earlier already in place on a fresh database, applied in the same run) and Atlas accepts `atlas.sum`; step 5 applies nothing ("No migration files to execute"); steps 6, 7 and 8 succeed (INSERT 0 1), the failure row and the success row; step 9 (an account that does not exist) fails on the foreign key `projection_slice_failure_account_id_fkey`; step 10 (update) and step 11 (delete) fail with `permission denied for table projection_slice_failure`; step 12 shows a count of 2 for club_app (select is granted, the refused statements wrote and removed nothing); step 13 lists exactly INSERT and SELECT for club_app on ops.projection_slice_failure.
 Report back: the output of steps 4 to 13 (trimmed), the date, and any difference from the expected. Then step 14.
+
+## Result
+PASS, run 2026-12-13 (Asia/Jerusalem) in the desktop runner worktree at 32202abf, Docker 29.10.1, postgres:16; container t1464-pg removed afterwards. Every step behaved as expected, no differences.
+- Step 4: migrations applied through version 0053 (ledger 0053 `ok`, atlas.sum accepted); step 5: "No migration files to execute".
+- Steps 6, 7, 8: `INSERT 0 1` each (projection account, failure row, success row).
+- Step 9 (unknown account): `ERROR: insert or update on table "projection_slice_failure" violates foreign key constraint "projection_slice_failure_account_id_fkey"`, `Key (account_id)=(...146499) is not present in table "projection_account"`.
+- Steps 10 and 11 (update, delete): `ERROR: permission denied for table projection_slice_failure`.
+- Step 12: count = 2.
+- Step 13: club_app has exactly INSERT and SELECT on ops.projection_slice_failure.
