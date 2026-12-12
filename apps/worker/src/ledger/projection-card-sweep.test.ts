@@ -1,6 +1,6 @@
 // TST-CRD-005 the worker hosts the card-authorization sweep (T-1459, REQ-CRD-005, REQ-LED-003): a `market` job on a 6-hour cycle, the port resolved WHEN the job
 // runs, off with `ledger.projection` or `ledger.projection.cardAuthorizations`. The sweep body is ProjectionCardService.sweepCard (apps/api); these tests cover the hosting:
-// the flags, one row per change across runs and one account's failure not stopping the others and a US-market account swept by this worker (the binding and overlap tests are T-1462).
+// the flags, one row per change across runs and one account's failure not stopping the others and a US-market account swept by this worker (the binding and overlap tests are T-1462, built below).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PERDIEM_CARD_REF } from '@zuz/api/cards/per-diem-card';
 import { StaticFlags } from '@zuz/api/billing/capabilities';
@@ -24,7 +24,7 @@ afterAll(() => db.close());
 
 let n = 0;
 /** A market with `count` per-diem accounts, each with a card of its own chapter and one authorization made on T0; `down` names chapters whose reads fail like a 503. */
-async function market(o: { projection?: boolean; cards?: boolean; bound?: boolean; accounts?: number; accountMarket?: 'IL' | 'US'; noCard?: boolean } = {}) {
+async function market(o: { projection?: boolean; cards?: boolean; bound?: boolean; accounts?: number; accountMarket?: 'IL' | 'US'; noCard?: boolean; gate?: Promise<void> } = {}) {
   const provider = `sweep-prov-${++n}`;
   const sim = new MemberCardSimulator();
   const reads: string[] = [];
@@ -40,6 +40,7 @@ async function market(o: { projection?: boolean; cards?: boolean; bound?: boolea
     authorizations: (i) => {
       reads.push(i.cardRef);
       return (async function* (): AsyncGenerator<MemberCardAuthorization> {
+        if (o.gate) await o.gate;
         if (down.has(i.cardRef)) throw new MemberCardError('PROVIDER_UNAVAILABLE', 'The card provider is not available');
         yield* sim.authorizations(i);
       })();
@@ -99,5 +100,28 @@ describe('ProjectionCardSweepJob', () => {
     const m = await market({ accountMarket: 'US' });
     expect(await m.job.run()).toMatchObject({ accounts: 1, posted: 1 });
     expect(await m.rowsOf(m.accounts[0]!.accountId)).toEqual(['1:authorized']);
+  });
+
+  it('W3 no member-card binding: zeros and no throw; an account with no stored card ref is skipped with no port read', async () => {
+    const unbound = await market({ bound: false });
+    expect(await unbound.job.run()).toEqual({ accounts: 0, posted: 0, unavailable: 0, rejected: 0, errors: 0, errorClasses: [] });
+    expect(unbound.factory.calls).toBe(1);
+    expect(unbound.reads).toEqual([]);
+    const noRef = await market({ noCard: true });
+    expect(await noRef.job.run()).toMatchObject({ accounts: 0, posted: 0, errors: 0 });
+    expect(noRef.reads).toEqual([]);
+    expect(await noRef.rowsOf(noRef.accounts[0]!.accountId)).toEqual([]);
+  });
+
+  it('W6 a second run() while one is going answers skipped running, and the next run works', async () => {
+    let open!: () => void;
+    const m = await market({ gate: new Promise<void>((r) => (open = r)) });
+    const first = m.job.run();
+    for (let k = 0; k < 200 && m.reads.length === 0; k++) await new Promise((r) => setTimeout(r, 5));
+    expect(m.reads.length).toBeGreaterThan(0);
+    expect(await m.job.run()).toEqual({ skipped: 'running' });
+    open();
+    expect(await first).toMatchObject({ accounts: 1, posted: 1 });
+    expect(await m.job.run()).toMatchObject({ accounts: 1, posted: 0 });
   });
 });
