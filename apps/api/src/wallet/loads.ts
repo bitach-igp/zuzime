@@ -593,13 +593,15 @@ export class LoadService implements LoadActivities {
   /**
    * Loads the vendor has not finished, idle longer than `olderThanMs`: submitted, pending, or held for the bank's hold days (a return can
    * come during it). The worker asks the vendor about them. A held load is returned only when it was never asked, was last asked
-   * HELD_RECHECK_MS ago or more, or its hold is due; `submitted` and `pending` loads are always returned, except a `submitted` load refused for a closed
+   * HELD_RECHECK_MS ago or more, or its hold is due; `submitted` and `pending` loads are always returned, least recently asked first (never asked
+   * first, T-1461; the worker marks each before it reads, so stuck ones rotate), except a `submitted` load refused for a closed
    * member while the vendor holds its money (its suspense journal `{workflowId}:closed` exists, T-1351): that one waits HELD_RECHECK_MS too, on our own records and not on its case.
    */
   async stale(now: Date, olderThanMs: number, limit = 100): Promise<Transfer[]> {
     // This market's loads only: another market's worker asks its own provider about its own (T-0028). An
     // institution's ACH pull is one too (T-0617); a deposit recorded off a statement (T-0614) never met the vendor.
     const r = await this.d.db.query<{ id: string }>(`select t.id from ops.transfer t
+        left join ops.load_check lc on lc.transfer_id = t.id
         where (t.kind = 'load' or (t.kind = 'deposit' and exists (select 1 from ops.external_ref r where r.entity_type = 'transfer' and r.entity_id = t.id and r.provider = $4)))
           and t.state in ('submitted', 'pending_hold', 'pending') and t.updated_at <= $1 and t.market = $3
           and (t.state <> 'pending_hold' or t.hold_releases_at is null or t.hold_releases_at <= $5
@@ -607,7 +609,7 @@ export class LoadService implements LoadActivities {
           and (t.state <> 'submitted'
             or not exists (select 1 from ledger.journal z where z.idempotency_key = t.idempotency_key || ':closed')
             or not exists (select 1 from ops.load_check c where c.transfer_id = t.id and c.last_asked_at > $6))
-        order by (t.state = 'pending_hold'), t.updated_at limit $2`,
+        order by lc.last_asked_at asc nulls first, t.updated_at, t.id limit $2`,
       [new Date(now.getTime() - olderThanMs), limit, this.d.transfers.market, this.d.provider, now, new Date(now.getTime() - HELD_RECHECK_MS)]);
     return this.d.transfers.getMany(r.rows.map((row) => row.id));
   }

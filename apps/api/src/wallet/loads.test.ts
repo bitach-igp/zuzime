@@ -577,18 +577,25 @@ describe('TST-WAL-006: loads into the chosen purse', () => {
     });
   });
 
-  it('held loads do not starve the submitted ones: with a small limit the submitted load comes first', async () => {
-    const old = new Date(NOW.getTime() - 7_200_000);
-    const older = new Date(NOW.getTime() - 9_000_000);
-    const [held, submitted] = [uuidv7(), uuidv7()];
-    await seedTransfer(db, { id: held, kind: 'load', state: 'pending_hold', market: 'US', at: older });
-    await seedTransfer(db, { id: submitted, kind: 'load', state: 'submitted', market: 'US', at: old });
-    // Earlier tests in this file leave stale submitted loads of their own, so ask for exactly as many as exist.
-    const submittedCount = Number((await db.query<{ n: number }>(`select count(*)::int as n from ops.transfer where kind = 'load' and state = 'submitted' and market = 'US' and updated_at <= $1`, [new Date(NOW.getTime() - 60_000)])).rows[0]!.n);
-    const firstPage = (await app.services.loads.stale(NOW, 60_000, submittedCount)).map((t) => t.id);
-    expect(firstPage).toContain(submitted);
-    expect(firstPage).not.toContain(held); // the limit is filled by submitted loads; the held one waits
-    expect((await app.services.loads.stale(NOW, 60_000, submittedCount + 1)).map((t) => t.id)).toContain(held);
+  it('held and submitted loads take turns: the one never asked is first, whichever state it is in (T-0539, T-1461)', async () => {
+    const asked = (id: string, at: Date) => app.services.loads.recordAsked(id, at);
+    const pos = async () => (await app.services.loads.stale(NOW, 60_000, 1000)).map((t) => t.id);
+    const [held, submitted, heldOld, submittedNew] = [uuidv7(), uuidv7(), uuidv7(), uuidv7()];
+    // A held load never asked, older than a `submitted` load asked a minute ago: the held one is first.
+    await seedTransfer(db, { id: held, kind: 'load', state: 'pending_hold', market: 'US', at: new Date(NOW.getTime() - 9_000_000) });
+    await seedTransfer(db, { id: submitted, kind: 'load', state: 'submitted', market: 'US', at: new Date(NOW.getTime() - 7_200_000) });
+    await asked(submitted, new Date(NOW.getTime() - 60_000));
+    const first = await pos();
+    expect(first).toContain(held);
+    expect(first.indexOf(held)).toBeLessThan(first.indexOf(submitted));
+    // A `submitted` load never asked is ahead of a held load asked HELD_RECHECK_MS ago (which is due for another read).
+    await seedTransfer(db, { id: heldOld, kind: 'load', state: 'pending_hold', market: 'US', at: new Date(NOW.getTime() - 9_000_000) });
+    await seedTransfer(db, { id: submittedNew, kind: 'load', state: 'submitted', market: 'US', at: new Date(NOW.getTime() - 3_600_000) });
+    await asked(heldOld, new Date(NOW.getTime() - HELD_RECHECK_MS));
+    const second = await pos();
+    expect(second).toContain(heldOld);
+    expect(second).toContain(submittedNew);
+    expect(second.indexOf(submittedNew)).toBeLessThan(second.indexOf(heldOld));
   });
 
   it('a release that dies after the row moved to pending is finished by the vendor\'s confirmation, a retry or the sweep, and never credits twice (T-0543, F09)', async () => {
@@ -648,16 +655,25 @@ describe('TST-WAL-006: loads into the chosen purse', () => {
     expect(await count(settleKey('load-pending-sweep-1'))).toBe(0);
   });
 
-  it('a pending load is swept ahead of loads still in their hold, even when more held loads are older than the limit (T-0543)', async () => {
+  it('a pending load takes its turn: first while never asked, behind the held loads once it is asked (T-0543, T-1461)', async () => {
     const [held1, held2, held3, pending] = [uuidv7(), uuidv7(), uuidv7(), uuidv7()];
     const ancient = new Date(NOW.getTime() - 30 * 86_400_000);
-    for (const id of [held1, held2, held3]) await seedTransfer(db, { id, kind: 'load', state: 'pending_hold', market: 'US', at: ancient });
+    for (const id of [held1, held2, held3]) {
+      await seedTransfer(db, { id, kind: 'load', state: 'pending_hold', market: 'US', at: ancient });
+      await app.services.loads.recordAsked(id, new Date(NOW.getTime() - HELD_RECHECK_MS)); // due for another read, asked long ago
+    }
     await seedTransfer(db, { id: pending, kind: 'load', state: 'pending', market: 'US', at: new Date(NOW.getTime() - 86_400_000) });
-    // The limit is the number of rows that must come first (submitted or pending): the held ones, however old, wait behind them.
-    const first = Number((await db.query<{ n: number }>(`select count(*)::int as n from ops.transfer where kind = 'load' and market = 'US' and state in ('submitted', 'pending') and updated_at <= $1`, [new Date(NOW.getTime() - 60_000)])).rows[0]!.n);
-    const page = (await app.services.loads.stale(NOW, 60_000, first)).map((t) => t.id);
-    expect(page).toContain(pending);
-    for (const id of [held1, held2, held3]) expect(page).not.toContain(id);
+    const ids = async () => (await app.services.loads.stale(NOW, 60_000, 1000)).map((t) => t.id);
+    const before = await ids();
+    for (const id of [held1, held2, held3]) {
+      expect(before).toContain(id);
+      expect(before).toContain(pending);
+      expect(before.indexOf(pending)).toBeLessThan(before.indexOf(id));
+    }
+    // Asked now, a pending load goes behind the held ones: it has lost its priority, and its money is already in the wallet.
+    await app.services.loads.recordAsked(pending, NOW);
+    const after = await ids();
+    for (const id of [held1, held2, held3]) expect(after.indexOf(id)).toBeLessThan(after.indexOf(pending));
   });
 
   it('the stale-load sweep sees only this market\'s loads, so it asks only this market\'s provider (T-0028)', async () => {

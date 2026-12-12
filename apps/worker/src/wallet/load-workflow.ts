@@ -106,6 +106,9 @@ export class LoadWorkflow {
   }
 
   private async resume(t: Transfer, now: Date, asked: () => void): Promise<Transfer> {
+    // Marked before the take (T-1461): a read that throws, or a load skipped for want of a link, still goes to the back of the queue, so stuck
+    // loads rotate instead of filling the limit every cycle. A held load keeps T-0558's rule: marked after a read that did not answer `failed`.
+    if (t.state !== 'pending_hold') await this.loads.recordAsked(t.id, now);
     const loadId = await this.loads.vendorLoadOf(t.id);
     if (!loadId) return t; // submitted but the pull never returned: the member's rerun with the same key completes it
     asked();
