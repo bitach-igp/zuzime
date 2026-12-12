@@ -201,6 +201,8 @@ export interface CrowdedFundingOverride {
   hmacKey: Secret;
   /** Business days a bank transfer is held (1 to 10 from the config). */
   achHoldDays: number;
+  /** Minutes a hosted payment page lives (T-1460); unset means no `expiresAt`, so no load is expired. */
+  pageTtlMinutes?: number;
   /** Our own hosts a payer may be sent back to: bare lower-case host names. */
   redirectHosts: readonly string[];
   /** The key ledger on the registry's clock. It must offer `putIfAbsent` (the router refuses one that does not): production passes the Postgres one. */
@@ -589,7 +591,7 @@ export function createRegistry(
     const ledger = fundingOverride.keys?.(() => clock.now());
     // A hosted load's key claim must survive a restart, so production refuses the in-memory fallback.
     if (!ledger && overrides.appEnv === 'prod') throw new Error('Crowded funding needs a durable key ledger in prod');
-    const hosted = new CrowdedHostedFunding({ client, hmacKey: fundingOverride.hmacKey.reveal(), achHoldDays: fundingOverride.achHoldDays, redirectHosts: fundingOverride.redirectHosts, now: () => clock.now(), ...(ledger ? { ledger } : {}) });
+    const hosted = new CrowdedHostedFunding({ client, hmacKey: fundingOverride.hmacKey.reveal(), achHoldDays: fundingOverride.achHoldDays, ...(fundingOverride.pageTtlMinutes !== undefined ? { pageTtlMs: fundingOverride.pageTtlMinutes * 60_000 } : {}), redirectHosts: fundingOverride.redirectHosts, now: () => clock.now(), ...(ledger ? { ledger } : {}) });
     if (bindingMode === 'live') fundingOverride.warn?.(LIVE_BINDING_WARNING);
     simulators.registry.register('funding', CROWDED_PROVIDER, () => hosted);
     for (const market of ['US', 'IL'] as const) simulators.registry.bind({ capability: 'funding', market, provider: CROWDED_PROVIDER, mode: bindingMode });
@@ -752,6 +754,8 @@ export interface ProviderConfig {
   CROWDED_FUNDING_HMAC_KEY?: Secret | undefined;
   CROWDED_ACH_HOLD_DAYS?: number | undefined;
   CROWDED_REDIRECT_HOSTS?: readonly string[] | undefined;
+  /** T-1460: optional page lifetime in minutes; unset means nothing expires. */
+  CROWDED_PAGE_TTL_MINUTES?: number | undefined;
   /** T-0042: each defaults to `sim`; the config has refused a named adapter without its whole credential set. */
   PROVIDER_ESIM?: 'sim' | 'airalo' | undefined;
   AIRALO_BASE_URL?: string | undefined;
@@ -968,7 +972,7 @@ function fundingOverride(config: ProviderConfig, db: SqlClient, warn?: (message:
   if (config.PROVIDER_FUNDING !== 'crowded') return undefined;
   const { CROWDED_BASE_URL: baseUrl, CROWDED_API_TOKEN: token, CROWDED_FUNDING_HMAC_KEY: hmacKey, CROWDED_ACH_HOLD_DAYS: achHoldDays, CROWDED_REDIRECT_HOSTS: redirectHosts } = config;
   if (!baseUrl || !token || !hmacKey || achHoldDays === undefined || !redirectHosts) throw new Error(needs('PROVIDER_FUNDING=crowded', { CROWDED_BASE_URL: baseUrl, CROWDED_API_TOKEN: token, CROWDED_FUNDING_HMAC_KEY: hmacKey, CROWDED_ACH_HOLD_DAYS: achHoldDays, CROWDED_REDIRECT_HOSTS: redirectHosts }));
-  return { provider: 'crowded', baseUrl, token, hmacKey, achHoldDays, redirectHosts, binding: config.CROWDED_BINDING === 'live' ? 'live' : 'sandbox', ...(warn ? { warn } : {}), ...(fetch ? { fetch } : {}), keys: (now) => new PostgresVendorKeyLedger(db, CROWDED_PROVIDER, now) };
+  return { provider: 'crowded', baseUrl, token, hmacKey, achHoldDays, redirectHosts, ...(config.CROWDED_PAGE_TTL_MINUTES !== undefined ? { pageTtlMinutes: config.CROWDED_PAGE_TTL_MINUTES } : {}), binding: config.CROWDED_BINDING === 'live' ? 'live' : 'sandbox', ...(warn ? { warn } : {}), ...(fetch ? { fetch } : {}), keys: (now) => new PostgresVendorKeyLedger(db, CROWDED_PROVIDER, now) };
 }
 
 /** The Crowded webhook secrets the receiver verifies with: what the institution-banking binding carries, none when it carries none (every delivery is refused, as before). */

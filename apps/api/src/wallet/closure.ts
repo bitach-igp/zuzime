@@ -338,10 +338,14 @@ export class ClosureService {
    *  - a load credit journal takes the member's `identity.user_account` `for share` (its guard), THEN the `ops.account_balance` rows in account-id
    *    order; this closure takes the user row `for update`, THEN the balance rows `for share` in account-id order. Both take the user row first, so
    *    they cannot cross. The debit side (`partner_settlement`) is a system account no closure locks. Reversals (`fail`) carry no guard: they only
-   *    take money back.
+   *    take money back. The `load` and `load_hold` journals then lock the load's `ops.transfer` row (T-1460), still before the balance rows.
    * So the user row is taken first by the closure and by nobody after a balance row, and both sides take balance rows in account-id order, so
-   * two of them cannot cross; no path waits for a lock while holding the user row or a balance row it is not about to release, and no cycle
-   * can form. They are row locks, not advisory locks, so the T-1204 P8 table does not change.
+   * two of them cannot cross. A load credit journal may wait for its load's `ops.transfer` row while holding the user row `for share`; there is
+   * still no cycle, because nothing that holds a load row waits on the user row or on a balance row the closure holds. The `load` and `load_hold` journals
+   * take the user row before the load row, never after it; the guard transactions that lock a load row (`failGuard`, `returnGuard`, `liveGuard`,
+   * `refundGuard`) take no user row: `liveGuard` and `returnGuard` write only system-account balance rows (suspense, partner_settlement), which no
+   * closure locks, and `failGuard` and `refundGuard` write none. Otherwise no
+   * path waits for a lock while holding a balance row it is not about to release. They are row locks, not advisory locks, so the T-1204 P8 table does not change.
    *
    * Step 1b (T-1345): under the lock the purse balances are read on `tx`, then the balance rows are locked `for share` (a separate statement:
    * Postgres refuses a locking clause on the nullable side of an outer join) and read AGAIN, because a posting that had written a row but not

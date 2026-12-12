@@ -1997,7 +1997,7 @@ describe('the export surface of wallet/loads (T-0764)', () => {
   it('keeps every runtime export it had before the split', async () => {
     const mod = await import('./loads.ts');
     expect(Object.keys(mod).sort()).toEqual([
-      'ACH_FLAG', 'FUNDING_PROVIDER', 'HELD_RECHECK_MS', 'HOLD_JOURNAL_KIND', 'INSTITUTION_DEPOSIT_JOURNAL_KIND', 'LOAD_JOURNAL_KIND', 'LOAD_METHODS',
+      'ACH_FLAG', 'EXPIRY_GRACE_MS', 'FUNDING_PROVIDER', 'HELD_RECHECK_MS', 'HOLD_JOURNAL_KIND', 'INSTITUTION_DEPOSIT_JOURNAL_KIND', 'LATE_PAYMENT_WATCH_MS', 'LOAD_JOURNAL_KIND', 'LOAD_METHODS',
       'LoadService', 'PURSE_CURRENCIES', 'RELEASE_JOURNAL_KIND', 'WALLET_FLAG', 'applyVendorState', 'creditAttemptState', 'creditKey', 'fundingAccountKey',
       'holdKey', 'loadState', 'recordCreditBegan', 'recordCreditOutcome', 'releaseKey', 'runLoad', 'settleKey',
     ]);
