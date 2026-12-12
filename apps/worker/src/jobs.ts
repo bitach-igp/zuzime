@@ -34,6 +34,7 @@ import { DirectoryDrift, DRIFT_CYCLE_MS } from './institutions/directory-drift.t
 import { KybRefresh, KybRescreen } from './institutions/kyb-sweeps.ts';
 import { SSO_PURGE_CYCLE_MS, SsoMarkerPurgeJob } from './institutions/sso-marker-purge.ts';
 import { BalanceProof } from './ledger/balance-proof.ts';
+import { PROJECTION_CARD_SWEEP_CYCLE_MS, ProjectionCardSweepJob } from './ledger/projection-card-sweep.ts';
 import { MonitoringJob } from './monitoring/job.ts';
 import { ReconJob } from './recon/recon.ts';
 import { FundingStatementSource } from './recon/statement-source.ts';
@@ -214,6 +215,15 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     homeOf: (institutionId, client) => perDiemHome({ banking: s.usBanking, kyb: s.kybGate, provider: registry.bindingFor('member-account', market)?.provider ?? 'none' })(institutionId, client),
     clock,
   });
+  // Card authorizations (T-1459): the last 31 days of each per-diem card re-listed, so a capture or cancel days after the authorization is recorded. The `member-card`
+  // binding and its provider name are read when the run starts, and only with `ledger.projection` and `ledger.projection.cardAuthorizations` on.
+  const projectionCardSweep = new ProjectionCardSweepJob({
+    db,
+    flags: s.flags,
+    port: () => (registry.bindingFor('member-card', market) ? registry.resolve<unknown>('member-card', market) : undefined),
+    provider: () => registry.bindingFor('member-card', market)?.provider ?? '',
+    clock,
+  });
   // The only sink today is the outbound-events service (T-0803); it ignores messages that are not institution events and
   // sends the rest through the events port (the simulator in tests), so the drain is harmless where no endpoint exists.
   const outbox = new OutboxPublisher(db, s.outbound);
@@ -284,6 +294,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'per-diem-notices', scope: 'market', everyMs: PER_DIEM_NOTICES_CYCLE_MS, run: () => perDiemNotices.run() },
     { name: 'allowance-pending', scope: 'market', everyMs: ALLOWANCE_PENDING_CYCLE_MS, run: () => allowancePending.run() },
     { name: 'per-diem-moves', scope: 'market', everyMs: PER_DIEM_MOVES_CYCLE_MS, run: () => perDiemMoves.run() },
+    { name: 'projection-card-sweep', scope: 'market', everyMs: PROJECTION_CARD_SWEEP_CYCLE_MS, run: () => projectionCardSweep.run() },
     { name: 'esim-usage', scope: 'market', everyMs: ESIM_USAGE_CYCLE_MS, run: () => esim.poll(clock()) },
     daily({ name: 'balance-proof', scope: 'club', at: NIGHTLY['balance-proof'], run: (now) => proof.run(now) }, runs, clock),
     daily(
