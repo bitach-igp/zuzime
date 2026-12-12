@@ -29,3 +29,14 @@ Steps (from repo root, PowerShell on Windows unless stated):
 26. docker rm -f t1459b-pg
 Expected: step 4 applies ledger 0052 with `ok` (0050 and 0051 applied in the same run on a fresh database) and Atlas accepts `atlas.sum`; step 5 applies nothing; steps 6 to 9 succeed (INSERT 0 1 for the account and for seq 1, 2, 3 of one authorization, the amounts 100, 150, 100: an A to B to A sequence is three rows); step 10 (seq 1 again for the same authorization) fails on the unique index `projection_authorization_group_seq`; step 11 (no authorization_id) and step 12 (no seq) and step 13 (seq 0) fail on the check `projection_authorization_group_check`; step 14 (update) and step 15 (delete) fail with `permission denied for table projection_authorization`; step 16 returns one group with n = 3, seqs {1,2,3} and amounts {100,150,100}; step 17 succeeds (INSERT 0 1); step 18 fails on the primary key `external_ref_pkey` (provider, external_id), so one bank authorization has one group id; step 19 lists exactly INSERT and SELECT for club_app on ledger.projection_authorization; step 20 shows `projection_authorization_group_check` with `convalidated` = t (the migration VALIDATEd it: it would have stopped on any 0051 row); steps 21 to 25 are the concurrent probe: step 21 (detached) holds an open transaction that inserted seq 4 of the group for 6 seconds, step 23 inserts the same (group, seq 4) with `on conflict do nothing` while it is open, waits for it, and answers `INSERT 0 0`, and step 25 shows exactly one row with seq 4 and amount 200 (one writer wins, the loser writes nothing).
 Report back: the output of steps 4 to 25 (trimmed), the date, and any difference from the expected. Then step 26.
+
+## Result
+PASS on 2026-12-12 (desktop checker, runner worktree at 9a8988e4, Docker 29.10.1, postgres:16, container t1459b-pg removed). Every step as expected, no differences.
+- 4: 0052 applied on a fresh database (52 migrations); 5: "No migration files to execute".
+- 6 to 9: INSERT 0 1 (account; seq 1, 2, 3 = 100, 150, 100).
+- 10: refused, unique index projection_authorization_group_seq (authorization 0..1459a1, seq 1 exists). 11, 12, 13: refused, check projection_authorization_group_check.
+- 14, 15: permission denied for table projection_authorization.
+- 16: one group, n = 3, seqs {1,2,3}, amounts {100,150,100}.
+- 17: INSERT 0 1; 18: refused, external_ref_pkey (provider, external_id).
+- 19: club_app has exactly INSERT and SELECT. 20: projection_authorization_group_check convalidated = t.
+- 21 to 25 concurrent probe: loser answered INSERT 0 0; exactly one row, seq 4 amount 200.
