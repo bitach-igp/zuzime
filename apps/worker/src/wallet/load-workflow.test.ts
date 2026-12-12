@@ -760,6 +760,16 @@ describe('the sweep takes the least recently asked first (T-1461, TST-WAL-003)',
       expect((await lateCases(c.id)).map((x) => x.payload['vendorStatus'])).toEqual(['on_hold']);
     });
 
+    it('a settle or hold on a row that is neither submitted nor expired (settled here) throws IDEMPOTENCY_CONFLICT and posts no journal', async () => {
+      const r = rig();
+      const a = await r.make(T0);
+      const stale = (await ftransfers.get(a.id))!;
+      await fdb.query(`update ops.transfer set state = 'settled' where id = $1`, [a.id]);
+      await expect(r.svc.settle(stale, read(a, 'succeeded', {}), a.key, LAPSED)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      await expect(r.svc.hold(stale, '2026-12-20T00:00:00.000Z', LAPSED)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await keyJournals(a.key)).toBe(0);
+    });
+
     it('E4: the watch re-reads an expired load every HELD_RECHECK_MS for 7 days, opens one case, posts nothing and counts watched', async () => {
       const r = rig();
       const w = await paged(r);
@@ -778,6 +788,13 @@ describe('the sweep takes the least recently asked first (T-1461, TST-WAL-003)',
       expect(two.reads).toEqual([w.loadId]);
       expect(two.report).toMatchObject({ watched: 1, failed: 0 });
       expect(await lateCases(w.id)).toHaveLength(1);
+      // People decide the case: an unchanged read leaves it resolved; a changed status reopens it.
+      await fdb.query(`update ops.case set status = 'resolved' where dedupe_key = $1`, [`load-paid-after-expiry:${w.id}`]);
+      await r.sweep(new Date(at.getTime() + 2 * HELD_RECHECK_MS), 5);
+      expect((await lateCases(w.id)).map((c) => c.status)).toEqual(['resolved']);
+      r.vendor.script.set(w.loadId!, ['processing']);
+      await r.sweep(new Date(at.getTime() + 3 * HELD_RECHECK_MS), 5);
+      expect((await lateCases(w.id)).map((c) => c.status)).toEqual(['open']);
       expect((await r.sweep(new Date(LAPSED.getTime() + LATE_PAYMENT_WATCH_MS + 86_400_000), 5)).reads).toEqual([]);
     });
 

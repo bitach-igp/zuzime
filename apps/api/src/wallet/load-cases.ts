@@ -90,6 +90,9 @@ export async function openUnknownLoadCase(db: SqlClient, transfer: Transfer, loa
  * amount only.
  */
 export async function openPaidAfterExpiryCase(db: SqlClient, transfer: Transfer, loadId: string | undefined, vendorStatus: string, now: Date): Promise<void> {
+  // A case people decided stays decided while the vendor keeps saying the same thing: only a changed status reopens it (a repeat read would otherwise invite a second credit or refund).
+  const prior = (await db.query<{ status: string; payload: { vendorStatus?: string } }>('select status, payload from ops.case where dedupe_key = $1', [paidAfterExpiryKey(transfer.id)])).rows[0];
+  if (prior && prior.status !== 'open' && prior.status !== 'investigating' && prior.payload.vendorStatus === vendorStatus) return;
   await reopenableCase(db, {
     kind: 'load_paid_after_expiry', dedupeKey: paidAfterExpiryKey(transfer.id), severity: 'high', now,
     payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, vendorStatus, failureCode: PAGE_EXPIRED },

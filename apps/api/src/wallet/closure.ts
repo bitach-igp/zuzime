@@ -341,8 +341,10 @@ export class ClosureService {
    *    take money back. The `load` and `load_hold` journals then lock the load's `ops.transfer` row (T-1460), still before the balance rows.
    * So the user row is taken first by the closure and by nobody after a balance row, and both sides take balance rows in account-id order, so
    * two of them cannot cross. A load credit journal may wait for its load's `ops.transfer` row while holding the user row `for share`; there is
-   * still no cycle, because nothing that holds a load row waits on the user row or on a balance row the closure holds (the transactions that hold
-   * a load row take no user row and write only system-account balance rows, suspense and partner_settlement, which no closure locks). Otherwise no
+   * still no cycle, because nothing that holds a load row waits on the user row or on a balance row the closure holds. The `load` and `load_hold` journals
+   * take the user row before the load row, never after it; the guard transactions that lock a load row (`failGuard`, `returnGuard`, `liveGuard`,
+   * `refundGuard`) take no user row: `liveGuard` and `returnGuard` write only system-account balance rows (suspense, partner_settlement), which no
+   * closure locks, and `failGuard` and `refundGuard` write none. Otherwise no
    * path waits for a lock while holding a balance row it is not about to release. They are row locks, not advisory locks, so the T-1204 P8 table does not change.
    *
    * Step 1b (T-1345): under the lock the purse balances are read on `tx`, then the balance rows are locked `for share` (a separate statement:
