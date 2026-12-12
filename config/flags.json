@@ -389,7 +389,7 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "card authorizations as pending rows of the projection (T-1446)",
-    "turnOnTrigger": "ledger.projection is on; the owner has answered card timing and card features; T-1446's migration applied on real Postgres; follow-up card T-1459 merged and its desktop handoff (migration 0052, handoff/done/T-1459-projection-authorization-validate.md) PASSED; T-1463 merged"
+    "turnOnTrigger": "ledger.projection is on; the owner has answered card timing and card features; T-1446's migration applied on real Postgres; follow-up card T-1459 merged and its desktop handoff (migration 0052, handoff/done/T-1459-projection-authorization-validate.md) PASSED; T-1463 merged; T-1464 merged and its handoff PASS"
   },
   {
     "key": "ui.hebrew",

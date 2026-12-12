@@ -23,6 +23,15 @@ import { PROJECTION_FLAG } from './projection.ts';
 
 /** Opened when a listing (a hint's or the sweep's) is refused as invalid (a bad currency, a row outside the window): ids and instants only. */
 export const PROJECTION_AUTHORIZATION_REJECTED_CASE = 'projection_authorization_rejected';
+/**
+ * Opened (T-1464) when one slice of one card has failed this many sweep runs in a row (one day at the 6-hour cycle): ids and instants only (accountId, gridStart, runs).
+ * K = 4, the 10-slice outage minimum and the one-half fraction are proposals; the owner may change them in review.
+ */
+export const PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE = 'projection_authorization_unavailable';
+export const SLICE_STREAK_CASE_AT = 4;
+/** A run that read at least this many slices, across all its cards, and in which at least `SWEEP_OUTAGE_FRACTION` failed, is an outage (the provider alarm covers it): it records nothing. */
+export const SWEEP_OUTAGE_MIN_SLICES = 10;
+export const SWEEP_OUTAGE_FRACTION = 0.5;
 export const PROJECTION_CARD_FLAG = 'ledger.projection.cardAuthorizations';
 /** The `ops.external_ref` entity of an authorization: `entity_id` is our `authorization_id`, `external_id` is `<cardRef>|<authorizationRef>`. */
 export const PROJECTION_AUTHORIZATION_GROUP_REF = 'projection_authorization_group';
@@ -79,6 +88,16 @@ export interface SweepCardResult extends IngestCardResult {
   rejected: number;
   /** Slices the provider failed (a 503, or a malformed row, which the adapter reports as the same): counted, the other slices were still read, the next sweep tries again. */
   unavailable: number;
+  /** Slices this sweep read or tried to read (T-1464). */
+  slices: number;
+  /** The `gridStart` of each slice counted in `unavailable` (T-1464), oldest first: the sweep job records them when its run ends. */
+  failedGridStarts: Date[];
+}
+
+/** One card's part of a sweep run, as `recordSweepRun` takes it. */
+export interface SweepRunCard {
+  accountId: string;
+  failedGridStarts: Date[];
 }
 
 /** The slices a sweep at `now` reads: `[now - 31 days, now)` cut on a fixed 7-day grid, oldest first. `gridStart` is the slice's stable name. */
@@ -160,11 +179,12 @@ export class ProjectionCardService {
    * The sweep (T-1459): the card's last 31 days in 7-day slices, oldest first, each through `ingestCardWindow`. A slice refused as invalid (VALIDATION_FAILED) is
    * bounded like the hint's: one `projection_authorization_rejected` case per account and slice (ids and instants only; the slice is named by its grid start, so
    * a bad slice is one case however many runs meet it), and the other slices are still read. A slice the provider fails (PROVIDER_UNAVAILABLE) is counted and the loop goes on. Any other throw (FEATURE_OFF, NOT_FOUND) is
-   * the caller's; rows posted by earlier slices stay.
+   * the caller's; rows posted by earlier slices stay. It writes no failure record itself: the failed slices come back in `failedGridStarts` and the job hands a whole run to `recordSweepRun`.
    */
   async sweepCard(i: SweepCardInput): Promise<SweepCardResult> {
-    const out: SweepCardResult = { posted: 0, seen: 0, rejected: 0, unavailable: 0 };
+    const out: SweepCardResult = { posted: 0, seen: 0, rejected: 0, unavailable: 0, slices: 0, failedGridStarts: [] };
     for (const slice of sweepSlices(i.now)) {
+      out.slices += 1;
       try {
         const r = await this.ingestCardWindow({ accountId: i.accountId, cardRef: i.cardRef, from: slice.from, to: slice.to, now: i.now });
         out.posted += r.posted;
@@ -174,6 +194,7 @@ export class ProjectionCardService {
         // The real adapter reports a malformed row as PROVIDER_UNAVAILABLE for the whole slice: one bad row must not silence the card's other slices for 31 days.
         if (e.code === 'PROVIDER_UNAVAILABLE') {
           out.unavailable += 1;
+          out.failedGridStarts.push(slice.gridStart);
           continue;
         }
         if (e.code !== 'VALIDATION_FAILED') throw e;
@@ -188,6 +209,60 @@ export class ProjectionCardService {
       }
     }
     return out;
+  }
+
+  /**
+   * The end of a sweep run (T-1464): `cards` are the cards that finished (one that threw is not here) and `now` is the run's `now`. Nothing is written while a run is going, so a
+   * run that is an outage (see SWEEP_OUTAGE_*, counted over every card of the run) writes NOTHING: it neither counts toward a streak nor ends one, and the provider alarm covers it.
+   * Otherwise, in one transaction: a failure row for each failed slice, a success row for each slice read this run whose latest row is a failure (that ends its streak: growth is bounded by
+   * failures), and, for a slice whose streak is now at least K, `projection_authorization_unavailable` (the key holds the streak's first failed run, so a resolved case does not reopen while
+   * the streak goes on, and a new streak opens a new case). The streak's history comes from ONE query for the whole run. Returns whether the run was an outage.
+   */
+  async recordSweepRun(cards: readonly SweepRunCard[], now: Date): Promise<{ outage: boolean }> {
+    const grid = sweepSlices(now);
+    const read = cards.length * grid.length;
+    const failed = cards.reduce((n, c) => n + c.failedGridStarts.length, 0);
+    if (read >= SWEEP_OUTAGE_MIN_SLICES && failed >= read * SWEEP_OUTAGE_FRACTION) return { outage: true };
+    if (cards.length === 0 || grid.length === 0) return { outage: false };
+    const history = (
+      await this.d.db.query<{ account_id: string; grid_start: Date | string; run_at: Date | string; ok: boolean }>(
+        `select account_id, grid_start, run_at, ok from ops.projection_slice_failure where account_id = any($1::uuid[]) and grid_start >= $2 order by account_id, grid_start, run_at, id`,
+        [cards.map((c) => c.accountId), grid[0]!.gridStart],
+      )
+    ).rows;
+    const byKey = new Map<string, { runAt: Date; ok: boolean }[]>();
+    for (const h of history) {
+      const k = `${h.account_id}|${new Date(h.grid_start).getTime()}`;
+      byKey.set(k, [...(byKey.get(k) ?? []), { runAt: new Date(h.run_at), ok: h.ok }]);
+    }
+    await this.d.db.transaction(async (tx) => {
+      const insert = (accountId: string, gridStart: Date, ok: boolean) =>
+        tx.query(`insert into ops.projection_slice_failure (id, account_id, grid_start, run_at, ok) values ($1, $2, $3, $4, $5)`, [uuidv7(now), accountId, gridStart, now, ok]);
+      for (const c of cards) {
+        const failedAt = new Set(c.failedGridStarts.map((g) => g.getTime()));
+        for (const slice of grid) {
+          const rows = byKey.get(`${c.accountId}|${slice.gridStart.getTime()}`) ?? [];
+          if (!failedAt.has(slice.gridStart.getTime())) {
+            if (rows.length > 0 && !rows[rows.length - 1]!.ok) await insert(c.accountId, slice.gridStart, true);
+            continue;
+          }
+          // The streak: the failures since the latest success, and this run's.
+          const lastOk = rows.map((r) => r.ok).lastIndexOf(true);
+          const streak = rows.slice(lastOk + 1);
+          await insert(c.accountId, slice.gridStart, false);
+          if (streak.length + 1 >= SLICE_STREAK_CASE_AT) {
+            await openCase(tx, {
+              kind: PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE,
+              dedupeKey: `projection-authorization-unavailable:${c.accountId}:${slice.gridStart.toISOString()}:${(streak[0]?.runAt ?? now).toISOString()}`,
+              severity: 'medium',
+              payload: { accountId: c.accountId, gridStart: slice.gridStart.toISOString(), runs: streak.length + 1 },
+              now,
+            });
+          }
+        }
+      }
+    });
+    return { outage: false };
   }
 }
 

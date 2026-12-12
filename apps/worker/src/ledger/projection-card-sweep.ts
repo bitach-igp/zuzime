@@ -14,7 +14,7 @@ import type { FeatureFlags } from '@zuz/api/billing/capabilities';
 import { PERDIEM_CARD_REF } from '@zuz/api/cards/per-diem-card';
 import type { Database } from '@zuz/api/db';
 import { PROJECTION_FLAG } from '@zuz/api/ledger/projection';
-import { PROJECTION_CARD_FLAG, ProjectionCardService } from '@zuz/api/ledger/projection-cards';
+import { PROJECTION_CARD_FLAG, ProjectionCardService, type SweepRunCard } from '@zuz/api/ledger/projection-cards';
 import { refOf } from '@zuz/api/ops/external-ref';
 
 export const PROJECTION_CARD_SWEEP_CYCLE_MS = 6 * 60 * 60_000;
@@ -67,6 +67,8 @@ export class ProjectionCardSweepJob {
       const now = (this.d.clock ?? (() => new Date()))();
       const service = new ProjectionCardService({ db: this.d.db, flags: this.d.flags, port, provider, clock: () => (this.d.clock ?? (() => new Date()))() });
       const out = zeros();
+      // The whole run's slice results are held here and written once at its end (recordSweepRun): a run that is an outage writes none.
+      const finished: SweepRunCard[] = [];
       const classes = new Set<string>();
       for (let after = '00000000-0000-0000-0000-000000000000'; ; ) {
         const page = (await this.d.db.query<{ id: string; subject_id: string }>(`select id, subject_id from ledger.projection_account where kind = 'per_diem' and currency = 'USD' and id > $1 order by id limit ${PAGE}`, [after])).rows;
@@ -79,6 +81,7 @@ export class ProjectionCardSweepJob {
             out.posted += r.posted;
             out.rejected += r.rejected;
             if (r.unavailable > 0) out.unavailable += 1;
+            finished.push({ accountId: a.id, failedGridStarts: r.failedGridStarts });
           } catch (e) {
             if (e instanceof DomainError && e.code === 'PROVIDER_UNAVAILABLE') out.unavailable += 1;
             else {
@@ -89,6 +92,12 @@ export class ProjectionCardSweepJob {
         }
         if (page.length < PAGE) break;
         after = page[page.length - 1]!.id;
+      }
+      try {
+        await service.recordSweepRun(finished, now);
+      } catch (e) {
+        out.errors += 1;
+        classes.add(e instanceof DomainError ? e.code : e instanceof Error ? e.constructor.name : 'unknown');
       }
       out.errorClasses = [...classes].sort();
       return out;

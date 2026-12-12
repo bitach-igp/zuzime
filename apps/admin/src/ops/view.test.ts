@@ -150,11 +150,22 @@ describe('T-0931 ops queue model', () => {
 
   it('T-1446: projection_authorization_rejected closes the queue, with words that name no provider, and is groupable and filterable', () => {
     const k = 'projection_authorization_rejected';
+    expect(KINDS.slice(KINDS.indexOf(k))).toEqual([k, 'projection_authorization_unavailable']);
+    expect(KIND_WORDS[k].label).toMatch(/^[A-Z][A-Za-z ,-]+$/);
+    expect(`${KIND_WORDS[k].label} ${KIND_WORDS[k].hint}`).not.toMatch(/crowded|stripe/i);
+    expect(KIND_WORDS[k].hint).toContain('RUN-03');
+    expect(filterFrom({ kind: k })).toEqual({ kind: k });
+    expect(groupByKind([suspense({ id: k, kind: k, payload: {} })]).map((g) => g.kind)).toEqual([k]);
+  });
+
+  it('T-1464: projection_authorization_unavailable closes the queue, with words that name no provider and RUN-03, and is groupable and filterable', () => {
+    const k = 'projection_authorization_unavailable';
     expect(KINDS[KINDS.length - 1]).toBe(k);
     expect(KIND_WORDS[k].label).toMatch(/^[A-Z][A-Za-z ,-]+$/);
     expect(`${KIND_WORDS[k].label} ${KIND_WORDS[k].hint}`).not.toMatch(/crowded|stripe/i);
     expect(KIND_WORDS[k].hint).toContain('RUN-03');
     expect(filterFrom({ kind: k })).toEqual({ kind: k });
     expect(groupByKind([suspense({ id: k, kind: k, payload: {} })]).map((g) => g.kind)).toEqual([k]);
+    expect(actionsFor(suspense({ id: 'u', kind: k, payload: {} }), SUPPORT)).toEqual({ assign: false, resolve: false, dismiss: false, record: false });
   });
 });
