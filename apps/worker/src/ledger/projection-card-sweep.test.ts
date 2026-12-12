@@ -1,16 +1,18 @@
 // TST-CRD-005 the worker hosts the card-authorization sweep (T-1459, REQ-CRD-005, REQ-LED-003): a `club` job (T-1463) on a 6-hour cycle, the port resolved WHEN the job
 // runs, off with `ledger.projection` or `ledger.projection.cardAuthorizations`. The sweep body is ProjectionCardService.sweepCard (apps/api); these tests cover the hosting:
 // the flags, one row per change across runs and one account's failure not stopping the others and a US-market account swept by this worker (the binding and overlap tests are T-1462, built below).
+// T-1466 (B0 to B3): the sweep reads each account through its OWN market's member-card binding, whichever market's worker runs it.
 // T-1464 (S10 to S15): a slice that keeps failing is recorded per run (insert-only ops.projection_slice_failure) and, at the 4th failed run in a row, opens one staff case; a run that is
 // an outage (at least 10 slices read and at least half failed) writes nothing at all.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createRegistry } from '@zuz/api/registry';
 import { PERDIEM_CARD_REF } from '@zuz/api/cards/per-diem-card';
 import { StaticFlags } from '@zuz/api/billing/capabilities';
 import { ensureAccount } from '@zuz/api/ledger/projection';
 import { PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE, PROJECTION_CARD_FLAG } from '@zuz/api/ledger/projection-cards';
 import { linkRef } from '@zuz/api/ops/external-ref';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
-import { money, uuidv7 } from '@zuz/domain';
+import { Secret, money, uuidv7 } from '@zuz/domain';
 import { MemberCardError, MemberCardSimulator, type MemberCardAuthorization, type MemberCardPort } from '@zuz/ports';
 import { ProjectionCardSweepJob } from './projection-card-sweep.ts';
 
@@ -62,8 +64,7 @@ async function market(o: { projection?: boolean; cards?: boolean; bound?: boolea
   const job = new ProjectionCardSweepJob({
     db,
     flags,
-    port: () => ((factory.calls += 1), o.bound === false ? undefined : port),
-    provider: () => provider,
+    bindingFor: () => ((factory.calls += 1), o.bound === false ? undefined : { port, provider }),
     clock: () => ctl.now,
   });
   const rowsOf = async (accountId: string) => (await db.query<{ status: string; seq: number }>('select status, seq from ledger.projection_authorization where account_id = $1 order by seq', [accountId])).rows.map((r) => `${r.seq}:${r.status}`);
@@ -118,7 +119,9 @@ describe('ProjectionCardSweepJob', () => {
 
   it('W3 no member-card binding: zeros and no throw; an account with no stored card ref is skipped with no port read', async () => {
     const unbound = await market({ bound: false });
-    expect(await unbound.job.run()).toEqual({ accounts: 0, posted: 0, unavailable: 0, rejected: 0, errors: 0, errorClasses: [] });
+    const none = await unbound.job.run();
+    expect(none).toMatchObject({ accounts: 0, posted: 0, unavailable: 0, rejected: 0, errors: 0, errorClasses: [] });
+    expect((none as { skippedNoBinding: number }).skippedNoBinding).toBeGreaterThanOrEqual(1); // every US account of the shared test database
     expect(unbound.factory.calls).toBe(1);
     expect(unbound.reads).toEqual([]);
     const noRef = await market({ noCard: true });
@@ -264,3 +267,90 @@ describe('T-1464: a slice the provider keeps failing becomes one staff case', ()
   });
 });
 
+
+describe('T-1466: each account is read through its home market member-card binding', () => {
+  // A database of its own per test: the sweep reads every projection account, so another test's accounts would change the counts.
+  let tdb: TestDatabase;
+  beforeEach(async () => {
+    tdb = await createTestDatabase();
+  }, 60_000);
+  afterEach(() => tdb.close());
+
+  /** A member-card port over its own simulator that records every card ref it is asked to list. */
+  const spied = () => {
+    const sim = new MemberCardSimulator();
+    const reads: string[] = [];
+    const port: MemberCardPort = {
+      freezeCard: (r, k) => sim.freezeCard(r, k),
+      unfreezeCard: (r, k) => sim.unfreezeCard(r, k),
+      closeCard: (r, k) => sim.closeCard(r, k),
+      reportLost: (r, k) => sim.reportLost(r, k),
+      reportStolen: (r, k) => sim.reportStolen(r, k),
+      cardStatus: (r) => sim.cardStatus(r),
+      authorizations: (i) => (reads.push(i.cardRef), sim.authorizations(i)),
+    };
+    return { sim, reads, port };
+  };
+  type Spy = ReturnType<typeof spied>;
+  /** One per-diem account in `accountMarket` with a card on `spy`, its ref stored under `provider`. */
+  const account = async (spy: Spy, provider: string, accountMarket: 'IL' | 'US') => {
+    const chapter = `ch-b-${++n}`;
+    const cardRef = spy.sim.addCard(chapter);
+    const subjectId = uuidv7(T0);
+    await linkRef(tdb, { entityType: PERDIEM_CARD_REF, entityId: subjectId, provider, externalId: cardRef });
+    const accountId = await ensureAccount(tdb, { kind: 'per_diem', subjectId, accountRef: `d:${chapter}:1`, provider, currency: 'USD', market: accountMarket, now: T0 });
+    spy.sim.authorize(cardRef, usd(1000), { at: T0.toISOString() });
+    return { accountId, cardRef };
+  };
+  const jobOver = (bindings: Partial<Record<'IL' | 'US', { port: MemberCardPort; provider: string }>>) =>
+    new ProjectionCardSweepJob({ db: tdb, flags: new StaticFlags(undefined, { 'ledger.projection': true, [PROJECTION_CARD_FLAG]: true }), bindingFor: (m) => bindings[m], clock: () => NOW });
+  const rows = async (accountId: string) => (await tdb.query<{ status: string }>('select status from ledger.projection_authorization where account_id = $1', [accountId])).rows.length;
+
+  it('B0 a worker booted for IL resolves a US member-card binding: the registry binds both markets, so no wiring is added', () => {
+    // The worker builds its registry with no market (apps/worker/src/main.ts), and the Crowded override binds US and IL together (apps/api/src/registry.ts).
+    const { registry } = createRegistry('sim', undefined, {
+      memberAccount: { provider: 'crowded', baseUrl: 'https://crowded.test/api/v1', token: new Secret('b0-token-not-real'), hmacKey: new Secret('b0-hmac-key-not-real-0123456789-abcdef'), fetch: async () => { throw new Error('B0 makes no request'); } },
+    });
+    expect(registry.bindingFor('member-card', 'US')).toMatchObject({ provider: 'crowded' });
+    // The worker does not depend on @zuz/adapters, so the adapter is named, not imported.
+    expect((registry.resolve<object>('member-card', 'US')).constructor.name).toBe('CrowdedMemberCards');
+    expect((registry.resolve<object>('member-card', 'IL')).constructor.name).toBe('CrowdedMemberCards');
+  });
+
+  it('B1 a US-market account is read through the US port; the IL port is never called for it', async () => {
+    const il = spied();
+    const us = spied();
+    const a = await account(us, 'b1-us-prov', 'US');
+    const r = await jobOver({ IL: { port: il.port, provider: 'b1-il-prov' }, US: { port: us.port, provider: 'b1-us-prov' } }).run();
+    expect(r).toMatchObject({ accounts: 1, posted: 1, errors: 0, skippedNoBinding: 0 });
+    expect(il.reads).toEqual([]);
+    expect([...new Set(us.reads)]).toEqual([a.cardRef]);
+    expect(await rows(a.accountId)).toBe(1);
+  });
+
+  it('B2 IL and US both bound under provider crowded as two port instances: each account is read only through its own market port', async () => {
+    const il = spied();
+    const us = spied();
+    const ilAccount = await account(il, 'crowded', 'IL');
+    const usAccount = await account(us, 'crowded', 'US');
+    const r = await jobOver({ IL: { port: il.port, provider: 'crowded' }, US: { port: us.port, provider: 'crowded' } }).run();
+    expect(r).toMatchObject({ accounts: 2, posted: 2, errors: 0, skippedNoBinding: 0 });
+    expect([...new Set(il.reads)]).toEqual([ilAccount.cardRef]);
+    expect([...new Set(us.reads)]).toEqual([usAccount.cardRef]);
+    expect(il.reads).not.toContain(usAccount.cardRef);
+    expect(us.reads).not.toContain(ilAccount.cardRef);
+    expect([await rows(ilAccount.accountId), await rows(usAccount.accountId)]).toEqual([1, 1]);
+  });
+
+  it('B3 a market with no binding: its accounts are skipped and counted, the other markets are still read', async () => {
+    const us = spied();
+    const il = spied();
+    const ilAccount = await account(il, 'b3-il-prov', 'IL');
+    const usAccount = await account(us, 'b3-us-prov', 'US');
+    const r = await jobOver({ US: { port: us.port, provider: 'b3-us-prov' } }).run();
+    expect(r).toMatchObject({ accounts: 1, posted: 1, errors: 0, skippedNoBinding: 1 });
+    expect(il.reads).toEqual([]);
+    expect(await rows(ilAccount.accountId)).toBe(0);
+    expect(await rows(usAccount.accountId)).toBe(1);
+  });
+});

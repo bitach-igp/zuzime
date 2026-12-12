@@ -3,6 +3,8 @@
 // minutes by CREATION time, T-1446). The body is `ProjectionCardService.sweepCard` (apps/api); this module decides WHEN and with WHICH port. As in
 // per-diem-notices-job.ts, the port and its provider name are resolved when the run starts, never at boot: with `ledger.projection` or
 // `ledger.projection.cardAuthorizations` off nothing is resolved and no vendor is called, and a worker with no `member-card` binding answers zeros and never throws.
+// Market (T-1466): each account is read through the `member-card` binding of ITS market (`ledger.projection_account.market`), not the running worker's: an IL worker sweeps a US account
+// through the US port. A market with no binding has its accounts skipped and counted in `skippedNoBinding`.
 // Scope (T-1463): the job is registered with `scope: 'club'` (jobs.ts), because a run sweeps every projection account (T-1459 dropped the market filter); the club lock (advisory lock, lock.ts) means
 // never two runs at once across the club. Each worker still has its own 6-hour timer, so runs that do not overlap may each read the vendor (follow-ups in specs/tasks/T-1463.md).
 //
@@ -17,6 +19,8 @@ import { PROJECTION_FLAG } from '@zuz/api/ledger/projection';
 import { PROJECTION_CARD_FLAG, ProjectionCardService, type SweepRunCard } from '@zuz/api/ledger/projection-cards';
 import { refOf } from '@zuz/api/ops/external-ref';
 
+export type SweepMarket = 'IL' | 'US';
+
 export const PROJECTION_CARD_SWEEP_CYCLE_MS = 6 * 60 * 60_000;
 /** Accounts read from the database at a time (keyset by id); not a cap: a run covers every account. */
 const PAGE = 200;
@@ -24,10 +28,11 @@ const PAGE = 200;
 export interface ProjectionCardSweepJobDeps {
   db: Database;
   flags: FeatureFlags;
-  /** Called when a run starts, only with both flags on: the `member-card` binding of the worker that runs it (club scope, T-1463), or `undefined` when none is bound. */
-  port: () => unknown;
-  /** The `ops.external_ref` provider name of that binding; called with the port. */
-  provider: () => string;
+  /**
+   * Called during a run, only with both flags on, once per market that has an account: that market's `member-card` binding (T-1466), whichever market's worker runs the job,
+   * or `undefined` when none is bound. `provider` is the `ops.external_ref` provider name of that binding.
+   */
+  bindingFor: (market: SweepMarket) => { port: unknown; provider: string } | undefined;
   clock?: () => Date;
 }
 
@@ -41,12 +46,14 @@ export interface ProjectionCardSweepAnswer {
   rejected: number;
   /** Cards that failed any other way. */
   errors: number;
+  /** Projection accounts left unread because their market has no `member-card` binding (T-1466); they are not in `accounts`. */
+  skippedNoBinding: number;
   errorClasses: string[];
 }
 
 export type ProjectionCardSweepRun = ProjectionCardSweepAnswer | { skipped: 'flag_off' | 'running' };
 
-const zeros = (): ProjectionCardSweepAnswer => ({ accounts: 0, posted: 0, unavailable: 0, rejected: 0, errors: 0, errorClasses: [] });
+const zeros = (): ProjectionCardSweepAnswer => ({ accounts: 0, posted: 0, unavailable: 0, rejected: 0, errors: 0, skippedNoBinding: 0, errorClasses: [] });
 
 export class ProjectionCardSweepJob {
   private readonly d: ProjectionCardSweepJobDeps;
@@ -61,23 +68,35 @@ export class ProjectionCardSweepJob {
     try {
       // Flags first: with either off nothing is resolved, so nothing that could call a vendor is built.
       if (!(await this.d.flags.isOn(PROJECTION_FLAG)) || !(await this.d.flags.isOn(PROJECTION_CARD_FLAG))) return { skipped: 'flag_off' };
-      const port = this.d.port();
-      if (port === undefined) return zeros();
-      const provider = this.d.provider();
       const now = (this.d.clock ?? (() => new Date()))();
-      const service = new ProjectionCardService({ db: this.d.db, flags: this.d.flags, port, provider, clock: () => (this.d.clock ?? (() => new Date()))() });
       const out = zeros();
+      // One service per market, built the first time an account of that market is seen: each account is read only through its own market's port and provider (T-1466).
+      // A market with no binding is remembered as `null`, so it is asked once per run.
+      const home = new Map<SweepMarket, { service: ProjectionCardService; provider: string } | null>();
+      const homeOf = (market: SweepMarket) => {
+        if (!home.has(market)) {
+          const b = this.d.bindingFor(market);
+          home.set(market, b === undefined ? null : { service: new ProjectionCardService({ db: this.d.db, flags: this.d.flags, port: b.port, provider: b.provider, clock: () => (this.d.clock ?? (() => new Date()))() }), provider: b.provider });
+        }
+        return home.get(market)!;
+      };
       // The whole run's slice results are held here and written once at its end (recordSweepRun): a run that is an outage writes none.
       const finished: SweepRunCard[] = [];
       const classes = new Set<string>();
       for (let after = '00000000-0000-0000-0000-000000000000'; ; ) {
-        const page = (await this.d.db.query<{ id: string; subject_id: string }>(`select id, subject_id from ledger.projection_account where kind = 'per_diem' and currency = 'USD' and id > $1 order by id limit ${PAGE}`, [after])).rows;
+        const page = (await this.d.db.query<{ id: string; subject_id: string; market: SweepMarket }>(`select id, subject_id, market from ledger.projection_account where kind = 'per_diem' and currency = 'USD' and id > $1 order by id limit ${PAGE}`, [after])).rows;
         for (const a of page) {
-          const cardRef = await refOf(this.d.db, PERDIEM_CARD_REF, a.subject_id, provider);
+          const h = homeOf(a.market);
+          if (h === null) {
+            out.skippedNoBinding += 1;
+            continue;
+          }
+          // The ref is read under this market's provider for this account's own subject: a ref another market's account holds under the same provider name is never reached through this port.
+          const cardRef = await refOf(this.d.db, PERDIEM_CARD_REF, a.subject_id, h.provider);
           if (cardRef === undefined) continue;
           out.accounts += 1;
           try {
-            const r = await service.sweepCard({ accountId: a.id, cardRef, now });
+            const r = await h.service.sweepCard({ accountId: a.id, cardRef, now });
             out.posted += r.posted;
             out.rejected += r.rejected;
             if (r.unavailable > 0) out.unavailable += 1;
@@ -94,7 +113,9 @@ export class ProjectionCardSweepJob {
         after = page[page.length - 1]!.id;
       }
       try {
-        await service.recordSweepRun(finished, now);
+        // recordSweepRun reads only the database, so any market's service writes the whole run (the outage rule counts every card of the run).
+        const any = [...home.values()].find((h) => h !== null);
+        if (any) await any.service.recordSweepRun(finished, now);
       } catch (e) {
         out.errors += 1;
         classes.add(e instanceof DomainError ? e.code : e instanceof Error ? e.constructor.name : 'unknown');
