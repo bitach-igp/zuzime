@@ -650,6 +650,7 @@ describe('the sweep takes the least recently asked first (T-1461, TST-WAL-003)',
     expect((await r.sweep(at, 5)).reads).toEqual([h.loadId]);
     expect(await ftransfers.get(h.id)).toMatchObject({ state: 'pending_hold' });
     // Marked before its read (Rule 4): not read again until the interval has passed.
+    // Also met by the 10-minute stale window (updated_at moved at `at`); the HELD_RECHECK_MS - 1 read below is the real pin.
     expect((await r.sweep(new Date(at.getTime() + 60_000), 5)).reads).toEqual([]);
     expect((await r.sweep(new Date(at.getTime() + HELD_RECHECK_MS - 1), 5)).reads).toEqual([]);
     const due = new Date(at.getTime() + HELD_RECHECK_MS);

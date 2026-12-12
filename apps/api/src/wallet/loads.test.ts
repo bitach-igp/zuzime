@@ -594,6 +594,7 @@ describe('TST-WAL-006: loads into the chosen purse', () => {
     await asked(heldOld, new Date(NOW.getTime() - HELD_RECHECK_MS));
     const second = await pos();
     expect(second).toContain(heldOld);
+    expect(second).toContain(submittedNew);
     expect(second.indexOf(submittedNew)).toBeLessThan(second.indexOf(heldOld));
   });
 
@@ -666,6 +667,7 @@ describe('TST-WAL-006: loads into the chosen purse', () => {
     const before = await ids();
     for (const id of [held1, held2, held3]) {
       expect(before).toContain(id);
+      expect(before).toContain(pending);
       expect(before.indexOf(pending)).toBeLessThan(before.indexOf(id));
     }
     // Asked now, a pending load goes behind the held ones: it has lost its priority, and its money is already in the wallet.
