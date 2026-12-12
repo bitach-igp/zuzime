@@ -869,3 +869,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1462](T-1462.md) | LED | Hosting tests for the card-authorization sweep (tests-only remainder of T-1459) | REQ-CRD-005 | later · SLICED 2026-12-12 |
 | [T-1463](T-1463.md) | LED | Card-authorization sweep runs once per club: `projection-card-sweep` moves to `club` scope (from the T-1459 review) | REQ-CRD-005 | later · SLICED 2026-12-12 |
 | [T-1464](T-1464.md) | LED | Card-authorization sweep: a `projection_authorization_unavailable` case once a slice fails K=4 runs in a row (insert-only `ops.projection_slice_failure`, outage runs excluded) | REQ-CRD-005 | later · SLICED 2026-12-12 |
+| [T-1465](T-1465.md) | LED | Card-authorization sweep once per cycle across the club: a club-wide last-run guard like `daily()`'s RunLog (T-1463 follow-up a) | REQ-CRD-005 | later · SLICED 2026-12-12 |
+| [T-1466](T-1466.md) | LED | Card-authorization sweep reads each card through its home market's `member-card` binding, not the running worker's (T-1463 follow-up b) | REQ-CRD-005 | later · SLICED 2026-12-12 |
