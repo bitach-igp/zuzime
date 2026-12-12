@@ -217,6 +217,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   });
   // Card authorizations (T-1459): the last 31 days of each per-diem card re-listed, so a capture or cancel days after the authorization is recorded. The `member-card`
   // binding and its provider name are read when the run starts, and only with `ledger.projection` and `ledger.projection.cardAuthorizations` on.
+  // Club scope (T-1463): the sweep covers every projection account, not one market's rows, so exactly one worker in the club runs it.
   const projectionCardSweep = new ProjectionCardSweepJob({
     db,
     flags: s.flags,
@@ -294,7 +295,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'per-diem-notices', scope: 'market', everyMs: PER_DIEM_NOTICES_CYCLE_MS, run: () => perDiemNotices.run() },
     { name: 'allowance-pending', scope: 'market', everyMs: ALLOWANCE_PENDING_CYCLE_MS, run: () => allowancePending.run() },
     { name: 'per-diem-moves', scope: 'market', everyMs: PER_DIEM_MOVES_CYCLE_MS, run: () => perDiemMoves.run() },
-    { name: 'projection-card-sweep', scope: 'market', everyMs: PROJECTION_CARD_SWEEP_CYCLE_MS, run: () => projectionCardSweep.run() },
+    { name: 'projection-card-sweep', scope: 'club', everyMs: PROJECTION_CARD_SWEEP_CYCLE_MS, run: () => projectionCardSweep.run() },
     { name: 'esim-usage', scope: 'market', everyMs: ESIM_USAGE_CYCLE_MS, run: () => esim.poll(clock()) },
     daily({ name: 'balance-proof', scope: 'club', at: NIGHTLY['balance-proof'], run: (now) => proof.run(now) }, runs, clock),
     daily(
