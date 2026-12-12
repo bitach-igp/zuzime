@@ -1,6 +1,6 @@
 // TST-CRD-005 the worker hosts the card-authorization sweep (T-1459, REQ-CRD-005, REQ-LED-003): a `market` job on a 6-hour cycle, the port resolved WHEN the job
 // runs, off with `ledger.projection` or `ledger.projection.cardAuthorizations`. The sweep body is ProjectionCardService.sweepCard (apps/api); these tests cover the hosting:
-// the flags, one row per change across runs and one account's failure not stopping the others (the binding, market and overlap tests are T-1460).
+// the flags, one row per change across runs and one account's failure not stopping the others and a US-market account swept by this worker (the binding and overlap tests are T-1462).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PERDIEM_CARD_REF } from '@zuz/api/cards/per-diem-card';
 import { StaticFlags } from '@zuz/api/billing/capabilities';
@@ -51,14 +51,13 @@ async function market(o: { projection?: boolean; cards?: boolean; bound?: boolea
     const cardRef = sim.addCard(chapter);
     const subjectId = uuidv7(T0);
     if (!o.noCard) await linkRef(db, { entityType: PERDIEM_CARD_REF, entityId: subjectId, provider, externalId: cardRef });
-    const accountId = await ensureAccount(db, { kind: 'per_diem', subjectId, accountRef: `d:${chapter}:1`, provider, currency: 'USD', market: o.accountMarket ?? 'IL', now: T0 });
+    const accountId = await ensureAccount(db, { kind: 'per_diem', subjectId, accountRef: `d:${chapter}:1`, provider, currency: 'USD', market: o.accountMarket ?? 'US', now: T0 });
     accounts.push({ accountId, cardRef, auth: sim.authorize(cardRef, usd(1000 + k), { at: T0.toISOString() }) });
   }
   const flags = new StaticFlags(undefined, { 'ledger.projection': o.projection ?? true, [PROJECTION_CARD_FLAG]: o.cards ?? true });
   const job = new ProjectionCardSweepJob({
     db,
     flags,
-    market: 'IL',
     port: () => ((factory.calls += 1), o.bound === false ? undefined : port),
     provider: () => provider,
     clock: () => NOW,
@@ -94,5 +93,11 @@ describe('ProjectionCardSweepJob', () => {
     expect(JSON.stringify(r)).not.toMatch(/ch-sweep|sweep-prov|[0-9a-f]{8}-[0-9a-f]{4}/);
     expect(await m.rowsOf(m.accounts[1]!.accountId)).toEqual([]);
     expect(await m.rowsOf(m.accounts[2]!.accountId)).toEqual(['1:authorized']);
+  });
+
+  it('W5 a US-market account (every per-diem account is, and prod runs only the IL worker) is swept: there is no market filter', async () => {
+    const m = await market({ accountMarket: 'US' });
+    expect(await m.job.run()).toMatchObject({ accounts: 1, posted: 1 });
+    expect(await m.rowsOf(m.accounts[0]!.accountId)).toEqual(['1:authorized']);
   });
 });

@@ -14,3 +14,13 @@ Steps (from repo root, PowerShell on Windows unless stated):
 10. docker rm -f t1348-pg
 Expected: step 6 prints `ok` for every schema; step 9 shows every test passed (12) with 0 skipped and 0 failed. It prints exactly `T-1348 rounds: 10 closed-first, 10 claim-first`. Any other split, or a zero on either side, is a failure to report, not a pass (T-1397 forces both orders).
 Report back: the console output of step 6 and the trimmed step 9 output (test names, the summary lines, the `T-1348 rounds:` line), the date; then step 10.
+
+## Result
+PASS, 2026-12-11 (runner worktree at main 57fde0dc, Docker 29.10.1, postgres:16, container t1348-pg removed). Matches Expected.
+- Step 1: `pnpm install --frozen-lockfile` done.
+- Step 6: `ok` for ledger, identity, org, billing, legal, addons, notify, audit, agent.
+- Step 9: Test Files 1 passed (1); Tests 12 passed (12), 0 skipped, 0 failed; Duration 19.50s.
+  - `T-1348 rounds: 10 closed-first, 10 claim-first`
+  - `T-1353 rounds: 10 closed-first, 10 open-first (open_unconfirmed 10)`
+  - Cases (a), (b), (a'), (c) both orders, (c') both orders, (d), (e) both orders all passed.
+- Step 10: container removed.

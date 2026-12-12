@@ -52,9 +52,13 @@ interface World {
   amounts: Map<string, bigint>;
   /** Authorizations the port answers in euros (an invalid listing), by ref. */
   euro: Set<string>;
+  /** Authorizations whose presence in a slice makes the read fail like the adapter does for a malformed row (PROVIDER_UNAVAILABLE), by ref. */
+  poison: Set<string>;
+  /** When `held` is set, a read that holds rows takes its snapshot, calls `entered`, and answers only after `held` resolves. */
+  gate: { held?: Promise<void> | undefined; entered?: () => void };
   /** What the port's next reads do: answer, fail like a 503, or answer every authorization in euros. */
   mode: { is: 'ok' | 'down' | 'euro' };
-  svc: (flags?: StaticFlags) => ProjectionCardService;
+  svc: (flags?: StaticFlags, clock?: () => Date) => ProjectionCardService;
   app: (flags?: StaticFlags) => Promise<App>;
 }
 
@@ -67,14 +71,23 @@ async function world(): Promise<World> {
   const windows: World['windows'] = [];
   const amounts = new Map<string, bigint>();
   const euro = new Set<string>();
+  const poison = new Set<string>();
+  const gate: World['gate'] = {};
   const mode: World['mode'] = { is: 'ok' };
   clk.t = T0;
   async function* read(i: Parameters<MemberCardPort['authorizations']>[0]): AsyncGenerator<MemberCardAuthorization> {
     if (mode.is === 'down') throw new MemberCardError('PROVIDER_UNAVAILABLE', 'The card provider is not available');
+    const snapshot: MemberCardAuthorization[] = [];
     for await (const a of sim.authorizations(i)) {
       const shown = amounts.has(a.authorizationRef) ? { ...a, amount: usd(amounts.get(a.authorizationRef)!) } : a;
-      yield mode.is === 'euro' || euro.has(a.authorizationRef) ? { ...shown, amount: money(shown.amount.minor, 'EUR' as 'USD') } : shown;
+      snapshot.push(mode.is === 'euro' || euro.has(a.authorizationRef) ? { ...shown, amount: money(shown.amount.minor, 'EUR' as 'USD') } : shown);
     }
+    if (snapshot.some((a) => poison.has(a.authorizationRef))) throw new MemberCardError('PROVIDER_UNAVAILABLE', 'The card provider is not available');
+    if (gate.held && snapshot.length > 0) {
+      gate.entered?.();
+      await gate.held;
+    }
+    yield* snapshot;
   }
   const port: MemberCardPort = {
     freezeCard: (r, k) => sim.freezeCard(r, k),
@@ -100,8 +113,10 @@ async function world(): Promise<World> {
     windows,
     amounts,
     euro,
+    poison,
+    gate,
     mode,
-    svc: (flags = flagsOf()) => new ProjectionCardService({ db, flags, port, provider: PROVIDER }),
+    svc: (flags = flagsOf(), clock?: () => Date) => new ProjectionCardService({ db, flags, port, provider: PROVIDER, ...(clock ? { clock } : {}) }),
     app: async (flags = flagsOf()) =>
       createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => clk.t, crowdedWebhookSecrets: [SECRET], flags }),
   };
@@ -343,13 +358,52 @@ describe('ProjectionCardService.sweepCard (T-1459 a)', () => {
     expect(Object.keys(cases[0]!.payload).sort()).toEqual(['accountId', 'from', 'to']);
   });
 
-  it('S6 a provider that is down throws PROVIDER_UNAVAILABLE (the job counts it and moves on): no row, no case', async () => {
+  it('S6 the real adapter reports a malformed row as PROVIDER_UNAVAILABLE for its slice: the other slices are still read and recorded, and the failure is counted', async () => {
+    const w = await world();
+    const good = w.sim.authorize(w.cardRef, usd(300), { at: atd(10, -5).toISOString() });
+    await list(w, atd(10));
+    const now = atd(30);
+    w.poison.add(w.sim.authorize(w.cardRef, usd(900), { at: new Date(now.getTime() - 60 * MIN).toISOString() }));
+    w.sim.complete(good);
+    expect(await sweep(w, now)).toMatchObject({ posted: 1, unavailable: 1, rejected: 0 });
+    expect((await rows(w.accountId)).map((r) => r.status)).toEqual(['authorized', 'completed']);
+    expect((await db.query(`select 1 from ops.case where payload->>'accountId' = $1`, [w.accountId])).rows).toHaveLength(0);
+  });
+
+  it('S7 a provider that is down for every slice is counted per slice, nothing is posted, no case, no throw', async () => {
     const w = await world();
     w.sim.authorize(w.cardRef, usd(300), { at: iso(-5) });
     w.mode.is = 'down';
-    await fails(sweep(w, atd(1)), 'PROVIDER_UNAVAILABLE');
+    const r = await sweep(w, atd(1));
+    expect(r).toMatchObject({ posted: 0, rejected: 0 });
+    expect(r.unavailable).toBeGreaterThan(0);
     expect(await count(w.accountId)).toBe(0);
     expect((await db.query(`select 1 from ops.case where payload->>'accountId' = $1`, [w.accountId])).rows).toHaveLength(0);
+  });
+
+  it('S8 a sweep begins, a hint commits a newer state, then the sweep\'s older read lands: no row, so no phantom change for the next sweep to record', async () => {
+    const w = await world();
+    const a = w.sim.authorize(w.cardRef, usd(100), { at: iso(-5) });
+    await list(w, at(0));
+    const now = { t: at(5) };
+    const svc = w.svc(flagsOf(), () => now.t);
+    let entered!: () => void;
+    const started = new Promise<void>((r) => (entered = r));
+    let release!: () => void;
+    w.gate.held = new Promise<void>((r) => (release = r));
+    w.gate.entered = entered;
+    const sweeping = sweep(w, at(5), svc); // reads at minute 5 and holds the answer it got: 100
+    await started;
+    w.gate.held = undefined;
+    w.amounts.set(a, 150n);
+    now.t = at(6);
+    // The hint was handed minute 4 as its `now` (taken when the event was picked up), but its read began at minute 6: that is what it is observed at.
+    await svc.ingestCardWindow({ accountId: w.accountId, cardRef: w.cardRef, from: at(-60), to: at(4), now: at(4) });
+    release();
+    expect(await sweeping).toMatchObject({ posted: 0 });
+    expect(await seqs(w.accountId)).toEqual([[1, 'authorized', 100n], [2, 'authorized', 150n]]);
+    expect(await sweep(w, at(7), svc)).toMatchObject({ posted: 0 });
+    expect(await seqs(w.accountId)).toEqual([[1, 'authorized', 100n], [2, 'authorized', 150n]]);
   });
 });
 

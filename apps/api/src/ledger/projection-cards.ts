@@ -7,7 +7,7 @@
 //   (entity_type `projection_authorization_group`, external_id `<cardRef>|<authorizationRef>`). Each row has the next `seq` (1, 2, 3...): a read whose status and
 //   amount equal the newest row's is no row, a different one is `seq + 1`, so an amount that goes 100, 150, 100 is three rows in order. Crowded gives no change id
 //   or update time (api-inventory: id, accountId, cardId, amount, status, declineReason, recurring, createdAt, merchant), so the counter is ours. The unique
-//   (authorization_id, seq) makes two readers of one change one row; a read that began before the newest row was observed (`now` older than its `observed_at`) adds nothing,
+//   (authorization_id, seq) makes two readers of one change one row; a read that began before the newest row was observed (it began before the newest row's `observed_at`) adds nothing,
 //   so a slow reader never puts an older state back on top. Each observation is its own transaction.
 // - The merchant's name and location and the decline reason are not returned by the port and so cannot be stored. Nothing here logs.
 // - `isMemberCardPort` does not include `authorizations` (T-1445), so this file checks `typeof port.authorizations === 'function'` itself.
@@ -46,6 +46,11 @@ export interface ProjectionCardServiceDeps {
   port: unknown;
   /** The ops.external_ref provider of the card binding (the provider of `perdiem_card`). */
   provider: string;
+  /**
+   * The wall clock, read just BEFORE each port read starts: that instant is the row's `observed_at` and the stale-read guard's reference (a read that
+   * began before the newest row was observed adds nothing). Absent: the call's `now`, which is only as good as the caller's.
+   */
+  clock?: () => Date;
 }
 
 export interface IngestCardInput {
@@ -72,6 +77,8 @@ export interface SweepCardInput {
 export interface SweepCardResult extends IngestCardResult {
   /** Slices the listing refused as invalid: one case each (ids and instants only), the other slices were still read. */
   rejected: number;
+  /** Slices the provider failed (a 503, or a malformed row, which the adapter reports as the same): counted, the other slices were still read, the next sweep tries again. */
+  unavailable: number;
 }
 
 /** The slices a sweep at `now` reads: `[now - 31 days, now)` cut on a fixed 7-day grid, oldest first. `gridStart` is the slice's stable name. */
@@ -104,6 +111,8 @@ export class ProjectionCardService {
     if (!(i.from.getTime() < i.to.getTime()) || i.to.getTime() > i.now.getTime()) throw new DomainError('VALIDATION_FAILED', 'The window is empty or ends in the future');
 
     const out: IngestCardResult = { posted: 0, seen: 0 };
+    // The instant this read begins, taken before the port is asked: a state the bank shows is at least as new as this, never older.
+    const readAt = this.d.clock ? this.d.clock() : i.now;
     try {
       for await (const a of port.authorizations({ cardRef: i.cardRef, from: i.from.toISOString(), to: i.to.toISOString() })) {
         const created = new Date(a.createdAt);
@@ -111,7 +120,7 @@ export class ProjectionCardService {
         if (a.authorizationRef === '' || a.authorizationRef.includes('|') || Number.isNaN(created.getTime())) throw new DomainError('VALIDATION_FAILED', 'An authorization has a shape the projection cannot key');
         // A row outside [from, to) means the port broke its contract: refused, not posted.
         if (created.getTime() < i.from.getTime() || created.getTime() >= i.to.getTime()) throw new DomainError('VALIDATION_FAILED', 'A listed authorization is outside the window');
-        const posted = await this.observe(i, a, created);
+        const posted = await this.observe(i, a, created, readAt);
         out.seen += 1;
         if (posted) out.posted += 1;
       }
@@ -124,10 +133,10 @@ export class ProjectionCardService {
 
   /**
    * One authorization as the bank shows it now: a row if its status or amount differs from the newest row's, none if it equals it (or if the newest row was
-   * observed after `i.now`). In one transaction: the group (the bank's id to our id, `on conflict do nothing`), the newest row, then `seq + 1` with
+   * observed after this read began, `readAt`). In one transaction: the group (the bank's id to our id, `on conflict do nothing`), the newest row, then `seq + 1` with
    * `on conflict (authorization_id, seq) do nothing`, so a racing reader that lost writes nothing and the next listing sees the change.
    */
-  private async observe(i: IngestCardInput, a: MemberCardAuthorization, created: Date): Promise<boolean> {
+  private async observe(i: IngestCardInput, a: MemberCardAuthorization, created: Date, readAt: Date): Promise<boolean> {
     return this.d.db.transaction(async (tx) => {
       const external = `${i.cardRef}|${a.authorizationRef}`;
       let group = await entityOf(tx, PROJECTION_AUTHORIZATION_GROUP_REF, this.d.provider, external);
@@ -137,11 +146,11 @@ export class ProjectionCardService {
         if (group === undefined) return false;
       }
       const newest = (await tx.query<{ seq: number; status: string; amount_minor: string | bigint; observed_at: Date | string }>(`select seq, status, amount_minor, observed_at from ledger.projection_authorization where authorization_id = $1 order by seq desc limit 1`, [group])).rows[0];
-      if (newest && ((newest.status === a.status && BigInt(newest.amount_minor) === a.amount.minor) || new Date(newest.observed_at).getTime() > i.now.getTime())) return false;
+      if (newest && ((newest.status === a.status && BigInt(newest.amount_minor) === a.amount.minor) || new Date(newest.observed_at).getTime() > readAt.getTime())) return false;
       const r = await tx.query(
         `insert into ledger.projection_authorization (id, account_id, status, amount_minor, currency, mcc, observed_at, bank_created_at, authorization_id, seq) values ($1, $2, $3, $4, 'USD', $5, $6, $7, $8, $9)
          on conflict (authorization_id, seq) do nothing`,
-        [uuidv7(i.now), i.accountId, a.status, a.amount.minor, a.mcc !== undefined && MCC.test(a.mcc) ? a.mcc : null, i.now, created, group, (newest?.seq ?? 0) + 1],
+        [uuidv7(i.now), i.accountId, a.status, a.amount.minor, a.mcc !== undefined && MCC.test(a.mcc) ? a.mcc : null, readAt, created, group, (newest?.seq ?? 0) + 1],
       );
       return r.rowCount > 0;
     });
@@ -150,18 +159,24 @@ export class ProjectionCardService {
   /**
    * The sweep (T-1459): the card's last 31 days in 7-day slices, oldest first, each through `ingestCardWindow`. A slice refused as invalid (VALIDATION_FAILED) is
    * bounded like the hint's: one `projection_authorization_rejected` case per account and slice (ids and instants only; the slice is named by its grid start, so
-   * a bad slice is one case however many runs meet it), and the other slices are still read. Any other throw (PROVIDER_UNAVAILABLE, FEATURE_OFF, NOT_FOUND) is
+   * a bad slice is one case however many runs meet it), and the other slices are still read. A slice the provider fails (PROVIDER_UNAVAILABLE) is counted and the loop goes on. Any other throw (FEATURE_OFF, NOT_FOUND) is
    * the caller's; rows posted by earlier slices stay.
    */
   async sweepCard(i: SweepCardInput): Promise<SweepCardResult> {
-    const out: SweepCardResult = { posted: 0, seen: 0, rejected: 0 };
+    const out: SweepCardResult = { posted: 0, seen: 0, rejected: 0, unavailable: 0 };
     for (const slice of sweepSlices(i.now)) {
       try {
         const r = await this.ingestCardWindow({ accountId: i.accountId, cardRef: i.cardRef, from: slice.from, to: slice.to, now: i.now });
         out.posted += r.posted;
         out.seen += r.seen;
       } catch (e) {
-        if (!(e instanceof DomainError) || e.code !== 'VALIDATION_FAILED') throw e;
+        if (!(e instanceof DomainError)) throw e;
+        // The real adapter reports a malformed row as PROVIDER_UNAVAILABLE for the whole slice: one bad row must not silence the card's other slices for 31 days.
+        if (e.code === 'PROVIDER_UNAVAILABLE') {
+          out.unavailable += 1;
+          continue;
+        }
+        if (e.code !== 'VALIDATION_FAILED') throw e;
         out.rejected += 1;
         await openCase(this.d.db, {
           kind: PROJECTION_AUTHORIZATION_REJECTED_CASE,

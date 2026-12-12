@@ -220,7 +220,6 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const projectionCardSweep = new ProjectionCardSweepJob({
     db,
     flags: s.flags,
-    market,
     port: () => (registry.bindingFor('member-card', market) ? registry.resolve<unknown>('member-card', market) : undefined),
     provider: () => registry.bindingFor('member-card', market)?.provider ?? '',
     clock,

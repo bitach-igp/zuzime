@@ -16,43 +16,43 @@ locals {
   # Every job of apps/worker/src/jobs.ts with its cycle in seconds (a daily job is 86400). `money` jobs page when they fail
   # or go stale; the rest open a ticket. alarms-contract.test.ts fails when this table and the worker's job names differ.
   jobs = {
-    "outbox-publish"       = { cycle_s = 10, money = false }
-    "auth-event-deliver"   = { cycle_s = 30, money = false }
-    "metrics-market"       = { cycle_s = 60, money = false }
-    "metrics-recon"        = { cycle_s = 60, money = false }
-    "card-token-events"    = { cycle_s = 30, money = true }
-    "billing-events"       = { cycle_s = 30, money = true }
-    "load-sweep"           = { cycle_s = 60, money = true }
-    "send-sweep"           = { cycle_s = 60, money = true }
-    "payout-sweep"         = { cycle_s = 60, money = true }
-    "p2p-release-holds"    = { cycle_s = 60, money = true }
-    "fx-void-stale"        = { cycle_s = 60, money = true }
-    "webhook-replay"       = { cycle_s = 60, money = true }
-    "fx-refresh-rates"     = { cycle_s = 300, money = false }
-    "ach-release-holds"    = { cycle_s = 300, money = true }
-    "us-funding-sweep"     = { cycle_s = 300, money = true }
-    "per-diem-notices"     = { cycle_s = 300, money = false }
-    "allowance-pending"    = { cycle_s = 300, money = true }
-    "per-diem-moves"       = { cycle_s = 300, money = true }
-    "p2p-expire-requests"  = { cycle_s = 900, money = false }
-    "p2p-expire-invites"   = { cycle_s = 900, money = false }
-    "auto-reload"          = { cycle_s = 900, money = true }
-    "agent-expire-intents" = { cycle_s = 900, money = false }
-    "monitoring"           = { cycle_s = 3600, money = false }
-    "card-release-holds"   = { cycle_s = 3600, money = true }
-    "esim-usage"           = { cycle_s = 3600, money = false }
+    "outbox-publish"        = { cycle_s = 10, money = false }
+    "auth-event-deliver"    = { cycle_s = 30, money = false }
+    "metrics-market"        = { cycle_s = 60, money = false }
+    "metrics-recon"         = { cycle_s = 60, money = false }
+    "card-token-events"     = { cycle_s = 30, money = true }
+    "billing-events"        = { cycle_s = 30, money = true }
+    "load-sweep"            = { cycle_s = 60, money = true }
+    "send-sweep"            = { cycle_s = 60, money = true }
+    "payout-sweep"          = { cycle_s = 60, money = true }
+    "p2p-release-holds"     = { cycle_s = 60, money = true }
+    "fx-void-stale"         = { cycle_s = 60, money = true }
+    "webhook-replay"        = { cycle_s = 60, money = true }
+    "fx-refresh-rates"      = { cycle_s = 300, money = false }
+    "ach-release-holds"     = { cycle_s = 300, money = true }
+    "us-funding-sweep"      = { cycle_s = 300, money = true }
+    "per-diem-notices"      = { cycle_s = 300, money = false }
+    "allowance-pending"     = { cycle_s = 300, money = true }
+    "per-diem-moves"        = { cycle_s = 300, money = true }
+    "p2p-expire-requests"   = { cycle_s = 900, money = false }
+    "p2p-expire-invites"    = { cycle_s = 900, money = false }
+    "auto-reload"           = { cycle_s = 900, money = true }
+    "agent-expire-intents"  = { cycle_s = 900, money = false }
+    "monitoring"            = { cycle_s = 3600, money = false }
+    "card-release-holds"    = { cycle_s = 3600, money = true }
+    "esim-usage"            = { cycle_s = 3600, money = false }
     "projection-card-sweep" = { cycle_s = 21600, money = false }
-    "directory-drift"      = { cycle_s = 600, money = false }
-    "sso-marker-purge"     = { cycle_s = 900, money = false }
-    "closure-mend"         = { cycle_s = 900, money = false }
-    "directory-report"     = { cycle_s = 86400, money = false }
-    "balance-proof"        = { cycle_s = 86400, money = true }
-    "catalogue-sync"       = { cycle_s = 86400, money = false }
-    "kyb-rescreen"         = { cycle_s = 86400, money = false }
-    "kyb-refresh"          = { cycle_s = 86400, money = false }
-    "deposit-reconcile"    = { cycle_s = 86400, money = true }
-    "us-banking-recon"     = { cycle_s = 86400, money = true }
-    "partner-recon"        = { cycle_s = 86400, money = true }
+    "directory-drift"       = { cycle_s = 600, money = false }
+    "sso-marker-purge"      = { cycle_s = 900, money = false }
+    "closure-mend"          = { cycle_s = 900, money = false }
+    "directory-report"      = { cycle_s = 86400, money = false }
+    "balance-proof"         = { cycle_s = 86400, money = true }
+    "catalogue-sync"        = { cycle_s = 86400, money = false }
+    "kyb-rescreen"          = { cycle_s = 86400, money = false }
+    "kyb-refresh"           = { cycle_s = 86400, money = false }
+    "deposit-reconcile"     = { cycle_s = 86400, money = true }
+    "us-banking-recon"      = { cycle_s = 86400, money = true }
+    "partner-recon"         = { cycle_s = 86400, money = true }
   }
   money_jobs = { for k, j in local.jobs : k => j if j.money }
   other_jobs = { for k, j in local.jobs : k => j if !j.money }

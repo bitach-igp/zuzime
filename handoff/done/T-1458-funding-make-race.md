@@ -13,3 +13,9 @@ Steps (from repo root, PowerShell on Windows unless stated; the passwords below 
 10. docker rm -f t1458-pg
 Expected: step 6 prints `ok` for every schema; step 9 shows both R7 tests (R7a, R7b) passed, 0 skipped and 0 failed (a skip is a failure here). A fresh container per run is the safe default, though every key and owner in the file is random per run.
 Report back: the console output of step 6 and the trimmed step 9 output (test names, the summary line), the date; then step 10.
+
+## Result
+PASS, 2026-12-11 (desktop checker, runner worktree at main 1b84721e, Docker 29.10.1, postgres:16, container t1458-pg removed).
+- Step 6: `ok` for all 9 schemas (ledger, identity, org, billing, legal, addons, notify, audit, agent).
+- Step 9: `crowded-keys.pg.test.ts` 2 passed, 0 skipped, 0 failed: R7a (20 pairs, one winner each) 101ms; R7b (two routers, two ledgers: one intent, one load id, loser retryable then replayed) 537ms.
+- Step 10: container removed.
