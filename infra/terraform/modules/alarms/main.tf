@@ -41,6 +41,7 @@ locals {
     "monitoring"           = { cycle_s = 3600, money = false }
     "card-release-holds"   = { cycle_s = 3600, money = true }
     "esim-usage"           = { cycle_s = 3600, money = false }
+    "projection-card-sweep" = { cycle_s = 21600, money = false }
     "directory-drift"      = { cycle_s = 600, money = false }
     "sso-marker-purge"     = { cycle_s = 900, money = false }
     "closure-mend"         = { cycle_s = 900, money = false }

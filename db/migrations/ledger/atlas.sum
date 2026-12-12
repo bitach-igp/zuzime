@@ -1,4 +1,4 @@
-h1:SKvNPPQspyUvOGwK74htzH/e7TJ6jNXxRh5UT23cjfc=
+h1:d0HYOmUznHYasn76QVfSMaFM6wjcNwO9aupat7BeMqo=
 0001_init.sql h1:ZrrdW7mXkbbIJynu5sFLd2v9tyEB7eNKAr5IFKdeREU=
 0002_ops_cases.sql h1:bRigLmpekJbcbckrtq4u+CpvpxE74ykwBAn5BYDGWXA=
 0003_transfers.sql h1:bJpjeMI+oWyJCk+436SDn0P19BEr8y5kUFEbdFsYWiU=
@@ -50,3 +50,4 @@ h1:SKvNPPQspyUvOGwK74htzH/e7TJ6jNXxRh5UT23cjfc=
 0049_notify_delivery.sql h1:gkjgxKeEPkXIMzHJNR6xOtDl2FPR5wGha+8dGJEy+N8=
 0050_projection.sql h1:Oz0u44ifw7yQaLQb6bYTkEA+S5r6O0tjJEhUdfYT7xQ=
 0051_projection_authorization.sql h1:OYumwCSbVcM7vtjTXQ9LtvZrNnQxPWPgJJ95EG3UsRA=
+0052_projection_authorization_group.sql h1:2//qGVppNDTlXD8UvNki1bvfc9L7A6WP7dP5/AzFnHg=
