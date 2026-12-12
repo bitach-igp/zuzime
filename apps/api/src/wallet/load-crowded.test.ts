@@ -61,6 +61,7 @@ beforeAll(async () => {
     CROWDED_FUNDING_HMAC_KEY: new Secret('funding-hmac-key-do-not-print-0123456789'),
     CROWDED_ACH_HOLD_DAYS: 3,
     CROWDED_REDIRECT_HOSTS: ['app.example'],
+    CROWDED_PAGE_TTL_MINUTES: 60,
   };
   const clock = fixedClock(T.toISOString()) as AdvanceableClock;
   const built = createRegistry('sim', clock, overridesFromConfig(config, db, undefined, fake.fetch));
@@ -178,6 +179,25 @@ describe('B5 Crowded through the app, a chapter per load (T-1453)', () => {
     expect((await post(b, {}, 'b5-hosted-b-0001')).body).toMatchObject({ state: 'requires_action' });
   }, 60_000);
 
+  it('C1: the page carries our expiry; 90 minutes on, the sweep\'s expireLapsed fails the load PAGE_EXPIRED and a replay makes no new page', async () => {
+    const m = await member(chapters.A);
+    const res = await post(m, {}, 'c1-hosted-0001');
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const view = res.body as LoadView;
+    expect(view.action!.expiresAt).toBe(new Date(T.getTime() + 60 * 60_000).toISOString());
+    const link = (await linkOf(view.id))!;
+    const read = await registry.resolve<FundingPort>('funding', 'US').getLoad(link);
+    const transfer = (await app.services.transfers.get(view.id))!;
+    const intents = intentCalls(chapters.A).length;
+    const out = await app.services.loads.expireLapsed(transfer, read, new Date(T.getTime() + 90 * 60_000));
+    expect(out).toMatchObject({ state: 'failed', failureCode: 'PAGE_EXPIRED' });
+    const again = await post(m, {}, 'c1-hosted-0001');
+    expect(again.status).toBe(201); // createLoad always answers `created`; the replay carries the finished state
+    expect(again.body).toMatchObject({ state: 'failed' });
+    expect((again.body as LoadView).action).toBeUndefined();
+    expect(intentCalls(chapters.A)).toHaveLength(intents);
+  }, 60_000);
+
   it('a card load is 422 "This funding method is not supported" on the real binding, with no transfer', async () => {
     const m = await member(chapters.A);
     const before = fake.calls.length;
@@ -252,6 +272,27 @@ describe('an institution chapter\'s payment event moves its hosted load (T-1457,
     await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p, l.intent));
     expect(await journals(holdKey('w3-ach-0001'))).toBe(1);
     expect(await journals(settleKey('w3-ach-0001'))).toBe(0);
+  }, 60_000);
+
+  it('C2: a page paid after expiry posts nothing and opens one load_paid_after_expiry case, however often the event comes', async () => {
+    const l = await hosted(chapters.A, 'c2-late-0001');
+    const link = (await linkOf(l.view.id))!;
+    const read = await registry.resolve<FundingPort>('funding', 'US').getLoad(link);
+    expect(await app.services.loads.expireLapsed((await stateOf(l.view.id)), read, new Date(T.getTime() + 90 * 60_000))).toMatchObject({ state: 'failed' });
+    const avail = (await app.services.accounts.purses(l.m.partyId)).find((x) => x.currency === 'USD')!.available.minor;
+    const p = fake.payIntent(l.ref, 'card');
+    const { rawBody } = await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p, l.intent));
+    const cases = async () => (await db.query<{ payload: Record<string, unknown> }>(`select payload from ops.case where kind = 'load_paid_after_expiry' and dedupe_key = $1`, [`load-paid-after-expiry:${l.view.id}`])).rows;
+    expect(await stateOf(l.view.id)).toMatchObject({ state: 'failed', failureCode: 'PAGE_EXPIRED' });
+    expect(await journals(settleKey('c2-late-0001'))).toBe(0);
+    expect((await app.services.accounts.purses(l.m.partyId)).find((x) => x.currency === 'USD')!.available.minor).toBe(avail);
+    const rows = await cases();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.payload).toMatchObject({ vendorStatus: 'succeeded', amount: USD_100 });
+    const dup = await dispatch(hook, { method: 'POST', url: '/v1/webhooks/crowded', headers: { 'x-webhook-signature': computeCrowdedSignature(HOOK_SECRET, rawBody) }, rawBody, now: T });
+    expect(dup.body).toEqual({ received: 1, stored: 0, duplicates: 1 });
+    await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p, l.intent));
+    expect(await cases()).toHaveLength(1);
   }, 60_000);
 
   it('chapter B\'s event naming A\'s intent moves nothing', async () => {

@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { SimulatorHost } from '@zuz/simulators';
 import { assertAuthNotSimulated, assertDocumentKek, assertNoLiveFlagOnSimulator, assertOrgSsoAgreement, authPasskeyConfig, buildOrgSso, loadApiConfig, loadWorkerConfig, parseFxProviders, PORT_FLAGS, simulatorFlagViolations, wireOrgSso } from './config.ts';
+import { overridesFromConfig } from './registry.ts';
 
 const SIGNING_JWK = '{"kty":"EC","crv":"P-256","x":"x","y":"y","d":"super-secret-d"}';
 const DATA_KEY = randomBytes(32).toString('base64');
@@ -626,6 +627,15 @@ describe('Stripe and notification provider choices (T-0041)', () => {
     it('refuses hold days 0, 11 and 2.5', () => {
       for (const bad of ['0', '11', '2.5', '0x3', '1e1', ' 3']) expect(thrown(() => loadApiConfig({ ...env, ...set, CROWDED_ACH_HOLD_DAYS: bad })).invalid.join(), bad).toMatch(/CROWDED_ACH_HOLD_DAYS/);
       for (const good of ['1', '10']) expect(loadApiConfig({ ...env, ...set, CROWDED_ACH_HOLD_DAYS: good }).CROWDED_ACH_HOLD_DAYS).toBe(Number(good));
+    });
+
+    it('C3: CROWDED_PAGE_TTL_MINUTES is optional, 15 to 10080, and the override carries it (T-1460)', () => {
+      expect(loadApiConfig({ ...env, ...set }).CROWDED_PAGE_TTL_MINUTES).toBeUndefined();
+      expect(loadApiConfig({ ...env, ...set, CROWDED_PAGE_TTL_MINUTES: '1440' }).CROWDED_PAGE_TTL_MINUTES).toBe(1440);
+      for (const good of ['15', '10080']) expect(loadApiConfig({ ...env, ...set, CROWDED_PAGE_TTL_MINUTES: good }).CROWDED_PAGE_TTL_MINUTES).toBe(Number(good));
+      for (const bad of ['14', '10081', '1.5', 'abc']) expect(thrown(() => loadApiConfig({ ...env, ...set, CROWDED_PAGE_TTL_MINUTES: bad })).invalid.join(), bad).toMatch(/CROWDED_PAGE_TTL_MINUTES/);
+      const o = overridesFromConfig({ ...loadApiConfig({ ...env, ...set, CROWDED_PAGE_TTL_MINUTES: '1440' }) } as never, {} as never);
+      expect(o.funding).toMatchObject({ provider: 'crowded', pageTtlMinutes: 1440 });
     });
 
     it('refuses a 31-character funding key, a key shared with the member or PII keys, naming the key only', () => {

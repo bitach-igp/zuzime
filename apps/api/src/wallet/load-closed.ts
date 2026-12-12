@@ -12,6 +12,10 @@
 // the posting commits and T-1345's re-read then sees the credit and does not close. The plain read stays as the early exit that keeps a closed
 // member from a vendor credit. The lock lasts only for the posting transaction, which makes no vendor call.
 //
+// The `load` and `load_hold` journals also lock the load's own `ops.transfer` row `for update`, after this guard and before the balance rows (T-1460:
+// `settle` and `hold` in loads.ts), so an expiry of a lapsed hosted page and a late settle or hold take turns on that row; `raceLost` opens
+// `load_paid_after_expiry` when a closed member's late payment finds the row failed `PAGE_EXPIRED`.
+//
 // Lock order of the closed-load refund and a vendor return (T-1396): a transaction that locks both rows takes the REFUND transfer's row first
 // (`TransferService.apply`'s own `for update`), THEN the LOAD transfer's row (the guard). `refundGuard` on the create locks the load row and inserts
 // a refund row nobody else can lock yet; `liveGuard`, `returnGuard`, `failGuard` and `refundOpenGuard` each lock one row. No transaction takes the
@@ -32,7 +36,7 @@ import { openCase } from '../ops/cases.ts';
 import { linkRef, refOf } from '../ops/external-ref.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
-import { reopenableCase } from './load-cases.ts';
+import { openPaidAfterExpiryCase, PAGE_EXPIRED, reopenableCase } from './load-cases.ts';
 import { anyClosed, MEMBER_CLOSED, noneClosed } from './member-closed.ts';
 
 /** The suspense journal of a refused load, on the load transfer. Not `settleKey`: a replay of `settle` must never find it and settle the load. */
@@ -204,17 +208,23 @@ export async function refuseClosed(d: ClosedDeps, steps: ClosedSteps, transfer: 
   try {
     return await refuse(d, steps, transfer, vendor, now);
   } catch (e) {
-    if (e instanceof ClosedRaceLost) return raceLost(d, transfer, e, now);
+    if (e instanceof ClosedRaceLost) return raceLost(d, transfer, e, vendor, now);
     throw e;
   }
 }
 
 /**
  * A vendor return got to the load first (a reversal of `:closed` is under way or done, or the load is already failed): it owns the money and
- * nothing is booked or refunded. A load that is neither live nor failed (settled, cancelled) has a booking nobody will undo: a case, never silence.
+ * nothing is booked or refunded. A load the sweep expired `PAGE_EXPIRED` and the vendor now shows paid opens `load_paid_after_expiry` instead (T-1460). A load that is neither live nor failed (settled, cancelled) has a booking nobody will undo: a case, never silence.
  */
-async function raceLost(d: ClosedDeps, transfer: Transfer, e: ClosedRaceLost, now: Date): Promise<Transfer> {
+async function raceLost(d: ClosedDeps, transfer: Transfer, e: ClosedRaceLost, vendor: ClosedVendor, now: Date): Promise<Transfer> {
   const current = (await d.transfers.get(transfer.id)) ?? transfer;
+  // A page the sweep expired was paid after all (T-1460): a case for people and nothing else. Not a vendor return, and no `:closed` journal exists to
+  // reverse (the expiry refuses a load that has one, and `liveGuard` refused the new one).
+  if (current.state === 'failed' && current.failureCode === PAGE_EXPIRED) {
+    await openPaidAfterExpiryCase(d.db, current, vendor.loadId ?? (await refOf(d.db, 'transfer', transfer.id, d.provider)), vendor.status, now);
+    return current;
+  }
   // A vendor return failed the load after it decided there was nothing to reverse, and this run's `:closed` booking came after: reverse it, once.
   // A refund this run made and never sent (still `created`) is cancelled first, so it counts as none (T-1396); a cancelled one never counts.
   const returned = current.state === 'failed' && current.failureCode !== MEMBER_CLOSED;

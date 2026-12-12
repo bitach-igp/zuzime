@@ -585,6 +585,31 @@ describe('TST-WAL-005: the journal guard (the closure commits between the vendor
   });
 });
 
+describe('E6: a closed member\'s page paid after expiry (T-1460)', () => {
+  it('the late payment goes through refuseClosed: no :closed, settle or refund, the load stays failed PAGE_EXPIRED, one case; a hold read opens no second one', async () => {
+    const partyId = await register('+12125550751');
+    const p = await pulled(app.services.loads, partyId, { minor: 5_000n });
+    const expiresAt = new Date(NOW.getTime() + HOUR).toISOString();
+    const page = { loadId: p.vendorLoadId, method: 'card' as const, amount: money(5_000n, 'USD'), status: 'requires_action' as const, action: { type: 'payment_page' as const, url: 'https://pay.example/x', expiresAt } };
+    const later = new Date(NOW.getTime() + 2 * HOUR);
+    expect(await app.services.loads.expireLapsed(p.transfer, page, later)).toMatchObject({ state: 'failed', failureCode: 'PAGE_EXPIRED' });
+    expect((await app.services.closure.close(partyId, NOW)).state).toBe('closed');
+    const refund = vi.spyOn(host.simulators.funding, 'refund');
+    const out = await app.services.loads.settle(p.transfer, { ...page, status: 'succeeded' }, p.key, later);
+    expect(out).toMatchObject({ state: 'failed', failureCode: 'PAGE_EXPIRED' });
+    expect(await journals(closedKey(p.key))).toBe(0);
+    expect(await journals(settleKey(p.key))).toBe(0);
+    expect(await count(`select count(*)::int as n from ops.transfer where idempotency_key = $1`, [closedRefundKey(p.transfer.id)])).toBe(0);
+    expect(refund).not.toHaveBeenCalled();
+    const cs = (await cases('load_paid_after_expiry')).filter((c) => c.dedupe_key === `load-paid-after-expiry:${p.transfer.id}`);
+    expect(cs).toHaveLength(1);
+    expect(cs[0]!.payload).toMatchObject({ vendorStatus: 'succeeded', failureCode: 'PAGE_EXPIRED' });
+    await app.services.loads.hold(p.transfer, '2026-12-20T00:00:00.000Z', later);
+    expect((await cases('load_paid_after_expiry')).filter((c) => c.dedupe_key === `load-paid-after-expiry:${p.transfer.id}`)).toHaveLength(1);
+    expect(await journals(closedKey(p.key))).toBe(0);
+  });
+});
+
 describe('source guards', () => {
   const read = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8');
   it('loads.ts passes the guard to the three credit journals and refuses before the vendor credit', () => {
