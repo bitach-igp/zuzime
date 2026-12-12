@@ -28,7 +28,7 @@ import { DomainError, fromWire, toWire, type Currency, type Posting } from '@zuz
 import { FundingError, isHttpsUrl, isPublicIp, type FundingAccountPort, type FundingCreditPort, type FundingPort, type Load as VendorLoad } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { MembershipService } from '../billing/memberships.ts';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import type { RateService } from '../fx/rates.ts';
 import type { AccountService } from '../ledger/accounts.ts';
 import type { PostedJournal, PostgresLedger } from '../ledger/post.ts';
@@ -42,7 +42,7 @@ import { anyClosed, MEMBER_CLOSED } from './member-closed.ts';
 import { ClosedRaceLost, closedGuard, closedKey, closedRefundKey, countedRefund, failGuard, isClosedLoad, MemberClosedError, openClosedLateReturnCase, openClosedReturnedCase, refuseClosed, returnGuard, type ClosedVendor } from './load-closed.ts';
 import type { HostedPayer } from './load-payer.ts';
 import { contactRef, ensureFundingAccount, fundingAccountKey, type FundingDetails } from './load-accounts.ts';
-import { openReturnedCase, openUnknownLoadCase, unknownLoadOpen } from './load-cases.ts';
+import { openPaidAfterExpiryCase, openReturnedCase, openUnknownLoadCase, PAGE_EXPIRED, unknownLoadOpen } from './load-cases.ts';
 import { creditAttemptState, creditKey, creditMayHaveMoved, creditStep, recordCreditBegan, recordCreditOutcome, type CreditOutcome } from './load-credit.ts';
 import { credited, conversionMetadata, eventIdOf, institutionMetadata, journalKind, loadState, mapFundingError } from './load-model.ts';
 import { destination, legs, parse, price } from './load-pricing.ts';
@@ -63,6 +63,33 @@ export type { CreditOutcome };
 // The funding-account step and the pricing, legs and parsing moved to load-accounts.ts and load-pricing.ts (T-0767); the public names stay exported from here.
 export { fundingAccountKey };
 export type { FundingDetails };
+
+/** A lapsed hosted page is expired only this long after its stamped `expiresAt`, on the worker's clock: the payer may be mid-checkout, and Crowded cannot close the page (T-1460). */
+export const EXPIRY_GRACE_MS = 30 * 60_000;
+/** How long after its expiry the sweep keeps re-reading an expired load, for a payment that came late (T-1460). */
+export const LATE_PAYMENT_WATCH_MS = 7 * 24 * 3_600_000;
+/** The vendor statuses that mean a payer paid, or is paying, a page we expired. */
+const PAID_STATUSES = new Set<string>(['succeeded', 'on_hold', 'processing']);
+
+/** Thrown inside `expireLapsed`'s guard when a settle, hold or `:closed` journal exists or the row moved: the load is not expired (T-1460). */
+class ExpiryRaceLost extends Error {}
+/** Thrown by the settle and hold journals' load-row guard when the sweep expired the load first (T-1460). */
+class LoadExpired extends Error {}
+
+/**
+ * The guard of the `load` and `load_hold` journals on the load's own row (T-1460): the same lock statement as `lockLoad` (load-closed.ts), taken after
+ * the member's user row (`closedGuard`) and before the balance rows. The row must be `submitted`: neither journal is posted for any other state.
+ */
+const submittedGuard = (load: Transfer, step: 'settle' | 'hold') => async (tx: SqlClient): Promise<void> => {
+  const row = (await tx.query<{ state: string; failure_code: string | null }>('select state, failure_code from ops.transfer where id = $1 for update', [load.id])).rows[0];
+  if (row?.state === 'submitted') return;
+  if (row?.state === 'failed' && row.failure_code === PAGE_EXPIRED) throw new LoadExpired();
+  throw new DomainError('IDEMPOTENCY_CONFLICT', `Cannot ${step} a load that is ${row?.state ?? 'missing'}`);
+};
+const both = (a: ((tx: SqlClient) => Promise<void>) | undefined, b: (tx: SqlClient) => Promise<void>) => async (tx: SqlClient): Promise<void> => {
+  if (a) await a(tx);
+  await b(tx);
+};
 
 const FAMILY_MARKER = 'load_method_family';
 /** The enrolment a hosted load was admitted through, pinned to its transfer (T-1450). Write-once; holds our enrolment uuid, never a vendor id. */
@@ -276,9 +303,10 @@ export class LoadService implements LoadActivities {
         effectiveAt: now,
         postings: await this.legs(transfer, 'wallet'),
         metadata: { workflowId, method: load.method, provider: this.d.provider, loadId: load.loadId, ...conversionMetadata(transfer), ...institutionMetadata(transfer) },
-      }, closedGuard(transfer));
+      }, both(closedGuard(transfer), submittedGuard(transfer, 'settle')));
     } catch (e) {
       if (e instanceof MemberClosedError) return this.refuseClosed(transfer, load, now);
+      if (e instanceof LoadExpired) return this.lateAfterExpiry(transfer, load.loadId, load.status, now);
       throw e;
     }
     return this.d.transfers.apply(transfer.id, 'settle', now, { journalId: journal.id });
@@ -297,9 +325,10 @@ export class LoadService implements LoadActivities {
         effectiveAt: now,
         postings: await this.legs(transfer, 'pending'),
         metadata: { workflowId, provider: this.d.provider, holdUntil, ...conversionMetadata(transfer), ...institutionMetadata(transfer) },
-      }, closedGuard(transfer));
+      }, both(closedGuard(transfer), submittedGuard(transfer, 'hold')));
     } catch (e) {
       if (e instanceof MemberClosedError) return this.refuseClosed(transfer, { status: 'on_hold' }, now);
+      if (e instanceof LoadExpired) return this.lateAfterExpiry(transfer, await this.vendorLoadOf(transfer.id), 'on_hold', now);
       throw e;
     }
     try {
@@ -510,8 +539,55 @@ export class LoadService implements LoadActivities {
       await openClosedLateReturnCase(this.d.db, transfer, await this.d.transfers.byKey(closedRefundKey(transfer.id)), load.failureCode ?? 'VENDOR_FAILED', now);
       return transfer;
     }
+    // A payment after the sweep expired the page (T-1460): one case for people, nothing posted.
+    if (transfer.state === 'failed' && transfer.failureCode === PAGE_EXPIRED) {
+      await this.followExpired(transfer, load, now);
+      return transfer;
+    }
     if (transfer.state === 'failed' || transfer.state === 'cancelled' || transfer.state === 'reversed') return transfer;
     return (await applyVendorState(this, transfer, load, transfer.idempotencyKey, now)).transfer;
+  }
+
+  // ---- expiry (T-1460) ----
+
+  /**
+   * Fails a `submitted` hosted load `PAGE_EXPIRED`, only on the fresh read the caller just made: the vendor shows no payment (`requires_action` with a
+   * payment page and an `expiresAt`), and `now` (our clock) is `EXPIRY_GRACE_MS` past that instant. Never with a credit port. The move runs under the
+   * row lock and is refused when a settle, hold or `:closed` journal exists; nothing is posted and no vendor is called. Returns the failed transfer,
+   * or `undefined` when it does nothing. Any error other than losing that race propagates.
+   */
+  async expireLapsed(t: Transfer, vendor: VendorLoad, now: Date): Promise<Transfer | undefined> {
+    const page = vendor.action;
+    if (t.state !== 'submitted' || this.d.credit !== undefined || vendor.status !== 'requires_action' || page?.type !== 'payment_page' || !page.expiresAt) return undefined;
+    const expiresAt = Date.parse(page.expiresAt);
+    if (Number.isNaN(expiresAt) || now.getTime() < expiresAt + EXPIRY_GRACE_MS) return undefined;
+    const keys = [settleKey(t.idempotencyKey), holdKey(t.idempotencyKey), closedKey(t.idempotencyKey)];
+    try {
+      return await this.d.transfers.apply(t.id, 'fail', now, {
+        failureCode: PAGE_EXPIRED,
+        reason: 'payment page expired',
+        guard: async (tx, current) => {
+          if (current.state !== 'submitted') throw new ExpiryRaceLost();
+          if ((await tx.query('select 1 from ledger.journal where idempotency_key = any($1::text[])', [keys])).rows[0]) throw new ExpiryRaceLost();
+        },
+      });
+    } catch (e) {
+      if (e instanceof ExpiryRaceLost) return undefined;
+      throw e;
+    }
+  }
+
+  /** The sweep's watch of an expired load (and the event path): a read that shows a payment opens the case. Never moves the transfer. */
+  async followExpired(t: Transfer, vendor: VendorLoad, now: Date): Promise<void> {
+    if (t.state !== 'failed' || t.failureCode !== PAGE_EXPIRED || !PAID_STATUSES.has(vendor.status)) return;
+    await openPaidAfterExpiryCase(this.d.db, t, vendor.loadId, vendor.status, now);
+  }
+
+  /** A settle or hold found the load expired: the case, no journal, and the transfer as it now is. */
+  private async lateAfterExpiry(transfer: Transfer, loadId: string | undefined, status: string, now: Date): Promise<Transfer> {
+    const current = (await this.d.transfers.get(transfer.id)) ?? transfer;
+    await openPaidAfterExpiryCase(this.d.db, current, loadId, status, now);
+    return current;
   }
 
   // ---- lookups ----
@@ -596,6 +672,7 @@ export class LoadService implements LoadActivities {
    * HELD_RECHECK_MS ago or more, or its hold is due; `submitted` and `pending` loads are always returned, least recently asked first (never asked
    * first, T-1461; the worker marks each before it reads, so stuck ones rotate), except a `submitted` load refused for a closed
    * member while the vendor holds its money (its suspense journal `{workflowId}:closed` exists, T-1351): that one waits HELD_RECHECK_MS too, on our own records and not on its case.
+   * A load the sweep expired `PAGE_EXPIRED` is returned too, for LATE_PAYMENT_WATCH_MS after it failed and once per HELD_RECHECK_MS (T-1460).
    */
   async stale(now: Date, olderThanMs: number, limit = 100): Promise<Transfer[]> {
     // This market's loads only: another market's worker asks its own provider about its own (T-0028). An
@@ -603,14 +680,17 @@ export class LoadService implements LoadActivities {
     const r = await this.d.db.query<{ id: string }>(`select t.id from ops.transfer t
         left join ops.load_check lc on lc.transfer_id = t.id
         where (t.kind = 'load' or (t.kind = 'deposit' and exists (select 1 from ops.external_ref r where r.entity_type = 'transfer' and r.entity_id = t.id and r.provider = $4)))
-          and t.state in ('submitted', 'pending_hold', 'pending') and t.updated_at <= $1 and t.market = $3
+          and (t.state in ('submitted', 'pending_hold', 'pending')
+            or (t.state = 'failed' and t.failure_code = '${PAGE_EXPIRED}' and t.updated_at > $7
+              and not exists (select 1 from ops.load_check c where c.transfer_id = t.id and c.last_asked_at > $6)))
+          and t.updated_at <= $1 and t.market = $3
           and (t.state <> 'pending_hold' or t.hold_releases_at is null or t.hold_releases_at <= $5
             or not exists (select 1 from ops.load_check c where c.transfer_id = t.id and c.last_asked_at > $6))
           and (t.state <> 'submitted'
             or not exists (select 1 from ledger.journal z where z.idempotency_key = t.idempotency_key || ':closed')
             or not exists (select 1 from ops.load_check c where c.transfer_id = t.id and c.last_asked_at > $6))
         order by lc.last_asked_at asc nulls first, t.updated_at, t.id limit $2`,
-      [new Date(now.getTime() - olderThanMs), limit, this.d.transfers.market, this.d.provider, now, new Date(now.getTime() - HELD_RECHECK_MS)]);
+      [new Date(now.getTime() - olderThanMs), limit, this.d.transfers.market, this.d.provider, now, new Date(now.getTime() - HELD_RECHECK_MS), new Date(now.getTime() - LATE_PAYMENT_WATCH_MS)]);
     return this.d.transfers.getMany(r.rows.map((row) => row.id));
   }
 

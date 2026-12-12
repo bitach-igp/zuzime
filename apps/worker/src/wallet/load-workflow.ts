@@ -23,6 +23,10 @@ export interface SweepReport {
   held: number;
   /** Still with the vendor after the run (processing or awaiting the member). */
   open: number;
+  /** Hosted loads failed `PAGE_EXPIRED` by this sweep (T-1460): not also counted in `failed` or `open`. */
+  expired: number;
+  /** Expired loads re-read for a late payment (T-1460): never counted in `failed`, `open` or `settled`. */
+  watched: number;
   /** How many times the sweep asked the vendor about a load, counting a failed read and the read inside `release` (T-0681). */
   vendorReads: number;
   /** The closed members' refunds read this sweep (T-1352): every `getRefund` made, a failed read included; and how many of them ended settled or failed. */
@@ -52,14 +56,16 @@ export class LoadWorkflow {
   /** Loads left submitted past STALE_AFTER_MS: the vendor's view of each is applied; a repeat is a no-op. */
   async sweep(olderThanMs = STALE_AFTER_MS, limit = 100, refundLimit = CLOSED_REFUND_LIMIT): Promise<SweepReport> {
     const now = this.clock();
-    const report: SweepReport = { ranAt: now.toISOString(), attempted: 0, settled: 0, failed: 0, held: 0, open: 0, vendorReads: 0, refunds: { read: 0, settled: 0, failed: 0 }, errors: [] };
+    const report: SweepReport = { ranAt: now.toISOString(), attempted: 0, settled: 0, failed: 0, held: 0, open: 0, expired: 0, watched: 0, vendorReads: 0, refunds: { read: 0, settled: 0, failed: 0 }, errors: [] };
     // Reads made by this sweep's own call plus the release step's (a `pending` load resumed here is read again inside `release`).
     const releaseReadsBefore = this.loads.vendorReads;
     for (const t of await this.loads.stale(now, olderThanMs, limit)) {
       report.attempted += 1;
       try {
-        const after = await this.resume(t, now, () => void (report.vendorReads += 1));
-        if (after.state === 'settled') report.settled += 1;
+        const { after, expired } = await this.resume(t, now, () => void (report.vendorReads += 1));
+        if (t.state === 'failed') report.watched += 1;
+        else if (expired) report.expired += 1;
+        else if (after.state === 'settled') report.settled += 1;
         else if (after.state === 'failed') report.failed += 1;
         else if (after.state === 'pending_hold') report.held += 1;
         else report.open += 1;
@@ -105,12 +111,12 @@ export class LoadWorkflow {
     }
   }
 
-  private async resume(t: Transfer, now: Date, asked: () => void): Promise<Transfer> {
+  private async resume(t: Transfer, now: Date, asked: () => void): Promise<{ after: Transfer; expired: boolean }> {
     // Marked before the take (T-1461): a read that throws, or a load skipped for want of a link, still goes to the back of the queue, so stuck
     // loads rotate instead of filling the limit every cycle. A held load keeps T-0558's rule: marked after a read that did not answer `failed`.
     if (t.state !== 'pending_hold') await this.loads.recordAsked(t.id, now);
     const loadId = await this.loads.vendorLoadOf(t.id);
-    if (!loadId) return t; // submitted but the pull never returned: the member's rerun with the same key completes it
+    if (!loadId) return { after: t, expired: false }; // submitted but the pull never returned: the member's rerun with the same key completes it
     asked();
     let load;
     try {
@@ -119,13 +125,23 @@ export class LoadWorkflow {
       // A held load the vendor does not know is a case for people, with its marker, as in `release` (T-0558); any other load keeps throwing.
       if (t.state === 'pending_hold' && e instanceof FundingError && e.code === 'UNKNOWN_LOAD') {
         await this.loads.holdUnknown(t, loadId, now);
-        return t;
+        return { after: t, expired: false };
       }
+      // A held load whose read keeps throwing is marked too (T-1460, from the T-1461 review): it goes behind the others instead of first every cycle.
+      if (t.state === 'pending_hold') await this.loads.recordAsked(t.id, now);
       throw e;
     }
     // A held load is asked about once per HELD_RECHECK_MS (T-0558): note this read so the next sweeps leave it alone.
     // Not a `failed` answer: if failing the load then throws, it must be asked again next cycle.
     if (t.state === 'pending_hold' && load.status !== 'failed') await this.loads.recordAsked(t.id, now);
-    return (await applyVendorState(this.loads, t, load, t.idempotencyKey, now)).transfer;
+    // An expired load is only watched for a late payment: the case is opened and nothing is applied (applying could settle a failed load).
+    if (t.state === 'failed') {
+      await this.loads.followExpired(t, load, now);
+      return { after: t, expired: false };
+    }
+    // Expiry (T-1460): only on this fresh read, on our clock, after the grace; `undefined` when the load is not expired.
+    const lapsed = await this.loads.expireLapsed(t, load, now);
+    if (lapsed) return { after: lapsed, expired: true };
+    return { after: (await applyVendorState(this.loads, t, load, t.idempotencyKey, now)).transfer, expired: false };
   }
 }

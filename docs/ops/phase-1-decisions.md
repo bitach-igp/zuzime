@@ -43,6 +43,7 @@ The owner answered these in chat on 2026-12-10. Each is recorded in the card nam
 ## F. Decided 2026-12-11
 
 - **F1** (T-1430 OPEN QUESTION 1, where a hosted load pays into and whose contact pays): "Institution chapter", as recommended. The payment page pays into the paying member's institution chapter (ADR-019 consequence (f)), and the payer's Crowded contact is the per-diem account owner's contact (`member-account`, `CrowdedPerDiemAccounts`), never the retired `FundingAccountPort`. Recorded in T-1450.
+- **F2** (T-1460 OPEN QUESTION 2, the hosted payment page lifetime): "Use 24 hours" (owner, 2026-12-12), as recommended. Production sets `CROWDED_PAGE_TTL_MINUTES=1440`, with the Terraform go-live gate (T-1453 gate 4), before `wallet.enabled` turns on for hosted loads. The code default stays: unset means nothing expires. Recorded in T-1460.
 
 ## A. Only you, counsel or a partner can decide (not assumable)
 

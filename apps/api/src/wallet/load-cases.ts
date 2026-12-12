@@ -11,6 +11,11 @@ export const creditCaseKey = (transferId: string): string => `load-credit:${tran
 /** The one case per transfer for money the vendor holds that a return or reversal now contradicts (T-0742). */
 export const returnedCaseKey = (transferId: string): string => `load-returned:${transferId}`;
 
+/** The failure code of a hosted load whose payment page lapsed (T-1460): a transfer failure code, free text like `VENDOR_FAILED`, not an HTTP error. */
+export const PAGE_EXPIRED = 'PAGE_EXPIRED';
+/** The one case per transfer for a payment that arrived after its page was expired (T-1460). */
+export const paidAfterExpiryKey = (transferId: string): string => `load-paid-after-expiry:${transferId}`;
+
 export interface ReopenableCase {
   kind: string;
   dedupeKey: string;
@@ -76,5 +81,17 @@ export async function openUnknownLoadCase(db: SqlClient, transfer: Transfer, loa
   await reopenableCase(db, {
     kind: 'load_unknown', dedupeKey: unknownLoadKey(transfer.id), severity: 'high', now,
     payload: { transferId: transfer.id, loadId, state: transfer.state, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency } },
+  });
+}
+
+/**
+ * A payment arrived for a load the sweep expired (T-1460): one case for people, `load_paid_after_expiry`, high, per transfer. It posts nothing and moves
+ * nothing: `failed` is terminal, the payer was told, and only a person can tell "credit it" from "refund it". An open case is left alone. Ids and the
+ * amount only.
+ */
+export async function openPaidAfterExpiryCase(db: SqlClient, transfer: Transfer, loadId: string | undefined, vendorStatus: string, now: Date): Promise<void> {
+  await reopenableCase(db, {
+    kind: 'load_paid_after_expiry', dedupeKey: paidAfterExpiryKey(transfer.id), severity: 'high', now,
+    payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, vendorStatus, failureCode: PAGE_EXPIRED },
   });
 }

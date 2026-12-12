@@ -5,20 +5,20 @@
 import { randomBytes } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, Secret, uuidv7 } from '@zuz/domain';
-import { BillingSimulator, FundingError, FundingSimulator, fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FundingPort, type Load, type Refund } from '@zuz/ports';
+import { BillingSimulator, FundingError, FundingSimulator, fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FundingCreditPort, type FundingPort, type Load, type Refund } from '@zuz/ports';
 import { createRegistry } from '@zuz/api/registry';
 import { createPiiCipher } from '@zuz/api/crypto/pii';
 import { PostgresIdentityRepository } from '@zuz/api/auth/pg-repository';
 import { generateSigningKey } from '@zuz/api/auth/tokens';
 import { createApp, type App } from '@zuz/api/app';
-import { closedRefundKey } from '@zuz/api/wallet/load-closed';
+import { closedKey, closedRefundKey } from '@zuz/api/wallet/load-closed';
 import { StaticFlags } from '@zuz/api/billing/capabilities';
 import { MembershipService } from '@zuz/api/billing/memberships';
 import { PlanService } from '@zuz/api/billing/plans';
 import { AccountService } from '@zuz/api/ledger/accounts';
 import { PostgresLedger } from '@zuz/api/ledger/post';
 import { TransferService } from '@zuz/api/transfers/service';
-import { HELD_RECHECK_MS, LoadService, settleKey, type LoadInput } from '@zuz/api/wallet/loads';
+import { EXPIRY_GRACE_MS, HELD_RECHECK_MS, LATE_PAYMENT_WATCH_MS, LoadService, holdKey, settleKey, type LoadInput } from '@zuz/api/wallet/loads';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { CLOSED_REFUND_LIMIT, LoadWorkflow, STALE_AFTER_MS } from './load-workflow.ts';
 
@@ -36,6 +36,8 @@ const keysSeen: string[] = [];
 class ScriptedVendor implements FundingPort {
   readonly byKey = new Map<string, Load>();
   readonly script = new Map<string, Load['status'][]>();
+  /** Fields merged into every read of a load id: a hosted payment page (`action`), or a `clientSecret` (T-1460). */
+  readonly extra = new Map<string, Partial<Load>>();
   private readonly first: Load['status'];
   constructor(first: Load['status'] = 'processing') {
     this.first = first;
@@ -54,7 +56,7 @@ class ScriptedVendor implements FundingPort {
     if (!l) throw new FundingError('UNKNOWN_LOAD', loadId);
     const steps = this.script.get(loadId) ?? [];
     const status = steps.length > 1 ? steps.shift()! : (steps[0] ?? l.status);
-    return { ...l, status, ...(status === 'failed' ? { failureCode: 'CARD_EXPIRED' } : {}) };
+    return { ...l, status, ...(status === 'failed' ? { failureCode: 'CARD_EXPIRED' } : {}), ...this.extra.get(loadId) };
   }
   async parseWebhook(): Promise<{ eventId: string; load: Load }> {
     throw new FundingError('BAD_SIGNATURE', 'not used here');
@@ -666,5 +668,142 @@ describe('the sweep takes the least recently asked first (T-1461, TST-WAL-003)',
     expect(second.reads).toEqual([h.loadId]);
     expect(second.report).toMatchObject({ failed: 1, errors: [] });
     expect(await ftransfers.get(h.id)).toMatchObject({ state: 'failed' });
+  });
+
+  describe('a lapsed hosted load is failed PAGE_EXPIRED, and a payment after that opens a case (T-1460, TST-WAL-003)', () => {
+    const PAGE = (expiresAt?: Date): Partial<Load> => ({ action: { type: 'payment_page', url: 'https://pay.example/x', ...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}) } });
+    const EXPIRES = new Date(T0.getTime() + 3_600_000);
+    const LAPSED = new Date(EXPIRES.getTime() + EXPIRY_GRACE_MS);
+    const keyJournals = async (key: string) => (await fdb.query<{ n: number }>(`select count(*)::int as n from ledger.journal where idempotency_key = any($1::text[])`, [[settleKey(key), holdKey(key), closedKey(key)]])).rows[0]!.n;
+    const lateCases = async (id: string) => (await fdb.query<{ status: string; payload: Record<string, unknown> }>(`select status, payload from ops.case where kind = 'load_paid_after_expiry' and dedupe_key = $1`, [`load-paid-after-expiry:${id}`])).rows;
+    const read = (l: { loadId: string | undefined }, status: Load['status'], page: Partial<Load> = PAGE(EXPIRES)): Load => ({ loadId: l.loadId!, method: 'apple_pay', amount: money(10_000n, 'USD'), status, ...page });
+    const paged = async (r: ReturnType<typeof rig>, at = T0) => {
+      const l = await r.make(at);
+      r.vendor.extra.set(l.loadId!, PAGE(EXPIRES));
+      return l;
+    };
+
+    it('E1: expires on our clock only after the grace; no journal, no purse change; a replay, the event path and a runLoad rerun leave it failed', async () => {
+      const r = rig();
+      const a = await paged(r);
+      const early = await r.sweep(new Date(LAPSED.getTime() - 1), 5);
+      expect(early.report).toMatchObject({ open: 1, expired: 0, failed: 0 });
+      expect(await ftransfers.get(a.id)).toMatchObject({ state: 'submitted' });
+      const due = await r.sweep(LAPSED, 5);
+      expect(due.report).toMatchObject({ expired: 1, failed: 0, open: 0, errors: [] });
+      expect(await ftransfers.get(a.id)).toMatchObject({ state: 'failed', failureCode: 'PAGE_EXPIRED' });
+      expect((await ftransfers.history(a.id)).at(-1)).toMatchObject({ to: 'failed', reason: 'payment page expired' });
+      expect(await keyJournals(a.key)).toBe(0);
+      expect(await favailable(a.party)).toBe(0n);
+      const again = await r.sweep(new Date(LAPSED.getTime() + 60_000), 5);
+      expect(again.reads).toEqual([]);
+      const created = r.vendor.byKey.size;
+      expect(await r.svc.applyVendorLoad(a.loadId!, LAPSED)).toMatchObject({ state: 'failed', failureCode: 'PAGE_EXPIRED' });
+      fnow = LAPSED;
+      const rerun = await r.wf.run(input(a.party, 10_000n), a.key);
+      expect(rerun).toMatchObject({ replayed: true, transfer: { id: a.id, state: 'failed' } });
+      expect(r.vendor.byKey.size).toBe(created);
+      expect(await keyJournals(a.key)).toBe(0);
+      expect(await lateCases(a.id)).toHaveLength(0);
+    });
+
+    it('E2: no expiresAt, a clientSecret without a page, a processing read, a credit port: nothing expires; a database error is reported, not swallowed', async () => {
+      const r = rig();
+      const none = await r.make(T0);
+      r.vendor.extra.set(none.loadId!, PAGE());
+      const secret = await r.make(new Date(T0.getTime() + 1_000));
+      r.vendor.extra.set(secret.loadId!, { clientSecret: 'cs_x' });
+      const proc = await paged(r, new Date(T0.getTime() + 2_000));
+      r.vendor.script.set(proc.loadId!, ['processing']);
+      const boom = await paged(r, new Date(T0.getTime() + 3_000));
+      const far = new Date(T0.getTime() + 30 * 86_400_000);
+      const spy = vi.spyOn(ftransfers, 'apply').mockRejectedValueOnce(new Error('db down'));
+      const one = await r.sweep(far, 10);
+      spy.mockRestore();
+      expect(one.report).toMatchObject({ expired: 0, errors: [{ transferId: boom.id, error: 'db down' }] });
+      for (const l of [none, secret, proc, boom]) expect(await ftransfers.get(l.id)).toMatchObject({ state: 'submitted' });
+      const two = await r.sweep(new Date(far.getTime() + 60_000), 10);
+      expect(two.report).toMatchObject({ expired: 1, errors: [] });
+      expect(await ftransfers.get(boom.id)).toMatchObject({ state: 'failed', failureCode: 'PAGE_EXPIRED' });
+      for (const l of [none, secret, proc]) expect(await ftransfers.get(l.id)).toMatchObject({ state: 'submitted' });
+      const withCredit = new LoadService({ db: fdb, port: r.vendor, ledger: new PostgresLedger(fdb), accounts: faccounts, transfers: ftransfers, memberships: new MembershipService(fdb, new PlanService(fdb), new BillingSimulator()), flags: new StaticFlags(undefined, { 'wallet.enabled': true }), provider: 'x', credit: {} as unknown as FundingCreditPort });
+      expect(await withCredit.expireLapsed((await ftransfers.get(none.id))!, read(none, 'requires_action', PAGE(EXPIRES)), far)).toBeUndefined();
+    });
+
+    it('E3: expire and settle or hold take turns on the load row: whichever commits first wins, the loser posts nothing', async () => {
+      const r = rig();
+      const a = await paged(r);
+      const staleA = (await ftransfers.get(a.id))!;
+      // A settle that raced ahead: its journal is posted, the row has not moved yet.
+      const partner = await faccounts.systemAccount('partner_settlement', 'USD');
+      const wallet = await faccounts.memberAccount(a.party, 'wallet', 'USD');
+      await new PostgresLedger(fdb).post({ idempotencyKey: settleKey(a.key), kind: 'load', postings: [{ accountId: partner, currency: 'USD', amountMinor: 10_000n }, { accountId: wallet, currency: 'USD', amountMinor: -10_000n }] });
+      expect(await r.svc.expireLapsed(staleA, read(a, 'requires_action'), LAPSED)).toBeUndefined();
+      expect(await ftransfers.get(a.id)).toMatchObject({ state: 'submitted' });
+
+      const b = await paged(r);
+      const staleB = (await ftransfers.get(b.id))!;
+      expect(await r.svc.expireLapsed(staleB, read(b, 'requires_action'), LAPSED)).toMatchObject({ state: 'failed', failureCode: 'PAGE_EXPIRED' });
+      const settled = await r.svc.settle(staleB, read(b, 'succeeded'), b.key, LAPSED);
+      expect(settled).toMatchObject({ state: 'failed', failureCode: 'PAGE_EXPIRED' });
+      expect(await keyJournals(b.key)).toBe(0);
+      const cs = await lateCases(b.id);
+      expect(cs).toHaveLength(1);
+      expect(BigInt((cs[0]!.payload['amount'] as { minor: string }).minor)).toBe(10_000n);
+      expect(cs[0]!.payload).toMatchObject({ vendorStatus: 'succeeded', failureCode: 'PAGE_EXPIRED' });
+
+      const c = await paged(r);
+      const staleC = (await ftransfers.get(c.id))!;
+      await r.svc.expireLapsed(staleC, read(c, 'requires_action'), LAPSED);
+      expect(await r.svc.hold(staleC, '2026-12-20T00:00:00.000Z', LAPSED)).toMatchObject({ state: 'failed', failureCode: 'PAGE_EXPIRED' });
+      expect(await keyJournals(c.key)).toBe(0);
+      expect((await lateCases(c.id)).map((x) => x.payload['vendorStatus'])).toEqual(['on_hold']);
+    });
+
+    it('E4: the watch re-reads an expired load every HELD_RECHECK_MS for 7 days, opens one case, posts nothing and counts watched', async () => {
+      const r = rig();
+      const w = await paged(r);
+      expect((await r.sweep(LAPSED, 5)).report).toMatchObject({ expired: 1 });
+      r.vendor.script.set(w.loadId!, ['succeeded']);
+      const before = await r.sweep(new Date(LAPSED.getTime() + HELD_RECHECK_MS - 1), 5);
+      expect(before.reads).toEqual([]);
+      const at = new Date(LAPSED.getTime() + HELD_RECHECK_MS);
+      const one = await r.sweep(at, 5);
+      expect(one.reads).toEqual([w.loadId]);
+      expect(one.report).toMatchObject({ watched: 1, failed: 0, settled: 0, open: 0, expired: 0, errors: [] });
+      expect(await lateCases(w.id)).toHaveLength(1);
+      expect(await keyJournals(w.key)).toBe(0);
+      expect(await ftransfers.get(w.id)).toMatchObject({ state: 'failed', failureCode: 'PAGE_EXPIRED' });
+      const two = await r.sweep(new Date(at.getTime() + HELD_RECHECK_MS), 5);
+      expect(two.reads).toEqual([w.loadId]);
+      expect(two.report).toMatchObject({ watched: 1, failed: 0 });
+      expect(await lateCases(w.id)).toHaveLength(1);
+      expect((await r.sweep(new Date(LAPSED.getTime() + LATE_PAYMENT_WATCH_MS + 86_400_000), 5)).reads).toEqual([]);
+    });
+
+    it('E5: the event path (applyVendorLoad) on an expired load read on_hold opens the case once and returns the failed transfer', async () => {
+      const r = rig();
+      const a = await paged(r);
+      await r.sweep(LAPSED, 5);
+      r.vendor.script.set(a.loadId!, ['on_hold']);
+      for (let i = 0; i < 2; i += 1) expect(await r.svc.applyVendorLoad(a.loadId!, LAPSED)).toMatchObject({ id: a.id, state: 'failed', failureCode: 'PAGE_EXPIRED' });
+      expect(await lateCases(a.id)).toHaveLength(1);
+      expect(await keyJournals(a.key)).toBe(0);
+    });
+
+    it('H1 (T-1461 review): a held load whose read keeps throwing is marked, so it does not sit first every cycle', async () => {
+      const r = rig('processing');
+      const h = await r.make(T0);
+      r.vendor.script.set(h.loadId!, ['on_hold']);
+      const at = LATE(0);
+      await r.sweep(at, 5);
+      expect(await ftransfers.get(h.id)).toMatchObject({ state: 'pending_hold' });
+      r.vendor.broken.add(h.loadId!);
+      const due = new Date(at.getTime() + HELD_RECHECK_MS);
+      const one = await r.sweep(due, 5);
+      expect(one.report.errors).toEqual([{ transferId: h.id, error: 'flaky' }]);
+      expect(await askedAt(h.id)).toEqual(due);
+      expect((await r.sweep(new Date(due.getTime() + 60_000), 5)).reads).toEqual([]);
+    });
   });
 });
