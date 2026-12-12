@@ -23,3 +23,15 @@ Steps (from repo root, PowerShell on Windows unless stated):
 20. docker rm -f t1459-pg
 Expected: step 4 applies ledger 0052 with `ok` (0050 and 0051 applied in the same run on a fresh database) and Atlas accepts `atlas.sum`; step 5 applies nothing; steps 6 to 9 succeed (INSERT 0 1 for the account and for seq 1, 2, 3 of one authorization, the amounts 100, 150, 100: an A to B to A sequence is three rows); step 10 (seq 1 again for the same authorization) fails on the unique index `projection_authorization_group_seq`; step 11 (no authorization_id) and step 12 (no seq) and step 13 (seq 0) fail on the check `projection_authorization_group_check`; step 14 (update) and step 15 (delete) fail with `permission denied for table projection_authorization`; step 16 returns one group with n = 3, seqs {1,2,3} and amounts {100,150,100}; step 17 succeeds (INSERT 0 1); step 18 fails on the primary key `external_ref_pkey` (provider, external_id), so one bank authorization has one group id; step 19 lists exactly INSERT and SELECT for club_app on ledger.projection_authorization.
 Report back: the output of steps 4 to 19 (trimmed), the date, and any difference from the expected. Then step 20.
+
+## Result
+PASS, 2026-12-12 (Asia/Jerusalem ~21:05), runner worktree at 839ed3fa, Docker 29.10.1, postgres:16 (container t1459-pg, removed).
+- Step 4: ledger 0052 applied `ok` (2 migrations in the fresh run: 0050/0051 + 0052 path), Atlas accepted atlas.sum; all 9 schemas `ok`. Step 5: second apply applied nothing.
+- Steps 6-9: INSERT 0 1 each (account; authorization seq 1, 2, 3 with amounts 100, 150, 100).
+- Step 10: ERROR duplicate key value violates unique constraint "projection_authorization_group_seq".
+- Steps 11, 12, 13: ERROR violates check constraint "projection_authorization_group_check" (null authorization_id, null seq, seq 0).
+- Steps 14, 15: ERROR permission denied for table projection_authorization (update, delete).
+- Step 16: one group, n = 3, seqs {1,2,3}, amounts {100,150,100}.
+- Step 17: INSERT 0 1. Step 18: ERROR duplicate key value violates unique constraint "external_ref_pkey".
+- Step 19: club_app has exactly INSERT and SELECT on ledger.projection_authorization.
+- Step 20: container removed. No differences from the expected output.
