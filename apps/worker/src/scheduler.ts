@@ -5,7 +5,7 @@
 // next cycle; the other jobs carry on. One runner per job across worker tasks: each run first takes a
 // lock named after the job and is skipped, not queued, when another task holds it. stop() lets in-flight
 // runs finish and schedules nothing more. The job bodies are the same ones Temporal will host. Nightly
-// jobs ride the same loop through `daily()` below.
+// jobs ride the same loop through `daily()` below, and a sweep that must run once per 6-hour bucket across the club through `cycle()`.
 
 import { guarded, stdoutMetrics, type Metrics } from '@zuz/domain';
 
@@ -170,6 +170,58 @@ export function daily(job: DailyJob, runs: RunLog, clock: () => Date): Job {
       await runs.record(job.name, israelClock(started).day, started, clock());
       return value;
     },
+  };
+}
+
+// ---- once per bucket across the club (T-1465) ------------------------------------------------------
+// A club job's lock only stops two runs happening at the same time; each worker keeps its own timer, so two workers whose
+// runs do not overlap would each run the sweep every cycle. A cycle job also asks a shared record (ops.job_cycle) whether
+// the current bucket already has a run. The bucket is a fixed UTC grid, `floor(epoch / 6h) * 6h`, not a sliding window:
+// two workers agree on it whatever their timers, and a late timer cannot open a gap longer than one bucket. The run is
+// recorded only when the caller's `recorded(result)` says it did the work, so a run that read nothing (flag off, no
+// binding, an outage, a throw) leaves the bucket open for another worker or the next tick. The predicate is passed in,
+// so this module knows no job's result type. A worker that skips waits a full `everyMs` before its next tick: the grid
+// plus the other worker's run covers the cycle.
+
+export const CYCLE_BUCKET_MS = 6 * 3_600_000;
+
+export interface CycleLog {
+  ran(job: string, bucketStart: Date): Promise<boolean>;
+  record(job: string, bucketStart: Date, runAt: Date): Promise<void>;
+}
+
+export interface CycleJob<R> {
+  name: string;
+  scope: JobScope;
+  /** Time from the end of one run to the next tick (the scheduler's timer; the bucket decides whether it runs). */
+  everyMs: number;
+  run(): Promise<R>;
+  /** True when this result counts as the bucket's run; false leaves the bucket open. */
+  recorded(result: R): boolean;
+}
+
+/** The start of the fixed UTC 6-hour bucket that contains `now`. */
+export function cycleBucket(now: Date): Date {
+  return new Date(Math.floor(now.getTime() / CYCLE_BUCKET_MS) * CYCLE_BUCKET_MS);
+}
+
+export function cycle<R>(job: CycleJob<R>, log: CycleLog, clock: () => Date): Job {
+  const execute = async (started: Date): Promise<R> => {
+    const bucket = cycleBucket(started);
+    const value = await job.run();
+    if (job.recorded(value)) await log.record(job.name, bucket, clock());
+    return value;
+  };
+  return {
+    name: job.name,
+    scope: job.scope,
+    everyMs: job.everyMs,
+    run: async () => {
+      const started = clock();
+      if (await log.ran(job.name, cycleBucket(started))) return IDLE;
+      return execute(started);
+    },
+    runNow: () => execute(clock()),
   };
 }
 

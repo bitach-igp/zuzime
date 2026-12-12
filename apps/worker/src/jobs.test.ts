@@ -2,13 +2,14 @@
 // reads apps/worker/src: a module exporting a class with a run/sweep/poll/sync… method, or a `run` function, must
 // be imported by jobs.ts or named in JOB_EXCLUSIONS with a reason, and every exclusion must still be real.
 import { readdirSync, readFileSync } from 'node:fs';
+import type { ProjectionCardSweepRun } from './ledger/projection-card-sweep.ts';
 import { createApp } from '@zuz/api/app';
 import { generateSigningKey } from '@zuz/api/auth/tokens';
 import { createRegistry } from '@zuz/api/registry';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, JOB_EXCLUSIONS, loadCatalogueConfig, NIGHTLY, pgRunLog } from './jobs.ts';
-import { DAILY_TICK_MS, IDLE, noLock, Scheduler, type Job } from './scheduler.ts';
+import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, JOB_EXCLUSIONS, loadCatalogueConfig, NIGHTLY, cardSweepRecorded, pgCycleLog, pgRunLog } from './jobs.ts';
+import { cycle, CYCLE_BUCKET_MS, DAILY_TICK_MS, IDLE, noLock, Scheduler, type Job } from './scheduler.ts';
 import { fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { money } from '@zuz/domain';
 
@@ -209,4 +210,227 @@ describe('partner-recon (T-0684)', () => {
     expect(await job.run()).toMatchObject({ runDate: '2026-11-12', breaks: 0 });
     expect((await rdb.query(`select 1 from ops.job_run where job = 'IL:partner-recon' and run_date = '2026-11-12'`)).rowCount).toBe(1);
   });
+});
+
+// ---- T-1465 (TST-LED-004): the card-authorization sweep runs once per 6-hour bucket across the club ----------------------
+// Two workers (two markets) share ops.job_cycle. The sweep's answer is T-1464's ProjectionCardSweepAnswer; a bucket is recorded only when at
+// least one card was read without error: accounts - unavailable - errors > 0.
+describe('projection-card-sweep once per bucket (T-1465)', () => {
+  let cdb: TestDatabase;
+  beforeAll(async () => {
+    cdb = await createTestDatabase();
+  }, 60_000);
+  afterAll(async () => cdb.close());
+
+  const answer = (o: Partial<Extract<ProjectionCardSweepRun, { accounts: number }>>): ProjectionCardSweepRun => ({ accounts: 0, posted: 0, unavailable: 0, rejected: 0, errors: 0, errorClasses: [], ...o });
+  const rows = async () => (await cdb.query<{ job: string; b: Date }>('select job, bucket_start as b from ops.job_cycle order by bucket_start')).rows.map((r) => `${r.job}@${new Date(r.b).toISOString()}`);
+
+  /** Two workers over the shared table: each its own clock and its own answer. `a` runs first. */
+  async function pair(first: ProjectionCardSweepRun | (() => never), second: ProjectionCardSweepRun, clocks: [string, string] = ['2026-12-13T06:10:00Z', '2026-12-13T09:10:00Z']) {
+    await cdb.query('delete from ops.job_cycle'); // test cleanup as the owner role; the app role cannot (see the handoff)
+    const ran: string[] = [];
+    const make = (name: string, iso: string, a: ProjectionCardSweepRun | (() => never)): Job =>
+      cycle(
+        {
+          name: 'projection-card-sweep',
+          scope: 'club',
+          everyMs: CYCLE_BUCKET_MS,
+          run: async () => {
+            ran.push(name);
+            return typeof a === 'function' ? a() : a;
+          },
+          recorded: cardSweepRecorded,
+        },
+        pgCycleLog(cdb),
+        () => new Date(iso),
+      );
+    const w1 = make('IL', clocks[0], first);
+    const w2 = make('US', clocks[1], second);
+    await w1.run().catch(() => undefined);
+    const second2 = await w2.run();
+    return { ran, second: second2 };
+  }
+
+  it('R1: two workers in different markets, clocks 3 hours apart in one bucket: only the first runs', async () => {
+    const { ran, second } = await pair(answer({ accounts: 3, posted: 2 }), answer({ accounts: 3 }));
+    expect(ran).toEqual(['IL']);
+    expect(second).toBe(IDLE);
+    expect(await rows()).toEqual(['projection-card-sweep@2026-12-13T06:00:00.000Z']);
+  });
+
+  it('R2: a run that returns { skipped: flag_off } records nothing, so the second worker runs', async () => {
+    const { ran } = await pair({ skipped: 'flag_off' }, answer({ accounts: 1 }));
+    expect(ran).toEqual(['IL', 'US']);
+    expect(await rows()).toEqual(['projection-card-sweep@2026-12-13T06:00:00.000Z']); // the second one's
+  });
+
+  it('a run that was skipped because another run holds it ({ skipped: running }) records nothing either', async () => {
+    const { ran } = await pair({ skipped: 'running' }, answer({ accounts: 1 }));
+    expect(ran).toEqual(['IL', 'US']);
+  });
+
+  it('R3: a zero result (no member-card binding, or no accounts) records nothing, so the second worker runs', async () => {
+    const { ran } = await pair(answer({}), answer({ accounts: 2 }));
+    expect(ran).toEqual(['IL', 'US']);
+    expect((await rows()).length).toBe(1);
+  });
+
+  it('R4: a run where every card is unavailable (an outage) records nothing', async () => {
+    const { ran } = await pair(answer({ accounts: 4, unavailable: 4 }), answer({ accounts: 4 }));
+    expect(ran).toEqual(['IL', 'US']);
+  });
+
+  it('R4c: a run where every account errors (errors == accounts, unavailable == 0) records nothing', async () => {
+    const { ran } = await pair(answer({ accounts: 3, errors: 3, errorClasses: ['TypeError'] }), answer({ accounts: 3 }));
+    expect(ran).toEqual(['IL', 'US']);
+  });
+
+  it('R4: a mix with no card read (some unavailable, the rest errors) records nothing', async () => {
+    const { ran } = await pair(answer({ accounts: 3, unavailable: 1, errors: 2 }), answer({ accounts: 3 }));
+    expect(ran).toEqual(['IL', 'US']);
+  });
+
+  it('R4b: some cards read and one unavailable records the bucket, and the second worker skips (one bad card must not make every worker re-read the club)', async () => {
+    const { ran, second } = await pair(answer({ accounts: 5, posted: 1, unavailable: 1 }), answer({ accounts: 5 }));
+    expect(ran).toEqual(['IL']);
+    expect(second).toBe(IDLE);
+    expect(await rows()).toEqual(['projection-card-sweep@2026-12-13T06:00:00.000Z']);
+  });
+
+  it('R4b: some cards read and one errors still records (a persistently bad row is T-1464\'s case, not a reason to retry the club)', async () => {
+    const { ran } = await pair(answer({ accounts: 5, errors: 1, errorClasses: ['TypeError'] }), answer({ accounts: 5 }));
+    expect(ran).toEqual(['IL']);
+  });
+
+  it('R5: a run that throws records nothing, so the second worker runs', async () => {
+    const { ran } = await pair(() => {
+      throw new Error('statement timeout');
+    }, answer({ accounts: 1 }));
+    expect(ran).toEqual(['IL', 'US']);
+    expect((await rows()).length).toBe(1);
+  });
+
+  it('R6: the next bucket runs again', async () => {
+    await pair(answer({ accounts: 2 }), answer({ accounts: 2 }));
+    const { ran } = await (async () => {
+      const ran: string[] = [];
+      const w = cycle({ name: 'projection-card-sweep', scope: 'club', everyMs: CYCLE_BUCKET_MS, run: async () => (ran.push('IL'), answer({ accounts: 2 })), recorded: cardSweepRecorded }, pgCycleLog(cdb), () => new Date('2026-12-13T12:00:00Z'));
+      await w.run();
+      return { ran };
+    })();
+    expect(ran).toEqual(['IL']);
+    expect(await rows()).toEqual(['projection-card-sweep@2026-12-13T06:00:00.000Z', 'projection-card-sweep@2026-12-13T12:00:00.000Z']);
+  });
+
+  it('R7: the grid is fixed: a run at 05:59 and one at 06:01 are different buckets', async () => {
+    const { ran } = await pair(answer({ accounts: 2 }), answer({ accounts: 2 }), ['2026-12-13T05:59:00Z', '2026-12-13T06:01:00Z']);
+    expect(ran).toEqual(['IL', 'US']);
+    expect(await rows()).toEqual(['projection-card-sweep@2026-12-13T00:00:00.000Z', 'projection-card-sweep@2026-12-13T06:00:00.000Z']);
+  });
+
+  it('pgCycleLog is insert-only for the app role and drops a second insert of one (job, bucket)', async () => {
+    await cdb.query('delete from ops.job_cycle');
+    const log = pgCycleLog(cdb);
+    const b = new Date('2026-12-13T06:00:00Z');
+    await log.record('j', b, new Date('2026-12-13T06:10:00Z'));
+    await log.record('j', b, new Date('2026-12-13T09:10:00Z'));
+    expect(await log.ran('j', b)).toBe(true);
+    expect(await log.ran('j', new Date('2026-12-13T12:00:00Z'))).toBe(false);
+    expect((await cdb.query<{ n: number }>('select count(*)::int as n from ops.job_cycle')).rows[0]!.n).toBe(1);
+    await expect(cdb.asRole('club_app', (c) => c.query("update ops.job_cycle set run_at = now() where job = 'j'"))).rejects.toThrow(/permission denied/);
+    await expect(cdb.asRole('club_app', (c) => c.query("delete from ops.job_cycle where job = 'j'"))).rejects.toThrow(/permission denied/);
+    await expect(cdb.asRole('club_app', (c) => c.query("insert into ops.job_cycle (job, bucket_start, run_at) values ('j', '2026-12-13T06:00:00Z', now())"))).rejects.toThrow(/duplicate key/);
+  });
+
+  it('buildJobs registers projection-card-sweep through cycle(): with its flags off it runs, records nothing, and the next worker runs too', async () => {
+    await cdb.query('delete from ops.job_cycle');
+    const { registry } = createRegistry('sim');
+    const mk = async (market: 'IL' | 'US', iso: string) => {
+      const app = createApp({ db: cdb, registry, market, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => new Date(iso) });
+      return buildJobs({ app, db: cdb, registry, market, clock: () => new Date(iso), runs: pgRunLog(cdb), catalogue: loadCatalogueConfig() }).find((j) => j.name === 'projection-card-sweep')!;
+    };
+    expect(await (await mk('IL', '2026-12-13T06:10:00Z')).run()).toEqual({ skipped: 'flag_off' });
+    expect(await (await mk('US', '2026-12-13T09:10:00Z')).run()).toEqual({ skipped: 'flag_off' });
+    expect(await rows()).toEqual([]);
+  }, 60_000);
+
+  it('cardSweepRecorded counts a card as read unless it was unavailable or errored', () => {
+    expect(cardSweepRecorded(answer({ accounts: 1 }))).toBe(true);
+    expect(cardSweepRecorded(answer({ accounts: 1, rejected: 1 }))).toBe(true); // refused slices are a case in the queue, the card was read
+    expect(cardSweepRecorded(answer({ accounts: 2, unavailable: 1, errors: 1 }))).toBe(false);
+    expect(cardSweepRecorded(answer({}))).toBe(false);
+    expect(cardSweepRecorded({ skipped: 'flag_off' })).toBe(false);
+  });
+});
+
+// ---- the desktop handoff (T-1465): the steps are exact commands; the SQL ones are replayed here on PGlite -----------------
+describe('desktop handoff T-1465 (TST-LED-004)', () => {
+  const read = (dir: string) => {
+    try {
+      return readFileSync(new URL(`../../../handoff/${dir}/T-1465-job-cycle.md`, import.meta.url), 'utf8'); // done/ first, then desktop/ (handoff/README.md)
+    } catch {
+      return undefined;
+    }
+  };
+  const handoff = read('done') ?? read('desktop')!;
+  const steps = handoff
+    .split('\n')
+    .map((l) => /^(\d+)\. (.*)$/.exec(l))
+    .filter((m): m is RegExpExecArray => m !== null)
+    .map((m) => m[2]!);
+  const psql = steps.filter((x) => x.startsWith('docker exec -i ') && x.includes(' -c "')).map((x) => /-c "(.*)"$/.exec(x)![1]!);
+
+  it('has a unique container and port, used in every docker step', () => {
+    const container = /docker run --name (\S+) .* -p (\d+):5432/.exec(steps[0]!);
+    expect(container, 'step 1 is the docker run').not.toBeNull();
+    const [, name, port] = container!;
+    expect(name).toBe('t1465-pg');
+    expect(port).toBe('5465');
+    for (const other of readdirSync(new URL('../../../handoff/', import.meta.url), { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.md') && !f.includes('T-1465'))) {
+      const text = readFileSync(new URL(`../../../handoff/${other}`, import.meta.url), 'utf8');
+      expect(text, other).not.toContain('t1465-pg');
+      expect(text, other).not.toContain('localhost:5465');
+    }
+    for (const x of steps.slice(1)) if (x.startsWith('docker exec') || x.startsWith('docker rm')) expect(x).toContain(name!);
+    expect(steps.filter((x) => x.includes('localhost:')).every((x) => x.includes(`localhost:${port}/`))).toBe(true);
+    expect(steps.at(-1)).toBe(`docker rm -f ${name}`);
+  });
+
+  it('applies the migrations twice (the second applies nothing), and puts each dependent SQL statement in its own psql -c', () => {
+    const migrates = steps.filter((x) => x.startsWith('node db/migrate.mjs'));
+    expect(migrates.length).toBe(2);
+    expect(migrates[0]).toBe(migrates[1]);
+    expect(psql.length).toBeGreaterThanOrEqual(7);
+    for (const sql of psql) {
+      const body = sql.replace(/^set role club_app; /, '');
+      expect(body.includes(';'), `one statement per -c: ${sql}`).toBe(false);
+      expect((sql.match(/\b(insert|update|delete|select)\b/gi) ?? []).length, sql).toBeGreaterThan(0);
+    }
+  });
+
+  it('replayed on PGlite: the first insert and a second bucket succeed, a duplicate (job, bucket) is refused, UPDATE and DELETE are permission denied for club_app, the count is 2, club_app holds exactly INSERT and SELECT', async () => {
+    const pdb = await createTestDatabase();
+    try {
+      const out: string[] = [];
+      for (const sql of psql) {
+        const asApp = sql.startsWith('set role club_app; ');
+        const body = sql.replace(/^set role club_app; /, '');
+        const res = await (asApp ? pdb.asRole('club_app', (c) => c.query<Record<string, unknown>>(body)) : pdb.query<Record<string, unknown>>(body)).then(
+          (r) => `ok ${JSON.stringify(r.rows)}`,
+          (e: unknown) => `ERR ${e instanceof Error ? e.message : String(e)}`,
+        );
+        out.push(res);
+      }
+      const verdict = (re: RegExp) => out.filter((o) => re.test(o)).length;
+      expect(verdict(/^ERR .*duplicate key/)).toBe(1);
+      expect(verdict(/^ERR .*permission denied/)).toBe(2);
+      expect(out.filter((o) => o.startsWith('ok')).length).toBe(psql.length - 3);
+      expect(out.some((o) => o.includes('"count":"2"') || o.includes('"count":2'))).toBe(true);
+      expect(out.at(-1)).toMatch(/INSERT/);
+      expect(out.at(-1)).toMatch(/SELECT/);
+      expect(out.at(-1)).not.toMatch(/UPDATE|DELETE/);
+    } finally {
+      await pdb.close();
+    }
+  }, 60_000);
 });

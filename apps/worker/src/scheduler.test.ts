@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { daily, type DailyJob, IDLE, israelClock, type Job, type JobLock, noLock, type RunLog, Scheduler } from './scheduler.ts';
+import { cycle, CYCLE_BUCKET_MS, cycleBucket, type CycleLog, daily, type DailyJob, IDLE, israelClock, type Job, type JobLock, noLock, type RunLog, Scheduler } from './scheduler.ts';
 
 type Line = { event: string; fields: Record<string, string | number | boolean> };
 
@@ -303,5 +303,114 @@ describe('daily jobs at Israel wall-clock times (T-0023)', () => {
 
   it('refuses a time that is not HH:MM', () => {
     for (const at of ['2:30', '24:00', '02:60', '0230']) expect(() => daily(nightly(at), memoryRuns(), now)).toThrow(/HH:MM/);
+  });
+});
+
+// ---- T-1465 (TST-LED-004): a cycle job runs once per fixed UTC 6-hour bucket across the club ------------------------------
+
+/** ops.job_cycle in memory: one row per job and bucket start, insert-only (a second insert for a key is dropped). */
+function memoryCycles(): CycleLog & { rows: Map<string, string> } {
+  const rows = new Map<string, string>();
+  return {
+    rows,
+    ran: async (job, bucketStart) => rows.has(`${job}@${bucketStart.toISOString()}`),
+    record: async (job, bucketStart, runAt) => void (rows.has(`${job}@${bucketStart.toISOString()}`) || rows.set(`${job}@${bucketStart.toISOString()}`, runAt.toISOString())),
+  };
+}
+
+/** A worker: its own clock and run counter, a result it returns, over a shared log. `recorded` is the caller's predicate. */
+function worker(log: CycleLog, at: { now: Date }, answer: () => unknown = () => 'ok', recorded: (r: unknown) => boolean = () => true): { job: Job; runs: number } {
+  const w = { runs: 0, job: undefined as unknown as Job };
+  w.job = cycle(
+    {
+      name: 'projection-card-sweep',
+      scope: 'club',
+      everyMs: CYCLE_BUCKET_MS,
+      run: async () => {
+        w.runs += 1;
+        return answer();
+      },
+      recorded,
+    },
+    log,
+    () => at.now,
+  );
+  return w;
+}
+
+describe('cycle jobs: once per 6-hour bucket (T-1465, TST-LED-004)', () => {
+  const at = (iso: string) => ({ now: new Date(iso) });
+
+  it('R1: two workers in one bucket, clocks 3 hours apart: only the first runs, and it records the bucket', async () => {
+    const log = memoryCycles();
+    const a = worker(log, at('2026-12-13T06:10:00Z'));
+    const b = worker(log, at('2026-12-13T09:10:00Z'));
+    await a.job.run();
+    expect(await b.job.run()).toBe(IDLE);
+    expect([a.runs, b.runs]).toEqual([1, 0]);
+    expect([...log.rows.keys()]).toEqual(['projection-card-sweep@2026-12-13T06:00:00.000Z']);
+    expect(await a.job.run()).toBe(IDLE); // the one that ran does not run twice either
+    expect(a.runs).toBe(1);
+  });
+
+  it('R5: a run that throws records nothing, so the next tick (or another worker) runs it', async () => {
+    const log = memoryCycles();
+    const a = worker(log, at('2026-12-13T06:10:00Z'), () => {
+      throw new Error('statement timeout');
+    });
+    await expect(a.job.run()).rejects.toThrow('statement timeout');
+    expect(log.rows.size).toBe(0);
+    const b = worker(log, at('2026-12-13T06:20:00Z'), () => 'ok');
+    await b.job.run();
+    expect(b.runs).toBe(1);
+    expect(log.rows.size).toBe(1);
+  });
+
+  it('records nothing when the caller\'s predicate says the result is not a read, and records when it says so', async () => {
+    const log = memoryCycles();
+    const a = worker(log, at('2026-12-13T06:10:00Z'), () => ({ read: 0 }), (r) => (r as { read: number }).read > 0);
+    await a.job.run();
+    expect(log.rows.size).toBe(0);
+    const b = worker(log, at('2026-12-13T06:20:00Z'), () => ({ read: 3 }), (r) => (r as { read: number }).read > 0);
+    expect(await b.job.run()).toEqual({ read: 3 });
+    expect(log.rows.size).toBe(1);
+  });
+
+  it('R6: the next bucket runs again', async () => {
+    const log = memoryCycles();
+    const clock = at('2026-12-13T06:10:00Z');
+    const a = worker(log, clock, () => 'ok');
+    await a.job.run();
+    clock.now = new Date('2026-12-13T11:59:59.999Z');
+    expect(await a.job.run()).toBe(IDLE);
+    clock.now = new Date('2026-12-13T12:00:00Z');
+    expect(await a.job.run()).toBe('ok');
+    expect(a.runs).toBe(2);
+    expect([...log.rows.keys()]).toEqual(['projection-card-sweep@2026-12-13T06:00:00.000Z', 'projection-card-sweep@2026-12-13T12:00:00.000Z']);
+  });
+
+  it('R7: the bucket is a fixed UTC grid: 05:59 and 06:01 are different buckets, whatever the worker\'s own timer', async () => {
+    expect(cycleBucket(new Date('2026-12-13T05:59:59.999Z')).toISOString()).toBe('2026-12-13T00:00:00.000Z');
+    expect(cycleBucket(new Date('2026-12-13T06:00:00Z')).toISOString()).toBe('2026-12-13T06:00:00.000Z');
+    expect(cycleBucket(new Date('2026-12-13T23:59:59Z')).toISOString()).toBe('2026-12-13T18:00:00.000Z');
+    expect(cycleBucket(new Date('1970-01-01T05:59:59Z')).getTime()).toBe(0);
+    const log = memoryCycles();
+    const a = worker(log, at('2026-12-13T05:59:00Z'));
+    const b = worker(log, at('2026-12-13T06:01:00Z'));
+    await a.job.run();
+    await b.job.run();
+    expect([a.runs, b.runs]).toEqual([1, 1]);
+    expect(log.rows.size).toBe(2);
+  });
+
+  it('keeps the daily-style contract: the timer ticks on the job\'s cycle and a skip logs nothing; runNow runs whatever the record and records', async () => {
+    const log = memoryCycles();
+    const a = worker(log, at('2026-12-13T06:10:00Z'));
+    expect(a.job.everyMs).toBe(CYCLE_BUCKET_MS);
+    expect(a.job.scope).toBe('club');
+    await a.job.run();
+    await a.job.runNow!();
+    expect(a.runs).toBe(2);
+    expect(log.rows.size).toBe(1);
   });
 });
