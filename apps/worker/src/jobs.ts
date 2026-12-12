@@ -217,7 +217,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   });
   // Card authorizations (T-1459): the last 31 days of each per-diem card re-listed, so a capture or cancel days after the authorization is recorded. The `member-card`
   // binding and its provider name are read when the run starts, and only with `ledger.projection` and `ledger.projection.cardAuthorizations` on.
-  // Club scope (T-1463): the sweep covers every projection account, not one market's rows, so exactly one worker in the club runs it.
+  // Club scope (T-1463): the sweep covers every projection account, not one market's rows, so the club lock keeps two runs from going at once (never two at once across the club). It does not make it run once per cycle: each worker keeps its own timer (T-1463 notes).
   const projectionCardSweep = new ProjectionCardSweepJob({
     db,
     flags: s.flags,
