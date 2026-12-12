@@ -3,7 +3,7 @@
 // often the run repeats; a decline fails once; an outage leaves the run resumable; the sweep finishes
 // loads whose webhook never came. Over the API's LoadService, the funding simulator and PGlite.
 import { randomBytes } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, Secret, uuidv7 } from '@zuz/domain';
 import { BillingSimulator, FundingError, FundingSimulator, fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FundingPort, type Load, type Refund } from '@zuz/ports';
 import { createRegistry } from '@zuz/api/registry';
@@ -524,5 +524,147 @@ describe('the sweep follows a closed load\'s refund (T-1352, TST-WAL-005)', () =
     await sweeper().sweep();
     expect(pending).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), expect.anything(), 50, expect.anything());
     pending.mockRestore();
+  });
+});
+
+/**
+ * T-1461 (REQ-WAL-003, TST-WAL-003): the sweep takes loads least recently asked first, and marks each before it acts, so stuck loads
+ * rotate. Its own database, accounts and transfers (never the module-level ones): no load from another describe can take a slot.
+ */
+describe('the sweep takes the least recently asked first (T-1461, TST-WAL-003)', () => {
+  let fdb: TestDatabase;
+  let faccounts: AccountService;
+  let ftransfers: TransferService;
+  const T0 = new Date('2026-12-01T09:00:00Z');
+  let fnow = T0;
+  const fclock = () => fnow;
+  const made: string[] = [];
+
+  /** The scripted vendor with every read recorded, a set of load ids that throw, and a hold date for `on_hold`. */
+  class Recording extends ScriptedVendor {
+    readonly reads: string[] = [];
+    readonly broken = new Set<string>();
+    override async getLoad(loadId: string): Promise<Load> {
+      this.reads.push(loadId);
+      if (this.broken.has(loadId)) throw new FundingError('PROVIDER_UNAVAILABLE', 'flaky');
+      const l = await super.getLoad(loadId);
+      return l.status === 'on_hold' ? { ...l, holdUntil: '2026-12-20T00:00:00.000Z' } : l;
+    }
+  }
+  const fservice = (port: FundingPort, provider: string): LoadService =>
+    new LoadService({ db: fdb, port, ledger: new PostgresLedger(fdb), accounts: faccounts, transfers: ftransfers, memberships: new MembershipService(fdb, new PlanService(fdb), new BillingSimulator()), flags: new StaticFlags(undefined, { 'wallet.enabled': true }), provider });
+  const favailable = async (party: string) => (await faccounts.purses(party)).find((p) => p.currency === 'USD')!.available.minor;
+  const fjournals = async (key: string) => (await fdb.query<{ n: number }>(`select count(*)::int as n from ledger.journal where idempotency_key = $1`, [settleKey(key)])).rows[0]!.n;
+  const askedAt = async (id: string) => (await fdb.query<{ t: Date }>(`select last_asked_at as t from ops.load_check where transfer_id = $1`, [id])).rows[0]?.t;
+
+  const rig = (first: Load['status'] = 'requires_action') => {
+    const vendor = new Recording(first);
+    const svc = fservice(vendor, `f-${made.length}-${randomBytes(3).toString('hex')}`);
+    const wf = new LoadWorkflow(svc, vendor, fclock);
+    /** A load made at `at`; the transfer id, its vendor load id (unlinked: undefined) and its party. */
+    const make = async (at: Date, extra: Partial<LoadInput> = {}) => {
+      fnow = at;
+      const party = uuidv7(at);
+      const key = `f-${party}`;
+      try {
+        await wf.run(input(party, 10_000n, extra), key);
+      } catch (e) {
+        if ((e as { code?: string }).code !== 'PROVIDER_UNAVAILABLE') throw e; // the pull never returned: the load stays submitted and unlinked
+      }
+      const t = (await ftransfers.byKey(key))!;
+      made.push(t.id);
+      return { id: t.id, key, party, loadId: await svc.vendorLoadOf(t.id) };
+    };
+    const sweep = async (at: Date, limit: number) => {
+      vendor.reads.length = 0;
+      fnow = at;
+      const report = await wf.sweep(STALE_AFTER_MS, limit);
+      return { report, reads: [...vendor.reads] };
+    };
+    return { vendor, svc, wf, make, sweep };
+  };
+  const LATE = (ms: number) => new Date(T0.getTime() + 3 * STALE_AFTER_MS + ms);
+
+  beforeAll(async () => {
+    fdb = await createTestDatabase();
+    faccounts = new AccountService(fdb, new PostgresLedger(fdb));
+    ftransfers = new TransferService(fdb);
+  }, 60_000);
+  afterAll(async () => fdb.close());
+  // What one test leaves open must not fill the next one's slots.
+  afterEach(async () => {
+    await fdb.query(`update ops.transfer set state = 'cancelled' where id = any($1::uuid[])`, [made.splice(0)]);
+  });
+
+  it('F1: three loads that need the payer rotate through two slots; a newer paid load is settled within two sweeps', async () => {
+    const r = rig();
+    const [a, b, c] = [await r.make(T0), await r.make(new Date(T0.getTime() + 1_000)), await r.make(new Date(T0.getTime() + 2_000))];
+    const d = await r.make(new Date(T0.getTime() + 3_000));
+    r.vendor.script.set(d.loadId!, ['succeeded']);
+    const one = await r.sweep(LATE(0), 2);
+    expect(one.reads).toEqual([a.loadId, b.loadId]);
+    const two = await r.sweep(LATE(60_000), 2);
+    expect(two.reads).toEqual([c.loadId, d.loadId]);
+    expect(two.report).toMatchObject({ settled: 1, errors: [] });
+    expect(await ftransfers.get(d.id)).toMatchObject({ state: 'settled' });
+    expect(await favailable(d.party)).toBe(10_000n);
+    expect(await fjournals(d.key)).toBe(1);
+    // And the rotation goes on: the two oldest are asked again before anyone is asked twice in a row.
+    expect((await r.sweep(LATE(120_000), 2)).reads).toEqual([a.loadId, b.loadId]);
+  });
+
+  it('F2: a read that throws still goes to the back of the queue', async () => {
+    const r = rig();
+    const y = await r.make(T0);
+    const x = await r.make(new Date(T0.getTime() + 1_000));
+    const z = await r.make(new Date(T0.getTime() + 2_000));
+    r.vendor.broken.add(x.loadId!);
+    const one = await r.sweep(LATE(0), 2);
+    expect(one.reads).toEqual([y.loadId, x.loadId]);
+    expect(one.report.errors).toEqual([{ transferId: x.id, error: 'flaky' }]);
+    const two = await r.sweep(LATE(60_000), 2);
+    expect(two.reads).toEqual([z.loadId, y.loadId]);
+    expect(two.reads).not.toContain(x.loadId);
+  });
+
+  it('F3: a submitted load whose pull never returned is taken, not read, and goes to the back', async () => {
+    const r = rig();
+    const u = await r.make(T0, { paymentMethodId: 'pm_outage' });
+    const v = await r.make(new Date(T0.getTime() + 1_000));
+    expect(u.loadId).toBeUndefined();
+    const at = LATE(0);
+    const one = await r.sweep(at, 1);
+    expect(one.report).toMatchObject({ attempted: 1, errors: [] });
+    expect(one.reads).toEqual([]);
+    expect(await ftransfers.get(u.id)).toMatchObject({ state: 'submitted' });
+    expect(await askedAt(u.id)).toEqual(at);
+    const two = await r.sweep(LATE(60_000), 1);
+    expect(two.reads).toEqual([v.loadId]);
+  });
+
+  it('F4: a held load whose fail throws is not marked by the sweep; a load read on_hold is held once and read again only after HELD_RECHECK_MS', async () => {
+    const r = rig('processing');
+    const h = await r.make(T0);
+    r.vendor.script.set(h.loadId!, ['on_hold']);
+    const at = LATE(0);
+    expect((await r.sweep(at, 5)).reads).toEqual([h.loadId]);
+    expect(await ftransfers.get(h.id)).toMatchObject({ state: 'pending_hold' });
+    // Marked before its read (Rule 4): not read again until the interval has passed.
+    // Also met by the 10-minute stale window (updated_at moved at `at`); the HELD_RECHECK_MS - 1 read below is the real pin.
+    expect((await r.sweep(new Date(at.getTime() + 60_000), 5)).reads).toEqual([]);
+    expect((await r.sweep(new Date(at.getTime() + HELD_RECHECK_MS - 1), 5)).reads).toEqual([]);
+    const due = new Date(at.getTime() + HELD_RECHECK_MS);
+    // The bank returned the debit, and failing the load throws once: the sweep does not mark the row, so the next cycle asks again.
+    r.vendor.script.set(h.loadId!, ['failed']);
+    const spy = vi.spyOn(r.svc, 'fail').mockRejectedValueOnce(new Error('transient'));
+    const first = await r.sweep(due, 5);
+    expect(first.reads).toEqual([h.loadId]);
+    expect(first.report.errors).toHaveLength(1);
+    expect(await askedAt(h.id)).toEqual(at);
+    const second = await r.sweep(new Date(due.getTime() + 60_000), 5);
+    spy.mockRestore();
+    expect(second.reads).toEqual([h.loadId]);
+    expect(second.report).toMatchObject({ failed: 1, errors: [] });
+    expect(await ftransfers.get(h.id)).toMatchObject({ state: 'failed' });
   });
 });
