@@ -1,4 +1,4 @@
-// TST-CRD-005 the worker hosts the card-authorization sweep (T-1459, REQ-CRD-005, REQ-LED-003): a `market` job on a 6-hour cycle, the port resolved WHEN the job
+// TST-CRD-005 the worker hosts the card-authorization sweep (T-1459, REQ-CRD-005, REQ-LED-003): a `club` job (T-1463) on a 6-hour cycle, the port resolved WHEN the job
 // runs, off with `ledger.projection` or `ledger.projection.cardAuthorizations`. The sweep body is ProjectionCardService.sweepCard (apps/api); these tests cover the hosting:
 // the flags, one row per change across runs and one account's failure not stopping the others and a US-market account swept by this worker (the binding and overlap tests are T-1462, built below).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
