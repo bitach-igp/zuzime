@@ -114,6 +114,15 @@ export default async function CustomerPage({ params }: { params: Promise<{ id: s
             </p>
           ))}
         </div>
+        <div className="card">
+          <h2>Fee authorizations</h2>
+          {v.feeAuthorizations.length === 0 ? <p className="muted">None</p> : null}
+          {v.feeAuthorizations.map((a) => (
+            <p key={a.id}>
+              {a.holder} <span className="muted">· signed as {a.signedAs} · version {a.version} · {a.fee} · granted {a.granted} ·</span> <span className={`tag ${a.status === 'Live' ? 'green' : ''}`}>{a.status}</span>
+            </p>
+          ))}
+        </div>
       </div>
       <h2>Audit trail</h2>
       <table>

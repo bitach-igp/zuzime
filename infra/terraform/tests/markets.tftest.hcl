@@ -1152,9 +1152,6 @@ run "staging_funding_crowded_passes_the_hosted_load_set" {
         "db-readonly-password"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/db-readonly-password-AbCdEf"
         "db-migrator-password"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/db-migrator-password-AbCdEf"
         "jwt-signing-key"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/jwt-signing-key-AbCdEf"
-        "stripe-api-key"                     = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/stripe-api-key-AbCdEf"
-        "stripe-webhook-secret"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/stripe-webhook-secret-AbCdEf"
-        "stripe-plan-products"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/stripe-plan-products-AbCdEf"
         "crowded-base-url"                   = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/crowded-base-url-AbCdEf"
         "crowded-api-token"                  = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/crowded-api-token-AbCdEf"
         "crowded-webhook-secrets"            = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/crowded-webhook-secrets-AbCdEf"
@@ -1331,9 +1328,6 @@ run "prod_funding_crowded_passes_the_hosted_load_set" {
         "db-readonly-password"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/db-readonly-password-AbCdEf"
         "db-migrator-password"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/db-migrator-password-AbCdEf"
         "jwt-signing-key"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/jwt-signing-key-AbCdEf"
-        "stripe-api-key"                     = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/stripe-api-key-AbCdEf"
-        "stripe-webhook-secret"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/stripe-webhook-secret-AbCdEf"
-        "stripe-plan-products"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/stripe-plan-products-AbCdEf"
         "crowded-base-url"                   = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/crowded-base-url-AbCdEf"
         "crowded-api-token"                  = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/crowded-api-token-AbCdEf"
         "crowded-webhook-secrets"            = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/crowded-webhook-secrets-AbCdEf"
@@ -1431,5 +1425,119 @@ run "prod_funding_crowded_passes_the_hosted_load_set" {
       ]
     ])) && length([for k in keys(local.jit_secrets) : k if startswith(k, "CROWDED_")]) == 0
     error_message = "T-1480: jit stays on the simulator and receives no Crowded key, plain or secret"
+  }
+}
+
+# ---- T-1522: Stripe is not offered by Terraform (owner decision F5) ----------------------------------------------------------------------
+
+run "staging_funding_stripe_refused" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    provider_funding = "stripe"
+  }
+
+  expect_failures = [var.provider_funding]
+}
+
+run "staging_no_stripe_anywhere" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    markets               = ["il", "us"]
+    provider_funding      = "crowded"
+    crowded_ach_hold_days = 3
+  }
+
+  assert {
+    condition     = length([for k in keys(module.secrets.arns) : k if startswith(k, "stripe-")]) == 0
+    error_message = "T-1522: no stripe-* container exists"
+  }
+
+  assert {
+    condition     = !contains(keys(local.adapter_secrets), "stripe")
+    error_message = "T-1522: adapter_secrets has no stripe set"
+  }
+
+  assert {
+    condition = (
+      length([for k in keys(local.provider_secrets) : k if startswith(k, "STRIPE_")]) == 0 &&
+      length([for k in keys(local.jit_secrets) : k if startswith(k, "STRIPE_")]) == 0 &&
+      alltrue(flatten([
+        for svc in [module.api, module.worker, module.jit] : [
+          for m in values(svc) : [for k in keys(m.environment) : !startswith(k, "STRIPE_")]
+        ]
+      ]))
+    )
+    error_message = "T-1522: no STRIPE_ key reaches provider_secrets, jit_secrets or any service environment"
+  }
+
+  assert {
+    condition     = contains(keys(module.secrets.arns), "crowded-api-token") && contains(keys(module.secrets.arns), "twilio-account-sid") && contains(keys(local.provider_secrets), "CROWDED_API_TOKEN")
+    error_message = "T-1522: positive control: the Crowded and Twilio containers stay and Crowded's token is mapped"
+  }
+}
+
+run "prod_funding_stripe_refused" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    provider_funding = "stripe"
+  }
+
+  expect_failures = [var.provider_funding]
+}
+
+run "prod_no_stripe_anywhere" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    markets               = ["il", "us"]
+    provider_funding      = "crowded"
+    crowded_ach_hold_days = 3
+  }
+
+  assert {
+    condition     = length([for k in keys(module.secrets.arns) : k if startswith(k, "stripe-")]) == 0
+    error_message = "T-1522: no stripe-* container exists"
+  }
+
+  assert {
+    condition     = !contains(keys(local.adapter_secrets), "stripe")
+    error_message = "T-1522: adapter_secrets has no stripe set"
+  }
+
+  assert {
+    condition = (
+      length([for k in keys(local.provider_secrets) : k if startswith(k, "STRIPE_")]) == 0 &&
+      length([for k in keys(local.jit_secrets) : k if startswith(k, "STRIPE_")]) == 0 &&
+      alltrue(flatten([
+        for svc in [module.api, module.worker, module.jit] : [
+          for m in values(svc) : [for k in keys(m.environment) : !startswith(k, "STRIPE_")]
+        ]
+      ]))
+    )
+    error_message = "T-1522: no STRIPE_ key reaches provider_secrets, jit_secrets or any service environment"
+  }
+
+  assert {
+    condition     = contains(keys(module.secrets.arns), "crowded-api-token") && contains(keys(module.secrets.arns), "twilio-account-sid") && contains(keys(local.provider_secrets), "CROWDED_API_TOKEN")
+    error_message = "T-1522: positive control: the Crowded and Twilio containers stay and Crowded's token is mapped"
   }
 }

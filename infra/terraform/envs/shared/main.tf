@@ -793,10 +793,11 @@ variable "prod_pipeline_cutover" {
 # The non-prod and staging-deploy roles may change DNS records only under staging.<root_domain>: staging's `domain` must stay there
 # (docs/setup/release.md).
 module "oidc" {
-  source              = "../../modules/oidc"
-  github_repository   = var.github_repository
-  role_name           = local.ci_role_name
-  assumable_role_arns = [local.deploy_role_arns["staging"]]
+  source                    = "../../modules/oidc"
+  github_repository         = var.github_repository
+  github_repository_subject = var.github_repository_subject
+  role_name                 = local.ci_role_name
+  assumable_role_arns       = [local.deploy_role_arns["staging"]]
   # T-1482: preview-app.yml on main runs as its own role (the standing preview API): the second preview pusher, its own state object
   # preview/app.tfstate (the non-prod role's keys are preview/pr-*), staging's zuz-deploy and the one name preview.<staging domain>.
   preview_app_role_name = local.preview_app_role_name

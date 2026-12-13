@@ -115,6 +115,9 @@ describe('the process config and Terraform agree (T-0025)', () => {
   }
 });
 
+// Owner decision F5 (T-1522): Stripe is not offered by Terraform (the app keeps its adapters, F5a). Keys are `<capability>:<adapter>`.
+const TERRAFORM_EXCLUDED: ReadonlySet<string> = new Set(['funding:stripe']);
+
 describe('marketplace and identity providers are opt-in in Terraform (T-0042)', () => {
   for (const file of ['infra/terraform/envs/staging/main.tf', 'infra/terraform/envs/prod/main.tf']) {
     it(`${file}: PROVIDER_* default to sim, and each adapter's whole credential set is a Secrets Manager container mapped for it`, () => {
@@ -123,6 +126,7 @@ describe('marketplace and identity providers are opt-in in Terraform (T-0042)', 
       // `names = [ … ]` is a list, not a block: read it directly.
       const names = new Set([...(/names\s*=\s*\[([\s\S]*?)\]/.exec(hcl.slice(hcl.indexOf('module "secrets"')))?.[1] ?? '').matchAll(/"([a-z0-9-]+)"/g)].map((m) => m[1]!));
       expect(names.size).toBeGreaterThan(10);
+      const skipped = new Set<string>();
       for (const [capability, port] of Object.entries(PROVIDER_PORTS)) {
         if (capability === 'institution-banking') continue; // rides with provider_funding = "crowded" (T-1480): see the Crowded funding describe below
         expect(env, port.env).toContain(port.env);
@@ -131,6 +135,10 @@ describe('marketplace and identity providers are opt-in in Terraform (T-0042)', 
         expect(hcl, variable).toMatch(new RegExp(`variable "${variable}" \\{[\\s\\S]*?default\\s*=\\s*"sim"`));
         const plainKeys = (port as { plain?: Record<string, readonly string[]> }).plain ?? {};
         for (const [adapter, adapterKeys] of Object.entries(port.adapters)) {
+          if (TERRAFORM_EXCLUDED.has(`${capability}:${adapter}`)) {
+            skipped.add(`${capability}:${adapter}`);
+            continue;
+          }
           const plain = new Set(plainKeys[adapter] ?? []);
           const mapped = block(hcl, 'adapter_secrets').slice(block(hcl, 'adapter_secrets').search(new RegExp(`^\\s*"?${adapter}"?\\s*=\\s*tomap`, 'm')));
           for (const k of (adapterKeys as readonly string[]).filter((key) => !plain.has(key))) {
@@ -139,6 +147,15 @@ describe('marketplace and identity providers are opt-in in Terraform (T-0042)', 
             expect(names.has(container), `${container} container`).toBe(true);
           }
         }
+      }
+      // T-1522 V2: the loop skipped exactly the excluded adapters, and each is still a config adapter that Terraform does not wire.
+      expect([...skipped].sort()).toEqual([...TERRAFORM_EXCLUDED].sort());
+      for (const key of TERRAFORM_EXCLUDED) {
+        const [capability, adapter] = key.split(':') as [string, string];
+        const adapters = (PROVIDER_PORTS as Record<string, { adapters: Record<string, readonly string[]> }>)[capability]?.adapters ?? {};
+        expect(Object.keys(adapters), `T-1522: ${key} is no longer in PROVIDER_PORTS, so TERRAFORM_EXCLUDED is stale`).toContain(adapter);
+        for (const k of adapters[adapter] ?? []) expect(names.has(k.toLowerCase().replace(/_/g, '-')), `${key}: ${k} container`).toBe(false);
+        expect(block(hcl, 'adapter_secrets'), key).not.toMatch(new RegExp(`^\\s*"?${adapter}"?\\s*=\\s*tomap`, 'm'));
       }
     });
 
@@ -222,7 +239,8 @@ describe('Terraform can choose Crowded funding and passes the set the config nee
       for (const k of [...SECRET_ENV, ...PLAIN_ENV]) expect(common, k).not.toMatch(new RegExp(`\\b${k}\\b`));
       expect(hcl).toMatch(/var\.provider_funding == "crowded" \? local\.adapter_secrets\["crowded"\] : tomap\(\{\}\)/);
       const allowed = /contains\(\[([^\]]*)\]/.exec(hcl.slice(hcl.indexOf('variable "provider_funding"')))?.[1]?.match(/"([a-z-]+)"/g)?.map((v) => v.replaceAll('"', ''));
-      expect(allowed).toEqual(['sim', 'stripe', 'crowded']);
+      expect(allowed).toEqual(['sim', 'crowded']);
+      expect(hcl).toMatch(/provider_funding must be sim or crowded/);
       expect(hcl).toMatch(/PROVIDER_MEMBER_ACCOUNT\s*=\s*"crowded"/);
       expect(hcl).toMatch(/PROVIDER_INSTITUTION_BANKING\s*=\s*"crowded"/);
       expect(hcl).toMatch(/CROWDED_PAGE_TTL_MINUTES\s*=\s*"1440"/);
@@ -230,6 +248,10 @@ describe('Terraform can choose Crowded funding and passes the set the config nee
       // The hold days have no default and a null-safe validation: `||` would evaluate floor(null) and error.
       expect(hcl).toMatch(/variable "crowded_ach_hold_days" \{[\s\S]*?type\s*=\s*number[\s\S]*?default\s*=\s*null/);
       expect(hcl).toContain('var.crowded_ach_hold_days == null ? true : (floor(var.crowded_ach_hold_days) == var.crowded_ach_hold_days && var.crowded_ach_hold_days >= 1 && var.crowded_ach_hold_days <= 10)');
+    });
+
+    it(`${file} T-1522 V1: the root has no Stripe wiring at all`, () => {
+      expect(read(file)).not.toMatch(/stripe/i);
     });
 
     it(`${file} V3: funding_plain_env reaches the api and worker and never jit`, () => {
@@ -272,6 +294,7 @@ describe('Terraform can choose Crowded funding and passes the set the config nee
   it('V3: the previews stay on the simulator, with no funding choice and no Crowded key', () => {
     const preview = read('infra/preview/main.tf');
     expect(preview).not.toMatch(/CROWDED_|PROVIDER_FUNDING|PROVIDER_MEMBER_ACCOUNT|PROVIDER_INSTITUTION_BANKING/);
+    expect(preview).not.toMatch(/stripe/i);
   });
 });
 

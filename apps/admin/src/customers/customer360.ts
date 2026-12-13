@@ -20,6 +20,7 @@ export interface Customer360 {
   openCases: CustomerRecord['cases'];
   consents: CustomerRecord['consents'];
   activeGrants: CustomerRecord['grants'];
+  feeAuthorizations: { id: string; holder: string; signedAs: string; version: number; fee: string; granted: string; status: string }[];
   audit: CustomerRecord['audit'];
 }
 
@@ -42,6 +43,23 @@ export function maskEmail(email: string | undefined): string | undefined {
 }
 
 const fmt = (m: Money) => format(m, 'en-US');
+
+const SIGNER_LABEL = { member: 'Member', institution_signatory: 'Institution signatory' } as const;
+const REVOCATION_LABEL = { member: 'member', superseded: 'superseded', account_closed: 'account closed', staff: 'staff' } as const;
+
+/** The IP and device of a grant are evidence kept in the record; the model never carries them (T-1529). */
+function feeAuthorization(a: CustomerRecord['feeAuthorizations'][number]): Customer360['feeAuthorizations'][number] {
+  const where = a.institutionName ?? 'an unnamed institution';
+  return {
+    id: a.id,
+    holder: a.holderKind === 'institution' ? `Institution ${where}` : `Member at ${where}`,
+    signedAs: SIGNER_LABEL[a.signerRole],
+    version: a.agreementVersion,
+    fee: fmt(a.fee),
+    granted: a.grantedAt.slice(0, 10),
+    status: a.revokedAt ? `Revoked ${a.revokedAt.slice(0, 10)}${a.revocationReason ? ` (${REVOCATION_LABEL[a.revocationReason]})` : ''}` : 'Live',
+  };
+}
 
 export function customer360(c: CustomerRecord, now: Date): Customer360 {
   const flags: string[] = [];
@@ -66,6 +84,7 @@ export function customer360(c: CustomerRecord, now: Date): Customer360 {
     openCases: c.cases.filter((k) => k.status === 'open' || k.status === 'investigating'),
     consents: c.consents,
     activeGrants: c.grants.filter((g) => !g.revokedAt),
+    feeAuthorizations: c.feeAuthorizations.map(feeAuthorization),
     audit: [...c.audit].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 50),
   };
 }
