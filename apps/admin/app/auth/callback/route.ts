@@ -4,10 +4,12 @@ import { createRemoteJWKSet } from 'jose';
 import { NextResponse, type NextRequest } from 'next/server';
 import { discover, exchangeCode, NONCE_COOKIE, RETURN_TO_COOKIE, STATE_COOKIE } from '../../../src/auth/oidc.ts';
 import { SESSION_COOKIE, verifySession } from '../../../src/auth/session.ts';
-import { getConfig } from '../../../src/config.ts';
+import { SIGN_IN_UNAVAILABLE_PROBLEM } from '../../../src/auth/guard.ts';
+import { getConfig, oidcConfigured } from '../../../src/config.ts';
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
   const cfg = getConfig();
+  if (!oidcConfigured(cfg)) return NextResponse.json(SIGN_IN_UNAVAILABLE_PROBLEM, { status: 404, headers: { 'content-type': 'application/problem+json', 'cache-control': 'no-store' } });
   const q = request.nextUrl.searchParams;
   const state = request.cookies.get(STATE_COOKIE)?.value;
   const nonce = request.cookies.get(NONCE_COOKIE)?.value;

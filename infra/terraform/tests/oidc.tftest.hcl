@@ -2287,9 +2287,6 @@ run "staging_zuz_plan_denies_every_data_read" {
     image_tag               = "abc1234"
     image_digests           = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
     locked_backup_vault_arn = "arn:aws:backup:eu-central-1:111111111111:backup-vault:zuz-locked"
-    admin_oidc_issuer       = "https://identitycenter.example/oidc"
-    admin_oidc_client_id    = "zuz-admin"
-    admin_oidc_jwks_url     = "https://identitycenter.example/oidc/keys"
     pager_endpoint          = "https://events.pager.example/integration/test/enqueue"
     region                  = "il-central-1"
   }
@@ -2416,9 +2413,6 @@ run "staging_certificate_for_the_environment_check" {
     image_tag               = "abc1234"
     image_digests           = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
     locked_backup_vault_arn = "arn:aws:backup:eu-central-1:111111111111:backup-vault:zuz-locked"
-    admin_oidc_issuer       = "https://identitycenter.example/oidc"
-    admin_oidc_client_id    = "zuz-admin"
-    admin_oidc_jwks_url     = "https://identitycenter.example/oidc/keys"
     pager_endpoint          = "https://events.pager.example/integration/test/enqueue"
     region                  = "il-central-1"
   }
@@ -2444,9 +2438,6 @@ run "staging_container_environment_holds_no_sensitive_value" {
     image_tag               = "abc1234"
     image_digests           = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
     locked_backup_vault_arn = "arn:aws:backup:eu-central-1:111111111111:backup-vault:zuz-locked"
-    admin_oidc_issuer       = "https://identitycenter.example/oidc"
-    admin_oidc_client_id    = "zuz-admin"
-    admin_oidc_jwks_url     = "https://identitycenter.example/oidc/keys"
     pager_endpoint          = "https://events.pager.example/integration/test/enqueue"
     region                  = "il-central-1"
     markets                 = ["il", "us"]

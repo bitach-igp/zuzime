@@ -30,7 +30,7 @@ function bodyAfter(hcl: string, head: RegExp): string {
 const entries = (body: string): Map<string, string> => new Map([...body.matchAll(/^\s*([A-Z][A-Z0-9_]*)\s*=\s*(.+)$/gm)].map((m) => [m[1]!, m[2]!.trim()]));
 
 /** Read as secrets: they must arrive through ECS secrets, never as plain environment. */
-const SECRET_KEYS = ['ADMIN_API_SIGNING_KEY', 'ADMIN_OIDC_CLIENT_SECRET'];
+const SECRET_KEYS = ['ADMIN_API_SIGNING_KEY'];
 
 describe('the console config and Terraform agree (T-0914)', () => {
   for (const file of ['infra/terraform/envs/staging/main.tf', 'infra/terraform/envs/prod/main.tf']) {
@@ -47,11 +47,20 @@ describe('the console config and Terraform agree (T-0914)', () => {
         expect([...required, ...API_MODE_KEYS].filter((k) => !passed.has(k))).toEqual([]);
       });
 
-      it('passes the signing key and the OIDC client secret as ECS secrets only', () => {
+      it('passes the signing key as an ECS secret only', () => {
         for (const k of SECRET_KEYS) {
           expect([...secrets.keys()]).toContain(k);
           expect([...env.keys()]).not.toContain(k);
         }
+      });
+
+      // T-1507 (ADR-020): no external identity provider for the apply. The console's OIDC keys are all-or-none, so Terraform passes none.
+      it('passes no ADMIN_OIDC_* key and no OIDC secret, and the root declares no admin_oidc variable or container', () => {
+        expect([...env.keys(), ...secrets.keys()].filter((k) => k.startsWith('ADMIN_OIDC_'))).toEqual([]);
+        expect(hcl).not.toMatch(/admin-oidc|admin_oidc/);
+        const variables = fs.readFileSync(path.join(ROOT, path.dirname(file), 'variables.tf'), 'utf8');
+        expect(variables).not.toMatch(/admin_oidc/);
+        expect(SECRET_KEYS).toEqual(['ADMIN_API_SIGNING_KEY']);
       });
 
       it('runs on the API, reaches each market under /v1, and gates on the VPN subnets', () => {

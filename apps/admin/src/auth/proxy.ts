@@ -1,7 +1,7 @@
 // The request-level gate (T-0116, REQ-AUTH-009), pure over a small request shape so it is tested
 // without Next. `proxy.ts` at the app root adapts NextRequest to this and NextResponse from it.
-import { decideAdminAccess, SSO_EXEMPT_PATHS, type SignInReason } from './guard.ts';
-import { verifySession, type SessionVerdict, type SessionVerifier } from './session.ts';
+import { decideAdminAccess, SSO_EXEMPT_PATHS, type GateVerdict, type SignInReason } from './guard.ts';
+import { verifySession, type SessionVerifier } from './session.ts';
 import { clientIpFrom, type Cidr } from './vpn.ts';
 
 export interface ProxyRequest {
@@ -13,7 +13,8 @@ export interface ProxyRequest {
 
 export interface ProxyEnv {
   readonly cidrs: readonly Cidr[];
-  readonly verifier: SessionVerifier;
+  /** Undefined when no identity provider is configured (T-1507): every sign-in is closed. */
+  readonly verifier: SessionVerifier | undefined;
   readonly now?: Date;
 }
 
@@ -28,8 +29,10 @@ export const ADMIN_SUBJECT_HEADER = 'x-zuz-admin-subject';
 export const ADMIN_ROLES_HEADER = 'x-zuz-admin-roles';
 
 export async function adminProxy(req: ProxyRequest, env: ProxyEnv): Promise<ProxyResult> {
-  const verify = (token: string): Promise<SessionVerdict> => verifySession(token, env.now ? { ...env.verifier, now: env.now } : env.verifier);
-  const decision = await decideAdminAccess({ path: req.path, clientIp: clientIpFrom(req.headers), sessionToken: req.sessionCookie, cidrs: env.cidrs, verify });
+  const { verifier } = env;
+  const verify = (token: string): Promise<GateVerdict> =>
+    verifier ? verifySession(token, env.now ? { ...verifier, now: env.now } : verifier) : Promise.resolve({ ok: false, reason: 'sign_in_unavailable' });
+  const decision = await decideAdminAccess({ signInClosed: verifier === undefined, path: req.path, clientIp: clientIpFrom(req.headers), sessionToken: req.sessionCookie, cidrs: env.cidrs, verify });
   switch (decision.kind) {
     case 'forbidden_ip':
       // Same body for every non-VPN caller: no hint about what exists behind the proxy.
