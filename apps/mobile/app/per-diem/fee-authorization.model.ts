@@ -71,7 +71,14 @@ const isDefinite = (e: unknown) => {
   const status = (e as { status?: unknown } | null)?.status;
   return typeof status === 'number' && status >= 400 && status < 500;
 };
-const failure = (e: unknown): CopyKey => (isDown(e) ? 'common.error.unavailable' : 'feeAuth.error');
+/** A failed READ: nothing was written, so the plain wording is true. */
+const readFailure = (e: unknown): CopyKey => (isDown(e) ? 'common.error.unavailable' : 'feeAuth.error');
+const isCeremonyRefused = (e: unknown) => errorIs(e, { code: 'PASSKEY_CANCELLED' }) || errorIs(e, { code: 'NO_PASSKEY' });
+/**
+ * A failed WRITE. Only a 4xx refusal, or a passkey that was never taken (nothing was sent), is known to have changed nothing; a 5xx, a
+ * timeout or a lost connection may have landed, so it says only that the result could not be confirmed.
+ */
+const writeFailure = (e: unknown): CopyKey => (isDefinite(e) || isCeremonyRefused(e) ? 'feeAuth.error' : 'feeAuth.unconfirmed');
 
 export function createFeeAuthorizationModel(deps: FeeAuthorizationDeps): FeeAuthorizationModel {
   const store = createStore<FeeAuthorizationState>({ mode: 'loading', shown: deps.locale, agreed: false, busy: false, placeholder: false, canAuthorize: false, confirmingRevoke: false, changed: false });
@@ -105,7 +112,7 @@ export function createFeeAuthorizationModel(deps: FeeAuthorizationDeps): FeeAuth
       if (mine !== seq) return false;
       if (isOff(e)) store.patch({ mode: 'off', agreement: undefined, live: undefined, agreed: false, canAuthorize: false, confirmingRevoke: false, error: undefined });
       else if (errorIs(e, { code: 'NOT_FOUND' })) store.patch({ mode: 'missing', agreement: undefined, live: undefined, agreed: false, canAuthorize: false, confirmingRevoke: false, error: undefined });
-      else if (!quiet) store.patch({ mode: 'error', agreement: undefined, live: undefined, agreed: false, canAuthorize: false, confirmingRevoke: false, error: failure(e) });
+      else if (!quiet) store.patch({ mode: 'error', agreement: undefined, live: undefined, agreed: false, canAuthorize: false, confirmingRevoke: false, error: readFailure(e) });
       return false;
     }
   };
@@ -137,7 +144,13 @@ export function createFeeAuthorizationModel(deps: FeeAuthorizationDeps): FeeAuth
         await read(true);
         return store.patch({ agreed: false, changed: true });
       }
-      store.patch({ busy: false, error: failure(e) });
+      const error = writeFailure(e);
+      store.patch({ busy: false, error });
+      // It may have landed: read again, quietly. A grant now live is done (its key is spent and no failure is shown); otherwise the same key stays.
+      if (error === 'feeAuth.unconfirmed' && (await read(true))) {
+        if (store.get().live) grantKey = undefined;
+        store.patch({ error: store.get().live ? undefined : error });
+      }
     }
   };
 
@@ -153,9 +166,17 @@ export function createFeeAuthorizationModel(deps: FeeAuthorizationDeps): FeeAuth
       if (!(await read(true))) store.patch({ live: undefined, canAuthorize: derive({ mode: store.get().mode, live: undefined, placeholder: store.get().placeholder }) });
     } catch (e) {
       if (isDefinite(e)) revokeKey = undefined;
-      store.patch({ busy: false, confirmingRevoke: false, error: failure(e) });
-      // Nothing live to withdraw any more (NOT_FOUND): show what the server says now.
-      if (errorIs(e, { code: 'NOT_FOUND' })) await read(true);
+      const error = writeFailure(e);
+      store.patch({ busy: false, confirmingRevoke: false, error });
+      // Nothing live to withdraw any more (NOT_FOUND), or an unconfirmed answer that may have landed: show what the server says now.
+      if (errorIs(e, { code: 'NOT_FOUND' }) || error === 'feeAuth.unconfirmed') {
+        if (await read(true)) {
+          const gone = !store.get().live;
+          if (gone) revokeKey = undefined;
+          // A read clears the message; it stays while the authorization is still live (the answer is still unconfirmed), and goes once it is gone.
+          store.patch({ error: gone || error === 'feeAuth.error' ? undefined : error });
+        }
+      }
     }
   };
 

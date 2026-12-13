@@ -101,7 +101,7 @@ describe('T-1528 fee authorization model', () => {
     expect(s.live).toBeUndefined();
     expect(s.agreed).toBe(true);
     expect(s.busy).toBe(false);
-    expect(s.error).toBe('common.error.unavailable');
+    expect(s.error).toBe('feeAuth.unconfirmed');
     await model.authorize();
     expect(grants).toHaveLength(2);
     expect(grants[1]?.key).toBe(grants[0]?.key);
@@ -154,7 +154,62 @@ describe('T-1528 fee authorization model', () => {
     await model.confirmRevoke();
     const s = model.store.get();
     expect(s.live).toBeDefined();
-    expect(s.error).toBe('common.error.unavailable');
+    expect(s.error).toBe('feeAuth.unconfirmed');
+  });
+
+  it('R1 the grant lands but the reply is lost: neutral message, a quiet re-read shows it live, and the spent key is not reused', async () => {
+    let landed = false;
+    const { model, grants, calls } = setup({
+      state: () => ({ agreement: agreement(), live: landed ? live() : null }),
+      grant: () => ((landed = true), Promise.reject(new TypeError('network lost'))),
+    });
+    await model.load();
+    model.setAgreed(true);
+    await model.authorize();
+    const s = model.store.get();
+    expect(calls).toEqual(['get', 'grant', 'get']);
+    expect(s.live?.agreementVersion).toBe(3);
+    expect(s.error).toBeUndefined();
+    expect(s.canAuthorize).toBe(false);
+    expect(grants).toHaveLength(1);
+  });
+
+  it('R1b the reply is lost and nothing landed: neutral message (never "nothing was changed"), the retry reuses the same key', async () => {
+    const { model, grants } = setup({ grant: (n) => (n === 1 ? Promise.reject(new TypeError('timeout')) : Promise.resolve(live())) });
+    await model.load();
+    model.setAgreed(true);
+    await model.authorize();
+    expect(model.store.get().error).toBe('feeAuth.unconfirmed');
+    expect(model.store.get().live).toBeUndefined();
+    await model.authorize();
+    expect(grants.map((g) => g.key)).toEqual(['key-00000001', 'key-00000001']);
+  });
+
+  it('R1c a 4xx refusal says nothing was changed; a cancelled passkey sent nothing', async () => {
+    const a = setup({ grant: () => Promise.reject(refusal('IDEMPOTENCY_CONFLICT', 409)) });
+    await a.model.load();
+    a.model.setAgreed(true);
+    await a.model.authorize();
+    expect(a.model.store.get().error).toBe('feeAuth.error');
+    const b = setup({ grant: () => Promise.reject(Object.assign(new Error('x'), { code: 'PASSKEY_CANCELLED' })) });
+    await b.model.load();
+    b.model.setAgreed(true);
+    await b.model.authorize();
+    expect(b.model.store.get().error).toBe('feeAuth.error');
+  });
+
+  it('R1d a revoke whose reply is lost: neutral message, re-read shows it gone, nothing left to withdraw', async () => {
+    let gone = false;
+    const { model, calls } = setup({
+      state: () => ({ agreement: agreement(), live: gone ? null : live() }),
+      revoke: () => ((gone = true), Promise.reject(new TypeError('network lost'))),
+    });
+    await model.load();
+    model.revoke();
+    await model.confirmRevoke();
+    expect(calls).toEqual(['get', 'revoke', 'get']);
+    expect(model.store.get().live).toBeUndefined();
+    expect(model.store.get().error).toBeUndefined();
   });
 
   it('M7 fee 0n is a no-fee line; a placeholder shows the draft notice, and in prod hides authorize', async () => {

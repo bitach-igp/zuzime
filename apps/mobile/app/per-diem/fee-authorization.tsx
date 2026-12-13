@@ -1,7 +1,9 @@
 // Monthly fee authorization screen (T-1528, ADR-019 decision 5, owner decision F8), route /per-diem/fee-authorization?id=<enrolmentId>.
 // Laid out like the T-0062 consent from existing components and tokens only: the full agreement as plain text (never markup or links),
 // the other language one tap away, an "I have read and agree" toggle that starts off, then Authorize (the passkey step-up is taken by the
-// SDK). While live: when it was authorized and Withdraw, which asks first and is offered whatever the flag says. Records a consent; moves no money.
+// SDK). While the screen shows a live authorization: when it was authorized and Withdraw, which asks first. (The server's revoke ignores the
+// flag, but with billing.monthlyFee off the read answers FEATURE_OFF and this screen shows the off state: the app has no flag-independent read
+// yet, a follow-up.) Records a consent; moves no money.
 import { useEffect, useMemo } from 'react';
 import { uuidv7 } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
