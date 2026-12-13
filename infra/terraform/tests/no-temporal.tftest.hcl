@@ -171,7 +171,7 @@ run "staging_plans_without_the_workflow_engine_variables" {
   }
 
   assert {
-    condition     = contains(keys(module.secrets.arns), "db-app-password") && contains(keys(module.secrets.arns), "stripe-api-key") && length(keys(module.secrets.arns)) > 10
+    condition     = contains(keys(module.secrets.arns), "db-app-password") && contains(keys(module.secrets.arns), "twilio-account-sid") && length(keys(module.secrets.arns)) > 10
     error_message = "positive control: module.secrets.arns still carries the real secrets, so the check above is not reading an empty map"
   }
 
@@ -253,7 +253,7 @@ run "prod_plans_without_the_workflow_engine_variables" {
   }
 
   assert {
-    condition     = contains(keys(module.secrets.arns), "db-app-password") && contains(keys(module.secrets.arns), "stripe-api-key") && length(keys(module.secrets.arns)) > 10
+    condition     = contains(keys(module.secrets.arns), "db-app-password") && contains(keys(module.secrets.arns), "twilio-account-sid") && length(keys(module.secrets.arns)) > 10
     error_message = "positive control: module.secrets.arns still carries the real secrets, so the check above is not reading an empty map"
   }
 

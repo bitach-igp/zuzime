@@ -27,8 +27,9 @@ permissions:
 # only events that join the group. Every other event (a push to a PR without the label, another label) runs nothing and gets a group
 # of its own (the run id), so it can neither replace nor queue behind a deploy or teardown. The condition before `&&` is exactly the
 # union of the deploy and destroy `if:` event conditions below; tools/release/preview-workflow.test.mjs checks it event by event.
+# T-1531: that includes the `merged != true` guard of the deploy `if:`, so labelling a merged PR (which deploys nothing) cannot replace a pending teardown.
 concurrency:
-  group: ${{ ((github.event.action == 'closed' || (github.event.action == 'unlabeled' && github.event.label.name == 'preview')) || (github.event.action != 'closed' && github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'preview') && contains(github.event.pull_request.labels.*.name, 'preview'))) && format('preview-{0}', github.event.pull_request.number) || format('preview-{0}-ignore-{1}', github.event.pull_request.number, github.run_id) }}
+  group: ${{ ((github.event.action == 'closed' || (github.event.action == 'unlabeled' && github.event.label.name == 'preview')) || (github.event.action != 'closed' && github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'preview') && contains(github.event.pull_request.labels.*.name, 'preview') && github.event.pull_request.merged != true)) && format('preview-{0}', github.event.pull_request.number) || format('preview-{0}-ignore-{1}', github.event.pull_request.number, github.run_id) }}
   cancel-in-progress: false
 
 env:
@@ -47,7 +48,9 @@ jobs:
     # Fork PRs cannot mint an OIDC token for this repository's role, and until infra/terraform/envs/shared
     # is applied and its outputs are stored as repository variables there is nothing to deploy to.
     # T-1384: and only with the `preview` label; a labeled event counts only for that label (another label would rebuild for nothing).
-    if: github.event.action != 'closed' && github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'preview') && contains(github.event.pull_request.labels.*.name, 'preview') && github.event.pull_request.head.repo.full_name == github.repository && vars.AWS_CI_ROLE_ARN != ''
+    # T-1531: and never for a merged pull request. Its OIDC subject carries ref refs/heads/main (the base branch) and is trusted for the
+    # teardown alone (modules/oidc); a `labeled` event still fires after a merge, and would otherwise deploy from main's file and orphan a preview.
+    if: github.event.action != 'closed' && github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'preview') && contains(github.event.pull_request.labels.*.name, 'preview') && github.event.pull_request.merged != true && github.event.pull_request.head.repo.full_name == github.repository && vars.AWS_CI_ROLE_ARN != ''
     runs-on: ubuntu-latest
     outputs:
       url: ${{ steps.url.outputs.url }}

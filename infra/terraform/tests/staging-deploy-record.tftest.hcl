@@ -451,9 +451,10 @@ run "shared_member_accounts" {
   }
 
   variables {
-    github_repository    = "acme/club"
-    dmarc_report_address = "dmarc@zuz.test"
-    root_domain          = "zuz.test"
+    github_repository         = "acme/club"
+    github_repository_subject = "acme@7/club@9"
+    dmarc_report_address      = "dmarc@zuz.test"
+    root_domain               = "zuz.test"
     member_accounts = {
       staging = { name = "club-staging", email = "aws+club-staging@zuz.test" }
     }
@@ -473,11 +474,12 @@ run "the_scp_protects_staging_deploy_record" {
   }
 
   variables {
-    staging_deploy_cutover = true
-    region                 = "us-east-1" # club-shared's, which T-1306 requires in allowed_regions (the file's is staging's)
-    github_repository      = "acme/club"
-    dmarc_report_address   = "dmarc@zuz.test"
-    root_domain            = "zuz.test"
+    staging_deploy_cutover    = true
+    region                    = "us-east-1" # club-shared's, which T-1306 requires in allowed_regions (the file's is staging's)
+    github_repository         = "acme/club"
+    github_repository_subject = "acme@7/club@9"
+    dmarc_report_address      = "dmarc@zuz.test"
+    root_domain               = "zuz.test"
     member_accounts = {
       staging = { name = "club-staging", email = "aws+club-staging@zuz.test" }
     }
@@ -587,9 +589,10 @@ run "the_scp_refuses_no_record_write_before_the_cutover" {
   }
 
   variables {
-    github_repository    = "acme/club"
-    dmarc_report_address = "dmarc@zuz.test"
-    root_domain          = "zuz.test"
+    github_repository         = "acme/club"
+    github_repository_subject = "acme@7/club@9"
+    dmarc_report_address      = "dmarc@zuz.test"
+    root_domain               = "zuz.test"
     member_accounts = {
       staging = { name = "club-staging", email = "aws+club-staging@zuz.test" }
     }
