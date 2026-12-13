@@ -535,7 +535,7 @@ describe('the phone signs with the platform passkeys bound to the build (T-1252,
   const stagingOptions = { challenge: 'c1', rpId: 'staging.zuzime.com', userVerification: 'required', allowCredentials: [] };
 
   it('with native bindings and any build but development, the native authenticator runs, bound to that build\'s relying party', async () => {
-    for (const [appEnv, rpId] of [['staging', 'staging.zuzime.com'], ['preview', 'staging.zuzime.com'], ['prod', 'zuzime.com']] as const) {
+    for (const [appEnv, rpId] of [['staging', 'staging.zuzime.com'], ['preview', 'app.zuzime.com'], ['prod', 'zuzime.com']] as const) {
       const { createRootDeps } = await layoutFor(appEnv);
       const { passkey, calls, credential } = fakePasskey();
       const get = vi.fn();
