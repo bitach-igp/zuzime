@@ -4,15 +4,17 @@
 // T-1466 (B0 to B3): the sweep reads each account through its OWN market's member-card binding, whichever market's worker runs it.
 // T-1464 (S10 to S15): a slice that keeps failing is recorded per run (insert-only ops.projection_slice_failure) and, at the 4th failed run in a row, opens one staff case; a run that is
 // an outage (at least 10 slices read and at least half failed) writes nothing at all.
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+// T-1468 (E1 to E6): a card whose sweep THROWS (a real card cannot be made to, so every test stubs `sweepCard`) is recorded per run (insert-only ops.projection_card_error) and, at the 4th error in a
+// row, opens one staff case; FEATURE_OFF is left out of every count; a run where at least 10 cards were attempted and half threw is systemic and writes no card-error rows.
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRegistry } from '@zuz/api/registry';
 import { PERDIEM_CARD_REF } from '@zuz/api/cards/per-diem-card';
 import { StaticFlags } from '@zuz/api/billing/capabilities';
 import { ensureAccount } from '@zuz/api/ledger/projection';
-import { PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE, PROJECTION_CARD_FLAG } from '@zuz/api/ledger/projection-cards';
+import { PROJECTION_AUTHORIZATION_FAILING_CASE, PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE, PROJECTION_CARD_FLAG, ProjectionCardService } from '@zuz/api/ledger/projection-cards';
 import { linkRef } from '@zuz/api/ops/external-ref';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
-import { Secret, money, uuidv7 } from '@zuz/domain';
+import { DomainError, Secret, money, uuidv7 } from '@zuz/domain';
 import { MemberCardError, MemberCardSimulator, type MemberCardAuthorization, type MemberCardPort } from '@zuz/ports';
 import { ProjectionCardSweepJob } from './projection-card-sweep.ts';
 
@@ -352,5 +354,166 @@ describe('T-1466: each account is read through its home market member-card bindi
     expect(il.reads).toEqual([]);
     expect(await rows(ilAccount.accountId)).toBe(0);
     expect(await rows(usAccount.accountId)).toBe(1);
+  });
+});
+
+describe('T-1468: a card whose sweep keeps throwing becomes one staff case', () => {
+  /** Per account, what the stubbed `sweepCard` throws on the next run (absent: the real sweep). */
+  const plan = new Map<string, unknown>();
+  beforeEach(() => {
+    plan.clear();
+    const real = ProjectionCardService.prototype.sweepCard;
+    vi.spyOn(ProjectionCardService.prototype, 'sweepCard').mockImplementation(async function (this: ProjectionCardService, i) {
+      if (plan.has(i.accountId)) throw plan.get(i.accountId);
+      return real.call(this, i);
+    });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const dbErr = () => new Error('connection to 10.1.2.3 lost');
+  const featureOff = () => new DomainError('FEATURE_OFF', 'ledger.projection.cardAuthorizations is off');
+  const errs = async (accountId: string) =>
+    (await db.query<{ ok: boolean; error_class: string | null }>('select ok, error_class from ops.projection_card_error where account_id = $1 order by run_at, id', [accountId])).rows.map((r) => (r.ok ? 'ok' : `fail:${r.error_class}`));
+  const failing = async (accountId: string) =>
+    (await db.query<{ id: string; status: string; dedupe_key: string; payload: Record<string, unknown> }>(`select id, status, dedupe_key, payload from ops.case where kind = $1 and payload->>'accountId' = $2 order by opened_at, id`, [PROJECTION_AUTHORIZATION_FAILING_CASE, accountId])).rows;
+  const total = async (m: Awaited<ReturnType<typeof market>>) => (await Promise.all(m.accounts.map((a) => errs(a.accountId)))).flat().length;
+
+  it('E1 three runs of a database error open no case; the 4th opens one, with errorClass Error and ids only', async () => {
+    const m = await market();
+    const id = m.accounts[0]!.accountId;
+    plan.set(id, dbErr());
+    expect(await m.job.run()).toMatchObject({ accounts: 1, errors: 1, errorClasses: ['Error'] });
+    m.ctl.now = new Date(m.ctl.now.getTime() + 6 * 60 * 60_000);
+    await m.runs(2);
+    expect(await errs(id)).toEqual(['fail:Error', 'fail:Error', 'fail:Error']);
+    expect(await failing(id)).toEqual([]);
+    await m.runs(1);
+    const [c, ...more] = await failing(id);
+    expect(more).toEqual([]);
+    expect(c!.payload).toEqual({ accountId: id, runs: 4, errorClass: 'Error' });
+    expect(c!.dedupe_key).toBe(`projection-authorization-failing:${id}:${NOW.toISOString()}`);
+  });
+
+  it('E2 the streak continuing after the case is resolved opens no second case', async () => {
+    const m = await market();
+    const id = m.accounts[0]!.accountId;
+    plan.set(id, dbErr());
+    await m.runs(4);
+    const [first] = await failing(id);
+    await db.query(`update ops.case set status = 'resolved' where id = $1`, [first!.id]);
+    await m.runs(3);
+    expect((await failing(id)).map((c) => [c.id, c.status])).toEqual([[first!.id, 'resolved']]);
+    expect(await errs(id)).toHaveLength(7);
+  });
+
+  it('E3 a run where the card succeeds writes ok and ends the streak; four more failures open a new case', async () => {
+    const m = await market();
+    const id = m.accounts[0]!.accountId;
+    plan.set(id, dbErr());
+    await m.runs(4);
+    expect(await failing(id)).toHaveLength(1);
+    plan.delete(id);
+    await m.runs(2);
+    expect((await errs(id)).slice(4)).toEqual(['ok']);
+    plan.set(id, dbErr());
+    await m.runs(3);
+    expect(await failing(id)).toHaveLength(1);
+    await m.runs(1);
+    const all = await failing(id);
+    expect(all).toHaveLength(2);
+    expect(all[1]!.dedupe_key).not.toBe(all[0]!.dedupe_key);
+    expect(all[1]!.payload).toMatchObject({ runs: 4 });
+  });
+
+  it('E4 a systemic run (10 cards, 5 or more throwing) writes no rows and leaves streaks unchanged', async () => {
+    const m = await market({ accounts: 10 });
+    const id = m.accounts[0]!.accountId;
+    plan.set(id, dbErr());
+    await m.runs(3);
+    expect(await errs(id)).toHaveLength(3);
+    for (const a of m.accounts.slice(0, 5)) plan.set(a.accountId, dbErr());
+    const before = await total(m);
+    await m.runs(2);
+    expect(await total(m)).toBe(before);
+    expect(await failing(id)).toEqual([]);
+    // The systemic runs neither counted nor reset: the next lone failure is the streak's 4th.
+    plan.clear();
+    plan.set(id, dbErr());
+    await m.runs(1);
+    expect((await failing(id))[0]!.payload).toMatchObject({ runs: 4 });
+  });
+
+  it('E4b the systemic boundary: 9 cards all throwing is not systemic; 10 with exactly 5 throwing is; thrown plus finished is the denominator', async () => {
+    const nine = await market({ accounts: 9 });
+    for (const a of nine.accounts) plan.set(a.accountId, dbErr());
+    await nine.runs(1);
+    expect(await total(nine)).toBe(9);
+    plan.clear();
+    const ten = await market({ accounts: 10 });
+    for (const a of ten.accounts.slice(0, 5)) plan.set(a.accountId, dbErr());
+    await ten.runs(1);
+    expect(await total(ten)).toBe(0);
+    plan.clear();
+    // 4 of 10 throwing: 4 < 5, not systemic.
+    const four = await market({ accounts: 10 });
+    for (const a of four.accounts.slice(0, 4)) plan.set(a.accountId, dbErr());
+    await four.runs(1);
+    expect(await total(four)).toBe(4);
+    plan.clear();
+    // 5 FEATURE_OFF and 5 throwing: the FEATURE_OFF ones are in neither count, so 5 are attempted, fewer than 10: not systemic.
+    const mixed = await market({ accounts: 10 });
+    mixed.accounts.slice(0, 5).forEach((a) => plan.set(a.accountId, featureOff()));
+    mixed.accounts.slice(5).forEach((a) => plan.set(a.accountId, dbErr()));
+    await mixed.runs(1);
+    expect(await total(mixed)).toBe(5);
+  });
+
+  it('E5 a card that throws FEATURE_OFF writes no row and does not break a streak', async () => {
+    const m = await market();
+    const id = m.accounts[0]!.accountId;
+    plan.set(id, dbErr());
+    await m.runs(3);
+    plan.set(id, featureOff());
+    await m.runs(1);
+    expect(await errs(id)).toEqual(['fail:Error', 'fail:Error', 'fail:Error']);
+    plan.set(id, dbErr());
+    await m.runs(1);
+    expect((await failing(id))[0]!.payload).toMatchObject({ runs: 4, errorClass: 'Error' });
+  });
+
+  it('E5b a streak of mixed classes (Error, Error, NOT_FOUND, Error) opens the case at run 4 with the latest class', async () => {
+    const m = await market();
+    const id = m.accounts[0]!.accountId;
+    for (const e of [dbErr(), dbErr(), new DomainError('NOT_FOUND', 'no such thing'), dbErr()]) {
+      plan.set(id, e);
+      await m.runs(1);
+    }
+    expect(await errs(id)).toEqual(['fail:Error', 'fail:Error', 'fail:NOT_FOUND', 'fail:Error']);
+    expect((await failing(id)).map((c) => c.payload)).toEqual([{ accountId: id, runs: 4, errorClass: 'Error' }]);
+  });
+
+  it('E5c the latest class of a streak that ends in a DomainError is that code', async () => {
+    const m = await market();
+    const id = m.accounts[0]!.accountId;
+    for (const e of [dbErr(), dbErr(), dbErr(), new DomainError('NOT_FOUND', 'no such thing')]) {
+      plan.set(id, e);
+      await m.runs(1);
+    }
+    expect((await failing(id))[0]!.payload).toMatchObject({ errorClass: 'NOT_FOUND' });
+  });
+
+  it('E6 the payload and the rows hold no message text and no card ref, whatever is thrown', async () => {
+    class PgError extends Error {}
+    const m = await market({ accounts: 3 });
+    const [a, b, c] = m.accounts;
+    plan.set(a!.accountId, new PgError(`relation of card ${a!.cardRef} is corrupt`));
+    plan.set(b!.accountId, new DomainError('NOT_FOUND', `card ${b!.cardRef} not found`));
+    plan.set(c!.accountId, `a thrown string about ${c!.cardRef}`);
+    await m.runs(4);
+    for (const [x, cls] of [[a!, 'Error'], [b!, 'NOT_FOUND'], [c!, 'unknown']] as const) {
+      const [k] = await failing(x.accountId);
+      expect(k!.payload).toEqual({ accountId: x.accountId, runs: 4, errorClass: cls });
+      expect(JSON.stringify([k, await errs(x.accountId)])).not.toMatch(new RegExp(`${x.cardRef}|corrupt|not found|thrown string`));
+    }
   });
 });
