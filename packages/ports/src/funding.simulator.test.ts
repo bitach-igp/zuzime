@@ -90,6 +90,16 @@ fundingContract('simulator with credit', () => new FundingSimulator(fixedClock()
   },
 });
 
+describe('FundingError unreadable flag (T-1471, TST-WAL-003)', () => {
+  it('Q1: false by default, true when asked, the code unchanged', () => {
+    expect(new FundingError('PROVIDER_UNAVAILABLE', 'x').unreadable).toBe(false);
+    const e = new FundingError('PROVIDER_UNAVAILABLE', 'x', { unreadable: true });
+    expect(e.unreadable).toBe(true);
+    expect(e.code).toBe('PROVIDER_UNAVAILABLE');
+    expect(new FundingError('PROVIDER_UNAVAILABLE', 'x', {}).unreadable).toBe(false);
+  });
+});
+
 describe('FundingSimulator credit capability (T-0704)', () => {
   it('only a simulator built with { credit: true } has creditWallet', () => {
     expect(isFundingCreditPort(new FundingSimulator())).toBe(false);
