@@ -285,8 +285,13 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     return { listSettled: (input) => port.listSettled!(input) };
   };
   const partnerRecon = async (now: Date): Promise<unknown> => {
-    const provider = providerOf('funding');
     const today = israelClock(now).day;
+    // Stands down, recorded, where `funding` is bound to crowded (T-1483): the hosted-load recon reads every Crowded load there, and
+    // `us-banking-recon` reads the vendor's payments back to the ledger (a Crowded statement listing would re-read the same payments under a
+    // second key space). That vendor-to-ledger side runs only with `institutions.usBanking` on (T-1453 gate 9). The test is the binding, not
+    // the missing method, so a non-Crowded port with no listing still throws below. Read on every run, never at build.
+    if (crowdedFundingMarkets(registry).includes(market)) return { runDate: today, skipped: 'crowded_hosted_recon' };
+    const provider = providerOf('funding');
     const yesterday = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
     const report = await new ReconJob(db, new FundingStatementSource({ provider, port: fundingStatement() }), clock).run(provider, today, yesterday);
     // Counts only: the breaks themselves are the cases (and their amounts), not the log line.
