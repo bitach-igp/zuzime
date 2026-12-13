@@ -18,7 +18,7 @@ output "dashboard_names" {
 output "alarm_descriptions" {
   value = concat(
     [aws_cloudwatch_metric_alarm.jit_latency.alarm_description, aws_cloudwatch_metric_alarm.jit_errors.alarm_description],
-    [aws_cloudwatch_metric_alarm.temporal_backlog.alarm_description, aws_cloudwatch_metric_alarm.recon_break_amount.alarm_description],
+    [aws_cloudwatch_metric_alarm.recon_break_amount.alarm_description],
     [aws_cloudwatch_metric_alarm.recon_break_age.alarm_description, aws_cloudwatch_metric_alarm.us_banking_errors.alarm_description],
     [aws_cloudwatch_metric_alarm.rds_cpu.alarm_description, aws_cloudwatch_metric_alarm.rds_free_storage.alarm_description],
     [aws_cloudwatch_metric_alarm.rds_connections.alarm_description, aws_cloudwatch_event_rule.backup_failed.description],

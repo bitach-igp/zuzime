@@ -31,31 +31,26 @@ locals {
   database_url = "postgres://club_app@${local.cfg.rds_address}:${local.cfg.rds_port}/${local.db_name}?sslmode=verify-full&sslrootcert=/app/db/certs/rds-global-bundle.pem"
 
   common_env = {
-    NODE_ENV                   = "production"
-    APP_ENV                    = "preview"
-    PREVIEW_PR                 = tostring(var.pr_number)
-    PUBLIC_URL                 = local.url
-    PROVIDER_MODE_DEFAULT      = "sim"
-    DATABASE_URL               = local.database_url
-    MIGRATE_ON_BOOT            = "true"
-    TEMPORAL_ADDRESS           = local.cfg.temporal_address
-    TEMPORAL_NAMESPACE         = local.cfg.temporal_namespace
-    TEMPORAL_TASK_QUEUE_PREFIX = "preview-${var.pr_number}"
-    AWS_REGION                 = var.region
-    TOKEN_ISSUER               = local.url
-    JWT_SIGNING_KID            = "zuz-staging-1" # previews share staging's signing key
-    MARKET                     = "IL"
-    PORT                       = "3000"
+    NODE_ENV              = "production"
+    APP_ENV               = "preview"
+    PREVIEW_PR            = tostring(var.pr_number)
+    PUBLIC_URL            = local.url
+    PROVIDER_MODE_DEFAULT = "sim"
+    DATABASE_URL          = local.database_url
+    MIGRATE_ON_BOOT       = "true"
+    AWS_REGION            = var.region
+    TOKEN_ISSUER          = local.url
+    JWT_SIGNING_KID       = "zuz-staging-1" # previews share staging's signing key
+    MARKET                = "IL"
+    PORT                  = "3000"
   }
 
   common_secrets = {
-    PGPASSWORD           = local.cfg.db_app_password_secret_arn
-    JWT_SIGNING_KEY      = local.cfg.jwt_signing_key_secret_arn
-    PII_DATA_KEY         = local.cfg.pii_data_key_secret_arn
-    PII_INDEX_KEY        = local.cfg.pii_index_key_secret_arn
-    STAFF_JWKS           = local.cfg.staff_jwks_secret_arn
-    TEMPORAL_CLIENT_CERT = local.cfg.temporal_cert_secret_arn
-    TEMPORAL_CLIENT_KEY  = local.cfg.temporal_key_secret_arn
+    PGPASSWORD      = local.cfg.db_app_password_secret_arn
+    JWT_SIGNING_KEY = local.cfg.jwt_signing_key_secret_arn
+    PII_DATA_KEY    = local.cfg.pii_data_key_secret_arn
+    PII_INDEX_KEY   = local.cfg.pii_index_key_secret_arn
+    STAFF_JWKS      = local.cfg.staff_jwks_secret_arn
   }
 }
 
@@ -84,9 +79,8 @@ data "aws_ssm_parameter" "staging" {
     "https_listener_arn", "alb_security_group_id", "alb_dns_name", "alb_zone_id",
     "rds_security_group_id", "rds_address", "rds_port",
     "log_kms_key_arn", "secrets_kms_key_arn",
-    "db_app_password_secret_arn", "jwt_signing_key_secret_arn", "temporal_cert_secret_arn", "temporal_key_secret_arn",
+    "db_app_password_secret_arn", "jwt_signing_key_secret_arn",
     "pii_data_key_secret_arn", "pii_index_key_secret_arn", "staff_jwks_secret_arn",
-    "temporal_address", "temporal_namespace",
     "db_tool_task_definition", "db_tool_security_group_id",
     "ecr_registry", "hosted_zone_id", "domain",
   ])

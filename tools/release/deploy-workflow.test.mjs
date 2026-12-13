@@ -499,7 +499,7 @@ maybe('check-plan: a change outside module.migrate fails; no-op and read do not'
 // -- check-account.sh --
 const STS_STUB = 'cat "$STUB/account"';
 maybe('check-account: Terraform, the CLI profile and the repository variables must name the same accounts', () => {
-  const vars = (account, shared) => `account_id = "${account}"\nshared_account_id = "${shared}"\ntemporal_namespace = "x"\n`;
+  const vars = (account, shared) => `account_id = "${account}"\nshared_account_id = "${shared}"\n`;
   const run = ({ tfvars, profile = '222222222222', expected = '222222222222', shared = '111111111111' }) =>
     withSandbox(STS_STUB, (sb) => {
       sb.write('account', profile);

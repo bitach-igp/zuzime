@@ -48,7 +48,7 @@ today**, for four independent reasons, any one of which stops a launch:
 | 16 | Medium | The p99 under 300 ms target has no load test against a deployed JIT | no k6 or equivalent in repo | T-0055 |
 | 17 | Medium | No acceptance record: restore drill (RUN-08), alarm test, VPN reach, a full empty-account deploy | `docs/runbooks/RUN-08-*.md` "Last tested" | T-0060 |
 | 19 | High | There is no JIT process: `SERVICE_ROLE` is read by nothing, so the "jit" ECS service is a second full copy of the API, and `club_jit` holds grants on two `cards` tables only, so pointing the service at it would break card authorisation (found starting T-0045, 2026-11-06) | `grep SERVICE_ROLE` over the code; `db/migrations/ledger/0007_cards.sql:37-39` | T-0063, T-0064, then T-0045 |
-| 18 | Low | `TEMPORAL_*` secrets and variables are required by the config and Terraform, but workers run on the plain scheduler and no Temporal client is a dependency | `packages/domain/src/config.ts`, `apps/worker/README.md` | Decision D1 |
+| 18 | Low | Resolved 2026-12-13 (D1): removed, T-1478 and T-1479. (Was: `TEMPORAL_*` secrets and variables required by the config and Terraform, though workers run on the plain scheduler and no Temporal client is a dependency.) | `packages/domain/src/config.ts`, `apps/worker/README.md` | Decision D1 |
 
 ## Decisions needed from the owner
 
@@ -57,6 +57,11 @@ today**, for four independent reasons, any one of which stops a launch:
   `TEMPORAL_ADDRESS` and `TEMPORAL_NAMESPACE` and Terraform requires two client-certificate secrets nobody can
   fill. Recommendation: make them optional until the first money flag is due, then add a card to host the
   workflows. (Not carded; one-line change once decided.)
+  **ANSWERED 2026-12-13.** Owner decision, verbatim: "remove temporal references and rely on our own scheduler".
+  Temporal and its variables, secrets, alarm and config key are removed (T-1478 code and config, T-1479 Terraform and
+  docs). The scheduler with advisory locks is the design for the pilot and after; durable timers and retries that
+  survive a deploy stay with the sweeps in `apps/worker`. A future need for durable workflows would be a new ADR, not
+  a revival of ADR-002.
 - **D2. Console at the edge.** T-0047 puts the console on the public ALB behind the existing WAF. If you want
   CloudFront in front, say so; it must stay uncached.
 - **D3. Pilot scope.** Everything below the line "money flags off" is deployable now. Card issuing, KYC, FX,

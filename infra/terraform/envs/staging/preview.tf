@@ -143,10 +143,6 @@ locals {
     pii_data_key_secret_arn    = module.secrets.arns["pii-data-key"]
     pii_index_key_secret_arn   = module.secrets.arns["pii-index-key"]
     staff_jwks_secret_arn      = module.secrets.arns["staff-jwks"]
-    temporal_cert_secret_arn   = module.secrets.arns["temporal-client-cert"]
-    temporal_key_secret_arn    = module.secrets.arns["temporal-client-key"]
-    temporal_address           = var.temporal_address
-    temporal_namespace         = var.temporal_namespace
     db_tool_task_definition    = aws_ecs_task_definition.db_tool.family
     db_tool_security_group_id  = aws_security_group.db_tool.id
     # T-1319: the previews' own source registry, not the release replica in staging's region (which has no zuz-preview/* repositories).
