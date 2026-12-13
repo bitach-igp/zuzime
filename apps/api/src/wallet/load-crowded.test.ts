@@ -17,6 +17,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
 import { MemberAccountService } from './member-accounts.ts';
+import { HostedLoadRecon } from './load-recon.ts';
 import { applyVendorState, holdKey, settleKey, type LoadView } from './loads.ts';
 
 const T = new Date('2026-12-11T09:00:00Z');
@@ -384,4 +385,58 @@ describe('an institution chapter\'s payment event moves its hosted load (T-1457,
     // Not linked, so it took the institution path, which is off on this app.
     expect((await rowError(e.eventId)).error).toContain('US banking');
   }, 60_000);
+
+  // T-1473 (X1 to X3): the nightly recon over the same rig, no event for what it finds. Nothing is posted by it; each run reads the vendor through the real binding.
+  describe('the nightly hosted-load recon over FakeCrowded (T-1473, X1 to X3)', () => {
+    const RECON_AT = (days: number) => new Date(T.getTime() + days * 86_400_000);
+    const recon = () => new HostedLoadRecon({ db, loads: app.services.loads, transfers: app.services.transfers, port: () => registry.resolve<FundingPort>('funding', 'US'), provider: 'crowded', market: 'US', sleep: async () => {} });
+    const breakRows = async (reason: string, transferId: string) => (await db.query<{ payload: Record<string, unknown> }>(`select payload from ops.case where dedupe_key = $1`, [`hosted-load-recon:${reason}:${transferId}`])).rows;
+    const reads = (intent: string) => fake.calls.filter((c) => c.method === 'GET' && c.path.endsWith(`/intents/${intent}`)).length;
+
+    it('X1: a second payment with no event opens one load_paid_twice case, posts nothing, reads the intent once, and a second run opens none', async () => {
+      const l = await hosted(chapters.A, 'x1-twice-0001');
+      const p1 = fake.payIntent(l.ref, 'card');
+      await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p1, l.intent));
+      expect((await stateOf(l.view.id)).state).toBe('settled');
+      const p2 = fake.payIntent(l.ref, 'card');
+      const before = reads(l.intent);
+      await recon().run(RECON_AT(1));
+      expect(reads(l.intent) - before).toBe(1);
+      const rows = await caseRows('load_paid_twice', l.view.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.payload.paymentIds).toEqual([refOfPayment(chapters.A, p1), refOfPayment(chapters.A, p2)].sort());
+      expect(await journals(settleKey('x1-twice-0001'))).toBe(1);
+      expect(await usd(l.m.partyId)).toBe(10_000n);
+      await recon().run(RECON_AT(1), { force: true });
+      expect(await caseRows('load_paid_twice', l.view.id)).toHaveLength(1);
+      expect(await journals(settleKey('x1-twice-0001'))).toBe(1);
+    }, 60_000);
+
+    it('X2: a card refunded with no event opens one booked_not_paid break and leaves the load settled', async () => {
+      const l = await hosted(chapters.A, 'x2-refund-0001');
+      const p = fake.payIntent(l.ref, 'card');
+      await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p, l.intent));
+      expect((await stateOf(l.view.id)).state).toBe('settled');
+      fake.refundCard(p);
+      await recon().run(RECON_AT(1));
+      const rows = await breakRows('booked_not_paid', l.view.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.payload).toMatchObject({ vendorFailureCode: 'REFUNDED', state: 'settled' });
+      expect((await stateOf(l.view.id)).state).toBe('settled');
+      expect(await usd(l.m.partyId)).toBe(10_000n);
+      expect(await journals(settleKey('x2-refund-0001'))).toBe(1);
+    }, 60_000);
+
+    it('X3: a payment of another amount leaves the load submitted and surfaces as vendor_stuck at 10 days, not paid_not_booked', async () => {
+      const l = await hosted(chapters.A, 'x3-short-0001');
+      const p = fake.payIntent(l.ref, 'card', { amount: 9_000n });
+      await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p, l.intent));
+      expect((await stateOf(l.view.id)).state).toBe('submitted');
+      await recon().run(RECON_AT(10));
+      expect(await breakRows('vendor_stuck', l.view.id)).toHaveLength(1);
+      expect(await breakRows('paid_not_booked', l.view.id)).toEqual([]);
+      expect((await stateOf(l.view.id)).state).toBe('submitted');
+      expect(await journals(settleKey('x3-short-0001'))).toBe(0);
+    }, 60_000);
+  });
 });

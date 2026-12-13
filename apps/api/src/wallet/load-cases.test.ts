@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import type { Transfer } from '../transfers/service.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { creditCase, creditCaseKey, livePaymentIds, openCreditCase, openPaidAfterExpiryCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, reopenableCase, paidAfterExpiryKey, paidTwiceKey, returnedCaseKey, unknownLoadKey, unknownLoadOpen } from './load-cases.ts';
+import { creditCase, creditCaseKey, livePaymentIds, openCreditCase, openPaidAfterExpiryCase, openPaidAfterFailureCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, reopenableCase, paidAfterExpiryKey, paidAfterFailureKey, paidTwiceKey, returnedCaseKey, unknownLoadKey, unknownLoadOpen } from './load-cases.ts';
 
 let db: TestDatabase;
 const NOW = new Date('2026-11-02T09:00:00Z');
@@ -263,5 +263,19 @@ describe('load_paid_twice (T-1467, TST-WAL-003)', () => {
       expect(rows[0]!.status).toBe('open');
       expect(idsOf(rows[0]!)).toEqual(['a', 'b', 'c']);
     }
+  });
+
+  it('K5: the key is one per transfer and the opener is one insert-on-conflict statement', async () => {
+    expect(paidAfterFailureKey('x')).toBe('load-paid-after-failure:x');
+    const t = { ...transferOf(), failureCode: 'VENDOR_FAILED' } as Transfer;
+    const spy = vi.spyOn(db, 'query');
+    await openPaidAfterFailureCase(db, t, 'ld_1', 'succeeded', ['a'], NOW);
+    const sent = spy.mock.calls.map((c) => String(c[0]));
+    spy.mockRestore();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatch(/^\s*insert into ops\.case[\s\S]*on conflict \(dedupe_key\) do update/);
+    const rows = await rowOf(paidAfterFailureKey(t.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: 'load_paid_after_failure', severity: 'high', status: 'open', payload: { failureCode: 'VENDOR_FAILED', vendorStatus: 'succeeded', paymentIds: ['a'] } });
   });
 });

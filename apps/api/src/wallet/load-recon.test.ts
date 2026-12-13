@@ -11,7 +11,7 @@ import { linkRef } from '../ops/external-ref.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { holdKey, settleKey } from '../transfers/journal-keys.ts';
 import { closedKey } from './load-closed.ts';
-import { HostedLoadRecon, RECON_READ_GAP_MS, type HostedLoadReconReport, type ReconSnapshot } from './load-recon.ts';
+import { HostedLoadRecon, RECON_READ_GAP_MS, RECON_STUCK_AFTER_MS, type HostedLoadReconReport, type ReconSnapshot } from './load-recon.ts';
 import { LoadService } from './loads.ts';
 
 const NOW = new Date('2026-12-13T05:00:00Z');
@@ -465,5 +465,89 @@ describe('H12: the fresh re-read reaches the classes', () => {
     };
     expect(await recon().run(NOW)).toMatchObject({ clean: 1 });
     expect(await breaks('paid_not_booked')).toEqual([]);
+  });
+});
+
+// ---- T-1473: the last classes ----
+const kindRows = async (kind: string) => (await db.query<{ status: string; severity: string; payload: Record<string, unknown> }>(`select status, severity, payload from ops.case where kind = $1 order by dedupe_key`, [kind])).rows;
+
+describe('H13: amount_mismatch', () => {
+  it('opens one break with provider and recorded (no amount key) and skips the payment classes', async () => {
+    const m = await settledLoad();
+    vendor.script = reads({ amount: money(9_000n, 'USD'), ids: ['x:1:a', 'x:1:b'] });
+    await recon().run(NOW);
+    const rows = await breaks('amount_mismatch');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ severity: 'high', payload: { reason: 'amount_mismatch', transferId: m.id, externalId: m.loadId, state: 'settled', vendorStatus: 'succeeded' } });
+    expect(BigInt((rows[0]!.payload['provider'] as { minor: string }).minor)).toBe(9_000n);
+    expect(BigInt((rows[0]!.payload['recorded'] as { minor: string }).minor)).toBe(10_000n);
+    expect(rows[0]!.payload).not.toHaveProperty('amount');
+    expect(await kindRows('load_paid_twice')).toEqual([]);
+    await recon().run(NOW, { force: true });
+    expect(await breaks('amount_mismatch')).toHaveLength(1);
+    expect(await stateOf(m.id)).toBe('settled');
+  });
+
+  it('also opens for a currency difference', async () => {
+    await settledLoad();
+    vendor.script = reads({ amount: money(10_000n, 'ILS') });
+    await recon().run(NOW);
+    expect(await breaks('amount_mismatch')).toHaveLength(1);
+  });
+});
+
+describe('H14: vendor_stuck', () => {
+  it('opens one medium break for a submitted load read processing at 10 days, none a millisecond before', async () => {
+    const m = await make();
+    await db.query(`update ops.transfer set created_at = $2 where id = $1`, [m.id, new Date(NOW.getTime() - RECON_STUCK_AFTER_MS + 1)]);
+    vendor.script = reads({ status: 'processing' });
+    await recon().run(NOW);
+    expect(await breaks('vendor_stuck')).toEqual([]);
+    await db.query(`update ops.transfer set created_at = $2 where id = $1`, [m.id, new Date(NOW.getTime() - RECON_STUCK_AFTER_MS)]);
+    await recon().run(NOW, { force: true });
+    const rows = await breaks('vendor_stuck');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ severity: 'medium', payload: { transferId: m.id, vendorStatus: 'processing', amount: { minor: '10000', currency: 'USD' } } });
+    expect(await stateOf(m.id)).toBe('submitted');
+  });
+});
+
+describe('H15: load_paid_after_failure', () => {
+  it('opens one case for a payment on a failed load, stays resolved on the same read, reopens on a new id, and posts nothing', async () => {
+    const m = await make({ state: 'failed', code: 'VENDOR_FAILED' });
+    vendor.script = reads({ ids: ['x:1:a'] });
+    await recon().run(NOW);
+    let rows = await kindRows('load_paid_after_failure');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'open', severity: 'high', payload: { failureCode: 'VENDOR_FAILED', transferId: m.id, paymentIds: ['x:1:a'] } });
+    await db.query(`update ops.case set status = 'resolved' where kind = 'load_paid_after_failure'`);
+    await recon().run(NOW, { force: true });
+    expect((await kindRows('load_paid_after_failure'))[0]!.status).toBe('resolved');
+    vendor.script = reads({ ids: ['x:1:a', 'x:1:b'] });
+    await recon().run(NOW, { force: true });
+    rows = await kindRows('load_paid_after_failure');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'open', payload: { paymentIds: ['x:1:a', 'x:1:b'] } });
+    expect(await jcount(m.id)).toBe(0);
+    expect(await stateOf(m.id)).toBe('failed');
+  });
+
+  it('never opens for PAGE_EXPIRED, and the window excludes MEMBER_CLOSED; cancelled and reversed loads do', async () => {
+    await make({ state: 'failed', code: 'PAGE_EXPIRED' });
+    await make({ state: 'failed', code: 'MEMBER_CLOSED' });
+    vendor.script = reads({ ids: ['x:1:a'] });
+    await recon().run(NOW);
+    expect(await kindRows('load_paid_after_failure')).toEqual([]);
+    await make({ state: 'cancelled' });
+    await make({ state: 'reversed' });
+    await recon().run(NOW, { force: true });
+    expect(await kindRows('load_paid_after_failure')).toHaveLength(2);
+  });
+
+  it('opens none for a failed load with no live payment', async () => {
+    await make({ state: 'failed', code: 'VENDOR_FAILED' });
+    vendor.script = reads({ status: 'failed' });
+    await recon().run(NOW);
+    expect(await kindRows('load_paid_after_failure')).toEqual([]);
   });
 });

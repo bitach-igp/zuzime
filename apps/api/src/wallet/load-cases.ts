@@ -17,6 +17,9 @@ export const PAGE_EXPIRED = 'PAGE_EXPIRED';
 /** The one case per transfer for a payment that arrived after its page was expired (T-1460). */
 export const paidAfterExpiryKey = (transferId: string): string => `load-paid-after-expiry:${transferId}`;
 
+/** The one case per transfer for a payment on a load that failed for another reason, or was cancelled or reversed (T-1473). */
+export const paidAfterFailureKey = (transferId: string): string => `load-paid-after-failure:${transferId}`;
+
 /** The one case per transfer for a load credited or being credited that holds two or more live payments (T-1467). */
 export const paidTwiceKey = (transferId: string): string => `load-paid-twice:${transferId}`;
 
@@ -151,5 +154,16 @@ export async function openPaidAfterExpiryCase(db: SqlClient, transfer: Transfer,
   await upsertPaymentCase(db, {
     kind: 'load_paid_after_expiry', dedupeKey: paidAfterExpiryKey(transfer.id), severity: 'high', now, paymentIds,
     payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, vendorStatus, failureCode: PAGE_EXPIRED },
+  });
+}
+
+/**
+ * A payment on a load that failed (other than `PAGE_EXPIRED`, `MEMBER_CLOSED`), was cancelled or reversed (T-1473): one case, `load_paid_after_failure`, high, per
+ * transfer, through `upsertPaymentCase` (a decided row reopens only on a payment id it has not stored). It posts nothing and moves nothing.
+ */
+export async function openPaidAfterFailureCase(db: SqlClient, transfer: Transfer, loadId: string | undefined, vendorStatus: string, paymentIds: readonly string[], now: Date): Promise<void> {
+  await upsertPaymentCase(db, {
+    kind: 'load_paid_after_failure', dedupeKey: paidAfterFailureKey(transfer.id), severity: 'high', now, paymentIds,
+    payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, vendorStatus, failureCode: transfer.failureCode },
   });
 }
