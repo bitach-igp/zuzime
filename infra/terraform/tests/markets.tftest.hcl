@@ -1094,3 +1094,342 @@ run "prod_refuses_a_tag_in_place_of_a_digest" {
 
   expect_failures = [var.image_digests]
 }
+
+# ---- T-1480: Terraform can choose Crowded funding (hosted-load go-live gate 4) ----------------------------------------------------------
+
+run "staging_funding_sim_passes_no_crowded_key" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    markets = ["il", "us"]
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for svc in [module.api, module.worker, module.jit] : [
+        for m in values(svc) : [
+          for k in keys(m.environment) : !startswith(k, "CROWDED_") && k != "PROVIDER_MEMBER_ACCOUNT" && k != "PROVIDER_INSTITUTION_BANKING"
+        ]
+      ]
+    ]))
+    error_message = "T-1480: with provider_funding = sim no service gets a Crowded key, a member-account or a banking choice"
+  }
+
+  assert {
+    condition     = length([for k in keys(local.provider_secrets) : k if startswith(k, "CROWDED_")]) == 0 && length([for k in keys(local.jit_secrets) : k if startswith(k, "CROWDED_")]) == 0
+    error_message = "T-1480: no Crowded secret is mapped while funding is sim"
+  }
+
+  assert {
+    condition     = length(local.funding_plain_env) == 0
+    error_message = "T-1480: funding_plain_env is empty while funding is sim"
+  }
+
+  assert {
+    condition     = alltrue([for n in ["crowded-base-url", "crowded-api-token", "crowded-webhook-secrets", "crowded-member-hmac-key", "crowded-funding-hmac-key"] : contains(keys(module.secrets.arns), n)])
+    error_message = "T-1480: the five containers always exist, created empty and filled out of band"
+  }
+}
+
+run "staging_funding_crowded_passes_the_hosted_load_set" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  # The mocked secrets module has unknown ARNs at plan time; fixed ones let the assertions compare each key's value.
+  override_module {
+    target = module.secrets
+    outputs = {
+      arns = {
+        "db-app-password"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/db-app-password-AbCdEf"
+        "db-jit-password"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/db-jit-password-AbCdEf"
+        "db-readonly-password"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/db-readonly-password-AbCdEf"
+        "db-migrator-password"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/db-migrator-password-AbCdEf"
+        "jwt-signing-key"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/jwt-signing-key-AbCdEf"
+        "stripe-api-key"                     = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/stripe-api-key-AbCdEf"
+        "stripe-webhook-secret"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/stripe-webhook-secret-AbCdEf"
+        "stripe-plan-products"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/stripe-plan-products-AbCdEf"
+        "crowded-base-url"                   = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/crowded-base-url-AbCdEf"
+        "crowded-api-token"                  = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/crowded-api-token-AbCdEf"
+        "crowded-webhook-secrets"            = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/crowded-webhook-secrets-AbCdEf"
+        "crowded-member-hmac-key"            = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/crowded-member-hmac-key-AbCdEf"
+        "crowded-funding-hmac-key"           = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/crowded-funding-hmac-key-AbCdEf"
+        "twilio-account-sid"                 = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/twilio-account-sid-AbCdEf"
+        "twilio-auth-token"                  = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/twilio-auth-token-AbCdEf"
+        "twilio-from-sms"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/twilio-from-sms-AbCdEf"
+        "twilio-templates"                   = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/twilio-templates-AbCdEf"
+        "postmark-server-token"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/postmark-server-token-AbCdEf"
+        "postmark-from"                      = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/postmark-from-AbCdEf"
+        "postmark-templates"                 = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/postmark-templates-AbCdEf"
+        "expo-access-token"                  = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/expo-access-token-AbCdEf"
+        "expo-templates"                     = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/expo-templates-AbCdEf"
+        "provider-webhook-secrets"           = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/provider-webhook-secrets-AbCdEf"
+        "airalo-base-url"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/airalo-base-url-AbCdEf"
+        "airalo-client-id"                   = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/airalo-client-id-AbCdEf"
+        "airalo-client-secret"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/airalo-client-secret-AbCdEf"
+        "cover-genius-base-url"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/cover-genius-base-url-AbCdEf"
+        "cover-genius-partner-code"          = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/cover-genius-partner-code-AbCdEf"
+        "cover-genius-api-key"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/cover-genius-api-key-AbCdEf"
+        "cover-genius-api-secret"            = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/cover-genius-api-secret-AbCdEf"
+        "cover-genius-products"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/cover-genius-products-AbCdEf"
+        "cover-genius-licensed-entity"       = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/cover-genius-licensed-entity-AbCdEf"
+        "cover-genius-commission-disclosure" = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/cover-genius-commission-disclosure-AbCdEf"
+        "workos-client-id"                   = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/workos-client-id-AbCdEf"
+        "workos-api-key"                     = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/workos-api-key-AbCdEf"
+        "workos-webhook-secret"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/workos-webhook-secret-AbCdEf"
+        "workos-org-directories"             = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/workos-org-directories-AbCdEf"
+        "apple-client-id"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/apple-client-id-AbCdEf"
+        "apple-team-id"                      = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/apple-team-id-AbCdEf"
+        "apple-key-id"                       = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/apple-key-id-AbCdEf"
+        "apple-private-key"                  = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/apple-private-key-AbCdEf"
+        "google-client-id"                   = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/google-client-id-AbCdEf"
+        "google-client-secret"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/google-client-secret-AbCdEf"
+        "pii-data-key"                       = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/pii-data-key-AbCdEf"
+        "pii-index-key"                      = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/pii-index-key-AbCdEf"
+        "staff-jwks"                         = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/staff-jwks-AbCdEf"
+        "admin-api-signing-key"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/admin-api-signing-key-AbCdEf"
+        "admin-oidc-client-secret"           = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/admin-oidc-client-secret-AbCdEf"
+      }
+      read_policy_json = "{\"Version\":\"2012-10-17\",\"Statement\":[]}"
+    }
+  }
+
+  variables {
+    markets               = ["il", "us"]
+    provider_funding      = "crowded"
+    crowded_ach_hold_days = 3
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for svc in [module.api, module.worker] : [
+        for m in values(svc) : [
+          m.environment["PROVIDER_FUNDING"] == "crowded",
+          m.environment["PROVIDER_MEMBER_ACCOUNT"] == "crowded",
+          m.environment["PROVIDER_INSTITUTION_BANKING"] == "crowded",
+          m.environment["CROWDED_ACH_HOLD_DAYS"] == "3",
+          m.environment["CROWDED_PAGE_TTL_MINUTES"] == "1440",
+          m.environment["CROWDED_REDIRECT_HOSTS"] == "app.staging.zuz.example,staging.zuz.example",
+          !anytrue([for k in ["CROWDED_BASE_URL", "CROWDED_API_TOKEN", "CROWDED_WEBHOOK_SECRETS", "CROWDED_MEMBER_HMAC_KEY", "CROWDED_FUNDING_HMAC_KEY"] : contains(keys(m.environment), k)]),
+          !contains(keys(m.environment), "CROWDED_BINDING"),
+          !contains(keys(m.environment), "CROWDED_NONPROFIT_CHAPTER_ID"),
+        ]
+      ]
+    ]))
+    error_message = "T-1480: api and worker get the hosted-load plain values (hold days 3, page lifetime 1440, redirect hosts from the domain) and none of the five secret keys as plain environment"
+  }
+
+  assert {
+    condition     = toset([for k in keys(local.provider_secrets) : k if startswith(k, "CROWDED_")]) == toset(["CROWDED_BASE_URL", "CROWDED_API_TOKEN", "CROWDED_WEBHOOK_SECRETS", "CROWDED_MEMBER_HMAC_KEY", "CROWDED_FUNDING_HMAC_KEY"])
+    error_message = "T-1480: exactly the five Crowded keys are mapped to secrets"
+  }
+
+  assert {
+    condition = (
+      local.provider_secrets["CROWDED_BASE_URL"] == "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/crowded-base-url-AbCdEf" &&
+      local.provider_secrets["CROWDED_API_TOKEN"] == "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/crowded-api-token-AbCdEf" &&
+      local.provider_secrets["CROWDED_WEBHOOK_SECRETS"] == "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/crowded-webhook-secrets-AbCdEf" &&
+      local.provider_secrets["CROWDED_MEMBER_HMAC_KEY"] == "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/crowded-member-hmac-key-AbCdEf" &&
+      local.provider_secrets["CROWDED_FUNDING_HMAC_KEY"] == "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/staging/crowded-funding-hmac-key-AbCdEf" &&
+      true
+    )
+    error_message = "T-1480: each of the five Crowded keys maps to its own container's ARN"
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for m in values(module.jit) : [
+        m.environment["PROVIDER_FUNDING"] == "sim",
+        !contains(keys(m.environment), "PROVIDER_MEMBER_ACCOUNT"),
+        !contains(keys(m.environment), "PROVIDER_INSTITUTION_BANKING"),
+        length([for k in keys(m.environment) : k if startswith(k, "CROWDED_")]) == 0,
+      ]
+    ])) && length([for k in keys(local.jit_secrets) : k if startswith(k, "CROWDED_")]) == 0
+    error_message = "T-1480: jit stays on the simulator and receives no Crowded key, plain or secret"
+  }
+}
+
+run "staging_funding_crowded_without_hold_days_is_refused" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    provider_funding = "crowded"
+  }
+
+  expect_failures = [terraform_data.crowded_funding_required]
+}
+
+run "hold_days_eleven_refused" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    provider_funding      = "crowded"
+    crowded_ach_hold_days = 11
+  }
+
+  expect_failures = [var.crowded_ach_hold_days]
+}
+
+run "hold_days_fraction_refused" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    provider_funding      = "crowded"
+    crowded_ach_hold_days = 2.5
+  }
+
+  expect_failures = [var.crowded_ach_hold_days]
+}
+
+run "staging_hold_days_without_crowded_is_refused" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    provider_funding      = "sim"
+    crowded_ach_hold_days = 3
+  }
+
+  expect_failures = [terraform_data.crowded_funding_required]
+}
+
+run "prod_funding_crowded_passes_the_hosted_load_set" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  # The mocked secrets module has unknown ARNs at plan time; fixed ones let the assertions compare each key's value.
+  override_module {
+    target = module.secrets
+    outputs = {
+      arns = {
+        "db-app-password"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/db-app-password-AbCdEf"
+        "db-jit-password"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/db-jit-password-AbCdEf"
+        "db-readonly-password"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/db-readonly-password-AbCdEf"
+        "db-migrator-password"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/db-migrator-password-AbCdEf"
+        "jwt-signing-key"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/jwt-signing-key-AbCdEf"
+        "stripe-api-key"                     = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/stripe-api-key-AbCdEf"
+        "stripe-webhook-secret"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/stripe-webhook-secret-AbCdEf"
+        "stripe-plan-products"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/stripe-plan-products-AbCdEf"
+        "crowded-base-url"                   = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/crowded-base-url-AbCdEf"
+        "crowded-api-token"                  = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/crowded-api-token-AbCdEf"
+        "crowded-webhook-secrets"            = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/crowded-webhook-secrets-AbCdEf"
+        "crowded-member-hmac-key"            = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/crowded-member-hmac-key-AbCdEf"
+        "crowded-funding-hmac-key"           = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/crowded-funding-hmac-key-AbCdEf"
+        "twilio-account-sid"                 = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/twilio-account-sid-AbCdEf"
+        "twilio-auth-token"                  = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/twilio-auth-token-AbCdEf"
+        "twilio-from-sms"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/twilio-from-sms-AbCdEf"
+        "twilio-templates"                   = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/twilio-templates-AbCdEf"
+        "postmark-server-token"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/postmark-server-token-AbCdEf"
+        "postmark-from"                      = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/postmark-from-AbCdEf"
+        "postmark-templates"                 = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/postmark-templates-AbCdEf"
+        "expo-access-token"                  = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/expo-access-token-AbCdEf"
+        "expo-templates"                     = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/expo-templates-AbCdEf"
+        "provider-webhook-secrets"           = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/provider-webhook-secrets-AbCdEf"
+        "airalo-base-url"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/airalo-base-url-AbCdEf"
+        "airalo-client-id"                   = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/airalo-client-id-AbCdEf"
+        "airalo-client-secret"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/airalo-client-secret-AbCdEf"
+        "cover-genius-base-url"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/cover-genius-base-url-AbCdEf"
+        "cover-genius-partner-code"          = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/cover-genius-partner-code-AbCdEf"
+        "cover-genius-api-key"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/cover-genius-api-key-AbCdEf"
+        "cover-genius-api-secret"            = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/cover-genius-api-secret-AbCdEf"
+        "cover-genius-products"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/cover-genius-products-AbCdEf"
+        "cover-genius-licensed-entity"       = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/cover-genius-licensed-entity-AbCdEf"
+        "cover-genius-commission-disclosure" = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/cover-genius-commission-disclosure-AbCdEf"
+        "workos-client-id"                   = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/workos-client-id-AbCdEf"
+        "workos-api-key"                     = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/workos-api-key-AbCdEf"
+        "workos-webhook-secret"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/workos-webhook-secret-AbCdEf"
+        "workos-org-directories"             = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/workos-org-directories-AbCdEf"
+        "apple-client-id"                    = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/apple-client-id-AbCdEf"
+        "apple-team-id"                      = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/apple-team-id-AbCdEf"
+        "apple-key-id"                       = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/apple-key-id-AbCdEf"
+        "apple-private-key"                  = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/apple-private-key-AbCdEf"
+        "google-client-id"                   = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/google-client-id-AbCdEf"
+        "google-client-secret"               = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/google-client-secret-AbCdEf"
+        "pii-data-key"                       = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/pii-data-key-AbCdEf"
+        "pii-index-key"                      = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/pii-index-key-AbCdEf"
+        "staff-jwks"                         = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/staff-jwks-AbCdEf"
+        "admin-api-signing-key"              = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/admin-api-signing-key-AbCdEf"
+        "admin-oidc-client-secret"           = "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/admin-oidc-client-secret-AbCdEf"
+      }
+      read_policy_json = "{\"Version\":\"2012-10-17\",\"Statement\":[]}"
+    }
+  }
+
+  variables {
+    markets               = ["il", "us"]
+    provider_funding      = "crowded"
+    crowded_ach_hold_days = 3
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for svc in [module.api, module.worker] : [
+        for m in values(svc) : [
+          m.environment["PROVIDER_FUNDING"] == "crowded",
+          m.environment["PROVIDER_MEMBER_ACCOUNT"] == "crowded",
+          m.environment["PROVIDER_INSTITUTION_BANKING"] == "crowded",
+          m.environment["CROWDED_ACH_HOLD_DAYS"] == "3",
+          m.environment["CROWDED_PAGE_TTL_MINUTES"] == "1440",
+          m.environment["CROWDED_REDIRECT_HOSTS"] == "app.zuz.example,zuz.example",
+          !anytrue([for k in ["CROWDED_BASE_URL", "CROWDED_API_TOKEN", "CROWDED_WEBHOOK_SECRETS", "CROWDED_MEMBER_HMAC_KEY", "CROWDED_FUNDING_HMAC_KEY"] : contains(keys(m.environment), k)]),
+          !contains(keys(m.environment), "CROWDED_BINDING"),
+          !contains(keys(m.environment), "CROWDED_NONPROFIT_CHAPTER_ID"),
+        ]
+      ]
+    ]))
+    error_message = "T-1480: api and worker get the hosted-load plain values (hold days 3, page lifetime 1440, redirect hosts from the domain) and none of the five secret keys as plain environment"
+  }
+
+  assert {
+    condition     = toset([for k in keys(local.provider_secrets) : k if startswith(k, "CROWDED_")]) == toset(["CROWDED_BASE_URL", "CROWDED_API_TOKEN", "CROWDED_WEBHOOK_SECRETS", "CROWDED_MEMBER_HMAC_KEY", "CROWDED_FUNDING_HMAC_KEY"])
+    error_message = "T-1480: exactly the five Crowded keys are mapped to secrets"
+  }
+
+  assert {
+    condition = (
+      local.provider_secrets["CROWDED_BASE_URL"] == "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/crowded-base-url-AbCdEf" &&
+      local.provider_secrets["CROWDED_API_TOKEN"] == "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/crowded-api-token-AbCdEf" &&
+      local.provider_secrets["CROWDED_WEBHOOK_SECRETS"] == "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/crowded-webhook-secrets-AbCdEf" &&
+      local.provider_secrets["CROWDED_MEMBER_HMAC_KEY"] == "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/crowded-member-hmac-key-AbCdEf" &&
+      local.provider_secrets["CROWDED_FUNDING_HMAC_KEY"] == "arn:aws:secretsmanager:il-central-1:111111111111:secret:zuz/prod/crowded-funding-hmac-key-AbCdEf" &&
+      true
+    )
+    error_message = "T-1480: each of the five Crowded keys maps to its own container's ARN"
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for m in values(module.jit) : [
+        m.environment["PROVIDER_FUNDING"] == "sim",
+        !contains(keys(m.environment), "PROVIDER_MEMBER_ACCOUNT"),
+        !contains(keys(m.environment), "PROVIDER_INSTITUTION_BANKING"),
+        length([for k in keys(m.environment) : k if startswith(k, "CROWDED_")]) == 0,
+      ]
+    ])) && length([for k in keys(local.jit_secrets) : k if startswith(k, "CROWDED_")]) == 0
+    error_message = "T-1480: jit stays on the simulator and receives no Crowded key, plain or secret"
+  }
+}

@@ -124,7 +124,7 @@ describe('marketplace and identity providers are opt-in in Terraform (T-0042)', 
       const names = new Set([...(/names\s*=\s*\[([\s\S]*?)\]/.exec(hcl.slice(hcl.indexOf('module "secrets"')))?.[1] ?? '').matchAll(/"([a-z0-9-]+)"/g)].map((m) => m[1]!));
       expect(names.size).toBeGreaterThan(10);
       for (const [capability, port] of Object.entries(PROVIDER_PORTS)) {
-        if (capability === 'institution-banking') continue; // Crowded is wired by its own card
+        if (capability === 'institution-banking') continue; // rides with provider_funding = "crowded" (T-1480): see the Crowded funding describe below
         expect(env, port.env).toContain(port.env);
         const variable = port.env.toLowerCase();
         expect(hcl, port.env).toMatch(new RegExp(`${port.env}\\s*=\\s*var\\.${variable}\\b`));
@@ -194,6 +194,85 @@ describe('marketplace and identity providers are opt-in in Terraform (T-0042)', 
       }
     });
   }
+});
+
+// T-1480: Terraform can choose `provider_funding = "crowded"`. The hosted-load set is five Secrets Manager containers (mapped only when chosen)
+// and five plain values (api and worker only); jit and the previews stay on the simulator.
+describe('Terraform can choose Crowded funding and passes the set the config needs (T-1480)', () => {
+  const SECRET_ENV = ['CROWDED_API_TOKEN', 'CROWDED_BASE_URL', 'CROWDED_FUNDING_HMAC_KEY', 'CROWDED_MEMBER_HMAC_KEY', 'CROWDED_WEBHOOK_SECRETS'];
+  const PLAIN_ENV = ['CROWDED_ACH_HOLD_DAYS', 'CROWDED_PAGE_TTL_MINUTES', 'CROWDED_REDIRECT_HOSTS', 'PROVIDER_INSTITUTION_BANKING', 'PROVIDER_MEMBER_ACCOUNT'];
+  const moduleBody = (hcl: string, name: string) => hcl.slice(hcl.indexOf(`module "${name}" {`), hcl.indexOf('\nmodule "', hcl.indexOf(`module "${name}" {`) + 10));
+  const FILES = ['infra/terraform/envs/staging/main.tf', 'infra/terraform/envs/prod/main.tf'];
+
+  for (const file of FILES) {
+    it(`${file} V1: adapter_secrets.crowded maps exactly the five keys to their containers, funding_plain_env holds the five plain keys, and none is common`, () => {
+      const hcl = read(file);
+      const names = new Set([...(/names\s*=\s*\[([\s\S]*?)\]/.exec(hcl.slice(hcl.indexOf('module "secrets"')))?.[1] ?? '').matchAll(/"([a-z0-9-]+)"/g)].map((m) => m[1]!));
+      const adapters = block(hcl, 'adapter_secrets');
+      const crowded = adapters.slice(adapters.search(/^\s*crowded\s*=\s*tomap\(\{/m));
+      const body = crowded.slice(crowded.indexOf('{') + 1, crowded.indexOf('})'));
+      expect(keys(body).sort()).toEqual(SECRET_ENV);
+      for (const k of SECRET_ENV) {
+        const container = k.toLowerCase().replace(/_/g, '-');
+        expect(body, k).toMatch(new RegExp(`\\b${k}\\s*=\\s*module\\.secrets\\.arns\\["${container}"\\]`));
+        expect(names.has(container), `${container} container`).toBe(true);
+      }
+      expect(keys(block(hcl, 'funding_plain_env')).sort()).toEqual(PLAIN_ENV);
+      const common = block(hcl, 'common_env') + block(hcl, 'common_secrets');
+      for (const k of [...SECRET_ENV, ...PLAIN_ENV]) expect(common, k).not.toMatch(new RegExp(`\\b${k}\\b`));
+      expect(hcl).toMatch(/var\.provider_funding == "crowded" \? local\.adapter_secrets\["crowded"\] : tomap\(\{\}\)/);
+      const allowed = /contains\(\[([^\]]*)\]/.exec(hcl.slice(hcl.indexOf('variable "provider_funding"')))?.[1]?.match(/"([a-z-]+)"/g)?.map((v) => v.replaceAll('"', ''));
+      expect(allowed).toEqual(['sim', 'stripe', 'crowded']);
+      expect(hcl).toMatch(/PROVIDER_MEMBER_ACCOUNT\s*=\s*"crowded"/);
+      expect(hcl).toMatch(/PROVIDER_INSTITUTION_BANKING\s*=\s*"crowded"/);
+      expect(hcl).toMatch(/CROWDED_PAGE_TTL_MINUTES\s*=\s*"1440"/);
+      expect(hcl).toMatch(/CROWDED_ACH_HOLD_DAYS\s*=\s*var\.crowded_ach_hold_days == null \? null : tostring\(var\.crowded_ach_hold_days\)/);
+      // The hold days have no default and a null-safe validation: `||` would evaluate floor(null) and error.
+      expect(hcl).toMatch(/variable "crowded_ach_hold_days" \{[\s\S]*?type\s*=\s*number[\s\S]*?default\s*=\s*null/);
+      expect(hcl).toContain('var.crowded_ach_hold_days == null ? true : (floor(var.crowded_ach_hold_days) == var.crowded_ach_hold_days && var.crowded_ach_hold_days >= 1 && var.crowded_ach_hold_days <= 10)');
+    });
+
+    it(`${file} V3: funding_plain_env reaches the api and worker and never jit`, () => {
+      const hcl = read(file);
+      for (const name of ['api', 'worker']) expect(moduleBody(hcl, name), name).toMatch(/environment\s*=\s*merge\([^\n]*local\.funding_plain_env, local\.notify_plain_env\)/);
+      const jit = moduleBody(hcl, 'jit');
+      expect(jit).not.toMatch(/funding_plain_env|CROWDED_|PROVIDER_MEMBER_ACCOUNT|PROVIDER_INSTITUTION_BANKING|provider_secrets|adapter_secrets/);
+      expect(jit).toMatch(/PROVIDER_FUNDING\s*=\s*"sim"/);
+      expect(hcl).not.toMatch(/jit_secrets\s*=[^\n]*(crowded|provider_secrets)/);
+      expect(hcl).toMatch(/resource "terraform_data" "crowded_funding_required"/);
+    });
+  }
+
+  it('V2: the ten keys Terraform passes load through the API and worker config, and every required one is needed', () => {
+    const SECRETS = {
+      CROWDED_BASE_URL: 'https://sandbox.crowded.example',
+      CROWDED_API_TOKEN: 'crowded-token-0123456789',
+      CROWDED_WEBHOOK_SECRETS: 'whsec_new,whsec_old',
+      CROWDED_MEMBER_HMAC_KEY: 'm'.repeat(40),
+      CROWDED_FUNDING_HMAC_KEY: 'f'.repeat(40),
+    };
+    const PLAIN = {
+      PROVIDER_MEMBER_ACCOUNT: 'crowded',
+      PROVIDER_INSTITUTION_BANKING: 'crowded',
+      CROWDED_ACH_HOLD_DAYS: '3',
+      CROWDED_PAGE_TTL_MINUTES: '1440',
+      CROWDED_REDIRECT_HOSTS: 'app.zuzime.com,zuzime.com',
+    };
+    expect(Object.keys({ ...SECRETS, ...PLAIN }).sort()).toEqual([...SECRET_ENV, ...PLAIN_ENV].sort());
+    const raw = { ...VALID, APP_ENV: 'staging', PROVIDER_MODE_DEFAULT: 'sandbox', PROVIDER_FUNDING: 'crowded', ...SECRETS, ...PLAIN } as Record<string, string>;
+    for (const load of [loadApiConfig, loadWorkerConfig]) {
+      expect(() => load(raw)).not.toThrow();
+      for (const k of [...Object.keys(SECRETS), 'PROVIDER_MEMBER_ACCOUNT', 'CROWDED_ACH_HOLD_DAYS', 'CROWDED_REDIRECT_HOSTS']) {
+        const { [k]: _dropped, ...rest } = raw;
+        expect(() => load(rest), k).toThrow(new RegExp(k));
+      }
+    }
+  });
+
+  it('V3: the previews stay on the simulator, with no funding choice and no Crowded key', () => {
+    const preview = read('infra/preview/main.tf');
+    expect(preview).not.toMatch(/CROWDED_|PROVIDER_FUNDING|PROVIDER_MEMBER_ACCOUNT|PROVIDER_INSTITUTION_BANKING/);
+  });
 });
 
 // T-1214: staging runs the WebAuthn passkey leg; prod passes none of its keys and so keeps refusing to boot on the simulated auth port.
