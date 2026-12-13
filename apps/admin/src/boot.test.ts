@@ -2,7 +2,9 @@
 // JSON boot_failed line naming the keys, never their values, and exits 1. It no longer answers 500 with
 // an empty log.
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { exportJWK, generateKeyPair } from 'jose';
 import { bootCheck } from './boot.ts';
+import { ConfigError, oidcConfigured, parseAdminConfig } from './config.ts';
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -87,5 +89,64 @@ describe('identity provider location (T-0919)', () => {
     expect(message).toMatch(/ADMIN_OIDC_ISSUER: http is allowed only for localhost/);
     expect(message).toMatch(/ADMIN_OIDC_JWKS_URL: http is allowed only for localhost/);
     expect(message).not.toContain('idp.example');
+  });
+});
+
+// T-1507 (ADR-020): no external identity provider for the first apply. The five ADMIN_OIDC_* keys are all or none.
+describe('the identity provider is all or none (T-1507)', () => {
+  const OIDC_KEYS = ['ADMIN_OIDC_ISSUER', 'ADMIN_OIDC_AUDIENCE', 'ADMIN_OIDC_CLIENT_ID', 'ADMIN_OIDC_CLIENT_SECRET', 'ADMIN_OIDC_JWKS_URL'] as const;
+  const oidc: Record<(typeof OIDC_KEYS)[number], string> = {
+    ADMIN_OIDC_ISSUER: 'https://idp.zuz.example/oidc',
+    ADMIN_OIDC_AUDIENCE: 'zuz-admin-aud',
+    ADMIN_OIDC_CLIENT_ID: 'zuz-admin-client',
+    ADMIN_OIDC_CLIENT_SECRET: 'do-not-print-this-secret',
+    ADMIN_OIDC_JWKS_URL: 'https://idp.zuz.example/oidc/keys',
+  };
+
+  async function staging(): Promise<Record<string, string>> {
+    const signing = await exportJWK((await generateKeyPair('ES256', { extractable: true })).privateKey);
+    return {
+      NODE_ENV: 'production',
+      ADMIN_ENVIRONMENT: 'staging',
+      ADMIN_BASE_URL: 'https://admin.staging.zuz.example',
+      ADMIN_VPN_CIDRS: '10.8.0.0/16',
+      ADMIN_DATA: 'api',
+      ADMIN_API_URL_IL: 'https://api-il.staging.zuz.example/v1',
+      ADMIN_API_SIGNING_KEY: JSON.stringify(signing),
+      ADMIN_API_SIGNING_KID: 'zuz-staging-admin-1',
+    };
+  }
+
+  it('(a) staging in api mode with none of the five keys parses, and oidcConfigured is false', async () => {
+    const cfg = parseAdminConfig(await staging());
+    expect(oidcConfigured(cfg)).toBe(false);
+  });
+
+  it('(b) any one to four of the five is a ConfigError naming the missing keys and quoting no value', async () => {
+    const base = await staging();
+    for (let n = 1; n <= 4; n++) {
+      const present = OIDC_KEYS.slice(0, n);
+      const missing = OIDC_KEYS.slice(n);
+      const env = { ...base, ...Object.fromEntries(present.map((k) => [k, oidc[k]])) };
+      let error: unknown;
+      try {
+        parseAdminConfig(env);
+      } catch (e) {
+        error = e;
+      }
+      expect(error).toBeInstanceOf(ConfigError);
+      const message = (error as Error).message;
+      for (const k of missing) expect(message).toContain(k);
+      for (const k of present) expect(message).not.toContain(`${k}:`);
+      for (const v of Object.values(oidc)) expect(message).not.toContain(v);
+    }
+  });
+
+  it('(c) all five behave as before: configured, and the https and loopback rules still refuse a bad URL', async () => {
+    const env = { ...(await staging()), ...oidc };
+    expect(oidcConfigured(parseAdminConfig(env))).toBe(true);
+    expect(() => parseAdminConfig({ ...env, ADMIN_OIDC_ISSUER: 'http://idp.zuz.example/oidc' })).toThrow(/ADMIN_OIDC_ISSUER: must be https/);
+    expect(() => parseAdminConfig({ ...env, ADMIN_OIDC_JWKS_URL: 'https://localhost/keys' })).toThrow(/ADMIN_OIDC_JWKS_URL: must be https and not a loopback host/);
+    expect(() => parseAdminConfig({ ...env, ADMIN_OIDC_JWKS_URL: 'not a url' })).toThrow(/ADMIN_OIDC_JWKS_URL/);
   });
 });

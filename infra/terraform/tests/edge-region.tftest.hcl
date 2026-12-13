@@ -71,9 +71,6 @@ variables {
   image_tag               = "abc1234"
   locked_backup_vault_arn = "arn:aws:backup:eu-central-1:222222222222:backup-vault:zuz-locked"
   webhook_provider_cidrs  = ["198.51.100.0/24"]
-  admin_oidc_issuer       = "https://identitycenter.example/oidc"
-  admin_oidc_client_id    = "zuz-admin"
-  admin_oidc_jwks_url     = "https://identitycenter.example/oidc/keys"
   pager_endpoint          = "https://events.pager.example/integration/test/enqueue"
   image_digests = {
     api     = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

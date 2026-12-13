@@ -127,22 +127,6 @@ variable "deletion_protection" {
   default     = true
 }
 
-# The admin console's Identity Center OIDC application (T-0914). The ID token's audience is the client id.
-variable "admin_oidc_issuer" {
-  description = "Issuer URL of the Identity Center OIDC application the admin console signs in with."
-  type        = string
-}
-
-variable "admin_oidc_client_id" {
-  description = "Client id of that application; also the audience of the ID tokens the console verifies."
-  type        = string
-}
-
-variable "admin_oidc_jwks_url" {
-  description = "JWKS URL the console verifies ID tokens against."
-  type        = string
-}
-
 variable "markets" {
   description = "Markets this environment builds, lower-case codes. Phase 1 launches only IL (the default); US stays dormant. Add \"us\" to build its api, jit and worker services, hosts, webhook rule and alarms. Must contain \"il\"."
   type        = set(string)

@@ -1377,9 +1377,6 @@ run "prod_deploy_role_carries_the_guard_without_the_deploy_record" {
     image_tag               = "sha-abc123abc123"
     image_digests           = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
     locked_backup_vault_arn = "arn:aws:backup:eu-central-1:222222222222:backup-vault:zuz-locked"
-    admin_oidc_issuer       = "https://identitycenter.example/oidc"
-    admin_oidc_client_id    = "zuz-admin"
-    admin_oidc_jwks_url     = "https://identitycenter.example/oidc/keys"
     pager_endpoint          = "https://events.pager.example/integration/test/enqueue"
   }
 

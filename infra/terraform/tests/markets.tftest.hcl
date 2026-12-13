@@ -126,9 +126,6 @@ variables {
   image_tag               = "abc1234"
   locked_backup_vault_arn = "arn:aws:backup:eu-central-1:222222222222:backup-vault:zuz-locked"
   webhook_provider_cidrs  = ["198.51.100.0/24"]
-  admin_oidc_issuer       = "https://identitycenter.example/oidc"
-  admin_oidc_client_id    = "zuz-admin"
-  admin_oidc_jwks_url     = "https://identitycenter.example/oidc/keys"
   pager_endpoint          = "https://events.pager.example/integration/test/enqueue"
   # T-0088: the images run by digest, from the release record; the tag only names the release.
   image_digests = {
@@ -347,6 +344,12 @@ run "staging_defaults_to_il_only" {
   assert {
     condition     = module.admin.environment["ADMIN_API_URL_IL"] == "https://api-il.staging.zuz.example/v1" && !contains(keys(module.admin.environment), "ADMIN_API_URL_US")
     error_message = "T-1180: with US off, ADMIN_API_URL_US is not set (no fallback to the IL API)"
+  }
+
+  # No external identity provider for the first apply (T-1507, ADR-020): the admin service gets no ADMIN_OIDC_* key and there is no secret container for one.
+  assert {
+    condition     = length([for k in keys(module.admin.environment) : k if startswith(k, "ADMIN_OIDC_")]) == 0 && length([for k in keys(module.secrets.arns) : k if strcontains(k, "oidc")]) == 0
+    error_message = "T-1507: staging's admin service has no ADMIN_OIDC_* key and module.secrets has no OIDC client secret container"
   }
 }
 

@@ -2,7 +2,9 @@
 // process requires come from the config schemas themselves, the keys an environment passes from its
 // Terraform, so adding a required key to the config without wiring it (or renaming it on one side
 // only) fails here instead of at boot in AWS.
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
@@ -593,4 +595,100 @@ describe('api.<domain> fronts the IL API (T-1174)', () => {
       expect(hcl).toMatch(/host_headers\s*=\s*local\.api_host_headers\[each\.key\]/);
     });
   }
+});
+
+// T-1481: the standing preview API. infra/preview plans one standing instance beside the per-PR stacks: APP_ENV=preview, the passkey leg on the
+// rpId app.zuzime.com that only a development, preview or test API accepts. Its database is never dropped. (The plans are asserted in
+// infra/terraform/tests/preview-standing.tftest.hcl; a mocked apply would run preview-db.sh, so the lifecycle is asserted here from the source.)
+describe('the standing preview API (T-1481)', () => {
+  const preview = read('infra/preview/main.tf');
+  const passkey = block(preview, 'standing_passkey_env');
+  const PASSKEY_KEYS = ['AUTH_ORIGINS', 'AUTH_RP_ID', 'PROVIDER_AUTH_PASSKEY'];
+  const raw = { ...VALID, PROVIDER_MODE_DEFAULT: 'sim', PROVIDER_AUTH_PASSKEY: 'webauthn', AUTH_RP_ID: 'app.zuzime.com', AUTH_ORIGINS: 'https://app.zuzime.com' } as Record<string, string>;
+
+  it('sets exactly the three passkey keys with their values, and the API and worker config read each of them', () => {
+    expect(keys(passkey).sort()).toEqual(PASSKEY_KEYS);
+    expect(passkey).toMatch(/PROVIDER_AUTH_PASSKEY\s*=\s*"webauthn"/);
+    expect(passkey).toMatch(/AUTH_RP_ID\s*=\s*"app\.zuzime\.com"/);
+    expect(passkey).toMatch(/AUTH_ORIGINS\s*=\s*"https:\/\/app\.zuzime\.com"/);
+    for (const schema of [apiConfigSchema, workerConfigSchema]) {
+      for (const k of PASSKEY_KEYS) expect(Object.keys((schema as unknown as { shape: Shape }).shape), k).toContain(k);
+    }
+  });
+
+  it('gives only the standing instance the keys: the per-PR environment and the common one carry none', () => {
+    expect(block(preview, 'common_env')).not.toMatch(/PROVIDER_AUTH_PASSKEY|AUTH_RP_ID|AUTH_ORIGINS/);
+    expect(preview).toMatch(/instance_env\s*=\s*var\.standing \? merge\(\{ PREVIEW_INSTANCE = local\.instance \}, local\.standing_passkey_env\) : \{ PREVIEW_PR = local\.instance \}/);
+    for (const name of ['api', 'worker']) expect(preview).toMatch(new RegExp(`merge\\(local\\.common_env, local\\.instance_env, \\{ SERVICE_ROLE = "${name}" \\}\\)`));
+  });
+
+  it('loads under APP_ENV=preview and is refused in staging and prod, for the API and the worker', () => {
+    for (const load of [loadApiConfig, loadWorkerConfig]) {
+      expect(() => load({ ...raw, APP_ENV: 'preview' })).not.toThrow();
+      for (const appEnv of ['staging', 'prod']) expect(() => load({ ...raw, APP_ENV: appEnv, PROVIDER_MODE_DEFAULT: 'sandbox' }), appEnv).toThrow(/AUTH_RP_ID/);
+    }
+  });
+
+  it('never drops the database: create only, prevent_destroy, ignore_changes on the triggers, and the per-PR resource is skipped when standing', () => {
+    const start = preview.indexOf('resource "null_resource" "standing_database" {');
+    expect(start).toBeGreaterThan(0);
+    const body = preview.slice(start, preview.indexOf('\n}\n', start));
+    expect(body).toMatch(/count\s*=\s*var\.standing \? 1 : 0/);
+    expect(body).toMatch(/lifecycle\s*\{[^}]*prevent_destroy\s*=\s*true[^}]*ignore_changes\s*=\s*\[triggers\]/);
+    expect(body).not.toMatch(/when\s*=\s*destroy/);
+    expect(body).toMatch(/preview-db\.sh create/);
+    expect(body).not.toMatch(/preview-db\.sh drop/);
+    const perPr = preview.slice(preview.indexOf('resource "null_resource" "database" {'));
+    expect(perPr.slice(0, 80)).toMatch(/count\s*=\s*var\.standing \? 0 : 1/);
+  });
+
+  it('keeps open per-PR databases when preview-db.sh changes: the script hash is ignored, every other trigger still replaces', () => {
+    const start = preview.indexOf('resource "null_resource" "database" {');
+    const body = preview.slice(start, preview.indexOf('\n}\n', start));
+    // Editing the script would otherwise replace null_resource.database[0] in every open PR's state (drop, then create).
+    expect(body).toMatch(/lifecycle\s*\{\s*ignore_changes\s*=\s*\[triggers\["script"\]\]\s*\}/);
+    expect(body).not.toMatch(/prevent_destroy/);
+  });
+
+  it('needs Terraform 1.9 or newer, and makes pr_number optional with an exactly-one-of rule against standing', () => {
+    expect(read('infra/preview/versions.tf')).toMatch(/required_version\s*=\s*">= 1\.9"/);
+    const variables = read('infra/preview/variables.tf');
+    expect(variables).toMatch(/variable "standing" \{[\s\S]*?default\s*=\s*false/);
+    expect(variables).toMatch(/variable "pr_number" \{[\s\S]*?default\s*=\s*null/);
+    expect(variables).toMatch(/var\.standing \? var\.pr_number == null : var\.pr_number != null/);
+  });
+
+  describe('preview-db.sh', () => {
+    // A stub `aws` on an otherwise empty PATH: a refusal exits 2 before it is reached, and a name that is accepted reaches it (exit 99).
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'preview-db-'));
+    const marker = path.join(dir, 'aws-called');
+    fs.writeFileSync(path.join(dir, 'aws'), `#!/bin/sh\necho called >> '${marker}'\nexit 99\n`, { mode: 0o755 });
+    const run = (action: string, name: string) => {
+      const env = { PATH: dir, PREVIEW_DB_NAME: name, PREVIEW_CLUSTER: 'c', PREVIEW_TASK_DEF: 't', PREVIEW_SUBNETS: 's-1,s-2', PREVIEW_SECURITY_GROUP: 'sg-1', PREVIEW_REGION: 'eu-west-1', PREVIEW_ROLE_ARN: 'arn:aws:iam::444444444444:role/zuz-deploy' };
+      return spawnSync('/bin/bash', [path.join(ROOT, 'infra/preview/scripts/preview-db.sh'), action], { env, encoding: 'utf8' });
+    };
+    const called = () => fs.existsSync(marker);
+
+    it('refuses to drop preview_app before any AWS call', () => {
+      const r = run('drop', 'preview_app');
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/standing database/);
+      expect(called()).toBe(false);
+    });
+
+    it('refuses preview_app;x, preview_ and preview_12a for create, before any AWS call', () => {
+      for (const name of ['preview_app;x', 'preview_', 'preview_12a', 'preview_app_x', 'PREVIEW_app']) {
+        expect(run('create', name).status, name).toBe(2);
+      }
+      expect(called()).toBe(false);
+    });
+
+    it('accepts preview_app and preview_<n> for create, and preview_<n> for drop (the stub aws is reached)', () => {
+      for (const [action, name] of [['create', 'preview_app'], ['create', 'preview_12'], ['drop', 'preview_12']] as const) {
+        expect(run(action, name).status, `${action} ${name}`).toBe(99);
+      }
+      expect(called()).toBe(true);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  });
 });
