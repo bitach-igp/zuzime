@@ -16,6 +16,7 @@ import { CrowdedClient } from './client.ts';
 import { FakeCrowded } from './fake-crowded.ts';
 import { InMemoryKeyLedger, type KeyLedger } from './institution-banking.ts';
 import { CrowdedFunding, type CrowdedFundingOptions } from './funding.ts';
+import { CrowdedHostedFunding } from './hosted-funding.ts';
 import { CrowdedMemberAccounts } from './member-accounts.ts';
 import { CrowdedMirror } from './mirror.ts';
 
@@ -614,7 +615,94 @@ describe('CrowdedFunding hosted loads (T-0700, TST-WAL-002, TST-WAL-003)', () =>
       const h = harness({ wrap });
       const l = await start(h);
       h.fake.payIntent(ref(h, l), 'card');
-      expect(await attempt(h.adapter.getLoad(l.loadId))).toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      expect(await attempt(h.adapter.getLoad(l.loadId))).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', unreadable: true });
+    });
+
+    // T-1471: an answer Crowded gave and we cannot read is marked; an outage, a 404 and a key-ledger fault are not.
+    type Body = { data?: Record<string, unknown> & { payments?: Record<string, unknown>[] } };
+    // Armed only after the load is made: the create itself reads the intent back.
+    const tamper = (edit: (body: Body) => void, armed: { on: boolean }) => (f: typeof globalThis.fetch): typeof globalThis.fetch => async (input, init) => {
+      const res = await f(input, init);
+      if (!armed.on || !String(input).includes('/intents/')) return res;
+      const body = (await res.json()) as Body;
+      edit(body);
+      return new Response(JSON.stringify(body), { status: res.status, headers: { 'content-type': 'application/json' } });
+    };
+    const withPayment = async (edit: (p: Record<string, unknown>) => void, intent?: (b: Body) => void) => {
+      const armed = { on: false };
+      const h = harness({ wrap: tamper((b) => (intent ? intent(b) : (b.data?.payments ?? []).forEach(edit)), armed) });
+      const l = await start(h);
+      h.fake.payIntent(ref(h, l), 'card');
+      armed.on = true;
+      return { h, l };
+    };
+
+    it('P3: an answer we cannot read is PROVIDER_UNAVAILABLE with unreadable true (T-1471)', async () => {
+      const cases: [string, (p: Record<string, unknown>) => void, ((b: Body) => void)?][] = [
+        ['a disputed payment', (p) => void (p['status'] = 'disputed')],
+        ['an intent that is not an object', () => undefined, (b) => void (b.data = 'nope' as never)],
+        ['a payment with no createdAt', (p) => void delete p['createdAt']],
+        ['a requestedAmount of 1.5', () => undefined, (b) => void (b.data!['requestedAmount'] = 1.5)],
+        ['a payment amount of 1.5', (p) => void (p['amount'] = 1.5)],
+        ['a payment fee of x', (p) => void (p['fee'] = 'x')],
+        ['a payment with no id', (p) => void delete p['id']],
+      ];
+      for (const [name, edit, intent] of cases) {
+        const { h, l } = await withPayment(edit, intent);
+        const r = await attempt(h.adapter.getLoad(l.loadId));
+        expect(r, name).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', unreadable: true });
+      }
+    });
+
+    it('P3: a payment page that is not https on a read is unreadable (T-1471)', async () => {
+      const armed = { on: false };
+      const h = harness({ wrap: tamper((b) => void (b.data!['paymentUrl'] = 'http://pay.example/x'), armed) });
+      const l = await start(h);
+      armed.on = true;
+      expect(await attempt(h.adapter.getLoad(l.loadId))).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', unreadable: true });
+    });
+
+    it('P3: an outage, a 404 and a key-ledger fault are not unreadable (T-1471)', async () => {
+      const h = harness();
+      const l = await start(h);
+      h.fake.outageRequests = 1;
+      expect(await attempt(h.adapter.getLoad(l.loadId))).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', unreadable: false });
+
+      const gone = new FakeCrowded({ token: TOKEN, now: () => h.clock.t });
+      const chapter = gone.seedChapter();
+      const stray = harness({ fake: gone, chapterId: chapter, ledger: h.ledger, clock: h.clock });
+      expect(await attempt(stray.adapter.getLoad(`crowded:${chapter}:${intentId(l.loadId)}`))).toMatchObject({ code: 'UNKNOWN_LOAD', unreadable: false });
+
+      let broken = false;
+      const inner = new InMemoryKeyLedger();
+      const ledger: KeyLedger = {
+        get: async (k) => {
+          if (broken && k.startsWith('load:payment:')) throw new Error('store down');
+          return inner.get(k);
+        },
+        put: (k, e) => inner.put(k, e),
+        putIfAbsent: (k, e) => inner.putIfAbsent!(k, e),
+      };
+      const k = harness({ ledger });
+      const kl = await start(k);
+      k.fake.payIntent(ref(k, kl), 'card');
+      broken = true;
+      expect(await attempt(k.adapter.getLoad(kl.loadId))).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', unreadable: false });
+    });
+
+    it('P3: through the hosted router the unreadable flag passes unchanged (T-1471)', async () => {
+      const shared = new InMemoryKeyLedger();
+      const armed = { on: false };
+      const wrap = tamper((b) => (b.data?.payments ?? []).forEach((p) => void (p['status'] = 'disputed')), armed);
+      const probe = harness({ wrap });
+      const prefix = `chapter:${probe.chapterId}:`;
+      const view: KeyLedger = { get: (k) => shared.get(prefix + k), put: (k, e) => shared.put(prefix + k, e), putIfAbsent: (k, e) => shared.putIfAbsent!(prefix + k, e) };
+      const h = harness({ fake: probe.fake, chapterId: probe.chapterId, ledger: view, wrap });
+      const l = await start(h);
+      h.fake.payIntent(ref(h, l), 'card');
+      armed.on = true;
+      const router = new CrowdedHostedFunding({ client: h.client, hmacKey: MAC_KEY, ledger: shared, achHoldDays: 3, redirectHosts: ['app.example'], now: () => h.clock.t });
+      expect(await attempt(router.getLoad(l.loadId))).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', unreadable: true });
     });
 
     it('a payment never seen on a read of its intent is UNKNOWN_LOAD with no request', async () => {

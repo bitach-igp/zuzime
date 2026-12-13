@@ -41,7 +41,7 @@
 // `hmacKey` (a keyed hash: an IP address has too few possibilities for a bare one to hide it). Never put in an error or a log
 // line: the payer's address, an url, the token. Messages are fixed text; Crowded's own are not passed on.
 import { money, type Money } from '@zuz/domain';
-import { addBusinessDays, assertHttps, FundingError, isPublicIp, type FundingCreditPort, type FundingErrorCode, type FundingMethod, type FundingPort, type Load, type LoadStatus, type MirrorPort } from '@zuz/ports';
+import { addBusinessDays, assertHttps, FundingError, InstitutionBankingError, isPublicIp, type FundingCreditPort, type FundingErrorCode, type FundingMethod, type FundingPort, type Load, type LoadStatus, type MirrorPort } from '@zuz/ports';
 import { creditWallet, type CreditLoadView } from './credit.ts';
 import { CrowdedApiError, type CrowdedClient } from './client.ts';
 import { guardLedger, InMemoryKeyLedger, type KeyLedger } from './institution-banking.ts';
@@ -104,6 +104,10 @@ const HOST = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/
 const ID = /^[A-Za-z0-9_-]+$/;
 const fail = (code: FundingErrorCode, message: string): never => {
   throw new FundingError(code, message);
+};
+/** T-1471: Crowded answered and the answer cannot be read; the code stays PROVIDER_UNAVAILABLE (fail secure), the flag says asking again will not help. */
+const unreadable = (message: string): never => {
+  throw new FundingError('PROVIDER_UNAVAILABLE', message, { unreadable: true });
 };
 
 type PaymentStatus = 'pending' | 'processing' | 'succeeded' | 'failed' | 'returned' | 'refunded' | 'cancelled';
@@ -401,13 +405,14 @@ export class CrowdedFunding implements FundingPort {
   }
 
   /** The payment page url: https only, normalised. */
-  private pageUrl(raw: unknown): string {
-    if (typeof raw !== 'string') return fail('PROVIDER_UNAVAILABLE', 'The funding provider gave no payment page');
+  private pageUrl(raw: unknown, onRead = false): string {
+    const bad = (): never => (onRead ? unreadable('The funding provider gave no payment page') : fail('PROVIDER_UNAVAILABLE', 'The funding provider gave no payment page'));
+    if (typeof raw !== 'string') return bad();
     try {
       assertHttps(raw, 'paymentUrl');
       return new URL(raw).href;
     } catch {
-      return fail('PROVIDER_UNAVAILABLE', 'The funding provider gave no payment page');
+      return bad();
     }
   }
 
@@ -436,8 +441,22 @@ export class CrowdedFunding implements FundingPort {
     return { record: intent.result as LoadRecord };
   }
 
-  private async toLoad(askedId: string, record: LoadRecord, data: unknown): Promise<CrowdedLoad> {
-    if (!isRecord(data)) return fail('PROVIDER_UNAVAILABLE', 'The funding provider sent an unreadable intent');
+  /** T-1471: a `map.ts` helper that fails inside a read means Crowded's answer cannot be read; any other error (a key-ledger fault included) passes unchanged. */
+  private async asRead<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (e) {
+      if (e instanceof InstitutionBankingError) return unreadable('The funding provider sent an answer we cannot read');
+      throw e;
+    }
+  }
+
+  private toLoad(askedId: string, record: LoadRecord, data: unknown): Promise<CrowdedLoad> {
+    return this.asRead(() => this.toLoadRead(askedId, record, data));
+  }
+
+  private async toLoadRead(askedId: string, record: LoadRecord, data: unknown): Promise<CrowdedLoad> {
+    if (!isRecord(data)) return unreadable('The funding provider sent an unreadable intent');
     const amount = fromCents(data['requestedAmount']);
     const payments = (Array.isArray(data['payments']) ? data['payments'] : []).map((p) => this.payment(p));
     const intentStatus = low(data['status']);
@@ -451,7 +470,7 @@ export class CrowdedFunding implements FundingPort {
     if (!p) {
       if (intentStatus === 'returned') return base({ method: 'hosted', status: 'failed', failureCode: 'RETURNED' });
       if (intentStatus === 'cancelled' || intentStatus === 'canceled') return base({ method: 'hosted', status: 'failed' });
-      return base({ method: 'hosted', status: 'requires_action', action: { type: 'payment_page', url: this.pageUrl(data['paymentUrl']), ...(record.expiresAt ? { expiresAt: record.expiresAt } : {}) } });
+      return base({ method: 'hosted', status: 'requires_action', action: { type: 'payment_page', url: this.pageUrl(data['paymentUrl'], true), ...(record.expiresAt ? { expiresAt: record.expiresAt } : {}) } });
     }
 
     // Remember EVERY payment seen on the intent for this load (a failed first attempt too), so a webhook that names any of them
@@ -465,7 +484,7 @@ export class CrowdedFunding implements FundingPort {
     const live = payments
       .filter((x) => x.status === 'pending' || x.status === 'processing' || x.status === 'succeeded')
       .sort((a, b) => a.at.getTime() - b.at.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    if (live.some((x) => !/^[A-Za-z0-9_-]{1,64}$/.test(x.id))) return fail('PROVIDER_UNAVAILABLE', 'The funding provider sent a payment with an unreadable id');
+    if (live.some((x) => !/^[A-Za-z0-9_-]{1,64}$/.test(x.id))) return unreadable('The funding provider sent a payment with an unreadable id');
     const livePaymentIds = live.map((x) => ref('crowded', this.chapterId, x.id)).join(',');
     const metadata: CrowdedLoadMetadata = { paymentLoadId, intentLoadId, livePaymentIds, ...(p.fee ? { feeMinor: p.fee.minor.toString(), feeCovered: p.feeCovered ? ('true' as const) : ('false' as const) } : {}) };
     const method: FundingMethod = p.method === 'other' ? 'hosted' : p.method;
@@ -511,15 +530,24 @@ export class CrowdedFunding implements FundingPort {
   }
 
   private payment(raw: unknown): PaymentView {
-    if (!isRecord(raw)) return fail('PROVIDER_UNAVAILABLE', 'The funding provider sent an unreadable payment');
+    try {
+      return this.paymentRead(raw);
+    } catch (e) {
+      if (e instanceof InstitutionBankingError) return unreadable('The funding provider sent an answer we cannot read');
+      throw e;
+    }
+  }
+
+  private paymentRead(raw: unknown): PaymentView {
+    if (!isRecord(raw)) return unreadable('The funding provider sent an unreadable payment');
     const status = PAYMENT_STATUS[low(raw['status'])];
-    if (!status) return fail('PROVIDER_UNAVAILABLE', 'The funding provider sent a payment status we do not know');
+    if (!status) return unreadable('The funding provider sent a payment status we do not know');
     const m = low(raw['method']);
     const at = new Date(typeof raw['createdAt'] === 'string' ? raw['createdAt'] : NaN);
     // When it settled: Crowded's `completedAt` where it sends one, else the last update, else its creation (README question 35).
     const settledRaw = raw['completedAt'] ?? raw['updatedAt'] ?? raw['createdAt'];
     const settledAt = new Date(typeof settledRaw === 'string' ? settledRaw : NaN);
-    if (Number.isNaN(at.getTime()) || Number.isNaN(settledAt.getTime())) return fail('PROVIDER_UNAVAILABLE', 'The funding provider sent a payment without a date');
+    if (Number.isNaN(at.getTime()) || Number.isNaN(settledAt.getTime())) return unreadable('The funding provider sent a payment without a date');
     const fee = raw['fee'] === undefined || raw['fee'] === null ? undefined : fromCents(raw['fee']);
     return { id: str(raw['id']), method: m === 'card' ? 'card' : m === 'ach' ? 'ach' : 'other', status, amount: fromCents(raw['amount']), fee, feeCovered: raw['feeCovered'] === true, at, settledAt };
   }
