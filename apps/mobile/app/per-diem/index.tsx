@@ -1,9 +1,9 @@
 // Per-diem screen (T-1357, REQ-WAL-013, REQ-CRD-004): the bank's balance and available amount, the UTC month's rows, and the card
 // with Freeze or Unfreeze. Laid out as M09 (account and rows) and M20 (card footer) from the existing components. It shows money
 // and moves none. The bank's memo is untrusted text: a `Txt` only, never a link.
-import { useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { uuidv7, type Money } from '@zuz/domain';
-import { useApi } from '../../src/api.ts';
+import { useApi, type Capabilities } from '../../src/api.ts';
 import { useNow } from '../../src/clock.ts';
 import { BalanceHero, Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
 import { intlLocale, t, useLocale, type Locale } from '../../src/i18n.ts';
@@ -27,16 +27,37 @@ export function usePerDiemModel(): PerDiemModel {
 }
 
 export default function PerDiemScreen() {
-  return <PerDiemView model={usePerDiemModel()} viewer={useViewer()} />;
+  const api = useApi();
+  const capabilities = useCallback(() => api.club.getCapabilities(), [api]);
+  return <PerDiemView model={usePerDiemModel()} viewer={useViewer()} capabilities={capabilities} enrolmentId={useParams()['enrolment']} />;
+}
+
+/** T-1528: the "Monthly fee authorization" entry shows only while `billing.monthlyFee` is on; a failed or missing read keeps it hidden. */
+function useFeeEntry(capabilities: (() => Promise<Capabilities>) | undefined): boolean {
+  const [on, setOn] = useState(false);
+  useEffect(() => {
+    let live = true;
+    if (!capabilities) return;
+    capabilities().then(
+      (c) => live && setOn(c.features['billing.monthlyFee'] === true),
+      () => live && setOn(false),
+    );
+    return () => {
+      live = false;
+    };
+  }, [capabilities]);
+  return on;
 }
 
 const signed = (kind: 'credit' | 'debit', amount: Money, locale: Locale): string => `${kind === 'credit' ? '+' : '-'}${fmt(amount, locale)}`;
 const when = (iso: string, locale: Locale): string => new Date(iso).toLocaleString(intlLocale(locale), { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 const monthText = (month: string, locale: Locale): string => new Date(`${month}-01T00:00:00Z`).toLocaleDateString(intlLocale(locale), { month: 'long', year: 'numeric', timeZone: 'UTC' });
 
-export function PerDiemView({ model, viewer = 'member' }: { model: PerDiemModel; viewer?: 'member' | 'funder' }) {
+export function PerDiemView({ model, viewer = 'member', capabilities, enrolmentId }: { model: PerDiemModel; viewer?: 'member' | 'funder'; capabilities?: () => Promise<Capabilities>; enrolmentId?: string | undefined }) {
   const s = useStore(model.store);
   const locale = useLocale();
+  const router = useRouter();
+  const feeEntry = useFeeEntry(viewer === 'funder' ? undefined : capabilities);
   useEffect(() => void model.load(), [model]);
   const funder = viewer === 'funder';
   const title = funder ? (s.memberName ? t('perDiem.funded.title', locale, { name: s.memberName }) : t('perDiem.funded.titleNoName', locale)) : t('perDiem.title', locale);
@@ -118,6 +139,11 @@ export function PerDiemView({ model, viewer = 'member' }: { model: PerDiemModel;
             </Card>
           )}
           {s.funder ? <FunderSection model={model} /> : null}
+          {feeEntry && enrolmentId !== undefined ? (
+            <Card>
+              <ListRow title={t('feeAuth.title', locale)} onPress={() => router.push(`/per-diem/fee-authorization?id=${encodeURIComponent(enrolmentId)}`)} last testID="per-diem-fee-auth" />
+            </Card>
+          ) : null}
         </>
       )}
     </Screen>
