@@ -15,8 +15,14 @@ action="${1:?create|drop}"
 : "${PREVIEW_DB_NAME:?}" "${PREVIEW_CLUSTER:?}" "${PREVIEW_TASK_DEF:?}" "${PREVIEW_SUBNETS:?}"
 : "${PREVIEW_SECURITY_GROUP:?}" "${PREVIEW_REGION:?}" "${PREVIEW_ROLE_ARN:?}"
 
-if ! [[ "$PREVIEW_DB_NAME" =~ ^preview_[0-9]+$ ]]; then
-  echo "refusing database name '$PREVIEW_DB_NAME' (expected preview_<pr>)" >&2
+if ! [[ "$PREVIEW_DB_NAME" =~ ^preview_([0-9]+|app)$ ]]; then
+  echo "refusing database name '$PREVIEW_DB_NAME' (expected preview_<pr> or preview_app)" >&2
+  exit 2
+fi
+
+# T-1481: the standing database is never dropped by this script; a person does it.
+if [[ "$action" == "drop" && "$PREVIEW_DB_NAME" == "preview_app" ]]; then
+  echo "refusing to drop the standing database preview_app" >&2
   exit 2
 fi
 
