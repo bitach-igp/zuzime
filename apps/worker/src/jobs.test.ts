@@ -5,12 +5,15 @@ import { readdirSync, readFileSync } from 'node:fs';
 import type { ProjectionCardSweepRun } from './ledger/projection-card-sweep.ts';
 import { createApp } from '@zuz/api/app';
 import { generateSigningKey } from '@zuz/api/auth/tokens';
+import { loadRegistry, type FeatureFlags } from '@zuz/api/billing/capabilities';
+import { decideKyb } from '@zuz/api/test-institution';
+import { uuidv7 } from '@zuz/domain';
 import { createRegistry } from '@zuz/api/registry';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, crowdedFundingMarkets, JOB_EXCLUSIONS, loadCatalogueConfig, NIGHTLY, cardSweepRecorded, pgCycleLog, pgRunLog } from './jobs.ts';
 import { cycle, CYCLE_BUCKET_MS, DAILY_TICK_MS, IDLE, noLock, Scheduler, type Job } from './scheduler.ts';
-import { fixedClock, type AdvanceableClock } from '@zuz/ports';
+import { fixedClock, type AdvanceableClock, type InstitutionBankingPort } from '@zuz/ports';
 import { money } from '@zuz/domain';
 
 const SRC = new URL('./', import.meta.url);
@@ -525,5 +528,125 @@ describe('J1: crowdedFundingMarkets (T-1476, TST-LED-004)', () => {
     const source = readFileSync(new URL('./jobs.ts', import.meta.url), 'utf8');
     const call = /new UsBankingRecon\(([^;]*)\);/.exec(source)?.[1] ?? '';
     expect(call).toContain('() => crowdedFundingMarkets(registry)');
+  });
+});
+
+// T-1520 (owner decision F7): `us-banking-recon` runs on `institutions.usBankingRecon` or `institutions.usBanking`; the funding sweep stays on `institutions.usBanking` alone.
+describe('recon-only flag (T-1520, TST-LED-004)', () => {
+  // Flags are club-wide and read on every run. Like StaticFlags, the stub refuses a key that is not in config/flags.json.
+  class MutableFlags implements FeatureFlags {
+    private readonly on = new Set<string>();
+    private readonly known = new Set(loadRegistry().map((r) => r.key));
+    set(...keys: string[]): void {
+      for (const k of keys) if (!this.known.has(k)) throw new Error(`Unknown flag ${k}: flags live only in config/flags.json (constitution art. 8)`);
+      this.on.clear();
+      for (const k of keys) this.on.add(k);
+    }
+    isOn(key: string): boolean {
+      return this.on.has(key);
+    }
+    keys(): readonly string[] {
+      return [...this.known];
+    }
+  }
+  const RECON = 'institutions.usBankingRecon';
+  const BANKING = 'institutions.usBanking';
+  const WRITES = ['createEntity', 'createSubAccount', 'createCollection', 'createPaymentPage', 'sendAch', 'cancelAch', 'bookTransfer'] as const;
+  let rdb: TestDatabase;
+  let flags: MutableFlags;
+  let jobs: Job[];
+  let day = 2;
+  let now = new Date('2026-11-02T03:30:00Z'); // 05:30 in Israel, past the 03:00 run time
+  let sweep: ReturnType<typeof vi.spyOn>;
+  let reads: { collectPayments: ReturnType<typeof vi.spyOn>; transactions: ReturnType<typeof vi.spyOn> };
+  let writes: Record<(typeof WRITES)[number], ReturnType<typeof vi.spyOn>>;
+  const job = (name: string): Job => jobs.find((j) => j.name === name)!;
+  const writeCalls = () => Object.fromEntries(WRITES.map((w) => [w, writes[w].mock.calls.length]));
+  const noWrites = Object.fromEntries(WRITES.map((w) => [w, 0]));
+  const NO_SWEEP = { sent: 0, polled: 0, errors: 0, blocked: 0, errorClasses: [] };
+
+  beforeAll(async () => {
+    rdb = await createTestDatabase();
+    flags = new MutableFlags();
+    flags.set(BANKING);
+    const made = createRegistry('sim', fixedClock('2026-11-01T09:00:00Z') as AdvanceableClock);
+    const app = createApp({ db: rdb, registry: made.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags });
+    const inst = uuidv7(now);
+    await rdb.query(`insert into org.institution (id, name, market) values ($1, 'Recon Flag School', 'IL')`, [inst]);
+    await decideKyb(rdb, inst);
+    await app.services.usBanking.link(inst, uuidv7(now), { holder: 'institution', usEntity: { legalName: 'American Friends of Recon Flag School', ein: '12-3456789' } }, 'recon-flag-link-1', '198.51.100.4', now);
+    const entityRef = (await rdb.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'institution_us_banking' and entity_id = $1`, [inst])).rows[0]!.external_id;
+    made.simulators.simulators['institution-banking'].decide(entityRef);
+    await app.services.usBanking.read(inst, now);
+    // Installed after the rig's link and approval, so their writes are not counted.
+    const port = made.registry.resolve<InstitutionBankingPort>('institution-banking', 'IL');
+    reads = { collectPayments: vi.spyOn(port, 'collectPayments'), transactions: vi.spyOn(port, 'transactions') };
+    writes = Object.fromEntries(WRITES.map((w) => [w, vi.spyOn(port, w)])) as typeof writes;
+    sweep = vi.spyOn(app.services.usFunding, 'sweep');
+    jobs = buildJobs({ app, db: rdb, registry: made.registry, market: 'IL', clock: () => now, runs: pgRunLog(rdb), catalogue: loadCatalogueConfig() });
+  }, 120_000);
+  afterAll(async () => rdb.close());
+  // A new day each test: the nightly job runs once a day.
+  beforeEach(() => {
+    day += 1;
+    now = new Date(`2026-11-${String(day).padStart(2, '0')}T03:30:00Z`);
+    for (const spy of [sweep, ...Object.values(reads), ...Object.values(writes)]) spy.mockClear();
+  });
+
+  it('R1: only institutions.usBankingRecon on: the recon runs and reads, and writes nothing at the provider', async () => {
+    flags.set(RECON);
+    const report = await job('us-banking-recon').run();
+    expect(report).not.toMatchObject({ skipped: 'flag_off' });
+    expect(report).toMatchObject({ institutions: 1 });
+    expect(reads.collectPayments).toHaveBeenCalled();
+    expect(writeCalls()).toEqual(noWrites);
+  });
+
+  it('R2: only institutions.usBankingRecon on: the funding sweep does not run and nothing is written at the provider', async () => {
+    flags.set(RECON);
+    expect(await job('us-funding-sweep').run()).toEqual(NO_SWEEP);
+    expect(sweep).not.toHaveBeenCalled();
+    expect(writeCalls()).toEqual(noWrites);
+  });
+
+  it('R3: only institutions.usBanking on: the recon runs as in R1 and the sweep runs once for the market', async () => {
+    flags.set(BANKING);
+    const report = await job('us-banking-recon').run();
+    expect(report).not.toMatchObject({ skipped: 'flag_off' });
+    expect(report).toMatchObject({ institutions: 1 });
+    expect(reads.collectPayments).toHaveBeenCalled();
+    await job('us-funding-sweep').run();
+    expect(sweep).toHaveBeenCalledTimes(1);
+    expect(sweep.mock.calls[0]![0]).toBe('IL');
+  });
+
+  it('R4: both flags on: both run, the recon once (the second tick that day is idle) and the sweep once', async () => {
+    flags.set(RECON, BANKING);
+    expect(await job('us-banking-recon').run()).toMatchObject({ institutions: 1 });
+    expect(await job('us-banking-recon').run()).toBe(IDLE);
+    expect(reads.collectPayments).toHaveBeenCalledTimes(1);
+    await job('us-funding-sweep').run();
+    expect(sweep).toHaveBeenCalledTimes(1);
+  });
+
+  it('R5: both flags off: the recon skips with no provider call and the sweep does not run', async () => {
+    flags.set();
+    expect(await job('us-banking-recon').run()).toMatchObject({ skipped: 'flag_off' });
+    expect(await job('us-funding-sweep').run()).toEqual(NO_SWEEP);
+    expect(reads.collectPayments).not.toHaveBeenCalled();
+    expect(reads.transactions).not.toHaveBeenCalled();
+    expect(sweep).not.toHaveBeenCalled();
+  });
+
+  it('R6: read per run, not at build: the recon flag off on one day skips and on the next runs, with the same jobs', async () => {
+    const same = job('us-banking-recon');
+    flags.set();
+    expect(await same.run()).toMatchObject({ skipped: 'flag_off' });
+    expect(reads.collectPayments).not.toHaveBeenCalled();
+    day += 1;
+    now = new Date(`2026-11-${String(day).padStart(2, '0')}T03:30:00Z`);
+    flags.set(RECON);
+    expect(await same.run()).toMatchObject({ institutions: 1 });
+    expect(reads.collectPayments).toHaveBeenCalled();
   });
 });

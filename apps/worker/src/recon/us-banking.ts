@@ -1,4 +1,4 @@
-// Nightly reconciliation of the linked US accounts (T-0654, REQ-INS-026), behind institutions.usBanking. At 03:00 Israel time, for each
+// Nightly reconciliation of the linked US accounts (T-0654, REQ-INS-026), behind institutions.usBankingRecon or institutions.usBanking (T-1520, owner decision F7). At 03:00 Israel time, for each
 // institution whose own US account the bank approved, yesterday's (Israel day) payments and transactions are read through the port and
 // compared with what Zuz recorded:
 // - a provider payment with no row: if it is one of our payment pages, the row is created through the same insert as T-0652 and a case notes it;
@@ -13,6 +13,7 @@
 // institution's ZUZ- reference is public, so on its own it proves nothing: it explains a debit only for a request that went out, of exactly
 // that amount, and each request explains one debit (provisional until Crowded answers how a transaction names an ACH). Everything else the
 // bank reports going out is reported, as the card asks. A day lost to an outage is reconciled on the next run that can read the account.
+import { US_BANKING_FLAG } from '@zuz/api/institutions/us-banking';
 import type { UsCollections } from '@zuz/api/institutions/us-collections';
 import type { Database } from '@zuz/api/db';
 import { openCase } from '@zuz/api/ops/cases';
@@ -23,7 +24,7 @@ import { InstitutionBankingError, type CollectedPayment, type InstitutionBanking
 import { israelClock } from '../scheduler.ts';
 import { deadlineFor } from './recon.ts';
 
-const FLAG = 'institutions.usBanking';
+export const US_BANKING_RECON_FLAG = 'institutions.usBankingRecon';
 const INTENT_REF = 'fee_item_us_intent';
 const FUNDING_REF = 'institution_us_funding';
 const READ_BACK_MS = 30 * 86_400_000;
@@ -87,7 +88,7 @@ export class UsBankingRecon {
     const today = israelClock(now).day;
     const day = previousIsraelDay(now);
     const report: UsBankingReconReport = { day, institutions: 0, clean: 0, breaks: 0, outages: 0, withinDeadline: true };
-    if (!(await this.flags.isOn(FLAG))) return { ...report, skipped: 'flag_off' };
+    if (!(await this.flags.isOn(US_BANKING_RECON_FLAG)) && !(await this.flags.isOn(US_BANKING_FLAG))) return { ...report, skipped: 'flag_off' };
     const accounts = await this.accounts();
     report.institutions = accounts.length;
     // The markets whose funding is bound to crowded, read once per run (T-1476): the hosted recon reads nothing for any other.

@@ -1,10 +1,10 @@
 # RUN-09 US banking provider
 Owner: on-call engineer, with finance on-call · Severity: SEV2 (SEV1 if a collected payment is lost or an ACH moves money twice) · Last tested: never
 Alert: `port_contract_check_failed` or `port_error_rate` on `InstitutionBankingPort` (over 5% for 5 minutes); `webhook_signature_failures` for `crowded` (over 5 in 10 minutes); an ACH return or rejection (a case opens, T-0653); a duplicate-paid collection case (T-0652); the US reconciliation not finished by 06:00 IL (T-0654)
-Related: REQ-INS-022..026; flag `institutions.usBanking`; ports `InstitutionBankingPort`; RUN-01 (provider outage), RUN-03 (reconciliation break), RUN-05 (webhook backlog); `docs/vendors/crowded/README.md`
+Related: REQ-INS-022..026; flags `institutions.usBanking`, `institutions.usBankingRecon` (the nightly recon alone); ports `InstitutionBankingPort`; RUN-01 (provider outage), RUN-03 (reconciliation break), RUN-05 (webhook backlog); `docs/vendors/crowded/README.md`
 
 ## First five minutes
-1. Stabilise with reversible steps only. Provider down or erroring: flip `institutions.usBanking` to `degraded` in Admin → Providers & Flags with the banner copy below. New links, payment pages, ACH funding and the nightly sweep pause; payments already collected stay with the institution at the provider and nothing in our ledger moves.
+1. Stabilise with reversible steps only. Provider down or erroring: flip `institutions.usBanking` to `degraded` in Admin → Providers & Flags with the banner copy below. New links, payment pages, ACH funding and the nightly sweep pause; payments already collected stay with the institution at the provider and nothing in our ledger moves. Turning `institutions.usBanking` off (or to degraded) no longer pauses the nightly reconciliation once `institutions.usBankingRecon` is on: to stop `us-banking-recon`, both flags must be off. `institutions.usBanking` off still pauses links, payment pages, ACH funding and `us-funding-sweep` (T-1520).
 2. Confirm scope: which institutions are linked (Admin → Institutions → US banking), which calls fail (`GET /accounts`, collections, ACH), and whether the provider status page agrees. Do not re-send an ACH to "fix" it: sends carry our key, and a retry with the same key is safe; a new key is a second payment.
 3. Tell `#incidents`, with the institution names and the failing call. Never paste an account number, EIN, funder name, email or mobile there; use institution ids and `ops.external_ref` ids.
 

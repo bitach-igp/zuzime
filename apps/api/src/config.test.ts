@@ -845,6 +845,12 @@ describe('simulators in production (T-0043)', () => {
     ]);
   });
 
+  // T-1520: the recon-only flag reads institution-banking, so a simulator there is refused in prod while it alone is on.
+  it('R8: institutions.usBankingRecon is gated on the institution-banking port, in the order written', () => {
+    expect(PORT_FLAGS['institution-banking']).toEqual(['institutions.usBanking', 'institutions.usBankingRecon', 'institutions.deposits', 'institutions.money']);
+    expect(simulatorFlagViolations((cap) => (cap === 'institution-banking' ? 'sim' : 'sandbox'), (k) => k === 'institutions.usBankingRecon')).toEqual([{ port: 'institution-banking', flag: 'institutions.usBankingRecon' }]);
+  });
+
   it('allows a simulator whose flags are all off, and a vendor-bound port whatever its flags', () => {
     expect(simulatorFlagViolations(() => 'sim', () => false)).toEqual([]);
     expect(simulatorFlagViolations(() => 'sandbox', () => true)).toEqual([]);
