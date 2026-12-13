@@ -100,7 +100,7 @@ locals {
     PROVIDER_INSURANCE     = var.provider_insurance
     PROVIDER_ORG_IDP       = var.provider_org_idp
     PROVIDER_FEDERATED_IDP = var.provider_federated_idp
-    # Funding is chosen on its own (sim, stripe or crowded, T-1480); each notification channel too (T-0041). Choosing crowded also binds
+    # Funding is chosen on its own (sim or crowded, T-1480); each notification channel too (T-0041). Choosing crowded also binds
     # the member-account and banking ports, in funding_plain_env (api and worker only).
     PROVIDER_FUNDING      = var.provider_funding
     PROVIDER_NOTIFY_SMS   = var.provider_notify_sms
@@ -160,13 +160,6 @@ locals {
       APPLE_PRIVATE_KEY    = module.secrets.arns["apple-private-key"]
       GOOGLE_CLIENT_ID     = module.secrets.arns["google-client-id"]
       GOOGLE_CLIENT_SECRET = module.secrets.arns["google-client-secret"]
-    })
-    # T-0041. Stripe's key and endpoint secret are mapped only here: a half-set credential refuses boot, so they are no longer
-    # mapped on their own. STRIPE_WEBHOOK_SECRET may hold two comma-separated values during a rotation.
-    stripe = tomap({
-      STRIPE_API_KEY        = module.secrets.arns["stripe-api-key"]
-      STRIPE_WEBHOOK_SECRET = module.secrets.arns["stripe-webhook-secret"]
-      STRIPE_PLAN_PRODUCTS  = module.secrets.arns["stripe-plan-products"]
     })
     # T-1480: the five secrets of Crowded funding. They satisfy three sets of the config at once: the funding set (base url, token, funding
     # HMAC key), the member-account set (base url, token, member HMAC key) and the institution-banking set (base url, token, webhook secrets),
@@ -240,7 +233,6 @@ locals {
     var.provider_insurance == "cover-genius" ? local.adapter_secrets["cover-genius"] : tomap({}),
     var.provider_org_idp == "workos" ? local.adapter_secrets["workos"] : tomap({}),
     var.provider_federated_idp == "oidc" ? local.adapter_secrets["oidc"] : tomap({}),
-    var.provider_funding == "stripe" ? local.adapter_secrets["stripe"] : tomap({}),
     var.provider_funding == "crowded" ? local.adapter_secrets["crowded"] : tomap({}),
     var.provider_notify_sms == "twilio" ? local.adapter_secrets["twilio"] : tomap({}),
     var.provider_notify_email == "postmark" ? local.adapter_secrets["postmark"] : tomap({}),
@@ -480,9 +472,6 @@ module "secrets" {
     "db-readonly-password",
     "db-migrator-password",
     "jwt-signing-key",
-    "stripe-api-key",
-    "stripe-webhook-secret",
-    "stripe-plan-products",
     "crowded-base-url",
     "crowded-api-token",
     "crowded-webhook-secrets",
@@ -1815,18 +1804,18 @@ variable "provider_federated_idp" {
   }
 }
 
-# ---- Funding and notification channels (T-0041, T-1480) -----------------------------------------
+# ---- Funding and notification channels (T-0041, T-1480, T-1522) ----------------------------------
 # Same rule as above: `sim` until an operator opts in, and the named adapter's containers are filled first. Only sandbox
 # credentials are accepted (the config refuses a live key until the production guard, T-0043). Crowded is the phase-1 funding rail
-# (T-1480): choosing it also binds member-account and institution-banking to Crowded and needs crowded_ach_hold_days. `stripe` stays
-# allowed until its removal card.
+# (T-1480): choosing it also binds member-account and institution-banking to Crowded and needs crowded_ach_hold_days.
+# Only sim and crowded are offered (owner decision F5, T-1522): the app keeps its other funding adapter, but no environment can select it.
 variable "provider_funding" {
-  description = "Which provider backs funding (and billing, for stripe): sim, stripe or crowded. crowded also binds the member account and institution banking ports to Crowded."
+  description = "Which provider backs funding: sim or crowded. crowded also binds the member account and institution banking ports to Crowded."
   type        = string
   default     = "sim"
   validation {
-    condition     = contains(["sim", "stripe", "crowded"], var.provider_funding)
-    error_message = "provider_funding must be sim, stripe or crowded."
+    condition     = contains(["sim", "crowded"], var.provider_funding)
+    error_message = "provider_funding must be sim or crowded."
   }
 }
 
