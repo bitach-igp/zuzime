@@ -241,7 +241,7 @@ export class ProjectionCardService {
    * - T-1468's systemic rule: attempted = cards + thrown; at least CARD_ERROR_SYSTEMIC_MIN attempted and thrown at least half of them is systemic and writes no card-error rows and leaves streaks as they were.
    *   Otherwise an ok = false row (with the class) for each thrown card, an ok = true row for a finished card whose latest row is ok = false, and `projection_authorization_failing` once an account's streak reaches
    *   CARD_ERROR_CASE_AT (its errorClass is the latest row's, this run's; the key holds the streak's first failed run). A skipped or unreached account writes nothing, so a streak counts the account's attempted runs.
-   * Each streak's history comes from ONE query for the whole run.
+   * Each streak's history comes from ONE query for the whole run, and it returns only the open streaks (T-1474), so the read does not grow with an account's closed history.
    */
   async recordSweepRun(cards: readonly SweepRunCard[], now: Date, thrown: readonly SweepRunThrown[] = []): Promise<{ outage: boolean; systemic: boolean }> {
     const grid = sweepSlices(now);
@@ -270,7 +270,10 @@ export class ProjectionCardService {
     if (errorWork) {
       const history = (
         await this.d.db.query<{ account_id: string; run_at: Date | string; ok: boolean }>(
-          `select account_id, run_at, ok from ops.projection_card_error where account_id = any($1::uuid[]) order by account_id, run_at, id`,
+          // Only each account's open streak: the rows after its latest ok = true row (all of them when it has none). The CTE reads an account's rows once; `run_at` is the run's `now`, one row per account per run, so the strict > cannot drop a row.
+          `with streak_start as (select account_id, max(run_at) as ok_at from ops.projection_card_error where ok and account_id = any($1::uuid[]) group by account_id)
+           select e.account_id, e.run_at, e.ok from ops.projection_card_error e left join streak_start s on s.account_id = e.account_id
+           where e.account_id = any($1::uuid[]) and (s.ok_at is null or e.run_at > s.ok_at) order by e.account_id, e.run_at, e.id`,
           [[...cards.map((c) => c.accountId), ...thrown.map((t) => t.accountId)]],
         )
       ).rows;

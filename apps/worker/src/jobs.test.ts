@@ -97,12 +97,12 @@ describe('buildJobs (T-0022)', () => {
       ...Object.fromEntries(Object.keys(NIGHTLY).map((n) => [n, DAILY_TICK_MS / 1000])),
     });
     // The nightly jobs tick every minute and run once a day at their Israel time.
-    expect(NIGHTLY).toEqual({ 'balance-proof': '02:30', 'catalogue-sync': '03:00', 'kyb-rescreen': '05:00', 'kyb-refresh': '05:15', 'partner-recon': '05:30', 'deposit-reconcile': '06:30', 'us-banking-recon': '03:00', 'directory-report': '04:00' });
+    expect(NIGHTLY).toEqual({ 'balance-proof': '02:30', 'catalogue-sync': '03:00', 'kyb-rescreen': '05:00', 'kyb-refresh': '05:15', 'partner-recon': '05:30', 'deposit-reconcile': '06:30', 'us-banking-recon': '03:00', 'directory-report': '04:00', 'hosted-load-recon': '04:30' });
   });
 
   it('gives every job a scope: market jobs sweep their own market\'s rows, club jobs run one at a time in the club (T-0028)', () => {
     const byScope = (scope: string) => jobs.filter((j) => j.scope === scope).map((j) => j.name).sort();
-    expect(byScope('market')).toEqual(['ach-release-holds', 'allowance-pending', 'auto-reload', 'billing-events', 'card-token-events', 'catalogue-sync', 'deposit-reconcile', 'directory-drift', 'directory-report', 'esim-usage', 'kyb-rescreen', 'load-sweep', 'metrics-market', 'p2p-release-holds', 'partner-recon', 'payout-sweep', 'per-diem-moves', 'per-diem-notices', 'us-banking-recon', 'us-funding-sweep', 'webhook-replay']);
+    expect(byScope('market')).toEqual(['ach-release-holds', 'allowance-pending', 'auto-reload', 'billing-events', 'card-token-events', 'catalogue-sync', 'deposit-reconcile', 'directory-drift', 'directory-report', 'esim-usage', 'hosted-load-recon', 'kyb-rescreen', 'load-sweep', 'metrics-market', 'p2p-release-holds', 'partner-recon', 'payout-sweep', 'per-diem-moves', 'per-diem-notices', 'us-banking-recon', 'us-funding-sweep', 'webhook-replay']);
     expect(byScope('club')).toEqual(['agent-expire-intents', 'auth-event-deliver', 'balance-proof', 'card-release-holds', 'closure-mend', 'fx-refresh-rates', 'fx-void-stale', 'kyb-refresh', 'metrics-recon', 'monitoring', 'outbox-publish', 'p2p-expire-invites', 'p2p-expire-requests', 'projection-card-sweep', 'send-sweep', 'sso-marker-purge']);
     expect(jobs.every((j) => j.scope === 'market' || j.scope === 'club')).toBe(true);
   });
@@ -126,6 +126,7 @@ describe('buildJobs (T-0022)', () => {
       { job: 'IL:catalogue-sync', run_date: '2026-10-19' },
       { job: 'IL:deposit-reconcile', run_date: '2026-10-19' },
       { job: 'IL:directory-report', run_date: '2026-10-19' },
+      { job: 'IL:hosted-load-recon', run_date: '2026-10-19' },
       { job: 'IL:kyb-rescreen', run_date: '2026-10-19' },
       { job: 'IL:partner-recon', run_date: '2026-10-19' },
       { job: 'IL:us-banking-recon', run_date: '2026-10-19' },

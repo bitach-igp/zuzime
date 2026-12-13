@@ -101,9 +101,9 @@ const minorText = (v: unknown): string => (typeof v === 'string' && /^-?\d{1,20}
 /** The Israel calendar day of an ISO instant, or '' when the value is not one. */
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/;
 /** An ISO instant as the job wrote it, or '' when the value is not one. */
+const isoText = (v: unknown): string => (typeof v === 'string' && ISO_INSTANT.test(v) && !Number.isNaN(Date.parse(v)) ? v : '');
 /** An error class from the closed set (a DomainError code, `Error`, `unknown`), else nothing: a payload's text is never echoed. */
 const errorClassText = (v: unknown): string => (typeof v === 'string' && (v === 'Error' || v === 'unknown' || Object.prototype.hasOwnProperty.call(ERROR_CODES, v)) ? v : '');
-const isoText = (v: unknown): string => (typeof v === 'string' && ISO_INSTANT.test(v) && !Number.isNaN(Date.parse(v)) ? v : '');
 const ilDay = (v: unknown): string => {
   const t = typeof v === 'string' && ISO_INSTANT.test(v) ? Date.parse(v) : NaN;
   return Number.isNaN(t) ? '' : new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(t));

@@ -16,6 +16,7 @@ import { US_BANKING_FLAG } from '@zuz/api/institutions/us-banking';
 import { SocialTokenRevoker } from '@zuz/api/auth/social';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { perDiemHome } from '@zuz/api/wallet/per-diem-home';
+import { HostedLoadRecon } from '@zuz/api/wallet/load-recon';
 import { FundingError, type BankPort, type BillingPort, type EsimPort, type FundingPort, type FundingStatementPort, type FederatedIdPPort, type FxPort, type InstitutionBankingPort, type InsurancePort, type KybPort, type Market, type MemberAccountPort, type NotifyPort, NotifyService, type OrgIdPPort, type ProviderRegistry } from '@zuz/ports';
 import { guarded, minorToNumber, stdoutMetrics, type Metrics } from '@zuz/domain';
 import { z } from 'zod';
@@ -65,7 +66,7 @@ export const ESIM_USAGE_CYCLE_MS = 60 * 60_000;
  *  reconciliation (T-0684) reads the funding vendor's statement for yesterday at 05:30, half an hour ahead of REQ-LED-004's 06:00 deadline. The KYB rescreen
  *  and refresh (T-0624) run before the working day, so a payout that morning meets the day's answer. The
  *  deposit reconciliation (T-0618) reads yesterday's bank statement once the bank has closed the day. */
-export const NIGHTLY = { 'balance-proof': '02:30', 'catalogue-sync': '03:00', 'kyb-rescreen': '05:00', 'kyb-refresh': '05:15', 'partner-recon': '05:30', 'deposit-reconcile': '06:30', 'us-banking-recon': '03:00', 'directory-report': '04:00' } as const;
+export const NIGHTLY = { 'balance-proof': '02:30', 'catalogue-sync': '03:00', 'kyb-rescreen': '05:00', 'kyb-refresh': '05:15', 'partner-recon': '05:30', 'deposit-reconcile': '06:30', 'us-banking-recon': '03:00', 'directory-report': '04:00', 'hosted-load-recon': '04:30' } as const;
 
 /** What the nightly catalogue sync asks the vendors for: `config/catalogue.json`, so nothing is hard-coded. */
 export const catalogueConfigSchema = z
@@ -267,6 +268,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const depositRecon = new DepositReconcileJob(s.deposits, () => registry.resolve<BankPort>('bank', market), providerOf('bank'));
   // The US accounts' payments and transactions for yesterday against our records (T-0654); resolved when it runs.
   const usRecon = new UsBankingRecon(db, s.flags, s.usCollections, () => registry.resolve<InstitutionBankingPort>('institution-banking', market), market, clock);
+  // Each Crowded hosted load in the last 30 days read once and compared with our records (T-1470, REQ-LED-004); only where the funding binding is `crowded`. The port is resolved when it runs.
+  const hostedRecon = new HostedLoadRecon({ db, loads: s.loads, transfers: s.transfers, port: () => registry.resolve<FundingPort>('funding', market), provider: providerOf('funding'), market, clock });
   // The funding vendor's statement for yesterday against our ledger (T-0684, REQ-LED-004). The port and its provider name are
   // resolved when it runs (the provider is the key space of ops.external_ref, as in the load and closure services); a funding
   // port with no statement listing fails the run, so it is logged and retried rather than reconciling nothing.
@@ -342,6 +345,16 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     daily({ name: 'deposit-reconcile', scope: 'market', at: NIGHTLY['deposit-reconcile'], run: (now) => depositRecon.run(now) }, marketRuns, clock),
     daily({ name: 'directory-report', scope: 'market', at: NIGHTLY['directory-report'], run: () => drift.report() }, marketRuns, clock),
     daily({ name: 'us-banking-recon', scope: 'market', at: NIGHTLY['us-banking-recon'], run: (now) => usRecon.run(now) }, marketRuns, clock),
+    // The panel's run asks past the in-process day guard (`force`), then records the day as `daily`'s own `runNow` does (T-1470).
+    {
+      ...daily({ name: 'hosted-load-recon', scope: 'market', at: NIGHTLY['hosted-load-recon'], run: (now) => hostedRecon.run(now) }, marketRuns, clock),
+      runNow: async () => {
+        const started = clock();
+        const value = await hostedRecon.run(started, { force: true });
+        await marketRuns.record('hosted-load-recon', israelClock(started).day, started, clock());
+        return value;
+      },
+    },
   ];
 }
 
