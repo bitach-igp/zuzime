@@ -808,6 +808,50 @@ describe('the sweep takes the least recently asked first (T-1461, TST-WAL-003)',
       expect(await keyJournals(a.key)).toBe(0);
     });
 
+    const twiceCases = async (id: string) => (await fdb.query<{ status: string; payload: Record<string, unknown> }>(`select status, payload from ops.case where kind = 'load_paid_twice' and dedupe_key = $1`, [`load-paid-twice:${id}`])).rows;
+
+    it('D4 (T-1467): a held load whose read shows two live payments opens one load_paid_twice case; the transfer and journals stay as they were', async () => {
+      const r = rig('processing');
+      const h = await r.make(T0);
+      r.vendor.script.set(h.loadId!, ['on_hold']);
+      const at = LATE(0);
+      await r.sweep(at, 5);
+      expect(await ftransfers.get(h.id)).toMatchObject({ state: 'pending_hold' });
+      expect(await twiceCases(h.id)).toHaveLength(0);
+      const journalsBefore = await keyJournals(h.key);
+      r.vendor.extra.set(h.loadId!, { metadata: { livePaymentIds: 'v:1:p1,v:1:p2' } });
+      const due = new Date(at.getTime() + HELD_RECHECK_MS);
+      const out = await r.sweep(due, 5);
+      expect(out.report).toMatchObject({ failed: 0, errors: [] });
+      expect(await ftransfers.get(h.id)).toMatchObject({ state: 'pending_hold' });
+      expect(await keyJournals(h.key)).toBe(journalsBefore);
+      const rows = await twiceCases(h.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.payload.paymentIds).toEqual(['v:1:p1', 'v:1:p2']);
+      await r.sweep(new Date(due.getTime() + HELD_RECHECK_MS), 5);
+      expect(await twiceCases(h.id)).toHaveLength(1);
+    });
+
+    it('D5 (T-1467): the watch of an expired load reopens a resolved case when a second payment id appears', async () => {
+      const r = rig();
+      const w = await paged(r);
+      expect((await r.sweep(LAPSED, 5)).report).toMatchObject({ expired: 1 });
+      r.vendor.script.set(w.loadId!, ['succeeded']);
+      r.vendor.extra.set(w.loadId!, { ...PAGE(EXPIRES), metadata: { livePaymentIds: 'v:1:p1' } });
+      const at = new Date(LAPSED.getTime() + HELD_RECHECK_MS);
+      await r.sweep(at, 5);
+      expect((await lateCases(w.id)).map((c) => c.payload.paymentIds)).toEqual([['v:1:p1']]);
+      await fdb.query(`update ops.case set status = 'resolved' where dedupe_key = $1`, [`load-paid-after-expiry:${w.id}`]);
+      r.vendor.extra.set(w.loadId!, { ...PAGE(EXPIRES), metadata: { livePaymentIds: 'v:1:p1,v:1:p2' } });
+      const next = await r.sweep(new Date(at.getTime() + HELD_RECHECK_MS), 5);
+      expect(next.report).toMatchObject({ watched: 1, failed: 0, errors: [] });
+      const rows = await lateCases(w.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.status).toBe('open');
+      expect(rows[0]!.payload.paymentIds).toEqual(['v:1:p1', 'v:1:p2']);
+      expect(await keyJournals(w.key)).toBe(0);
+    });
+
     it('H1 (T-1461 review): a held load whose read keeps throwing is marked, so it does not sit first every cycle', async () => {
       const r = rig('processing');
       const h = await r.make(T0);

@@ -84,6 +84,11 @@ export interface CrowdedLoadMetadata {
   feeCovered?: 'true' | 'false';
   /** The load as its intent names it: `crowded:<chapter>:<intent>`, the id a load was made under (a caller that asked by a payment id finds its own load with it). */
   intentLoadId: string;
+  /**
+   * The payments that hold or are moving money (pending, processing or succeeded), as comma-joined `crowded:<chapter>:<payment>` refs,
+   * oldest first (T-1467). Empty when none is live. Failed, cancelled, returned and refunded payments are left out.
+   */
+  livePaymentIds: string;
 }
 export type CrowdedLoad = Load & { metadata?: CrowdedLoadMetadata };
 
@@ -456,7 +461,13 @@ export class CrowdedFunding implements FundingPort {
       if (!(await this.ledger.get(key))) await this.ledger.put(key, { body: '', result: intentLoadId });
     }
     const paymentLoadId = ref('crowded', this.chapterId, p.id);
-    const metadata: CrowdedLoadMetadata = { paymentLoadId, intentLoadId, ...(p.fee ? { feeMinor: p.fee.minor.toString(), feeCovered: p.feeCovered ? ('true' as const) : ('false' as const) } : {}) };
+    // The live payments (T-1467): the surplus of a second payment on one page is only visible as more than one id. An id that is not a plain token fails the read, so a comma never splits one.
+    const live = payments
+      .filter((x) => x.status === 'pending' || x.status === 'processing' || x.status === 'succeeded')
+      .sort((a, b) => a.at.getTime() - b.at.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    if (live.some((x) => !/^[A-Za-z0-9_-]{1,64}$/.test(x.id))) return fail('PROVIDER_UNAVAILABLE', 'The funding provider sent a payment with an unreadable id');
+    const livePaymentIds = live.map((x) => ref('crowded', this.chapterId, x.id)).join(',');
+    const metadata: CrowdedLoadMetadata = { paymentLoadId, intentLoadId, livePaymentIds, ...(p.fee ? { feeMinor: p.fee.minor.toString(), feeCovered: p.feeCovered ? ('true' as const) : ('false' as const) } : {}) };
     const method: FundingMethod = p.method === 'other' ? 'hosted' : p.method;
     const out = (over: { status: LoadStatus; holdUntil?: string; failureCode?: string }): CrowdedLoad => base({ method, ...over, metadata });
 
