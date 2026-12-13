@@ -1,4 +1,4 @@
-// TST-LED-004, TST-WAL-003 (T-1470): the nightly hosted-load reconciliation run. No vendor is called: the port is `ReconVendor`, a scripted
+// TST-LED-004, TST-WAL-003 (T-1470, T-1472): the nightly hosted-load reconciliation run. No vendor is called: the port is `ReconVendor`, a scripted
 // FundingPort; `sleep` is a recording stub, so nothing waits. Over PGlite with the real schema and a real LoadService and TransferService.
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
@@ -10,6 +10,7 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
+import { closedKey } from './load-closed.ts';
 import { HostedLoadRecon, RECON_READ_GAP_MS, type HostedLoadReconReport, type ReconSnapshot } from './load-recon.ts';
 import { LoadService } from './loads.ts';
 
@@ -79,7 +80,8 @@ describe('H1: the gate, the window and the day guard', () => {
   });
 
   it('reads the linked, in-window loads of its market only; a second run that day reads nothing unless forced', async () => {
-    const a = await make({ state: 'submitted', ageDays: 40 });
+    // T-1472: pending_hold, not submitted: a submitted load read succeeded for 40 days is now a paid_not_booked break.
+    const a = await make({ state: 'pending_hold', ageDays: 40 });
     const b = await make({ state: 'settled', ageDays: 29 });
     await make({ state: 'settled', ageDays: 31 });
     await make({ provider: 'stripe' });
@@ -281,5 +283,170 @@ describe('H6: our side is read after the vendor answers', () => {
     const snap = spy.mock.calls[0]![0];
     expect(snap.transfer.state).toBe('settled');
     expect(snap.journals.has(settleKey(snap.transfer.idempotencyKey))).toBe(true);
+  });
+});
+
+// ---- T-1472: the money classes ----
+const jcount = async (transferId: string): Promise<number> => (await db.query<{ n: number }>(`select count(*)::int as n from ledger.journal where transfer_id = $1`, [transferId])).rows[0]!.n;
+const available = async (partyId: string): Promise<bigint> => (await app.services.accounts.purses(partyId)).find((p) => p.currency === 'USD')?.available.minor ?? 0n;
+const stateOf = async (id: string): Promise<string> => (await db.query<{ state: string }>(`select state from ops.transfer where id = $1`, [id])).rows[0]!.state;
+const reads = (over: Partial<VendorLoad> & { ids?: string[] }) => (id: string): VendorLoad => {
+  const { ids, ...rest } = over;
+  return { ...vendorLoad(id), ...(ids ? { metadata: { livePaymentIds: ids.join(',') } } : {}), ...rest };
+};
+const breaks = (reason: string) => cases(`hosted-load-recon:${reason}:%`);
+
+/** A load settled through the real `loads.settle` (a settle journal and a credit), then aged. */
+async function settledLoad(ageDays = 1): Promise<Made & { member: string }> {
+  const m = await make();
+  const member = uuidv7(NOW);
+  await db.query(`update ops.transfer set to_party_id = $2, from_party_id = $2 where id = $1`, [m.id, member]);
+  const t = (await app.services.transfers.get(m.id))!;
+  await loads.settle(t, vendorLoad(m.loadId), t.idempotencyKey, NOW);
+  await db.query(`update ops.transfer set updated_at = $2 where id = $1`, [m.id, new Date(NOW.getTime() - ageDays * DAY)]);
+  return { ...m, member };
+}
+
+describe('H7: paid_twice on a settled load with no event', () => {
+  it('opens one case with both ids, posts nothing, and stays one through reruns, a resolution and the same read', async () => {
+    const m = await settledLoad();
+    const before = await available(m.member);
+    vendor.script = reads({ ids: ['pay_a', 'pay_b'] });
+    const first = await recon().run(NOW);
+    expect(first).toMatchObject({ paymentCases: 1, clean: 0 });
+    const rows = await cases('load-paid-twice:%');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.payload).toMatchObject({ transferId: m.id, paymentIds: ['pay_a', 'pay_b'] });
+    expect(BigInt((rows[0]!.payload['amount'] as { minor: string }).minor)).toBe(10_000n);
+    expect(await jcount(m.id)).toBe(1);
+    expect(await available(m.member)).toBe(before);
+    await recon().run(new Date(NOW.getTime() + DAY));
+    expect(await cases('load-paid-twice:%')).toHaveLength(1);
+    await db.query(`update ops.case set status = 'resolved' where dedupe_key like 'load-paid-twice:%'`);
+    await recon().run(new Date(NOW.getTime() + 2 * DAY));
+    expect((await db.query<{ status: string }>(`select status from ops.case where dedupe_key like 'load-paid-twice:%'`)).rows).toEqual([{ status: 'resolved' }]);
+    vendor.script = reads({ ids: ['pay_a', 'pay_b', 'pay_c'] });
+    await recon().run(new Date(NOW.getTime() + 3 * DAY));
+    expect((await db.query<{ status: string; ids: string[] }>(`select status, payload->'paymentIds' as ids from ops.case where dedupe_key like 'load-paid-twice:%'`)).rows).toEqual([{ status: 'open', ids: ['pay_a', 'pay_b', 'pay_c'] }]);
+  });
+});
+
+describe('H8: paid_after_expiry past the 7-day watch', () => {
+  it('opens one case for a PAGE_EXPIRED load failed 10 days ago and read succeeded; no journal, still failed', async () => {
+    const m = await make({ state: 'failed', code: 'PAGE_EXPIRED', ageDays: 10 });
+    vendor.script = reads({ ids: ['pay_a'] });
+    expect(await recon().run(NOW)).toMatchObject({ paymentCases: 1 });
+    const rows = await cases('load-paid-after-expiry:%');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.payload).toMatchObject({ transferId: m.id, vendorStatus: 'succeeded' });
+    expect(await jcount(m.id)).toBe(0);
+    expect(await stateOf(m.id)).toBe('failed');
+  });
+});
+
+describe('H9: paid_not_booked', () => {
+  it('opens one high break at 60 minutes, none at 59, for succeeded and for on_hold', async () => {
+    const early = await make({ ageMin: 59 });
+    await recon().run(NOW);
+    expect(await breaks('paid_not_booked')).toEqual([]);
+    await db.query(`update ops.transfer set updated_at = $2 where id = $1`, [early.id, new Date(NOW.getTime() - 60 * 60_000)]);
+    const r = await recon().run(NOW, { force: true });
+    expect(r.breaks).toMatchObject({ paid_not_booked: 1 });
+    let rows = await breaks('paid_not_booked');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: 'recon_break', severity: 'high' });
+    expect(rows[0]!.payload).toMatchObject({ provider: 'crowded', externalId: early.loadId, transferId: early.id, state: 'submitted', vendorStatus: 'succeeded', amount: { minor: '10000', currency: 'USD' } });
+    await recon().run(NOW, { force: true });
+    expect(await breaks('paid_not_booked')).toHaveLength(1);
+    const held = await make({ ageMin: 120 });
+    vendor.script = reads({ status: 'on_hold' });
+    await recon().run(NOW, { force: true });
+    rows = await breaks('paid_not_booked');
+    expect(rows.map((x) => x.payload['transferId']).sort()).toEqual([early.id, held.id].sort());
+  });
+
+  it('counts a settle, an unreversed hold and an unreversed :closed as booked, and a reversed one as not', async () => {
+    const closed = await make();
+    const member = uuidv7(NOW);
+    await db.query(`update ops.transfer set to_party_id = $2, from_party_id = $2 where id = $1`, [closed.id, member]);
+    await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, 'closed', $4)`, [member, Buffer.from(uuidv7(NOW).padEnd(32, '0')), Buffer.from('sealed-phone-0001'), NOW]);
+    const t = (await app.services.transfers.get(closed.id))!;
+    await loads.hold(t, '2026-12-20T00:00:00Z', NOW);
+    expect(await stateOf(closed.id)).toBe('submitted');
+    const journal = (await db.query<{ id: string }>(`select id from ledger.journal where idempotency_key = $1`, [closedKey(t.idempotencyKey)])).rows[0]!;
+    await db.query(`update ops.transfer set updated_at = $2 where id = $1`, [closed.id, new Date(NOW.getTime() - 2 * 3_600_000)]);
+    const heldLoad = await settledLoad();
+    await db.query(`update ops.transfer set state = 'submitted' where id = $1`, [heldLoad.id]);
+    vendor.script = reads({ status: 'on_hold' });
+    await recon().run(NOW);
+    expect(await breaks('paid_not_booked')).toEqual([]);
+    await app.services.ledger.reverse(journal.id, `${closedKey(t.idempotencyKey)}:reversal`);
+    await recon().run(NOW, { force: true });
+    const rows = await breaks('paid_not_booked');
+    expect(rows.map((x) => x.payload['transferId'])).toEqual([closed.id]);
+  });
+});
+
+describe('H10: booked_not_paid', () => {
+  it('opens one break for a settled load read failed REFUNDED, reverses nothing, and stays quiet once resolved', async () => {
+    const m = await settledLoad();
+    const before = await available(m.member);
+    vendor.script = reads({ status: 'failed', failureCode: 'REFUNDED' });
+    await recon().run(NOW);
+    const rows = await breaks('booked_not_paid');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ severity: 'high', payload: { transferId: m.id, state: 'settled', vendorStatus: 'failed', vendorFailureCode: 'REFUNDED', amount: { minor: '10000', currency: 'USD' } } });
+    expect(await stateOf(m.id)).toBe('settled');
+    expect(await jcount(m.id)).toBe(1);
+    expect(await available(m.member)).toBe(before);
+    await db.query(`update ops.case set status = 'resolved' where dedupe_key like 'hosted-load-recon:booked_not_paid:%'`);
+    await recon().run(new Date(NOW.getTime() + DAY));
+    expect((await db.query<{ status: string }>(`select status from ops.case where dedupe_key like 'hosted-load-recon:booked_not_paid:%'`)).rows).toEqual([{ status: 'resolved' }]);
+  });
+
+  it('raises none when load_returned_after_release exists, for a pending_hold load read failed or processing, or a settled load read succeeded', async () => {
+    const told = await settledLoad();
+    await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'load_returned_after_release', $2, 'high', 'resolved', '{}', $3)`, [uuidv7(NOW), `load-returned:${told.id}`, NOW]);
+    await make({ state: 'pending_hold', ageDays: 1 });
+    const slow = await make({ state: 'pending_hold', ageDays: 1 });
+    vendor.script = (id) => ({ ...vendorLoad(id), status: id === slow.loadId ? 'processing' : 'failed' });
+    await recon().run(NOW);
+    expect(await breaks('booked_not_paid')).toEqual([]);
+    expect((await db.query<{ status: string }>(`select status from ops.case where kind = 'load_returned_after_release'`)).rows).toEqual([{ status: 'resolved' }]);
+    await db.query(`delete from ops.case`);
+    vendor.script = reads({});
+    await recon().run(NOW, { force: true });
+    expect(await breaks('booked_not_paid')).toEqual([]);
+  });
+});
+
+describe('H11: unknown_at_vendor', () => {
+  it('opens one break with no vendorStatus or paymentIds after one call', async () => {
+    const m = await settledLoad();
+    vendor.script = () => {
+      throw new FundingError('UNKNOWN_LOAD', 'no such load');
+    };
+    await recon().run(NOW);
+    expect(vendor.calls).toEqual([m.loadId]);
+    const rows = await breaks('unknown_at_vendor');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ severity: 'high', payload: { transferId: m.id, externalId: m.loadId } });
+    expect(rows[0]!.payload).not.toHaveProperty('vendorStatus');
+    expect(rows[0]!.payload).not.toHaveProperty('paymentIds');
+  });
+});
+
+describe('H12: the fresh re-read reaches the classes', () => {
+  it('raises no paid_not_booked when a webhook settled the load before the read answered succeeded', async () => {
+    const m = await make({ ageMin: 120 });
+    const member = uuidv7(NOW);
+    await db.query(`update ops.transfer set to_party_id = $2, from_party_id = $2 where id = $1`, [m.id, member]);
+    vendor.script = async (id) => {
+      const t = (await app.services.transfers.get(m.id))!;
+      await loads.settle(t, vendorLoad(id), t.idempotencyKey, NOW);
+      return vendorLoad(id);
+    };
+    expect(await recon().run(NOW)).toMatchObject({ clean: 1 });
+    expect(await breaks('paid_not_booked')).toEqual([]);
   });
 });

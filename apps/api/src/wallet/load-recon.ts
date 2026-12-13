@@ -1,15 +1,16 @@
 // Nightly hosted-load reconciliation, the run (T-1470, REQ-LED-004, REQ-WAL-003, REQ-WAL-002). Each Crowded hosted load in the window is read once
-// through the funding port, paced and bounded; then its transfer and journals are read again and handed to `compare`. This card is the run: `compare`
-// opens nothing yet (T-1472 and T-1473 add the classes). Our code writes only `ops.case` rows: no journal, no state change, no vendor write.
+// through the funding port, paced and bounded; then its transfer and journals are read again and handed to `compare` (T-1472: the money classes;
+// T-1473 adds the rest). Our code writes only `ops.case` rows: no journal, no state change, no vendor write.
 //
 // A run that has read never throws and never reads twice in one Israel day in one process (the shared `daily()` retries a thrown run, or a failed
 // `record`, every minute, and a re-read of up to 1,500 loads a minute would starve the webhooks and the load sweep). Only the window query throws.
 import type { Database } from '../db.ts';
 import type { FundingPort, Load as VendorLoad, Market } from '@zuz/ports';
 import { FundingError } from '@zuz/ports';
+import { toWire } from '@zuz/domain';
 import { openCase } from '../ops/cases.ts';
 import { closedKey } from './load-closed.ts';
-import { livePaymentIds } from './load-cases.ts';
+import { livePaymentIds, paidAfterExpiryKey, paidTwiceKey, returnedCaseKey } from './load-cases.ts';
 import { holdKey, settleKey } from '../transfers/journal-keys.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import type { LoadService } from './loads.ts';
@@ -24,6 +25,8 @@ export const RECON_ATTEMPTS = 3;
 export const RECON_OUTAGE_AFTER = 5;
 /** Consecutive loads that gave no answer of any kind that stop the run. */
 export const RECON_ERROR_STOP = 10;
+/** A `submitted` load Crowded shows paid and we have booked nothing for, this long after its last change, is stuck, not slow. */
+export const RECON_BOOK_GRACE_MS = 3_600_000;
 
 export interface HostedLoadReconReport {
   day: string;
@@ -37,6 +40,8 @@ export interface HostedLoadReconReport {
   stopped: boolean;
   caseWriteFailed: boolean;
   clean: number;
+  /** Loads with a `load_paid_twice` or `load_paid_after_expiry` case after this night's call to T-1467's openers. */
+  paymentCases: number;
   breaks: Record<string, number>;
   errors: { transferId: string; error: string }[];
 }
@@ -64,6 +69,9 @@ export interface HostedLoadReconDeps {
 
 type Answer = { kind: 'load'; vendor: VendorLoad } | { kind: 'unknown' } | { kind: 'unreadable' } | { kind: 'unavailable' } | { kind: 'error'; error: string };
 
+/** Opens one `recon_break` case once (never reopens); answers whether this call opened it. */
+type Open = (reason: string, dedupeKey: string, payload: Record<string, unknown>, severity?: 'medium' | 'high') => Promise<boolean>;
+
 interface Row {
   id: string;
   load_id: string;
@@ -86,7 +94,7 @@ export class HostedLoadRecon {
 
   async run(now: Date, opts: { force?: boolean } = {}): Promise<HostedLoadReconReport> {
     const day = israelDay(now);
-    const report: HostedLoadReconReport = { day, inWindow: 0, read: 0, notRead: 0, unreadable: 0, unavailable: 0, outage: false, stopped: false, caseWriteFailed: false, clean: 0, breaks: {}, errors: [] };
+    const report: HostedLoadReconReport = { day, inWindow: 0, read: 0, notRead: 0, unreadable: 0, unavailable: 0, outage: false, stopped: false, caseWriteFailed: false, clean: 0, paymentCases: 0, breaks: {}, errors: [] };
     if (this.d.provider !== CROWDED_PROVIDER) return { ...report, skipped: 'not_crowded' };
     if (!opts.force && this.ranOn === day) return { ...report, skipped: 'already_ran' };
 
@@ -110,12 +118,16 @@ export class HostedLoadRecon {
     const port = this.d.port();
     this.ranOn = day;
 
-    const open = async (reason: string, dedupeKey: string, payload: Record<string, unknown>): Promise<void> => {
+    const open: Open = async (reason, dedupeKey, payload, severity = 'medium') => {
       try {
-        if (await openCase(this.d.db, { kind: 'recon_break', dedupeKey, severity: 'medium', payload: { provider, reason, ...payload }, now })) report.breaks[reason] = (report.breaks[reason] ?? 0) + 1;
+        if (await openCase(this.d.db, { kind: 'recon_break', dedupeKey, severity, payload: { provider, reason, ...payload }, now })) {
+          report.breaks[reason] = (report.breaks[reason] ?? 0) + 1;
+          return true;
+        }
       } catch {
         report.caseWriteFailed = true;
       }
+      return false;
     };
 
     const pace = { called: false };
@@ -191,7 +203,7 @@ export class HostedLoadRecon {
   }
 
   /** After the vendor answered: the unreadable case, or our side read afresh and handed to `compare`. */
-  private async settle(row: Row, answer: Answer, now: Date, report: HostedLoadReconReport, open: (reason: string, key: string, payload: Record<string, unknown>) => Promise<void>): Promise<void> {
+  private async settle(row: Row, answer: Answer, now: Date, report: HostedLoadReconReport, open: Open): Promise<void> {
     const transfer = await this.d.transfers.get(row.id);
     if (answer.kind === 'unreadable') {
       report.unreadable += 1;
@@ -205,11 +217,57 @@ export class HostedLoadRecon {
     const keys = [settleKey(key), holdKey(key), `${holdKey(key)}:reversal`, closedKey(key), `${closedKey(key)}:reversal`];
     const found = await this.d.db.query<{ idempotency_key: string }>(`select idempotency_key from ledger.journal where idempotency_key = any($1::text[])`, [keys]);
     const snapshot: ReconSnapshot = { transfer, journals: new Set(found.rows.map((r) => r.idempotency_key)), loadId: row.load_id, now, read: answer.kind === 'load' ? { kind: 'load', vendor: answer.vendor } : { kind: 'unknown' } };
-    if ((await this.compare(snapshot)) === 0) report.clean += 1;
+    if ((await this.compare(snapshot, open, report)) === 0) report.clean += 1;
   }
 
-  /** The comparison classes land in T-1472 and T-1473. Here it opens nothing and answers how many breaks it opened. */
-  private async compare(_snapshot: ReconSnapshot): Promise<number> {
-    return 0;
+  /**
+   * The money classes (T-1472): (a) and (b) through T-1467's openers, then (c) `paid_not_booked`, (d) `booked_not_paid`, or (e) `unknown_at_vendor`.
+   * Answers how many breaks opened and payment cases stand for this load: 0 means clean. It posts nothing, changes no state and calls no vendor. T-1473 adds its classes after these.
+   */
+  private async compare(s: ReconSnapshot, open: Open, report: HostedLoadReconReport): Promise<number> {
+    const { transfer: t, journals, loadId, now } = s;
+    const base = { externalId: loadId, transferId: t.id, amount: toWire(t.amount), state: t.state };
+    const raise = async (reason: string, extra: Record<string, unknown>): Promise<number> => ((await open(reason, `hosted-load-recon:${reason}:${t.id}`, { ...base, ...extra }, 'high')) ? 1 : 0);
+    if (s.read.kind === 'unknown') return raise('unknown_at_vendor', {});
+    const vendor = s.read.vendor;
+    await this.d.loads.notePayments(t, vendor, now);
+    await this.d.loads.followExpired(t, vendor, now);
+    const payment = await this.d.db.query(`select 1 from ops.case where dedupe_key = any($1::text[]) limit 1`, [[paidTwiceKey(t.id), paidAfterExpiryKey(t.id)]]);
+    const cased = payment.rows.length > 0 ? 1 : 0;
+    report.paymentCases += cased;
+
+    const key = t.idempotencyKey;
+    const standing = vendor.status === 'succeeded' || vendor.status === 'on_hold';
+    const booked = journals.has(settleKey(key)) || (journals.has(holdKey(key)) && !journals.has(`${holdKey(key)}:reversal`)) || (journals.has(closedKey(key)) && !journals.has(`${closedKey(key)}:reversal`));
+    const details = { vendorStatus: vendor.status, ...(vendor.failureCode ? { vendorFailureCode: vendor.failureCode } : {}), paymentIds: livePaymentIds(vendor) };
+    if (standing && t.state === 'submitted' && !booked && now.getTime() - Date.parse(t.updatedAt) >= RECON_BOOK_GRACE_MS) return cased + (await raise('paid_not_booked', details));
+    if (t.state === 'settled' && journals.has(settleKey(key)) && !standing) {
+      const told = await this.d.db.query(`select 1 from ops.case where kind = 'load_returned_after_release' and dedupe_key = $1`, [returnedCaseKey(t.id)]);
+      if (told.rows.length === 0) return cased + (await raise('booked_not_paid', details));
+    }
+    return cased;
   }
+}
+
+const shiftDay = (day: string, days: number): string => new Date(Date.parse(`${day}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+
+/**
+ * Whether tonight's hosted-load recon reads the load linked to a payment's intent (T-1472 Rule 6), so the US banking recon need not raise
+ * `payment_without_page` for it. One query. True only when the intent is linked, under `provider`, to a load transfer that is not failed
+ * `MEMBER_CLOSED`, is not terminal or changed within the window (less a day's margin), and whose market has no `recon_capped` case for the Israel day
+ * of `now` or the day before. Anything else keeps the payment's break.
+ */
+export async function hostedReconCovers(db: Database, provider: string, externalId: string, now: Date): Promise<boolean> {
+  const today = israelDay(now);
+  const days = [today, shiftDay(today, -1)];
+  const r = await db.query(
+    `select 1 from ops.external_ref x join ops.transfer t on t.id = x.entity_id
+      where x.entity_type = 'transfer' and x.provider = $1 and x.external_id = $2 and t.kind = 'load'
+        and (t.state <> 'failed' or t.failure_code is distinct from 'MEMBER_CLOSED')
+        and (t.state in ${NOT_TERMINAL} or t.updated_at >= $3)
+        and not exists (select 1 from ops.case c where c.dedupe_key in ('hosted-load-recon:capped:' || t.market || ':' || $4::text, 'hosted-load-recon:capped:' || t.market || ':' || $5::text))
+      limit 1`,
+    [provider, externalId, new Date(now.getTime() - RECON_WINDOW_MS + 86_400_000), days[0], days[1]],
+  );
+  return r.rows.length > 0;
 }
