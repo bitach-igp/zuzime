@@ -1,4 +1,4 @@
--- T-1523 fee authorization record (ADR-019 decision 5, owner decision F8): the customer agreement that lets Zuz deduct a platform fee from an account,
+-- T-1523 fee authorization record (enabling), ADR-019 decision 5 and owner decision F8: the customer agreement that lets Zuz deduct a platform fee from an account,
 -- recorded before any charge exists. Insert-only: nothing here is ever updated or deleted; "live" (latest grant for the holder, no revocation, on the
 -- version in force, not a placeholder in prod) is the service's read (T-1524), not a column. The holder is a member enrolment or an institution;
 -- org ids carry no cross-schema foreign keys, and vendor ids stay in ops.external_ref. Publishing an agreement version is a back-office action by club_migrator.
