@@ -5,16 +5,20 @@
 // Stop rules as the hosted recon's: `ranOn` is set before the first vendor call, so a run that fails later is not retried into a second read the same day;
 // after the window query nothing throws (every later failure is counted); an outage and an error streak stop the run; a window over the cap reads the first
 // `maxReads` and opens one capped case; a failed case write sets `caseWriteFailed` and the run goes on.
-// Deferred to a follow-up card (As-built note): `refund_stuck` (still pending after 10 days) and `refund_unlinked` (submitted, no vendor ref).
+// T-1521 adds `refund_stuck` (vendor still pending after 10 days), `refund_unlinked` (submitted, no vendor ref past the grace) and one `run_errors` case for
+// refunds attempted and not compared. `report.errors` holds codes, never a vendor or driver message.
 import type { Database } from '../db.ts';
 import type { FundingPort, Market, Refund } from '@zuz/ports';
 import { FundingError } from '@zuz/ports';
-import { toWire } from '@zuz/domain';
+import { money, toWire, type Currency } from '@zuz/domain';
 import { openCase } from '../ops/cases.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import { CROWDED_PROVIDER } from '../webhooks/crowded.ts';
 import { RECON_ATTEMPTS, RECON_BOOK_GRACE_MS, RECON_ERROR_STOP, RECON_MAX_READS, RECON_OUTAGE_AFTER, RECON_READ_GAP_MS, RECON_RUN_BUDGET_MS, RECON_STOP_AT, RECON_WINDOW_MS } from './load-recon.ts';
+
+/** Longer than ACH return processing (a refund to a bank account is an ACH credit), as T-1473's `vendor_stuck`; its own constant so load timing never moves it. */
+export const REFUND_STUCK_AFTER_MS = 10 * 86_400_000;
 
 export interface RefundReconReport {
   day: string;
@@ -31,6 +35,8 @@ export interface RefundReconReport {
   caseWriteFailed: boolean;
   breaks: Record<string, number>;
   vendorReads: number;
+  /** Refunds attempted and not compared: a code each (never a message), the transfer's id. */
+  errors: { transferId: string; error: string }[];
 }
 
 export interface RefundReconDeps {
@@ -49,13 +55,21 @@ export interface RefundReconDeps {
 interface Row {
   id: string;
   refund_id: string | null;
+  updated_at: Date;
+  amount_minor: string;
+  currency: Currency;
 }
 
-type Answer = { kind: 'refund'; vendor: Refund } | { kind: 'unknown' } | { kind: 'unavailable' } | { kind: 'error' };
-type Open = (reason: string, transferId: string, payload: Record<string, unknown>) => Promise<void>;
+type Answer = { kind: 'refund'; vendor: Refund } | { kind: 'unknown' } | { kind: 'unavailable' } | { kind: 'error'; code: string };
+type Open = (reason: string, transferId: string, payload: Record<string, unknown>, severity?: 'high' | 'medium') => Promise<void>;
 
 const israelDay = (now: Date): string => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
 const israelClock = (now: Date): string => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now);
+/** A thrown value's code when it is an upper-case code, else 'ERROR': never its message. */
+const codeOf = (e: unknown): string => {
+  const code = (e as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^[A-Z_]{1,40}$/.test(code) ? code : 'ERROR';
+};
 const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export class RefundRecon {
@@ -71,14 +85,14 @@ export class RefundRecon {
   async run(now: Date): Promise<RefundReconReport> {
     const day = israelDay(now);
     const { market, db } = this.d;
-    const report: RefundReconReport = { day, inWindow: 0, read: 0, notRead: 0, unavailable: 0, outage: false, stopped: false, capped: false, deadline: false, caseWriteFailed: false, breaks: {}, vendorReads: 0 };
+    const report: RefundReconReport = { day, inWindow: 0, read: 0, notRead: 0, unavailable: 0, outage: false, stopped: false, capped: false, deadline: false, caseWriteFailed: false, breaks: {}, vendorReads: 0, errors: [] };
     if (!this.d.crowdedMarkets().includes(market)) return { ...report, skipped: 'not_crowded' };
     if (this.ranOn === day) return { ...report, skipped: 'already_ran' };
 
     const maxReads = this.d.limits?.maxReads ?? RECON_MAX_READS;
     const rows = (
       await db.query<Row>(
-        `select t.id, x.external_id as refund_id
+        `select t.id, x.external_id as refund_id, t.updated_at, t.amount_minor::text as amount_minor, t.currency::text as currency
            from ops.transfer t left join ops.external_ref x on x.entity_type = 'refund' and x.entity_id = t.id and x.provider = $1
           where t.kind = 'refund' and t.market = $2
             and (t.state = 'submitted' or (x.external_id is not null and t.state in ('settled', 'failed') and t.updated_at >= $3))
@@ -93,9 +107,9 @@ export class RefundRecon {
     const port = this.d.port();
     this.ranOn = day;
 
-    const open: Open = async (reason, transferId, payload) => {
+    const open: Open = async (reason, transferId, payload, severity = 'high') => {
       try {
-        const opened = await openCase(db, { kind: 'recon_break', dedupeKey: `refund-recon:${market}:${transferId}:${reason}`, severity: 'high', payload: { reason, transferId, provider: CROWDED_PROVIDER, day, ...payload }, now });
+        const opened = await openCase(db, { kind: 'recon_break', dedupeKey: `refund-recon:${market}:${transferId}:${reason}`, severity, payload: { reason, transferId, provider: CROWDED_PROVIDER, day, ...payload }, now });
         if (opened) report.breaks[reason] = (report.breaks[reason] ?? 0) + 1;
       } catch {
         report.caseWriteFailed = true;
@@ -130,15 +144,18 @@ export class RefundRecon {
       }
       const row = toRead[index]!;
       if (row.refund_id === null) {
-        // Submitted, linked to nothing (the vendor call's answer was lost): in scope and counted, nothing to read. Its `refund_unlinked` case is deferred (As-built note).
+        // Submitted, linked to nothing (the vendor call's answer was lost): in scope and counted, never read. Inside the grace the vendor call may still be in flight.
+        if (now.getTime() - row.updated_at.getTime() >= RECON_BOOK_GRACE_MS) await open('refund_unlinked', row.id, { amount: toWire(money(BigInt(row.amount_minor), row.currency)) });
         continue;
       }
       const answer = await this.ask(port, row.refund_id, report);
       if (answer.kind === 'unavailable') {
         report.unavailable += 1;
+        report.errors.push({ transferId: row.id, error: 'PROVIDER_UNAVAILABLE' });
         unavailableStreak += 1;
         silentStreak += 1;
       } else if (answer.kind === 'error') {
+        report.errors.push({ transferId: row.id, error: answer.code });
         unavailableStreak = 0;
         silentStreak += 1;
       } else {
@@ -147,7 +164,8 @@ export class RefundRecon {
           report.read += 1;
           await this.compare(row.id, row.refund_id, answer, now, open);
           silentStreak = 0;
-        } catch {
+        } catch (e) {
+          report.errors.push({ transferId: row.id, error: codeOf(e) });
           // A failed re-read of our side (a database down) is no answer: it counts toward the error stop.
           silentStreak += 1;
         }
@@ -168,6 +186,9 @@ export class RefundRecon {
     }
     report.notRead = rows.length - index;
     if (report.notRead > 0) await openRun('recon_capped', `refund-recon:capped:${market}:${day}`, { limit: maxReads, notRead: report.notRead, cause });
+    // An outage's own streak is already covered by the outage case.
+    const errorCount = report.errors.length - (report.outage ? unavailableStreak : 0);
+    if (errorCount > 0) await openRun('run_errors', `refund-recon:errors:${market}:${day}`, { count: errorCount, stopped: report.stopped });
     return report;
   }
 
@@ -185,7 +206,7 @@ export class RefundRecon {
           if (attempt >= RECON_ATTEMPTS) return { kind: 'unavailable' };
           continue;
         }
-        return { kind: 'error' };
+        return { kind: 'error', code: codeOf(e) };
       }
     }
   }
@@ -204,6 +225,11 @@ export class RefundRecon {
     );
     const booked = journal.rows.length > 0;
     if (v.status === 'failed') return booked || t.state === 'settled' ? open('refund_failed_after_booking', t.id, { ...base, vendorStatus: v.status, ...(v.failureCode ? { vendorFailureCode: v.failureCode } : {}) }) : undefined;
+    if (v.status === 'pending') {
+      // Pending past ten days in any state of ours; on a transfer we gave up on, a retry or manual refund risks paying twice.
+      if (now.getTime() - Date.parse(t.createdAt) < REFUND_STUCK_AFTER_MS) return;
+      return open('refund_stuck', t.id, { ...base, vendorStatus: 'pending', createdAt: t.createdAt }, t.state === 'failed' ? 'high' : 'medium');
+    }
     if (v.status !== 'succeeded') return;
     // The vendor refunds in the instrument's currency: for a converted refund that is the conversion's leg.
     const expected = t.conversion?.received ?? t.amount;
