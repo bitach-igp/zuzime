@@ -55,16 +55,18 @@
 #                          and writes exactly preview/app.tfstate (and its lock items), assumes staging's zuz-deploy, uses the state key and
 #                          changes exactly one Route 53 name, preview.<staging domain>. No release repository, no record, no prod.
 #
-# Subject shape (T-0074). The repository's OIDC subject template is customised (an owner step, docs/setup/release.md) to the claim keys
-# in local.subject_claim_keys. INFERRED, NOT DOCUMENTED: GitHub documents a customised subject only for an environment job; the shapes
-# below for a push, a pull request and a workflow_dispatch run are our inference from that example and from GitHub's default subjects.
-# docs/setup/release.md makes the owner print the real `sub` of each kind of job and compare it with the subjects rendered here BEFORE
-# any apply. The inferred shape of every job's `sub` is
-#   repo:<owner>/<repo>:<context>:ref:<ref>:job_workflow_ref:<owner>/<repo>/.github/workflows/<file>@<ref>
-# where <context> is GitHub's default one (ref:refs/heads/<branch>, pull_request or environment:<name>). A trust that names the workflow
-# file and the ref therefore refuses a job from another workflow or another branch, including one that declares the same environment.
-# A pull request's ref is refs/pull/<n>/merge (inferred likewise, for a closed pull request too), so the pull-request subjects are
-# StringLike patterns whose only wildcard is that number; every other subject is an exact StringEquals value.
+# Subject shape (T-0074, T-1531). The repository's OIDC subject template is customised (an owner step, docs/setup/release.md) to the claim keys
+# in local.subject_claim_keys, and GitHub forces immutable claims on this repository (created or renamed after 2026-07-15), so the `repo`
+# claim carries the owner and repository ids. VERIFIED 2026-12-13 with the T-0074 step-3 probe (PRs #946 and #947, docs/setup/release.md):
+# the `sub` of every kind of job is
+#   repo:<owner>@<owner id>/<repo>@<repository id>:<context>:ref:<ref>:job_workflow_ref:<owner>/<repo>/.github/workflows/<file>@<ref>
+# where <context> is GitHub's default one (ref:refs/heads/<branch>, pull_request or environment:<name>). `repo` is var.github_repository_subject,
+# an exact value; job_workflow_ref keeps the plain names (var.github_repository). A trust that names the workflow file and the ref therefore
+# refuses a job from another workflow or another branch, including one that declares the same environment.
+# A pull request's ref is refs/pull/<n>/merge (a closed, unmerged one too), so the pull-request subjects are StringLike patterns whose only
+# wildcard is that number. A pull request that was MERGED and then closed (or labelled) carries the BASE branch as its ref: pull_request:ref:
+# refs/heads/main and preview.yml@refs/heads/main, one more exact StringEquals value for preview.yml alone (local.pull_request_base_subject_format,
+# T-1531), which only preview.yml's teardown uses (its deploy job never runs for a merged PR). Every other subject is an exact StringEquals value.
 #
 # StringLike's `*` matches ANY run of characters, `:` and `/` included, so refs/pull/*/merge would also match a ref such as
 # refs/pull/1:environment:x/merge. It is safe only because GitHub, not the workflow, sets `ref`, and GitHub encodes a `:` inside a claim
@@ -95,7 +97,10 @@ locals {
 
   # GitHub's DEFAULT-shape prod subject. No role trusts it (the prod role trusts no GitHub subject: see the header); it is kept only as
   # a probe that no non-prod or plan subject may match, because a reset of the template would bring this shape back.
-  prod_default_subject = "repo:${var.github_repository}:environment:prod"
+  prod_default_subject = "repo:${var.github_repository_subject}:environment:prod"
+  # The same default in the PLAIN-name shape (T-1531): a template reset on a repository without forced immutable claims would render it.
+  # Built with format() so no `repo:<plain name>:` literal exists in this module (the card's rg check); also a probe, never trusted.
+  prod_plain_default_subject = format("repo:%s:environment:prod", var.github_repository)
   # Before the cut-over (T-0078) the prod trust is T-0074's: one Allow to club-shared's own root (so IAM accepts the document),
   # overridden by a Deny of every way into a role for every principal.
   account_root_arn    = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:root"
@@ -114,14 +119,19 @@ locals {
   # A pull_request run's ref is refs/pull/<number>/merge; the number is the pattern's only wildcard.
   pull_request_ref = "refs/pull/*/merge"
 
-  # The three formats below are the INFERRED subject shapes (header); release.md's verification compares real tokens with them.
+  # The formats below are the subject shapes verified on 2026-12-13 (header); release.md's step-3 comparison checks real tokens against them.
   # format(local.main_subject_format, "<file>"): a job WITHOUT an environment, from main, running that workflow file (the release role
   # trusts format(local.main_subject_format, "release.yml"), T-0086; T-0078's handoff role, a different role, trusts the same).
-  main_subject_format = "repo:${var.github_repository}:ref:${local.main_ref}:ref:${local.main_ref}:job_workflow_ref:${local.workflow_path}/%s@${local.main_ref}"
+  main_subject_format = "repo:${var.github_repository_subject}:ref:${local.main_ref}:ref:${local.main_ref}:job_workflow_ref:${local.workflow_path}/%s@${local.main_ref}"
   # format(local.environment_subject_format, "<environment>", "<file>"): a job on that GitHub environment, from main, running that file.
-  environment_subject_format = "repo:${var.github_repository}:environment:%s:ref:${local.main_ref}:job_workflow_ref:${local.workflow_path}/%s@${local.main_ref}"
+  environment_subject_format = "repo:${var.github_repository_subject}:environment:%s:ref:${local.main_ref}:job_workflow_ref:${local.workflow_path}/%s@${local.main_ref}"
   # format(local.pull_request_subject_pattern_format, "<file>"): a pull_request job (no environment) running that file. StringLike only.
-  pull_request_subject_pattern_format = "repo:${var.github_repository}:pull_request:ref:${local.pull_request_ref}:job_workflow_ref:${local.workflow_path}/%s@${local.pull_request_ref}"
+  pull_request_subject_pattern_format = "repo:${var.github_repository_subject}:pull_request:ref:${local.pull_request_ref}:job_workflow_ref:${local.workflow_path}/%s@${local.pull_request_ref}"
+  # format(local.pull_request_base_subject_format, "<file>"): a pull_request job on a pull request that is already MERGED (closed, labelled):
+  # GitHub's ref is the base branch, not refs/pull/<n>/merge (verified 2026-12-13, PR #947). Exact; used for local.preview_workflow only.
+  pull_request_base_subject_format = "repo:${var.github_repository_subject}:pull_request:ref:${local.main_ref}:job_workflow_ref:${local.workflow_path}/%s@${local.main_ref}"
+  # The one workflow whose teardown on a merged pull request is trusted (preview.yml's destroy job, T-1384).
+  preview_workflow = "preview.yml"
 
   # Before the cut-over (var.staging_deploy_cutover false, T-0076) the non-prod role also keeps its pre-T-0076 trust of deploy.yml on
   # environment:staging and staging's state, so applying envs/shared before deploy.yml moves to the staging-deploy role (T-0090)
@@ -132,7 +142,10 @@ locals {
       ? format(local.main_subject_format, s.workflow)
       : format(local.environment_subject_format, trimprefix(s.context, "environment:"), s.workflow)
     ) if s.context != "pull_request"
-  ], var.staging_deploy_cutover ? [] : [local.staging_deploy_subject]))
+    ],
+    # T-1531: preview.yml's teardown for a merged-then-closed pull request, only when the preview.yml pull-request entry exists.
+    [for s in var.ci_workflow_subjects : format(local.pull_request_base_subject_format, s.workflow) if s.workflow == local.preview_workflow && s.context == "pull_request"],
+  var.staging_deploy_cutover ? [] : [local.staging_deploy_subject]))
   ci_state_object_keys = var.staging_deploy_cutover ? var.state_object_keys : distinct(concat(var.state_object_keys, var.staging_deploy_state_object_keys))
   ci_pull_request_patterns = distinct([
     for s in var.ci_workflow_subjects : format(local.pull_request_subject_pattern_format, s.workflow) if s.context == "pull_request"
@@ -141,13 +154,13 @@ locals {
   # Fixed here too: the plan role is for terraform-plan.yml on pull requests alone, and adding it widens no other role's trust.
   plan_subject_pattern = format(local.pull_request_subject_pattern_format, "terraform-plan.yml")
 
-  # Every subject a prod-environment job could carry: the default shape (template reset) and the customised shape of a prod environment
-  # job of either deploy workflow from main, another branch or a pull request. No non-prod or plan subject may match one (preconditions).
-  prod_probe_subjects = concat([local.prod_default_subject], flatten([
-    for f in ["deploy.yml", "deploy-web.yml"] : [
+  # Every subject a prod-environment job could carry: the default shape (template reset, immutable and plain-name) and the customised shape
+  # of a prod environment job of either deploy workflow or preview.yml (T-1531) from main, another branch or a pull request. No non-prod or plan subject may match one (preconditions).
+  prod_probe_subjects = concat([local.prod_default_subject, local.prod_plain_default_subject], flatten([
+    for f in ["deploy.yml", "deploy-web.yml", local.preview_workflow] : [
       format(local.environment_subject_format, "prod", f),
-      "repo:${var.github_repository}:environment:prod:ref:refs/heads/other:job_workflow_ref:${local.workflow_path}/${f}@refs/heads/other",
-      "repo:${var.github_repository}:environment:prod:ref:refs/pull/1/merge:job_workflow_ref:${local.workflow_path}/${f}@refs/pull/1/merge",
+      "repo:${var.github_repository_subject}:environment:prod:ref:refs/heads/other:job_workflow_ref:${local.workflow_path}/${f}@refs/heads/other",
+      "repo:${var.github_repository_subject}:environment:prod:ref:refs/pull/1/merge:job_workflow_ref:${local.workflow_path}/${f}@refs/pull/1/merge",
     ]
   ]))
   # IAM StringLike semantics as an anchored RE2 expression: escape the metacharacters, then * is any run and ? any one character.
@@ -162,8 +175,8 @@ locals {
   release_subject = format(local.main_subject_format, "release.yml")
   # Jobs that must NOT get the role: release.yml from a pull request or another branch, on an environment, and another workflow on main.
   release_refused_probes = [
-    "repo:${var.github_repository}:pull_request:ref:refs/pull/1/merge:job_workflow_ref:${local.workflow_path}/release.yml@refs/pull/1/merge",
-    "repo:${var.github_repository}:ref:refs/heads/other:ref:refs/heads/other:job_workflow_ref:${local.workflow_path}/release.yml@refs/heads/other",
+    "repo:${var.github_repository_subject}:pull_request:ref:refs/pull/1/merge:job_workflow_ref:${local.workflow_path}/release.yml@refs/pull/1/merge",
+    "repo:${var.github_repository_subject}:ref:refs/heads/other:ref:refs/heads/other:job_workflow_ref:${local.workflow_path}/release.yml@refs/heads/other",
     format(local.environment_subject_format, "staging", "release.yml"),
     format(local.main_subject_format, "preview.yml"),
     format(local.main_subject_format, "deploy.yml"),
@@ -189,8 +202,8 @@ locals {
   preview_app_dns_name  = "preview.${var.staging_domain}"
   # Jobs that must NOT get the role: preview-app.yml from a pull request or another branch, on an environment, and other workflows on main.
   preview_app_refused_probes = [
-    "repo:${var.github_repository}:pull_request:ref:refs/pull/1/merge:job_workflow_ref:${local.workflow_path}/preview-app.yml@refs/pull/1/merge",
-    "repo:${var.github_repository}:ref:refs/heads/other:ref:refs/heads/other:job_workflow_ref:${local.workflow_path}/preview-app.yml@refs/heads/other",
+    "repo:${var.github_repository_subject}:pull_request:ref:refs/pull/1/merge:job_workflow_ref:${local.workflow_path}/preview-app.yml@refs/pull/1/merge",
+    "repo:${var.github_repository_subject}:ref:refs/heads/other:ref:refs/heads/other:job_workflow_ref:${local.workflow_path}/preview-app.yml@refs/heads/other",
     format(local.environment_subject_format, "staging", "preview-app.yml"),
     format(local.main_subject_format, "preview.yml"),
     format(local.main_subject_format, "release.yml"),
@@ -202,8 +215,8 @@ locals {
   # Jobs that must NOT get the role: deploy.yml on environment:staging from a pull request or another branch, and another workflow on
   # environment:staging from main. The trust is checked against them below (and in tests/oidc.tftest.hcl).
   staging_deploy_refused_probes = [
-    "repo:${var.github_repository}:environment:staging:ref:refs/pull/1/merge:job_workflow_ref:${local.workflow_path}/deploy.yml@refs/pull/1/merge",
-    "repo:${var.github_repository}:environment:staging:ref:refs/heads/other:job_workflow_ref:${local.workflow_path}/deploy.yml@refs/heads/other",
+    "repo:${var.github_repository_subject}:environment:staging:ref:refs/pull/1/merge:job_workflow_ref:${local.workflow_path}/deploy.yml@refs/pull/1/merge",
+    "repo:${var.github_repository_subject}:environment:staging:ref:refs/heads/other:job_workflow_ref:${local.workflow_path}/deploy.yml@refs/heads/other",
     format(local.environment_subject_format, "staging", "deploy-web.yml"),
     format(local.environment_subject_format, "staging", "preview.yml"),
   ]
@@ -846,7 +859,7 @@ resource "aws_iam_role" "release" {
     }
     precondition {
       condition = (
-        local.release_subject == "repo:${var.github_repository}:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:${local.workflow_path}/release.yml@refs/heads/main" &&
+        local.release_subject == "repo:${var.github_repository_subject}:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:${local.workflow_path}/release.yml@refs/heads/main" &&
         !can(regex("[*?]", local.release_subject)) && !contains(local.release_refused_probes, local.release_subject)
       )
       error_message = "the release role trusts exactly release.yml on main, pinned to refs/heads/main, with no wildcard (T-0086)."
@@ -986,7 +999,7 @@ resource "aws_iam_role" "handoff" {
     }
     precondition {
       condition = (
-        local.handoff_subject == "repo:${var.github_repository}:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:${local.workflow_path}/release.yml@refs/heads/main" &&
+        local.handoff_subject == "repo:${var.github_repository_subject}:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:${local.workflow_path}/release.yml@refs/heads/main" &&
         !contains(local.release_refused_probes, local.handoff_subject) && !contains(local.prod_probe_subjects, local.handoff_subject)
       )
       error_message = "the handoff role trusts exactly release.yml on main, pinned to refs/heads/main, with no wildcard and no environment (T-0078)."

@@ -98,10 +98,11 @@ override_resource {
 }
 
 variables {
-  shared_account_id    = "111111111111"
-  github_repository    = "acme/club"
-  dmarc_report_address = "dmarc@zuz.test"
-  root_domain          = "zuz.test"
+  shared_account_id         = "111111111111"
+  github_repository         = "acme/club"
+  github_repository_subject = "acme@7/club@9"
+  dmarc_report_address      = "dmarc@zuz.test"
+  root_domain               = "zuz.test"
   member_accounts = {
     staging = { name = "club-staging", email = "aws+club-staging@zuz.test" }
   }
