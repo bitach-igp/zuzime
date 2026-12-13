@@ -5758,7 +5758,7 @@ components:
       allOf:
         - $ref: "#/components/schemas/AdminCustomerSummary"
         - type: object
-          required: [kyc, memberships, purses, cards, openCases, consents, grants, audit]
+          required: [kyc, memberships, purses, cards, openCases, consents, grants, feeAuthorizations, audit]
           properties:
             restrictedUntil: { type: string, format: date-time, description: Recovery hold (REQ-AUTH-009) still in force }
             kyc:
@@ -5837,6 +5837,29 @@ components:
                   createdAt: { type: string, format: date-time }
                   lastUsedAt: { type: string, format: date-time }
                   revokedAt: { type: string, format: date-time }
+            feeAuthorizations:
+              type: array
+              description: |
+                The monthly-fee authorizations this customer signed (in any signer role) or holds on their enrolments, with their
+                revocations (ADR-019 decision 5), newest first, at most 50. Read-only; shown whatever billing.monthlyFee says.
+                The IP address and device the grant was given from are evidence kept in the record and are not part of this
+                model (least data; an evidence export is a later card).
+              items:
+                type: object
+                required: [id, holderKind, institutionId, signerRole, agreementVersion, agreementHash, fee, grantedAt]
+                properties:
+                  id: { type: string, format: uuid }
+                  holderKind: { type: string, enum: [member_enrolment, institution], description: Whose account is debited }
+                  enrolmentId: { type: string, format: uuid, description: Present for a member_enrolment holder }
+                  institutionId: { type: string, format: uuid }
+                  institutionName: { type: string }
+                  signerRole: { type: string, enum: [member, institution_signatory], description: The capacity the signer signed in }
+                  agreementVersion: { type: integer, minimum: 1 }
+                  agreementHash: { type: string }
+                  fee: { $ref: "#/components/schemas/Money", description: The monthly fee as signed }
+                  grantedAt: { type: string, format: date-time }
+                  revokedAt: { type: string, format: date-time }
+                  revocationReason: { type: string, enum: [member, superseded, account_closed, staff] }
             audit:
               type: array
               description: Newest first, at most 20

@@ -35,6 +35,7 @@ const noa360 = {
   openCases: [{ id: 'case-1', kind: 'balance_break', severity: 'high', status: 'open', openedAt: '2026-10-28T06:00:00Z' }],
   consents: [{ document: 'terms', version: 1, hash: 'h1', acceptedAt: '2026-10-01T09:00:00Z' }],
   grants: [{ id: 'grant-1', clientName: 'Trip Planner', clientId: 'https://trip.example/client.json', scopes: ['balances:read'], createdAt: '2026-10-01T09:00:00Z', revokedAt: '2026-10-15T00:00:00Z' }],
+  feeAuthorizations: [{ id: 'fa-1', holderKind: 'member_enrolment', enrolmentId: '01932e5a-0000-7000-8000-0000000000e1', institutionId: YESHIVA, institutionName: 'Yeshivat Example', signerRole: 'member', agreementVersion: 2, agreementHash: 'b'.repeat(64), fee: { minor: '500', currency: 'USD' }, grantedAt: '2026-10-10T09:00:00Z', revokedAt: '2026-10-20T09:00:00Z', revocationReason: 'member' }],
   audit: [{ at: '2026-10-30T09:00:00Z', actorId: 'p-ops-1', actorRole: 'admin', action: 'card.unfrozen', reason: 'cleared' }],
 };
 
@@ -182,6 +183,7 @@ describe('httpAdminData', () => {
     expect(record.accounts).toEqual([{ id: 'acc-usd', currency: 'USD', available: money(8_000n, 'USD'), holds: money(2_000n, 'USD') }]);
     expect(record.memberships).toEqual([{ id: 'mem-1', planCode: 'club', status: 'active', institutionName: 'Yeshivat Example', currentPeriodEnd: undefined }]);
     expect(record.consents).toEqual([{ document: 'terms', version: '1', acceptedAt: '2026-10-01T09:00:00Z' }]);
+    expect(record.feeAuthorizations).toEqual([{ id: 'fa-1', holderKind: 'member_enrolment', institutionName: 'Yeshivat Example', signerRole: 'member', agreementVersion: 2, fee: money(500n, 'USD'), grantedAt: '2026-10-10T09:00:00Z', revokedAt: '2026-10-20T09:00:00Z', revocationReason: 'member' }]);
     expect(record.audit).toEqual([{ at: '2026-10-30T09:00:00Z', actor: 'p-ops-1', action: 'card.unfrozen', detail: 'cleared' }]);
     const view = customer360(record, new Date('2026-11-01T09:00:00Z'));
     expect(view.phoneMasked).toBe('•••• 4567');
