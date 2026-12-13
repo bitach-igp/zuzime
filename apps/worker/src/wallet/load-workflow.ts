@@ -139,6 +139,8 @@ export class LoadWorkflow {
       await this.loads.followExpired(t, load, now);
       return { after: t, expired: false };
     }
+    // A second payment on one page (T-1467): a case for people, nothing posted, before anything else is decided.
+    await this.loads.notePayments(t, load, now);
     // Expiry (T-1460): only on this fresh read, on our clock, after the grace; `undefined` when the load is not expired.
     const lapsed = await this.loads.expireLapsed(t, load, now);
     if (lapsed) return { after: lapsed, expired: true };
