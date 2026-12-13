@@ -38,7 +38,8 @@
 # Tags: preview.yml tags previews pr-<n>-<head sha>, unique per commit, so previews stay IMMUTABLE like releases; a rerun of the same
 # commit must skip a push whose tag already exists rather than re-push it (T-0086).
 #
-# Retention: preview repositories expire pr- tagged images 14 days after push and untagged images after 1 day. Release repositories
+# Retention: preview repositories expire pr- tagged images 14 days after push and untagged images after 1 day, and keep the newest 5
+# standing- images (preview-app.yml's standing preview, T-1482; pushed by zuz-github-preview-app, a second preview pusher). Release repositories
 # have NO lifecycle policy: every released image is kept, because its digest record (T-0087) is never deleted and a rollback to it
 # must still find the image (T-0088); an untagged-expiry rule would also delete the SBOM referrers release.yml attaches.
 
@@ -133,6 +134,15 @@ locals {
         rulePriority = 2
         description  = "Expire untagged preview images after 1 day"
         selection    = { tagStatus = "untagged", countType = "sinceImagePushed", countUnit = "days", countNumber = 1 }
+        action       = { type = "expire" }
+      },
+      # T-1482: the standing preview API runs a standing-<sha> image that no pull request replaces, so it must stay pullable through a
+      # quiet fortnight (a task restart pulls it again). Neither rule above matches this prefix; this one keeps the newest 5 by count and
+      # nothing expires a standing- image by age.
+      {
+        rulePriority = 3
+        description  = "Keep the newest 5 standing preview images"
+        selection    = { tagStatus = "tagged", tagPrefixList = ["standing-"], countType = "imageCountMoreThan", countNumber = 5 }
         action       = { type = "expire" }
       },
     ]

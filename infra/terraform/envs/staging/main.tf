@@ -18,6 +18,9 @@ locals {
   staging_deploy_ci_role_arn = "arn:${data.aws_partition.current.partition}:iam::${var.shared_account_id}:role/zuz-github-staging-deploy"
   # T-0094: the read-only plan role in club-shared (envs/shared, modules/oidc), the only principal staging's zuz-plan trusts.
   plan_role_arn = "arn:${data.aws_partition.current.partition}:iam::${var.shared_account_id}:role/zuz-github-plan"
+  # T-1482: the standing preview's role in club-shared (envs/shared, modules/oidc): preview-app.yml on main deploys infra/preview's
+  # standing instance through zuz-deploy.
+  preview_app_ci_role_arn = "arn:${data.aws_partition.current.partition}:iam::${var.shared_account_id}:role/zuz-github-preview-app"
   tags = {
     Project     = "zuz"
     Environment = local.env
@@ -1257,7 +1260,7 @@ data "aws_iam_policy_document" "deploy_trust" {
     actions = ["sts:AssumeRole", "sts:TagSession"]
     principals {
       type        = "AWS"
-      identifiers = [local.ci_role_arn, local.ci_prod_role_arn, local.staging_deploy_ci_role_arn]
+      identifiers = [local.ci_role_arn, local.ci_prod_role_arn, local.staging_deploy_ci_role_arn, local.preview_app_ci_role_arn]
     }
   }
 }

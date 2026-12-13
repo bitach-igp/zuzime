@@ -10,7 +10,7 @@
     "preview": {
       "distribution": "internal",
       "channel": "preview",
-      "env": { "EXPO_PUBLIC_API_URL": "https://api-il.staging.zuzime.com", "EXPO_PUBLIC_APP_ENV": "preview", "EXPO_PUBLIC_SUPPORT_EMAIL": "support@zuzime.com" }
+      "env": { "EXPO_PUBLIC_API_URL": "https://preview.staging.zuzime.com", "EXPO_PUBLIC_APP_ENV": "preview", "EXPO_PUBLIC_SUPPORT_EMAIL": "support@zuzime.com" }
     },
     "review": {
       "distribution": "store",

@@ -26,6 +26,7 @@ const SERIAL = {
 const EXCEPTIONS = {
   'preview.yml:deploy': 'mints an AWS OIDC token (non-prod CI role) and builds and pushes preview images',
   'preview.yml:destroy': 'mints an AWS OIDC token (non-prod CI role) and destroys the preview',
+  'preview-app.yml:deploy': 'mints an AWS OIDC token (the standing preview role) and builds, pushes and applies the standing preview API (T-1482)',
   'terraform-plan.yml:plan': 'mints an AWS OIDC token (the plan role) and reads staging state',
   'deploy.yml:verify': 'first job of the staging deploy chain: its result gates the job that assumes the staging-deploy role',
   'deploy.yml:deploy': 'assumes the staging-deploy role (OIDC subject environment:staging) and applies Terraform to staging',

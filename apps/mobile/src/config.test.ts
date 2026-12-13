@@ -13,6 +13,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const read = (rel: string) => readFileSync(path.resolve(here, rel), 'utf8');
 const json = <T>(rel: string) => JSON.parse(read(rel)) as T;
 const EMAIL = 'support@zuzime.com';
+/** T-1482: the preview profile's API is the standing preview API (infra/preview, standing = true), a host under staging. */
+const PREVIEW_API_URL = 'https://preview.staging.zuzime.com';
 const prod = (url?: string) => ({ EXPO_PUBLIC_API_URL: url, EXPO_PUBLIC_APP_ENV: 'prod', EXPO_PUBLIC_SUPPORT_EMAIL: EMAIL });
 const messageOf = (f: () => unknown): string => {
   try {
@@ -163,9 +165,18 @@ describe('eas.json (T-0058)', () => {
 
   it('every profile parses under the app config rules, with its own environment and API', () => {
     expect(parseMobileConfig(envOf('development'))).toEqual({ apiUrl: STAGING_API_URL, appEnv: 'development' });
-    expect(parseMobileConfig(envOf('preview'))).toEqual({ apiUrl: STAGING_API_URL, appEnv: 'preview', support: { email: EMAIL } });
+    expect(parseMobileConfig(envOf('preview'))).toEqual({ apiUrl: PREVIEW_API_URL, appEnv: 'preview', support: { email: EMAIL } });
     expect(parseMobileConfig(envOf('review'))).toEqual({ apiUrl: STAGING_API_URL, appEnv: 'staging', support: { email: EMAIL } });
     expect(parseMobileConfig(envOf('production'))).toEqual({ apiUrl: PROD_API_URL, appEnv: 'prod', support: { email: EMAIL } });
+  });
+
+  it('the preview profile points at the standing preview API; development and review keep the staging API; production is unchanged (T-1482)', () => {
+    expect(new URL(eas.build.preview?.env?.EXPO_PUBLIC_API_URL ?? '').host).toBe('preview.staging.zuzime.com');
+    expect(eas.build.preview?.env?.EXPO_PUBLIC_API_URL).toBe(PREVIEW_API_URL);
+    expect(eas.build.development?.env?.EXPO_PUBLIC_API_URL).toBe(STAGING_API_URL);
+    expect(eas.build.review?.env?.EXPO_PUBLIC_API_URL).toBe(STAGING_API_URL);
+    expect(eas.build.production?.env?.EXPO_PUBLIC_API_URL).toBe(PROD_API_URL);
+    expect(eas.build.production?.env?.EXPO_PUBLIC_APP_ENV).toBe('prod');
   });
 
   it('the production profile is the only one that can point at production, and it is a store build', () => {

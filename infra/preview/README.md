@@ -89,7 +89,7 @@ simulators for every vendor at `preview.<staging domain>` (listener priority 999
 `PROVIDER_AUTH_PASSKEY=webauthn`, `AUTH_RP_ID=app.zuzime.com` and `AUTH_ORIGINS=https://app.zuzime.com`:
 the relying party the `preview` builds use (owner decision 2026-12-13). The API accepts that rpId only
 under `APP_ENV` development, preview or test; staging and prod keep exactly one rpId each, and the
-per-PR stacks get none of the three keys. The tag, the state key and the deploy workflow are T-1482's.
+per-PR stacks get none of the three keys. The tag, the state key and the deploy workflow are T-1482's (below).
 
 **Its database is never dropped.** `preview_app` is created by `null_resource.standing_database` (create
 provisioner only, `prevent_destroy = true`, `ignore_changes = [triggers]` so a new script hash or db-tool
@@ -101,3 +101,29 @@ accepts exactly `preview_<n>` and `preview_app`. Terraform 1.9 or newer is requi
 terraform apply -var standing=true -var image_tag=standing-abc1234 \
   -var staging_account_id=… -var shared_account_id=…   # state key preview/app.tfstate
 ```
+
+### Deploying it: `preview-app.yml` (T-1482)
+
+`.github/workflows/preview-app.yml` runs on every push to `main` and on `workflow_dispatch`. It builds the api and worker images, tags them
+`standing-<sha>` in `zuz-preview/api` and `zuz-preview/worker` (a rerun of a commit finds its images and skips the push), runs
+`terraform init -backend-config="key=preview/app.tfstate"` and `terraform apply -var standing=true`, then waits for `/healthz`. It **never
+destroys**: there is no destroy step, so a bad deploy is undone by the next run. One run at a time (`concurrency: preview-app`, nothing
+cancelled). The `preview` EAS profile (`apps/mobile/eas.json`) points at `https://preview.staging.zuzime.com`.
+
+- **Its own role.** The job runs as `zuz-github-preview-app` (`infra/terraform/modules/oidc`), whose trust is exactly `preview-app.yml` on
+  `refs/heads/main`. The ARN is composed from the repository variable `AWS_SHARED_ACCOUNT_ID`, so there is no new variable; the job also needs
+  `AWS_REGION`, `AWS_WORKLOAD_REGION` and `AWS_STAGING_ACCOUNT_ID`, which `preview.yml` already uses. The role may push to the preview
+  repositories, read and write exactly `preview/app.tfstate` (and its lock items), use the state bucket's KMS key, assume staging's `zuz-deploy`
+  and change exactly one Route 53 name, `preview.<staging domain>`.
+- **State isolation.** The per-PR role (`zuz-github-ci`) now reads and writes only `preview/pr-*`, so no pull-request preview job can read or
+  rewrite the standing state. Accepted risk: this isolates the state, not the resources. A pull-request job inside `zuz-deploy` can still update or
+  stop the `zuz-preview-app-*` services or run the db-tool against `preview_app` (non-prod, simulated vendors, test personas, no real member data or
+  money); the next `preview-app.yml` run redeploys. Any PR preview state outside `preview/pr-*` must be destroyed before `envs/shared` is applied.
+- **Image retention.** The preview lifecycle policy expires `pr-` images after 14 days and untagged ones after 1 day, and keeps the newest 5
+  `standing-` images by count, so the running image stays pullable through a quiet fortnight.
+- **Roll-out (a person, in this order).** (1) Verify the real `sub` of a `push` and of a `workflow_dispatch` job of `preview-app.yml` with the
+  probe in `docs/setup/release.md` ("Verify the real subjects") and make `preview_app_subjects` match both. (2) Apply `envs/shared`, then
+  `envs/staging` as an operator with `-var assume_role_name=OrganizationAccountAccessRole` (`zuz-deploy`'s trust is in a guarded set). (3) Run the
+  workflow once by hand and check `https://preview.staging.zuzime.com/healthz`. (4) Build the `preview` profile with EAS. (5) Cost: two always-on
+  Fargate tasks of 0.5 vCPU / 1 GB, about US$36 a month at us-east-1 list prices, plus small log and ECR storage; the RDS instance and ALB are
+  staging's, shared.
