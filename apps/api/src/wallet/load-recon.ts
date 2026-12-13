@@ -10,7 +10,8 @@ import { FundingError } from '@zuz/ports';
 import { toWire } from '@zuz/domain';
 import { openCase } from '../ops/cases.ts';
 import { closedKey } from './load-closed.ts';
-import { livePaymentIds, paidAfterExpiryKey, paidTwiceKey, returnedCaseKey } from './load-cases.ts';
+import { MEMBER_CLOSED } from './member-closed.ts';
+import { livePaymentIds, openPaidAfterFailureCase, PAGE_EXPIRED, paidAfterExpiryKey, paidAfterFailureKey, paidTwiceKey, returnedCaseKey } from './load-cases.ts';
 import { holdKey, settleKey } from '../transfers/journal-keys.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import type { LoadService } from './loads.ts';
@@ -27,6 +28,8 @@ export const RECON_OUTAGE_AFTER = 5;
 export const RECON_ERROR_STOP = 10;
 /** A `submitted` load Crowded shows paid and we have booked nothing for, this long after its last change, is stuck, not slow. */
 export const RECON_BOOK_GRACE_MS = 3_600_000;
+/** A `submitted` load Crowded still reads `processing` this long after it was made is stuck: longer than ACH processing plus `CROWDED_ACH_HOLD_DAYS` (T-1473). */
+export const RECON_STUCK_AFTER_MS = 10 * 86_400_000;
 
 export interface HostedLoadReconReport {
   day: string;
@@ -221,18 +224,28 @@ export class HostedLoadRecon {
   }
 
   /**
-   * The money classes (T-1472): (a) and (b) through T-1467's openers, then (c) `paid_not_booked`, (d) `booked_not_paid`, or (e) `unknown_at_vendor`.
-   * Answers how many breaks opened and payment cases stand for this load: 0 means clean. It posts nothing, changes no state and calls no vendor. T-1473 adds its classes after these.
+   * The classes: (f) `amount_mismatch` first (it skips the rest), then (a) and (b) through T-1467's openers, (h) `load_paid_after_failure` the same way,
+   * then (c) `paid_not_booked`, (d) `booked_not_paid`, (g) `vendor_stuck`, or (e) `unknown_at_vendor`.
+   * Answers how many breaks opened and payment cases stand for this load: 0 means clean. It posts nothing, changes no state and calls no vendor.
    */
   private async compare(s: ReconSnapshot, open: Open, report: HostedLoadReconReport): Promise<number> {
     const { transfer: t, journals, loadId, now } = s;
     const base = { externalId: loadId, transferId: t.id, amount: toWire(t.amount), state: t.state };
-    const raise = async (reason: string, extra: Record<string, unknown>): Promise<number> => ((await open(reason, `hosted-load-recon:${reason}:${t.id}`, { ...base, ...extra }, 'high')) ? 1 : 0);
+    const raise = async (reason: string, extra: Record<string, unknown>, severity: 'medium' | 'high' = 'high'): Promise<number> => ((await open(reason, `hosted-load-recon:${reason}:${t.id}`, { ...base, ...extra }, severity)) ? 1 : 0);
     if (s.read.kind === 'unknown') return raise('unknown_at_vendor', {});
     const vendor = s.read.vendor;
+    if (vendor.amount.minor !== t.amount.minor || vendor.amount.currency !== t.amount.currency) {
+      // `provider` and `recorded` (no `amount`) are the shape metrics-recon counts once; the other classes are skipped.
+      await open('amount_mismatch', `hosted-load-recon:amount_mismatch:${t.id}`, { provider: toWire(vendor.amount), recorded: toWire(t.amount), externalId: loadId, transferId: t.id, state: t.state, vendorStatus: vendor.status }, 'high');
+      return 1;
+    }
+    const payIds = livePaymentIds(vendor);
+    if ((t.state === 'failed' && t.failureCode !== PAGE_EXPIRED && t.failureCode !== MEMBER_CLOSED) || t.state === 'cancelled' || t.state === 'reversed') {
+      if (payIds.length > 0) await openPaidAfterFailureCase(this.d.db, t, loadId, vendor.status, payIds, now);
+    }
     await this.d.loads.notePayments(t, vendor, now);
     await this.d.loads.followExpired(t, vendor, now);
-    const payment = await this.d.db.query(`select 1 from ops.case where dedupe_key = any($1::text[]) and status in ('open', 'investigating') limit 1`, [[paidTwiceKey(t.id), paidAfterExpiryKey(t.id)]]);
+    const payment = await this.d.db.query(`select 1 from ops.case where dedupe_key = any($1::text[]) and status in ('open', 'investigating') limit 1`, [[paidTwiceKey(t.id), paidAfterExpiryKey(t.id), paidAfterFailureKey(t.id)]]);
     const cased = payment.rows.length > 0 ? 1 : 0;
     report.paymentCases += cased;
 
@@ -245,6 +258,7 @@ export class HostedLoadRecon {
       const told = await this.d.db.query(`select 1 from ops.case where kind = 'load_returned_after_release' and dedupe_key = $1`, [returnedCaseKey(t.id)]);
       if (told.rows.length === 0) return cased + (await raise('booked_not_paid', details));
     }
+    if (t.state === 'submitted' && vendor.status === 'processing' && now.getTime() - Date.parse(t.createdAt) >= RECON_STUCK_AFTER_MS) return cased + (await raise('vendor_stuck', details, 'medium'));
     return cased;
   }
 }
