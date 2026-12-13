@@ -4,6 +4,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { ApprovalService } from '../approvals/service.ts';
 import { AuditService } from '../audit/service.ts';
+import { createApp } from '../app.ts';
+import { generateSigningKey } from '../auth/tokens.ts';
 import { simulatorFlagViolations } from '../config.ts';
 import { loadRegistry } from '../billing/capabilities.ts';
 import { createRegistry } from '../registry.ts';
@@ -123,5 +125,24 @@ describe('the billing flags default off (T-0736)', () => {
       await expect(guarded.propose(key, true, admin1, 'go', now)).rejects.toMatchObject({ code: 'VALIDATION_FAILED', message: expect.stringContaining('port billing is still a simulator') });
       expect(await guarded.isOn(key)).toBe(false);
     }
+  });
+});
+
+// T-1520: the recon-only flag reads the institution-banking port, so the production flip guard (app.ts simulatorFlipGuard) refuses it while that port is a simulator.
+describe('R8b: institutions.usBankingRecon on a simulator port (T-1520)', () => {
+  it('is refused through the app\'s own flip guard with no approval request written; proposing it off is not refused by the guard', async () => {
+    const { registry } = createRegistry('sim');
+    expect(registry.bindingFor('institution-banking', 'IL')?.mode).toBe('sim');
+    const app = createApp({ db, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, refuseFlagsOnSimulators: true });
+    const guarded = app.services.flags;
+    expect(guarded).toBeInstanceOf(FlagService); // no `flags` injected: the app builds its own, with the production flip guard
+    const flagService = guarded as FlagService;
+    const requests = async () => (await db.query(`select 1 from ops.approval_request where kind = 'flag_flip' and subject like 'institutions.usBankingRecon:%'`)).rows.length;
+    await expect(flagService.propose('institutions.usBankingRecon', true, admin1, 'go', now)).rejects.toMatchObject({ code: 'VALIDATION_FAILED', message: 'Flag institutions.usBankingRecon cannot go on: port institution-banking is still a simulator' });
+    expect(await requests()).toBe(0);
+    expect(await flagService.isOn('institutions.usBankingRecon')).toBe(false);
+    // Off is never the guard's business: the flag is already off, so the answer is the no-op refusal, not the simulator one.
+    await expect(flagService.propose('institutions.usBankingRecon', false, admin1, 'stop', now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'Flag institutions.usBankingRecon is already false' });
+    expect(await requests()).toBe(0);
   });
 });
