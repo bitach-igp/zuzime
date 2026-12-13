@@ -127,6 +127,21 @@ variable "github_repository" {
   type        = string
 }
 
+variable "github_repository_subject" {
+  description = "The exact `repo` claim of GitHub's OIDC subject, <owner>@<owner id>/<repo>@<repository id> (T-1531): GitHub forces immutable claims on this repository, so every role trusts the ids. The owner sets it in the uncommitted tfvars file beside github_repository, as github_repository_subject = \"<owner>@<owner id>/<repo>@<repository id>\" (the real value and where its ids come from: docs/setup/release.md, \"Immutable claims\"). No default."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9-]+@[0-9]+/[A-Za-z0-9._-]+@[0-9]+$", var.github_repository_subject))
+    error_message = "github_repository_subject must be <owner>@<owner id>/<repo>@<repository id> (for example acme@7/club@9): an exact value with both numeric ids, no wildcard, no ':' and no space."
+  }
+
+  validation {
+    condition     = replace(var.github_repository_subject, "/@[0-9]+/", "") == var.github_repository
+    error_message = "github_repository_subject must name the same owner and repository as github_repository (the names without the ids)."
+  }
+}
+
 variable "ecr_repositories" {
   description = "Apps with a release repository, zuz/<app>: release.yml pushes them (as zuz-github-release, T-0086), staging and prod run them."
   type        = list(string)

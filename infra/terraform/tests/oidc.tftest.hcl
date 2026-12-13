@@ -172,7 +172,8 @@ mock_provider "aws" {
 }
 
 variables {
-  github_repository = "acme/club"
+  github_repository         = "acme/club"
+  github_repository_subject = "acme@7/club@9"
   release_repository_arns = [
     "arn:aws:ecr:us-east-1:111111111111:repository/zuz/api",
     "arn:aws:ecr:us-east-1:111111111111:repository/zuz/worker",
@@ -226,18 +227,18 @@ run "no_github_oidc_subject_can_assume_the_prod_role" {
     condition = alltrue([
       for s in [
         # GitHub's default shape (template unset or reset with use_default=true), the subject the prod role trusted before T-0074.
-        "repo:acme/club:environment:prod",
-        "repo:acme/club:ref:refs/heads/main",
-        "repo:acme/club:pull_request",
-        "repo:acme/club:environment:staging",
+        "repo:acme@7/club@9:environment:prod",
+        "repo:acme@7/club@9:ref:refs/heads/main",
+        "repo:acme@7/club@9:pull_request",
+        "repo:acme@7/club@9:environment:staging",
         # The customised (inferred) shape: prod-environment jobs from main, another branch and a pull request, and every non-prod one.
-        "repo:acme/club:environment:prod:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
-        "repo:acme/club:environment:prod:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
-        "repo:acme/club:environment:prod:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/evil",
-        "repo:acme/club:environment:prod:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/pull/7/merge",
-        "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
-        "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
-        "repo:acme/club:pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/7/merge",
+        "repo:acme@7/club@9:environment:prod:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:prod:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:prod:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/evil",
+        "repo:acme@7/club@9:environment:prod:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/pull/7/merge",
+        "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+        "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+        "repo:acme@7/club@9:pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/7/merge",
         ] : !anytrue([
           for st in data.aws_iam_policy_document.trust_prod.statement : (
             (st.effect == null || st.effect == "Allow") &&
@@ -297,17 +298,18 @@ run "the_non_prod_role_trusts_named_workflows_on_main_staging_and_pull_requests"
     condition = toset(flatten([
       for st in data.aws_iam_policy_document.trust.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub" && c.test == "StringEquals"]
       ])) == toset([
-      "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
-      "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
+      "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+      "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
+      "repo:acme@7/club@9:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
     ])
-    error_message = "the exact subjects are deploy.yml (verify) on main and deploy-web.yml on staging from main, and nothing else (deploy.yml on staging has its own role, T-0076; release.yml has its own role, T-0086)"
+    error_message = "the exact subjects are deploy.yml (verify) on main, deploy-web.yml on staging from main and preview.yml on a merged pull request (T-1531), and nothing else (deploy.yml on staging has its own role, T-0076; release.yml has its own role, T-0086)"
   }
 
   assert {
     condition = toset(flatten([
       for st in data.aws_iam_policy_document.trust.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub" && c.test == "StringLike"]
       ])) == toset([
-      "repo:acme/club:pull_request:ref:refs/pull/*/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/*/merge",
+      "repo:acme@7/club@9:pull_request:ref:refs/pull/*/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/*/merge",
     ])
     error_message = "the only pattern is preview.yml on a pull request, the PR number its only wildcard"
   }
@@ -354,11 +356,11 @@ run "no_non_prod_or_plan_subject_matches_a_prod_subject" {
         ]
         ]) : [
         for p in [
-          "repo:acme/club:environment:prod",
-          "repo:acme/club:environment:prod:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
-          "repo:acme/club:environment:prod:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
-          "repo:acme/club:environment:prod:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/evil",
-          "repo:acme/club:environment:prod:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/7/merge",
+          "repo:acme@7/club@9:environment:prod",
+          "repo:acme@7/club@9:environment:prod:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+          "repo:acme@7/club@9:environment:prod:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
+          "repo:acme@7/club@9:environment:prod:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/evil",
+          "repo:acme@7/club@9:environment:prod:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/7/merge",
         ] : !can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", p))
       ]
     ]))
@@ -370,7 +372,7 @@ run "no_non_prod_or_plan_subject_matches_a_prod_subject" {
   assert {
     condition = anytrue([
       for v in flatten([for st in data.aws_iam_policy_document.trust.statement : [for c in st.condition : c.values if c.test == "StringLike"]]) :
-      can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "repo:acme/club:pull_request:ref:refs/pull/1:environment:prod/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/1/merge"))
+      can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "repo:acme@7/club@9:pull_request:ref:refs/pull/1:environment:prod/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/1/merge"))
     ])
     error_message = "the evaluator no longer models StringLike's `*` as crossing `:` (it must, to stay faithful to IAM)"
   }
@@ -389,19 +391,19 @@ run "the_patterns_refuse_another_workflow_branch_or_environment" {
   assert {
     condition = alltrue([
       for p in [
-        "repo:acme/club:pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/evil.yml@refs/pull/7/merge",
-        "repo:acme/club:pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/7/merge",
-        "repo:acme/club:ref:refs/heads/evil:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/evil",
-        "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/evil.yml@refs/heads/main",
-        "repo:acme/club:environment:staging:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/evil",
-        "repo:acme/club:environment:staging:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/pull/7/merge",
-        "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/evil.yml@refs/heads/main",
+        "repo:acme@7/club@9:pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/evil.yml@refs/pull/7/merge",
+        "repo:acme@7/club@9:pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/7/merge",
+        "repo:acme@7/club@9:ref:refs/heads/evil:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/evil",
+        "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/evil.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:staging:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/evil",
+        "repo:acme@7/club@9:environment:staging:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/pull/7/merge",
+        "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/evil.yml@refs/heads/main",
         # T-0076: the staging deploy itself, which runs as zuz-github-staging-deploy.
-        "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
-        "repo:acme/club:ref:refs/heads/evil:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+        "repo:acme@7/club@9:ref:refs/heads/evil:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
         # T-0086: the release itself, which runs as zuz-github-release.
-        "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
-        "repo:other/club:pull_request:ref:refs/pull/7/merge:job_workflow_ref:other/club/.github/workflows/preview.yml@refs/pull/7/merge",
+        "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+        "repo:other@8/club@9:pull_request:ref:refs/pull/7/merge:job_workflow_ref:other/club/.github/workflows/preview.yml@refs/pull/7/merge",
         ] : alltrue(flatten([
           for st in data.aws_iam_policy_document.trust.statement : [
             for c in st.condition : [
@@ -417,9 +419,9 @@ run "the_patterns_refuse_another_workflow_branch_or_environment" {
   assert {
     condition = alltrue([
       for p in [
-        "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
-        "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
-        "repo:acme/club:pull_request:ref:refs/pull/1234/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/1234/merge",
+        "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
+        "repo:acme@7/club@9:pull_request:ref:refs/pull/1234/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/1234/merge",
         ] : anytrue(flatten([
           for st in data.aws_iam_policy_document.trust.statement : [
             for c in st.condition : [
@@ -435,12 +437,12 @@ run "the_patterns_refuse_another_workflow_branch_or_environment" {
   assert {
     condition = alltrue([
       for p in [
-        "repo:acme/club:pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/7/merge",
-        "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/heads/main",
-        "repo:acme/club:environment:staging:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/7/merge",
-        "repo:acme/club:pull_request",
+        "repo:acme@7/club@9:pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/7/merge",
+        "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:staging:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/7/merge",
+        "repo:acme@7/club@9:pull_request",
       ] : !can(regex("^${replace(replace(replace(one(one([for c in one(data.aws_iam_policy_document.trust_plan.statement).condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"])), "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", p))
-    ]) && can(regex("^${replace(replace(replace(one(one([for c in one(data.aws_iam_policy_document.trust_plan.statement).condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"])), "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "repo:acme/club:pull_request:ref:refs/pull/42/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/42/merge"))
+    ]) && can(regex("^${replace(replace(replace(one(one([for c in one(data.aws_iam_policy_document.trust_plan.statement).condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"])), "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "repo:acme@7/club@9:pull_request:ref:refs/pull/42/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/42/merge"))
     error_message = "the plan role trusts terraform-plan.yml on a pull request and nothing else"
   }
 }
@@ -464,11 +466,12 @@ run "the_non_prod_role_takes_another_workflow_in_the_same_shape" {
     condition = toset(flatten([
       for st in data.aws_iam_policy_document.trust.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]
       ])) == toset([
-      "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
-      "repo:acme/club:pull_request:ref:refs/pull/*/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/*/merge",
-      "repo:acme/club:pull_request:ref:refs/pull/*/merge:job_workflow_ref:acme/club/.github/workflows/smoke.yaml@refs/pull/*/merge",
+      "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+      "repo:acme@7/club@9:pull_request:ref:refs/pull/*/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/*/merge",
+      "repo:acme@7/club@9:pull_request:ref:refs/pull/*/merge:job_workflow_ref:acme/club/.github/workflows/smoke.yaml@refs/pull/*/merge",
+      "repo:acme@7/club@9:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
     ])
-    error_message = "each entry renders in the customised shape"
+    error_message = "each entry renders in the customised shape, and only preview.yml also gets the merged-PR subject (T-1531)"
   }
 }
 
@@ -877,7 +880,7 @@ run "the_plan_role_trusts_exactly_pull_request" {
   assert {
     condition = toset(one([
       for c in one(data.aws_iam_policy_document.trust_plan.statement).condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"
-    ])) == toset(["repo:acme/club:pull_request:ref:refs/pull/*/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/*/merge"])
+    ])) == toset(["repo:acme@7/club@9:pull_request:ref:refs/pull/*/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/*/merge"])
     error_message = "the plan role's subject is terraform-plan.yml on a pull request, in the customised shape (T-0074)"
   }
 
@@ -1084,7 +1087,7 @@ run "the_staging_deploy_role_trusts_exactly_deploy_yml_on_staging" {
     condition = toset(flatten([
       for st in data.aws_iam_policy_document.trust_staging_deploy.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]
       ])) == toset([
-      "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+      "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
     ])
     error_message = "the staging-deploy role trusts exactly one subject: deploy.yml on environment:staging from main"
   }
@@ -1093,7 +1096,7 @@ run "the_staging_deploy_role_trusts_exactly_deploy_yml_on_staging" {
     condition = alltrue(flatten([
       for st in data.aws_iam_policy_document.trust_staging_deploy.statement : [
         for c in st.condition : [
-          for v in c.values : !strcontains(v, "pull_request") && !strcontains(v, "deploy-web.yml") && !startswith(v, "repo:acme/club:ref:refs/heads/main") && !can(regex("[*?]", v))
+          for v in c.values : !strcontains(v, "pull_request") && !strcontains(v, "deploy-web.yml") && !startswith(v, "repo:acme@7/club@9:ref:refs/heads/main") && !can(regex("[*?]", v))
         ] if c.variable == "token.actions.githubusercontent.com:sub"
       ]
     ]))
@@ -1125,10 +1128,10 @@ run "the_staging_deploy_role_is_pinned_to_main" {
   assert {
     condition = alltrue([
       for p in [
-        "repo:acme/club:environment:staging:ref:refs/pull/1/merge:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/pull/1/merge",
-        "repo:acme/club:environment:staging:ref:refs/heads/other:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/other",
-        "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
-        "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:staging:ref:refs/pull/1/merge:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/pull/1/merge",
+        "repo:acme@7/club@9:environment:staging:ref:refs/heads/other:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/other",
+        "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
         ] : alltrue(flatten([
           for st in data.aws_iam_policy_document.trust_staging_deploy.statement : [
             for c in st.condition : [
@@ -1167,7 +1170,7 @@ run "no_other_role_trusts_the_staging_deploy_subject" {
           for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"
         ]
         ]) : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$",
-      "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main"))
+      "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main"))
     ])
     error_message = "a subject or pattern of the non-prod or plan role matches deploy.yml on environment:staging"
   }
@@ -1182,8 +1185,8 @@ run "no_other_role_trusts_the_staging_deploy_subject" {
           for p in try(tolist(st.principals), []) : p.type == "*" || contains(p.identifiers, "*") || (p.type == "Federated" && (contains(p.identifiers, "*") || contains(p.identifiers, "arn:aws:iam::111111111111:oidc-provider/token.actions.githubusercontent.com")))
         ]) &&
         alltrue([
-          for c in try(tolist(st.condition), []) : c.test == "StringEquals" ? contains(c.values, "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main") : (
-            c.test == "StringLike" ? anytrue([for v in c.values : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main"))]) : true
+          for c in try(tolist(st.condition), []) : c.test == "StringEquals" ? contains(c.values, "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main") : (
+            c.test == "StringLike" ? anytrue([for v in c.values : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main"))]) : true
           ) if c.variable == "token.actions.githubusercontent.com:sub"
         ])
       )
@@ -1433,11 +1436,12 @@ run "before_the_cutover_the_non_prod_role_keeps_the_staging_deploy" {
     condition = toset(flatten([
       for st in data.aws_iam_policy_document.trust.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub" && c.test == "StringEquals"]
       ])) == toset([
-      "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
-      "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
-      "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
+      "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+      "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+      "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
+      "repo:acme@7/club@9:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
     ])
-    error_message = "before the cut-over the non-prod role's exact subjects are T-0074's, deploy.yml on staging included (release.yml moved to the release role, T-0086)"
+    error_message = "before the cut-over the non-prod role's exact subjects are T-0074's, deploy.yml on staging included plus the merged-PR preview subject (T-1531) (release.yml moved to the release role, T-0086)"
   }
 
   assert {
@@ -1455,7 +1459,7 @@ run "before_the_cutover_the_non_prod_role_keeps_the_staging_deploy" {
     condition = toset(flatten([
       for st in data.aws_iam_policy_document.trust_staging_deploy.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]
       ])) == toset([
-      "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+      "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
     ]) && toset(one([for s in data.aws_iam_policy_document.staging_deploy.statement : s.resources if s.sid == "TerraformStateObjects"])) == toset(["arn:aws:s3:::tfstate/envs/staging.tfstate"])
     error_message = "the staging-deploy role has its final trust and state before the cut-over too"
   }
@@ -1582,7 +1586,7 @@ run "the_release_role_trusts_exactly_release_yml_on_main" {
     condition = toset(flatten([
       for st in data.aws_iam_policy_document.trust_release.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]
       ])) == toset([
-      "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+      "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
     ])
     error_message = "the release role trusts exactly one subject: release.yml on main (format(local.main_subject_format, \"release.yml\"))"
   }
@@ -1621,16 +1625,16 @@ run "the_release_role_refuses_every_other_job" {
   assert {
     condition = alltrue([
       for p in [
-        "repo:acme/club:pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/pull/7/merge",
-        "repo:acme/club:ref:refs/heads/evil:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/evil",
-        "repo:acme/club:ref:refs/heads/evil:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
-        "repo:acme/club:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
-        "repo:acme/club:environment:prod:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
-        "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
-        "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
-        "repo:other/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:other/club/.github/workflows/release.yml@refs/heads/main",
-        "repo:acme/club:ref:refs/heads/main",
-        "repo:acme/club:pull_request",
+        "repo:acme@7/club@9:pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/pull/7/merge",
+        "repo:acme@7/club@9:ref:refs/heads/evil:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/evil",
+        "repo:acme@7/club@9:ref:refs/heads/evil:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:prod:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+        "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
+        "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+        "repo:other@8/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:other/club/.github/workflows/release.yml@refs/heads/main",
+        "repo:acme@7/club@9:ref:refs/heads/main",
+        "repo:acme@7/club@9:pull_request",
         ] : !anytrue(flatten([
           for st in data.aws_iam_policy_document.trust_release.statement : [
             for c in st.condition : contains(c.values, p) if c.variable == "token.actions.githubusercontent.com:sub"
@@ -1646,7 +1650,7 @@ run "the_release_role_refuses_every_other_job" {
     condition = !anytrue(flatten([
       for st in concat(data.aws_iam_policy_document.trust.statement, data.aws_iam_policy_document.trust_plan.statement, data.aws_iam_policy_document.trust_staging_deploy.statement) : [
         for c in st.condition : [
-          for v in c.values : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main"))
+          for v in c.values : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main"))
         ] if c.variable == "token.actions.githubusercontent.com:sub"
       ]
     ]))
@@ -2498,7 +2502,7 @@ run "the_handoff_role_trusts_exactly_release_yml_on_main" {
       alltrue([for p in st.principals : p.type == "Federated" && toset(p.identifiers) == toset(["arn:aws:iam::111111111111:oidc-provider/token.actions.githubusercontent.com"])]) &&
       toset([for c in st.condition : "${c.test} ${c.variable} ${join(",", c.values)}"]) == toset([
         "StringEquals token.actions.githubusercontent.com:aud sts.amazonaws.com",
-        "StringEquals token.actions.githubusercontent.com:sub repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+        "StringEquals token.actions.githubusercontent.com:sub repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
       ])
     ])
     error_message = "the handoff role trusts the provider with aud sts.amazonaws.com and exactly release.yml on refs/heads/main (StringEquals, no environment)"
@@ -2574,10 +2578,10 @@ run "the_prod_trust_evaluators_catch_broken_trusts" {
       for doc in [
         data.aws_iam_policy_document.trust_prod.statement,
         # T-0070's trust: the default-shape environment:prod subject.
-        [{ effect = "Allow", actions = ["sts:AssumeRoleWithWebIdentity"], principals = [{ type = "Federated", identifiers = ["arn:aws:iam::111111111111:oidc-provider/token.actions.githubusercontent.com"] }], condition = [{ test = "StringEquals", variable = "token.actions.githubusercontent.com:sub", values = ["repo:acme/club:environment:prod"] }] }],
+        [{ effect = "Allow", actions = ["sts:AssumeRoleWithWebIdentity"], principals = [{ type = "Federated", identifiers = ["arn:aws:iam::111111111111:oidc-provider/token.actions.githubusercontent.com"] }], condition = [{ test = "StringEquals", variable = "token.actions.githubusercontent.com:sub", values = ["repo:acme@7/club@9:environment:prod"] }] }],
         # The deploy build plus a GitHub pattern over every subject.
         [{ effect = "Allow", actions = ["sts:AssumeRole"], principals = [{ type = "AWS", identifiers = ["arn:aws:iam::333333333333:role/zuz-prod-pipeline-deploy"] }], condition = [] },
-        { effect = "Allow", actions = ["sts:*"], principals = [{ type = "Federated", identifiers = ["arn:aws:iam::111111111111:oidc-provider/token.actions.githubusercontent.com"] }], condition = [{ test = "StringLike", variable = "token.actions.githubusercontent.com:sub", values = ["repo:acme/club:*"] }] }],
+        { effect = "Allow", actions = ["sts:*"], principals = [{ type = "Federated", identifiers = ["arn:aws:iam::111111111111:oidc-provider/token.actions.githubusercontent.com"] }], condition = [{ test = "StringLike", variable = "token.actions.githubusercontent.com:sub", values = ["repo:acme@7/club@9:*"] }] }],
         # The deploy build plus the shared account's root (anyone there with sts:AssumeRole).
         [{ effect = "Allow", actions = ["sts:AssumeRole"], principals = [{ type = "AWS", identifiers = ["arn:aws:iam::333333333333:role/zuz-prod-pipeline-deploy", "arn:aws:iam::444444444444:root"] }], condition = [] }],
         # Any principal.
@@ -2587,7 +2591,7 @@ run "the_prod_trust_evaluators_catch_broken_trusts" {
         ] : (
         # No GitHub subject is admitted (the first run's evaluator)...
         !anytrue([
-          for s in ["repo:acme/club:environment:prod", "repo:acme/club:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main"] : anytrue([
+          for s in ["repo:acme@7/club@9:environment:prod", "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main"] : anytrue([
             for st in doc : (
               (try(st.effect, null) == null || st.effect == "Allow") &&
               length(setintersection(toset(st.actions), toset(["sts:AssumeRoleWithWebIdentity", "sts:*", "*"]))) > 0 &&
@@ -2825,5 +2829,425 @@ run "without_a_replica_the_non_prod_role_has_no_replica_statement" {
   assert {
     condition     = length([for s in data.aws_iam_policy_document.ci.statement : s.sid if s.sid == "EcrReleaseReplicaDescribe"]) == 0
     error_message = "no replica ARNs, no statement (an empty resource list is not valid IAM)"
+  }
+}
+
+# ---- immutable claims (T-1531) ---------------------------------------------------------------------------------------
+# GitHub forces immutable subject claims on this repository: the `repo` claim carries the owner and repository ids
+# (`<owner>@<id>/<repo>@<id>`), while job_workflow_ref keeps the plain `<owner>/<repo>/...` path. The module takes the exact claim
+# value as its own variable, github_repository_subject (no default: a derived one would silently render the shape that fails). The
+# fixture values below (acme@7/club@9) are not the real ids; the real ones are the owner's tfvars line (docs/setup/release.md).
+# The subject shapes were verified on 2026-12-13 with the T-0074 step-3 probe (PRs #946 and #947).
+
+# O1: an exact value with both ids and the same names as github_repository; never a wildcard, never another repository's.
+run "github_repository_subject_is_exact" {
+  command = apply
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for st in concat(data.aws_iam_policy_document.trust.statement, data.aws_iam_policy_document.trust_release.statement) : [
+        for c in st.condition : [for v in c.values : startswith(v, "repo:acme@7/club@9:")] if c.variable == "token.actions.githubusercontent.com:sub"
+      ]
+    ]))
+    error_message = "an accepted github_repository_subject (acme@7/club@9) is rendered in the repo field of every subject"
+  }
+}
+
+run "github_repository_subject_refuses_the_plain_name" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    github_repository_subject = "acme/club"
+  }
+
+  expect_failures = [var.github_repository_subject]
+}
+
+run "github_repository_subject_refuses_an_owner_wildcard" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    github_repository_subject = "acme@*/club@9"
+  }
+
+  expect_failures = [var.github_repository_subject]
+}
+
+run "github_repository_subject_refuses_a_repository_wildcard" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    github_repository_subject = "acme@7/club@*"
+  }
+
+  expect_failures = [var.github_repository_subject]
+}
+
+run "github_repository_subject_refuses_a_colon" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    github_repository_subject = "acme@7/club@9:x"
+  }
+
+  expect_failures = [var.github_repository_subject]
+}
+
+run "github_repository_subject_refuses_a_missing_repository_id" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    github_repository_subject = "acme@7/club@"
+  }
+
+  expect_failures = [var.github_repository_subject]
+}
+
+run "github_repository_subject_refuses_empty" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    github_repository_subject = ""
+  }
+
+  expect_failures = [var.github_repository_subject]
+}
+
+run "github_repository_subject_must_name_the_same_repository" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    github_repository_subject = "other@7/club@9"
+  }
+
+  expect_failures = [var.github_repository_subject]
+}
+
+run "github_repository_subject_must_name_the_same_repository_name" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    github_repository_subject = "acme@7/evil@9"
+  }
+
+  expect_failures = [var.github_repository_subject]
+}
+
+# O2: every subject of every GitHub role carries the ids in `repo`, and every job_workflow_ref path stays plain.
+run "the_subjects_use_the_immutable_repo_claim" {
+  command = apply
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for st in concat(
+        data.aws_iam_policy_document.trust.statement,
+        data.aws_iam_policy_document.trust_release.statement,
+        data.aws_iam_policy_document.trust_handoff.statement,
+        data.aws_iam_policy_document.trust_staging_deploy.statement,
+        data.aws_iam_policy_document.trust_plan.statement,
+        ) : [
+        for c in st.condition : [
+          for v in c.values : startswith(v, "repo:acme@7/club@9:") && strcontains(v, ":job_workflow_ref:acme/club/.github/workflows/") && !strcontains(v, "job_workflow_ref:acme@")
+        ] if c.variable == "token.actions.githubusercontent.com:sub"
+      ]
+    ]))
+    error_message = "every rendered subject names repo:acme@7/club@9 and a plain job_workflow_ref path (acme/club/.github/workflows/), never job_workflow_ref:acme@"
+  }
+
+  # Five roles, and none of them is empty (so the alltrue above is not vacuous).
+  assert {
+    condition = alltrue([
+      for d in [
+        data.aws_iam_policy_document.trust.statement,
+        data.aws_iam_policy_document.trust_release.statement,
+        data.aws_iam_policy_document.trust_handoff.statement,
+        data.aws_iam_policy_document.trust_staging_deploy.statement,
+        data.aws_iam_policy_document.trust_plan.statement,
+      ] : length(flatten([for st in d : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]])) > 0
+    ])
+    error_message = "each of the five GitHub roles has a subject condition"
+  }
+
+  assert {
+    condition = toset(flatten([for st in data.aws_iam_policy_document.trust_handoff.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]])) == toset([
+      "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+      ]) && toset(flatten([for st in data.aws_iam_policy_document.trust_staging_deploy.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]])) == toset([
+      "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+      ]) && toset(flatten([for st in data.aws_iam_policy_document.trust_plan.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]])) == toset([
+      "repo:acme@7/club@9:pull_request:ref:refs/pull/*/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/*/merge",
+    ])
+    error_message = "the handoff, staging-deploy and plan roles trust exactly their one immutable-shape subject"
+  }
+}
+
+# O3: the pre-card plain-name shape, a wrong repository id, a wrong owner id and another repository name match no pattern or exact
+# value of any of the five GitHub roles (IAM's StringLike evaluated as an anchored regex, as above); the right shape does.
+run "the_plain_name_and_wrong_ids_are_refused" {
+  command = apply
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for prefix in ["repo:acme/club:", "repo:acme@7/club@8:", "repo:acme@6/club@9:", "repo:acme@7/evil@9:"] : [
+        for suffix in [
+          "pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/7/merge",
+          "ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+          "environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
+          "ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+          "environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+          "pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/7/merge",
+          "pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
+          ] : !anytrue(flatten([
+            for st in concat(
+              data.aws_iam_policy_document.trust.statement,
+              data.aws_iam_policy_document.trust_release.statement,
+              data.aws_iam_policy_document.trust_handoff.statement,
+              data.aws_iam_policy_document.trust_staging_deploy.statement,
+              data.aws_iam_policy_document.trust_plan.statement,
+              ) : [
+              for c in st.condition : [
+                for v in c.values : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "${prefix}${suffix}"))
+              ] if c.variable == "token.actions.githubusercontent.com:sub"
+            ]
+        ]))
+      ]
+    ]))
+    error_message = "a plain-name subject, a wrong repository id, a wrong owner id or another repository name is trusted by one of the five GitHub roles"
+  }
+
+  # Positive control (the check above is not vacuous): each of those jobs in the right shape IS trusted by some role.
+  assert {
+    condition = alltrue([
+      for suffix in [
+        "pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/7/merge",
+        "ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+        "environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
+        "ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+        "environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+        "pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/7/merge",
+        "pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
+        ] : anytrue(flatten([
+          for st in concat(
+            data.aws_iam_policy_document.trust.statement,
+            data.aws_iam_policy_document.trust_release.statement,
+            data.aws_iam_policy_document.trust_handoff.statement,
+            data.aws_iam_policy_document.trust_staging_deploy.statement,
+            data.aws_iam_policy_document.trust_plan.statement,
+            ) : [
+            for c in st.condition : [
+              for v in c.values : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "repo:acme@7/club@9:${suffix}"))
+            ] if c.variable == "token.actions.githubusercontent.com:sub"
+          ]
+      ]))
+    ])
+    error_message = "each right-shape subject is trusted by one of the five GitHub roles"
+  }
+}
+
+# O4: a merged-then-closed pull request. GitHub's token for it carries the BASE branch as its ref (refs/heads/main), so preview.yml's
+# destroy-on-merge (T-1384) can never match the refs/pull/*/merge pattern: it gets its own exact StringEquals value, preview.yml only.
+run "a_merged_pull_request_closes_its_preview" {
+  command = apply
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  assert {
+    condition = length([
+      for v in flatten([
+        for st in data.aws_iam_policy_document.trust.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub" && c.test == "StringEquals"]
+      ]) : v if v == "repo:acme@7/club@9:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main"
+    ]) == 1
+    error_message = "the merged-then-closed preview subject is in the StringEquals statement exactly once"
+  }
+
+  assert {
+    condition = toset(flatten([
+      for st in data.aws_iam_policy_document.trust.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub" && c.test == "StringEquals"]
+      ])) == toset([
+      "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+      "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
+      "repo:acme@7/club@9:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
+    ])
+    error_message = "the exact subjects are the two of T-0074 and the one merged-PR preview subject, and nothing else"
+  }
+
+  assert {
+    condition = toset(flatten([
+      for st in data.aws_iam_policy_document.trust.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub" && c.test == "StringLike"]
+      ])) == toset([
+      "repo:acme@7/club@9:pull_request:ref:refs/pull/*/merge:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/pull/*/merge",
+    ])
+    error_message = "the StringLike statement still holds only the refs/pull/*/merge pattern"
+  }
+
+  # The same subject for another workflow, another ref or another context is matched by no GitHub role.
+  assert {
+    condition = alltrue(flatten([
+      for p in [
+        "repo:acme@7/club@9:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+        "repo:acme@7/club@9:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
+        "repo:acme@7/club@9:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+        "repo:acme@7/club@9:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/heads/main",
+        "repo:acme@7/club@9:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/other",
+        "repo:acme@7/club@9:pull_request:ref:refs/heads/other:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
+        "repo:acme@7/club@9:pull_request:ref:refs/heads/other:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/other",
+        "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:prod:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
+        "repo:acme/club:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
+        ] : !anytrue(flatten([
+          for st in concat(
+            data.aws_iam_policy_document.trust.statement,
+            data.aws_iam_policy_document.trust_release.statement,
+            data.aws_iam_policy_document.trust_handoff.statement,
+            data.aws_iam_policy_document.trust_staging_deploy.statement,
+            data.aws_iam_policy_document.trust_plan.statement,
+            ) : [
+            for c in st.condition : [
+              for v in c.values : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", p))
+            ] if c.variable == "token.actions.githubusercontent.com:sub"
+          ]
+      ]))
+    ]))
+    error_message = "a near-miss of the merged-PR preview subject is trusted by a GitHub role"
+  }
+
+  # No other role trusts the merged-PR subject: release, handoff, staging-deploy and plan.
+  assert {
+    condition = !anytrue(flatten([
+      for st in concat(
+        data.aws_iam_policy_document.trust_release.statement,
+        data.aws_iam_policy_document.trust_handoff.statement,
+        data.aws_iam_policy_document.trust_staging_deploy.statement,
+        data.aws_iam_policy_document.trust_plan.statement,
+        ) : [
+        for c in st.condition : [
+          for v in c.values : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "repo:acme@7/club@9:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main"))
+        ] if c.variable == "token.actions.githubusercontent.com:sub"
+      ]
+    ]))
+    error_message = "the release, handoff, staging-deploy or plan role trusts the merged-PR preview subject"
+  }
+}
+
+run "without_a_preview_pull_request_entry_there_is_no_merged_pull_request_subject" {
+  command = apply
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    ci_workflow_subjects = [
+      { workflow = "deploy.yml", context = "ref:refs/heads/main" },
+      { workflow = "smoke.yaml", context = "pull_request" },
+    ]
+  }
+
+  assert {
+    condition = !anytrue(flatten([
+      for st in data.aws_iam_policy_document.trust.statement : [for c in st.condition : [for v in c.values : strcontains(v, "refs/heads/main:job_workflow_ref") && strcontains(v, "pull_request")] if c.variable == "token.actions.githubusercontent.com:sub"]
+    ]))
+    error_message = "no preview.yml pull-request entry, no merged-PR subject (and no other workflow gets one)"
+  }
+}
+
+# O5: no non-prod, release, handoff, staging-deploy or plan subject (the merged-PR one included) matches a prod subject, in the
+# immutable shape or in the plain-name shape (a repository without forced immutability, or a reset template, would render the latter).
+run "no_non_prod_subject_matches_prod_in_the_new_shape" {
+  command = apply
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for v in flatten([
+        for st in concat(
+          data.aws_iam_policy_document.trust.statement,
+          data.aws_iam_policy_document.trust_release.statement,
+          data.aws_iam_policy_document.trust_handoff.statement,
+          data.aws_iam_policy_document.trust_staging_deploy.statement,
+          data.aws_iam_policy_document.trust_plan.statement,
+        ) : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]
+        ]) : [
+        for p in flatten([
+          for repo in ["repo:acme@7/club@9:", "repo:acme/club:"] : concat(
+            [replace(repo, "/:$/", ":environment:prod")],
+            [
+              for f in ["deploy.yml", "deploy-web.yml", "preview.yml"] : [
+                "${repo}environment:prod:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/${f}@refs/heads/main",
+                "${repo}environment:prod:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/${f}@refs/heads/evil",
+                "${repo}environment:prod:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/${f}@refs/pull/7/merge",
+              ]
+            ]
+          )
+        ]) : !can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", p))
+      ]
+    ]))
+    error_message = "a non-prod, release, handoff, staging-deploy or plan subject matches a prod subject"
+  }
+
+  # The prod trust is still the one Allow for the deploy build role, with no Federated principal and no web-identity action.
+  assert {
+    condition = length(data.aws_iam_policy_document.trust_prod.statement) == 1 && alltrue([
+      for st in data.aws_iam_policy_document.trust_prod.statement :
+      st.effect == "Allow" && toset(st.actions) == toset(["sts:AssumeRole"]) && try(length(st.condition), 0) == 0 &&
+      alltrue([for p in try(tolist(st.principals), []) : p.type == "AWS"])
+    ])
+    error_message = "the prod trust is unchanged: one AWS-principal Allow, no Federated principal, no subject"
+  }
+
+  # The ci and plan roles' own preconditions (every non-prod subject against local.prod_probe_subjects, now including the immutable
+  # shape and the preview.yml probes) hold for the defaults.
+  assert {
+    condition     = aws_iam_role.ci.name == "zuz-github-ci" && aws_iam_role.plan.name == "zuz-github-plan"
+    error_message = "the ci and plan roles pass their preconditions"
   }
 }

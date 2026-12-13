@@ -1,6 +1,27 @@
 variable "github_repository" {
-  description = "owner/repo that may assume the CI roles."
+  description = "owner/repo that may assume the CI roles. Feeds only the job_workflow_ref path of every subject (<owner>/<repo>/.github/workflows/<file>@<ref>), which keeps the plain names; the `repo` claim is github_repository_subject."
   type        = string
+}
+
+variable "github_repository_subject" {
+  description = <<-EOT
+    The exact value of the `repo` claim in GitHub's OIDC subject, `<owner>@<owner id>/<repo>@<repository id>` (T-1531). GitHub forces
+    immutable subject claims on this repository (created or renamed after 2026-07-15), so the claim carries the numeric ids, while
+    job_workflow_ref keeps the plain `<owner>/<repo>` path (github_repository). No default: one derived from github_repository would
+    silently render the plain-name shape, which no job presents any more. An exact value, never a wildcard: no `*`, no `?`, no `:`, no
+    space. Its names must be github_repository's. The ids are in the probe's `sub` (docs/setup/release.md, "Immutable claims").
+  EOT
+  type        = string
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9-]+@[0-9]+/[A-Za-z0-9._-]+@[0-9]+$", var.github_repository_subject))
+    error_message = "github_repository_subject must be <owner>@<owner id>/<repo>@<repository id> (for example acme@7/club@9): an exact value with both numeric ids, no wildcard, no ':' and no space."
+  }
+
+  validation {
+    condition     = replace(var.github_repository_subject, "/@[0-9]+/", "") == var.github_repository
+    error_message = "github_repository_subject must name the same owner and repository as github_repository (the names without the ids)."
+  }
 }
 
 variable "role_name" {
@@ -19,9 +40,10 @@ variable "ci_workflow_subjects" {
   description = <<-EOT
     Who may assume the non-prod role (T-0074): each entry names a workflow file in .github/workflows and the context it runs in,
     `ref:refs/heads/main` (a job without an environment, on main), `environment:<name>` (a job on that GitHub environment, run from main)
-    or `pull_request` (a pull request job without an environment). The module renders each in the customised subject shape, which is
-    INFERRED for push, pull_request and workflow_dispatch jobs (GitHub documents only the environment example): docs/setup/release.md
-    verifies it against real tokens before any apply. Never prod, never deploy.yml on environment:staging (that job has its own
+    or `pull_request` (a pull request job without an environment). The module renders each in the customised subject shape, verified
+    against real tokens on 2026-12-13 (docs/setup/release.md; the `repo` field is github_repository_subject, T-1531). A preview.yml
+    `pull_request` entry also gets preview.yml's one exact subject for a merged-then-closed pull request (ref refs/heads/main), used by
+    its teardown alone. Never prod, never deploy.yml on environment:staging (that job has its own
     role, zuz-github-staging-deploy, T-0076) and never release.yml (it has its own role, zuz-github-release, the only one that may push
     a release image, T-0086).
   EOT

@@ -91,11 +91,12 @@ override_resource {
 }
 
 variables {
-  shared_account_id    = "111111111111"
-  github_repository    = "acme/club"
-  dmarc_report_address = "dmarc@zuz.test"
-  root_domain          = "zuz.test"
-  prod_account_id      = "555555555555"
+  shared_account_id         = "111111111111"
+  github_repository         = "acme/club"
+  github_repository_subject = "acme@7/club@9"
+  dmarc_report_address      = "dmarc@zuz.test"
+  root_domain               = "zuz.test"
+  prod_account_id           = "555555555555"
   member_accounts = {
     staging = { name = "club-staging", email = "aws+club-staging@zuz.test" }
   }
@@ -402,4 +403,35 @@ run "model_broken_without_update_assume_role_policy" {
     condition     = output.mismatches == tolist(["legacy_admin_update_trust", "sso_admin_update_trust", "zuz_deploy_update_trust"])
     error_message = "every trust rewrite is caught being allowed (got: ${join(", ", output.mismatches)})"
   }
+}
+
+# T-1531 (O6): github_repository_subject is the exact immutable `repo` claim, `<owner>@<id>/<repo>@<id>`, naming the same repository
+# as github_repository. envs/shared refuses the plain name and another repository's claim at plan time, before any role is rendered.
+run "shared_refuses_a_plain_repository_subject" {
+  command = plan
+
+  module {
+    source = "./envs/shared"
+  }
+
+  variables {
+    github_repository_subject = "acme/club"
+  }
+
+  expect_failures = [var.github_repository_subject]
+}
+
+run "shared_refuses_another_repository_s_subject" {
+  command = plan
+
+  module {
+    source = "./envs/shared"
+  }
+
+  variables {
+    github_repository         = "other/club"
+    github_repository_subject = "acme@7/club@9"
+  }
+
+  expect_failures = [var.github_repository_subject]
 }

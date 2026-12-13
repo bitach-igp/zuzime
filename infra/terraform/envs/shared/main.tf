@@ -789,16 +789,17 @@ variable "prod_pipeline_cutover" {
 # The non-prod and staging-deploy roles may change DNS records only under staging.<root_domain>: staging's `domain` must stay there
 # (docs/setup/release.md).
 module "oidc" {
-  source               = "../../modules/oidc"
-  github_repository    = var.github_repository
-  role_name            = local.ci_role_name
-  assumable_role_arns  = [local.deploy_role_arns["staging"]]
-  prod_deploy_role_arn = local.deploy_role_arns["prod"]
-  staging_domain       = "staging.${var.root_domain}"
-  hosted_zone_arns     = [aws_route53_zone.root.arn]
-  state_bucket_arn     = data.aws_s3_bucket.state.arn
-  state_lock_table_arn = data.aws_dynamodb_table.lock.arn
-  state_kms_key_arn    = data.aws_kms_alias.state.target_key_arn
+  source                    = "../../modules/oidc"
+  github_repository         = var.github_repository
+  github_repository_subject = var.github_repository_subject
+  role_name                 = local.ci_role_name
+  assumable_role_arns       = [local.deploy_role_arns["staging"]]
+  prod_deploy_role_arn      = local.deploy_role_arns["prod"]
+  staging_domain            = "staging.${var.root_domain}"
+  hosted_zone_arns          = [aws_route53_zone.root.arn]
+  state_bucket_arn          = data.aws_s3_bucket.state.arn
+  state_lock_table_arn      = data.aws_dynamodb_table.lock.arn
+  state_kms_key_arn         = data.aws_kms_alias.state.target_key_arn
 
   # T-0094: the read-only plan role (pull_request only) assumes staging's zuz-plan and reads staging's state.
   plan_assumable_role_arn = local.staging_plan_role_arn

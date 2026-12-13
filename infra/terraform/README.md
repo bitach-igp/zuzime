@@ -53,7 +53,8 @@ through the same DNS records (T-1307).
 3. `envs/shared`:
    ```
    cd envs/shared && terraform init -backend-config=backend.hcl
-   terraform apply -var shared_account_id=<id> -var prod_account_id=<existing prod id> -var github_repository=<owner/repo>
+   terraform apply -var shared_account_id=<id> -var prod_account_id=<existing prod id> -var github_repository=<owner/repo> \
+     -var github_repository_subject=<owner>@<owner id>/<repo>@<repo id>
    ```
    Creates the Organization, the staging account (root e-mail in `member_accounts`, which refuses a
    `prod` key), the SCP, ECR, the hosted zone, the CI roles, CloudTrail, Security Hub and the locked vault.

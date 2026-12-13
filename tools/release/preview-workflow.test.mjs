@@ -87,17 +87,18 @@ test('teardown keeps its guarantees: per-PR state key, the same role, a bounded 
 });
 
 /** Evaluate a workflow `if:`/group expression fragment (the subset used here) for one event. */
-function evaluate(expr, { action, label, hasLabel }) {
+function evaluate(expr, { action, label, hasLabel, merged = false }) {
   const js = expr
     .replace(/github\.event\.pull_request\.head\.repo\.full_name == github\.repository/g, 'true')
     .replace(/vars\.AWS_CI_ROLE_ARN != ''/g, 'true')
     .replace(/contains\(github\.event\.pull_request\.labels\.\*\.name, 'preview'\)/g, 'hasLabel')
+    .replace(/github\.event\.pull_request\.merged/g, 'merged')
     .replace(/github\.event\.action/g, 'action')
     .replace(/github\.event\.label\.name/g, 'label')
     .replace(/!=/g, '!==')
     .replace(/(?<![!=])==(?!=)/g, '===');
   assert.doesNotMatch(js, /github\.|vars\./, `unhandled context in: ${expr}`);
-  return new Function('action', 'label', 'hasLabel', `return Boolean(${js});`)(action, label, hasLabel);
+  return new Function('action', 'label', 'hasLabel', 'merged', `return Boolean(${js});`)(action, label, hasLabel, merged);
 }
 
 test('concurrency: deploy and teardown of one PR share ONE group, nothing in flight is cancelled, other events cannot replace them', () => {
@@ -127,6 +128,51 @@ test('concurrency: deploy and teardown of one PR share ONE group, nothing in fli
     }
   }
   assert.ok(sharedCount > 0 && ignored > 0);
+});
+
+// T-1531: a merged pull request never deploys. Its token carries ref refs/heads/main (the base), the subject only the destroy path is
+// meant to use; and labelling a merged PR `preview` (a `labeled` event still fires after the merge) would otherwise deploy from main's
+// file and leave an orphan preview. The concurrency group must still be exactly deploy U destroy, or a do-nothing run in `preview-N`
+// could replace a pending teardown (GitHub keeps one pending run per group).
+test('a merged pull request never deploys; its teardown is unchanged and the group is still deploy U destroy', () => {
+  assert.match(ifOf('deploy'), /github\.event\.pull_request\.merged != true/, 'the deploy `if` refuses a merged pull request');
+  assert.doesNotMatch(ifOf('destroy'), /merged/, 'the destroy `if` does not look at merged: a merged PR is torn down like any other');
+  const m = /^concurrency:\n {2}group: \$\{\{ \((.*)\) && format\('preview-\{0\}'/m.exec(preview);
+  assert.ok(m, 'concurrency group');
+  const shared = m[1];
+  assert.match(shared, /github\.event\.pull_request\.merged != true/, 'the deploy half of the group condition has the same guard');
+  const deployIf = ifOf('deploy');
+  const destroyIf = ifOf('destroy');
+  let mergedDeploys = 0;
+  let mergedDestroys = 0;
+  for (const action of ['opened', 'synchronize', 'reopened', 'ready_for_review', 'labeled', 'unlabeled', 'closed']) {
+    for (const label of ['preview', 'bug']) {
+      for (const hasLabel of [true, false]) {
+        for (const merged of [true, false]) {
+          const ev = { action, label, hasLabel, merged };
+          const runsDeploy = evaluate(deployIf, ev);
+          const runsDestroy = evaluate(destroyIf, ev);
+          const inShared = evaluate(shared, ev);
+          assert.equal(inShared, runsDeploy || runsDestroy, `${JSON.stringify(ev)}: the group is exactly deploy U destroy`);
+          if (merged) {
+            assert.equal(runsDeploy, false, `${JSON.stringify(ev)}: a merged pull request never deploys`);
+            assert.equal(runsDestroy, evaluate(destroyIf, { ...ev, merged: false }), `${JSON.stringify(ev)}: the destroy condition ignores merged`);
+            if (runsDestroy) mergedDestroys += 1;
+            else assert.equal(inShared, false, `${JSON.stringify(ev)}: a do-nothing run on a merged PR falls through to the per-run -ignore- group`);
+          } else {
+            // unmerged: the pre-T-1531 table, unchanged (deploy needs the label and not closed/unlabeled; labeled only for `preview`)
+            const expected = action !== 'closed' && action !== 'unlabeled' && (action !== 'labeled' || label === 'preview') && hasLabel;
+            assert.equal(runsDeploy, expected, `${JSON.stringify(ev)}: unmerged deploy unchanged`);
+          }
+          if (merged && runsDeploy) mergedDeploys += 1;
+        }
+      }
+    }
+  }
+  assert.equal(mergedDeploys, 0);
+  assert.ok(mergedDestroys > 0);
+  // The failing case on main: a `preview` label added to a merged pull request.
+  assert.equal(evaluate(deployIf, { action: 'labeled', label: 'preview', hasLabel: true, merged: true }), false);
 });
 
 test('the preview comment tells how to get a preview', () => {
