@@ -11,7 +11,7 @@ import type { Market, ProviderRegistry } from '@zuz/ports';
 import { loadRegistry, type FeatureFlags } from '../billing/capabilities.ts';
 import { assertAuthNotSimulated, assertNoLiveFlagOnSimulator, PORT_FLAGS, simulatorFlagViolations, type SimulatorFlagViolation } from '../config.ts';
 
-export const MONEY_FLAG = /^(wallet\.|card\.|p2p\.|fx\.|payouts\.|funding\.|institutions\.money|mcp\.money)/;
+export const MONEY_FLAG = /^(wallet\.|card\.|p2p\.|fx\.|payouts\.|funding\.|institutions\.money|mcp\.money|billing\.monthlyFee$)/;
 export const isMoneyFlag = (key: string): boolean => MONEY_FLAG.test(key);
 
 /** Member-facing copy on a kill-switch flip, plain text, shown by GET /status while the flag stays off. */

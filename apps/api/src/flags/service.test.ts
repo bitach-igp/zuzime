@@ -1,5 +1,6 @@
 // TST-ADM-002: flipping a money flag or provider binding needs two distinct admins. Given one
 // approval, the flag is unchanged.
+import fs from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { ApprovalService } from '../approvals/service.ts';
@@ -10,7 +11,7 @@ import { simulatorFlagViolations } from '../config.ts';
 import { loadRegistry } from '../billing/capabilities.ts';
 import { createRegistry } from '../registry.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { assertProdSimulatorsSafe, FlagService, isMoneyFlag } from './service.ts';
+import { assertProdSimulatorsSafe, FlagService, isMoneyFlag, MONEY_FLAG } from './service.ts';
 
 let db: TestDatabase;
 let flags: FlagService;
@@ -42,6 +43,16 @@ describe('FlagService (REQ-ADM-002)', () => {
     const row = (await flags.list()).find((f) => f.key === 'wallet.subAccounts');
     expect(row).toMatchObject({ value: false, default: false, money: true });
     expect(row?.owner).toBeTruthy();
+  });
+
+  it('billing.monthlyFee (T-1523) is off by default, owned by Zvi, and the only billing flag that is a money flag', async () => {
+    const row = (await flags.list()).find((f) => f.key === 'billing.monthlyFee');
+    expect(row).toMatchObject({ value: false, default: false, owner: 'Zvi', money: true });
+    expect(await flags.isOn('billing.monthlyFee')).toBe(false);
+    expect(isMoneyFlag('billing.monthlyFee')).toBe(true);
+    for (const k of ['billing.stripe', 'billing.applePay', 'billing.monthlyFeeX']) expect(isMoneyFlag(k)).toBe(false);
+    const admin = fs.readFileSync(new URL('../../../admin/src/providers/money-flags.ts', import.meta.url), 'utf8');
+    expect(/MONEY_FLAG = (\/.*\/);/.exec(admin)?.[1]).toBe(MONEY_FLAG.source.replace(/^/, '/').concat('/'));
   });
 
   it('one admin proposing wallet.enabled leaves it off; a second distinct admin flips it, with an audit entry', async () => {

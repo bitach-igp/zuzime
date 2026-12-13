@@ -1,4 +1,4 @@
-h1:TMJJSEnZPwtLNqt5eWMkxmp7buKKg72JwqAQ/djFJb8=
+h1:1gCDAmjlRi0EetP8PUDbbWq+o9JwdSuYPhZ9DB3Hbbo=
 0001_init.sql h1:ToqPB4YSXq1MqDySDHUZHtvA7ACUXoBUdTSEHsNC/X8=
 0002_plan_version_approval.sql h1:PT1ZB+DtXLdVtNNmaF9P/cHehVZpJ3hEUON75+NQqVI=
 0003_funder_invite.sql h1:RRKn7l+Dq+K0Z3yAiR/uCSmQHXuMZ4qMW2Cnng1+Hp4=
@@ -6,3 +6,4 @@ h1:TMJJSEnZPwtLNqt5eWMkxmp7buKKg72JwqAQ/djFJb8=
 0005_one_membership_per_member.sql h1:tn6i1gFqtokeAR/y6yXGjM3KEX1L9ukkJmOHttUwVlY=
 0006_club_jit_grants.sql h1:yZT0ozXz6MYTTc9hnNGZDdLLRKZgeudTdaa78Hiz2uI=
 0007_funding_link.sql h1:dm3au4wSf2x8vutb73mCA5X/ORghnIm4BBs3Gn0Gxyc=
+0008_fee_authorization.sql h1:uvtRitiW/b0gBUmOZp/C+NaqPQ7S7PEAuYNdwlO7Lx0=
