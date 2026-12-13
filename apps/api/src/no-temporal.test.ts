@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const self = resolve(fileURLToPath(import.meta.url));
 const pattern = new RegExp('tem' + 'poral', 'i');
-const skipDirs = new Set(['node_modules', 'dist', '.git', '.turbo', 'coverage']);
+const skipDirs = new Set(['node_modules', 'dist', '.git', '.turbo', 'coverage', '.next', 'build', 'out', '.expo']); // build output is not source
 const skipPaths = new Set([join(root, 'packages', 'sdk')]);
 
 function* walk(path: string): Generator<string> {
