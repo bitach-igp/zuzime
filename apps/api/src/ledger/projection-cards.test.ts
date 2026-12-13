@@ -13,9 +13,10 @@ import { PERDIEM_CARD_REF } from '../cards/per-diem-card.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { dispatch } from '../server.ts';
+import type { Database } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { ensureAccount } from './projection.ts';
-import { AUTHORIZATION_SWEEP_MS, PROJECTION_AUTHORIZATION_REJECTED_CASE, PROJECTION_CARD_FLAG, ProjectionCardService, sweepSlices } from './projection-cards.ts';
+import { AUTHORIZATION_SWEEP_MS, CARD_ERROR_CASE_AT, PROJECTION_AUTHORIZATION_FAILING_CASE, PROJECTION_AUTHORIZATION_REJECTED_CASE, PROJECTION_CARD_FLAG, ProjectionCardService, sweepSlices } from './projection-cards.ts';
 import { PROJECTION_CATCH_UP_MS } from '../webhooks/crowded.ts';
 
 const PROVIDER = 'sim';
@@ -434,6 +435,120 @@ describe('ops.projection_card_error (T-1468)', () => {
     await expect(ins(w.accountId, false, 'x'.repeat(65))).rejects.toThrow(/check/);
     await expect(db.asRole('club_app', (c) => c.query(`update ops.projection_card_error set ok = true where account_id = $1`, [w.accountId]))).rejects.toThrow(/permission denied/);
     await expect(db.asRole('club_app', (c) => c.query(`delete from ops.projection_card_error where account_id = $1`, [w.accountId]))).rejects.toThrow(/permission denied/);
+  });
+});
+
+describe('the card-error history read is bounded to the open streak (T-1474)', () => {
+  const H = 6 * 60 * MIN;
+  const hat = (k: number) => new Date(T0.getTime() + k * H);
+  const seed = async (accountId: string, history: readonly (readonly [Date, boolean])[]) => {
+    for (const [runAt, ok] of history) {
+      await db.query(`insert into ops.projection_card_error (id, account_id, run_at, ok, error_class) values ($1, $2, $3, $4, $5)`, [uuidv7(runAt), accountId, runAt, ok, ok ? null : 'Error']);
+    }
+  };
+  /** A service over a database that records every row the history read returns. */
+  const spied = async () => {
+    const w = await world();
+    const seen: { account_id: string; run_at: Date | string; ok: boolean }[] = [];
+    const wrapped: Database = {
+      query: async (text, params) => {
+        const r = await db.query(text, params);
+        if (/from ops\.projection_card_error/.test(text) && /^\s*(with|select)/i.test(text)) seen.push(...(r.rows as typeof seen));
+        return r;
+      },
+      transaction: (fn) => db.transaction(fn),
+    } as Database;
+    const svc = new ProjectionCardService({ db: wrapped, flags: flagsOf(), port: w.sim as unknown as MemberCardPort, provider: PROVIDER });
+    return { w, svc, seen };
+  };
+  const account = async () => (await world()).accountId;
+  const written = async (accountId: string) =>
+    (await db.query<{ run_at: Date; ok: boolean }>(`select run_at, ok from ops.projection_card_error where account_id = $1 order by run_at, id`, [accountId])).rows.map((r) => [new Date(r.run_at).getTime(), r.ok] as const);
+  const cases = async (accountId: string) =>
+    (await db.query<{ dedupe_key: string; payload: Record<string, unknown> }>(`select dedupe_key, payload from ops.case where kind = $1 and payload->>'accountId' = $2 order by dedupe_key`, [PROJECTION_AUTHORIZATION_FAILING_CASE, accountId])).rows;
+  /** 40 old rows ending in ok = true, then 3 failures. */
+  const longHistory = (): [Date, boolean][] => [...Array.from({ length: 40 }, (_, k) => [hat(k), k === 39] as [Date, boolean]), [hat(40), false], [hat(41), false], [hat(42), false]];
+
+  // TST-CRD-005
+  it('B1 an old closed history then 3 failures: the 4th failing run opens one case, runs 4, keyed on the first of the 3', async () => {
+    const { w, svc } = await spied();
+    await seed(w.accountId, longHistory());
+    await svc.recordSweepRun([], hat(43), [{ accountId: w.accountId, errorClass: 'NOT_FOUND' }]);
+    const [c, ...more] = await cases(w.accountId);
+    expect(more).toEqual([]);
+    expect(c!.payload).toEqual({ accountId: w.accountId, runs: 4, errorClass: 'NOT_FOUND' });
+    expect(c!.dedupe_key).toBe(`projection-authorization-failing:${w.accountId}:${hat(40).toISOString()}`);
+  });
+
+  // TST-CRD-005
+  it('B2 the history query returns only the 3 open-streak rows, not the 43', async () => {
+    const { w, svc, seen } = await spied();
+    await seed(w.accountId, longHistory());
+    await svc.recordSweepRun([], hat(43), [{ accountId: w.accountId, errorClass: 'Error' }]);
+    expect(seen).toHaveLength(3);
+    expect(seen.every((r) => r.account_id === w.accountId && !r.ok)).toBe(true);
+    expect(seen.map((r) => new Date(r.run_at).getTime())).toEqual([40, 41, 42].map((k) => hat(k).getTime()));
+  });
+
+  // TST-CRD-005
+  it('B3 two accounts in one run: a history that ends in ok returns no rows and writes none; one that ends in a failure returns that failure and gets one ok row', async () => {
+    const { svc, seen } = await spied();
+    const [a, b] = [await account(), await account()];
+    await seed(a, [[hat(1), false], [hat(2), false], [hat(3), true]]);
+    await seed(b, [[hat(1), false], [hat(2), true], [hat(3), false]]);
+    await svc.recordSweepRun([{ accountId: a, failedGridStarts: [] }, { accountId: b, failedGridStarts: [] }], hat(4));
+    expect(seen.filter((r) => r.account_id === a)).toEqual([]);
+    expect(seen.filter((r) => r.account_id === b).map((r) => [new Date(r.run_at).getTime(), r.ok])).toEqual([[hat(3).getTime(), false]]);
+    expect((await written(a)).map(([, ok]) => ok)).toEqual([false, false, true]);
+    expect(await written(b)).toEqual([[hat(1).getTime(), false], [hat(2).getTime(), true], [hat(3).getTime(), false], [hat(4).getTime(), true]]);
+  });
+
+  // TST-CRD-005
+  it('B4 the strict > keeps the failure row right after an ok row and drops the one before it: the streak is 2, then the case at run 4 is keyed on T + 12h', async () => {
+    const { w, svc } = await spied();
+    const id = w.accountId;
+    await seed(id, [[hat(0), false], [hat(2), true], [hat(4), false]]);
+    const thrown = [{ accountId: id, errorClass: 'Error' }];
+    await svc.recordSweepRun([], hat(6), thrown);
+    expect(await cases(id)).toEqual([]);
+    await svc.recordSweepRun([], hat(8), thrown);
+    expect(await cases(id)).toEqual([]);
+    await svc.recordSweepRun([], hat(10), thrown);
+    const [c, ...more] = await cases(id);
+    expect(more).toEqual([]);
+    expect(c!.payload).toMatchObject({ runs: CARD_ERROR_CASE_AT });
+    expect(c!.dedupe_key).toBe(`projection-authorization-failing:${id}:${hat(4).toISOString()}`);
+  });
+
+  // TST-CRD-005
+  it('B5 mixed histories: the rows written and the cases opened equal those of the unbounded read (a reference over the whole history)', async () => {
+    const { svc } = await spied();
+    const F = false;
+    const T = true;
+    const histories: boolean[][] = [[], [F, F, F], [F, F, T, F, F], [T, F, T], [F, T, F, F, F, F], [T, T, F, T, F, F, F], [F, F, F, F, F]];
+    const ids = await Promise.all(histories.map(() => account()));
+    for (const [i, h] of histories.entries()) await seed(ids[i]!, h.map((ok, k) => [hat(k), ok] as [Date, boolean]));
+    const now = hat(20);
+    // Odd accounts finish, even accounts throw (the systemic rule needs 10 attempted, so nothing here is systemic).
+    const thrown = ids.filter((_, i) => i % 2 === 0).map((accountId) => ({ accountId, errorClass: 'Error' }));
+    const cards = ids.filter((_, i) => i % 2 === 1).map((accountId) => ({ accountId, failedGridStarts: [] }));
+    const expectedRows = new Map<string, (readonly [number, boolean])[]>();
+    const expectedKeys: string[] = [];
+    for (const [i, h] of histories.entries()) {
+      const full = h.map((ok, k) => ({ runAt: hat(k), ok }));
+      const out = full.map((r) => [r.runAt.getTime(), r.ok] as const);
+      if (i % 2 === 0) {
+        const streak = full.slice(full.map((r) => r.ok).lastIndexOf(true) + 1);
+        out.push([now.getTime(), false]);
+        if (streak.length + 1 >= CARD_ERROR_CASE_AT) expectedKeys.push(`projection-authorization-failing:${ids[i]}:${(streak[0]?.runAt ?? now).toISOString()}`);
+      } else if (full.length > 0 && !full[full.length - 1]!.ok) out.push([now.getTime(), true]);
+      expectedRows.set(ids[i]!, out);
+    }
+    await svc.recordSweepRun(cards, now, thrown);
+    for (const id of ids) expect(await written(id)).toEqual(expectedRows.get(id));
+    const keys = (await Promise.all(ids.map(cases))).flat().map((c) => c.dedupe_key);
+    expect(keys.sort()).toEqual(expectedKeys.sort());
+    expect(expectedKeys.length).toBeGreaterThan(0);
   });
 });
 
