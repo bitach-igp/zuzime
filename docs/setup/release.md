@@ -776,18 +776,46 @@ window with no workflow running, back to back; the throwaway workflow of step 3 
    against the table. Step 4 (Access Analyzer on the prod trust) still applies: the prod trust is identical before and after T-1531. Step 5 is
    T-1531's re-apply, which the owner runs as below. Step 6 follows it, and its CloudTrail check now also shows the merged-PR subject for a
    preview teardown.
-5a. **T-1531's apply (owner, after merge; the card applies nothing).** Add the tfvars line above, then from CloudShell with the club-shared admin
-   session, in `infra/terraform/envs/shared` with the same var-files as every run there (`~/shared.tfvars`, `~/shared-mail.tfvars.json`):
-   `terraform plan -target=module.oidc -var-file=$HOME/shared.tfvars -var-file=$HOME/shared-mail.tfvars.json -out=oidc.tfplan`. Put the new
-   `github_repository_subject` line in `~/shared.tfvars` (the file that already holds `github_repository`). Review it first: `-target` also plans module.oidc's dependencies, so every change
-   must be inside `module.oidc`. Expect only in-place edits to the trust policies of `zuz-github-ci`, `zuz-github-release`,
-   `zuz-github-prod-handoff`, `zuz-github-staging-deploy`, `zuz-github-plan` and `zuz-github-preview-app` (a creation instead, with its policies, if T-1482 is not applied yet; the subjects now carry the ids; `zuz-github-ci` gains the one
-   merged-PR subject), and no change to `zuz-github-ci-prod`, to any permission policy or to any other resource. Abort on any change outside
-   `module.oidc` or on `ci_prod`; otherwise `terraform apply oidc.tfplan` (the saved plan, never a fresh one). A full `envs/shared` plan can
-   follow later. Then re-run the failed release build (`release.yml` from `main`). Until the apply every OIDC job (release, deploy verify,
-   deploy-web, preview, plan, prod handoff) still fails at "assume the role". The repository is public, so fork pull requests get no
-   `id-token`; confirm "Send write tokens to workflows from fork pull requests" is off (a private-repo setting; check it before the repository
-   is ever made private).
+5a. **T-1531's apply (owner, after merge; the card applies nothing).** Add the line `github_repository_subject = "bitach-igp@343408109/zuzime@1421863659"`
+   to `~/shared.tfvars` (the file that already holds `github_repository`). Work in `infra/terraform/envs/shared`, in CloudShell with the
+   club-shared admin session. T-1482 (the standing preview, `zuz-github-preview-app`) has its own roll-out order; do not bundle it here. A
+   module-level `-target=module.oidc` would also plan `module.ecr` (the module takes `module.ecr.preview_repository_arns`), so before T-1482 is
+   applied it would show T-1482's ECR changes and `zuz-github-ci`'s state-key narrowing; hence the check first.
+
+   First: `aws iam get-role --role-name zuz-github-preview-app --query Role.RoleName --output text`. It prints `zuz-github-preview-app` if the role
+   exists, and fails with `NoSuchEntity` ("An error occurred (NoSuchEntity) when calling the GetRole operation: The role with name
+   zuz-github-preview-app cannot be found") if it does not.
+
+   - **The role EXISTS (T-1482 applied):** plan the module:
+     `terraform plan -target=module.oidc -var-file=$HOME/shared.tfvars -var-file=$HOME/shared-mail.tfvars.json -out=oidc.tfplan`
+     Expect exactly six in-place `assume_role_policy` edits (the trust policies of `zuz-github-ci`, `zuz-github-release`,
+     `zuz-github-prod-handoff`, `zuz-github-staging-deploy`, `zuz-github-plan` and `zuz-github-preview-app`; the subjects now carry the ids and
+     `zuz-github-ci` gains the one merged-PR subject), and nothing else.
+   - **The role does NOT exist (T-1482 not applied):** target the five existing roles one by one, never the module:
+     `terraform plan -var-file=$HOME/shared.tfvars -var-file=$HOME/shared-mail.tfvars.json -target=module.oidc.aws_iam_role.ci -target=module.oidc.aws_iam_role.release -target=module.oidc.aws_iam_role.handoff -target=module.oidc.aws_iam_role.staging_deploy -target=module.oidc.aws_iam_role.plan -out=oidc.tfplan`
+     Expect exactly five in-place `assume_role_policy` edits, and nothing else. Abort on anything else, including any change to
+     `aws_iam_role.ci_prod` or `aws_iam_role.preview_app`. Leave `zuz-github-preview-app` to T-1482's roll-out (it then trusts the immutable
+     subject from its first apply, because `envs/shared` takes the new variable).
+
+   Check the saved plan before applying; this prints every address that changes and its action:
+   `terraform show -json oidc.tfplan | jq -r '.resource_changes[] | select(.change.actions != ["no-op"]) | "\(.change.actions|join("+")) \(.address)"'`
+   Expected output, one line each, order may differ. Role exists (six lines):
+   ```
+   update module.oidc.aws_iam_role.ci
+   update module.oidc.aws_iam_role.release
+   update module.oidc.aws_iam_role.handoff
+   update module.oidc.aws_iam_role.staging_deploy
+   update module.oidc.aws_iam_role.plan
+   update module.oidc.aws_iam_role.preview_app
+   ```
+   Role absent: the same without the `preview_app` line (five lines). Any other line, any `create`, `delete`, `delete+create` or `read`
+   action, a different address, or a missing one: abort. The roles' dependencies (the trust policy documents, a data source with no
+   change, and the OIDC provider) are pulled into the plan and refreshed; they must not appear in the output above (a change to
+   `aws_iam_openid_connect_provider.github` would, and means abort). Then `terraform apply oidc.tfplan` (the saved plan, never a fresh one).
+   A full `envs/shared` plan can follow later, after T-1482's roll-out. Then re-run the failed release build (`release.yml` from `main`).
+   Until the apply every OIDC job (release, deploy verify, deploy-web, preview, plan, prod handoff) still fails at "assume the role". The
+   repository is public, so fork pull requests get no `id-token`; confirm "Send write tokens to workflows from fork pull requests" is off (a
+   private-repo setting; check it before the repository is ever made private).
 6. Prove it, from a throwaway branch and pull request (then delete them):
    - `release.yml` started from `main` assumes `AWS_CI_ROLE_ARN`; the same workflow started from the throwaway branch fails at
      "Assume the CI role" with `Not authorized to perform sts:AssumeRoleWithWebIdentity`;
