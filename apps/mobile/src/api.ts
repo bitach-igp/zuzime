@@ -386,6 +386,18 @@ export interface PerDiemApi {
   removeFunder(enrolmentId: string): Promise<PerDiemFunderView & { removed: boolean }>;
 }
 
+/** T-1528 (ADR-019 decision 5, owner decision F8): the monthly fee agreement in force and the member's own live authorization for one enrolment. */
+export type FeeAuthorizationState = Schemas['FeeAuthorizationState'];
+export type FeeAuthorization = Schemas['FeeAuthorization'];
+export interface FeeAuthorizationApi {
+  /** FEATURE_OFF 404 while `billing.monthlyFee` is off; NOT_FOUND for an enrolment that is not the caller's. */
+  get(enrolmentId: string): Promise<FeeAuthorizationState>;
+  /** Records the consent to the version and hash SHOWN; the passkey step-up is taken for this request. */
+  grant(enrolmentId: string, body: { agreementVersion: number; agreementHash: string; locale: Locale }, idempotencyKey: string): Promise<FeeAuthorization>;
+  /** Always available (no flag, no step-up). */
+  revoke(enrolmentId: string, idempotencyKey: string): Promise<FeeAuthorization>;
+}
+
 /**
  * Whether a gated surface is on for this member: true when its read answers, false for FEATURE_OFF and for any other failure (a control
  * stays hidden until the surface is known to answer). Never throws and carries nothing from the answer.
@@ -419,6 +431,7 @@ export interface Api {
   requestLinks: RequestLinkApi;
   recipientInvites: RecipientInvitesApi;
   perDiem: PerDiemApi;
+  feeAuthorization: FeeAuthorizationApi;
   fundingLinks: FundingLinkApi;
   /** The push token's server side (T-1258): register with the current access token, remove with the one held before sign-out. */
   push: PushRegistrar;
@@ -611,6 +624,11 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
       funder: (id) => client.get('/per-diem/{id}/funder', { path: { id } }),
       setFunder: (id, funderId, idempotencyKey) => client.post('/per-diem/{id}/funder', { path: { id }, body: { funderId }, idempotencyKey }),
       removeFunder: (id) => client.delete('/per-diem/{id}/funder', { path: { id } }),
+    },
+    feeAuthorization: {
+      get: (id) => client.get('/per-diem/{id}/fee-authorization', { path: { id } }),
+      grant: (id, body, idempotencyKey) => client.post('/per-diem/{id}/fee-authorization', { path: { id }, body, idempotencyKey, stepUp: true as const }),
+      revoke: (id, idempotencyKey) => client.post('/per-diem/{id}/fee-authorization/revoke', { path: { id }, idempotencyKey }),
     },
     fundingLinks: {
       invite: (input, idempotencyKey) => client.post('/funding-link-invites', { body: input, idempotencyKey }),
