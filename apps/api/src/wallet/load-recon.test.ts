@@ -9,7 +9,7 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { settleKey } from '../transfers/journal-keys.ts';
+import { holdKey, settleKey } from '../transfers/journal-keys.ts';
 import { closedKey } from './load-closed.ts';
 import { HostedLoadRecon, RECON_READ_GAP_MS, type HostedLoadReconReport, type ReconSnapshot } from './load-recon.ts';
 import { LoadService } from './loads.ts';
@@ -325,6 +325,8 @@ describe('H7: paid_twice on a settled load with no event', () => {
     await db.query(`update ops.case set status = 'resolved' where dedupe_key like 'load-paid-twice:%'`);
     await recon().run(new Date(NOW.getTime() + 2 * DAY));
     expect((await db.query<{ status: string }>(`select status from ops.case where dedupe_key like 'load-paid-twice:%'`)).rows).toEqual([{ status: 'resolved' }]);
+    const resolved = await recon().run(new Date(NOW.getTime() + 2 * DAY), { force: true });
+    expect(resolved).toMatchObject({ paymentCases: 0, clean: 1 });
     vendor.script = reads({ ids: ['pay_a', 'pay_b', 'pay_c'] });
     await recon().run(new Date(NOW.getTime() + 3 * DAY));
     expect((await db.query<{ status: string; ids: string[] }>(`select status, payload->'paymentIds' as ids from ops.case where dedupe_key like 'load-paid-twice:%'`)).rows).toEqual([{ status: 'open', ids: ['pay_a', 'pay_b', 'pay_c'] }]);
@@ -365,7 +367,22 @@ describe('H9: paid_not_booked', () => {
     expect(rows.map((x) => x.payload['transferId']).sort()).toEqual([early.id, held.id].sort());
   });
 
-  it('counts a settle, an unreversed hold and an unreversed :closed as booked, and a reversed one as not', async () => {
+  it('counts an unreversed hold as booked, and a reversed hold as not', async () => {
+    const m = await make({ ageMin: 120 });
+    const member = uuidv7(NOW);
+    await db.query(`update ops.transfer set to_party_id = $2, from_party_id = $2 where id = $1`, [m.id, member]);
+    const t = (await app.services.transfers.get(m.id))!;
+    await loads.hold(t, '2026-12-20T00:00:00Z', NOW);
+    await db.query(`update ops.transfer set state = 'submitted', updated_at = $2 where id = $1`, [m.id, new Date(NOW.getTime() - 2 * 3_600_000)]);
+    const hold = (await db.query<{ id: string }>(`select id from ledger.journal where idempotency_key = $1`, [holdKey(t.idempotencyKey)])).rows[0]!;
+    await recon().run(NOW);
+    expect(await breaks('paid_not_booked')).toEqual([]);
+    await app.services.ledger.reverse(hold.id, `${holdKey(t.idempotencyKey)}:reversal`);
+    await recon().run(NOW, { force: true });
+    expect((await breaks('paid_not_booked')).map((x) => x.payload['transferId'])).toEqual([m.id]);
+  });
+
+  it('counts an unreversed :closed as booked, and a reversed one as not', async () => {
     const closed = await make();
     const member = uuidv7(NOW);
     await db.query(`update ops.transfer set to_party_id = $2, from_party_id = $2 where id = $1`, [closed.id, member]);

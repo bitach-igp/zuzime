@@ -40,7 +40,7 @@ export interface HostedLoadReconReport {
   stopped: boolean;
   caseWriteFailed: boolean;
   clean: number;
-  /** Loads with a `load_paid_twice` or `load_paid_after_expiry` case after this night's call to T-1467's openers. */
+  /** Loads with an open or investigating `load_paid_twice` or `load_paid_after_expiry` case after this night's call to T-1467's openers. */
   paymentCases: number;
   breaks: Record<string, number>;
   errors: { transferId: string; error: string }[];
@@ -232,7 +232,7 @@ export class HostedLoadRecon {
     const vendor = s.read.vendor;
     await this.d.loads.notePayments(t, vendor, now);
     await this.d.loads.followExpired(t, vendor, now);
-    const payment = await this.d.db.query(`select 1 from ops.case where dedupe_key = any($1::text[]) limit 1`, [[paidTwiceKey(t.id), paidAfterExpiryKey(t.id)]]);
+    const payment = await this.d.db.query(`select 1 from ops.case where dedupe_key = any($1::text[]) and status in ('open', 'investigating') limit 1`, [[paidTwiceKey(t.id), paidAfterExpiryKey(t.id)]]);
     const cased = payment.rows.length > 0 ? 1 : 0;
     report.paymentCases += cased;
 
