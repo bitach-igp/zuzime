@@ -23,6 +23,21 @@ export interface CustomerSummary {
   createdAt: string;
 }
 
+export interface FeeAuthorizationView {
+  id: string;
+  holderKind: 'member_enrolment' | 'institution';
+  enrolmentId?: string;
+  institutionId: string;
+  institutionName?: string;
+  signerRole: 'member' | 'institution_signatory';
+  agreementVersion: number;
+  agreementHash: string;
+  fee: { minor: string; currency: Currency };
+  grantedAt: string;
+  revokedAt?: string;
+  revocationReason?: 'member' | 'superseded' | 'account_closed' | 'staff';
+}
+
 export interface Customer360 extends CustomerSummary {
   restrictedUntil?: string;
   /**
@@ -37,6 +52,8 @@ export interface Customer360 extends CustomerSummary {
   openCases: { id: string; kind: string; severity: 'low' | 'medium' | 'high' | 'critical'; status: 'open' | 'investigating'; openedAt: string }[];
   consents: { document: string; version: number; hash: string; acceptedAt: string }[];
   grants: { id: string; clientName: string; clientId: string; scopes: string[]; createdAt: string; lastUsedAt?: string; revokedAt?: string }[];
+  /** T-1529: read-only; the IP address and device of a grant are evidence kept in the record and never leave it here. */
+  feeAuthorizations: FeeAuthorizationView[];
   audit: { at: string; actorId: string; actorRole: string; action: string; reason: string }[];
 }
 
@@ -51,6 +68,7 @@ const E164 = /^\+[1-9]\d{5,14}$/;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SEARCH_LIMIT = 20;
 const AUDIT_TAIL = 20;
+const FEE_AUTHORIZATION_LIMIT = 50;
 
 /** +972501234567 → "•••• 4567". Country codes narrow a person down too, so only the tail survives. */
 export const maskPhone = (e164: string): string => `•••• ${e164.slice(-4)}`;
@@ -83,7 +101,7 @@ export class CustomerReadModel {
   async get(partyId: string): Promise<Customer360 | undefined> {
     const user = await this.d.identity.findUser(partyId);
     if (!user) return undefined;
-    const [summary, restriction, memberships, purses, kyc, cards, openCases, consents, grants, audit] = await Promise.all([
+    const [summary, restriction, memberships, purses, kyc, cards, openCases, consents, grants, feeAuthorizations, audit] = await Promise.all([
       this.summary(user),
       this.d.identity.getRestriction(partyId),
       this.memberships(partyId),
@@ -93,6 +111,7 @@ export class CustomerReadModel {
       this.openCases(partyId),
       this.consents(partyId),
       this.grants(partyId),
+      this.feeAuthorizations(partyId),
       this.d.audit.list(partyId, AUDIT_TAIL),
     ]);
     return {
@@ -105,6 +124,7 @@ export class CustomerReadModel {
       openCases,
       consents,
       grants,
+      feeAuthorizations,
       audit: audit.map((e) => ({ at: e.at, actorId: e.actorId, actorRole: e.actorRole, action: e.action, reason: e.reason })),
     };
   }
@@ -215,6 +235,53 @@ export class CustomerReadModel {
       [partyId],
     );
     return r.rows.map((g) => ({ id: g.id, clientName: g.name, clientId: g.client_id, scopes: g.scopes, createdAt: iso(g.created_at), ...(g.last_used_at ? { lastUsedAt: iso(g.last_used_at) } : {}), ...(g.revoked_at ? { revokedAt: iso(g.revoked_at) } : {}) }));
+  }
+
+  /**
+   * The authorizations the party signed in any role, plus member-enrolment ones on the party's own enrolments, with
+   * their revocation. Reads whatever billing.monthlyFee says: evidence stays readable after the flag goes off. Never
+   * selects ip or device_id.
+   */
+  private async feeAuthorizations(partyId: string): Promise<Customer360['feeAuthorizations']> {
+    const r = await this.d.db.query<{
+      id: string;
+      holder_kind: FeeAuthorizationView['holderKind'];
+      enrolment_id: string | null;
+      institution_id: string;
+      institution_name: string | null;
+      signer_role: FeeAuthorizationView['signerRole'];
+      agreement_version: number;
+      agreement_hash: string;
+      monthly_fee_minor: string | bigint;
+      currency: Currency;
+      granted_at: string | Date;
+      revoked_at: string | Date | null;
+      reason: FeeAuthorizationView['revocationReason'] | null;
+    }>(
+      `select a.id, a.holder_kind, a.enrolment_id, a.institution_id, i.name as institution_name, a.signer_role, a.agreement_version, a.agreement_hash,
+              a.monthly_fee_minor, a.currency, a.granted_at, v.revoked_at, v.reason
+         from billing.fee_authorization a
+         left join billing.fee_authorization_revocation v on v.authorization_id = a.id
+         left join org.institution i on i.id = a.institution_id
+        where a.signer_party_id = $1
+           or (a.holder_kind = 'member_enrolment' and a.enrolment_id in (select m.id from org.member m where m.member_party_id = $1))
+        order by a.granted_at desc, a.id desc limit $2`,
+      [partyId, FEE_AUTHORIZATION_LIMIT],
+    );
+    return r.rows.map((a) => ({
+      id: a.id,
+      holderKind: a.holder_kind,
+      ...(a.enrolment_id ? { enrolmentId: a.enrolment_id } : {}),
+      institutionId: a.institution_id,
+      ...(a.institution_name ? { institutionName: a.institution_name } : {}),
+      signerRole: a.signer_role,
+      agreementVersion: Number(a.agreement_version),
+      agreementHash: a.agreement_hash,
+      fee: toWire({ minor: BigInt(a.monthly_fee_minor), currency: a.currency }),
+      grantedAt: iso(a.granted_at),
+      ...(a.revoked_at ? { revokedAt: iso(a.revoked_at) } : {}),
+      ...(a.reason ? { revocationReason: a.reason } : {}),
+    }));
   }
 }
 

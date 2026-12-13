@@ -67,6 +67,7 @@ export const customerRecord = (c: Schemas['AdminCustomer']): CustomerRecord => (
   cases: c.openCases.map((k) => ({ id: k.id, kind: k.kind, severity: k.severity, status: k.status, openedAt: k.openedAt })),
   consents: c.consents.map((x) => ({ document: x.document, version: String(x.version), acceptedAt: x.acceptedAt })),
   grants: c.grants.map((g) => ({ id: g.id, clientName: g.clientName, scopes: [...g.scopes], lastUsedAt: g.lastUsedAt, revokedAt: g.revokedAt })),
+  feeAuthorizations: c.feeAuthorizations.map((a) => ({ id: a.id, holderKind: a.holderKind, institutionName: a.institutionName, signerRole: a.signerRole, agreementVersion: a.agreementVersion, fee: fromWire(a.fee), grantedAt: a.grantedAt, revokedAt: a.revokedAt, revocationReason: a.revocationReason })),
   audit: c.audit.map((e) => ({ at: e.at, actor: e.actorId, action: e.action, detail: e.reason })),
   restrictedUntil: c.restrictedUntil,
 });

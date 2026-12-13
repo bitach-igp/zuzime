@@ -181,6 +181,110 @@ describe('GET /admin/customers/{id} (Customer 360)', () => {
   });
 });
 
+// T-1529: the Customer 360 lists the customer's fee authorizations (ADR-019 decision 5) with their revocations,
+// read-only. The IP and device are evidence kept in the record and never leave it through this read.
+describe('GET /admin/customers/{id} (fee authorizations, T-1529)', () => {
+  type FeeAuth = { id: string; holderKind: string; enrolmentId?: string; institutionId: string; institutionName?: string; signerRole: string; agreementVersion: number; agreementHash: string; fee: { minor: string; currency: string }; grantedAt: string; revokedAt?: string; revocationReason?: string };
+  const T = new Date('2026-10-02T09:00:00Z');
+  const IP = '198.51.100.77';
+  const DEVICE = 'device-secret-xyz';
+  const HASH2 = 'b'.repeat(64);
+  const read = async (party: string) => (await call(`/v1/admin/customers/${party}`, await staffToken('ops-1'))).body as Customer360 & { feeAuthorizations: FeeAuth[] };
+  const newParty = async (phone: string) => {
+    const id = uuidv7(T);
+    await identity.createUser({ partyId: id, phone, status: 'active', roles: ['member'], createdAt: T.toISOString() });
+    return id;
+  };
+  const enrol = async (party: string) => {
+    const id = uuidv7(T);
+    await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Fee Tester', $3, 'active')`, [id, institution, party]);
+    return id;
+  };
+  const grant = async (o: { party: string; enrolment: string | null; kind?: 'member_enrolment' | 'institution'; role?: 'member' | 'institution_signatory'; version: number; hash: string; fee: bigint; at: string }) => {
+    const id = uuidv7(T);
+    await db.query(
+      `insert into billing.fee_authorization (id, holder_kind, institution_id, enrolment_id, signer_party_id, signer_role, agreement_version, agreement_hash, monthly_fee_minor, currency, ip, device_id, locale, idempotency_key, granted_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'USD', $10, $11, 'en', $12, $13)`,
+      [id, o.kind ?? 'member_enrolment', institution, o.enrolment, o.party, o.role ?? 'member', o.version, o.hash, o.fee, IP, DEVICE, `key-${id}`, o.at],
+    );
+    return id;
+  };
+  const revoke = async (authId: string, by: string, reason: string, at: string) =>
+    db.query(`insert into billing.fee_authorization_revocation (id, authorization_id, revoked_by_party_id, reason, ip, revoked_at) values ($1, $2, $3, $4, $5, $6)`, [uuidv7(T), authId, by, reason, IP, at]);
+
+  beforeAll(async () => {
+    await db.query(`insert into billing.fee_agreement_version (version, title_en, title_he, body_en, body_he, monthly_fee_minor, currency, hash, placeholder, effective_at, published_at) values (2, 'Fee v2', 'v2', 'b', 'b', 500, 'USD', $1, false, $2, $2)`, [HASH2, T]);
+  });
+
+  it('C1: a customer with no authorizations has an empty list', async () => {
+    expect((await read(dana)).feeAuthorizations).toEqual([]);
+  });
+
+  it('C2: a grant, a superseding grant on a new version, then a member revocation: newest first, wire Money, the holder kind and signer role', async () => {
+    const party = await newParty('+12125550301');
+    const enrolment = await enrol(party);
+    const seed = (await db.query<{ hash: string }>(`select hash from billing.fee_agreement_version where version = 1`)).rows[0]!.hash;
+    const g1 = await grant({ party, enrolment, version: 1, hash: seed, fee: 0n, at: '2026-10-05T09:00:00Z' });
+    const g2 = await grant({ party, enrolment, version: 2, hash: HASH2, fee: 500n, at: '2026-10-10T09:00:00Z' });
+    await revoke(g1, party, 'superseded', '2026-10-10T09:00:00Z');
+    await revoke(g2, party, 'member', '2026-10-20T09:00:00Z');
+    const rows = (await read(party)).feeAuthorizations;
+    expect(rows.map((r) => r.id)).toEqual([g2, g1]);
+    expect(rows[0]).toEqual({ id: g2, holderKind: 'member_enrolment', enrolmentId: enrolment, institutionId: institution, institutionName: 'Yeshivat Example', signerRole: 'member', agreementVersion: 2, agreementHash: HASH2, fee: { minor: '500', currency: 'USD' }, grantedAt: '2026-10-10T09:00:00.000Z', revokedAt: '2026-10-20T09:00:00.000Z', revocationReason: 'member' });
+    expect(rows[1]).toMatchObject({ id: g1, agreementVersion: 1, fee: { minor: '0', currency: 'USD' }, revokedAt: '2026-10-10T09:00:00.000Z', revocationReason: 'superseded' });
+  });
+
+  it('C2b: a live authorization has no revocation fields; the list is capped at 50', async () => {
+    const party = await newParty('+12125550302');
+    const enrolment = await enrol(party);
+    for (let i = 0; i < 52; i++) await grant({ party, enrolment, version: 2, hash: HASH2, fee: 500n, at: new Date(Date.UTC(2026, 9, 1, 0, i)).toISOString() });
+    const rows = (await read(party)).feeAuthorizations;
+    expect(rows).toHaveLength(50);
+    expect(rows[0]!.grantedAt).toBe('2026-10-01T00:51:00.000Z');
+    expect(rows[0]).not.toHaveProperty('revokedAt');
+    expect(rows[0]).not.toHaveProperty('revocationReason');
+  });
+
+  it('C3: the response carries no IP address and no device id', async () => {
+    const party = await newParty('+12125550303');
+    const enrolment = await enrol(party);
+    const g = await grant({ party, enrolment, version: 2, hash: HASH2, fee: 500n, at: '2026-10-11T09:00:00Z' });
+    await revoke(g, party, 'member', '2026-10-12T09:00:00Z');
+    const json = JSON.stringify(await read(party));
+    expect(json).toContain(g);
+    expect(json).not.toContain(IP);
+    expect(json).not.toContain(DEVICE);
+    expect(json).not.toMatch(/"(ip|deviceId|device_id)"/);
+  });
+
+  it('C4: with billing.monthlyFee off the evidence is still returned', async () => {
+    const party = await newParty('+12125550304');
+    const enrolment = await enrol(party);
+    await grant({ party, enrolment, version: 2, hash: HASH2, fee: 500n, at: '2026-10-13T09:00:00Z' });
+    expect(await app.services.flags.isOn('billing.monthlyFee')).toBe(false);
+    expect((await read(party)).feeAuthorizations).toHaveLength(1);
+  });
+
+  it('C7: an institution holder row signed by the customer as institution_signatory is listed with its kind, no enrolment, and the institution name', async () => {
+    const party = await newParty('+12125550307');
+    const g = await grant({ party, enrolment: null, kind: 'institution', role: 'institution_signatory', version: 2, hash: HASH2, fee: 500n, at: '2026-10-14T09:00:00Z' });
+    const rows = (await read(party)).feeAuthorizations;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ id: g, holderKind: 'institution', signerRole: 'institution_signatory', institutionId: institution, institutionName: 'Yeshivat Example' });
+    expect(rows[0]).not.toHaveProperty('enrolmentId');
+  });
+
+  it("shows another party's member-enrolment grant on this customer's enrolment, and not a stranger's", async () => {
+    const party = await newParty('+12125550308');
+    const stranger = await newParty('+12125550309');
+    const enrolment = await enrol(party);
+    const other = await enrol(stranger);
+    const mine = await grant({ party: stranger, enrolment, version: 2, hash: HASH2, fee: 500n, at: '2026-10-15T09:00:00Z' });
+    await grant({ party: stranger, enrolment: other, version: 2, hash: HASH2, fee: 500n, at: '2026-10-15T10:00:00Z' });
+    expect((await read(party)).feeAuthorizations.map((r) => r.id)).toEqual([mine]);
+  });
+});
+
 // T-0775: a name or invite-email search reads the users it found in one identity read, and answers what it
 // answered when it read them one by one: the order the roster query gave, a roster row whose account is
 // gone left out, a member on two roster rows once.

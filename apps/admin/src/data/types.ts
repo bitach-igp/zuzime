@@ -24,6 +24,18 @@ export interface CustomerRecord extends CustomerSummary {
   cases: { id: string; kind: string; severity: 'low' | 'medium' | 'high' | 'critical'; status: 'open' | 'investigating' | 'resolved' | 'dismissed'; openedAt: string }[];
   consents: { document: string; version: string; acceptedAt: string }[];
   grants: { id: string; clientName: string; scopes: string[]; lastUsedAt?: string | undefined; revokedAt?: string | undefined }[];
+  /** Fee authorizations and their revocations, newest first (T-1529). The IP and device are never carried to the console. */
+  feeAuthorizations: {
+    id: string;
+    holderKind: 'member_enrolment' | 'institution';
+    institutionName?: string | undefined;
+    signerRole: 'member' | 'institution_signatory';
+    agreementVersion: number;
+    fee: Money;
+    grantedAt: string;
+    revokedAt?: string | undefined;
+    revocationReason?: 'member' | 'superseded' | 'account_closed' | 'staff' | undefined;
+  }[];
   audit: { at: string; actor: string; action: string; detail?: string | undefined }[];
   restrictedUntil?: string | undefined;
 }

@@ -31,6 +31,7 @@ const seedCustomers = (): CustomerRecord[] => [
       { document: 'privacy', version: '2026-09-01', acceptedAt: T0 },
     ],
     grants: [{ id: 'grant-1', clientName: 'Trip Planner', scopes: ['balances:read', 'esim:read'], lastUsedAt: '2026-10-31T20:00:00Z' }],
+    feeAuthorizations: [],
     audit: [
       { at: T0, actor: 'system', action: 'account.created' },
       { at: '2026-10-02T10:00:00Z', actor: 'system', action: 'kyc.verified', detail: 'issuer-kyc' },
@@ -53,6 +54,7 @@ const seedCustomers = (): CustomerRecord[] => [
     cases: [],
     consents: [{ document: 'terms', version: '2026-09-01', acceptedAt: T0 }],
     grants: [],
+    feeAuthorizations: [],
     audit: [{ at: T0, actor: 'system', action: 'account.created' }],
   },
 ];

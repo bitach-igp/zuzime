@@ -4375,6 +4375,44 @@ export interface components {
                 readonly hash: string;
                 readonly version: number;
             }[];
+            /**
+             * @description The monthly-fee authorizations this customer signed (in any signer role) or holds on their enrolments, with their
+             *     revocations (ADR-019 decision 5), newest first, at most 50. Read-only; shown whatever billing.monthlyFee says.
+             *     The IP address and device the grant was given from are evidence kept in the record and are not part of this
+             *     model (least data; an evidence export is a later card).
+             */
+            readonly feeAuthorizations: readonly {
+                readonly agreementHash: string;
+                readonly agreementVersion: number;
+                /**
+                 * Format: uuid
+                 * @description Present for a member_enrolment holder
+                 */
+                readonly enrolmentId?: string;
+                /** @description The monthly fee as signed */
+                readonly fee: components["schemas"]["Money"];
+                /** Format: date-time */
+                readonly grantedAt: string;
+                /**
+                 * @description Whose account is debited
+                 * @enum {string}
+                 */
+                readonly holderKind: "member_enrolment" | "institution";
+                /** Format: uuid */
+                readonly id: string;
+                /** Format: uuid */
+                readonly institutionId: string;
+                readonly institutionName?: string;
+                /** @enum {string} */
+                readonly revocationReason?: "member" | "superseded" | "account_closed" | "staff";
+                /** Format: date-time */
+                readonly revokedAt?: string;
+                /**
+                 * @description The capacity the signer signed in
+                 * @enum {string}
+                 */
+                readonly signerRole: "member" | "institution_signatory";
+            }[];
             readonly grants: readonly {
                 /** Format: uri */
                 readonly clientId: string;
