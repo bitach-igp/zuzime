@@ -226,7 +226,7 @@ export class HostedLoadRecon {
   /**
    * The classes: (f) `amount_mismatch` first (it skips the rest), then (a) and (b) through T-1467's openers, (h) `load_paid_after_failure` the same way,
    * then (c) `paid_not_booked`, (d) `booked_not_paid`, (g) `vendor_stuck`, or (e) `unknown_at_vendor`.
-   * Answers how many breaks opened and payment cases stand for this load: 0 means clean. It posts nothing, changes no state and calls no vendor.
+   * Answers how many breaks opened and payment cases stand for this load: 0 means clean. An amount mismatch always answers 1, even on a rerun where its case already stands. It posts nothing, changes no state and calls no vendor.
    */
   private async compare(s: ReconSnapshot, open: Open, report: HostedLoadReconReport): Promise<number> {
     const { transfer: t, journals, loadId, now } = s;
