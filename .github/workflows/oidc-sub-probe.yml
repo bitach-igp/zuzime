@@ -1,0 +1,29 @@
+name: oidc-sub-probe
+on:
+  push: { branches: [main] }
+  pull_request: { types: [opened, closed] }
+  workflow_dispatch: {}
+permissions: { id-token: write, contents: read }
+jobs:
+  plain:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print the decoded sub (the token itself is masked and never printed)
+        run: |
+          set -euo pipefail
+          token=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$token"
+          printf '%s' "$token" | python3 -c 'import sys,json,base64;p=sys.stdin.read().split(".")[1];p+="="*(-len(p)%4);print("sub:",json.loads(base64.urlsafe_b64decode(p))["sub"])'
+  staging:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Print the decoded sub on environment staging (the token itself is masked and never printed)
+        run: |
+          set -euo pipefail
+          token=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$token"
+          printf '%s' "$token" | python3 -c 'import sys,json,base64;p=sys.stdin.read().split(".")[1];p+="="*(-len(p)%4);print("sub:",json.loads(base64.urlsafe_b64decode(p))["sub"])'
