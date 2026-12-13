@@ -81,9 +81,6 @@ variables {
   temporal_address        = "temporal.zuz.internal:7233"
   temporal_namespace      = "zuz"
   webhook_provider_cidrs  = ["198.51.100.0/24"]
-  admin_oidc_issuer       = "https://identitycenter.example/oidc"
-  admin_oidc_client_id    = "zuz-admin"
-  admin_oidc_jwks_url     = "https://identitycenter.example/oidc/keys"
   pager_endpoint          = "https://events.pager.example/integration/test/enqueue"
   image_digests = {
     api     = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

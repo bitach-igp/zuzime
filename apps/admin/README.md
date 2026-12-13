@@ -9,7 +9,12 @@ ALB sets it) must be inside `ADMIN_VPN_CIDRS` or the answer is 403 for every pat
 included. Then the session cookie (the Identity Center ID token, ES256, verified against
 `ADMIN_OIDC_JWKS_URL`) must carry a phishing-resistant `amr` (`hwk`, `fido`, `webauthn`), or the
 admin is sent to `/auth/sign-in` with the reason. The pure gate is `src/auth/proxy.ts`; the OIDC
-code flow is `app/auth/{start,callback}`. All config is required at boot (`src/config.ts`).
+code flow is `app/auth/{start,callback}`. All config is required at boot (`src/config.ts`), except the five
+`ADMIN_OIDC_*` keys, which are all or none (T-1507, ADR-020). Deployed environments set none: no external
+identity provider exists for the first apply, so sign-in is closed. Every gated path redirects to
+`/auth/sign-in?reason=sign_in_unavailable` ("Staff sign-in is not available yet."), `/auth/start` and
+`/auth/callback` answer a 404 problem, and the VPN gate still comes first. It stays closed until ADR-020's
+passkey sign-in ships. The local demo and the screenshots stack keep passing all five (the simulator issuer).
 
 ## Areas built
 

@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { parseCidr } from './vpn.ts';
 import { adminProxy, PROXY_MATCHER, type ProxyEnv } from './proxy.ts';
+import { SIGN_IN_REASON_TEXT } from './guard.ts';
 import { parseAdminConfig } from '../config.ts';
 
 const ISSUER = 'https://idc.example.com/oidc';
@@ -72,6 +73,19 @@ describe('admin proxy (TST-AUTH-009)', () => {
     const good = await token({});
     expect(await reason(`${good.slice(0, -4)}AAAA`)).toBe('invalid');
     expect(await reason('not.a.jwt')).toBe('invalid');
+  });
+
+  // T-1507 (ADR-020): without an external identity provider every sign-in is closed; the VPN gate is unchanged and still first.
+  it('with no identity provider a VPN request is sent to sign-in with sign_in_unavailable, cookie or not; non-VPN stays 403', async () => {
+    const { token } = await makeEnv();
+    const closed: ProxyEnv = { cidrs: [parseCidr('10.8.0.0/16')!], verifier: undefined, now: NOW };
+    const location = '/auth/sign-in?reason=sign_in_unavailable&return_to=%2F';
+    expect(await adminProxy(req('/', '10.8.3.4', await token({})), closed)).toEqual({ kind: 'redirect', reason: 'sign_in_unavailable', location });
+    expect(await adminProxy(req('/', '10.8.3.4'), closed)).toEqual({ kind: 'redirect', reason: 'sign_in_unavailable', location });
+    expect(await adminProxy(req('/', '203.0.113.9', await token({})), closed)).toMatchObject({ kind: 'forbidden', status: 403, problem: { code: 'FORBIDDEN' } });
+    expect(await adminProxy(req('/auth/sign-in', '203.0.113.9'), closed)).toMatchObject({ kind: 'forbidden', status: 403 });
+    expect((await adminProxy(req('/auth/sign-in', '10.8.3.4'), closed)).kind).toBe('next');
+    expect(SIGN_IN_REASON_TEXT.sign_in_unavailable).toBe('Staff sign-in is not available yet.');
   });
 
   it('boot config: every OIDC, VPN and data setting is required; nothing falls back to a default', async () => {

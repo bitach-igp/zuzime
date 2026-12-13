@@ -189,9 +189,6 @@ variables {
   locked_backup_vault_arn = "arn:aws:backup:eu-central-1:111111111111:backup-vault:zuz-locked"
   temporal_address        = "temporal.zuz.internal:7233"
   temporal_namespace      = "zuz"
-  admin_oidc_issuer       = "https://identitycenter.example/oidc"
-  admin_oidc_client_id    = "zuz-admin"
-  admin_oidc_jwks_url     = "https://identitycenter.example/oidc/keys"
   pager_endpoint          = "https://events.pager.example/integration/test/enqueue"
   region                  = "il-central-1"
 }
