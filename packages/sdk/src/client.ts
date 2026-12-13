@@ -78,6 +78,8 @@ const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when
   'post /memberships/{id}/cancel': { idempotency: true, stepUp: false },
   'post /me/qualification/evidence': { idempotency: true, stepUp: false },
   'post /per-diem/{id}/funder': { idempotency: true, stepUp: true },
+  'post /per-diem/{id}/fee-authorization': { idempotency: true, stepUp: true },
+  'post /per-diem/{id}/fee-authorization/revoke': { idempotency: true, stepUp: false },
   'post /per-diem/{id}/card/status': { idempotency: true, stepUp: 'when-asked' },
   'post /institutions/{id}/members/{memberId}/per-diem': { idempotency: true, stepUp: true },
   'post /institutions/{id}/members/{memberId}/funder-link': { idempotency: true, stepUp: false },

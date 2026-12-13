@@ -95,6 +95,8 @@ import { PlanCatalogue, planCatalogueHandlers } from './billing/plan-catalogue.t
 import { FunderInvites, funderInviteHandlers } from './billing/funder-invites.ts';
 import { FundingLinkInvites, fundingLinkInviteHandlers } from './billing/funding-link-invites.ts';
 import { FundingLinks, fundingLinkHandlers } from './billing/funding-links.ts';
+import { FeeAuthorizationService } from './billing/fee-authorization.ts';
+import { feeAuthorizationHandlers } from './billing/fee-authorization-handlers.ts';
 import { HouseholdService, householdHandlers } from './wallet/household.ts';
 import { TransactionService, transactionHandlers } from './wallet/transactions.ts';
 import { EntitlementService } from './billing/entitlements.ts';
@@ -149,7 +151,7 @@ import { simulatorVerifier } from './webhooks/verify.ts';
 import { OutboundEventsService, webhookHandlers } from './events/outbound.ts';
 import { ROUTES, type HandlerTable } from './routes.ts';
 import { randomBytes } from 'node:crypto';
-import { toWire, DomainError, Secret, stdoutMetrics, type Currency } from '@zuz/domain';
+import { type APP_ENVS, toWire, DomainError, Secret, stdoutMetrics, type Currency } from '@zuz/domain';
 import { createPiiCipher, type PiiCipher } from './crypto/pii.ts';
 import { createBlobSealer, type BlobSealer } from './crypto/blob.ts';
 import { QualificationEvidenceService } from './identity/evidence.ts';
@@ -189,6 +191,8 @@ export interface AppOptions {
   eumSmsEvents?: DeliveryEventsOptions;
   /** Production: a flag may not be flipped on while a port it gates runs on its simulator (T-0043). */
   refuseFlagsOnSimulators?: boolean;
+  /** T-1525: the deployment (`APP_ENV`), for the fee authorization's placeholder rule (a placeholder agreement is never accepted or relied on in `prod`). Unset: `prod` while `refuseFlagsOnSimulators` is set (main.ts sets it for production), else `test`. */
+  appEnv?: (typeof APP_ENVS)[number];
   /** What the US-banking cards do with the provider's current state after a Crowded event (T-0650, T-0652, T-0653). */
   crowdedHandlers?: CrowdedHandlers;
   /** The platform member chapter at Crowded: its `collect.payment.*` events move hosted loads (T-0703; the registry and config wiring is T-0709). */
@@ -498,6 +502,8 @@ export function createApp(o: AppOptions): App {
     ...cardHandlers(s.cards, s.jit, s.provisioning, s.stepUp, s.physical),
     ...perDiemCardHandlers({ db: o.db, flags: s.flags, service: perDiemCard, stepUp: s.stepUp, accountProvider: o.registry.bindingFor('member-account', o.market)?.provider, cardOf: perDiemCardOf }),
     ...perDiemReportHandlers(s.flags, perDiemReport),
+    // T-1525: the member's monthly fee authorization (ADR-019 decision 5); no port, no vendor.
+    ...feeAuthorizationHandlers({ service: new FeeAuthorizationService({ db: o.db, flags: s.flags, appEnv: o.appEnv ?? (o.refuseFlagsOnSimulators ? 'prod' : 'test'), clock: s.clock.now }), flags: s.flags, stepUp: s.stepUp }),
     // T-1362: the member confirms which funder sees a per-diem; candidates come from T-1367's one predicate.
     ...perDiemFunderHandlers(new PerDiemFunderService({ db: o.db, flags: s.flags, links: s.fundingLinks, kyc: s.kyc, displayNames: s.displayNames, audit: s.audit, provider: accountBinding?.provider }), s.stepUp),
     ...memberAccountHandlers({ db: o.db, service: memberAccounts, stepUp: s.stepUp, staffOf, audit: s.audit }),
