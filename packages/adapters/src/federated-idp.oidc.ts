@@ -104,7 +104,7 @@ export abstract class OidcFederatedIdPAdapter implements FederatedIdPPort {
   async revoke(provider: FederatedProvider, refreshToken: string, idempotencyKey: string): Promise<{ revoked: true; auditRef: string }> {
     this.assertProvider(provider);
     if (!refreshToken) throw new FederatedIdPError('INVALID_CODE', 'Refresh token required');
-    // In-process replay guard; the durable idempotency boundary is the transfer's idempotency key.
+    // In-process replay guard; the durable idempotency boundary is the caller's idempotency key.
     return this.revocations.run(idempotencyKey, async () => {
       const res = await this.post(this.opts.endpoints.revoke, await this.revokeBody(refreshToken));
       if (res.status === 429 || res.status >= 500) throw new FederatedIdPError('PROVIDER_UNAVAILABLE', `${provider} revoke endpoint returned ${res.status}`);

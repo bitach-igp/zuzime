@@ -29,9 +29,11 @@ describe('no workflow-engine references in code, config and docs (T-1478)', () =
   it('finds no match in apps, packages, .env.example, README, AGENTS, the constitution and .claude (C5)', () => {
     const roots = ['apps', 'packages', '.env.example', 'README.md', 'AGENTS.md', 'docs/constitution.md', '.claude'];
     const hits: string[] = [];
+    let scanned = 0;
     for (const r of roots) {
       for (const file of walk(join(root, r))) {
         if (file === self) continue;
+        scanned += 1;
         const text = readFileSync(file, 'utf8');
         if (!pattern.test(text)) continue;
         text.split('\n').forEach((line, i) => {
@@ -39,6 +41,7 @@ describe('no workflow-engine references in code, config and docs (T-1478)', () =
         });
       }
     }
+    expect(scanned).toBeGreaterThan(0); // positive control: the walk found files
     expect(hits).toEqual([]);
   });
 });

@@ -2,8 +2,9 @@
 
 Background work: the ledger balance proof, reconciliation, dunning, catalogue
 sync and eSIM usage polling. Each workflow is a deterministic function over an activities
-interface, so it is testable without a vendor and runs under our own scheduler with advisory
-locks (ADR-002); every money movement's workflow ID is its idempotency key.
+interface, so it is testable without a vendor. The HTTP handler starts a money body and the worker's
+scheduler sweeps resume it (ADR-002); every money movement's workflow ID is its idempotency key,
+and every step is keyed by it.
 
 | Module | Card | What it does |
 | --- | --- | --- |

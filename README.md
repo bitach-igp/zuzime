@@ -11,7 +11,7 @@ vendor sandbox, and flip a flag. See `docs/constitution.md` and the live spec.
 | Path | What |
 |---|---|
 | `apps/api` | Modular monolith (ADR-001): HTTP routes, JIT auth, webhooks, and the deterministic workflow bodies (plain functions) |
-| `apps/worker` | Scheduler and sweeps that run the API's workflow bodies under our own scheduler with advisory locks (ADR-002) |
+| `apps/worker` | Our own scheduler and sweeps (per-job advisory locks) that resume the API's workflow bodies; every step is keyed by the idempotency key (ADR-002) |
 | `apps/mobile` | Expo app (member + funder mode) |
 | `apps/web`, `apps/console`, `apps/admin` | Next.js: `web` is the static landing and legal site, `console` the yeshiva console, `admin` the back office |
 | `apps/simulators` | Stateful simulators + control panel for every port |
