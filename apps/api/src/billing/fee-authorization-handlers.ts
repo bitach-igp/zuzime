@@ -26,7 +26,7 @@ function grantBody(raw: unknown): { agreementVersion: number; agreementHash: str
   if (!b || Object.keys(b).some((k) => !GRANT_KEYS.has(k))) throw new DomainError('VALIDATION_FAILED', 'agreementVersion, agreementHash and locale are required');
   const { agreementVersion, agreementHash, locale } = b;
   if (typeof agreementVersion !== 'number' || !Number.isInteger(agreementVersion) || agreementVersion < 1) throw new DomainError('VALIDATION_FAILED', 'agreementVersion must be a positive integer');
-  if (typeof agreementHash !== 'string' || agreementHash.length < 1 || agreementHash.length > 128) throw new DomainError('VALIDATION_FAILED', 'agreementHash is required');
+  if (typeof agreementHash !== 'string' || !/^[0-9a-f]{64}$/.test(agreementHash)) throw new DomainError('VALIDATION_FAILED', 'agreementHash must be 64 lowercase hex characters');
   if (locale !== 'en' && locale !== 'he') throw new DomainError('VALIDATION_FAILED', 'locale must be en or he');
   return { agreementVersion, agreementHash, locale };
 }

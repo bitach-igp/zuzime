@@ -151,7 +151,7 @@ import { simulatorVerifier } from './webhooks/verify.ts';
 import { OutboundEventsService, webhookHandlers } from './events/outbound.ts';
 import { ROUTES, type HandlerTable } from './routes.ts';
 import { randomBytes } from 'node:crypto';
-import { toWire, DomainError, Secret, stdoutMetrics, type Currency } from '@zuz/domain';
+import { APP_ENVS, toWire, DomainError, Secret, stdoutMetrics, type Currency } from '@zuz/domain';
 import { createPiiCipher, type PiiCipher } from './crypto/pii.ts';
 import { createBlobSealer, type BlobSealer } from './crypto/blob.ts';
 import { QualificationEvidenceService } from './identity/evidence.ts';
@@ -192,7 +192,7 @@ export interface AppOptions {
   /** Production: a flag may not be flipped on while a port it gates runs on its simulator (T-0043). */
   refuseFlagsOnSimulators?: boolean;
   /** T-1525: the deployment (`APP_ENV`), for the fee authorization's placeholder rule (a placeholder agreement is never accepted or relied on in `prod`). Unset: `prod` while `refuseFlagsOnSimulators` is set (main.ts sets it for production), else `test`. */
-  appEnv?: string;
+  appEnv?: (typeof APP_ENVS)[number];
   /** What the US-banking cards do with the provider's current state after a Crowded event (T-0650, T-0652, T-0653). */
   crowdedHandlers?: CrowdedHandlers;
   /** The platform member chapter at Crowded: its `collect.payment.*` events move hosted loads (T-0703; the registry and config wiring is T-0709). */
