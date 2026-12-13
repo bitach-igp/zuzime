@@ -243,12 +243,19 @@ export type FundingErrorCode = 'UNSUPPORTED_METHOD' | 'UNKNOWN_LOAD' | 'UNKNOWN_
 
 export class FundingError extends Error {
   readonly code: FundingErrorCode;
+  /**
+   * T-1471: the provider answered, and the answer cannot be read; asking again will not help. Only `PROVIDER_UNAVAILABLE`
+   * errors carry it, and nothing else may set it. False for an outage, a refusal and every other error.
+   */
+  readonly unreadable: boolean;
   constructor(
     code: FundingErrorCode,
     message: string,
+    opts?: { unreadable?: boolean },
   ) {
     super(message);
     this.code = code;
+    this.unreadable = opts?.unreadable === true;
     this.name = 'FundingError';
   }
 }
