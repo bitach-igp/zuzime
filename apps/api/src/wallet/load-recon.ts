@@ -3,7 +3,13 @@
 // T-1473 adds the rest). Our code writes only `ops.case` rows: no journal, no state change, no vendor write.
 //
 // A run that has read never throws and never reads twice in one Israel day in one process (the shared `daily()` retries a thrown run, or a failed
-// `record`, every minute, and a re-read of up to 1,500 loads a minute would starve the webhooks and the load sweep). Only the window query throws.
+// `record`, every minute, and a re-read of up to 4,500 loads a minute would starve the webhooks and the load sweep). Only the window query throws.
+// A run stops reading at 05:45 IL, and any run that leaves a load unread opens the market's recon_capped case (T-1477).
+//
+// Known gaps (T-1477 Rule 6): (1) a worker that dies mid-run writes no case and no record; if no worker of the market runs again that night, the cover
+// holds the next morning while that night's loads were unread, and they are read the following night, a day late, not lost. (2) An error stop caused by
+// the database going down can also fail the capped-case write (`open` only sets `caseWriteFailed`), so the cover can stay on while loads went unread
+// that night. (3) On the first capped night the 03:00 US banking recon has already skipped that day's payments on loads this run then leaves unread.
 import type { Database } from '../db.ts';
 import type { FundingPort, Load as VendorLoad, Market } from '@zuz/ports';
 import { FundingError } from '@zuz/ports';
@@ -17,8 +23,14 @@ import type { Transfer, TransferService } from '../transfers/service.ts';
 import type { LoadService } from './loads.ts';
 import { CROWDED_PROVIDER } from '../webhooks/crowded.ts';
 
-export const RECON_WINDOW_MS = 30 * 86_400_000;
-export const RECON_MAX_READS = 1500;
+/** A load is read while not terminal or changed within this: 120 days, for card chargebacks (about 120 days) and ACH returns (about 60), owner decision F3 (T-1477). */
+export const RECON_WINDOW_MS = 120 * 86_400_000;
+/** Loads read a run per market: 4,500 at 500 ms and about 0.2 s a call is about 53 minutes, 04:30 to about 05:23, before the 05:30 partner recon and REQ-LED-004's 06:00 (owner: "Use 4500 and build", 2026-12-13; T-1477). */
+export const RECON_MAX_READS = 4500;
+/** Israel time after which a run that started before it reads no more loads: breaks are cased before REQ-LED-004's 06:00 (T-1477). */
+export const RECON_STOP_AT = '05:45';
+/** A run that started after `RECON_STOP_AT` stops reading after this (T-1477). */
+export const RECON_RUN_BUDGET_MS = 75 * 60_000;
 /** The gap between vendor calls: at most 120 a minute per market, under a quarter of the key's 1,000. */
 export const RECON_READ_GAP_MS = 500;
 export const RECON_ATTEMPTS = 3;
@@ -41,6 +53,8 @@ export interface HostedLoadReconReport {
   unavailable: number;
   outage: boolean;
   stopped: boolean;
+  /** The run stopped reading at the wall-clock deadline (`RECON_STOP_AT`, or `RECON_RUN_BUDGET_MS` for a late start). */
+  deadline: boolean;
   caseWriteFailed: boolean;
   clean: number;
   /** Loads with an open or investigating `load_paid_twice` or `load_paid_after_expiry` case after this night's call to T-1467's openers. */
@@ -65,7 +79,8 @@ export interface HostedLoadReconDeps {
   port: () => FundingPort;
   provider: string;
   market: Market;
-  clock?: () => Date;
+  /** Required: the run's deadline reads it, and a default of the real date would break any test or replay on a fixed day. */
+  clock: () => Date;
   sleep?: (ms: number) => Promise<void>;
   limits?: { maxReads?: number };
 }
@@ -81,6 +96,7 @@ interface Row {
 }
 
 const israelDay = (now: Date): string => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+const israelClock = (now: Date): string => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now);
 const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const NOT_TERMINAL = `('submitted', 'pending_hold', 'pending')`;
 
@@ -97,7 +113,7 @@ export class HostedLoadRecon {
 
   async run(now: Date, opts: { force?: boolean } = {}): Promise<HostedLoadReconReport> {
     const day = israelDay(now);
-    const report: HostedLoadReconReport = { day, inWindow: 0, read: 0, notRead: 0, unreadable: 0, unavailable: 0, outage: false, stopped: false, caseWriteFailed: false, clean: 0, paymentCases: 0, breaks: {}, errors: [] };
+    const report: HostedLoadReconReport = { day, inWindow: 0, read: 0, notRead: 0, unreadable: 0, unavailable: 0, outage: false, stopped: false, deadline: false, caseWriteFailed: false, clean: 0, paymentCases: 0, breaks: {}, errors: [] };
     if (this.d.provider !== CROWDED_PROVIDER) return { ...report, skipped: 'not_crowded' };
     if (!opts.force && this.ranOn === day) return { ...report, skipped: 'already_ran' };
 
@@ -116,7 +132,6 @@ export class HostedLoadRecon {
       )
     ).rows;
     report.inWindow = rows.length;
-    const capped = rows.length > maxReads;
     const toRead = rows.slice(0, maxReads);
     const port = this.d.port();
     this.ranOn = day;
@@ -133,11 +148,26 @@ export class HostedLoadRecon {
       return false;
     };
 
+    // The run's start is `now` (the value that sets `day`); a clock behind it never stops the run.
+    const clock = this.d.clock;
+    const startedBefore = israelClock(now) < RECON_STOP_AT;
+    const pastDeadline = (): boolean => {
+      const at = clock();
+      if (at.getTime() < now.getTime()) return false;
+      if (israelDay(at) !== day) return true;
+      return startedBefore ? israelClock(at) >= RECON_STOP_AT : at.getTime() - now.getTime() >= RECON_RUN_BUDGET_MS;
+    };
+    let cause: 'cap' | 'outage' | 'error_stop' | 'deadline' = 'cap';
     const pace = { called: false };
     let unavailableStreak = 0;
     let silentStreak = 0;
     let index = 0;
     for (; index < toRead.length; index++) {
+      if (pastDeadline()) {
+        report.deadline = true;
+        cause = 'deadline';
+        break;
+      }
       const row = toRead[index]!;
       const answer = await this.ask(port, row.load_id, pace);
       if (answer.kind === 'unavailable') {
@@ -161,18 +191,21 @@ export class HostedLoadRecon {
       }
       if (unavailableStreak >= RECON_OUTAGE_AFTER) {
         report.outage = true;
+        cause = 'outage';
         await open('provider_outage', `hosted-load-recon:outage:${market}:${day}`, { market, day, unavailable: unavailableStreak });
         index += 1;
         break;
       }
       if (silentStreak >= RECON_ERROR_STOP) {
         report.stopped = true;
+        cause = 'error_stop';
         index += 1;
         break;
       }
     }
     report.notRead = rows.length - index;
-    if (capped) await open('recon_capped', `hosted-load-recon:capped:${market}:${day}`, { market, day, limit: maxReads });
+    // Any run that leaves a load unread (the cap, either stop, the deadline) drops the cover for the market (`hostedReconCovers`).
+    if (report.notRead > 0) await open('recon_capped', `hosted-load-recon:capped:${market}:${day}`, { market, day, limit: maxReads, notRead: report.notRead, cause });
     if (report.errors.length > 0) await open('run_errors', `hosted-load-recon:errors:${market}:${day}`, { market, day, count: report.errors.length, stopped: report.stopped });
     return report;
   }

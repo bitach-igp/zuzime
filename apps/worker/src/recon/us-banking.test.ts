@@ -202,7 +202,7 @@ describe('U1: hosted-load payments and payment_without_page (T-1472, TST-LED-004
   it('skips only a payment on a load the hosted recon reads; every other payment keeps its break', async () => {
     const covered = await load({ state: 'settled', ageDays: 5 });
     const closed = await load({ state: 'failed', ageDays: 1, code: 'MEMBER_CLOSED' });
-    const expired = await load({ state: 'failed', ageDays: 31, code: 'PAGE_EXPIRED' });
+    const expired = await load({ state: 'failed', ageDays: 121, code: 'PAGE_EXPIRED' });
     const unlinked = payment('chx:colx:intx');
     const otherName = await load({ state: 'settled', ageDays: 5, provider: 'stripe' });
     const fee = sim().pay(await intentOf(5)).payment;
@@ -222,6 +222,24 @@ describe('U1: hosted-load payments and payment_without_page (T-1472, TST-LED-004
     const capped = await load({ state: 'settled', ageDays: 5 });
     await run([capped]);
     expect(await withoutPage()).toContain(capped.paymentRef);
+  });
+
+  // T-1477: the cover follows the 120-day window, less the one-day margin (119 days).
+  it('U3: a load inside the window (less a day) covers its payment; the margin day and older keep the break', async () => {
+    await db.query(`delete from ops.case where dedupe_key like 'hosted-load-recon:capped:%'`);
+    const settled31 = await load({ state: 'settled', ageDays: 31 });
+    const expired31 = await load({ state: 'failed', ageDays: 31, code: 'PAGE_EXPIRED' });
+    const settled118 = await load({ state: 'settled', ageDays: 118 });
+    const margin = await load({ state: 'settled', ageDays: 120 });
+    const older = await load({ state: 'settled', ageDays: 121 });
+    await run([settled31, expired31, settled118, margin, older], ['US', 'IL']);
+    const broken = await withoutPage();
+    expect(broken).not.toContain(settled31.paymentRef);
+    expect(broken).not.toContain(expired31.paymentRef);
+    expect(broken).not.toContain(settled118.paymentRef);
+    expect(broken).toEqual(expect.arrayContaining([margin.paymentRef, older.paymentRef]));
+    const amount = (await db.query<{ a: { minor: string } }>(`select payload->'amount' as a from ops.case where kind = 'recon_break' and payload->>'externalId' = $1 and payload->>'reason' = 'payment_without_page'`, [margin.paymentRef])).rows[0]!.a;
+    expect(BigInt(amount.minor)).toBe(10_000n);
   });
 
   // T-1476: the cover also needs the load's market bound to crowded now, else the hosted recon reads nothing and the payment would be reconciled nowhere.
