@@ -563,6 +563,14 @@ describe('the standing preview API (T-1481)', () => {
     expect(perPr.slice(0, 80)).toMatch(/count\s*=\s*var\.standing \? 0 : 1/);
   });
 
+  it('keeps open per-PR databases when preview-db.sh changes: the script hash is ignored, every other trigger still replaces', () => {
+    const start = preview.indexOf('resource "null_resource" "database" {');
+    const body = preview.slice(start, preview.indexOf('\n}\n', start));
+    // Editing the script would otherwise replace null_resource.database[0] in every open PR's state (drop, then create).
+    expect(body).toMatch(/lifecycle\s*\{\s*ignore_changes\s*=\s*\[triggers\["script"\]\]\s*\}/);
+    expect(body).not.toMatch(/prevent_destroy/);
+  });
+
   it('needs Terraform 1.9 or newer, and makes pr_number optional with an exactly-one-of rule against standing', () => {
     expect(read('infra/preview/versions.tf')).toMatch(/required_version\s*=\s*">= 1\.9"/);
     const variables = read('infra/preview/variables.tf');

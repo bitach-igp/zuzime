@@ -159,6 +159,12 @@ resource "null_resource" "database" {
       PREVIEW_ROLE_ARN       = self.triggers.role_arn
     }
   }
+
+  # T-1481 edits preview-db.sh; without this its new hash would replace (drop, then create) every open PR's database. The
+  # destroy provisioner runs the script file on disk, so the stored hash is not needed; every other trigger still replaces.
+  lifecycle {
+    ignore_changes = [triggers["script"]]
+  }
 }
 
 # T-1481: the standing database is never dropped. Create provisioner only (no destroy provisioner, and preview-db.sh refuses to
