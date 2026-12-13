@@ -113,7 +113,10 @@ describe('TST-WAL-005, TST-WAL-002: a load that settles after the closure is ref
     const cs = (await cases('load_member_closed')).filter((c) => c.dedupe_key === `load-member-closed:${m.transfer.id}`);
     expect(cs).toHaveLength(1);
     expect(cs[0]).toMatchObject({ status: 'open', severity: 'high', payload: { transferId: m.transfer.id, partyId: m.partyId, stage: 'refund', refundTransferId: rt.id } });
-    expect(JSON.stringify(cs[0]!.payload)).not.toContain('5000');
+    // No amount in the payload: check keys and values, not the JSON text, which holds uuids that can contain '5000'.
+    const payload = cs[0]!.payload as Record<string, unknown>;
+    expect(Object.keys(payload).sort()).toEqual(['partyId', 'refundTransferId', 'stage', 'transferId']);
+    expect(Object.values(payload).filter((v) => v === 5000 || v === '5000')).toEqual([]);
     // The suspense journal is released by the refund's journal, not reversed.
     expect(await journals(`${closedKey(m.key)}:reversal`)).toBe(0);
     expect(await suspenseNet(m.transfer.id, rt.id)).toBe(0n);
