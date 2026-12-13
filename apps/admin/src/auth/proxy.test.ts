@@ -1,4 +1,4 @@
-// TST-AUTH-009 (REQ-AUTH-009): admin access is SSO + phishing-resistant MFA, reachable only over the VPN.
+// TST-AUTH-009 (REQ-AUTH-009, T-0116): the SSO and VPN gate. ADR-020 re-worded REQ-AUTH-009 (passkey on the console's own relying party); T-1492 and T-1499 replace this gate.
 // Given a non-VPN IP, when /admin is requested, then 403.
 import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
