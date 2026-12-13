@@ -4,7 +4,7 @@ Alert: `recon_break` (a break over $50, or any break aged over 24 h); `balance_p
 Related: REQ-LED-001, REQ-LED-004; flags `payouts.nium`, `wallet.enabled`; ports `FundingPort`, `PayoutPort`, `CardIssuingPort`
 
 ## First five minutes
-1. Open the case: `/admin/alerts` lists it (kind `recon_break`); the `ops.recon_break` row names the provider, the external id, the journal if any, both amounts and the reason (`missing_journal`, `missing_partner`, `amount_mismatch`, `currency_mismatch`; the nightly `refund-recon` writes `refund_unbooked`, `refund_failed_after_booking`, `refund_amount_mismatch` and `refund_unknown_at_vendor` to the case payload, with the refund id and both amounts).
+1. Open the case: `/admin/alerts` lists it (kind `recon_break`); the `ops.recon_break` row names the provider, the external id, the journal if any, both amounts and the reason (`missing_journal`, `missing_partner`, `amount_mismatch`, `currency_mismatch`; the nightly `refund-recon` writes `refund_unbooked`, `refund_failed_after_booking`, `refund_amount_mismatch`, `refund_unknown_at_vendor`, `refund_stuck`, `refund_unlinked` and the run case `run_errors` (refunds read without an answer, counts only) to the case payload, with the refund id and both amounts).
 2. Freeze the payout queue for the affected accounts: in the admin console set the `PayoutPort` binding to `degraded` if the break is on payouts, otherwise leave payouts alone. Nothing else moves money on its own.
 3. Pull the processor or partner record for the external id and put it on the case.
 4. If the break is a `balance_break` from the proof, stop here and page the engineer: a cached balance that disagrees with its postings is a code problem, not a provider one.
