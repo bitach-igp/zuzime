@@ -3,9 +3,9 @@
 import { AiraloEsimAdapter, FakeStripe, StripeBillingAdapter, StripeFundingAdapter, FederatedIdPRouter, AppleFederatedIdPAdapter, CoverGeniusInsuranceAdapter, GoogleFederatedIdPAdapter, WorkOsOrgIdPAdapter, computeCrowdedSignature, CrowdedClient, CrowdedInstitutionBankingAdapter, CrowdedMemberAccounts, CrowdedMemberCards, CrowdedHostedFunding, CrowdedMemberSubAccounts, CrowdedPerDiemAccounts, CrowdedMirror, EumSmsNotifyAdapter, SesNotifyAdapter, type EumSmsClientLike, type SesClientLike, FakeCrowded, InMemoryKeyLedger, SANDBOX_BASE_URL, type KeyLedger } from '@zuz/adapters';
 import { generateKeyPairSync } from 'node:crypto';
 import { createMetrics, money, Secret } from '@zuz/domain';
-import { AuthSimulator, CompositeAuthPort, FxError, FxRouter, fixedClock, isFundingCreditPort, MemberAccountSimulator, NotifyError, ProviderRegistry, type AdvanceableClock, type AuthPort, type BillingPort, type EsimPort, type FederatedIdPPort, type FundingPort, type InstitutionBankingPort, type MemberAccountPort, type InsurancePort, type NotifyPort, type OrgIdPPort } from '@zuz/ports';
+import { AuthSimulator, CompositeAuthPort, FxError, FxRouter, fixedClock, isFundingCreditPort, MemberAccountSimulator, MemberCardSimulator, NotifyError, ProviderRegistry, type AdvanceableClock, type AuthPort, type BillingPort, type EsimPort, type FederatedIdPPort, type FundingPort, type InstitutionBankingPort, type MemberAccountPort, type InsurancePort, type NotifyPort, type OrgIdPPort } from '@zuz/ports';
 import { PORTS } from '@zuz/ports';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { handle } from '@zuz/simulators';
 import { simulatorFlagViolations } from './config.ts';
 import type { SqlClient } from './db.ts';
@@ -13,7 +13,7 @@ import { loadRegistry } from './billing/capabilities.ts';
 import { assertProdSimulatorsSafe } from './flags/service.ts';
 import { PostgresVendorKeyLedger } from './institutions/crowded-keys.ts';
 import { createTestDatabase, type TestDatabase } from './test-db.ts';
-import { assertNoRetiredBindings, createRegistry, crowdedWebhookSecrets, IGNORED_LIVE_BINDING_WARNING, LIVE_BINDING_WARNING, overridesFromConfig, RETIRED_BINDINGS, systemClock, type CrowdedBankingOverride, type CrowdedMemberOverride, type RegistryOverrides, type StripeOverride } from './registry.ts';
+import { assertMemberCardBindings, assertNoRetiredBindings, createRegistry, crowdedWebhookSecrets, IGNORED_LIVE_BINDING_WARNING, LIVE_BINDING_WARNING, overridesFromConfig, RETIRED_BINDINGS, systemClock, type CrowdedBankingOverride, type CrowdedMemberOverride, type RegistryOverrides, type StripeOverride } from './registry.ts';
 
 const BASE = 'https://crowded.test/api/v1';
 const TOKEN = 'crowded-token-do-not-print';
@@ -1726,5 +1726,76 @@ describe('Crowded funding binding and the production boot check (T-1453)', () =>
       for (const market of MARKETS) registry.bind({ capability: 'funding', market, provider: 'retired-b4', mode: 'sandbox' });
       expect(() => assertNoRetiredBindings('prod', registry)).toThrow(/capability funding \(US\) is bound to/);
     }
+  });
+});
+
+// T-1475 (REQ-CRD-005, TST-CRD-005): a member-card binding that is not a MemberCardPort stops the start, in the API and the worker alike.
+describe('assertMemberCardBindings (T-1475, TST-CRD-005)', () => {
+  type Bindings = Partial<Record<'US' | 'IL', unknown>>;
+  const stub = (bound: Bindings) => ({
+    bindingFor: (capability: string, market: 'US' | 'IL') => (capability === 'member-card' && market in bound ? { capability, market, provider: 'crowded', mode: 'sandbox' as const } : undefined),
+    resolve: <T>(_capability: string, market: 'US' | 'IL') => bound[market] as T,
+  }) as unknown as Parameters<typeof assertMemberCardBindings>[0];
+  const SECRET = 'bound-value-do-not-print';
+  const bad = { note: SECRET, token: SECRET };
+  const withoutAuthorizations = () => { const port = new MemberCardSimulator() as unknown as Record<string, unknown>; Object.defineProperty(port, 'authorizations', { value: undefined }); return port; };
+
+  it('C1: a plain object bound in IL throws once, naming IL and the provider and nothing of the bound value', () => {
+    let message = '';
+    try { assertMemberCardBindings(stub({ IL: bad })); } catch (e) { message = (e as Error).message; }
+    expect(message).toContain('IL');
+    expect(message).toContain('crowded');
+    expect(message).toContain('not a MemberCardPort');
+    expect(message).not.toContain(SECRET);
+    expect(message).not.toContain('US');
+    expect(() => assertMemberCardBindings(stub({ IL: bad }))).toThrow(/^Refusing to start: /);
+  });
+
+  it('C2: both markets bound to a real MemberCardPort do not throw', () => {
+    expect(() => assertMemberCardBindings(stub({ US: new MemberCardSimulator(), IL: new MemberCardSimulator() }))).not.toThrow();
+  });
+
+  it('C3: no member-card binding in either market is legal', () => {
+    expect(() => assertMemberCardBindings(stub({}))).not.toThrow();
+  });
+
+  it('C4: US valid and IL invalid names IL only; both invalid names both, in one error', () => {
+    let one = '';
+    try { assertMemberCardBindings(stub({ US: new MemberCardSimulator(), IL: bad })); } catch (e) { one = (e as Error).message; }
+    expect(one).toContain('IL');
+    expect(one).not.toContain('(US)');
+    let both = '';
+    try { assertMemberCardBindings(stub({ US: bad, IL: bad })); } catch (e) { both = (e as Error).message; }
+    expect(both).toContain('(US)');
+    expect(both).toContain('(IL)');
+    expect(both.match(/Refusing to start/g)).toHaveLength(1);
+  });
+
+  it('C5: a MemberCardPort without authorizations throws, with its own reason', () => {
+    expect(() => assertMemberCardBindings(stub({ US: withoutAuthorizations() }))).toThrow(/member-card \(US\) provider crowded has no authorizations/);
+  });
+
+  describe('wiring', () => {
+    afterEach(() => { vi.doUnmock('@zuz/adapters'); vi.resetModules(); });
+
+    it('createRegistry refuses to start when the Crowded card adapter lacks authorizations (fails if the call is missing)', async () => {
+      vi.doMock('@zuz/adapters', async () => {
+        const actual = await vi.importActual<Record<string, unknown>>('@zuz/adapters');
+        class NoAuthorizationsCards { freezeCard() {} unfreezeCard() {} closeCard() {} reportLost() {} reportStolen() {} cardStatus() {} }
+        return { ...actual, CrowdedMemberCards: NoAuthorizationsCards };
+      });
+      vi.resetModules();
+      const mod = await import('./registry.ts');
+      const config = { provider: 'crowded' as const, baseUrl: BASE, token: new Secret('wiring-token-do-not-print'), hmacKey: new Secret('wiring-hmac-key-do-not-print-0123456789') };
+      let message = '';
+      try { mod.createRegistry('sim', mod.systemClock(), { memberAccount: config }); } catch (e) { message = (e as Error).message; }
+      expect(message).toMatch(/member-card \((US|IL)\) provider crowded has no authorizations/);
+      expect(message).not.toContain('wiring-token');
+    });
+
+    it('with the real adapter the same config starts', () => {
+      const config = { provider: 'crowded' as const, baseUrl: BASE, token: new Secret('wiring-token-do-not-print'), hmacKey: new Secret('wiring-hmac-key-do-not-print-0123456789') };
+      expect(() => createRegistry('sim', systemClock(), { memberAccount: config })).not.toThrow();
+    });
   });
 });

@@ -63,6 +63,7 @@ import {
   CompositeAuthPort,
   FxRouter,
   isFundingAccountPort,
+  isMemberCardPort,
   isMemberSubAccountPort,
   isMirrorPort,
   PORTS,
@@ -698,6 +699,8 @@ export function createRegistry(
   }
   // T-1149: before metering wraps what resolve returns, so the check sees the bound objects themselves.
   assertNoRetiredBindings(overrides.appEnv, simulators.registry);
+  // T-1475: in every environment, so a mis-shaped member-card binding stops the API and the worker at start, not every sweep.
+  assertMemberCardBindings(simulators.registry);
   if (metrics) meterResolve(simulators.registry, metrics);
   return { registry: simulators.registry, simulators, providers };
 }
@@ -735,6 +738,23 @@ export function assertNoRetiredBindings(appEnv: string | undefined, registry: Pi
     }
   }
   if (found.length > 0) throw new Error(`Production refuses to start: ${found.join('; ')}; ADR-019 retired these, and the per-diem accounts replace them`);
+}
+
+/**
+ * T-1475: a bound `member-card` that is not a `MemberCardPort` (or has no `authorizations`, which `isMemberCardPort` does not check)
+ * answers FEATURE_OFF to every card call and sweep, which no count or alarm sees. Throws ONE error naming each market and the
+ * provider from the binding (config, not a secret); never quotes the bound value. A market with no binding is legal and skipped.
+ */
+export function assertMemberCardBindings(registry: Pick<ProviderRegistry, 'bindingFor' | 'resolve'>): void {
+  const found: string[] = [];
+  for (const market of ['US', 'IL'] as const) {
+    const binding = registry.bindingFor('member-card', market);
+    if (!binding) continue;
+    const bound = registry.resolve<unknown>('member-card', market);
+    if (!isMemberCardPort(bound)) found.push(`member-card (${market}) provider ${binding.provider} is not a MemberCardPort`);
+    else if (typeof (bound as { authorizations?: unknown }).authorizations !== 'function') found.push(`member-card (${market}) provider ${binding.provider} has no authorizations`);
+  }
+  if (found.length > 0) throw new Error(`Refusing to start: ${found.join('; ')}; every card call would answer FEATURE_OFF`);
 }
 
 /** The slice of the API and worker config that picks the providers. */
