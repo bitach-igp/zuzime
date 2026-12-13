@@ -511,24 +511,97 @@ run "lifecycle_on_previews_only" {
     error_message = "exactly the preview repositories have a lifecycle policy; no release repository has one"
   }
 
+  # T-1482: the two rules that were here are unchanged (pr- images 14 days, untagged 1 day); a third keeps the standing images.
   assert {
-    condition = alltrue([for l in aws_ecr_lifecycle_policy.preview : jsondecode(l.policy) == {
-      rules = [
-        {
-          rulePriority = 1
-          description  = "Expire pull-request preview images 14 days after push"
-          selection    = { tagStatus = "tagged", tagPrefixList = ["pr-"], countType = "sinceImagePushed", countUnit = "days", countNumber = 14 }
-          action       = { type = "expire" }
-        },
-        {
-          rulePriority = 2
-          description  = "Expire untagged preview images after 1 day"
-          selection    = { tagStatus = "untagged", countType = "sinceImagePushed", countUnit = "days", countNumber = 1 }
-          action       = { type = "expire" }
-        },
-      ]
-    }])
-    error_message = "previews expire pr- images 14 days after push and untagged images after 1 day"
+    condition = alltrue([for l in aws_ecr_lifecycle_policy.preview : (
+      length(jsondecode(l.policy).rules) == 3 &&
+      jsondecode(l.policy).rules[0] == {
+        rulePriority = 1
+        description  = "Expire pull-request preview images 14 days after push"
+        selection    = { tagStatus = "tagged", tagPrefixList = ["pr-"], countType = "sinceImagePushed", countUnit = "days", countNumber = 14 }
+        action       = { type = "expire" }
+      } &&
+      jsondecode(l.policy).rules[1] == {
+        rulePriority = 2
+        description  = "Expire untagged preview images after 1 day"
+        selection    = { tagStatus = "untagged", countType = "sinceImagePushed", countUnit = "days", countNumber = 1 }
+        action       = { type = "expire" }
+      }
+    )])
+    error_message = "previews expire pr- images 14 days after push and untagged images after 1 day, as before"
+  }
+
+  assert {
+    condition = alltrue([for l in aws_ecr_lifecycle_policy.preview : (
+      jsondecode(l.policy).rules[2] == {
+        rulePriority = 3
+        description  = "Keep the newest 5 standing preview images"
+        selection    = { tagStatus = "tagged", tagPrefixList = ["standing-"], countType = "imageCountMoreThan", countNumber = 5 }
+        action       = { type = "expire" }
+      }
+    )])
+    error_message = "a third rule keeps the newest 5 standing- images by count (imageCountMoreThan 5)"
+  }
+
+  # Nothing expires standing- images by age: every sinceImagePushed rule is for untagged images or a prefix no standing- tag starts with.
+  assert {
+    condition = alltrue([for l in aws_ecr_lifecycle_policy.preview : alltrue([
+      for r in jsondecode(l.policy).rules : r.selection.countType != "sinceImagePushed" || r.selection.tagStatus == "untagged" || !anytrue([for p in try(r.selection.tagPrefixList, []) : startswith("standing-0123456789ab", p)])
+    ])])
+    error_message = "no rule expires standing- images by age"
+  }
+
+  assert {
+    condition = alltrue([for l in aws_ecr_lifecycle_policy.preview : (
+      length(distinct([for r in jsondecode(l.policy).rules : r.rulePriority])) == 3 &&
+      alltrue([for r in jsondecode(l.policy).rules : r.rulePriority >= 1 && r.rulePriority <= 3])
+    )])
+    error_message = "the three rules have distinct priorities"
+  }
+}
+
+# T-1482: the standing preview's own role pushes too; the push Deny excepts exactly it and the PR role, and no release role.
+run "preview_push_deny_excepts_the_pr_role_and_the_standing_role_only" {
+  command = plan
+
+  module {
+    source = "./modules/ecr-repositories"
+  }
+
+  variables {
+    preview_pusher_role_arns = [
+      "arn:aws:iam::111111111111:role/zuz-github-ci",
+      "arn:aws:iam::111111111111:role/zuz-github-preview-app",
+    ]
+  }
+
+  assert {
+    condition = length([for s in data.aws_iam_policy_document.repository["preview"].statement : s if s.sid == "PushOnlyByNamedRoles"]) == 1 && alltrue([
+      for s in data.aws_iam_policy_document.repository["preview"].statement : (
+        s.effect == "Deny" && length(s.condition) == 1 &&
+        one(s.condition).test == "ArnNotEquals" && one(s.condition).variable == "aws:PrincipalArn" &&
+        toset(one(s.condition).values) == toset(["arn:aws:iam::111111111111:role/zuz-github-ci", "arn:aws:iam::111111111111:role/zuz-github-preview-app"])
+      ) if s.sid == "PushOnlyByNamedRoles"
+    ])
+    error_message = "the preview push Deny excepts exactly zuz-github-ci and zuz-github-preview-app"
+  }
+
+  assert {
+    condition = alltrue([
+      for s in data.aws_iam_policy_document.repository["preview"].statement : (
+        !contains(one(s.condition).values, "arn:aws:iam::111111111111:role/zuz-github-release")
+      ) if s.sid == "PushOnlyByNamedRoles"
+    ])
+    error_message = "no release role is excepted from the preview push Deny"
+  }
+
+  assert {
+    condition = alltrue([
+      for s in data.aws_iam_policy_document.repository["release"].statement : (
+        toset(one(s.condition).values) == toset(["arn:aws:iam::111111111111:role/zuz-github-release"])
+      ) if s.sid == "PushOnlyByNamedRoles"
+    ])
+    error_message = "the release push Deny still excepts the release role alone: neither preview pusher may push a release image"
   }
 }
 
