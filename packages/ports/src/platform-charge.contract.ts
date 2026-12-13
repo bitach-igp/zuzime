@@ -1,4 +1,5 @@
 // PlatformChargePort contract (T-1526). Vendor-neutral: run against the simulator here and, later, the Crowded adapter on its sandbox.
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { money } from '@zuz/domain';
 import type { Money } from '@zuz/domain';
@@ -15,20 +16,22 @@ export interface PlatformChargeContractOptions {
   unknownRef: string;
   controls: {
     /** Makes an account (a fresh ref per call) with a balance and a status; returns its ref. */
-    seed: (port: PlatformChargePort, balance: Money, status?: PlatformChargeAccountStatus) => string;
+    seed: (port: PlatformChargePort, balance: Money, status?: PlatformChargeAccountStatus) => string | Promise<string>;
     /** Puts money on an existing account. */
-    fund: (port: PlatformChargePort, ref: string, amount: Money) => void;
-    balance: (port: PlatformChargePort, ref: string) => Money;
+    fund: (port: PlatformChargePort, ref: string, amount: Money) => void | Promise<void>;
+    balance: (port: PlatformChargePort, ref: string) => Money | Promise<Money>;
     /** Moves the implementation's clock forward. Leave out where it cannot be advanced (a sandbox): P13 is then skipped. */
-    advance?: (port: PlatformChargePort, ms: number) => void;
+    advance?: (port: PlatformChargePort, ms: number) => void | Promise<void>;
   };
 }
 
 const usd = (minor: bigint): Money => money(minor, 'USD');
 const attempt = (p: Promise<unknown>) => p.then((v) => v, (e: unknown) => e);
 let n = 0;
+// A per-run nonce: a sandbox keeps keys for about 48 h, so a second run must not reuse a key with new account refs (IDEMPOTENCY_CONFLICT).
 /** A fresh strict v4 key per call. */
-const freshKey = (): string => platformChargeKey(`contract:${++n}`);
+const RUN = randomUUID();
+const freshKey = (): string => platformChargeKey(`contract:${RUN}:${++n}`);
 
 export function platformChargeContract(name: string, make: () => PlatformChargePort, opts: PlatformChargeContractOptions): void {
   describe(`PlatformChargePort contract: ${name}`, () => {
@@ -48,7 +51,7 @@ export function platformChargeContract(name: string, make: () => PlatformChargeP
 
     it('P1: a charge on a funded open account is pending or sent, echoes the amount and has a chargeRef', async () => {
       const p = make();
-      const ref = c.seed(p, usd(10_000n));
+      const ref = await c.seed(p, usd(10_000n));
       const r = await p.collectPlatformCharge(input(ref));
       expect(['pending', 'sent']).toContain(r.status);
       expect(r.amount).toEqual(usd(2500n));
@@ -57,45 +60,45 @@ export function platformChargeContract(name: string, make: () => PlatformChargeP
 
     it('P2: the same key and input inside the window is the same charge and one debit', async () => {
       const p = make();
-      const ref = c.seed(p, usd(10_000n));
+      const ref = await c.seed(p, usd(10_000n));
       const i = input(ref);
       const a = await p.collectPlatformCharge(i);
-      const after = c.balance(p, ref);
+      const after = await c.balance(p, ref);
       const b = await p.collectPlatformCharge({ ...i });
       expect(b.chargeRef).toBe(a.chargeRef);
-      expect(c.balance(p, ref)).toEqual(after);
+      expect(await c.balance(p, ref)).toEqual(after);
     });
 
     it('P3: the same key with another amount, account or description is IDEMPOTENCY_CONFLICT', async () => {
       const p = make();
-      const ref = c.seed(p, usd(10_000n));
-      const other = c.seed(p, usd(10_000n));
+      const ref = await c.seed(p, usd(10_000n));
+      const other = await c.seed(p, usd(10_000n));
       const i = input(ref);
       await p.collectPlatformCharge(i);
       expect(await code(p.collectPlatformCharge({ ...i, amount: usd(2501n) }))).toBe('IDEMPOTENCY_CONFLICT');
       expect(await code(p.collectPlatformCharge({ ...i, sourceAccountRef: other }))).toBe('IDEMPOTENCY_CONFLICT');
       expect(await code(p.collectPlatformCharge({ ...i, description: 'Another text' }))).toBe('IDEMPOTENCY_CONFLICT');
-      expect(c.balance(p, other)).toEqual(usd(10_000n));
+      expect(await c.balance(p, other)).toEqual(usd(10_000n));
     });
 
     it('P4: a zero or negative amount is VALIDATION_FAILED and debits nothing', async () => {
       const p = make();
-      const ref = c.seed(p, usd(10_000n));
+      const ref = await c.seed(p, usd(10_000n));
       expect(await code(p.collectPlatformCharge(input(ref, { amount: usd(0n) })))).toBe('VALIDATION_FAILED');
       expect(await code(p.collectPlatformCharge(input(ref, { amount: usd(-1n) })))).toBe('VALIDATION_FAILED');
-      expect(c.balance(p, ref)).toEqual(usd(10_000n));
+      expect(await c.balance(p, ref)).toEqual(usd(10_000n));
     });
 
     it('P5: a non-USD amount is VALIDATION_FAILED', async () => {
       const p = make();
-      const ref = c.seed(p, usd(10_000n));
+      const ref = await c.seed(p, usd(10_000n));
       expect(await code(p.collectPlatformCharge(input(ref, { amount: money(2500n, 'ILS') })))).toBe('VALIDATION_FAILED');
-      expect(c.balance(p, ref)).toEqual(usd(10_000n));
+      expect(await c.balance(p, ref)).toEqual(usd(10_000n));
     });
 
     it('P6: a key that is not a strict UUID v4, and a bad description, are VALIDATION_FAILED and debit nothing', async () => {
       const p = make();
-      const ref = c.seed(p, usd(10_000n));
+      const ref = await c.seed(p, usd(10_000n));
       const v4 = freshKey();
       const bad = [
         'monthly-fee:enr-1:2026-12',
@@ -109,19 +112,19 @@ export function platformChargeContract(name: string, make: () => PlatformChargeP
       expect(await code(p.collectPlatformCharge(input(ref, { description: '' })))).toBe('VALIDATION_FAILED');
       expect(await code(p.collectPlatformCharge(input(ref, { description: 'x'.repeat(101) })))).toBe('VALIDATION_FAILED');
       expect(await code(p.collectPlatformCharge(input(ref, { description: 'fee\u202Etxt' })))).toBe('VALIDATION_FAILED');
-      expect(c.balance(p, ref)).toEqual(usd(10_000n));
+      expect(await c.balance(p, ref)).toEqual(usd(10_000n));
       // 100 characters is the longest accepted.
       expect(['pending', 'sent']).toContain((await p.collectPlatformCharge(input(ref, { description: 'x'.repeat(100) }))).status);
     });
 
     it('P7: insufficient balance is a returned rejection, replays the same, and a new key after funding is a new charge', async () => {
       const p = make();
-      const ref = c.seed(p, usd(100n));
+      const ref = await c.seed(p, usd(100n));
       const i = input(ref);
       const a = await p.collectPlatformCharge(i);
       expect(a).toMatchObject({ status: 'rejected', reason: 'INSUFFICIENT_FUNDS', amount: usd(2500n) });
-      expect(c.balance(p, ref)).toEqual(usd(100n));
-      c.fund(p, ref, usd(10_000n));
+      expect(await c.balance(p, ref)).toEqual(usd(100n));
+      await c.fund(p, ref, usd(10_000n));
       const again = await p.collectPlatformCharge({ ...i });
       expect(again).toMatchObject({ chargeRef: a.chargeRef, status: 'rejected', reason: 'INSUFFICIENT_FUNDS' });
       const fresh = await p.collectPlatformCharge(input(ref));
@@ -131,12 +134,12 @@ export function platformChargeContract(name: string, make: () => PlatformChargeP
 
     it('P8: a frozen and a closed account are returned rejections', async () => {
       const p = make();
-      const frozen = c.seed(p, usd(10_000n), 'frozen');
-      const closed = c.seed(p, usd(10_000n), 'closed');
+      const frozen = await c.seed(p, usd(10_000n), 'frozen');
+      const closed = await c.seed(p, usd(10_000n), 'closed');
       expect(await p.collectPlatformCharge(input(frozen))).toMatchObject({ status: 'rejected', reason: 'ACCOUNT_FROZEN' });
       expect(await p.collectPlatformCharge(input(closed))).toMatchObject({ status: 'rejected', reason: 'ACCOUNT_CLOSED' });
-      expect(c.balance(p, frozen)).toEqual(usd(10_000n));
-      expect(c.balance(p, closed)).toEqual(usd(10_000n));
+      expect(await c.balance(p, frozen)).toEqual(usd(10_000n));
+      expect(await c.balance(p, closed)).toEqual(usd(10_000n));
     });
 
     it('P9: an unknown ref is UNKNOWN_ACCOUNT and the outage fixture is PROVIDER_UNAVAILABLE', async () => {
@@ -147,26 +150,26 @@ export function platformChargeContract(name: string, make: () => PlatformChargeP
 
     const advance = c.advance;
     (advance ? describe : describe.skip)('P13: key retention', () => {
-      it('a key past the window makes a NEW charge and a second debit; just under it replays', async () => {
+      it('a key just under the window still replays: the same chargeRef and one debit', async () => {
         const p = make();
-        const ref = c.seed(p, usd(10_000n));
+        const ref = await c.seed(p, usd(10_000n));
         const i = input(ref);
         const first = await p.collectPlatformCharge(i);
-        expect(c.balance(p, ref)).toEqual(usd(7_500n));
-        advance?.(p, opts.keyRetentionMs - 1000);
+        expect(await c.balance(p, ref)).toEqual(usd(7_500n));
+        await advance?.(p, opts.keyRetentionMs - 1000);
         expect((await p.collectPlatformCharge({ ...i })).chargeRef).toBe(first.chargeRef);
-        expect(c.balance(p, ref)).toEqual(usd(7_500n));
+        expect(await c.balance(p, ref)).toEqual(usd(7_500n));
       });
 
       it('past the window the same key and input is a new chargeRef', async () => {
         const p = make();
-        const ref = c.seed(p, usd(10_000n));
+        const ref = await c.seed(p, usd(10_000n));
         const i = input(ref);
         const first = await p.collectPlatformCharge(i);
-        advance?.(p, opts.keyRetentionMs + 1000);
+        await advance?.(p, opts.keyRetentionMs + 1000);
         const second = await p.collectPlatformCharge({ ...i });
         expect(second.chargeRef).not.toBe(first.chargeRef);
-        expect(c.balance(p, ref)).toEqual(usd(5_000n));
+        expect(await c.balance(p, ref)).toEqual(usd(5_000n));
       });
     });
   });

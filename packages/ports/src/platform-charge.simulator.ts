@@ -91,7 +91,9 @@ export class PlatformChargeSimulator implements PlatformChargePort {
     }
   }
   advance(ms: number): void {
-    (this.clock as AdvanceableClock).advance(ms);
+    const c = this.clock as Partial<AdvanceableClock>;
+    if (typeof c.advance !== 'function') throw new Error('PlatformChargeSimulator: the injected clock cannot advance');
+    c.advance(ms);
   }
 
   // ---- port ----
