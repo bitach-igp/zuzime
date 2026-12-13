@@ -5,7 +5,7 @@
 // carries `admin`, so `admin` says nothing about who may act). A suspense credit is
 // resolved only by recording it against an institution (T-0631), so here it can only be dismissed, when the money
 // went back to its sender. A payload may quote a remitter's text: it is returned as data, never interpreted.
-import { DomainError, isUuidShape } from '@zuz/domain';
+import { DomainError, ERROR_CODES, isUuidShape } from '@zuz/domain';
 import type { AuditService } from '../audit/service.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { requireStaff } from './staff-token.ts';
@@ -21,7 +21,7 @@ import { PAYMENT_CONFLICT_CASE, LATE_LEG_CASE } from '../institutions/allowance/
 import { OWNER_REJECTED_CASE, OPEN_SETTLE_MS, openAttemptCreatedAt, PERDIEM_ACCOUNT_REF, PERDIEM_OPEN_BANK_ANSWERED, PERDIEM_OPEN_OUTCOME, PERDIEM_OPEN_REPLAY, PERDIEM_OPEN_UNCONFIRMED_CASE } from '../wallet/member-accounts.ts';
 import { PER_DIEM_CLOSURE_CASE } from '../wallet/closure.ts';
 import { PROJECTION_BREAK_CASE, PROJECTION_ROW_CHANGED_CASE, PROJECTION_STALE_CASE } from '../ledger/projection.ts';
-import { PROJECTION_AUTHORIZATION_REJECTED_CASE, PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE } from '../ledger/projection-cards.ts';
+import { PROJECTION_AUTHORIZATION_FAILING_CASE, PROJECTION_AUTHORIZATION_REJECTED_CASE, PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE } from '../ledger/projection-cards.ts';
 
 const inTx = (tx: SqlClient): Database => ({ query: tx.query, transaction: async (fn) => fn(tx) });
 
@@ -37,6 +37,8 @@ export const OPS_CASE_KINDS = [
   PROJECTION_AUTHORIZATION_REJECTED_CASE,
   // T-1464: a card slice the provider has failed four sweep runs in a row (ids and instants only).
   PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE,
+  // T-1468: a card whose sweep has thrown four runs in a row (account id, runs and an error class only).
+  PROJECTION_AUTHORIZATION_FAILING_CASE,
 ] as const;
 export type OpsCaseKind = (typeof OPS_CASE_KINDS)[number];
 export type CaseStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
@@ -99,6 +101,8 @@ const minorText = (v: unknown): string => (typeof v === 'string' && /^-?\d{1,20}
 /** The Israel calendar day of an ISO instant, or '' when the value is not one. */
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/;
 /** An ISO instant as the job wrote it, or '' when the value is not one. */
+/** An error class from the closed set (a DomainError code, `Error`, `unknown`), else nothing: a payload's text is never echoed. */
+const errorClassText = (v: unknown): string => (typeof v === 'string' && (v === 'Error' || v === 'unknown' || Object.prototype.hasOwnProperty.call(ERROR_CODES, v)) ? v : '');
 const isoText = (v: unknown): string => (typeof v === 'string' && ISO_INSTANT.test(v) && !Number.isNaN(Date.parse(v)) ? v : '');
 const ilDay = (v: unknown): string => {
   const t = typeof v === 'string' && ISO_INSTANT.test(v) ? Date.parse(v) : NaN;
@@ -147,6 +151,8 @@ function summaryOf(r: Row): string {
         return ['authorization listing refused', uuidText(p['accountId']), isoText(p['from']) && isoText(p['to']) ? `${isoText(p['from'])} to ${isoText(p['to'])}` : ''];
       case PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE:
         return ['authorization listing unavailable', typeof p['runs'] === 'number' && Number.isInteger(p['runs']) && p['runs'] >= 1 && p['runs'] <= 9999 ? `${p['runs']} runs` : '', uuidText(p['accountId']), isoText(p['gridStart']) ? `week of ${isoText(p['gridStart'])}` : ''];
+      case PROJECTION_AUTHORIZATION_FAILING_CASE:
+        return ['authorization sweep failing', typeof p['runs'] === 'number' && Number.isInteger(p['runs']) && p['runs'] >= 1 && p['runs'] <= 9999 ? `${p['runs']} runs` : '', uuidText(p['accountId']), errorClassText(p['errorClass'])];
       default:
         return [str(p['summary']) || str(p['reason']).replace(/_/g, ' ')];
     }

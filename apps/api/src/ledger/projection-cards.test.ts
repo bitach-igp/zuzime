@@ -423,6 +423,20 @@ describe('ops.projection_slice_failure (T-1464)', () => {
   });
 });
 
+describe('ops.projection_card_error (T-1468)', () => {
+  it('is insert-only for club_app, refuses an account that does not exist and a class over 64 characters, and takes an error row and a success row', async () => {
+    const w = await world();
+    const ins = (account: string, ok: boolean, cls: string | null) => db.asRole('club_app', (c) => c.query(`insert into ops.projection_card_error (id, account_id, run_at, ok, error_class) values ($1, $2, $3, $4, $5)`, [uuidv7(T0), account, T0, ok, cls]));
+    await ins(w.accountId, false, 'Error');
+    await ins(w.accountId, true, null);
+    await ins(w.accountId, false, 'x'.repeat(64));
+    await expect(ins(uuidv7(T0), false, 'Error')).rejects.toThrow(/foreign key/);
+    await expect(ins(w.accountId, false, 'x'.repeat(65))).rejects.toThrow(/check/);
+    await expect(db.asRole('club_app', (c) => c.query(`update ops.projection_card_error set ok = true where account_id = $1`, [w.accountId]))).rejects.toThrow(/permission denied/);
+    await expect(db.asRole('club_app', (c) => c.query(`delete from ops.projection_card_error where account_id = $1`, [w.accountId]))).rejects.toThrow(/permission denied/);
+  });
+});
+
 describe('finance.authorization.* hints', () => {
   // TST-LED-003
   it('C4 the same signed finance.authorization.created batch twice, and a second event for it: one row, and the body is never read', async () => {

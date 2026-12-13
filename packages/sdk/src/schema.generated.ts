@@ -5838,7 +5838,7 @@ export interface components {
             readonly summary: string;
         };
         /** @enum {string} */
-        readonly OpsCaseKind: "suspense" | "deposit_not_on_statement" | "payout_account_mismatch" | "balance_break" | "system_total_break" | "unbalanced_journal" | "kyb_application" | "subaccount_owner_failed" | "card_dispute" | "fx_conversion_unclear" | "per_diem_move_stuck" | "per_diem_move_resume_blocked" | "per_diem_credit_stuck" | "allowance_rail_conflict" | "allowance_resume_blocked" | "allowance_payment_conflict" | "allowance_late_leg" | "perdiem_owner_rejected" | "per_diem_open_unconfirmed" | "per_diem_closure_blocked" | "projection_break" | "projection_stale" | "projection_row_changed" | "projection_authorization_rejected" | "projection_authorization_unavailable";
+        readonly OpsCaseKind: "suspense" | "deposit_not_on_statement" | "payout_account_mismatch" | "balance_break" | "system_total_break" | "unbalanced_journal" | "kyb_application" | "subaccount_owner_failed" | "card_dispute" | "fx_conversion_unclear" | "per_diem_move_stuck" | "per_diem_move_resume_blocked" | "per_diem_credit_stuck" | "allowance_rail_conflict" | "allowance_resume_blocked" | "allowance_payment_conflict" | "allowance_late_leg" | "perdiem_owner_rejected" | "per_diem_open_unconfirmed" | "per_diem_closure_blocked" | "projection_break" | "projection_stale" | "projection_row_changed" | "projection_authorization_rejected" | "projection_authorization_unavailable" | "projection_authorization_failing";
         readonly OtpStart: {
             readonly attemptsAllowed: number;
             /** Format: date-time */
