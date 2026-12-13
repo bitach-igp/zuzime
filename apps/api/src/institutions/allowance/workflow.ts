@@ -2,8 +2,8 @@
 // workflow keyed allowance:{schedule}:{date} that fans out one payment per member (max 20 in
 // flight), retries a failed child 3× and reports it, and never pays anyone twice on a rerun.
 //
-// The workflow logic is deterministic over an `activities` interface so it can be hosted by
-// Temporal (ADR-002) unchanged: Temporal's proxyActivities() supplies the same shape.
+// The workflow logic is deterministic over an `activities` interface so tests drive it
+// without a vendor and the scheduler (ADR-002) runs it unchanged.
 import { DomainError, money, type Money } from '@zuz/domain';
 
 export interface AllowanceMember {

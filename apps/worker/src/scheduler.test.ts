@@ -159,6 +159,29 @@ describe('Scheduler', () => {
     expect(lines[0]).toEqual({ event: 'job_ran', fields: { job: 'outbox-publish', ms: 0, published: 3, failed: 1 } });
   });
 
+  it('P5: a run that returns a fixed-word `skipped` logs it on job_ran, and only that (T-1483); a non-string or malformed one is dropped', async () => {
+    const jobs: Job[] = [
+      { name: 'stood-down', scope: 'market', everyMs: 60_000, run: async () => ({ skipped: 'crowded_hosted_recon', breaks: 3 }) },
+      { name: 'number', scope: 'market', everyMs: 60_000, run: async () => ({ skipped: 5 }) },
+      { name: 'free-text', scope: 'market', everyMs: 60_000, run: async () => ({ skipped: 'Crowded: chapter 123' }) },
+      { name: 'too-long', scope: 'market', everyMs: 60_000, run: async () => ({ skipped: 'a'.repeat(41) }) },
+      { name: 'empty', scope: 'market', everyMs: 60_000, run: async () => ({ skipped: '' }) },
+      { name: 'longest', scope: 'market', everyMs: 60_000, run: async () => ({ skipped: 'a'.repeat(40) }) },
+    ];
+    const { log, lines } = recorder();
+    const s = new Scheduler(jobs, noLock, log);
+    s.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await s.stop();
+    const field = (job: string) => lines.find((l) => l.fields['job'] === job);
+    expect(field('stood-down')).toEqual({ event: 'job_ran', fields: { job: 'stood-down', ms: 0, skipped: 'crowded_hosted_recon' } });
+    expect(field('number')).toEqual({ event: 'job_ran', fields: { job: 'number', ms: 0 } });
+    expect(field('free-text')).toEqual({ event: 'job_ran', fields: { job: 'free-text', ms: 0 } });
+    expect(field('too-long')).toEqual({ event: 'job_ran', fields: { job: 'too-long', ms: 0 } });
+    expect(field('empty')).toEqual({ event: 'job_ran', fields: { job: 'empty', ms: 0 } });
+    expect(field('longest')).toEqual({ event: 'job_ran', fields: { job: 'longest', ms: 0, skipped: 'a'.repeat(40) } });
+  });
+
   it('stop() lets an in-flight run finish and schedules nothing more', async () => {
     const job = countingJob('drain', 10_000, 5_000);
     const { log, lines } = recorder();

@@ -1,6 +1,6 @@
-# T-1479: Temporal is gone from Terraform. Neither root needs a temporal_address or temporal_namespace (both variables are deleted, so a
+# T-1479: the removed workflow engine is gone from Terraform. Neither root needs its address or namespace variable (both variables are deleted, so a
 # plan that sets neither succeeds), and no environment key, ECS secret or Secrets Manager container carries the word. The word is built
-# with join() in each assertion so this file does not contain it (the repo-wide guard in apps/api/src/no-temporal.test.ts scans every
+# with join() in each assertion so this file does not contain it (the repo-wide guard test in apps/api/src scans every
 # file). Positive controls keep the "none contains" assertions from passing on empty outputs. Providers are mocked, and the roots are
 # planned as in iam-boundary-plumbing.tftest.hcl (the ACM certificate and the database group first, applied against the mocks), so
 # nothing reaches AWS.

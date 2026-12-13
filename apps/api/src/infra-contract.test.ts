@@ -47,7 +47,6 @@ const ENVIRONMENTS = [
 /** Every other required value, valid: only the keys under test change, so a refusal names the Terraform value alone. */
 const VALID = {
   DATABASE_URL: 'postgres://club_app@db.internal:5432/club',
-  TEMPORAL_ADDRESS: 'temporal.internal:7233',
   JWT_SIGNING_KEY: '{"kty":"EC","crv":"P-256","x":"x","y":"y","d":"d"}',
   JWT_SIGNING_KID: 'k-1',
   TOKEN_ISSUER: 'https://api.zuzime.com',

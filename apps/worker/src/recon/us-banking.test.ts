@@ -28,8 +28,9 @@ const sim = () => host.simulators['institution-banking'];
 const port = () => host.registry.resolve<InstitutionBankingPort>('institution-banking', 'IL');
 const cases = async () => (await db.query<{ reason: string; ref: string }>(`select payload->>'reason' as reason, payload->>'externalId' as ref from ops.case where kind = 'recon_break' order by payload->>'reason', payload->>'externalId'`)).rows;
 const intentOf = async (i: number) => (await db.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'fee_item_us_intent' and entity_id = $1`, [items[i]])).rows[0]!.external_id;
-const job = (flagOn = true, clock = () => RUN, sleep: (ms: number) => Promise<void> = async () => undefined, markets: readonly Market[] = ['US', 'IL']) =>
-  new UsBankingRecon(db, new StaticFlags(undefined, { 'institutions.usBanking': flagOn }), app.services.usCollections, port, 'IL', () => markets, clock, sleep);
+// `on`: true is `institutions.usBanking` alone (as before), false is none, or the flag keys that are on (T-1520).
+const job = (on: boolean | readonly string[] = true, clock = () => RUN, sleep: (ms: number) => Promise<void> = async () => undefined, markets: readonly Market[] = ['US', 'IL']) =>
+  new UsBankingRecon(db, new StaticFlags(undefined, Object.fromEntries((on === true ? ['institutions.usBanking'] : on === false ? [] : on).map((k) => [k, true]))), app.services.usCollections, port, 'IL', () => markets, clock, sleep);
 
 beforeAll(async () => {
   db = await createTestDatabase();
@@ -202,7 +203,7 @@ describe('U1: hosted-load payments and payment_without_page (T-1472, TST-LED-004
   it('skips only a payment on a load the hosted recon reads; every other payment keeps its break', async () => {
     const covered = await load({ state: 'settled', ageDays: 5 });
     const closed = await load({ state: 'failed', ageDays: 1, code: 'MEMBER_CLOSED' });
-    const expired = await load({ state: 'failed', ageDays: 31, code: 'PAGE_EXPIRED' });
+    const expired = await load({ state: 'failed', ageDays: 121, code: 'PAGE_EXPIRED' });
     const unlinked = payment('chx:colx:intx');
     const otherName = await load({ state: 'settled', ageDays: 5, provider: 'stripe' });
     const fee = sim().pay(await intentOf(5)).payment;
@@ -222,6 +223,24 @@ describe('U1: hosted-load payments and payment_without_page (T-1472, TST-LED-004
     const capped = await load({ state: 'settled', ageDays: 5 });
     await run([capped]);
     expect(await withoutPage()).toContain(capped.paymentRef);
+  });
+
+  // T-1477: the cover follows the 120-day window, less the one-day margin (119 days).
+  it('U3: a load inside the window (less a day) covers its payment; the margin day and older keep the break', async () => {
+    await db.query(`delete from ops.case where dedupe_key like 'hosted-load-recon:capped:%'`);
+    const settled31 = await load({ state: 'settled', ageDays: 31 });
+    const expired31 = await load({ state: 'failed', ageDays: 31, code: 'PAGE_EXPIRED' });
+    const settled118 = await load({ state: 'settled', ageDays: 118 });
+    const margin = await load({ state: 'settled', ageDays: 120 });
+    const older = await load({ state: 'settled', ageDays: 121 });
+    await run([settled31, expired31, settled118, margin, older], ['US', 'IL']);
+    const broken = await withoutPage();
+    expect(broken).not.toContain(settled31.paymentRef);
+    expect(broken).not.toContain(expired31.paymentRef);
+    expect(broken).not.toContain(settled118.paymentRef);
+    expect(broken).toEqual(expect.arrayContaining([margin.paymentRef, older.paymentRef]));
+    const amount = (await db.query<{ a: { minor: string } }>(`select payload->'amount' as a from ops.case where kind = 'recon_break' and payload->>'externalId' = $1 and payload->>'reason' = 'payment_without_page'`, [margin.paymentRef])).rows[0]!.a;
+    expect(BigInt(amount.minor)).toBe(10_000n);
   });
 
   // T-1476: the cover also needs the load's market bound to crowded now, else the hosted recon reads nothing and the payment would be reconciled nowhere.
@@ -260,5 +279,27 @@ describe('U1: hosted-load payments and payment_without_page (T-1472, TST-LED-004
     } finally {
       await nameBank('crowded');
     }
+  });
+});
+
+// T-1520 (owner decision F7): the recon runs on `institutions.usBankingRecon` alone, and finds what it finds with `institutions.usBanking`.
+describe('R7: the recon-only flag (T-1520, TST-INS-026)', () => {
+  const RUN2 = new Date('2026-11-20T03:30:00Z'); // reconciles 2026-11-19, a day the earlier cases left alone
+  const stray: CollectedPayment = { paymentRef: 'r7pay0001', intentRef: 'chr7:colr7:intr7', collectionRef: 'chr7:colr7', amount: money(1_100n, 'USD'), status: 'paid', paidAt: new Date('2026-11-19T09:00:00Z') } as CollectedPayment;
+  const dayCases = async () => (await db.query<{ reason: string; ref: string }>(`select payload->>'reason' as reason, payload->>'externalId' as ref from ops.case where kind = 'recon_break' and payload->>'day' = '2026-11-19'`)).rows;
+
+  it('a clean day opens no case and a payment for a page we never made opens payment_without_page, as with institutions.usBanking', async () => {
+    const only = ['institutions.usBankingRecon'];
+    expect(await job(only, () => RUN2).run(RUN2)).toMatchObject({ day: '2026-11-19', institutions: 1, clean: 1, breaks: 0, outages: 0 });
+    expect(await dayCases()).toEqual([]);
+    const read = vi.spyOn(port(), 'collectPayments').mockImplementation(async function* () {
+      yield stray;
+    });
+    try {
+      expect(await job(only, () => RUN2).run(RUN2)).toMatchObject({ day: '2026-11-19', institutions: 1, breaks: 1 });
+    } finally {
+      read.mockRestore();
+    }
+    expect(await dayCases()).toEqual([{ reason: 'payment_without_page', ref: 'r7pay0001' }]);
   });
 });

@@ -20,8 +20,8 @@
 // `institution_master`, so the release job, the webhook and a return during the hold all apply unchanged. Its
 // settlement and release journals are kind 'deposit' and carry the institution, as the monthly export reads them.
 //
-// `runLoad` is the deterministic workflow body, pure over `LoadActivities`, so Temporal (ADR-002) can
-// host it unchanged; `LoadService` is both the activities and the HTTP-facing entry. The vendor's
+// `runLoad` is the deterministic workflow body, pure over `LoadActivities`, so the scheduler (ADR-002) runs
+// it and tests drive it without a vendor; `LoadService` is both the activities and the HTTP-facing entry. The vendor's
 // client secret leaves in the response and is never stored or logged. A hosted load (T-1430) carries the payer's consent from the body and
 // their IP from the connection, and answers with the vendor's payment page.
 import { DomainError, fromWire, toWire, type Currency, type Posting } from '@zuz/domain';

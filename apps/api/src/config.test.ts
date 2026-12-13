@@ -13,7 +13,6 @@ const DATA_KEY = randomBytes(32).toString('base64');
 const env = {
   APP_ENV: 'preview',
   DATABASE_URL: 'postgres://club_app@db.internal:5432/club',
-  TEMPORAL_ADDRESS: 'temporal.internal:7233',
   PROVIDER_MODE_DEFAULT: 'sim',
   JWT_SIGNING_KEY: SIGNING_JWK,
   JWT_SIGNING_KID: 'k-2026-10',
@@ -844,6 +843,12 @@ describe('simulators in production (T-0043)', () => {
       { port: 'card-issuing', flag: 'card.virtual' },
       { port: 'fx', flag: 'fx.enabled' },
     ]);
+  });
+
+  // T-1520: the recon-only flag reads institution-banking, so a simulator there is refused in prod while it alone is on.
+  it('R8: institutions.usBankingRecon is gated on the institution-banking port, in the order written', () => {
+    expect(PORT_FLAGS['institution-banking']).toEqual(['institutions.usBanking', 'institutions.usBankingRecon', 'institutions.deposits', 'institutions.money']);
+    expect(simulatorFlagViolations((cap) => (cap === 'institution-banking' ? 'sim' : 'sandbox'), (k) => k === 'institutions.usBankingRecon')).toEqual([{ port: 'institution-banking', flag: 'institutions.usBankingRecon' }]);
   });
 
   it('allows a simulator whose flags are all off, and a vendor-bound port whatever its flags', () => {

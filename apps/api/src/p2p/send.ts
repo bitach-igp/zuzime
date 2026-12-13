@@ -15,7 +15,7 @@
 // the send with PROVIDER_UNAVAILABLE before anything is created. Limits and the hold rule judge the sent
 // amount; the journal is one, balanced per currency, through `fx_position`.
 //
-// `runSend` is the deterministic body over `SendActivities`, so Temporal (ADR-002) can host it unchanged;
+// `runSend` is the deterministic body over `SendActivities`, so the scheduler (ADR-002) runs it and tests drive it without a vendor;
 // `P2pSendService` is both the activities and the HTTP-facing entry. The note is member text: stored,
 // rendered, never interpreted.
 import { applyBps, DomainError, type Currency, fromWire, isUuidShape, money, sub, toWire, type Money, type Posting } from '@zuz/domain';

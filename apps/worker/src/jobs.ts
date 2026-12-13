@@ -17,6 +17,7 @@ import { SocialTokenRevoker } from '@zuz/api/auth/social';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { perDiemHome } from '@zuz/api/wallet/per-diem-home';
 import { HostedLoadRecon } from '@zuz/api/wallet/load-recon';
+import { RefundRecon } from '@zuz/api/wallet/refund-recon';
 import { CROWDED_PROVIDER } from '@zuz/api/webhooks/crowded';
 import { FundingError, type BankPort, type BillingPort, type EsimPort, type FundingPort, type FundingStatementPort, type FederatedIdPPort, type FxPort, type InstitutionBankingPort, type InsurancePort, type KybPort, type Market, type MemberAccountPort, type NotifyPort, NotifyService, type OrgIdPPort, type ProviderRegistry } from '@zuz/ports';
 import { guarded, minorToNumber, stdoutMetrics, type Metrics } from '@zuz/domain';
@@ -67,7 +68,7 @@ export const ESIM_USAGE_CYCLE_MS = 60 * 60_000;
  *  reconciliation (T-0684) reads the funding vendor's statement for yesterday at 05:30, half an hour ahead of REQ-LED-004's 06:00 deadline. The KYB rescreen
  *  and refresh (T-0624) run before the working day, so a payout that morning meets the day's answer. The
  *  deposit reconciliation (T-0618) reads yesterday's bank statement once the bank has closed the day. */
-export const NIGHTLY = { 'balance-proof': '02:30', 'catalogue-sync': '03:00', 'kyb-rescreen': '05:00', 'kyb-refresh': '05:15', 'partner-recon': '05:30', 'deposit-reconcile': '06:30', 'us-banking-recon': '03:00', 'directory-report': '04:00', 'hosted-load-recon': '04:30' } as const;
+export const NIGHTLY = { 'balance-proof': '02:30', 'catalogue-sync': '03:00', 'kyb-rescreen': '05:00', 'kyb-refresh': '05:15', 'partner-recon': '05:30', 'deposit-reconcile': '06:30', 'us-banking-recon': '03:00', 'directory-report': '04:00', 'hosted-load-recon': '04:30', 'refund-recon': '04:45' } as const;
 
 /** What the nightly catalogue sync asks the vendors for: `config/catalogue.json`, so nothing is hard-coded. */
 export const catalogueConfigSchema = z
@@ -274,7 +275,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const depositRecon = new DepositReconcileJob(s.deposits, () => registry.resolve<BankPort>('bank', market), providerOf('bank'));
   // The US accounts' payments and transactions for yesterday against our records (T-0654); resolved when it runs.
   const usRecon = new UsBankingRecon(db, s.flags, s.usCollections, () => registry.resolve<InstitutionBankingPort>('institution-banking', market), market, () => crowdedFundingMarkets(registry), clock);
-  // Each Crowded hosted load in the last 30 days read once and compared with our records (T-1470, REQ-LED-004); only where the funding binding is `crowded`. The port is resolved when it runs.
+  // Each Crowded hosted load changed in the last 120 days (owner decision F3) read once and compared with our records (T-1470, REQ-LED-004); only where the funding binding is `crowded`. The port is resolved when it runs.
   const hostedRecon = new HostedLoadRecon({ db, loads: s.loads, transfers: s.transfers, port: () => registry.resolve<FundingPort>('funding', market), provider: providerOf('funding'), market, clock });
   // The funding vendor's statement for yesterday against our ledger (T-0684, REQ-LED-004). The port and its provider name are
   // resolved when it runs (the provider is the key space of ops.external_ref, as in the load and closure services); a funding
@@ -285,8 +286,13 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     return { listSettled: (input) => port.listSettled!(input) };
   };
   const partnerRecon = async (now: Date): Promise<unknown> => {
-    const provider = providerOf('funding');
     const today = israelClock(now).day;
+    // Stands down, recorded, where `funding` is bound to crowded (T-1483): the hosted-load recon reads every Crowded load there, and
+    // `us-banking-recon` reads the vendor's payments back to the ledger (a Crowded statement listing would re-read the same payments under a
+    // second key space). That vendor-to-ledger side runs only with `institutions.usBankingRecon` (or `institutions.usBanking`) on (T-1453 gate 9, T-1520). The test is the binding, not
+    // the missing method, so a non-Crowded port with no listing still throws below. Read on every run, never at build.
+    if (crowdedFundingMarkets(registry).includes(market)) return { runDate: today, skipped: 'crowded_hosted_recon' };
+    const provider = providerOf('funding');
     const yesterday = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
     const report = await new ReconJob(db, new FundingStatementSource({ provider, port: fundingStatement() }), clock).run(provider, today, yesterday);
     // Counts only: the breaks themselves are the cases (and their amounts), not the log line.
@@ -315,6 +321,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'webhook-replay', scope: 'market', everyMs: WEBHOOK_REPLAY_CYCLE_MS, run: () => s.webhooks.replay({ now: clock() }) },
     { name: 'fx-refresh-rates', scope: 'club', everyMs: REFRESH_CYCLE_MS, run: () => rates.run() },
     { name: 'ach-release-holds', scope: 'market', everyMs: ACH_RELEASE_CYCLE_MS, run: () => achHolds.run() },
+    // Stays on `institutions.usBanking` alone: the recon-only flag `institutions.usBankingRecon` must never start the sweep (T-1520).
     { name: 'us-funding-sweep', scope: 'market', everyMs: US_FUNDING_SWEEP_CYCLE_MS, run: async () => ((await s.flags.isOn(US_BANKING_FLAG)) ? s.usFunding.sweep(market, clock()) : { sent: 0, polled: 0, errors: 0, blocked: 0, errorClasses: [] }) },
     { name: 'p2p-expire-requests', scope: 'club', everyMs: EXPIRE_CYCLE_MS, run: () => requests.run() },
     { name: 'p2p-expire-invites', scope: 'club', everyMs: EXPIRE_INVITES_CYCLE_MS, run: () => inviteExpiry.run() },
@@ -351,6 +358,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     daily({ name: 'deposit-reconcile', scope: 'market', at: NIGHTLY['deposit-reconcile'], run: (now) => depositRecon.run(now) }, marketRuns, clock),
     daily({ name: 'directory-report', scope: 'market', at: NIGHTLY['directory-report'], run: () => drift.report() }, marketRuns, clock),
     daily({ name: 'us-banking-recon', scope: 'market', at: NIGHTLY['us-banking-recon'], run: (now) => usRecon.run(now) }, marketRuns, clock),
+    // Each submitted or 120-day Crowded refund read once and compared (T-1484); the instance is built once so its day guard holds across ticks.
+    daily({ name: 'refund-recon', scope: 'market', at: NIGHTLY['refund-recon'], run: ((r: RefundRecon) => (now: Date) => r.run(now))(new RefundRecon({ db, transfers: s.transfers, port: () => registry.resolve<FundingPort>('funding', market), crowdedMarkets: () => crowdedFundingMarkets(registry), market, clock })) }, marketRuns, clock),
     // The panel's run asks past the in-process day guard (`force`), then records the day as `daily`'s own `runNow` does (T-1470).
     {
       ...daily({ name: 'hosted-load-recon', scope: 'market', at: NIGHTLY['hosted-load-recon'], run: (now) => hostedRecon.run(now) }, marketRuns, clock),

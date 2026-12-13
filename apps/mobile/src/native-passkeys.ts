@@ -13,11 +13,12 @@ export type NativePasskeyModule = Pick<typeof Passkey, 'isSupported' | 'create' 
 
 /**
  * The relying party a build creates and uses passkeys for. It is the same host as `AUTH_RP_IDS` in apps/api/src/config.ts and as the
- * associated domains in app.json / app.config.ts (a test compares them). `preview` and `development` point at the staging API until
- * T-1253 decides otherwise, so they use the staging relying party.
+ * associated domains in app.json / app.config.ts (a test compares them). `preview` is `app.zuzime.com` (T-1253, owner decision
+ * 2026-12-13); `staging` and `development` are `staging.zuzime.com` (development is seeded personas on a local stack).
  */
 export function expectedRpId(appEnv: AppEnv): string {
-  return appEnv === 'prod' ? 'zuzime.com' : 'staging.zuzime.com';
+  if (appEnv === 'prod') return 'zuzime.com';
+  return appEnv === 'preview' ? 'app.zuzime.com' : 'staging.zuzime.com';
 }
 
 const CANCELLED = new Set(['UserCancelled', 'NotAllowed', 'NotAllowedError', 'AbortError']);

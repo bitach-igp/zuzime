@@ -218,7 +218,7 @@ run "dead_worker_pages" {
   }
 
   assert {
-    condition     = length(aws_cloudwatch_metric_alarm.job_stale) == 38 && alltrue([for a in values(aws_cloudwatch_metric_alarm.job_stale) : a.treat_missing_data == "breaching" && a.metric_name == "job.age_s" && a.namespace == "Zuz"])
+    condition     = length(aws_cloudwatch_metric_alarm.job_stale) == 39 && contains(keys(aws_cloudwatch_metric_alarm.workflow_failure), "refund-recon") && alltrue([for a in values(aws_cloudwatch_metric_alarm.job_stale) : a.treat_missing_data == "breaching" && a.metric_name == "job.age_s" && a.namespace == "Zuz"])
     error_message = "job.age_s is emitted only when a run finishes, so every job's alarm must treat missing data as breaching"
   }
 
