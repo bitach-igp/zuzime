@@ -302,7 +302,7 @@ run "the_non_prod_role_trusts_named_workflows_on_main_staging_and_pull_requests"
       "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy-web.yml@refs/heads/main",
       "repo:acme@7/club@9:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
     ])
-    error_message = "the exact subjects are deploy.yml (verify) on main, deploy-web.yml on staging from main and preview.yml on a merged pull request (T-1531), and nothing else (deploy.yml on staging has its own role, T-0076; release.yml has its own role, T-0086)"
+    error_message = "the exact subjects are deploy.yml (verify) on main and deploy-web.yml on staging from main and preview.yml on a merged pull request (T-1531), and nothing else (deploy.yml on staging has its own role, T-0076; release.yml has its own role, T-0086)"
   }
 
   assert {
@@ -492,8 +492,8 @@ run "the_non_prod_role_has_no_path_to_prod" {
   assert {
     condition = toset(one([
       for s in data.aws_iam_policy_document.ci.statement : s.resources if s.sid == "TerraformStateObjects"
-    ])) == toset(["arn:aws:s3:::tfstate/preview/*"])
-    error_message = "the non-prod role reaches the previews' state only: not staging's (T-0076), not prod's"
+    ])) == toset(["arn:aws:s3:::tfstate/preview/pr-*"])
+    error_message = "the non-prod role reaches the per-PR previews' state only: not the standing preview's (T-1482), not staging's (T-0076), not prod's"
   }
 
   assert {
@@ -696,14 +696,14 @@ run "the_non_prod_role_changes_only_staging_dns_and_state_locks" {
   assert {
     condition = toset(one([
       for s in data.aws_iam_policy_document.ci.statement : one([for c in s.condition : c.values if c.variable == "dynamodb:LeadingKeys"]) if s.sid == "TerraformStateLock"
-    ])) == toset(["tfstate/preview/**"])
+    ])) == toset(["tfstate/preview/pr-**"])
     error_message = "the non-prod role locks only the previews' states (the -md5 digest item included), not staging's (T-0076)"
   }
 
   assert {
     condition = toset(one([
       for s in data.aws_iam_policy_document.ci.statement : one([for c in s.condition : c.values if c.variable == "s3:prefix"]) if s.sid == "TerraformStateBucket"
-    ])) == toset(["preview/**", "env:/*"])
+    ])) == toset(["preview/pr-**", "env:/*"])
     error_message = "the non-prod role lists only its own state prefixes"
   }
 }
@@ -1447,11 +1447,11 @@ run "before_the_cutover_the_non_prod_role_keeps_the_staging_deploy" {
   assert {
     condition = toset(one([
       for s in data.aws_iam_policy_document.ci.statement : s.resources if s.sid == "TerraformStateObjects"
-      ])) == toset(["arn:aws:s3:::tfstate/envs/staging.tfstate", "arn:aws:s3:::tfstate/preview/*"]) && toset(one([
+      ])) == toset(["arn:aws:s3:::tfstate/envs/staging.tfstate", "arn:aws:s3:::tfstate/preview/pr-*"]) && toset(one([
       for s in data.aws_iam_policy_document.ci.statement : one([for c in s.condition : c.values if c.variable == "dynamodb:LeadingKeys"]) if s.sid == "TerraformStateLock"
-      ])) == toset(["tfstate/envs/staging.tfstate*", "tfstate/preview/**"]) && toset(one([
+      ])) == toset(["tfstate/envs/staging.tfstate*", "tfstate/preview/pr-**"]) && toset(one([
       for s in data.aws_iam_policy_document.ci.statement : one([for c in s.condition : c.values if c.variable == "s3:prefix"]) if s.sid == "TerraformStateBucket"
-    ])) == toset(["envs/staging.tfstate*", "preview/**", "env:/*"])
+    ])) == toset(["envs/staging.tfstate*", "preview/pr-**", "env:/*"])
     error_message = "before the cut-over the non-prod role keeps staging's state object, lock items and listing"
   }
 
@@ -2237,10 +2237,21 @@ run "shared_names_the_release_role_and_the_non_prod_role_as_the_only_pushers" {
     error_message = "the prod CI role's trusted principal and the handoff role's starter are prod's zuz-prod-pipeline-deploy and -start"
   }
 
+  # T-1482: the standing preview's own role is a second preview pusher, composed like the others; the release role is none.
+  assert {
+    condition = (
+      local.preview_app_role_name == "zuz-github-preview-app" &&
+      local.preview_app_role_arn == "arn:aws:iam::111111111111:role/zuz-github-preview-app" &&
+      toset(local.preview_pusher_role_arns) == toset(["arn:aws:iam::111111111111:role/zuz-github-ci", "arn:aws:iam::111111111111:role/zuz-github-preview-app"]) &&
+      !contains(local.preview_pusher_role_arns, local.release_role_arn)
+    )
+    error_message = "the preview repositories' push Deny excepts exactly zuz-github-ci and zuz-github-preview-app (club-shared's), and no release role"
+  }
+
   # The admin Deny's pattern covers every zuz-* role in club-shared, and each pusher falls under it.
   assert {
     condition = local.denied_admin_principal_pattern == "arn:aws:iam::111111111111:role/zuz-*" && alltrue([
-      for a in [local.release_role_arn, local.ci_role_arn] : startswith(a, trimsuffix(local.denied_admin_principal_pattern, "*"))
+      for a in [local.release_role_arn, local.ci_role_arn, local.preview_app_role_arn] : startswith(a, trimsuffix(local.denied_admin_principal_pattern, "*"))
     ])
     error_message = "denied_admin_principal_pattern is club-shared's role/zuz-*, and both pushers match it"
   }
@@ -2470,7 +2481,8 @@ run "staging_container_environment_holds_no_sensitive_value" {
     error_message = "the preview db tool's container definition holds no sensitive value"
   }
 
-  # T-0076: staging's zuz-deploy trusts exactly the non-prod role, the prod role (the gate reads the record) and the staging-deploy role.
+  # T-0076: staging's zuz-deploy trusts exactly the non-prod role, the prod role (the gate reads the record) and the staging-deploy role;
+  # T-1482 adds the standing preview's role (preview-app.yml on main), and no release, plan or handoff role.
   assert {
     condition = toset(flatten([
       for st in data.aws_iam_policy_document.deploy_trust.statement : [for p in st.principals : tolist(p.identifiers)]
@@ -2478,8 +2490,9 @@ run "staging_container_environment_holds_no_sensitive_value" {
       "arn:aws:iam::111111111111:role/zuz-github-ci",
       "arn:aws:iam::111111111111:role/zuz-github-ci-prod",
       "arn:aws:iam::111111111111:role/zuz-github-staging-deploy",
+      "arn:aws:iam::111111111111:role/zuz-github-preview-app",
     ])
-    error_message = "staging's zuz-deploy trusts zuz-github-ci, zuz-github-ci-prod and zuz-github-staging-deploy, and nothing else (T-0076)"
+    error_message = "staging's zuz-deploy trusts zuz-github-ci, zuz-github-ci-prod, zuz-github-staging-deploy and zuz-github-preview-app, and nothing else (T-0076, T-1482)"
   }
 }
 
@@ -2541,17 +2554,17 @@ run "no_github_role_reaches_prod_or_the_pipeline" {
   # Every role that trusts the GitHub provider; the prod role is not one of them.
   assert {
     condition = alltrue([
-      for d in [data.aws_iam_policy_document.trust, data.aws_iam_policy_document.trust_plan, data.aws_iam_policy_document.trust_staging_deploy, data.aws_iam_policy_document.trust_release, data.aws_iam_policy_document.trust_handoff] :
+      for d in [data.aws_iam_policy_document.trust, data.aws_iam_policy_document.trust_plan, data.aws_iam_policy_document.trust_staging_deploy, data.aws_iam_policy_document.trust_release, data.aws_iam_policy_document.trust_handoff, data.aws_iam_policy_document.trust_preview_app] :
       anytrue([for st in d.statement : anytrue([for p in st.principals : p.type == "Federated"])])
     ]) && !anytrue([for st in data.aws_iam_policy_document.trust_prod.statement : anytrue([for p in st.principals : p.type == "Federated"])])
-    error_message = "the five GitHub roles trust the provider, and the prod role does not"
+    error_message = "the six GitHub roles trust the provider, and the prod role does not"
   }
 
   assert {
     condition = !anytrue(flatten([
       for st in concat(
         data.aws_iam_policy_document.ci.statement, data.aws_iam_policy_document.plan.statement, data.aws_iam_policy_document.staging_deploy.statement,
-        data.aws_iam_policy_document.release.statement, data.aws_iam_policy_document.handoff.statement,
+        data.aws_iam_policy_document.release.statement, data.aws_iam_policy_document.handoff.statement, data.aws_iam_policy_document.preview_app.statement,
         ) : concat(
         [for a in try(tolist(st.actions), []) : startswith(lower(a), "codepipeline:") || a == "*"],
         [for r in try(tolist(st.resources), []) : (
@@ -2832,6 +2845,481 @@ run "without_a_replica_the_non_prod_role_has_no_replica_statement" {
   }
 }
 
+# ---- the standing preview's role (T-1482) -----------------------------------------------------------------------------
+# preview-app.yml on main runs as its own role, zuz-github-preview-app: it pushes the zuz-preview/<app> images, reads and writes the one
+# state object preview/app.tfstate, assumes staging's zuz-deploy and writes one Route 53 name. The per-PR role loses preview/app.tfstate.
+
+run "the_preview_app_role_trusts_exactly_preview_app_yml_on_main" {
+  command = apply
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  assert {
+    condition = length(data.aws_iam_policy_document.trust_preview_app.statement) == 1 && alltrue([
+      for st in data.aws_iam_policy_document.trust_preview_app.statement :
+      (st.effect == null || st.effect == "Allow") && toset(st.actions) == toset(["sts:AssumeRoleWithWebIdentity"]) &&
+      length(tolist(st.principals)) == 1 && alltrue([
+        for p in st.principals : p.type == "Federated" && toset(p.identifiers) == toset(["arn:aws:iam::111111111111:oidc-provider/token.actions.githubusercontent.com"])
+      ])
+    ])
+    error_message = "one Allow of sts:AssumeRoleWithWebIdentity to the GitHub provider alone"
+  }
+
+  assert {
+    condition = toset(flatten([
+      for st in data.aws_iam_policy_document.trust_preview_app.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]
+      ])) == toset([
+      "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview-app.yml@refs/heads/main",
+    ])
+    error_message = "the preview-app role trusts exactly one subject: preview-app.yml on main"
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for st in data.aws_iam_policy_document.trust_preview_app.statement : [
+        for c in st.condition : c.test == "StringEquals" && alltrue([for v in c.values : !can(regex("[*?]|pull_request|environment:", v))])
+      ]
+    ]))
+    error_message = "every condition is StringEquals: no StringLike, no wildcard, no pull_request and no environment: subject"
+  }
+
+  assert {
+    condition = toset(flatten([
+      for st in data.aws_iam_policy_document.trust_preview_app.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:aud" && c.test == "StringEquals"]
+    ])) == toset(["sts.amazonaws.com"])
+    error_message = "the STS audience is checked"
+  }
+
+  assert {
+    condition = (
+      aws_iam_role.preview_app.name == "zuz-github-preview-app" &&
+      aws_iam_role.preview_app.assume_role_policy == data.aws_iam_policy_document.trust_preview_app.json &&
+      aws_iam_role_policy.preview_app.policy == data.aws_iam_policy_document.preview_app.json &&
+      aws_iam_role_policy.preview_app.role == aws_iam_role.preview_app.id
+    )
+    error_message = "the preview-app role carries its own trust and permissions"
+  }
+}
+
+run "the_preview_app_role_refuses_every_other_job_and_no_other_role_trusts_it" {
+  command = apply
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  # preview-app.yml from a pull request or another branch (also claiming main's workflow ref), on an environment, another workflow on
+  # main, and the other roles' own workflows.
+  assert {
+    condition = alltrue([
+      for p in [
+        "repo:acme@7/club@9:pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/preview-app.yml@refs/pull/7/merge",
+        "repo:acme@7/club@9:ref:refs/heads/evil:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/preview-app.yml@refs/heads/evil",
+        "repo:acme@7/club@9:ref:refs/heads/evil:ref:refs/heads/evil:job_workflow_ref:acme/club/.github/workflows/preview-app.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview-app.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:prod:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview-app.yml@refs/heads/main",
+        "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
+        "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+        "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+        "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+        "repo:other@8/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:other/club/.github/workflows/preview-app.yml@refs/heads/main",
+        "repo:acme@7/club@9:ref:refs/heads/main",
+        ] : !anytrue(flatten([
+          for st in data.aws_iam_policy_document.trust_preview_app.statement : [
+            for c in st.condition : contains(c.values, p) if c.variable == "token.actions.githubusercontent.com:sub"
+          ]
+      ]))
+    ])
+    error_message = "the preview-app role trusts a job other than preview-app.yml on main"
+  }
+
+  # No other role trusts preview-app.yml on main (anchored-regex StringLike evaluation), and the prod role admits no GitHub subject.
+  assert {
+    condition = !anytrue(flatten([
+      for st in concat(
+        data.aws_iam_policy_document.trust.statement, data.aws_iam_policy_document.trust_plan.statement, data.aws_iam_policy_document.trust_staging_deploy.statement,
+        data.aws_iam_policy_document.trust_release.statement, data.aws_iam_policy_document.trust_handoff.statement,
+        ) : [
+        for c in st.condition : [
+          for v in c.values : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview-app.yml@refs/heads/main"))
+        ] if c.variable == "token.actions.githubusercontent.com:sub"
+      ]
+    ]))
+    error_message = "another role trusts preview-app.yml on main: only the preview-app role may"
+  }
+
+  # And the preview-app role trusts no other role's subject.
+  assert {
+    condition = !anytrue(flatten([
+      for st in data.aws_iam_policy_document.trust_preview_app.statement : [
+        for c in st.condition : [
+          for v in c.values : contains([
+            "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/release.yml@refs/heads/main",
+            "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+            "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
+          ], v)
+        ] if c.variable == "token.actions.githubusercontent.com:sub"
+      ]
+    ]))
+    error_message = "the preview-app role trusts another role's subject"
+  }
+}
+
+run "the_preview_app_role_reaches_its_own_state_and_one_dns_name_only" {
+  command = apply
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  # Everything it may do, listed (the card's review note: ecr:GetAuthorizationToken, the image check and push, the state bucket's
+  # ListBucket / GetBucketVersioning scoped to preview/app.tfstate, mirroring the PR role's state statement).
+  assert {
+    condition = toset(flatten([for s in data.aws_iam_policy_document.preview_app.statement : s.actions])) == toset([
+      "ecr:PutImage", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload",
+      "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:GetDownloadUrlForLayer", "ecr:ListImages",
+      "ecr:GetAuthorizationToken",
+      "sts:AssumeRole", "sts:TagSession",
+      "s3:ListBucket", "s3:GetBucketVersioning", "s3:GetObject", "s3:PutObject",
+      "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:DescribeTable",
+      "kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey",
+      "route53:ChangeResourceRecordSets", "route53:GetHostedZone", "route53:ListResourceRecordSets", "route53:GetChange",
+    ])
+    error_message = "the preview-app role pushes and checks preview images, logs in, assumes staging's deploy role, keeps its own state and lock, uses the state key and writes one Route 53 name, nothing else"
+  }
+
+  assert {
+    condition = (
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.resources if s.sid == "TerraformStateObjects"])) == toset(["arn:aws:s3:::tfstate/preview/app.tfstate"]) &&
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.actions if s.sid == "TerraformStateObjects"])) == toset(["s3:GetObject", "s3:PutObject"]) &&
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : one([for c in s.condition : c.values if c.variable == "dynamodb:LeadingKeys"]) if s.sid == "TerraformStateLock"])) == toset(["tfstate/preview/app.tfstate*"]) &&
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : one([for c in s.condition : c.values if c.variable == "s3:prefix"]) if s.sid == "TerraformStateBucket"])) == toset(["preview/app.tfstate*", "env:/*"]) &&
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.actions if s.sid == "TerraformStateBucket"])) == toset(["s3:ListBucket", "s3:GetBucketVersioning"])
+    )
+    error_message = "the state grant is exactly preview/app.tfstate: the object (get and put, never delete), its lock items and the bucket listing"
+  }
+
+  # No per-PR preview state, no staging, no prod state.
+  assert {
+    condition = alltrue([
+      for s in data.aws_iam_policy_document.preview_app.statement : alltrue([
+        for r in concat(tolist(s.resources), flatten([for c in s.condition : tolist(c.values)])) : !can(regex("preview/pr-|envs/|prod|333333333333", r))
+      ])
+    ])
+    error_message = "no per-PR preview state, no staging or prod state and nothing of prod's account in the preview-app role's policy"
+  }
+
+  assert {
+    condition = (
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.actions if s.sid == "Route53Records"])) == toset(["route53:ChangeResourceRecordSets"]) &&
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.resources if s.sid == "Route53Records"])) == toset(["arn:aws:route53:::hostedzone/Z000000000000"]) &&
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : one([for c in s.condition : c.values if c.variable == "route53:ChangeResourceRecordSetsNormalizedRecordNames"]) if s.sid == "Route53Records"])) == toset(["preview.staging.example.com"]) &&
+      alltrue([for s in data.aws_iam_policy_document.preview_app.statement : one(s.condition).test == "ForAllValues:StringLike" if s.sid == "Route53Records"])
+    )
+    error_message = "the record write is on the staging zone with exactly the name preview.<staging domain>: no wildcard, no staging subdomain, no apex"
+  }
+
+  assert {
+    condition = (
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.actions if s.sid == "Route53ReadZone"])) == toset(["route53:GetHostedZone", "route53:ListResourceRecordSets"]) &&
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.resources if s.sid == "Route53ReadZone"])) == toset(["arn:aws:route53:::hostedzone/Z000000000000"]) &&
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.actions if s.sid == "Route53Read"])) == toset(["route53:GetChange"]) &&
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.resources if s.sid == "Route53Read"])) == toset(["arn:aws:route53:::change/*"])
+    )
+    error_message = "the three Route 53 read actions: GetHostedZone and ListResourceRecordSets on the zone, GetChange on changes"
+  }
+
+  assert {
+    condition = (
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.resources if s.sid == "TerraformStateKey"])) == toset(["arn:aws:kms:us-east-1:111111111111:key/00000000-0000-0000-0000-000000000001"]) &&
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.actions if s.sid == "TerraformStateKey"])) == toset(["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey"])
+    )
+    error_message = "the KMS grant is the state key only: encrypt, decrypt and generate a data key"
+  }
+
+  assert {
+    condition = (
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.resources if s.sid == "AssumeDeployRoles"])) == toset(["arn:aws:iam::222222222222:role/zuz-deploy"]) &&
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.resources if s.sid == "EcrPreviewPush"])) == toset(var.preview_repository_arns) &&
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.resources if s.sid == "EcrLogin"])) == toset(["*"])
+    )
+    error_message = "it assumes staging's zuz-deploy alone and pushes only to the preview repositories"
+  }
+
+  assert {
+    condition = !anytrue(flatten([
+      for s in data.aws_iam_policy_document.preview_app.statement : [for r in s.resources : strcontains(r, "repository/zuz/") || strcontains(r, "zuz-deploy-record") || strcontains(r, "zuz/release")]
+    ]))
+    error_message = "no release repository, no release record and no zuz-deploy-record in the preview-app role's policy"
+  }
+}
+
+run "the_non_prod_role_cannot_reach_the_standing_preview_state" {
+  command = apply
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  assert {
+    condition     = var.state_object_keys == tolist(["preview/pr-*"])
+    error_message = "the per-PR role's keys are exactly preview/pr-*"
+  }
+
+  # IAM StringLike evaluated as an anchored regex over every resource, lock key and listing prefix the per-PR role holds: none matches
+  # the standing state, its lock item or its digest item; the per-PR state keeps matching.
+  assert {
+    condition = !anytrue(flatten([
+      for s in data.aws_iam_policy_document.ci.statement : [
+        for v in concat(
+          [for r in s.resources : replace(r, "arn:aws:s3:::", "") if startswith(r, "arn:aws:s3:::")],
+          flatten([for c in s.condition : tolist(c.values) if c.variable == "dynamodb:LeadingKeys" || c.variable == "s3:prefix"]),
+          ) : [
+          for t in ["tfstate/preview/app.tfstate", "tfstate/preview/app.tfstate-md5", "preview/app.tfstate"] :
+          can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", t))
+        ]
+      ] if contains(["TerraformStateObjects", "TerraformStateLock", "TerraformStateBucket"], s.sid)
+    ]))
+    error_message = "a statement of the per-PR role matches preview/app.tfstate, its lock item or its digest"
+  }
+
+  assert {
+    condition = anytrue([
+      for s in data.aws_iam_policy_document.ci.statement : anytrue([
+        for r in s.resources : can(regex("^${replace(replace(replace(r, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "arn:aws:s3:::tfstate/preview/pr-123.tfstate"))
+      ]) if s.sid == "TerraformStateObjects"
+    ])
+    error_message = "the per-PR role keeps preview/pr-<n>.tfstate"
+  }
+
+  # The standing role never reaches a per-PR object.
+  assert {
+    condition = !anytrue([
+      for s in data.aws_iam_policy_document.preview_app.statement : anytrue([
+        for r in s.resources : can(regex("^${replace(replace(replace(r, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "arn:aws:s3:::tfstate/preview/pr-123.tfstate"))
+      ]) if s.sid == "TerraformStateObjects"
+    ])
+    error_message = "the preview-app role reaches a per-PR state object"
+  }
+}
+
+run "the_non_prod_role_cannot_be_given_the_standing_preview_state" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    state_object_keys = ["preview/*"]
+  }
+
+  expect_failures = [var.state_object_keys]
+}
+
+run "the_non_prod_role_cannot_be_given_a_prefix_of_the_standing_preview_state" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    state_object_keys = ["preview/pr-*", "preview/a*"]
+  }
+
+  expect_failures = [var.state_object_keys]
+}
+
+run "the_non_prod_role_cannot_be_given_the_standing_preview_state_exactly" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    state_object_keys = ["preview/pr-*", "preview/app.tfstate"]
+  }
+
+  expect_failures = [var.state_object_keys]
+}
+
+run "the_non_prod_role_cannot_be_given_preview_app_yml" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    ci_workflow_subjects = [
+      { workflow = "deploy.yml", context = "ref:refs/heads/main" },
+      { workflow = "preview-app.yml", context = "ref:refs/heads/main" },
+    ]
+  }
+
+  expect_failures = [var.ci_workflow_subjects]
+}
+
+run "the_preview_app_role_cannot_be_given_a_pull_request" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    preview_app_subjects = [{ workflow = "preview-app.yml", context = "pull_request" }]
+  }
+
+  expect_failures = [var.preview_app_subjects]
+}
+
+run "the_preview_app_role_cannot_be_given_an_environment" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    preview_app_subjects = [{ workflow = "preview-app.yml", context = "environment:staging" }]
+  }
+
+  expect_failures = [var.preview_app_subjects]
+}
+
+run "the_preview_app_role_cannot_be_given_another_workflow" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    preview_app_subjects = [{ workflow = "preview.yml", context = "ref:refs/heads/main" }]
+  }
+
+  expect_failures = [var.preview_app_subjects]
+}
+
+run "the_preview_app_role_cannot_be_given_release_yml" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    preview_app_subjects = [
+      { workflow = "preview-app.yml", context = "ref:refs/heads/main" },
+      { workflow = "release.yml", context = "ref:refs/heads/main" },
+    ]
+  }
+
+  expect_failures = [var.preview_app_subjects]
+}
+
+run "the_preview_app_role_cannot_be_given_a_wildcard_or_a_path" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    preview_app_subjects = [{ workflow = "../preview-app.yml", context = "ref:refs/heads/main" }]
+  }
+
+  expect_failures = [var.preview_app_subjects]
+}
+
+run "the_preview_app_role_needs_a_subject" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    preview_app_subjects = []
+  }
+
+  expect_failures = [var.preview_app_subjects]
+}
+
+run "the_preview_app_role_cannot_take_another_role_s_name" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    preview_app_role_name = "zuz-github-ci"
+  }
+
+  expect_failures = [aws_iam_role.preview_app]
+}
+
+run "the_preview_app_role_cannot_take_the_release_role_s_name" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    preview_app_role_name = "zuz-github-release"
+  }
+
+  expect_failures = [aws_iam_role.preview_app]
+}
+
+run "the_preview_app_role_must_be_named_zuz" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    preview_app_role_name = "github-preview-app"
+  }
+
+  expect_failures = [aws_iam_role.preview_app]
+}
+
+run "the_prod_trust_is_unchanged_by_the_preview_app_role" {
+  command = apply
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  assert {
+    condition = length(data.aws_iam_policy_document.trust_prod.statement) == 1 && alltrue([
+      for st in data.aws_iam_policy_document.trust_prod.statement :
+      st.effect == "Allow" && toset(st.actions) == toset(["sts:AssumeRole"]) && length(tolist(st.principals)) == 1 && alltrue([
+        for p in st.principals : p.type == "AWS" && toset(p.identifiers) == toset(["arn:aws:iam::333333333333:role/zuz-prod-pipeline-deploy"])
+      ])
+    ])
+    error_message = "the prod role still trusts the prod pipeline's deploy build role alone"
+  }
+
+  assert {
+    condition = toset(flatten([for s in data.aws_iam_policy_document.ci_prod.statement : s.actions])) == toset([
+      "ssm:GetParameter", "sts:AssumeRole", "sts:TagSession", "s3:ListBucket", "s3:GetBucketVersioning", "s3:GetObject", "s3:PutObject", "s3:DeleteObject",
+      "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:DescribeTable", "kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey", "kms:DescribeKey",
+      "route53:ChangeResourceRecordSets", "route53:ListResourceRecordSets", "route53:GetHostedZone", "route53:GetChange", "route53:ListHostedZones", "route53:ListHostedZonesByName",
+    ]) && toset(one([for s in data.aws_iam_policy_document.ci_prod.statement : s.resources if s.sid == "TerraformStateObjects"])) == toset(["arn:aws:s3:::tfstate/envs/prod.tfstate"])
+    error_message = "the prod role's permissions are unchanged"
+  }
+}
+
 # ---- immutable claims (T-1531) ---------------------------------------------------------------------------------------
 # GitHub forces immutable subject claims on this repository: the `repo` claim carries the owner and repository ids
 # (`<owner>@<id>/<repo>@<id>`), while job_workflow_ref keeps the plain `<owner>/<repo>/...` path. The module takes the exact claim
@@ -2969,6 +3457,48 @@ run "github_repository_subject_must_name_the_same_repository_name" {
   expect_failures = [var.github_repository_subject]
 }
 
+run "github_repository_subject_refuses_a_second_owner_id" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    github_repository_subject = "acme@7@8/club@9"
+  }
+
+  expect_failures = [var.github_repository_subject]
+}
+
+run "github_repository_subject_refuses_a_leading_space" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    github_repository_subject = " acme@7/club@9"
+  }
+
+  expect_failures = [var.github_repository_subject]
+}
+
+run "github_repository_subject_refuses_a_trailing_newline" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    github_repository_subject = "acme@7/club@9\n"
+  }
+
+  expect_failures = [var.github_repository_subject]
+}
+
 # O2: every subject of every GitHub role carries the ids in `repo`, and every job_workflow_ref path stays plain.
 run "the_subjects_use_the_immutable_repo_claim" {
   command = apply
@@ -2985,6 +3515,7 @@ run "the_subjects_use_the_immutable_repo_claim" {
         data.aws_iam_policy_document.trust_handoff.statement,
         data.aws_iam_policy_document.trust_staging_deploy.statement,
         data.aws_iam_policy_document.trust_plan.statement,
+        data.aws_iam_policy_document.trust_preview_app.statement,
         ) : [
         for c in st.condition : [
           for v in c.values : startswith(v, "repo:acme@7/club@9:") && strcontains(v, ":job_workflow_ref:acme/club/.github/workflows/") && !strcontains(v, "job_workflow_ref:acme@")
@@ -2994,7 +3525,7 @@ run "the_subjects_use_the_immutable_repo_claim" {
     error_message = "every rendered subject names repo:acme@7/club@9 and a plain job_workflow_ref path (acme/club/.github/workflows/), never job_workflow_ref:acme@"
   }
 
-  # Five roles, and none of them is empty (so the alltrue above is not vacuous).
+  # Six roles, and none of them is empty (so the alltrue above is not vacuous).
   assert {
     condition = alltrue([
       for d in [
@@ -3003,9 +3534,10 @@ run "the_subjects_use_the_immutable_repo_claim" {
         data.aws_iam_policy_document.trust_handoff.statement,
         data.aws_iam_policy_document.trust_staging_deploy.statement,
         data.aws_iam_policy_document.trust_plan.statement,
+        data.aws_iam_policy_document.trust_preview_app.statement,
       ] : length(flatten([for st in d : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]])) > 0
     ])
-    error_message = "each of the five GitHub roles has a subject condition"
+    error_message = "each of the six GitHub roles has a subject condition"
   }
 
   assert {
@@ -3015,13 +3547,15 @@ run "the_subjects_use_the_immutable_repo_claim" {
       "repo:acme@7/club@9:environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
       ]) && toset(flatten([for st in data.aws_iam_policy_document.trust_plan.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]])) == toset([
       "repo:acme@7/club@9:pull_request:ref:refs/pull/*/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/*/merge",
+      ]) && toset(flatten([for st in data.aws_iam_policy_document.trust_preview_app.statement : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]])) == toset([
+      "repo:acme@7/club@9:ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview-app.yml@refs/heads/main",
     ])
-    error_message = "the handoff, staging-deploy and plan roles trust exactly their one immutable-shape subject"
+    error_message = "the handoff, staging-deploy, plan and preview-app roles trust exactly their one immutable-shape subject"
   }
 }
 
 # O3: the pre-card plain-name shape, a wrong repository id, a wrong owner id and another repository name match no pattern or exact
-# value of any of the five GitHub roles (IAM's StringLike evaluated as an anchored regex, as above); the right shape does.
+# value of any of the six GitHub roles (IAM's StringLike evaluated as an anchored regex, as above); the right shape does.
 run "the_plain_name_and_wrong_ids_are_refused" {
   command = apply
 
@@ -3040,6 +3574,7 @@ run "the_plain_name_and_wrong_ids_are_refused" {
           "environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
           "pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/7/merge",
           "pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
+          "ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview-app.yml@refs/heads/main",
           ] : !anytrue(flatten([
             for st in concat(
               data.aws_iam_policy_document.trust.statement,
@@ -3047,6 +3582,7 @@ run "the_plain_name_and_wrong_ids_are_refused" {
               data.aws_iam_policy_document.trust_handoff.statement,
               data.aws_iam_policy_document.trust_staging_deploy.statement,
               data.aws_iam_policy_document.trust_plan.statement,
+              data.aws_iam_policy_document.trust_preview_app.statement,
               ) : [
               for c in st.condition : [
                 for v in c.values : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "${prefix}${suffix}"))
@@ -3055,7 +3591,7 @@ run "the_plain_name_and_wrong_ids_are_refused" {
         ]))
       ]
     ]))
-    error_message = "a plain-name subject, a wrong repository id, a wrong owner id or another repository name is trusted by one of the five GitHub roles"
+    error_message = "a plain-name subject, a wrong repository id, a wrong owner id or another repository name is trusted by one of the six GitHub roles"
   }
 
   # Positive control (the check above is not vacuous): each of those jobs in the right shape IS trusted by some role.
@@ -3069,6 +3605,7 @@ run "the_plain_name_and_wrong_ids_are_refused" {
         "environment:staging:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/deploy.yml@refs/heads/main",
         "pull_request:ref:refs/pull/7/merge:job_workflow_ref:acme/club/.github/workflows/terraform-plan.yml@refs/pull/7/merge",
         "pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main",
+        "ref:refs/heads/main:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview-app.yml@refs/heads/main",
         ] : anytrue(flatten([
           for st in concat(
             data.aws_iam_policy_document.trust.statement,
@@ -3076,6 +3613,7 @@ run "the_plain_name_and_wrong_ids_are_refused" {
             data.aws_iam_policy_document.trust_handoff.statement,
             data.aws_iam_policy_document.trust_staging_deploy.statement,
             data.aws_iam_policy_document.trust_plan.statement,
+            data.aws_iam_policy_document.trust_preview_app.statement,
             ) : [
             for c in st.condition : [
               for v in c.values : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "repo:acme@7/club@9:${suffix}"))
@@ -3083,7 +3621,7 @@ run "the_plain_name_and_wrong_ids_are_refused" {
           ]
       ]))
     ])
-    error_message = "each right-shape subject is trusted by one of the five GitHub roles"
+    error_message = "each right-shape subject is trusted by one of the six GitHub roles"
   }
 }
 
@@ -3147,6 +3685,7 @@ run "a_merged_pull_request_closes_its_preview" {
             data.aws_iam_policy_document.trust_handoff.statement,
             data.aws_iam_policy_document.trust_staging_deploy.statement,
             data.aws_iam_policy_document.trust_plan.statement,
+            data.aws_iam_policy_document.trust_preview_app.statement,
             ) : [
             for c in st.condition : [
               for v in c.values : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", p))
@@ -3165,6 +3704,7 @@ run "a_merged_pull_request_closes_its_preview" {
         data.aws_iam_policy_document.trust_handoff.statement,
         data.aws_iam_policy_document.trust_staging_deploy.statement,
         data.aws_iam_policy_document.trust_plan.statement,
+        data.aws_iam_policy_document.trust_preview_app.statement,
         ) : [
         for c in st.condition : [
           for v in c.values : can(regex("^${replace(replace(replace(v, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}$", "repo:acme@7/club@9:pull_request:ref:refs/heads/main:job_workflow_ref:acme/club/.github/workflows/preview.yml@refs/heads/main"))
@@ -3215,6 +3755,7 @@ run "no_non_prod_subject_matches_prod_in_the_new_shape" {
           data.aws_iam_policy_document.trust_handoff.statement,
           data.aws_iam_policy_document.trust_staging_deploy.statement,
           data.aws_iam_policy_document.trust_plan.statement,
+          data.aws_iam_policy_document.trust_preview_app.statement,
         ) : [for c in st.condition : c.values if c.variable == "token.actions.githubusercontent.com:sub"]
         ]) : [
         for p in flatten([

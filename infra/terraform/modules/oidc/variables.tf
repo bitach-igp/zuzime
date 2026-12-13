@@ -76,6 +76,41 @@ variable "ci_workflow_subjects" {
     condition     = !anytrue([for s in var.ci_workflow_subjects : can(regex("^release\\.ya?ml$", s.workflow))])
     error_message = "ci_workflow_subjects must not list release.yml, in any context: the release runs as zuz-github-release, the only role that may push a release image (T-0086)."
   }
+
+  validation {
+    condition     = !anytrue([for s in var.ci_workflow_subjects : can(regex("^preview-app\\.ya?ml$", s.workflow))])
+    error_message = "ci_workflow_subjects must not list preview-app.yml, in any context: the standing preview deploys as zuz-github-preview-app, which has its own state object (T-1482)."
+  }
+}
+
+variable "preview_app_role_name" {
+  description = "The standing preview's role (T-1482): assumable only by preview-app.yml on main (subjects in preview_app_subjects, fixed shape in the module). Must differ from every other CI role and start with zuz- (envs/shared's repository Deny names zuz-*)."
+  type        = string
+  default     = "zuz-github-preview-app"
+}
+
+variable "preview_app_subjects" {
+  description = <<-EOT
+    Who may assume the standing preview's role (T-1482): each entry names preview-app.yml and the context it runs in, `ref:refs/heads/main`
+    (a job without an environment, on main). The module renders each in the customised subject shape, which is INFERRED for push and
+    workflow_dispatch jobs: docs/setup/release.md verifies it against real tokens of both before any apply. Never a pull request, never an environment, never another workflow:
+    the subject is not added to ci_workflow_subjects.
+  EOT
+  type = list(object({
+    workflow = string
+    context  = string
+  }))
+  default = [
+    { workflow = "preview-app.yml", context = "ref:refs/heads/main" },
+  ]
+
+  validation {
+    condition = length(var.preview_app_subjects) > 0 && alltrue([
+      for s in var.preview_app_subjects :
+      s.workflow == "preview-app.yml" && s.context == "ref:refs/heads/main"
+    ])
+    error_message = "preview_app_subjects: at least one entry, each exactly preview-app.yml (one file name, no path, no wildcard) in the context ref:refs/heads/main: a pull request, an environment or another workflow never gets the standing preview's role (T-1482)."
+  }
 }
 
 variable "thumbprints" {
@@ -161,9 +196,9 @@ variable "staging_domain" {
 }
 
 variable "state_object_keys" {
-  description = "Terraform state object keys the non-prod role may read and write (the per-PR previews). Never prod's, never staging's."
+  description = "Terraform state object keys the non-prod role may read and write (the per-PR previews: preview/pr-<n>.tfstate). Never prod's, never staging's, never the standing preview's preview/app.tfstate (T-1482)."
   type        = list(string)
-  default     = ["preview/*"]
+  default     = ["preview/pr-*"]
 
   validation {
     condition     = !anytrue([for k in var.state_object_keys : can(regex("(?i)prod", k))])
@@ -181,6 +216,18 @@ variable "state_object_keys" {
       ]
     ]))
     error_message = "state_object_keys must not reach envs/staging.tfstate: only the staging deploy (zuz-github-staging-deploy) writes the state the staging apply runs from (T-0076)."
+  }
+
+  # T-1482: the standing preview's state belongs to zuz-github-preview-app alone; same `<key>*` test as above, so preview/*, preview/a*
+  # and preview/app.tfstate are refused as well as preview/app.tfstate*.
+  validation {
+    condition = !anytrue(flatten([
+      for k in var.state_object_keys : [
+        for t in ["preview/app.tfstate", "preview/app.tfstate-md5"] :
+        can(regex("^${replace(replace(replace(k, "/([.+^$()\\[\\]{}|\\\\])/", "\\$1"), "*", ".*"), "?", ".")}.*$", t))
+      ]
+    ]))
+    error_message = "state_object_keys must not reach preview/app.tfstate: only the standing preview's role (zuz-github-preview-app) writes the state the standing preview runs from (T-1482)."
   }
 }
 

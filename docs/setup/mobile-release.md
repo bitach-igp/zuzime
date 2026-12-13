@@ -73,7 +73,7 @@ and `staging` and `preview` take an https host under `zuzime.com`.
 | Profile | For | Distribution | `EXPO_PUBLIC_APP_ENV` | API | Update channel |
 |---|---|---|---|---|---|
 | `development` | Dev client for the team (T-0059 passkeys need one) | internal | `development` | staging | `development` |
-| `preview` | Internal testers, ad hoc iOS and APK | internal | `preview` | staging | `preview` |
+| `preview` | Internal testers, ad hoc iOS and APK | internal | `preview` | the standing preview API, `https://preview.staging.zuzime.com` (T-1482) | `preview` |
 | `review` | **The build App Review and Play review get (D4, section 8)** | store | `staging` | staging | `review` |
 | `production` | The release to the closed cohort and after | store | `prod` | `api.zuzime.com` | `production` |
 
@@ -84,6 +84,13 @@ is the host infra creates for staging's Israel market (`api-<market>.<env domain
 they differ, change `eas.json` and `STAGING_API_URL` (`src/config.ts`); a test compares them. The app refuses any URL with a user,
 a port (except on this machine), a query, a fragment or a path other than `/v1`, refuses any `zuzime.com` host outside a `prod` build
 unless it is under `staging.zuzime.com`, and in `staging` and `preview` builds requires a host under `staging.zuzime.com`.
+
+**The `preview` profile's API (T-1482).** `preview` builds use passkeys on the relying party `app.zuzime.com` (owner decision 2026-12-13), which
+staging's API refuses, so the profile points at the standing preview API of `infra/preview` (`standing = true`), a host under staging:
+`https://preview.staging.zuzime.com`. It is deployed by `.github/workflows/preview-app.yml` on every push to `main` (and by hand) as its own
+role, `zuz-github-preview-app`, with simulators for every vendor and a database that is never dropped (`infra/preview/README.md`). `development`
+and `review` keep the staging API. Before a `preview` build works, an operator applies `envs/shared` and `envs/staging` and runs the workflow
+once (`specs/tasks/T-1482.md`, out-of-repo steps); until `https://preview.staging.zuzime.com/healthz` answers, a `preview` build cannot sign in.
 
 **A `production` build is BLOCKED** until the owner has applied `envs/prod` with T-1174: `api.zuzime.com` is an A record to the public ALB,
 whose IL API rule also matches it (phase 1 launches IL only; a later market router is a separate decision). The record appears on that apply

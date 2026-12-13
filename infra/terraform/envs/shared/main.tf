@@ -67,6 +67,10 @@ locals {
   release_role_name = "zuz-github-release"
   ci_role_arn       = "arn:${data.aws_partition.current.partition}:iam::${var.shared_account_id}:role/${local.ci_role_name}"
   release_role_arn  = "arn:${data.aws_partition.current.partition}:iam::${var.shared_account_id}:role/${local.release_role_name}"
+  # T-1482: the standing preview's role (preview-app.yml on main), composed the same way: a second preview pusher, the release role none.
+  preview_app_role_name    = "zuz-github-preview-app"
+  preview_app_role_arn     = "arn:${data.aws_partition.current.partition}:iam::${var.shared_account_id}:role/${local.preview_app_role_name}"
+  preview_pusher_role_arns = [local.ci_role_arn, local.preview_app_role_arn]
   # Every CI role (zuz-github-ci, -ci-prod, -plan, -staging-deploy, -release) and any later zuz-* role in club-shared: denied the
   # repository-admin actions (policy, lifecycle, mutability, deletion). The identity that applies this root must NEVER be named zuz-*
   # (module.ecr fails the plan if it is): it would lock itself out of the repositories (docs/setup/release.md).
@@ -612,7 +616,7 @@ module "ecr" {
   preview_pull_principal_patterns     = local.preview_pull_principal_patterns
 
   release_pusher_role_arns       = [local.release_role_arn]
-  preview_pusher_role_arns       = [local.ci_role_arn]
+  preview_pusher_role_arns       = local.preview_pusher_role_arns
   denied_admin_principal_pattern = local.denied_admin_principal_pattern
 }
 
@@ -794,12 +798,15 @@ module "oidc" {
   github_repository_subject = var.github_repository_subject
   role_name                 = local.ci_role_name
   assumable_role_arns       = [local.deploy_role_arns["staging"]]
-  prod_deploy_role_arn      = local.deploy_role_arns["prod"]
-  staging_domain            = "staging.${var.root_domain}"
-  hosted_zone_arns          = [aws_route53_zone.root.arn]
-  state_bucket_arn          = data.aws_s3_bucket.state.arn
-  state_lock_table_arn      = data.aws_dynamodb_table.lock.arn
-  state_kms_key_arn         = data.aws_kms_alias.state.target_key_arn
+  # T-1482: preview-app.yml on main runs as its own role (the standing preview API): the second preview pusher, its own state object
+  # preview/app.tfstate (the non-prod role's keys are preview/pr-*), staging's zuz-deploy and the one name preview.<staging domain>.
+  preview_app_role_name = local.preview_app_role_name
+  prod_deploy_role_arn  = local.deploy_role_arns["prod"]
+  staging_domain        = "staging.${var.root_domain}"
+  hosted_zone_arns      = [aws_route53_zone.root.arn]
+  state_bucket_arn      = data.aws_s3_bucket.state.arn
+  state_lock_table_arn  = data.aws_dynamodb_table.lock.arn
+  state_kms_key_arn     = data.aws_kms_alias.state.target_key_arn
 
   # T-0094: the read-only plan role (pull_request only) assumes staging's zuz-plan and reads staging's state.
   plan_assumable_role_arn = local.staging_plan_role_arn

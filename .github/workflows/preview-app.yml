@@ -1,0 +1,154 @@
+# The standing preview API (T-1482, part 2 of 2 after T-1481): one always-on API and worker at https://preview.staging.zuzime.com that the
+# `preview` EAS profile points at (passkeys on the rpId app.zuzime.com, a preview build only). On every push to main, and by hand, build the api
+# and worker images, tag them standing-<sha>, and apply infra/preview with -var standing=true. This workflow never destroys: the instance and its
+# database (preview_app) are kept, and a redeploy is the only way a bad run is undone.
+# Credentials come from GitHub OIDC through aws-actions/configure-aws-credentials; there are no static keys anywhere. The job runs as its OWN
+# role, zuz-github-preview-app (infra/terraform/modules/oidc), not the non-prod CI role every pull-request preview job holds: that role trusts
+# exactly this file on refs/heads/main, pushes to the zuz-preview/<app> repositories, reads and writes exactly preview/app.tfstate (the per-PR
+# role's keys are preview/pr-*, so no pull-request job can read or rewrite this state), assumes staging's zuz-deploy and changes exactly one
+# Route 53 name, preview.<staging domain>. The role's ARN is composed from the shared account id (a repository variable), so no new variable.
+# The preview repositories are IMMUTABLE and the tag is standing-<sha>: a rerun of the same commit finds its images there and skips those pushes.
+# The preview lifecycle policy keeps the newest 5 standing- images, so the running image stays pullable through a quiet fortnight.
+name: preview-app
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  id-token: write
+
+# One deploy at a time, and nothing in flight is ever cancelled: a cancelled apply could leave the state lock held and the instance half-built.
+# GitHub keeps one pending run, so a burst of merges collapses to the running deploy plus the latest.
+concurrency:
+  group: preview-app
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  AWS_WORKLOAD_REGION: ${{ vars.AWS_WORKLOAD_REGION }}
+  TF_VAR_region: ${{ vars.AWS_WORKLOAD_REGION }}
+  TERRAFORM_VERSION: "1.9.8"
+  IMAGE_TAG: standing-${{ github.sha }}
+  PREVIEW_APP_ROLE_ARN: arn:aws:iam::${{ vars.AWS_SHARED_ACCOUNT_ID }}:role/zuz-github-preview-app
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "0"
+
+jobs:
+  deploy:
+    name: build · apply · health
+    # Only from main (the role's trust is pinned to it as well), and only once the shared account id is set: without it there is nothing to deploy to.
+    if: github.ref == 'refs/heads/main' && vars.AWS_SHARED_ACCOUNT_ID != '' && vars.AWS_STAGING_ACCOUNT_ID != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The two regions are repository variables. AWS_REGION is club-shared's (ECR, the state backend); AWS_WORKLOAD_REGION is staging's, where the
+      # instance runs (passed to Terraform as TF_VAR_region). Without them nothing is deployed.
+      - name: Check the region variables
+        run: |
+          set -euo pipefail
+          for name in AWS_REGION AWS_WORKLOAD_REGION; do
+            value="${!name:-}"
+            if [ -z "$value" ]; then
+              echo "::error::Set the repository variable ${name}; see docs/setup/release.md."
+              exit 1
+            fi
+            if ! [[ "$value" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]]; then
+              echo "::error::${name} is not an AWS region name."
+              exit 1
+            fi
+          done
+
+      - name: Assume the standing preview role (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.PREVIEW_APP_ROLE_ARN }}
+          role-session-name: preview-app-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR (club-shared)
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registries: ${{ vars.AWS_SHARED_ACCOUNT_ID }}
+
+      # Only "not found" means build; any other error (permissions, a missing repository) fails the run.
+      - name: Which standing images are already in ECR?
+        id: existing
+        env:
+          REGISTRY_ID: ${{ vars.AWS_SHARED_ACCOUNT_ID }}
+        run: |
+          for app in api worker; do
+            if out="$(aws ecr describe-images --registry-id "$REGISTRY_ID" --repository-name "zuz-preview/${app}" --image-ids "imageTag=${IMAGE_TAG}" --region "$AWS_REGION" 2>&1)"; then
+              echo "${app}=true" >> "$GITHUB_OUTPUT"
+              echo "zuz-preview/${app}:${IMAGE_TAG} is already in ECR (a rerun of this commit); skipping its push."
+            elif grep -q ImageNotFoundException <<<"$out"; then
+              echo "${app}=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "$out"
+              exit 1
+            fi
+          done
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push api image
+        if: steps.existing.outputs.api == 'false'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/zuz-preview/api:${{ env.IMAGE_TAG }}
+          cache-from: type=gha,scope=standing-api
+          cache-to: type=gha,scope=standing-api,mode=max
+          provenance: false
+
+      - name: Build and push worker image
+        if: steps.existing.outputs.worker == 'false'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/worker/Dockerfile
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/zuz-preview/worker:${{ env.IMAGE_TAG }}
+          cache-from: type=gha,scope=standing-worker
+          cache-to: type=gha,scope=standing-worker,mode=max
+          provenance: false
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform init (the standing state)
+        working-directory: infra/preview
+        run: terraform init -backend-config=backend.hcl -backend-config="key=preview/app.tfstate"
+
+      # apply only: there is no destroy anywhere in this workflow.
+      - name: Terraform apply
+        working-directory: infra/preview
+        run: |
+          # why 30m: a full apply can run past 10 minutes, and a deploy that queues behind another must wait, not fail
+          terraform apply -auto-approve -lock-timeout=30m \
+            -var "standing=true" \
+            -var "image_tag=${IMAGE_TAG}" \
+            -var "staging_account_id=${{ vars.AWS_STAGING_ACCOUNT_ID }}" \
+            -var "shared_account_id=${{ vars.AWS_SHARED_ACCOUNT_ID }}"
+
+      - name: Read preview URL
+        id: url
+        working-directory: infra/preview
+        run: echo "url=$(terraform output -raw preview_url)" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the api to answer
+        run: |
+          url="${{ steps.url.outputs.url }}/healthz"
+          for i in $(seq 1 60); do
+            if curl -fsS --max-time 10 "$url" >/dev/null; then echo "healthy after ${i} tries"; exit 0; fi
+            sleep 15
+          done
+          echo "the standing preview never became healthy at $url" >&2
+          exit 1

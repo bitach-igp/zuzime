@@ -317,10 +317,10 @@ test('T-0079: no workflow references the prod CI role, declares the environment 
   assert.match(preview, /role-to-assume: \$\{\{ vars\.AWS_CI_ROLE_ARN \}\}/);
 });
 
-test('T-0070, T-0076: prod\'s deploy role trusts the prod CI role alone; staging trusts the non-prod, prod and staging-deploy roles', () => {
+test('T-0070, T-0076: prod\'s deploy role trusts the prod CI role alone; staging trusts the non-prod, prod, staging-deploy and standing-preview roles', () => {
   const trust = (hcl) => /data "aws_iam_policy_document" "deploy_trust" \{[\s\S]*?identifiers = (\[[^\]]*\])/.exec(hcl)?.[1];
   assert.equal(trust(tf('envs/prod/main.tf')), '[local.ci_prod_role_arn]');
-  assert.equal(trust(tf('envs/staging/main.tf')), '[local.ci_role_arn, local.ci_prod_role_arn, local.staging_deploy_ci_role_arn]');
+  assert.equal(trust(tf('envs/staging/main.tf')), '[local.ci_role_arn, local.ci_prod_role_arn, local.staging_deploy_ci_role_arn, local.preview_app_ci_role_arn]');
   assert.doesNotMatch(tf('envs/prod/main.tf'), /ci_role_arn\b/);
   assert.match(tf('envs/prod/main.tf'), /ci_prod_role_arn = "arn:aws:iam::\$\{var\.shared_account_id\}:role\/zuz-github-ci-prod"/);
   const shared = tf('envs/shared/main.tf');

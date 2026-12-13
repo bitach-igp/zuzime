@@ -613,6 +613,7 @@ The `repo` claim carries the ids; `job_workflow_ref` keeps the plain `<owner>/<r
 | `zuz-github-staging-deploy` (T-0076) | `deploy.yml` on `environment: staging`, run from `main` | the same with `deploy.yml` | exact, and the role's only subject |
 | `zuz-github-ci` | `preview.yml` on a pull request that carries the `preview` label (opened, synchronize, reopened, closed, labeled, unlabeled; T-1384) | `pull_request:ref:refs/pull/*/merge:job_workflow_ref:<owner>/<repo>/.github/workflows/preview.yml@refs/pull/*/merge` | `StringLike`, the PR number the only wildcard (an opened pull request and one closed unmerged) |
 | `zuz-github-ci` (T-1531) | `preview.yml` on a pull request that was **merged**, then closed (or labelled): its `ref` is the BASE branch | `pull_request:ref:refs/heads/main:job_workflow_ref:<owner>/<repo>/.github/workflows/preview.yml@refs/heads/main` | exact (`StringEquals`), `preview.yml` only; used by the teardown, and `preview.yml` never deploys a merged pull request |
+| `zuz-github-preview-app` (T-1482) | `preview-app.yml`, push or `workflow_dispatch` on `main`, no environment | the same shape as the release row with `preview-app.yml` | exact, one value per `preview_app_subjects` entry |
 | `zuz-github-plan` | `terraform-plan.yml` on a pull request | the same pattern with `terraform-plan.yml` | `StringLike`, as above |
 | `zuz-github-ci-prod` | none | **no GitHub subject in any shape**: before T-0078's cut-over an `Allow` for the account root alone, overridden by a `Deny` of every principal; after it one `Allow` for the prod pipeline's deploy build role alone | none |
 | `zuz-github-prod-handoff` (T-0078) | `release.yml`, push on `main`, no environment | the same subject as `zuz-github-release` (a different role) | exact, and the role's only subject |
@@ -777,9 +778,10 @@ window with no workflow running, back to back; the throwaway workflow of step 3 
    preview teardown.
 5a. **T-1531's apply (owner, after merge; the card applies nothing).** Add the tfvars line above, then from CloudShell with the club-shared admin
    session, in `infra/terraform/envs/shared` with the same var-files as every run there (`~/shared.tfvars`, `~/shared-mail.tfvars.json`):
-   `terraform plan -target=module.oidc -out=oidc.tfplan`. Review it first: `-target` also plans module.oidc's dependencies, so every change
+   `terraform plan -target=module.oidc -var-file=$HOME/shared.tfvars -var-file=$HOME/shared-mail.tfvars.json -out=oidc.tfplan`. Put the new
+   `github_repository_subject` line in `~/shared.tfvars` (the file that already holds `github_repository`). Review it first: `-target` also plans module.oidc's dependencies, so every change
    must be inside `module.oidc`. Expect only in-place edits to the trust policies of `zuz-github-ci`, `zuz-github-release`,
-   `zuz-github-prod-handoff`, `zuz-github-staging-deploy` and `zuz-github-plan` (the subjects now carry the ids; `zuz-github-ci` gains the one
+   `zuz-github-prod-handoff`, `zuz-github-staging-deploy`, `zuz-github-plan` and `zuz-github-preview-app` (a creation instead, with its policies, if T-1482 is not applied yet; the subjects now carry the ids; `zuz-github-ci` gains the one
    merged-PR subject), and no change to `zuz-github-ci-prod`, to any permission policy or to any other resource. Abort on any change outside
    `module.oidc` or on `ci_prod`; otherwise `terraform apply oidc.tfplan` (the saved plan, never a fresh one). A full `envs/shared` plan can
    follow later. Then re-run the failed release build (`release.yml` from `main`). Until the apply every OIDC job (release, deploy verify,
