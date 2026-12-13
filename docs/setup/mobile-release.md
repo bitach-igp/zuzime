@@ -235,7 +235,7 @@ What the reviewer sees:
   one-time-code leg stays simulated (one fixed code for every phone number, `SIM_OTP_CODE` in `packages/ports/src/auth.simulator.ts`)
   and the passkey leg is the real WebAuthn adapter, bound to the relying party `staging.zuzime.com` (T-1214: the staging API and
   worker get `PROVIDER_AUTH_PASSKEY`, `AUTH_RP_ID` and `AUTH_ORIGINS` from `infra/terraform/envs/staging`; the `review` build adds
-  `webcredentials:staging.zuzime.com` to its associated domains through `apps/mobile/app.config.ts`, and no other profile does). The
+  `webcredentials:staging.zuzime.com` to its associated domains through `apps/mobile/app.config.ts`, and no other profile claims staging; the `preview` build adds only `webcredentials:app.zuzime.com`, its own relying party, T-1253). The
   flow a reviewer follows, on any phone: choose Create account, enter any phone number, enter the staging code from the review
   notes, then accept the system "Create a passkey" sheet. Later launches use "Sign in with passkey". "Can't use passkey?" runs
   one-time-code recovery with the same code. Production is untouched: it still refuses to boot on a simulated `auth` port.

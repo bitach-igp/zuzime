@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { APP_ENVS } from '@zuz/domain';
-import { STAGING_WEBCREDENTIALS } from '../app.config.ts';
+import { PREVIEW_WEBCREDENTIALS, STAGING_WEBCREDENTIALS } from '../app.config.ts';
 import { expectedRpId, nativeAuthenticator, type NativePasskeyModule } from './native-passkeys.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -13,6 +13,7 @@ const read = (rel: string) => readFileSync(path.resolve(here, rel), 'utf8');
 
 const STAGING = 'staging.zuzime.com';
 const PROD = 'zuzime.com';
+const PREVIEW = 'app.zuzime.com';
 
 const creation = {
   challenge: 'Y2hhbGxlbmdl',
@@ -64,12 +65,12 @@ function fakeModule(opts: { supported?: boolean; create?: unknown; get?: unknown
 const libError = (error: string, message = 'native detail') => ({ error, message });
 
 describe('the relying party is the build\'s own (T-1252, TST-AUTH-001)', () => {
-  it('prod is zuzime.com; staging, preview and development (until T-1253) are staging.zuzime.com', () => {
+  it('prod is zuzime.com, preview is app.zuzime.com, staging and development are staging.zuzime.com (T-1253)', () => {
     expect(expectedRpId('prod')).toBe(PROD);
+    expect(expectedRpId('preview')).toBe(PREVIEW);
     expect(expectedRpId('staging')).toBe(STAGING);
-    expect(expectedRpId('preview')).toBe(STAGING);
     expect(expectedRpId('development')).toBe(STAGING);
-    for (const env of APP_ENVS) expect([PROD, STAGING]).toContain(expectedRpId(env));
+    for (const env of APP_ENVS) expect([PROD, PREVIEW, STAGING]).toContain(expectedRpId(env));
   });
 
   it('matches AUTH_RP_IDS in apps/api/src/config.ts and the staging associated domain in app.config.ts', () => {
@@ -78,7 +79,40 @@ describe('the relying party is the build\'s own (T-1252, TST-AUTH-001)', () => {
     expect(expectedRpId('staging')).toBe(api![1]);
     expect(expectedRpId('prod')).toBe(api![2]);
     expect(STAGING_WEBCREDENTIALS).toBe(`webcredentials:${expectedRpId('staging')}`);
+    expect(PREVIEW_WEBCREDENTIALS).toBe(`webcredentials:${expectedRpId('preview')}`);
+    expect(expectedRpId('preview')).not.toBe(api![1]);
+    expect(expectedRpId('preview')).not.toBe(api![2]);
     expect(JSON.parse(read('../app.json')).expo.ios.associatedDomains).toContain(`webcredentials:${expectedRpId('prod')}`);
+  });
+});
+
+describe('a preview build refuses every near-miss relying party (T-1253, TST-AUTH-002)', () => {
+  const nearMisses = [STAGING, PROD, 'App.zuzime.com', 'x.app.zuzime.com', 'app.zuzime.com.', '', undefined];
+
+  it('create answers NoPasskey before the module is called, for each near miss', async () => {
+    const { module, calls } = fakeModule();
+    const auth = nativeAuthenticator(module, expectedRpId('preview'));
+    for (const id of nearMisses) {
+      await expect(auth.create({ ...creation, rp: id === undefined ? { name: 'Zuz' } : { id, name: 'Zuz' } }), JSON.stringify(id)).rejects.toMatchObject({ code: 'NO_PASSKEY' });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('get answers NoPasskey before the module is called, for each near miss', async () => {
+    const { module, calls } = fakeModule();
+    const auth = nativeAuthenticator(module, expectedRpId('preview'));
+    for (const id of nearMisses) {
+      await expect(auth.get({ ...request, rpId: id }), JSON.stringify(id)).rejects.toMatchObject({ code: 'NO_PASSKEY' });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('exactly app.zuzime.com reaches the module, for create and get', async () => {
+    const { module, calls } = fakeModule();
+    const auth = nativeAuthenticator(module, expectedRpId('preview'));
+    await expect(auth.create({ ...creation, rp: { id: PREVIEW, name: 'Zuz' } })).resolves.toBeDefined();
+    await expect(auth.get({ ...request, rpId: PREVIEW })).resolves.toBeDefined();
+    expect(calls.filter((c) => c.method !== 'isSupported').map((c) => c.method)).toEqual(['create', 'get']);
   });
 });
 

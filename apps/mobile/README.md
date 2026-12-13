@@ -78,9 +78,9 @@ On iOS and Android the token pair and the install id live in the platform secure
 `src/native-passkeys.ts` is the phone's `Authenticator` over `react-native-passkey` (pinned exactly, 3.6.2): iOS AuthenticationServices,
 Android Credential Manager. It imports only types from the library; `native-bindings.native.ts` wraps the module (`passkey` in `NativeBindings`).
 
-- The relying party is the build's own: `expectedRpId(appEnv)` is `zuzime.com` for `prod` and `staging.zuzime.com` for every other build
-  (`staging`, and `preview` and `development` until T-1253 decides). A test reads `AUTH_RP_IDS` in `apps/api/src/config.ts` and
-  `STAGING_WEBCREDENTIALS` in `app.config.ts` and fails if they drift.
+- The relying party is the build's own: `expectedRpId(appEnv)` is `zuzime.com` for `prod`, `app.zuzime.com` for `preview` (T-1253) and
+  `staging.zuzime.com` for `staging` and `development`. A test reads `AUTH_RP_IDS` in `apps/api/src/config.ts` and
+  `STAGING_WEBCREDENTIALS` / `PREVIEW_WEBCREDENTIALS` in `app.config.ts` and fails if they drift.
 - Options whose `rp.id` (create) or `rpId` (get) is another host, or missing, are `NoPasskey` before the system sheet or the module is touched.
   Otherwise the server's options go to the module unchanged.
 - The answer leaves as `PublicKeyCredential.toJSON()` (base64url, `type: 'public-key'`, `clientExtensionResults` an object).
