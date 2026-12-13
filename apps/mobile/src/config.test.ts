@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConfigError } from '@zuz/domain';
-import appConfig, { STAGING_WEBCREDENTIALS } from '../app.config.ts';
+import appConfig, { PREVIEW_WEBCREDENTIALS, STAGING_WEBCREDENTIALS } from '../app.config.ts';
 import { APP_LINK_PATHS, LINK_HOST } from './deep-links.ts';
 import { parseMobileConfig, PROD_API_URL, STAGING_API_URL } from './config.ts';
 
@@ -300,7 +300,7 @@ describe('app.json and the web site agree (T-0058, owner decision 2026-12-03)', 
   });
 });
 
-describe('app.config.ts adds the staging passkey domain to a staging build only (T-1214)', () => {
+describe('app.config.ts adds a passkey domain to a staging or preview build only (T-1214, T-1253)', () => {
   const base = json<{ expo: Record<string, unknown> & { ios?: { associatedDomains?: string[] } } }>('../app.json').expo;
   const evaluated = (appEnv: string | undefined) => {
     vi.stubEnv('EXPO_PUBLIC_APP_ENV', appEnv);
@@ -312,15 +312,23 @@ describe('app.config.ts adds the staging passkey domain to a staging build only 
     expect(evaluated('staging').ios?.associatedDomains).toEqual(['webcredentials:zuzime.com', 'applinks:zuzime.com', 'webcredentials:staging.zuzime.com']);
   });
 
-  it('for prod, preview and development it is exactly the two launch-domain entries: the production binary never claims the staging rpId', () => {
-    for (const appEnv of ['prod', 'preview', 'development']) {
+  it('for EXPO_PUBLIC_APP_ENV=preview the associated domains are exactly the two launch-domain entries and webcredentials:app.zuzime.com, and no applinks for app.zuzime.com (T-1253)', () => {
+    expect(PREVIEW_WEBCREDENTIALS).toBe('webcredentials:app.zuzime.com');
+    expect(evaluated('preview').ios?.associatedDomains).toEqual(['webcredentials:zuzime.com', 'applinks:zuzime.com', 'webcredentials:app.zuzime.com']);
+    expect(evaluated('preview').ios?.associatedDomains).not.toContain('applinks:app.zuzime.com');
+    expect(evaluated('preview').ios?.associatedDomains).not.toContain(STAGING_WEBCREDENTIALS);
+    expect(evaluated('staging').ios?.associatedDomains).not.toContain(PREVIEW_WEBCREDENTIALS);
+  });
+
+  it('for prod and development it is exactly the two launch-domain entries: the production binary never claims the staging or preview rpId', () => {
+    for (const appEnv of ['prod', 'development']) {
       expect(evaluated(appEnv).ios?.associatedDomains, appEnv).toEqual(['webcredentials:zuzime.com', 'applinks:zuzime.com']);
     }
-    for (const appEnv of ['', 'Staging', 'staging ', 'test']) expect(evaluated(appEnv).ios?.associatedDomains, JSON.stringify(appEnv)).toEqual(['webcredentials:zuzime.com', 'applinks:zuzime.com']);
+    for (const appEnv of ['', 'Staging', 'staging ', 'test', 'Preview', 'preview ', 'PREVIEW']) expect(evaluated(appEnv).ios?.associatedDomains, JSON.stringify(appEnv)).toEqual(['webcredentials:zuzime.com', 'applinks:zuzime.com']);
   });
 
   it('changes nothing else: the rest of app.json passes through, and app.json itself is not edited', () => {
-    for (const appEnv of ['staging', 'prod']) {
+    for (const appEnv of ['staging', 'preview', 'prod']) {
       const { ios, ...rest } = evaluated(appEnv);
       const { ios: baseIos, ...baseRest } = base;
       expect(rest, appEnv).toEqual(baseRest);
@@ -329,7 +337,7 @@ describe('app.config.ts adds the staging passkey domain to a staging build only 
     expect(base.ios?.associatedDomains).toEqual(['webcredentials:zuzime.com', 'applinks:zuzime.com']);
   });
 
-  it('a build with no EXPO_PUBLIC_APP_ENV at all is treated as not staging', () => {
+  it('a build with no EXPO_PUBLIC_APP_ENV at all is treated as neither staging nor preview', () => {
     expect(evaluated(undefined).ios?.associatedDomains).toEqual(['webcredentials:zuzime.com', 'applinks:zuzime.com']);
   });
 
@@ -338,6 +346,12 @@ describe('app.config.ts adds the staging passkey domain to a staging build only 
     expect(STAGING_WEBCREDENTIALS).toBe(`webcredentials:${rpId}`);
     const eas = json<Eas>('../eas.json');
     expect(Object.entries(eas.build).filter(([, p]) => p.env?.EXPO_PUBLIC_APP_ENV === 'staging').map(([name]) => name)).toEqual(['review']);
+  });
+
+  it('PREVIEW_WEBCREDENTIALS is the app.zuzime.com host, and only the preview profile in eas.json sets EXPO_PUBLIC_APP_ENV=preview (T-1253)', () => {
+    expect(PREVIEW_WEBCREDENTIALS).toBe('webcredentials:app.zuzime.com');
+    const eas = json<Eas>('../eas.json');
+    expect(Object.entries(eas.build).filter(([, p]) => p.env?.EXPO_PUBLIC_APP_ENV === 'preview').map(([name]) => name)).toEqual(['preview']);
   });
 });
 
