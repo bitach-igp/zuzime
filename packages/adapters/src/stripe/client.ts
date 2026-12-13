@@ -1,5 +1,5 @@
 // Minimal Stripe REST transport: form-encoded requests, Bearer auth, Idempotency-Key, no retries
-// (retries belong to the Temporal workflow). Vendor failures become StripeApiError /
+// (retries belong to the workflow body calling the port). Vendor failures become StripeApiError /
 // StripeTransportError; the adapters map those to their port's typed errors. The secret key is held
 // in a closure and never appears in errors or logs.
 

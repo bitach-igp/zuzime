@@ -10,7 +10,6 @@ const env = (target: string) => {
     // The provider label is not under test, and prod refuses simulators: both environments' secrets load as a staging process.
     APP_ENV: 'staging',
     DATABASE_URL: `postgres://club_app:${v['db-app-password']}@db.internal:5432/club`,
-    TEMPORAL_ADDRESS: 'temporal.internal:7233',
     PROVIDER_MODE_DEFAULT: 'sim',
     JWT_SIGNING_KEY: v['jwt-signing-key']!,
     JWT_SIGNING_KID: kids(target).jwt,

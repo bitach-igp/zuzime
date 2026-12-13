@@ -80,7 +80,6 @@ export const log = (event: string, fields: Record<string, string | number | bool
 async function devEnv(env: Record<string, string | undefined>, apiPort: number): Promise<Record<string, string | undefined>> {
   const out: Record<string, string | undefined> = {
     PROVIDER_MODE_DEFAULT: 'sim',
-    TEMPORAL_ADDRESS: 'localhost:7233',
     MARKET: 'US',
     TOKEN_ISSUER: `http://localhost:${apiPort}`,
     JWT_SIGNING_KID: 'demo-1',

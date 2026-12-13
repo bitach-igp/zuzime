@@ -1,6 +1,6 @@
 // PayoutWorkflow host (T-0510, REQ-PO-001/002, SEQ-09): one run per Idempotency-Key, which is the workflow
 // id, the transfer's key, the journal's key and the vendor pull's key. The deterministic body is
-// `runPayout` (apps/api/src/payouts/service.ts); this side hosts it for Temporal (ADR-002) and adds the
+// `runPayout` (apps/api/src/payouts/service.ts); this side runs it under the scheduler (ADR-002) and adds the
 // sweep that resumes payouts whose 24 h cooling-off ended or whose second approval landed, so a payout
 // never waits on a lost timer. Settlement and failure arrive by webhook and are applied by the API.
 import { runPayout, type PayoutInput, type PayoutRun, type PayoutService } from '@zuz/api/payouts/service';

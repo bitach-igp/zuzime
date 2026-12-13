@@ -121,7 +121,6 @@ async function person(name: string, phone: string, roles: string[], inst: string
 const env = {
   APP_ENV: 'preview',
   DATABASE_URL: 'postgres://club_app@db.internal:5432/club',
-  TEMPORAL_ADDRESS: 'temporal.internal:7233',
   PROVIDER_MODE_DEFAULT: 'sim',
   JWT_SIGNING_KEY: '{"kty":"EC","crv":"P-256","x":"x","y":"y","d":"d"}',
   JWT_SIGNING_KID: 'k-e2e',

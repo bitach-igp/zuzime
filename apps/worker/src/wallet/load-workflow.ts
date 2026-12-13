@@ -1,7 +1,7 @@
 // LoadWorkflow host (T-0501, REQ-WAL-002, SEQ-02): one run per Idempotency-Key, which is the workflow
 // id, the transfer's key and the key of the vendor pull, so however often it runs there is one pull
 // and one settlement journal. The deterministic body is `runLoad` (apps/api/src/wallet/loads.ts); this
-// side hosts it for Temporal (ADR-002) and adds what only the worker does: the sweep that asks the
+// side runs it under the scheduler (ADR-002) and adds what only the worker does: the sweep that asks the
 // vendor about loads whose webhook never came, so a member's money is never stuck on a lost event.
 import { applyClosedRefund, markRefundRead, openUnconfirmedRefundCase, pendingClosedRefunds } from '@zuz/api/wallet/load-closed';
 import { refOf } from '@zuz/api/ops/external-ref';
