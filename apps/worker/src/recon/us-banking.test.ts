@@ -241,10 +241,15 @@ describe('U1: hosted-load payments and payment_without_page (T-1472, TST-LED-004
     await run([none], []);
     expect(await withoutPage()).toContain(none.paymentRef);
     // Controls, with no market bound: a fee-item page payment still takes its row path, an intent linked to nothing still breaks.
-    const fee = sim().pay(await intentOf(5)).payment;
+    // A fresh fee page: the simulator answers a repeat pay with the first payment, so an old page would test nothing.
+    const freshItem = uuidv7(RUN);
+    await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at, created_at, batch_id) values ($1, $2, $3, 'Tuition', 25000, 'USD', 'due', '2026-12-01', $4, $5)`, [freshItem, INST, uuidv7(RUN), RUN, BATCH]);
+    await app.services.usCollections.collect(INST, BATCH, { funders: [{ feeItemId: freshItem, name: 'Funder U2', email: 'u2@example.org', mobile: '+14155550288' }] }, ACTOR, RUN);
+    const fee = sim().pay((await db.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'fee_item_us_intent' and entity_id = $1`, [freshItem])).rows[0]!.external_id).payment;
     const unlinked = payment('chy:coly:inty');
     await run([fee, unlinked], []);
     expect((await cases()).find((c) => c.ref === fee.paymentRef)?.reason).toBe('payment_row_created');
+    expect(await withoutPage()).not.toContain(fee.paymentRef);
     expect(await withoutPage()).toContain(unlinked.paymentRef);
     // A link not under crowded is not the hosted recon's, even when it is under the institution's own provider name.
     await nameBank('sim');
