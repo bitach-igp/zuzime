@@ -654,7 +654,7 @@ describe('CrowdedFunding hosted loads (T-0700, TST-WAL-002, TST-WAL-003)', () =>
       }
     });
 
-    it('P3: a payment page that is not https on a read is unreadable; the create path is unchanged (T-1471)', async () => {
+    it('P3: a payment page that is not https on a read is unreadable (T-1471)', async () => {
       const armed = { on: false };
       const h = harness({ wrap: tamper((b) => void (b.data!['paymentUrl'] = 'http://pay.example/x'), armed) });
       const l = await start(h);
