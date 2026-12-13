@@ -97,7 +97,8 @@ locals {
     PROVIDER_INSURANCE     = var.provider_insurance
     PROVIDER_ORG_IDP       = var.provider_org_idp
     PROVIDER_FEDERATED_IDP = var.provider_federated_idp
-    # Stripe backs funding and billing together; each notification channel is chosen on its own (T-0041).
+    # Funding is chosen on its own (sim, stripe or crowded, T-1480); each notification channel too (T-0041). Choosing crowded also binds
+    # the member-account and banking ports, in funding_plain_env (api and worker only).
     PROVIDER_FUNDING      = var.provider_funding
     PROVIDER_NOTIFY_SMS   = var.provider_notify_sms
     PROVIDER_NOTIFY_EMAIL = var.provider_notify_email
@@ -164,6 +165,17 @@ locals {
       STRIPE_WEBHOOK_SECRET = module.secrets.arns["stripe-webhook-secret"]
       STRIPE_PLAN_PRODUCTS  = module.secrets.arns["stripe-plan-products"]
     })
+    # T-1480: the five secrets of Crowded funding. They satisfy three sets of the config at once: the funding set (base url, token, funding
+    # HMAC key), the member-account set (base url, token, member HMAC key) and the institution-banking set (base url, token, webhook secrets),
+    # which PROVIDER_INSTITUTION_BANKING=crowded needs for webhooks to verify. The two HMAC keys are generated, 32+ characters and distinct from
+    # each other and from both PII keys; the webhook secrets hold `new,old` during a rotation. Mapped only when provider_funding = "crowded".
+    crowded = tomap({
+      CROWDED_BASE_URL         = module.secrets.arns["crowded-base-url"]
+      CROWDED_API_TOKEN        = module.secrets.arns["crowded-api-token"]
+      CROWDED_WEBHOOK_SECRETS  = module.secrets.arns["crowded-webhook-secrets"]
+      CROWDED_MEMBER_HMAC_KEY  = module.secrets.arns["crowded-member-hmac-key"]
+      CROWDED_FUNDING_HMAC_KEY = module.secrets.arns["crowded-funding-hmac-key"]
+    })
     twilio = tomap({
       TWILIO_ACCOUNT_SID = module.secrets.arns["twilio-account-sid"]
       TWILIO_AUTH_TOKEN  = module.secrets.arns["twilio-auth-token"]
@@ -206,12 +218,27 @@ locals {
       }),
     ) : k => v if v != null
   }
+  # T-1480: the hosted-load plain values of Crowded funding, passed only when provider_funding = "crowded" and only to the api and the
+  # worker (jit runs funding on sim, where the config refuses the funding-only keys). Choosing crowded binds member-account and
+  # institution-banking to Crowded too (the config refuses funding without them). The hold days have no default: a null is dropped and
+  # terraform_data.crowded_funding_required refuses the plan. CROWDED_PAGE_TTL_MINUTES is 1440 (owner decision F2). Not passed:
+  # CROWDED_BINDING (defaults to sandbox) and CROWDED_NONPROFIT_CHAPTER_ID (hosted loads pay into the institution chapter).
+  funding_plain_env = {
+    for k, v in(var.provider_funding == "crowded" ? tomap({
+      PROVIDER_MEMBER_ACCOUNT      = "crowded"
+      PROVIDER_INSTITUTION_BANKING = "crowded"
+      CROWDED_ACH_HOLD_DAYS        = var.crowded_ach_hold_days == null ? null : tostring(var.crowded_ach_hold_days)
+      CROWDED_PAGE_TTL_MINUTES     = "1440"
+      CROWDED_REDIRECT_HOSTS       = join(",", [local.hosts.app, local.hosts.apex])
+    }) : tomap({})) : k => v if v != null
+  }
   provider_secrets = merge(
     var.provider_esim == "airalo" ? local.adapter_secrets["airalo"] : tomap({}),
     var.provider_insurance == "cover-genius" ? local.adapter_secrets["cover-genius"] : tomap({}),
     var.provider_org_idp == "workos" ? local.adapter_secrets["workos"] : tomap({}),
     var.provider_federated_idp == "oidc" ? local.adapter_secrets["oidc"] : tomap({}),
     var.provider_funding == "stripe" ? local.adapter_secrets["stripe"] : tomap({}),
+    var.provider_funding == "crowded" ? local.adapter_secrets["crowded"] : tomap({}),
     var.provider_notify_sms == "twilio" ? local.adapter_secrets["twilio"] : tomap({}),
     var.provider_notify_email == "postmark" ? local.adapter_secrets["postmark"] : tomap({}),
     var.provider_notify_push == "expo" ? local.adapter_secrets["expo"] : tomap({}),
@@ -453,6 +480,11 @@ module "secrets" {
     "stripe-api-key",
     "stripe-webhook-secret",
     "stripe-plan-products",
+    "crowded-base-url",
+    "crowded-api-token",
+    "crowded-webhook-secrets",
+    "crowded-member-hmac-key",
+    "crowded-funding-hmac-key",
     "twilio-account-sid",
     "twilio-auth-token",
     "twilio-from-sms",
@@ -551,6 +583,22 @@ resource "terraform_data" "ses_region_required" {
     precondition {
       condition     = var.delivery_events == null || (var.ses_enabled && var.provider_notify_email == "ses" && var.ses_configuration_set == local.name)
       error_message = "delivery_events needs ses_enabled, provider_notify_email = ses and ses_configuration_set = the environment's own name (the configuration set module.ses creates and puts the event destination on): the api refuses SES_EVENTS_TOPIC_ARN without its provider and configuration set."
+    }
+  }
+}
+
+# T-1480: provider_funding = "crowded" needs the ACH hold days (CROWDED_ACH_HOLD_DAYS has no default in the config and the process refuses to boot
+# without it), and the hold days mean nothing without Crowded funding (the config refuses them there). Required version stays >= 1.7, so
+# the cross-variable checks are preconditions, as for ses_region_required.
+resource "terraform_data" "crowded_funding_required" {
+  lifecycle {
+    precondition {
+      condition     = var.provider_funding != "crowded" || var.crowded_ach_hold_days != null
+      error_message = "provider_funding = crowded needs crowded_ach_hold_days (a whole number from 1 to 10, no default): the process refuses to boot without CROWDED_ACH_HOLD_DAYS."
+    }
+    precondition {
+      condition     = var.crowded_ach_hold_days == null || var.provider_funding == "crowded"
+      error_message = "crowded_ach_hold_days is set but provider_funding is not crowded: the config refuses CROWDED_ACH_HOLD_DAYS unless PROVIDER_FUNDING=crowded."
     }
   }
 }
@@ -669,7 +717,7 @@ module "api" {
   desired_count              = 2
   min_capacity               = 2
   max_capacity               = 8
-  environment                = merge(local.common_env, { SERVICE_ROLE = "api", MARKET = each.value.code }, local.auth_passkey_env, local.staff_alert_env, local.notify_plain_env)
+  environment                = merge(local.common_env, { SERVICE_ROLE = "api", MARKET = each.value.code }, local.auth_passkey_env, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, { PROVIDER_WEBHOOK_SECRETS = module.secrets.arns["provider-webhook-secrets"] }, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
   database_security_group_id = module.rds.security_group_id
@@ -787,7 +835,7 @@ module "worker" {
   desired_count              = 2
   min_capacity               = 2
   max_capacity               = 6
-  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.auth_passkey_env, local.staff_alert_env, local.notify_plain_env)
+  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.auth_passkey_env, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
   database_security_group_id = module.rds.security_group_id
@@ -1770,16 +1818,28 @@ variable "provider_federated_idp" {
   }
 }
 
-# ---- Stripe and notification channels (T-0041) ---------------------------------------------------
+# ---- Funding and notification channels (T-0041, T-1480) -----------------------------------------
 # Same rule as above: `sim` until an operator opts in, and the named adapter's containers are filled first. Only sandbox
-# credentials are accepted (the config refuses a live Stripe key until the production guard, T-0043).
+# credentials are accepted (the config refuses a live key until the production guard, T-0043). Crowded is the phase-1 funding rail
+# (T-1480): choosing it also binds member-account and institution-banking to Crowded and needs crowded_ach_hold_days. `stripe` stays
+# allowed until its removal card.
 variable "provider_funding" {
-  description = "Which provider backs funding and billing together: sim or stripe."
+  description = "Which provider backs funding (and billing, for stripe): sim, stripe or crowded. crowded also binds the member account and institution banking ports to Crowded."
   type        = string
   default     = "sim"
   validation {
-    condition     = contains(["sim", "stripe"], var.provider_funding)
-    error_message = "provider_funding must be sim or stripe."
+    condition     = contains(["sim", "stripe", "crowded"], var.provider_funding)
+    error_message = "provider_funding must be sim, stripe or crowded."
+  }
+}
+
+variable "crowded_ach_hold_days" {
+  description = "Business days a Crowded ACH load is held before it is released (CROWDED_ACH_HOLD_DAYS, a whole number from 1 to 10). No default: provider_funding = crowded refuses to plan without it, and setting it without crowded is refused too. Staging and prod tfvars carry 3 (owner decision F4)."
+  type        = number
+  default     = null
+  validation {
+    condition     = var.crowded_ach_hold_days == null ? true : (floor(var.crowded_ach_hold_days) == var.crowded_ach_hold_days && var.crowded_ach_hold_days >= 1 && var.crowded_ach_hold_days <= 10)
+    error_message = "crowded_ach_hold_days must be a whole number from 1 to 10."
   }
 }
 
