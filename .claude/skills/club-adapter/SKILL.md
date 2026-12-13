@@ -31,7 +31,7 @@ Constitution art. 1: every external capability is a port in `packages/ports` wit
 - Switch-on order (Tab 1): contract signed → sandbox keys → adapter passes the contract suite → certification scenarios → disclosures approved → internal cohort → pilot → GA.
 
 ## Rules
-- No retries in adapters; retries belong to the Temporal workflow calling the port.
+- No retries in adapters; retries belong to the workflow body calling the port.
 - Never log PAN, CVV, OTPs, tokens or PII, including in simulator fixtures.
 - Test first for money ports (CardIssuing, Payout, Fx, Funding).
 

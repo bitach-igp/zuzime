@@ -24,7 +24,6 @@ const jwk = (): string => JSON.stringify({ ...generateKeyPairSync('ec', { namedC
 const stagingEnv = (): Record<string, string> => ({
   APP_ENV: 'staging',
   DATABASE_URL: 'postgres://club_app@db.internal:5432/club',
-  TEMPORAL_ADDRESS: 'temporal.internal:7233',
   PROVIDER_MODE_DEFAULT: 'sim',
   JWT_SIGNING_KEY: jwk(),
   JWT_SIGNING_KID: 'k-test',

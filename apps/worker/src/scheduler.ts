@@ -4,7 +4,7 @@
 // (its name, the error's name and code; never a payload, a member's data or a token) and runs again
 // next cycle; the other jobs carry on. One runner per job across worker tasks: each run first takes a
 // lock named after the job and is skipped, not queued, when another task holds it. stop() lets in-flight
-// runs finish and schedules nothing more. The job bodies are the same ones Temporal will host. Nightly
+// runs finish and schedules nothing more. The job bodies are the same deterministic bodies the API exposes. Nightly
 // jobs ride the same loop through `daily()` below, and a sweep that must run once per 6-hour bucket across the club through `cycle()`.
 
 import { guarded, stdoutMetrics, type Metrics } from '@zuz/domain';

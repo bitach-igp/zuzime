@@ -1,6 +1,6 @@
 // Process configuration for the API and the worker (T-0020, constitution art. 6). Both build their
 // services through createApp, so they share one shape; the API adds its port. The base shape from
-// @zuz/domain brings APP_ENV, DATABASE_URL, TEMPORAL_ADDRESS and PROVIDER_MODE_DEFAULT, and no longer
+// @zuz/domain brings APP_ENV, DATABASE_URL and PROVIDER_MODE_DEFAULT, and no longer
 // refuses simulators in prod (T-0043): `simulatorFlagViolations` below does, per port. Key names are the ones Terraform passes (T-0025); the database password
 // may arrive separately as PGPASSWORD, which node-postgres reads when DATABASE_URL carries none.
 // PROVIDER_MODE_DEFAULT is `sim` or `sandbox` (T-0040). It only labels the environment: which vendor backs a port is chosen per

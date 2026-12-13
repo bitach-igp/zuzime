@@ -5,7 +5,7 @@ simulator from `@zuz/ports`, one shared advanceable clock, bound in a `ProviderR
 US and IL in `sim` mode.
 
 ```
-SIMULATOR_PORT=4010 APP_ENV=development DATABASE_URL=postgres://x TEMPORAL_ADDRESS=localhost:7233 PROVIDER_MODE_DEFAULT=sim \
+SIMULATOR_PORT=4010 APP_ENV=development DATABASE_URL=postgres://x PROVIDER_MODE_DEFAULT=sim \
   pnpm --filter @zuz/simulators start
 ```
 

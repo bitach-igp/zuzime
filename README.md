@@ -11,7 +11,7 @@ vendor sandbox, and flip a flag. See `docs/constitution.md` and the live spec.
 | Path | What |
 |---|---|
 | `apps/api` | Modular monolith (ADR-001): HTTP routes, JIT auth, webhooks, and the deterministic workflow bodies (plain functions) |
-| `apps/worker` | Scheduler and sweeps that run the API's workflow bodies; Temporal replaces the runner when the money flags turn on (ADR-002) |
+| `apps/worker` | Scheduler and sweeps that run the API's workflow bodies under our own scheduler with advisory locks (ADR-002) |
 | `apps/mobile` | Expo app (member + funder mode) |
 | `apps/web`, `apps/console`, `apps/admin` | Next.js: `web` is the static landing and legal site, `console` the yeshiva console, `admin` the back office |
 | `apps/simulators` | Stateful simulators + control panel for every port |
@@ -31,7 +31,7 @@ vendor sandbox, and flip a flag. See `docs/constitution.md` and the live spec.
   authorization server and monitoring. All 81 requirements of the first phase have a card and a test.
 - The money flows run end to end against the simulators, and every bank-review walkthrough records in one
   run (`docs/bank-review/`). The desktop checker has applied every migration on Postgres 16.
-- Decided: ADR-001 (modular monolith), ADR-002 (Temporal Cloud when the money flags turn on), ADR-003 (our
+- Decided: ADR-001 (modular monolith), ADR-002 (our own scheduler with advisory locks, decided 2026-12-13), ADR-003 (our
   own Postgres sub-ledger), ADR-004 (WorkOS), ADR-005 (the flag registry as built), ADR-007 (native ILS),
   ADR-008 (in-house webhooks), ADR-009 (our own MCP authorization server), ADR-010 (the house components),
   ADR-013 to ADR-016. ADR-017 (KYB gates) is built and with the bank for review.

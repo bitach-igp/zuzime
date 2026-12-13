@@ -13,7 +13,6 @@ const DATA_KEY = randomBytes(32).toString('base64');
 const env = {
   APP_ENV: 'preview',
   DATABASE_URL: 'postgres://club_app@db.internal:5432/club',
-  TEMPORAL_ADDRESS: 'temporal.internal:7233',
   PROVIDER_MODE_DEFAULT: 'sim',
   JWT_SIGNING_KEY: SIGNING_JWK,
   JWT_SIGNING_KID: 'k-2026-10',
