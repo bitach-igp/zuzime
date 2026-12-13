@@ -47,6 +47,14 @@
 #                          data reads denied) and reads the listed hosted zones. A pull request's code runs with it, so these permissions are
 #                          the main control.
 #
+#   zuz-github-preview-app (var.preview_app_role_name)  subject: preview-app.yml on main, exactly one StringEquals value per entry of
+#                          var.preview_app_subjects (T-1482). The standing preview API (infra/preview with standing = true) deploys as this
+#                          role, not as zuz-github-ci: every pull-request preview job holds that one and, inside staging's zuz-deploy,
+#                          can reach any state object it lists, so the standing preview's state, preview/app.tfstate, is its own and
+#                          zuz-github-ci's keys narrow to preview/pr-*. It pushes to the preview repositories (zuz-preview/*) only, reads
+#                          and writes exactly preview/app.tfstate (and its lock items), assumes staging's zuz-deploy, uses the state key and
+#                          changes exactly one Route 53 name, preview.<staging domain>. No release repository, no record, no prod.
+#
 # Subject shape (T-0074). The repository's OIDC subject template is customised (an owner step, docs/setup/release.md) to the claim keys
 # in local.subject_claim_keys. INFERRED, NOT DOCUMENTED: GitHub documents a customised subject only for an environment job; the shapes
 # below for a push, a pull request and a workflow_dispatch run are our inference from that example and from GitHub's default subjects.
@@ -171,6 +179,21 @@ locals {
     "ecr:DescribeRepositories",
     "ecr:GetDownloadUrlForLayer",
     "ecr:ListImages",
+  ]
+
+  # ---- the standing preview's role (T-1482) ----
+  # Fixed here: preview-app.yml as a job without an environment, from main (var.preview_app_subjects), one exact StringEquals value each.
+  preview_app_subjects = distinct([for s in var.preview_app_subjects : format(local.main_subject_format, s.workflow)])
+  # The one state object (and, as "<key>*", its lock and digest items) and the one DNS name the role reaches.
+  preview_app_state_key = "preview/app.tfstate"
+  preview_app_dns_name  = "preview.${var.staging_domain}"
+  # Jobs that must NOT get the role: preview-app.yml from a pull request or another branch, on an environment, and other workflows on main.
+  preview_app_refused_probes = [
+    "repo:${var.github_repository}:pull_request:ref:refs/pull/1/merge:job_workflow_ref:${local.workflow_path}/preview-app.yml@refs/pull/1/merge",
+    "repo:${var.github_repository}:ref:refs/heads/other:ref:refs/heads/other:job_workflow_ref:${local.workflow_path}/preview-app.yml@refs/heads/other",
+    format(local.environment_subject_format, "staging", "preview-app.yml"),
+    format(local.main_subject_format, "preview.yml"),
+    format(local.main_subject_format, "release.yml"),
   ]
 
   # ---- the staging-deploy role (T-0076) ----
@@ -975,4 +998,174 @@ resource "aws_iam_role_policy" "handoff" {
   name   = "${var.handoff_role_name}-permissions"
   role   = aws_iam_role.handoff.id
   policy = data.aws_iam_policy_document.handoff.json
+}
+
+# ---- the standing preview's role (T-1482) ----------------------------------------------------------------------------
+# preview-app.yml on main alone runs as this role. The standing preview API (infra/preview, standing = true) was a stack any
+# pull-request job's role could rewrite once it shared the previews' state keys; now its state object preview/app.tfstate is this role's
+# alone (zuz-github-ci's keys are preview/pr-*) and the trust is one exact subject pinned to main and preview-app.yml@main. The role
+# reaches staging's zuz-deploy like zuz-github-ci does, so a pull-request job can still change the RESOURCES the standing state
+# describes (accepted, non-prod, simulated vendors: T-1482); what it can no longer do is read or rewrite the state itself.
+
+data "aws_iam_policy_document" "trust_preview_app" {
+  statement {
+    sid     = "PreviewAppYmlOnMain"
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.github.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = local.preview_app_subjects
+    }
+  }
+}
+
+resource "aws_iam_role" "preview_app" {
+  name                 = var.preview_app_role_name
+  assume_role_policy   = data.aws_iam_policy_document.trust_preview_app.json
+  max_session_duration = 3600
+  tags                 = var.tags
+
+  lifecycle {
+    precondition {
+      condition     = !contains([var.role_name, var.prod_role_name, var.plan_role_name, var.staging_deploy_role_name, var.release_role_name, var.handoff_role_name], var.preview_app_role_name)
+      error_message = "preview_app_role_name must differ from every other CI role's name: the standing preview has its own role (T-1482)."
+    }
+    # envs/shared denies every role/zuz-* the repository-admin actions (T-0075); a CI role outside that prefix would not be denied them.
+    precondition {
+      condition     = startswith(var.preview_app_role_name, "zuz-")
+      error_message = "the preview-app role's name starts with zuz-, so the repositories' admin Deny (role/zuz-*) covers it (T-1482)."
+    }
+    precondition {
+      condition = (
+        length(local.preview_app_subjects) > 0 &&
+        alltrue([for v in local.preview_app_subjects : strcontains(v, ":ref:${local.main_ref}:ref:${local.main_ref}:") && endswith(v, "/.github/workflows/preview-app.yml@${local.main_ref}") && !can(regex("[*?]", v))]) &&
+        !anytrue([for v in local.preview_app_subjects : contains(local.preview_app_refused_probes, v)])
+      )
+      error_message = "the preview-app role trusts exactly preview-app.yml on main, pinned to refs/heads/main, with no wildcard (T-1482)."
+    }
+    # No other GitHub role trusts a preview-app subject (the non-prod role's subjects and patterns, the plan role's pattern, the
+    # staging-deploy, release and handoff subjects), and none is a prod subject.
+    precondition {
+      condition = (
+        !anytrue([for r in concat(local.ci_subject_regexes, [local.plan_subject_regex]) : anytrue([for v in local.preview_app_subjects : can(regex(r, v))])]) &&
+        !anytrue([for v in local.preview_app_subjects : v == local.staging_deploy_subject || v == local.release_subject || v == local.handoff_subject || contains(local.prod_probe_subjects, v)])
+      )
+      error_message = "no subject or pattern of another role may match preview-app.yml on main: only the preview-app role is trusted with it (T-1482)."
+    }
+  }
+}
+
+data "aws_iam_policy_document" "preview_app" {
+  # The standing preview's images go to the preview repositories like a pull request's, tagged standing-<sha>; the image check is
+  # describe-images before the push (the repositories are IMMUTABLE, so a rerun of the same commit skips instead).
+  statement {
+    sid       = "EcrPreviewPush"
+    actions   = concat(local.ecr_push_actions, local.ecr_read_actions)
+    resources = var.preview_repository_arns
+  }
+
+  # GetAuthorizationToken is account-scoped and only accepts "*" as a resource.
+  #tfsec:ignore:aws-iam-no-policy-wildcards
+  statement {
+    sid       = "EcrLogin"
+    actions   = ["ecr:GetAuthorizationToken"]
+    resources = ["*"]
+  }
+
+  # Staging's zuz-deploy only (the same list as the non-prod role: its variable refuses prod's deploy role and zuz-deploy-record).
+  statement {
+    sid       = "AssumeDeployRoles"
+    actions   = ["sts:AssumeRole", "sts:TagSession"]
+    resources = var.assumable_role_arns
+  }
+
+  # The S3 backend lists the bucket on init; listing is limited to this role's own key and the workspace prefix.
+  statement {
+    sid = "TerraformStateBucket"
+    actions = [
+      "s3:ListBucket",
+      "s3:GetBucketVersioning",
+    ]
+    resources = [var.state_bucket_arn]
+    condition {
+      test     = "ForAllValues:StringLike"
+      variable = "s3:prefix"
+      values   = ["${local.preview_app_state_key}*", "env:/*"]
+    }
+  }
+
+  # The one state object, read and written; never deleted (the standing preview is never destroyed, so the state must not go).
+  statement {
+    sid       = "TerraformStateObjects"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${var.state_bucket_arn}/${local.preview_app_state_key}"]
+  }
+
+  # Lock items are keyed "<bucket>/<key>" (and "<bucket>/<key>-md5"): the role may touch only its own state's items.
+  statement {
+    sid       = "TerraformStateLock"
+    actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:DescribeTable"]
+    resources = [var.state_lock_table_arn]
+    condition {
+      test     = "ForAllValues:StringLike"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["${local.state_bucket_name}/${local.preview_app_state_key}*"]
+    }
+  }
+
+  statement {
+    sid       = "TerraformStateKey"
+    actions   = ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey"]
+    resources = [var.state_kms_key_arn]
+  }
+
+  # infra/preview's aws.dns provider writes the standing hostname's record in the shared zone with the caller's own credentials:
+  # exactly one name, preview.<staging domain> (no wildcard, no other preview host, no ACM validation record).
+  dynamic "statement" {
+    for_each = length(var.hosted_zone_arns) > 0 ? [1] : []
+    content {
+      sid       = "Route53Records"
+      actions   = ["route53:ChangeResourceRecordSets"]
+      resources = var.hosted_zone_arns
+      condition {
+        test     = "ForAllValues:StringLike"
+        variable = "route53:ChangeResourceRecordSetsNormalizedRecordNames"
+        values   = [local.preview_app_dns_name]
+      }
+    }
+  }
+
+  dynamic "statement" {
+    for_each = length(var.hosted_zone_arns) > 0 ? [1] : []
+    content {
+      sid       = "Route53ReadZone"
+      actions   = ["route53:GetHostedZone", "route53:ListResourceRecordSets"]
+      resources = var.hosted_zone_arns
+    }
+  }
+
+  # Waiting for a record change to propagate (GetChange, the only action with change/* resources); no record names are involved.
+  dynamic "statement" {
+    for_each = length(var.hosted_zone_arns) > 0 ? [1] : []
+    content {
+      sid       = "Route53Read"
+      actions   = ["route53:GetChange"]
+      resources = ["arn:${data.aws_partition.current.partition}:route53:::change/*"]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "preview_app" {
+  name   = "${var.preview_app_role_name}-permissions"
+  role   = aws_iam_role.preview_app.id
+  policy = data.aws_iam_policy_document.preview_app.json
 }
