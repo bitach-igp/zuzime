@@ -8,7 +8,7 @@ import { generateSigningKey } from '@zuz/api/auth/tokens';
 import { createRegistry } from '@zuz/api/registry';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, JOB_EXCLUSIONS, loadCatalogueConfig, NIGHTLY, cardSweepRecorded, pgCycleLog, pgRunLog } from './jobs.ts';
+import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, crowdedFundingMarkets, JOB_EXCLUSIONS, loadCatalogueConfig, NIGHTLY, cardSweepRecorded, pgCycleLog, pgRunLog } from './jobs.ts';
 import { cycle, CYCLE_BUCKET_MS, DAILY_TICK_MS, IDLE, noLock, Scheduler, type Job } from './scheduler.ts';
 import { fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { money } from '@zuz/domain';
@@ -434,4 +434,23 @@ describe('desktop handoff T-1465 (TST-LED-004)', () => {
       await pdb.close();
     }
   }, 60_000);
+});
+
+// T-1476: the markets whose funding is bound to crowded, and that buildJobs hands them to the US banking recon.
+describe('J1: crowdedFundingMarkets (T-1476, TST-LED-004)', () => {
+  it('lists the markets whose funding binding is crowded, as the registry holds it now', () => {
+    const { registry, simulators } = createRegistry('sim');
+    expect(crowdedFundingMarkets(registry)).toEqual([]);
+    registry.register('funding', 'crowded', () => simulators.simulators.funding);
+    registry.bind({ capability: 'funding', market: 'US', provider: 'crowded', mode: 'sandbox' });
+    expect(crowdedFundingMarkets(registry)).toEqual(['US']);
+    registry.bind({ capability: 'funding', market: 'IL', provider: 'crowded', mode: 'sandbox' });
+    expect(crowdedFundingMarkets(registry)).toEqual(['US', 'IL']);
+  });
+
+  it('buildJobs gives UsBankingRecon crowdedFundingMarkets(registry), not a constant', () => {
+    const source = readFileSync(new URL('./jobs.ts', import.meta.url), 'utf8');
+    const call = /new UsBankingRecon\(([^;]*)\);/.exec(source)?.[1] ?? '';
+    expect(call).toContain('() => crowdedFundingMarkets(registry)');
+  });
 });

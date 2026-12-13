@@ -17,6 +17,7 @@ import { SocialTokenRevoker } from '@zuz/api/auth/social';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { perDiemHome } from '@zuz/api/wallet/per-diem-home';
 import { HostedLoadRecon } from '@zuz/api/wallet/load-recon';
+import { CROWDED_PROVIDER } from '@zuz/api/webhooks/crowded';
 import { FundingError, type BankPort, type BillingPort, type EsimPort, type FundingPort, type FundingStatementPort, type FederatedIdPPort, type FxPort, type InstitutionBankingPort, type InsurancePort, type KybPort, type Market, type MemberAccountPort, type NotifyPort, NotifyService, type OrgIdPPort, type ProviderRegistry } from '@zuz/ports';
 import { guarded, minorToNumber, stdoutMetrics, type Metrics } from '@zuz/domain';
 import { z } from 'zod';
@@ -102,6 +103,11 @@ export function pgCycleLog(db: Database): CycleLog {
       await db.query('insert into ops.job_cycle (job, bucket_start, run_at) values ($1, $2, $3) on conflict do nothing', [job, bucketStart, runAt]);
     },
   };
+}
+
+/** The markets whose `funding` is bound to `crowded` now: the only ones whose hosted loads the hosted-load recon reads (T-1476). */
+export function crowdedFundingMarkets(registry: ProviderRegistry): Market[] {
+  return (['US', 'IL'] as const).filter((m) => registry.bindingFor('funding', m)?.provider === CROWDED_PROVIDER);
 }
 
 /**
@@ -267,7 +273,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   // Resolved when it runs: a market with no bank bound yet (ADR-006) keeps the feed off and never asks.
   const depositRecon = new DepositReconcileJob(s.deposits, () => registry.resolve<BankPort>('bank', market), providerOf('bank'));
   // The US accounts' payments and transactions for yesterday against our records (T-0654); resolved when it runs.
-  const usRecon = new UsBankingRecon(db, s.flags, s.usCollections, () => registry.resolve<InstitutionBankingPort>('institution-banking', market), market, clock);
+  const usRecon = new UsBankingRecon(db, s.flags, s.usCollections, () => registry.resolve<InstitutionBankingPort>('institution-banking', market), market, () => crowdedFundingMarkets(registry), clock);
   // Each Crowded hosted load in the last 30 days read once and compared with our records (T-1470, REQ-LED-004); only where the funding binding is `crowded`. The port is resolved when it runs.
   const hostedRecon = new HostedLoadRecon({ db, loads: s.loads, transfers: s.transfers, port: () => registry.resolve<FundingPort>('funding', market), provider: providerOf('funding'), market, clock });
   // The funding vendor's statement for yesterday against our ledger (T-0684, REQ-LED-004). The port and its provider name are

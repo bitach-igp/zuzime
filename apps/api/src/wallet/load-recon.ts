@@ -269,19 +269,21 @@ const shiftDay = (day: string, days: number): string => new Date(Date.parse(`${d
  * Whether tonight's hosted-load recon reads the load linked to a payment's intent (T-1472 Rule 6), so the US banking recon need not raise
  * `payment_without_page` for it. One query. True only when the intent is linked, under `provider`, to a load transfer that is not failed
  * `MEMBER_CLOSED`, is not terminal or changed within the window (less a day's margin), and whose market has no `recon_capped` case for the Israel day
- * of `now` or the day before. Anything else keeps the payment's break.
+ * of `now` or the day before, and whose market's `funding` is bound to `crowded` now (`crowdedMarkets`), since otherwise the hosted recon reads nothing
+ * (T-1476). Anything else keeps the payment's break.
  */
-export async function hostedReconCovers(db: Database, provider: string, externalId: string, now: Date): Promise<boolean> {
+export async function hostedReconCovers(db: Database, provider: string, externalId: string, now: Date, crowdedMarkets: readonly Market[]): Promise<boolean> {
+  if (crowdedMarkets.length === 0) return false;
   const today = israelDay(now);
   const days = [today, shiftDay(today, -1)];
   const r = await db.query(
     `select 1 from ops.external_ref x join ops.transfer t on t.id = x.entity_id
-      where x.entity_type = 'transfer' and x.provider = $1 and x.external_id = $2 and t.kind = 'load'
+      where x.entity_type = 'transfer' and x.provider = $1 and x.provider = '${CROWDED_PROVIDER}' and x.external_id = $2 and t.kind = 'load' and t.market = any($6::text[])
         and (t.state <> 'failed' or t.failure_code is distinct from 'MEMBER_CLOSED')
         and (t.state in ${NOT_TERMINAL} or t.updated_at >= $3)
         and not exists (select 1 from ops.case c where c.dedupe_key in ('hosted-load-recon:capped:' || t.market || ':' || $4::text, 'hosted-load-recon:capped:' || t.market || ':' || $5::text))
       limit 1`,
-    [provider, externalId, new Date(now.getTime() - RECON_WINDOW_MS + 86_400_000), days[0], days[1]],
+    [provider, externalId, new Date(now.getTime() - RECON_WINDOW_MS + 86_400_000), days[0], days[1], [...crowdedMarkets]],
   );
   return r.rows.length > 0;
 }
