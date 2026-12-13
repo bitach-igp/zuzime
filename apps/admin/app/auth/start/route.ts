@@ -1,12 +1,14 @@
 // Starts the OIDC authorization-code flow. State and nonce live in short, HttpOnly cookies.
 import { NextResponse, type NextRequest } from 'next/server';
 import { authorizationUrl, discover, NONCE_COOKIE, randomToken, RETURN_TO_COOKIE, STATE_COOKIE } from '../../../src/auth/oidc.ts';
-import { getConfig } from '../../../src/config.ts';
+import { SIGN_IN_UNAVAILABLE_PROBLEM } from '../../../src/auth/guard.ts';
+import { getConfig, oidcConfigured } from '../../../src/config.ts';
 
 const cookie = { httpOnly: true, secure: true, sameSite: 'lax' as const, path: '/auth', maxAge: 600 };
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
   const cfg = getConfig();
+  if (!oidcConfigured(cfg)) return NextResponse.json(SIGN_IN_UNAVAILABLE_PROBLEM, { status: 404, headers: { 'content-type': 'application/problem+json', 'cache-control': 'no-store' } });
   const disc = await discover(cfg.ADMIN_OIDC_ISSUER);
   const state = randomToken();
   const nonce = randomToken();

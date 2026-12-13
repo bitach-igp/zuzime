@@ -3,17 +3,18 @@
 // crashes the process when anything is missing (constitution art. 6).
 import { createRemoteJWKSet } from 'jose';
 import { NextResponse, type NextRequest } from 'next/server';
-import { getConfig } from './src/config.ts';
+import { getConfig, oidcConfigured } from './src/config.ts';
 import { ADMIN_ROLES_HEADER, ADMIN_SUBJECT_HEADER, adminProxy } from './src/auth/proxy.ts';
 import { SESSION_COOKIE } from './src/auth/session.ts';
 
 const cfg = getConfig();
-const jwks = createRemoteJWKSet(new URL(cfg.ADMIN_OIDC_JWKS_URL));
+// Without an identity provider no key set is built and every sign-in is closed (T-1507).
+const verifier = oidcConfigured(cfg) ? { jwks: createRemoteJWKSet(new URL(cfg.ADMIN_OIDC_JWKS_URL)), issuer: cfg.ADMIN_OIDC_ISSUER, audience: cfg.ADMIN_OIDC_AUDIENCE } : undefined;
 
 export default async function proxy(request: NextRequest): Promise<NextResponse> {
   const result = await adminProxy(
     { path: request.nextUrl.pathname, search: request.nextUrl.search, headers: request.headers, sessionCookie: request.cookies.get(SESSION_COOKIE)?.value },
-    { cidrs: cfg.ADMIN_VPN_CIDRS, verifier: { jwks, issuer: cfg.ADMIN_OIDC_ISSUER, audience: cfg.ADMIN_OIDC_AUDIENCE } },
+    { cidrs: cfg.ADMIN_VPN_CIDRS, verifier },
   );
   switch (result.kind) {
     case 'forbidden':

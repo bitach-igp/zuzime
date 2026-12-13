@@ -487,7 +487,6 @@ module "secrets" {
     "pii-index-key",
     "staff-jwks",
     "admin-api-signing-key",
-    "admin-oidc-client-secret",
   ]
 }
 
@@ -818,17 +817,12 @@ module "admin" {
     ADMIN_ENVIRONMENT     = "staging"
     ADMIN_BASE_URL        = "https://${local.hosts.admin}"
     ADMIN_VPN_CIDRS       = join(",", module.network.client_vpn_source_cidrs)
-    ADMIN_OIDC_ISSUER     = var.admin_oidc_issuer
-    ADMIN_OIDC_AUDIENCE   = var.admin_oidc_client_id
-    ADMIN_OIDC_CLIENT_ID  = var.admin_oidc_client_id
-    ADMIN_OIDC_JWKS_URL   = var.admin_oidc_jwks_url
     ADMIN_DATA            = "api"
     ADMIN_API_URL_IL      = "https://${local.market_hosts.il.api}/v1"
     ADMIN_API_SIGNING_KID = "zuz-${local.env}-admin-1"
   })
   secrets = {
-    ADMIN_API_SIGNING_KEY    = module.secrets.arns["admin-api-signing-key"]
-    ADMIN_OIDC_CLIENT_SECRET = module.secrets.arns["admin-oidc-client-secret"]
+    ADMIN_API_SIGNING_KEY = module.secrets.arns["admin-api-signing-key"]
   }
   secret_kms_key_arns = [module.kms_secrets.key_arn]
   log_kms_key_arn     = module.kms_logs.key_arn

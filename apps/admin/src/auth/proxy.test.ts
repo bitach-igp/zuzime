@@ -1,10 +1,11 @@
 // TST-AUTH-009 (REQ-AUTH-009, T-0116): the SSO and VPN gate. ADR-020 re-worded REQ-AUTH-009 (passkey on the console's own relying party); T-1492 and T-1499 replace this gate.
 // Given a non-VPN IP, when /admin is requested, then 403.
 import fs from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { parseCidr } from './vpn.ts';
 import { adminProxy, PROXY_MATCHER, type ProxyEnv } from './proxy.ts';
+import { SIGN_IN_REASON_TEXT } from './guard.ts';
 import { parseAdminConfig } from '../config.ts';
 
 const ISSUER = 'https://idc.example.com/oidc';
@@ -74,7 +75,20 @@ describe('admin proxy (TST-AUTH-009)', () => {
     expect(await reason('not.a.jwt')).toBe('invalid');
   });
 
-  it('boot config: every OIDC, VPN and data setting is required; nothing falls back to a default', async () => {
+  // T-1507 (ADR-020): without an external identity provider every sign-in is closed; the VPN gate is unchanged and still first.
+  it('with no identity provider a VPN request is sent to sign-in with sign_in_unavailable, cookie or not; non-VPN stays 403', async () => {
+    const { token } = await makeEnv();
+    const closed: ProxyEnv = { cidrs: [parseCidr('10.8.0.0/16')!], verifier: undefined, now: NOW };
+    const location = '/auth/sign-in?reason=sign_in_unavailable&return_to=%2F';
+    expect(await adminProxy(req('/', '10.8.3.4', await token({})), closed)).toEqual({ kind: 'redirect', reason: 'sign_in_unavailable', location });
+    expect(await adminProxy(req('/', '10.8.3.4'), closed)).toEqual({ kind: 'redirect', reason: 'sign_in_unavailable', location });
+    expect(await adminProxy(req('/', '203.0.113.9', await token({})), closed)).toMatchObject({ kind: 'forbidden', status: 403, problem: { code: 'FORBIDDEN' } });
+    expect(await adminProxy(req('/auth/sign-in', '203.0.113.9'), closed)).toMatchObject({ kind: 'forbidden', status: 403 });
+    expect((await adminProxy(req('/auth/sign-in', '10.8.3.4'), closed)).kind).toBe('next');
+    expect(SIGN_IN_REASON_TEXT.sign_in_unavailable).toBe('Staff sign-in is not available yet.');
+  });
+
+  it('boot config: the OIDC keys are all or none; every VPN and data setting is required; nothing falls back to a default', async () => {
     const signing = await exportJWK((await generateKeyPair('ES256', { extractable: true })).privateKey);
     const env = {
       NODE_ENV: 'production',
@@ -117,5 +131,37 @@ describe('admin proxy (TST-AUTH-009)', () => {
     const source = fs.readFileSync(new URL('../../proxy.ts', import.meta.url), 'utf8');
     const literal = /export const config = \{ matcher: (\[[^\]]*\]) \};/.exec(source)?.[1];
     expect(literal && (JSON.parse(literal.replaceAll("'", '"')) as unknown)).toEqual(PROXY_MATCHER);
+  });
+});
+
+// T-1507: with no identity provider the sign-in routes answer a 404 problem and never reach the provider.
+describe('sign-in routes with no identity provider (T-1507)', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it('/auth/start and /auth/callback answer 404 problem+json', async () => {
+    vi.resetModules();
+    const signing = await exportJWK((await generateKeyPair('ES256', { extractable: true })).privateKey);
+    const env = {
+      NODE_ENV: 'production',
+      ADMIN_ENVIRONMENT: 'staging',
+      ADMIN_BASE_URL: 'https://admin.staging.zuz.example',
+      ADMIN_VPN_CIDRS: '10.8.0.0/16',
+      ADMIN_DATA: 'api',
+      ADMIN_API_URL_IL: 'https://api-il.staging.zuz.example/v1',
+      ADMIN_API_SIGNING_KEY: JSON.stringify(signing),
+      ADMIN_API_SIGNING_KID: 'zuz-staging-admin-1',
+    };
+    for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
+    const { NextRequest } = await import('next/server');
+    const start = await import('../../app/auth/start/route.ts');
+    const callback = await import('../../app/auth/callback/route.ts');
+    for (const res of [await start.GET(new NextRequest('https://admin.staging.zuz.example/auth/start')), await callback.GET(new NextRequest('https://admin.staging.zuz.example/auth/callback?code=x&state=y'))]) {
+      expect(res.status).toBe(404);
+      expect(res.headers.get('content-type')).toBe('application/problem+json');
+      expect(await res.json()).toMatchObject({ status: 404, code: 'NOT_FOUND' });
+    }
   });
 });
