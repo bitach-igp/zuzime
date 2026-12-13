@@ -16,6 +16,7 @@
 import type { UsCollections } from '@zuz/api/institutions/us-collections';
 import type { Database } from '@zuz/api/db';
 import { openCase } from '@zuz/api/ops/cases';
+import { hostedReconCovers } from '@zuz/api/wallet/load-recon';
 import type { FeatureFlags } from '@zuz/api/billing/capabilities';
 import { toWire } from '@zuz/domain';
 import { InstitutionBankingError, type CollectedPayment, type InstitutionBankingPort } from '@zuz/ports';
@@ -158,6 +159,9 @@ export class UsBankingRecon {
     for await (const p of port.collectPayments({ entityRef: a.entity_ref, since: new Date(from.getTime() - READ_BACK_MS) })) listed.set(p.paymentRef, p);
     for (const p of listed.values()) {
       if (p.paidAt < from || p.paidAt >= to || p.status === 'declined') continue;
+      // A hosted load's payment (`<chapter>:<collection>:<intent>`) is the hosted-load recon's, only while it reads that load (T-1472): else the break stands.
+      const parts = /^([A-Za-z0-9_-]+):([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)$/.exec(p.intentRef);
+      if (parts && (await hostedReconCovers(this.db, a.provider, `crowded:${parts[1]}:${parts[3]}`, now))) continue;
       const page = (await this.db.query(`select 1 from ops.external_ref where entity_type = $1 and provider = $2 and external_id = $3`, [INTENT_REF, a.provider, p.intentRef])).rows.length > 0;
       if (!page) {
         await open(p.paymentRef, 'payment_without_page', { amount: toWire(p.amount) });
