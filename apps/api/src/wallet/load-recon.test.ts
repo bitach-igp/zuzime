@@ -87,16 +87,18 @@ describe('H1: the gate, the window and the day guard', () => {
     await make({ link: false });
     await make({ market: 'IL' });
     await make({ state: 'failed', code: 'MEMBER_CLOSED', ageDays: 1 });
+    const noCode = await make({ state: 'failed', ageDays: 1 });
+    await db.query(`update ops.transfer set failure_code = null where id = $1`, [noCode.id]);
     const r = recon();
     const first = await r.run(NOW);
-    expect(vendor.calls).toEqual([a.loadId, b.loadId]);
-    expect(first).toMatchObject({ inWindow: 2, read: 2, notRead: 0, clean: 2 });
+    expect(vendor.calls).toEqual([a.loadId, noCode.loadId, b.loadId]);
+    expect(first).toMatchObject({ inWindow: 3, read: 3, notRead: 0, clean: 3 });
     expect(await r.run(NOW)).toMatchObject({ skipped: 'already_ran' });
-    expect(vendor.calls).toHaveLength(2);
+    expect(vendor.calls).toHaveLength(3);
     await r.run(NOW, { force: true });
-    expect(vendor.calls).toHaveLength(4);
-    await r.run(new Date(NOW.getTime() + DAY));
     expect(vendor.calls).toHaveLength(6);
+    await r.run(new Date(NOW.getTime() + DAY));
+    expect(vendor.calls).toHaveLength(9);
   });
 });
 
@@ -189,6 +191,20 @@ describe('H3: the two stops', () => {
     expect(snap.read).toEqual({ kind: 'unknown' });
     expect(snap.transfer.id).toBe(a!.id);
     expect(report).toMatchObject({ read: 1, unavailable: 0, stopped: false, outage: false });
+  });
+
+  it('a failed re-read of our side counts toward the error stop', async () => {
+    await many(12);
+    const orig = db.query.bind(db) as (t: string, p?: readonly unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(db, 'query').mockImplementation(((t: string, p?: readonly unknown[]) => (t.includes('ledger.journal') ? Promise.reject(new Error('db down')) : orig(t, p))) as typeof db.query);
+    let r: HostedLoadReconReport;
+    try {
+      r = await recon().run(NOW);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(vendor.calls).toHaveLength(10);
+    expect(r).toMatchObject({ stopped: true, notRead: 2, breaks: { run_errors: 1 } });
   });
 
   it('a failing window query rejects the run', async () => {

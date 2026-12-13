@@ -98,7 +98,7 @@ export class HostedLoadRecon {
            from ops.transfer t join ops.external_ref x on x.entity_type = 'transfer' and x.entity_id = t.id and x.provider = $1
           where t.kind = 'load' and t.market = $2
             and (t.state in ${NOT_TERMINAL} or t.updated_at >= $3)
-            and not (t.state = 'failed' and t.failure_code = 'MEMBER_CLOSED')
+            and (t.state <> 'failed' or t.failure_code is distinct from 'MEMBER_CLOSED')
           order by (t.state in ${NOT_TERMINAL}) desc, t.updated_at desc, t.id
           limit $4`,
         [provider, market, new Date(now.getTime() - RECON_WINDOW_MS), maxReads + 1],
@@ -135,11 +135,13 @@ export class HostedLoadRecon {
         silentStreak += 1;
       } else {
         unavailableStreak = 0;
-        silentStreak = 0;
         try {
           await this.settle(row, answer, now, report, open);
+          silentStreak = 0;
         } catch (e) {
+          // A failed re-read of our side (a database down) is no answer: it counts toward the error stop.
           report.errors.push({ transferId: row.id, error: String(e instanceof Error ? e.message : e).slice(0, 200) });
+          silentStreak += 1;
         }
       }
       if (unavailableStreak >= RECON_OUTAGE_AFTER) {
