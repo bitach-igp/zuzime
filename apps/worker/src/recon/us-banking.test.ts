@@ -4,10 +4,11 @@
 // mid-day loses nothing; an outage is retried with back-off and then costs one case for the institution; the flag off asks the provider nothing.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
-import { fixedClock, InstitutionBankingError, type AdvanceableClock, type InstitutionBankingPort } from '@zuz/ports';
+import { fixedClock, InstitutionBankingError, type AdvanceableClock, type CollectedPayment, type InstitutionBankingPort } from '@zuz/ports';
 import { createApp, type App } from '@zuz/api/app';
 import { generateSigningKey } from '@zuz/api/auth/tokens';
 import { StaticFlags } from '@zuz/api/billing/capabilities';
+import { linkRef } from '@zuz/api/ops/external-ref';
 import { createRegistry } from '@zuz/api/registry';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { decideKyb } from '@zuz/api/test-institution';
@@ -157,5 +158,61 @@ describe('the nightly US banking reconciliation (TST-INS-026, T-0654)', () => {
     expect((await db.query(`select 1 from ops.case where payload->>'reason' = 'deadline_missed'`)).rows).toHaveLength(1);
     await job(true, () => late).run(RUN);
     expect((await db.query(`select 1 from ops.case where payload->>'reason' = 'deadline_missed'`)).rows).toHaveLength(1);
+  });
+});
+
+// T-1472: a payment on a hosted load's intent leaves `payment_without_page` only while the hosted-load recon reads that load.
+describe('U1: hosted-load payments and payment_without_page (T-1472, TST-LED-004)', () => {
+  const DAY = 86_400_000;
+  let n = 0;
+  /** A load transfer, linked as `crowded:<chapter>:<intent>`, in the state and age given; its payment as the bank lists it. */
+  async function load(f: { state: string; ageDays: number; code?: string; provider?: string }): Promise<CollectedPayment> {
+    n += 1;
+    const t = await app.services.transfers.create({ idempotencyKey: `u1-load-${n}-${uuidv7(RUN)}`, kind: 'load', fromPartyId: uuidv7(RUN), toPartyId: uuidv7(RUN), amount: money(10_000n, 'USD') }, RUN);
+    await db.query(`update ops.transfer set state = $2, market = 'US', failure_code = $3, updated_at = $4 where id = $1`, [t.id, f.state, f.code ?? null, new Date(RUN.getTime() - f.ageDays * DAY)]);
+    const provider = f.provider ?? (await db.query<{ provider: string }>(`select provider from ops.external_ref where entity_type = 'institution_us_banking' and entity_id = $1`, [INST])).rows[0]!.provider;
+    await linkRef(db, { entityType: 'transfer', entityId: t.id, provider, externalId: `crowded:ch${n}:int${n}` });
+    return payment(`ch${n}:col${n}:int${n}`);
+  }
+  const payment = (intentRef: string): CollectedPayment => {
+    n += 1;
+    return { paymentRef: `u1pay${n}`, intentRef, collectionRef: 'ch:col', amount: money(10_000n, 'USD'), status: 'paid', paidAt: new Date('2026-11-01T09:00:00Z') } as CollectedPayment;
+  };
+
+  const run = async (payments: CollectedPayment[]) => {
+    const read = vi.spyOn(port(), 'collectPayments').mockImplementation(async function* () {
+      yield* payments;
+    });
+    try {
+      await job().run(RUN);
+    } finally {
+      read.mockRestore();
+    }
+  };
+  const withoutPage = async () => (await cases()).filter((c) => c.reason === 'payment_without_page').map((c) => c.ref);
+
+  it('skips only a payment on a load the hosted recon reads; every other payment keeps its break', async () => {
+    const covered = await load({ state: 'settled', ageDays: 5 });
+    const closed = await load({ state: 'failed', ageDays: 1, code: 'MEMBER_CLOSED' });
+    const expired = await load({ state: 'failed', ageDays: 31, code: 'PAGE_EXPIRED' });
+    const unlinked = payment('chx:colx:intx');
+    const otherName = await load({ state: 'settled', ageDays: 5, provider: 'stripe' });
+    const fee = sim().pay(await intentOf(5)).payment;
+    await run([covered, closed, expired, unlinked, otherName, fee]);
+    const broken = await withoutPage();
+    expect(broken).not.toContain(covered.paymentRef);
+    expect(broken).not.toContain(fee.paymentRef);
+    expect(broken).toEqual(expect.arrayContaining([closed.paymentRef, expired.paymentRef, unlinked.paymentRef, otherName.paymentRef]));
+    expect((await cases()).find((c) => c.ref === fee.paymentRef)?.reason).toBe('payment_row_created');
+  });
+
+  it('a recently capped market loses the cover: the same kind of payment breaks', async () => {
+    const before = await load({ state: 'settled', ageDays: 5 });
+    await run([before]);
+    expect(await withoutPage()).not.toContain(before.paymentRef);
+    await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'recon_break', 'hosted-load-recon:capped:US:2026-11-01', 'medium', 'open', '{}', $2)`, [uuidv7(RUN), RUN]);
+    const capped = await load({ state: 'settled', ageDays: 5 });
+    await run([capped]);
+    expect(await withoutPage()).toContain(capped.paymentRef);
   });
 });
