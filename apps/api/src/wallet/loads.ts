@@ -42,7 +42,7 @@ import { anyClosed, MEMBER_CLOSED } from './member-closed.ts';
 import { ClosedRaceLost, closedGuard, closedKey, closedRefundKey, countedRefund, failGuard, isClosedLoad, MemberClosedError, openClosedLateReturnCase, openClosedReturnedCase, refuseClosed, returnGuard, type ClosedVendor } from './load-closed.ts';
 import type { HostedPayer } from './load-payer.ts';
 import { contactRef, ensureFundingAccount, fundingAccountKey, type FundingDetails } from './load-accounts.ts';
-import { openPaidAfterExpiryCase, openReturnedCase, openUnknownLoadCase, PAGE_EXPIRED, unknownLoadOpen } from './load-cases.ts';
+import { livePaymentIds, openPaidAfterExpiryCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, PAGE_EXPIRED, unknownLoadOpen } from './load-cases.ts';
 import { creditAttemptState, creditKey, creditMayHaveMoved, creditStep, recordCreditBegan, recordCreditOutcome, type CreditOutcome } from './load-credit.ts';
 import { credited, conversionMetadata, eventIdOf, institutionMetadata, journalKind, loadState, mapFundingError } from './load-model.ts';
 import { destination, legs, parse, price } from './load-pricing.ts';
@@ -306,7 +306,7 @@ export class LoadService implements LoadActivities {
       }, both(closedGuard(transfer), submittedGuard(transfer, 'settle')));
     } catch (e) {
       if (e instanceof MemberClosedError) return this.refuseClosed(transfer, load, now);
-      if (e instanceof LoadExpired) return this.lateAfterExpiry(transfer, load.loadId, load.status, now);
+      if (e instanceof LoadExpired) return this.lateAfterExpiry(transfer, { loadId: load.loadId, status: load.status, ids: livePaymentIds(load) }, now);
       throw e;
     }
     return this.d.transfers.apply(transfer.id, 'settle', now, { journalId: journal.id });
@@ -328,7 +328,7 @@ export class LoadService implements LoadActivities {
       }, both(closedGuard(transfer), submittedGuard(transfer, 'hold')));
     } catch (e) {
       if (e instanceof MemberClosedError) return this.refuseClosed(transfer, { status: 'on_hold' }, now);
-      if (e instanceof LoadExpired) return this.lateAfterExpiry(transfer, await this.vendorLoadOf(transfer.id), 'on_hold', now);
+      if (e instanceof LoadExpired) return this.lateAfterExpiry(transfer, { loadId: await this.vendorLoadOf(transfer.id), status: 'on_hold' }, now);
       throw e;
     }
     try {
@@ -545,7 +545,19 @@ export class LoadService implements LoadActivities {
       return transfer;
     }
     if (transfer.state === 'failed' || transfer.state === 'cancelled' || transfer.state === 'reversed') return transfer;
+    await this.notePayments(transfer, load, now);
     return (await applyVendorState(this, transfer, load, transfer.idempotencyKey, now)).transfer;
+  }
+
+  /**
+   * A second (or Nth) payment on one page (T-1467): a submitted, held, pending or settled load whose read lists two or more live payment ids opens one
+   * `load_paid_twice` case. Posts nothing and changes no state: the settle journal stays one per load, and the surplus is for people.
+   */
+  async notePayments(t: Transfer, vendor: VendorLoad, now: Date): Promise<void> {
+    if (t.state !== 'submitted' && t.state !== 'pending_hold' && t.state !== 'pending' && t.state !== 'settled') return;
+    const ids = livePaymentIds(vendor);
+    if (ids.length < 2) return;
+    await openPaidTwiceCase(this.d.db, t, vendor.loadId, ids, now);
   }
 
   // ---- expiry (T-1460) ----
@@ -580,13 +592,13 @@ export class LoadService implements LoadActivities {
   /** The sweep's watch of an expired load (and the event path): a read that shows a payment opens the case. Never moves the transfer. */
   async followExpired(t: Transfer, vendor: VendorLoad, now: Date): Promise<void> {
     if (t.state !== 'failed' || t.failureCode !== PAGE_EXPIRED || !PAID_STATUSES.has(vendor.status)) return;
-    await openPaidAfterExpiryCase(this.d.db, t, vendor.loadId, vendor.status, now);
+    await openPaidAfterExpiryCase(this.d.db, t, vendor.loadId, vendor.status, now, livePaymentIds(vendor));
   }
 
   /** A settle or hold found the load expired: the case, no journal, and the transfer as it now is. */
-  private async lateAfterExpiry(transfer: Transfer, loadId: string | undefined, status: string, now: Date): Promise<Transfer> {
+  private async lateAfterExpiry(transfer: Transfer, vendor: { loadId?: string | undefined; status: string; ids?: readonly string[] }, now: Date): Promise<Transfer> {
     const current = (await this.d.transfers.get(transfer.id)) ?? transfer;
-    await openPaidAfterExpiryCase(this.d.db, current, loadId, status, now);
+    await openPaidAfterExpiryCase(this.d.db, current, vendor.loadId, vendor.status, now, vendor.ids ?? []);
     return current;
   }
 

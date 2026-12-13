@@ -1,11 +1,11 @@
 // The three load case openers share one reopen statement (T-0765, TST-WAL-003). For each kind: opening twice leaves one row; a resolved
 // or dismissed case reopens with the earlier decision kept under `payload.reopened`; an `investigating` one is left alone; the payload
 // holds ids and amounts only. Driven directly over PGlite; the end-to-end paths stay in loads.test.ts.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import type { Transfer } from '../transfers/service.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { creditCase, creditCaseKey, openCreditCase, openReturnedCase, openUnknownLoadCase, reopenableCase, returnedCaseKey, unknownLoadKey, unknownLoadOpen } from './load-cases.ts';
+import { creditCase, creditCaseKey, livePaymentIds, openCreditCase, openPaidAfterExpiryCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, reopenableCase, paidAfterExpiryKey, paidTwiceKey, returnedCaseKey, unknownLoadKey, unknownLoadOpen } from './load-cases.ts';
 
 let db: TestDatabase;
 const NOW = new Date('2026-11-02T09:00:00Z');
@@ -166,5 +166,102 @@ describe('the literal case keys (T-0765 review)', () => {
     await open(t);
     const rows = (await db.query<{ kind: string }>(`select kind from ops.case where dedupe_key = $1`, [`${prefix}${t.id}`])).rows;
     expect(rows).toEqual([{ kind }]);
+  });
+});
+
+// T-1467: a second payment on one page. One row per transfer, ids unioned in one statement, never a read first.
+const idsOf = (row: { payload: Record<string, unknown> }) => row.payload.paymentIds as string[];
+const decide = (key: string, status: string) => db.query(`update ops.case set status = $2, resolution = 'by hand', resolved_at = $3 where dedupe_key = $1`, [key, status, NOW]);
+
+describe('load_paid_twice (T-1467, TST-WAL-003)', () => {
+  it('K1: one row, reopened only on a new id, an investigating row keeps its assignee', async () => {
+    const t = transferOf();
+    const key = paidTwiceKey(t.id);
+    await openPaidTwiceCase(db, t, 'ld_1', ['a', 'b'], NOW);
+    await openPaidTwiceCase(db, t, 'ld_1', ['b', 'a'], LATER);
+    expect(await rowOf(key)).toHaveLength(1);
+    expect((await rowOf(key))[0]).toMatchObject({ kind: 'load_paid_twice', severity: 'high', status: 'open' });
+    await decide(key, 'resolved');
+    await openPaidTwiceCase(db, t, 'ld_1', ['a', 'b'], LATER);
+    expect((await rowOf(key))[0]!.status).toBe('resolved');
+    await openPaidTwiceCase(db, t, 'ld_1', ['a', 'b', 'c'], LATER);
+    const [row] = await rowOf(key);
+    expect(row!.status).toBe('open');
+    expect(idsOf(row!)).toEqual(['a', 'b', 'c']);
+    expect(row!.payload.reopened).toMatchObject({ was: 'resolved', resolution: 'by hand' });
+    expect(BigInt((row!.payload.amount as { minor: string }).minor)).toBe(10_000n);
+    await db.query(`update ops.case set status = 'investigating', assigned_to = $2 where dedupe_key = $1`, [key, uuidv7(NOW)]);
+    const before = (await db.query<{ assigned_to: string }>(`select assigned_to from ops.case where dedupe_key = $1`, [key])).rows[0]!.assigned_to;
+    await openPaidTwiceCase(db, t, 'ld_1', ['a', 'd'], LATER);
+    const after = (await db.query<{ status: string; assigned_to: string }>(`select status, assigned_to from ops.case where dedupe_key = $1`, [key])).rows[0]!;
+    expect(after).toEqual({ status: 'investigating', assigned_to: before });
+    expect(idsOf((await rowOf(key))[0]!)).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('K2: load_paid_after_expiry reopens on a new id, not on a repeat; no ids behaves as T-1460', async () => {
+    const t = transferOf();
+    const key = paidAfterExpiryKey(t.id);
+    await openPaidAfterExpiryCase(db, t, 'ld_1', 'succeeded', NOW, ['a']);
+    await decide(key, 'resolved');
+    await openPaidAfterExpiryCase(db, t, 'ld_1', 'succeeded', LATER, ['a']);
+    expect((await rowOf(key))[0]!.status).toBe('resolved');
+    await openPaidAfterExpiryCase(db, t, 'ld_1', 'succeeded', LATER, ['a', 'b']);
+    expect((await rowOf(key))[0]).toMatchObject({ status: 'open' });
+    expect(idsOf((await rowOf(key))[0]!)).toEqual(['a', 'b']);
+    // The five-argument form (raceLost): same status, no ids, stays decided; a changed status reopens.
+    await decide(key, 'resolved');
+    await openPaidAfterExpiryCase(db, t, 'ld_1', 'succeeded', LATER);
+    expect((await rowOf(key))[0]!.status).toBe('resolved');
+    await openPaidAfterExpiryCase(db, t, 'ld_1', 'on_hold', LATER);
+    expect((await rowOf(key))[0]).toMatchObject({ status: 'open' });
+    expect(idsOf((await rowOf(key))[0]!)).toEqual(['a', 'b']);
+  });
+
+  it('K2: a payload with no paymentIds reopens once and then holds the ids', async () => {
+    const t = transferOf();
+    const key = paidAfterExpiryKey(t.id);
+    await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'load_paid_after_expiry', $2, 'high', 'resolved', '{"vendorStatus":"succeeded"}'::jsonb, $3)`, [uuidv7(NOW), key, NOW]);
+    await openPaidAfterExpiryCase(db, t, 'ld_1', 'succeeded', LATER, ['a']);
+    expect((await rowOf(key))[0]).toMatchObject({ status: 'open' });
+    expect(idsOf((await rowOf(key))[0]!)).toEqual(['a']);
+    await decide(key, 'resolved');
+    await openPaidAfterExpiryCase(db, t, 'ld_1', 'succeeded', LATER, ['a']);
+    expect((await rowOf(key))[0]!.status).toBe('resolved');
+  });
+
+  it('K2: an open case takes the new vendor status along with the new ids', async () => {
+    const t = transferOf();
+    await openPaidAfterExpiryCase(db, t, 'ld_1', 'on_hold', NOW, ['a']);
+    await openPaidAfterExpiryCase(db, t, 'ld_1', 'succeeded', LATER, ['a', 'b']);
+    expect((await rowOf(paidAfterExpiryKey(t.id)))[0]!.payload.vendorStatus).toBe('succeeded');
+  });
+
+  it('K3: livePaymentIds reads the field and refuses a part it cannot read', () => {
+    const load = (metadata?: Record<string, string>) => ({ loadId: 'x', method: 'hosted', status: 'succeeded', amount: money(1n, 'USD'), ...(metadata ? { metadata } : {}) }) as never;
+    expect(livePaymentIds(load())).toEqual([]);
+    expect(livePaymentIds(load({ livePaymentIds: '' }))).toEqual([]);
+    expect(livePaymentIds(load({ livePaymentIds: 'x:1:a,x:1:b' }))).toEqual(['x:1:a', 'x:1:b']);
+    expect(() => livePaymentIds(load({ livePaymentIds: 'x:1:a,bad id' }))).toThrow(expect.objectContaining({ code: 'PROVIDER_UNAVAILABLE' }));
+    expect(paidTwiceKey('x')).toBe('load-paid-twice:x');
+  });
+
+  it('K4: an open row that appeared since the event began takes its ids; each opener is one insert-on-conflict statement', async () => {
+    for (const [kind, key, open] of [
+      ['load_paid_twice', paidTwiceKey, (t: Transfer, ids: string[]) => openPaidTwiceCase(db, t, 'ld_1', ids, LATER)],
+      ['load_paid_after_expiry', paidAfterExpiryKey, (t: Transfer, ids: string[]) => openPaidAfterExpiryCase(db, t, 'ld_1', 'succeeded', LATER, ids)],
+    ] as const) {
+      const t = transferOf();
+      await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, $2, $3, 'high', 'open', '{"paymentIds":["a","b"],"vendorStatus":"succeeded"}'::jsonb, $4)`, [uuidv7(NOW), kind, key(t.id), NOW]);
+      const spy = vi.spyOn(db, 'query');
+      await open(t, ['a', 'b', 'c']);
+      const sent = spy.mock.calls.map((c) => String(c[0]));
+      spy.mockRestore();
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatch(/^\s*insert into ops\.case[\s\S]*on conflict \(dedupe_key\) do update/);
+      const rows = await rowOf(key(t.id));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.status).toBe('open');
+      expect(idsOf(rows[0]!)).toEqual(['a', 'b', 'c']);
+    }
   });
 });

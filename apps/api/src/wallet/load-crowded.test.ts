@@ -295,6 +295,85 @@ describe('an institution chapter\'s payment event moves its hosted load (T-1457,
     expect(await cases()).toHaveLength(1);
   }, 60_000);
 
+  const caseRows = async (kind: string, transferId: string) =>
+    (await db.query<{ status: string; payload: Record<string, unknown> }>(`select status, payload from ops.case where kind = $1 and dedupe_key = $2`, [kind, `${kind.replaceAll('_', '-')}:${transferId}`])).rows;
+  const resolve = (kind: string, transferId: string) => db.query(`update ops.case set status = 'resolved', resolution = 'by hand', resolved_at = $3 where dedupe_key = $1 and kind = $2`, [`${kind.replaceAll('_', '-')}:${transferId}`, kind, T]);
+  const usd = async (partyId: string) => (await app.services.accounts.purses(partyId)).find((x) => x.currency === 'USD')!.available.minor;
+  const refOfPayment = (chapter: string, id: string) => `crowded:${chapter}:${id}`;
+
+  it('D1: a settled card load paid twice opens one load_paid_twice case and credits once, however often the events come', async () => {
+    const l = await hosted(chapters.A, 'd1-twice-0001');
+    const p1 = fake.payIntent(l.ref, 'card');
+    await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p1, l.intent));
+    expect((await stateOf(l.view.id)).state).toBe('settled');
+    expect(await caseRows('load_paid_twice', l.view.id)).toHaveLength(0);
+    const p2 = fake.payIntent(l.ref, 'card');
+    const second = paymentEvent('collect.payment.succeeded', chapters.A, p2, l.intent);
+    const { rawBody } = await deliver(second);
+    expect((await stateOf(l.view.id)).state).toBe('settled');
+    expect(await journals(settleKey('d1-twice-0001'))).toBe(1);
+    expect(await usd(l.m.partyId)).toBe(10_000n);
+    let rows = await caseRows('load_paid_twice', l.view.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.payload.paymentIds).toEqual([refOfPayment(chapters.A, p1), refOfPayment(chapters.A, p2)].sort());
+    expect(rows[0]!.payload.amount).toEqual(USD_100);
+    const dup = await dispatch(hook, { method: 'POST', url: '/v1/webhooks/crowded', headers: { 'x-webhook-signature': computeCrowdedSignature(HOOK_SECRET, rawBody) }, rawBody, now: T });
+    expect(dup.body).toEqual({ received: 1, stored: 0, duplicates: 1 });
+    await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p2, l.intent));
+    rows = await caseRows('load_paid_twice', l.view.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.payload.paymentIds).toHaveLength(2);
+    await resolve('load_paid_twice', l.view.id);
+    const p3 = fake.payIntent(l.ref, 'card');
+    await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p3, l.intent));
+    rows = await caseRows('load_paid_twice', l.view.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe('open');
+    expect(rows[0]!.payload.paymentIds).toHaveLength(3);
+    expect(await journals(settleKey('d1-twice-0001'))).toBe(1);
+    expect(await usd(l.m.partyId)).toBe(10_000n);
+  }, 60_000);
+
+  it('D2: a held load paid again by card opens one load_paid_twice case and stays held', async () => {
+    const l = await hosted(chapters.A, 'd2-held-0001');
+    const p1 = fake.payIntent(l.ref, 'ach');
+    fake.process(p1);
+    fake.settle(p1);
+    await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p1, l.intent));
+    expect((await stateOf(l.view.id)).state).toBe('pending_hold');
+    const p2 = fake.payIntent(l.ref, 'card');
+    await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p2, l.intent));
+    expect((await stateOf(l.view.id)).state).toBe('pending_hold');
+    expect(await journals(holdKey('d2-held-0001'))).toBe(1);
+    expect(await journals(settleKey('d2-held-0001'))).toBe(0);
+    const rows = await caseRows('load_paid_twice', l.view.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.payload.paymentIds).toHaveLength(2);
+  }, 60_000);
+
+  it('D3: an expired page paid twice reopens the one load_paid_after_expiry case on the second payment, posting nothing', async () => {
+    const l = await hosted(chapters.A, 'd3-late-0001');
+    const link = (await linkOf(l.view.id))!;
+    const read = await registry.resolve<FundingPort>('funding', 'US').getLoad(link);
+    await app.services.loads.expireLapsed(await stateOf(l.view.id), read, new Date(T.getTime() + 90 * 60_000));
+    const avail = await usd(l.m.partyId);
+    const p1 = fake.payIntent(l.ref, 'card');
+    await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p1, l.intent));
+    expect(await caseRows('load_paid_after_expiry', l.view.id)).toHaveLength(1);
+    await resolve('load_paid_after_expiry', l.view.id);
+    await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p1, l.intent));
+    expect((await caseRows('load_paid_after_expiry', l.view.id))[0]!.status).toBe('resolved');
+    const p2 = fake.payIntent(l.ref, 'card');
+    await deliver(paymentEvent('collect.payment.succeeded', chapters.A, p2, l.intent));
+    const rows = await caseRows('load_paid_after_expiry', l.view.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe('open');
+    expect(rows[0]!.payload.paymentIds).toEqual([refOfPayment(chapters.A, p1), refOfPayment(chapters.A, p2)].sort());
+    expect(await stateOf(l.view.id)).toMatchObject({ state: 'failed', failureCode: 'PAGE_EXPIRED' });
+    expect(await journals(settleKey('d3-late-0001'))).toBe(0);
+    expect(await usd(l.m.partyId)).toBe(avail);
+  }, 60_000);
+
   it('chapter B\'s event naming A\'s intent moves nothing', async () => {
     const l = await hosted(chapters.A, 'w3-cross-0001');
     const p = fake.payIntent(l.ref, 'card');
