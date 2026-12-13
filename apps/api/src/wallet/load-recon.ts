@@ -79,7 +79,8 @@ export interface HostedLoadReconDeps {
   port: () => FundingPort;
   provider: string;
   market: Market;
-  clock?: () => Date;
+  /** Required: the run's deadline reads it, and a default of the real date would break any test or replay on a fixed day. */
+  clock: () => Date;
   sleep?: (ms: number) => Promise<void>;
   limits?: { maxReads?: number };
 }
@@ -148,7 +149,7 @@ export class HostedLoadRecon {
     };
 
     // The run's start is `now` (the value that sets `day`); a clock behind it never stops the run.
-    const clock = this.d.clock ?? ((): Date => new Date());
+    const clock = this.d.clock;
     const startedBefore = israelClock(now) < RECON_STOP_AT;
     const pastDeadline = (): boolean => {
       const at = clock();

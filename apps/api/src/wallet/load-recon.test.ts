@@ -611,17 +611,22 @@ describe('H17: the 05:45 IL stop', () => {
     const made = await five();
     // The fifth, unread load stands for any load of the market: its cover is what the capped case drops.
     const sixth = made[4]!;
+    const settled = await settledLoad(2);
     expect(await hostedReconCovers(db, 'crowded', sixth.loadId, il('03:00'), ['US'])).toBe(true);
+    expect(await hostedReconCovers(db, 'crowded', settled.loadId, il('03:00'), ['US'])).toBe(true);
     const t = ticking(il('04:30'), 20);
     const r = await recon({ clock: t.clock }).run(il('04:30'));
     expect(vendor.calls).toEqual(made.slice(0, 4).map((m) => m.loadId));
     expect(t.seen.slice(0, 5)).toEqual(['04:30', '04:50', '05:10', '05:30', '05:50'].map((h) => il(h).toISOString()));
-    expect(r).toMatchObject({ deadline: true, notRead: 1, read: 4 });
+    // The settled load is in the window too and is read after the pending ones, so two loads are left unread.
+    expect(r).toMatchObject({ deadline: true, notRead: 2, read: 4 });
     const rows = await cases('hosted-load-recon:capped:US:2026-12-13');
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.payload).toMatchObject({ reason: 'recon_capped', notRead: 1, cause: 'deadline' });
+    expect(rows[0]!.payload).toMatchObject({ reason: 'recon_capped', notRead: 2, cause: 'deadline' });
     const next = new Date(il('03:00').getTime() + DAY);
     expect(await hostedReconCovers(db, 'crowded', sixth.loadId, next, ['US'])).toBe(false);
+    // Market-wide: the settled load, also in the window, loses the cover too.
+    expect(await hostedReconCovers(db, 'crowded', settled.loadId, next, ['US'])).toBe(false);
   });
 
   it('a run started at 10:00 (a forced run) gets 75 minutes, then stops with cause deadline', async () => {
