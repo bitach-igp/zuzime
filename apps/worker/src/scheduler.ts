@@ -230,13 +230,15 @@ export const noLock: JobLock = { withLock: async (_job, fn) => ({ ran: true, val
 
 /**
  * A sweep that reports `vendorReads` (how often it asked a vendor) has it on its log line, so what a sweep costs shows in the logs (T-0681);
- * the outbox drain's `published` and `failed` (T-0687) ride the same way. Only numbers are copied, never anything else a result carries.
+ * the outbox drain's `published` and `failed` (T-0687) ride the same way, and a `skipped` reason word (T-1483). Only those keys are copied, never anything else a result carries.
  */
-function countsOf(value: unknown): { vendorReads?: number; published?: number; failed?: number } {
+function countsOf(value: unknown): { vendorReads?: number; published?: number; failed?: number; skipped?: string } {
   const v = typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
   return {
     ...(typeof v['vendorReads'] === 'number' ? { vendorReads: v['vendorReads'] } : {}),
     ...(typeof v['published'] === 'number' ? { published: v['published'] } : {}),
     ...(typeof v['failed'] === 'number' ? { failed: v['failed'] } : {}),
+    // A fixed reason word (`crowded_hosted_recon`, `not_crowded`, `flag_off`), never vendor or personal data: anything else is dropped (T-1483).
+    ...(typeof v['skipped'] === 'string' && /^[a-z_]{1,40}$/.test(v['skipped']) ? { skipped: v['skipped'] } : {}),
   };
 }
