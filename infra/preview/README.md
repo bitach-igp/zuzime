@@ -78,3 +78,26 @@ terraform destroy …  # same vars
 
 You need an Identity Center session in club-shared that may assume `zuz-deploy` in staging,
 plus `aws` and `jq` on PATH for the database script.
+
+## The standing instance (T-1481)
+
+Beside the per-PR stacks the same root plans one standing API: `-var standing=true` and no `pr_number`
+(exactly one of the two; the other combinations fail validation). It runs `APP_ENV=preview` with
+simulators for every vendor at `preview.<staging domain>` (listener priority 999), as services
+`zuz-preview-app-api` and `zuz-preview-app-worker`, tagged `Preview = standing` instead of
+`PullRequest`, with `PREVIEW_INSTANCE=app` instead of `PREVIEW_PR`. Only the standing instance sets
+`PROVIDER_AUTH_PASSKEY=webauthn`, `AUTH_RP_ID=app.zuzime.com` and `AUTH_ORIGINS=https://app.zuzime.com`:
+the relying party the `preview` builds use (owner decision 2026-12-13). The API accepts that rpId only
+under `APP_ENV` development, preview or test; staging and prod keep exactly one rpId each, and the
+per-PR stacks get none of the three keys. The tag, the state key and the deploy workflow are T-1482's.
+
+**Its database is never dropped.** `preview_app` is created by `null_resource.standing_database` (create
+provisioner only, `prevent_destroy = true`, `ignore_changes = [triggers]` so a new script hash or db-tool
+task definition neither replaces it nor fails later runs), and `preview-db.sh drop` of `preview_app`
+exits 2 before any AWS call. Dropping it is a person's job, with `psql` on the db-tool task. The script
+accepts exactly `preview_<n>` and `preview_app`. Terraform 1.9 or newer is required.
+
+```
+terraform apply -var standing=true -var image_tag=standing-abc1234 \
+  -var staging_account_id=… -var shared_account_id=…   # state key preview/app.tfstate
+```

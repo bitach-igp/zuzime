@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.7"
+  required_version = ">= 1.9"
 
   required_providers {
     aws = {
@@ -13,6 +13,7 @@ terraform {
   }
 
   # Partial configuration: backend.hcl plus `-backend-config="key=preview/pr-<n>.tfstate"`
-  # passed by .github/workflows/preview.yml so each PR has its own state.
+  # passed by .github/workflows/preview.yml so each PR has its own state (the standing instance, T-1482, uses preview/app.tfstate).
+  # >= 1.9: the standing validation reads another variable (T-1481).
   backend "s3" {}
 }
