@@ -8,7 +8,7 @@ One Terraform root, applied once per PR by `.github/workflows/preview.yml`, that
 | Piece | What |
 |---|---|
 | `api` service | 1 Fargate task (0.5 vCPU / 1 GB) on this PR's `zuz/api:pr-<n>-<sha>` image |
-| `worker` service | 1 task on `zuz/worker:pr-<n>-<sha>`; Temporal task queues prefixed `preview-<n>` |
+| `worker` service | 1 task on `zuz/worker:pr-<n>-<sha>` |
 | Database | `preview_<n>` on the shared staging RDS instance, owned by `club_app`, dropped on close |
 | Hostname | `preview-<n>.staging.zuz.example` → staging ALB, host-header rule priority `1000 + n` |
 | Providers | `PROVIDER_MODE_DEFAULT=sim`: every port binds to its simulator |
@@ -50,8 +50,6 @@ Assumptions on the application side (owned by other task cards):
 - The api/worker images run migrations on boot when `MIGRATE_ON_BOOT=true` (T-0005 tooling).
 - `apps/api/Dockerfile` and `apps/worker/Dockerfile` build the two images; the api exposes
   `GET /healthz` on port 3000 and serves the OpenAPI paths under `/v1`.
-- The worker honours `TEMPORAL_TASK_QUEUE_PREFIX` so previews share the staging namespace
-  without stealing each other's work.
 
 ## GitHub configuration
 

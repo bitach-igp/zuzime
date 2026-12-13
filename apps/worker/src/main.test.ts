@@ -37,7 +37,6 @@ beforeAll(async () => {
     APP_ENV: 'test',
     DATABASE_URL: `postgres://postgres@${server.getServerConn()}/postgres?sslmode=disable`,
     DATABASE_POOL_MAX: '1',
-    TEMPORAL_ADDRESS: 'localhost:7233',
     PROVIDER_MODE_DEFAULT: 'sim',
     JWT_SIGNING_KEY: JSON.stringify(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' })),
     JWT_SIGNING_KID: 'test-key',

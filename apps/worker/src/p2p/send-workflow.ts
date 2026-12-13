@@ -1,7 +1,7 @@
 // SendWorkflow host (T-0505, REQ-PAY-001/005): one run per Idempotency-Key, which is the workflow id,
 // the transfer's key and the journal's key, so however often it runs there is one transfer and one
-// journal. The deterministic body is `runSend` (apps/api/src/p2p/send.ts); this side hosts it for
-// Temporal (ADR-002) and adds the sweep: a send left submitted (the process died between the journal
+// journal. The deterministic body is `runSend` (apps/api/src/p2p/send.ts); this side runs it under
+// the scheduler (ADR-002) and adds the sweep: a send left submitted (the process died between the journal
 // and the settle, or before the recipient was told) is finished on the next cycle, with the same keys.
 import { runSend, type P2pSendService, type SendInput, type SendRun } from '@zuz/api/p2p/send';
 

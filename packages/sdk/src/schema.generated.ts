@@ -4580,7 +4580,7 @@ export interface components {
             readonly status: "preview" | "awaiting_second_approval" | "running" | "completed" | "failed";
             /** @description On a preview, the planned total. On a run that has started, the amount paid in this attempt */
             readonly total: components["schemas"]["Money"];
-            /** @description Temporal id allowance:{schedule}:{date} */
+            /** @description Workflow id allowance:{schedule}:{date} */
             readonly workflowId: string;
         };
         readonly AllowanceRunRequest: {

@@ -1,5 +1,5 @@
 // Transactional outbox (T-0205). State changes insert an ops.outbox row in the same transaction;
-// the publisher drains it at least once to the event sink (Temporal signal, notification, webhook).
+// the publisher drains it at least once to the event sink (notification, webhook).
 import type { Database, SqlClient } from '../db.ts';
 
 export interface OutboxMessage {

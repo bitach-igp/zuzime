@@ -64,7 +64,6 @@ export const APP_ENVS = ['development', 'test', 'preview', 'staging', 'prod'] as
 export const baseConfigShape = {
   APP_ENV: z.enum(APP_ENVS),
   DATABASE_URL: z.string().url(),
-  TEMPORAL_ADDRESS: z.string().regex(/^[^\s:]+:\d+$/, 'host:port'),
   PROVIDER_MODE_DEFAULT: z.enum(['sim', 'sandbox', 'live']),
 } as const;
 

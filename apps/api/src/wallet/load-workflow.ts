@@ -1,5 +1,5 @@
 // The load workflow (T-0764, split from loads.ts): the load constants and types, `runLoad` (the deterministic workflow body, pure over
-// `LoadActivities` so Temporal, ADR-002, can host it unchanged) and `applyVendorState`. `loads.ts` re-exports every name here; its
+// `LoadActivities`, so the scheduler (ADR-002) runs it and tests drive it without a vendor) and `applyVendorState`. `loads.ts` re-exports every name here; its
 // header comment tells the whole load story. Moved verbatim: no behaviour change.
 import type { Currency, Money, toWire } from '@zuz/domain';
 import { FundingError, type FundingMethod, type HostedLoadInput, type Load as VendorLoad, type LoadAction } from '@zuz/ports';
@@ -34,10 +34,8 @@ export interface LoadInput {
   kind?: 'deposit';
   /**
    * A hosted load's payer address (read from the connection, never the body) and consent (T-1430); `pull` sends it to the vendor. Not stored on
-   * the transfer and not compared by the key-reuse check. PERSONAL DATA under Temporal: `payerIp` is the payer's IP address. Today `runLoad` runs
-   * in process and this input is not persisted; once Temporal hosts the same body (ADR-002, when the money flags turn on) the workflow input, and
-   * so the IP, lands in workflow history. The card that moves loads onto Temporal must either encrypt the payload (a payload codec) or hand the IP
-   * to the `pull` activity outside the workflow input, and state the history retention.
+   * the transfer and not compared by the key-reuse check. PERSONAL DATA: `payerIp` is the payer's IP address. `runLoad` runs
+   * in process and the IP is never persisted in a workflow input; a future durable engine must not persist it in clear.
    */
   hosted?: HostedLoadInput;
   /** The enrolment a hosted load's payer was admitted through (T-1450): an enrolment uuid, not personal data. `begin` pins it to the transfer; `pull` reads the pin. */

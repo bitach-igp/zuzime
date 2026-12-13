@@ -82,8 +82,13 @@ run "every_alert_row_has_an_alarm_naming_its_run" {
   }
 
   assert {
-    condition     = anytrue([for d in output.alarm_descriptions : strcontains(d, "Temporal backlog") && strcontains(d, "RUN-05")])
-    error_message = "the alert table row Temporal backlog needs an alarm whose description names it and RUN-05"
+    condition     = !anytrue([for d in output.alarm_descriptions : strcontains(lower(d), join("", ["tem", "poral"]))])
+    error_message = "T-1479: no alarm description mentions the removed workflow engine (its backlog alarm is gone)"
+  }
+
+  assert {
+    condition     = anytrue([for d in output.alarm_descriptions : strcontains(d, "Webhook lag") && strcontains(d, "RUN-05")]) && length(output.alarm_descriptions) > 10
+    error_message = "T-1479 positive control: RUN-05 keeps its Webhook lag alarm and the descriptions are not empty"
   }
 
   assert {

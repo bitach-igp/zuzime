@@ -100,15 +100,6 @@ variable "webhook_provider_cidrs" {
   default     = []
 }
 
-variable "temporal_address" {
-  description = "Temporal Cloud gRPC endpoint for this environment's namespace."
-  type        = string
-}
-
-variable "temporal_namespace" {
-  type = string
-}
-
 variable "identity_center_saml_metadata" {
   description = "SAML metadata XML of the Identity Center application for Client VPN; null leaves the VPN off."
   type        = string

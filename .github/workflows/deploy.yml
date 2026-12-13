@@ -345,7 +345,7 @@ jobs:
           WITH_RECORD_PROFILE: "1"
         run: bash "$GITHUB_WORKSPACE/tools/release/deploy/configure-profiles.sh"
 
-      # Not secrets: the root's required variables (account ids, hosted zone, registry, Temporal endpoint, OIDC client id...).
+      # Not secrets: the root's required variables (account ids, hosted zone, registry, OIDC client id...).
       - name: Write the Terraform variables
         env:
           TFVARS: ${{ vars.TERRAFORM_VARS }}

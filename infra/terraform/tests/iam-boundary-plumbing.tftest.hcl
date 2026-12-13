@@ -529,16 +529,6 @@ run "preview_puts_staging_boundary_on_the_api_and_worker_roles" {
   }
 
   override_data {
-    target = data.aws_ssm_parameter.staging["temporal_cert_secret_arn"]
-    values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/temporal-cert-AbCdEf" }
-  }
-
-  override_data {
-    target = data.aws_ssm_parameter.staging["temporal_key_secret_arn"]
-    values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/temporal-key-AbCdEf" }
-  }
-
-  override_data {
     target = data.aws_ssm_parameter.staging["pii_data_key_secret_arn"]
     values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/pii-data-key-AbCdEf" }
   }
@@ -551,16 +541,6 @@ run "preview_puts_staging_boundary_on_the_api_and_worker_roles" {
   override_data {
     target = data.aws_ssm_parameter.staging["staff_jwks_secret_arn"]
     values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/staff-jwks-AbCdEf" }
-  }
-
-  override_data {
-    target = data.aws_ssm_parameter.staging["temporal_address"]
-    values = { insecure_value = "temporal.zuz.internal:7233" }
-  }
-
-  override_data {
-    target = data.aws_ssm_parameter.staging["temporal_namespace"]
-    values = { insecure_value = "zuz" }
   }
 
   override_data {
@@ -586,6 +566,16 @@ run "preview_puts_staging_boundary_on_the_api_and_worker_roles" {
   override_data {
     target = data.aws_ssm_parameter.staging["domain"]
     values = { insecure_value = "staging.zuz.example" }
+  }
+
+  assert {
+    condition     = !anytrue([for k in keys(data.aws_ssm_parameter.staging) : strcontains(lower(k), join("", ["tem", "poral"]))])
+    error_message = "T-1479: the preview root's SSM reads carries nothing about the removed workflow engine"
+  }
+
+  assert {
+    condition     = contains(keys(data.aws_ssm_parameter.staging), "db_app_password_secret_arn") && contains(keys(data.aws_ssm_parameter.staging), "domain")
+    error_message = "T-1479 positive control: the preview root's SSM reads still carries db_app_password_secret_arn and domain"
   }
 
   assert {
@@ -635,8 +625,6 @@ run "staging_certificate_and_database_group" {
     image_tag               = "abc1234"
     image_digests           = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
     locked_backup_vault_arn = "arn:aws:backup:eu-central-1:222222222222:backup-vault:zuz-locked"
-    temporal_address        = "temporal.zuz.internal:7233"
-    temporal_namespace      = "zuz"
     pager_endpoint          = "https://events.pager.example/integration/test/enqueue"
   }
 
@@ -661,10 +649,18 @@ run "staging_module_roles_carry_staging_boundary" {
     image_tag               = "abc1234"
     image_digests           = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
     locked_backup_vault_arn = "arn:aws:backup:eu-central-1:222222222222:backup-vault:zuz-locked"
-    temporal_address        = "temporal.zuz.internal:7233"
-    temporal_namespace      = "zuz"
     pager_endpoint          = "https://events.pager.example/integration/test/enqueue"
     markets                 = ["il", "us"]
+  }
+
+  assert {
+    condition     = !anytrue([for k in keys(local.preview_exports) : strcontains(lower(k), join("", ["tem", "poral"]))])
+    error_message = "T-1479: envs/staging's preview exports carries nothing about the removed workflow engine"
+  }
+
+  assert {
+    condition     = contains(keys(local.preview_exports), "db_app_password_secret_arn") && contains(keys(local.preview_exports), "domain")
+    error_message = "T-1479 positive control: envs/staging's preview exports still carries db_app_password_secret_arn and domain"
   }
 
   assert {
@@ -698,8 +694,6 @@ run "prod_certificate_and_database_group" {
     image_tag               = "abc1234"
     image_digests           = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
     locked_backup_vault_arn = "arn:aws:backup:eu-central-1:222222222222:backup-vault:zuz-locked"
-    temporal_address        = "temporal.zuz.internal:7233"
-    temporal_namespace      = "zuz"
     webhook_provider_cidrs  = ["198.51.100.0/24"]
     pager_endpoint          = "https://events.pager.example/integration/test/enqueue"
   }
@@ -736,8 +730,6 @@ run "prod_module_roles_carry_prod_boundary" {
     image_tag               = "abc1234"
     image_digests           = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
     locked_backup_vault_arn = "arn:aws:backup:eu-central-1:222222222222:backup-vault:zuz-locked"
-    temporal_address        = "temporal.zuz.internal:7233"
-    temporal_namespace      = "zuz"
     webhook_provider_cidrs  = ["198.51.100.0/24"]
     pager_endpoint          = "https://events.pager.example/integration/test/enqueue"
     markets                 = ["il", "us"]

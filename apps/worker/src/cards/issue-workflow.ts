@@ -4,7 +4,7 @@
 // it; a failure half-way is safe to rerun because each processor call carries the same key. Reports
 // whether the card was active within 60 s of the approval that unlocked it.
 //
-// Deterministic over an `activities` interface so Temporal (ADR-002) can host it unchanged; the API's
+// Deterministic over an `activities` interface so tests drive it without a vendor and the scheduler (ADR-002) runs it unchanged; the API's
 // CardService implements the interface (apps/api/src/cards/service.ts).
 import type { Card } from '@zuz/ports';
 
@@ -37,7 +37,7 @@ export const workflowId = (partyId: string): string => `card-issue:${partyId}`;
 
 /**
  * @param approvedAt when the T2 decision landed; the SLA clock starts there.
- * @param clock the workflow's notion of now (Temporal supplies its own; tests freeze it).
+ * @param clock the workflow's notion of now (tests freeze it).
  */
 export async function run(a: CardIssueActivities, partyId: string, approvedAt: Date, clock: () => Date = () => new Date()): Promise<IssueResult> {
   const wf = workflowId(partyId);

@@ -13,7 +13,7 @@ Rules that apply to every adapter here:
   read `process.env`; the app's Zod config loader does, and missing config crashes on boot.
 - Money is `Money { minor: bigint; currency }`. Vendor decimals are parsed to minor units as strings;
   there is no float arithmetic on amounts.
-- Adapters never retry. Retries, timeouts and compensation belong to the Temporal workflow calling the port.
+- Adapters never retry. Retries, timeouts and compensation belong to the workflow body calling the port.
 - Unknown vendor responses fail secure (`PROVIDER_UNAVAILABLE` or a typed port error), never a silent success.
 - Never log PAN, CVV, OTPs, tokens, client secrets or PII. Vendor ids only go to `ops.external_ref`.
 - Webhooks are signature-verified and deduped by vendor event id inside `parseWebhook`; the HTTP

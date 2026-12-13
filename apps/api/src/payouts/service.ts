@@ -6,8 +6,8 @@
 // the journal post, wallet → partner_settlement under `{key}:settle`, and the vendor pull carry the same
 // key. A failed webhook reverses that journal once and tells the payer by push (SEQ-09).
 //
-// `runPayout` is the deterministic body over `PayoutActivities`, so Temporal (ADR-002) can host it
-// unchanged; `PayoutService` is both the activities and the HTTP-facing entry.
+// `runPayout` is the deterministic body over `PayoutActivities`, so the scheduler (ADR-002) runs it
+// and tests drive it without a vendor; `PayoutService` is both the activities and the HTTP-facing entry.
 import { DomainError, fromWire, money, toWire, type Money } from '@zuz/domain';
 import { PayoutError, type NotifyPort, type Payout as VendorPayout, type PayoutPort } from '@zuz/ports';
 import { uuidv7 } from '@zuz/domain';
