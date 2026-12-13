@@ -583,6 +583,40 @@ describe('CrowdedFunding hosted loads (T-0700, TST-WAL-002, TST-WAL-003)', () =>
       expect(await h.adapter.getLoad(`crowded:${h.chapterId}:${second}`)).toMatchObject({ status: 'succeeded' });
     });
 
+    it('P1: the read lists the live payment ids (pending, processing, succeeded), oldest first (T-1467)', async () => {
+      const h = harness();
+      const l = await start(h);
+      const r = (id: string) => `crowded:${h.chapterId}:${id}`;
+      const live = async () => (await h.adapter.getLoad(l.loadId)).metadata?.['livePaymentIds'];
+      const a = h.fake.payIntent(ref(h, l), 'card');
+      expect(await live()).toBe(r(a));
+      h.clock.t = new Date(h.clock.t.getTime() + 1000);
+      const b = h.fake.payIntent(ref(h, l), 'card');
+      const second = await h.adapter.getLoad(l.loadId);
+      expect(second).toMatchObject({ status: 'succeeded', metadata: { paymentLoadId: r(b), livePaymentIds: `${r(a)},${r(b)}` } });
+      h.clock.t = new Date(h.clock.t.getTime() + 1000);
+      const c = h.fake.payIntent(ref(h, l), 'ach');
+      expect(await live()).toBe(`${r(a)},${r(b)},${r(c)}`);
+      h.fake.fail(c);
+      expect(await live()).toBe(`${r(a)},${r(b)}`);
+      h.fake.refundCard(a);
+      expect(await live()).toBe(r(b));
+    });
+
+    it('P2: a payment id that is not a plain token fails the read secure (T-1467)', async () => {
+      const wrap = (f: typeof globalThis.fetch): typeof globalThis.fetch => async (input, init) => {
+        const res = await f(input, init);
+        if (!String(input).includes('/intents/')) return res;
+        const body = (await res.json()) as { data?: { payments?: { id: string }[] } };
+        for (const p of body.data?.payments ?? []) p.id = `${p.id},evil`;
+        return new Response(JSON.stringify(body), { status: res.status, headers: { 'content-type': 'application/json' } });
+      };
+      const h = harness({ wrap });
+      const l = await start(h);
+      h.fake.payIntent(ref(h, l), 'card');
+      expect(await attempt(h.adapter.getLoad(l.loadId))).toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    });
+
     it('a payment never seen on a read of its intent is UNKNOWN_LOAD with no request', async () => {
       const h = harness();
       const l = await start(h);

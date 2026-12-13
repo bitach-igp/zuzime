@@ -2,7 +2,8 @@
 // load (`load_unknown`), the vendor refused the credit (`load_credit_refused`), and the vendor took money back after the wallet was
 // credited (`load_returned_after_release`). The three openers share one reopen statement, `reopenableCase`. Moved from LoadService with
 // the SQL, the keys and the payloads unchanged; the `refusals` counter stays on the service and counts on `openCreditCase`'s boolean.
-import { uuidv7 } from '@zuz/domain';
+import { DomainError, uuidv7 } from '@zuz/domain';
+import type { Load as VendorLoad } from '@zuz/ports';
 import type { SqlClient } from '../db.ts';
 import type { Transfer } from '../transfers/service.ts';
 
@@ -15,6 +16,9 @@ export const returnedCaseKey = (transferId: string): string => `load-returned:${
 export const PAGE_EXPIRED = 'PAGE_EXPIRED';
 /** The one case per transfer for a payment that arrived after its page was expired (T-1460). */
 export const paidAfterExpiryKey = (transferId: string): string => `load-paid-after-expiry:${transferId}`;
+
+/** The one case per transfer for a load credited or being credited that holds two or more live payments (T-1467). */
+export const paidTwiceKey = (transferId: string): string => `load-paid-twice:${transferId}`;
 
 export interface ReopenableCase {
   kind: string;
@@ -85,16 +89,67 @@ export async function openUnknownLoadCase(db: SqlClient, transfer: Transfer, loa
 }
 
 /**
- * A payment arrived for a load the sweep expired (T-1460): one case for people, `load_paid_after_expiry`, high, per transfer. It posts nothing and moves
- * nothing: `failed` is terminal, the payer was told, and only a person can tell "credit it" from "refund it". An open case is left alone. Ids and the
- * amount only.
+ * The live Crowded payment ids a read lists in `metadata.livePaymentIds` (T-1467), as the adapter wrote them. None is `[]`. A part that is not a plain
+ * token throws `PROVIDER_UNAVAILABLE`, never dropped: a dropped id is a payment unseen.
  */
-export async function openPaidAfterExpiryCase(db: SqlClient, transfer: Transfer, loadId: string | undefined, vendorStatus: string, now: Date): Promise<void> {
-  // A case people decided stays decided while the vendor keeps saying the same thing: only a changed status reopens it (a repeat read would otherwise invite a second credit or refund).
-  const prior = (await db.query<{ status: string; payload: { vendorStatus?: string } }>('select status, payload from ops.case where dedupe_key = $1', [paidAfterExpiryKey(transfer.id)])).rows[0];
-  if (prior && prior.status !== 'open' && prior.status !== 'investigating' && prior.payload.vendorStatus === vendorStatus) return;
-  await reopenableCase(db, {
-    kind: 'load_paid_after_expiry', dedupeKey: paidAfterExpiryKey(transfer.id), severity: 'high', now,
+export function livePaymentIds(load: VendorLoad): string[] {
+  const raw = (load as { metadata?: Record<string, unknown> }).metadata?.['livePaymentIds'];
+  if (typeof raw !== 'string') return [];
+  const parts = raw.split(',').filter((x) => x !== '');
+  for (const x of parts) if (!/^[A-Za-z0-9_:-]{1,200}$/.test(x)) throw new DomainError('PROVIDER_UNAVAILABLE', 'The funding provider listed a payment id that cannot be read');
+  return parts;
+}
+
+/**
+ * The one statement behind both payment cases (T-1467): `insert ... on conflict (dedupe_key) do update`, with no read first, so two events that
+ * race cannot lose an id (Postgres takes the row lock inside the statement; the later one merges into the row the earlier committed).
+ * `payload.paymentIds` is the sorted union of every id seen. An open or investigating row takes the union (and the new `vendorStatus`) in place;
+ * a resolved or dismissed one is reopened as `reopenableCase` reopens it, only when the read carries an id the row has not stored (a payload with
+ * none stores nothing, so every id is new once) or, for `load_paid_after_expiry`, when the vendor status changed. Posts nothing, moves nothing.
+ */
+export async function upsertPaymentCase(db: SqlClient, c: ReopenableCase & { paymentIds: readonly string[] }): Promise<void> {
+  const ids = [...new Set(c.paymentIds)].sort();
+  const decided = `ops.case.status in ('resolved', 'dismissed')`;
+  const union = `(select coalesce(jsonb_agg(v order by v collate "C"), '[]'::jsonb) from (
+        select jsonb_array_elements_text(coalesce(ops.case.payload->'paymentIds', '[]'::jsonb)) as v
+        union select jsonb_array_elements_text(excluded.payload->'paymentIds')) u)`;
+  const cleared = ['resolved_at', 'resolved_by', 'resolution', 'disposition', 'decided_by', 'decided_at', 'decision_note', 'assigned_to', 'assigned_at'];
+  await db.query(
+    `insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, $2, $3, $4, 'open', $5, $6)
+       on conflict (dedupe_key) do update set
+         status = case when ${decided} then 'open' else ops.case.status end,
+         ${cleared.map((col) => `${col} = case when ${decided} then null else ops.case.${col} end`).join(',\n         ')},
+         payload = case when ${decided}
+           then excluded.payload || jsonb_build_object('paymentIds', coalesce(${union}, '[]'::jsonb), 'reopened', jsonb_build_object('at', excluded.opened_at, 'was', ops.case.status, 'resolution', ops.case.resolution))
+           else ops.case.payload || jsonb_build_object('paymentIds', coalesce(${union}, '[]'::jsonb))
+             || case when excluded.payload ? 'vendorStatus' then jsonb_build_object('vendorStatus', excluded.payload->'vendorStatus') else '{}'::jsonb end
+         end
+       where not (coalesce(excluded.payload->'paymentIds', '[]'::jsonb) <@ coalesce(ops.case.payload->'paymentIds', '[]'::jsonb))
+          or (excluded.kind = 'load_paid_after_expiry' and ${decided} and ops.case.payload->>'vendorStatus' is distinct from excluded.payload->>'vendorStatus')`,
+    [uuidv7(c.now), c.kind, c.dedupeKey, c.severity, { ...c.payload, paymentIds: ids }, c.now],
+  );
+}
+
+/**
+ * A second (or Nth) payment on one page of a load credited or being credited (T-1467): one case, `load_paid_twice`, high, per transfer. One payment is
+ * credited once (the settle journal is one per load); the rest are surplus for people to refund or credit. It posts nothing and moves nothing. Ids and
+ * the load's own amount only.
+ */
+export async function openPaidTwiceCase(db: SqlClient, transfer: Transfer, loadId: string | undefined, paymentIds: readonly string[], now: Date): Promise<void> {
+  await upsertPaymentCase(db, {
+    kind: 'load_paid_twice', dedupeKey: paidTwiceKey(transfer.id), severity: 'high', now, paymentIds,
+    payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, state: transfer.state },
+  });
+}
+
+/**
+ * A payment arrived for a load the sweep expired (T-1460): one case for people, `load_paid_after_expiry`, high, per transfer. It posts nothing and moves
+ * nothing: `failed` is terminal, the payer was told, and only a person can tell "credit it" from "refund it". A case people decided reopens when the vendor
+ * status changed or the read carries a payment id it has not stored (T-1467); an open one takes new ids in place. Ids and the amount only.
+ */
+export async function openPaidAfterExpiryCase(db: SqlClient, transfer: Transfer, loadId: string | undefined, vendorStatus: string, now: Date, paymentIds: readonly string[] = []): Promise<void> {
+  await upsertPaymentCase(db, {
+    kind: 'load_paid_after_expiry', dedupeKey: paidAfterExpiryKey(transfer.id), severity: 'high', now, paymentIds,
     payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, vendorStatus, failureCode: PAGE_EXPIRED },
   });
 }
