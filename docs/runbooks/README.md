@@ -34,7 +34,6 @@ From Tab 3 §9. Each names its runbook.
 | Webhook lag | over 5 minutes | RUN-05 |
 | Reconciliation break | over $50, or aged over 24 h | RUN-03 |
 | Workflow failure | any failure in a money namespace | RUN-01 (provider) or RUN-03 (books) |
-| Temporal backlog | over 1,000 tasks | RUN-05 |
 | RDS CPU | over 80% for 15 minutes | RUN-02 |
 | Certificate expiry | within 14 days | RUN-07 (rotate before it bites) |
 | Port contract check | nightly suite red against the sandbox or live adapter | RUN-01 |

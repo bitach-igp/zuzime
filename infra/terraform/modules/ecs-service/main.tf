@@ -101,12 +101,12 @@ resource "aws_vpc_security_group_ingress_rule" "from_alb" {
   ip_protocol                  = "tcp"
 }
 
-# Outbound HTTPS leaves through NAT to Temporal Cloud and vendor APIs; AWS services use the VPC
+# Outbound HTTPS leaves through NAT to vendor APIs; AWS services use the VPC
 # endpoints. Only port 443 is open, so the wildcard destination is the narrowest workable rule.
 #tfsec:ignore:aws-ec2-no-public-egress-sgr
 resource "aws_vpc_security_group_egress_rule" "https" {
   security_group_id = aws_security_group.this.id
-  description       = "HTTPS to Temporal Cloud, vendors and VPC endpoints"
+  description       = "HTTPS to vendors and VPC endpoints"
   cidr_ipv4         = "0.0.0.0/0"
   from_port         = 443
   to_port           = 443

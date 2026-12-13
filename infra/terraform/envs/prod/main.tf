@@ -96,8 +96,6 @@ locals {
     APP_ENV               = local.env
     PROVIDER_MODE_DEFAULT = "live"
     DATABASE_URL          = local.database_url
-    TEMPORAL_ADDRESS      = var.temporal_address
-    TEMPORAL_NAMESPACE    = var.temporal_namespace
     AWS_REGION            = var.region
     TOKEN_ISSUER          = local.token_issuer
     JWT_SIGNING_KID       = "zuz-${local.env}-1"
@@ -118,13 +116,11 @@ locals {
   }
 
   common_secrets = {
-    PGPASSWORD           = module.secrets.arns["db-app-password"]
-    TEMPORAL_CLIENT_CERT = module.secrets.arns["temporal-client-cert"]
-    TEMPORAL_CLIENT_KEY  = module.secrets.arns["temporal-client-key"]
-    JWT_SIGNING_KEY      = module.secrets.arns["jwt-signing-key"]
-    PII_DATA_KEY         = module.secrets.arns["pii-data-key"]
-    PII_INDEX_KEY        = module.secrets.arns["pii-index-key"]
-    STAFF_JWKS           = module.secrets.arns["staff-jwks"]
+    PGPASSWORD      = module.secrets.arns["db-app-password"]
+    JWT_SIGNING_KEY = module.secrets.arns["jwt-signing-key"]
+    PII_DATA_KEY    = module.secrets.arns["pii-data-key"]
+    PII_INDEX_KEY   = module.secrets.arns["pii-index-key"]
+    STAFF_JWKS      = module.secrets.arns["staff-jwks"]
   }
   # Same secrets, but the database password is the club_jit one.
   jit_secrets = merge(local.common_secrets, { PGPASSWORD = module.secrets.arns["db-jit-password"] })
@@ -480,8 +476,6 @@ module "secrets" {
     "db-readonly-password",
     "db-migrator-password",
     "jwt-signing-key",
-    "temporal-client-cert",
-    "temporal-client-key",
     "stripe-api-key",
     "stripe-webhook-secret",
     "stripe-plan-products",

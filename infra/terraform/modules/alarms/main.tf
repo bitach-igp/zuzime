@@ -198,26 +198,6 @@ resource "aws_cloudwatch_metric_alarm" "webhook_lag" {
   }
 }
 
-# Temporal Cloud publishes its task-queue backlog to Prometheus, not to CloudWatch, and the apps emit no such series yet
-# (T-0053 left it for this card). The alarm listens for a series a metrics forwarder publishes as Zuz/Temporal
-# task_queue_backlog; until one does, missing data is not breaching, so it stays quiet and the gap is on record in T-0054.
-resource "aws_cloudwatch_metric_alarm" "temporal_backlog" {
-  alarm_name          = "${var.name}-temporal-backlog"
-  alarm_description   = "Temporal backlog: more than 1,000 tasks waiting on a task queue. Runbook RUN-05 (Webhook backlog). Needs the Zuz/Temporal task_queue_backlog series."
-  comparison_operator = "GreaterThanThreshold"
-  evaluation_periods  = 3
-  datapoints_to_alarm = 3
-  namespace           = "${local.namespace}/Temporal"
-  metric_name         = "task_queue_backlog"
-  statistic           = "Maximum"
-  period              = 60
-  threshold           = 1000
-  treat_missing_data  = "notBreaching"
-  alarm_actions       = [local.pages_arn]
-  ok_actions          = [local.pages_arn]
-  tags                = var.tags
-}
-
 # ---- RUN-03: reconciliation breaks (no dimensions) ----------------------------------------------------------------------
 
 resource "aws_cloudwatch_metric_alarm" "recon_break_amount" {

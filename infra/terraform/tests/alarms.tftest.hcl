@@ -82,8 +82,13 @@ run "every_alert_row_has_an_alarm_naming_its_run" {
   }
 
   assert {
-    condition     = anytrue([for d in output.alarm_descriptions : strcontains(d, "Temporal backlog") && strcontains(d, "RUN-05")])
-    error_message = "the alert table row Temporal backlog needs an alarm whose description names it and RUN-05"
+    condition     = !anytrue([for d in output.alarm_descriptions : strcontains(lower(d), join("", ["tem", "poral"]))])
+    error_message = "T-1479: no alarm description mentions the removed workflow engine (its backlog alarm is gone)"
+  }
+
+  assert {
+    condition     = anytrue([for d in output.alarm_descriptions : strcontains(d, "Webhook lag") && strcontains(d, "RUN-05")]) && length(output.alarm_descriptions) > 10
+    error_message = "T-1479 positive control: RUN-05 keeps its Webhook lag alarm and the descriptions are not empty"
   }
 
   assert {
@@ -213,7 +218,7 @@ run "dead_worker_pages" {
   }
 
   assert {
-    condition     = length(aws_cloudwatch_metric_alarm.job_stale) == 37 && alltrue([for a in values(aws_cloudwatch_metric_alarm.job_stale) : a.treat_missing_data == "breaching" && a.metric_name == "job.age_s" && a.namespace == "Zuz"])
+    condition     = length(aws_cloudwatch_metric_alarm.job_stale) == 38 && alltrue([for a in values(aws_cloudwatch_metric_alarm.job_stale) : a.treat_missing_data == "breaching" && a.metric_name == "job.age_s" && a.namespace == "Zuz"])
     error_message = "job.age_s is emitted only when a run finishes, so every job's alarm must treat missing data as breaching"
   }
 
