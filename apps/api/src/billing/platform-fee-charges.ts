@@ -181,6 +181,11 @@ export class PlatformFeeCharges {
     if (linked === undefined) {
       const live = (await this.d.flags.isOn(FEE_FLAG)) ? await this.d.authorizations.live(i.holder, now) : undefined;
       if (!live || live.id !== row.authorization_id) return this.finalise(row, 'gates_failed', now);
+      // the same enrolment protection as a new charge (a removed or declined member cannot revoke): an unanswered attempt is not first-written for them
+      if (i.holder.kind === 'member_enrolment') {
+        const m = await this.d.db.query<{ status: string }>(`select status from org.member where id = $1`, [i.holder.enrolmentId]);
+        if (!m.rows[0] || !['verified', 'active'].includes(m.rows[0].status)) return this.finalise(row, 'gates_failed', now);
+      }
     }
     // 6 / 7 the call: inside the window the vendor holds a charge under this key, so for an answered attempt it is a read
     let answer;

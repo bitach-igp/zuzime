@@ -88,6 +88,10 @@ async function ready(o: { d?: TestDatabase; keyRetentionMs?: number } = {}) {
     lookups: () => lookups,
     portCalls: () => portCalls,
     charge: (k: string, desc = 'Zuz monthly fee', h: FeeAccountHolder = holder) => charges.charge({ holder: h, idempotencyKey: k, description: desc }, clock.now()),
+    regrant: async () => {
+      const a = await authorizations.agreementInForce(clock.now());
+      await authorizations.grant({ enrolmentId, partyId, agreementVersion: a.version, agreementHash: a.hash, ip: IP, deviceId: 'dev-1', locale: 'en', idempotencyKey: `grant-${uuidv7()}` }, clock.now());
+    },
     revoke: () => authorizations.revoke({ enrolmentId, partyId, ip: IP, reason: 'member' }, clock.now()),
   };
 }
@@ -202,7 +206,7 @@ describe('PlatformFeeCharges.charge status replay (T-1530)', () => {
   });
 
   it('RP6 unanswered attempt whose gates failed: a final unconfirmed, no call, one case', async () => {
-    for (const how of ['revoked', 'flag off'] as const) {
+    for (const how of ['revoked', 'flag off', 'regranted', 'member removed'] as const) {
       const t = await ready();
       t.state.outage = true;
       const k = key();
@@ -210,7 +214,20 @@ describe('PlatformFeeCharges.charge status replay (T-1530)', () => {
       const id = await attemptId(t.d, k);
       t.state.outage = false;
       if (how === 'revoked') await t.revoke();
-      else t.flags.on = false;
+      else if (how === 'flag off') t.flags.on = false;
+      else if (how === 'regranted') {
+        // a new live authorization that is not the one the attempt was made under
+        await t.revoke();
+        await t.regrant();
+        const live = await t.authorizations.live(t.holder, t.clock.now());
+        const row = (await t.d.query<{ authorization_id: string }>(`select authorization_id from billing.platform_fee_charge where id = $1`, [id])).rows[0]!;
+        expect(live).toBeDefined();
+        expect(live!.id).not.toBe(row.authorization_id);
+      } else {
+        // a removed member cannot revoke: the grant stays live, the enrolment check is the protection
+        await t.d.query(`update org.member set status = 'removed' where id = $1`, [t.enrolmentId]);
+        expect(await t.authorizations.live(t.holder, t.clock.now())).toBeDefined();
+      }
       const calls = t.portCalls();
       expect(await t.charge(k)).toEqual({ status: 'unconfirmed', reason: 'gates_failed' });
       expect(t.portCalls()).toBe(calls);
@@ -218,9 +235,23 @@ describe('PlatformFeeCharges.charge status replay (T-1530)', () => {
       const cs = (await t.d.query<{ payload: Record<string, unknown> }>(`select payload from ops.case where dedupe_key = $1`, [`platform-fee-charge:${id}`])).rows;
       expect(cs).toHaveLength(1);
       expect(cs[0]!.payload).toMatchObject({ attemptId: id, reason: 'gates_failed' });
+      expect((await markers(t.d, id)).map((m) => m.value)).toEqual(['gates_failed']);
       expect(await t.charge(k)).toEqual({ status: 'unconfirmed', reason: 'gates_failed' });
       expect(t.portCalls()).toBe(calls);
     }
+  });
+
+  it('RP6b a replay with no port binding: FEATURE_OFF, not final (no marker, no case), no call', async () => {
+    const t = await ready();
+    const k = key();
+    await t.charge(k);
+    const id = await attemptId(t.d, k);
+    const bare = new PlatformFeeCharges({ db: t.d, flags: t.flags, authorizations: t.authorizations, port: undefined, provider: 'sim', accountRefOf: async () => t.ref, clock: () => t.clock.now() });
+    t.clock.advance(HOUR);
+    expect(await code(bare.charge({ holder: t.holder, idempotencyKey: k, description: 'Zuz monthly fee' }, t.clock.now()))).toBe('FEATURE_OFF');
+    expect(t.sim.writes).toBe(1);
+    expect(await markers(t.d, id)).toHaveLength(0);
+    expect(await cases(t.d, id)).toHaveLength(0);
   });
 
   it('RP7 unanswered attempt whose gates pass: one call to the stored ref, linked, then a read', async () => {
