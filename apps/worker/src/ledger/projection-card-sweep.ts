@@ -16,7 +16,7 @@ import type { FeatureFlags } from '@zuz/api/billing/capabilities';
 import { PERDIEM_CARD_REF } from '@zuz/api/cards/per-diem-card';
 import type { Database } from '@zuz/api/db';
 import { PROJECTION_FLAG } from '@zuz/api/ledger/projection';
-import { PROJECTION_CARD_FLAG, ProjectionCardService, type SweepRunCard } from '@zuz/api/ledger/projection-cards';
+import { errorClassOf, PROJECTION_CARD_FLAG, ProjectionCardService, type SweepRunCard, type SweepRunThrown } from '@zuz/api/ledger/projection-cards';
 import { refOf } from '@zuz/api/ops/external-ref';
 
 export type SweepMarket = 'IL' | 'US';
@@ -82,6 +82,8 @@ export class ProjectionCardSweepJob {
       };
       // The whole run's slice results are held here and written once at its end (recordSweepRun): a run that is an outage writes none.
       const finished: SweepRunCard[] = [];
+      // T-1468: the cards whose sweep threw an error that is a card's own fault. A FEATURE_OFF throw (a flag flipped mid-run) is in neither list.
+      const thrown: SweepRunThrown[] = [];
       const classes = new Set<string>();
       for (let after = '00000000-0000-0000-0000-000000000000'; ; ) {
         const page = (await this.d.db.query<{ id: string; subject_id: string; market: SweepMarket }>(`select id, subject_id, market from ledger.projection_account where kind = 'per_diem' and currency = 'USD' and id > $1 order by id limit ${PAGE}`, [after])).rows;
@@ -106,6 +108,7 @@ export class ProjectionCardSweepJob {
             else {
               out.errors += 1;
               classes.add(e instanceof DomainError ? e.code : e instanceof Error ? e.constructor.name : 'unknown');
+              if (!(e instanceof DomainError && e.code === 'FEATURE_OFF')) thrown.push({ accountId: a.id, errorClass: errorClassOf(e) });
             }
           }
         }
@@ -113,9 +116,9 @@ export class ProjectionCardSweepJob {
         after = page[page.length - 1]!.id;
       }
       try {
-        // recordSweepRun reads only the database, so any market's service writes the whole run (the outage rule counts every card of the run).
+        // recordSweepRun reads only the database, so any market's service writes the whole run (the outage and systemic rules count every card of the run).
         const any = [...home.values()].find((h) => h !== null);
-        if (any) await any.service.recordSweepRun(finished, now);
+        if (any) await any.service.recordSweepRun(finished, now, thrown);
       } catch (e) {
         out.errors += 1;
         classes.add(e instanceof DomainError ? e.code : e instanceof Error ? e.constructor.name : 'unknown');

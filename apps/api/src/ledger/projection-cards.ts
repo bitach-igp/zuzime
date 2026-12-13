@@ -12,7 +12,7 @@
 // - The merchant's name and location and the decline reason are not returned by the port and so cannot be stored. Nothing here logs.
 // - `isMemberCardPort` does not include `authorizations` (T-1445), so this file checks `typeof port.authorizations === 'function'` itself.
 // Open owner questions (card timing, card features) decide WHEN the flag turns on and what a later read shows, not what is stored here.
-import { DomainError, uuidv7 } from '@zuz/domain';
+import { DomainError, ERROR_CODES, uuidv7 } from '@zuz/domain';
 import { isMemberCardPort, MEMBER_CARD_DOMAIN_CODE, MemberCardError, type MemberCardAuthorization, type MemberCardPort } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
@@ -32,6 +32,15 @@ export const SLICE_STREAK_CASE_AT = 4;
 /** A run that read at least this many slices, across all its cards, and in which at least `SWEEP_OUTAGE_FRACTION` failed, is an outage (the provider alarm covers it): it records nothing. */
 export const SWEEP_OUTAGE_MIN_SLICES = 10;
 export const SWEEP_OUTAGE_FRACTION = 0.5;
+/**
+ * Opened (T-1468) when one card's sweep has THROWN (a database error or an unexpected Error on its rows; never FEATURE_OFF) in this many runs in a row: the account id, `runs` and `errorClass`
+ * (a DomainError code, or `Error` / `unknown`, never a message). K = 4 and the systemic rule below mirror T-1464's and are proposals the owner may change.
+ */
+export const PROJECTION_AUTHORIZATION_FAILING_CASE = 'projection_authorization_failing';
+export const CARD_ERROR_CASE_AT = 4;
+/** A run in which at least this many cards were attempted (finished plus thrown) and at least `CARD_ERROR_SYSTEMIC_FRACTION` of them threw is systemic (a database or deploy fault, not a card): it writes no card-error rows. */
+export const CARD_ERROR_SYSTEMIC_MIN = 10;
+export const CARD_ERROR_SYSTEMIC_FRACTION = 0.5;
 export const PROJECTION_CARD_FLAG = 'ledger.projection.cardAuthorizations';
 /** The `ops.external_ref` entity of an authorization: `entity_id` is our `authorization_id`, `external_id` is `<cardRef>|<authorizationRef>`. */
 export const PROJECTION_AUTHORIZATION_GROUP_REF = 'projection_authorization_group';
@@ -99,6 +108,19 @@ export interface SweepRunCard {
   accountId: string;
   failedGridStarts: Date[];
 }
+
+/** One card that threw in a sweep run, as `recordSweepRun` takes it (T-1468). FEATURE_OFF is never passed. */
+export interface SweepRunThrown {
+  accountId: string;
+  errorClass: string;
+}
+
+/** The class a thrown value is recorded under: a DomainError code, `Error` for any other Error, `unknown` otherwise. Anything outside that closed set (or over 64 characters) is `unknown`. */
+export function errorClassOf(e: unknown): string {
+  if (e instanceof DomainError) return e.code;
+  return e instanceof Error ? 'Error' : 'unknown';
+}
+const closedClass = (c: string): string => (c === 'Error' || c === 'unknown' || Object.prototype.hasOwnProperty.call(ERROR_CODES, c) ? c : 'unknown');
 
 /** The slices a sweep at `now` reads: `[now - 31 days, now)` cut on a fixed 7-day grid, oldest first. `gridStart` is the slice's stable name. */
 export function sweepSlices(now: Date): { from: Date; to: Date; gridStart: Date }[] {
@@ -212,57 +234,104 @@ export class ProjectionCardService {
   }
 
   /**
-   * The end of a sweep run (T-1464): `cards` are the cards that finished (one that threw is not here) and `now` is the run's `now`. Nothing is written while a run is going, so a
-   * run that is an outage (see SWEEP_OUTAGE_*, counted over every card of the run) writes NOTHING: it neither counts toward a streak nor ends one, and the provider alarm covers it.
-   * Otherwise, in one transaction: a failure row for each failed slice, a success row for each slice read this run whose latest row is a failure (that ends its streak: growth is bounded by
-   * failures), and, for a slice whose streak is now at least K, `projection_authorization_unavailable` (the key holds the streak's first failed run, so a resolved case does not reopen while
-   * the streak goes on, and a new streak opens a new case). The streak's history comes from ONE query for the whole run. Returns whether the run was an outage.
+   * The end of a sweep run (T-1464, T-1468): `cards` are the cards that finished and `thrown` the cards whose sweep threw an error other than FEATURE_OFF (a FEATURE_OFF throw is in neither); `now` is the run's `now`.
+   * Nothing is written while a run is going. At its end two rules run independently, in one transaction:
+   * - T-1464's outage rule looks at `cards` only: a run that read at least 10 slices, half failed (SWEEP_OUTAGE_*), writes no slice rows; otherwise a failure row for each failed slice, a success row for each
+   *   slice read whose latest row is a failure, and `projection_authorization_unavailable` for a streak of K or more.
+   * - T-1468's systemic rule: attempted = cards + thrown; at least CARD_ERROR_SYSTEMIC_MIN attempted and thrown at least half of them is systemic and writes no card-error rows and leaves streaks as they were.
+   *   Otherwise an ok = false row (with the class) for each thrown card, an ok = true row for a finished card whose latest row is ok = false, and `projection_authorization_failing` once an account's streak reaches
+   *   CARD_ERROR_CASE_AT (its errorClass is the latest row's, this run's; the key holds the streak's first failed run). A skipped or unreached account writes nothing, so a streak counts the account's attempted runs.
+   * Each streak's history comes from ONE query for the whole run.
    */
-  async recordSweepRun(cards: readonly SweepRunCard[], now: Date): Promise<{ outage: boolean }> {
+  async recordSweepRun(cards: readonly SweepRunCard[], now: Date, thrown: readonly SweepRunThrown[] = []): Promise<{ outage: boolean; systemic: boolean }> {
     const grid = sweepSlices(now);
     const read = cards.length * grid.length;
     const failed = cards.reduce((n, c) => n + c.failedGridStarts.length, 0);
-    if (read >= SWEEP_OUTAGE_MIN_SLICES && failed >= read * SWEEP_OUTAGE_FRACTION) return { outage: true };
-    if (cards.length === 0 || grid.length === 0) return { outage: false };
-    const history = (
-      await this.d.db.query<{ account_id: string; grid_start: Date | string; run_at: Date | string; ok: boolean }>(
-        `select account_id, grid_start, run_at, ok from ops.projection_slice_failure where account_id = any($1::uuid[]) and grid_start >= $2 order by account_id, grid_start, run_at, id`,
-        [cards.map((c) => c.accountId), grid[0]!.gridStart],
-      )
-    ).rows;
+    const outage = read >= SWEEP_OUTAGE_MIN_SLICES && failed >= read * SWEEP_OUTAGE_FRACTION;
+    const attempted = cards.length + thrown.length;
+    const systemic = attempted >= CARD_ERROR_SYSTEMIC_MIN && thrown.length >= attempted * CARD_ERROR_SYSTEMIC_FRACTION;
+    const sliceWork = !outage && cards.length > 0 && grid.length > 0;
+    const errorWork = !systemic && attempted > 0;
+    if (!sliceWork && !errorWork) return { outage, systemic };
     const byKey = new Map<string, { runAt: Date; ok: boolean }[]>();
-    for (const h of history) {
-      const k = `${h.account_id}|${new Date(h.grid_start).getTime()}`;
-      byKey.set(k, [...(byKey.get(k) ?? []), { runAt: new Date(h.run_at), ok: h.ok }]);
+    if (sliceWork) {
+      const history = (
+        await this.d.db.query<{ account_id: string; grid_start: Date | string; run_at: Date | string; ok: boolean }>(
+          `select account_id, grid_start, run_at, ok from ops.projection_slice_failure where account_id = any($1::uuid[]) and grid_start >= $2 order by account_id, grid_start, run_at, id`,
+          [cards.map((c) => c.accountId), grid[0]!.gridStart],
+        )
+      ).rows;
+      for (const h of history) {
+        const k = `${h.account_id}|${new Date(h.grid_start).getTime()}`;
+        byKey.set(k, [...(byKey.get(k) ?? []), { runAt: new Date(h.run_at), ok: h.ok }]);
+      }
+    }
+    const byAccount = new Map<string, { runAt: Date; ok: boolean }[]>();
+    if (errorWork) {
+      const history = (
+        await this.d.db.query<{ account_id: string; run_at: Date | string; ok: boolean }>(
+          `select account_id, run_at, ok from ops.projection_card_error where account_id = any($1::uuid[]) order by account_id, run_at, id`,
+          [[...cards.map((c) => c.accountId), ...thrown.map((t) => t.accountId)]],
+        )
+      ).rows;
+      for (const h of history) byAccount.set(h.account_id, [...(byAccount.get(h.account_id) ?? []), { runAt: new Date(h.run_at), ok: h.ok }]);
     }
     await this.d.db.transaction(async (tx) => {
-      const insert = (accountId: string, gridStart: Date, ok: boolean) =>
-        tx.query(`insert into ops.projection_slice_failure (id, account_id, grid_start, run_at, ok) values ($1, $2, $3, $4, $5)`, [uuidv7(now), accountId, gridStart, now, ok]);
-      for (const c of cards) {
-        const failedAt = new Set(c.failedGridStarts.map((g) => g.getTime()));
-        for (const slice of grid) {
-          const rows = byKey.get(`${c.accountId}|${slice.gridStart.getTime()}`) ?? [];
-          if (!failedAt.has(slice.gridStart.getTime())) {
-            if (rows.length > 0 && !rows[rows.length - 1]!.ok) await insert(c.accountId, slice.gridStart, true);
-            continue;
+      if (sliceWork) {
+        const insert = (accountId: string, gridStart: Date, ok: boolean) =>
+          tx.query(`insert into ops.projection_slice_failure (id, account_id, grid_start, run_at, ok) values ($1, $2, $3, $4, $5)`, [uuidv7(now), accountId, gridStart, now, ok]);
+        for (const c of cards) {
+          const failedAt = new Set(c.failedGridStarts.map((g) => g.getTime()));
+          for (const slice of grid) {
+            const rows = byKey.get(`${c.accountId}|${slice.gridStart.getTime()}`) ?? [];
+            if (!failedAt.has(slice.gridStart.getTime())) {
+              if (rows.length > 0 && !rows[rows.length - 1]!.ok) await insert(c.accountId, slice.gridStart, true);
+              continue;
+            }
+            // The streak: the failures since the latest success, and this run's.
+            const lastOk = rows.map((r) => r.ok).lastIndexOf(true);
+            const streak = rows.slice(lastOk + 1);
+            await insert(c.accountId, slice.gridStart, false);
+            if (streak.length + 1 >= SLICE_STREAK_CASE_AT) {
+              await openCase(tx, {
+                kind: PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE,
+                dedupeKey: `projection-authorization-unavailable:${c.accountId}:${slice.gridStart.toISOString()}:${(streak[0]?.runAt ?? now).toISOString()}`,
+                severity: 'medium',
+                payload: { accountId: c.accountId, gridStart: slice.gridStart.toISOString(), runs: streak.length + 1 },
+                now,
+              });
+            }
           }
-          // The streak: the failures since the latest success, and this run's.
-          const lastOk = rows.map((r) => r.ok).lastIndexOf(true);
-          const streak = rows.slice(lastOk + 1);
-          await insert(c.accountId, slice.gridStart, false);
-          if (streak.length + 1 >= SLICE_STREAK_CASE_AT) {
+        }
+      }
+      if (errorWork) {
+        const insert = (accountId: string, ok: boolean, errorClass: string | null) =>
+          tx.query(`insert into ops.projection_card_error (id, account_id, run_at, ok, error_class) values ($1, $2, $3, $4, $5)`, [uuidv7(now), accountId, now, ok, errorClass]);
+        const seen = new Set<string>();
+        for (const t of thrown) {
+          if (seen.has(t.accountId)) continue;
+          seen.add(t.accountId);
+          const rows = byAccount.get(t.accountId) ?? [];
+          const streak = rows.slice(rows.map((r) => r.ok).lastIndexOf(true) + 1);
+          const errorClass = closedClass(t.errorClass);
+          await insert(t.accountId, false, errorClass);
+          if (streak.length + 1 >= CARD_ERROR_CASE_AT) {
             await openCase(tx, {
-              kind: PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE,
-              dedupeKey: `projection-authorization-unavailable:${c.accountId}:${slice.gridStart.toISOString()}:${(streak[0]?.runAt ?? now).toISOString()}`,
+              kind: PROJECTION_AUTHORIZATION_FAILING_CASE,
+              dedupeKey: `projection-authorization-failing:${t.accountId}:${(streak[0]?.runAt ?? now).toISOString()}`,
               severity: 'medium',
-              payload: { accountId: c.accountId, gridStart: slice.gridStart.toISOString(), runs: streak.length + 1 },
+              payload: { accountId: t.accountId, runs: streak.length + 1, errorClass },
               now,
             });
           }
         }
+        for (const c of cards) {
+          const rows = byAccount.get(c.accountId) ?? [];
+          if (!seen.has(c.accountId) && rows.length > 0 && !rows[rows.length - 1]!.ok) await insert(c.accountId, true, null);
+        }
       }
     });
-    return { outage: false };
+    return { outage, systemic };
   }
 }
 

@@ -126,6 +126,11 @@ GET /admin/cases added the new `projection_authorization_unavailable` enum value
 GET /admin/cases/{id} added the new `projection_authorization_unavailable` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/assign added the new `projection_authorization_unavailable` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/decisions added the new `projection_authorization_unavailable` enum value to the `kind` response property for the response status `200`
+# T-1468 (REQ-CRD-005): a card whose sweep has thrown four runs in a row opens one case, so OpsCaseKind gains `projection_authorization_failing`. Read only by the admin console, which is ours (ADR-013) and gains the kind's words in the same change.
+GET /admin/cases added the new `projection_authorization_failing` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `projection_authorization_failing` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `projection_authorization_failing` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `projection_authorization_failing` enum value to the `kind` response property for the response status `200`
 
 # T-1398 (REQ-WAL-014): removing a per-diem funder answers 200 with whether one was removed and the funder choice after it, instead of an empty 204, so a client is never told "removed" when nothing was. The mobile app, the only client of removePerDiemFunder, is not released and reads the new body in the same change.
 DELETE /per-diem/{id}/funder removed the success response with the status `204`
