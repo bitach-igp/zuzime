@@ -436,6 +436,78 @@ describe('desktop handoff T-1465 (TST-LED-004)', () => {
   }, 60_000);
 });
 
+// T-1483 (REQ-LED-004, REQ-WAL-003): where `funding` is bound to crowded the hosted-load recon reconciles it, so partner-recon stands down
+// (recorded, no vendor call, no case); the binding is read on every run, and any other port with no statement listing still fails loud.
+describe('partner-recon on a crowded funding binding (T-1483, TST-LED-004)', () => {
+  let rdb: TestDatabase;
+  let now = new Date('2026-11-10T03:30:00Z'); // 05:30 in Israel
+  let registry: ReturnType<typeof createRegistry>['registry'];
+  let sim: ReturnType<typeof createRegistry>['simulators']['simulators']['funding'];
+  let calls = 0;
+  // A funding port with no `listSettled` (as CrowdedHostedFunding) that counts any call made on it.
+  const noStatementPort = new Proxy({}, { get: (_t, prop) => (prop === 'listSettled' || prop === 'then' || typeof prop === 'symbol' ? undefined : () => { calls += 1; throw new Error(`unexpected port call ${String(prop)}`); }) }) as never;
+  let app: ReturnType<typeof createApp>;
+  const jobFor = (market: 'US' | 'IL'): Job => buildJobs({ app, db: rdb, registry, market, clock: () => now, runs: pgRunLog(rdb), catalogue: loadCatalogueConfig() }).find((j) => j.name === 'partner-recon')!;
+  const bind = (market: 'US' | 'IL', provider: string) => registry.bind({ capability: 'funding', market, provider, mode: 'sandbox' });
+  const cases = async () => (await rdb.query<{ dedupe_key: string; payload: Record<string, string> }>(`select dedupe_key, payload from ops.case where kind = 'recon_break' order by dedupe_key`)).rows;
+  const ran = async (job: string, day: string) => (await rdb.query(`select 1 from ops.job_run where job = $1 and run_date = $2`, [job, day])).rowCount;
+  const charge = (minor: bigint, key: string) => sim.createLoad({ customerId: 'c', method: 'card', amount: money(minor, 'USD'), paymentMethodId: 'pm_ok' }, key);
+
+  beforeAll(async () => {
+    rdb = await createTestDatabase();
+    const simClock = fixedClock('2026-11-09T10:00:00Z') as AdvanceableClock;
+    const made = createRegistry('sim', simClock);
+    registry = made.registry;
+    sim = made.simulators.simulators.funding;
+    registry.register('funding', 'crowded', () => noStatementPort);
+    registry.register('funding', 'other', () => noStatementPort);
+    app = createApp({ db: rdb, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now });
+  }, 60_000);
+  afterAll(async () => rdb.close());
+
+  it('P1: skips a market bound to crowded: no port call, no case, and the run is recorded for the day', async () => {
+    bind('IL', 'crowded');
+    now = new Date('2026-11-09T03:30:00Z');
+    expect(await jobFor('IL').run()).toEqual({ runDate: '2026-11-09', skipped: 'crowded_hosted_recon' });
+    expect(calls).toBe(0);
+    expect((await rdb.query('select 1 from ops.case')).rowCount).toBe(0);
+    expect(await ran('IL:partner-recon', '2026-11-09')).toBe(1);
+  });
+
+  it('P2: a crowded binding in US only skips the US run, while the IL simulator run reconciles as before', async () => {
+    bind('IL', 'simulator');
+    bind('US', 'crowded');
+    now = new Date('2026-11-10T03:30:00Z');
+    const ghost = await charge(2_345n, 'partner-recon-ghost-t1483'); // settled 2026-11-09 at the vendor, never journaled
+    expect(await jobFor('US').run()).toEqual({ runDate: '2026-11-10', skipped: 'crowded_hosted_recon' });
+    expect(await cases()).toEqual([]);
+    expect(await jobFor('IL').run()).toMatchObject({ runDate: '2026-11-10', breaks: 1 });
+    expect(await cases()).toEqual([{ dedupe_key: `recon:simulator:${ghost.loadId}:2026-11-10`, payload: expect.objectContaining({ reason: 'missing_journal', externalId: ghost.loadId }) }]);
+    expect(await ran('US:partner-recon', '2026-11-10')).toBe(1);
+    expect(await ran('IL:partner-recon', '2026-11-10')).toBe(1);
+  });
+
+  it('P3: a funding port that is not crowded and lists no statement still throws VALIDATION_FAILED and records no run', async () => {
+    bind('IL', 'other');
+    now = new Date('2026-11-12T03:30:00Z');
+    await expect(jobFor('IL').run()).rejects.toMatchObject({ code: 'VALIDATION_FAILED', message: 'The funding port lists no statement' });
+    expect(await ran('IL:partner-recon', '2026-11-12')).toBe(0);
+    expect(calls).toBe(0);
+  });
+
+  it('P4: the binding is read on each run: crowded one day, the simulator the next', async () => {
+    const job = jobFor('IL'); // built once: a binding read at build would not change below
+    bind('IL', 'crowded');
+    now = new Date('2026-11-13T03:30:00Z');
+    expect(await job.run()).toEqual({ runDate: '2026-11-13', skipped: 'crowded_hosted_recon' });
+    bind('IL', 'simulator');
+    now = new Date('2026-11-14T03:30:00Z');
+    expect(await job.run()).toMatchObject({ runDate: '2026-11-14', breaks: 0 });
+    expect(await ran('IL:partner-recon', '2026-11-13')).toBe(1);
+    expect(await ran('IL:partner-recon', '2026-11-14')).toBe(1);
+  });
+});
+
 // T-1476: the markets whose funding is bound to crowded, and that buildJobs hands them to the US banking recon.
 describe('J1: crowdedFundingMarkets (T-1476, TST-LED-004)', () => {
   it('lists the markets whose funding binding is crowded, as the registry holds it now', () => {
