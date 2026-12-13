@@ -34,7 +34,7 @@ import { DirectoryDrift, DRIFT_CYCLE_MS } from './institutions/directory-drift.t
 import { KybRefresh, KybRescreen } from './institutions/kyb-sweeps.ts';
 import { SSO_PURGE_CYCLE_MS, SsoMarkerPurgeJob } from './institutions/sso-marker-purge.ts';
 import { BalanceProof } from './ledger/balance-proof.ts';
-import { PROJECTION_CARD_SWEEP_CYCLE_MS, ProjectionCardSweepJob } from './ledger/projection-card-sweep.ts';
+import { PROJECTION_CARD_SWEEP_CYCLE_MS, ProjectionCardSweepJob, type ProjectionCardSweepRun } from './ledger/projection-card-sweep.ts';
 import { MonitoringJob } from './monitoring/job.ts';
 import { ReconJob } from './recon/recon.ts';
 import { FundingStatementSource } from './recon/statement-source.ts';
@@ -44,7 +44,7 @@ import { EXPIRE_CYCLE_MS, ExpireRequestsJob } from './p2p/expire-requests.ts';
 import { RELEASE_CYCLE_MS as P2P_RELEASE_CYCLE_MS, P2pReleaseHoldsJob } from './p2p/release-holds.ts';
 import { SWEEP_CYCLE_MS as SEND_SWEEP_CYCLE_MS, SendWorkflow } from './p2p/send-workflow.ts';
 import { SWEEP_CYCLE_MS as PAYOUT_SWEEP_CYCLE_MS, PayoutWorkflow } from './payouts/payout-workflow.ts';
-import { daily, israelClock, type Job, type RunLog } from './scheduler.ts';
+import { cycle, type CycleLog, daily, israelClock, type Job, type RunLog } from './scheduler.ts';
 import { AUTO_RELOAD_CYCLE_MS, AutoReloadJob } from './wallet/auto-reload-job.ts';
 import { CLOSURE_MEND_CYCLE_MS, ClosureMendJob } from './wallet/closure-mend-job.ts';
 import { PER_DIEM_MOVES_CYCLE_MS, PerDiemMovesJob } from './wallet/per-diem-moves-job.ts';
@@ -91,6 +91,27 @@ export function pgRunLog(db: Database): RunLog {
       await db.query('insert into ops.job_run (job, run_date, started_at, finished_at) values ($1, $2, $3, $4) on conflict do nothing', [job, day, startedAt, finishedAt]);
     },
   };
+}
+
+/** `ops.job_cycle`: one row per cycle job and fixed UTC 6-hour bucket (T-1465), written when a run did its work. Insert-only. */
+export function pgCycleLog(db: Database): CycleLog {
+  return {
+    ran: async (job, bucketStart) => (await db.query('select 1 from ops.job_cycle where job = $1 and bucket_start = $2', [job, bucketStart])).rowCount > 0,
+    record: async (job, bucketStart, runAt) => {
+      await db.query('insert into ops.job_cycle (job, bucket_start, run_at) values ($1, $2, $3) on conflict do nothing', [job, bucketStart, runAt]);
+    },
+  };
+}
+
+/**
+ * Whether a card-authorization sweep run counts as its bucket's run (T-1465): at least one card was read without error. `unavailable` and `errors`
+ * count cards (`unavailable` a card with a failed slice, so a card read in part counts as not read: the bucket is recorded on a surer footing, never
+ * on a weaker one; `errors` may carry one more for a failed run record, which also errs toward running again). `{ skipped }` and a zero answer
+ * (no binding, no accounts) read nothing. A run where some cards fail still records, so one card with a persistently bad row cannot make every
+ * worker re-read the club each tick: that streak is T-1464's staff case.
+ */
+export function cardSweepRecorded(r: ProjectionCardSweepRun): boolean {
+  return !('skipped' in r) && r.accounts - r.unavailable - r.errors > 0;
 }
 
 export interface JobDeps {
@@ -217,7 +238,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   });
   // Card authorizations (T-1459): the last 31 days of each per-diem card re-listed, so a capture or cancel days after the authorization is recorded. The `member-card`
   // binding and its provider name are read when the run starts, and only with `ledger.projection` and `ledger.projection.cardAuthorizations` on.
-  // Club scope (T-1463): the sweep covers every projection account, not one market's rows, so the club lock keeps two runs from going at once (never two at once across the club). It does not make it run once per cycle: each worker keeps its own timer (T-1463 notes).
+  // Club scope (T-1463): the sweep covers every projection account, not one market's rows, so the club lock keeps two runs from going at once (never two at once across the club). It does not make it run once per cycle: each worker keeps its own timer, so the job registers through `cycle()` below (T-1465).
   const projectionCardSweep = new ProjectionCardSweepJob({
     db,
     flags: s.flags,
@@ -298,7 +319,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'per-diem-notices', scope: 'market', everyMs: PER_DIEM_NOTICES_CYCLE_MS, run: () => perDiemNotices.run() },
     { name: 'allowance-pending', scope: 'market', everyMs: ALLOWANCE_PENDING_CYCLE_MS, run: () => allowancePending.run() },
     { name: 'per-diem-moves', scope: 'market', everyMs: PER_DIEM_MOVES_CYCLE_MS, run: () => perDiemMoves.run() },
-    { name: 'projection-card-sweep', scope: 'club', everyMs: PROJECTION_CARD_SWEEP_CYCLE_MS, run: () => projectionCardSweep.run() },
+    // Once per 6-hour bucket across the club (T-1465), not once per worker timer: the club lock only keeps two runs from going at once.
+    cycle({ name: 'projection-card-sweep', scope: 'club', everyMs: PROJECTION_CARD_SWEEP_CYCLE_MS, run: () => projectionCardSweep.run(), recorded: cardSweepRecorded }, pgCycleLog(db), clock),
     { name: 'esim-usage', scope: 'market', everyMs: ESIM_USAGE_CYCLE_MS, run: () => esim.poll(clock()) },
     daily({ name: 'balance-proof', scope: 'club', at: NIGHTLY['balance-proof'], run: (now) => proof.run(now) }, runs, clock),
     daily(
