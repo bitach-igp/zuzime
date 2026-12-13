@@ -222,7 +222,7 @@ describe('projection-card-sweep once per bucket (T-1465)', () => {
   }, 60_000);
   afterAll(async () => cdb.close());
 
-  const answer = (o: Partial<Extract<ProjectionCardSweepRun, { accounts: number }>>): ProjectionCardSweepRun => ({ accounts: 0, posted: 0, unavailable: 0, rejected: 0, errors: 0, errorClasses: [], ...o });
+  const answer = (o: Partial<Extract<ProjectionCardSweepRun, { accounts: number }>>): ProjectionCardSweepRun => ({ accounts: 0, posted: 0, unavailable: 0, rejected: 0, errors: 0, errorClasses: [], skippedNoBinding: 0, ...o });
   const rows = async () => (await cdb.query<{ job: string; b: Date }>('select job, bucket_start as b from ops.job_cycle order by bucket_start')).rows.map((r) => `${r.job}@${new Date(r.b).toISOString()}`);
 
   /** Two workers over the shared table: each its own clock and its own answer. `a` runs first. */

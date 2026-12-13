@@ -242,8 +242,11 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const projectionCardSweep = new ProjectionCardSweepJob({
     db,
     flags: s.flags,
-    port: () => (registry.bindingFor('member-card', market) ? registry.resolve<unknown>('member-card', market) : undefined),
-    provider: () => registry.bindingFor('member-card', market)?.provider ?? '',
+    // Each account is read through its own market's binding (T-1466), not this worker's: the registry binds both markets in one process.
+    bindingFor: (m) => {
+      const b = registry.bindingFor('member-card', m);
+      return b ? { port: registry.resolve<unknown>('member-card', m), provider: b.provider } : undefined;
+    },
     clock,
   });
   // The only sink today is the outbound-events service (T-0803); it ignores messages that are not institution events and
