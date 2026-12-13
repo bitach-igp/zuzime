@@ -1,5 +1,5 @@
 // T-1527 (ADR-019 decision 5, owner decisions F8 and O2): the charge gate. PGlite with the real migrations, the real FeeAuthorizationService and the
-// PlatformChargeSimulator. Every refusal is proved with the simulator's `writes === 0`. Ids G1 to G13 are the card's; G15 and G16 are the review additions.
+// PlatformChargeSimulator. Every refusal is proved with the simulator's `writes === 0`. Ids G1 to G12 and G14 are the card's (G13, a repeated key, is replaced by the status replay of T-1530); G15 and G16 are the review additions.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { MemberAccountSimulator, PlatformChargeSimulator, platformChargeKey, type AdvanceableClock, fixedClock } from '@zuz/ports';
@@ -232,15 +232,6 @@ describe('PlatformFeeCharges.charge (T-1527)', () => {
     const holder: FeeAccountHolder = { kind: 'institution', institutionId: m.institutionId };
     expect(await code(t.charges.charge(input(holder), NOW))).toBe('NOT_FOUND');
     expect(t.sim.writes).toBe(0);
-  });
-
-  it('G13 the same workflow key again: IDEMPOTENCY_CONFLICT, no second call', async () => {
-    const t = await ready();
-    const k = key();
-    await t.charges.charge(input(t.holder, k), NOW);
-    expect(await code(t.charges.charge(input(t.holder, k), NOW))).toBe('IDEMPOTENCY_CONFLICT');
-    expect(t.sim.calls).toHaveLength(1);
-    expect(t.sim.writes).toBe(1);
   });
 
   it('G15 (review) a failed source link rolls back the attempt and makes no vendor call', async () => {
