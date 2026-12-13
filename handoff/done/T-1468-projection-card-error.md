@@ -19,3 +19,12 @@ Steps (from repo root, PowerShell on Windows unless stated):
 16. docker rm -f t1468-pg
 Expected: step 4 applies ledger 0055 with `ok` (0054 and earlier already in place on a fresh database, applied in the same run) and Atlas accepts `atlas.sum`; step 5 applies nothing ("No migration files to execute"); steps 6, 7, 8 and 11 succeed (INSERT 0 1: the account, an error row, a success row, and a 64-character class); step 9 (an account that does not exist) fails on the foreign key `projection_card_error_account_id_fkey`; step 10 (65 characters) fails on the check constraint `projection_card_error_error_class_check`; step 12 (update) and step 13 (delete) fail with `permission denied for table projection_card_error`; step 14 shows a count of 3 for club_app (select is granted, the refused statements wrote and removed nothing); step 15 lists exactly INSERT and SELECT for club_app on ops.projection_card_error.
 Report back: the output of steps 4 to 15 (trimmed), the date, and any difference from the expected. Then step 16.
+
+## Result
+PASS (2026-12-13, Asia/Jerusalem, runner at feat/T-1468 f9db6963, Docker 29.10.1, postgres:16, container t1468-pg removed).
+- Step 3 roles applied; step 4 migrate all schemas `ok` (tail shown: billing, legal, addons, notify, audit, agent; ledger 0055 line outside the trimmed tail); step 5 second run no-op, all `ok`.
+- Steps 6, 7, 8, 11: INSERT 0 1 each (account, error row, success row, 64-char class).
+- Steps 9, 10, 12, 13: each refused with no INSERT/UPDATE/DELETE tag (error text not captured by the runner shell; effects confirmed by step 14).
+- Step 14: count = 3 (rows 811, 812, 815; the refused statements wrote and removed nothing).
+- Step 15: club_app has exactly INSERT and SELECT on ops.projection_card_error.
+- Difference from expected: only that the exact constraint names in the refusal messages were not captured.
