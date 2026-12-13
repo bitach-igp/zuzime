@@ -11,7 +11,7 @@ import { linkRef } from '../ops/external-ref.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { holdKey, settleKey } from '../transfers/journal-keys.ts';
 import { closedKey } from './load-closed.ts';
-import { HostedLoadRecon, RECON_READ_GAP_MS, RECON_STUCK_AFTER_MS, type HostedLoadReconReport, type ReconSnapshot } from './load-recon.ts';
+import { HostedLoadRecon, hostedReconCovers, RECON_READ_GAP_MS, RECON_STUCK_AFTER_MS, type HostedLoadReconReport, type ReconSnapshot } from './load-recon.ts';
 import { LoadService } from './loads.ts';
 
 const NOW = new Date('2026-12-13T05:00:00Z');
@@ -37,8 +37,8 @@ class ReconVendor {
 
 let vendor: ReconVendor;
 let sleeps: number[];
-const recon = (over: { provider?: string; market?: 'US' | 'IL'; maxReads?: number } = {}): HostedLoadRecon =>
-  new HostedLoadRecon({ db, loads, transfers: app.services.transfers, port: () => vendor.port, provider: over.provider ?? 'crowded', market: over.market ?? 'US', clock: () => NOW, sleep: async (ms) => void sleeps.push(ms), ...(over.maxReads ? { limits: { maxReads: over.maxReads } } : {}) });
+const recon = (over: { provider?: string; market?: 'US' | 'IL'; maxReads?: number; clock?: () => Date } = {}): HostedLoadRecon =>
+  new HostedLoadRecon({ db, loads, transfers: app.services.transfers, port: () => vendor.port, provider: over.provider ?? 'crowded', market: over.market ?? 'US', clock: over.clock ?? (() => NOW), sleep: async (ms) => void sleeps.push(ms), ...(over.maxReads ? { limits: { maxReads: over.maxReads } } : {}) });
 
 interface Made { id: string; loadId: string }
 /** A linked hosted load: the transfer, its vendor link, its state and `updated_at` set directly (a seed, not a path the code takes). */
@@ -81,9 +81,11 @@ describe('H1: the gate, the window and the day guard', () => {
 
   it('reads the linked, in-window loads of its market only; a second run that day reads nothing unless forced', async () => {
     // T-1472: pending_hold, not submitted: a submitted load read succeeded for 40 days is now a paid_not_booked break.
-    const a = await make({ state: 'pending_hold', ageDays: 40 });
-    const b = await make({ state: 'settled', ageDays: 29 });
-    await make({ state: 'settled', ageDays: 31 });
+    // T-1477: not terminal is read at any age (130 days, outside the 120-day window); settled is read at 31 and 119 days, not at 121.
+    const a = await make({ state: 'pending_hold', ageDays: 130 });
+    const mid = await make({ state: 'settled', ageDays: 31 });
+    const b = await make({ state: 'settled', ageDays: 119 });
+    await make({ state: 'settled', ageDays: 121 });
     await make({ provider: 'stripe' });
     await make({ kind: 'p2p' });
     await make({ link: false });
@@ -93,14 +95,16 @@ describe('H1: the gate, the window and the day guard', () => {
     await db.query(`update ops.transfer set failure_code = null where id = $1`, [noCode.id]);
     const r = recon();
     const first = await r.run(NOW);
-    expect(vendor.calls).toEqual([a.loadId, noCode.loadId, b.loadId]);
-    expect(first).toMatchObject({ inWindow: 3, read: 3, notRead: 0, clean: 3 });
+    expect(vendor.calls).toEqual([a.loadId, noCode.loadId, mid.loadId, b.loadId]);
+    expect(first).toMatchObject({ inWindow: 4, read: 4, notRead: 0, clean: 4, deadline: false });
+    expect(await cases('hosted-load-recon:capped:%')).toHaveLength(0);
     expect(await r.run(NOW)).toMatchObject({ skipped: 'already_ran' });
-    expect(vendor.calls).toHaveLength(3);
+    expect(vendor.calls).toHaveLength(4);
     await r.run(NOW, { force: true });
-    expect(vendor.calls).toHaveLength(6);
+    expect(vendor.calls).toHaveLength(8);
+    // The test clock stays at NOW: a run a day later has a clock behind its start, which never stops it.
     await r.run(new Date(NOW.getTime() + DAY));
-    expect(vendor.calls).toHaveLength(9);
+    expect(vendor.calls).toHaveLength(12);
   });
 });
 
@@ -116,7 +120,7 @@ describe('H2: the budget and the pace', () => {
     expect(sleeps).toEqual([RECON_READ_GAP_MS, RECON_READ_GAP_MS]);
     const rows = await cases('hosted-load-recon:capped:%');
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ kind: 'recon_break', severity: 'medium', payload: { reason: 'recon_capped', market: 'US', day: '2026-12-13', limit: 3 } });
+    expect(rows[0]).toMatchObject({ kind: 'recon_break', severity: 'medium', payload: { reason: 'recon_capped', market: 'US', day: '2026-12-13', limit: 3, notRead: 1, cause: 'cap' } });
     // A second instance (past the in-process guard) opens no second case.
     expect((await recon({ maxReads: 3 }).run(NOW)).breaks).toEqual({});
     expect(await cases('hosted-load-recon:capped:%')).toHaveLength(1);
@@ -153,6 +157,9 @@ describe('H3: the two stops', () => {
     const rows = await cases('hosted-load-recon:outage:%');
     expect(rows).toHaveLength(1);
     expect(rows[0]!.payload).toEqual({ provider: 'crowded', reason: 'provider_outage', market: 'US', day: '2026-12-13', unavailable: 5 });
+    const capped = await cases('hosted-load-recon:capped:US:2026-12-13');
+    expect(capped).toHaveLength(1);
+    expect(capped[0]!.payload).toMatchObject({ reason: 'recon_capped', notRead: 3, cause: 'outage' });
   });
 
   it('an unreadable answer resets the outage streak', async () => {
@@ -177,6 +184,9 @@ describe('H3: the two stops', () => {
     const rows = await cases('hosted-load-recon:errors:%');
     expect(rows).toHaveLength(1);
     expect(rows[0]!.payload).toEqual({ provider: 'crowded', reason: 'run_errors', market: 'US', day: '2026-12-13', count: 10, stopped: true });
+    const capped = await cases('hosted-load-recon:capped:US:2026-12-13');
+    expect(capped).toHaveLength(1);
+    expect(capped[0]!.payload).toMatchObject({ reason: 'recon_capped', notRead: 2, cause: 'error_stop' });
   });
 
   it('compares UNKNOWN_LOAD as read.kind unknown, after one call, and it counts toward neither stop', async () => {
@@ -549,5 +559,93 @@ describe('H15: load_paid_after_failure', () => {
     vendor.script = reads({ status: 'failed' });
     await recon().run(NOW);
     expect(await kindRows('load_paid_after_failure')).toEqual([]);
+  });
+});
+
+describe('H16: the 120-day window reaches expiry watches and ACH returns', () => {
+  it('reads a PAGE_EXPIRED load failed 60 days ago (paid after expiry) and not one failed 121 days ago', async () => {
+    const m = await make({ state: 'failed', code: 'PAGE_EXPIRED', ageDays: 60 });
+    const old = await make({ state: 'failed', code: 'PAGE_EXPIRED', ageDays: 121 });
+    vendor.script = reads({ ids: ['pay_a'] });
+    expect(await recon().run(NOW)).toMatchObject({ inWindow: 1, read: 1, paymentCases: 1 });
+    expect(vendor.calls).toEqual([m.loadId]);
+    const rows = await cases('load-paid-after-expiry:%');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.payload).toMatchObject({ transferId: m.id, vendorStatus: 'succeeded' });
+    expect(await jcount(m.id)).toBe(0);
+    expect(await stateOf(m.id)).toBe('failed');
+    expect(await jcount(old.id)).toBe(0);
+  });
+
+  it('an ACH return at day 60 on a settled load opens one booked_not_paid break and changes nothing', async () => {
+    const m = await settledLoad(60);
+    vendor.script = reads({ status: 'failed', failureCode: 'REFUNDED' });
+    await recon().run(NOW);
+    const rows = await breaks('booked_not_paid');
+    expect(rows).toHaveLength(1);
+    expect(BigInt((rows[0]!.payload.amount as { minor: string }).minor)).toBe(10_000n);
+    expect(await stateOf(m.id)).toBe('settled');
+  });
+});
+
+describe('H17: the 05:45 IL stop', () => {
+  const MIN = 60_000;
+  const il = (hhmm: string): Date => new Date(Date.parse(`2026-12-13T${hhmm}:00Z`) - 2 * 3_600_000); // Israel is UTC+2 in December
+  /** A clock the scripted vendor moves on by `step` minutes per call. */
+  const ticking = (start: Date, step: number) => {
+    let at = start.getTime();
+    const seen: string[] = [];
+    vendor.script = (id) => {
+      at += step * MIN;
+      return vendorLoad(id);
+    };
+    return { clock: (): Date => { const d = new Date(at); seen.push(d.toISOString()); return d; }, seen };
+  };
+  const five = async (): Promise<Made[]> => {
+    const out: Made[] = [];
+    for (let i = 0; i < 5; i++) out.push(await make({ state: 'pending_hold', ageMin: i }));
+    return out;
+  };
+
+  it('stops before the fifth read at 05:50, cases the unread load as capped with cause deadline and drops the cover', async () => {
+    const made = await five();
+    // The fifth, unread load stands for any load of the market: its cover is what the capped case drops.
+    const sixth = made[4]!;
+    expect(await hostedReconCovers(db, 'crowded', sixth.loadId, il('03:00'), ['US'])).toBe(true);
+    const t = ticking(il('04:30'), 20);
+    const r = await recon({ clock: t.clock }).run(il('04:30'));
+    expect(vendor.calls).toEqual(made.slice(0, 4).map((m) => m.loadId));
+    expect(t.seen.slice(0, 5)).toEqual(['04:30', '04:50', '05:10', '05:30', '05:50'].map((h) => il(h).toISOString()));
+    expect(r).toMatchObject({ deadline: true, notRead: 1, read: 4 });
+    const rows = await cases('hosted-load-recon:capped:US:2026-12-13');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.payload).toMatchObject({ reason: 'recon_capped', notRead: 1, cause: 'deadline' });
+    const next = new Date(il('03:00').getTime() + DAY);
+    expect(await hostedReconCovers(db, 'crowded', sixth.loadId, next, ['US'])).toBe(false);
+  });
+
+  it('a run started at 10:00 (a forced run) gets 75 minutes, then stops with cause deadline', async () => {
+    const made = await five();
+    const t = ticking(il('10:00'), 20);
+    const r = await recon({ clock: t.clock }).run(il('10:00'), { force: true });
+    expect(vendor.calls).toEqual(made.slice(0, 4).map((m) => m.loadId));
+    expect(r).toMatchObject({ deadline: true, notRead: 1 });
+    expect((await cases('hosted-load-recon:capped:US:2026-12-13'))[0]!.payload).toMatchObject({ cause: 'deadline', notRead: 1 });
+  });
+
+  it('a run whose clock never moves reads all five, no deadline and no capped case', async () => {
+    await five();
+    const r = await recon({ clock: () => il('04:30') }).run(il('04:30'));
+    expect(r).toMatchObject({ deadline: false, read: 5, notRead: 0 });
+    expect(await cases('hosted-load-recon:capped:%')).toHaveLength(0);
+  });
+
+  it('stops when the Israel day changes, and never when the clock is behind the start', async () => {
+    await five();
+    const rolled = ticking(il('04:30'), 24 * 60);
+    expect(await recon({ clock: rolled.clock }).run(il('04:30'))).toMatchObject({ deadline: true, read: 1, notRead: 4 });
+    vendor.calls.length = 0;
+    const behind = await recon({ clock: () => new Date(il('04:30').getTime() - DAY) }).run(il('04:30'), { force: true });
+    expect(behind).toMatchObject({ deadline: false, read: 5 });
   });
 });

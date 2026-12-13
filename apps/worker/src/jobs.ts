@@ -274,7 +274,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const depositRecon = new DepositReconcileJob(s.deposits, () => registry.resolve<BankPort>('bank', market), providerOf('bank'));
   // The US accounts' payments and transactions for yesterday against our records (T-0654); resolved when it runs.
   const usRecon = new UsBankingRecon(db, s.flags, s.usCollections, () => registry.resolve<InstitutionBankingPort>('institution-banking', market), market, () => crowdedFundingMarkets(registry), clock);
-  // Each Crowded hosted load in the last 30 days read once and compared with our records (T-1470, REQ-LED-004); only where the funding binding is `crowded`. The port is resolved when it runs.
+  // Each Crowded hosted load changed in the last 120 days (owner decision F3) read once and compared with our records (T-1470, REQ-LED-004); only where the funding binding is `crowded`. The port is resolved when it runs.
   const hostedRecon = new HostedLoadRecon({ db, loads: s.loads, transfers: s.transfers, port: () => registry.resolve<FundingPort>('funding', market), provider: providerOf('funding'), market, clock });
   // The funding vendor's statement for yesterday against our ledger (T-0684, REQ-LED-004). The port and its provider name are
   // resolved when it runs (the provider is the key space of ops.external_ref, as in the load and closure services); a funding

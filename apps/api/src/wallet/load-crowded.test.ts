@@ -389,7 +389,7 @@ describe('an institution chapter\'s payment event moves its hosted load (T-1457,
   // T-1473 (X1 to X3): the nightly recon over the same rig, no event for what it finds. Nothing is posted by it; each run reads the vendor through the real binding.
   describe('the nightly hosted-load recon over FakeCrowded (T-1473, X1 to X3)', () => {
     const RECON_AT = (days: number) => new Date(T.getTime() + days * 86_400_000);
-    const recon = () => new HostedLoadRecon({ db, loads: app.services.loads, transfers: app.services.transfers, port: () => registry.resolve<FundingPort>('funding', 'US'), provider: 'crowded', market: 'US', sleep: async () => {} });
+    const recon = () => new HostedLoadRecon({ db, loads: app.services.loads, transfers: app.services.transfers, port: () => registry.resolve<FundingPort>('funding', 'US'), provider: 'crowded', market: 'US', clock: () => T, sleep: async () => {} });
     const breakRows = async (reason: string, transferId: string) => (await db.query<{ payload: Record<string, unknown> }>(`select payload from ops.case where dedupe_key = $1`, [`hosted-load-recon:${reason}:${transferId}`])).rows;
     const reads = (intent: string) => fake.calls.filter((c) => c.method === 'GET' && c.path.endsWith(`/intents/${intent}`)).length;
 
