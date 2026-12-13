@@ -3920,6 +3920,50 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/per-diem/{id}/fee-authorization": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The monthly fee agreement in force and my live authorization
+         * @description ADR-019 decision 5, owner decision F8. For the caller's own enrolment (verified or active) the agreement in force (version, bilingual text, fee, hash, whether it is a placeholder) and the caller's live authorization, or null when there is none (never signed, withdrawn, or signed on an older version). The authorization shows the version, fee and dates only, never the signer, address or device. Errors NOT_FOUND (another member's enrolment, an unknown id, an enrolment not verified or active). Behind billing.monthlyFee. FEATURE_OFF 404 while it is off. Read only.
+         */
+        readonly get: operations["getFeeAuthorization"];
+        readonly put?: never;
+        /**
+         * Authorize Zuz to deduct the monthly fee
+         * @description ADR-019 decision 5, owner decision F8. Records the caller's consent, for their own enrolment, to the agreement in force; agreementVersion and agreementHash must be those the member was shown (else VALIDATION_FAILED with agreementVersion in force). The caller's public address (X-Forwarded-For) and the token's device are recorded as evidence and never returned; without a public address the call is VALIDATION_FAILED. A new version replaces an older authorization (it is revoked as superseded). A repeat under the same key, or while a live authorization on this version exists, is 200 with that authorization. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Errors NOT_FOUND, VALIDATION_FAILED, IDEMPOTENCY_CONFLICT (the key was used for another request), STEP_UP_REQUIRED, and FEATURE_OFF also for a placeholder agreement in production. Behind billing.monthlyFee. FEATURE_OFF 404 while it is off.
+         */
+        readonly post: operations["grantFeeAuthorization"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/per-diem/{id}/fee-authorization/revoke": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Withdraw my monthly fee authorization
+         * @description ADR-019 decision 5, owner decision F8. Withdraws the caller's own live authorization for their own enrolment; the reason is always member and the party is the signed-in caller, nothing in the request names either. Needs an Idempotency-Key and no step-up, because withdrawing can never move money. Works whatever billing.monthlyFee says - a member can always withdraw a fee authorization. The same key again is 200 with the same body. Errors NOT_FOUND (nothing live to revoke, another member's enrolment), VALIDATION_FAILED (a key shorter than 8 or longer than 128 characters), IDEMPOTENCY_CONFLICT.
+         */
+        readonly post: operations["revokeFeeAuthorization"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/per-diem/{id}/funder": {
         readonly parameters: {
             readonly query?: never;
@@ -4980,6 +5024,38 @@ export interface components {
                 /** @description The institution's payouts and their reversals (T-0527) */
                 readonly payoutsOut: components["schemas"]["Money"];
             };
+        };
+        readonly FeeAgreement: {
+            readonly body: components["schemas"]["FeeAgreementText"];
+            /** Format: date-time */
+            readonly effectiveAt: string;
+            readonly fee: components["schemas"]["Money"];
+            readonly hash: string;
+            /** @description True while counsel's wording is not published; it cannot be accepted in production. */
+            readonly placeholder: boolean;
+            readonly title: components["schemas"]["FeeAgreementText"];
+            readonly version: number;
+        };
+        readonly FeeAgreementText: {
+            readonly en: string;
+            readonly he: string;
+        };
+        /** @description A member's consent to the monthly fee. Never carries the signer, address or device. */
+        readonly FeeAuthorization: {
+            readonly agreementVersion: number;
+            readonly fee: components["schemas"]["Money"];
+            /** Format: date-time */
+            readonly grantedAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly revocationReason?: "member" | "superseded" | "account_closed" | "staff";
+            /** Format: date-time */
+            readonly revokedAt?: string;
+        };
+        readonly FeeAuthorizationState: {
+            readonly agreement: components["schemas"]["FeeAgreement"];
+            readonly live: components["schemas"]["FeeAuthorization"] | null;
         };
         readonly FeeBatch: {
             readonly amount: components["schemas"]["Money"];
@@ -12875,6 +12951,104 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["PerDiemCard"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getFeeAuthorization: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The agreement in force and the live authorization */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["FeeAuthorizationState"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly grantFeeAuthorization: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly agreementHash: string;
+                    readonly agreementVersion: number;
+                    /**
+                     * @description The language the member read the agreement in.
+                     * @enum {string}
+                     */
+                    readonly locale: "en" | "he";
+                };
+            };
+        };
+        readonly responses: {
+            /** @description A replay, or the authorization already live on this version */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["FeeAuthorization"];
+                };
+            };
+            /** @description The authorization recorded */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["FeeAuthorization"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly revokeFeeAuthorization: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The authorization, with revokedAt */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["FeeAuthorization"];
                 };
             };
             readonly default: components["responses"]["Problem"];
