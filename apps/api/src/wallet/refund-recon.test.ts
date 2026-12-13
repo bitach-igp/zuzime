@@ -1,5 +1,5 @@
 // TST-LED-004 (T-1484): the nightly Crowded refund reconciliation. No vendor is called: the port is `RefundVendor`, a scripted FundingPort with `getRefund`;
-// `sleep` is a recording stub. Over PGlite with the real schema. R8 (`refund_stuck`) and the `refund_unlinked` case are deferred to a follow-up card (see the As-built note).
+// `sleep` is a recording stub. Over PGlite with the real schema. T-1521 adds R8 (`refund_stuck`), R10 (`refund_unlinked`) and R11 (the run errors case).
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { fixedClock, FundingError, type AdvanceableClock, type FundingPort, type Refund } from '@zuz/ports';
@@ -12,7 +12,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import { RECON_ERROR_STOP, RECON_OUTAGE_AFTER, RECON_READ_GAP_MS, RECON_WINDOW_MS } from './load-recon.ts';
 import { closedRefundKey } from './load-closed.ts';
-import { RefundRecon } from './refund-recon.ts';
+import { REFUND_STUCK_AFTER_MS, RefundRecon } from './refund-recon.ts';
 
 const NOW = new Date('2026-12-13T05:00:00Z');
 const DAY = 86_400_000;
@@ -146,7 +146,7 @@ describe('R4: clean refunds', () => {
 });
 
 describe('R5: the window', () => {
-  it('reads submitted first, then newest; skips an old settled refund and a load; reads a MEMBER_CLOSED load\'s refund; counts a ref-less submitted one without reading it (its case is deferred)', async () => {
+  it('reads submitted first, then newest; skips an old settled refund and a load; reads a MEMBER_CLOSED load\'s refund; opens refund_unlinked for a ref-less submitted one without reading it', async () => {
     const sub = await make({ ageDays: 130, booked: true });
     const fresh = await make({ state: 'settled', booked: true, ageMin: 1 });
     const older = await make({ state: 'failed', ageDays: 30 });
@@ -157,7 +157,7 @@ describe('R5: the window', () => {
     const r = await recon().run(NOW);
     expect(vendor.calls).toEqual([sub.refundId, fresh.refundId, closed.refundId, older.refundId]);
     expect(r).toMatchObject({ inWindow: 5, read: 4 });
-    expect(await breaks('refund_unlinked')).toHaveLength(0);
+    expect(await breaks('refund_unlinked')).toHaveLength(1);
   });
 
   // The closure-refunded settled load gives no `load_returned_after_release` from HostedLoadRecon: fails until the T-0706 successor lands (OPEN ITEM 2).
@@ -182,6 +182,21 @@ describe('R6: the stop rules', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ kind: 'recon_break', payload: { reason: 'provider_outage', market: 'US', day: '2026-12-13' } });
     expect(sleeps).toContain(1000);
+    expect(await cases('refund-recon:errors:US:2026-12-13')).toHaveLength(0);
+  });
+
+  it('opens an errors case for a plain error before an outage, counting only that one', async () => {
+    await many(8);
+    vendor.script = (id, call) => {
+      if (id === vendor.calls[0] && call === 1) throw new Error('plain');
+      throw unavailable();
+    };
+    const r = await recon().run(NOW);
+    expect(r).toMatchObject({ outage: true, unavailable: RECON_OUTAGE_AFTER });
+    expect(await cases('refund-recon:outage:US:2026-12-13')).toHaveLength(1);
+    const rows = await cases('refund-recon:errors:US:2026-12-13');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.payload).toMatchObject({ count: 1, stopped: false });
   });
 
   it('stops after RECON_ERROR_STOP non-answers with stopped: true, without throwing', async () => {
@@ -191,6 +206,9 @@ describe('R6: the stop rules', () => {
     };
     const r = await recon().run(NOW);
     expect(r).toMatchObject({ stopped: true, outage: false, notRead: 2, vendorReads: RECON_ERROR_STOP });
+    const rows = await cases('refund-recon:errors:US:2026-12-13');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.payload).toMatchObject({ count: RECON_ERROR_STOP, stopped: true });
   });
 
   it('reads the first maxReads of a larger window and opens one capped case', async () => {
@@ -262,5 +280,122 @@ describe('R9: a refund id the vendor does not know', () => {
     const rows = await breaks('refund_unknown_at_vendor');
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ severity: 'high', payload: { transferId: a.id, refundId: a.refundId } });
+  });
+});
+
+describe('R8: a refund the vendor leaves pending', () => {
+  it('opens refund_stuck after ten days: medium unless our transfer failed, none under ten days, no duplicate', async () => {
+    expect(REFUND_STUCK_AFTER_MS).toBe(10 * 86_400_000);
+    const sub = await make({ ageDays: 11 });
+    await make({ ageDays: 9 });
+    const settled = await make({ state: 'settled', booked: true, ageDays: 11 });
+    const failed = await make({ state: 'failed', ageDays: 11 });
+    vendor.script = (id) => vendorRefund(id, { status: 'pending' });
+    const r = await recon().run(NOW);
+    expect(r.breaks).toEqual({ refund_stuck: 3 });
+    const rows = await breaks('refund_stuck');
+    expect(rows).toHaveLength(3);
+    const byId = (id: string) => rows.find((c) => c.payload.transferId === id)!;
+    expect(byId(sub.id)).toMatchObject({ severity: 'medium', payload: { reason: 'refund_stuck', refundId: sub.refundId, vendorStatus: 'pending' } });
+    expect(byId(settled.id).severity).toBe('medium');
+    expect(byId(failed.id).severity).toBe('high');
+    expect((await recon().run(NOW)).breaks).toEqual({});
+    expect(await breaks('refund_stuck')).toHaveLength(3);
+  });
+});
+
+describe('R10: a submitted refund with no vendor ref', () => {
+  it('opens refund_unlinked past the grace without calling the vendor, none inside it, none for a settled one', async () => {
+    const old = await make({ link: false, ageMin: 120 });
+    await make({ link: false, ageMin: 10 });
+    const other = await make({ link: false, ageMin: 120 });
+    await linkRef(db, { entityType: 'refund', entityId: other.id, provider: 'stripe', externalId: 're_other' });
+    await make({ link: false, state: 'settled', ageMin: 120 });
+    const r = await recon().run(NOW);
+    expect(r).toMatchObject({ inWindow: 3, read: 0, vendorReads: 0, breaks: { refund_unlinked: 2 } });
+    expect(vendor.calls).toEqual([]);
+    const rows = await breaks('refund_unlinked');
+    expect(rows).toHaveLength(2);
+    const row = rows.find((c) => c.payload.transferId === old.id)!;
+    expect(row.severity).toBe('high');
+    expect(row.payload).toEqual({ reason: 'refund_unlinked', transferId: old.id, provider: 'crowded', day: '2026-12-13', amount: { minor: '1000', currency: 'USD' } });
+    expect(rows.some((c) => c.payload.transferId === other.id)).toBe(true);
+    await recon().run(NOW);
+    expect(await breaks('refund_unlinked')).toHaveLength(2);
+  });
+});
+
+describe('R11: refunds attempted and not compared', () => {
+  it('opens one errors case with counts and codes only, never a message', async () => {
+    const a = await make({ ageMin: 1 });
+    const b = await make({ ageMin: 2 });
+    await make({ ageMin: 3 });
+    await make({ ageMin: 4 });
+    vendor.script = (id) => {
+      if (id === a.refundId) throw new Error('boom with a secret detail');
+      if (id === b.refundId) throw unavailable();
+      return vendorRefund(id, { status: 'pending' });
+    };
+    const r = await recon().run(NOW);
+    expect(r).toMatchObject({ stopped: false, outage: false, unavailable: 1, read: 2 });
+    expect(r.errors).toEqual([{ transferId: a.id, error: 'ERROR' }, { transferId: b.id, error: 'PROVIDER_UNAVAILABLE' }]);
+    const rows = await cases('refund-recon:errors:US:2026-12-13');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: 'recon_break', severity: 'medium' });
+    expect(rows[0]!.payload).toEqual({ provider: 'crowded', reason: 'run_errors', market: 'US', day: '2026-12-13', count: 2, stopped: false });
+    const text = JSON.stringify(r) + JSON.stringify(rows[0]!.payload);
+    expect(text).not.toContain('secret');
+    expect(text).not.toContain('boom');
+  });
+
+  it('stores a FundingError code, not its message', async () => {
+    const a = await make({ ageMin: 1 });
+    vendor.script = () => {
+      throw new FundingError('DECLINED', 'secret text');
+    };
+    const r = await recon().run(NOW);
+    expect(r.errors).toEqual([{ transferId: a.id, error: 'DECLINED' }]);
+    expect(JSON.stringify(r)).not.toContain('secret');
+  });
+
+  it('adds an entry when our side\'s re-read throws', async () => {
+    const a = await make({ ageMin: 1 });
+    await make({ ageMin: 2 });
+    const orig = db.query.bind(db) as (t: string, p?: readonly unknown[]) => Promise<unknown>;
+    let thrown = false;
+    const spy = vi.spyOn(db, 'query').mockImplementation(((t: string, p?: readonly unknown[]) => {
+      if (!thrown && t.includes('ledger.journal j join')) {
+        thrown = true;
+        return Promise.reject(new Error('db down'));
+      }
+      return orig(t, p);
+    }) as typeof db.query);
+    let r;
+    try {
+      r = await recon().run(NOW);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(r.errors).toEqual([{ transferId: a.id, error: 'ERROR' }]);
+    expect((await cases('refund-recon:errors:US:2026-12-13'))[0]!.payload).toMatchObject({ count: 1 });
+  });
+
+  it('opens no errors case on a clean run, and flags a failed write', async () => {
+    await make({ ageMin: 1 });
+    expect((await recon().run(NOW)).errors).toEqual([]);
+    expect(await cases('refund-recon:errors:%')).toHaveLength(0);
+    await make({ ageMin: 2 });
+    vendor.script = () => {
+      throw new Error('x');
+    };
+    const orig = db.query.bind(db) as (t: string, p?: readonly unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(db, 'query').mockImplementation(((t: string, p?: readonly unknown[]) => (t.includes('insert into ops.case') ? Promise.reject(new Error('db down')) : orig(t, p))) as typeof db.query);
+    let r;
+    try {
+      r = await recon().run(new Date(NOW.getTime() + 1000));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(r).toMatchObject({ caseWriteFailed: true });
   });
 });
