@@ -151,7 +151,7 @@ import { simulatorVerifier } from './webhooks/verify.ts';
 import { OutboundEventsService, webhookHandlers } from './events/outbound.ts';
 import { ROUTES, type HandlerTable } from './routes.ts';
 import { randomBytes } from 'node:crypto';
-import { APP_ENVS, toWire, DomainError, Secret, stdoutMetrics, type Currency } from '@zuz/domain';
+import { type APP_ENVS, toWire, DomainError, Secret, stdoutMetrics, type Currency } from '@zuz/domain';
 import { createPiiCipher, type PiiCipher } from './crypto/pii.ts';
 import { createBlobSealer, type BlobSealer } from './crypto/blob.ts';
 import { QualificationEvidenceService } from './identity/evidence.ts';
