@@ -19,7 +19,7 @@ import { openCase } from '@zuz/api/ops/cases';
 import { hostedReconCovers } from '@zuz/api/wallet/load-recon';
 import type { FeatureFlags } from '@zuz/api/billing/capabilities';
 import { toWire } from '@zuz/domain';
-import { InstitutionBankingError, type CollectedPayment, type InstitutionBankingPort } from '@zuz/ports';
+import { InstitutionBankingError, type CollectedPayment, type InstitutionBankingPort, type Market } from '@zuz/ports';
 import { israelClock } from '../scheduler.ts';
 import { deadlineFor } from './recon.ts';
 
@@ -69,14 +69,16 @@ export class UsBankingRecon {
   private readonly collections: UsCollections;
   private readonly port: () => InstitutionBankingPort;
   private readonly market: 'IL' | 'US';
+  private readonly crowdedFundingMarkets: () => readonly Market[];
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly clock: () => Date;
-  constructor(db: Database, flags: FeatureFlags, collections: UsCollections, port: () => InstitutionBankingPort, market: 'IL' | 'US', clock: () => Date = () => new Date(), sleep: (ms: number) => Promise<void> = sleepMs) {
+  constructor(db: Database, flags: FeatureFlags, collections: UsCollections, port: () => InstitutionBankingPort, market: 'IL' | 'US', crowdedFundingMarkets: () => readonly Market[], clock: () => Date = () => new Date(), sleep: (ms: number) => Promise<void> = sleepMs) {
     this.db = db;
     this.flags = flags;
     this.collections = collections;
     this.port = port;
     this.market = market;
+    this.crowdedFundingMarkets = crowdedFundingMarkets;
     this.clock = clock;
     this.sleep = sleep;
   }
@@ -88,6 +90,8 @@ export class UsBankingRecon {
     if (!(await this.flags.isOn(FLAG))) return { ...report, skipped: 'flag_off' };
     const accounts = await this.accounts();
     report.institutions = accounts.length;
+    // The markets whose funding is bound to crowded, read once per run (T-1476): the hosted recon reads nothing for any other.
+    const crowded = this.crowdedFundingMarkets();
     let bug: unknown;
     for (const a of accounts) {
       try {
@@ -97,10 +101,10 @@ export class UsBankingRecon {
           [a.institution_id, shiftDay(day, -CATCH_UP_DAYS), day],
         )).rows.map((r) => r.day);
         for (const d of missed) {
-          await this.withBackoff(() => this.reconcileDay(a, d, now));
+          await this.withBackoff(() => this.reconcileDay(a, d, now, crowded));
           await this.db.query(`update ops.case set payload = payload || jsonb_build_object('recoveredAt', $3::text) where kind = 'recon_break' and payload->>'institutionId' = $1 and payload->>'day' = $2 and payload->>'reason' in ('provider_outage', 'account_unreadable')`, [a.institution_id, d, now.toISOString()]);
         }
-        const found = await this.withBackoff(() => this.reconcileDay(a, day, now));
+        const found = await this.withBackoff(() => this.reconcileDay(a, day, now, crowded));
         report.breaks += found;
         if (found === 0) report.clean += 1;
       } catch (e) {
@@ -145,7 +149,7 @@ export class UsBankingRecon {
   }
 
   /** One institution's day. Answers how many breaks it found. Idempotent: a rerun finds the same breaks and their cases already exist. */
-  private async reconcileDay(a: Account, day: string, now: Date): Promise<number> {
+  private async reconcileDay(a: Account, day: string, now: Date, crowded: readonly Market[]): Promise<number> {
     const from = israelDayStart(day);
     const to = israelDayStart(nextDay(day));
     const port = this.port();
@@ -161,7 +165,7 @@ export class UsBankingRecon {
       if (p.paidAt < from || p.paidAt >= to || p.status === 'declined') continue;
       // A hosted load's payment (`<chapter>:<collection>:<intent>`) is the hosted-load recon's, only while it reads that load (T-1472): else the break stands.
       const parts = /^([A-Za-z0-9_-]+):([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)$/.exec(p.intentRef);
-      if (parts && (await hostedReconCovers(this.db, a.provider, `crowded:${parts[1]}:${parts[3]}`, now))) continue;
+      if (parts && (await hostedReconCovers(this.db, a.provider, `crowded:${parts[1]}:${parts[3]}`, now, crowded))) continue;
       const page = (await this.db.query(`select 1 from ops.external_ref where entity_type = $1 and provider = $2 and external_id = $3`, [INTENT_REF, a.provider, p.intentRef])).rows.length > 0;
       if (!page) {
         await open(p.paymentRef, 'payment_without_page', { amount: toWire(p.amount) });

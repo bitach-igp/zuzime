@@ -4,7 +4,7 @@
 // mid-day loses nothing; an outage is retried with back-off and then costs one case for the institution; the flag off asks the provider nothing.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
-import { fixedClock, InstitutionBankingError, type AdvanceableClock, type CollectedPayment, type InstitutionBankingPort } from '@zuz/ports';
+import { fixedClock, InstitutionBankingError, type AdvanceableClock, type CollectedPayment, type InstitutionBankingPort, type Market } from '@zuz/ports';
 import { createApp, type App } from '@zuz/api/app';
 import { generateSigningKey } from '@zuz/api/auth/tokens';
 import { StaticFlags } from '@zuz/api/billing/capabilities';
@@ -28,8 +28,8 @@ const sim = () => host.simulators['institution-banking'];
 const port = () => host.registry.resolve<InstitutionBankingPort>('institution-banking', 'IL');
 const cases = async () => (await db.query<{ reason: string; ref: string }>(`select payload->>'reason' as reason, payload->>'externalId' as ref from ops.case where kind = 'recon_break' order by payload->>'reason', payload->>'externalId'`)).rows;
 const intentOf = async (i: number) => (await db.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'fee_item_us_intent' and entity_id = $1`, [items[i]])).rows[0]!.external_id;
-const job = (flagOn = true, clock = () => RUN, sleep: (ms: number) => Promise<void> = async () => undefined) =>
-  new UsBankingRecon(db, new StaticFlags(undefined, { 'institutions.usBanking': flagOn }), app.services.usCollections, port, 'IL', clock, sleep);
+const job = (flagOn = true, clock = () => RUN, sleep: (ms: number) => Promise<void> = async () => undefined, markets: readonly Market[] = ['US', 'IL']) =>
+  new UsBankingRecon(db, new StaticFlags(undefined, { 'institutions.usBanking': flagOn }), app.services.usCollections, port, 'IL', () => markets, clock, sleep);
 
 beforeAll(async () => {
   db = await createTestDatabase();
@@ -165,6 +165,14 @@ describe('the nightly US banking reconciliation (TST-INS-026, T-0654)', () => {
 describe('U1: hosted-load payments and payment_without_page (T-1472, TST-LED-004)', () => {
   const DAY = 86_400_000;
   let n = 0;
+  // The simulator names its own provider; a hosted load is linked under `crowded` and the cover now needs it (T-1476), so the rig names the institution's accounts and intents `crowded` too.
+  const nameBank = (provider: string) => db.query(`update ops.external_ref set provider = $1 where entity_type in ('institution_us_banking', 'fee_item_us_intent')`, [provider]);
+  beforeAll(async () => {
+    await nameBank('crowded');
+  });
+  afterAll(async () => {
+    await nameBank('sim');
+  });
   /** A load transfer, linked as `crowded:<chapter>:<intent>`, in the state and age given; its payment as the bank lists it. */
   async function load(f: { state: string; ageDays: number; code?: string; provider?: string }): Promise<CollectedPayment> {
     n += 1;
@@ -179,12 +187,12 @@ describe('U1: hosted-load payments and payment_without_page (T-1472, TST-LED-004
     return { paymentRef: `u1pay${n}`, intentRef, collectionRef: 'ch:col', amount: money(10_000n, 'USD'), status: 'paid', paidAt: new Date('2026-11-01T09:00:00Z') } as CollectedPayment;
   };
 
-  const run = async (payments: CollectedPayment[]) => {
+  const run = async (payments: CollectedPayment[], markets?: readonly Market[]) => {
     const read = vi.spyOn(port(), 'collectPayments').mockImplementation(async function* () {
       yield* payments;
     });
     try {
-      await job().run(RUN);
+      await job(true, () => RUN, async () => undefined, ...(markets ? [markets] : [])).run(RUN);
     } finally {
       read.mockRestore();
     }
@@ -214,5 +222,43 @@ describe('U1: hosted-load payments and payment_without_page (T-1472, TST-LED-004
     const capped = await load({ state: 'settled', ageDays: 5 });
     await run([capped]);
     expect(await withoutPage()).toContain(capped.paymentRef);
+  });
+
+  // T-1476: the cover also needs the load's market bound to crowded now, else the hosted recon reads nothing and the payment would be reconciled nowhere.
+  it('U2: a market whose funding is not bound to crowded loses the cover; a link not under crowded never had it', async () => {
+    await db.query(`delete from ops.case where dedupe_key like 'hosted-load-recon:capped:%'`);
+    const bound = await load({ state: 'settled', ageDays: 5 });
+    await run([bound], ['US', 'IL']);
+    expect(await withoutPage()).not.toContain(bound.paymentRef);
+    const moved = await load({ state: 'settled', ageDays: 5 });
+    await run([moved], ['IL']);
+    expect(await withoutPage()).toContain(moved.paymentRef);
+    const raised = (await cases()).find((c) => c.ref === moved.paymentRef && c.reason === 'payment_without_page');
+    expect(raised).toBeDefined();
+    const amount = (await db.query<{ a: { minor: string } }>(`select payload->'amount' as a from ops.case where kind = 'recon_break' and payload->>'externalId' = $1 and payload->>'reason' = 'payment_without_page'`, [moved.paymentRef])).rows[0]!.a;
+    expect(BigInt(amount.minor)).toBe(10_000n);
+    const none = await load({ state: 'settled', ageDays: 5 });
+    await run([none], []);
+    expect(await withoutPage()).toContain(none.paymentRef);
+    // Controls, with no market bound: a fee-item page payment still takes its row path, an intent linked to nothing still breaks.
+    // A fresh fee page: the simulator answers a repeat pay with the first payment, so an old page would test nothing.
+    const freshItem = uuidv7(RUN);
+    await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at, created_at, batch_id) values ($1, $2, $3, 'Tuition', 25000, 'USD', 'due', '2026-12-01', $4, $5)`, [freshItem, INST, uuidv7(RUN), RUN, BATCH]);
+    await app.services.usCollections.collect(INST, BATCH, { funders: [{ feeItemId: freshItem, name: 'Funder U2', email: 'u2@example.org', mobile: '+14155550288' }] }, ACTOR, RUN);
+    const fee = sim().pay((await db.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'fee_item_us_intent' and entity_id = $1`, [freshItem])).rows[0]!.external_id).payment;
+    const unlinked = payment('chy:coly:inty');
+    await run([fee, unlinked], []);
+    expect((await cases()).find((c) => c.ref === fee.paymentRef)?.reason).toBe('payment_row_created');
+    expect(await withoutPage()).not.toContain(fee.paymentRef);
+    expect(await withoutPage()).toContain(unlinked.paymentRef);
+    // A link not under crowded is not the hosted recon's, even when it is under the institution's own provider name.
+    await nameBank('sim');
+    try {
+      const other = await load({ state: 'settled', ageDays: 5, provider: 'sim' });
+      await run([other], ['US', 'IL']);
+      expect(await withoutPage()).toContain(other.paymentRef);
+    } finally {
+      await nameBank('crowded');
+    }
   });
 });
