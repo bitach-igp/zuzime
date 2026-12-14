@@ -1,9 +1,8 @@
 // Monthly fee authorization screen (T-1528, ADR-019 decision 5, owner decision F8), route /per-diem/fee-authorization?id=<enrolmentId>.
 // Laid out like the T-0062 consent from existing components and tokens only: the full agreement as plain text (never markup or links),
 // the other language one tap away, an "I have read and agree" toggle that starts off, then Authorize (the passkey step-up is taken by the
-// SDK). While the screen shows a live authorization: when it was authorized and Withdraw, which asks first. (The server's revoke ignores the
-// flag, but with billing.monthlyFee off the read answers FEATURE_OFF and this screen shows the off state: the app has no flag-independent read
-// yet, a follow-up.) Records a consent; moves no money.
+// SDK). While the screen shows a live authorization: when it was authorized and Withdraw, which asks first. T-1538: with billing.monthlyFee off and an
+// authorization live, the read answers the withdraw-only body and the screen offers Withdraw only (nothing can be granted). Records a consent; moves no money.
 import { useEffect, useMemo } from 'react';
 import { uuidv7 } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
@@ -37,6 +36,14 @@ export function FeeAuthorizationView({ model }: { model: FeeAuthorizationModel }
       </Screen>
     );
   }
+  if (s.mode === 'withdrawn') {
+    return (
+      <Screen title={title} testID="screen-fee-auth-withdrawn">
+        <EmptyState title={title} body={t('feeAuth.withdrawn', locale)} />
+      </Screen>
+    );
+  }
+  if (s.mode === 'withdrawOnly' && s.summary) return <WithdrawOnly model={model} />;
   if (s.mode === 'off' || s.mode === 'missing' || !s.agreement) {
     if (s.mode === 'error') {
       return (
@@ -97,6 +104,37 @@ export function FeeAuthorizationView({ model }: { model: FeeAuthorizationModel }
             </>
           ) : null}
         </>
+      )}
+    </Screen>
+  );
+}
+
+/** T-1538: `billing.monthlyFee` is off and an authorization is live: the summary, when it was authorized, and Withdraw. Nothing can be granted. */
+function WithdrawOnly({ model }: { model: FeeAuthorizationModel }) {
+  const s = useStore(model.store);
+  const locale = useLocale();
+  const a = s.summary;
+  if (!a || !s.live) return null;
+  const feeLine = a.fee.minor === 0n ? t('feeAuth.noFee', locale) : t('feeAuth.fee', locale, { amount: fmt(a.fee, locale) });
+  const grantedOn = new Date(s.live.grantedAt).toLocaleDateString(intlLocale(locale), { day: 'numeric', month: 'long', year: 'numeric' });
+  return (
+    <Screen title={t('feeAuth.title', locale)} testID="screen-fee-auth">
+      {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="fee-auth-error" /> : null}
+      <Txt tone="secondary">{t('feeAuth.withdrawOnlyIntro', locale)}</Txt>
+      <Card>
+        <Txt variant="headline">{a.title[locale]}</Txt>
+        <Txt testID="fee-auth-fee">{feeLine}</Txt>
+      </Card>
+      <Txt testID="fee-auth-live">{t('feeAuth.live', locale, { date: grantedOn })}</Txt>
+      {s.confirmingRevoke ? (
+        <Card>
+          <Txt variant="headline">{t('feeAuth.revoke.title', locale)}</Txt>
+          <Txt tone="secondary">{t('feeAuth.revoke.body', locale)}</Txt>
+          <Button label={t('feeAuth.revoke.confirm', locale)} onPress={() => void model.confirmRevoke()} loading={s.busy} testID="fee-auth-revoke-confirm" />
+          <Button label={t('feeAuth.revoke.cancel', locale)} variant="secondary" onPress={model.cancelRevoke} disabled={s.busy} testID="fee-auth-revoke-cancel" />
+        </Card>
+      ) : (
+        <Button label={t('feeAuth.revoke', locale)} variant="secondary" onPress={model.revoke} testID="fee-auth-revoke" />
       )}
     </Screen>
   );

@@ -8,7 +8,14 @@ import { errorIs, problemOf, type FeeAuthorization, type FeeAuthorizationApi } f
 import type { CopyKey, Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 
-export type FeeAuthorizationMode = 'loading' | 'ready' | 'off' | 'missing' | 'error';
+export type FeeAuthorizationMode = 'loading' | 'ready' | 'withdrawOnly' | 'withdrawn' | 'off' | 'missing' | 'error';
+
+/** T-1538: with the flag off the server sends only this summary of the agreement, and the live authorization. */
+export interface FeeSummaryView {
+  version: number;
+  title: Record<Locale, string>;
+  fee: Money;
+}
 
 export interface FeeAgreementView {
   version: number;
@@ -24,6 +31,8 @@ export interface FeeAgreementView {
 export interface FeeAuthorizationState {
   mode: FeeAuthorizationMode;
   agreement?: FeeAgreementView | undefined;
+  /** `withdrawOnly` mode: the summary in place of the agreement (nothing can be granted, so no body). */
+  summary?: FeeSummaryView | undefined;
   /** The live authorization, as the server last said; undefined is "Not authorized". */
   live?: FeeAuthorization | undefined;
   /** The language the agreement is shown in; the grant says it was read in this one. */
@@ -91,7 +100,7 @@ export function createFeeAuthorizationModel(deps: FeeAuthorizationDeps): FeeAuth
   const derive = (s: Pick<FeeAuthorizationState, 'mode' | 'live' | 'placeholder'>): boolean => s.mode === 'ready' && !s.live && !(s.placeholder && deps.isProd === true);
 
   /** Reads the state; `quiet` keeps what is shown when the read fails (a refresh after a write). Returns whether it was read. */
-  const read = async (quiet = false): Promise<boolean> => {
+  const read = async (quiet = false, afterRevoke = false): Promise<boolean> => {
     if (id === undefined) {
       store.patch({ mode: 'missing', canAuthorize: false });
       return false;
@@ -100,17 +109,25 @@ export function createFeeAuthorizationModel(deps: FeeAuthorizationDeps): FeeAuth
     try {
       const r = await deps.feeAuthorization.get(id);
       if (mine !== seq) return false;
+      if (r.enabled === false) {
+        // The flag is off and an authorization is live: it can be withdrawn, nothing can be granted.
+        const summary: FeeSummaryView = { version: r.agreement.version, title: { en: r.agreement.title.en, he: r.agreement.title.he }, fee: fromWire(r.agreement.fee) };
+        store.patch({ mode: 'withdrawOnly', summary, agreement: undefined, live: r.live, placeholder: false, canAuthorize: false, agreed: false, changed: false, error: undefined });
+        return true;
+      }
       const a = r.agreement;
       if (!HASH.test(a.hash)) throw new Error('agreement hash is not 64 lowercase hex');
       const agreement: FeeAgreementView = { version: a.version, title: { en: a.title.en, he: a.title.he }, body: { en: a.body.en, he: a.body.he }, fee: fromWire(a.fee), hash: a.hash, placeholder: a.placeholder };
       const live = r.live ?? undefined;
       // A different text than the one the toggle was given for: the member agrees again.
       const same = store.get().agreement?.version === agreement.version && store.get().agreement?.hash === agreement.hash;
-      store.patch({ mode: 'ready', agreement, live, placeholder: agreement.placeholder, canAuthorize: derive({ mode: 'ready', live, placeholder: agreement.placeholder }), ...(same ? {} : { agreed: false }), error: undefined });
+      store.patch({ mode: 'ready', summary: undefined, agreement, live, placeholder: agreement.placeholder, canAuthorize: derive({ mode: 'ready', live, placeholder: agreement.placeholder }), ...(same ? {} : { agreed: false }), error: undefined });
       return true;
     } catch (e) {
       if (mine !== seq) return false;
-      if (isOff(e)) store.patch({ mode: 'off', agreement: undefined, live: undefined, agreed: false, canAuthorize: false, confirmingRevoke: false, error: undefined });
+      // A withdrawal just landed and the flag is off: the authorization is gone and nothing else is offered.
+      if (isOff(e) && afterRevoke) store.patch({ mode: 'withdrawn', agreement: undefined, summary: undefined, live: undefined, agreed: false, canAuthorize: false, confirmingRevoke: false, error: undefined });
+      else if (isOff(e)) store.patch({ mode: 'off', agreement: undefined, summary: undefined, live: undefined, agreed: false, canAuthorize: false, confirmingRevoke: false, error: undefined });
       else if (errorIs(e, { code: 'NOT_FOUND' })) store.patch({ mode: 'missing', agreement: undefined, live: undefined, agreed: false, canAuthorize: false, confirmingRevoke: false, error: undefined });
       else if (!quiet) store.patch({ mode: 'error', agreement: undefined, live: undefined, agreed: false, canAuthorize: false, confirmingRevoke: false, error: readFailure(e) });
       return false;
@@ -163,14 +180,23 @@ export function createFeeAuthorizationModel(deps: FeeAuthorizationDeps): FeeAuth
       await deps.feeAuthorization.revoke(id, key);
       revokeKey = undefined;
       store.patch({ busy: false, confirmingRevoke: false, agreed: false });
-      if (!(await read(true))) store.patch({ live: undefined, canAuthorize: derive({ mode: store.get().mode, live: undefined, placeholder: store.get().placeholder }) });
+      if (!(await read(true, true))) {
+        // The read failed: the server's answer to the withdrawal stands in for it.
+        const wasWithdrawOnly = store.get().mode === 'withdrawOnly';
+        store.patch({ live: undefined, ...(wasWithdrawOnly ? { mode: 'withdrawn' as const } : {}), canAuthorize: derive({ mode: store.get().mode, live: undefined, placeholder: store.get().placeholder }) });
+      }
     } catch (e) {
       if (isDefinite(e)) revokeKey = undefined;
       const error = writeFailure(e);
       store.patch({ busy: false, confirmingRevoke: false, error });
       // Nothing live to withdraw any more (NOT_FOUND), or an unconfirmed answer that may have landed: show what the server says now.
       if (errorIs(e, { code: 'NOT_FOUND' }) || error === 'feeAuth.unconfirmed') {
-        if (await read(true)) {
+        const readOk = await read(true, true);
+        // The flag is off and nothing is live any more: withdrawn, with nothing left to report.
+        if (store.get().mode === 'withdrawn') {
+          revokeKey = undefined;
+          store.patch({ error: undefined });
+        } else if (readOk) {
           const gone = !store.get().live;
           if (gone) revokeKey = undefined;
           // A read clears the message; it stays while the authorization is still live (the answer is still unconfirmed), and goes once it is gone.
