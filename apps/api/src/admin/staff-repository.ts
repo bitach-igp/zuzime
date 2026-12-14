@@ -34,6 +34,7 @@ export interface StaffPasskeyRow extends PasskeyCredential {
 export interface UnannouncedFoundingInvite {
   id: string;
   displayName: string;
+  issuedAt: Date;
   expiresAt: Date;
 }
 
@@ -43,12 +44,12 @@ export interface UnannouncedFoundingInvite {
  * Whatever the invite's state (live, consumed, revoked, expired), the issuance happened and is still alerted.
  */
 export async function claimUnannouncedFoundingInvites(tx: SqlClient, limit = 50): Promise<UnannouncedFoundingInvite[]> {
-  const r = await tx.query<{ id: string; display_name: string; expires_at: Date | string }>(
-    `select i.id, a.display_name, i.expires_at from identity.staff_invite i join identity.staff_account a on a.id = i.staff_id
+  const r = await tx.query<{ id: string; display_name: string; issued_at: Date | string; expires_at: Date | string }>(
+    `select i.id, a.display_name, i.issued_at, i.expires_at from identity.staff_invite i join identity.staff_account a on a.id = i.staff_id
       where i.kind = 'founding' and i.announced_at is null order by i.issued_at, i.id limit $1 for update of i skip locked`,
     [limit],
   );
-  return r.rows.map((x) => ({ id: x.id, displayName: x.display_name, expiresAt: new Date(x.expires_at) }));
+  return r.rows.map((x) => ({ id: x.id, displayName: x.display_name, issuedAt: new Date(x.issued_at), expiresAt: new Date(x.expires_at) }));
 }
 
 /** Sets `announced_at` once; false when it was already set (another run got there first). */

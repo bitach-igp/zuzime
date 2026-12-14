@@ -3,7 +3,7 @@ import { uuidv7 } from '@zuz/domain';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import type { Delivery, Notification, NotifyPort } from '@zuz/ports';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { FOUNDING_ALERT_CYCLE_MS, FOUNDING_ALERT_UNDELIVERED_AFTER, FoundingAlertJob } from './founding-alert.ts';
+import { FOUNDING_ALERT_CYCLE_MS, FOUNDING_ALERT_UNDELIVERED_AFTER_MS, FoundingAlertJob } from './founding-alert.ts';
 
 const NOW = new Date('2026-12-14T09:00:00Z');
 const TO = 'staff-alerts@zuz.example';
@@ -54,7 +54,7 @@ async function founding(over: { kind?: string; revoked?: boolean; consumed?: boo
   return id;
 }
 const announced = async (id: string) => (await db.query<{ announced_at: Date | null }>('select announced_at from identity.staff_invite where id = $1', [id])).rows[0]?.announced_at ?? null;
-const job = (notify: FakeNotify, alertTo: string | null = TO, log: (l: Record<string, unknown>) => void = () => undefined) => new FoundingAlertJob({ db, notify, alertTo: () => alertTo ?? undefined, clock: () => NOW, log });
+const job = (notify: FakeNotify, alertTo: string | null = TO, log: (l: Record<string, unknown>) => void = () => undefined, at: Date = NOW) => new FoundingAlertJob({ db, notify, alertTo: () => alertTo ?? undefined, clock: () => at, log });
 
 describe('FoundingAlertJob (T-1503)', () => {
   it('(a) mails once per unannounced founding invite, sets announced_at, and a second run sends nothing', async () => {
@@ -142,17 +142,34 @@ describe('FoundingAlertJob (T-1503)', () => {
     expect(lines).toEqual([{ level: 'warn', event: 'founding_alert_skipped', reason: 'no_staff_alert_email', inviteId: id }]);
   });
 
-  it('after 10 failed runs for one invite it logs founding_alert_undelivered by invite id', async () => {
+  it('a failed send logs founding_alert_undelivered by invite id once the invite is 10 cycles old, and not before', async () => {
+    const n = new FakeNotify();
+    n.failing = true;
+    const id = await founding(); // issued at NOW
+    const lines: Record<string, unknown>[] = [];
+    await job(n, TO, (l) => lines.push(l), new Date(NOW.getTime() + FOUNDING_ALERT_UNDELIVERED_AFTER_MS - 1)).run();
+    expect(lines).toEqual([]);
+    await job(n, TO, (l) => lines.push(l), new Date(NOW.getTime() + FOUNDING_ALERT_UNDELIVERED_AFTER_MS)).run();
+    expect(lines).toEqual([{ level: 'error', event: 'founding_alert_undelivered', inviteId: id }]);
+    expect(await announced(id)).toBeNull();
+  });
+
+  it('a fresh job instance (a restart) still logs for an old unannounced invite, and a successful send logs nothing', async () => {
     const n = new FakeNotify();
     n.failing = true;
     const id = await founding();
+    const later = new Date(NOW.getTime() + 3 * FOUNDING_ALERT_UNDELIVERED_AFTER_MS);
     const lines: Record<string, unknown>[] = [];
-    const j = job(n, TO, (l) => lines.push(l));
-    for (let i = 1; i < FOUNDING_ALERT_UNDELIVERED_AFTER; i += 1) await j.run();
+    await job(n, TO, (l) => lines.push(l), later).run(); // the first instance is dropped here
+    await job(n, TO, (l) => lines.push(l), later).run(); // the "restarted" worker
+    expect(lines).toEqual([
+      { level: 'error', event: 'founding_alert_undelivered', inviteId: id },
+      { level: 'error', event: 'founding_alert_undelivered', inviteId: id },
+    ]);
+    n.failing = false;
+    lines.length = 0;
+    expect((await job(n, TO, (l) => lines.push(l), later).run()).announced).toBe(1);
     expect(lines).toEqual([]);
-    await j.run();
-    expect(lines).toEqual([{ level: 'error', event: 'founding_alert_undelivered', inviteId: id, failedRuns: 10 }]);
-    expect(await announced(id)).toBeNull();
   });
 
   it('works the oldest 50 first', async () => {
