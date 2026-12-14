@@ -133,6 +133,14 @@ run "staging_plans_with_every_id_unknown" {
   module {
     source = "./envs/staging"
   }
+
+  # T-1544: EC2 allows one security group per name in a VPC. module.admin_alb (modules/alb) and module.admin (modules/ecs-service) were
+  # both named "<env>-admin", and the first real apply failed InvalidGroup.Duplicate on the second. Every module that makes a group
+  # lists its names (security_group_names); no two may be equal. A name is known at plan time, so this needs no apply.
+  assert {
+    condition     = length(concat(module.network.security_group_names, module.rds.security_group_names, module.migrate.security_group_names, module.alb.security_group_names, module.admin_alb.security_group_names, module.internal_alb.security_group_names, module.admin.security_group_names, module.console.security_group_names, flatten([for m in module.api : m.security_group_names]), flatten([for m in module.jit : m.security_group_names]), flatten([for m in module.worker : m.security_group_names]), [aws_security_group.db_tool.name])) == length(distinct(concat(module.network.security_group_names, module.rds.security_group_names, module.migrate.security_group_names, module.alb.security_group_names, module.admin_alb.security_group_names, module.internal_alb.security_group_names, module.admin.security_group_names, module.console.security_group_names, flatten([for m in module.api : m.security_group_names]), flatten([for m in module.jit : m.security_group_names]), flatten([for m in module.worker : m.security_group_names]), [aws_security_group.db_tool.name])))
+    error_message = "T-1544: two security groups in staging share a name; EC2 refuses the second (InvalidGroup.Duplicate)"
+  }
 }
 
 run "prod_certificate" {
@@ -152,5 +160,13 @@ run "prod_plans_with_every_id_unknown" {
 
   module {
     source = "./envs/prod"
+  }
+
+  # T-1544: EC2 allows one security group per name in a VPC. module.admin_alb (modules/alb) and module.admin (modules/ecs-service) were
+  # both named "<env>-admin", and the first real apply failed InvalidGroup.Duplicate on the second. Every module that makes a group
+  # lists its names (security_group_names); no two may be equal. A name is known at plan time, so this needs no apply.
+  assert {
+    condition     = length(concat(module.network.security_group_names, module.rds.security_group_names, module.migrate.security_group_names, module.alb.security_group_names, module.admin_alb.security_group_names, module.internal_alb.security_group_names, module.admin.security_group_names, module.console.security_group_names, flatten([for m in module.api : m.security_group_names]), flatten([for m in module.jit : m.security_group_names]), flatten([for m in module.worker : m.security_group_names]))) == length(distinct(concat(module.network.security_group_names, module.rds.security_group_names, module.migrate.security_group_names, module.alb.security_group_names, module.admin_alb.security_group_names, module.internal_alb.security_group_names, module.admin.security_group_names, module.console.security_group_names, flatten([for m in module.api : m.security_group_names]), flatten([for m in module.jit : m.security_group_names]), flatten([for m in module.worker : m.security_group_names]))))
+    error_message = "T-1544: two security groups in prod share a name; EC2 refuses the second (InvalidGroup.Duplicate)"
   }
 }

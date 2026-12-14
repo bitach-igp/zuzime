@@ -35,3 +35,8 @@ output "multi_az" {
   description = "Whether the primary has a Multi-AZ standby (T-1540: staging runs single-AZ, prod Multi-AZ)."
   value       = aws_db_instance.this.multi_az
 }
+
+output "security_group_names" {
+  description = "T-1544: the name of every security group this module creates. EC2 allows one group per name in a VPC, so a root's test checks that no two modules in it share one."
+  value       = [aws_security_group.this.name]
+}

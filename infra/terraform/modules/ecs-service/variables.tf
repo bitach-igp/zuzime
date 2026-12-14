@@ -137,6 +137,25 @@ variable "ingress" {
   default = null
 }
 
+variable "security_group_name" {
+  description = "T-1544: name of the tasks' security group; null means var.name. EC2 allows one group per name in a VPC, so a service whose name is also a load balancer's (modules/alb names its group var.name) passes its own."
+  type        = string
+  default     = null
+}
+
+variable "internal_target_group" {
+  description = "T-1544: a second target group for an internal load balancer that also forwards to this service (a target group has one load balancer), with its own health check path; the service registers in both. Needs ingress. The caller adds the listener rule on the internal ALB, pointing at output internal_target_group_arn, and the security group rule admitting that ALB."
+  type = object({
+    health_check_path = optional(string, "/healthz")
+  })
+  default = null
+
+  validation {
+    condition     = var.internal_target_group == null || var.ingress != null
+    error_message = "internal_target_group needs ingress: the service must have a public attachment for a second one to sit beside (T-1544)."
+  }
+}
+
 variable "tags" {
   type    = map(string)
   default = {}

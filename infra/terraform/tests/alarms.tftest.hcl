@@ -283,6 +283,14 @@ run "paging_budget_and_backups" {
     error_message = "exactly one pager subscription, to the endpoint variable"
   }
 
+  # T-1544: with endpoint_auto_confirms = true the provider waits for the endpoint to confirm and fails the apply after
+  # confirmation_timeout_in_minutes (staging's first apply did, on a pager that does not confirm by itself). False: the subscription is
+  # created pending and an operator (or the pager) confirms it.
+  assert {
+    condition     = aws_sns_topic_subscription.pager.endpoint_auto_confirms == false
+    error_message = "T-1544: the pager subscription must not make the apply wait for a confirmation a human may have to give"
+  }
+
   assert {
     condition     = toset(keys(aws_sns_topic.this)) == toset(["pages", "tickets"]) && alltrue([for t in values(aws_sns_topic.this) : t.kms_master_key_id != "alias/aws/sns" && t.kms_master_key_id != null && t.kms_master_key_id != ""])
     error_message = "both topics are encrypted with a CMK, never the AWS-managed alias/aws/sns key that CloudWatch cannot publish to"

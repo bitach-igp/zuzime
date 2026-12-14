@@ -8,6 +8,10 @@ data "aws_region" "current" {}
 locals {
   secret_arns = distinct([for arn in values(var.secrets) : regex("^(arn:[^:]+:secretsmanager:[^:]+:[^:]+:secret:[^:]+)", arn)[0]])
   ingress_on  = var.ingress != null
+  # T-1544: the group's own name; var.name unless the caller names it (an ALB group and a service group of one stem collide in the VPC).
+  security_group_name = coalesce(var.security_group_name, var.name)
+  # T-1544: a second target group, for an internal load balancer the service also serves (a target group has one load balancer).
+  internal_tg_on = local.ingress_on && var.internal_target_group != null
 }
 
 # ---- logging -----------------------------------------------------------------------------------
@@ -84,10 +88,10 @@ resource "aws_iam_role_policy" "task" {
 # ---- network -----------------------------------------------------------------------------------
 
 resource "aws_security_group" "this" {
-  name        = var.name
+  name        = local.security_group_name
   description = "${var.name} tasks"
   vpc_id      = var.vpc_id
-  tags        = merge(var.tags, { Name = var.name })
+  tags        = merge(var.tags, { Name = local.security_group_name })
 }
 
 resource "aws_vpc_security_group_ingress_rule" "from_alb" {
@@ -203,6 +207,17 @@ resource "aws_ecs_service" "this" {
     }
   }
 
+  # T-1544: the same tasks also register in the internal ALB's own target group. An added block updates the service in place (AWS
+  # provider 5.x: load_balancer is not ForceNew; ECS starts new tasks with the new configuration and then stops the old ones).
+  dynamic "load_balancer" {
+    for_each = local.internal_tg_on ? [1] : []
+    content {
+      target_group_arn = aws_lb_target_group.internal[0].arn
+      container_name   = var.name
+      container_port   = var.container_port
+    }
+  }
+
   lifecycle {
     # Autoscaling owns desired_count after the first apply.
     ignore_changes = [desired_count]
@@ -224,6 +239,30 @@ resource "aws_lb_target_group" "this" {
 
   health_check {
     path                = var.ingress.health_check_path
+    matcher             = "200"
+    interval            = 15
+    timeout             = 5
+    healthy_threshold   = 2
+    unhealthy_threshold = 3
+  }
+}
+
+# T-1544: a target group can belong to one load balancer (TargetGroupAssociationLimit). The public ALB (and its webhook listener) hold
+# the group above, so a service an internal ALB also forwards to registers in a second one. The caller owns that ALB's listener rule and
+# the security group rule that lets the ALB reach the tasks (the health check needs it too); this module makes the group and registers.
+resource "aws_lb_target_group" "internal" {
+  count = local.internal_tg_on ? 1 : 0
+
+  name                 = "${substr(var.name, 0, 28)}-int"
+  port                 = var.container_port
+  protocol             = "HTTP"
+  target_type          = "ip"
+  vpc_id               = var.vpc_id
+  deregistration_delay = 30
+  tags                 = var.tags
+
+  health_check {
+    path                = var.internal_target_group.health_check_path
     matcher             = "200"
     interval            = 15
     timeout             = 5
