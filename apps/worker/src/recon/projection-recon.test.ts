@@ -20,8 +20,13 @@ class Bank extends MemberAccountSimulator {
   figureCalls = 0;
   down = new Set<string>();
   unknown = new Set<string>();
+  /** Runs once, on the next `account` read (the clock passing during a run: a row listed seconds late). */
+  onAccount: (() => void) | undefined;
   override async account(ref: string): Promise<MemberAccountView> {
     this.figureCalls += 1;
+    const hook = this.onAccount;
+    this.onAccount = undefined;
+    hook?.();
     if (this.unknown.has(ref)) throw new MemberAccountError('UNKNOWN_ACCOUNT', 'closed');
     if (this.down.has(ref)) throw new MemberAccountError('PROVIDER_UNAVAILABLE', 'down');
     return super.account(ref);
@@ -34,6 +39,19 @@ class Banking extends InstitutionBankingSimulator {
     if (this.down) throw new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'down');
     return super.account(entityRef);
   }
+}
+
+/** A database whose queries containing `needle` throw: a write or read that fails after the work before it was done. */
+function failOn(real: TestDatabase, needle: string): TestDatabase {
+  return new Proxy(real, {
+    get(target, prop, receiver) {
+      if (prop !== 'query') return Reflect.get(target, prop, receiver);
+      return async (sql: string, params?: unknown[]) => {
+        if (sql.includes(needle)) throw new Error('boom');
+        return target.query(sql, params);
+      };
+    },
+  });
 }
 
 let db: TestDatabase;
@@ -76,7 +94,7 @@ async function world(o: { flags?: StaticFlags; market?: 'IL' | 'US' } = {}) {
   return { provider, clock, bank, banking, recon, backfill, institution, homes, resolved, account, projection, ingest, cases };
 }
 
-describe('projection reconciliation (T-1442)', () => {
+describe('projection reconciliation (T-1442, T-1443)', () => {
   // TST-LED-004
   it('R1 a per-diem whose rows were all ingested is ok and opens no case', async () => {
     const w = await world();
@@ -86,7 +104,7 @@ describe('projection reconciliation (T-1442)', () => {
     w.bank.credit(a.accountRef, usd(250n));
     await w.ingest();
     const id = await w.projection(a.enrolment);
-    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 1, breaks: 0, stale: 0, catchingUp: 0, unread: 0, errors: 0, errorClasses: [] });
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 1, breaks: 0, stale: 0, catchingUp: 0, unread: 0, repaired: 0, errors: 0, errorClasses: [] });
     expect(await w.cases('projection_break', id)).toEqual([]);
     const snap = await db.query<{ balance_minor: string; available_minor: string }>('select balance_minor, available_minor from ledger.projection_balance where account_id = $1 order by read_at desc, id desc limit 1', [id]);
     expect(BigInt(snap.rows[0]!.balance_minor)).toBe(1_250n);
@@ -99,7 +117,7 @@ describe('projection reconciliation (T-1442)', () => {
     w.bank.credit(a.accountRef, usd(1_000n));
     await w.ingest();
     const id = await w.projection(a.enrolment);
-    w.bank.credit(a.accountRef, usd(300n)); // the bank moved; nobody listed it
+    w.bank.adjustUnlisted(a.accountRef, usd(300n)); // the bank moved with no row the listing shows
     await expect(w.recon.run(w.clock.now())).resolves.toMatchObject({ checked: 1, ok: 0, breaks: 1 });
     const first = await w.cases('projection_break', id);
     expect(first).toHaveLength(1);
@@ -109,7 +127,7 @@ describe('projection reconciliation (T-1442)', () => {
     w.clock.advance(DAY);
     await w.recon.run(w.clock.now());
     expect(await w.cases('projection_break', id)).toHaveLength(1);
-    w.bank.credit(a.accountRef, usd(5n));
+    w.bank.adjustUnlisted(a.accountRef, usd(5n));
     await w.recon.run(w.clock.now());
     const all = await w.cases('projection_break', id);
     expect(all.map((c) => c.dedupe_key).sort()).toEqual([`projection-break:${id}:300`, `projection-break:${id}:305`]);
@@ -138,7 +156,7 @@ describe('projection reconciliation (T-1442)', () => {
     w.homes.set(w.institution, `h:${entityRef}`);
     await w.ingest();
     const home = (await db.query<{ id: string }>(`select id from ledger.projection_account where kind = 'home' and subject_id = $1`, [w.institution])).rows[0]!.id;
-    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 2, ok: 2, breaks: 0, stale: 0, catchingUp: 0, unread: 0, errors: 0, errorClasses: [] });
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 2, ok: 2, breaks: 0, stale: 0, catchingUp: 0, unread: 0, repaired: 0, errors: 0, errorClasses: [] });
     expect(await w.cases('projection_break', home)).toEqual([]);
     expect(await w.projection(a.enrolment)).toBeDefined();
   });
@@ -150,7 +168,7 @@ describe('projection reconciliation (T-1442)', () => {
     w.bank.credit(good.accountRef, usd(5n));
     await w.ingest();
     w.bank.down.add(bad.accountRef);
-    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 1, breaks: 0, stale: 0, catchingUp: 0, unread: 1, errors: 0, errorClasses: [] });
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 1, breaks: 0, stale: 0, catchingUp: 0, unread: 1, repaired: 0, errors: 0, errorClasses: [] });
     expect(await w.cases('projection_break', await w.projection(bad.enrolment))).toEqual([]);
   });
 
@@ -163,7 +181,7 @@ describe('projection reconciliation (T-1442)', () => {
     w.homes.set(w.institution, `h:${entityRef}`);
     await w.ingest();
     w.banking.down = true;
-    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 1, breaks: 0, stale: 0, catchingUp: 0, unread: 1, errors: 0, errorClasses: [] });
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 1, breaks: 0, stale: 0, catchingUp: 0, unread: 1, repaired: 0, errors: 0, errorClasses: [] });
   });
 
   it('E1 an error that is not an outage on one account is counted by class and the others are still checked', async () => {
@@ -172,9 +190,9 @@ describe('projection reconciliation (T-1442)', () => {
     const good = await w.account();
     w.bank.credit(good.accountRef, usd(5n));
     await w.ingest();
-    w.bank.credit(good.accountRef, usd(2n));
+    w.bank.adjustUnlisted(good.accountRef, usd(2n));
     w.bank.unknown.add(bad.accountRef);
-    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 0, breaks: 1, stale: 0, catchingUp: 0, unread: 0, errors: 1, errorClasses: ['UNKNOWN_ACCOUNT'] });
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 0, breaks: 1, stale: 0, catchingUp: 0, unread: 0, repaired: 0, errors: 1, errorClasses: ['NOT_FOUND'] });
     expect(await w.cases('projection_break', await w.projection(bad.enrolment))).toEqual([]);
   });
 
@@ -186,7 +204,7 @@ describe('projection reconciliation (T-1442)', () => {
     const id = await w.projection(a.enrolment);
     const cursor = new Date(w.clock.now().getTime());
     w.clock.advance(25 * HOUR);
-    w.bank.credit(a.accountRef, usd(7n)); // would be a break if compared
+    w.bank.adjustUnlisted(a.accountRef, usd(7n)); // would be a break if compared
     const before = w.bank.figureCalls;
     await expect(w.recon.run(w.clock.now())).resolves.toMatchObject({ checked: 0, stale: 1, breaks: 0 });
     await w.recon.run(w.clock.now());
@@ -224,7 +242,7 @@ describe('projection reconciliation (T-1442)', () => {
     w.bank.credit(a.accountRef, usd(10n));
     w.bank.credit(b.accountRef, usd(10n));
     await w.ingest();
-    w.bank.credit(a.accountRef, usd(3n));
+    w.bank.adjustUnlisted(a.accountRef, usd(3n));
     await w.recon.run(w.clock.now());
     w.clock.advance(25 * HOUR);
     await w.recon.run(w.clock.now());
@@ -255,6 +273,99 @@ describe('projection reconciliation (T-1442)', () => {
     expect(await w.cases('projection_break', id)).toHaveLength(1);
   });
 
+  // TST-LED-004 (T-1443)
+  it('N1 a move made in the simulator and not ingested is repaired: posted once, repaired 1, no break', async () => {
+    const w = await world();
+    const a = await w.account();
+    w.bank.credit(a.accountRef, usd(1_000n));
+    await w.ingest();
+    const id = await w.projection(a.enrolment);
+    w.bank.credit(a.accountRef, usd(300n)); // the event was missed
+    w.clock.advance(60_000);
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 1, breaks: 0, stale: 0, catchingUp: 0, unread: 0, repaired: 1, errors: 0, errorClasses: [] });
+    expect(await w.cases('projection_break', id)).toEqual([]);
+    expect(BigInt((await db.query<{ n: string }>('select count(*) as n from ledger.projection_entry where account_id = $1', [id])).rows[0]!.n)).toBe(2n);
+    w.clock.advance(60_000);
+    await expect(w.recon.run(w.clock.now())).resolves.toMatchObject({ ok: 1, repaired: 0 }); // the second run posts nothing again
+  });
+
+  it('N1b a row from the previous Israel business day, behind the cursor, is repaired too', async () => {
+    const w = await world();
+    const a = await w.account();
+    w.bank.credit(a.accountRef, usd(100n));
+    await w.ingest();
+    const id = await w.projection(a.enrolment);
+    w.bank.credit(a.accountRef, usd(60n)); // 2026-12-14 14:00 IL, never listed; the cursor then moves past it
+    w.clock.advance(20 * HOUR); // 2026-12-15 10:01 IL; the previous IL day is the 14th, whose start is before the row
+    await db.query('update ops.projection_cursor set listed_through = $2 where account_id = $1', [id, new Date(w.clock.now().getTime() - HOUR)]);
+    await expect(w.recon.run(w.clock.now())).resolves.toMatchObject({ checked: 1, ok: 1, breaks: 0, repaired: 1 });
+  });
+
+  it('N2 an unlisted balance change is a break after the repair and the confirming pass', async () => {
+    const w = await world();
+    const a = await w.account();
+    w.bank.credit(a.accountRef, usd(1_000n));
+    await w.ingest();
+    const id = await w.projection(a.enrolment);
+    w.bank.adjustUnlisted(a.accountRef, usd(-75n));
+    w.clock.advance(60_000);
+    const before = w.bank.figureCalls;
+    await expect(w.recon.run(w.clock.now())).resolves.toMatchObject({ checked: 1, ok: 0, breaks: 1, repaired: 0 });
+    // repair (1 read in ingestWindow) + compare (1) + confirming re-list (1) + fresh figures (1)
+    expect(w.bank.figureCalls - before).toBe(4);
+    expect((await w.cases('projection_break', id)).map((c) => c.payload)).toEqual([{ accountId: id, kind: 'per_diem', bankMinor: '925', projectedMinor: '1000', deltaMinor: '-75' }]);
+  });
+
+  it('N5 a row listed seconds late is absorbed by the confirming pass: no break, posted once', async () => {
+    const w = await world();
+    const a = await w.account();
+    w.bank.credit(a.accountRef, usd(1_000n));
+    await w.ingest();
+    const id = await w.projection(a.enrolment);
+    w.bank.creditListedLater(a.accountRef, usd(400n), 30_000); // listed 30 s after it moved the balance
+    w.bank.onAccount = () => w.clock.advance(30_000); // the lag passes during the run, after the repair listed nothing
+    await expect(w.recon.run(new Date(w.clock.now().getTime() + 60_000))).resolves.toMatchObject({ checked: 1, ok: 1, breaks: 0, repaired: 1 });
+    expect(await w.cases('projection_break', id)).toEqual([]);
+    expect(BigInt((await db.query<{ n: string }>('select count(*) as n from ledger.projection_entry where account_id = $1', [id])).rows[0]!.n)).toBe(2n);
+  });
+
+  it('N3 a repair the bank cannot answer is unread: no compare, no case', async () => {
+    const w = await world();
+    const a = await w.account();
+    w.bank.credit(a.accountRef, usd(1_000n));
+    await w.ingest();
+    const id = await w.projection(a.enrolment);
+    w.bank.adjustUnlisted(a.accountRef, usd(50n)); // would be a break if compared
+    w.bank.down.add(a.accountRef);
+    w.clock.advance(60_000);
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 0, ok: 0, breaks: 0, stale: 0, catchingUp: 0, unread: 1, repaired: 0, errors: 0, errorClasses: [] });
+    expect(await w.cases('projection_break', id)).toEqual([]);
+    expect((await db.query('select 1 from ledger.projection_balance where account_id = $1 and read_at > $2', [id, new Date(w.clock.now().getTime() - 30_000)])).rows).toHaveLength(0);
+  });
+
+  it('C1 counters move only after the write: an account whose sum query throws is counted in errors only', async () => {
+    const w = await world();
+    const a = await w.account();
+    w.bank.credit(a.accountRef, usd(10n));
+    await w.ingest();
+    w.clock.advance(60_000);
+    const failing = new ProjectionRecon({ db: failOn(db, 'from ledger.projection_entry'), flags: ON, market: 'IL', provider: () => w.provider, port: () => w.bank as MemberAccountPort, banking: () => w.banking });
+    await expect(failing.run(w.clock.now())).resolves.toMatchObject({ checked: 0, ok: 0, breaks: 0, errors: 1 });
+  });
+
+  it('C2 an account whose break case cannot be written, or whose stale case cannot, is counted in errors only', async () => {
+    const w = await world();
+    const a = await w.account();
+    w.bank.credit(a.accountRef, usd(10n));
+    await w.ingest();
+    w.bank.adjustUnlisted(a.accountRef, usd(4n));
+    w.clock.advance(60_000);
+    const failing = new ProjectionRecon({ db: failOn(db, 'insert into ops.case'), flags: ON, market: 'IL', provider: () => w.provider, port: () => w.bank as MemberAccountPort, banking: () => w.banking });
+    await expect(failing.run(w.clock.now())).resolves.toMatchObject({ checked: 0, ok: 0, breaks: 0, stale: 0, errors: 1 });
+    w.clock.advance(25 * HOUR);
+    await expect(failing.run(w.clock.now())).resolves.toMatchObject({ checked: 0, breaks: 0, stale: 0, errors: 1 });
+  });
+
   it('M1 an account of the other market is neither read nor compared', async () => {
     const w = await world({ market: 'IL' });
     const a = await w.account();
@@ -263,7 +374,7 @@ describe('projection reconciliation (T-1442)', () => {
     await db.query(`update ledger.projection_account set market = 'US' where kind = 'per_diem' and subject_id = $1`, [a.enrolment]);
     w.bank.credit(a.accountRef, usd(9n));
     const before = w.bank.figureCalls;
-    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 0, ok: 0, breaks: 0, stale: 0, catchingUp: 0, unread: 0, errors: 0, errorClasses: [] });
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 0, ok: 0, breaks: 0, stale: 0, catchingUp: 0, unread: 0, repaired: 0, errors: 0, errorClasses: [] });
     expect(w.bank.figureCalls).toBe(before);
   });
 });

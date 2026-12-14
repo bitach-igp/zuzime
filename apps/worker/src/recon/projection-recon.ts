@@ -9,16 +9,18 @@
 import { DomainError, uuidv7 } from '@zuz/domain';
 import type { FeatureFlags } from '@zuz/api/billing/capabilities';
 import type { Database } from '@zuz/api/db';
-import { perDiemSource, PROJECTION_ACCOUNT_PREFIX, PROJECTION_ACCOUNT_REF, PROJECTION_BREAK_CASE, PROJECTION_FLAG, PROJECTION_STALE_CASE, type ProjectionKind, type ProjectionSource } from '@zuz/api/ledger/projection';
+import { perDiemSource, PROJECTION_ACCOUNT_PREFIX, PROJECTION_ACCOUNT_REF, PROJECTION_BREAK_CASE, PROJECTION_FLAG, PROJECTION_STALE_CASE, ProjectionService, type ProjectionKind, type ProjectionSource } from '@zuz/api/ledger/projection';
 import { homeSource } from '@zuz/api/ledger/projection-home';
 import { openCase } from '@zuz/api/ops/cases';
 import { PER_DIEM_FLAG } from '@zuz/api/wallet/member-accounts';
 import { MemberAccountError, type InstitutionBankingPort, type MemberAccountPort } from '@zuz/ports';
 import { israelClock } from '../scheduler.ts';
+import { businessDayWindow } from './statement-source.ts';
 
 const DAY_MS = 86_400_000;
 const CATCH_UP_MS = 31 * DAY_MS;
 const STALE_MS = DAY_MS;
+const OVERLAP_MS = 15 * 60_000;
 
 export interface ProjectionReconDeps {
   db: Database;
@@ -40,6 +42,8 @@ export interface ProjectionReconAnswer {
   stale: number;
   catchingUp: number;
   unread: number;
+  /** Rows the re-list posted before the compare (a late or missed event; the listing had them, so no case). */
+  repaired: number;
   /** Accounts whose work failed for a reason other than an outage; the run went on (as in T-1440). */
   errors: number;
   /** Sorted error codes or class names only: no id, ref or amount. */
@@ -64,7 +68,7 @@ export class ProjectionRecon {
   async run(now: Date): Promise<ProjectionReconRun> {
     const { db, flags } = this.d;
     if (!(await flags.isOn(PROJECTION_FLAG)) || !(await flags.isOn(PER_DIEM_FLAG))) return { skipped: 'flag_off' };
-    const out: ProjectionReconAnswer = { checked: 0, ok: 0, breaks: 0, stale: 0, catchingUp: 0, unread: 0, errors: 0, errorClasses: [] };
+    const out: ProjectionReconAnswer = { checked: 0, ok: 0, breaks: 0, stale: 0, catchingUp: 0, unread: 0, repaired: 0, errors: 0, errorClasses: [] };
     const port = this.d.port();
     if (!port) return out;
     const provider = this.d.provider();
@@ -81,11 +85,12 @@ export class ProjectionRecon {
         [PROJECTION_ACCOUNT_PREFIX.length + 1, PROJECTION_ACCOUNT_REF, provider, `${PROJECTION_ACCOUNT_PREFIX}%`, this.d.market, Object.keys(sources)],
       )
     ).rows;
+    const service = new ProjectionService({ db, flags, sources });
     const classes = new Set<string>();
     for (const a of accounts) {
       // One account's failure is counted and the rest go on: it must not silence every later account every night.
       try {
-        await this.one(a, sources, now, out);
+        await this.one(a, sources, service, now, out);
       } catch (e) {
         out.errors += 1;
         classes.add(classOf(e));
@@ -95,12 +100,11 @@ export class ProjectionRecon {
     return out;
   }
 
-  private async one(a: { id: string; kind: ProjectionKind; ref: string; listed_through: Date | string | null }, sources: Partial<Record<ProjectionKind, ProjectionSource>>, now: Date, out: ProjectionReconAnswer): Promise<void> {
+  private async one(a: { id: string; kind: ProjectionKind; ref: string; listed_through: Date | string | null }, sources: Partial<Record<ProjectionKind, ProjectionSource>>, service: ProjectionService, now: Date, out: ProjectionReconAnswer): Promise<void> {
     const through = a.listed_through === null ? undefined : new Date(a.listed_through);
     if (through === undefined || through.getTime() < now.getTime() - CATCH_UP_MS) {
       out.catchingUp += 1;
     } else if (through.getTime() < now.getTime() - STALE_MS) {
-      out.stale += 1;
       await openCase(this.d.db, {
         kind: PROJECTION_STALE_CASE,
         dedupeKey: `projection-stale:${a.id}:${israelClock(now).day}`,
@@ -108,40 +112,59 @@ export class ProjectionRecon {
         payload: { accountId: a.id, listedThrough: through.toISOString() },
         now,
       });
+      out.stale += 1;
     } else {
-      await this.compare(sources[a.kind]!, a.id, a.kind, a.ref, now, out);
+      await this.compare(sources[a.kind]!, service, a.id, a.kind, a.ref, through, now, out);
     }
   }
 
-  private async compare(source: ProjectionSource, accountId: string, kind: ProjectionKind, ref: string, now: Date, out: ProjectionReconAnswer): Promise<void> {
-    const { db } = this.d;
-    let figures;
+  /** Repairs first (re-lists the Israel business day before the compare), then compares; a difference gets one confirming pass before it is a break. */
+  private async compare(source: ProjectionSource, service: ProjectionService, accountId: string, kind: ProjectionKind, ref: string, through: Date, now: Date, out: ProjectionReconAnswer): Promise<void> {
+    const prevDay = israelClock(new Date(now.getTime() - DAY_MS)).day;
+    const from = new Date(Math.min(businessDayWindow(prevDay).from.getTime(), through.getTime() - OVERLAP_MS));
+    let repaired = 0;
     try {
-      figures = await source.figures(ref);
+      // Rows posted here were in the bank's listing: a late or missing event, repaired, not reported. A half-read day is not compared.
+      repaired += (await service.ingestWindow({ accountId, from, to: now, now })).posted;
+      let r = await this.read(source, accountId, ref, now);
+      if (r.bank !== r.projected) {
+        // One confirming pass: a row listed seconds late (the lag of 2026-12-06) is absorbed before a case is opened.
+        const cursor = await this.d.db.query<{ t: Date | string }>('select listed_through as t from ops.projection_cursor where account_id = $1', [accountId]);
+        const last = cursor.rows[0] === undefined ? through : new Date(cursor.rows[0].t);
+        repaired += (await service.ingestWindow({ accountId, from: new Date(last.getTime() - OVERLAP_MS), to: now, now })).posted;
+        r = await this.read(source, accountId, ref, now);
+      }
+      out.repaired += repaired;
+      if (r.bank === r.projected) {
+        out.ok += 1;
+        out.checked += 1;
+        return;
+      }
+      const delta = r.bank - r.projected;
+      await openCase(this.d.db, {
+        kind: PROJECTION_BREAK_CASE,
+        dedupeKey: `projection-break:${accountId}:${delta.toString()}`,
+        severity: 'high',
+        payload: { accountId, kind, bankMinor: r.bank.toString(), projectedMinor: r.projected.toString(), deltaMinor: delta.toString() },
+        now,
+      });
+      // Counted once the case is written: an account whose write throws is an error, not also a break.
+      out.breaks += 1;
+      out.checked += 1;
     } catch (e) {
+      out.repaired += repaired;
       if (!unavailable(e)) throw e;
       out.unread += 1;
-      return;
     }
+  }
+
+  /** The bank's balance read now against the sum of every listed row; the read is recorded (a record only: no later compare reads a snapshot). */
+  private async read(source: ProjectionSource, accountId: string, ref: string, now: Date): Promise<{ bank: bigint; projected: bigint }> {
+    const { db } = this.d;
+    const figures = await source.figures(ref);
     if (figures.balance.currency !== 'USD' || (figures.available !== undefined && figures.available.currency !== 'USD')) throw new DomainError('VALIDATION_FAILED', 'Only USD figures are projected');
-    // A record of the read only: no later compare reads a snapshot.
     await db.query(`insert into ledger.projection_balance (id, account_id, balance_minor, available_minor, currency, read_at) values ($1, $2, $3, $4, 'USD', $5)`, [uuidv7(now), accountId, figures.balance.minor, figures.available?.minor ?? null, now]);
     const sum = await db.query<{ s: string }>(`select coalesce(sum(case direction when 'credit' then amount_minor else -amount_minor end), 0)::text as s from ledger.projection_entry where account_id = $1`, [accountId]);
-    const bank = figures.balance.minor;
-    const projected = BigInt(sum.rows[0]!.s);
-    out.checked += 1;
-    if (bank === projected) {
-      out.ok += 1;
-      return;
-    }
-    out.breaks += 1;
-    const delta = bank - projected;
-    await openCase(db, {
-      kind: PROJECTION_BREAK_CASE,
-      dedupeKey: `projection-break:${accountId}:${delta.toString()}`,
-      severity: 'high',
-      payload: { accountId, kind, bankMinor: bank.toString(), projectedMinor: projected.toString(), deltaMinor: delta.toString() },
-      now,
-    });
+    return { bank: figures.balance.minor, projected: BigInt(sum.rows[0]!.s) };
   }
 }
