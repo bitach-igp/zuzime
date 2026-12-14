@@ -41,7 +41,9 @@ function mapBankingError(e: unknown): unknown {
   if (e.code === 'PROVIDER_UNAVAILABLE') return new DomainError('PROVIDER_UNAVAILABLE', 'The bank listing could not be read');
   if (e.code === 'NOT_FOUND' || e.code === 'NOT_APPROVED') return new DomainError('NOT_FOUND', 'The bank account is not known');
   if (e.code === 'IDEMPOTENCY_CONFLICT') return new DomainError('IDEMPOTENCY_CONFLICT', 'The bank refused the request as a conflict');
-  return new DomainError('VALIDATION_FAILED', 'The bank listing could not be read');
+  if (e.code === 'VALIDATION_FAILED') return new DomainError('VALIDATION_FAILED', 'The bank listing could not be read');
+  // OUTCOME_UNKNOWN, REJECTED, NOT_CANCELLABLE and any later code are bank-side failures, never the caller's: fixed text, no vendor text.
+  return new DomainError('PROVIDER_UNAVAILABLE', 'The bank listing could not be read');
 }
 
 export interface EnsureHomeAccountInput {

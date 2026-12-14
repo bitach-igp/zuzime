@@ -2,12 +2,12 @@
 // InstitutionBankingPort.account and .transactions. PGlite and the institution-banking simulator through SimulatorHost.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
-import { fixedClock, InstitutionBankingSimulator, type AdvanceableClock } from '@zuz/ports';
+import { fixedClock, InstitutionBankingError, InstitutionBankingSimulator, type AdvanceableClock, type InstitutionBankingPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { ensureHomeAccount, homeSource } from './projection-home.ts';
-import { ProjectionService, type ProjectionRow, type ProjectionSource } from './projection.ts';
+import { ensureAccount, ProjectionService, type ProjectionRow, type ProjectionSource } from './projection.ts';
 
 // Each world's simulator numbers its entities from ent_1, and one shared database holds them all: a provider per world keeps the refs apart.
 let worlds = 0;
@@ -62,9 +62,8 @@ describe('homeSource and ensureHomeAccount', () => {
     const w = await world();
     w.at(day(2));
     w.sim.post(w.entityRef, 'credit', usd(500), DESCRIPTION);
-    const perDiemId = (await import('./projection.ts')).ensureAccount;
     const subject = uuidv7();
-    const perDiem = await perDiemId(db, { kind: 'per_diem', subjectId: subject, accountRef: `acct_pd_${subject.slice(-8)}`, provider: w.PROVIDER, currency: 'USD', market: 'US', now: day(1) });
+    const perDiem = await ensureAccount(db, { kind: 'per_diem', subjectId: subject, accountRef: `acct_pd_${subject.slice(-8)}`, provider: w.PROVIDER, currency: 'USD', market: 'US', now: day(1) });
     const SAME = 't:chapter:42';
     const force = (inner: ProjectionSource): ProjectionSource => ({
       ...inner,
@@ -147,5 +146,30 @@ describe('homeSource and ensureHomeAccount', () => {
     }
     expect(await count('select count(*) as n from ledger.projection_account')).toBe(before);
     expect(await count(`select count(*) as n from ops.external_ref where entity_type = 'projection_account'`)).toBe(refsBefore);
+  });
+
+  it('H6 an entity that is not approved is NOT_FOUND, and a bank-side failure is PROVIDER_UNAVAILABLE: fixed text, nothing written', async () => {
+    const w = await world();
+    const { entityRef } = await w.sim.createEntity({ holder: 'institution', institutionId: uuidv7(), legalName: 'ent_ok Pending Friends', ein: '98-7654321', idempotencyKey: `ent-${uuidv7()}` });
+    const pendingId = await ensureHomeAccount(db, { institutionId: uuidv7(), entityRef, provider: w.PROVIDER, market: 'US', now: day(1) });
+    const wrote = async (id: string) => (await entries(id)) + (await count('select count(*) as n from ledger.projection_balance where account_id = $1', [id])) + (await count('select count(*) as n from ops.projection_cursor where account_id = $1', [id]));
+    const notApproved = await w.svc().ingestWindow({ accountId: pendingId, from: day(1), to: day(2), now: day(3) }).then(() => undefined, (x: unknown) => x);
+    expect(notApproved).toBeInstanceOf(DomainError);
+    expect((notApproved as DomainError).code).toBe('NOT_FOUND');
+    expect((notApproved as DomainError).message).not.toMatch(/approved|Unknown entity|ent_/);
+    expect(await wrote(pendingId)).toBe(0n);
+    for (const code of ['OUTCOME_UNKNOWN', 'REJECTED'] as const) {
+      const port = {
+        account: (r: string) => w.sim.account(r),
+        transactions: () => ({
+          [Symbol.asyncIterator]: () => ({ next: () => Promise.reject(new InstitutionBankingError(code, `vendor says ${DESCRIPTION}`)) }),
+        }),
+      } as unknown as InstitutionBankingPort;
+      const e = await w.svc(homeSource(port, w.PROVIDER)).ingestWindow({ accountId: w.accountId, from: day(1), to: day(2), now: day(3) }).then(() => undefined, (x: unknown) => x);
+      expect(e).toBeInstanceOf(DomainError);
+      expect((e as DomainError).code).toBe('PROVIDER_UNAVAILABLE');
+      expect((e as DomainError).message).not.toMatch(/vendor|Ignore|Dan/);
+    }
+    expect(await wrote(w.accountId)).toBe(0n);
   });
 });
