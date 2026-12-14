@@ -240,7 +240,7 @@ export class InstitutionKyb {
     const payload: PendingDecision = { institutionId, status, risk, reasons, idempotencyKey: key };
     let approval = await this.approvals.request({ kind: 'kyb_decision', subject: `kyb:${institutionId}:${key}`, scope: 'platform', requestedBy: actor, payload: { ...payload } }, now);
     if (approval.approvals === 0) {
-      approval = await this.approvals.decide(approval.id, actor, 'approve', now, 'proposed');
+      approval = await this.approvals.decide(approval.id, actor, 'approve', now, { expectedKind: 'kyb_decision', reason: 'proposed' });
       await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.kyb.propose', subject: institutionId, reason: reasons.join('; ') || `${status} at high risk`, payload: { status, risk, approvalId: approval.id } }, now);
     }
     return { approval };
@@ -255,7 +255,7 @@ export class InstitutionKyb {
       const blocking = await this.blocking(await this.people(p.institutionId), await this.latestChecks(p.institutionId));
       if (blocking.length) throw new DomainError('VALIDATION_FAILED', 'The KYB record no longer supports this approval', { blocking });
     }
-    const approval = await this.approvals.decide(approvalId, actor, 'approve', now);
+    const approval = await this.approvals.decide(approvalId, actor, 'approve', now, { expectedKind: 'kyb_decision' });
     if (approval.status !== 'approved') return { approval };
     return { approval, decision: await this.write(p.institutionId, { status: p.status, risk: p.risk, reasons: p.reasons }, p.idempotencyKey, actor, now, { approvalId, proposedBy: pre.requestedBy }) };
   }

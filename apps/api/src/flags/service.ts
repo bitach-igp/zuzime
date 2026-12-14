@@ -118,7 +118,7 @@ export class FlagService implements FeatureFlags {
     if (current === value) throw new DomainError('IDEMPOTENCY_CONFLICT', `Flag ${key} is already ${value}`);
     const req = await this.approvals.request({ kind: 'flag_flip', subject: await this.subject(key, value, now), scope: 'platform', requestedBy: by, payload: { key, from: current, to: value, reason, ...(incident ? { incident } : {}) } }, now);
     if (req.status !== 'pending' && req.status !== 'awaiting_second_approval') throw new DomainError('IDEMPOTENCY_CONFLICT', `A flip of ${key} from its current state was already ${req.status} today`);
-    const afterFirst = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, reason) : req;
+    const afterFirst = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'flag_flip', reason }) : req;
     if (afterFirst.status === 'approved') await this.flip(key, value, afterFirst.id, by, reason, now);
     return afterFirst;
   }
@@ -150,7 +150,7 @@ export class FlagService implements FeatureFlags {
 
   /** Step 2: a second, distinct admin approves; the flip happens only then. */
   async approve(requestId: string, by: { partyId: string; role: string }, now: Date) {
-    const req = await this.approvals.decide(requestId, by, 'approve', now);
+    const req = await this.approvals.decide(requestId, by, 'approve', now, { expectedKind: 'flag_flip' });
     if (req.status === 'approved') {
       const p = req.payload as { key: string; to: boolean; reason: string };
       await this.flip(p.key, p.to, req.id, by, p.reason, now);

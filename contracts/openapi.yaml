@@ -4263,6 +4263,106 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/LegalProposal" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/auth/enrol:
+    post:
+      operationId: enrolStaff
+      tags: [admin]
+      summary: Enrol a staff passkey with an invite code (two-step; omit `response` to get options)
+      description: >-
+        REQ-AUTH-009 (T-1485, ADR-020 section 3). Public: no member or staff token. The bearer is the console assertion, a 60 second ES256 JWT
+        (`iss` zuz-admin, `aud` zuz-api:admin-auth, lifetime at most 60 seconds) signed with the console's staff key; any other bearer, or none, is
+        401 and saves nothing. Without `response` the answer is registration `options`; with the authenticator's `response` it is the session
+        secret (shown once, never again) and the `StaffSession`. A dead, used or malformed code is one 401 body whatever was wrong with it. The
+        founding window closing is 403. Staff ceremony calls share one per-address bucket of 10 a minute (own bucket, not the members'), and failed
+        invite codes are limited to 5 a minute per address; past either 429 RATE_LIMITED with `retryAfterSeconds`. The address counted is the one the
+        console forwarded, and only on a call that carried a valid assertion.
+      security: [{ consoleAssertion: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StaffEnrolRequest" }
+      responses:
+        "200":
+          description: Registration options, or the session secret and session once the response is verified
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffEnrolResult" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/auth/sign-in:
+    post:
+      operationId: signInStaff
+      tags: [admin]
+      summary: Sign a staff member in with a discoverable passkey (two-step; omit `response` to get options)
+      description: >-
+        REQ-AUTH-009 (T-1485, ADR-020 section 3). Public; the bearer is the console assertion (see enrolStaff). `attemptId` (8 to 128 characters, chosen
+        by the console per attempt) keys the 60 second ceremony. An unknown, revoked, suspended or replayed credential, an expired ceremony and a failed
+        verification are one 401 "Sign-in failed" body. No lockout. The ceremony limit of enrolStaff applies.
+      security: [{ consoleAssertion: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StaffSignInRequest" }
+      responses:
+        "200":
+          description: Authentication options, or the session secret and session once the response is verified
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffSignInResult" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/auth/session:
+    get:
+      operationId: getStaffSession
+      tags: [admin]
+      summary: The staff session behind a session secret
+      description: >-
+        REQ-AUTH-009 (T-1485). Public; the bearer is the console assertion and the session secret travels in `X-Staff-Session`. Moves the session's idle
+        clock. An unknown, ended, expired, idle or revoked session is 401. The answer carries no e-mail address.
+      security: [{ consoleAssertion: [] }]
+      parameters:
+        - $ref: "#/components/parameters/StaffSessionSecret"
+      responses:
+        "200":
+          description: The session
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffSession" }
+        default: { $ref: "#/components/responses/Problem" }
+    delete:
+      operationId: signOutStaff
+      tags: [admin]
+      summary: Sign out and end the staff session behind a session secret
+      description: >-
+        REQ-AUTH-009 (T-1485). Public; the bearer is the console assertion and the session secret travels in `X-Staff-Session`. Idempotent: 204 whether
+        the session was live or already over; a missing secret or assertion is 401.
+      security: [{ consoleAssertion: [] }]
+      parameters:
+        - $ref: "#/components/parameters/StaffSessionSecret"
+      responses:
+        "204": { description: Signed out }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/auth/step-up:
+    post:
+      operationId: stepUpStaff
+      tags: [admin]
+      summary: Fresh staff passkey assertion that unlocks a sensitive admin action for 5 minutes
+      description: >-
+        REQ-AUTH-006 (T-1485, ADR-020 section 3). Staff token only, and the token must carry `sid`, the staff session id (a token without it is 401; a
+        member token is 403). The step-up token is bound to that staff session, not to the staff account. The ceremony limit of enrolStaff applies.
+      security: [{ staff: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StaffStepUpRequest" }
+      responses:
+        "200":
+          description: Step-up options, or the step-up token once the assertion is verified
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffStepUpResult" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/flags:
     get:
       operationId: listAdminFlags
@@ -5410,7 +5510,14 @@ components:
     refresh: { type: http, scheme: bearer, bearerFormat: opaque, description: Rotating refresh token }
     otpSession: { type: http, scheme: bearer, bearerFormat: opaque, description: Short-lived token from verifyOtp }
     staff: { type: http, scheme: bearer, bearerFormat: JWT, description: 5-minute staff token signed by the admin console (ADR-013) }
+    consoleAssertion: { type: http, scheme: bearer, bearerFormat: JWT, description: "60-second assertion signed by the admin console with its staff key, aud zuz-api:admin-auth (T-1485, ADR-020); it identifies the console, never a person" }
   parameters:
+    StaffSessionSecret:
+      name: X-Staff-Session
+      in: header
+      required: true
+      description: The staff session secret (`zss_`, returned once by enrolStaff or signInStaff)
+      schema: { type: string, minLength: 1, maxLength: 256 }
     IdempotencyKey:
       name: Idempotency-Key
       in: header
@@ -6170,6 +6277,52 @@ components:
       properties:
         options: { type: object }
         tokens: { $ref: "#/components/schemas/TokenPair" }
+    StaffEnrolRequest:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: { type: string, minLength: 1, maxLength: 128, description: The invite code the staff member was given }
+        response: { type: object, description: The authenticator's registration response; omit to receive options }
+    StaffEnrolResult:
+      type: object
+      properties:
+        options: { type: object, description: Passkey registration options }
+        sessionSecret: { type: string, description: Shown once, in the answer that creates the session }
+        session: { $ref: "#/components/schemas/StaffSession" }
+    StaffSignInRequest:
+      type: object
+      additionalProperties: false
+      required: [attemptId]
+      properties:
+        attemptId: { type: string, minLength: 8, maxLength: 128, description: Chosen by the console per attempt; keys the 60 second ceremony }
+        response: { type: object, description: The authenticator's assertion; omit to receive options }
+    StaffSignInResult:
+      type: object
+      properties:
+        options: { type: object, description: Passkey authentication options (discoverable credential, empty allow-list) }
+        sessionSecret: { type: string, description: Shown once, in the answer that creates the session }
+        session: { $ref: "#/components/schemas/StaffSession" }
+    StaffSession:
+      type: object
+      required: [sessionId, staffId, displayName, roles, expiresAt]
+      properties:
+        sessionId: { type: string, format: uuid }
+        staffId: { type: string, format: uuid }
+        displayName: { type: string }
+        roles: { type: array, items: { type: string } }
+        expiresAt: { type: string, format: date-time }
+    StaffStepUpRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        response: { type: object, description: The authenticator's assertion; omit to receive options }
+    StaffStepUpResult:
+      type: object
+      properties:
+        options: { type: object }
+        stepUpToken: { type: string }
+        expiresAt: { type: string, format: date-time }
     StepUpResult:
       type: object
       properties:

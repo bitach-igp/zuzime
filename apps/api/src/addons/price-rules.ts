@@ -147,14 +147,14 @@ export class PriceRules {
     );
     const req = await this.approvals.request({ kind: 'price_rule', subject: approvalSubject(id), scope: 'platform', requestedBy: by, payload: { ruleId: id, kind: input.kind, provider: input.provider, skuPattern: input.skuPattern, marginBps: input.marginBps, reason: input.reason } }, now);
     await this.db.query('update addons.price_rule set approval_id = $2 where id = $1', [id, req.id]);
-    const approval = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, input.reason) : req;
+    const approval = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'price_rule', reason: input.reason }) : req;
     return { rule: (await this.get(id))!, approval };
   }
 
   /** The second finance approver; activation is audited. The proposer approving again is refused by the approvals service. */
   async approve(id: string, by: Approver, now: Date): Promise<{ rule: PriceRuleView; approval: ApprovalRequest }> {
     const { rule, req } = await this.proposal(id);
-    const approval = await this.approvals.decide(req.id, by, 'approve', now);
+    const approval = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'price_rule' });
     if (approval.status !== 'approved') return { rule, approval };
     await this.db.transaction(async (tx) => {
       const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
@@ -167,7 +167,7 @@ export class PriceRules {
   /** Either finance member withdraws or refuses a proposal, with a reason; it never activates. */
   async reject(id: string, by: Approver, reason: string, now: Date): Promise<{ rule: PriceRuleView; approval: ApprovalRequest }> {
     const { req } = await this.proposal(id);
-    const approval = await this.approvals.decide(req.id, by, 'reject', now, reason);
+    const approval = await this.approvals.decide(req.id, by, 'reject', now, { expectedKind: 'price_rule', reason });
     await this.db.query('update addons.price_rule set rejected_at = $2 where id = $1 and not active and rejected_at is null', [id, now]);
     return { rule: (await this.get(id))!, approval };
   }

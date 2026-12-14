@@ -82,6 +82,18 @@ describe('FlagService (REQ-ADM-002)', () => {
   });
 });
 
+describe('FlagService.approve decides only a flag flip (T-1502, TST-ADM-002 a)', () => {
+  it('a credit_limit request id answers NOT_FOUND, records no decision, flips nothing and leaves the request open', async () => {
+    const credit = await new ApprovalService(db).request({ kind: 'credit_limit', subject: 't1502:flags-credit', scope: 'platform', requestedBy: admin1, payload: { key: 'wallet.enabled', to: true, reason: 'not a flip' } }, now);
+    const stateBefore = (await db.query('select key, value, approval_id from ops.flag_state order by key')).rows;
+    await expect(flags.approve(credit.id, admin2, now)).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Approval request not found' });
+    await expect(flags.approve(uuidv7(), admin2, now)).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Approval request not found' });
+    expect((await db.query('select 1 from ops.approval_decision where request_id = $1', [credit.id])).rows).toHaveLength(0);
+    expect((await new ApprovalService(db).get(credit.id))!.status).toBe('awaiting_second_approval');
+    expect((await db.query('select key, value, approval_id from ops.flag_state order by key')).rows).toEqual(stateBefore);
+  });
+});
+
 describe('a flag on a simulator port (T-0043)', () => {
   it('cannot be turned on while the guard names a simulator, and can when it does not', async () => {
     const guarded = new FlagService(db, new ApprovalService(db), audit, (key) => (key === 'fx.enabled' ? 'Flag fx.enabled cannot go on: port fx is still a simulator' : undefined));

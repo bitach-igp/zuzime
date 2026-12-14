@@ -81,7 +81,7 @@ describe('the sweep', () => {
     // Nothing to do until finance approves; then the big one goes.
     expect(await wf.sweep()).toMatchObject({ attempted: 0 });
     const req = (await approvals.find('payout', big.id))!;
-    await approvals.decide(req.id, { partyId: uuidv7(NOW), role: 'finance' }, 'approve', clock.now(), 'ok');
+    await approvals.decide(req.id, { partyId: uuidv7(NOW), role: 'finance' }, 'approve', clock.now(), { expectedKind: 'payout', reason: 'ok' });
     const second = await wf.sweep();
     expect(second).toMatchObject({ attempted: 1, submitted: 1, stillWaiting: 0, errors: [] });
     expect((await transfers.get(big.id))!).toMatchObject({ state: 'pending', journalId: expect.any(String) });

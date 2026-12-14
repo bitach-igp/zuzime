@@ -179,7 +179,7 @@ export class InstitutionAdmin {
     const payload: GrantPayload = { institutionId: input.institutionId, partyId, role, reason };
     let grant = await this.approvals.request({ kind: 'staff_grant', subject: `staff:${input.institutionId}:${partyId}:${role}:${input.idempotencyKey}`, scope: 'platform', requestedBy: actor, payload: { ...payload } }, now);
     if (grant.approvals === 0) {
-      grant = await this.approvals.decide(grant.id, actor, 'approve', now, 'proposed');
+      grant = await this.approvals.decide(grant.id, actor, 'approve', now, { expectedKind: 'staff_grant', reason: 'proposed' });
       await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.staff.propose', subject: partyId, reason, payload: { institutionId: input.institutionId, role, grantId: grant.id } }, now);
     }
     return { grant };
@@ -192,7 +192,7 @@ export class InstitutionAdmin {
     const p = pre.payload as unknown as GrantPayload;
     // The member may have joined another institution since the proposal; refuse before deciding.
     if (pre.status === 'awaiting_second_approval') await this.requireAssignable(p.institutionId, p.partyId);
-    const grant = await this.approvals.decide(grantId, actor, 'approve', now);
+    const grant = await this.approvals.decide(grantId, actor, 'approve', now, { expectedKind: 'staff_grant' });
     if (grant.status !== 'approved') return { grant };
     const staff = await this.apply(p, actor, now, { grantId, proposedBy: pre.requestedBy, approvedBy: actor.partyId });
     return { grant, staff };

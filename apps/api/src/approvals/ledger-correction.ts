@@ -66,7 +66,7 @@ export class LedgerCorrections {
       await this.execute(req, by, now);
       return this.view(req);
     }
-    const after = await this.approvals.decide(approvalId, by, 'approve', now);
+    const after = await this.approvals.decide(approvalId, by, 'approve', now, { expectedKind: 'ledger_correction' });
     if (after.status === 'approved') await this.execute(after, by, now);
     return this.view(after);
   }
@@ -76,7 +76,7 @@ export class LedgerCorrections {
     if (by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance decides ledger corrections');
     if (!reason.trim()) throw new DomainError('VALIDATION_FAILED', 'A reason is required');
     await this.mine(approvalId);
-    return this.view(await this.approvals.decide(approvalId, by, 'reject', now, reason.trim()));
+    return this.view(await this.approvals.decide(approvalId, by, 'reject', now, { expectedKind: 'ledger_correction', reason: reason.trim() }));
   }
 
   async get(approvalId: string): Promise<LedgerCorrection> {

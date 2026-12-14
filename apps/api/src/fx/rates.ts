@@ -209,7 +209,7 @@ export class RateService {
     const rate = await this.db.transaction((tx) => this.insert(tx, { pair, midScaled, source: 'manual', status: 'proposed', proposedBy: by.subject, reason: trimmed }, now));
     const req = await this.approvals.request({ kind: 'fx_rate', subject: approvalSubject(rate.id), scope: 'platform', requestedBy: by, payload: { rateId: rate.id, pair, mid: formatRate(midScaled), reason: trimmed } }, now);
     await this.db.query('update ops.fx_rate set approval_id = $2 where id = $1', [rate.id, req.id]);
-    const approval = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, trimmed) : req;
+    const approval = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'fx_rate', reason: trimmed }) : req;
     return { rate: { ...rate, approvalId: req.id }, approval };
   }
 
@@ -220,7 +220,7 @@ export class RateService {
     if (rate.status !== 'proposed') throw new DomainError('IDEMPOTENCY_CONFLICT', `This rate is already ${rate.status}`);
     const req = await this.approvals.find('fx_rate', approvalSubject(rateId));
     if (!req) throw new DomainError('NOT_FOUND', 'Rate proposal not found');
-    const approval = await this.approvals.decide(req.id, by, 'approve', now);
+    const approval = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'fx_rate' });
     if (approval.status !== 'approved') return { rate, approval };
     const p = approval.payload as { reason?: string };
     return { rate: await this.activate(rate, approval.id, by, p.reason ?? 'approved', now), approval };
@@ -233,7 +233,7 @@ export class RateService {
     if (rate.status !== 'proposed') throw new DomainError('IDEMPOTENCY_CONFLICT', `This rate is already ${rate.status}`);
     const req = await this.approvals.find('fx_rate', approvalSubject(rateId));
     if (!req) throw new DomainError('NOT_FOUND', 'Rate proposal not found');
-    const approval = await this.approvals.decide(req.id, by, 'reject', now, reason);
+    const approval = await this.approvals.decide(req.id, by, 'reject', now, { expectedKind: 'fx_rate', reason });
     await this.db.query(`update ops.fx_rate set status = 'rejected' where id = $1 and status = 'proposed'`, [rateId]);
     return { rate: { ...rate, status: 'rejected' }, approval };
   }
