@@ -7,6 +7,8 @@
 // resolved and no vendor is called; no `member-account` binding answers zeros and never throws. No overlap: the Scheduler times the next run from the END of the last,
 // the advisory lock skips a run another worker holds, and this class answers `skipped` to a call that arrives while one is going. The answer holds counts and error
 // classes only, never an id, a ref or an amount.
+// Discovery is limited to this market's institutions (`org.institution.market`): both markets bind the same vendor and share one database, so an unfiltered
+// discovery would stamp another market's accounts with this market, permanently.
 // A home is listed under the per-diem provider: `perDiemHome` only answers a home whose banking link has that provider.
 import { DomainError } from '@zuz/domain';
 import type { FeatureFlags } from '@zuz/api/billing/capabilities';
@@ -131,10 +133,11 @@ export class ProjectionBackfillJob {
       const page = (
         await db.query<{ entity_id: string; external_id: string }>(
           `select r.entity_id, r.external_id from ops.external_ref r
-           where r.entity_type = $1 and r.provider = $2 and r.entity_id > $3
+           join org.member m on m.id = r.entity_id join org.institution i on i.id = m.institution_id
+           where r.entity_type = $1 and r.provider = $2 and r.entity_id > $3 and i.market = $4
              and not exists (select 1 from ledger.projection_account a where a.kind = 'per_diem' and a.subject_id = r.entity_id and a.currency = 'USD')
            order by r.entity_id limit ${PAGE}`,
-          [PERDIEM_ACCOUNT_REF, provider, after],
+          [PERDIEM_ACCOUNT_REF, provider, after, market],
         )
       ).rows;
       for (const r of page) await ensureAccount(db, { kind: 'per_diem', subjectId: r.entity_id, accountRef: r.external_id, provider, currency: 'USD', market, now }).catch(count);
@@ -144,17 +147,17 @@ export class ProjectionBackfillJob {
     if (!homes) return;
     const institutions = (
       await db.query<{ institution_id: string }>(
-        `select distinct m.institution_id from ops.external_ref r join org.member m on m.id = r.entity_id
-         where r.entity_type = $1 and r.provider = $2
+        `select distinct m.institution_id from ops.external_ref r join org.member m on m.id = r.entity_id join org.institution i on i.id = m.institution_id
+         where r.entity_type = $1 and r.provider = $2 and i.market = $3
            and not exists (select 1 from ledger.projection_account a where a.kind = 'home' and a.subject_id = m.institution_id and a.currency = 'USD')`,
-        [PERDIEM_ACCOUNT_REF, provider],
+        [PERDIEM_ACCOUNT_REF, provider, market],
       )
     ).rows;
     for (const i of institutions) {
       try {
         const home = await this.d.homeOf(i.institution_id);
-        if (home === undefined) continue;
-        await ensureHomeAccount(db, { institutionId: i.institution_id, entityRef: home.startsWith('h:') ? home.slice(2) : undefined, provider, market, now });
+        if (home === undefined || !home.startsWith('h:')) continue;
+        await ensureHomeAccount(db, { institutionId: i.institution_id, entityRef: home.slice(2), provider, market, now });
       } catch (e) {
         count(e);
       }

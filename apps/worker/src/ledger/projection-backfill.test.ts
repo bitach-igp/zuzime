@@ -50,11 +50,14 @@ async function world(now: string, o: { flags?: StaticFlags; bound?: boolean } = 
     homeOf: async () => undefined,
     clock: () => at(now),
   });
+  const institution = uuidv7(at(now));
+  await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [institution]);
   const home = `h:bf${n}`;
   bank.fundHome(home, usd(1_000_000n));
   /** A per-diem account stored as the wallet stores it (an `ops.external_ref` row), opened at the bank at the clock. */
-  const account = async () => {
+  const account = async (inst = institution) => {
     const enrolment = uuidv7(at(now));
+    await db.query(`insert into org.member (id, institution_id, member_name, status) values ($1, $2, 'Noa', 'active')`, [enrolment, inst]);
     const opened = await bank.openAccount({ subjectId: enrolment, homeRef: home, owner: { firstName: 'T', lastName: 'O', email: `o${n}-${enrolment.slice(-6)}@example.test`, mobile: `+1415556${String(1000 + ++n)}` } }, `bf-open:${enrolment}`);
     if (opened.status === 'owner_rejected') throw new Error('unexpected');
     await linkRef(db, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolment, provider, externalId: opened.accountRef });
@@ -65,7 +68,7 @@ async function world(now: string, o: { flags?: StaticFlags; bound?: boolean } = 
     const r = await db.query<{ t: Date }>(`select c.listed_through as t from ops.projection_cursor c join ledger.projection_account a on a.id = c.account_id where a.subject_id = $1`, [enrolment]);
     return r.rows[0] ? new Date(r.rows[0].t) : undefined;
   };
-  return { provider, bank, clock, job, account, projection, cursor, portCalls };
+  return { institution, provider, bank, clock, job, account, projection, cursor, portCalls };
 }
 const sum = async (accountId: string) => BigInt((await db.query<{ s: string }>(`select coalesce(sum(case direction when 'credit' then amount_minor else -amount_minor end), 0) as s from ledger.projection_entry where account_id = $1`, [accountId])).rows[0]!.s);
 const entries = async (accountId: string) => BigInt((await db.query<{ n: string }>('select count(*) as n from ledger.projection_entry where account_id = $1', [accountId])).rows[0]!.n);
@@ -184,12 +187,32 @@ describe('the projection backfill job (T-1440)', () => {
     expect((await Promise.all(accounts.map((a) => w.cursor(a.enrolment)))).filter((c) => c === undefined)).toHaveLength(1);
   });
 
+  it('M1 an account of a US institution is not discovered by the IL job, and nor is its home', async () => {
+    const w = await world('2026-12-14T12:00:00Z');
+    const us = uuidv7();
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'US School', 'US')`, [us]);
+    const theirs = await w.account(us);
+    const mine = await w.account();
+    const homeOf = vi.fn(async (_i: string): Promise<string | undefined> => undefined);
+    const job = new ProjectionBackfillJob({ db, flags: ON, market: 'IL', port: () => w.bank as MemberAccountPort, provider: () => w.provider, banking: () => new InstitutionBankingSimulator(w.clock), homeOf, clock: () => at('2026-12-14T12:00:00Z') });
+    await expect(job.run()).resolves.toMatchObject({ accounts: 1 });
+    expect(await w.projection(theirs.enrolment)).toBeUndefined();
+    expect(await w.projection(mine.enrolment)).toBeDefined();
+    expect(homeOf).toHaveBeenCalledTimes(1);
+    expect(homeOf).not.toHaveBeenCalledWith(us);
+  });
+
+  it('a homeOf value without the h: prefix is skipped quietly', async () => {
+    const w = await world('2026-12-14T12:00:00Z');
+    await w.account();
+    const job = new ProjectionBackfillJob({ db, flags: ON, market: 'IL', port: () => w.bank as MemberAccountPort, provider: () => w.provider, banking: () => new InstitutionBankingSimulator(w.clock), homeOf: async () => 'nope', clock: () => at('2026-12-14T12:00:00Z') });
+    await expect(job.run()).resolves.toMatchObject({ accounts: 1, errors: 0, errorClasses: [] });
+  });
+
   it('D1 an institution with a per-diem home gets a home account and its rows are listed', async () => {
     const w = await world('2026-12-14T12:00:00Z');
-    const a = await w.account();
-    const institution = uuidv7();
-    await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [institution]);
-    await db.query(`insert into org.member (id, institution_id, member_name, status) values ($1, $2, 'Noa', 'active')`, [a.enrolment, institution]);
+    await w.account();
+    const institution = w.institution;
     const sim = new InstitutionBankingSimulator(w.clock);
     const { entityRef } = await sim.createEntity({ holder: 'institution', institutionId: institution, legalName: 'ent_ok American Friends', ein: '12-3456789', idempotencyKey: `ent-${uuidv7()}` });
     sim.decide(entityRef);
