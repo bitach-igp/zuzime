@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { money } from '@zuz/domain';
 import { FundingAccountSimulator } from './funding-account.simulator.ts';
+import { fixedClock } from './base.ts';
 import { MemberAccountError, isMemberAccountPort } from './member-account.ts';
 import { memberAccountContract } from './member-account.contract.ts';
 import { MemberAccountSimulator } from './member-account.simulator.ts';
@@ -65,6 +66,28 @@ describe('MemberAccountSimulator refs, guard and controls (T-1159, TST-WAL-002)'
     s.fundHome('h:ch-1', usd(50n));
     s.homeRows('h:ch-1')[0]!.memo = 'tampered';
     expect(s.homeRows('h:ch-1')[0]!.memo).not.toBe('tampered');
+  });
+
+  it('creditListedLater moves the balance now and lists the row only after the lag (the 2026-12-06 probe)', async () => {
+    const s = new MemberAccountSimulator(fixedClock('2026-12-14T12:00:00Z'));
+    const r = await s.openAccount({ subjectId: 'e-1', homeRef: 'h:ch-1', owner }, 'lag-key-0001');
+    if (!('accountRef' in r)) throw new Error('expected an account');
+    const list = async () => {
+      const out = [];
+      for await (const t of s.transactions({ accountRef: r.accountRef, from: '2026-12-01T00:00:00Z', to: '2027-01-01T00:00:00Z' })) out.push(t);
+      return out;
+    };
+    s.creditListedLater(r.accountRef, usd(400n), 60_000);
+    expect((await s.account(r.accountRef)).balance).toEqual(usd(400n));
+    expect(await list()).toEqual([]);
+    s.advance(59_999);
+    expect(await list()).toEqual([]);
+    s.advance(1);
+    const rows = await list();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: 'credit', amount: usd(400n), postedAt: '2026-12-14T12:00:00.000Z' });
+    expect(() => s.creditListedLater(r.accountRef, usd(1n), -1)).toThrow(MemberAccountError);
+    expect(() => s.creditListedLater('d:ch-1:nope', usd(1n), 1)).toThrow(MemberAccountError);
   });
 
   it('is found by the method-exists guard; a funding or partial port is not one', () => {

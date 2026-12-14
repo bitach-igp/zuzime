@@ -390,4 +390,5 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
 /** Job-like modules the table leaves out, each with the reason. A path is relative to `apps/worker/src`. */
 export const JOB_EXCLUSIONS: Readonly<Record<string, string>> = {
   'cards/issue-workflow.ts': 'started by a KYC approval, not on a cycle',
+  'recon/projection-recon.ts': 'T-1442 builds the comparison; T-1443 schedules it nightly at 03:30 Israel time and removes this line',
 };
