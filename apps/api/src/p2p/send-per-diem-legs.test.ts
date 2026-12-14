@@ -258,19 +258,31 @@ describe('stale() (the send sweep)', () => {
     await move(w2);
     expect((await leg(w2, 'in')).state).toBe('submitted');
     const older = new Date(NOW.getTime() - 60 * 60_000);
-    for (let i = 0; i < 100; i += 1) {
-      const t = await transfers.create(
-        {
-          idempotencyKey: `t1320-crowd-${n}-${i}-${uuidv7(NOW)}`,
-          kind: 'p2p',
-          toPartyId: uuidv7(NOW),
-          amount: usd(100n),
-          note: 'pdm1:a:b:h=0000000000000000',
-        },
-        older,
-      );
-      await transfers.apply(t.id, 'submit', older);
-    }
+    // The 100 older in legs in two statements (the service would take about 200 round trips): the same columns create then apply('submit') set.
+    const tag = `t1320-crowd-${n}-${uuidv7(NOW)}`;
+    await db.query(
+      `insert into ops.transfer (id, idempotency_key, kind, from_party_id, to_party_id, amount_minor, currency, state, note, created_at, updated_at, market)
+       select gen_random_uuid(), $1 || '-' || g, 'p2p', null, gen_random_uuid(), 100, 'USD', 'submitted', 'pdm1:a:b:h=0000000000000000', $2, $2, $3 from generate_series(1, 100) g`,
+      [tag, older, transfers.market],
+    );
+    await db.query(
+      `insert into ops.transfer_event (transfer_id, from_state, to_state, at)
+       select t.id, s.from_state, s.to_state, $2 from ops.transfer t cross join (values (null::text, 'created'), ('created', 'submitted')) as s(from_state, to_state) where t.idempotency_key like $1 || '-%'`,
+      [tag, older],
+    );
+    // One seeded row against one the service made: the same in every column but id, key, the party and the times, with the same events.
+    const shape = async (key: string) =>
+      (
+        await db.query<{ t: unknown; e: unknown }>(
+          `select to_jsonb(t) - 'id' - 'idempotency_key' - 'to_party_id' - 'created_at' - 'updated_at' as t,
+                  (select jsonb_agg(jsonb_build_array(e.from_state, e.to_state, e.reason) order by e.id) from ops.transfer_event e where e.transfer_id = t.id) as e
+             from ops.transfer t where t.idempotency_key = $1`,
+          [key],
+        )
+      ).rows[0];
+    const made = await transfers.create({ idempotencyKey: `${tag}-made`, kind: 'p2p', toPartyId: uuidv7(NOW), amount: usd(100n), note: 'pdm1:a:b:h=0000000000000000' }, older);
+    expect((await transfers.apply(made.id, 'submit', older)).state).toBe('submitted');
+    expect(await shape(`${tag}-1`)).toEqual(await shape(`${tag}-made`));
     const ls = await ledgerSend();
     const ids = (await send.stale(LATER, 60_000, 100)).map((t) => t.id);
     expect(ids).toContain(ls.t.id);
@@ -278,7 +290,8 @@ describe('stale() (the send sweep)', () => {
     expect(ids).not.toContain((await leg(w2, 'in')).id);
     for (const t of await send.stale(LATER, 60_000, 500)) expect(isLedgerSend(t)).toBe(true);
     expect(await ownerless()).toBe(before);
-  });
+    // 30 s: PGlite runs on the test worker's thread, so under a parallel `pnpm test` its queries get a fraction of a core (T-1535).
+  }, 30_000);
 });
 
 describe('POST /transfers and begin() under a leg key', () => {

@@ -109,7 +109,8 @@ describe('the whole context is required (REQ-PAY-010)', () => {
         expect(await app.services.transfers.byKey(key)).toBeUndefined();
       }
     }
-  });
+    // 30 s: the same cause (T-1535): 7 amounts x 5 fields, each a full dispatch on PGlite.
+  }, 30_000);
 
   it('the first missing field in the order name, type, Israel connection, basis, organization is the one named; no context at all names the name', async () => {
     const bodyFor = (ctx: unknown) => ({ toPartyId: b.partyId, amount: ils('5000'), ...(ctx === undefined ? {} : { recipientContext: ctx }) });
@@ -492,7 +493,8 @@ describe('the basis and the organization are claims, never read by money (g)', (
     for (const r of held) expect(r.body).toMatchObject({ state: 'pending_hold', holdReleasesAt: expect.any(String) });
     const gap = (r: { body?: unknown }) => Date.parse((r.body as { holdReleasesAt: string }).holdReleasesAt);
     expect(gap(held[0]!)).toBe(gap(held[1]!));
-  });
+    // 30 s: PGlite runs on the test worker's thread, so under a parallel `pnpm test` its queries get a fraction of a core (T-1535).
+  }, 30_000);
 });
 
 describe('the migration', () => {
