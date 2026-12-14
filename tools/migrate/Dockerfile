@@ -11,6 +11,9 @@ FROM node:22.24.0-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc5
 RUN apt-get update \
  && apt-get install -y --no-install-recommends postgresql-client ca-certificates \
  && rm -rf /var/lib/apt/lists/*
+# T-1548: the base image's bundled npm carries cross-spawn 7.0.6 (fixed in 7.1.0), which the release gate blocks as critical.
+# This image runs node, psql and Atlas and never npm, so npm is removed (as root, before USER node), as in the app images (T-1542).
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 COPY --from=atlas /atlas /usr/local/bin/atlas
 WORKDIR /app
 COPY --chown=node:node db ./db
