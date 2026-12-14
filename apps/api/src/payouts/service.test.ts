@@ -174,8 +174,8 @@ describe('TST-PO-002: cooling off, approval, settlement and reversal', () => {
     expect(req).toMatchObject({ kind: 'payout', required: 2, approvals: 1, status: 'awaiting_second_approval' });
     expect(await app.services.payouts.resumable(now)).toEqual([]);
     // A second member cannot approve; finance can.
-    await expect(app.services.approvals.decide(req.id, { partyId: member, role: 'member' }, 'approve', now)).rejects.toMatchObject({ code: expect.stringMatching(/FORBIDDEN|IDEMPOTENCY_CONFLICT/) });
-    await app.services.approvals.decide(req.id, { partyId: '00000000-0000-7000-8000-00000000f1a1', role: 'finance' }, 'approve', now, 'checked with the yeshiva');
+    await expect(app.services.approvals.decide(req.id, { partyId: member, role: 'member' }, 'approve', now, { expectedKind: 'payout' })).rejects.toMatchObject({ code: expect.stringMatching(/FORBIDDEN|IDEMPOTENCY_CONFLICT/) });
+    await app.services.approvals.decide(req.id, { partyId: '00000000-0000-7000-8000-00000000f1a1', role: 'finance' }, 'approve', now, { expectedKind: 'payout', reason: 'checked with the yeshiva' });
     const due = await app.services.payouts.resumable(now);
     expect(due.map((t) => t.id)).toEqual([id]);
     const run = await runPayout(app.services.payouts, await app.services.payouts.inputFor(due[0]!), 'po-big-1', now);
@@ -389,7 +389,7 @@ describe('T-0540: a payout that waits has its funds reserved (REQ-PO-001, REQ-WA
     allowBigMemberPayouts();
     const { party, key, id } = await waitingForApprover('rej');
     const req = (await app.services.approvals.find('payout', id))!;
-    await app.services.approvals.decide(req.id, { partyId: FINANCE, role: 'finance' }, 'reject', now, 'not this one');
+    await app.services.approvals.decide(req.id, { partyId: FINANCE, role: 'finance' }, 'reject', now, { expectedKind: 'payout', reason: 'not this one' });
     expect(await purse(party)).toEqual({ available: 300_000n, holds: 600_000n }); // the rejection alone moves nothing
     expect((await app.services.payouts.resumable(now)).map((t) => t.id)).toContain(id);
     const after = await run(key);
@@ -407,7 +407,7 @@ describe('T-0540: a payout that waits has its funds reserved (REQ-PO-001, REQ-WA
     const { party, key, id } = await waitingForApprover('late');
     advance(7 * 86_400_000 + 60_000);
     const req = (await app.services.approvals.find('payout', id))!;
-    await expect(app.services.approvals.decide(req.id, { partyId: FINANCE, role: 'finance' }, 'approve', now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(app.services.approvals.decide(req.id, { partyId: FINANCE, role: 'finance' }, 'approve', now, { expectedKind: 'payout' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect(await approvalOf(id)).toBe('expired'); // the refused decision marked it
     expect((await app.services.payouts.resumable(now)).map((t) => t.id)).toContain(id);
     expect((await run(key)).transfer).toMatchObject({ state: 'failed', failureCode: 'APPROVAL_EXPIRED' });
@@ -670,7 +670,7 @@ describe('T-0554: an institution payout whose approval is rejected or runs out e
     await ask(inst, key, 600_000n);
     const t = (await app.services.transfers.byKey(key))!;
     const req = (await app.services.approvals.find('payout', t.id))!;
-    await app.services.approvals.decide(req.id, finance2, 'reject', now, 'wrong payee');
+    await app.services.approvals.decide(req.id, finance2, 'reject', now, { expectedKind: 'payout', reason: 'wrong payee' });
     advance(COOL_OFF_MS + 60_000);
     const ended = (await sweep([key])).find((x) => x.idempotencyKey === key)!;
     expect(ended).toMatchObject({ state: 'failed', failureCode: 'REJECTED' });
@@ -702,7 +702,7 @@ describe('T-0554: an institution payout whose approval is rejected or runs out e
     await sweep([key]);
     const t = (await app.services.transfers.byKey(key))!;
     const req = (await app.services.approvals.find('payout', t.id))!;
-    await app.services.approvals.decide(req.id, finance2, 'approve', now, 'checked');
+    await app.services.approvals.decide(req.id, finance2, 'approve', now, { expectedKind: 'payout', reason: 'checked' });
     const out = (await sweep([key])).find((x) => x.idempotencyKey === key)!;
     expect(['submitted', 'pending']).toContain(out.state);
     expect([await owned(inst), await reservedOf(inst)]).toEqual([400_000n, 0n]); // the reserve paid it out
@@ -726,7 +726,7 @@ describe('T-0554: an institution payout whose approval is rejected or runs out e
     await sweep([key]);
     const t = (await app.services.transfers.byKey(key))!;
     const req = (await app.services.approvals.find('payout', t.id))!;
-    await app.services.approvals.decide(req.id, finance2, 'approve', now, 'checked');
+    await app.services.approvals.decide(req.id, finance2, 'approve', now, { expectedKind: 'payout', reason: 'checked' });
     await sweep([key]);
     expect(await reservedOf(inst)).toBe(0n);
     await app.services.payouts.fail((await app.services.transfers.byKey(key))!, 'ACCOUNT_CLOSED', now, 'bank refused');

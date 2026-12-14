@@ -196,14 +196,14 @@ export class PlanCatalogue {
     const v = await this.plans.createVersion({ planCode: input.planCode, price: money(input.priceMinor, input.currency), termMonths: input.termMonths, entitlements: input.entitlements, fxMarkupBps: input.fxMarkupBps, effectiveFrom: input.effectiveFrom, proposal: { by: by.subject, reason: input.reason, market: input.market } });
     const req = await this.approvals.request({ kind: 'plan_version', subject: approvalSubject(v.planCode, v.version), scope: 'platform', requestedBy: by, amount: v.price, payload: { planCode: v.planCode, version: v.version, market: input.market, termMonths: v.termMonths, reason: input.reason } }, now);
     await this.db.query('update billing.plan_version set approval_id = $3 where plan_code = $1 and version = $2', [v.planCode, v.version, req.id]);
-    const approval = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, input.reason) : req;
+    const approval = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'plan_version', reason: input.reason }) : req;
     return { version: (await this.get(v.planCode, v.version, now))!, approval };
   }
 
   /** The second finance approver; the version is then offered from its effective date, audited. The proposer is refused by the approvals service. */
   async approve(planCode: string, version: number, by: Approver, now: Date): Promise<{ version: PlanVersionView; approval: ApprovalRequest }> {
     const { current, req } = await this.proposal(planCode, version, now);
-    const approval = await this.approvals.decide(req.id, by, 'approve', now);
+    const approval = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'plan_version' });
     if (approval.status !== 'approved') return { version: current, approval };
     await this.db.transaction(async (tx) => {
       const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
@@ -216,7 +216,7 @@ export class PlanCatalogue {
   /** Either finance member withdraws or refuses a proposal, with a reason; it is never offered. */
   async reject(planCode: string, version: number, by: Approver, reason: string, now: Date): Promise<{ version: PlanVersionView; approval: ApprovalRequest }> {
     const { req } = await this.proposal(planCode, version, now);
-    const approval = await this.approvals.decide(req.id, by, 'reject', now, reason);
+    const approval = await this.approvals.decide(req.id, by, 'reject', now, { expectedKind: 'plan_version', reason });
     await this.db.query(`update billing.plan_version set state = 'rejected', decided_at = $3 where plan_code = $1 and version = $2 and state = 'proposed'`, [planCode, version, now]);
     return { version: (await this.get(planCode, version, now))!, approval };
   }
