@@ -191,7 +191,7 @@ export interface AppOptions {
   eumSmsEvents?: DeliveryEventsOptions;
   /** Production: a flag may not be flipped on while a port it gates runs on its simulator (T-0043). */
   refuseFlagsOnSimulators?: boolean;
-  /** T-1525: the deployment (`APP_ENV`), for the fee authorization's placeholder rule (a placeholder agreement is never accepted or relied on in `prod`). Unset: `prod` while `refuseFlagsOnSimulators` is set (main.ts sets it for production), else `test`. */
+  /** T-1525: the deployment (`APP_ENV`), for the fee authorization's placeholder rule (a placeholder agreement is never accepted or relied on in `prod`). Unset: `test`, never inferred. T-1532: both mains pass `config.APP_ENV`, and `refuseFlagsOnSimulators` (production-only) with any other value refuses to build. */
   appEnv?: (typeof APP_ENVS)[number];
   /** What the US-banking cards do with the provider's current state after a Crowded event (T-0650, T-0652, T-0653). */
   crowdedHandlers?: CrowdedHandlers;
@@ -258,6 +258,8 @@ export interface App {
   mcp: McpHttp;
   authenticate: (req: HttpRequest) => Promise<HttpRequest>;
   services: ReturnType<typeof buildServices>;
+  /** The deployment this app runs as (T-1532): `o.appEnv`, else `test`. */
+  readonly appEnv: (typeof APP_ENVS)[number];
 }
 
 function buildServices(o: AppOptions) {
@@ -474,6 +476,8 @@ function simulatorFlipGuard(o: AppOptions): ((key: string) => string | undefined
 }
 
 export function createApp(o: AppOptions): App {
+  // T-1532: the two options describe one fact; a disagreement is a wiring fault and the process must not boot (fail secure).
+  if (o.refuseFlagsOnSimulators && o.appEnv !== 'prod') throw new Error('refuseFlagsOnSimulators is production-only: appEnv must be prod');
   const s = buildServices(o);
   // The console lists and flips the stored flags (two-person approved) even when a test or the demo
   // process injects in-memory evaluation flags; those decide what members see, not what the console shows.
@@ -503,7 +507,7 @@ export function createApp(o: AppOptions): App {
     ...perDiemCardHandlers({ db: o.db, flags: s.flags, service: perDiemCard, stepUp: s.stepUp, accountProvider: o.registry.bindingFor('member-account', o.market)?.provider, cardOf: perDiemCardOf }),
     ...perDiemReportHandlers(s.flags, perDiemReport),
     // T-1525: the member's monthly fee authorization (ADR-019 decision 5); no port, no vendor.
-    ...feeAuthorizationHandlers({ service: new FeeAuthorizationService({ db: o.db, flags: s.flags, appEnv: o.appEnv ?? (o.refuseFlagsOnSimulators ? 'prod' : 'test'), clock: s.clock.now }), flags: s.flags, stepUp: s.stepUp }),
+    ...feeAuthorizationHandlers({ service: new FeeAuthorizationService({ db: o.db, flags: s.flags, appEnv: o.appEnv ?? 'test', clock: s.clock.now }), flags: s.flags, stepUp: s.stepUp }),
     // T-1362: the member confirms which funder sees a per-diem; candidates come from T-1367's one predicate.
     ...perDiemFunderHandlers(new PerDiemFunderService({ db: o.db, flags: s.flags, links: s.fundingLinks, kyc: s.kyc, displayNames: s.displayNames, audit: s.audit, provider: accountBinding?.provider }), s.stepUp),
     ...memberAccountHandlers({ db: o.db, service: memberAccounts, stepUp: s.stepUp, staffOf, audit: s.audit }),
@@ -665,7 +669,7 @@ export function createApp(o: AppOptions): App {
   const mcpValidator = new McpTokenValidator(o.db, { key: o.signingKey.publicKey, issuer: mcpConfig.authorizationServers[0]! }, mcpConfig.resource);
   const gateway = new McpGateway(mcpConfig, o.db, mcpValidator, (now) => toolContext({ accounts: s.accounts, cards: s.cards, intents: s.intents }, now));
   const mcp = new McpHttp(mcpConfig, gateway, mcpValidator, s.flags);
-  return { handlers, authenticate, services: s, mcp };
+  return { handlers, authenticate, services: s, mcp, appEnv: o.appEnv ?? 'test' };
 }
 
 /** A membership as the contract's `Membership`: money on the wire, the end dates when there are any. */

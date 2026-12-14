@@ -20,7 +20,6 @@ let db: TestDatabase;
 let on: App;
 let off: App;
 let prod: App;
-let inferredProd: App; // refuseFlagsOnSimulators and no appEnv: the path production runs
 let institution: string;
 let phones = 0;
 interface Person {
@@ -31,9 +30,9 @@ interface Person {
 }
 const identity = new InMemoryIdentityRepository();
 
-async function build(flagOn: boolean, appEnv: 'test' | 'prod' | undefined, signingKey: Awaited<ReturnType<typeof generateSigningKey>>): Promise<App> {
+async function build(flagOn: boolean, appEnv: 'test' | 'prod', signingKey: Awaited<ReturnType<typeof generateSigningKey>>): Promise<App> {
   const host = new SimulatorHost();
-  return createApp({ db, registry: host.registry, market: 'US', identity, signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, ...(appEnv ? { appEnv } : { refuseFlagsOnSimulators: true }), flags: new StaticFlags(undefined, { [FEE_FLAG]: flagOn }) });
+  return createApp({ db, registry: host.registry, market: 'US', identity, signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, appEnv, flags: new StaticFlags(undefined, { [FEE_FLAG]: flagOn }) });
 }
 
 async function person(): Promise<Person> {
@@ -93,7 +92,6 @@ beforeAll(async () => {
   on = await build(true, 'test', signingKey);
   off = await build(false, 'test', signingKey);
   prod = await build(true, 'prod', signingKey);
-  inferredProd = await build(true, undefined, signingKey);
   institution = uuidv7(NOW);
   await db.query(`insert into org.institution (id, name, market) values ($1, 'Test school', 'US')`, [institution]);
   hash = (await db.query<{ hash: string }>(`select hash from billing.fee_agreement_version where version = 1`)).rows[0]!.hash;
@@ -180,15 +178,6 @@ describe('fee authorization routes (T-1525)', () => {
     const e = await enrol(m.partyId);
     const before = await rows();
     const r = await grant(prod, m, e);
-    expect([r.status, code(r)]).toEqual([404, 'FEATURE_OFF']);
-    expect(await rows()).toBe(before);
-  });
-
-  it('H8b an app with refuseFlagsOnSimulators and no appEnv (the production path) infers prod: grant on the placeholder is 404 FEATURE_OFF and writes nothing', async () => {
-    const m = await person();
-    const e = await enrol(m.partyId);
-    const before = await rows();
-    const r = await grant(inferredProd, m, e);
     expect([r.status, code(r)]).toEqual([404, 'FEATURE_OFF']);
     expect(await rows()).toBe(before);
   });

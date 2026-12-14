@@ -144,7 +144,7 @@ describe('R8b: institutions.usBankingRecon on a simulator port (T-1520)', () => 
   it('is refused through the app\'s own flip guard with no approval request written; proposing it off is not refused by the guard', async () => {
     const { registry } = createRegistry('sim');
     expect(registry.bindingFor('institution-banking', 'IL')?.mode).toBe('sim');
-    const app = createApp({ db, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, refuseFlagsOnSimulators: true });
+    const app = createApp({ db, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, refuseFlagsOnSimulators: true, appEnv: 'prod' });
     const guarded = app.services.flags;
     expect(guarded).toBeInstanceOf(FlagService); // no `flags` injected: the app builds its own, with the production flip guard
     const flagService = guarded as FlagService;
