@@ -84,14 +84,13 @@ export class StaffAuthService {
       await this.repo.saveCeremony({ kind: 'staff_registration', key: inviteHash(input.code), staffId: invite.staffId, options, now, staleBefore: new Date(now.getTime() - CEREMONY_TTL_MS) });
       return { options };
     }
+    // Every verify call with an address spends one of its 5 a minute, and is refused with 429 when over, before any ceremony is looked up: a
+    // correct code is no different from a wrong one once the budget is gone, so 429 reveals nothing. A real enrolment spends 1 here.
+    const address = input.req ? clientIp(input.req) : undefined;
+    if (address !== undefined) await this.repo.transaction((tx) => this.limiter.checkKey(address, INVITE_BUCKET, now, INVITE_LIMIT_DETAIL, tx.db, INVITE_FAILURES_PER_MINUTE));
     const hash = inviteHash(input.code); // a malformed code is the same refusal as a dead one
     const pending = await this.repo.takeCeremony('staff_registration', hash, now);
-    if (!pending || now.getTime() - pending.issuedAt.getTime() > CEREMONY_TTL_MS) {
-      // A guess at the verify step is a failed code check like any other: it spends the address's budget before the refusal.
-      const address = input.req ? clientIp(input.req) : undefined;
-      if (address !== undefined) await this.repo.transaction((tx) => this.limiter.checkKey(address, INVITE_BUCKET, now, INVITE_LIMIT_DETAIL, tx.db, INVITE_FAILURES_PER_MINUTE));
-      throw inviteNotValid();
-    }
+    if (!pending || now.getTime() - pending.issuedAt.getTime() > CEREMONY_TTL_MS) throw inviteNotValid();
     let cred;
     try {
       cred = await this.port.verifyRegistration(pending.options as PasskeyRegistrationOptions, input.response);

@@ -493,6 +493,18 @@ describe('T-1509 (f2) a miss at the enrolment verify step counts', () => {
     await expect(limitedSvc.enrol({ code: newInviteCode(), response, req })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
     for (let i = 0; i < 7; i++) await expect(limitedSvc.enrol({ code: newInviteCode(), response })).rejects.toMatchObject(NOT_VALID);
   });
+  it('over budget, a verify call with a valid pending ceremony is 429 and leaves the ceremony unconsumed', async () => {
+    const { svc: limitedSvc } = limitedFor();
+    const code = await invite(await account(), 'founding');
+    const { options } = await limitedSvc.enrol({ code }); // no address: nothing counted
+    const response = await new SimPasskeyDevice().register(options!);
+    const req = from('203.0.113.9');
+    const junk = await new SimPasskeyDevice().register(await port.registrationOptions({ id: 'u', name: 'n' }));
+    for (let i = 0; i < 5; i++) await expect(limitedSvc.enrol({ code: newInviteCode(), response: junk, req })).rejects.toMatchObject(NOT_VALID);
+    await expect(limitedSvc.enrol({ code, response, req })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+    expect(await count(`identity.passkey_ceremony where kind = 'staff_registration' and consumed_at is null`)).toBe(1);
+    await expect(limitedSvc.enrol({ code, response, req: from('198.51.100.9') })).resolves.toHaveProperty('session'); // a real enrolment spends 1
+  });
 });
 
 describe('T-1509 (j) the sign-in audit row names the staff id only', () => {

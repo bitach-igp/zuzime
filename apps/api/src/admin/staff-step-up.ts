@@ -10,7 +10,7 @@ import type { IdentityRepository } from '../auth/repository.ts';
 import { STEP_UP_TTL_MS } from '../auth/step-up.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import type { HttpRequest } from '../http.ts';
-import type { StaffPasskeyLeg } from './staff-auth.ts';
+import { STAFF_SESSION_IDLE_MS, type StaffPasskeyLeg } from './staff-auth.ts';
 import type { StaffRepository } from './staff-repository.ts';
 
 const CEREMONY_TTL_MS = 60_000;
@@ -77,7 +77,7 @@ export class StaffStepUpService {
     // Lock order as sign-in: the account row, then the passkey row.
     const ok = await this.repo.transaction(async (tx) => {
       // The key names a staff session of this account that is still not revoked (read after the account lock, as sessions come after accounts).
-      if ((await tx.lockAccount(ctx.staffId)) !== 'active' || !(await tx.sessionLiveFor(ctx.key.slice('staff:'.length), ctx.staffId)) || !(await tx.bumpPasskeyCounter(stored.credentialId, newCounter, now))) return false;
+      if ((await tx.lockAccount(ctx.staffId)) !== 'active' || !(await tx.sessionLiveFor(ctx.key.slice('staff:'.length), ctx.staffId, now, STAFF_SESSION_IDLE_MS)) || !(await tx.bumpPasskeyCounter(stored.credentialId, newCounter, now))) return false;
       await this.audit.record({ actorId: ctx.staffId, actorRole: 'zuz_staff', action: 'zuz_staff.step_up', subject: ctx.staffId, reason: 'Step-up with a passkey' }, now, tx.db);
       return true;
     });

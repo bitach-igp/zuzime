@@ -135,7 +135,7 @@ describe('T-1509 (h) the token is bound to the staff session', () => {
 });
 
 describe('T-1509 (h2) the key names a live session of the account', () => {
-  it('a revoked session, another account\'s session and a session that does not exist are refused with the step-up error', async () => {
+  it('a revoked, expired or idle session, another account\'s session and a session that does not exist are refused with the step-up error', async () => {
     const who = await staff();
     const other = await staff();
     const run = async (key: string) => {
@@ -148,6 +148,11 @@ describe('T-1509 (h2) the key names a live session of the account', () => {
       expect(await run(key)).toMatchObject(DENIED);
       expect(await identity.findStepUp(key)).toBeUndefined();
     }
+    const expired = await keyOf(who);
+    await db.query(`update identity.staff_session set expires_at = $2 where id = $1`, [expired.slice(6), START]);
+    const idle = await keyOf(who);
+    await db.query(`update identity.staff_session set last_seen_at = $2 where id = $1`, [idle.slice(6), new Date(Date.parse(START) - 31 * 60_000)]);
+    for (const key of [expired, idle]) expect(await run(key)).toMatchObject(DENIED);
     await expect(run(await keyOf(who))).resolves.toHaveProperty('stepUpToken');
   });
 });

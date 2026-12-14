@@ -162,9 +162,12 @@ export class StaffRepository {
     return x && { sessionId: x.id, staffId: x.staff_id, displayName: x.display_name, expiresAt: x.expires_at, lastSeenAt: x.last_seen_at, revokedAt: x.revoked_at, status: x.status };
   }
 
-  /** True when the session exists for this account and is not revoked. */
-  async sessionLiveFor(sessionId: string, staffId: string): Promise<boolean> {
-    const r = await this.db.query(`select 1 from identity.staff_session where id = $1 and staff_id = $2 and revoked_at is null`, [sessionId, staffId]);
+  /** True when the session exists for this account, is not revoked, expired or idle; `for share` so a concurrent sign-out waits for the caller's transaction. */
+  async sessionLiveFor(sessionId: string, staffId: string, now: Date, idleMs: number): Promise<boolean> {
+    const r = await this.db.query(
+      `select 1 from identity.staff_session where id = $1 and staff_id = $2 and revoked_at is null and expires_at > $3 and last_seen_at > $4 for share`,
+      [sessionId, staffId, now, new Date(now.getTime() - idleMs)],
+    );
     return r.rowCount > 0;
   }
 
