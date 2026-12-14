@@ -38,8 +38,7 @@ each directory in `SCHEMA_ORDER` (a hand-edited `atlas.sum` fails there). The At
 `ARG ATLAS_IMAGE` in `tools/migrate/Dockerfile` (also `ATLAS_IMAGE` in `migrate.mjs`, held equal by `migrate.test.mjs`),
 downloaded from Ariga's release site and checked against its SHA-256. A migration therefore no longer needs a desktop
 handoff to prove that it applies; one is still needed for behaviour the job does not exercise (the per-migration probes
-of the old handoff results that T-0077 has not yet ported; T-0099 ported the ledger, billing and addons ones). To move Atlas, change the Dockerfile's `ARG`,
-`ATLAS_IMAGE`, and `ATLAS_VERSION` plus `ATLAS_SHA256` in `ci.yml` together.
+of the old handoff results that T-0077 has not yet ported; T-0099 ported the ledger, billing and addons ones). To move Atlas, change the Dockerfile's `ARG` (tag and the index `@sha256` digest of that tag) and its `sha256sum -c` line, `ATLAS_IMAGE`, and `ATLAS_VERSION` plus `ATLAS_SHA256` in `ci.yml` together (the checksum is Ariga's published `.sha256` of `atlas-linux-amd64-v<version>`, which must equal the `/atlas` of the image's linux/amd64 manifest; `release.test.mjs` holds the copies equal).
 
 ## Integration suite on a real Postgres (T-0092)
 

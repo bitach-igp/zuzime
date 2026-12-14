@@ -20,8 +20,8 @@ export const ROOT = path.resolve(path.dirname(SELF), '..');
 /** Dependency order. db/atlas.hcl `locals.schemas` and apps/api/src/test-db.ts must list the same. */
 export const SCHEMA_ORDER = ['ledger', 'identity', 'org', 'billing', 'legal', 'addons', 'notify', 'audit', 'agent'];
 
-/** Keep equal to `ARG ATLAS_IMAGE=` in tools/migrate/Dockerfile and ATLAS_VERSION in ci.yml (db/migrate.test.mjs checks the first). */
-export const ATLAS_IMAGE = 'arigaio/atlas:1.4.4';
+/** Keep equal to `ARG ATLAS_IMAGE=` in tools/migrate/Dockerfile and ATLAS_VERSION in ci.yml (db/migrate.test.mjs checks the first; tools/release/release.test.mjs and ci-workflow.test.mjs also check the version in all three, the image reference against the Dockerfile's, and the Dockerfile's SHA-256 against ci.yml's). */
+export const ATLAS_IMAGE = 'arigaio/atlas:1.4.4@sha256:8c75685fc2fc7b8ad838fc1022d56353fdc19bd4a8bc4a459447694c1c7f0fe3';
 
 /** Reads `schemas = [ ... ]` out of atlas.hcl so a drift between the two lists fails the tests. */
 export function schemasFromAtlasHcl(text) {

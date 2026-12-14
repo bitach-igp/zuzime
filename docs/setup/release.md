@@ -1193,8 +1193,11 @@ tag, resolve its digest (`docker buildx imagetools inspect node:<tag> --format '
 `tools/migrate/Dockerfile`). Run 49388678269 blocked it on `github.com/andybalholm/brotli` (CVE-2026-111497, fixed in 1.2.7): the
 SBOM lists brotli v1.2.0 at that path, and `go version -m` of Ariga's release binaries shows v1.2.0 in Atlas 1.3.8, 1.3.9 and
 1.3.10 and v1.2.7 from 1.4.0 on. The pin is 1.4.4 (the newest tag on 2026-12-14, built with Go 1.26.11; 1.3.8 was Go 1.26.10). The
-image's `/atlas` is byte-identical to Ariga's `atlas-linux-amd64-v1.4.4` (SHA-256 `c002b9e1...`, which is also what
-`release.ariga.io` publishes in `.sha256` and what `ci.yml` pins). To move Atlas again follow `db/README.md` (Dockerfile `ARG`,
+image is taken by the OCI index digest of the 1.4.4 tag (`arigaio/atlas:1.4.4@sha256:8c75685f...`, from Docker Hub's
+`Docker-Content-Digest` of the tag; the amd64 manifest's `/atlas` is byte-identical to Ariga's `atlas-linux-amd64-v1.4.4`, SHA-256
+`c002b9e1...`, which is also what `release.ariga.io` publishes in `.sha256` and what `ci.yml` pins), and a `RUN ... sha256sum -c -`
+after the `COPY --from=atlas` fails the build if the binary is anything else. `release.test.mjs` holds the Dockerfile's checksum
+equal to `ATLAS_SHA256` in `ci.yml`. To move Atlas again follow `db/README.md` (Dockerfile `ARG` and checksum line,
 `ATLAS_IMAGE` in `db/migrate.mjs`, `ATLAS_VERSION` and `ATLAS_SHA256` in `ci.yml`, together) and read the SBOM's Go modules
 first: the same binary is what the gate scans.
 
