@@ -188,6 +188,90 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/auth/enrol": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Enrol a staff passkey with an invite code (two-step; omit `response` to get options)
+         * @description REQ-AUTH-009 (T-1485, ADR-020 section 3). Public: no member or staff token. The bearer is the console assertion, a 60 second ES256 JWT (`iss` zuz-admin, `aud` zuz-api:admin-auth, lifetime at most 60 seconds) signed with the console's staff key; any other bearer, or none, is 401 and saves nothing. Without `response` the answer is registration `options`; with the authenticator's `response` it is the session secret (shown once, never again) and the `StaffSession`. A dead, used or malformed code is one 401 body whatever was wrong with it. The founding window closing is 403. Staff ceremony calls share one per-address bucket of 10 a minute (own bucket, not the members'), and failed invite codes are limited to 5 a minute per address; past either 429 RATE_LIMITED with `retryAfterSeconds`. The address counted is the one the console forwarded, and only on a call that carried a valid assertion.
+         */
+        readonly post: operations["enrolStaff"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/auth/session": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The staff session behind a session secret
+         * @description REQ-AUTH-009 (T-1485). Public; the bearer is the console assertion and the session secret travels in `X-Staff-Session`. Moves the session's idle clock. An unknown, ended, expired, idle or revoked session is 401. The answer carries no e-mail address.
+         */
+        readonly get: operations["getStaffSession"];
+        readonly put?: never;
+        readonly post?: never;
+        /**
+         * Sign out and end the staff session behind a session secret
+         * @description REQ-AUTH-009 (T-1485). Public; the bearer is the console assertion and the session secret travels in `X-Staff-Session`. Idempotent: 204 whether the session was live or already over; a missing secret or assertion is 401.
+         */
+        readonly delete: operations["signOutStaff"];
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/auth/sign-in": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Sign a staff member in with a discoverable passkey (two-step; omit `response` to get options)
+         * @description REQ-AUTH-009 (T-1485, ADR-020 section 3). Public; the bearer is the console assertion (see enrolStaff). `attemptId` (8 to 128 characters, chosen by the console per attempt) keys the 60 second ceremony. An unknown, revoked, suspended or replayed credential, an expired ceremony and a failed verification are one 401 "Sign-in failed" body. No lockout. The ceremony limit of enrolStaff applies.
+         */
+        readonly post: operations["signInStaff"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/auth/step-up": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Fresh staff passkey assertion that unlocks a sensitive admin action for 5 minutes
+         * @description REQ-AUTH-006 (T-1485, ADR-020 section 3). Staff token only, and the token must carry `sid`, the staff session id (a token without it is 401; a member token is 403). The step-up token is bound to that staff session, not to the staff account. The ceremony limit of enrolStaff applies.
+         */
+        readonly post: operations["stepUpStaff"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/bindings": {
         readonly parameters: {
             readonly query?: never;
@@ -6579,6 +6663,19 @@ export interface components {
             readonly grant?: components["schemas"]["ApprovalRequest"];
             readonly staff?: components["schemas"]["TeamMember"];
         };
+        readonly StaffEnrolRequest: {
+            /** @description The invite code the staff member was given */
+            readonly code: string;
+            /** @description The authenticator's registration response; omit to receive options */
+            readonly response?: Record<string, never>;
+        };
+        readonly StaffEnrolResult: {
+            /** @description Passkey registration options */
+            readonly options?: Record<string, never>;
+            readonly session?: components["schemas"]["StaffSession"];
+            /** @description Shown once */
+            readonly sessionSecret?: string;
+        };
         readonly StaffInvite: {
             /** Format: date-time */
             readonly acceptedAt?: string;
@@ -6596,6 +6693,29 @@ export interface components {
         readonly StaffName: {
             /** @description Role and the last four digits of the phone, e.g. Finance •••• 0109 */
             readonly displayName: string;
+        };
+        readonly StaffSession: {
+            readonly displayName: string;
+            /** Format: date-time */
+            readonly expiresAt: string;
+            readonly roles: readonly string[];
+            /** Format: uuid */
+            readonly sessionId: string;
+            /** Format: uuid */
+            readonly staffId: string;
+        };
+        readonly StaffSignInRequest: {
+            /** @description Chosen by the console per attempt; keys the 60 second ceremony */
+            readonly attemptId: string;
+            /** @description The authenticator's assertion; omit to receive options */
+            readonly response?: Record<string, never>;
+        };
+        readonly StaffSignInResult: {
+            /** @description Passkey authentication options (discoverable credential */
+            readonly options?: Record<string, never>;
+            readonly session?: components["schemas"]["StaffSession"];
+            /** @description Shown once */
+            readonly sessionSecret?: string;
         };
         /** @description base64url (no padding) of the SHA-256 of a verifier the console generated (S256 only, so exactly 43 characters); stored with the state and carried to the exchange code */
         readonly StaffSsoChallenge: string;
@@ -6630,6 +6750,16 @@ export interface components {
         readonly StaffSsoStartRequest: {
             readonly challenge: components["schemas"]["StaffSsoChallenge"];
             readonly deviceId: components["schemas"]["DeviceId"];
+        };
+        readonly StaffStepUpRequest: {
+            /** @description The authenticator's assertion; omit to receive options */
+            readonly response?: Record<string, never>;
+        };
+        readonly StaffStepUpResult: {
+            /** Format: date-time */
+            readonly expiresAt?: string;
+            readonly options?: Record<string, never>;
+            readonly stepUpToken?: string;
         };
         readonly StepUpRequest: {
             /** @description The authenticator's assertion; omit to receive options */
@@ -6842,6 +6972,8 @@ export interface components {
         readonly IdempotencyKey: string;
         readonly InviteToken: string;
         readonly Limit: number;
+        /** @description The staff session secret (`zss_`, returned once by enrolStaff or signInStaff) */
+        readonly StaffSessionSecret: string;
         /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
         readonly StepUp: string;
     };
@@ -7102,6 +7234,127 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["AuditVerification"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly enrolStaff: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["StaffEnrolRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Registration options, or the session secret and session once the response is verified */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffEnrolResult"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getStaffSession: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description The staff session secret (`zss_`, returned once by enrolStaff or signInStaff) */
+                readonly "X-Staff-Session": components["parameters"]["StaffSessionSecret"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The session */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffSession"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly signOutStaff: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description The staff session secret (`zss_`, returned once by enrolStaff or signInStaff) */
+                readonly "X-Staff-Session": components["parameters"]["StaffSessionSecret"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Signed out */
+            readonly 204: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly signInStaff: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["StaffSignInRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Authentication options, or the session secret and session once the response is verified */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffSignInResult"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly stepUpStaff: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["StaffStepUpRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Step-up options, or the step-up token once the assertion is verified */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffStepUpResult"];
                 };
             };
             readonly default: components["responses"]["Problem"];

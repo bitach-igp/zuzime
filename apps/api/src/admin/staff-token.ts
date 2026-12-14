@@ -7,6 +7,7 @@ import { createLocalJWKSet, decodeJwt, jwtVerify, type JWK } from 'jose';
 import { DomainError } from '@zuz/domain';
 import type { Clock } from '@zuz/ports';
 import type { HttpRequest, Principal } from '../http.ts';
+import { staffStepUpKey } from './staff-step-up.ts';
 
 export const STAFF_AUDIENCE = 'zuz-api:admin';
 export const STAFF_ISSUER = 'zuz-admin';
@@ -56,7 +57,7 @@ export class StaffTokenVerifier {
     }
     if (typeof payload.sub !== 'string' || !payload.sub) throw new DomainError('UNAUTHENTICATED', 'Staff token has no subject');
     const roles = Array.isArray(payload['roles']) ? (payload['roles'] as unknown[]).filter((r): r is string => typeof r === 'string') : [];
-    return { kind: 'staff', partyId: staffPartyId(payload.sub), subject: payload.sub, roles: ['admin', ...roles.filter((r) => r !== 'admin')], sessionId: typeof payload['sid'] === 'string' ? payload['sid'] : `staff:${payload.sub}`, deviceId: 'admin-console' };
+    return { kind: 'staff', partyId: staffPartyId(payload.sub), subject: payload.sub, roles: ['admin', ...roles.filter((r) => r !== 'admin')], sessionId: typeof payload['sid'] === 'string' && payload['sid'] ? staffStepUpKey(payload['sid']) : `staff:${payload.sub}`, deviceId: 'admin-console' };
   }
 }
 
