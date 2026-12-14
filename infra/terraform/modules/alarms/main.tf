@@ -45,6 +45,7 @@ locals {
     "directory-drift"       = { cycle_s = 600, money = false }
     "projection-backfill"   = { cycle_s = 600, money = false }
     "sso-marker-purge"      = { cycle_s = 900, money = false }
+    "founding-alert"        = { cycle_s = 60, money = false }
     "closure-mend"          = { cycle_s = 900, money = false }
     "directory-report"      = { cycle_s = 86400, money = false }
     "balance-proof"         = { cycle_s = 86400, money = true }

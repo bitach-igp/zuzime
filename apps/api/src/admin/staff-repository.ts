@@ -30,6 +30,33 @@ export interface StaffPasskeyRow extends PasskeyCredential {
   status: string;
 }
 
+/** A founding invite the worker has not yet alerted (T-1503): ids and the display name only, never the code hash or the address. */
+export interface UnannouncedFoundingInvite {
+  id: string;
+  displayName: string;
+  expiresAt: Date;
+}
+
+/**
+ * The oldest founding invites with `announced_at` null, at most `limit`, locked `for update of i skip locked`: two workers sweeping at once
+ * never hold the same row, and the lock lasts until the caller's transaction ends, so the mail and `markFoundingAnnounced` are one claim.
+ * Whatever the invite's state (live, consumed, revoked, expired), the issuance happened and is still alerted.
+ */
+export async function claimUnannouncedFoundingInvites(tx: SqlClient, limit = 50): Promise<UnannouncedFoundingInvite[]> {
+  const r = await tx.query<{ id: string; display_name: string; expires_at: Date | string }>(
+    `select i.id, a.display_name, i.expires_at from identity.staff_invite i join identity.staff_account a on a.id = i.staff_id
+      where i.kind = 'founding' and i.announced_at is null order by i.issued_at, i.id limit $1 for update of i skip locked`,
+    [limit],
+  );
+  return r.rows.map((x) => ({ id: x.id, displayName: x.display_name, expiresAt: new Date(x.expires_at) }));
+}
+
+/** Sets `announced_at` once; false when it was already set (another run got there first). */
+export async function markFoundingAnnounced(tx: SqlClient, inviteId: string, now: Date): Promise<boolean> {
+  const r = await tx.query(`update identity.staff_invite set announced_at = $2 where id = $1 and kind = 'founding' and announced_at is null returning id`, [inviteId, now]);
+  return r.rowCount > 0;
+}
+
 const EMAIL_SEALED = 'identity.staff_account.email_sealed';
 const EMAIL_INDEX = 'identity.staff_account.email_index';
 /** A caller's transaction as a Database, so an audit write joins it. */

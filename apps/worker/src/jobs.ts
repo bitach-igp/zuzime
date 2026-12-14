@@ -36,6 +36,7 @@ import { DepositReconcileJob } from './institutions/deposit-reconcile.ts';
 import { DirectoryDrift, DRIFT_CYCLE_MS } from './institutions/directory-drift.ts';
 import { KybRefresh, KybRescreen } from './institutions/kyb-sweeps.ts';
 import { SSO_PURGE_CYCLE_MS, SsoMarkerPurgeJob } from './institutions/sso-marker-purge.ts';
+import { FOUNDING_ALERT_CYCLE_MS, FoundingAlertJob } from './staff/founding-alert.ts';
 import { BalanceProof } from './ledger/balance-proof.ts';
 import { PROJECTION_BACKFILL_CYCLE_MS, ProjectionBackfillJob } from './ledger/projection-backfill.ts';
 import { PROJECTION_CARD_SWEEP_CYCLE_MS, ProjectionCardSweepJob, type ProjectionCardSweepRun } from './ledger/projection-card-sweep.ts';
@@ -134,6 +135,8 @@ export interface JobDeps {
   catalogue: CatalogueConfig;
   /** Where the sweep's gauges go (T-0053); stdout by default. */
   metrics?: Metrics;
+  /** STAFF_ALERT_EMAIL (T-1503). Left out, the worker reads the same variable (already validated at boot by `loadWorkerConfig`); unset or blank means no mail. */
+  staffAlertEmail?: string | undefined;
 }
 
 /** The gauges that need a look at the database (T-0053) are read once a minute. */
@@ -178,7 +181,7 @@ export async function reportReconBreaks(db: Database, metrics: Metrics, now: Dat
 /** US funding (T-0653): approved requests not yet sent are sent, and sent ones the bank has not finished are asked about. */
 const US_FUNDING_SWEEP_CYCLE_MS = 5 * 60_000;
 
-export function buildJobs({ app, db, registry, market, clock, runs, catalogue, metrics: injected }: JobDeps): Job[] {
+export function buildJobs({ app, db, registry, market, clock, runs, catalogue, metrics: injected, staffAlertEmail }: JobDeps): Job[] {
   const s = app.services;
   const metrics = guarded(injected ?? stdoutMetrics);
   const tokenEvents = new TokenEventsJob(s.inbound, cardIssuingProcessor({ provisioning: s.provisioning, settlement: s.settlement }), clock);
@@ -205,6 +208,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const inviteExpiry = new ExpireInvitesJob(s.recipientInvites, s.requestLinks, clock);
   const autoReload = new AutoReloadJob(s.autoReload, clock);
   const intents = new ExpireIntentsJob(s.intents, clock);
+  // Founding-code alert (T-1503): one mail to STAFF_ALERT_EMAIL per founding invite the bootstrap issued, then `announced_at`.
+  const foundingAlert = new FoundingAlertJob({ db, notify: registry.resolve<NotifyPort>('notify', market), alertTo: () => (staffAlertEmail ?? process.env.STAFF_ALERT_EMAIL)?.trim() || undefined, clock });
   const monitoring = new MonitoringJob(db, s.flags, clock);
   // One eSIM binding per market; the alert goes to the member's most recently seen device with a push token.
   const esim = new EsimUsagePoller(db, () => registry.resolve<EsimPort>('esim', market), registry.resolve<NotifyPort>('notify', market), async (partyId) => {
@@ -353,6 +358,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'monitoring', scope: 'club', everyMs: MONITORING_CYCLE_MS, run: () => monitoring.run() },
     { name: 'card-release-holds', scope: 'club', everyMs: CARD_HOLD_RELEASE_CYCLE_MS, run: () => cardHolds.run() },
     { name: 'directory-drift', scope: 'market', everyMs: DRIFT_CYCLE_MS, run: () => drift.run() },
+    { name: 'founding-alert', scope: 'club', everyMs: FOUNDING_ALERT_CYCLE_MS, run: () => foundingAlert.run() },
     { name: 'sso-marker-purge', scope: 'club', everyMs: SSO_PURGE_CYCLE_MS, run: () => ssoPurge.run() },
     { name: 'closure-mend', scope: 'club', everyMs: CLOSURE_MEND_CYCLE_MS, run: () => closureMend.run() },
     { name: 'per-diem-notices', scope: 'market', everyMs: PER_DIEM_NOTICES_CYCLE_MS, run: () => perDiemNotices.run() },
