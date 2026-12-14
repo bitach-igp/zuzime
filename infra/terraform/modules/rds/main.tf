@@ -1,4 +1,4 @@
-# Postgres 16 on RDS: Multi-AZ, gp3, encrypted with a CMK, 35-day PITR, enhanced monitoring,
+# Postgres 16 on RDS: Multi-AZ (var.multi_az, default true; staging passes false, T-1540), gp3, encrypted with a CMK, 35-day PITR, enhanced monitoring,
 # Performance Insights, forced TLS, optional read replica. The master password is generated and
 # rotated by RDS inside Secrets Manager (manage_master_user_password), so no password exists in
 # tfvars or state. Reachable only from the security groups listed in allowed_security_group_ids.

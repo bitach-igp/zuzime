@@ -116,6 +116,12 @@ variable "create_read_replica" {
   default = false
 }
 
+variable "db_multi_az" {
+  description = "RDS Multi-AZ standby for staging's database. Off in staging (owner decision 2026-12-14, T-1540: a cheaper staging; the standby is the instance's second-AZ copy and its cost). envs/prod never reads this: prod keeps the module default, Multi-AZ on."
+  type        = bool
+  default     = false
+}
+
 variable "single_nat_gateway" {
   type    = bool
   default = true
