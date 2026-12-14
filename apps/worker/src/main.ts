@@ -70,7 +70,7 @@ export async function main(env: Record<string, string | undefined>, opts: Worker
     // T-0043: prod may leave a port on its simulator only while every flag it gates is off (registry default and store).
     await assertProdSimulatorsSafe(config.APP_ENV, registry, config.MARKET, bootFlags);
     const app = createApp({
-      refuseFlagsOnSimulators: config.APP_ENV === 'prod', db, registry, market: config.MARKET, signingKey, issuer: config.TOKEN_ISSUER, identity: new PostgresIdentityRepository(db, pii), clock, ...(sso.orgIdp ? { orgIdp: sso.orgIdp } : {}), crowdedWebhookSecrets: crowdedWebhookSecrets(registry, config.MARKET),
+      refuseFlagsOnSimulators: config.APP_ENV === 'prod', appEnv: config.APP_ENV, db, registry, market: config.MARKET, signingKey, issuer: config.TOKEN_ISSUER, identity: new PostgresIdentityRepository(db, pii), clock, ...(sso.orgIdp ? { orgIdp: sso.orgIdp } : {}), crowdedWebhookSecrets: crowdedWebhookSecrets(registry, config.MARKET),
       // T-1426: the replay job finds a binding only where the API has one, so a delivery-events event that failed once (a subscription GET) is retried here. The ARNs only: the worker serves no HTTP.
       ...(config.SES_EVENTS_TOPIC_ARN ? { sesEvents: { topicArn: config.SES_EVENTS_TOPIC_ARN } } : {}),
       ...(config.EUM_EVENTS_TOPIC_ARN ? { eumSmsEvents: { topicArn: config.EUM_EVENTS_TOPIC_ARN } } : {}) });

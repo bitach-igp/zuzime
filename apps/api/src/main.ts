@@ -53,7 +53,7 @@ export async function main(env: Record<string, string | undefined>): Promise<Run
     // the app's sealer refuses every use anyway.
     if (config.DOCUMENT_KEK === undefined && (config.APP_ENV === 'preview' || config.APP_ENV === 'staging' || config.APP_ENV === 'prod')) assertDocumentKek(config, await bootFlags.isOn(QUALIFICATION_EVIDENCE_FLAG));
     const app = createApp({
-      refuseFlagsOnSimulators: config.APP_ENV === 'prod',
+      refuseFlagsOnSimulators: config.APP_ENV === 'prod', appEnv: config.APP_ENV,
       db,
       registry,
       market: config.MARKET,

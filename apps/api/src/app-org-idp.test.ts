@@ -35,7 +35,7 @@ describe('createApp orgIdp boot checks (T-1123)', () => {
     ];
     for (const [orgIdp, prod, re] of cases) {
       let msg = '';
-      try { createApp({ ...base, orgIdp, ...(prod ? { refuseFlagsOnSimulators: true } : {}) }); } catch (e) { msg = (e as Error).message; }
+      try { createApp({ ...base, orgIdp, ...(prod ? { refuseFlagsOnSimulators: true, appEnv: 'prod' } : {}) }); } catch (e) { msg = (e as Error).message; }
       expect(msg).toMatch(re);
       expect(msg).not.toMatch(/topsecret|console\.zuz|api\.zuz/);
     }
