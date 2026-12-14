@@ -37,8 +37,10 @@ import { DirectoryDrift, DRIFT_CYCLE_MS } from './institutions/directory-drift.t
 import { KybRefresh, KybRescreen } from './institutions/kyb-sweeps.ts';
 import { SSO_PURGE_CYCLE_MS, SsoMarkerPurgeJob } from './institutions/sso-marker-purge.ts';
 import { BalanceProof } from './ledger/balance-proof.ts';
+import { PROJECTION_BACKFILL_CYCLE_MS, ProjectionBackfillJob } from './ledger/projection-backfill.ts';
 import { PROJECTION_CARD_SWEEP_CYCLE_MS, ProjectionCardSweepJob, type ProjectionCardSweepRun } from './ledger/projection-card-sweep.ts';
 import { MonitoringJob } from './monitoring/job.ts';
+import { ProjectionRecon } from './recon/projection-recon.ts';
 import { ReconJob } from './recon/recon.ts';
 import { FundingStatementSource } from './recon/statement-source.ts';
 import { UsBankingRecon } from './recon/us-banking.ts';
@@ -68,7 +70,7 @@ export const ESIM_USAGE_CYCLE_MS = 60 * 60_000;
  *  reconciliation (T-0684) reads the funding vendor's statement for yesterday at 05:30, half an hour ahead of REQ-LED-004's 06:00 deadline. The KYB rescreen
  *  and refresh (T-0624) run before the working day, so a payout that morning meets the day's answer. The
  *  deposit reconciliation (T-0618) reads yesterday's bank statement once the bank has closed the day. */
-export const NIGHTLY = { 'balance-proof': '02:30', 'catalogue-sync': '03:00', 'kyb-rescreen': '05:00', 'kyb-refresh': '05:15', 'partner-recon': '05:30', 'deposit-reconcile': '06:30', 'us-banking-recon': '03:00', 'directory-report': '04:00', 'hosted-load-recon': '04:30', 'refund-recon': '04:45' } as const;
+export const NIGHTLY = { 'balance-proof': '02:30', 'catalogue-sync': '03:00', 'kyb-rescreen': '05:00', 'kyb-refresh': '05:15', 'partner-recon': '05:30', 'deposit-reconcile': '06:30', 'us-banking-recon': '03:00', 'directory-report': '04:00', 'hosted-load-recon': '04:30', 'refund-recon': '04:45', 'projection-recon': '03:30' } as const;
 
 /** What the nightly catalogue sync asks the vendors for: `config/catalogue.json`, so nothing is hard-coded. */
 export const catalogueConfigSchema = z
@@ -257,6 +259,27 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     },
     clock,
   });
+  // Projection backfill (T-1440): the `member-account` and `institution-banking` bindings are read when the run starts, and only with `ledger.projection` and `wallet.perDiem` on.
+  // A `market` job: each worker lists the accounts of its own market, under its own binding's provider.
+  const projectionBackfill = new ProjectionBackfillJob({
+    db,
+    flags: s.flags,
+    market,
+    port: () => (registry.bindingFor('member-account', market) ? registry.resolve<MemberAccountPort>('member-account', market) : undefined),
+    provider: () => registry.bindingFor('member-account', market)?.provider ?? '',
+    banking: () => (registry.bindingFor('institution-banking', market) ? registry.resolve<InstitutionBankingPort>('institution-banking', market) : undefined),
+    homeOf: (institutionId) => perDiemHome({ banking: s.usBanking, kyb: s.kybGate, provider: registry.bindingFor('member-account', market)?.provider ?? 'none' })(institutionId),
+    clock,
+  });
+  // Projection reconciliation (T-1443): nightly at 03:30 Israel time, before the 06:00 deadline; it re-lists the day, then compares. Same bindings as the backfill, read when the run starts.
+  const projectionRecon = new ProjectionRecon({
+    db,
+    flags: s.flags,
+    market,
+    port: () => (registry.bindingFor('member-account', market) ? registry.resolve<MemberAccountPort>('member-account', market) : undefined),
+    provider: () => registry.bindingFor('member-account', market)?.provider ?? '',
+    banking: () => (registry.bindingFor('institution-banking', market) ? registry.resolve<InstitutionBankingPort>('institution-banking', market) : undefined),
+  });
   // The only sink today is the outbound-events service (T-0803); it ignores messages that are not institution events and
   // sends the rest through the events port (the simulator in tests), so the drain is harmless where no endpoint exists.
   const outbox = new OutboxPublisher(db, s.outbound);
@@ -337,6 +360,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'per-diem-moves', scope: 'market', everyMs: PER_DIEM_MOVES_CYCLE_MS, run: () => perDiemMoves.run() },
     // Once per 6-hour bucket across the club (T-1465), not once per worker timer: the club lock only keeps two runs from going at once.
     cycle({ name: 'projection-card-sweep', scope: 'club', everyMs: PROJECTION_CARD_SWEEP_CYCLE_MS, run: () => projectionCardSweep.run(), recorded: cardSweepRecorded }, pgCycleLog(db), clock),
+    { name: 'projection-backfill', scope: 'market', everyMs: PROJECTION_BACKFILL_CYCLE_MS, run: () => projectionBackfill.run() },
     { name: 'esim-usage', scope: 'market', everyMs: ESIM_USAGE_CYCLE_MS, run: () => esim.poll(clock()) },
     daily({ name: 'balance-proof', scope: 'club', at: NIGHTLY['balance-proof'], run: (now) => proof.run(now) }, runs, clock),
     daily(
@@ -357,6 +381,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     daily({ name: 'partner-recon', scope: 'market', at: NIGHTLY['partner-recon'], run: partnerRecon }, marketRuns, clock),
     daily({ name: 'deposit-reconcile', scope: 'market', at: NIGHTLY['deposit-reconcile'], run: (now) => depositRecon.run(now) }, marketRuns, clock),
     daily({ name: 'directory-report', scope: 'market', at: NIGHTLY['directory-report'], run: () => drift.report() }, marketRuns, clock),
+    daily({ name: 'projection-recon', scope: 'market', at: NIGHTLY['projection-recon'], run: (now) => projectionRecon.run(now) }, marketRuns, clock),
     daily({ name: 'us-banking-recon', scope: 'market', at: NIGHTLY['us-banking-recon'], run: (now) => usRecon.run(now) }, marketRuns, clock),
     // Each submitted or 120-day Crowded refund read once and compared (T-1484); the instance is built once so its day guard holds across ticks.
     daily({ name: 'refund-recon', scope: 'market', at: NIGHTLY['refund-recon'], run: ((r: RefundRecon) => (now: Date) => r.run(now))(new RefundRecon({ db, transfers: s.transfers, port: () => registry.resolve<FundingPort>('funding', market), crowdedMarkets: () => crowdedFundingMarkets(registry), market, clock })) }, marketRuns, clock),

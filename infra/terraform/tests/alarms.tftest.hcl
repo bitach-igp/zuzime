@@ -175,7 +175,7 @@ run "staff_sso_link_alarms_page_on_any_occurrence" {
 }
 
 # T-1117: the WorkOS removal path. Counts are pinned: 2 refusal alarms (one per paging reason), 1 guard ticket, 1 standing-guard page,
-# 1 abandoned page and 1 lag ticket, i.e. 6 alarms on staff.deprovision_* and staff.drift_* (no job was added: job_stale stays 30).
+# 1 abandoned page and 1 lag ticket, i.e. 6 alarms on staff.deprovision_* and staff.drift_* (T-1117 added no job; the job_stale count is pinned in dead_worker_pages).
 # The mocked topics share one ARN, so page versus ticket is pinned textually by apps/api/src/alarms-contract.test.ts (local.pages_arn / local.tickets_arn).
 run "staff_removal_path_alarms" {
   command = apply
@@ -218,7 +218,7 @@ run "dead_worker_pages" {
   }
 
   assert {
-    condition     = length(aws_cloudwatch_metric_alarm.job_stale) == 39 && contains(keys(aws_cloudwatch_metric_alarm.workflow_failure), "refund-recon") && alltrue([for a in values(aws_cloudwatch_metric_alarm.job_stale) : a.treat_missing_data == "breaching" && a.metric_name == "job.age_s" && a.namespace == "Zuz"])
+    condition     = length(aws_cloudwatch_metric_alarm.job_stale) == 41 && contains(keys(aws_cloudwatch_metric_alarm.workflow_failure), "refund-recon") && contains(keys(aws_cloudwatch_metric_alarm.workflow_failure), "projection-recon") && !contains(keys(aws_cloudwatch_metric_alarm.workflow_failure), "projection-backfill") && alltrue([for a in values(aws_cloudwatch_metric_alarm.job_stale) : a.treat_missing_data == "breaching" && a.metric_name == "job.age_s" && a.namespace == "Zuz"])
     error_message = "job.age_s is emitted only when a run finishes, so every job's alarm must treat missing data as breaching"
   }
 

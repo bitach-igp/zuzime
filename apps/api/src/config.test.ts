@@ -5,7 +5,7 @@ import { ConfigError, Secret } from '@zuz/domain';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { SimulatorHost } from '@zuz/simulators';
-import { assertAuthNotSimulated, assertDocumentKek, assertNoLiveFlagOnSimulator, assertOrgSsoAgreement, authPasskeyConfig, buildOrgSso, loadApiConfig, loadWorkerConfig, parseFxProviders, PORT_FLAGS, simulatorFlagViolations, wireOrgSso } from './config.ts';
+import { assertAuthNotSimulated, assertDocumentKek, assertNoLiveFlagOnSimulator, assertOrgSsoAgreement, authPasskeyConfig, buildOrgSso, loadApiConfig, loadWorkerConfig, parseFxProviders, PORT_FLAGS, staffAuthPasskeyConfig, simulatorFlagViolations, wireOrgSso } from './config.ts';
 import { overridesFromConfig } from './registry.ts';
 
 const SIGNING_JWK = '{"kty":"EC","crv":"P-256","x":"x","y":"y","d":"super-secret-d"}';
@@ -1232,5 +1232,94 @@ describe('delivery-events topic ARNs (T-1426, E6)', () => {
       expect(`${e.message} ${e.invalid.join()}`).not.toContain('do-not-print');
     }
     expect(thrown(() => loadApiConfig({ ...env, ...eum, EUM_EVENTS_TOPIC_ARN: 'nope' })).invalid.join()).toMatch(/EUM_EVENTS_TOPIC_ARN/);
+  });
+});
+
+// T-1506 (TST-AUTH-009): the staff passkey binding, with the admin host as its relying party.
+describe('staff passkey binding (T-1506)', () => {
+  const STAGING = { ...env, APP_ENV: 'staging' };
+  const PROD = { ...env, APP_ENV: 'prod' };
+  const keyIssues = (e: ConfigError, key: string) => e.invalid.filter((m) => m.startsWith(`${key}:`)).join('\n');
+  const web = (host: string, origin = `https://${host}`) => ({ STAFF_AUTH_PASSKEY: 'webauthn', STAFF_AUTH_RP_ID: host, STAFF_AUTH_ORIGIN: origin });
+
+  it('(a) defaults to sim; under sim either staff key is a boot error naming it; a bad choice names the key', () => {
+    const c = loadApiConfig(env);
+    expect(c.STAFF_AUTH_PASSKEY).toBe('sim');
+    expect(loadWorkerConfig(env).STAFF_AUTH_PASSKEY).toBe('sim');
+    expect(staffAuthPasskeyConfig(c)).toBeUndefined();
+    expect(thrown(() => loadApiConfig({ ...env, STAFF_AUTH_PASSKEY: 'passkeys' })).invalid.join()).toMatch(/STAFF_AUTH_PASSKEY/);
+    for (const e of [env, STAGING, PROD]) {
+      expect(keyIssues(thrown(() => loadApiConfig({ ...e, STAFF_AUTH_RP_ID: 'admin.zuz.test' })), 'STAFF_AUTH_RP_ID')).toContain('STAFF_AUTH_PASSKEY is sim');
+      expect(keyIssues(thrown(() => loadApiConfig({ ...e, STAFF_AUTH_ORIGIN: 'https://admin.zuz.test' })), 'STAFF_AUTH_ORIGIN')).toContain('STAFF_AUTH_PASSKEY is sim');
+    }
+  });
+
+  it('(b) webauthn needs both keys; either missing is a ConfigError naming it', () => {
+    expect(() => loadApiConfig({ ...env, ...web('admin.zuz.test') })).not.toThrow();
+    expect(() => loadWorkerConfig({ ...env, ...web('admin.zuz.test') })).not.toThrow();
+    expect(thrown(() => loadApiConfig({ ...env, STAFF_AUTH_PASSKEY: 'webauthn' })).missing).toEqual(['STAFF_AUTH_RP_ID', 'STAFF_AUTH_ORIGIN']);
+    expect(thrown(() => loadApiConfig({ ...env, ...web('admin.zuz.test'), STAFF_AUTH_RP_ID: undefined })).missing).toEqual(['STAFF_AUTH_RP_ID']);
+    expect(thrown(() => loadWorkerConfig({ ...env, ...web('admin.zuz.test'), STAFF_AUTH_ORIGIN: undefined })).missing).toEqual(['STAFF_AUTH_ORIGIN']);
+  });
+
+  it('(c) staging takes exactly admin.staging.zuzime.com and prod exactly admin.zuzime.com; other environments refuse both', () => {
+    for (const [e, host] of [[STAGING, 'admin.staging.zuzime.com'], [PROD, 'admin.zuzime.com']] as const) {
+      const cfg = staffAuthPasskeyConfig(loadApiConfig({ ...e, ...web(host) }));
+      expect(cfg).toEqual({ provider: 'webauthn', rpId: host, origins: [`https://${host}`] });
+      expect(Object.isFrozen(cfg)).toBe(true);
+      expect(Object.isFrozen(cfg?.origins)).toBe(true);
+    }
+    for (const [e, host] of [[STAGING, 'admin.zuzime.com'], [STAGING, 'staging.zuzime.com'], [STAGING, 'zuzime.com'], [PROD, 'admin.staging.zuzime.com'], [PROD, 'zuzime.com'], [PROD, 'staging.zuzime.com']] as const) {
+      const err = thrown(() => loadApiConfig({ ...e, ...web(host) }));
+      expect(keyIssues(err, 'STAFF_AUTH_RP_ID')).toMatch(/must be exactly admin\.(staging\.)?zuzime\.com in (staging|prod)/);
+      expect(keyIssues(err, 'STAFF_AUTH_ORIGIN')).toBe('');
+    }
+    for (const appEnv of ['development', 'preview', 'test']) {
+      for (const host of ['admin.zuzime.com', 'admin.staging.zuzime.com']) {
+        expect(keyIssues(thrown(() => loadApiConfig({ ...env, APP_ENV: appEnv, ...web(host) })), 'STAFF_AUTH_RP_ID'), `${appEnv} ${host}`).toContain(`refused in ${appEnv}`);
+      }
+      expect(staffAuthPasskeyConfig(loadApiConfig({ ...env, APP_ENV: appEnv, ...web('admin.zuz.test') }))?.rpId).toBe('admin.zuz.test');
+    }
+  });
+
+  it('(d) the origin is exactly https://<rpId>: scheme, port, path, a list, an android origin and another host are refused by rule, never by value', () => {
+    const host = 'admin.zuz.test';
+    expect(staffAuthPasskeyConfig(loadApiConfig({ ...env, ...web(host) }))?.origins).toEqual([`https://${host}`]);
+    const bad: [string, string][] = [
+      [`http://${host}`, 'must be https, not http'],
+      [`https://${host}:8443`, 'must be exactly https://<STAFF_AUTH_RP_ID>'],
+      [`https://${host}/path`, 'must be exactly https://<STAFF_AUTH_RP_ID>'],
+      [`https://${host}/`, 'must be exactly https://<STAFF_AUTH_RP_ID>'],
+      [`https://${host},https://${host}`, 'must be one origin'],
+      [`https://${host},https://other.zuz.test`, 'must be one origin'],
+      [`android:apk-key-hash:${'A'.repeat(43)}`, 'must not be an android origin'],
+      ['https://other.zuz.test', 'must be exactly https://<STAFF_AUTH_RP_ID>'],
+      [`https://sub.${host}`, 'must be exactly https://<STAFF_AUTH_RP_ID>'],
+      [`https://Admin.zuz.test`, 'must be exactly https://<STAFF_AUTH_RP_ID>'],
+    ];
+    for (const [origin, rule] of bad) {
+      const err = thrown(() => loadApiConfig({ ...env, ...web(host, origin) }));
+      expect(keyIssues(err, 'STAFF_AUTH_ORIGIN'), origin).toContain(rule);
+      expect(`${err.message} ${err.invalid.join()}`).not.toContain('other.zuz.test');
+      expect(`${err.message} ${err.invalid.join()}`).not.toContain('8443');
+    }
+    // the same rule in staging and prod
+    for (const [e, h] of [[STAGING, 'admin.staging.zuzime.com'], [PROD, 'admin.zuzime.com']] as const) {
+      expect(keyIssues(thrown(() => loadApiConfig({ ...e, ...web(h, `https://${h}:443`) })), 'STAFF_AUTH_ORIGIN')).toContain('must be exactly https://<STAFF_AUTH_RP_ID>');
+    }
+  });
+
+  it('refuses an rpId that is not a lower-case host, without printing it', () => {
+    for (const bad of ['https://admin.zuz.test', 'admin.zuz.test:443', '*.zuz.test', 'Admin.zuz.test', 'admin.zuz.test.']) {
+      const err = thrown(() => loadApiConfig({ ...env, ...web(bad, 'https://admin.zuz.test') }));
+      expect(keyIssues(err, 'STAFF_AUTH_RP_ID'), bad).not.toBe('');
+      expect(`${err.message} ${err.invalid.join()}`).not.toContain(bad);
+    }
+  });
+
+  it('is independent of the member passkey binding', () => {
+    const both = loadApiConfig({ ...env, PROVIDER_AUTH_PASSKEY: 'webauthn', AUTH_RP_ID: 'zuzime.test', AUTH_ORIGINS: 'https://zuzime.test', ...web('admin.zuz.test') });
+    expect(authPasskeyConfig(both)?.rpId).toBe('zuzime.test');
+    expect(staffAuthPasskeyConfig(both)?.rpId).toBe('admin.zuz.test');
   });
 });

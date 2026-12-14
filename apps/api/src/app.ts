@@ -3,6 +3,7 @@
 // nothing here knows about sockets. Secrets arrive through the config loader (T-0004).
 import { validateOrgIdpConfig } from './institutions/org-idp-config.ts';
 import type { Database } from './db.ts';
+import type { StaffAuthPort } from './registry.ts';
 import type { AuthPort, BankPort, BillingPort, CardIssuingPort, EventsPort, FederatedIdPPort, FundingPort, FxPort, InstitutionBankingPort, PayoutPort, KycPort, KybPort, NotifyPort, OrgIdPPort, ProviderRegistry, Market, DocumentStorePort, MemberAccountPort } from '@zuz/ports';
 import { isMemberCardPort } from '@zuz/ports';
 import { ok, requireIdempotencyKey, requirePrincipal, requireRole, route, type Handler, type HttpRequest } from './http.ts';
@@ -181,6 +182,8 @@ export interface AppOptions {
   memberAccountOwners?: OwnerDetailsReader;
   /** Public JWKS of the admin console's staff-token key (ADR-013). Without it every /admin/* call is 401. */
   staffJwks?: readonly JWK[];
+  /** T-1506: the staff passkey port (the WebAuthn adapter, or the simulator). Nothing consumes it yet (T-1508 does). */
+  staffAuth?: StaffAuthPort;
   /** Feature flags; defaults to the two-person-approved store (FlagService). Tests inject StaticFlags. */
   flags?: FeatureFlags;
   /** The Crowded webhook secret and, during a rotation, the previous one (T-0649). None configured: every Crowded delivery is refused. */
