@@ -340,6 +340,8 @@ describe('a route for one kind given a request of another is refused with nothin
         const r = await approvals.request({ kind: other, subject: `t1502:route:${route.kind}:${other}`, scope: 'platform', requestedBy: admin1, ...(other === 'payout' ? { amount: money(800_000n, 'ILS') } : {}), payload: {} }, T);
         const res = route.member ? await callMember(route.url(r.id)) : await call(route.url(r.id), 'ops-2');
         expect(res.status, `${route.name} given a ${other}`).toBe(404);
+        // The institution route answers 404 for a failed setup too (own()); this message appears only after the admin and step-up checks passed.
+        if (route.member) expect(res.body, `${route.name} given a ${other}`).toMatchObject({ code: 'NOT_FOUND', detail: 'Grant not found' });
         expect(await decided(r.id), `${route.name} given a ${other}`).toBe(String(r.approvals));
         expect((await approvals.get(r.id))!.status).toBe(r.status);
       }
