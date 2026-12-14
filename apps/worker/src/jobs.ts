@@ -135,7 +135,7 @@ export interface JobDeps {
   catalogue: CatalogueConfig;
   /** Where the sweep's gauges go (T-0053); stdout by default. */
   metrics?: Metrics;
-  /** STAFF_ALERT_EMAIL (T-1503). Left out, the worker reads the same variable (already validated at boot by `loadWorkerConfig`); unset or blank means no mail. */
+  /** STAFF_ALERT_EMAIL (T-1503), from the worker's config. Left out or blank, the founding alert takes its unset path (marks announced, logs, mails nothing). */
   staffAlertEmail?: string | undefined;
 }
 
@@ -209,7 +209,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const autoReload = new AutoReloadJob(s.autoReload, clock);
   const intents = new ExpireIntentsJob(s.intents, clock);
   // Founding-code alert (T-1503): one mail to STAFF_ALERT_EMAIL per founding invite the bootstrap issued, then `announced_at`.
-  const foundingAlert = new FoundingAlertJob({ db, notify: registry.resolve<NotifyPort>('notify', market), alertTo: () => (staffAlertEmail ?? process.env.STAFF_ALERT_EMAIL)?.trim() || undefined, clock });
+  const foundingAlert = new FoundingAlertJob({ db, notify: registry.resolve<NotifyPort>('notify', market), alertTo: () => staffAlertEmail?.trim() || undefined, clock });
   const monitoring = new MonitoringJob(db, s.flags, clock);
   // One eSIM binding per market; the alert goes to the member's most recently seen device with a push token.
   const esim = new EsimUsagePoller(db, () => registry.resolve<EsimPort>('esim', market), registry.resolve<NotifyPort>('notify', market), async (partyId) => {

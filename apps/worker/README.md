@@ -53,6 +53,7 @@ their own flag checks.
 | `card-release-holds` | `cards/release-holds` | 1 h |
 | `esim-usage` | `esim/usage` | 1 h |
 | `sso-marker-purge` | `institutions/sso-marker-purge` (expired SSO markers, 70 min after writing, T-1125) | 15 min |
+| `founding-alert` | `staff/founding-alert` (mails `STAFF_ALERT_EMAIL` once per founding invite, then sets `announced_at`; unset means mark and log only; T-1503) | 1 min |
 | `closure-mend` | `wallet/closure-mend-job` (the closure steps with no marker: the audit row, the Apple revoke, the erasure; backfills pre-T-1346 closures first; T-1350) | 15 min |
 | `directory-drift` | `institutions/directory-drift`, dark behind `auth.orgSso` (T-0791) | 10 min |
 
