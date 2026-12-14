@@ -538,6 +538,7 @@ module "migrate" {
   vpc_id                = module.network.vpc_id
   subnet_ids            = module.network.private_subnet_ids
   vpc_cidr              = module.network.vpc_cidr
+  s3_prefix_list_id     = module.network.s3_prefix_list_id # T-1545
   image                 = "${var.ecr_registry}/zuz/migrate@${var.image_digests["migrate"]}"
   rds_security_group_id = module.rds.security_group_id
   rds_address           = module.rds.address

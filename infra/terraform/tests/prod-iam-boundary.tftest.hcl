@@ -1655,6 +1655,7 @@ run "grants_of_module_migrate_task" {
     vpc_id                = "vpc-00000000000000000"
     subnet_ids            = ["subnet-0000000000000000a", "subnet-0000000000000000b"]
     vpc_cidr              = "10.10.0.0/16"
+    s3_prefix_list_id     = "pl-6da54004"
     image                 = "222222222222.dkr.ecr.eu-west-1.amazonaws.com/zuz/migrate:test"
     rds_security_group_id = "sg-0000000000000000a"
     rds_address           = "db.test.internal"

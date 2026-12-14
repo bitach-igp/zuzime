@@ -37,6 +37,18 @@ resource "aws_vpc_security_group_egress_rule" "https" {
   ip_protocol       = "tcp"
 }
 
+# T-1545: ECR serves image layers from S3. The private subnets route S3 to the gateway endpoint, but the addresses stay public, so the
+# group must allow them: the first `aws ecs run-task` failed `CannotPullContainerError ... dial tcp 3.5.75.38:443: i/o timeout`. A rule to
+# the endpoint's prefix list, narrower than 0.0.0.0/0 (the services' rule); a new resource, no existing rule changes.
+resource "aws_vpc_security_group_egress_rule" "s3" {
+  security_group_id = aws_security_group.this.id
+  description       = "HTTPS to S3 through the gateway endpoint (image layers)"
+  prefix_list_id    = var.s3_prefix_list_id
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
+}
+
 resource "aws_vpc_security_group_ingress_rule" "db_from_task" {
   security_group_id            = var.rds_security_group_id
   description                  = "Postgres from the database preparation task"

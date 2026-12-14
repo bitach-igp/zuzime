@@ -26,6 +26,13 @@ output "vpc_endpoints_security_group_id" {
   value = aws_security_group.endpoints.id
 }
 
+# T-1545: the S3 gateway endpoint's own prefix list. S3 addresses are public, so a security group that must let a task pull ECR image
+# layers (served from S3) names this list; the gateway endpoint's route carries the traffic.
+output "s3_prefix_list_id" {
+  description = "Prefix list of the S3 gateway endpoint, for tcp 443 egress rules of tasks that pull images from ECR."
+  value       = aws_vpc_endpoint.s3.prefix_list_id
+}
+
 output "client_vpn_endpoint_id" {
   value = var.client_vpn == null ? null : aws_ec2_client_vpn_endpoint.this[0].id
 }
