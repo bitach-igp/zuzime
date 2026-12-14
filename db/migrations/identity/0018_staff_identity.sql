@@ -28,6 +28,7 @@ create table identity.staff_role (
   revoked_by  uuid
 );
 create unique index staff_role_live on identity.staff_role (staff_id, role) where revoked_at is null;
+create index on identity.staff_role (staff_id);
 
 create table identity.staff_passkey (
   credential_id  text primary key,

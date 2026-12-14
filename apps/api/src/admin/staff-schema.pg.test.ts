@@ -30,6 +30,10 @@ run('T-1505 staff identity grants on Postgres 16', () => {
   it.each(TABLES)('club_jit cannot select from identity.%s', async (t) => {
     await expect(jit.query(`select 1 from identity.${t} limit 1`)).rejects.toSatisfy((e) => code(e) === '42501');
   });
+  it.each(TABLES)('club_jit holds no select privilege on identity.%s (not only the schema denial)', async (t) => {
+    const r = await admin.query<{ ok: boolean }>(`select has_table_privilege('club_jit', $1, 'select') as ok`, [`identity.${t}`]);
+    expect(r.rows[0]!.ok).toBe(false);
+  });
   it('club_app can insert, update and select a staff account', async () => {
     const id = uuidv7();
     const idx = Buffer.from(`pg-${id}`);
