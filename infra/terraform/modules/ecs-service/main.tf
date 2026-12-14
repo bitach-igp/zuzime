@@ -113,8 +113,10 @@ resource "aws_vpc_security_group_egress_rule" "https" {
   ip_protocol       = "tcp"
 }
 
+# T-1543: the rule exists when var.database_access says so, a bool known at plan time. The id it points at is made in the same apply on a
+# first run, so `count` must never read it.
 resource "aws_vpc_security_group_egress_rule" "postgres" {
-  count = var.database_security_group_id == null ? 0 : 1
+  count = var.database_access ? 1 : 0
 
   security_group_id            = aws_security_group.this.id
   description                  = "Postgres"

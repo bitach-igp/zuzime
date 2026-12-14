@@ -115,3 +115,65 @@ run "grants_are_listed" {
     error_message = "the execution role's two grants and the task role's one are listed"
   }
 }
+
+# T-1543: the Postgres egress rule's existence is decided by the bool database_access, which is known at plan time, never by the
+# security group id (a first apply makes that group in the same run, so it is unknown while `count` is evaluated). The whole-root proof,
+# with the id really unknown, is first-apply-known-counts.tftest.hcl; these runs pin the module's own contract.
+run "no_database_access_by_default" {
+  command = plan
+
+  module {
+    source = "./modules/ecs-service"
+  }
+
+  assert {
+    condition     = length(aws_vpc_security_group_egress_rule.postgres) == 0
+    error_message = "a service with no database_access has no Postgres egress rule"
+  }
+}
+
+run "database_access_adds_the_postgres_rule" {
+  command = plan
+
+  module {
+    source = "./modules/ecs-service"
+  }
+
+  variables {
+    database_access            = true
+    database_security_group_id = "sg-0000000000000000d"
+  }
+
+  assert {
+    condition     = length(aws_vpc_security_group_egress_rule.postgres) == 1 && aws_vpc_security_group_egress_rule.postgres[0].from_port == 5432 && aws_vpc_security_group_egress_rule.postgres[0].referenced_security_group_id == "sg-0000000000000000d"
+    error_message = "database_access = true with the database's security group opens egress on 5432 to it, as a single rule at index [0]"
+  }
+}
+
+run "database_access_without_a_group_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/ecs-service"
+  }
+
+  variables {
+    database_access = true
+  }
+
+  expect_failures = [var.database_security_group_id]
+}
+
+run "a_group_without_database_access_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/ecs-service"
+  }
+
+  variables {
+    database_security_group_id = "sg-0000000000000000d"
+  }
+
+  expect_failures = [var.database_security_group_id]
+}
