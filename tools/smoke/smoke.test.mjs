@@ -216,11 +216,12 @@ test('the TLS check wants TLS 1.3, TLS 1.2 with a strong cipher only, and nothin
     await assert.rejects(() => run(async (o) => (o.maxVersion === 'TLSv1.2' && !/GCM/.test(o.ciphers ?? '') ? Promise.reject(e) : goodTls(o))), /could not tell whether TLS 1.2 with a weak cipher is refused/);
   }
 
-  // TLS 1.1 and lower: refused with a protocol-version alert only.
+  // TLS 1.1 and lower: refused with either server alert, protocol_version (70) or handshake_failure (40; AWS ALBs are believed to send it).
   await assert.rejects(() => run(async (o) => (o.maxVersion === 'TLSv1.1' ? { protocol: 'TLSv1.1' } : goodTls(o))), /completed a handshake at TLSv1.1 when offered TLS 1.1 at most/);
   assert.match(await run(async (o) => (o.maxVersion === 'TLSv1.1' ? Promise.reject(new Error('unsupported protocol')) : goodTls(o))), /TLS 1.1 and lower refused/);
   assert.match(await run(async (o) => (o.maxVersion === 'TLSv1.1' ? Promise.reject(versionAlert()) : goodTls(o))), /refused/);
-  for (const e of [Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }), new Error('connect ECONNREFUSED'), new Error('certificate has expired'), handshakeFailure(), refusal('ERR_SSL_NO_PROTOCOLS_AVAILABLE', 'no protocols available')]) {
+  assert.match(await run(async (o) => (o.maxVersion === 'TLSv1.1' ? Promise.reject(handshakeFailure()) : goodTls(o))), /TLS 1.1 and lower refused/);
+  for (const e of [Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }), new Error('connect ECONNREFUSED'), new Error('certificate has expired'), new Error('timed out'), refusal('ERR_SSL_NO_PROTOCOLS_AVAILABLE', 'no protocols available')]) {
     await assert.rejects(() => run(async (o) => (o.maxVersion === 'TLSv1.1' ? Promise.reject(e) : goodTls(o))), /could not tell whether TLS 1.1 and lower are refused/);
   }
   // The old-protocol probe must be able to offer TLS 1.0 and 1.1 at all (node's floor is 1.2).

@@ -156,8 +156,8 @@ export function buildChecks() {
         try {
           old = await tlsProbe({ ...target, minVersion: 'TLSv1', maxVersion: 'TLSv1.1', ciphers: TLS_LEGACY_OFFER });
         } catch (e) {
-          // Only a protocol-version refusal is the answer wanted; a DNS, connect or certificate error says nothing about TLS 1.1.
-          if (!isVersionRefusal(e)) fail(`could not tell whether TLS 1.1 and lower are refused: ${why(e)}`);
+          // Either server alert is a refusal: protocol_version (70) or handshake_failure (40, which AWS ALBs are believed to send to an unsupported-version hello; confirmed at the first staging deploy). A DNS, connect, timeout, certificate or local client error says nothing about TLS 1.1.
+          if (!isVersionRefusal(e) && !isHandshakeRefusal(e)) fail(`could not tell whether TLS 1.1 and lower are refused: ${why(e)}`);
           old = undefined;
         }
         if (old) fail(`the API host completed a handshake at ${old.protocol} when offered TLS 1.1 at most`);
