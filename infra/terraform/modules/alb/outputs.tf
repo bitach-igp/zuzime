@@ -46,7 +46,7 @@ output "listener_certificate_arns" {
   value = concat([aws_lb_listener.https.certificate_arn], aws_lb_listener.webhooks[*].certificate_arn)
 }
 
-# T-1541: the TLS policies the HTTPS listeners negotiate, so a root test can check they are TLS 1.3 only.
+# T-1541: the TLS policies the HTTPS listeners negotiate, so a root test can check they are the TLS 1.3 + 1.2 restricted policy.
 output "listener_ssl_policies" {
   value = concat([aws_lb_listener.https.ssl_policy], aws_lb_listener.webhooks[*].ssl_policy)
 }

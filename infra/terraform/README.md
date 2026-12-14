@@ -20,7 +20,7 @@ modules/
                       flow logs, optional Client VPN (Identity Center SAML)
   rds/                Postgres 16, Multi-AZ, gp3, CMK, 35-day PITR, PI, forced TLS, managed master secret, read replica
   ecs-service/        Fargate service + task def + roles + CMK log group + SG + CPU autoscaling + ALB rule
-  alb/                HTTPS-only ALB (TLS 1.3-only policy, ELBSecurityPolicy-TLS13-1-3-2021-06, T-1541), access logs, regional WAF, webhook listener with IP allow-list
+  alb/                HTTPS-only ALB (TLS 1.3 and 1.2, ECDHE + AES-GCM only: ELBSecurityPolicy-TLS13-1-2-Res-2021-06, T-1541), access logs, regional WAF, webhook listener with IP allow-list
   cloudfront-waf/     Private KMS S3 origin + OAC + CloudFront (TLS 1.2_2021, logging) + CLOUDFRONT WAF + security headers
                       (WAF and CloudFront on the `aws.edge` provider, us-east-1; the bucket on the stack's region, T-1307)
   kms/                CMK with rotation, alias and service/cross-account policy

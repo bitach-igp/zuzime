@@ -31,9 +31,16 @@ const recordingFetch = (url, init) => {
   return fetch(url, init);
 };
 const lookupOk = async () => ({ address: '127.0.0.1' });
-const goodTls = async ({ maxVersion }) => {
-  if (maxVersion === 'TLSv1.2') throw new Error('alert protocol version');
-  return { protocol: 'TLSv1.3' };
+/** A host that negotiates TLS 1.3, TLS 1.2 with ECDHE + AES-GCM only, and refuses TLS 1.1 and lower (T-1541). */
+const goodTls = async ({ maxVersion, ciphers }) => {
+  if (maxVersion === 'TLSv1.1') throw Object.assign(new Error('tlsv1 alert protocol version'), { code: 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION' });
+  if (maxVersion === 'TLSv1.2') {
+    const offered = (ciphers ?? '').split(':');
+    const gcm = offered.find((c) => /^ECDHE-(RSA|ECDSA)-AES(128|256)-GCM-SHA(256|384)$/.test(c));
+    if (!gcm) throw Object.assign(new Error('ssl/tls alert handshake failure'), { code: 'ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE' });
+    return { protocol: 'TLSv1.2', cipher: gcm };
+  }
+  return { protocol: 'TLSv1.3', cipher: 'TLS_AES_256_GCM_SHA384' };
 };
 /** A static server for the hosts the API does not play: web, console, admin. */
 const staticServer = (handler) => http.createServer((req, res) => handler(req, res));
@@ -181,16 +188,43 @@ test('the OpenAPI check compares the served operation count with the committed c
   assert.equal(countOperations('paths:\n  /a:\n    get:\n    post:\n  /b:\n    delete:\ncomponents:\n    get:\n'), 3);
 });
 
-test('the TLS check wants TLS 1.2 refused and TLS 1.3 accepted', async () => {
-  const run = (probe) => buildChecks().find((x) => x.name === 'api-tls13-only').run({ urls: { api: parseTarget('https://api.example', 'api') }, tlsProbe: probe });
-  assert.match(await run(goodTls), /TLS 1.2 refused/);
-  await assert.rejects(() => run(async () => ({ protocol: 'TLSv1.2' })), /completed a handshake at TLSv1.2/);
-  await assert.rejects(() => run(async ({ maxVersion }) => { if (maxVersion) throw new Error('tlsv1 alert protocol version'); throw new Error('no cert'); }), /did not complete a TLS 1.3 handshake: no cert/);
-  await assert.rejects(() => run(async ({ maxVersion }) => { if (maxVersion) throw new Error('tlsv1 alert protocol version'); return { protocol: 'TLSv1.2' }; }), /negotiated/);
-  assert.match(await run(async ({ maxVersion }) => { if (maxVersion) throw Object.assign(new Error('x'), { code: 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION' }); return { protocol: 'TLSv1.3' }; }), /refused/);
-  for (const e of [Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }), new Error('connect ECONNREFUSED'), new Error('certificate has expired')]) {
-    await assert.rejects(() => run(async ({ maxVersion }) => { if (maxVersion) throw e; return { protocol: 'TLSv1.3' }; }), /could not tell whether TLS 1.2 is refused/);
+test('the TLS check wants TLS 1.3, TLS 1.2 with a strong cipher only, and nothing older', async () => {
+  const run = (probe) => buildChecks().find((x) => x.name === 'api-tls-modern').run({ urls: { api: parseTarget('https://api.example', 'api') }, tlsProbe: probe });
+  const refusal = (code, message) => Object.assign(new Error(message), { code });
+  const handshakeFailure = () => refusal('ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE', 'ssl/tls alert handshake failure');
+  const versionAlert = () => refusal('ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION', 'tlsv1 alert protocol version');
+  assert.match(await run(goodTls), /TLS 1.3 negotiated.*TLS 1.2 only with ECDHE AES-GCM.*TLS 1.1 and lower refused/);
+  assert.equal(buildChecks().some((x) => x.name === 'api-tls13-only'), false);
+
+  // TLS 1.3 is mandatory.
+  await assert.rejects(() => run(async (o) => (o.minVersion === 'TLSv1.3' ? Promise.reject(new Error('no cert')) : goodTls(o))), /did not complete a TLS 1.3 handshake: no cert/);
+  await assert.rejects(() => run(async (o) => (o.minVersion === 'TLSv1.3' ? { protocol: 'TLSv1.2' } : goodTls(o))), /TLS 1.3 was asked for and TLSv1.2 was negotiated/);
+
+  // TLS 1.2 with a strong cipher must work (Android 7 to 9 have no TLS 1.3) and only with an allowed one.
+  await assert.rejects(() => run(async (o) => (o.maxVersion === 'TLSv1.2' && /GCM/.test(o.ciphers ?? '') ? Promise.reject(handshakeFailure()) : goodTls(o))), /TLS 1.2 with ECDHE AES-GCM was refused/);
+  await assert.rejects(() => run(async (o) => (o.maxVersion === 'TLSv1.2' && /GCM/.test(o.ciphers ?? '') ? Promise.reject(new Error('certificate has expired')) : goodTls(o))), /TLS 1.2 with ECDHE AES-GCM did not complete: certificate has expired/);
+  await assert.rejects(() => run(async (o) => (o.maxVersion === 'TLSv1.2' && /GCM/.test(o.ciphers ?? '') ? { protocol: 'TLSv1.2', cipher: 'ECDHE-RSA-AES128-SHA256' } : goodTls(o))), /negotiated ECDHE-RSA-AES128-SHA256.*not an allowed/);
+
+  // A weak-only TLS 1.2 offer (CBC, no forward secrecy) must be refused, with the handshake-failure alert and nothing vaguer.
+  const seen = [];
+  await run(async (o) => { seen.push(o); return goodTls(o); });
+  const weak = seen.find((o) => o.maxVersion === 'TLSv1.2' && !/GCM/.test(o.ciphers ?? ''));
+  assert.ok(weak, 'a TLS 1.2 probe offers only non-GCM ciphers');
+  assert.ok(weak.ciphers.split(':').every((c) => !/GCM|CHACHA/.test(c)) && weak.ciphers.split(':').some((c) => /^AES(128|256)-SHA/.test(c)) && weak.ciphers.split(':').some((c) => /^ECDHE-.*-SHA/.test(c)), 'the weak offer holds RSA key exchange and CBC suites');
+  await assert.rejects(() => run(async (o) => (o.maxVersion === 'TLSv1.2' && !/GCM/.test(o.ciphers ?? '') ? { protocol: 'TLSv1.2', cipher: 'AES128-SHA' } : goodTls(o))), /completed a TLS 1.2 handshake with AES128-SHA when offered only CBC and non-forward-secret ciphers/);
+  for (const e of [Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }), new Error('connect ECONNREFUSED'), new Error('certificate has expired'), new Error('timed out'), refusal('ERR_SSL_NO_CIPHERS_AVAILABLE', 'no ciphers available')]) {
+    await assert.rejects(() => run(async (o) => (o.maxVersion === 'TLSv1.2' && !/GCM/.test(o.ciphers ?? '') ? Promise.reject(e) : goodTls(o))), /could not tell whether TLS 1.2 with a weak cipher is refused/);
   }
+
+  // TLS 1.1 and lower: refused with a protocol-version alert only.
+  await assert.rejects(() => run(async (o) => (o.maxVersion === 'TLSv1.1' ? { protocol: 'TLSv1.1' } : goodTls(o))), /completed a handshake at TLSv1.1 when offered TLS 1.1 at most/);
+  assert.match(await run(async (o) => (o.maxVersion === 'TLSv1.1' ? Promise.reject(new Error('unsupported protocol')) : goodTls(o))), /TLS 1.1 and lower refused/);
+  assert.match(await run(async (o) => (o.maxVersion === 'TLSv1.1' ? Promise.reject(versionAlert()) : goodTls(o))), /refused/);
+  for (const e of [Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }), new Error('connect ECONNREFUSED'), new Error('certificate has expired'), handshakeFailure(), refusal('ERR_SSL_NO_PROTOCOLS_AVAILABLE', 'no protocols available')]) {
+    await assert.rejects(() => run(async (o) => (o.maxVersion === 'TLSv1.1' ? Promise.reject(e) : goodTls(o))), /could not tell whether TLS 1.1 and lower are refused/);
+  }
+  // The old-protocol probe must be able to offer TLS 1.0 and 1.1 at all (node's floor is 1.2).
+  assert.ok(seen.some((o) => o.maxVersion === 'TLSv1.1' && o.minVersion === 'TLSv1'));
 });
 
 test('the admin check passes only on a 403 or a connection-level refusal, and fails on anything else', async () => {

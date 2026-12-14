@@ -240,10 +240,11 @@ run "sso_start_rate_below_waf_minimum" {
   expect_failures = [var.sso_rate_limits]
 }
 
-# T-1541: every listener negotiates TLS 1.3 and nothing older. The deploy smoke check api-tls13-only (tools/smoke/checks.mjs) refuses
-# a host that completes a handshake at TLS 1.2, so the listener policy must be one of AWS's TLS 1.3-only policies (TLS 1.2 column "No" in
-# "Security policies for your Application Load Balancer": ELBSecurityPolicy-TLS13-1-3-2021-06 is the plain one, without FIPS or post-quantum).
-run "the_public_listeners_accept_tls_13_only" {
+# T-1541: every listener negotiates TLS 1.3 and TLS 1.2, and TLS 1.2 only with ECDHE and AES-GCM (no CBC, no RSA key exchange). Android 7 to 9 have
+# no TLS 1.3, so the floor is 1.2 (owner decision 2026-12-14). ELBSecurityPolicy-TLS13-1-2-Res-2021-06 is the AWS policy with exactly that cipher set
+# ("Security policies for your Application Load Balancer"); the plain TLS13-1-2-2021-06 still offers four CBC suites. The deploy smoke check api-tls-modern
+# (tools/smoke/checks.mjs) probes the same three things.
+run "the_public_listeners_accept_tls_13_and_12_with_strong_ciphers_only" {
   command = plan
 
   module {
@@ -257,18 +258,18 @@ run "the_public_listeners_accept_tls_13_only" {
   }
 
   assert {
-    condition     = aws_lb_listener.https.ssl_policy == "ELBSecurityPolicy-TLS13-1-3-2021-06"
-    error_message = "T-1541: the 443 listener uses the TLS 1.3-only policy, not TLS13-1-2 (which also accepts TLS 1.2)"
+    condition     = aws_lb_listener.https.ssl_policy == "ELBSecurityPolicy-TLS13-1-2-Res-2021-06"
+    error_message = "T-1541: the 443 listener uses the TLS 1.3 + 1.2 restricted policy (ECDHE with AES-GCM at 1.2), not TLS13-1-2-2021-06 (which has CBC suites), the Ext policies (RSA key exchange) or TLS13-1-3 (no TLS 1.2: Android 7 to 9 could not connect)"
   }
 
   assert {
-    condition     = length(aws_lb_listener.webhooks) == 1 && aws_lb_listener.webhooks[0].ssl_policy == "ELBSecurityPolicy-TLS13-1-3-2021-06"
-    error_message = "T-1541: the webhook listener uses the same TLS 1.3-only policy"
+    condition     = length(aws_lb_listener.webhooks) == 1 && aws_lb_listener.webhooks[0].ssl_policy == "ELBSecurityPolicy-TLS13-1-2-Res-2021-06"
+    error_message = "T-1541: the webhook listener uses the same policy"
   }
 
   assert {
-    condition     = alltrue([for p in output.listener_ssl_policies : can(regex("^ELBSecurityPolicy-TLS13-1-3-", p))]) && length(output.listener_ssl_policies) == 2
-    error_message = "T-1541: the module reports both listeners' policies and each is a TLS13-1-3 one"
+    condition     = length(output.listener_ssl_policies) == 2 && alltrue([for p in output.listener_ssl_policies : p == "ELBSecurityPolicy-TLS13-1-2-Res-2021-06"])
+    error_message = "T-1541: the module reports both listeners' policies and each is the restricted TLS 1.3 + 1.2 one"
   }
 }
 
@@ -284,7 +285,7 @@ run "an_internal_load_balancer_takes_the_same_policy" {
   }
 
   assert {
-    condition     = aws_lb_listener.https.ssl_policy == "ELBSecurityPolicy-TLS13-1-3-2021-06" && length(aws_lb_listener.webhooks) == 0
-    error_message = "T-1541: the module has one policy for every ALB (the README says TLS 1.3 policy); the internal and admin ALBs take it too"
+    condition     = aws_lb_listener.https.ssl_policy == "ELBSecurityPolicy-TLS13-1-2-Res-2021-06" && length(aws_lb_listener.webhooks) == 0
+    error_message = "T-1541: the module has one policy for every ALB (the README names the one policy); the internal and admin ALBs take it too"
   }
 }
