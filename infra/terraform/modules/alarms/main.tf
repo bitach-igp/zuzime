@@ -43,6 +43,7 @@ locals {
     "esim-usage"            = { cycle_s = 3600, money = false }
     "projection-card-sweep" = { cycle_s = 21600, money = false }
     "directory-drift"       = { cycle_s = 600, money = false }
+    "projection-backfill"   = { cycle_s = 600, money = false }
     "sso-marker-purge"      = { cycle_s = 900, money = false }
     "closure-mend"          = { cycle_s = 900, money = false }
     "directory-report"      = { cycle_s = 86400, money = false }
@@ -55,6 +56,7 @@ locals {
     "partner-recon"         = { cycle_s = 86400, money = true }
     "hosted-load-recon"     = { cycle_s = 86400, money = true }
     "refund-recon"          = { cycle_s = 86400, money = true }
+    "projection-recon"      = { cycle_s = 86400, money = true }
   }
   money_jobs = { for k, j in local.jobs : k => j if j.money }
   other_jobs = { for k, j in local.jobs : k => j if !j.money }
