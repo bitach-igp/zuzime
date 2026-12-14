@@ -60,6 +60,7 @@ import {
   type OrgIdPPort,
   type Market,
   type ProviderRegistry,
+  AuthSimulator,
   CompositeAuthPort,
   FxRouter,
   isFundingAccountPort,
@@ -692,7 +693,7 @@ export function createRegistry(
   const staffPasskey = overrides.staffAuthPasskey;
   const staffAuthPort: StaffAuthPort = staffPasskey
     ? new WebAuthnPasskeyAdapter({ rpId: staffPasskey.rpId, rpName: STAFF_AUTH_RP_NAME, origins: staffPasskey.origins, clock })
-    : simulators.simulators.auth;
+    : new AuthSimulator(clock); // its own instance: the member simulator's challenges and OTPs are never the staff port's
   if (staffPasskey) providers['staff-auth-passkey'] = 'webauthn';
   // T-1195: the second FX provider. With the flag off (or no list) the single simulator binding above stands, untouched.
   const fxChoice = overrides.fxProviders;

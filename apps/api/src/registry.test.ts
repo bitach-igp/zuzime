@@ -3,7 +3,7 @@
 import { AiraloEsimAdapter, WebAuthnPasskeyAdapter, FakeStripe, StripeBillingAdapter, StripeFundingAdapter, FederatedIdPRouter, AppleFederatedIdPAdapter, CoverGeniusInsuranceAdapter, GoogleFederatedIdPAdapter, WorkOsOrgIdPAdapter, computeCrowdedSignature, CrowdedClient, CrowdedInstitutionBankingAdapter, CrowdedMemberAccounts, CrowdedMemberCards, CrowdedHostedFunding, CrowdedMemberSubAccounts, CrowdedPerDiemAccounts, CrowdedMirror, EumSmsNotifyAdapter, SesNotifyAdapter, type EumSmsClientLike, type SesClientLike, FakeCrowded, InMemoryKeyLedger, SANDBOX_BASE_URL, type KeyLedger } from '@zuz/adapters';
 import { generateKeyPairSync } from 'node:crypto';
 import { createMetrics, money, Secret } from '@zuz/domain';
-import { AuthSimulator, CompositeAuthPort, FxError, FxRouter, fixedClock, isFundingCreditPort, MemberAccountSimulator, MemberCardSimulator, NotifyError, ProviderRegistry, type AdvanceableClock, type AuthPort, type BillingPort, type EsimPort, type FederatedIdPPort, type FundingPort, type InstitutionBankingPort, type MemberAccountPort, type InsurancePort, type NotifyPort, type OrgIdPPort } from '@zuz/ports';
+import { AuthSimulator, CompositeAuthPort, SimPasskeyDevice, FxError, FxRouter, fixedClock, isFundingCreditPort, MemberAccountSimulator, MemberCardSimulator, NotifyError, ProviderRegistry, type AdvanceableClock, type AuthPort, type BillingPort, type EsimPort, type FederatedIdPPort, type FundingPort, type InstitutionBankingPort, type MemberAccountPort, type InsurancePort, type NotifyPort, type OrgIdPPort } from '@zuz/ports';
 import { PORTS } from '@zuz/ports';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { handle } from '@zuz/simulators';
@@ -1524,12 +1524,31 @@ describe('the staff passkey binding (T-1506)', () => {
 
   it('(e) under sim staffAuthPort is the simulator and the member binding is unchanged', () => {
     const { registry, simulators, staffAuthPort, providers } = createRegistry('sim');
-    expect(staffAuthPort).toBe(simulators.simulators.auth);
-    for (const market of MARKETS) expect(registry.resolve('auth', market)).toBe(simulators.simulators.auth);
+    expect(staffAuthPort).toBeInstanceOf(AuthSimulator);
+    for (const market of MARKETS) {
+      expect(registry.resolve('auth', market)).toBe(simulators.simulators.auth);
+      expect(staffAuthPort).not.toBe(registry.resolve('auth', market));
+    }
+    expect(staffAuthPort).not.toBe(simulators.simulators.auth);
     expect(providers).toEqual(ALL_SIM);
     const withMember = createRegistry('sim', systemClock(), { authPasskey: member });
-    expect(withMember.staffAuthPort).toBe(withMember.simulators.simulators.auth);
+    expect(withMember.staffAuthPort).toBeInstanceOf(AuthSimulator);
+    for (const market of MARKETS) expect(withMember.staffAuthPort).not.toBe(withMember.registry.resolve('auth', market));
     expect(withMember.registry.resolve('auth', 'US')).toBeInstanceOf(CompositeAuthPort);
+  });
+
+  it('under sim the staff port shares no state with the member port: a challenge the member issued is refused by staff', async () => {
+    const { simulators, staffAuthPort } = createRegistry('sim');
+    const memberSim = simulators.simulators.auth as AuthSimulator;
+    const options = await memberSim.registrationOptions({ id: 'u1', name: 'noa' });
+    const device = new SimPasskeyDevice();
+    const response = await device.register(options);
+    await expect(staffAuthPort.verifyRegistration(options, response)).rejects.toMatchObject({ code: 'CHALLENGE_MISMATCH' });
+    // the member accepts its own challenge, so the refusal is the staff instance's own memory, not a bad response
+    await expect(memberSim.verifyRegistration(options, response)).resolves.toMatchObject({ credentialId: response.credentialId });
+    // and the other way round
+    const staffOptions = await staffAuthPort.registrationOptions({ id: 'u2', name: 'lev' });
+    await expect(memberSim.verifyRegistration(staffOptions, await device.register(staffOptions))).rejects.toMatchObject({ code: 'CHALLENGE_MISMATCH' });
   });
 
   it('a bad staff override fails at boot, naming the field and not quoting a value', () => {
