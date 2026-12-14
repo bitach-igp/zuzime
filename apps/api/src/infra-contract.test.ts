@@ -715,3 +715,50 @@ describe('the standing preview API (T-1481)', () => {
     });
   });
 });
+
+// T-1534: the standing preview's images live in their own repositories, zuz-preview-standing/<app>, pushable only by zuz-github-preview-app.
+// ECR's IAM has no image-tag condition, so a pull-request job (zuz-github-ci) could otherwise push zuz-preview/api:standing-<sha> for a main
+// commit first, and the immutable-tag skip in preview-app.yml would then run that image with the app.zuzime.com rpId. The plans are asserted
+// in infra/terraform/tests (ecr-repositories, oidc, preview-standing); the wiring between the files is asserted here from the source.
+describe('the standing preview images (T-1534)', () => {
+  const standingWorkflow = read('.github/workflows/preview-app.yml');
+  const prWorkflow = read('.github/workflows/preview.yml');
+  const shared = read('infra/terraform/envs/shared/main.tf');
+  /** The list after `name = [` up to its closing bracket, on one line or several, whitespace collapsed. */
+  const list = (hcl: string, name: string): string => {
+    const m = new RegExp(`^\\s*${name}\\s*=\\s*\\[([^\\]]*)\\]`, 'm').exec(hcl);
+    if (!m) throw new Error(`no ${name} list`);
+    return m[1]!.replace(/\s+/g, ' ').trim();
+  };
+
+  it('preview-app.yml describes and pushes zuz-preview-standing/<app> and never names zuz-preview/', () => {
+    expect(standingWorkflow).toMatch(/--repository-name "zuz-preview-standing\/\$\{app\}"/);
+    expect(standingWorkflow).toMatch(/tags: \$\{\{ steps\.ecr\.outputs\.registry \}\}\/zuz-preview-standing\/api:\$\{\{ env\.IMAGE_TAG \}\}/);
+    expect(standingWorkflow).toMatch(/tags: \$\{\{ steps\.ecr\.outputs\.registry \}\}\/zuz-preview-standing\/worker:\$\{\{ env\.IMAGE_TAG \}\}/);
+    expect(standingWorkflow).not.toMatch(/zuz-preview\//);
+  });
+
+  it('preview.yml (the pull-request job) never names zuz-preview-standing', () => {
+    expect(prWorkflow).not.toMatch(/zuz-preview-standing/);
+  });
+
+  it('envs/shared: the preview pushers do not include the preview-app role, and the standing pushers are exactly that role', () => {
+    expect(list(shared, 'preview_pusher_role_arns')).not.toMatch(/preview_app_role_arn/);
+    expect(list(shared, 'preview_pusher_role_arns')).toBe('local.ci_role_arn');
+    expect(list(shared, 'standing_pusher_role_arns')).toBe('local.preview_app_role_arn');
+  });
+
+  it('envs/shared wires the standing repositories into the ECR module and the OIDC module, and the replica gets none', () => {
+    expect(shared).toMatch(/standing_apps\s*=\s*var\.preview_ecr_repositories/);
+    expect(shared).toMatch(/standing_repository_arns\s*=\s*values\(module\.ecr\.standing_repository_arns\)/);
+    const replica = shared.slice(shared.indexOf('module "ecr_replica" {'), shared.indexOf('\n}\n', shared.indexOf('module "ecr_replica" {')));
+    expect(replica).not.toMatch(/standing/);
+  });
+
+  it('infra/preview runs the standing images from zuz-preview-standing and the per-PR ones from zuz-preview, one local for both containers', () => {
+    const preview = read('infra/preview/main.tf');
+    expect(preview).toMatch(/image_repository\s*=\s*var\.standing \? "zuz-preview-standing" : "zuz-preview"/);
+    expect(preview).toMatch(/image\s*=\s*"\$\{local\.cfg\.ecr_registry\}\/\$\{local\.image_repository\}\/api:\$\{var\.image_tag\}"/);
+    expect(preview).toMatch(/image\s*=\s*"\$\{local\.cfg\.ecr_registry\}\/\$\{local\.image_repository\}\/worker:\$\{var\.image_tag\}"/);
+  });
+});

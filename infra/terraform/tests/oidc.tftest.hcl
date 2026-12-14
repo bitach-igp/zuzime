@@ -183,6 +183,10 @@ variables {
     "arn:aws:ecr:us-east-1:111111111111:repository/zuz-preview/api",
     "arn:aws:ecr:us-east-1:111111111111:repository/zuz-preview/worker",
   ]
+  standing_repository_arns = [
+    "arn:aws:ecr:us-east-1:111111111111:repository/zuz-preview-standing/api",
+    "arn:aws:ecr:us-east-1:111111111111:repository/zuz-preview-standing/worker",
+  ]
   assumable_role_arns  = ["arn:aws:iam::222222222222:role/zuz-deploy"]
   prod_deploy_role_arn = "arn:aws:iam::333333333333:role/zuz-deploy"
   staging_domain       = "staging.example.com"
@@ -2242,10 +2246,11 @@ run "shared_names_the_release_role_and_the_non_prod_role_as_the_only_pushers" {
     condition = (
       local.preview_app_role_name == "zuz-github-preview-app" &&
       local.preview_app_role_arn == "arn:aws:iam::111111111111:role/zuz-github-preview-app" &&
-      toset(local.preview_pusher_role_arns) == toset(["arn:aws:iam::111111111111:role/zuz-github-ci", "arn:aws:iam::111111111111:role/zuz-github-preview-app"]) &&
-      !contains(local.preview_pusher_role_arns, local.release_role_arn)
+      toset(local.preview_pusher_role_arns) == toset(["arn:aws:iam::111111111111:role/zuz-github-ci"]) &&
+      toset(local.standing_pusher_role_arns) == toset(["arn:aws:iam::111111111111:role/zuz-github-preview-app"]) &&
+      !contains(concat(local.preview_pusher_role_arns, local.standing_pusher_role_arns), local.release_role_arn)
     )
-    error_message = "the preview repositories' push Deny excepts exactly zuz-github-ci and zuz-github-preview-app (club-shared's), and no release role"
+    error_message = "the preview repositories' push Deny excepts zuz-github-ci alone, the standing repositories' zuz-github-preview-app alone (T-1534), and neither a release role"
   }
 
   # The admin Deny's pattern covers every zuz-* role in club-shared, and each pusher falls under it.
@@ -3042,10 +3047,10 @@ run "the_preview_app_role_reaches_its_own_state_and_one_dns_name_only" {
   assert {
     condition = (
       toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.resources if s.sid == "AssumeDeployRoles"])) == toset(["arn:aws:iam::222222222222:role/zuz-deploy"]) &&
-      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.resources if s.sid == "EcrPreviewPush"])) == toset(var.preview_repository_arns) &&
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.resources if s.sid == "EcrStandingPush"])) == toset(var.standing_repository_arns) &&
       toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.resources if s.sid == "EcrLogin"])) == toset(["*"])
     )
-    error_message = "it assumes staging's zuz-deploy alone and pushes only to the preview repositories"
+    error_message = "it assumes staging's zuz-deploy alone and pushes only to the standing repositories"
   }
 
   assert {
@@ -3791,4 +3796,97 @@ run "no_non_prod_subject_matches_prod_in_the_new_shape" {
     condition     = aws_iam_role.ci.name == "zuz-github-ci" && aws_iam_role.plan.name == "zuz-github-plan"
     error_message = "the ci and plan roles pass their preconditions"
   }
+}
+
+# T-1534 SP4: the standing preview's images have their own repositories. The preview-app role pushes and reads exactly those and
+# nothing of zuz-preview/*; the pull-request role (zuz-github-ci) pushes zuz-preview/* and never names a standing repository, so it
+# can no longer plant a standing-<sha> image the standing deploy would trust.
+run "the_preview_app_role_pushes_to_the_standing_repositories_alone" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  assert {
+    condition = (
+      length([for s in data.aws_iam_policy_document.preview_app.statement : s if s.sid == "EcrPreviewPush"]) == 0 &&
+      toset(flatten([for s in data.aws_iam_policy_document.preview_app.statement : tolist(s.resources) if length(setintersection(toset(s.actions), toset(["ecr:PutImage", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload"]))) > 0])) == toset(var.standing_repository_arns)
+    )
+    error_message = "the preview-app role's ECR push resources are exactly the standing repositories"
+  }
+
+  assert {
+    condition = alltrue([
+      for s in data.aws_iam_policy_document.preview_app.statement : !anytrue([for r in s.resources : contains(var.preview_repository_arns, r) || strcontains(r, "zuz-preview/")])
+    ])
+    error_message = "the preview-app role has no push or read on zuz-preview/*"
+  }
+
+  assert {
+    condition = (
+      toset(one([for s in data.aws_iam_policy_document.preview_app.statement : s.actions if s.sid == "EcrStandingPush"])) == toset(concat(local.ecr_push_actions, local.ecr_read_actions))
+    )
+    error_message = "the standing statement keeps the push and read actions the preview-app role had on the preview repositories"
+  }
+
+  assert {
+    condition = alltrue([
+      for s in data.aws_iam_policy_document.ci.statement : length(setintersection(toset(s.resources), toset(var.standing_repository_arns))) == 0
+    ])
+    error_message = "zuz-github-ci names no standing repository in any statement"
+  }
+
+  assert {
+    condition = alltrue([
+      for a in ["ecr:PutImage", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload"] :
+      toset(flatten([for s in data.aws_iam_policy_document.ci.statement : tolist(s.resources) if contains(s.actions, a)])) == toset(var.preview_repository_arns)
+    ])
+    error_message = "zuz-github-ci still pushes to exactly the preview repositories"
+  }
+}
+
+run "a_repository_cannot_be_both_preview_and_standing" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    standing_repository_arns = [
+      "arn:aws:ecr:us-east-1:111111111111:repository/zuz-preview-standing/api",
+      "arn:aws:ecr:us-east-1:111111111111:repository/zuz-preview/api",
+    ]
+  }
+
+  expect_failures = [var.standing_repository_arns]
+}
+
+run "a_standing_repository_cannot_be_a_release_repository_or_a_wildcard" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    standing_repository_arns = ["arn:aws:ecr:us-east-1:111111111111:repository/zuz/api"]
+  }
+
+  expect_failures = [var.standing_repository_arns]
+}
+
+run "the_standing_repositories_cannot_be_a_wildcard_or_empty" {
+  command = plan
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  variables {
+    standing_repository_arns = ["arn:aws:ecr:us-east-1:111111111111:repository/zuz-preview-standing/*"]
+  }
+
+  expect_failures = [var.standing_repository_arns]
 }

@@ -4,11 +4,13 @@
 # database (preview_app) are kept, and a redeploy is the only way a bad run is undone.
 # Credentials come from GitHub OIDC through aws-actions/configure-aws-credentials; there are no static keys anywhere. The job runs as its OWN
 # role, zuz-github-preview-app (infra/terraform/modules/oidc), not the non-prod CI role every pull-request preview job holds: that role trusts
-# exactly this file on refs/heads/main, pushes to the zuz-preview/<app> repositories, reads and writes exactly preview/app.tfstate (the per-PR
+# exactly this file on refs/heads/main, pushes to the zuz-preview-standing/<app> repositories (T-1534) and to no other, reads and writes exactly preview/app.tfstate (the per-PR
 # role's keys are preview/pr-*, so no pull-request job can read or rewrite this state), assumes staging's zuz-deploy and changes exactly one
 # Route 53 name, preview.<staging domain>. The role's ARN is composed from the shared account id (a repository variable), so no new variable.
-# The preview repositories are IMMUTABLE and the tag is standing-<sha>: a rerun of the same commit finds its images there and skips those pushes.
-# The preview lifecycle policy keeps the newest 5 standing- images, so the running image stays pullable through a quiet fortnight.
+# The standing repositories are IMMUTABLE and the tag is standing-<sha>: a rerun of the same commit finds its images there and skips those pushes.
+# That skip trusts what it finds, so the repositories are the standing preview's own (T-1534): only this role can push there (ECR has no
+# image-tag condition, so the pull-request preview repositories, which every pull-request job can push to, could not be protected tag by tag). Their lifecycle
+# policy keeps the newest 5 standing- images, so the running image stays pullable through a quiet fortnight.
 name: preview-app
 on:
   push:
@@ -81,9 +83,9 @@ jobs:
           REGISTRY_ID: ${{ vars.AWS_SHARED_ACCOUNT_ID }}
         run: |
           for app in api worker; do
-            if out="$(aws ecr describe-images --registry-id "$REGISTRY_ID" --repository-name "zuz-preview/${app}" --image-ids "imageTag=${IMAGE_TAG}" --region "$AWS_REGION" 2>&1)"; then
+            if out="$(aws ecr describe-images --registry-id "$REGISTRY_ID" --repository-name "zuz-preview-standing/${app}" --image-ids "imageTag=${IMAGE_TAG}" --region "$AWS_REGION" 2>&1)"; then
               echo "${app}=true" >> "$GITHUB_OUTPUT"
-              echo "zuz-preview/${app}:${IMAGE_TAG} is already in ECR (a rerun of this commit); skipping its push."
+              echo "zuz-preview-standing/${app}:${IMAGE_TAG} is already in ECR (a rerun of this commit); skipping its push."
             elif grep -q ImageNotFoundException <<<"$out"; then
               echo "${app}=false" >> "$GITHUB_OUTPUT"
             else
@@ -101,7 +103,7 @@ jobs:
           context: .
           file: apps/api/Dockerfile
           push: true
-          tags: ${{ steps.ecr.outputs.registry }}/zuz-preview/api:${{ env.IMAGE_TAG }}
+          tags: ${{ steps.ecr.outputs.registry }}/zuz-preview-standing/api:${{ env.IMAGE_TAG }}
           cache-from: type=gha,scope=standing-api
           cache-to: type=gha,scope=standing-api,mode=max
           provenance: false
@@ -113,7 +115,7 @@ jobs:
           context: .
           file: apps/worker/Dockerfile
           push: true
-          tags: ${{ steps.ecr.outputs.registry }}/zuz-preview/worker:${{ env.IMAGE_TAG }}
+          tags: ${{ steps.ecr.outputs.registry }}/zuz-preview-standing/worker:${{ env.IMAGE_TAG }}
           cache-from: type=gha,scope=standing-worker
           cache-to: type=gha,scope=standing-worker,mode=max
           provenance: false

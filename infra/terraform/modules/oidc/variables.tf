@@ -165,6 +165,21 @@ variable "preview_repository_arns" {
   }
 }
 
+variable "standing_repository_arns" {
+  description = "T-1534: the standing preview's repositories (zuz-preview-standing/<app>): the only repositories the preview-app role (zuz-github-preview-app) may push to or read. None may be a release or a pull-request preview repository, so the non-prod role (any pull request) never pushes where the standing deploy trusts what it finds."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.standing_repository_arns) > 0 && alltrue([for a in var.standing_repository_arns : can(regex("^arn:[a-z-]+:ecr:[a-z0-9-]+:[0-9]{12}:repository/[a-z0-9][a-z0-9._/-]*$", a))])
+    error_message = "standing_repository_arns: at least one, each an exact ECR repository ARN (no wildcard)."
+  }
+
+  validation {
+    condition     = length(setintersection(toset(var.standing_repository_arns), toset(concat(var.preview_repository_arns, var.release_repository_arns)))) == 0
+    error_message = "A repository may not be both a standing repository and a preview or release repository: zuz-github-ci (any pull request) pushes the preview repositories and would plant a standing-<sha> image (T-1534)."
+  }
+}
+
 variable "assumable_role_arns" {
   description = "Deploy role ARNs the NON-PROD CI role may assume: club-staging's zuz-deploy only. Refused if it lists prod's deploy role or staging's zuz-deploy-record."
   type        = list(string)

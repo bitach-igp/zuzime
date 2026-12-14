@@ -25,6 +25,23 @@ variable "preview_prefix" {
   }
 }
 
+variable "standing_apps" {
+  description = "T-1534: apps with a standing-preview repository, <standing_prefix>/<app> (api, worker). Empty (default): none, as in the replica."
+  type        = set(string)
+  default     = []
+}
+
+variable "standing_prefix" {
+  description = "T-1534: name prefix of the standing-preview repositories. Must differ from release_prefix and preview_prefix, so no two sets share a repository."
+  type        = string
+  default     = "zuz-preview-standing"
+
+  validation {
+    condition     = var.standing_prefix != var.release_prefix && var.standing_prefix != var.preview_prefix
+    error_message = "standing_prefix must differ from release_prefix and preview_prefix."
+  }
+}
+
 variable "kms_key_arn" {
   description = "Customer-managed KMS key that encrypts every repository."
   type        = string
@@ -149,6 +166,27 @@ variable "preview_pusher_role_arns" {
   }
 }
 
+variable "standing_pusher_role_arns" {
+  description = "T-1534: IAM roles that alone may push to (and delete from) the standing-preview repositories: the standing preview's own role (zuz-github-preview-app). Never a release or preview pusher: the pull-request role must not be able to plant a standing-<sha> tag. May be empty only when standing_apps is empty."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(var.standing_apps) == 0 || length(var.standing_pusher_role_arns) > 0
+    error_message = "At least one standing pusher role is required when there are standing apps: an empty list would leave the push Deny with no exception."
+  }
+
+  validation {
+    condition     = alltrue([for arn in var.standing_pusher_role_arns : can(regex("^arn:[a-z-]+:iam::[0-9]{12}:role/.+$", arn))])
+    error_message = "Every standing pusher must be an IAM role ARN (arn:<partition>:iam::<account>:role/<name>)."
+  }
+
+  validation {
+    condition     = length(setintersection(toset(var.standing_pusher_role_arns), toset(concat(var.release_pusher_role_arns, var.preview_pusher_role_arns)))) == 0
+    error_message = "A role may not push to the standing set and another set: a release or preview pusher (zuz-github-ci) must not also be a standing pusher."
+  }
+}
+
 variable "replication_principal_arns" {
   description = "T-1319, the replica instance only: roles excepted from the release push Deny for ecr:ReplicateImage alone (the registry's replication service-linked role, which no zuz-* pattern names); every other push action stays denied to them. A separate list from release_pusher_role_arns, so the pusher check (every pusher matches denied_admin_principal_pattern) is not loosened. Empty (default): the policy is exactly the single push Deny."
   type        = list(string)
@@ -160,7 +198,7 @@ variable "replication_principal_arns" {
   }
 
   validation {
-    condition     = length(setintersection(toset(var.replication_principal_arns), toset(concat(var.release_pusher_role_arns, var.preview_pusher_role_arns)))) == 0
+    condition     = length(setintersection(toset(var.replication_principal_arns), toset(concat(var.release_pusher_role_arns, var.preview_pusher_role_arns, var.standing_pusher_role_arns)))) == 0
     error_message = "A replication principal is not also a pusher."
   }
 }

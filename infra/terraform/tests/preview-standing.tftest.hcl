@@ -533,3 +533,270 @@ run "a_pr_number_out_of_range_is_still_refused" {
 
   expect_failures = [var.pr_number]
 }
+
+# T-1534 SP5: the standing instance runs the images of its own repositories, zuz-preview-standing/<app>, which only zuz-github-preview-app
+# can push to; a per-PR stack keeps zuz-preview/<app>. A standing-<sha> tag planted in zuz-preview by a pull-request job is never run.
+
+run "standing_runs_the_images_of_the_standing_repositories" {
+  command = plan
+
+  module {
+    source = "../preview"
+  }
+
+  variables {
+    standing = true
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["cluster_arn"]
+    values = { insecure_value = "arn:aws:ecs:il-central-1:444444444444:cluster/zuz-staging" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["cluster_name"]
+    values = { insecure_value = "zuz-staging" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["vpc_id"]
+    values = { insecure_value = "vpc-00000000000000000" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["private_subnet_ids"]
+    values = { insecure_value = "subnet-0000000000000000a,subnet-0000000000000000b" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["https_listener_arn"]
+    values = { insecure_value = "arn:aws:elasticloadbalancing:il-central-1:444444444444:listener/app/zuz-staging/0000000000000000/0000000000000000" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["alb_security_group_id"]
+    values = { insecure_value = "sg-0000000000000000a" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["alb_dns_name"]
+    values = { insecure_value = "zuz-staging-0000000000.il-central-1.elb.amazonaws.com" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["alb_zone_id"]
+    values = { insecure_value = "Z0000000000000000000A" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["rds_security_group_id"]
+    values = { insecure_value = "sg-0000000000000000d" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["rds_address"]
+    values = { insecure_value = "zuz.cluster-0000.il-central-1.rds.amazonaws.com" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["rds_port"]
+    values = { insecure_value = "5432" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["log_kms_key_arn"]
+    values = { insecure_value = "arn:aws:kms:il-central-1:444444444444:key/00000000-0000-0000-0000-000000000001" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["secrets_kms_key_arn"]
+    values = { insecure_value = "arn:aws:kms:il-central-1:444444444444:key/00000000-0000-0000-0000-000000000002" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["db_app_password_secret_arn"]
+    values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/db-app-password-AbCdEf" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["jwt_signing_key_secret_arn"]
+    values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/jwt-signing-key-AbCdEf" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["pii_data_key_secret_arn"]
+    values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/pii-data-key-AbCdEf" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["pii_index_key_secret_arn"]
+    values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/pii-index-key-AbCdEf" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["staff_jwks_secret_arn"]
+    values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/staff-jwks-AbCdEf" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["db_tool_task_definition"]
+    values = { insecure_value = "arn:aws:ecs:il-central-1:444444444444:task-definition/zuz-staging-db-tool:1" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["db_tool_security_group_id"]
+    values = { insecure_value = "sg-0000000000000000e" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["ecr_registry"]
+    values = { insecure_value = "222222222222.dkr.ecr.il-central-1.amazonaws.com" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["hosted_zone_id"]
+    values = { insecure_value = "Z0000000000000000000" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["domain"]
+    values = { insecure_value = "staging.zuz.example" }
+  }
+
+  assert {
+    condition     = startswith(module.api.image, "222222222222.dkr.ecr.il-central-1.amazonaws.com/zuz-preview-standing/api:") && startswith(module.worker.image, "222222222222.dkr.ecr.il-central-1.amazonaws.com/zuz-preview-standing/worker:") && endswith(module.api.image, ":standing-abc1234") && endswith(module.worker.image, ":standing-abc1234")
+    error_message = "with standing = true both task definitions' images start <registry>/zuz-preview-standing/<app>: and carry the image tag"
+  }
+}
+
+run "per_pr_runs_the_images_of_the_preview_repositories" {
+  command = plan
+
+  module {
+    source = "../preview"
+  }
+
+  variables {
+    pr_number = 123
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["cluster_arn"]
+    values = { insecure_value = "arn:aws:ecs:il-central-1:444444444444:cluster/zuz-staging" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["cluster_name"]
+    values = { insecure_value = "zuz-staging" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["vpc_id"]
+    values = { insecure_value = "vpc-00000000000000000" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["private_subnet_ids"]
+    values = { insecure_value = "subnet-0000000000000000a,subnet-0000000000000000b" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["https_listener_arn"]
+    values = { insecure_value = "arn:aws:elasticloadbalancing:il-central-1:444444444444:listener/app/zuz-staging/0000000000000000/0000000000000000" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["alb_security_group_id"]
+    values = { insecure_value = "sg-0000000000000000a" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["alb_dns_name"]
+    values = { insecure_value = "zuz-staging-0000000000.il-central-1.elb.amazonaws.com" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["alb_zone_id"]
+    values = { insecure_value = "Z0000000000000000000A" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["rds_security_group_id"]
+    values = { insecure_value = "sg-0000000000000000d" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["rds_address"]
+    values = { insecure_value = "zuz.cluster-0000.il-central-1.rds.amazonaws.com" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["rds_port"]
+    values = { insecure_value = "5432" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["log_kms_key_arn"]
+    values = { insecure_value = "arn:aws:kms:il-central-1:444444444444:key/00000000-0000-0000-0000-000000000001" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["secrets_kms_key_arn"]
+    values = { insecure_value = "arn:aws:kms:il-central-1:444444444444:key/00000000-0000-0000-0000-000000000002" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["db_app_password_secret_arn"]
+    values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/db-app-password-AbCdEf" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["jwt_signing_key_secret_arn"]
+    values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/jwt-signing-key-AbCdEf" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["pii_data_key_secret_arn"]
+    values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/pii-data-key-AbCdEf" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["pii_index_key_secret_arn"]
+    values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/pii-index-key-AbCdEf" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["staff_jwks_secret_arn"]
+    values = { insecure_value = "arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/staff-jwks-AbCdEf" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["db_tool_task_definition"]
+    values = { insecure_value = "arn:aws:ecs:il-central-1:444444444444:task-definition/zuz-staging-db-tool:1" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["db_tool_security_group_id"]
+    values = { insecure_value = "sg-0000000000000000e" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["ecr_registry"]
+    values = { insecure_value = "222222222222.dkr.ecr.il-central-1.amazonaws.com" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["hosted_zone_id"]
+    values = { insecure_value = "Z0000000000000000000" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["domain"]
+    values = { insecure_value = "staging.zuz.example" }
+  }
+
+  assert {
+    condition     = startswith(module.api.image, "222222222222.dkr.ecr.il-central-1.amazonaws.com/zuz-preview/api:") && startswith(module.worker.image, "222222222222.dkr.ecr.il-central-1.amazonaws.com/zuz-preview/worker:")
+    error_message = "with a PR number both task definitions' images start <registry>/zuz-preview/<app>:"
+  }
+}

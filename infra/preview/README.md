@@ -105,25 +105,44 @@ terraform apply -var standing=true -var image_tag=standing-abc1234 \
 ### Deploying it: `preview-app.yml` (T-1482)
 
 `.github/workflows/preview-app.yml` runs on every push to `main` and on `workflow_dispatch`. It builds the api and worker images, tags them
-`standing-<sha>` in `zuz-preview/api` and `zuz-preview/worker` (a rerun of a commit finds its images and skips the push), runs
+`standing-<sha>` in `zuz-preview-standing/api` and `zuz-preview-standing/worker` (a rerun of a commit finds its images and skips the push), runs
 `terraform init -backend-config="key=preview/app.tfstate"` and `terraform apply -var standing=true`, then waits for `/healthz`. It **never
 destroys**: there is no destroy step, so a bad deploy is undone by the next run. One run at a time (`concurrency: preview-app`, nothing
 cancelled). The `preview` EAS profile (`apps/mobile/eas.json`) points at `https://preview.staging.zuzime.com`.
 
 - **Its own role.** The job runs as `zuz-github-preview-app` (`infra/terraform/modules/oidc`), whose trust is exactly `preview-app.yml` on
   `refs/heads/main`. The ARN is composed from the repository variable `AWS_SHARED_ACCOUNT_ID`, so there is no new variable; the job also needs
-  `AWS_REGION`, `AWS_WORKLOAD_REGION` and `AWS_STAGING_ACCOUNT_ID`, which `preview.yml` already uses. The role may push to the preview
-  repositories, read and write exactly `preview/app.tfstate` (and its lock items), use the state bucket's KMS key, assume staging's `zuz-deploy`
+  `AWS_REGION`, `AWS_WORKLOAD_REGION` and `AWS_STAGING_ACCOUNT_ID`, which `preview.yml` already uses. The role may push to the standing
+  repositories (`zuz-preview-standing/<app>`) and to none of `zuz-preview/*`, read and write exactly `preview/app.tfstate` (and its lock items), use the state bucket's KMS key, assume staging's `zuz-deploy`
   and change exactly one Route 53 name, `preview.<staging domain>`.
 - **State isolation.** The per-PR role (`zuz-github-ci`) now reads and writes only `preview/pr-*`, so no pull-request preview job can read or
   rewrite the standing state. Accepted risk: this isolates the state, not the resources. A pull-request job inside `zuz-deploy` can still update or
   stop the `zuz-preview-app-*` services or run the db-tool against `preview_app` (non-prod, simulated vendors, test personas, no real member data or
   money); the next `preview-app.yml` run redeploys. Any PR preview state outside `preview/pr-*` must be destroyed before `envs/shared` is applied.
-- **Image retention.** The preview lifecycle policy expires `pr-` images after 14 days and untagged ones after 1 day, and keeps the newest 5
-  `standing-` images by count, so the running image stays pullable through a quiet fortnight.
+- **Its own repositories (T-1534).** The standing images are `zuz-preview-standing/<app>`, pushable by `zuz-github-preview-app` alone (the
+  repository policy's push Deny excepts only that role, and `zuz-github-ci` is no pusher there). The per-PR images stay in `zuz-preview/<app>`,
+  pushable by `zuz-github-ci`. Why: the workflow skips a push whose `standing-<sha>` tag already exists (the repositories are immutable), and
+  `infra/preview` runs whatever it finds under that tag with the `app.zuzime.com` rpId; ECR's IAM has no image-tag condition, so a pull-request
+  job could otherwise push `zuz-preview/api:standing-<sha>` for a `main` commit first and have its own image run as the standing preview for
+  good. `infra/preview` takes the repository from `var.standing` (`zuz-preview-standing` or `zuz-preview`), one local for both containers.
+- **Image retention.** `zuz-preview` expires `pr-` images, and any other tagged image, 14 days after push, and untagged ones after 1 day (a
+  `standing-` tag planted there ages out). `zuz-preview-standing` keeps the newest 5 `standing-` images by count and expires untagged ones
+  after 1 day, so the running image stays pullable through a quiet fortnight.
 - **Roll-out (a person, in this order).** (1) Verify the real `sub` of a `push` and of a `workflow_dispatch` job of `preview-app.yml` with the
   probe in `docs/setup/release.md` ("Verify the real subjects") and make `preview_app_subjects` match both. (2) Apply `envs/shared`, then
   `envs/staging` as an operator with `-var assume_role_name=OrganizationAccountAccessRole` (`zuz-deploy`'s trust is in a guarded set). (3) Run the
   workflow once by hand and check `https://preview.staging.zuzime.com/healthz`. (4) Build the `preview` profile with EAS. (5) Cost: two always-on
   Fargate tasks of 0.5 vCPU / 1 GB, about US$36 a month at us-east-1 list prices, plus small log and ECR storage; the RDS instance and ALB are
   staging's, shared.
+
+### Owner step for T-1534 (after the merge; a person, never an agent)
+
+1. Apply `infra/terraform/envs/shared` targeted at `module.ecr` and `module.oidc` (in the same session as T-1531's re-apply, if that is still
+   pending). This creates `zuz-preview-standing/<app>`, takes the preview-app role off `zuz-preview/*` and puts it on the new repositories.
+2. **Run `preview-app.yml` once on `main` immediately after the apply, in the same sitting** (Actions, "preview-app", Run workflow). It builds
+   `standing-<sha>` into `zuz-preview-standing` and moves the standing services to it. Until it has run, `preview-app.yml` fails at its describe step (the check just before the push)
+   (no repository, or no permission on the old one): it fails closed.
+3. Why the same sitting: after the merge no standing image goes to `zuz-preview` any more, and the new rule there expires every tagged image 14
+   days after it was *pushed* (`sinceImagePushed`). The image the standing services run today therefore expires 14 days after the last
+   pre-merge standing push, which can be the day of the apply, and the next task restart (a deploy, a scale event, a host replacement) would
+   fail to pull it. The run in step 2 is what moves the services onto an image that is kept.

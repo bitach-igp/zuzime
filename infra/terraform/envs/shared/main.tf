@@ -67,10 +67,13 @@ locals {
   release_role_name = "zuz-github-release"
   ci_role_arn       = "arn:${data.aws_partition.current.partition}:iam::${var.shared_account_id}:role/${local.ci_role_name}"
   release_role_arn  = "arn:${data.aws_partition.current.partition}:iam::${var.shared_account_id}:role/${local.release_role_name}"
-  # T-1482: the standing preview's role (preview-app.yml on main), composed the same way: a second preview pusher, the release role none.
-  preview_app_role_name    = "zuz-github-preview-app"
-  preview_app_role_arn     = "arn:${data.aws_partition.current.partition}:iam::${var.shared_account_id}:role/${local.preview_app_role_name}"
-  preview_pusher_role_arns = [local.ci_role_arn, local.preview_app_role_arn]
+  # T-1482: the standing preview's role (preview-app.yml on main), composed the same way. T-1534: it pushes the standing repositories
+  # (zuz-preview-standing/<app>) alone and is no pusher of zuz-preview/*; zuz-github-ci, which every pull-request job holds, pushes
+  # zuz-preview/* alone and no standing repository, so no pull request can plant the standing-<sha> image the standing deploy runs.
+  preview_app_role_name     = "zuz-github-preview-app"
+  preview_app_role_arn      = "arn:${data.aws_partition.current.partition}:iam::${var.shared_account_id}:role/${local.preview_app_role_name}"
+  preview_pusher_role_arns  = [local.ci_role_arn]
+  standing_pusher_role_arns = [local.preview_app_role_arn]
   # Every CI role (zuz-github-ci, -ci-prod, -plan, -staging-deploy, -release) and any later zuz-* role in club-shared: denied the
   # repository-admin actions (policy, lifecycle, mutability, deletion). The identity that applies this root must NEVER be named zuz-*
   # (module.ecr fails the plan if it is): it would lock itself out of the repositories (docs/setup/release.md).
@@ -597,7 +600,8 @@ module "kms_ecr_replica" {
 # ---- ECR ---------------------------------------------------------------------------------------
 
 # T-0086 (T-0075's module): release repositories zuz/<app>, pushable only by zuz-github-release (release.yml on main), and pull-request
-# preview repositories zuz-preview/<app>, pushable only by zuz-github-ci (preview.yml). Each repository's own policy denies the push to
+# preview repositories zuz-preview/<app>, pushable only by zuz-github-ci (preview.yml), and (T-1534) the standing preview's repositories
+# zuz-preview-standing/<app>, pushable only by zuz-github-preview-app (preview-app.yml on main). Each repository's own policy denies the push to
 # every other principal and the admin actions to every role/zuz-*, so a later, broader identity grant cannot reopen either. Release
 # images are kept forever; previews expire after 14 days. Pull: local.release_pull_principal_patterns, local.preview_pull_principal_patterns;
 # describe (release only, T-1282): local.release_describe_principal_patterns.
@@ -606,7 +610,9 @@ module "ecr" {
 
   release_apps = var.ecr_repositories
   preview_apps = var.preview_ecr_repositories
-  kms_key_arn  = module.kms_ecr.key_arn
+  # T-1534: the same app list as the previews (preview-app.yml builds api and worker), in repositories of their own with their own pusher.
+  standing_apps = var.preview_ecr_repositories
+  kms_key_arn   = module.kms_ecr.key_arn
 
   release_pull_account_ids        = local.release_pull_account_ids
   release_pull_principal_patterns = local.release_pull_principal_patterns
@@ -617,6 +623,7 @@ module "ecr" {
 
   release_pusher_role_arns       = [local.release_role_arn]
   preview_pusher_role_arns       = local.preview_pusher_role_arns
+  standing_pusher_role_arns      = local.standing_pusher_role_arns
   denied_admin_principal_pattern = local.denied_admin_principal_pattern
 }
 
@@ -827,6 +834,8 @@ module "oidc" {
   release_role_name       = local.release_role_name
   release_repository_arns = values(module.ecr.release_repository_arns)
   preview_repository_arns = values(module.ecr.preview_repository_arns)
+  # T-1534: the preview-app role pushes these and nothing of zuz-preview/*.
+  standing_repository_arns = values(module.ecr.standing_repository_arns)
   # T-1309: the replica of the release repositories, which deploy.yml's verify job describes (nothing else) before staging rolls.
   release_replica_repository_arns = values(module.ecr_replica.release_repository_arns)
 
