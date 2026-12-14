@@ -132,8 +132,6 @@ run('T-1487 team changes on two real connections', () => {
     return { id, actor: { subject: id, partyId: staffPartyId(id) } };
   };
   const settle = <T>(p: Promise<T>) => p.then((value) => ({ status: 'fulfilled' as const, value }), (reason: unknown) => ({ status: 'rejected' as const, reason }));
-  const activeAdmins = async (): Promise<number> =>
-    Number((await owner.query<{ n: string }>(`select count(*) as n from identity.staff_account a where a.status = 'active' and exists (select 1 from identity.staff_role r where r.staff_id = a.id and r.role = 'admin' and r.revoked_at is null)`)).rows[0]!.n);
   const noAdmins = () => owner.query(`update identity.staff_role set revoked_at = now() where role = 'admin' and revoked_at is null`);
 
   /** Two approvals on two connections; the first holds after the floor lock until the second is seen waiting on it. */
