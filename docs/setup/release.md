@@ -1130,28 +1130,28 @@ The `tag to deploy` job also exposes it as its job output `tag`, and the five di
 The run needs GitHub Actions minutes. While the account's minutes are used up, every job fails at once,
 with no runner and no log.
 
-## Tool images: the Postgres image of the preview db-tool (T-1546)
+## The preview db-tool runs the migrate image (T-1558)
 
 Staging's preview db-tool task (`infra/preview/scripts/preview-db.sh`, psql with the database's master secret) runs in private subnets
-that cannot reach public ECR, so its image is a private copy of the official Postgres image, not `public.ecr.aws/docker/library/postgres`.
+that cannot reach public ECR, so its image has to be in private ECR. T-1546 and T-1555 mirrored the official Postgres image for it
+(`zuz/postgres-tool`, a `tool-images` job in this workflow). That mirror is gone: every official Debian Postgres image ships a `gosu`
+binary built with a Go standard library that has CVE-2026-39821, the Inspector gate blocks it as critical with a fix, and no newer
+image fixes it (owner decision).
 
-- **The pin.** `infra/terraform/envs/staging/tool-images.json` names the source, the `linux/amd64` manifest digest that is copied, the
-  private repository (`zuz/postgres-tool`) and its tag (`<source tag>-<first 12 hex of the digest>`, now `16-bookworm-d755a91aff87`). Terraform reads it for the task
-  definition (`<ecr_registry>/zuz/postgres-tool@<digest>`); the release workflow reads the same file. To move to a newer Postgres, change
-  the file in a reviewed pull request (the digests come from `docker buildx imagetools inspect public.ecr.aws/docker/library/postgres:<tag>`
-  and its `linux/amd64` entry), and apply `envs/staging` once the `mirror postgres-tool` job of a release run is green (copied, and past the scan gate: Terraform runs the pinned digest whether or not that job passed, so the gate is only a reason to wait, not a block).
-- **The copy.** The `tool-images` job of `release.yml` runs on every release run, as the release role, with the app images: tag absent in
-  `zuz/postgres-tool`, it copies the pinned digest (a carbon copy, `docker buildx imagetools create --prefer-index=false`) and reads
-  back that ECR holds the same digest; tag present on the pinned digest, it skips the copy; tag present on another digest, it fails and
-  copies nothing. The repository is IMMUTABLE and has no lifecycle policy, so a pinned image stays pullable. Replication (`zuz/` prefix)
-  puts it in the staging region, which is where `var.ecr_registry` points.
-- **The gate.** The copy goes through the same Inspector gate as the app images (enhanced scanning required, wait for the scan, fail on a
-  critical finding with a fix unless `.github/security/image-scan-ignore.json` excuses it; the image name there is `zuz/postgres-tool`).
-  The job is not part of the release record, and the deploy does not wait for it: a failure shows as a red `mirror postgres-tool` job and
-  does not stop an app release. It is not in `/zuz/release/images/<tag>` (five digests, one per app image).
-- **Setup.** `postgres-tool` is in the default of `ecr_repositories` in `envs/shared`: apply `envs/shared` before the first release run
-  that carries the job (it creates the repository in both regions and adds it to the release role's push and the CI role's read), then
-  `envs/staging` (new task definition revision and the db-tool group's S3 rule).
+- **The image.** `envs/staging/preview.tf` runs `<ecr_registry>/zuz/migrate@<digest>`, the same expression as the migrate task
+  (`var.image_digests["migrate"]`). `tools/migrate/Dockerfile` installs `postgresql-client`, has no ENTRYPOINT and sets `HOME=/tmp`, and
+  the image passes the same gate as the other app images in the `image` job. Nothing else about the task changed (command override of
+  `preview-db.sh`, read-only root, the same security group and its S3 rule).
+- **It follows the releases.** The migrate digest changes with every release, so each staging deploy registers a new revision of the
+  db-tool task definition. The preview stacks read the task definition by family, so they are unaffected. A staging plan after the
+  merge shows the db-tool task definition replaced (new image digest) and nothing else; a release plan shows the same one line on top
+  of the services.
+- **The deploy's migrate-only plan does not include it.** `deploy.yml` plans `-target=module.migrate` first and refuses any change
+  outside the module. The db-tool task definition depends on the variables, not on `module.migrate`, and `module.migrate` does not reach
+  it (`tools/db-tool-image.test.mjs` walks the dependencies of both), so a new digest changes it in the second, whole-root plan only.
+- **The old repository.** `zuz/postgres-tool` still exists in `envs/shared` (in the default of `ecr_repositories`, both regions) and is
+  unused. Removing it from that list is a later apply of the shared stack by its owner; nothing here depends on it, and the card
+  (T-1558) leaves `envs/shared` and `.github/security/image-scan-ignore.json` untouched.
 
 ## Scan exceptions
 

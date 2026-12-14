@@ -5,8 +5,8 @@
 # the instance's attributes unknown). Providers are mocked, so nothing reaches AWS.
 #
 # T-1546: the same whole-root harness also checks the preview db-tool task, which holds the database's master credentials: its image is
-# the private copy in the shared account's ECR (var.ecr_registry, by digest, from envs/staging/tool-images.json), its group reaches S3
-# through the gateway endpoint's prefix list for the image layers, and it has no 0.0.0.0/0 rule.
+# zuz/migrate in the shared account's ECR (var.ecr_registry, by the release's migrate digest; T-1558 replaced the mirrored postgres image),
+# its group reaches S3 through the gateway endpoint's prefix list for the image layers, and it has no 0.0.0.0/0 rule.
 
 mock_provider "aws" {
   mock_resource "aws_iam_policy" {
@@ -203,8 +203,9 @@ run "staging_database_can_be_made_multi_az_again" {
 }
 
 # T-1546: public ECR has no VPC endpoint and serves layers from CloudFront, which the db-tool group cannot reach (443 only to the VPC range
-# and, since this card, S3's prefix list). The task pulls the private copy instead.
-run "staging_db_tool_pulls_the_private_copy_by_digest" {
+# and, since T-1546, S3's prefix list). T-1558: the task runs the release's zuz/migrate image (psql is in it), by the same digest as the
+# migrate task, so the image follows every release.
+run "staging_db_tool_runs_the_migrate_image_by_digest" {
   command = apply
 
   module {
@@ -216,12 +217,12 @@ run "staging_db_tool_pulls_the_private_copy_by_digest" {
   }
 
   assert {
-    condition     = jsondecode(aws_ecs_task_definition.db_tool.container_definitions)[0].image == "111111111111.dkr.ecr.il-central-1.amazonaws.com/zuz/postgres-tool@${jsondecode(file("./envs/staging/tool-images.json"))["postgres-tool"].digest}"
-    error_message = "the db-tool image is <var.ecr_registry>/zuz/postgres-tool@<the pinned digest>, never a tag and never public ECR (T-1546)"
+    condition     = jsondecode(aws_ecs_task_definition.db_tool.container_definitions)[0].image == "111111111111.dkr.ecr.il-central-1.amazonaws.com/zuz/migrate@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    error_message = "the db-tool image is <var.ecr_registry>/zuz/migrate@<the release's migrate digest, the file-level variables' sha256:eee...>, never a tag and never public ECR (T-1558)"
   }
 
   assert {
-    condition     = can(regex("^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/zuz/postgres-tool@sha256:[0-9a-f]{64}$", jsondecode(aws_ecs_task_definition.db_tool.container_definitions)[0].image))
+    condition     = can(regex("^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/zuz/migrate@sha256:[0-9a-f]{64}$", jsondecode(aws_ecs_task_definition.db_tool.container_definitions)[0].image))
     error_message = "the db-tool image is a private ECR reference by sha256 digest"
   }
 
@@ -233,6 +234,28 @@ run "staging_db_tool_pulls_the_private_copy_by_digest" {
   assert {
     condition     = endswith(aws_iam_role_policy_attachment.db_tool_execution.policy_arn, ":policy/service-role/AmazonECSTaskExecutionRolePolicy")
     error_message = "the db-tool execution role pulls with the managed ECS execution policy, as every other execution role does (the repository's Pull statement names zuz-staging-*-execution)"
+  }
+}
+
+# T-1558: the db-tool follows the release: a new migrate digest is a new db-tool image and nothing else about the container changes.
+run "staging_db_tool_follows_the_migrate_digest" {
+  command = apply
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    image_digests = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:1111111111111111111111111111111111111111111111111111111111111111" }
+  }
+
+  plan_options {
+    target = [aws_ecs_task_definition.db_tool]
+  }
+
+  assert {
+    condition     = jsondecode(aws_ecs_task_definition.db_tool.container_definitions)[0].image == "111111111111.dkr.ecr.il-central-1.amazonaws.com/zuz/migrate@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    error_message = "the db-tool image is the migrate digest of the release being deployed (T-1558)"
   }
 }
 
@@ -256,7 +279,7 @@ run "staging_db_tool_group_reaches_s3_through_the_prefix_list_and_not_the_intern
       aws_vpc_security_group_egress_rule.db_tool_s3.prefix_list_id == "pl-63a5400a" &&
       aws_vpc_security_group_egress_rule.db_tool_s3.cidr_ipv4 == null
     )
-    error_message = "the db-tool group gets tcp 443 to the S3 gateway endpoint's prefix list (the mocked endpoint's pl-63a5400a), and no CIDR (T-1546; the same shape as modules/migrate-task's s3 rule; tools/tool-images.test.mjs reads that it is module.network.s3_prefix_list_id)"
+    error_message = "the db-tool group gets tcp 443 to the S3 gateway endpoint's prefix list (the mocked endpoint's pl-63a5400a), and no CIDR (T-1546; the same shape as modules/migrate-task's s3 rule; tools/db-tool-image.test.mjs reads that it is module.network.s3_prefix_list_id)"
   }
 
   assert {

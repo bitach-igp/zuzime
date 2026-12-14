@@ -7,8 +7,8 @@
 // endpoint and serves its layers from CloudFront, so an S3 rule does not help and only the NAT path (or a private copy of the
 // image) does; such a task is listed as a known gap with its follow-up card, and the test fails when the image moves, so the
 // entry cannot go stale. A task definition this test does not know fails (per task definition, not per file), so a new task cannot
-// skip the check. T-1546: the preview db-tool task's image is now a private copy (tools/tool-images.test.mjs), so it is in TASKS and
-// the known-gap list is empty. Every check reads the task definition's own block and asserts that the group exists, so a rename
+// skip the check. T-1546: the preview db-tool task's image is in private ECR (T-1558: the release's zuz/migrate image, see
+// tools/db-tool-image.test.mjs), so it is in TASKS and the known-gap list is empty. Every check reads the task definition's own block and asserts that the group exists, so a rename
 // cannot make a test vacuous.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';

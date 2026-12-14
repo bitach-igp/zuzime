@@ -386,7 +386,7 @@ test('T-1424: on push, resolve (and so every job) waits for RELEASE_ON_MERGE; a 
   assert.deepEqual(gate.map((l) => l.trim()), ["if: ${{ github.event_name != 'push' || vars.RELEASE_ON_MERGE == 'true' }}"]);
   // Every other job reaches resolve through `needs`, so the gate skips the whole run on push.
   const jobs = yamlBlock(yml, 'jobs:', 0).filter((l) => /^ {2}[\w-]+:$/.test(l)).map((l) => l.trim().slice(0, -1));
-  assert.deepEqual(jobs, ['resolve', 'image', 'record', 'tool-images', 'summary', 'deploy-staging', 'handoff']);
+  assert.deepEqual(jobs, ['resolve', 'image', 'record', 'summary', 'deploy-staging', 'handoff']);
   const needs = {};
   for (const id of jobs.slice(1)) {
     const n = yamlBlock(yml, `${id}:`, 2).find((l) => /^ {4}needs:/.test(l));
