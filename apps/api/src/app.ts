@@ -80,6 +80,8 @@ import { StaffTokenVerifier, staffBearerMiddleware } from './admin/staff-token.t
 import { looksLikeConsoleAssertion } from './admin/console-assertion.ts';
 import { StaffAuthService } from './admin/staff-auth.ts';
 import { staffAuthHandlers } from './admin/staff-auth-handlers.ts';
+import { TeamService } from './admin/team.ts';
+import { staffTeamHandlers } from './admin/team-handlers.ts';
 import { StaffRepository } from './admin/staff-repository.ts';
 import { StaffStepUpService } from './admin/staff-step-up.ts';
 import type { JWK } from 'jose';
@@ -308,6 +310,9 @@ function buildServices(o: AppOptions) {
       stepUp: new StaffStepUpService({ repo: staffRepo, identity, port: o.staffAuth, audit, clock, limiter }),
     };
   }
+  // T-1488: the staff management service (T-1487) behind the /admin/team routes; the repository is the handlers' live-admin gate.
+  const staffTeamRepo = new StaffRepository(o.db, pii);
+  const staffTeam = { repo: staffTeamRepo, team: new TeamService({ repo: staffTeamRepo, approvals, audit, clock, notify: notifyPort, alertTo: o.orgIdp?.staffAlertEmail }) };
   const socialLinks = new SocialLinks({ identity, pii, clock });
   const social = new SocialSignIn({ db: o.db, flags, port: () => o.registry.resolve<FederatedIdPPort>('federated-idp', o.market), identity, tokens, clock, events: authEvents });
   const orders = new AddonOrderService(o.db, ledger, accounts, new CreditService(entitlements), o.market);
@@ -481,7 +486,7 @@ function buildServices(o: AppOptions) {
   // webhook-replay job never marks an event the job applied as failed.
   const billingMode = o.registry.bindingFor('billing', o.market)?.mode;
   if (billingMode && billingMode !== 'sim') webhooks.bind(BILLING_WEBHOOK_PROVIDER, { verifier: billingWebhookVerifier(billingPort, flags), process: stripeEventProcessor(inbound) });
-  return { staffAuthServices, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
+  return { staffAuthServices, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
 }
 
 /** T-0043: in prod, the reason a flag cannot be turned on (its port is a simulator), else undefined. */
@@ -671,6 +676,7 @@ export function createApp(o: AppOptions): App {
     providerWebhook: s.webhooks.handler() as Handler,
     crowdedWebhook: s.crowdedWebhook.handler(),
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffAuthHandlers({ ...s.staffAuthServices, jwks: o.staffJwks, clock: s.clock }) : {}),
+    ...(o.staffJwks && o.staffJwks.length ? staffTeamHandlers(s.staffTeam) : {}),
     ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit }), complaints: new ComplaintService(o.db, s.audit), alerts: new AlertService(o.db, s.audit) }),
   };
   // T-0066: money routes refuse a member with an unaccepted required document, behind legal.consentRequired.
