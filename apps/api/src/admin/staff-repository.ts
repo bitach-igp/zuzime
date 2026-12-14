@@ -59,9 +59,10 @@ export class StaffRepository {
   }
 
   /** The non-removed account for an address, by blind index (the bootstrap's founding window, T-1486). */
-  async findAccountByEmail(email: string): Promise<{ id: string; status: string } | undefined> {
-    const r = await this.db.query<{ id: string; status: string }>(`select id, status from identity.staff_account where email_index = $1 and status <> 'removed'`, [this.pii.index(email.trim().toLowerCase(), EMAIL_INDEX)]);
-    return r.rows[0];
+  async findAccountByEmail(email: string): Promise<{ id: string; status: string; createdVia: string } | undefined> {
+    const r = await this.db.query<{ id: string; status: string; created_via: string }>(`select id, status, created_via from identity.staff_account where email_index = $1 and status <> 'removed'`, [this.pii.index(email.trim().toLowerCase(), EMAIL_INDEX)]);
+    const x = r.rows[0];
+    return x && { id: x.id, status: x.status, createdVia: x.created_via };
   }
 
   /** A live role grant; a founding admin's has no approval (the table's check ties that to the invite kind elsewhere). */

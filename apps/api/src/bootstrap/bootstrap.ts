@@ -115,12 +115,17 @@ export async function issueFoundingInvites(db: Database, cipher: PiiCipher, emai
           continue;
         }
         // Only a founding admin's own invited account is re-issued: an invitee with another role is the invite flow's.
-        if (found.status !== 'invited' || !(await tx.liveRoles(found.id)).includes('admin') || (await tx.hasPendingInviteOrChange(found.id, now))) {
+        if (found.status !== 'invited' || found.createdVia !== 'founding' || !(await tx.liveRoles(found.id)).includes('admin') || (await tx.hasPendingInviteOrChange(found.id, now))) {
           out.notes.push(`${masked}: refused: suspended or pending`);
           continue;
         }
         staffId = found.id;
         await tx.revokeFoundingInvitesOf(staffId, now);
+        // Lock order: founding lock, invite row (the revoke), then the account row; the status is re-read under that lock.
+        if ((await tx.lockAccount(staffId)) !== 'invited') {
+          out.notes.push(`${masked}: refused: suspended or pending`);
+          continue;
+        }
       } else {
         staffId = await tx.createAccount({ displayName: email.slice(0, email.lastIndexOf('@')).slice(0, 120), email, status: 'invited', createdVia: 'founding', now });
         await tx.grantRole({ staffId, role: 'admin', now });
@@ -148,14 +153,15 @@ export async function run(db: Database, opts: BootstrapOptions): Promise<Bootstr
       (created ? report.created : report.existing).push(`system account ${type} ${currency}`);
     }
   }
+  const docs = await db.query<{ doc_key: string }>('select distinct doc_key from legal.document_version');
+  report.notes.push(`legal: ${docs.rows.length} of 7 document kinds have a version; nothing created (no draft state), enter the text in the console`);
+  const plans = await db.query<{ n: string }>('select count(*)::text as n from billing.plan');
+  report.notes.push(`plans: ${plans.rows[0]?.n ?? '0'} in the catalogue; nothing created (prices go through the A13 propose/approve flow)`);
+  // Last, after every read that can fail: a committed, audited code must always reach the printed report.
   if (emails && opts.cipher) {
     const { issued, notes } = await issueFoundingInvites(db, opts.cipher, emails, opts.now ?? new Date());
     report.founding.push(...issued.map(({ email, code, expiresAt }) => ({ email, code, expiresAt })));
     report.notes.push(...notes);
   }
-  const docs = await db.query<{ doc_key: string }>('select distinct doc_key from legal.document_version');
-  report.notes.push(`legal: ${docs.rows.length} of 7 document kinds have a version; nothing created (no draft state), enter the text in the console`);
-  const plans = await db.query<{ n: string }>('select count(*)::text as n from billing.plan');
-  report.notes.push(`plans: ${plans.rows[0]?.n ?? '0'} in the catalogue; nothing created (prices go through the A13 propose/approve flow)`);
   return report;
 }

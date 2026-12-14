@@ -373,6 +373,25 @@ describe('founding window (T-1486)', () => {
     expect(await cnt(`select 1 from identity.staff_invite where staff_id = '${changing}'`)).toBe(0);
   });
 
+  it('refuses an invited account that has no admin role, and a non-founding invited one', async () => {
+    await seed('active.one@example.org', 'active');
+    await seed(A, 'invited', { admin: false });
+    const viaInvite = await repo.createAccount({ displayName: 'Invitee', email: B, status: 'invited', createdVia: 'invite', now: NOW });
+    await fdb.query(`insert into identity.staff_role (id, staff_id, role, granted_at) values ($1, $2, 'admin', $3)`, [uuidv7(), viaInvite, NOW]);
+    const lines = await boot(flags(A, B, C));
+    expect(founding(lines).map((i) => i.email)).toEqual([maskEmail(C)]);
+    expect(lines.map((l) => (JSON.parse(l) as Line).note ?? '').filter((n) => n.includes('refused: suspended or pending'))).toHaveLength(2);
+    expect(await cnt(`select 1 from identity.staff_invite where kind = 'founding'`)).toBe(1);
+  });
+
+  it('a failing legal or plan read leaves no invite, no audit row and nothing printed', async () => {
+    for (const table of ['legal.document_version', 'billing.plan']) {
+      const failing: Database = { query: async (t, p) => { if (t.includes(table)) throw new Error('injected'); return fdb.query(t, p); }, transaction: fdb.transaction };
+      await expect(run(failing, { appEnv: 'staging', adminEmails: [A], cipher, now: NOW })).rejects.toThrow('injected');
+      for (const t of ['identity.staff_invite', 'identity.staff_account', 'audit.entry']) expect(await cnt(`select 1 from ${t}`)).toBe(0);
+    }
+  });
+
   it('(j) every founding invite is unannounced, so the worker alerts it', async () => {
     await boot(flags(A, B));
     expect(await cnt(`select 1 from identity.staff_invite where kind = 'founding'`)).toBe(2);
