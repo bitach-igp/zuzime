@@ -1,4 +1,4 @@
-h1:nf38fJiGaDQ0PdUHEvYEmuFvwz2z4aeD9tlbr8O1RVw=
+h1:PDtEW91dUP5AdS/zsfB25SUxjN0u50MlTlaz0U8x+Co=
 0001_kyc.sql h1:FpvIGeWI6qULwIcRVQsX2b0iWZH2NQNoChGmS/7+b74=
 0002_member_preference.sql h1:YIyQ9EcJSY/sXcRG+pkWoTZghqAK8VU9PIuD8PqRjM8=
 0003_accounts_and_sessions.sql h1:KOfIoCFz2Rlp+SauWFZJbEn8yNpaJ4EPtwTZJQPw5Tg=
@@ -16,3 +16,4 @@ h1:nf38fJiGaDQ0PdUHEvYEmuFvwz2z4aeD9tlbr8O1RVw=
 0015_qualification_evidence_link.sql h1:CigSvKhjcK1xZAZCaJ0pDJ66fnNMkwpHVtpBaBhEu3Q=
 0016_account_erasure.sql h1:VWgpRkxj+lQwFrX4ttgvtnNsR9b4NnuaQNKbhnpPUpM=
 0017_recipient_category_camper.sql h1:Eb+d8iJTzgnPj+ObXLH6vJYTXQURkKhcJ1Rl/SDZ8DE=
+0018_staff_identity.sql h1:p3UhQcfxixCRTS8uZPbbQJt1UDgOc4j5E0QqLegO88w=
