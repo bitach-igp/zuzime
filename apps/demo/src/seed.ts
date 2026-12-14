@@ -24,7 +24,7 @@ import { ApiError, createClient, type Schemas } from '@zuz/sdk';
 import { z } from 'zod';
 import { DEFAULT_PORT, DEFAULT_SIMULATOR_PORT } from './dev.ts';
 import { DEMO_PLANS, DEMO_PRICE_RULE, deviceIdOf, FUNDING, INSTITUTION, MISSING, passkeyOf, PERSONAS, rosterCsv, STAFF_PERSONAS, type Persona } from './personas.ts';
-import { seedStaff, staffClients } from './staff.ts';
+import { assertLoopback, seedStaff, staffClients } from './staff.ts';
 
 export interface SeedTarget {
   /** The API's base URL, with or without /v1. */
@@ -84,6 +84,7 @@ const wire = (response: object): Record<string, never> => response as Record<str
 const partyOf = (accessToken: string): string => (JSON.parse(Buffer.from(accessToken.split('.')[1] ?? '', 'base64url').toString('utf8')) as { sub: string }).sub;
 
 export async function seed(target: SeedTarget): Promise<SeedResult> {
+  if (target.staffKey) assertLoopback(target.apiUrl, 'the API the seed talks to'); // before the first write of any kind
   const personas: SeededPersona[] = [];
   for (const persona of PERSONAS) personas.push(await seedPersona(target, persona));
   if (!target.staffKey) return { personas };
@@ -389,6 +390,13 @@ const seedConfigSchema = z.object({
   PII_INDEX_KEY: z.string().optional(),
 });
 
+/** The staff seed's handle from the CLI's environment. Refuses a missing key or a database that is not on this machine, before it connects. */
+export function staffHandleFromEnv(config: { DATABASE_URL?: string | undefined; PII_DATA_KEY?: string | undefined; PII_INDEX_KEY?: string | undefined; APP_ENV?: string | undefined }, connect: (url: string) => Database): NonNullable<SeedTarget['staff']> {
+  if (!config.DATABASE_URL || !config.PII_DATA_KEY || !config.PII_INDEX_KEY) throw new Error('With ADMIN_API_SIGNING_KEY the seed also needs DATABASE_URL, PII_DATA_KEY and PII_INDEX_KEY, the ones the running demo uses (the staff accounts are real rows)');
+  assertLoopback(config.DATABASE_URL, 'DATABASE_URL for the staff seed');
+  return { db: connect(config.DATABASE_URL), pii: createPiiCipher({ dataKey: new Secret(config.PII_DATA_KEY), indexKey: new Secret(config.PII_INDEX_KEY) }), appEnv: config.APP_ENV };
+}
+
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   try {
@@ -398,9 +406,7 @@ if (isMain) {
     try {
       let staff: SeedTarget['staff'];
       if (staffKey) {
-        if (!config.DATABASE_URL || !config.PII_DATA_KEY || !config.PII_INDEX_KEY) throw new Error('With ADMIN_API_SIGNING_KEY the seed also needs DATABASE_URL, PII_DATA_KEY and PII_INDEX_KEY, the ones the running demo uses (the staff accounts are real rows)');
-        pool = createPgDatabase(config.DATABASE_URL, { max: 2 });
-        staff = { db: pool, pii: createPiiCipher({ dataKey: new Secret(config.PII_DATA_KEY), indexKey: new Secret(config.PII_INDEX_KEY) }), appEnv: config.APP_ENV };
+        staff = staffHandleFromEnv(config, (url) => (pool = createPgDatabase(url, { max: 2 })));
       }
       process.stdout.write(`${formatTable(await seed({ apiUrl: config.DEMO_API_URL, panelUrl: config.DEMO_PANEL_URL, staffKey, staff }))}\n`);
     } finally {

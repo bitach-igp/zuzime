@@ -62,6 +62,19 @@ function assertDemoEnv(appEnv: string | undefined, what: string): void {
   if (!DEV_ENVS.includes(appEnv)) throw new Error(`refused: ${what} runs only when APP_ENV is development or test (got ${appEnv ? JSON.stringify(appEnv) : 'nothing'}); staff in a deployed environment arrive through founding codes and /admin/team`);
 }
 
+const LOOPBACK = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+/** The demo's passkey seeds are public: refuse any address that is not this machine, whatever APP_ENV says. Names the use, never the URL. */
+export function assertLoopback(url: string, what: string): void {
+  let host: string;
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    throw new Error(`refused: ${what} is not a URL`);
+  }
+  if (!LOOPBACK.has(host)) throw new Error(`refused: ${what} must be on this machine (localhost, 127.0.0.1 or ::1); the demo staff use public passkey seeds`);
+}
+
 const apiBase = (target: StaffTarget): string => {
   const base = target.apiUrl.replace(/\/$/, '');
   return base.endsWith('/v1') ? base : `${base}/v1`;
@@ -152,15 +165,22 @@ export async function seedStaffAccount(env: StaffEnv, persona: StaffPersona, rol
     if (found?.status === 'active') return { staffId: found.id };
     if (found && found.status !== 'invited') throw new Error(`${persona.sub} exists but is ${found.status}; reset the demo database`);
     const staffId = found?.id ?? (await tx.createAccount({ displayName: persona.name, email: persona.email, status: 'invited', createdVia: 'invite', now }));
-    // Two admins decide a staff change: the proposer's request counts as the first approval, the second admin's decision approves it.
-    const proposer = { partyId: staffPartyId(approvers.proposer), role: 'admin' };
-    const request = await approvals.request({ kind: 'zuz_staff_change', subject: `zuz_staff:${staffId}:${uuidv7(now)}`, scope: 'platform', requestedBy: proposer, payload: { staffId, change: 'invite', roles: [...roles].sort(), proposedBy: approvers.proposer } }, now, { tx: tx.db });
-    const approved = await approvals.decide(request.id, { partyId: staffPartyId(approvers.approver), role: 'admin' }, 'approve', now, { expectedKind: 'zuz_staff_change', tx: tx.db });
-    if (approved.status !== 'approved') throw new Error(`The demo approval for ${persona.sub} is ${approved.status} after two admins`);
-    if (!found) for (const role of roles) await tx.grantRole({ staffId, role, now, approvalId: approved.id });
+    // A rerun on a still-invited account keeps its roles' approval and only replaces the lost code; it never writes a second approval.
+    const earlier = found && (await tx.db.query<{ id: string }>(`select id from ops.approval_request where kind = 'zuz_staff_change' and status = 'approved' and subject like $1 order by created_at desc, id desc limit 1`, [`zuz_staff:${staffId}:%`])).rows[0];
+    if (found && !earlier) throw new Error(`${persona.sub} is invited without an approved demo approval; reset the demo database`);
+    let approvalId = earlier ? earlier.id : '';
+    if (!found) {
+      // Two admins decide a staff change: the proposer's request counts as the first approval, the second admin's decision approves it.
+      const proposer = { partyId: staffPartyId(approvers.proposer), role: 'admin' };
+      const request = await approvals.request({ kind: 'zuz_staff_change', subject: `zuz_staff:${staffId}:${uuidv7(now)}`, scope: 'platform', requestedBy: proposer, payload: { staffId, change: 'invite', roles: [...roles].sort(), proposedBy: approvers.proposer } }, now, { tx: tx.db });
+      const approved = await approvals.decide(request.id, { partyId: staffPartyId(approvers.approver), role: 'admin' }, 'approve', now, { expectedKind: 'zuz_staff_change', tx: tx.db });
+      if (approved.status !== 'approved') throw new Error(`The demo approval for ${persona.sub} is ${approved.status} after two admins`);
+      approvalId = approved.id;
+      for (const role of roles) await tx.grantRole({ staffId, role, now, approvalId });
+    }
     await tx.revokeInvitesOf(staffId, now);
     const code = newInviteCode();
-    await tx.createInvite({ staffId, kind: 'invite', codeHash: inviteHash(code), issuedAt: now, expiresAt: new Date(now.getTime() + INVITE_TTL_MS), approvalId: approved.id });
+    await tx.createInvite({ staffId, kind: 'invite', codeHash: inviteHash(code), issuedAt: now, expiresAt: new Date(now.getTime() + INVITE_TTL_MS), approvalId });
     return { staffId, code };
   });
 }
@@ -172,6 +192,7 @@ export async function seedStaffAccount(env: StaffEnv, persona: StaffPersona, rol
  */
 export async function seedStaff(env: StaffEnv, target: StaffTarget, key: StaffKey, personas: readonly StaffPersona[], now: Date): Promise<Record<string, string>> {
   assertDemoEnv(env.appEnv, 'the staff seed');
+  assertLoopback(target.apiUrl, 'the API the staff seed talks to');
   const repo = new StaffRepository(env.db, env.pii);
   const ids: Record<string, string> = {};
   const adminPersonas = personas.filter((p) => p.roles.includes('admin'));

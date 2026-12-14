@@ -9,7 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { startDev, type RunningDev } from './dev.ts';
 import { STAFF_PASSKEY_SEEDS, STAFF_PERSONAS, staffPasskeyOf } from './personas.ts';
 import { seedStaff, seedStaffAccount, staffSignIn, staffToken, type StaffEnv } from './staff.ts';
-import type { SeedTarget } from './seed.ts';
+import { seed, staffHandleFromEnv, type SeedTarget } from './seed.ts';
 
 let db: TestDatabase;
 let dev: RunningDev;
@@ -109,6 +109,62 @@ describe('the demo staff are real staff accounts (T-1489)', () => {
     }
   }, 60_000);
 
+  it('(a2c) a seed aimed at an API that is not on this machine refuses before any write, whatever APP_ENV says', async () => {
+    const fresh = await createTestDatabase();
+    try {
+      for (const apiUrl of ['https://api.staging.example.com', 'http://10.0.0.5:3000', 'http://localhost.example.com', 'not a url']) {
+        await expect(seedStaff({ db: fresh, pii: dev.pii, appEnv: 'development' }, { ...target, apiUrl }, key, STAFF_PERSONAS, new Date())).rejects.toThrow(/on this machine|not a URL/);
+        await expect(seed({ ...target, apiUrl })).rejects.toThrow(/on this machine|not a URL/);
+      }
+      const written = await fresh.query<{ n: string }>('select ((select count(*) from identity.staff_account) + (select count(*) from identity.staff_invite) + (select count(*) from audit.entry))::text as n');
+      expect(written.rows[0]!.n).toBe('0');
+      // Loopback in each spelling is fine up to the point of talking to it (the guard does not throw).
+      for (const apiUrl of ['http://localhost:1', 'http://127.0.0.1:1', 'http://[::1]:1']) {
+        await expect(seedStaff({ db: fresh, pii: dev.pii, appEnv: 'development' }, { ...target, apiUrl }, key, STAFF_PERSONAS, new Date())).rejects.not.toThrow(/on this machine/);
+      }
+    } finally {
+      await fresh.close();
+    }
+  }, 60_000);
+
+  it('(a2d) the seed CLI refuses a database that is not on this machine before it connects', () => {
+    const keys = { PII_DATA_KEY: randomBytes(32).toString('base64'), PII_INDEX_KEY: randomBytes(32).toString('base64'), APP_ENV: 'development' };
+    let connected = 0;
+    const connect = (): never => {
+      connected++;
+      throw new Error('connected');
+    };
+    for (const DATABASE_URL of ['postgres://u:p@db.staging.internal:5432/club', 'postgres://u:p@10.1.2.3/club', 'postgres://u@club.rds.amazonaws.com/club']) {
+      expect(() => staffHandleFromEnv({ ...keys, DATABASE_URL }, connect)).toThrow(/on this machine/);
+    }
+    expect(() => staffHandleFromEnv({ ...keys, DATABASE_URL: 'postgres://u@localhost:5544/club' }, connect)).toThrow('connected');
+    expect(connected).toBe(1);
+    expect(() => staffHandleFromEnv({ ...keys }, connect)).toThrow(/DATABASE_URL/);
+  });
+
+  it('(a2e) a rerun on a still-invited account keeps its approval and only replaces the code', async () => {
+    const ids = await seedStaff(env, target, key, STAFF_PERSONAS, new Date());
+    const approvers = { proposer: ids['staff-admin-1']!, approver: ids['staff-admin-2']! };
+    const person = { sub: 'staff-ops-8', name: 'Omer Ops', email: 'omer.ops@example.test', roles: ['ops'] } as const;
+    const first = await seedStaffAccount(env, person, person.roles, new Date(), approvers);
+    const approvalsBefore = await count("ops.approval_request where kind = 'zuz_staff_change'");
+    const second = await seedStaffAccount(env, person, person.roles, new Date(), approvers);
+    expect(second.staffId).toBe(first.staffId);
+    expect(second.code).toBeTypeOf('string');
+    expect(second.code).not.toBe(first.code);
+    expect(await count("ops.approval_request where kind = 'zuz_staff_change'")).toBe(approvalsBefore);
+    const rows = await db.query<{ role_approval: string; invite_approval: string; revoked: boolean }>(
+      `select r.approval_id as role_approval, i.approval_id as invite_approval, i.revoked_at is not null as revoked from identity.staff_role r join identity.staff_invite i on i.staff_id = r.staff_id where r.staff_id = $1 order by i.issued_at, i.id`,
+      [first.staffId],
+    );
+    expect(rows.rows).toHaveLength(2);
+    expect(rows.rows.map((r) => r.revoked)).toEqual([true, false]);
+    expect(new Set(rows.rows.flatMap((r) => [r.role_approval, r.invite_approval])).size).toBe(1);
+    // Without an approved approval behind it, the account is refused, not given a code.
+    await db.query("update ops.approval_request set status = 'rejected' where kind = 'zuz_staff_change' and subject like $1", [`zuz_staff:${first.staffId}:%`]);
+    await expect(seedStaffAccount(env, person, person.roles, new Date(), approvers)).rejects.toThrow(/without an approved demo approval/);
+  }, 60_000);
+
   it('(a3) seedStaffAccount never makes an admin: admins arrive only through founding codes', async () => {
     const wrong = { sub: 'staff-admin-3', name: 'Ava Admin', email: 'ava.admin@example.test', roles: ['admin'] } as const;
     const ids = await seedStaff(env, target, key, STAFF_PERSONAS, new Date());
@@ -142,8 +198,11 @@ describe('the demo staff are real staff accounts (T-1489)', () => {
     const ids = await seedStaff(env, target, key, STAFF_PERSONAS, new Date());
     const sam = ids['staff-support-1']!;
     await db.query("update identity.staff_passkey set credential_id = credential_id || 'x' where staff_id = $1", [sam]);
-    await expect(seedStaff(env, target, key, STAFF_PERSONAS, new Date())).rejects.toThrow(/staff-support-1/);
-    await db.query("update identity.staff_passkey set credential_id = left(credential_id, length(credential_id) - 1) where staff_id = $1", [sam]);
+    try {
+      await expect(seedStaff(env, target, key, STAFF_PERSONAS, new Date())).rejects.toThrow(/staff-support-1/);
+    } finally {
+      await db.query("update identity.staff_passkey set credential_id = left(credential_id, length(credential_id) - 1) where staff_id = $1", [sam]);
+    }
   }, 120_000);
 
   it('(d) the staff token carries sub = staff id, sid of a live session GET /admin/auth/session resolves, and the account roles', async () => {
