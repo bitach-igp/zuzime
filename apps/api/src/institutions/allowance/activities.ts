@@ -271,7 +271,7 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     const req = await this.approvals.request({ kind: 'allowance_run', subject: wf, scope: (await this.institutionOf(wf)) ?? 'unknown', requestedBy: by, amount: total }, now);
     if (req.status !== 'awaiting_second_approval' || req.requestedBy === requestedBy) return req.status === 'approved';
     // The same run asked for by a different finance member is their approval.
-    return (await this.approvals.decide(req.id, by, 'approve', now, 'second finance approver')).status === 'approved';
+    return (await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'allowance_run', reason: 'second finance approver' })).status === 'approved';
   }
 
   async payMember(wf: string, key: string, memberPartyId: string, amount: Money, attempt?: number) {

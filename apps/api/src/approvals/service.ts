@@ -3,7 +3,7 @@
 // the requester cannot be an approver of their own money request; over-threshold amounts and
 // money flags always need two.
 import { DomainError, isUuidShape, uuidv7, type Currency, type Money } from '@zuz/domain';
-import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 
 
 export type ApprovalKind = 'allowance_run' | 'payout' | 'flag_flip' | 'provider_binding' | 'ledger_correction' | 'fx_rate' | 'staff_grant' | 'institution_deposit' | 'credit_limit' | 'kyb_decision' | 'price_rule' | 'plan_version' | 'legal_publish';
@@ -56,6 +56,16 @@ export function approversRequired(kind: ApprovalKind, amount?: Money): number {
   return 1;
 }
 
+export interface DecideOptions {
+  /** The kind (or kinds) the caller means to decide; any other kind's request answers NOT_FOUND. Required: no caller decides "whatever this id is". */
+  expectedKind: ApprovalKind | readonly ApprovalKind[];
+  reason?: string;
+  /** The caller's transaction: the decision runs on it and commits or rolls back with it. */
+  tx?: SqlClient;
+  /** Runs on the locked row after the role rules and before the decision is written; a thrown DomainError rolls the decision back. */
+  check?: (row: ApprovalRequest, tx: SqlClient) => Promise<void>;
+}
+
 export class ApprovalService {
   private readonly db: Database;
   constructor(db: Database) {
@@ -79,25 +89,27 @@ export class ApprovalService {
     return BigInt(r.rows[0]?.total ?? '0') + input.amount.minor > SECOND_APPROVER_THRESHOLD_ILS_MINOR ? 2 : 1;
   }
 
-  /** Creates (or returns) the request for (kind, subject). The requester's own approval counts only for single-approver actions. */
-  async request(input: { kind: ApprovalKind; subject: string; scope: string; requestedBy: Approver; amount?: Money; payload?: Record<string, unknown>; ttlMs?: number }, now: Date): Promise<ApprovalRequest> {
+  /**
+   * Creates (or returns) the request for (kind, subject). The requester's own approval counts only for single-approver actions.
+   * With `opts.tx` the request is written on the caller's transaction (no nested one), so a caller can lock its own rows first and
+   * the request commits or rolls back with them. The insert is `on conflict do nothing`: a duplicate must not abort the caller's transaction.
+   */
+  async request(input: { kind: ApprovalKind; subject: string; scope: string; requestedBy: Approver; amount?: Money; payload?: Record<string, unknown>; ttlMs?: number }, now: Date, opts: { tx?: SqlClient } = {}): Promise<ApprovalRequest> {
     const id = uuidv7(now);
-    try {
-      // An institution's payouts are summed over a rolling day under its row lock (T-0545, F43), so the sum and the insert are one step.
-      await this.db.transaction(async (tx) => {
-        const required = await this.requiredFor(tx, input, now);
-        await tx.query(
-          `insert into ops.approval_request (id, kind, subject, payload, amount_minor, currency, required, scope, requested_by, status, expires_at, created_at)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-          [id, input.kind, input.subject, JSON.stringify(input.payload ?? {}), input.amount?.minor.toString() ?? null, input.amount?.currency ?? null, required, input.scope, input.requestedBy.partyId, required === 1 ? 'pending' : 'awaiting_second_approval', new Date(now.getTime() + (input.ttlMs ?? DEFAULT_TTL_MS)), now],
-        );
-      });
-    } catch (e) {
-      if (!isPgError(e, PG.UNIQUE_VIOLATION)) throw e;
-    }
-    const r = (await this.find(input.kind, input.subject))!;
+    // An institution's payouts are summed over a rolling day under its row lock (T-0545, F43), so the sum and the insert are one step.
+    const write = async (tx: SqlClient): Promise<void> => {
+      const required = await this.requiredFor(tx, input, now);
+      await tx.query(
+        `insert into ops.approval_request (id, kind, subject, payload, amount_minor, currency, required, scope, requested_by, status, expires_at, created_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) on conflict (kind, subject) do nothing`,
+        [id, input.kind, input.subject, JSON.stringify(input.payload ?? {}), input.amount?.minor.toString() ?? null, input.amount?.currency ?? null, required, input.scope, input.requestedBy.partyId, required === 1 ? 'pending' : 'awaiting_second_approval', new Date(now.getTime() + (input.ttlMs ?? DEFAULT_TTL_MS)), now],
+      );
+    };
+    if (opts.tx) await write(opts.tx);
+    else await this.db.transaction(write);
+    const r = (await this.find(input.kind, input.subject, opts.tx))!;
     // The requester's intent counts as the first approval for money actions; a second person must still approve.
-    if (r.approvals === 0 && (input.kind === 'allowance_run' || input.kind === 'payout')) return this.decide(r.id, input.requestedBy, 'approve', now, 'requested');
+    if (r.approvals === 0 && (input.kind === 'allowance_run' || input.kind === 'payout')) return this.decide(r.id, input.requestedBy, 'approve', now, { expectedKind: input.kind, reason: 'requested', ...(opts.tx ? { tx: opts.tx } : {}) });
     return r;
   }
 
@@ -106,17 +118,24 @@ export class ApprovalService {
     await this.db.query(`update ops.approval_request set status = 'expired', decided_at = $2 where id = $1 and status in ('pending','awaiting_second_approval')`, [requestId, now]);
   }
 
-  async decide(requestId: string, by: Approver, decision: 'approve' | 'reject', now: Date, reason?: string): Promise<ApprovalRequest> {
-    const pre = await this.get(requestId);
-    if (!pre) throw new DomainError('NOT_FOUND', 'Approval request not found');
-    if ((pre.status === 'pending' || pre.status === 'awaiting_second_approval') && Date.parse(pre.expiresAt) <= now.getTime()) {
-      await this.expire(requestId, now);
-      throw new DomainError('IDEMPOTENCY_CONFLICT', 'Request expired');
-    }
-    return this.db.transaction(async (tx) => {
+  /**
+   * Decides one request. `opts.expectedKind` is the kind the caller means to decide: a request of any other kind answers NOT_FOUND, the
+   * same answer as an unknown id (no oracle across kinds), before anything else is looked at and with nothing written. The kind is judged
+   * on the row read under `for update`, so a concurrent change cannot slip in between the check and the decision. Then the role rules, then
+   * `opts.check` (it may throw a DomainError, which rolls the decision back), then the decision. With `opts.tx` it all runs on the caller's
+   * transaction (no nested one) and commits or rolls back with the caller's other writes; without, it opens its own.
+   */
+  async decide(requestId: string, by: Approver, decision: 'approve' | 'reject', now: Date, opts: DecideOptions): Promise<ApprovalRequest> {
+    const kinds: readonly ApprovalKind[] = typeof opts.expectedKind === 'string' ? [opts.expectedKind] : opts.expectedKind;
+    const reason = opts.reason;
+    const run = async (tx: SqlClient): Promise<ApprovalRequest | 'expired'> => {
       const row = await tx.query<Row>('select r.*, (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = $2) as approvals from ops.approval_request r where r.id = $1 for update', [requestId, 'approve']);
       const r = row.rows[0];
-      if (!r) throw new DomainError('NOT_FOUND', 'Approval request not found');
+      if (!r || !kinds.includes(r.kind)) throw new DomainError('NOT_FOUND', 'Approval request not found');
+      if ((r.status === 'pending' || r.status === 'awaiting_second_approval') && new Date(r.expires_at).getTime() <= now.getTime()) {
+        await tx.query(`update ops.approval_request set status = 'expired', decided_at = $2 where id = $1 and status in ('pending','awaiting_second_approval')`, [requestId, now]);
+        return 'expired';
+      }
       if (r.status === 'approved' || r.status === 'rejected') throw new DomainError('IDEMPOTENCY_CONFLICT', `Request already ${r.status}`);
       if (r.status === 'expired') throw new DomainError('IDEMPOTENCY_CONFLICT', 'Request expired');
       // Distinct approvers are guaranteed by unique (request_id, decided_by): one person decides once.
@@ -134,12 +153,10 @@ export class ApprovalService {
       if (r.kind === 'legal_publish' && by.role !== 'admin') throw new DomainError('FORBIDDEN', 'Only admins approve legal documents');
       if (r.kind === 'institution_deposit' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only Zuz finance approves institution deposits');
       if ((r.kind === 'allowance_run' || r.kind === 'payout') && r.required >= 2 && reason !== 'requested' && by.role !== 'finance' && by.role !== 'org_admin') throw new DomainError('FORBIDDEN', 'A finance-role approver is required');
-      try {
-        await tx.query('insert into ops.approval_decision (id, request_id, decided_by, role, decision, reason, at) values ($1, $2, $3, $4, $5, $6, $7)', [uuidv7(now), requestId, by.partyId, by.role, decision, reason ?? null, now]);
-      } catch (e) {
-        if (isPgError(e, PG.UNIQUE_VIOLATION)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This person already decided');
-        throw e;
-      }
+      if (opts.check) await opts.check(toRequest(r), tx);
+      // `on conflict`, not a caught unique violation: a Postgres error would abort the caller's transaction.
+      const inserted = await tx.query('insert into ops.approval_decision (id, request_id, decided_by, role, decision, reason, at) values ($1, $2, $3, $4, $5, $6, $7) on conflict (request_id, decided_by) do nothing returning id', [uuidv7(now), requestId, by.partyId, by.role, decision, reason ?? null, now]);
+      if (inserted.rows.length === 0) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This person already decided');
       if (decision === 'reject') {
         await tx.query(`update ops.approval_request set status = 'rejected', decided_at = $2 where id = $1`, [requestId, now]);
       } else {
@@ -149,16 +166,20 @@ export class ApprovalService {
       }
       const after = await tx.query<Row>('select r.*, (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = $2) as approvals from ops.approval_request r where r.id = $1', [requestId, 'approve']);
       return toRequest(after.rows[0]!);
-    });
+    };
+    // An expiry is written, then refused: on our own transaction it commits before the refusal; on the caller's it is the caller's to commit.
+    const out = opts.tx ? await run(opts.tx) : await this.db.transaction(run);
+    if (out === 'expired') throw new DomainError('IDEMPOTENCY_CONFLICT', 'Request expired');
+    return out;
   }
 
-  async find(kind: ApprovalKind, subject: string): Promise<ApprovalRequest | undefined> {
-    const r = await this.db.query<Row>(`select r.*, (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = 'approve') as approvals from ops.approval_request r where kind = $1 and subject = $2`, [kind, subject]);
+  async find(kind: ApprovalKind, subject: string, client: SqlClient = this.db): Promise<ApprovalRequest | undefined> {
+    const r = await client.query<Row>(`select r.*, (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = 'approve') as approvals from ops.approval_request r where kind = $1 and subject = $2`, [kind, subject]);
     return r.rows[0] ? toRequest(r.rows[0]) : undefined;
   }
 
-  async get(id: string): Promise<ApprovalRequest | undefined> {
-    const r = await this.db.query<Row>(`select r.*, (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = 'approve') as approvals from ops.approval_request r where id = $1`, [id]);
+  async get(id: string, client: SqlClient = this.db): Promise<ApprovalRequest | undefined> {
+    const r = await client.query<Row>(`select r.*, (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = 'approve') as approvals from ops.approval_request r where id = $1`, [id]);
     return r.rows[0] ? toRequest(r.rows[0]) : undefined;
   }
 

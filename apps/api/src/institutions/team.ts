@@ -225,7 +225,7 @@ export class InstitutionTeam {
     const p = pre?.payload as unknown as GrantPayload | undefined;
     if (!pre || pre.kind !== 'staff_grant' || p?.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Grant not found');
     if (p.partyId === admin) throw new DomainError('FORBIDDEN', 'You cannot approve your own role');
-    const grant = await this.d.approvals.decide(grantId, { partyId: admin, role: 'org_admin' }, 'approve', now);
+    const grant = await this.d.approvals.decide(grantId, { partyId: admin, role: 'org_admin' }, 'approve', now, { expectedKind: 'staff_grant' });
     if (grant.status !== 'approved') return { grant };
     return { grant, staff: await this.apply(institutionId, p.partyId, p.role, { partyId: admin, role: 'org_admin' }, p.reason, now, grantId) };
   }
@@ -234,7 +234,7 @@ export class InstitutionTeam {
     const payload: GrantPayload = { institutionId, partyId, role, reason };
     let grant = await this.d.approvals.request({ kind: 'staff_grant', subject: `staff:${institutionId}:${partyId}:${role}:${key}`, scope: `institution:${institutionId}`, requestedBy: by, payload: { ...payload } }, now);
     if (grant.approvals === 0) {
-      grant = await this.d.approvals.decide(grant.id, by, 'approve', now, 'proposed');
+      grant = await this.d.approvals.decide(grant.id, by, 'approve', now, { expectedKind: 'staff_grant', reason: 'proposed' });
       await this.d.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'institution.staff.propose', subject: partyId, reason, payload: { institutionId, role, grantId: grant.id } }, now);
     }
     return grant;

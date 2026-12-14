@@ -226,7 +226,7 @@ export class InstitutionDeposits {
       );
     }
     let approval = await this.d.approvals.request({ kind: 'institution_deposit', subject: `deposit:${id}`, scope: institutionId, requestedBy: actor, amount: input.amount, payload: { institutionId, rail: input.rail, bankReference: input.bankReference, valueDate: input.valueDate } }, now);
-    if (approval.approvals === 0) approval = await this.d.approvals.decide(approval.id, actor, 'approve', now, 'recorded');
+    if (approval.approvals === 0) approval = await this.d.approvals.decide(approval.id, actor, 'approve', now, { expectedKind: 'institution_deposit', reason: 'recorded' });
     await this.d.db.query('update ops.institution_deposit set approval_id = $2 where id = $1', [id, approval.id]);
     await this.d.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.deposit.record', subject: institutionId, reason: `Deposit ${input.rail} ${input.bankReference}`, payload: { depositId: id, amount: toWire(input.amount), rail: input.rail, bankReference: input.bankReference, valueDate: input.valueDate, ...(fromCase ? { caseId: fromCase.id } : {}) } }, now);
     return this.view((await this.row(id))!, actor.partyId);
@@ -255,7 +255,7 @@ export class InstitutionDeposits {
     const approval = r.approval_id ? await this.d.approvals.get(r.approval_id) : undefined;
     if (!approval) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This deposit is still being recorded');
     // Approved already but not posted (a crash between the two): finish the post, which is keyed and safe to repeat.
-    const after = approval.status === 'approved' ? approval : await this.d.approvals.decide(approval.id, actor, 'approve', now);
+    const after = approval.status === 'approved' ? approval : await this.d.approvals.decide(approval.id, actor, 'approve', now, { expectedKind: 'institution_deposit' });
     if (after.status !== 'approved') return this.view(r, actor.partyId);
     await this.post(r, actor, now);
     return this.view((await this.row(id))!, actor.partyId);
@@ -267,7 +267,7 @@ export class InstitutionDeposits {
     if (!why || why.length > 500) throw new DomainError('VALIDATION_FAILED', 'A reason of 1 to 500 characters is required');
     const r = await this.requireRow(id);
     if (r.status !== 'pending' || !r.approval_id) throw new DomainError('IDEMPOTENCY_CONFLICT', `This deposit is already ${r.status}`);
-    await this.d.approvals.decide(r.approval_id, actor, 'reject', now, why);
+    await this.d.approvals.decide(r.approval_id, actor, 'reject', now, { expectedKind: 'institution_deposit', reason: why });
     await this.d.db.query(`update ops.institution_deposit set status = 'rejected', decided_at = $2 where id = $1 and status = 'pending'`, [id, now]);
     // A suspense case recorded through this deposit is open again for the corrected record.
     await this.d.db.query(`update ops.case set payload = payload - 'depositId' where kind = 'suspense' and payload->>'depositId' = $1 and status in ('open', 'investigating')`, [id]);

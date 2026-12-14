@@ -141,7 +141,7 @@ describe('institution deposits (T-0614, TST-INS-007)', () => {
   it('approved but not yet posted (a crash between the two) posts on the next approve, once', async () => {
     const r = (await record(A, INST, { bankReference: 'CRASH-1', amount: { minor: '30000', currency: 'ILS' } }, 'dep-crash-1')).body as InstitutionDeposit;
     const approvalId = (await db.query<{ approval_id: string }>('select approval_id from ops.institution_deposit where id = $1', [r.id])).rows[0]!.approval_id;
-    await app.services.approvals.decide(approvalId, { partyId: '00000000-0000-7000-8000-00000000b0b0', role: 'finance' }, 'approve', NOW);
+    await app.services.approvals.decide(approvalId, { partyId: '00000000-0000-7000-8000-00000000b0b0', role: 'finance' }, 'approve', NOW, { expectedKind: 'institution_deposit' });
     const before = await balance();
     expect((await call(app, B, 'POST', `/v1/admin/deposits/${r.id}/approve`)).body).toMatchObject({ status: 'posted' });
     expect((await call(app, B, 'POST', `/v1/admin/deposits/${r.id}/approve`)).body).toMatchObject({ status: 'posted' });

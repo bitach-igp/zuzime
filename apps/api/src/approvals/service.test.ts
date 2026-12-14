@@ -2,9 +2,16 @@
 // user (given one approver, status awaiting_second_approval). TST-ADM-002: flipping a money flag
 // or provider binding needs two distinct admins (given one approval, the flag is unchanged).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { money, uuidv7 } from '@zuz/domain';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { DomainError, money, uuidv7 } from '@zuz/domain';
+import { SimulatorHost } from '@zuz/simulators';
+import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
+import { createApp } from '../app.ts';
+import { generateSigningKey } from '../auth/tokens.ts';
+import type { Database, SqlClient } from '../db.ts';
+import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { ApprovalService, approversRequired } from './service.ts';
+import { ApprovalService, approversRequired, type ApprovalKind } from './service.ts';
 
 let db: TestDatabase;
 let approvals: ApprovalService;
@@ -36,12 +43,12 @@ describe('ApprovalService (REQ-INS-004)', () => {
     const r = await approvals.request({ kind: 'allowance_run', subject: 'allowance:sched-1:2026-11-01', scope: 'org_1', requestedBy: finance1, amount: money(900_000n, 'ILS') }, now);
     expect(r).toMatchObject({ status: 'awaiting_second_approval', required: 2, approvals: 1 });
     expect(await approvals.isApproved('allowance_run', 'allowance:sched-1:2026-11-01')).toBe(false);
-    await expect(approvals.decide(r.id, finance1, 'approve', now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' }); // one person decides once
-    await expect(approvals.decide(r.id, staff, 'approve', now)).rejects.toMatchObject({ code: 'FORBIDDEN' });
-    const done = await approvals.decide(r.id, finance2, 'approve', now);
+    await expect(approvals.decide(r.id, finance1, 'approve', now, { expectedKind: 'allowance_run' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' }); // one person decides once
+    await expect(approvals.decide(r.id, staff, 'approve', now, { expectedKind: 'allowance_run' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const done = await approvals.decide(r.id, finance2, 'approve', now, { expectedKind: 'allowance_run' });
     expect(done).toMatchObject({ status: 'approved', approvals: 2 });
     expect(await approvals.isApproved('allowance_run', 'allowance:sched-1:2026-11-01')).toBe(true);
-    await expect(approvals.decide(r.id, finance2, 'approve', now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(approvals.decide(r.id, finance2, 'approve', now, { expectedKind: 'allowance_run' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
   });
 
   it('a run under ₪5,000 is approved by the requester alone; the request is idempotent per subject', async () => {
@@ -53,9 +60,9 @@ describe('ApprovalService (REQ-INS-004)', () => {
 
   it('a rejection ends the request; an expired request cannot be decided', async () => {
     const r = await approvals.request({ kind: 'payout', subject: 'payout:1', scope: 'org_1', requestedBy: finance1, amount: money(800_000n, 'ILS') }, now);
-    expect((await approvals.decide(r.id, finance2, 'reject', now, 'wrong payee')).status).toBe('rejected');
+    expect((await approvals.decide(r.id, finance2, 'reject', now, { expectedKind: 'payout', reason: 'wrong payee' })).status).toBe('rejected');
     const e = await approvals.request({ kind: 'payout', subject: 'payout:2', scope: 'org_1', requestedBy: finance1, amount: money(800_000n, 'ILS'), ttlMs: 1000 }, now);
-    await expect(approvals.decide(e.id, finance2, 'approve', new Date(now.getTime() + 1001))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(approvals.decide(e.id, finance2, 'approve', new Date(now.getTime() + 1001), { expectedKind: 'payout' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect((await approvals.get(e.id))!.status).toBe('expired');
   });
 });
@@ -72,8 +79,8 @@ describe('an institution cannot split a payout to stay under the threshold (T-05
     expect(await payout(inst, 'payout:split-2', 200_000n, now)).toMatchObject({ required: 1, status: 'approved' });
     const third = await payout(inst, 'payout:split-3', 499_900n, now);
     expect(third).toMatchObject({ required: 2, status: 'awaiting_second_approval', approvals: 1 });
-    await expect(approvals.decide(third.id, finance1, 'approve', now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
-    expect(await approvals.decide(third.id, finance2, 'approve', now)).toMatchObject({ status: 'approved', approvals: 2 });
+    await expect(approvals.decide(third.id, finance1, 'approve', now, { expectedKind: 'payout' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await approvals.decide(third.id, finance2, 'approve', now, { expectedKind: 'payout' })).toMatchObject({ status: 'approved', approvals: 2 });
   });
 
   it('twenty payouts of ₪4,999 by one person: the first one is alone, the rest need a second approver', async () => {
@@ -90,7 +97,7 @@ describe('an institution cannot split a payout to stay under the threshold (T-05
     expect(await payout(scope, 'payout:c-1', 450_000n, new Date(now.getTime() - 25 * 3_600_000))).toMatchObject({ required: 1 });
     const gone = await payout(scope, 'payout:c-2', 600_000n, new Date(now.getTime() - 3_600_000));
     expect(gone).toMatchObject({ required: 2, status: 'awaiting_second_approval' });
-    await approvals.decide(gone.id, finance2, 'reject', now, 'wrong payee');
+    await approvals.decide(gone.id, finance2, 'reject', now, { expectedKind: 'payout', reason: 'wrong payee' });
     expect(await payout(scope, 'payout:c-3', 400_000n, now)).toMatchObject({ required: 1 });
     const again = await payout(scope, 'payout:c-3', 400_000n, now);
     expect(again.required).toBe(1);
@@ -116,12 +123,12 @@ describe('ApprovalService (REQ-ADM-002)', () => {
   it('a money flag flip needs two distinct admins; with one approval the flag stays unchanged', async () => {
     const r = await approvals.request({ kind: 'flag_flip', subject: 'wallet.enabled', scope: 'platform', requestedBy: admin1, payload: { from: false, to: true } }, now);
     expect(r).toMatchObject({ status: 'awaiting_second_approval', required: 2, approvals: 0 });
-    const one = await approvals.decide(r.id, admin1, 'approve', now);
+    const one = await approvals.decide(r.id, admin1, 'approve', now, { expectedKind: 'flag_flip' });
     expect(one.status).toBe('awaiting_second_approval');
     expect(await approvals.isApproved('flag_flip', 'wallet.enabled')).toBe(false);
-    await expect(approvals.decide(r.id, admin1, 'approve', now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
-    await expect(approvals.decide(r.id, finance1, 'approve', now)).rejects.toMatchObject({ code: 'FORBIDDEN' });
-    expect((await approvals.decide(r.id, admin2, 'approve', now)).status).toBe('approved');
+    await expect(approvals.decide(r.id, admin1, 'approve', now, { expectedKind: 'flag_flip' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(approvals.decide(r.id, finance1, 'approve', now, { expectedKind: 'flag_flip' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect((await approvals.decide(r.id, admin2, 'approve', now, { expectedKind: 'flag_flip' })).status).toBe('approved');
     expect(await approvals.isApproved('flag_flip', 'wallet.enabled')).toBe(true);
   });
 
@@ -129,5 +136,167 @@ describe('ApprovalService (REQ-ADM-002)', () => {
     await db.asRole('club_app', async (app) => {
       await expect(app.query(`update ops.approval_decision set decision = 'approve'`)).rejects.toMatchObject({ code: '42501' });
     });
+  });
+});
+
+// T-1502 (ADR-020 section 5): decide() decides only the kind its caller expects, on the caller's transaction, with a check after the row lock.
+describe('ApprovalService.decide expects a kind (T-1502, TST-ADM-002 a to e)', () => {
+  const KINDS: ApprovalKind[] = ['allowance_run', 'payout', 'flag_flip', 'provider_binding', 'ledger_correction', 'fx_rate', 'staff_grant', 'institution_deposit', 'credit_limit', 'kyb_decision', 'price_rule', 'plan_version', 'legal_publish'];
+  const decisions = async (id: string) => Number((await db.query<{ n: string }>('select count(*)::text as n from ops.approval_decision where request_id = $1', [id])).rows[0]!.n);
+  const open = (kind: ApprovalKind, subject: string, requestedBy = admin1) => approvals.request({ kind, subject, scope: 'platform', requestedBy, payload: {} }, now);
+  const refusal = async (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => e as DomainError);
+
+  it('refuses a request of any other kind with the unknown-id answer, records nothing and leaves the request open (table over every kind pair)', async () => {
+    const unknown = await refusal(approvals.decide(uuidv7(), admin2, 'approve', now, { expectedKind: 'flag_flip' }));
+    expect(unknown).toMatchObject({ code: 'NOT_FOUND', message: 'Approval request not found' });
+    for (const actual of KINDS) {
+      const r = await open(actual, `t1502:pair:${actual}`);
+      for (const expected of KINDS.filter((k) => k !== actual)) {
+        const e = await refusal(approvals.decide(r.id, admin2, 'approve', now, { expectedKind: expected }));
+        expect(e, `${actual} decided as ${expected}`).toMatchObject({ code: unknown!.code, message: unknown!.message });
+      }
+      const e = await refusal(approvals.decide(r.id, admin2, 'reject', now, { expectedKind: KINDS.find((k) => k !== actual)!, reason: 'no' }));
+      expect(e).toMatchObject({ code: 'NOT_FOUND' });
+      expect(await decisions(r.id)).toBe(r.approvals);
+      expect((await approvals.get(r.id))!.status).toBe(r.status);
+    }
+  });
+
+  it('decides a request of the expected kind, alone or in a list of kinds, exactly as before', async () => {
+    const a = await open('flag_flip', 't1502:ok-1');
+    expect((await approvals.decide(a.id, admin1, 'approve', now, { expectedKind: 'flag_flip', reason: 'proposed' })).approvals).toBe(1);
+    const b = await open('credit_limit', 't1502:ok-2');
+    expect(await approvals.decide(b.id, admin1, 'approve', now, { expectedKind: ['flag_flip', 'credit_limit'] })).toMatchObject({ approvals: 1, status: 'awaiting_second_approval' });
+    expect(await refusal(approvals.decide(b.id, admin2, 'approve', now, { expectedKind: [] }))).toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('the wrong kind answers NOT_FOUND before expiry, status and role are looked at: an expired or decided request of another kind is not expired, not revealed', async () => {
+    const e = await approvals.request({ kind: 'payout', subject: 't1502:exp', scope: 'o', requestedBy: finance1, amount: money(800_000n, 'ILS'), ttlMs: 1000 }, now);
+    const late = new Date(now.getTime() + 5000);
+    expect(await refusal(approvals.decide(e.id, finance2, 'approve', late, { expectedKind: 'flag_flip' }))).toMatchObject({ code: 'NOT_FOUND' });
+    expect((await approvals.get(e.id))!.status).toBe('awaiting_second_approval');
+    const done = await approvals.request({ kind: 'allowance_run', subject: 't1502:done', scope: 'o', requestedBy: finance1, amount: money(100_000n, 'ILS') }, now);
+    expect(done.status).toBe('approved');
+    expect(await refusal(approvals.decide(done.id, finance2, 'approve', now, { expectedKind: 'payout' }))).toMatchObject({ code: 'NOT_FOUND' });
+    // With the right kind the same expired request is still refused as expired, and is then marked so.
+    expect(await refusal(approvals.decide(e.id, finance2, 'approve', late, { expectedKind: 'payout' }))).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await approvals.get(e.id))!.status).toBe('expired');
+  });
+
+  it('reads the request under its row lock first: the kind is judged on the locked row, with no unlocked read before it (c)', async () => {
+    const r = await open('credit_limit', 't1502:lock-order');
+    const log: string[] = [];
+    const spy = (c: SqlClient): SqlClient => ({ query: (text, params) => (log.push(text), c.query(text, params)) });
+    const spied: Database = { query: spy(db).query, transaction: (fn) => db.transaction((tx) => fn(spy(tx))) };
+    await new ApprovalService(spied).decide(r.id, admin1, 'approve', now, { expectedKind: 'credit_limit' });
+    const firstRead = log.findIndex((q) => /from ops\.approval_request/.test(q));
+    expect(log[firstRead]).toMatch(/for update/);
+    const wrong = await open('credit_limit', 't1502:lock-order-2');
+    log.length = 0;
+    await refusal(new ApprovalService(spied).decide(wrong.id, admin1, 'approve', now, { expectedKind: 'flag_flip' }));
+    expect(log.filter((q) => /approval_request/.test(q))).toHaveLength(1);
+    expect(log.find((q) => /approval_request/.test(q))).toMatch(/for update/);
+    expect(log.some((q) => /insert into ops\.approval_decision|update ops\.approval_request/.test(q))).toBe(false);
+  });
+
+  it('a check runs after the role rules on the locked row; one that throws leaves no decision and the status unchanged; one that writes through tx commits with the decision (c)', async () => {
+    const r = await open('flag_flip', 't1502:check');
+    const seen: string[] = [];
+    const boom = await refusal(approvals.decide(r.id, admin2, 'approve', now, { expectedKind: 'flag_flip', check: async (row) => { seen.push(row.kind); throw new DomainError('FORBIDDEN', 'floor'); } }));
+    expect(boom).toMatchObject({ code: 'FORBIDDEN', message: 'floor' });
+    expect(seen).toEqual(['flag_flip']);
+    expect(await decisions(r.id)).toBe(0);
+    expect((await approvals.get(r.id))!.status).toBe('awaiting_second_approval');
+    // A role refusal comes before the check; a wrong kind never reaches it.
+    let ran = 0;
+    const check = async () => { ran += 1; };
+    expect(await refusal(approvals.decide(r.id, finance1, 'approve', now, { expectedKind: 'flag_flip', check }))).toMatchObject({ code: 'FORBIDDEN' });
+    expect(await refusal(approvals.decide(r.id, admin2, 'approve', now, { expectedKind: 'credit_limit', check }))).toMatchObject({ code: 'NOT_FOUND' });
+    expect(ran).toBe(0);
+    await db.query('create table if not exists t1502_marker (request_id uuid primary key)');
+    const ok = await approvals.decide(r.id, admin2, 'approve', now, { expectedKind: 'flag_flip', check: async (row, tx) => { await tx.query('insert into t1502_marker (request_id) values ($1)', [row.id]); } });
+    expect(ok).toMatchObject({ approvals: 1 });
+    expect((await db.query('select 1 from t1502_marker where request_id = $1', [r.id])).rows).toHaveLength(1);
+    // And a throwing check rolls its own write back with the decision.
+    const r2 = await open('flag_flip', 't1502:check-2');
+    await refusal(approvals.decide(r2.id, admin2, 'approve', now, { expectedKind: 'flag_flip', check: async (row, tx) => { await tx.query('insert into t1502_marker (request_id) values ($1)', [row.id]); throw new DomainError('FORBIDDEN', 'late'); } }));
+    expect((await db.query('select 1 from t1502_marker where request_id = $1', [r2.id])).rows).toHaveLength(0);
+    expect(await decisions(r2.id)).toBe(0);
+  });
+
+  it('with the caller\'s tx, the decision is part of the outer transaction: rolled back with it, committed with it (d)', async () => {
+    const r = await open('credit_limit', 't1502:tx-decide');
+    const rolled = await refusal(db.transaction(async (tx) => {
+      const after = await approvals.decide(r.id, admin1, 'approve', now, { expectedKind: 'credit_limit', tx });
+      expect(after.approvals).toBe(1);
+      throw new DomainError('VALIDATION_FAILED', 'outer step failed');
+    }));
+    expect(rolled).toMatchObject({ code: 'VALIDATION_FAILED' });
+    expect(await decisions(r.id)).toBe(0);
+    expect((await approvals.get(r.id))!.status).toBe('awaiting_second_approval');
+    await db.transaction(async (tx) => { await approvals.decide(r.id, admin1, 'approve', now, { expectedKind: 'credit_limit', tx }); });
+    expect(await decisions(r.id)).toBe(1);
+  });
+
+  it('request() on the caller\'s tx leaves no request when the outer transaction rolls back, and finds its own row inside it (e)', async () => {
+    let inside: string | undefined;
+    await refusal(db.transaction(async (tx) => {
+      const r = await approvals.request({ kind: 'credit_limit', subject: 't1502:tx-request', scope: 'platform', requestedBy: admin1, payload: {} }, now, { tx });
+      inside = r.id;
+      expect(r).toMatchObject({ status: 'awaiting_second_approval' });
+      throw new DomainError('VALIDATION_FAILED', 'outer step failed');
+    }));
+    expect(inside).toBeDefined();
+    expect(await approvals.find('credit_limit', 't1502:tx-request')).toBeUndefined();
+    // A second request for the same subject on a tx is the same row, and does not poison the transaction.
+    const both = await db.transaction(async (tx) => {
+      const a = await approvals.request({ kind: 'credit_limit', subject: 't1502:tx-twice', scope: 'platform', requestedBy: admin1, payload: {} }, now, { tx });
+      const b = await approvals.request({ kind: 'credit_limit', subject: 't1502:tx-twice', scope: 'platform', requestedBy: admin2, payload: {} }, now, { tx });
+      return [a.id, b.id];
+    });
+    expect(both[0]).toBe(both[1]);
+  });
+});
+
+describe('a route for one kind given a request of another is refused with nothing changed (T-1502, TST-ADM-002 a, b)', () => {
+  const T = new Date('2026-11-01T09:00:00Z');
+  const ROUTES: { name: string; url: (id: string) => string; kind: ApprovalKind }[] = [
+    { name: 'flag flips', url: (id) => `/v1/admin/flag-flips/${id}/approve`, kind: 'flag_flip' },
+    { name: 'credit limits', url: (id) => `/v1/admin/credit-limits/${id}/approve`, kind: 'credit_limit' },
+    { name: 'staff grants', url: (id) => `/v1/admin/staff-grants/${id}/approve`, kind: 'staff_grant' },
+    { name: 'KYB decisions', url: (id) => `/v1/admin/kyb/decisions/${id}/approve`, kind: 'kyb_decision' },
+    { name: 'ledger corrections', url: (id) => `/v1/admin/ledger-corrections/${id}/approve`, kind: 'ledger_correction' },
+    { name: 'legal documents', url: (id) => `/v1/admin/legal/documents/${id}/approve`, kind: 'legal_publish' },
+  ];
+  const decided = async (id: string) => (await db.query<{ n: string }>('select count(*)::text as n from ops.approval_decision where request_id = $1', [id])).rows[0]!.n;
+  let call: (url: string, as: string) => Promise<{ status: number; body?: unknown }>;
+  beforeAll(async () => {
+    const pair = await generateKeyPair('ES256');
+    const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1502', alg: 'ES256', use: 'sig' };
+    const app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => T });
+    const token = (sub: string) => new SignJWT({ roles: ['admin', 'finance', 'compliance'] }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1502' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(T.getTime() / 1000)).setExpirationTime(Math.floor(T.getTime() / 1000) + 300).sign(pair.privateKey);
+    call = async (url, as) => dispatch(app, { method: 'POST', url, headers: { authorization: `Bearer ${await token(as)}` }, rawBody: '', now: T });
+  }, 60_000);
+
+  it('a credit_limit request id given to /admin/flag-flips/{id}/approve answers 404, decides nothing and stays open (a)', async () => {
+    const credit = await approvals.request({ kind: 'credit_limit', subject: 't1502:route-credit', scope: 'platform', requestedBy: admin1, payload: { institutionId: uuidv7(), limitMinor: '100', currency: 'ILS', reason: 'x' } }, T);
+    const res = await call(`/v1/admin/flag-flips/${credit.id}/approve`, 'ops-2');
+    expect(res.status).toBe(404);
+    expect(res.body).toMatchObject({ code: 'NOT_FOUND' });
+    expect(await decided(credit.id)).toBe('0');
+    expect((await approvals.get(credit.id))!.status).toBe('awaiting_second_approval');
+  });
+
+  it('every approve route refuses a request of any other kind with 404 and no decision row (b)', async () => {
+    for (const route of ROUTES) {
+      for (const other of ['credit_limit', 'flag_flip', 'staff_grant', 'payout', 'price_rule'] as ApprovalKind[]) {
+        if (other === route.kind) continue;
+        const r = await approvals.request({ kind: other, subject: `t1502:route:${route.kind}:${other}`, scope: 'platform', requestedBy: admin1, ...(other === 'payout' ? { amount: money(800_000n, 'ILS') } : {}), payload: {} }, T);
+        const res = await call(route.url(r.id), 'ops-2');
+        expect(res.status, `${route.name} given a ${other}`).toBe(404);
+        expect(await decided(r.id), `${route.name} given a ${other}`).toBe(String(r.approvals));
+        expect((await approvals.get(r.id))!.status).toBe(r.status);
+      }
+    }
   });
 });
