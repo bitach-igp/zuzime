@@ -1,0 +1,170 @@
+// The SQL over identity.staff_* (T-1508, ADR-020). The e-mail is sealed and blind-indexed, never read back except for one account by id;
+// session secrets and invite codes arrive here already hashed. A transaction hands the same class a client bound to it.
+import { uuidv7 } from '@zuz/domain';
+import type { PiiCipher } from '../crypto/pii.ts';
+import type { Database, SqlClient } from '../db.ts';
+
+export type StaffInviteKind = 'founding' | 'invite' | 'reenrolment';
+export interface LiveInvite {
+  id: string;
+  staffId: string;
+  kind: StaffInviteKind;
+  displayName: string;
+}
+export interface StaffSessionRow {
+  sessionId: string;
+  staffId: string;
+  displayName: string;
+  expiresAt: Date;
+  lastSeenAt: Date;
+  revokedAt: Date | null;
+  status: string;
+}
+
+const EMAIL_SEALED = 'identity.staff_account.email_sealed';
+const EMAIL_INDEX = 'identity.staff_account.email_index';
+/** A caller's transaction as a Database, so an audit write joins it. */
+const inTx = (tx: SqlClient): Database => ({ query: tx.query.bind(tx), transaction: async (fn) => fn(tx) });
+
+export class StaffRepository {
+  readonly db: Database;
+  private readonly pii: PiiCipher;
+  constructor(db: Database, pii: PiiCipher) {
+    this.db = db;
+    this.pii = pii;
+  }
+
+  /** Runs `fn` in one transaction; its repository and `db` (for the audit write) are bound to it. */
+  transaction<T>(fn: (tx: StaffRepository) => Promise<T>): Promise<T> {
+    return this.db.transaction((tx) => fn(new StaffRepository(inTx(tx), this.pii)));
+  }
+
+  async createAccount(i: { displayName: string; email: string; status: string; createdVia: 'founding' | 'invite'; now: Date }): Promise<string> {
+    const email = i.email.trim().toLowerCase();
+    const id = uuidv7(i.now);
+    await this.db.query(
+      `insert into identity.staff_account (id, display_name, email_sealed, email_index, status, created_via, created_at, status_changed_at) values ($1, $2, $3, $4, $5, $6, $7, $7)`,
+      [id, i.displayName, this.pii.seal(email, EMAIL_SEALED), this.pii.index(email, EMAIL_INDEX), i.status, i.createdVia, i.now],
+    );
+    return id;
+  }
+
+  /** The one place an e-mail is opened: the caller asked for this account by id. */
+  async emailOf(staffId: string): Promise<string | undefined> {
+    const r = await this.db.query<{ email_sealed: Uint8Array }>(`select email_sealed from identity.staff_account where id = $1`, [staffId]);
+    return r.rows[0] && this.pii.open(r.rows[0].email_sealed, EMAIL_SEALED);
+  }
+
+  async createInvite(i: { staffId: string; kind: StaffInviteKind; codeHash: string; issuedAt: Date; expiresAt: Date; approvalId?: string }): Promise<string> {
+    const id = uuidv7(i.issuedAt);
+    const approval = i.kind === 'founding' ? null : (i.approvalId ?? null);
+    await this.db.query(`insert into identity.staff_invite (id, staff_id, kind, code_hash, approval_id, issued_at, expires_at) values ($1, $2, $3, $4, $5, $6, $7)`, [id, i.staffId, i.kind, i.codeHash, approval, i.issuedAt, i.expiresAt]);
+    return id;
+  }
+
+  /** An invite not consumed, not revoked and not expired, for an account in the state its kind needs; `lock` takes the invite row `for update`. */
+  async findLiveInvite(codeHash: string, now: Date, lock = false): Promise<LiveInvite | undefined> {
+    const r = await this.db.query<{ id: string; staff_id: string; kind: StaffInviteKind; display_name: string }>(
+      `select i.id, i.staff_id, i.kind, a.display_name from identity.staff_invite i join identity.staff_account a on a.id = i.staff_id
+       where i.code_hash = $1 and i.consumed_at is null and i.revoked_at is null and i.expires_at > $2
+         and a.status = case i.kind when 'reenrolment' then 'active' else 'invited' end ${lock ? 'for update of i' : ''}`,
+      [codeHash, now],
+    );
+    const row = r.rows[0];
+    return row && { id: row.id, staffId: row.staff_id, kind: row.kind, displayName: row.display_name };
+  }
+
+  async saveCeremony(i: { key: string; staffId: string; options: unknown; now: Date; staleBefore: Date }): Promise<void> {
+    await this.db.query(`delete from identity.passkey_ceremony where kind = 'staff_registration' and issued_at < $1`, [i.staleBefore]);
+    await this.db.query(
+      `insert into identity.passkey_ceremony (ceremony_id, kind, session_id, party_id, options, issued_at) values ($1, 'staff_registration', $2, $3, $4::jsonb, $5)
+       on conflict (kind, session_id) do update set ceremony_id = excluded.ceremony_id, party_id = excluded.party_id, options = excluded.options, issued_at = excluded.issued_at, consumed_at = null`,
+      [uuidv7(i.now), i.key, i.staffId, JSON.stringify(i.options), i.now],
+    );
+  }
+
+  /** One statement: of two callers taking the same ceremony, exactly one gets the row. */
+  async takeCeremony(key: string, now: Date): Promise<{ options: unknown; staffId: string; issuedAt: Date } | undefined> {
+    const r = await this.db.query<{ options: unknown; party_id: string; issued_at: Date }>(
+      `update identity.passkey_ceremony set consumed_at = $2 where kind = 'staff_registration' and session_id = $1 and consumed_at is null returning options, party_id, issued_at`,
+      [key, now],
+    );
+    const row = r.rows[0];
+    return row && { options: row.options, staffId: row.party_id, issuedAt: row.issued_at };
+  }
+
+  /** Serialises every enrolment (the two-admin window is decided on one count): held to the end of the transaction. */
+  async lockFounding(): Promise<void> {
+    await this.db.query(`select pg_advisory_xact_lock(0x5a555a, 1508)`);
+  }
+
+  async activeAdminCount(): Promise<number> {
+    const r = await this.db.query<{ n: string }>(
+      `select count(*) as n from identity.staff_account a where a.status = 'active' and exists (select 1 from identity.staff_role r where r.staff_id = a.id and r.role = 'admin' and r.revoked_at is null)`,
+    );
+    return Number(r.rows[0]!.n);
+  }
+
+  async addPasskey(i: { credentialId: string; staffId: string; publicKey: string; counter: number; now: Date }): Promise<void> {
+    await this.db.query(`insert into identity.staff_passkey (credential_id, staff_id, public_key, counter, created_at) values ($1, $2, $3, $4, $5)`, [i.credentialId, i.staffId, Buffer.from(i.publicKey, 'base64url'), i.counter, i.now]);
+  }
+
+  async retirePasskeys(staffId: string, now: Date): Promise<void> {
+    await this.db.query(`update identity.staff_passkey set revoked_at = $2, revoked_reason = 'reenrolment' where staff_id = $1 and revoked_at is null`, [staffId, now]);
+  }
+
+  /** Makes the account active, only from the state the invite's kind needs (the update row-locks it, so a concurrent suspension waits); false when it is in another state. */
+  async claimAccount(staffId: string, expected: 'invited' | 'active', now: Date): Promise<boolean> {
+    const r = await this.db.query(
+      `update identity.staff_account set status = 'active', status_changed_at = case when status = 'active' then status_changed_at else $2 end where id = $1 and status = $3 returning id`,
+      [staffId, now, expected],
+    );
+    return r.rowCount > 0;
+  }
+
+  async consumeInvite(id: string, now: Date): Promise<void> {
+    await this.db.query(`update identity.staff_invite set consumed_at = $2 where id = $1`, [id, now]);
+  }
+
+  /** Revokes every unconsumed, unrevoked founding invite; returns how many. */
+  async revokeFoundingInvites(now: Date): Promise<number> {
+    const r = await this.db.query(`update identity.staff_invite set revoked_at = $1 where kind = 'founding' and consumed_at is null and revoked_at is null returning id`, [now]);
+    return r.rowCount;
+  }
+
+  async liveRoles(staffId: string): Promise<string[]> {
+    const r = await this.db.query<{ role: string }>(`select role from identity.staff_role where staff_id = $1 and revoked_at is null order by role`, [staffId]);
+    return r.rows.map((x) => x.role);
+  }
+
+  async insertSession(i: { staffId: string; secretHash: string; now: Date; expiresAt: Date }): Promise<string> {
+    const id = uuidv7(i.now);
+    await this.db.query(`insert into identity.staff_session (id, staff_id, secret_hash, created_at, last_seen_at, expires_at) values ($1, $2, $3, $4, $4, $5)`, [id, i.staffId, i.secretHash, i.now, i.expiresAt]);
+    return id;
+  }
+
+  async findSession(secretHash: string): Promise<StaffSessionRow | undefined> {
+    const r = await this.db.query<{ id: string; staff_id: string; display_name: string; expires_at: Date; last_seen_at: Date; revoked_at: Date | null; status: string }>(
+      `select s.id, s.staff_id, a.display_name, s.expires_at, s.last_seen_at, s.revoked_at, a.status from identity.staff_session s join identity.staff_account a on a.id = s.staff_id where s.secret_hash = $1`,
+      [secretHash],
+    );
+    const x = r.rows[0];
+    return x && { sessionId: x.id, staffId: x.staff_id, displayName: x.display_name, expiresAt: x.expires_at, lastSeenAt: x.last_seen_at, revokedAt: x.revoked_at, status: x.status };
+  }
+
+  async touchSession(id: string, now: Date): Promise<void> {
+    await this.db.query(`update identity.staff_session set last_seen_at = $2 where id = $1`, [id, now]);
+  }
+
+  /** Revokes every live session of the account; returns how many. */
+  async revokeSessions(staffId: string, reason: 'sign_out' | 'suspended' | 'removed' | 'reenrolment', now: Date): Promise<number> {
+    const r = await this.db.query(`update identity.staff_session set revoked_at = $3, revoked_reason = $2 where staff_id = $1 and revoked_at is null returning id`, [staffId, reason, now]);
+    return r.rowCount;
+  }
+
+  /** Signs one session out; the account it belonged to, or undefined when it was not live. */
+  async signOut(sessionId: string, now: Date): Promise<string | undefined> {
+    const r = await this.db.query<{ staff_id: string }>(`update identity.staff_session set revoked_at = $2, revoked_reason = 'sign_out' where id = $1 and revoked_at is null returning staff_id`, [sessionId, now]);
+    return r.rows[0]?.staff_id;
+  }
+}

@@ -16,7 +16,7 @@ import { importSigningKey } from './auth/tokens.ts';
 import { assertDocumentKek, loadApiConfig, QUALIFICATION_EVIDENCE_FLAG, wireOrgSso, type ApiConfig } from './config.ts';
 import { createPiiCipher } from './crypto/pii.ts';
 import { createPgDatabase } from './pg.ts';
-import { createRegistry, crowdedWebhookSecrets, overridesFromConfig } from './registry.ts';
+import { assertStaffAuthNotSimulated, createRegistry, crowdedWebhookSecrets, overridesFromConfig } from './registry.ts';
 import { createServer } from './server.ts';
 
 /** How long SIGTERM waits for in-flight requests; ECS gives 30 s before SIGKILL, so this leaves room. */
@@ -45,7 +45,9 @@ export async function main(env: Record<string, string | undefined>): Promise<Run
     // T-1195: `fx.secondProvider` is read once, here, before the registry exists; turning it on or off takes effect at the next boot.
     const bootFlags = new FlagService(db, new ApprovalService(db), new AuditService(db));
     const fxSecondProvider = sso.overrides.fxProviders !== undefined && (await bootFlags.isOn('fx.secondProvider')); // no list: the flag changes nothing, so no new query at boot
-    const { registry, providers } = createRegistry(config.PROVIDER_MODE_DEFAULT, undefined, { ...sso.overrides, fxSecondProvider }, stdoutMetrics);
+    const { registry, providers, staffAuthPort } = createRegistry(config.PROVIDER_MODE_DEFAULT, undefined, { ...sso.overrides, fxSecondProvider }, stdoutMetrics);
+    // T-1506: the staff passkey is its own guard, checked first so a simulated staff binding names its own key.
+    assertStaffAuthNotSimulated(config.APP_ENV, { staffAuthPort });
     // T-0043: prod may leave a port on its simulator only while every flag it gates is off (registry default and store).
     await assertProdSimulatorsSafe(config.APP_ENV, registry, config.MARKET, bootFlags);
     // T-1216: sealed evidence copies need DOCUMENT_KEK; with the flag on and no key a deployed process refuses to start, with no fallback.
@@ -54,6 +56,7 @@ export async function main(env: Record<string, string | undefined>): Promise<Run
     if (config.DOCUMENT_KEK === undefined && (config.APP_ENV === 'preview' || config.APP_ENV === 'staging' || config.APP_ENV === 'prod')) assertDocumentKek(config, await bootFlags.isOn(QUALIFICATION_EVIDENCE_FLAG));
     const app = createApp({
       refuseFlagsOnSimulators: config.APP_ENV === 'prod', appEnv: config.APP_ENV,
+      staffAuth: staffAuthPort,
       db,
       registry,
       market: config.MARKET,
