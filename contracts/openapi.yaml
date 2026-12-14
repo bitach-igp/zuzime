@@ -2347,14 +2347,17 @@ paths:
     get:
       operationId: getFeeAuthorization
       summary: The monthly fee agreement in force and my live authorization
-      description: ADR-019 decision 5, owner decision F8. For the caller's own enrolment (verified or active) the agreement in force (version, bilingual text, fee, hash, whether it is a placeholder) and the caller's live authorization, or null when there is none (never signed, withdrawn, or signed on an older version). The authorization shows the version, fee and dates only, never the signer, address or device. Errors NOT_FOUND (another member's enrolment, an unknown id, an enrolment not verified or active). Behind billing.monthlyFee. FEATURE_OFF 404 while it is off. Read only.
+      description: ADR-019 decision 5, owner decision F8. For the caller's own enrolment (verified or active) the agreement in force (version, bilingual text, fee, hash, whether it is a placeholder) and the caller's live authorization, or null when there is none (never signed, withdrawn, or signed on an older version). The authorization shows the version, fee and dates only, never the signer, address or device. Errors NOT_FOUND (another member's enrolment, an unknown id, an enrolment not verified or active). Behind billing.monthlyFee. While it is off the read still works when, and only when, the caller holds a live authorization (enabled false, a minimal agreement summary of version, title and fee, and the live authorization), to let the member see and withdraw it; with nothing live, or no agreement in force, FEATURE_OFF 404. The member's enrolment is checked first, so the flag never reveals another member's state. Read only.
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "200":
-          description: The agreement in force and the live authorization
+          description: The agreement in force and the live authorization (enabled true), or with the flag off the live authorization and an agreement summary (enabled false)
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/FeeAuthorizationState" }
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/FeeAuthorizationState" }
+                  - { $ref: "#/components/schemas/FeeAuthorizationWithdrawOnly" }
         default: { $ref: "#/components/responses/Problem" }
     post:
       operationId: grantFeeAuthorization
@@ -6034,10 +6037,27 @@ components:
         grantedAt: { type: string, format: date-time }
         revokedAt: { type: string, format: date-time }
         revocationReason: { type: string, enum: [member, superseded, account_closed, staff] }
+    FeeAgreementSummary:
+      type: object
+      description: What a member needs to recognise the agreement they signed while the flag is off. No body text, hash or placeholder flag, since nothing can be signed.
+      required: [version, title, fee]
+      properties:
+        version: { type: integer }
+        title: { $ref: "#/components/schemas/FeeAgreementText" }
+        fee: { $ref: "#/components/schemas/Money" }
+    FeeAuthorizationWithdrawOnly:
+      type: object
+      description: With billing.monthlyFee off and a live authorization held. Read-only, to withdraw it; the grant stays FEATURE_OFF.
+      required: [enabled, agreement, live]
+      properties:
+        enabled: { type: boolean, enum: [false] }
+        agreement: { $ref: "#/components/schemas/FeeAgreementSummary" }
+        live: { $ref: "#/components/schemas/FeeAuthorization" }
     FeeAuthorizationState:
       type: object
-      required: [agreement, live]
+      required: [enabled, agreement, live]
       properties:
+        enabled: { type: boolean, enum: [true] }
         agreement: { $ref: "#/components/schemas/FeeAgreement" }
         live:
           oneOf:

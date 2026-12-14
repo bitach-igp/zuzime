@@ -1,3 +1,4 @@
+// T-1537: the read also answers while the flag is off when (and only when) a live authorization exists (enabled: false, a minimal agreement summary), so the member can see and withdraw it.
 // T-1525 (ADR-019 decision 5, owner decision F8): GET/POST /per-diem/{id}/fee-authorization and POST .../revoke over T-1524's service.
 // Read and grant: bearer, then the flag (FEATURE_OFF before a step-up or a body is asked for), then for the grant the Idempotency-Key, the step-up
 // and the body. Revoke reads NO flag (a member can always withdraw), needs the Idempotency-Key and no step-up, and takes its party from the
@@ -38,9 +39,18 @@ export function feeAuthorizationHandlers(d: { service: FeeAuthorizationService; 
   return {
     getFeeAuthorization: route(async (req) => {
       const p = requirePrincipal(req);
-      await requireOn(p.partyId);
-      const r = await d.service.forMember(req.params['id'] ?? '', p.partyId, req.now);
-      return ok({
+      // The enrolment check comes first (its NOT_FOUND), so the flag never reveals anything about another member's enrolment.
+      const enrolmentId = req.params['id'] ?? '';
+      const liveOff = await d.service.liveForMember(enrolmentId, p.partyId, req.now);
+      if (!(await d.flags.isOn(FEE_FLAG, { partyId: p.partyId }))) {
+        // Off: readable only while the member holds a live authorization (to see and withdraw it); nothing live, or no agreement in force, is FEATURE_OFF.
+        if (!liveOff) throw new DomainError('FEATURE_OFF', 'Fee authorization is not available');
+        const a = await d.service.agreementInForce(req.now); // exists: `live` requires the version in force
+        return ok<object>({ enabled: false, agreement: { version: a.version, title: a.title, fee: toWire(a.fee) }, live: memberView(liveOff) });
+      }
+      const r = await d.service.forMember(enrolmentId, p.partyId, req.now);
+      return ok<object>({
+        enabled: true,
         agreement: { ...r.agreement, fee: toWire(r.agreement.fee) },
         live: r.live ? memberView(r.live) : null,
       });

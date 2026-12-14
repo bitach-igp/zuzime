@@ -45,7 +45,7 @@
     "key": "billing.monthlyFee",
     "defaultProd": false,
     "owner": "Zvi",
-    "gates": "The monthly platform fee: members read, grant (step-up) and revoke the fee authorization on their per-diem (GET/POST /per-diem/{id}/fee-authorization, POST .../revoke), and the platform-charge step may debit a per-diem account under a live authorization. Off: those routes answer FEATURE_OFF and no platform charge is ever attempted (owner decision F8)",
+    "gates": "The monthly platform fee: members read, grant (step-up) and revoke the fee authorization on their per-diem (GET/POST /per-diem/{id}/fee-authorization, POST .../revoke), and the platform-charge step may debit a per-diem account under a live authorization. Off: the grant answers FEATURE_OFF, the read answers FEATURE_OFF unless the member holds a live authorization (then read-only, to withdraw it), revoke always works, and no platform charge is ever attempted (owner decision F8)",
     "turnOnTrigger": "The owner enables the monthly fee; counsel's agreement wording is published as a non-placeholder billing.fee_agreement_version (T-0759 question 6); Crowded confirms platform-charges and the authorization it requires (README questions 49 and 57); the member-account binding implements PlatformChargePort and the charge workflow is built (T-1145); migration billing/0008 applied on real Postgres (T-1523 handoff passed)"
   },
   {
