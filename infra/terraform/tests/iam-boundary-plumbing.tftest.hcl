@@ -228,6 +228,7 @@ run "migrate_task_puts_the_boundary_on_its_role" {
     vpc_id                = "vpc-00000000000000000"
     subnet_ids            = ["subnet-0000000000000000a", "subnet-0000000000000000b"]
     vpc_cidr              = "10.10.0.0/16"
+    s3_prefix_list_id     = "pl-6da54004"
     image                 = "111111111111.dkr.ecr.il-central-1.amazonaws.com/zuz/migrate:test"
     rds_security_group_id = "sg-0000000000000000a"
     rds_address           = "db.test.internal"
@@ -266,6 +267,7 @@ run "migrate_task_without_a_boundary_sets_none" {
     vpc_id                = "vpc-00000000000000000"
     subnet_ids            = ["subnet-0000000000000000a", "subnet-0000000000000000b"]
     vpc_cidr              = "10.10.0.0/16"
+    s3_prefix_list_id     = "pl-6da54004"
     image                 = "111111111111.dkr.ecr.il-central-1.amazonaws.com/zuz/migrate:test"
     rds_security_group_id = "sg-0000000000000000a"
     rds_address           = "db.test.internal"
@@ -298,6 +300,7 @@ run "migrate_task_refuses_a_non_policy_arn" {
     vpc_id                = "vpc-00000000000000000"
     subnet_ids            = ["subnet-0000000000000000a", "subnet-0000000000000000b"]
     vpc_cidr              = "10.10.0.0/16"
+    s3_prefix_list_id     = "pl-6da54004"
     image                 = "111111111111.dkr.ecr.il-central-1.amazonaws.com/zuz/migrate:test"
     rds_security_group_id = "sg-0000000000000000a"
     rds_address           = "db.test.internal"

@@ -2,8 +2,11 @@
 // endpoints (443 inside the VPC) and the layers from S3, whose addresses are public (the S3 gateway endpoint routes them, a
 // security group still judges them). The first `aws ecs run-task` of the migrate task failed with `dial tcp 3.5.75.38:443: i/o
 // timeout` because its group allowed 443 only to the VPC range. The mock provider has no network, so this reads the .tf sources:
-// every group that belongs to a task definition must have a 443 egress rule that reaches S3 (0.0.0.0/0 or a prefix list), and
-// a task definition in a file this test does not know fails, so a new task cannot skip the check.
+// every group that belongs to a task definition whose image sits in the private registry must have a 443 egress rule that
+// reaches S3 (0.0.0.0/0 or a prefix list). A task whose image sits in public ECR is a different case: public ECR has no VPC
+// endpoint and serves its layers from CloudFront, so an S3 rule does not help and only the NAT path (or a private copy of the
+// image) does; such a task is listed as a known gap with its follow-up card, and the test fails when the image moves, so the
+// entry cannot go stale. A task definition in a file this test does not know fails, so a new task cannot skip the check.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
@@ -61,7 +64,11 @@ export const reachesS3 = (rules) => rules.some((r) => r.cidr === '"0.0.0.0/0"' |
 const TASK_GROUPS = [
   { file: 'modules/ecs-service/main.tf', group: 'this' },
   { file: 'modules/migrate-task/main.tf', group: 'this' },
-  { file: 'envs/staging/preview.tf', group: 'db_tool' },
+];
+
+// Known gaps: tasks that pull from public ECR, which an S3 prefix-list rule cannot reach. Follow-up: T-1546.
+const PUBLIC_IMAGE_TASKS = [
+  { file: 'envs/staging/preview.tf', group: 'db_tool', followUp: 'T-1546' },
 ];
 
 test('the checker: a rule to the VPC range alone does not reach S3', () => {
@@ -80,8 +87,16 @@ for (const { file, group } of TASK_GROUPS) {
   });
 }
 
+for (const { file, group, followUp } of PUBLIC_IMAGE_TASKS) {
+  test(`${file}: aws_security_group.${group} is a known gap (${followUp}) while its image comes from public ECR`, () => {
+    const src = read(file);
+    assert.match(src, /image\s*=\s*"public\.ecr\.aws\//, `${file}: the image no longer comes from public ECR: move ${group} to TASK_GROUPS (it now needs the S3 rule) and close ${followUp}`);
+    assert.ok(!reachesS3(egress443(src, group)), `${file}: ${group} now has an S3-reaching rule: if the image is private, move it to TASK_GROUPS`);
+  });
+}
+
 test('every file that defines a task definition is covered above', () => {
-  const known = new Set(TASK_GROUPS.map((t) => t.file));
+  const known = new Set([...TASK_GROUPS, ...PUBLIC_IMAGE_TASKS].map((t) => t.file));
   const found = tfFiles(TF)
     .filter((f) => !f.includes(`${join('terraform', 'bootstrap')}`) && blocks(readFileSync(f, 'utf8')).some((b) => b.type === 'aws_ecs_task_definition'))
     .map((f) => relative(TF, f));
@@ -89,16 +104,13 @@ test('every file that defines a task definition is covered above', () => {
   assert.ok(found.length >= 3, `task definitions found in ${found.join(', ')}`);
 });
 
-test('the roots pass the network module\'s S3 prefix list to the migrate task and the db-tool rule', () => {
+test('the roots pass the network module\'s S3 prefix list to the migrate task', () => {
   for (const env of ['staging', 'prod']) {
     const src = read(`envs/${env}/main.tf`);
     const m = /module\s+"migrate"\s*\{[\s\S]*?\n\}/.exec(src);
     assert.ok(m, `envs/${env}: module "migrate"`);
     assert.match(m[0], /s3_prefix_list_id\s*=\s*module\.network\.s3_prefix_list_id/, `envs/${env}: migrate gets module.network.s3_prefix_list_id`);
   }
-  const preview = read('envs/staging/preview.tf');
-  const rules = blocks(preview).filter((b) => b.type === 'aws_vpc_security_group_egress_rule' && /aws_security_group\.db_tool\.id/.test(b.text));
-  assert.ok(rules.some((b) => /prefix_list_id\s*=\s*module\.network\.s3_prefix_list_id/.test(b.text)), 'db_tool: a rule to module.network.s3_prefix_list_id');
 });
 
 // The gateway endpoint carries no policy (the default allows everything). If one is ever added it must keep the ECR layer bucket:
