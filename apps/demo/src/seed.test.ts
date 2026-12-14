@@ -12,6 +12,7 @@ import { exportJWK, generateKeyPair, type JWK } from 'jose';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import type { PasskeyAuthenticationOptions } from '@zuz/ports';
 import { createClient } from '@zuz/sdk';
+import { staffPartyId } from '@zuz/api/admin/staff-token';
 import { startDev, type RunningDev } from './dev.ts';
 import { deviceIdOf, INSTITUTION, passkeyOf, PERSONAS } from './personas.ts';
 import { formatTable, seed, type SeededPersona, type SeedTarget } from './seed.ts';
@@ -29,7 +30,7 @@ beforeAll(async () => {
   const pair = await generateKeyPair('ES256', { extractable: true });
   const staffJwks = JSON.stringify({ keys: [{ ...(await exportJWK(pair.publicKey)), kid: 'local-staff-1', alg: 'ES256', use: 'sig' }] });
   dev = await startDev({ APP_ENV: 'development', DATABASE_URL: 'postgres://demo@localhost/unused', STAFF_JWKS: staffJwks }, { db, schedule: false, ports: { api: 0, panel: 0 } });
-  target = { apiUrl: `http://127.0.0.1:${dev.apiPort}`, panelUrl: `http://127.0.0.1:${dev.panelPort}`, staffKey: { jwk: (await exportJWK(pair.privateKey)) as JWK, kid: 'local-staff-1' } };
+  target = { apiUrl: `http://127.0.0.1:${dev.apiPort}`, panelUrl: `http://127.0.0.1:${dev.panelPort}`, staffKey: { jwk: (await exportJWK(pair.privateKey)) as JWK, kid: 'local-staff-1' }, staff: { db, pii: dev.pii, appEnv: 'development' } };
 }, 60_000);
 afterAll(async () => {
   await dev?.shutdown();
@@ -131,7 +132,8 @@ describe('demo yeshiva (T-0034)', () => {
   }, 120_000);
 
   it('a demo plan per market goes through two finance staff, and Ben funds Dana on the US one, once (T-0933)', async () => {
-    const { personas, plans, funding } = await seed(target);
+    const { personas, plans, funding, staff } = await seed(target);
+    const finance1 = staff!['staff-finance-1']!;
     expect(plans).toEqual([
       { planCode: 'demo-club-il', version: 1, state: 'active' },
       { planCode: 'demo-club-us', version: 1, state: 'active' },
@@ -139,8 +141,8 @@ describe('demo yeshiva (T-0034)', () => {
     expect(funding).toEqual({ funder: 'ben', member: 'dana', planCode: 'demo-club-us', planVersion: 1, status: 'active' });
     const rows = await db.query<{ market: string; currency: string; price_minor: string; proposed_by: string; state: string }>(`select market, currency, price_minor::text, proposed_by, state from billing.plan_version where plan_code like 'demo-club-%' order by plan_code`);
     expect(rows.rows).toEqual([
-      { market: 'IL', currency: 'ILS', price_minor: '18000', proposed_by: 'staff-finance-1', state: 'active' },
-      { market: 'US', currency: 'USD', price_minor: '4900', proposed_by: 'staff-finance-1', state: 'active' },
+      { market: 'IL', currency: 'ILS', price_minor: '18000', proposed_by: finance1, state: 'active' },
+      { market: 'US', currency: 'USD', price_minor: '4900', proposed_by: finance1, state: 'active' },
     ]);
     const m = await db.query<{ member_party_id: string; funder_party_id: string; status: string }>(`select member_party_id, funder_party_id, status from billing.membership`);
     expect(m.rows).toEqual([{ member_party_id: byKey(personas, 'dana').partyId, funder_party_id: byKey(personas, 'ben').partyId, status: 'active' }]);
@@ -151,6 +153,40 @@ describe('demo yeshiva (T-0034)', () => {
     expect(await count('billing.membership')).toBe(1);
     expect(await count("ops.approval_request where kind = 'plan_version'")).toBe(2);
     expect(formatTable(again)).toContain("Funding: ben pays dana's demo-club-us v1 membership (active)");
+  }, 120_000);
+
+  it('every seeded admin action is attributed to the staff id of the persona that did it, and two-person steps name two different staff ids (T-1489 c)', async () => {
+    const { staff, institution } = await seed(target);
+    const id = (sub: string): string => staff![sub]!;
+    const party = (sub: string): string => staffPartyId(id(sub));
+    const subs = Object.keys(staff!);
+    expect(subs.sort()).toEqual(['staff-admin-1', 'staff-admin-2', 'staff-compliance-1', 'staff-compliance-2', 'staff-finance-1', 'staff-finance-2', 'staff-support-1']);
+    // The institution: created by the first admin.
+    const created = await db.query<{ created_by: string }>('select created_by from org.institution_onboarding');
+    expect(created.rows).toEqual([{ created_by: party('staff-admin-1') }]);
+    // Each two-person step: the proposer and the approver are two different staff ids, and they are the persona the seed named.
+    const decided = await db.query<{ kind: string; requested_by: string; approvers: string[] }>(
+      `select r.kind, r.requested_by, array_agg(d.decided_by order by d.at, d.id) as approvers from ops.approval_request r join ops.approval_decision d on d.request_id = r.id
+        where r.kind in ('staff_grant', 'price_rule', 'plan_version') group by r.id, r.kind, r.requested_by`,
+    );
+    const expected: Record<string, [string, string]> = { staff_grant: ['staff-admin-1', 'staff-admin-2'], price_rule: ['staff-finance-1', 'staff-finance-2'], plan_version: ['staff-finance-1', 'staff-finance-2'] };
+    expect(decided.rows).toHaveLength(2 + 1 + 2);
+    for (const r of decided.rows) {
+      const [proposer, approver] = expected[r.kind]!;
+      expect(r.requested_by).toBe(party(proposer!));
+      expect(r.approvers).toEqual([party(proposer!), party(approver!)]);
+      expect(new Set(r.approvers).size).toBe(2);
+    }
+    const rule = await db.query<{ proposed_by: string }>('select proposed_by from addons.price_rule');
+    expect(rule.rows).toEqual([{ proposed_by: id('staff-finance-1') }]);
+    // The audit trail names staff by their derived party id, never by a persona label or a seed placeholder.
+    const actors = await db.query<{ actor_id: string; action: string }>(`select distinct actor_id, action from audit.entry where actor_role in ('admin', 'compliance', 'finance')`);
+    const known = new Set(subs.map(party));
+    expect(actors.rows.length).toBeGreaterThan(0);
+    for (const a of actors.rows) expect(known.has(a.actor_id)).toBe(true);
+    expect(actors.rows.find((a) => a.action === 'institution.create')!.actor_id).toBe(party('staff-admin-1'));
+    expect(await count(`ops.approval_request where kind in ('staff_grant', 'price_rule', 'plan_version', 'zuz_staff_change') and requested_by not in (${[...known].map((k) => `'${k}'`).join(', ')})`)).toBe(0);
+    expect(institution!.id).toBeTruthy();
   }, 120_000);
 
   it('without a staff key the seed says how to get one and makes no institution', async () => {
