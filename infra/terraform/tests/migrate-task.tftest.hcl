@@ -35,6 +35,7 @@ variables {
   rds_kms_key_arn     = "arn:aws:kms:us-east-1:111111111111:key/00000000-0000-0000-0000-000000000001"
   secret_kms_key_arns = ["arn:aws:kms:us-east-1:111111111111:key/00000000-0000-0000-0000-000000000002"]
   log_kms_key_arn     = "arn:aws:kms:us-east-1:111111111111:key/00000000-0000-0000-0000-000000000003"
+  s3_prefix_list_id   = "pl-6da54004"
 }
 
 run "migrate_task" {
@@ -102,4 +103,45 @@ run "grants_are_listed" {
     condition     = length(output.iam_role_grants) == 2 && alltrue([for g in output.iam_role_grants : g.role == "execution" && g.sid != null])
     error_message = "the execution role's secret read and key decrypt are listed, with a sid that is never null"
   }
+}
+
+# T-1545: ECR serves image layers from S3, which a task in a private subnet reaches through the S3 gateway endpoint, but at public S3
+# addresses: the endpoint's route sends them, and the group's egress must allow them. The first `aws ecs run-task` in staging failed
+# `CannotPullContainerError ... dial tcp 3.5.75.38:443: i/o timeout` because the only 443 rule was to the VPC range. The rule is a
+# separate resource (a new rule, never an edit of the existing ones) to the prefix list of the gateway endpoint.
+run "reaches_s3_for_image_layers" {
+  command = plan
+
+  module {
+    source = "./modules/migrate-task"
+  }
+
+  assert {
+    condition     = aws_vpc_security_group_egress_rule.s3.prefix_list_id == "pl-6da54004" && aws_vpc_security_group_egress_rule.s3.from_port == 443 && aws_vpc_security_group_egress_rule.s3.to_port == 443 && aws_vpc_security_group_egress_rule.s3.ip_protocol == "tcp"
+    error_message = "T-1545: tcp 443 egress to the S3 gateway endpoint's prefix list, so the image layers can be pulled"
+  }
+
+  assert {
+    condition     = try(aws_vpc_security_group_egress_rule.s3.cidr_ipv4, null) == null
+    error_message = "T-1545: the rule names the prefix list, not an address range"
+  }
+
+  assert {
+    condition     = aws_vpc_security_group_egress_rule.https.cidr_ipv4 == "10.10.0.0/16" && aws_vpc_security_group_egress_rule.postgres.from_port == 5432
+    error_message = "T-1545: the existing Postgres and VPC-range rules are unchanged (the new rule is added beside them)"
+  }
+}
+
+run "rejects_a_malformed_prefix_list_id" {
+  command = plan
+
+  module {
+    source = "./modules/migrate-task"
+  }
+
+  variables {
+    s3_prefix_list_id = "10.0.0.0/8"
+  }
+
+  expect_failures = [var.s3_prefix_list_id]
 }

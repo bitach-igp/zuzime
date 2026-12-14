@@ -7,6 +7,13 @@ mock_provider "aws" {
       json = "{\"Version\":\"2012-10-17\",\"Statement\":[]}"
     }
   }
+
+  # T-1545: a computed prefix_list_id is a random string in the mock; a real one is pl-<hex>.
+  mock_resource "aws_vpc_endpoint" {
+    defaults = {
+      prefix_list_id = "pl-6da54004"
+    }
+  }
 }
 
 variables {
@@ -192,5 +199,38 @@ run "grants_are_listed" {
   assert {
     condition     = length(output.iam_role_grants) == 1 && output.iam_role_grants[0].role == "flow" && contains(output.iam_role_grants[0].actions, "logs:PutLogEvents")
     error_message = "the flow-log role's one grant is listed"
+  }
+}
+
+# T-1545: the S3 gateway endpoint's prefix list is an output so a task's security group can allow 443 to S3 (ECR image layers come from S3).
+run "s3_prefix_list_is_exported" {
+  command = plan
+
+  module {
+    source = "./modules/network"
+  }
+
+  assert {
+    condition     = output.s3_prefix_list_id == "pl-6da54004"
+    error_message = "T-1545: s3_prefix_list_id is the gateway endpoint's own prefix_list_id"
+  }
+
+  assert {
+    condition     = aws_vpc_endpoint.s3.vpc_endpoint_type == "Gateway" && endswith(aws_vpc_endpoint.s3.service_name, ".s3")
+    error_message = "T-1545: the prefix list belongs to the S3 gateway endpoint"
+  }
+}
+
+# T-1545: the interface endpoints a Fargate task needs to start (image manifest, secrets, logs); S3 for the layers is the gateway above.
+run "interface_endpoints_cover_task_start" {
+  command = plan
+
+  module {
+    source = "./modules/network"
+  }
+
+  assert {
+    condition     = alltrue([for s in ["ecr.api", "ecr.dkr", "secretsmanager", "logs", "kms"] : contains(keys(aws_vpc_endpoint.interface), s)])
+    error_message = "T-1545: ecr.api, ecr.dkr, secretsmanager, logs and kms interface endpoints exist by default"
   }
 }

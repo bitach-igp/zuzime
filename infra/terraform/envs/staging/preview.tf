@@ -38,6 +38,17 @@ resource "aws_vpc_security_group_egress_rule" "db_tool_https" {
   ip_protocol       = "tcp"
 }
 
+# T-1545: ECR serves image layers from S3 (public addresses, reached through the gateway endpoint); the VPC-range rule above does not
+# cover them. A new rule beside the existing ones.
+resource "aws_vpc_security_group_egress_rule" "db_tool_s3" {
+  security_group_id = aws_security_group.db_tool.id
+  description       = "HTTPS to S3 through the gateway endpoint (image layers)"
+  prefix_list_id    = module.network.s3_prefix_list_id
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
+}
+
 resource "aws_vpc_security_group_ingress_rule" "db_from_db_tool" {
   security_group_id            = module.rds.security_group_id
   description                  = "Postgres from the preview db-tool"

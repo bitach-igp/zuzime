@@ -17,6 +17,16 @@ variable "vpc_cidr" {
   type        = string
 }
 
+variable "s3_prefix_list_id" {
+  description = "The S3 gateway endpoint's prefix list (module.network.s3_prefix_list_id). ECR serves image layers from S3, at public addresses the VPC-range rule does not cover."
+  type        = string
+
+  validation {
+    condition     = can(regex("^pl-[0-9a-f]+$", var.s3_prefix_list_id))
+    error_message = "s3_prefix_list_id must be a prefix list id (pl-...)."
+  }
+}
+
 variable "image" {
   description = "The zuz/migrate image with its tag."
   type        = string
