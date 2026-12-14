@@ -90,6 +90,23 @@ describe('MemberAccountSimulator refs, guard and controls (T-1159, TST-WAL-002)'
     expect(() => s.creditListedLater('d:ch-1:nope', usd(1n), 1)).toThrow(MemberAccountError);
   });
 
+  it('adjustUnlisted changes the balance with no transaction row (a bank movement the listing never shows)', async () => {
+    const s = new MemberAccountSimulator(fixedClock('2026-12-14T12:00:00Z'));
+    const r = await s.openAccount({ subjectId: 'e-1', homeRef: 'h:ch-1', owner }, 'adj-key-0001');
+    if (!('accountRef' in r)) throw new Error('expected an account');
+    s.credit(r.accountRef, usd(500n));
+    s.adjustUnlisted(r.accountRef, usd(-120n));
+    s.adjustUnlisted(r.accountRef, usd(20n));
+    expect((await s.account(r.accountRef)).balance).toEqual(usd(400n));
+    s.advance(60_000);
+    const rows = [];
+    for await (const t of s.transactions({ accountRef: r.accountRef, from: '2026-12-01T00:00:00Z', to: '2027-01-01T00:00:00Z' })) rows.push(t);
+    expect(rows).toHaveLength(1);
+    expect(() => s.adjustUnlisted(r.accountRef, usd(0n))).toThrow(MemberAccountError);
+    expect(() => s.adjustUnlisted(r.accountRef, money(5n, 'ILS'))).toThrow(MemberAccountError);
+    expect(() => s.adjustUnlisted('d:ch-1:nope', usd(1n))).toThrow(MemberAccountError);
+  });
+
   it('is found by the method-exists guard; a funding or partial port is not one', () => {
     expect(isMemberAccountPort(new MemberAccountSimulator())).toBe(true);
     expect(isMemberAccountPort(new FundingAccountSimulator())).toBe(false);

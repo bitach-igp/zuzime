@@ -3,7 +3,7 @@
 // PROVIDER_UNAVAILABLE; they apply on the first create only. Refs mimic Crowded's (T-1161): `h:<chapter>` home, `o:<chapter>:<contact>`,
 // `d:<chapter>:<account>`, `p:<chapter>:<payment>`. Homes exist on first use. Every key is bound to an HMAC-SHA256 of its input under a
 // random per-instance key (as the Crowded key ledger does), so the keys, mobile index and subjects hold only keyed hashes and no name, email, mobile or date of birth is kept. The memo IS kept in the rows (`transactions` returns it); the privacy rule covers errors, logs and keys.
-// Controls (the vendor's side, for tests): fundHome, credit, creditListedLater, setStatus, losePaymentAnswer, pendingPayment, advance; read-only:
+// Controls (the vendor's side, for tests): fundHome, credit, creditListedLater, adjustUnlisted, setStatus, losePaymentAnswer, pendingPayment, advance; read-only:
 // homeBalance, homeRows. A move is applied the moment it is accepted (a `pending` one too); the hold is always zero. Nothing here logs.
 import { createHmac, randomBytes } from 'node:crypto';
 import { money } from '@zuz/domain';
@@ -232,6 +232,13 @@ export class MemberAccountSimulator implements MemberAccountPort {
     const a = this.accountOf(accountRef);
     this.credit(accountRef, amount);
     this.listAt.set(a.rows[a.rows.length - 1]!, this.clock.now().getTime() + listAfterMs);
+  }
+
+  /** Changes a per-diem balance by a signed, non-zero USD `delta` with NO transaction row: a bank movement the listing never shows (T-1443). */
+  adjustUnlisted(accountRef: string, delta: Money): void {
+    const a = this.accountOf(accountRef);
+    if (delta.currency !== 'USD' || typeof delta.minor !== 'bigint' || delta.minor === 0n) fail('VALIDATION_FAILED', 'delta must be a non-zero USD amount');
+    a.balance += delta.minor;
   }
 
   setStatus(accountRef: string, status: MemberAccountStatus): void {
