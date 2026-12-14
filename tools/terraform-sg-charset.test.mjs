@@ -100,7 +100,7 @@ export function findings(src, file = 'inline.tf') {
     }
     for (const a of attrs) {
       const where = `${file}: ${b.type}.${b.name} ${a.attr}`;
-      // A group name is usually var.name, which the callers' names (and the uniqueness run in tests/security-group-names.tftest.hcl) cover.
+      // A group name is usually var.name, which the callers' names (and the uniqueness run in tests/first-apply-known-counts.tftest.hcl) cover.
       if (a.dynamic && a.attr === 'name') continue;
       if (a.dynamic) { out.push(`${where} is not a string literal (${a.raw}); AWS's character set cannot be checked`); continue; }
       const bad = badCharacters(a.value);
