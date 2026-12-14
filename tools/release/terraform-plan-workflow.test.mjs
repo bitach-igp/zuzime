@@ -288,10 +288,20 @@ test('the check refuses the read-write CI role and a malformed region, and passe
 });
 
 test('the image tag is the one staging runs, read as zuz-plan; a missing record falls back to a placeholder the comment names', { skip: !haveTools }, () => {
+  // T-1560: the stub resolves the region the way the real CLI does: --region, then AWS_REGION, then AWS_DEFAULT_REGION (both exported by
+  // configure-aws-credentials), and only then the profile's own `region`, so a profile region alone loses to the environment.
   const aws = [
     'echo "$*" >> "$RUNNER_TEMP/aws.log"',
-    'if [ "$1" = configure ]; then exit 0; fi',
+    'if [ "$1" = configure ]; then',
+    '  if [[ "$3" == profile.plan.region ]]; then printf "%s" "$4" > "$RUNNER_TEMP/profile-region"; fi',
+    '  exit 0',
+    'fi',
     'if [ "$1" = ssm ]; then',
+    '  region="" prev=""',
+    '  for a in "$@"; do if [ "$prev" = --region ]; then region="$a"; fi; prev="$a"; done',
+    '  region="${region:-${AWS_REGION:-${AWS_DEFAULT_REGION:-$(cat "$RUNNER_TEMP/profile-region" 2>/dev/null)}}}"',
+    '  echo "ssm-region=${region}" >> "$RUNNER_TEMP/aws.log"',
+    '  if [ "$region" != "${AWS_MODE_REGION:-eu-west-1}" ]; then echo "An error occurred (AccessDeniedException) ssm:GetParameter in ${region} with an explicit deny in an identity-based policy" >&2; exit 254; fi',
     '  case "${AWS_MODE}" in',
     '    ok) echo "sha-0123456789ab";;',
     '    missing) echo "An error occurred (ParameterNotFound) when calling the GetParameter operation" >&2; exit 254;;',
@@ -305,12 +315,15 @@ test('the image tag is the one staging runs, read as zuz-plan; a missing record 
   let bin = stubs(dir, { aws });
   fs.mkdirSync(path.join(dir, 'tfplan'));
   tfvars(dir);
-  let r = runStep('Read the image tag staging runs', { AWS_MODE: 'ok', ROLE, WORKLOAD_REGION: 'eu-west-1' }, dir, bin);
-  assert.equal(r.status, 0, r.stderr);
+  // T-1560: configure-aws-credentials exports AWS_REGION and AWS_DEFAULT_REGION as club-shared's region, which beat the profile's region.
+  // The deny on zuz-plan spares the parameter only in the workload region, so the call itself must carry --region.
+  let r = runStep('Read the image tag staging runs', { AWS_MODE: 'ok', ROLE, WORKLOAD_REGION: 'eu-west-1', AWS_REGION: 'us-east-1', AWS_DEFAULT_REGION: 'us-east-1' }, dir, bin);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.equal(r.outputs.tag, 'sha-0123456789ab');
   const log = fs.readFileSync(path.join(dir, 'aws.log'), 'utf8');
   assert.match(log, new RegExp(`role_arn arn:aws:iam::${'2'.repeat(12)}:role/zuz-plan`), 'assumes staging\'s zuz-plan in the tfvars account');
-  assert.match(log, /ssm get-parameter --profile plan --name \/zuz\/staging\/deployed-image-tag/);
+  assert.match(log, /ssm get-parameter --profile plan --region eu-west-1 --name \/zuz\/staging\/deployed-image-tag/);
+  assert.match(log, /ssm-region=eu-west-1/, 'T-1560: and runs there although the environment says us-east-1');
   // T-1309: staging's parameter is read in the workload region, not club-shared's (AWS_REGION, where the plan role is assumed).
   assert.match(log, /configure set profile\.plan\.region eu-west-1/);
   assert.equal(step('Read the image tag staging runs').env.WORKLOAD_REGION, '${{ vars.AWS_WORKLOAD_REGION }}');

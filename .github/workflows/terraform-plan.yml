@@ -157,9 +157,12 @@ jobs:
           aws configure set profile.plan.role_arn "arn:${partition}:iam::${account}:role/zuz-plan"
           aws configure set profile.plan.credential_source Environment
           # Staging's parameters live in the workload region; the plan role itself is assumed in club-shared's (AWS_REGION).
+          # T-1560: the profile's region alone is not enough. configure-aws-credentials exports AWS_REGION and AWS_DEFAULT_REGION
+          # (club-shared's), and the CLI lets those beat a profile's `region`, so the call also carries --region. zuz-plan's deny spares
+          # the parameter only in the workload region (its ARN names var.region): read in club-shared's region it is an explicit deny.
           aws configure set profile.plan.region "$WORKLOAD_REGION"
           rc=0
-          out="$(aws ssm get-parameter --profile plan --name /zuz/staging/deployed-image-tag --query Parameter.Value --output text 2>&1)" || rc=$?
+          out="$(aws ssm get-parameter --profile plan --region "$WORKLOAD_REGION" --name /zuz/staging/deployed-image-tag --query Parameter.Value --output text 2>&1)" || rc=$?
           if [ "$rc" -eq 0 ] && [[ "$out" =~ ^sha-[0-9a-f]{12}$ ]]; then
             tag="$out"
           elif [ "$rc" -eq 0 ] || grep -q ParameterNotFound <<<"$out"; then
