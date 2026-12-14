@@ -1,11 +1,11 @@
 {
   "postgres-tool": {
     "source": "public.ecr.aws/docker/library/postgres",
-    "sourceTag": "16-alpine",
-    "sourceIndexDigest": "sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6",
+    "sourceTag": "16-bookworm",
+    "sourceIndexDigest": "sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37",
     "platform": "linux/amd64",
-    "digest": "sha256:5d522d0586817f1c679d9ae2c1952fc2989fefe65d48738982b48501c558f6ee",
+    "digest": "sha256:d755a91aff87574a57060f86ecc0d55f83ccb51ceec6ec6f904c1210d018d998",
     "repository": "zuz/postgres-tool",
-    "tag": "16-alpine-5d522d058681"
+    "tag": "16-bookworm-d755a91aff87"
   }
 }
