@@ -1,11 +1,11 @@
 // TST-WAL-003 (T-0788): staff resolving a failed-owner case (`subaccount_owner_failed`, dedupe `subaccount-owner:{party}`) clears that party's
 // `subaccount_owner:{provider}` marker in the SAME transaction as the decision; dismissing does not; no other case kind touches a marker.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import type { AuditService } from '../audit/service.ts';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from './staff-token.ts';
+import { staffFor } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
@@ -26,7 +26,7 @@ const PROVIDER = new SimulatorHost().registry.bindingFor('funding', 'IL')?.provi
 const ACTOR: CaseActor = { subject: 'ops-admin-a', partyId: uuidv7(NOW), role: 'ops' };
 
 const token = (sub: string, roles: string[]) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown) =>
   dispatch(app, { method, url: `/v1${url}`, headers: { authorization: `Bearer ${await token(who.sub, who.roles)}` }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 

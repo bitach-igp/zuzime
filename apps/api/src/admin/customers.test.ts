@@ -3,7 +3,7 @@
 // ops cases, legal consents, agent grants and the audit chain; it never carries a full phone or a PAN.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -11,7 +11,7 @@ import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from './staff-token.ts';
+import { staffFor } from '../test-staff.ts';
 import { maskPhone, type Customer360, type CustomerSummary } from './customers.ts';
 
 let db: TestDatabase;
@@ -27,7 +27,7 @@ const DANA_PHONE = '+12125550123';
 const institution = uuidv7(T0);
 
 const staffToken = async (sub: string, roles: string[] = ['ops']) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (url: string, token?: string) => dispatch(app, { method: 'GET', url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: '', now: NOW });
 const search = async (q: string) => (await call(`/v1/admin/customers?q=${encodeURIComponent(q)}`, await staffToken('ops-1'))).body as { items: CustomerSummary[] };
 

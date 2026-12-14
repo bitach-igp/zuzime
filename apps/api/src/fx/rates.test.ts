@@ -6,12 +6,12 @@
 // outlives the port window and blocks port publishing, a proposal can be rejected, and the role is
 // checked at the door.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
+import { staffFor, staffOf } from '../test-staff.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { formatRate, invert, MANUAL_RATE_MAX_MS, MAX_RATE_MOVE_BPS, parseRate, PORT_RATE_TTL_MS, type RateService } from './rates.ts';
@@ -25,7 +25,7 @@ let now = NOW;
 const at = (ms: number) => new Date(NOW.getTime() + ms);
 
 const staffToken = async (sub: string, roles: string[]) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(now.getTime() / 1000)).setExpirationTime(Math.floor(now.getTime() / 1000) + 3600).sign(privateKey);
+  staffFor(db, sub, roles, { key: privateKey, now, ttlSeconds: 3600 }).then((x) => x.token(now));
 const call = async (method: string, url: string, token: string, body?: unknown) => dispatch(app, { method, url, headers: { authorization: `Bearer ${token}` }, rawBody: body === undefined ? '' : JSON.stringify(body), now });
 let finA = '';
 let finB = '';
@@ -102,7 +102,7 @@ describe('TST-ADM-003: finance publishes manual rates with two approvers', () =>
     expect((await call('POST', '/v1/admin/fx/rates', finA, { mid: '3.7000' })).body).toMatchObject({ code: 'VALIDATION_FAILED' });
     const r = await call('POST', '/v1/admin/fx/rates', finA, { pair: 'USD/ILS', mid: '3.7000', reason: 'Bank of Israel fixing, Tuesday' });
     expect(r.status).toBe(201);
-    expect(r.body).toMatchObject({ version: 3, mid: '3.700000', source: 'manual', status: 'proposed', proposedBy: 'auth0|finance-a', reason: 'Bank of Israel fixing, Tuesday', approval: { kind: 'fx_rate', status: 'awaiting_second_approval', approvals: 1 } });
+    expect(r.body).toMatchObject({ version: 3, mid: '3.700000', source: 'manual', status: 'proposed', proposedBy: staffOf(db, 'auth0|finance-a').staffId, reason: 'Bank of Israel fixing, Tuesday', approval: { kind: 'fx_rate', status: 'awaiting_second_approval', approvals: 1 } });
     proposed = (r.body as { id: string }).id;
     expect((await rates.current('USD/ILS', now))?.version).toBe(2);
     // The same person cannot be the second approver; an ops user is not finance.

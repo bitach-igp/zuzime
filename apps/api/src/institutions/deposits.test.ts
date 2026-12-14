@@ -12,11 +12,11 @@
 // retyped; it posts on the second approval and the case resolves naming the deposit; the same credit cannot be
 // recorded twice; the next reconciliation finds it recorded; only an open suspense case can be recorded this way.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import type { BankRail } from '@zuz/ports';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
+import { staffFor } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -38,7 +38,7 @@ const OTHER = uuidv7(NOW);
 const BLOCKED = uuidv7(NOW);
 
 const token = (sub: string, roles: string[]) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (a: App, who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown, key?: string) =>
   dispatch(a, { method, url, headers: { authorization: `Bearer ${await token(who.sub, who.roles)}`, ...(key ? { 'idempotency-key': key } : {}) }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const A = { sub: 'finance-a', roles: ['finance'] };

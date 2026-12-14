@@ -1,12 +1,12 @@
 // T-1217: evidence copies over HTTP: member upload, staff list, audited staff read, dark behind phase1.qualificationEvidence.
 // PGlite, dispatch(app, ...), real member and staff tokens, the DocumentStore simulator. Fixture bytes only.
 import { randomBytes } from 'node:crypto';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { DocumentStoreError, DocumentStoreSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
+import { staffFor } from '../test-staff.ts';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -33,7 +33,7 @@ const rows = async (sql: string, params: unknown[] = []) => (await db.query<Reco
 const auditRows = (subject?: string) => rows(`select * from audit.entry where action = 'qualification.evidence.read' and ($1::text is null or subject = $1) order by seq`, [subject ?? null]);
 
 const staffToken = (sub: string, roles: string[]) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(T0.getTime() / 1000)).setExpirationTime(Math.floor(T0.getTime() / 1000) + 300).sign(keys.privateKey);
+  staffFor(db, sub, roles, { key: keys.privateKey, now: T0 }).then((x) => x.token(T0));
 
 async function member(status: 'pending' | 'verified' | null = 'pending'): Promise<{ id: string; token: string; offToken: string }> {
   const id = uuidv7(T0);

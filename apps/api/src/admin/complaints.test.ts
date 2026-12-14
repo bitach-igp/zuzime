@@ -2,14 +2,15 @@
 // PGlite. TST-CMP-002: acknowledge and resolve stamp the acting staff subject and the API clock, the
 // SLA clocks run from openedAt (which a back-dated log keeps honest), and the export rows are the table.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { STAFF_AUDIENCE, STAFF_ISSUER, staffPartyId } from './staff-token.ts';
+import { staffPartyId } from './staff-token.ts';
+import { staffFor, staffOf } from '../test-staff.ts';
 import type { Complaint } from './complaints.ts';
 
 let db: TestDatabase;
@@ -19,7 +20,7 @@ const NOW = new Date('2026-11-02T09:00:00Z'); // a Monday
 const noa = uuidv7(new Date('2026-10-01T09:00:00Z'));
 
 const staffToken = async (sub: string, roles: string[] = ['ops']) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (method: string, url: string, body?: unknown, token?: string, now = NOW) =>
   dispatch(app, { method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now });
 const log = async (sub: string, body: Record<string, unknown>) => call('POST', '/v1/admin/complaints', { partyId: noa, channel: 'phone', category: 'card_decline', summary: 'Card declined at pharmacy twice', ...body }, await staffToken(sub));
@@ -39,11 +40,11 @@ describe('logging a complaint', () => {
     const r = await log('ops-1', { summary: '=HYPERLINK("x") <b>declined</b> twice', openedAt: '2026-10-28T10:00:00Z', escalatedToBank: true });
     expect(r.status).toBe(201);
     const c = r.body as Complaint;
-    expect(c).toMatchObject({ partyId: noa, channel: 'phone', category: 'card_decline', summary: '=HYPERLINK("x") <b>declined</b> twice', status: 'open', openedAt: '2026-10-28T10:00:00.000Z', loggedBy: 'ops-1', escalatedToBank: true });
+    expect(c).toMatchObject({ partyId: noa, channel: 'phone', category: 'card_decline', summary: '=HYPERLINK("x") <b>declined</b> twice', status: 'open', openedAt: '2026-10-28T10:00:00.000Z', loggedBy: staffOf(db, 'ops-1').staffId, escalatedToBank: true });
     expect(c.acknowledgedAt).toBeUndefined();
     const audit = await call('GET', `/v1/admin/audit?subject=${noa}`, undefined, await staffToken('ops-1'));
     const entries = (audit.body as { items: { action: string; actorId: string; payload: Record<string, unknown> }[] }).items;
-    expect(entries[0]).toMatchObject({ action: 'complaint.opened', actorId: staffPartyId('ops-1'), payload: { complaintId: c.id, channel: 'phone' } });
+    expect(entries[0]).toMatchObject({ action: 'complaint.opened', actorId: staffPartyId(staffOf(db, 'ops-1').staffId), payload: { complaintId: c.id, channel: 'phone' } });
     // The member's text never enters the audit chain.
     expect(JSON.stringify(entries)).not.toContain('HYPERLINK');
   });
@@ -70,24 +71,24 @@ describe('acknowledge and resolve (TST-CMP-002)', () => {
     const ackAt = new Date('2026-11-03T08:00:00Z');
     const ack = await call('POST', `/v1/admin/complaints/${c.id}/acknowledge`, undefined, await staffToken('ops-2'), ackAt);
     expect(ack.status).toBe(200);
-    expect(ack.body).toMatchObject({ status: 'acknowledged', acknowledgedAt: ackAt.toISOString(), acknowledgedBy: 'ops-2', owner: 'ops-2' });
+    expect(ack.body).toMatchObject({ status: 'acknowledged', acknowledgedAt: ackAt.toISOString(), acknowledgedBy: staffOf(db, 'ops-2').staffId, owner: staffOf(db, 'ops-2').staffId });
     // Acknowledging twice is a conflict, not a second stamp.
     expect((await call('POST', `/v1/admin/complaints/${c.id}/acknowledge`, undefined, await staffToken('ops-3'), ackAt)).status).toBe(409);
     const resolveAt = new Date('2026-11-10T15:30:00Z');
     const res = await call('POST', `/v1/admin/complaints/${c.id}/resolve`, undefined, await staffToken('ops-3'), resolveAt);
     expect(res.status).toBe(200);
-    expect(res.body).toMatchObject({ status: 'resolved', resolvedAt: resolveAt.toISOString(), resolvedBy: 'ops-3', acknowledgedBy: 'ops-2', owner: 'ops-2' });
+    expect(res.body).toMatchObject({ status: 'resolved', resolvedAt: resolveAt.toISOString(), resolvedBy: staffOf(db, 'ops-3').staffId, acknowledgedBy: staffOf(db, 'ops-2').staffId, owner: staffOf(db, 'ops-2').staffId });
     expect((await call('POST', `/v1/admin/complaints/${c.id}/resolve`, undefined, await staffToken('ops-3'), resolveAt)).status).toBe(409);
     expect((await call('POST', `/v1/admin/complaints/${uuidv7(NOW)}/resolve`, undefined, await staffToken('ops-3'))).status).toBe(404);
     const audit = (await call('GET', `/v1/admin/audit?subject=${noa}`, undefined, await staffToken('ops-1'))).body as { items: { action: string; actorId: string }[] };
-    expect(audit.items.slice(0, 2)).toEqual([expect.objectContaining({ action: 'complaint.resolved', actorId: staffPartyId('ops-3') }), expect.objectContaining({ action: 'complaint.acknowledged', actorId: staffPartyId('ops-2') })]);
+    expect(audit.items.slice(0, 2)).toEqual([expect.objectContaining({ action: 'complaint.resolved', actorId: staffPartyId(staffOf(db, 'ops-3').staffId) }), expect.objectContaining({ action: 'complaint.acknowledged', actorId: staffPartyId(staffOf(db, 'ops-2').staffId) })]);
   });
 
   it('resolving an open complaint acknowledges it in the same stroke with the same stamps', async () => {
     const c = (await log('ops-1', {})).body as Complaint;
     const at = new Date('2026-11-04T12:00:00Z');
     const res = (await call('POST', `/v1/admin/complaints/${c.id}/resolve`, undefined, await staffToken('ops-9'), at)).body as Complaint;
-    expect(res).toMatchObject({ status: 'resolved', acknowledgedAt: at.toISOString(), acknowledgedBy: 'ops-9', resolvedAt: at.toISOString(), resolvedBy: 'ops-9', owner: 'ops-9' });
+    expect(res).toMatchObject({ status: 'resolved', acknowledgedAt: at.toISOString(), acknowledgedBy: staffOf(db, 'ops-9').staffId, resolvedAt: at.toISOString(), resolvedBy: staffOf(db, 'ops-9').staffId, owner: staffOf(db, 'ops-9').staffId });
   });
 });
 

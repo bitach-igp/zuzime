@@ -5,11 +5,11 @@
 // before doing any work.
 import { randomBytes } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { fixedClock, MemberAccountError, MemberAccountSimulator, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type MemberAccountErrorCode, type OpenedMemberAccount, type OpenMemberAccountInput } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from './staff-token.ts';
+import { staffFor } from '../test-staff.ts';
 import { createApp, type App } from '../app.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -108,7 +108,7 @@ async function enrol(m: Member): Promise<string> {
 }
 
 const token = (who: Who, at: Date) =>
-  new SignJWT({ roles: who.roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(who.sub).setIssuedAt(Math.floor(at.getTime() / 1000)).setExpirationTime(Math.floor(at.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, who.sub, who.roles, { key: privateKey, now: at }).then((x) => x.token(at));
 const staff = async (who: Who, method: string, url: string, body?: unknown, at: Date = NOW) => {
   clockNow = at;
   try {

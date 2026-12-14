@@ -3,10 +3,10 @@
 // but cannot act; a decided case takes nothing more; a suspense credit can only be dismissed here, because it is
 // resolved by recording it against an institution (T-0631).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from './staff-token.ts';
+import { staffFor, staffOf } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
@@ -23,7 +23,7 @@ const SUPPORT = { sub: 'support-1', roles: ['support'] };
 const ids = { breakA: uuidv7(NOW), suspense: uuidv7(NOW), mismatch: uuidv7(NOW), alert: uuidv7(NOW) };
 
 const token = (sub: string, roles: string[]) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown) =>
   dispatch(app, { method, url: `/v1${url}`, headers: { authorization: `Bearer ${await token(who.sub, who.roles)}` }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const list = async (who: { sub: string; roles: string[] }, query = '') => ((await call(who, 'GET', `/admin/cases${query}`)).body as { items: OpsCase[] }).items;
@@ -57,15 +57,15 @@ describe('the ops queue (T-0930, TST-ADM-005)', () => {
   it('an admin assigns a balance break and resolves it with a note, both audited; support answers 403', async () => {
     expect((await call(SUPPORT, 'POST', `/admin/cases/${ids.breakA}/assign`)).status).toBe(403);
     const assigned = (await call(ADMIN, 'POST', `/admin/cases/${ids.breakA}/assign`)).body as OpsCase;
-    expect(assigned).toMatchObject({ status: 'investigating', assignedTo: 'ops-admin-a', assignedAt: NOW.toISOString() });
+    expect(assigned).toMatchObject({ status: 'investigating', assignedTo: staffOf(db, 'ops-admin-a').staffId, assignedAt: NOW.toISOString() });
     expect((await list(ADMIN, '?assignee=me')).map((c) => c.id)).toEqual([ids.breakA]);
     expect((await list(FINANCE, '?assignee=me')).map((c) => c.id)).toEqual([]);
     expect((await call(SUPPORT, 'POST', `/admin/cases/${ids.breakA}/decisions`, { decision: 'resolved', note: 'Partner file corrected' })).status).toBe(403);
     expect((await call(ADMIN, 'POST', `/admin/cases/${ids.breakA}/decisions`, { decision: 'resolved', note: ' ' })).status).toBe(422);
     const resolved = (await call(ADMIN, 'POST', `/admin/cases/${ids.breakA}/decisions`, { decision: 'resolved', note: 'Partner file corrected' })).body as OpsCase;
-    expect(resolved).toMatchObject({ status: 'resolved', decidedBy: 'ops-admin-a', decidedAt: NOW.toISOString(), note: 'Partner file corrected' });
+    expect(resolved).toMatchObject({ status: 'resolved', decidedBy: staffOf(db, 'ops-admin-a').staffId, decidedAt: NOW.toISOString(), note: 'Partner file corrected' });
     const audit = await db.query<{ action: string; reason: string }>(`select action, reason from audit.entry where subject = $1 order by seq`, [ids.breakA]);
-    expect(audit.rows).toEqual([{ action: 'case.assign', reason: 'Assigned to ops-admin-a' }, { action: 'case.resolved', reason: 'Partner file corrected' }]);
+    expect(audit.rows).toEqual([{ action: 'case.assign', reason: `Assigned to ${staffOf(db, 'ops-admin-a').staffId}` }, { action: 'case.resolved', reason: 'Partner file corrected' }]);
     expect((await list(ADMIN, '?status=resolved')).map((c) => c.id)).toEqual([ids.breakA]);
   });
 
@@ -78,7 +78,7 @@ describe('the ops queue (T-0930, TST-ADM-005)', () => {
     const refused = await call(FINANCE, 'POST', `/admin/cases/${ids.suspense}/decisions`, { decision: 'resolved', note: 'Looks like the yeshiva' });
     expect([refused.status, (refused.body as { reason?: string }).reason]).toEqual([422, 'resolve_through_deposit']);
     const dismissed = (await call(FINANCE, 'POST', `/admin/cases/${ids.suspense}/decisions`, { decision: 'dismissed', note: 'Returned to the sender by the bank' })).body as OpsCase;
-    expect(dismissed).toMatchObject({ status: 'dismissed', decidedBy: 'finance-b' });
+    expect(dismissed).toMatchObject({ status: 'dismissed', decidedBy: staffOf(db, 'finance-b').staffId });
   });
 });
 

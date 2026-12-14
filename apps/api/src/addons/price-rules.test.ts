@@ -3,10 +3,10 @@
 // pattern, margin, floor, kind or missing reason answers 422; a rejected rule never activates. Once active, the
 // rule prices the eSIM vendor's plans the way the catalogue sync reads it.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { money, type Currency } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
+import { staffFor, staffOf } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
@@ -23,7 +23,7 @@ const B = { sub: 'finance-b', roles: ['finance'] };
 const SUPPORT = { sub: 'support-1', roles: ['support'] };
 
 const token = (sub: string, roles: string[]) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown) =>
   dispatch(app, { method, url: `/v1${url}`, headers: { authorization: `Bearer ${await token(who.sub, who.roles)}` }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const esimRule = (over: Record<string, unknown> = {}) => ({ kind: 'esim', provider: 'simulator', skuPattern: '^IL-', marginBps: 2500, floor: { minor: '0', currency: 'USD' }, roundTo99: true, priority: 10, reason: 'Launch margin for Israel eSIMs', ...over });
@@ -51,7 +51,7 @@ describe('add-on price rules (TST-MKT-002, T-0928)', () => {
     const r = await call(A, 'POST', '/admin/price-rules', esimRule());
     expect(r.status).toBe(201);
     proposed = r.body as PriceRuleView;
-    expect(r.body).toMatchObject({ kind: 'esim', provider: 'simulator', skuPattern: '^IL-', marginBps: 2500, state: 'proposed', proposedBy: 'finance-a', approval: { status: 'awaiting_second_approval', approvals: 1 } });
+    expect(r.body).toMatchObject({ kind: 'esim', provider: 'simulator', skuPattern: '^IL-', marginBps: 2500, state: 'proposed', proposedBy: staffOf(db, 'finance-a').staffId, approval: { status: 'awaiting_second_approval', approvals: 1 } });
     expect(await activeRules()).toEqual([]);
     expect(priceFor(await activeRules(), 'esim', 'simulator', 'IL-5GB-30D', money(950n, 'USD'))).toBeUndefined();
   });
