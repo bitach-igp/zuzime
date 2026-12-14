@@ -557,6 +557,16 @@ run "preview_puts_staging_boundary_on_the_api_and_worker_roles" {
   }
 
   override_data {
+    target = data.aws_ssm_parameter.staging["migrate_task_definition"]
+    values = { insecure_value = "zuz-staging-migrate" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["migrate_security_group_id"]
+    values = { insecure_value = "sg-0000000000000000f" }
+  }
+
+  override_data {
     target = data.aws_ssm_parameter.staging["ecr_registry"]
     values = { insecure_value = "222222222222.dkr.ecr.il-central-1.amazonaws.com" }
   }
