@@ -907,13 +907,15 @@ data "aws_iam_policy_document" "release" {
     resources = ["*"]
   }
 
-  # The release's scan gate reads the enhanced (Amazon Inspector) findings for an image (T-0049; moved here from the non-prod role by
-  # T-0086, the release gate is its only user). ListFindings is account-scoped and filters by repository in the request, so it only
-  # accepts "*" as a resource.
+  # The release's scan wait and scan gate read Amazon Inspector (T-0049; moved here from the non-prod role by T-0086, the release job is
+  # its only user). ListFindings serves BOTH ECR's DescribeImageScanFindings (under ENHANCED scanning ECR makes its Inspector call as
+  # the caller's principal, through forward access sessions) AND release.yml's own `aws inspector2 list-findings` gate, so it is not
+  # "gate only" and must not be removed as such. ListCoverage (T-1539) serves the ECR call. Both are account-scoped List actions with
+  # no resource type, so IAM accepts only "*" (they filter by repository in the request, not in IAM).
   #tfsec:ignore:aws-iam-no-policy-wildcards
   statement {
-    sid       = "InspectorReadFindings"
-    actions   = ["inspector2:ListFindings"]
+    sid       = "InspectorReadScan"
+    actions   = ["inspector2:ListCoverage", "inspector2:ListFindings"]
     resources = ["*"]
   }
 
