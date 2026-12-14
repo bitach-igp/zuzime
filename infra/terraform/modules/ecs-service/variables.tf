@@ -91,10 +91,22 @@ variable "task_policy_json" {
   default     = null
 }
 
+variable "database_access" {
+  description = "Whether the tasks reach the database on 5432 (T-1543). This bool, not database_security_group_id, decides whether the Postgres egress rule exists: callers pass the id of a security group made in the same apply, which is unknown at plan time, and Terraform cannot plan a count that depends on an unknown value. True exactly when database_security_group_id is given."
+  type        = bool
+  default     = false
+}
+
 variable "database_security_group_id" {
-  description = "RDS security group the tasks may reach on 5432."
+  description = "RDS security group the tasks may reach on 5432. May be unknown at plan time (a first apply); required when database_access is true and refused when it is false."
   type        = string
   default     = null
+
+  # An unknown id (a first apply) makes this condition unknown, which a plan defers; a known id is checked against the bool at once.
+  validation {
+    condition     = var.database_access == (var.database_security_group_id != null)
+    error_message = "database_access must be true exactly when database_security_group_id is given (T-1543)."
+  }
 }
 
 variable "readonly_root_filesystem" {

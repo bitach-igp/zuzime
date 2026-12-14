@@ -225,6 +225,7 @@ module "api" {
   environment                = merge(local.common_env, local.instance_env, { SERVICE_ROLE = "api" })
   secrets                    = local.common_secrets
   secret_kms_key_arns        = [local.cfg.secrets_kms_key_arn]
+  database_access            = true
   database_security_group_id = local.cfg.rds_security_group_id
   log_kms_key_arn            = local.cfg.log_kms_key_arn
   log_retention_days         = 7
@@ -259,6 +260,7 @@ module "worker" {
   environment                = merge(local.common_env, local.instance_env, { SERVICE_ROLE = "worker" })
   secrets                    = local.common_secrets
   secret_kms_key_arns        = [local.cfg.secrets_kms_key_arn]
+  database_access            = true
   database_security_group_id = local.cfg.rds_security_group_id
   log_kms_key_arn            = local.cfg.log_kms_key_arn
   log_retention_days         = 7

@@ -753,6 +753,7 @@ module "api" {
   environment                = merge(local.common_env, { SERVICE_ROLE = "api", MARKET = each.value.code }, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, { PROVIDER_WEBHOOK_SECRETS = module.secrets.arns["provider-webhook-secrets"] }, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
+  database_access            = true
   database_security_group_id = module.rds.security_group_id
   task_policy_json           = one(module.ses[*].task_policy_json)
   log_kms_key_arn            = module.kms_logs.key_arn
@@ -841,6 +842,7 @@ module "jit" {
   environment                = merge(local.common_env, { SERVICE_ROLE = "jit", MARKET = each.value.code, DATABASE_URL = local.jit_database_url, PROVIDER_ESIM = "sim", PROVIDER_INSURANCE = "sim", PROVIDER_ORG_IDP = "sim", PROVIDER_FEDERATED_IDP = "sim", PROVIDER_FUNDING = "sim", PROVIDER_NOTIFY_SMS = "sim", PROVIDER_NOTIFY_EMAIL = "sim", PROVIDER_NOTIFY_PUSH = "sim" })
   secrets                    = local.jit_secrets
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
+  database_access            = true
   database_security_group_id = module.rds.security_group_id
   log_kms_key_arn            = module.kms_logs.key_arn
   ingress = {
@@ -871,6 +873,7 @@ module "worker" {
   environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
+  database_access            = true
   database_security_group_id = module.rds.security_group_id
   task_policy_json           = one(module.ses[*].task_policy_json)
   log_kms_key_arn            = module.kms_logs.key_arn

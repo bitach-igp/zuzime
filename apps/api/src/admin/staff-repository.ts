@@ -30,6 +30,34 @@ export interface StaffPasskeyRow extends PasskeyCredential {
   status: string;
 }
 
+/** A founding invite the worker has not yet alerted (T-1503): ids and the display name only, never the code hash or the address. */
+export interface UnannouncedFoundingInvite {
+  id: string;
+  displayName: string;
+  issuedAt: Date;
+  expiresAt: Date;
+}
+
+/**
+ * The oldest founding invites with `announced_at` null, at most `limit`, locked `for update of i skip locked`: two workers sweeping at once
+ * never hold the same row, and the lock lasts until the caller's transaction ends, so the mail and `markFoundingAnnounced` are one claim.
+ * Whatever the invite's state (live, consumed, revoked, expired), the issuance happened and is still alerted.
+ */
+export async function claimUnannouncedFoundingInvites(tx: SqlClient, limit = 50): Promise<UnannouncedFoundingInvite[]> {
+  const r = await tx.query<{ id: string; display_name: string; issued_at: Date | string; expires_at: Date | string }>(
+    `select i.id, a.display_name, i.issued_at, i.expires_at from identity.staff_invite i join identity.staff_account a on a.id = i.staff_id
+      where i.kind = 'founding' and i.announced_at is null order by i.issued_at, i.id limit $1 for update of i skip locked`,
+    [limit],
+  );
+  return r.rows.map((x) => ({ id: x.id, displayName: x.display_name, issuedAt: new Date(x.issued_at), expiresAt: new Date(x.expires_at) }));
+}
+
+/** Sets `announced_at` once; false when it was already set (another run got there first). */
+export async function markFoundingAnnounced(tx: SqlClient, inviteId: string, now: Date): Promise<boolean> {
+  const r = await tx.query(`update identity.staff_invite set announced_at = $2 where id = $1 and kind = 'founding' and announced_at is null returning id`, [inviteId, now]);
+  return r.rowCount > 0;
+}
+
 const EMAIL_SEALED = 'identity.staff_account.email_sealed';
 const EMAIL_INDEX = 'identity.staff_account.email_index';
 /** A caller's transaction as a Database, so an audit write joins it. */
@@ -147,8 +175,8 @@ export class StaffRepository {
     await this.db.query(`insert into identity.staff_passkey (credential_id, staff_id, public_key, counter, created_at) values ($1, $2, $3, $4, $5)`, [i.credentialId, i.staffId, Buffer.from(i.publicKey, 'base64url'), i.counter, i.now]);
   }
 
-  async retirePasskeys(staffId: string, now: Date): Promise<void> {
-    await this.db.query(`update identity.staff_passkey set revoked_at = $2, revoked_reason = 'reenrolment' where staff_id = $1 and revoked_at is null`, [staffId, now]);
+  async retirePasskeys(staffId: string, now: Date, reason: 'reenrolment' | 'removed' = 'reenrolment'): Promise<void> {
+    await this.db.query(`update identity.staff_passkey set revoked_at = $2, revoked_reason = $3 where staff_id = $1 and revoked_at is null`, [staffId, now, reason]);
   }
 
   /** Makes the account active, only from the state the invite's kind needs (the update row-locks it, so a concurrent suspension waits); false when it is in another state. */
@@ -257,5 +285,77 @@ export class StaffRepository {
 
   async resetFailures(staffId: string): Promise<void> {
     await this.db.query(`update identity.staff_account set failed_assertions = 0 where id = $1 and failed_assertions <> 0`, [staffId]);
+  }
+  // ---- Team management (T-1487): the SQL under TeamService. Lock order: the floor lock, request rows, invite rows, account rows, then roles, passkeys, sessions. ----
+
+  /** Takes the named account rows `for update` in ascending id order (so two callers locking the same pair cannot deadlock) and answers each one's status. */
+  async lockAccounts(ids: readonly string[]): Promise<Map<string, string>> {
+    const r = await this.db.query<{ id: string; status: string }>(`select id, status from identity.staff_account where id = any($1::uuid[]) order by id for update`, [[...new Set(ids)]]);
+    return new Map(r.rows.map((x) => [x.id, x.status]));
+  }
+
+  /** True for an active account holding a live `admin` grant: the one test of "may act as an admin". */
+  async isActiveAdmin(staffId: string): Promise<boolean> {
+    const r = await this.db.query(`select 1 from identity.staff_account a where a.id = $1 and a.status = 'active' and exists (select 1 from identity.staff_role r where r.staff_id = a.id and r.role = 'admin' and r.revoked_at is null)`, [staffId]);
+    return r.rowCount > 0;
+  }
+
+  /** True when a `zuz_staff_change` for this member is open and not past its time. */
+  async hasOpenChange(staffId: string, now: Date): Promise<boolean> {
+    const r = await this.db.query(`select 1 from ops.approval_request where kind = 'zuz_staff_change' and status in ('pending','awaiting_second_approval') and expires_at > $2 and payload->>'staffId' = $1`, [staffId, now]);
+    return r.rowCount > 0;
+  }
+
+  async revokeRoles(staffId: string, roles: readonly string[], by: string, now: Date): Promise<void> {
+    await this.db.query(`update identity.staff_role set revoked_at = $3, revoked_by = $4 where staff_id = $1 and role = any($2::text[]) and revoked_at is null`, [staffId, [...roles], now, by]);
+  }
+
+  /** Revokes every unconsumed invite of the account, whatever its kind. */
+  async revokeInvitesOf(staffId: string, now: Date): Promise<void> {
+    await this.db.query(`update identity.staff_invite set revoked_at = $2 where staff_id = $1 and consumed_at is null and revoked_at is null`, [staffId, now]);
+  }
+
+  /** Deletes the step-up tokens of every session of the account (their key is `staff:<session id>`). */
+  async revokeStepUps(staffId: string): Promise<void> {
+    await this.db.query(`delete from identity.step_up_token where session_id in (select 'staff:' || id::text from identity.staff_session where staff_id = $1)`, [staffId]);
+  }
+
+  /** Sets the status of an account the caller holds locked, only from `from`. */
+  async setStatus(staffId: string, from: string, to: 'active' | 'suspended' | 'removed', now: Date): Promise<boolean> {
+    const r = await this.db.query(`update identity.staff_account set status = $3, status_changed_at = $4 where id = $1 and status = $2 returning id`, [staffId, from, to, now]);
+    return r.rowCount > 0;
+  }
+
+  /**
+   * Expires open `zuz_staff_change` requests past their time (`due`), or every open request a person proposed (`by`: their staff id and their
+   * approval party id), locking the rows in id order first. Answers what was expired.
+   */
+  async expireChanges(now: Date, which: { due: true } | { by: { staffId: string; partyId: string } }): Promise<{ id: string; kind: string; payload: Record<string, unknown> }[]> {
+    const [filter, params] = 'due' in which ? [`kind = 'zuz_staff_change' and expires_at <= $1`, [] as string[]] : [`(kind = 'zuz_staff_change' and payload->>'proposedBy' = $2) or (scope = 'platform' and requested_by = $3)`, [which.by.staffId, which.by.partyId]];
+    const r = await this.db.query<{ id: string; kind: string; payload: Record<string, unknown> }>(
+      `update ops.approval_request set status = 'expired', decided_at = $1 where status in ('pending','awaiting_second_approval') and id in (select id from ops.approval_request where status in ('pending','awaiting_second_approval') and (${filter}) order by id for update) returning id, kind, payload`,
+      [now, ...params],
+    );
+    return r.rows;
+  }
+
+  async listAccounts(): Promise<{ staffId: string; displayName: string; status: string; roles: string[]; passkeys: number; lastSignInAt: Date | null }[]> {
+    const r = await this.db.query<{ id: string; display_name: string; status: string; roles: string[]; passkeys: number; last_sign_in: Date | null }>(
+      `select a.id, a.display_name, a.status,
+              coalesce((select array_agg(r.role order by r.role) from identity.staff_role r where r.staff_id = a.id and r.revoked_at is null), '{}') as roles,
+              (select count(*)::int from identity.staff_passkey p where p.staff_id = a.id and p.revoked_at is null) as passkeys,
+              (select max(p.last_used_at) from identity.staff_passkey p where p.staff_id = a.id) as last_sign_in
+         from identity.staff_account a where a.status <> 'removed' order by a.created_at, a.id`,
+    );
+    return r.rows.map((x) => ({ staffId: x.id, displayName: x.display_name, status: x.status, roles: x.roles, passkeys: x.passkeys, lastSignInAt: x.last_sign_in }));
+  }
+
+  async listOpenChanges(now: Date): Promise<{ requestId: string; status: string; payload: Record<string, unknown>; approvals: number; expiresAt: Date }[]> {
+    const r = await this.db.query<{ id: string; status: string; payload: Record<string, unknown>; approvals: number; expires_at: Date }>(
+      `select r.id, r.status, r.payload, r.expires_at, (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = 'approve') as approvals
+         from ops.approval_request r where r.kind = 'zuz_staff_change' and r.status in ('pending','awaiting_second_approval') and r.expires_at > $1 order by r.created_at, r.id`,
+      [now],
+    );
+    return r.rows.map((x) => ({ requestId: x.id, status: x.status, payload: x.payload, approvals: x.approvals, expiresAt: new Date(x.expires_at) }));
   }
 }
