@@ -5,10 +5,14 @@
 // Shared-database constraint: this file revokes every live admin grant in identity.staff_role and then asserts global admin counts of
 // exactly 1 and 2. All *.pg.test.ts files run at once on one database, so no other pg test may create staff admins or enrol staff in
 // the same database; later staff cards (T-1509, T-1486) use their own database or schema, or fold their race into this file.
+// T-1487 folds its two races into this file for that reason (TeamService, T-1487 (h2) and (m)): the describe below runs after the founding one in
+// the same worker, starts by revoking every live admin grant, builds its own admins, and revokes every live admin grant again when it ends, so it
+// leaves no active admin for anyone else. The non-admin staff it makes carry the `support` role, which no count here reads.
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { AuthSimulator, SimPasskeyDevice, fixedClock } from '@zuz/ports';
+import { ApprovalService } from '../approvals/service.ts';
 import { AuditService } from '../audit/service.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { CeremonyRateLimiter } from '../auth/rate-limit.ts';
@@ -19,6 +23,8 @@ import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts'
 import { StaffAuthService } from './staff-auth.ts';
 import { FOUNDING_INVITE_TTL_MS, inviteHash, newInviteCode } from './staff-invites.ts';
 import { StaffRepository } from './staff-repository.ts';
+import { staffPartyId } from './staff-token.ts';
+import { STAFF_FLOOR_LOCK, TeamService, type StaffActor } from './team.ts';
 
 const url = process.env['TEST_PG_URL'];
 const appUrl = process.env['TEST_PG_URL_APP'];
@@ -105,4 +111,90 @@ run('T-1508 the founding window on two real connections', () => {
     const refused = await owner.query(`select 1 from audit.entry where action = 'zuz_staff.founding_refused' and subject = any($1::text[])`, [[accounts[0], accounts[1]]]);
     expect(refused.rowCount).toBe(0);
   });
+});
+
+run('T-1487 team changes on two real connections', () => {
+  let owner: PgDatabase;
+  let app: PgDatabase;
+  beforeAll(() => void ((owner = createPgDatabase(url!, { max: 2 })), (app = createPgDatabase(appUrl!, { max: 8 }))));
+  afterAll(async () => {
+    await owner.query(`update identity.staff_role set revoked_at = now() where role = 'admin' and revoked_at is null`);
+    await app.close();
+    await owner.close();
+  });
+
+  const clock = fixedClock(new Date().toISOString());
+  const mkTeam = (db: Database): TeamService => new TeamService({ repo: new StaffRepository(db, pii), approvals: new ApprovalService(db), audit: new AuditService(db), clock });
+  const mk = async (roles: string[]): Promise<{ id: string; actor: StaffActor }> => {
+    const repo = new StaffRepository(app, pii);
+    const id = await repo.createAccount({ displayName: 'Team Race', email: `team-${uuidv7()}@zuz.example`, status: 'active', createdVia: 'invite', now: clock.now() });
+    for (const role of roles) await repo.grantRole({ staffId: id, role, now: clock.now(), approvalId: uuidv7() });
+    return { id, actor: { subject: id, partyId: staffPartyId(id) } };
+  };
+  const settle = <T>(p: Promise<T>) => p.then((value) => ({ status: 'fulfilled' as const, value }), (reason: unknown) => ({ status: 'rejected' as const, reason }));
+  const activeAdmins = async (): Promise<number> =>
+    Number((await owner.query<{ n: string }>(`select count(*) as n from identity.staff_account a where a.status = 'active' and exists (select 1 from identity.staff_role r where r.staff_id = a.id and r.role = 'admin' and r.revoked_at is null)`)).rows[0]!.n);
+  const noAdmins = () => owner.query(`update identity.staff_role set revoked_at = now() where role = 'admin' and revoked_at is null`);
+
+  it('(h2) three admins: one approver on two connections approves two removals that together would leave one admin; the floor lock lets exactly one through', async () => {
+    await noAdmins();
+    const [p, q, s] = [await mk(['admin']), await mk(['admin']), await mk(['admin'])] as const;
+    const plain = mkTeam(app);
+    const r1 = await plain.propose(s.actor, { kind: 'remove', staffId: p.id }); // each alone leaves two admins
+    const r2 = await plain.propose(p.actor, { kind: 'remove', staffId: s.id });
+    expect(await activeAdmins()).toBe(3);
+    const names = roundNames('t1487f', 'a', 'b');
+    let held!: () => void;
+    const heldP = new Promise<void>((r) => (held = r));
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const sideA = mkTeam(side(app, names.a, STAFF_FLOOR_LOCK, held, gate));
+    const sideB = mkTeam(side(app, names.b, '\u0000never', () => undefined, Promise.resolve()));
+    let a, b;
+    try {
+      const pa = settle(sideA.approve(r1.requestId, q.actor));
+      await Promise.race([heldP, pa]);
+      const pb = settle(sideB.approve(r2.requestId, q.actor));
+      await waitForLockWait(owner, { like: `%${STAFF_FLOOR_LOCK.replace('select ', '')}%`, waiter: names.b, holder: names.a, event: 'advisory' });
+      open();
+      [a, b] = await Promise.all([pa, pb]);
+    } finally {
+      open();
+      await noAdmins();
+    }
+    expect(a.status).toBe('fulfilled');
+    expect(b).toMatchObject({ status: 'rejected', reason: { code: 'FORBIDDEN', message: 'At least two active admins must remain' } });
+    const states = await owner.query<{ id: string; status: string }>(`select id, status from identity.staff_account where id = any($1::uuid[])`, [[p.id, q.id, s.id]]);
+    expect(Object.fromEntries(states.rows.map((x) => [x.id, x.status]))).toEqual({ [p.id]: 'removed', [q.id]: 'active', [s.id]: 'active' });
+    expect((await new ApprovalService(owner).get(r2.requestId))!.approvals).toBe(1); // the refused approval recorded no decision
+}, 30_000);
+
+  it('(m) two proposals for the same staff member on two connections: the account row lock lets one write the request and the other is a conflict', async () => {
+    await noAdmins();
+    const [x, y, t] = [await mk(['admin']), await mk(['admin']), await mk(['support'])] as const;
+    const names = roundNames('t1487m', 'a', 'b');
+    let held!: () => void;
+    const heldP = new Promise<void>((r) => (held = r));
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const LOCK = 'from identity.staff_account where id = any';
+    const sideA = mkTeam(side(app, names.a, LOCK, held, gate));
+    const sideB = mkTeam(side(app, names.b, '\u0000never', () => undefined, Promise.resolve()));
+    let a, b;
+    try {
+      const pa = settle(sideA.propose(x.actor, { kind: 'roles', staffId: t.id, roles: ['support', 'ops'] }));
+      await Promise.race([heldP, pa]);
+      const pb = settle(sideB.propose(y.actor, { kind: 'roles', staffId: t.id, roles: ['support', 'finance'] }));
+      await waitForLockWait(owner, { like: `%${LOCK}%`, waiter: names.b, holder: names.a });
+      open();
+      [a, b] = await Promise.all([pa, pb]);
+    } finally {
+      open();
+      await noAdmins();
+    }
+    expect(a.status).toBe('fulfilled');
+    expect(b).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT', message: 'This change cannot be made now' } });
+    const open1 = await owner.query(`select 1 from ops.approval_request where kind = 'zuz_staff_change' and payload->>'staffId' = $1`, [t.id]);
+    expect(open1.rowCount).toBe(1);
+  }, 30_000);
 });
