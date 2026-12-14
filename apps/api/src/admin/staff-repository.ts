@@ -113,8 +113,13 @@ export class StaffRepository {
     await this.db.query(`update identity.staff_passkey set revoked_at = $2, revoked_reason = 'reenrolment' where staff_id = $1 and revoked_at is null`, [staffId, now]);
   }
 
-  async activate(staffId: string, now: Date): Promise<void> {
-    await this.db.query(`update identity.staff_account set status = 'active', status_changed_at = $2 where id = $1 and status <> 'active'`, [staffId, now]);
+  /** Makes the account active, only from the state the invite's kind needs (the update row-locks it, so a concurrent suspension waits); false when it is in another state. */
+  async claimAccount(staffId: string, expected: 'invited' | 'active', now: Date): Promise<boolean> {
+    const r = await this.db.query(
+      `update identity.staff_account set status = 'active', status_changed_at = case when status = 'active' then status_changed_at else $2 end where id = $1 and status = $3 returning id`,
+      [staffId, now, expected],
+    );
+    return r.rowCount > 0;
   }
 
   async consumeInvite(id: string, now: Date): Promise<void> {

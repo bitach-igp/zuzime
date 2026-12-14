@@ -62,14 +62,14 @@ export class StaffAuthService {
     } catch {
       throw new DomainError('UNAUTHENTICATED', 'Passkey registration could not be verified');
     }
-    const preview = await this.repo.findLiveInvite(hash, now);
-    if (!preview) throw inviteNotValid();
     const done = await this.repo.transaction(async (tx) => {
-      // Founding enrolments queue on one lock before any invite row is locked, so two of them cannot deadlock on the revocation below.
-      if (preview.kind === 'founding') await tx.lockFounding();
+      // Every enrolment queues on one lock before any invite row is locked, so two of them cannot deadlock on the revocation below,
+      // and "this enrolment makes the second admin active" is decided on a count nobody else is changing.
+      await tx.lockFounding();
+      const adminsBefore = await tx.activeAdminCount();
       const invite = await tx.findLiveInvite(hash, now, true);
       if (!invite || invite.staffId !== pending.staffId) throw inviteNotValid();
-      if (invite.kind === 'founding' && (await tx.activeAdminCount()) >= 2) {
+      if (invite.kind === 'founding' && adminsBefore >= 2) {
         await this.audit.record({ actorId: invite.staffId, actorRole: 'zuz_staff', action: 'zuz_staff.founding_refused', subject: invite.staffId, reason: 'Founding invite refused: two admins are already active' }, now, tx.db);
         return undefined;
       }
@@ -78,12 +78,13 @@ export class StaffAuthService {
         await tx.revokeSessions(invite.staffId, 'reenrolment', now);
       }
       await tx.addPasskey({ credentialId: cred.credentialId, staffId: invite.staffId, publicKey: cred.publicKey, counter: cred.counter, now });
-      await tx.activate(invite.staffId, now);
+      // Only from the state the kind needs: a suspension or removal after the invite was issued is not undone by it (the throw rolls back).
+      if (!(await tx.claimAccount(invite.staffId, invite.kind === 'reenrolment' ? 'active' : 'invited', now))) throw inviteNotValid();
       await tx.consumeInvite(invite.id, now);
       const entry = { actorId: invite.staffId, actorRole: 'zuz_staff', subject: invite.staffId };
       const issued = await this.createSessionOn(tx, invite.staffId, now);
       await this.audit.record({ ...entry, action: 'zuz_staff.enrolled', reason: `Enrolled a passkey with a ${invite.kind} invite`, payload: { kind: invite.kind } }, now, tx.db);
-      if (invite.kind === 'founding' && (await tx.activeAdminCount()) >= 2) {
+      if (adminsBefore < 2 && (await tx.activeAdminCount()) >= 2) {
         const revoked = await tx.revokeFoundingInvites(now);
         await this.audit.record({ ...entry, action: 'zuz_staff.founding_closed', reason: 'The second admin is active; the other founding codes are revoked', payload: { revoked } }, now, tx.db);
       }
@@ -113,10 +114,10 @@ export class StaffAuthService {
     return { sessionId: s.sessionId, staffId: s.staffId, displayName: s.displayName, roles: await this.repo.liveRoles(s.staffId), expiresAt: s.expiresAt.toISOString() };
   }
 
-  async revokeSessions(staffId: string, reason: 'suspended' | 'removed' | 'reenrolment', now: Date): Promise<number> {
+  async revokeSessions(staffId: string, reason: 'suspended' | 'removed' | 'reenrolment', now: Date, actorId: string = staffId): Promise<number> {
     return this.repo.transaction(async (tx) => {
       const count = await tx.revokeSessions(staffId, reason, now);
-      await this.audit.record({ actorId: staffId, actorRole: 'zuz_staff', action: 'zuz_staff.session_revoked', subject: staffId, reason: `Sessions revoked: ${reason}`, payload: { reason, count } }, now, tx.db);
+      await this.audit.record({ actorId, actorRole: 'zuz_staff', action: 'zuz_staff.session_revoked', subject: staffId, reason: `Sessions revoked: ${reason}`, payload: { reason, count } }, now, tx.db);
       return count;
     });
   }

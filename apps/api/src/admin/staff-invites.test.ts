@@ -10,8 +10,8 @@ const HOUR = 3_600_000;
 describe('T-1508 (a) invite codes', () => {
   it('a new code has the shown shape and round-trips through normalise with case, spaces, dashes and look-alikes', () => {
     fc.assert(
-      fc.property(fc.nat(), fc.constantFrom(' ', '-', '  ', ''), (_n, sep) => {
-        const code = newInviteCode();
+      fc.property(fc.uint8Array({ minLength: 16, maxLength: 16 }), fc.constantFrom(' ', '-', '  ', ''), (bytes, sep) => {
+        const code = newInviteCode(bytes);
         expect(code).toMatch(SHAPE);
         const plain = normaliseInviteCode(code);
         expect(plain).toHaveLength(26);
@@ -33,8 +33,8 @@ describe('T-1508 (a) invite codes', () => {
   it('two codes differ, and the hash of a code never contains the code', () => {
     expect(newInviteCode()).not.toBe(newInviteCode());
     fc.assert(
-      fc.property(fc.nat(), () => {
-        const code = newInviteCode();
+      fc.property(fc.uint8Array({ minLength: 16, maxLength: 16 }), (bytes) => {
+        const code = newInviteCode(bytes);
         const h = inviteHash(code);
         expect(h).toBe(inviteHash(code.toLowerCase().replaceAll('-', ' ')));
         expect(h).not.toContain(normaliseInviteCode(code));

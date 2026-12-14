@@ -91,16 +91,42 @@ describe('T-1508 (c) the two-admin window', () => {
     expect(await count(`identity.staff_invite where consumed_at is not null`)).toBe(0);
     expect(await audits('zuz_staff.founding_refused')).toHaveLength(1);
   });
-  it('two founding enrolments racing for the second slot leave exactly two active admins and one refusal', async () => {
+  it('two founding enrolments racing for the second slot leave exactly two active admins and one refusal (one connection; the two-connection race is staff-auth.pg.test.ts)', async () => {
     await account('active');
     const a = await invite(await account(), 'founding');
     const b = await invite(await account(), 'founding');
     const prepared = await Promise.all([a, b].map(async (code) => ({ code, response: await new SimPasskeyDevice().register((await svc.enrol({ code })).options!) })));
     const settled = await Promise.allSettled(prepared.map((p) => svc.enrol(p)));
     expect(settled.filter((s) => s.status === 'fulfilled')).toHaveLength(1);
-    // The winner closes the window and revokes the loser's code in its own transaction, so the loser is refused (not valid or FORBIDDEN).
-    expect(settled.filter((s) => s.status === 'rejected' && ['FORBIDDEN', 'UNAUTHENTICATED'].includes((s.reason as { code?: string }).code ?? ''))).toHaveLength(1);
+    // The winner closes the window and revokes the loser's code in its own transaction, so the loser's code is simply not valid.
+    const loser = settled.find((s) => s.status === 'rejected') as PromiseRejectedResult;
+    expect(loser.reason).toMatchObject(NOT_VALID);
+    expect(await count(`identity.staff_invite where revoked_at is not null and consumed_at is null`)).toBe(1);
+    expect(await audits('zuz_staff.founding_refused')).toHaveLength(0);
     expect(await activeAdmins()).toBe(2);
+  });
+  it('an account suspended or removed after its invite was issued is not reactivated by enrolling', async () => {
+    for (const status of ['suspended', 'removed']) {
+      const id = await account();
+      const code = await invite(id, 'founding');
+      const step1 = await svc.enrol({ code });
+      const response = await new SimPasskeyDevice().register(step1.options!);
+      await db.query(`update identity.staff_account set status = $2 where id = $1`, [id, status]);
+      await expect(svc.enrol({ code, response })).rejects.toMatchObject(NOT_VALID);
+      expect((await db.query<{ status: string }>(`select status from identity.staff_account where id = $1`, [id])).rows[0]!.status).toBe(status);
+      expect(await count(`identity.staff_passkey where staff_id = $1`, [id])).toBe(0);
+      expect(await count(`identity.staff_session where staff_id = $1`, [id])).toBe(0);
+      expect(await count(`identity.staff_invite where staff_id = $1 and consumed_at is not null`, [id])).toBe(0);
+    }
+  });
+  it('an ordinary invite enrolment that makes the second admin active revokes an outstanding founding code', async () => {
+    await account('active');
+    const foundingCode = await invite(await account(), 'founding');
+    const second = await account('invited', 'invite', ['admin']);
+    await enrol(await invite(second, 'invite'));
+    expect(await activeAdmins()).toBe(2);
+    await expect(svc.enrol({ code: foundingCode })).rejects.toMatchObject(NOT_VALID);
+    expect(await audits('zuz_staff.founding_closed')).toEqual([{ actor_id: second, subject: second, payload: { revoked: 1 } }]);
   });
   it('(c2) the second admin revokes the other founding codes, and a later suspension does not bring one back', async () => {
     const [a, b, c] = [await account(), await account(), await account()] as [string, string, string];

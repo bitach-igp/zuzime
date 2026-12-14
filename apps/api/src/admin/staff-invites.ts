@@ -14,9 +14,9 @@ const PLAIN = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 
 export const inviteNotValid = (): DomainError => new DomainError('UNAUTHENTICATED', 'Invite code not valid');
 
-/** A fresh code, `XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX`: 128 bits, padded to 130 so the first character is 0 to 7. */
-export function newInviteCode(): string {
-  let n = BigInt(`0x${randomBytes(16).toString('hex')}`);
+/** A code from 16 bytes (random by default; a test passes its own so a failure shrinks), `XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX`: 128 bits, padded to 130 so the first character is 0 to 7. */
+export function newInviteCode(bytes: Uint8Array = randomBytes(16)): string {
+  let n = BigInt(`0x${Buffer.from(bytes).toString('hex')}`);
   let s = '';
   for (let i = 0; i < 26; i++, n >>= 5n) s = ALPHABET[Number(n & 31n)]! + s;
   return [s.slice(0, 5), s.slice(5, 10), s.slice(10, 15), s.slice(15, 20), s.slice(20)].join('-');
