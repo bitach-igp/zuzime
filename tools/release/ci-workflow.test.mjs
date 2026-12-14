@@ -142,7 +142,7 @@ const ciJobs = jobsOf(ciText);
 const pg = ciJobs['postgres'];
 const pgSteps = pg ? stepsOf(pg) : [];
 const pgEnv = pg ? envOf(pg) : {};
-const atlasPin = /^ARG ATLAS_IMAGE=arigaio\/atlas:(\S+)$/m.exec(fs.readFileSync(path.join(root, 'tools/migrate/Dockerfile'), 'utf8'))?.[1];
+const atlasPin = /^ARG ATLAS_IMAGE=arigaio\/atlas:(\d+\.\d+\.\d+)(?:@sha256:[0-9a-f]{64})?$/m.exec(fs.readFileSync(path.join(root, 'tools/migrate/Dockerfile'), 'utf8'))?.[1];
 
 test('the image checks refuse :latest and untagged references and accept tags and digests', () => {
   assert.ok(isPinnedImage('postgres:16'));

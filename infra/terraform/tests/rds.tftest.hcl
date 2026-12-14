@@ -127,3 +127,43 @@ run "prod_root_keeps_the_multi_az_default" {
     error_message = "envs/prod's module \"rds\" must not pass multi_az: prod stays Multi-AZ through the module default (T-1540)"
   }
 }
+
+# T-1557: every `parameter` block of the group states its apply_method, and the state it states is the one AWS reads back, or the plan shows
+# an in-place update of the group on every run (staging 2026-12-14: `rds.force_ssl` configured with the provider's default `immediate`,
+# read back by DescribeDBParameters as `pending-reboot`, so deploy.yml's migrate-only plan, which allows one change, stopped on the group).
+# The provider stores whatever AWS returns, so a method AWS does not read back for that parameter never converges. A mocked plan cannot see
+# AWS's reply: the expected method of each parameter is therefore pinned here (rds.force_ssl and shared_preload_libraries read back
+# pending-reboot; the two log settings are dynamic and read back immediate), and the source is read so that no block relies on the provider
+# default again (the default is how force_ssl drifted). A new parameter must be added to this table with the method AWS reports for it.
+run "every_parameter_states_the_apply_method_aws_reads_back" {
+  command = plan
+
+  module {
+    source = "./modules/rds"
+  }
+
+  assert {
+    condition = {
+      for p in aws_db_parameter_group.this.parameter : p.name => p.apply_method
+      } == {
+      "rds.force_ssl"              = "pending-reboot"
+      "shared_preload_libraries"   = "pending-reboot"
+      "log_min_duration_statement" = "immediate"
+      "log_connections"            = "immediate"
+    }
+    error_message = "each parameter must carry the apply_method AWS reads back for it (rds.force_ssl: pending-reboot, T-1557), or the plan never converges"
+  }
+
+  assert {
+    condition     = one([for p in aws_db_parameter_group.this.parameter : p.value if p.name == "rds.force_ssl"]) == "1"
+    error_message = "T-1557 changes only the apply_method of rds.force_ssl: the value stays 1 (TLS required)"
+  }
+
+  assert {
+    condition = (
+      length(aws_db_parameter_group.this.parameter) == length(regexall("(?m)^  parameter \\{", file("modules/rds/main.tf"))) &&
+      length(aws_db_parameter_group.this.parameter) == length(regexall("(?m)^    apply_method += \"(immediate|pending-reboot)\"$", file("modules/rds/main.tf")))
+    )
+    error_message = "modules/rds/main.tf: every `parameter` block must set apply_method literally (immediate or pending-reboot); none may rely on the provider default (T-1557)"
+  }
+}

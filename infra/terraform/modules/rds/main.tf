@@ -16,19 +16,29 @@ resource "aws_db_parameter_group" "this" {
   description = "${var.name}: TLS required, slow-query logging, pg_stat_statements"
   tags        = var.tags
 
+  # T-1557: every parameter states its apply_method, and it is the one AWS reads back, because the provider keeps what DescribeDBParameters
+  # returns and compares it with the configuration (so a method AWS does not read back is an in-place update on every plan). rds.force_ssl
+  # reads back pending-reboot (staging, 2026-12-14: configured with the default `immediate`, read back `pending-reboot` right after an apply, a
+  # diff on every plan that stopped deploy.yml's migrate-only plan). The value is unchanged (1). apply_method only
+  # says when a CHANGED value reaches an already-running instance; the instance takes the group's value at creation, and a group attached at
+  # creation is in effect without a reboot, so this reflects the stored state and loosens nothing. Add new parameters with the method AWS
+  # reports for them (tests/rds.tftest.hcl pins the table).
   parameter {
-    name  = "rds.force_ssl"
-    value = "1"
+    name         = "rds.force_ssl"
+    value        = "1"
+    apply_method = "pending-reboot"
   }
 
   parameter {
-    name  = "log_min_duration_statement"
-    value = "1000"
+    name         = "log_min_duration_statement"
+    value        = "1000"
+    apply_method = "immediate"
   }
 
   parameter {
-    name  = "log_connections"
-    value = "1"
+    name         = "log_connections"
+    value        = "1"
+    apply_method = "immediate"
   }
 
   parameter {
