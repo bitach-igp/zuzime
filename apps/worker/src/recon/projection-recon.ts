@@ -130,11 +130,10 @@ export class ProjectionRecon {
       if (r.bank !== r.projected) {
         // One confirming pass: a row listed seconds late (the lag of 2026-12-06) is absorbed before a case is opened.
         const cursor = await this.d.db.query<{ t: Date | string }>('select listed_through as t from ops.projection_cursor where account_id = $1', [accountId]);
-        const last = cursor.rows[0] === undefined ? through : new Date(cursor.rows[0].t);
+        const last = cursor.rows[0] === undefined ? through : new Date(Math.min(through.getTime(), new Date(cursor.rows[0].t).getTime()));
         repaired += (await service.ingestWindow({ accountId, from: new Date(last.getTime() - OVERLAP_MS), to: now, now })).posted;
         r = await this.read(source, accountId, ref, now);
       }
-      out.repaired += repaired;
       if (r.bank === r.projected) {
         out.ok += 1;
         out.checked += 1;
@@ -152,9 +151,11 @@ export class ProjectionRecon {
       out.breaks += 1;
       out.checked += 1;
     } catch (e) {
-      out.repaired += repaired;
       if (!unavailable(e)) throw e;
       out.unread += 1;
+    } finally {
+      // Once, whatever happened after: those rows really were posted.
+      out.repaired += repaired;
     }
   }
 

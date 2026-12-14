@@ -366,6 +366,18 @@ describe('projection reconciliation (T-1442, T-1443)', () => {
     await expect(failing.run(w.clock.now())).resolves.toMatchObject({ checked: 0, breaks: 0, stale: 0, errors: 1 });
   });
 
+  it('C3 rows repaired before a failing break-case write are counted once', async () => {
+    const w = await world();
+    const a = await w.account();
+    w.bank.credit(a.accountRef, usd(10n));
+    await w.ingest();
+    w.bank.credit(a.accountRef, usd(6n)); // a missed row: repaired
+    w.bank.adjustUnlisted(a.accountRef, usd(4n)); // then a real break
+    w.clock.advance(60_000);
+    const failing = new ProjectionRecon({ db: failOn(db, 'insert into ops.case'), flags: ON, market: 'IL', provider: () => w.provider, port: () => w.bank as MemberAccountPort, banking: () => w.banking });
+    await expect(failing.run(w.clock.now())).resolves.toMatchObject({ repaired: 1, errors: 1, breaks: 0, checked: 0 });
+  });
+
   it('M1 an account of the other market is neither read nor compared', async () => {
     const w = await world({ market: 'IL' });
     const a = await w.account();
