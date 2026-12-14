@@ -1,5 +1,7 @@
 // Test staff (T-1493, ADR-020 section 3): a staff token minted from a real staff account, its roles and a live session, so the
 // fixtures match production rows. The account, role and passkey rows go through StaffRepository and the session through StaffAuthService.
+// Role grants carry a random `approvalId` that points at no approval (staff_role needs one for anything but a founding admin's admin
+// grant); nothing reads approval provenance yet, so a test that starts to must create real approvals.
 import { randomBytes } from 'node:crypto';
 import { SignJWT } from 'jose';
 import { Secret, uuidv7 } from '@zuz/domain';
@@ -40,6 +42,8 @@ export interface StaffForOptions {
 }
 
 const made = new WeakMap<Database, Map<string, TestStaff>>();
+/** What each label was made with, so a second call with another key, kid or ttl is caught, not silently served the first token's settings. */
+const madeWith = new WeakMap<TestStaff, { key: CryptoKey; kid: string; ttlSeconds: number }>();
 
 /**
  * An `active` staff account with exactly `roles`, an enrolled simulator passkey and a live session. The same label in one database
@@ -51,6 +55,8 @@ export async function staffFor(db: Database, label: string, roles: readonly stri
   const known = byLabel.get(label);
   if (known) {
     if ([...known.roles].sort().join() !== [...roles].sort().join()) throw new Error(`staffFor: '${label}' already has roles [${known.roles.join(', ')}], not [${roles.join(', ')}]`);
+    const w = madeWith.get(known)!;
+    if (w.key !== opts.key || w.kid !== (opts.kid ?? 'admin-1') || w.ttlSeconds !== (opts.ttlSeconds ?? STAFF_TOKEN_TTL_MS / 1000)) throw new Error(`staffFor: '${label}' was made with another key, kid or ttlSeconds`);
     return known;
   }
   const now = opts.now ?? new Date();
@@ -79,6 +85,7 @@ export async function staffFor(db: Database, label: string, roles: readonly stri
         .setExpirationTime(Math.floor(at.getTime() / 1000) + (opts.ttlSeconds ?? STAFF_TOKEN_TTL_MS / 1000))
         .sign(opts.key),
   };
+  madeWith.set(staff, { key: opts.key, kid: opts.kid ?? 'admin-1', ttlSeconds: opts.ttlSeconds ?? STAFF_TOKEN_TTL_MS / 1000 });
   byLabel.set(label, staff);
   return staff;
 }

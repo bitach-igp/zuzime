@@ -54,13 +54,26 @@ describe('staffFor (T-1493)', () => {
   });
 
   it('(b) the same label is the same account; two labels are two accounts with two e-mail indexes; other roles under a label throw', async () => {
+    const first = await staffFor(db, 'a', ['finance'], opts());
     const again = await staffFor(db, 'a', ['finance'], opts());
-    expect(again.staffId).toBe((await staffFor(db, 'a', ['finance'], opts())).staffId);
+    expect(again.staffId).toBe(first.staffId);
+    expect(again.sessionId).toBe(first.sessionId);
+    expect(await rows(`select 1 from identity.staff_account where id = $1`, [first.staffId])).toHaveLength(1);
+    expect(await rows(`select 1 from identity.staff_session where staff_id = $1`, [first.staffId])).toHaveLength(1);
     const b = await staffFor(db, 'b', ['finance'], opts());
     expect(b.staffId).not.toBe(again.staffId);
     const idx = await rows<{ email_index: Uint8Array }>(`select email_index from identity.staff_account where id in ($1, $2)`, [again.staffId, b.staffId]);
     expect(new Set(idx.map((r) => Buffer.from(r.email_index).toString('hex'))).size).toBe(2);
     await expect(staffFor(db, 'a', ['ops'], opts())).rejects.toThrow(/already has roles/);
+  });
+
+  it('(b) another key, kid or ttl under a cached label throws instead of serving the first settings', async () => {
+    await staffFor(db, 'k', ['ops'], opts());
+    const other = (await generateKeyPair('ES256')).privateKey;
+    await expect(staffFor(db, 'k', ['ops'], { key: other, now: NOW })).rejects.toThrow(/another key, kid or ttlSeconds/);
+    await expect(staffFor(db, 'k', ['ops'], { ...opts(), kid: 'admin-2' })).rejects.toThrow(/another key, kid or ttlSeconds/);
+    await expect(staffFor(db, 'k', ['ops'], { ...opts(), ttlSeconds: 3600 })).rejects.toThrow(/another key, kid or ttlSeconds/);
+    await expect(staffFor(db, 'k', ['ops'], { ...opts(), kid: 'admin-1', ttlSeconds: 300 })).resolves.toBeDefined();
   });
 
   it('(c) the token verifies; sub is the staff id and sid is the live session', async () => {

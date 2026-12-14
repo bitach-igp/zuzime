@@ -148,7 +148,7 @@ describe('webhook endpoint routes (T-0688, REQ-NOT-002)', () => {
     const base = { db: hdb, market: 'IL' as const, issuer: 'https://api.zuz.example', clock: () => NOW, staffJwks: [jwk] };
     on = createApp({ ...base, registry: host.registry, signingKey: await generateSigningKey(), flags: new StaticFlags(undefined, { 'webhooks.outbound': true }) });
     off = createApp({ ...base, registry: new SimulatorHost().registry, signingKey: await generateSigningKey(), flags: new StaticFlags() });
-    adminToken = await staffFor(db, 'ops-1', ['admin'], { key: pair.privateKey, now: NOW }).then((x) => x.token(NOW));
+    adminToken = await staffFor(hdb, 'ops-1', ['admin'], { key: pair.privateKey, now: NOW }).then((x) => x.token(NOW));
     await hdb.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Ohr', 'IL'), ($2, 'Seminary', 'IL')`, [ohr, sem]);
     for (const [name, inst, role] of [['rivka', ohr, 'admin'], ['coordinator', ohr, 'staff'], ['sarah', sem, 'admin']] as const) {
       who[name] = uuidv7(NOW);

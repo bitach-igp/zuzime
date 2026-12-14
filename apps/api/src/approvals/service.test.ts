@@ -2,17 +2,17 @@
 // user (given one approver, status awaiting_second_approval). TST-ADM-002: flipping a money flag
 // or provider binding needs two distinct admins (given one approval, the flag is unchanged).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
 import { createApp } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
+import { staffFor } from '../test-staff.ts';
 import { ApprovalService, approversRequired, type ApprovalKind } from './service.ts';
 
 let db: TestDatabase;
@@ -296,7 +296,7 @@ describe('a route for one kind given a request of another is refused with nothin
     const pair = await generateKeyPair('ES256');
     const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1502', alg: 'ES256', use: 'sig' };
     const app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => T });
-    const token = (sub: string) => new SignJWT({ roles: ['admin', 'finance', 'compliance'] }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1502' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(T.getTime() / 1000)).setExpirationTime(Math.floor(T.getTime() / 1000) + 300).sign(pair.privateKey);
+    const token = (sub: string) => staffFor(db, sub, ['admin', 'finance', 'compliance'], { key: pair.privateKey, kid: 'admin-1502', now: T }).then((x) => x.token(T));
     call = async (url, as) => dispatch(app, { method: 'POST', url, headers: { authorization: `Bearer ${await token(as)}` }, rawBody: '', now: T });
     // An institution admin: OTP, passkey, a role token and a fresh step-up, as in the team tests.
     const sv = app.services;
