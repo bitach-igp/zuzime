@@ -2,6 +2,9 @@
 // `club_app`, with the overlap forced: side A holds its transaction right after taking the founding lock, side B is seen blocked on that
 // advisory lock (T-1433 `waitForLockWait`), then A is released. Without the lock B would not wait and the test fails. Runs only when
 // TEST_PG_URL (owner) and TEST_PG_URL_APP (club_app) name a migrated Postgres, like phase1-races.pg.test.ts; it skips everywhere else.
+// Shared-database constraint: this file revokes every live admin grant in identity.staff_role and then asserts global admin counts of
+// exactly 1 and 2. All *.pg.test.ts files run at once on one database, so no other pg test may create staff admins or enrol staff in
+// the same database; later staff cards (T-1509, T-1486) use their own database or schema, or fold their race into this file.
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Secret, uuidv7 } from '@zuz/domain';
