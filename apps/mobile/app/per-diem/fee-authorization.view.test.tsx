@@ -20,6 +20,7 @@ function mountFee(locale: Locale, opts: { live?: boolean; fee?: string; placehol
   const api: FeeAuthorizationApi = {
     async get() {
       return {
+        enabled: true as const,
         agreement: { version: 2, title: { en: 'Monthly fee', he: 'דמי חודש' }, body: { en: BODY, he: 'גוף ההסכם' }, fee: { minor: opts.fee ?? '500', currency: 'USD' }, hash: 'c'.repeat(64), placeholder: opts.placeholder ?? false, effectiveAt: '2026-12-01T00:00:00Z' },
         live: opts.live ? { id: '0190aaaa-0000-7000-8000-0000000000a1', agreementVersion: 2, fee: { minor: '500', currency: 'USD' }, grantedAt: '2026-12-10T08:00:00Z' } : null,
       };

@@ -140,6 +140,12 @@ export class FeeAuthorizationService {
     return toAuthorization(row);
   }
 
+  /** The own-enrolment check of `forMember` and the live authorization, with no agreement lookup that can throw: for the read that must work while the flag is off. */
+  async liveForMember(enrolmentId: string, partyId: string, now: Date): Promise<FeeAuthorization | undefined> {
+    await this.enrolment(enrolmentId, partyId, ['verified', 'active']);
+    return this.live({ kind: 'member_enrolment', enrolmentId }, now);
+  }
+
   async forMember(enrolmentId: string, partyId: string, now: Date): Promise<{ agreement: FeeAgreement; live?: FeeAuthorization }> {
     await this.enrolment(enrolmentId, partyId, ['verified', 'active']);
     const agreement = await this.agreementInForce(now);

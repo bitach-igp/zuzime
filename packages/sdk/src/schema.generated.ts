@@ -3929,7 +3929,7 @@ export interface paths {
         };
         /**
          * The monthly fee agreement in force and my live authorization
-         * @description ADR-019 decision 5, owner decision F8. For the caller's own enrolment (verified or active) the agreement in force (version, bilingual text, fee, hash, whether it is a placeholder) and the caller's live authorization, or null when there is none (never signed, withdrawn, or signed on an older version). The authorization shows the version, fee and dates only, never the signer, address or device. Errors NOT_FOUND (another member's enrolment, an unknown id, an enrolment not verified or active). Behind billing.monthlyFee. FEATURE_OFF 404 while it is off. Read only.
+         * @description ADR-019 decision 5, owner decision F8. For the caller's own enrolment (verified or active) the agreement in force (version, bilingual text, fee, hash, whether it is a placeholder) and the caller's live authorization, or null when there is none (never signed, withdrawn, or signed on an older version). The authorization shows the version, fee and dates only, never the signer, address or device. Errors NOT_FOUND (another member's enrolment, an unknown id, an enrolment not verified or active). Behind billing.monthlyFee. While it is off the read still works when, and only when, the caller holds a live authorization (enabled false, a minimal agreement summary of version, title and fee, and the live authorization), to let the member see and withdraw it; with nothing live, or no agreement in force, FEATURE_OFF 404. The member's enrolment is checked first, so the flag never reveals another member's state. Read only.
          */
         readonly get: operations["getFeeAuthorization"];
         readonly put?: never;
@@ -5036,6 +5036,12 @@ export interface components {
             readonly title: components["schemas"]["FeeAgreementText"];
             readonly version: number;
         };
+        /** @description What a member needs to recognise the agreement they signed while the flag is off. No body text, hash or placeholder flag, since nothing can be signed. */
+        readonly FeeAgreementSummary: {
+            readonly fee: components["schemas"]["Money"];
+            readonly title: components["schemas"]["FeeAgreementText"];
+            readonly version: number;
+        };
         readonly FeeAgreementText: {
             readonly en: string;
             readonly he: string;
@@ -5055,7 +5061,16 @@ export interface components {
         };
         readonly FeeAuthorizationState: {
             readonly agreement: components["schemas"]["FeeAgreement"];
+            /** @enum {boolean} */
+            readonly enabled: true;
             readonly live: components["schemas"]["FeeAuthorization"] | null;
+        };
+        /** @description With billing.monthlyFee off and a live authorization held. Read-only, to withdraw it; the grant stays FEATURE_OFF. */
+        readonly FeeAuthorizationWithdrawOnly: {
+            readonly agreement: components["schemas"]["FeeAgreementSummary"];
+            /** @enum {boolean} */
+            readonly enabled: false;
+            readonly live: components["schemas"]["FeeAuthorization"];
         };
         readonly FeeBatch: {
             readonly amount: components["schemas"]["Money"];
@@ -12967,13 +12982,13 @@ export interface operations {
         };
         readonly requestBody?: never;
         readonly responses: {
-            /** @description The agreement in force and the live authorization */
+            /** @description The agreement in force and the live authorization (enabled true), or with the flag off the live authorization and an agreement summary (enabled false) */
             readonly 200: {
                 headers: {
                     readonly [name: string]: unknown;
                 };
                 content: {
-                    readonly "application/json": components["schemas"]["FeeAuthorizationState"];
+                    readonly "application/json": components["schemas"]["FeeAuthorizationState"] | components["schemas"]["FeeAuthorizationWithdrawOnly"];
                 };
             };
             readonly default: components["responses"]["Problem"];

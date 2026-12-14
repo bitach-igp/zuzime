@@ -626,7 +626,12 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
       removeFunder: (id) => client.delete('/per-diem/{id}/funder', { path: { id } }),
     },
     feeAuthorization: {
-      get: (id) => client.get('/per-diem/{id}/fee-authorization', { path: { id } }),
+      get: async (id) => {
+        const r = await client.get('/per-diem/{id}/fee-authorization', { path: { id } });
+        // The flag-off withdraw-only body (T-1537) is rendered by T-1538; until then it reads as the FEATURE_OFF this call answered before.
+        if (r.enabled === false) throw new ApiError(404, { type: 'about:blank', title: 'Fee authorization is not available', status: 404, code: 'FEATURE_OFF' });
+        return r;
+      },
       grant: (id, body, idempotencyKey) => client.post('/per-diem/{id}/fee-authorization', { path: { id }, body, idempotencyKey, stepUp: true as const }),
       revoke: (id, idempotencyKey) => client.post('/per-diem/{id}/fee-authorization/revoke', { path: { id }, idempotencyKey }),
     },
