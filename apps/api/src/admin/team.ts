@@ -2,8 +2,9 @@
 // reinstatement is proposed by one admin and takes effect only when a second admin, who is neither the proposer nor the subject, approves
 // inside the locked decision (`ApprovalService.decide`'s `check`, T-1502). Suspension is the one single-person brake. No HTTP here (T-1488).
 //
-// Lock order, every path: the floor advisory lock, then request rows, then invite rows, then account rows (ascending id), then roles,
-// passkeys and sessions, and the audit chain's lock last (`AuditService.record`). The floor lock is its own key (it never waits on the
+// Lock order, every path: request rows first (`decide` locks the request, `suspend` and the sweep lock theirs), then the floor advisory lock
+// (approve only, inside `check`), then invite rows, then account rows (ascending id), then roles, passkeys and sessions, and the audit
+// chain's lock last (`AuditService.record`). Propose takes no request row: its account rows come first. The floor lock is its own key (it never waits on the
 // founding lock, which enrolments take first), so no cycle can form with T-1508's order: founding lock, invite row, account row.
 // One refusal body per oracle: a non-admin gets `REFUSED` whatever the request or the subject is; an unknown, removed or malformed staff id
 // is one `UNKNOWN`; an open change, a live address and a state that does not fit are one `CONFLICT`.
@@ -115,7 +116,7 @@ export class TeamService {
           staffId = await tx.createAccount({ displayName: change.displayName.trim(), email: change.email, status: 'invited', createdVia: 'invite', now }); // a live address is a unique violation, mapped below
         } else {
           staffId = change.staffId;
-          const locked = await tx.lockAccounts([actor.subject, staffId]); // the actor's row too: a suspension of the proposer waits for, or follows, this proposal
+          const locked = await tx.lockAccounts([actor.subject, staffId]); // the actor's row too: a suspension of the proposer waits for this proposal's commit, but has already expired its requests, so approve re-checks the proposer
           await this.requireAdmin(tx, actor);
           const state = locked.get(staffId);
           if (state === undefined || state === 'removed') throw unknown();
@@ -150,6 +151,8 @@ export class TeamService {
           if (actor.subject === payload.proposedBy || actor.subject === payload.staffId) throw refused(); // by staff id, never by partyId
           await tx.db.query(STAFF_FLOOR_LOCK);
           await this.requireAdmin(tx, actor); // read again under the lock
+          // A proposal can outlive its proposer's suspension (an in-flight propose commits after the suspension's expiry pass), and a proposer can be demoted or removed: only a live admin's proposal may be approved. `conflict`: the state does not fit.
+          if (!(await tx.isActiveAdmin(payload.proposedBy))) throw conflict();
           if (row.approvals + 1 >= row.required) applied = await this.apply(tx, row, payload, actor, now);
         },
       });

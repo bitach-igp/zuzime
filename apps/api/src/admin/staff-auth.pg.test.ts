@@ -136,13 +136,8 @@ run('T-1487 team changes on two real connections', () => {
     Number((await owner.query<{ n: string }>(`select count(*) as n from identity.staff_account a where a.status = 'active' and exists (select 1 from identity.staff_role r where r.staff_id = a.id and r.role = 'admin' and r.revoked_at is null)`)).rows[0]!.n);
   const noAdmins = () => owner.query(`update identity.staff_role set revoked_at = now() where role = 'admin' and revoked_at is null`);
 
-  it('(h2) three admins: one approver on two connections approves two removals that together would leave one admin; the floor lock lets exactly one through', async () => {
-    await noAdmins();
-    const [p, q, s] = [await mk(['admin']), await mk(['admin']), await mk(['admin'])] as const;
-    const plain = mkTeam(app);
-    const r1 = await plain.propose(s.actor, { kind: 'remove', staffId: p.id }); // each alone leaves two admins
-    const r2 = await plain.propose(p.actor, { kind: 'remove', staffId: s.id });
-    expect(await activeAdmins()).toBe(3);
+  /** Two approvals on two connections; the first holds after the floor lock until the second is seen waiting on it. */
+  const raceApprovals = async (first: (t: TeamService) => Promise<unknown>, second: (t: TeamService) => Promise<unknown>) => {
     const names = roundNames('t1487f', 'a', 'b');
     let held!: () => void;
     const heldP = new Promise<void>((r) => (held = r));
@@ -150,24 +145,74 @@ run('T-1487 team changes on two real connections', () => {
     const gate = new Promise<void>((r) => (open = r));
     const sideA = mkTeam(side(app, names.a, STAFF_FLOOR_LOCK, held, gate));
     const sideB = mkTeam(side(app, names.b, '\u0000never', () => undefined, Promise.resolve()));
-    let a, b;
     try {
-      const pa = settle(sideA.approve(r1.requestId, q.actor));
+      const pa = settle(first(sideA));
       await Promise.race([heldP, pa]);
-      const pb = settle(sideB.approve(r2.requestId, q.actor));
+      const pb = settle(second(sideB));
       await waitForLockWait(owner, { like: `%${STAFF_FLOOR_LOCK.replace('select ', '')}%`, waiter: names.b, holder: names.a, event: 'advisory' });
       open();
-      [a, b] = await Promise.all([pa, pb]);
+      return await Promise.all([pa, pb]);
     } finally {
       open();
       await noAdmins();
     }
+  };
+
+  it('(h2) the card\'s case: A proposes removing B and C, C and B approve at once: exactly one succeeds, the loser is refused', async () => {
+    await noAdmins();
+    const [a, b, c] = [await mk(['admin']), await mk(['admin']), await mk(['admin'])] as const;
+    const plain = mkTeam(app);
+    const rb = await plain.propose(a.actor, { kind: 'remove', staffId: b.id });
+    const rc = await plain.propose(a.actor, { kind: 'remove', staffId: c.id });
+    const [x, y] = await raceApprovals((t) => t.approve(rb.requestId, c.actor), (t) => t.approve(rc.requestId, b.actor));
+    expect([x.status, y.status]).toEqual(['fulfilled', 'rejected']);
+    expect(y).toMatchObject({ reason: { code: 'FORBIDDEN' } });
+    const left = await owner.query<{ id: string; status: string }>(`select id, status from identity.staff_account where id = any($1::uuid[]) and status = 'active'`, [[a.id, b.id, c.id]]);
+    expect(left.rows).toHaveLength(2);
+  }, 30_000);
+
+  it('(h2) one approver on two connections approves two removals proposed by the two subjects: exactly one succeeds', async () => {
+    await noAdmins();
+    const [p, q, s] = [await mk(['admin']), await mk(['admin']), await mk(['admin'])] as const;
+    const plain = mkTeam(app);
+    const r1 = await plain.propose(s.actor, { kind: 'remove', staffId: p.id }); // each alone leaves two admins
+    const r2 = await plain.propose(p.actor, { kind: 'remove', staffId: s.id });
+    const [a, b] = await raceApprovals((t) => t.approve(r1.requestId, q.actor), (t) => t.approve(r2.requestId, q.actor));
     expect(a.status).toBe('fulfilled');
-    expect(b).toMatchObject({ status: 'rejected', reason: { code: 'FORBIDDEN', message: 'At least two active admins must remain' } });
+    expect(b).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } }); // its proposer P was removed by the winner
     const states = await owner.query<{ id: string; status: string }>(`select id, status from identity.staff_account where id = any($1::uuid[])`, [[p.id, q.id, s.id]]);
     expect(Object.fromEntries(states.rows.map((x) => [x.id, x.status]))).toEqual({ [p.id]: 'removed', [q.id]: 'active', [s.id]: 'active' });
     expect((await new ApprovalService(owner).get(r2.requestId))!.approvals).toBe(1); // the refused approval recorded no decision
-}, 30_000);
+  }, 30_000);
+
+  it('a proposal in flight when its proposer is suspended survives the expiry pass, and its approval is refused', async () => {
+    await noAdmins();
+    const [x, y, t] = [await mk(['admin']), await mk(['admin']), await mk(['support'])] as const;
+    const names = roundNames('t1487s', 'a', 'b');
+    let held!: () => void;
+    const heldP = new Promise<void>((r) => (held = r));
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const LOCK = 'from identity.staff_account where id = any';
+    const proposing = mkTeam(side(app, names.a, LOCK, held, gate));
+    const suspending = mkTeam(side(app, names.b, '\u0000never', () => undefined, Promise.resolve()));
+    let pa, sb;
+    try {
+      pa = settle(proposing.propose(x.actor, { kind: 'roles', staffId: t.id, roles: ['support', 'ops'] }));
+      await Promise.race([heldP, pa]);
+      sb = settle(suspending.suspend(y.actor, x.id, 'Suspended while proposing')); // its expiry pass cannot see the uncommitted request
+      await waitForLockWait(owner, { like: `%${LOCK}%`, waiter: names.b, holder: names.a });
+      open();
+      expect([(await pa).status, (await sb).status]).toEqual(['fulfilled', 'fulfilled']);
+      const request = (await pa as { value: { requestId: string; status: string } }).value;
+      expect(request.status).toBe('awaiting_second_approval'); // still open, though its proposer is suspended
+      expect((await owner.query<{ status: string }>(`select status from identity.staff_account where id = $1`, [x.id])).rows[0]!.status).toBe('suspended');
+      await expect(mkTeam(app).approve(request.requestId, y.actor)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'This change cannot be made now' });
+    } finally {
+      open();
+      await noAdmins();
+    }
+  }, 30_000);
 
   it('(m) two proposals for the same staff member on two connections: the account row lock lets one write the request and the other is a conflict', async () => {
     await noAdmins();

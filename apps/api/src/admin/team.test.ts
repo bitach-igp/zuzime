@@ -260,16 +260,29 @@ describe('TST-AUTH-012 (h) the two-admin floor', () => {
     expect(await status(fin.id)).toBe('removed');
   });
 
-  it('(h) the floor is checked again at approval: three removals proposed while four admins stood, the third is refused', async () => {
+  it('(h) three removals proposed while four admins stood: the third, whose proposer has been removed meanwhile, is refused and records nothing', async () => {
     const [a, b, c, d] = [await staff(), await staff(), await staff(), await staff()] as [Staff, Staff, Staff, Staff];
     const r1 = await team.propose(a.actor, { kind: 'remove', staffId: c.id });
     const r2 = await team.propose(a.actor, { kind: 'remove', staffId: d.id });
     const r3 = await team.propose(c.actor, { kind: 'remove', staffId: b.id });
     await team.approve(r1.requestId, b.actor);
     await team.approve(r2.requestId, b.actor);
-    await expect(team.approve(r3.requestId, a.actor)).rejects.toMatchObject(FLOOR);
+    await expect(team.approve(r3.requestId, a.actor)).rejects.toMatchObject(CONFLICT);
     expect(await status(b.id)).toBe('active');
     expect((await approvals.get(r3.requestId))!.approvals).toBe(1); // no decision was recorded
+  });
+
+  it('(h) a proposal outlives neither its proposer\'s suspension (raw SQL, no expiry pass) nor a demotion: the approval is refused', async () => {
+    const { a, b, c } = await trio();
+    const t = await staff(['support']);
+    const p = await team.propose(a.actor, roles(t.id, ['support', 'ops']));
+    await db.query(`update identity.staff_account set status = 'suspended' where id = $1`, [a.id]);
+    await expect(team.approve(p.requestId, b.actor)).rejects.toMatchObject(CONFLICT);
+    await db.query(`update identity.staff_account set status = 'active' where id = $1`, [a.id]);
+    await db.query(`update identity.staff_role set revoked_at = now() where staff_id = $1 and role = 'admin'`, [a.id]);
+    await expect(team.approve(p.requestId, c.actor)).rejects.toMatchObject(CONFLICT);
+    expect(await rolesOf(t.id)).toEqual(['support']);
+    expect((await approvals.get(p.requestId))!.approvals).toBe(1);
   });
 
   it('(h) the approval takes the floor lock after locking the request and before it counts admins, inside the decision\'s transaction', async () => {
