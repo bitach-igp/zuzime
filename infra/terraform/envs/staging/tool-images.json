@@ -1,0 +1,11 @@
+{
+  "postgres-tool": {
+    "source": "public.ecr.aws/docker/library/postgres",
+    "sourceTag": "16-alpine",
+    "sourceIndexDigest": "sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6",
+    "platform": "linux/amd64",
+    "digest": "sha256:5d522d0586817f1c679d9ae2c1952fc2989fefe65d48738982b48501c558f6ee",
+    "repository": "zuz/postgres-tool",
+    "tag": "16-alpine-5d522d058681"
+  }
+}

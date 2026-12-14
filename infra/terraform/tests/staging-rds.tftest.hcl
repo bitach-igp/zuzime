@@ -3,6 +3,10 @@
 # prod_root_keeps_the_multi_az_default). A test reads a root's own outputs, not a child module's, so the assertions read the root output
 # rds_multi_az (= aws_db_instance.this.multi_az). module.rds is NOT overridden: it is applied alone against the mocks (a mocked plan leaves
 # the instance's attributes unknown). Providers are mocked, so nothing reaches AWS.
+#
+# T-1546: the same whole-root harness also checks the preview db-tool task, which holds the database's master credentials: its image is
+# the private copy in the shared account's ECR (var.ecr_registry, by digest, from envs/staging/tool-images.json), its group reaches S3
+# through the gateway endpoint's prefix list for the image layers, and it has no 0.0.0.0/0 rule.
 
 mock_provider "aws" {
   mock_resource "aws_iam_policy" {
@@ -13,6 +17,10 @@ mock_provider "aws" {
   }
   mock_resource "aws_kms_key" {
     defaults = { arn = "arn:aws:kms:il-central-1:444444444444:key/00000000-0000-0000-0000-000000000001" }
+  }
+  # T-1546: the S3 gateway endpoint's prefix list (module.network.s3_prefix_list_id, validated pl-<hex> by modules/migrate-task).
+  mock_resource "aws_vpc_endpoint" {
+    defaults = { prefix_list_id = "pl-63a5400a" }
   }
   mock_resource "aws_acm_certificate" {
     defaults = { arn = "arn:aws:acm:il-central-1:444444444444:certificate/00000000-0000-0000-0000-000000000000" }
@@ -191,5 +199,79 @@ run "staging_database_can_be_made_multi_az_again" {
   assert {
     condition     = output.rds_multi_az == true
     error_message = "var.db_multi_az = true must bring the standby back in staging (the back-out of T-1540)"
+  }
+}
+
+# T-1546: public ECR has no VPC endpoint and serves layers from CloudFront, which the db-tool group cannot reach (443 only to the VPC range
+# and, since this card, S3's prefix list). The task pulls the private copy instead.
+run "staging_db_tool_pulls_the_private_copy_by_digest" {
+  command = apply
+
+  module {
+    source = "./envs/staging"
+  }
+
+  plan_options {
+    target = [aws_ecs_task_definition.db_tool, aws_vpc_security_group_egress_rule.db_tool_s3, aws_iam_role_policy_attachment.db_tool_execution]
+  }
+
+  assert {
+    condition     = jsondecode(aws_ecs_task_definition.db_tool.container_definitions)[0].image == "111111111111.dkr.ecr.il-central-1.amazonaws.com/zuz/postgres-tool@${jsondecode(file("./envs/staging/tool-images.json"))["postgres-tool"].digest}"
+    error_message = "the db-tool image is <var.ecr_registry>/zuz/postgres-tool@<the pinned digest>, never a tag and never public ECR (T-1546)"
+  }
+
+  assert {
+    condition     = can(regex("^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/zuz/postgres-tool@sha256:[0-9a-f]{64}$", jsondecode(aws_ecs_task_definition.db_tool.container_definitions)[0].image))
+    error_message = "the db-tool image is a private ECR reference by sha256 digest"
+  }
+
+  assert {
+    condition     = jsondecode(aws_ecs_task_definition.db_tool.container_definitions)[0].command == ["psql", "--version"] && jsondecode(aws_ecs_task_definition.db_tool.container_definitions)[0].readonlyRootFilesystem == true
+    error_message = "the db-tool container is otherwise unchanged: psql, read-only root filesystem"
+  }
+
+  assert {
+    condition     = endswith(aws_iam_role_policy_attachment.db_tool_execution.policy_arn, ":policy/service-role/AmazonECSTaskExecutionRolePolicy")
+    error_message = "the db-tool execution role pulls with the managed ECS execution policy, as every other execution role does (the repository's Pull statement names zuz-staging-*-execution)"
+  }
+}
+
+run "staging_db_tool_group_reaches_s3_through_the_prefix_list_and_not_the_internet" {
+  command = apply
+
+  module {
+    source = "./envs/staging"
+  }
+
+  plan_options {
+    target = [aws_security_group.db_tool, aws_vpc_security_group_egress_rule.db_tool_s3, aws_vpc_security_group_egress_rule.db_tool_postgres, aws_vpc_security_group_egress_rule.db_tool_https]
+  }
+
+  assert {
+    condition = (
+      aws_vpc_security_group_egress_rule.db_tool_s3.security_group_id == aws_security_group.db_tool.id &&
+      aws_vpc_security_group_egress_rule.db_tool_s3.from_port == 443 &&
+      aws_vpc_security_group_egress_rule.db_tool_s3.to_port == 443 &&
+      aws_vpc_security_group_egress_rule.db_tool_s3.ip_protocol == "tcp" &&
+      aws_vpc_security_group_egress_rule.db_tool_s3.prefix_list_id == "pl-63a5400a" &&
+      aws_vpc_security_group_egress_rule.db_tool_s3.cidr_ipv4 == null
+    )
+    error_message = "the db-tool group gets tcp 443 to the S3 gateway endpoint's prefix list (the mocked endpoint's pl-63a5400a), and no CIDR (T-1546; the same shape as modules/migrate-task's s3 rule; tools/tool-images.test.mjs reads that it is module.network.s3_prefix_list_id)"
+  }
+
+  assert {
+    condition = (
+      aws_vpc_security_group_egress_rule.db_tool_https.cidr_ipv4 != null &&
+      aws_vpc_security_group_egress_rule.db_tool_https.prefix_list_id == null &&
+      aws_vpc_security_group_egress_rule.db_tool_https.from_port == 443 &&
+      aws_vpc_security_group_egress_rule.db_tool_postgres.from_port == 5432 &&
+      aws_vpc_security_group_egress_rule.db_tool_postgres.to_port == 5432
+    )
+    error_message = "the db-tool group's two existing rules (443 to the VPC range, 5432 to RDS) are unchanged"
+  }
+
+  assert {
+    condition     = aws_vpc_security_group_egress_rule.db_tool_s3.cidr_ipv4 != "0.0.0.0/0" && aws_vpc_security_group_egress_rule.db_tool_https.cidr_ipv4 != "0.0.0.0/0" && aws_vpc_security_group_egress_rule.db_tool_postgres.cidr_ipv4 == null
+    error_message = "no rule of the db-tool group (the task that holds the master credentials) goes to 0.0.0.0/0"
   }
 }

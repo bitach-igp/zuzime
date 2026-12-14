@@ -2328,8 +2328,8 @@ run "shared_names_the_release_role_and_the_non_prod_role_as_the_only_pushers" {
   }
 
   assert {
-    condition     = toset(var.ecr_repositories) == toset(["api", "worker", "admin", "console", "migrate"]) && toset(var.preview_ecr_repositories) == toset(["api", "worker", "admin"])
-    error_message = "five release repositories and the three preview.yml builds"
+    condition     = toset(var.ecr_repositories) == toset(["api", "worker", "admin", "console", "migrate", "postgres-tool"]) && toset(var.preview_ecr_repositories) == toset(["api", "worker", "admin"])
+    error_message = "five release image repositories plus the mirrored postgres tool image (T-1546), and the three preview.yml builds"
   }
   # T-0087: the release record's ARN is composed from this root's region and club-shared's id, and passed to module.oidc.
   assert {

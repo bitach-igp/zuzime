@@ -70,6 +70,7 @@ Stays on `ubuntu-latest` (a fresh VM per run, never shared with pull-request cod
 | `release.yml:resolve` | decides which commit becomes a release image; a tampered host could hand the build a commit not on `main` |
 | `release.yml:image` | builds and pushes the images prod runs; a shared Docker daemon and layer cache could poison them |
 | `release.yml:record` | mints an AWS OIDC token (the release role) and writes the release record of digests deploys trust (T-0087) |
+| `release.yml:tool-images` | mints an AWS OIDC token (the release role) and pushes the Postgres image the preview db-tool task runs (T-1546) |
 | `release.yml:summary` | part of the release chain; kept with it so `release.yml` is one trust domain |
 | `release.yml:handoff` | mints an AWS OIDC token (the prod handoff role, then the pipeline's starter role) to start the prod pipeline (T-0079) |
 | `mobile-build.yml:build` | reads the `mobile-prod` environment's `EXPO_TOKEN` and submits store builds |

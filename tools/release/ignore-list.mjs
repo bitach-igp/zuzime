@@ -7,7 +7,8 @@ export const MAX_DAYS = 30;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const OWNER = /^@[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const ID = /^(?:CVE-\d{4}-\d{4,}|GHSA(?:-[23456789cfghjmpqrvwx]{4}){3})$/;
-export const IMAGES = ['zuz/api', 'zuz/worker', 'zuz/admin', 'zuz/console', 'zuz/migrate', '*'];
+// T-1546: zuz/postgres-tool is the mirrored Postgres image of the preview db-tool (release.yml's tool-images job).
+export const IMAGES = ['zuz/api', 'zuz/worker', 'zuz/admin', 'zuz/console', 'zuz/migrate', 'zuz/postgres-tool', '*'];
 const REQUIRED = ['id', 'image', 'reason', 'owner', 'signedOn', 'expires'];
 
 /** A YYYY-MM-DD string as UTC midnight milliseconds, or null when it is not a real calendar date. */

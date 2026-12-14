@@ -6,7 +6,10 @@
 // reaches S3 (0.0.0.0/0 or a prefix list). A task whose image sits in public ECR is a different case: public ECR has no VPC
 // endpoint and serves its layers from CloudFront, so an S3 rule does not help and only the NAT path (or a private copy of the
 // image) does; such a task is listed as a known gap with its follow-up card, and the test fails when the image moves, so the
-// entry cannot go stale. A task definition in a file this test does not know fails, so a new task cannot skip the check.
+// entry cannot go stale. A task definition this test does not know fails (per task definition, not per file), so a new task cannot
+// skip the check. T-1546: the preview db-tool task's image is now a private copy (tools/tool-images.test.mjs), so it is in TASKS and
+// the known-gap list is empty. Every check reads the task definition's own block and asserts that the group exists, so a rename
+// cannot make a test vacuous.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
@@ -61,15 +64,23 @@ export function egress443(src, group) {
 
 export const reachesS3 = (rules) => rules.some((r) => r.cidr === '"0.0.0.0/0"' || r.prefixList !== undefined);
 
-const TASK_GROUPS = [
-  { file: 'modules/ecs-service/main.tf', group: 'this' },
-  { file: 'modules/migrate-task/main.tf', group: 'this' },
+/** The resource block `<type>.<name>` in `src`, or undefined. */
+export const resourceBlock = (src, type, name) => blocks(src).find((b) => b.type === type && b.name === name);
+
+/** The literal `image = "..."` of a task definition block (a variable or an expression gives undefined). */
+export const literalImage = (taskBlock) => /^\s*image\s*=\s*"([^"]*)"/m.exec(taskBlock.text)?.[1];
+
+// Each task definition, the security group its task runs in, and where its image comes from. `image: 'private'`: the image is in the
+// private registry (a variable the root fills with the ECR registry, or an expression over var.ecr_registry), so the group needs the
+// S3 rule.
+const TASKS = [
+  { file: 'modules/ecs-service/main.tf', taskDefinition: 'this', group: 'this' },
+  { file: 'modules/migrate-task/main.tf', taskDefinition: 'this', group: 'this' },
+  { file: 'envs/staging/preview.tf', taskDefinition: 'db_tool', group: 'db_tool' }, // T-1546
 ];
 
-// Known gaps: tasks that pull from public ECR, which an S3 prefix-list rule cannot reach. Follow-up: T-1546.
-const PUBLIC_IMAGE_TASKS = [
-  { file: 'envs/staging/preview.tf', group: 'db_tool', followUp: 'T-1546' },
-];
+// Known gaps: tasks that pull from public ECR, which an S3 prefix-list rule cannot reach. None since T-1546.
+const PUBLIC_IMAGE_TASKS = [];
 
 test('the checker: a rule to the VPC range alone does not reach S3', () => {
   const rule = (extra) => `resource "aws_vpc_security_group_egress_rule" "r" {\n  security_group_id = aws_security_group.g.id\n  ${extra}\n  from_port = 443\n  to_port = 443\n}\n`;
@@ -79,29 +90,49 @@ test('the checker: a rule to the VPC range alone does not reach S3', () => {
   assert.equal(reachesS3(egress443(rule('cidr_ipv4 = "0.0.0.0/0"'), 'other')), false);
 });
 
-for (const { file, group } of TASK_GROUPS) {
-  test(`${file}: the task group aws_security_group.${group} has a 443 egress rule that reaches S3`, () => {
-    const rules = egress443(read(file), group);
+test('the checker: the image is read from the task definition block, not from the file', () => {
+  const src = 'resource "aws_ecs_task_definition" "a" {\n  image = "123.dkr.ecr.eu-west-1.amazonaws.com/x@sha256:0"\n}\nresource "aws_ecs_task_definition" "b" {\n  image = "public.ecr.aws/docker/library/postgres:16-alpine"\n}\n';
+  assert.match(literalImage(resourceBlock(src, 'aws_ecs_task_definition', 'b')), /^public\.ecr\.aws\//);
+  assert.doesNotMatch(literalImage(resourceBlock(src, 'aws_ecs_task_definition', 'a')), /^public\.ecr\.aws\//);
+  assert.equal(resourceBlock(src, 'aws_ecs_task_definition', 'missing'), undefined);
+});
+
+for (const { file, taskDefinition, group } of TASKS) {
+  test(`${file}: ${taskDefinition} runs in aws_security_group.${group}, which has a 443 egress rule that reaches S3`, () => {
+    const src = read(file);
+    assert.ok(resourceBlock(src, 'aws_security_group', group), `${file}: aws_security_group.${group} exists (renamed? update TASKS)`);
+    const task = resourceBlock(src, 'aws_ecs_task_definition', taskDefinition);
+    assert.ok(task, `${file}: aws_ecs_task_definition.${taskDefinition} exists (renamed? update TASKS)`);
+    assert.doesNotMatch(literalImage(task) ?? '', /^public\.ecr\.aws\//, `${file}: ${taskDefinition} pulls from public ECR, which has no VPC endpoint: copy the image into private ECR (T-1546) or list it in PUBLIC_IMAGE_TASKS`);
+    const rules = egress443(src, group);
     assert.ok(rules.length > 0, 'a 443 egress rule exists');
     assert.ok(reachesS3(rules), `only ${JSON.stringify(rules)}: add tcp 443 to the S3 gateway endpoint's prefix list (module.network.s3_prefix_list_id)`);
   });
 }
 
-for (const { file, group, followUp } of PUBLIC_IMAGE_TASKS) {
-  test(`${file}: aws_security_group.${group} is a known gap (${followUp}) while its image comes from public ECR`, () => {
+for (const { file, taskDefinition, group, followUp } of PUBLIC_IMAGE_TASKS) {
+  test(`${file}: aws_security_group.${group} is a known gap (${followUp}) while ${taskDefinition}'s image comes from public ECR`, () => {
     const src = read(file);
-    assert.match(src, /image\s*=\s*"public\.ecr\.aws\//, `${file}: the image no longer comes from public ECR: move ${group} to TASK_GROUPS (it now needs the S3 rule) and close ${followUp}`);
-    assert.ok(!reachesS3(egress443(src, group)), `${file}: ${group} now has an S3-reaching rule: if the image is private, move it to TASK_GROUPS`);
+    assert.ok(resourceBlock(src, 'aws_security_group', group), `${file}: aws_security_group.${group} exists`);
+    const task = resourceBlock(src, 'aws_ecs_task_definition', taskDefinition);
+    assert.ok(task, `${file}: aws_ecs_task_definition.${taskDefinition} exists`);
+    assert.match(literalImage(task) ?? '', /^public\.ecr\.aws\//, `${file}: the image of ${taskDefinition} no longer comes from public ECR: move it to TASKS (it now needs the S3 rule) and close ${followUp}`);
+    assert.ok(!reachesS3(egress443(src, group)), `${file}: ${group} now has an S3-reaching rule: if the image is private, move it to TASKS`);
   });
 }
 
-test('every file that defines a task definition is covered above', () => {
-  const known = new Set([...TASK_GROUPS, ...PUBLIC_IMAGE_TASKS].map((t) => t.file));
-  const found = tfFiles(TF)
-    .filter((f) => !f.includes(`${join('terraform', 'bootstrap')}`) && blocks(readFileSync(f, 'utf8')).some((b) => b.type === 'aws_ecs_task_definition'))
-    .map((f) => relative(TF, f));
-  for (const f of found) assert.ok(known.has(f), `${f} defines a task definition: add its security group to TASK_GROUPS`);
-  assert.ok(found.length >= 3, `task definitions found in ${found.join(', ')}`);
+test('every task definition is covered above, group by group (not file by file)', () => {
+  const known = new Set([...TASKS, ...PUBLIC_IMAGE_TASKS].map((t) => `${t.file}#${t.taskDefinition}`));
+  const found = [];
+  for (const f of tfFiles(TF)) {
+    if (f.includes(`${join('terraform', 'bootstrap')}`)) continue;
+    for (const b of blocks(readFileSync(f, 'utf8'))) {
+      if (b.type === 'aws_ecs_task_definition') found.push(`${relative(TF, f)}#${b.name}`);
+    }
+  }
+  for (const t of found) assert.ok(known.has(t), `${t} is a task definition this test does not know: add it, with its security group, to TASKS`);
+  for (const k of known) assert.ok(found.includes(k), `${k} is listed above but no longer exists: update TASKS`);
+  assert.ok(found.length >= 3, `task definitions found: ${found.join(', ')}`);
 });
 
 test('the roots pass the network module\'s S3 prefix list to the migrate task', () => {
