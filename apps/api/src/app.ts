@@ -77,6 +77,11 @@ import { UsCollections, usCollectionsHandlers } from './institutions/us-collecti
 import { InstitutionUsFunding, usFundingHandlers } from './institutions/us-funding.ts';
 import { BANK_PROVIDER, bankCreditVerifier, depositHandlers, InstitutionDeposits, paymentReference } from './institutions/deposits.ts';
 import { StaffTokenVerifier, staffBearerMiddleware } from './admin/staff-token.ts';
+import { looksLikeConsoleAssertion } from './admin/console-assertion.ts';
+import { StaffAuthService } from './admin/staff-auth.ts';
+import { staffAuthHandlers } from './admin/staff-auth-handlers.ts';
+import { StaffRepository } from './admin/staff-repository.ts';
+import { StaffStepUpService } from './admin/staff-step-up.ts';
 import type { JWK } from 'jose';
 import { OtpService } from './auth/otp.ts';
 import { AuthEventDelivery, AuthEventOutbox } from './auth/auth-events.ts';
@@ -182,7 +187,7 @@ export interface AppOptions {
   memberAccountOwners?: OwnerDetailsReader;
   /** Public JWKS of the admin console's staff-token key (ADR-013). Without it every /admin/* call is 401. */
   staffJwks?: readonly JWK[];
-  /** T-1506: the staff passkey port (the WebAuthn adapter, or the simulator). Nothing consumes it yet (T-1508 does). */
+  /** T-1506: the staff passkey port (the WebAuthn adapter, or the simulator). Without it, or with no `staffJwks`, the five staff-auth operations answer FEATURE_OFF (T-1485). */
   staffAuth?: StaffAuthPort;
   /** Feature flags; defaults to the two-person-approved store (FlagService). Tests inject StaticFlags. */
   flags?: FeatureFlags;
@@ -293,6 +298,16 @@ function buildServices(o: AppOptions) {
   const referral = new ReferralService({ db: o.db, identity, flags });
   const pii = o.pii ?? createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
   const ceremonyRate = new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: o.authCeremonyRatePerMinute ?? 30 });
+  // T-1485: staff ceremonies count in their own bucket (10 a minute per address), never the member one; the failure alert goes to STAFF_ALERT_EMAIL (read through orgIdp).
+  let staffAuthServices: { auth: StaffAuthService; stepUp: StaffStepUpService } | undefined;
+  if (o.staffAuth) {
+    const staffRepo = new StaffRepository(o.db, pii);
+    const limiter = new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: 10, bucketContext: 'identity.auth_rate_bucket.staff' });
+    staffAuthServices = {
+      auth: new StaffAuthService({ repo: staffRepo, port: o.staffAuth, audit, clock, limiter, notify: notifyPort, alertTo: o.orgIdp?.staffAlertEmail }),
+      stepUp: new StaffStepUpService({ repo: staffRepo, identity, port: o.staffAuth, audit, clock, limiter }),
+    };
+  }
   const socialLinks = new SocialLinks({ identity, pii, clock });
   const social = new SocialSignIn({ db: o.db, flags, port: () => o.registry.resolve<FederatedIdPPort>('federated-idp', o.market), identity, tokens, clock, events: authEvents });
   const orders = new AddonOrderService(o.db, ledger, accounts, new CreditService(entitlements), o.market);
@@ -466,7 +481,7 @@ function buildServices(o: AppOptions) {
   // webhook-replay job never marks an event the job applied as failed.
   const billingMode = o.registry.bindingFor('billing', o.market)?.mode;
   if (billingMode && billingMode !== 'sim') webhooks.bind(BILLING_WEBHOOK_PROVIDER, { verifier: billingWebhookVerifier(billingPort, flags), process: stripeEventProcessor(inbound) });
-  return { clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
+  return { staffAuthServices, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
 }
 
 /** T-0043: in prod, the reason a flag cannot be turned on (its port is a simulator), else undefined. */
@@ -655,6 +670,7 @@ export function createApp(o: AppOptions): App {
     }),
     providerWebhook: s.webhooks.handler() as Handler,
     crowdedWebhook: s.crowdedWebhook.handler(),
+    ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffAuthHandlers({ ...s.staffAuthServices, jwks: o.staffJwks, clock: s.clock }) : {}),
     ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit }), complaints: new ComplaintService(o.db, s.audit), alerts: new AlertService(o.db, s.audit) }),
   };
   // T-0066: money routes refuse a member with an unaccepted required document, behind legal.consentRequired.
@@ -664,6 +680,9 @@ export function createApp(o: AppOptions): App {
   const member = bearerMiddleware(s.tokens);
   // Staff tokens are recognised by audience and verified against the console's key; everything else is a member token.
   const authenticate = async (req: HttpRequest) => {
+    // A console assertion (T-1485) is no principal: the staff-auth handlers verify it themselves, and the member verifier must not see it.
+    const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers['authorization'] ?? '');
+    if (bearer && looksLikeConsoleAssertion(bearer[1]!)) return req;
     const r = await staff(req);
     return r.principal ? r : member(r);
   };

@@ -13,6 +13,8 @@ export interface Principal {
   roles: readonly string[];
   /** Session id for device binding and family revocation (REQ-AUTH-007). */
   sessionId: string;
+  /** Staff principals only (T-1485): the token carried a staff session id (`sid`). Without it `sessionId` is not a step-up key. */
+  sid?: string;
   deviceId: string;
   /** 24 h recovery hold end, when active (REQ-AUTH-003). */
   restrictedUntil?: string;
