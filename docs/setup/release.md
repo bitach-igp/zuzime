@@ -1179,7 +1179,7 @@ vendored `next/dist/compiled/cross-spawn` in the console and admin standalone ou
 16.5.1). The app runtimes delete npm. Next's copy is **replaced, not deleted** (T-1547): the admin and console build stages
 overwrite its directory with `tools/release/removed-cross-spawn`, a package named `zuz-removed-cross-spawn` (version 0.0.0, so
 it does not claim to be cross-spawn at any version, and the scanner is not fooled, only given nothing vulnerable to find) whose
-exported function throws a clear error if anything ever calls it. `tools/migrate` keeps npm (it passed the gate).
+exported function throws a clear error if anything ever calls it. The migrate image deletes npm too (T-1548): it was first left out on the assumption that it passed the gate, and release run 49372803458 blocked `zuz/migrate` on the same cross-spawn 7.0.6.
 
 T-1542 deleted the directory on the premise that only Next's CLI commands (`next upgrade`, `next info`) require it and the
 server never does. That was wrong: the standalone `server.js` runs `require('next/dist/server/lib/start-server')`, which
