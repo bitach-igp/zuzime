@@ -98,7 +98,7 @@ resource "aws_iam_role_policy" "db_tool_execution" {
   policy = data.aws_iam_policy_document.db_tool_execution.json
 }
 
-# T-1546: the image is NOT public.ecr.aws/docker/library/postgres:16-alpine: public ECR has no VPC endpoint and serves layers from CloudFront,
+# T-1546: the image is NOT the official one on public.ecr.aws (public.ecr.aws/docker/library/postgres): public ECR has no VPC endpoint and serves layers from CloudFront,
 # which this task's group cannot reach. release.yml's tool-images job copies the pinned bytes (tool-images.json: the linux/amd64 manifest
 # digest) into the shared account's private repository zuz/postgres-tool, replication puts it in this stack's region, and the task runs it
 # by digest from var.ecr_registry (the replica in this region), as every service runs its image. The execution role pulls with the managed

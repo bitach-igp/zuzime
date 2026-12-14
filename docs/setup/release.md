@@ -1136,7 +1136,7 @@ Staging's preview db-tool task (`infra/preview/scripts/preview-db.sh`, psql with
 that cannot reach public ECR, so its image is a private copy of the official Postgres image, not `public.ecr.aws/docker/library/postgres`.
 
 - **The pin.** `infra/terraform/envs/staging/tool-images.json` names the source, the `linux/amd64` manifest digest that is copied, the
-  private repository (`zuz/postgres-tool`) and its tag (`16-alpine-<first 12 hex of the digest>`). Terraform reads it for the task
+  private repository (`zuz/postgres-tool`) and its tag (`<source tag>-<first 12 hex of the digest>`, now `16-bookworm-d755a91aff87`). Terraform reads it for the task
   definition (`<ecr_registry>/zuz/postgres-tool@<digest>`); the release workflow reads the same file. To move to a newer Postgres, change
   the file in a reviewed pull request (the digests come from `docker buildx imagetools inspect public.ecr.aws/docker/library/postgres:<tag>`
   and its `linux/amd64` entry), and apply `envs/staging` once the `mirror postgres-tool` job of a release run is green (copied, and past the scan gate: Terraform runs the pinned digest whether or not that job passed, so the gate is only a reason to wait, not a block).
