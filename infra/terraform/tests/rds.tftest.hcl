@@ -106,3 +106,24 @@ run "security_group_only_from_listed_groups" {
     error_message = "replica is optional"
   }
 }
+
+# T-1540: staging runs a single-AZ database (staging-rds.tftest.hcl) and prod is unchanged. prod_defaults above pins the module's default
+# (Multi-AZ); this pins that envs/prod's `module "rds"` passes no multi_az of its own, so the default is what prod gets, and that the
+# module's default is still true.
+run "prod_root_keeps_the_multi_az_default" {
+  command = plan
+
+  module {
+    source = "./modules/rds"
+  }
+
+  assert {
+    condition     = var.multi_az == true
+    error_message = "modules/rds must default to Multi-AZ (prod relies on it, T-1540)"
+  }
+
+  assert {
+    condition     = var.multi_az == true && !strcontains(regex("module \"rds\" \\{[^}]*\\}", file("envs/prod/main.tf")), "multi_az")
+    error_message = "envs/prod's module \"rds\" must not pass multi_az: prod stays Multi-AZ through the module default (T-1540)"
+  }
+}

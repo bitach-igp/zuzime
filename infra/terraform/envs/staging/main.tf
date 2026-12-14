@@ -522,6 +522,7 @@ module "rds" {
   kms_key_arn         = module.kms_rds.key_arn
   instance_class      = var.db_instance_class
   create_read_replica = var.create_read_replica
+  multi_az            = var.db_multi_az # T-1540: false in staging; prod keeps the module default (true)
   deletion_protection = var.deletion_protection
   skip_final_snapshot = !var.deletion_protection
 
