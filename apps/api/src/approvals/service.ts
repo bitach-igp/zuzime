@@ -60,7 +60,11 @@ export interface DecideOptions {
   /** The kind (or kinds) the caller means to decide; any other kind's request answers NOT_FOUND. Required: no caller decides "whatever this id is". */
   expectedKind: ApprovalKind | readonly ApprovalKind[];
   reason?: string;
-  /** The caller's transaction: the decision runs on it and commits or rolls back with it. */
+  /**
+   * The caller's transaction: the decision runs on it and commits or rolls back with it. That includes the expiry write made when the
+   * request is found past its time: on a caller's tx it is the caller's to commit, and if the caller rolls back the request stays open
+   * (a later decide without a tx marks it expired).
+   */
   tx?: SqlClient;
   /** Runs on the locked row after the role rules and before the decision is written; a thrown DomainError rolls the decision back. */
   check?: (row: ApprovalRequest, tx: SqlClient) => Promise<void>;

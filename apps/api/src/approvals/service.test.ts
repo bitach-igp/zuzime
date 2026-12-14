@@ -4,6 +4,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
+import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
 import { createApp } from '../app.ts';
@@ -11,6 +12,7 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { decideKyb } from '../test-institution.ts';
 import { ApprovalService, approversRequired, type ApprovalKind } from './service.ts';
 
 let db: TestDatabase;
@@ -258,33 +260,77 @@ describe('ApprovalService.decide expects a kind (T-1502, TST-ADM-002 a to e)', (
   });
 });
 
+describe('an expiry found on the caller\'s tx belongs to the caller (T-1502)', () => {
+  it('is rolled back when the caller rolls back: the request stays open, and a later decide without a tx marks it expired', async () => {
+    const e = await approvals.request({ kind: 'payout', subject: 't1502:tx-expiry', scope: 'o', requestedBy: finance1, amount: money(800_000n, 'ILS'), ttlMs: 1000 }, now);
+    const late = new Date(now.getTime() + 5000);
+    await db.transaction(async (tx) => {
+      const refused = await approvals.decide(e.id, finance2, 'approve', late, { expectedKind: 'payout', tx }).then(() => undefined, (x: unknown) => x as DomainError);
+      expect(refused).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'Request expired' });
+      expect((await approvals.get(e.id, tx))!.status).toBe('expired');
+      throw new DomainError('VALIDATION_FAILED', 'caller rolls back');
+    }).catch((x: unknown) => expect(x).toMatchObject({ code: 'VALIDATION_FAILED' }));
+    expect((await approvals.get(e.id))!.status).toBe('awaiting_second_approval');
+    await expect(approvals.decide(e.id, finance2, 'approve', late, { expectedKind: 'payout' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await approvals.get(e.id))!.status).toBe('expired');
+  });
+});
+
 describe('a route for one kind given a request of another is refused with nothing changed (T-1502, TST-ADM-002 a, b)', () => {
   const T = new Date('2026-11-01T09:00:00Z');
-  const ROUTES: { name: string; url: (id: string) => string; kind: ApprovalKind }[] = [
+  const OHR = uuidv7(T);
+  const ROUTES: { name: string; url: (id: string) => string; kind: ApprovalKind; member?: true }[] = [
     { name: 'flag flips', url: (id) => `/v1/admin/flag-flips/${id}/approve`, kind: 'flag_flip' },
     { name: 'credit limits', url: (id) => `/v1/admin/credit-limits/${id}/approve`, kind: 'credit_limit' },
     { name: 'staff grants', url: (id) => `/v1/admin/staff-grants/${id}/approve`, kind: 'staff_grant' },
     { name: 'KYB decisions', url: (id) => `/v1/admin/kyb/decisions/${id}/approve`, kind: 'kyb_decision' },
     { name: 'ledger corrections', url: (id) => `/v1/admin/ledger-corrections/${id}/approve`, kind: 'ledger_correction' },
     { name: 'legal documents', url: (id) => `/v1/admin/legal/documents/${id}/approve`, kind: 'legal_publish' },
+    // The institution's own route (routes.ts:159): an institution admin with a fresh step-up, not a staff token.
+    { name: 'institution staff grants', url: (id) => `/v1/institutions/${OHR}/staff-grants/${id}/approve`, kind: 'staff_grant', member: true },
   ];
   const decided = async (id: string) => (await db.query<{ n: string }>('select count(*)::text as n from ops.approval_decision where request_id = $1', [id])).rows[0]!.n;
   let call: (url: string, as: string) => Promise<{ status: number; body?: unknown }>;
+  let callMember: (url: string) => Promise<{ status: number; body?: unknown }>;
   beforeAll(async () => {
     const pair = await generateKeyPair('ES256');
     const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1502', alg: 'ES256', use: 'sig' };
     const app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => T });
     const token = (sub: string) => new SignJWT({ roles: ['admin', 'finance', 'compliance'] }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1502' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(T.getTime() / 1000)).setExpirationTime(Math.floor(T.getTime() / 1000) + 300).sign(pair.privateKey);
     call = async (url, as) => dispatch(app, { method: 'POST', url, headers: { authorization: `Bearer ${await token(as)}` }, rawBody: '', now: T });
+    // An institution admin: OTP, passkey, a role token and a fresh step-up, as in the team tests.
+    const sv = app.services;
+    const started = await sv.otp.start({ phone: '+972501509001', locale: 'he' });
+    const verified = await sv.otp.verify({ otpId: started.otpId, code: SIM_OTP_CODE, purpose: 'register' });
+    const device = new SimPasskeyDevice();
+    const r1 = await sv.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: 'web-1502', deviceName: 'Console' });
+    const r2 = await sv.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: 'web-1502', deviceName: 'Console', response: await device.register(r1.options!) });
+    const partyId = (await sv.tokens.verifyAccess(r2.tokens!.accessToken)).partyId;
+    const access = (await sv.tokens.issue({ partyId, deviceId: 'web-1502', roles: ['member', 'org_admin'] })).accessToken;
+    const principal = await sv.tokens.verifyAccess(access);
+    const su = await sv.stepUp.start(principal);
+    const stepUp = (await sv.stepUp.complete(principal, await device.authenticate(su.options))).stepUpToken;
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Ohr', 'IL')`, [OHR]);
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [partyId, OHR]);
+    callMember = async (url) => dispatch(app, { method: 'POST', url, headers: { authorization: `Bearer ${access}`, 'x-step-up': stepUp }, rawBody: '', now: T });
   }, 60_000);
 
   it('a credit_limit request id given to /admin/flag-flips/{id}/approve answers 404, decides nothing and stays open (a)', async () => {
-    const credit = await approvals.request({ kind: 'credit_limit', subject: 't1502:route-credit', scope: 'platform', requestedBy: admin1, payload: { institutionId: uuidv7(), limitMinor: '100', currency: 'ILS', reason: 'x' } }, T);
+    const inst = uuidv7();
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Credit Test', 'IL')`, [inst]);
+    await decideKyb(db, inst);
+    const credit = await approvals.request({ kind: 'credit_limit', subject: 't1502:route-credit', scope: 'platform', requestedBy: admin1, payload: { institutionId: inst, limitMinor: '100', currency: 'ILS', reason: 'x' } }, T);
+    await approvals.decide(credit.id, admin1, 'approve', T, { expectedKind: 'credit_limit', reason: 'proposed' });
     const res = await call(`/v1/admin/flag-flips/${credit.id}/approve`, 'ops-2');
     expect(res.status).toBe(404);
     expect(res.body).toMatchObject({ code: 'NOT_FOUND' });
-    expect(await decided(credit.id)).toBe('0');
+    expect(await decided(credit.id)).toBe('1');
     expect((await approvals.get(credit.id))!.status).toBe('awaiting_second_approval');
+    // The positive half: the same id through its own route is decided and approved by the second admin.
+    const ok = await call(`/v1/admin/credit-limits/${credit.id}/approve`, 'ops-2');
+    expect(ok.status).toBe(200);
+    expect(await decided(credit.id)).toBe('2');
+    expect((await approvals.get(credit.id))!.status).toBe('approved');
   });
 
   it('every approve route refuses a request of any other kind with 404 and no decision row (b)', async () => {
@@ -292,7 +338,7 @@ describe('a route for one kind given a request of another is refused with nothin
       for (const other of ['credit_limit', 'flag_flip', 'staff_grant', 'payout', 'price_rule'] as ApprovalKind[]) {
         if (other === route.kind) continue;
         const r = await approvals.request({ kind: other, subject: `t1502:route:${route.kind}:${other}`, scope: 'platform', requestedBy: admin1, ...(other === 'payout' ? { amount: money(800_000n, 'ILS') } : {}), payload: {} }, T);
-        const res = await call(route.url(r.id), 'ops-2');
+        const res = route.member ? await callMember(route.url(r.id)) : await call(route.url(r.id), 'ops-2');
         expect(res.status, `${route.name} given a ${other}`).toBe(404);
         expect(await decided(r.id), `${route.name} given a ${other}`).toBe(String(r.approvals));
         expect((await approvals.get(r.id))!.status).toBe(r.status);
