@@ -33,7 +33,7 @@ That tag is what staging and prod deploy: their roots run `${ecr_registry}/zuz/{
   referrer (`application/vnd.cyclonedx+json`, `oras attach`). It then waits up to 20 minutes for the Amazon Inspector enhanced scan
   (`envs/shared`: `aws_inspector2_enabler` and `aws_ecr_registry_scanning_configuration`, scan on push for `zuz/*`) and
   fails on any CRITICAL finding (active or suppressed) that has a full or partial fix, unless the exception list below excuses it. The images are built
-  `FROM node:22.22.0-bookworm-slim@sha256:<index digest>`; a test (`tools/release/release.test.mjs`) fails if the Dockerfiles disagree.
+  `FROM node:22.24.0-bookworm-slim@sha256:<index digest>`; a test (`tools/release/release.test.mjs`) fails if the Dockerfiles disagree.
   A run that fails the gate leaves its image in ECR (the tags are immutable) but prints no deploy line: do not deploy that tag.
 - **Deploying.** Not part of this workflow: `deploy.yml` (T-0050, `docs/setup/deploy.md`) takes the tag this one prints, migrates the database, rolls the services, runs the smoke suite and records the tag. Staging on demand; prod only after staging has run the tag for an hour and the GitHub environment's reviewers approve. Since T-0090 the staging job runs as `zuz-github-staging-deploy` and writes the deploy record through `zuz-deploy-record`, and `staging_deploy_cutover` defaults to true in `envs/staging` and `envs/shared`; apply them only in the order of "Roll-out of the staging deploy record" below.
 
@@ -1160,9 +1160,24 @@ request, one owner who signs it.
 
 ## Updating the pinned base image
 
-The digest in the five Dockerfiles is the multi-architecture index digest of `node:22.22.0-bookworm-slim`. To move to a new
+The digest in the five Dockerfiles is the multi-architecture index digest of `node:22.24.0-bookworm-slim`. To move to a new
 tag, resolve its digest (`docker buildx imagetools inspect node:<tag> --format '{{.Manifest.Digest}}'`) and change all five
 `FROM` lines in one commit; the Dockerfile test fails if one is missed.
+
+### Why the base is 22.24.0 (T-1542)
+
+The first real release build failed the critical-CVE gate on `node:22.22.0-bookworm-slim`: node (fixed in 22.23.0 and 22.23.4),
+the OpenSSL that node bundles, Debian's `libgnutls30` (fixed in 3.7.9-2+deb12u7) and `perl-base` (5.36.0-7+deb12u4). The
+tag `22.24.0-bookworm-slim` (index `sha256:bb1bfa8e...`, resolved from the Docker Hub registry on 2026-12-14) carries the Debian and node fixes: its Debian
+layer has deb12u7 and deb12u4 and node is 22.24.0 (its bundled OpenSSL was not read from the image; the next release gate confirms the OpenSSL findings are gone), so no `apt-get upgrade` layer is added (it would make the image depend on
+the day it was built; the digest pin keeps a build reproducible). When the gate blocks again, bump the tag as above rather than
+patching in the Dockerfile.
+
+`cross-spawn` older than 7.1.0 was not in the lockfile (an override forces `^7.1.0`, locked at 7.1.2). It came from two copies
+the lockfile cannot reach: the npm that the base image bundles (`/usr/local/lib/node_modules/npm`, cross-spawn 7.0.6) and Next's
+vendored `next/dist/compiled/cross-spawn` in the console and admin standalone output (the same file in Next 16.4.5 and
+16.5.1; only Next's CLI commands require it, never `server.js`). The app runtimes delete npm, and the admin and console build
+stages delete Next's copy from the standalone output before the runtime stage copies it. `tools/migrate` keeps npm (it passed the gate).
 
 ## Check it worked
 
