@@ -154,7 +154,7 @@ test('the migrate image\'s Atlas is 1.4.0 or later, the first line built with br
   assert.ok(major > 1 || (major === 1 && minor >= 4), `Atlas ${m.slice(1, 4).join('.')} is older than 1.4.0 (brotli 1.2.0, CVE-2026-111497)`);
   // the three places that must agree (db/README.md) agree on that version, and CI pins a checksum for it
   const version = m.slice(1, 4).join('.');
-  const escaped = version.replace(/\./g, '\\.');
+  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // every regex metacharacter, backslash included (CodeQL js/incomplete-sanitization)
   assert.match(fs.readFileSync(path.join(root, 'db/migrate.mjs'), 'utf8'), new RegExp(`ATLAS_IMAGE = 'arigaio/atlas:${escaped}(@sha256:[0-9a-f]{64})?'`));
   const ci = fs.readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8');
   assert.match(ci, new RegExp(`ATLAS_VERSION: v${escaped}\\s*$`, 'm'));
