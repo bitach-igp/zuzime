@@ -18,7 +18,7 @@ envs/{shared,staging,prod}/   deployable roots: main.tf variables.tf outputs.tf 
 modules/
   network/            VPC, 3 AZ × {public, private, database} subnets, NAT, S3/Secrets/KMS/ECR/Logs endpoints,
                       flow logs, optional Client VPN (Identity Center SAML)
-  rds/                Postgres 16, Multi-AZ, gp3, CMK, 35-day PITR, PI, forced TLS, managed master secret, read replica
+  rds/                Postgres 16, Multi-AZ by default (`multi_az`; staging false, T-1540), gp3, CMK, 35-day PITR, PI, forced TLS, managed master secret, read replica
   ecs-service/        Fargate service + task def + roles + CMK log group + SG + CPU autoscaling + ALB rule
   alb/                HTTPS-only ALB (TLS 1.3 policy), access logs, regional WAF, webhook listener with IP allow-list
   cloudfront-waf/     Private KMS S3 origin + OAC + CloudFront (TLS 1.2_2021, logging) + CLOUDFRONT WAF + security headers

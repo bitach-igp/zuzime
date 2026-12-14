@@ -123,7 +123,7 @@ run "prod_root_keeps_the_multi_az_default" {
   }
 
   assert {
-    condition     = var.multi_az == true && !strcontains(regex("module \"rds\" \\{[^}]*\\}", file("envs/prod/main.tf")), "multi_az")
+    condition     = var.multi_az == true && !strcontains(regex("module \"rds\" \\{(?s:.*?)\\n\\}", file("envs/prod/main.tf")), "multi_az")
     error_message = "envs/prod's module \"rds\" must not pass multi_az: prod stays Multi-AZ through the module default (T-1540)"
   }
 }
