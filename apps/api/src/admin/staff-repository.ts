@@ -1,6 +1,7 @@
 // The SQL over identity.staff_* (T-1508, ADR-020). The e-mail is sealed and blind-indexed, never read back except for one account by id;
 // session secrets and invite codes arrive here already hashed. A transaction hands the same class a client bound to it.
 import { uuidv7 } from '@zuz/domain';
+import type { PasskeyCredential } from '@zuz/ports';
 import type { PiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
 
@@ -18,6 +19,14 @@ export interface StaffSessionRow {
   expiresAt: Date;
   lastSeenAt: Date;
   revokedAt: Date | null;
+  status: string;
+}
+
+export type StaffCeremonyKind = 'staff_registration' | 'staff_authentication' | 'staff_step_up';
+export interface StaffPasskeyRow extends PasskeyCredential {
+  staffId: string;
+  revoked: boolean;
+  displayName: string;
   status: string;
 }
 
@@ -74,20 +83,21 @@ export class StaffRepository {
     return row && { id: row.id, staffId: row.staff_id, kind: row.kind, displayName: row.display_name };
   }
 
-  async saveCeremony(i: { key: string; staffId: string; options: unknown; now: Date; staleBefore: Date }): Promise<void> {
-    await this.db.query(`delete from identity.passkey_ceremony where kind = 'staff_registration' and issued_at < $1`, [i.staleBefore]);
+  /** `staffId` is '' for a discoverable sign-in, where nobody is known yet. */
+  async saveCeremony(i: { kind: StaffCeremonyKind; key: string; staffId: string; options: unknown; now: Date; staleBefore: Date }): Promise<void> {
+    await this.db.query(`delete from identity.passkey_ceremony where kind = $2 and issued_at < $1`, [i.staleBefore, i.kind]);
     await this.db.query(
-      `insert into identity.passkey_ceremony (ceremony_id, kind, session_id, party_id, options, issued_at) values ($1, 'staff_registration', $2, $3, $4::jsonb, $5)
+      `insert into identity.passkey_ceremony (ceremony_id, kind, session_id, party_id, options, issued_at) values ($1, $6, $2, $3, $4::jsonb, $5)
        on conflict (kind, session_id) do update set ceremony_id = excluded.ceremony_id, party_id = excluded.party_id, options = excluded.options, issued_at = excluded.issued_at, consumed_at = null`,
-      [uuidv7(i.now), i.key, i.staffId, JSON.stringify(i.options), i.now],
+      [uuidv7(i.now), i.key, i.staffId, JSON.stringify(i.options), i.now, i.kind],
     );
   }
 
   /** One statement: of two callers taking the same ceremony, exactly one gets the row. */
-  async takeCeremony(key: string, now: Date): Promise<{ options: unknown; staffId: string; issuedAt: Date } | undefined> {
+  async takeCeremony(kind: StaffCeremonyKind, key: string, now: Date): Promise<{ options: unknown; staffId: string; issuedAt: Date } | undefined> {
     const r = await this.db.query<{ options: unknown; party_id: string; issued_at: Date }>(
-      `update identity.passkey_ceremony set consumed_at = $2 where kind = 'staff_registration' and session_id = $1 and consumed_at is null returning options, party_id, issued_at`,
-      [key, now],
+      `update identity.passkey_ceremony set consumed_at = $2 where kind = $3 and session_id = $1 and consumed_at is null returning options, party_id, issued_at`,
+      [key, now, kind],
     );
     const row = r.rows[0];
     return row && { options: row.options, staffId: row.party_id, issuedAt: row.issued_at };
@@ -166,5 +176,49 @@ export class StaffRepository {
   async signOut(sessionId: string, now: Date): Promise<string | undefined> {
     const r = await this.db.query<{ staff_id: string }>(`update identity.staff_session set revoked_at = $2, revoked_reason = 'sign_out' where id = $1 and revoked_at is null returning staff_id`, [sessionId, now]);
     return r.rows[0]?.staff_id;
+  }
+
+  private passkeyRow(x: { credential_id: string; staff_id: string; public_key: Uint8Array; counter: string | number; created_at: Date; revoked_at: Date | null; display_name: string; status: string }): StaffPasskeyRow {
+    return { credentialId: x.credential_id, staffId: x.staff_id, publicKey: Buffer.from(x.public_key).toString('base64url'), counter: Number(x.counter), userId: x.staff_id, createdAt: x.created_at.toISOString(), revoked: x.revoked_at !== null, displayName: x.display_name, status: x.status };
+  }
+
+  async findPasskey(credentialId: string): Promise<StaffPasskeyRow | undefined> {
+    const r = await this.db.query<Parameters<StaffRepository['passkeyRow']>[0]>(
+      `select p.credential_id, p.staff_id, p.public_key, p.counter, p.created_at, p.revoked_at, a.display_name, a.status from identity.staff_passkey p join identity.staff_account a on a.id = p.staff_id where p.credential_id = $1`,
+      [credentialId],
+    );
+    return r.rows[0] && this.passkeyRow(r.rows[0]);
+  }
+
+  /** The live passkeys of an active account (none for any other state). */
+  async listLivePasskeys(staffId: string): Promise<StaffPasskeyRow[]> {
+    const r = await this.db.query<Parameters<StaffRepository['passkeyRow']>[0]>(
+      `select p.credential_id, p.staff_id, p.public_key, p.counter, p.created_at, p.revoked_at, a.display_name, a.status from identity.staff_passkey p join identity.staff_account a on a.id = p.staff_id
+       where p.staff_id = $1 and p.revoked_at is null and a.status = 'active' order by p.created_at, p.credential_id`,
+      [staffId],
+    );
+    return r.rows.map((x) => this.passkeyRow(x));
+  }
+
+  /** Takes the account row `for update` (the lock order's third step) and answers its status. */
+  async lockAccount(staffId: string): Promise<string | undefined> {
+    const r = await this.db.query<{ status: string }>(`select status from identity.staff_account where id = $1 for update`, [staffId]);
+    return r.rows[0]?.status;
+  }
+
+  /** One statement decides the race: only an assertion that raises the counter (or a synced 0 to 0) on a live passkey writes. */
+  async bumpPasskeyCounter(credentialId: string, counter: number, now: Date): Promise<boolean> {
+    const r = await this.db.query(`update identity.staff_passkey set counter = $2, last_used_at = $3 where credential_id = $1 and revoked_at is null and (counter < $2 or (counter = 0 and $2 = 0)) returning credential_id`, [credentialId, counter, now]);
+    return r.rowCount === 1;
+  }
+
+  /** Adds one failed assertion and answers the running count. */
+  async recordFailure(staffId: string): Promise<number> {
+    const r = await this.db.query<{ n: number }>(`update identity.staff_account set failed_assertions = failed_assertions + 1 where id = $1 returning failed_assertions as n`, [staffId]);
+    return Number(r.rows[0]!.n);
+  }
+
+  async resetFailures(staffId: string): Promise<void> {
+    await this.db.query(`update identity.staff_account set failed_assertions = 0 where id = $1 and failed_assertions <> 0`, [staffId]);
   }
 }
