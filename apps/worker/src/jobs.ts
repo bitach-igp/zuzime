@@ -37,6 +37,7 @@ import { DirectoryDrift, DRIFT_CYCLE_MS } from './institutions/directory-drift.t
 import { KybRefresh, KybRescreen } from './institutions/kyb-sweeps.ts';
 import { SSO_PURGE_CYCLE_MS, SsoMarkerPurgeJob } from './institutions/sso-marker-purge.ts';
 import { BalanceProof } from './ledger/balance-proof.ts';
+import { PROJECTION_BACKFILL_CYCLE_MS, ProjectionBackfillJob } from './ledger/projection-backfill.ts';
 import { PROJECTION_CARD_SWEEP_CYCLE_MS, ProjectionCardSweepJob, type ProjectionCardSweepRun } from './ledger/projection-card-sweep.ts';
 import { MonitoringJob } from './monitoring/job.ts';
 import { ReconJob } from './recon/recon.ts';
@@ -257,6 +258,18 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     },
     clock,
   });
+  // Projection backfill (T-1440): the `member-account` and `institution-banking` bindings are read when the run starts, and only with `ledger.projection` and `wallet.perDiem` on.
+  // A `market` job: each worker lists the accounts of its own market, under its own binding's provider.
+  const projectionBackfill = new ProjectionBackfillJob({
+    db,
+    flags: s.flags,
+    market,
+    port: () => (registry.bindingFor('member-account', market) ? registry.resolve<MemberAccountPort>('member-account', market) : undefined),
+    provider: () => registry.bindingFor('member-account', market)?.provider ?? '',
+    banking: () => (registry.bindingFor('institution-banking', market) ? registry.resolve<InstitutionBankingPort>('institution-banking', market) : undefined),
+    homeOf: (institutionId) => perDiemHome({ banking: s.usBanking, kyb: s.kybGate, provider: registry.bindingFor('member-account', market)?.provider ?? 'none' })(institutionId),
+    clock,
+  });
   // The only sink today is the outbound-events service (T-0803); it ignores messages that are not institution events and
   // sends the rest through the events port (the simulator in tests), so the drain is harmless where no endpoint exists.
   const outbox = new OutboxPublisher(db, s.outbound);
@@ -337,6 +350,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'per-diem-moves', scope: 'market', everyMs: PER_DIEM_MOVES_CYCLE_MS, run: () => perDiemMoves.run() },
     // Once per 6-hour bucket across the club (T-1465), not once per worker timer: the club lock only keeps two runs from going at once.
     cycle({ name: 'projection-card-sweep', scope: 'club', everyMs: PROJECTION_CARD_SWEEP_CYCLE_MS, run: () => projectionCardSweep.run(), recorded: cardSweepRecorded }, pgCycleLog(db), clock),
+    { name: 'projection-backfill', scope: 'market', everyMs: PROJECTION_BACKFILL_CYCLE_MS, run: () => projectionBackfill.run() },
     { name: 'esim-usage', scope: 'market', everyMs: ESIM_USAGE_CYCLE_MS, run: () => esim.poll(clock()) },
     daily({ name: 'balance-proof', scope: 'club', at: NIGHTLY['balance-proof'], run: (now) => proof.run(now) }, runs, clock),
     daily(
