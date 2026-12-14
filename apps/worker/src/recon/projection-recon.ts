@@ -40,10 +40,19 @@ export interface ProjectionReconAnswer {
   stale: number;
   catchingUp: number;
   unread: number;
+  /** Accounts whose work failed for a reason other than an outage; the run went on (as in T-1440). */
+  errors: number;
+  /** Sorted error codes or class names only: no id, ref or amount. */
+  errorClasses: string[];
 }
 
 export type ProjectionReconRun = ProjectionReconAnswer | { skipped: 'flag_off' };
 
+const classOf = (e: unknown): string => {
+  if (!(e instanceof Error)) return 'unknown';
+  const code = (e as Error & { code?: unknown }).code;
+  return typeof code === 'string' ? code : e.constructor.name;
+};
 const unavailable = (e: unknown): boolean => (e instanceof DomainError || e instanceof MemberAccountError) && e.code === 'PROVIDER_UNAVAILABLE';
 
 export class ProjectionRecon {
@@ -55,7 +64,7 @@ export class ProjectionRecon {
   async run(now: Date): Promise<ProjectionReconRun> {
     const { db, flags } = this.d;
     if (!(await flags.isOn(PROJECTION_FLAG)) || !(await flags.isOn(PER_DIEM_FLAG))) return { skipped: 'flag_off' };
-    const out: ProjectionReconAnswer = { checked: 0, ok: 0, breaks: 0, stale: 0, catchingUp: 0, unread: 0 };
+    const out: ProjectionReconAnswer = { checked: 0, ok: 0, breaks: 0, stale: 0, catchingUp: 0, unread: 0, errors: 0, errorClasses: [] };
     const port = this.d.port();
     if (!port) return out;
     const provider = this.d.provider();
@@ -72,24 +81,36 @@ export class ProjectionRecon {
         [PROJECTION_ACCOUNT_PREFIX.length + 1, PROJECTION_ACCOUNT_REF, provider, `${PROJECTION_ACCOUNT_PREFIX}%`, this.d.market, Object.keys(sources)],
       )
     ).rows;
+    const classes = new Set<string>();
     for (const a of accounts) {
-      const through = a.listed_through === null ? undefined : new Date(a.listed_through);
-      if (through === undefined || through.getTime() < now.getTime() - CATCH_UP_MS) {
-        out.catchingUp += 1;
-      } else if (through.getTime() < now.getTime() - STALE_MS) {
-        out.stale += 1;
-        await openCase(db, {
-          kind: PROJECTION_STALE_CASE,
-          dedupeKey: `projection-stale:${a.id}:${israelClock(now).day}`,
-          severity: 'medium',
-          payload: { accountId: a.id, listedThrough: through.toISOString() },
-          now,
-        });
-      } else {
-        await this.compare(sources[a.kind]!, a.id, a.kind, a.ref, now, out);
+      // One account's failure is counted and the rest go on: it must not silence every later account every night.
+      try {
+        await this.one(a, sources, now, out);
+      } catch (e) {
+        out.errors += 1;
+        classes.add(classOf(e));
       }
     }
+    out.errorClasses = [...classes].sort();
     return out;
+  }
+
+  private async one(a: { id: string; kind: ProjectionKind; ref: string; listed_through: Date | string | null }, sources: Partial<Record<ProjectionKind, ProjectionSource>>, now: Date, out: ProjectionReconAnswer): Promise<void> {
+    const through = a.listed_through === null ? undefined : new Date(a.listed_through);
+    if (through === undefined || through.getTime() < now.getTime() - CATCH_UP_MS) {
+      out.catchingUp += 1;
+    } else if (through.getTime() < now.getTime() - STALE_MS) {
+      out.stale += 1;
+      await openCase(this.d.db, {
+        kind: PROJECTION_STALE_CASE,
+        dedupeKey: `projection-stale:${a.id}:${israelClock(now).day}`,
+        severity: 'medium',
+        payload: { accountId: a.id, listedThrough: through.toISOString() },
+        now,
+      });
+    } else {
+      await this.compare(sources[a.kind]!, a.id, a.kind, a.ref, now, out);
+    }
   }
 
   private async compare(source: ProjectionSource, accountId: string, kind: ProjectionKind, ref: string, now: Date, out: ProjectionReconAnswer): Promise<void> {

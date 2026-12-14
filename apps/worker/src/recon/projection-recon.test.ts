@@ -7,7 +7,7 @@ import { linkRef } from '@zuz/api/ops/external-ref';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { PERDIEM_ACCOUNT_REF } from '@zuz/api/wallet/member-accounts';
 import { money, uuidv7 } from '@zuz/domain';
-import { fixedClock, InstitutionBankingSimulator, MemberAccountError, MemberAccountSimulator, type AdvanceableClock, type MemberAccountPort, type MemberAccountView } from '@zuz/ports';
+import { fixedClock, InstitutionBankingError, InstitutionBankingSimulator, MemberAccountError, MemberAccountSimulator, type AdvanceableClock, type MemberAccountPort, type MemberAccountView } from '@zuz/ports';
 import { ProjectionBackfillJob } from '../ledger/projection-backfill.ts';
 import { ProjectionRecon } from './projection-recon.ts';
 
@@ -19,10 +19,20 @@ const ON = new StaticFlags(undefined, { 'ledger.projection': true, 'wallet.perDi
 class Bank extends MemberAccountSimulator {
   figureCalls = 0;
   down = new Set<string>();
+  unknown = new Set<string>();
   override async account(ref: string): Promise<MemberAccountView> {
     this.figureCalls += 1;
+    if (this.unknown.has(ref)) throw new MemberAccountError('UNKNOWN_ACCOUNT', 'closed');
     if (this.down.has(ref)) throw new MemberAccountError('PROVIDER_UNAVAILABLE', 'down');
     return super.account(ref);
+  }
+}
+
+class Banking extends InstitutionBankingSimulator {
+  down = false;
+  override async account(entityRef: string) {
+    if (this.down) throw new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'down');
+    return super.account(entityRef);
   }
 }
 
@@ -37,7 +47,7 @@ async function world(o: { flags?: StaticFlags; market?: 'IL' | 'US' } = {}) {
   const provider = `recon-${++n}`;
   const clock = fixedClock('2026-12-14T12:00:00Z') as AdvanceableClock;
   const bank = new Bank(clock);
-  const banking = new InstitutionBankingSimulator(clock);
+  const banking = new Banking(clock);
   const now = () => clock.now();
   const resolved = { n: 0 };
   const deps = { db, flags: o.flags ?? ON, market: o.market ?? ('IL' as const), provider: () => provider, clock: now };
@@ -76,7 +86,7 @@ describe('projection reconciliation (T-1442)', () => {
     w.bank.credit(a.accountRef, usd(250n));
     await w.ingest();
     const id = await w.projection(a.enrolment);
-    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 1, breaks: 0, stale: 0, catchingUp: 0, unread: 0 });
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 1, breaks: 0, stale: 0, catchingUp: 0, unread: 0, errors: 0, errorClasses: [] });
     expect(await w.cases('projection_break', id)).toEqual([]);
     const snap = await db.query<{ balance_minor: string; available_minor: string }>('select balance_minor, available_minor from ledger.projection_balance where account_id = $1 order by read_at desc, id desc limit 1', [id]);
     expect(BigInt(snap.rows[0]!.balance_minor)).toBe(1_250n);
@@ -94,6 +104,8 @@ describe('projection reconciliation (T-1442)', () => {
     const first = await w.cases('projection_break', id);
     expect(first).toHaveLength(1);
     expect(first[0]).toMatchObject({ severity: 'high', dedupe_key: `projection-break:${id}:300`, payload: { accountId: id, kind: 'per_diem', bankMinor: '1300', projectedMinor: '1000', deltaMinor: '300' } });
+    await w.recon.run(w.clock.now()); // the same day, the same delta
+    expect(await w.cases('projection_break', id)).toHaveLength(1);
     w.clock.advance(DAY);
     await w.recon.run(w.clock.now());
     expect(await w.cases('projection_break', id)).toHaveLength(1);
@@ -126,7 +138,7 @@ describe('projection reconciliation (T-1442)', () => {
     w.homes.set(w.institution, `h:${entityRef}`);
     await w.ingest();
     const home = (await db.query<{ id: string }>(`select id from ledger.projection_account where kind = 'home' and subject_id = $1`, [w.institution])).rows[0]!.id;
-    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 2, ok: 2, breaks: 0, stale: 0, catchingUp: 0, unread: 0 });
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 2, ok: 2, breaks: 0, stale: 0, catchingUp: 0, unread: 0, errors: 0, errorClasses: [] });
     expect(await w.cases('projection_break', home)).toEqual([]);
     expect(await w.projection(a.enrolment)).toBeDefined();
   });
@@ -138,7 +150,31 @@ describe('projection reconciliation (T-1442)', () => {
     w.bank.credit(good.accountRef, usd(5n));
     await w.ingest();
     w.bank.down.add(bad.accountRef);
-    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 1, breaks: 0, stale: 0, catchingUp: 0, unread: 1 });
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 1, breaks: 0, stale: 0, catchingUp: 0, unread: 1, errors: 0, errorClasses: [] });
+    expect(await w.cases('projection_break', await w.projection(bad.enrolment))).toEqual([]);
+  });
+
+  it('R4b a home account the bank cannot answer for is unread too (the DomainError path)', async () => {
+    const w = await world();
+    await w.account();
+    const { entityRef } = await w.banking.createEntity({ holder: 'institution', institutionId: w.institution, legalName: 'ent_ok American Friends', ein: '12-3456789', idempotencyKey: `ent-${uuidv7()}` });
+    w.banking.decide(entityRef);
+    w.banking.post(entityRef, 'credit', usd(9_000n), 'funding');
+    w.homes.set(w.institution, `h:${entityRef}`);
+    await w.ingest();
+    w.banking.down = true;
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 1, breaks: 0, stale: 0, catchingUp: 0, unread: 1, errors: 0, errorClasses: [] });
+  });
+
+  it('E1 an error that is not an outage on one account is counted by class and the others are still checked', async () => {
+    const w = await world();
+    const bad = await w.account(); // opened first, so it is read first
+    const good = await w.account();
+    w.bank.credit(good.accountRef, usd(5n));
+    await w.ingest();
+    w.bank.credit(good.accountRef, usd(2n));
+    w.bank.unknown.add(bad.accountRef);
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 1, ok: 0, breaks: 1, stale: 0, catchingUp: 0, unread: 0, errors: 1, errorClasses: ['UNKNOWN_ACCOUNT'] });
     expect(await w.cases('projection_break', await w.projection(bad.enrolment))).toEqual([]);
   });
 
@@ -227,7 +263,7 @@ describe('projection reconciliation (T-1442)', () => {
     await db.query(`update ledger.projection_account set market = 'US' where kind = 'per_diem' and subject_id = $1`, [a.enrolment]);
     w.bank.credit(a.accountRef, usd(9n));
     const before = w.bank.figureCalls;
-    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 0, ok: 0, breaks: 0, stale: 0, catchingUp: 0, unread: 0 });
+    await expect(w.recon.run(w.clock.now())).resolves.toEqual({ checked: 0, ok: 0, breaks: 0, stale: 0, catchingUp: 0, unread: 0, errors: 0, errorClasses: [] });
     expect(w.bank.figureCalls).toBe(before);
   });
 });
