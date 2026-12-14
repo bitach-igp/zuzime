@@ -6,7 +6,8 @@
 # database on the shared staging RDS instance and the hostname preview-<pr>.<staging domain>.
 # Everything about staging is read from the SSM parameters infra/terraform/envs/staging exports.
 # T-0086: the images come from the preview repositories (zuz-preview/<app>), the only ones preview.yml may push to; the release
-# repositories (zuz/<app>) are pushed by release.yml alone.
+# repositories (zuz/<app>) are pushed by release.yml alone. T-1534: the standing instance runs the images of zuz-preview-standing/<app>,
+# which only preview-app.yml's role (zuz-github-preview-app) can push to, so a pull-request job cannot plant the standing-<sha> image it runs.
 
 locals {
   # T-1481: "app" for the standing instance, the PR number otherwise; it replaces every use of var.pr_number (which is null when standing).
@@ -14,10 +15,12 @@ locals {
   name     = "zuz-preview-${local.instance}"
   # Plain String parameters (no secrets): insecure_value keeps them out of the sensitive taint
   # that would otherwise block their use in for_each keys and counts.
-  cfg      = { for k, p in data.aws_ssm_parameter.staging : k => p.insecure_value }
-  hostname = var.standing ? "preview.${local.cfg.domain}" : "preview-${local.instance}.${local.cfg.domain}"
-  url      = "https://${local.hostname}"
-  db_name  = "preview_${local.instance}"
+  cfg = { for k, p in data.aws_ssm_parameter.staging : k => p.insecure_value }
+  # T-1534: one repository prefix for both containers.
+  image_repository = var.standing ? "zuz-preview-standing" : "zuz-preview"
+  hostname         = var.standing ? "preview.${local.cfg.domain}" : "preview-${local.instance}.${local.cfg.domain}"
+  url              = "https://${local.hostname}"
+  db_name          = "preview_${local.instance}"
   # Listener-rule priority: 999 is below every per-PR one (1001 and up).
   listener_priority = var.standing ? 999 : 1000 + var.pr_number
   deploy_arn        = "arn:aws:iam::${var.staging_account_id}:role/${var.assume_role_name}"
@@ -213,7 +216,7 @@ module "api" {
   cluster_name               = local.cfg.cluster_name
   vpc_id                     = local.cfg.vpc_id
   subnet_ids                 = split(",", local.cfg.private_subnet_ids)
-  image                      = "${local.cfg.ecr_registry}/zuz-preview/api:${var.image_tag}"
+  image                      = "${local.cfg.ecr_registry}/${local.image_repository}/api:${var.image_tag}"
   cpu                        = 512
   memory                     = 1024
   desired_count              = 1
@@ -247,7 +250,7 @@ module "worker" {
   cluster_name               = local.cfg.cluster_name
   vpc_id                     = local.cfg.vpc_id
   subnet_ids                 = split(",", local.cfg.private_subnet_ids)
-  image                      = "${local.cfg.ecr_registry}/zuz-preview/worker:${var.image_tag}"
+  image                      = "${local.cfg.ecr_registry}/${local.image_repository}/worker:${var.image_tag}"
   cpu                        = 256
   memory                     = 512
   desired_count              = 1

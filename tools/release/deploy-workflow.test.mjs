@@ -941,10 +941,11 @@ test('T-0086: the preview repositories are IMMUTABLE, so preview.yml skips the p
   }
 });
 
-test('T-0086: the preview stack runs the api and worker images from zuz-preview/', () => {
+test('T-0086: the preview stack runs the api and worker images from zuz-preview/ (T-1534: zuz-preview-standing/ for the standing instance)', () => {
   const main = fs.readFileSync(path.join(root, 'infra/preview/main.tf'), 'utf8');
   const images = [...main.matchAll(/^\s+image\s+= "(.*)"$/gm)].map((m) => m[1]);
-  assert.deepEqual(images, ['${local.cfg.ecr_registry}/zuz-preview/api:${var.image_tag}', '${local.cfg.ecr_registry}/zuz-preview/worker:${var.image_tag}']);
+  assert.deepEqual(images, ['${local.cfg.ecr_registry}/${local.image_repository}/api:${var.image_tag}', '${local.cfg.ecr_registry}/${local.image_repository}/worker:${var.image_tag}']);
+  assert.match(main, /^\s+image_repository\s+= var\.standing \? "zuz-preview-standing" : "zuz-preview"$/m);
   assert.doesNotMatch(main, /\/zuz\/(api|worker)\b/);
 });
 

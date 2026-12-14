@@ -51,7 +51,9 @@
 #                          var.preview_app_subjects (T-1482). The standing preview API (infra/preview with standing = true) deploys as this
 #                          role, not as zuz-github-ci: every pull-request preview job holds that one and, inside staging's zuz-deploy,
 #                          can reach any state object it lists, so the standing preview's state, preview/app.tfstate, is its own and
-#                          zuz-github-ci's keys narrow to preview/pr-*. It pushes to the preview repositories (zuz-preview/*) only, reads
+#                          zuz-github-ci's keys narrow to preview/pr-*. It pushes to the standing repositories (zuz-preview-standing/*,
+#                          var.standing_repository_arns, T-1534) only and none of zuz-preview/*, so no pull-request job can plant the
+#                          standing-<sha> image it would run (ECR has no image-tag condition); reads
 #                          and writes exactly preview/app.tfstate (and its lock items), assumes staging's zuz-deploy, uses the state key and
 #                          changes exactly one Route 53 name, preview.<staging domain>. No release repository, no record, no prod.
 #
@@ -1078,12 +1080,13 @@ resource "aws_iam_role" "preview_app" {
 }
 
 data "aws_iam_policy_document" "preview_app" {
-  # The standing preview's images go to the preview repositories like a pull request's, tagged standing-<sha>; the image check is
-  # describe-images before the push (the repositories are IMMUTABLE, so a rerun of the same commit skips instead).
+  # The standing preview's images go to the standing repositories (zuz-preview-standing/<app>, T-1534), tagged standing-<sha>; the image
+  # check is describe-images before the push (the repositories are IMMUTABLE, so a rerun of the same commit skips instead). Nothing of
+  # zuz-preview/* here: that is zuz-github-ci's, and what a pull request can push there the standing deploy never runs.
   statement {
-    sid       = "EcrPreviewPush"
+    sid       = "EcrStandingPush"
     actions   = concat(local.ecr_push_actions, local.ecr_read_actions)
-    resources = var.preview_repository_arns
+    resources = var.standing_repository_arns
   }
 
   # GetAuthorizationToken is account-scoped and only accepts "*" as a resource.

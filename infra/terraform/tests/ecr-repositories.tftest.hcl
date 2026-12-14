@@ -46,6 +46,8 @@ variables {
   preview_pull_principal_patterns     = ["arn:aws:iam::222222222222:role/zuz-preview-*-execution"]
   release_pusher_role_arns            = ["arn:aws:iam::111111111111:role/zuz-github-release"]
   preview_pusher_role_arns            = ["arn:aws:iam::111111111111:role/zuz-github-ci"]
+  standing_apps                       = ["api", "worker"]
+  standing_pusher_role_arns           = ["arn:aws:iam::111111111111:role/zuz-github-preview-app"]
   denied_admin_principal_pattern      = "arn:aws:iam::111111111111:role/zuz-*"
 }
 
@@ -176,6 +178,7 @@ run "regex_escapes_the_literal_parts" {
     denied_admin_principal_pattern = "arn:aws:iam::111111111111:role/zuz.ci+*"
     release_pusher_role_arns       = ["arn:aws:iam::111111111111:role/zuz.ci+release"]
     preview_pusher_role_arns       = ["arn:aws:iam::111111111111:role/zuz.ci+preview"]
+    standing_pusher_role_arns      = ["arn:aws:iam::111111111111:role/zuz.ci+standing"]
   }
 
   assert {
@@ -499,7 +502,9 @@ run "describe_pattern_with_a_wildcard_refused" {
   expect_failures = [var.release_describe_principal_patterns]
 }
 
-run "lifecycle_on_previews_only" {
+# T-1534 SP3: the standing images have their own lifecycle (keep the newest 5 standing-, untagged after 1 day); the preview set has no
+# standing- keep rule and expires every tagged image 14 days after push, so a planted standing- tag there ages out.
+run "lifecycle_on_previews_and_standing_only" {
   command = plan
 
   module {
@@ -508,10 +513,33 @@ run "lifecycle_on_previews_only" {
 
   assert {
     condition     = toset([for l in aws_ecr_lifecycle_policy.preview : l.repository]) == toset(["zuz-preview/api", "zuz-preview/worker", "zuz-preview/admin"])
-    error_message = "exactly the preview repositories have a lifecycle policy; no release repository has one"
+    error_message = "the preview repositories have a lifecycle policy"
   }
 
-  # T-1482: the two rules that were here are unchanged (pr- images 14 days, untagged 1 day); a third keeps the standing images.
+  assert {
+    condition     = toset([for l in aws_ecr_lifecycle_policy.standing : l.repository]) == toset(["zuz-preview-standing/api", "zuz-preview-standing/worker"])
+    error_message = "the standing repositories have a lifecycle policy"
+  }
+
+  assert {
+    condition = alltrue([for l in aws_ecr_lifecycle_policy.standing : (
+      length(jsondecode(l.policy).rules) == 2 &&
+      jsondecode(l.policy).rules[0] == {
+        rulePriority = 1
+        description  = "Keep the newest 5 standing preview images"
+        selection    = { tagStatus = "tagged", tagPrefixList = ["standing-"], countType = "imageCountMoreThan", countNumber = 5 }
+        action       = { type = "expire" }
+      } &&
+      jsondecode(l.policy).rules[1] == {
+        rulePriority = 2
+        description  = "Expire untagged standing preview images after 1 day"
+        selection    = { tagStatus = "untagged", countType = "sinceImagePushed", countUnit = "days", countNumber = 1 }
+        action       = { type = "expire" }
+      }
+    )])
+    error_message = "standing repositories keep the newest 5 standing- images by count and expire untagged images after 1 day"
+  }
+
   assert {
     condition = alltrue([for l in aws_ecr_lifecycle_policy.preview : (
       length(jsondecode(l.policy).rules) == 3 &&
@@ -526,53 +554,41 @@ run "lifecycle_on_previews_only" {
         description  = "Expire untagged preview images after 1 day"
         selection    = { tagStatus = "untagged", countType = "sinceImagePushed", countUnit = "days", countNumber = 1 }
         action       = { type = "expire" }
-      }
-    )])
-    error_message = "previews expire pr- images 14 days after push and untagged images after 1 day, as before"
-  }
-
-  assert {
-    condition = alltrue([for l in aws_ecr_lifecycle_policy.preview : (
+      } &&
       jsondecode(l.policy).rules[2] == {
         rulePriority = 3
-        description  = "Keep the newest 5 standing preview images"
-        selection    = { tagStatus = "tagged", tagPrefixList = ["standing-"], countType = "imageCountMoreThan", countNumber = 5 }
+        description  = "Expire every other preview image 14 days after push"
+        selection    = { tagStatus = "any", countType = "sinceImagePushed", countUnit = "days", countNumber = 14 }
         action       = { type = "expire" }
       }
     )])
-    error_message = "a third rule keeps the newest 5 standing- images by count (imageCountMoreThan 5)"
+    error_message = "previews expire pr- images 14 days and untagged images 1 day after push, and every other image 14 days after push"
   }
 
-  # Nothing expires standing- images by age: every sinceImagePushed rule is for untagged images or a prefix no standing- tag starts with.
+  # No standing- keep rule on the preview set, and every rule that can match a tagged image expires by age, never by count.
   assert {
     condition = alltrue([for l in aws_ecr_lifecycle_policy.preview : alltrue([
-      for r in jsondecode(l.policy).rules : r.selection.countType != "sinceImagePushed" || r.selection.tagStatus == "untagged" || !anytrue([for p in try(r.selection.tagPrefixList, []) : startswith("standing-0123456789ab", p)])
+      for r in jsondecode(l.policy).rules : r.selection.countType == "sinceImagePushed" && !contains(try(r.selection.tagPrefixList, []), "standing-")
     ])])
-    error_message = "no rule expires standing- images by age"
+    error_message = "the preview set has no standing- keep rule and nothing there is kept by count"
   }
 
   assert {
     condition = alltrue([for l in aws_ecr_lifecycle_policy.preview : (
       length(distinct([for r in jsondecode(l.policy).rules : r.rulePriority])) == 3 &&
-      alltrue([for r in jsondecode(l.policy).rules : r.rulePriority >= 1 && r.rulePriority <= 3])
+      max([for r in jsondecode(l.policy).rules : r.rulePriority]...) == [for r in jsondecode(l.policy).rules : r.rulePriority if r.selection.tagStatus == "any"][0]
     )])
-    error_message = "the three rules have distinct priorities"
+    error_message = "three distinct priorities, and the tagStatus any rule is the last (ECR requires it)"
   }
 }
 
-# T-1482: the standing preview's own role pushes too; the push Deny excepts exactly it and the PR role, and no release role.
-run "preview_push_deny_excepts_the_pr_role_and_the_standing_role_only" {
+# T-1534 SP2: envs/shared passes the CI role alone as the preview pusher, so the preview set's push Deny no longer excepts the
+# preview-app role (T-1482 had excepted both), and the standing set's Deny excepts the preview-app role alone, never the CI role.
+run "preview_push_deny_excepts_the_ci_role_and_standing_deny_the_preview_app_role" {
   command = plan
 
   module {
     source = "./modules/ecr-repositories"
-  }
-
-  variables {
-    preview_pusher_role_arns = [
-      "arn:aws:iam::111111111111:role/zuz-github-ci",
-      "arn:aws:iam::111111111111:role/zuz-github-preview-app",
-    ]
   }
 
   assert {
@@ -580,19 +596,20 @@ run "preview_push_deny_excepts_the_pr_role_and_the_standing_role_only" {
       for s in data.aws_iam_policy_document.repository["preview"].statement : (
         s.effect == "Deny" && length(s.condition) == 1 &&
         one(s.condition).test == "ArnNotEquals" && one(s.condition).variable == "aws:PrincipalArn" &&
-        toset(one(s.condition).values) == toset(["arn:aws:iam::111111111111:role/zuz-github-ci", "arn:aws:iam::111111111111:role/zuz-github-preview-app"])
+        toset(one(s.condition).values) == toset(["arn:aws:iam::111111111111:role/zuz-github-ci"])
       ) if s.sid == "PushOnlyByNamedRoles"
     ])
-    error_message = "the preview push Deny excepts exactly zuz-github-ci and zuz-github-preview-app"
+    error_message = "the preview push Deny excepts zuz-github-ci alone, not zuz-github-preview-app"
   }
 
   assert {
     condition = alltrue([
-      for s in data.aws_iam_policy_document.repository["preview"].statement : (
+      for s in data.aws_iam_policy_document.repository["standing"].statement : (
+        !contains(one(s.condition).values, "arn:aws:iam::111111111111:role/zuz-github-ci") &&
         !contains(one(s.condition).values, "arn:aws:iam::111111111111:role/zuz-github-release")
       ) if s.sid == "PushOnlyByNamedRoles"
     ])
-    error_message = "no release role is excepted from the preview push Deny"
+    error_message = "neither the CI role nor the release role is excepted from the standing push Deny"
   }
 
   assert {
@@ -601,8 +618,117 @@ run "preview_push_deny_excepts_the_pr_role_and_the_standing_role_only" {
         toset(one(s.condition).values) == toset(["arn:aws:iam::111111111111:role/zuz-github-release"])
       ) if s.sid == "PushOnlyByNamedRoles"
     ])
-    error_message = "the release push Deny still excepts the release role alone: neither preview pusher may push a release image"
+    error_message = "the release push Deny still excepts the release role alone"
   }
+}
+
+# T-1534 SP1: the standing set.
+run "standing_repositories_named_immutable_encrypted" {
+  command = plan
+
+  module {
+    source = "./modules/ecr-repositories"
+  }
+
+  assert {
+    condition     = toset([for r in aws_ecr_repository.standing : r.name]) == toset(["zuz-preview-standing/api", "zuz-preview-standing/worker"])
+    error_message = "standing repositories are exactly zuz-preview-standing/<app> for the standing apps"
+  }
+
+  assert {
+    condition = alltrue([for r in values(aws_ecr_repository.standing) : (
+      r.image_tag_mutability == "IMMUTABLE" &&
+      r.force_delete == false &&
+      one(r.encryption_configuration).encryption_type == "KMS" &&
+      one(r.encryption_configuration).kms_key == var.kms_key_arn &&
+      one(r.image_scanning_configuration).scan_on_push == true
+    )])
+    error_message = "standing repositories are IMMUTABLE, force_delete = false, KMS-encrypted with kms_key_arn and scanned on push"
+  }
+
+  assert {
+    condition = length([for s in data.aws_iam_policy_document.repository["standing"].statement : s if s.sid == "PushOnlyByNamedRoles"]) == 1 && alltrue([
+      for s in data.aws_iam_policy_document.repository["standing"].statement : (
+        s.effect == "Deny" &&
+        toset(s.actions) == toset(["ecr:PutImage", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:BatchDeleteImage", "ecr:PutImageTagMutability", "ecr:BatchImportUpstreamImage", "ecr:ReplicateImage"]) &&
+        one(s.principals).type == "*" && toset(one(s.principals).identifiers) == toset(["*"]) &&
+        length(s.condition) == 1 &&
+        one(s.condition).test == "ArnNotEquals" && one(s.condition).variable == "aws:PrincipalArn" &&
+        toset(one(s.condition).values) == toset(var.standing_pusher_role_arns)
+      ) if s.sid == "PushOnlyByNamedRoles"
+    ])
+    error_message = "the standing push Deny is for principal *, unless aws:PrincipalArn is exactly standing_pusher_role_arns"
+  }
+
+  assert {
+    condition     = length([for s in data.aws_iam_policy_document.repository["standing"].statement : s if s.sid == "NoPolicyChangeByZuzRoles" && s.effect == "Deny" && one(s.condition).test == "ArnLike" && toset(one(s.condition).values) == toset([var.denied_admin_principal_pattern])]) == 1
+    error_message = "the standing set has the admin Deny on the zuz-* pattern"
+  }
+
+  assert {
+    condition = alltrue([for s in data.aws_iam_policy_document.repository["standing"].statement : (
+      s.effect == "Allow" &&
+      toset(s.actions) == toset(["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"]) &&
+      toset(one(s.principals).identifiers) == toset(["arn:aws:iam::222222222222:root"]) &&
+      toset(one(s.condition).values) == toset(["arn:aws:iam::222222222222:role/zuz-preview-*-execution"])
+    ) if s.sid == "Pull"]) && length([for s in data.aws_iam_policy_document.repository["standing"].statement : s if s.sid == "Pull"]) == 1
+    error_message = "standing images are pulled by the preview execution roles in staging only"
+  }
+
+  assert {
+    condition = alltrue(concat(
+      [for r in aws_ecr_repository_policy.standing : r.policy == data.aws_iam_policy_document.repository["standing"].json],
+      [toset(keys(aws_ecr_repository_policy.standing)) == toset(var.standing_apps)],
+    ))
+    error_message = "every standing repository carries the standing set's policy"
+  }
+
+  assert {
+    condition     = toset(keys(output.standing_repository_arns)) == toset(var.standing_apps)
+    error_message = "standing_repository_arns is keyed by app"
+  }
+}
+
+run "standing_pusher_also_preview_pusher_refused" {
+  command = plan
+
+  module {
+    source = "./modules/ecr-repositories"
+  }
+
+  variables {
+    standing_pusher_role_arns = ["arn:aws:iam::111111111111:role/zuz-github-ci"]
+  }
+
+  expect_failures = [var.standing_pusher_role_arns]
+}
+
+run "empty_standing_pushers_refused" {
+  command = plan
+
+  module {
+    source = "./modules/ecr-repositories"
+  }
+
+  variables {
+    standing_pusher_role_arns = []
+  }
+
+  expect_failures = [var.standing_pusher_role_arns]
+}
+
+run "standing_pusher_outside_the_pattern_refused" {
+  command = plan
+
+  module {
+    source = "./modules/ecr-repositories"
+  }
+
+  variables {
+    standing_pusher_role_arns = ["arn:aws:iam::111111111111:role/other"]
+  }
+
+  expect_failures = [aws_ecr_repository.standing]
 }
 
 run "release_pusher_also_preview_pusher_refused" {
@@ -922,6 +1048,8 @@ run "replica_excepts_the_replication_role_for_replicate_image_alone" {
 
   variables {
     preview_apps                    = []
+    standing_apps                   = []
+    standing_pusher_role_arns       = []
     preview_pusher_role_arns        = []
     preview_pull_account_ids        = []
     preview_pull_principal_patterns = []

@@ -1,17 +1,17 @@
-# ECR repositories (T-0075): release repositories <release_prefix>/<app> and pull-request preview repositories
-# <preview_prefix>/<app>, each pushable only by the roles it names. Not yet called by any root (T-0086 wires it into envs/shared).
+# ECR repositories (T-0075): release repositories <release_prefix>/<app>, pull-request preview repositories <preview_prefix>/<app>
+# and (T-1534) the standing preview's repositories <standing_prefix>/<app>, each pushable only by the roles it names. Not yet called by any root (T-0086 wires it into envs/shared).
 #
 # A repository policy, not only the roles' identity policies, decides who can push: an explicit Deny also stops a later, broader
 # identity grant. Every repository's policy has
 #   PushOnlyByNamedRoles  Deny, principal *, of push, image delete and tag-mutability change, unless aws:PrincipalArn is one of the
-#                         set's pusher roles (release: var.release_pusher_role_arns; preview: var.preview_pusher_role_arns). The roles
+#                         set's pusher roles (release: var.release_pusher_role_arns; preview: var.preview_pusher_role_arns; standing: var.standing_pusher_role_arns). The roles
 #                         are named in a condition, not a Principal element, so a role need not exist when the policy is created.
 #   NoPolicyChangeByZuzRoles  Deny, principal *, of policy, lifecycle and mutability changes and of repository deletion, to every
 #                         principal whose ARN is ArnLike var.denied_admin_principal_pattern (in club-shared role/zuz-*: every CI role,
 #                         the release role included, and any zuz-* role added later), so no such role can weaken or remove the push
 #                         Deny or the retention.
 #   Pull                  Allow of image pull to the roots of the set's pull accounts (release: staging and prod; preview: staging
-#                         only, so prod can never pull a preview image), narrowed by ArnLike aws:PrincipalArn to the set's pull
+#                         only, so prod can never pull a preview image; standing: the same accounts and patterns as preview), narrowed by ArnLike aws:PrincipalArn to the set's pull
 #                         principal patterns (the ECS task execution roles and the prod pipeline's verify role, named by T-0086), so
 #                         no other role in those accounts can pull even if its identity policy allows ecr:BatchGetImage.
 #   Describe              Release repositories only (T-1282): Allow of ecr:DescribeImages alone to the roots of the accounts that
@@ -35,11 +35,18 @@
 # role, which is no pusher, so var.replication_principal_arns is excepted from the push Deny for ecr:ReplicateImage alone (a separate
 # statement, ReplicateOnlyByNamedRoles; every other push action stays denied to it). The source instance passes none and keeps one push Deny.
 #
+# Standing set (T-1534): the standing preview (preview-app.yml, T-1482) runs the image tagged standing-<sha>, and skips its push when
+# that tag already exists (a rerun of the commit). ECR's IAM has no image-tag condition (its keys are resource and request tags, not the
+# tag of the image pushed), so neither an identity nor a repository policy can deny "push standing-*" to the pull-request role. The
+# standing images therefore have repositories of their own, whose push Deny excepts var.standing_pusher_role_arns (zuz-github-preview-app)
+# alone, and zuz-github-ci, which every pull-request job holds, is no pusher there: nobody else can pre-plant a standing-<sha> tag.
+#
 # Tags: preview.yml tags previews pr-<n>-<head sha>, unique per commit, so previews stay IMMUTABLE like releases; a rerun of the same
 # commit must skip a push whose tag already exists rather than re-push it (T-0086).
 #
-# Retention: preview repositories expire pr- tagged images 14 days after push and untagged images after 1 day, and keep the newest 5
-# standing- images (preview-app.yml's standing preview, T-1482; pushed by zuz-github-preview-app, a second preview pusher). Release repositories
+# Retention: preview repositories expire pr- tagged images 14 days after push, every other tagged image 14 days after push (so a
+# standing- tag planted there ages out) and untagged images after 1 day. Standing repositories keep the newest 5 standing- images by count
+# and expire untagged images after 1 day. Release repositories
 # have NO lifecycle policy: every released image is kept, because its digest record (T-0087) is never deleted and a rollback to it
 # must still find the image (T-0088); an untagged-expiry rule would also delete the SBOM referrers release.yml attaches.
 
@@ -55,8 +62,9 @@ data "aws_iam_session_context" "current" {
 locals {
   partition = data.aws_partition.current.partition
 
-  release_repository_names = { for app in var.release_apps : app => "${var.release_prefix}/${app}" }
-  preview_repository_names = { for app in var.preview_apps : app => "${var.preview_prefix}/${app}" }
+  release_repository_names  = { for app in var.release_apps : app => "${var.release_prefix}/${app}" }
+  preview_repository_names  = { for app in var.preview_apps : app => "${var.preview_prefix}/${app}" }
+  standing_repository_names = { for app in var.standing_apps : app => "${var.standing_prefix}/${app}" }
 
   push_actions = [
     "ecr:PutImage",
@@ -94,8 +102,9 @@ locals {
   ]))
 
   # A pusher outside the pattern could change its own repository's policy, so every pusher must match it.
-  release_pushers_outside_pattern = [for arn in var.release_pusher_role_arns : arn if !can(regex(local.denied_admin_regex, arn))]
-  preview_pushers_outside_pattern = [for arn in var.preview_pusher_role_arns : arn if !can(regex(local.denied_admin_regex, arn))]
+  release_pushers_outside_pattern  = [for arn in var.release_pusher_role_arns : arn if !can(regex(local.denied_admin_regex, arn))]
+  preview_pushers_outside_pattern  = [for arn in var.preview_pusher_role_arns : arn if !can(regex(local.denied_admin_regex, arn))]
+  standing_pushers_outside_pattern = [for arn in var.standing_pusher_role_arns : arn if !can(regex(local.denied_admin_regex, arn))]
 
   # The identity planning this module, as the ARN aws:PrincipalArn would carry: the issuing role ARN, path included.
   caller_principal_arn          = data.aws_iam_session_context.current.issuer_arn
@@ -120,6 +129,15 @@ locals {
       describe_principal = []
       describe_patterns  = []
     }
+    # T-1534: pulled by the same preview execution roles in staging (the standing services are zuz-preview-app-*), pushed by its own roles.
+    standing = {
+      pushers            = var.standing_pusher_role_arns
+      replicators        = []
+      pull_principal     = [for id in var.preview_pull_account_ids : "arn:${local.partition}:iam::${id}:root"]
+      pull_patterns      = var.preview_pull_principal_patterns
+      describe_principal = []
+      describe_patterns  = []
+    }
   }
 
   preview_lifecycle_policy = jsonencode({
@@ -136,13 +154,32 @@ locals {
         selection    = { tagStatus = "untagged", countType = "sinceImagePushed", countUnit = "days", countNumber = 1 }
         action       = { type = "expire" }
       },
-      # T-1482: the standing preview API runs a standing-<sha> image that no pull request replaces, so it must stay pullable through a
-      # quiet fortnight (a task restart pulls it again). Neither rule above matches this prefix; this one keeps the newest 5 by count and
-      # nothing expires a standing- image by age.
+      # T-1534: every other tagged image (the standing- images are in their own repositories now, so a standing- tag here is not the standing
+      # preview's) goes 14 days after push too. A tagStatus "any" rule must have the highest rulePriority number; the untagged rule above
+      # takes untagged images first.
       {
         rulePriority = 3
+        description  = "Expire every other preview image 14 days after push"
+        selection    = { tagStatus = "any", countType = "sinceImagePushed", countUnit = "days", countNumber = 14 }
+        action       = { type = "expire" }
+      },
+    ]
+  })
+
+  # T-1534: the newest 5 standing- images stay by count (the running image must stay pullable through a quiet fortnight: a task restart
+  # pulls it again), and nothing in these repositories expires a tagged image by age.
+  standing_lifecycle_policy = jsonencode({
+    rules = [
+      {
+        rulePriority = 1
         description  = "Keep the newest 5 standing preview images"
         selection    = { tagStatus = "tagged", tagPrefixList = ["standing-"], countType = "imageCountMoreThan", countNumber = 5 }
+        action       = { type = "expire" }
+      },
+      {
+        rulePriority = 2
+        description  = "Expire untagged standing preview images after 1 day"
+        selection    = { tagStatus = "untagged", countType = "sinceImagePushed", countUnit = "days", countNumber = 1 }
         action       = { type = "expire" }
       },
     ]
@@ -198,6 +235,31 @@ resource "aws_ecr_repository" "preview" {
     precondition {
       condition     = length(local.preview_pushers_outside_pattern) == 0
       error_message = "Every preview pusher must match denied_admin_principal_pattern, or it could change its own repository's policy: ${join(", ", local.preview_pushers_outside_pattern)}"
+    }
+  }
+}
+
+resource "aws_ecr_repository" "standing" {
+  for_each = local.standing_repository_names
+
+  name                 = each.value
+  image_tag_mutability = "IMMUTABLE"
+  force_delete         = false
+  tags                 = var.tags
+
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+
+  encryption_configuration {
+    encryption_type = "KMS"
+    kms_key         = var.kms_key_arn
+  }
+
+  lifecycle {
+    precondition {
+      condition     = length(local.standing_pushers_outside_pattern) == 0
+      error_message = "Every standing pusher must match denied_admin_principal_pattern, or it could change its own repository's policy: ${join(", ", local.standing_pushers_outside_pattern)}"
     }
   }
 }
@@ -315,10 +377,24 @@ resource "aws_ecr_repository_policy" "preview" {
   policy     = data.aws_iam_policy_document.repository["preview"].json
 }
 
-# Previews only: release repositories deliberately have no lifecycle policy (see the header).
+# Previews (and, below, the standing set): release repositories deliberately have no lifecycle policy (see the header).
 resource "aws_ecr_lifecycle_policy" "preview" {
   for_each = aws_ecr_repository.preview
 
   repository = each.value.name
   policy     = local.preview_lifecycle_policy
+}
+
+resource "aws_ecr_repository_policy" "standing" {
+  for_each = aws_ecr_repository.standing
+
+  repository = each.value.name
+  policy     = data.aws_iam_policy_document.repository["standing"].json
+}
+
+resource "aws_ecr_lifecycle_policy" "standing" {
+  for_each = aws_ecr_repository.standing
+
+  repository = each.value.name
+  policy     = local.standing_lifecycle_policy
 }
