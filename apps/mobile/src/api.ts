@@ -388,10 +388,11 @@ export interface PerDiemApi {
 
 /** T-1528 (ADR-019 decision 5, owner decision F8): the monthly fee agreement in force and the member's own live authorization for one enrolment. */
 export type FeeAuthorizationState = Schemas['FeeAuthorizationState'];
+export type FeeAuthorizationWithdrawOnly = Schemas['FeeAuthorizationWithdrawOnly'];
 export type FeeAuthorization = Schemas['FeeAuthorization'];
 export interface FeeAuthorizationApi {
-  /** FEATURE_OFF 404 while `billing.monthlyFee` is off; NOT_FOUND for an enrolment that is not the caller's. */
-  get(enrolmentId: string): Promise<FeeAuthorizationState>;
+  /** With `billing.monthlyFee` off: the withdraw-only body (`enabled: false`) while an authorization is live, else FEATURE_OFF 404 (T-1537); NOT_FOUND for an enrolment that is not the caller's. */
+  get(enrolmentId: string): Promise<FeeAuthorizationState | FeeAuthorizationWithdrawOnly>;
   /** Records the consent to the version and hash SHOWN; the passkey step-up is taken for this request. */
   grant(enrolmentId: string, body: { agreementVersion: number; agreementHash: string; locale: Locale }, idempotencyKey: string): Promise<FeeAuthorization>;
   /** Always available (no flag, no step-up). */
@@ -626,12 +627,7 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
       removeFunder: (id) => client.delete('/per-diem/{id}/funder', { path: { id } }),
     },
     feeAuthorization: {
-      get: async (id) => {
-        const r = await client.get('/per-diem/{id}/fee-authorization', { path: { id } });
-        // The flag-off withdraw-only body (T-1537) is rendered by T-1538; until then it reads as the FEATURE_OFF this call answered before.
-        if (r.enabled === false) throw new ApiError(404, { type: 'about:blank', title: 'Fee authorization is not available', status: 404, code: 'FEATURE_OFF' });
-        return r;
-      },
+      get: (id) => client.get('/per-diem/{id}/fee-authorization', { path: { id } }),
       grant: (id, body, idempotencyKey) => client.post('/per-diem/{id}/fee-authorization', { path: { id }, body, idempotencyKey, stepUp: true as const }),
       revoke: (id, idempotencyKey) => client.post('/per-diem/{id}/fee-authorization/revoke', { path: { id }, idempotencyKey }),
     },

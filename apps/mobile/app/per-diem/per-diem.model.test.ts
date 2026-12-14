@@ -1,7 +1,7 @@
 // T-1356 TST-WAL-013: the per-diem view model over a fake PerDiemApi: bigint amounts in the API's order, UTC months that
 // never pass the current one, no amount while the bank is unreadable, and one pending idempotency key per intent.
 import { describe, expect, it } from 'vitest';
-import type { FundedPerDiem, MyPerDiem, PerDiemApi, PerDiemCard, PerDiemFunderView, PerDiemReport } from '../../src/api.ts';
+import type { FeeAuthorizationApi, FundedPerDiem, MyPerDiem, PerDiemApi, PerDiemCard, PerDiemFunderView, PerDiemReport } from '../../src/api.ts';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
 import { memoryRouter } from '../../src/navigation.ts';
 import { createPerDiemModel } from './per-diem.model.ts';
@@ -725,3 +725,55 @@ function funderSetupForCalls() {
   };
   return { calls, make: () => createPerDiemModel({ perDiem: api, router: memoryRouter('/per-diem'), now: () => NOW, newKey: () => 'key-0123456789', enrolmentId: ID, viewer: 'funder' }) };
 }
+
+// T-1538 WM1 to WM3: the entry row for the fee authorization. With billing.monthlyFee off it is shown only while a live authorization
+// can be withdrawn; a failed read hides it silently and never fails the screen.
+describe('T-1538 fee authorization entry row (per-diem model)', () => {
+  const WITHDRAW_ONLY = { enabled: false as const, agreement: { version: 3, title: { en: 'Monthly fee', he: 'דמי חודש' }, fee: { minor: '500', currency: 'USD' } }, live: { id: '0190aaaa-0000-7000-8000-0000000000a1', agreementVersion: 3, fee: { minor: '500', currency: 'USD' }, grantedAt: '2026-12-10T08:00:00Z' } };
+  function entry(get: () => Promise<unknown>, flag: boolean | 'fails') {
+    const t = setup();
+    const gets: string[] = [];
+    const feeAuthorization = { async get(id: string) { gets.push(id); return get(); } } as unknown as FeeAuthorizationApi;
+    const flagOn = async () => (flag === 'fails' ? Promise.reject(new Error('down')) : flag);
+    const router = memoryRouter('/per-diem');
+    const model = createPerDiemModel({ perDiem: t.api, router, now: () => NOW, newKey: () => 'key-0123456789', enrolmentId: ID, fee: { feeAuthorization, flagOn } });
+    return { model, gets, t };
+  }
+
+  it('WM1 flag off, GET answers enabled:false: the row is present as withdraw-only', async () => {
+    const { model, gets } = entry(async () => WITHDRAW_ONLY, false);
+    await model.load();
+    expect(model.store.get().feeEntry).toBe('withdrawOnly');
+    expect(gets).toEqual([ID]);
+  });
+
+  it.each([
+    ['FEATURE_OFF', () => Promise.reject(problem('FEATURE_OFF', 404))],
+    ['NOT_FOUND', () => Promise.reject(problem('NOT_FOUND', 404))],
+    ['a network error', () => Promise.reject(new TypeError('offline'))],
+  ])('WM2 flag off, GET answers %s: no row, no error, the rest of the screen unchanged', async (_n, get) => {
+    const { model, t } = entry(get, false);
+    const plain = t.make().model;
+    await plain.load();
+    await model.load();
+    const s = model.store.get();
+    expect(s.feeEntry).toBeUndefined();
+    expect(s.mode).toBe('ready');
+    expect(s.error).toBeUndefined();
+    expect(s.account).toEqual(plain.store.get().account);
+    expect(s.rows).toEqual(plain.store.get().rows);
+  });
+
+  it('WM2b an unreadable flag counts as off and still offers the withdraw-only row', async () => {
+    const { model } = entry(async () => WITHDRAW_ONLY, 'fails');
+    await model.load();
+    expect(model.store.get().feeEntry).toBe('withdrawOnly');
+  });
+
+  it('WM3 flag on: the row is the plain one and the per-diem model makes no GET', async () => {
+    const { model, gets } = entry(async () => WITHDRAW_ONLY, true);
+    await model.load();
+    expect(model.store.get().feeEntry).toBe('on');
+    expect(gets).toEqual([]);
+  });
+});

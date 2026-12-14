@@ -6,7 +6,7 @@
 // may confirm (each with its source and verified status). A confirm takes the passkey; neither it nor a removal changes what is
 // shown until the server answers. A failed funder read hides that section and leaves the account shown.
 import { fromWire, type Money } from '@zuz/domain';
-import { errorIs, problemOf, type FundedPerDiem, type MyPerDiem, type PerDiemApi, type PerDiemCard, type PerDiemFunderView, type PerDiemReport } from '../../src/api.ts';
+import { errorIs, problemOf, type FeeAuthorizationApi, type FundedPerDiem, type MyPerDiem, type PerDiemApi, type PerDiemCard, type PerDiemFunderView, type PerDiemReport } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import type { Router } from '../../src/navigation.ts';
@@ -39,8 +39,12 @@ export interface FunderState {
   candidates: FunderCandidate[];
 }
 
+/** T-1538: the fee authorization entry row. `on`: the flag is on. `withdrawOnly`: the flag is off but an authorization is live and can be withdrawn. Absent: no row. */
+export type FeeEntry = 'on' | 'withdrawOnly';
+
 export interface PerDiemState {
   mode: PerDiemMode;
+  feeEntry?: FeeEntry | undefined;
   /** YYYY-MM, UTC. */
   month: string;
   canNext: boolean;
@@ -76,6 +80,8 @@ export interface PerDiemDeps {
   newKey: () => string;
   enrolmentId: string | undefined;
   homeHref?: string;
+  /** T-1538: what the fee authorization entry row needs (member mode only): whether `billing.monthlyFee` is on, and the read that tells a live authorization. */
+  fee?: { feeAuthorization: FeeAuthorizationApi; flagOn: () => Promise<boolean> };
 }
 
 export interface PerDiemModel {
@@ -166,6 +172,20 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
     }
   };
 
+  /** The entry row: flag on shows it (no read); flag off or unreadable shows it only while a live authorization can be withdrawn. Never fails the screen. */
+  const readFeeEntry = async (id: string): Promise<void> => {
+    if (funder || !deps.fee) return;
+    const { feeAuthorization, flagOn } = deps.fee;
+    let feeEntry: FeeEntry | undefined;
+    try {
+      if (await flagOn().catch(() => false)) feeEntry = 'on';
+      else feeEntry = (await feeAuthorization.get(id)).enabled === false ? 'withdrawOnly' : 'on';
+    } catch {
+      feeEntry = undefined;
+    }
+    if (confirmed?.enrolmentId === id) store.patch({ feeEntry });
+  };
+
   const withMonth = (month: string): Pick<PerDiemState, 'month' | 'canNext'> => ({ month, canNext: month < current() });
 
   /** No amount survives a failed read. */
@@ -248,7 +268,7 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
     if (!item) return store.patch({ mode: 'missing' });
     confirmed = item;
     store.patch({ institutionName: item.institutionName, ...(funder ? { memberName: item.memberName } : {}) });
-    const [, cardOff] = await Promise.all([readReport(item.enrolmentId, month), item.hasCard ? readCard(item.enrolmentId) : undefined, funder ? undefined : readFunder(item.enrolmentId)]);
+    const [, cardOff] = await Promise.all([readReport(item.enrolmentId, month), item.hasCard ? readCard(item.enrolmentId) : undefined, funder ? undefined : readFunder(item.enrolmentId), readFeeEntry(item.enrolmentId)]);
     if (cardOff === 'off') store.patch({ mode: 'off', ...noAmounts });
   };
 

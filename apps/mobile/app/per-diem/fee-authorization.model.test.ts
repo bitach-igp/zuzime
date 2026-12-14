@@ -2,7 +2,7 @@
 // Nothing starts agreed, the version and hash SHOWN are what is sent, a failed grant records nothing and retries with the same key.
 import { describe, expect, it } from 'vitest';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
-import type { FeeAuthorization, FeeAuthorizationApi, FeeAuthorizationState } from '../../src/api.ts';
+import type { FeeAuthorization, FeeAuthorizationApi, FeeAuthorizationState, FeeAuthorizationWithdrawOnly } from '../../src/api.ts';
 import { createFeeAuthorizationModel } from './fee-authorization.model.ts';
 
 const refusal = (code: ApiProblem['code'], status: number, extra: Record<string, unknown> = {}) => new ApiError(status, { type: 'about:blank', title: code, status, code, ...extra });
@@ -19,10 +19,12 @@ const agreement = (over: Partial<FeeAuthorizationState['agreement']> = {}): FeeA
 });
 const live = (version = 3): FeeAuthorization => ({ id: '0190aaaa-0000-7000-8000-0000000000a1', agreementVersion: version, fee: { minor: '500', currency: 'USD' }, grantedAt: '2026-12-10T08:00:00Z' });
 
-function setup(opts: { state?: () => FeeAuthorizationState; grant?: (n: number) => Promise<FeeAuthorization>; revoke?: () => Promise<FeeAuthorization>; get?: () => Promise<FeeAuthorizationState>; isProd?: boolean } = {}) {
+type Read = FeeAuthorizationState | FeeAuthorizationWithdrawOnly;
+function setup(opts: { state?: () => Read; grant?: (n: number) => Promise<FeeAuthorization>; revoke?: () => Promise<FeeAuthorization>; get?: () => Promise<Read>; isProd?: boolean } = {}) {
   const calls: string[] = [];
+  const revokeKeys: string[] = [];
   const grants: { id: string; body: { agreementVersion: number; agreementHash: string; locale: string }; key: string }[] = [];
-  let state: FeeAuthorizationState = { enabled: true as const, agreement: agreement(), live: null };
+  let state: Read = { enabled: true as const, agreement: agreement(), live: null };
   let n = 0;
   const api: FeeAuthorizationApi = {
     async get() {
@@ -33,19 +35,20 @@ function setup(opts: { state?: () => FeeAuthorizationState; grant?: (n: number) 
       calls.push('grant');
       grants.push({ id, body, key });
       const r = await (opts.grant ? opts.grant(++n) : Promise.resolve(live()));
-      state = { ...state, live: r };
+      state = { ...state, live: r } as Read;
       return r;
     },
-    async revoke() {
+    async revoke(_id, key) {
       calls.push('revoke');
+      revokeKeys.push(key);
       const r = await (opts.revoke ? opts.revoke() : Promise.resolve({ ...live(), revokedAt: '2026-12-11T08:00:00Z' }));
-      state = { ...state, live: null };
+      state = { ...state, live: null } as Read;
       return r;
     },
   };
   let k = 0;
   const model = createFeeAuthorizationModel({ feeAuthorization: api, enrolmentId: 'e1', locale: 'en', newKey: () => `key-${String(++k).padStart(8, '0')}`, ...(opts.isProd ? { isProd: true } : {}) });
-  return { model, calls, grants, setState: (s: FeeAuthorizationState) => (state = s) };
+  return { model, calls, grants, revokeKeys, setState: (s: Read) => (state = s) };
 }
 
 describe('T-1528 fee authorization model', () => {
@@ -240,5 +243,63 @@ describe('T-1528 fee authorization model', () => {
     ok.model.setAgreed(true);
     await ok.model.authorize();
     expect(ok.grants[0]?.body.locale).toBe('he');
+  });
+
+  // T-1538: with billing.monthlyFee off a live authorization is still shown, and can only be withdrawn.
+  const summary = (): FeeAuthorizationWithdrawOnly['agreement'] => ({ version: 3, title: { en: 'Monthly fee', he: 'דמי חודש' }, fee: { minor: '500', currency: 'USD' } });
+  const wo = (): FeeAuthorizationWithdrawOnly => ({ enabled: false as const, agreement: summary(), live: live() });
+
+  it('WM4 enabled:false: mode withdrawOnly with the summary and the live authorization; authorize makes no call even with the toggle forced on', async () => {
+    const { model, calls, grants } = setup({ state: wo });
+    await model.load();
+    const s = model.store.get();
+    expect(s.mode).toBe('withdrawOnly');
+    expect(s.summary).toMatchObject({ version: 3, title: { en: 'Monthly fee', he: 'דמי חודש' }, fee: { minor: 500n, currency: 'USD' } });
+    expect(s.live?.grantedAt).toBe('2026-12-10T08:00:00Z');
+    expect(s.canAuthorize).toBe(false);
+    model.setAgreed(true);
+    model.store.patch({ agreed: true });
+    await model.authorize();
+    expect(grants).toEqual([]);
+    expect(calls).toEqual(['get']);
+  });
+
+  it('WM5 withdrawOnly: revoke asks a confirm; cancel calls nothing; confirm calls revoke once (no step-up) and the FEATURE_OFF re-read lands in withdrawn', async () => {
+    let gone = false;
+    const { model, calls } = setup({
+      get: () => (gone ? Promise.reject(refusal('FEATURE_OFF', 404)) : Promise.resolve(wo())),
+      revoke: () => ((gone = true), Promise.resolve({ ...live(), revokedAt: '2026-12-11T08:00:00Z' })),
+    });
+    await model.load();
+    model.revoke();
+    expect(model.store.get().confirmingRevoke).toBe(true);
+    model.cancelRevoke();
+    await model.confirmRevoke();
+    expect(calls).toEqual(['get']);
+    model.revoke();
+    const a = model.confirmRevoke();
+    const b = model.confirmRevoke();
+    await Promise.all([a, b]);
+    expect(calls).toEqual(['get', 'revoke', 'get']);
+    const s = model.store.get();
+    expect(s.mode).toBe('withdrawn');
+    expect(s.live).toBeUndefined();
+    expect(s.canAuthorize).toBe(false);
+  });
+
+  it('WM5b withdrawOnly keeps T-1528 rules: a lost reply says "could not confirm", re-reads quietly, and a retry reuses the key', async () => {
+    let n = 0;
+    const { model, calls, revokeKeys } = setup({ state: wo, revoke: () => (++n === 1 ? Promise.reject(new TypeError('lost')) : Promise.resolve({ ...live(), revokedAt: '2026-12-11T08:00:00Z' })) });
+    await model.load();
+    model.revoke();
+    await model.confirmRevoke();
+    expect(calls).toEqual(['get', 'revoke', 'get']);
+    expect(model.store.get().mode).toBe('withdrawOnly');
+    expect(model.store.get().live).toBeDefined();
+    expect(model.store.get().error).toBe('feeAuth.unconfirmed');
+    model.revoke();
+    await model.confirmRevoke();
+    expect(calls.filter((c) => c === 'revoke')).toHaveLength(2);
+    expect(revokeKeys[1]).toBe(revokeKeys[0]);
   });
 });
