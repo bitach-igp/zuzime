@@ -22,7 +22,7 @@ const live = (version = 3): FeeAuthorization => ({ id: '0190aaaa-0000-7000-8000-
 function setup(opts: { state?: () => FeeAuthorizationState; grant?: (n: number) => Promise<FeeAuthorization>; revoke?: () => Promise<FeeAuthorization>; get?: () => Promise<FeeAuthorizationState>; isProd?: boolean } = {}) {
   const calls: string[] = [];
   const grants: { id: string; body: { agreementVersion: number; agreementHash: string; locale: string }; key: string }[] = [];
-  let state: FeeAuthorizationState = { agreement: agreement(), live: null };
+  let state: FeeAuthorizationState = { enabled: true as const, agreement: agreement(), live: null };
   let n = 0;
   const api: FeeAuthorizationApi = {
     async get() {
@@ -113,7 +113,7 @@ describe('T-1528 fee authorization model', () => {
   it('M5 VALIDATION_FAILED naming a newer version: re-reads, toggle off, changed notice set, and the next grant takes a new key', async () => {
     let newer = false;
     const { model, grants, calls } = setup({
-      state: () => ({ agreement: newer ? agreement({ version: 4, hash: 'b'.repeat(64) }) : agreement(), live: null }),
+      state: () => ({ enabled: true as const, agreement: newer ? agreement({ version: 4, hash: 'b'.repeat(64) }) : agreement(), live: null }),
       grant: () => ((newer = true), Promise.reject(refusal('VALIDATION_FAILED', 422, { agreementVersion: 4 }))),
     });
     await model.load();
@@ -131,7 +131,7 @@ describe('T-1528 fee authorization model', () => {
   });
 
   it('M6 live: revoke asks a confirm; cancel calls nothing; confirm calls revoke once and re-reads to not authorized', async () => {
-    const { model, calls } = setup({ state: () => ({ agreement: agreement(), live: live() }) });
+    const { model, calls } = setup({ state: () => ({ enabled: true as const, agreement: agreement(), live: live() }) });
     await model.load();
     expect(model.store.get().live?.grantedAt).toBe('2026-12-10T08:00:00Z');
     model.revoke();
@@ -148,7 +148,7 @@ describe('T-1528 fee authorization model', () => {
   });
 
   it('M6b revoke works after a re-read shows it gone; a failed revoke keeps the authorization shown', async () => {
-    const { model } = setup({ state: () => ({ agreement: agreement(), live: live() }), revoke: () => Promise.reject(refusal('PROVIDER_UNAVAILABLE', 503)) });
+    const { model } = setup({ state: () => ({ enabled: true as const, agreement: agreement(), live: live() }), revoke: () => Promise.reject(refusal('PROVIDER_UNAVAILABLE', 503)) });
     await model.load();
     model.revoke();
     await model.confirmRevoke();
@@ -160,7 +160,7 @@ describe('T-1528 fee authorization model', () => {
   it('R1 the grant lands but the reply is lost: neutral message, a quiet re-read shows it live, and the spent key is not reused', async () => {
     let landed = false;
     const { model, grants, calls } = setup({
-      state: () => ({ agreement: agreement(), live: landed ? live() : null }),
+      state: () => ({ enabled: true as const, agreement: agreement(), live: landed ? live() : null }),
       grant: () => ((landed = true), Promise.reject(new TypeError('network lost'))),
     });
     await model.load();
@@ -201,7 +201,7 @@ describe('T-1528 fee authorization model', () => {
   it('R1d a revoke whose reply is lost: neutral message, re-read shows it gone, nothing left to withdraw', async () => {
     let gone = false;
     const { model, calls } = setup({
-      state: () => ({ agreement: agreement(), live: gone ? null : live() }),
+      state: () => ({ enabled: true as const, agreement: agreement(), live: gone ? null : live() }),
       revoke: () => ((gone = true), Promise.reject(new TypeError('network lost'))),
     });
     await model.load();
@@ -213,12 +213,12 @@ describe('T-1528 fee authorization model', () => {
   });
 
   it('M7 fee 0n is a no-fee line; a placeholder shows the draft notice, and in prod hides authorize', async () => {
-    const zero = setup({ state: () => ({ agreement: agreement({ fee: { minor: '0', currency: 'USD' }, placeholder: true }), live: null }) });
+    const zero = setup({ state: () => ({ enabled: true as const, agreement: agreement({ fee: { minor: '0', currency: 'USD' }, placeholder: true }), live: null }) });
     await zero.model.load();
     expect(zero.model.store.get().agreement?.fee).toEqual({ minor: 0n, currency: 'USD' });
     expect(zero.model.store.get().placeholder).toBe(true);
     expect(zero.model.store.get().canAuthorize).toBe(true);
-    const prod = setup({ isProd: true, state: () => ({ agreement: agreement({ placeholder: true }), live: null }) });
+    const prod = setup({ isProd: true, state: () => ({ enabled: true as const, agreement: agreement({ placeholder: true }), live: null }) });
     await prod.model.load();
     expect(prod.model.store.get().canAuthorize).toBe(false);
     prod.model.setAgreed(true);
