@@ -118,6 +118,15 @@ set -a; . ./.env.local-staff; set +a   # ADMIN_API_SIGNING_KEY; the stack must r
 pnpm --filter @zuz/demo seed
 ```
 
+The Zuz staff are real staff accounts (T-1489): the two admins enrol through founding codes and the other five
+are seeded as development-only accounts, each with a simulator passkey, and the seed signs staff tokens from
+`/admin/auth/sign-in` sessions. That writes the staff tables, so with `ADMIN_API_SIGNING_KEY` the seed needs the
+running stack's database and PII keys. Start `pnpm dev` with fixed `PII_DATA_KEY` and `PII_INDEX_KEY` (base64 of
+32 random bytes each; left unset, `pnpm dev` invents new ones every start and no other process can know them), and
+give the seed the same `APP_ENV=development`, `DATABASE_URL`, `PII_DATA_KEY` and `PII_INDEX_KEY`. The seed refuses
+unless `APP_ENV` is `development` or `test`, `DEMO_API_URL` is on this machine (localhost, 127.0.0.1 or ::1) and
+`DATABASE_URL` is on this machine: the demo's passkey seeds are public, so it never touches another environment.
+
 `ADMIN_API_SIGNING_KID` defaults to `local-staff-1`. Without `ADMIN_API_SIGNING_KEY`, the seed makes the
 members only and says how to add the yeshiva. The keys are `seed-yeshiva-…`: a rerun finds the
 institution, skips staff who are already active and replays the roster import and the accepts, so it

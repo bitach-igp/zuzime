@@ -29,7 +29,7 @@ const config = loadConfig(
 const db = await createTestDatabase();
 const dev = await startDev({ ...process.env, DATABASE_URL: 'postgres://record@localhost/in-memory' }, { db });
 await dev.runJob('fx-refresh-rates');
-const result = await seed({ apiUrl: `http://127.0.0.1:${dev.apiPort}`, panelUrl: `http://127.0.0.1:${dev.panelPort}`, staffKey: { jwk: JSON.parse(config.ADMIN_API_SIGNING_KEY) as JWK, kid: config.ADMIN_API_SIGNING_KID } });
+const result = await seed({ apiUrl: `http://127.0.0.1:${dev.apiPort}`, panelUrl: `http://127.0.0.1:${dev.panelPort}`, staffKey: { jwk: JSON.parse(config.ADMIN_API_SIGNING_KEY) as JWK, kid: config.ADMIN_API_SIGNING_KID }, staff: { db, pii: dev.pii, appEnv: config.APP_ENV } });
 process.stdout.write(`${formatTable(result)}\n`);
 // What an assistant's propose_p2p tool call does (apps/api/src/mcp/tools/registry.ts), for REC-09: the
 // MCP gateway is not mounted in the running API, so no assistant reaches it over HTTP. The assistant's
