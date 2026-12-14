@@ -1187,6 +1187,17 @@ The digest in the five Dockerfiles is the multi-architecture index digest of `no
 tag, resolve its digest (`docker buildx imagetools inspect node:<tag> --format '{{.Manifest.Digest}}'`) and change all five
 `FROM` lines in one commit; the Dockerfile test fails if one is missed.
 
+### The Atlas pin of the migrate image (T-1550)
+
+`zuz/migrate` carries one Go program, `/usr/local/bin/atlas`, copied from `arigaio/atlas:<version>` (`ARG ATLAS_IMAGE` in
+`tools/migrate/Dockerfile`). Run 49388678269 blocked it on `github.com/andybalholm/brotli` (CVE-2026-111497, fixed in 1.2.7): the
+SBOM lists brotli v1.2.0 at that path, and `go version -m` of Ariga's release binaries shows v1.2.0 in Atlas 1.3.8, 1.3.9 and
+1.3.10 and v1.2.7 from 1.4.0 on. The pin is 1.4.4 (the newest tag on 2026-12-14, built with Go 1.26.11; 1.3.8 was Go 1.26.10). The
+image's `/atlas` is byte-identical to Ariga's `atlas-linux-amd64-v1.4.4` (SHA-256 `c002b9e1...`, which is also what
+`release.ariga.io` publishes in `.sha256` and what `ci.yml` pins). To move Atlas again follow `db/README.md` (Dockerfile `ARG`,
+`ATLAS_IMAGE` in `db/migrate.mjs`, `ATLAS_VERSION` and `ATLAS_SHA256` in `ci.yml`, together) and read the SBOM's Go modules
+first: the same binary is what the gate scans.
+
 ### Why the base is 22.24.0 (T-1542)
 
 The first real release build failed the critical-CVE gate on `node:22.22.0-bookworm-slim`: node (fixed in 22.23.0 and 22.23.4),

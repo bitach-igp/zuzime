@@ -21,7 +21,7 @@ export const ROOT = path.resolve(path.dirname(SELF), '..');
 export const SCHEMA_ORDER = ['ledger', 'identity', 'org', 'billing', 'legal', 'addons', 'notify', 'audit', 'agent'];
 
 /** Keep equal to `ARG ATLAS_IMAGE=` in tools/migrate/Dockerfile and ATLAS_VERSION in ci.yml (db/migrate.test.mjs checks the first). */
-export const ATLAS_IMAGE = 'arigaio/atlas:1.3.8';
+export const ATLAS_IMAGE = 'arigaio/atlas:1.4.4';
 
 /** Reads `schemas = [ ... ]` out of atlas.hcl so a drift between the two lists fails the tests. */
 export function schemasFromAtlasHcl(text) {
