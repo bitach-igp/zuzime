@@ -147,6 +147,16 @@ run "standing_plan_has_the_passkey_keys_the_host_and_the_priority" {
   }
 
   override_data {
+    target = data.aws_ssm_parameter.staging["migrate_task_definition"]
+    values = { insecure_value = "zuz-staging-migrate" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["migrate_security_group_id"]
+    values = { insecure_value = "sg-0000000000000000f" }
+  }
+
+  override_data {
     target = data.aws_ssm_parameter.staging["ecr_registry"]
     values = { insecure_value = "222222222222.dkr.ecr.il-central-1.amazonaws.com" }
   }
@@ -199,6 +209,28 @@ run "standing_plan_has_the_passkey_keys_the_host_and_the_priority" {
   assert {
     condition     = output.database_name == "preview_app" && output.api_service_name == "zuz-preview-app-api" && output.worker_service_name == "zuz-preview-app-worker"
     error_message = "T-1481: names are zuz-preview-app-* on database preview_app"
+  }
+
+  # T-1556: the standing database is migrated by the migrate task on every deploy (the image tag is a trigger), in the migrate task's own group.
+  assert {
+    condition = (
+      null_resource.migrate.triggers["db_name"] == "preview_app" &&
+      null_resource.migrate.triggers["task_definition"] == "zuz-staging-migrate" &&
+      null_resource.migrate.triggers["security_group"] == "sg-0000000000000000f" &&
+      null_resource.migrate.triggers["image_tag"] == "standing-abc1234" &&
+      null_resource.migrate.triggers["role_arn"] == "arn:aws:iam::444444444444:role/zuz-deploy"
+    )
+    error_message = "T-1556: the standing plan migrates preview_app with the migrate family in the migrate group, as zuz-deploy, once per image tag"
+  }
+
+  assert {
+    condition     = null_resource.migrate.triggers["task_definition"] != null && !strcontains(null_resource.migrate.triggers["task_definition"], "db-tool") && null_resource.migrate.triggers["security_group"] != null && null_resource.migrate.triggers["security_group"] != "sg-0000000000000000e"
+    error_message = "T-1556: the migration never runs as the db-tool task or in its group"
+  }
+
+  assert {
+    condition     = contains(keys(data.aws_ssm_parameter.staging), "migrate_task_definition") && contains(keys(data.aws_ssm_parameter.staging), "migrate_security_group_id")
+    error_message = "T-1556: the preview root reads the migrate task's family and group from staging's exports"
   }
 }
 
@@ -306,6 +338,16 @@ run "standing_database_plan_is_the_same_after_the_db_tool_task_definition_change
   override_data {
     target = data.aws_ssm_parameter.staging["db_tool_security_group_id"]
     values = { insecure_value = "sg-0000000000000000e" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["migrate_task_definition"]
+    values = { insecure_value = "zuz-staging-migrate" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["migrate_security_group_id"]
+    values = { insecure_value = "sg-0000000000000000f" }
   }
 
   override_data {
@@ -446,6 +488,16 @@ run "per_pr_plan_is_unchanged_and_has_no_passkey_keys" {
   }
 
   override_data {
+    target = data.aws_ssm_parameter.staging["migrate_task_definition"]
+    values = { insecure_value = "zuz-staging-migrate" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["migrate_security_group_id"]
+    values = { insecure_value = "sg-0000000000000000f" }
+  }
+
+  override_data {
     target = data.aws_ssm_parameter.staging["ecr_registry"]
     values = { insecure_value = "222222222222.dkr.ecr.il-central-1.amazonaws.com" }
   }
@@ -488,6 +540,17 @@ run "per_pr_plan_is_unchanged_and_has_no_passkey_keys" {
   assert {
     condition     = length(null_resource.database) == 1 && length(null_resource.standing_database) == 0
     error_message = "T-1481: a per-PR plan has one per-PR database and no standing one"
+  }
+
+  # T-1556: a per-PR database is migrated too, with its own name, in the same migrate group.
+  assert {
+    condition = (
+      null_resource.migrate.triggers["db_name"] == "preview_123" &&
+      null_resource.migrate.triggers["task_definition"] == "zuz-staging-migrate" &&
+      null_resource.migrate.triggers["security_group"] == "sg-0000000000000000f" &&
+      null_resource.migrate.triggers["image_tag"] == "standing-abc1234"
+    )
+    error_message = "T-1556: a per-PR plan migrates preview_<n> with the migrate family in the migrate group"
   }
 }
 
@@ -649,6 +712,16 @@ run "standing_runs_the_images_of_the_standing_repositories" {
   }
 
   override_data {
+    target = data.aws_ssm_parameter.staging["migrate_task_definition"]
+    values = { insecure_value = "zuz-staging-migrate" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["migrate_security_group_id"]
+    values = { insecure_value = "sg-0000000000000000f" }
+  }
+
+  override_data {
     target = data.aws_ssm_parameter.staging["ecr_registry"]
     values = { insecure_value = "222222222222.dkr.ecr.il-central-1.amazonaws.com" }
   }
@@ -778,6 +851,16 @@ run "per_pr_runs_the_images_of_the_preview_repositories" {
   override_data {
     target = data.aws_ssm_parameter.staging["db_tool_security_group_id"]
     values = { insecure_value = "sg-0000000000000000e" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["migrate_task_definition"]
+    values = { insecure_value = "zuz-staging-migrate" }
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.staging["migrate_security_group_id"]
+    values = { insecure_value = "sg-0000000000000000f" }
   }
 
   override_data {

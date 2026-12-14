@@ -56,7 +56,6 @@ locals {
     PUBLIC_URL            = local.url
     PROVIDER_MODE_DEFAULT = "sim"
     DATABASE_URL          = local.database_url
-    MIGRATE_ON_BOOT       = "true"
     AWS_REGION            = var.region
     TOKEN_ISSUER          = local.url
     JWT_SIGNING_KID       = "zuz-staging-1" # previews share staging's signing key
@@ -105,6 +104,7 @@ data "aws_ssm_parameter" "staging" {
     "db_app_password_secret_arn", "jwt_signing_key_secret_arn",
     "pii_data_key_secret_arn", "pii_index_key_secret_arn", "staff_jwks_secret_arn",
     "db_tool_task_definition", "db_tool_security_group_id",
+    "migrate_task_definition", "migrate_security_group_id",
     "ecr_registry", "hosted_zone_id", "domain",
   ])
 
@@ -206,6 +206,44 @@ resource "null_resource" "standing_database" {
   }
 }
 
+# T-1556: the database exists but is EMPTY, and nothing in the api or worker image migrates it (the boot-time migrate switch this stack used to set had no reader:
+# migrations moved to the separate zuz/migrate image, T-0044), so the api exited at boot with `relation "ops.flag_state" does not exist`.
+# This runs staging's migrate task definition (db/prepare.mjs on the release's zuz/migrate image: roles, passwords and grants, then every schema,
+# each step safe to repeat) against THIS stack's database through a container-environment override, PGDATABASE=<db_name>, between the
+# database and the services. Why the release's image and not the PR's: the task holds the master credentials, so only a release-built image
+# may run there (a pull request's own code must not); a migration newer than the last release reaches a preview with that release.
+# preview-db.sh refuses every name but preview_app and preview_<digits>, so this can never be pointed at staging's own database (club).
+# A create provisioner only: replacing or destroying it changes no database, so it carries neither prevent_destroy nor ignore_changes. The image
+# tag is a trigger, so every deploy (and every push to a pull request) runs it again; the standing database's own resource ignores its triggers
+# and is created once. A failed run taints it, and the next apply runs it again before the services are touched.
+resource "null_resource" "migrate" {
+  triggers = {
+    db_name         = local.db_name
+    cluster         = local.cfg.cluster_arn
+    task_definition = local.cfg.migrate_task_definition
+    subnets         = local.cfg.private_subnet_ids
+    security_group  = local.cfg.migrate_security_group_id
+    region          = var.region
+    role_arn        = local.deploy_arn
+    image_tag       = var.image_tag
+  }
+
+  provisioner "local-exec" {
+    command = "${path.module}/scripts/preview-db.sh migrate"
+    environment = {
+      PREVIEW_DB_NAME        = self.triggers.db_name
+      PREVIEW_CLUSTER        = self.triggers.cluster
+      PREVIEW_TASK_DEF       = self.triggers.task_definition
+      PREVIEW_SUBNETS        = self.triggers.subnets
+      PREVIEW_SECURITY_GROUP = self.triggers.security_group
+      PREVIEW_REGION         = self.triggers.region
+      PREVIEW_ROLE_ARN       = self.triggers.role_arn
+    }
+  }
+
+  depends_on = [null_resource.database, null_resource.standing_database]
+}
+
 # ---- services ----------------------------------------------------------------------------------
 
 module "api" {
@@ -240,7 +278,7 @@ module "api" {
     health_check_path     = "/v1/status"
   }
 
-  depends_on = [null_resource.database, null_resource.standing_database]
+  depends_on = [null_resource.database, null_resource.standing_database, null_resource.migrate]
 }
 
 module "worker" {
@@ -267,7 +305,7 @@ module "worker" {
   tags                       = local.tags
   permissions_boundary_arn   = local.permissions_boundary_arn
 
-  depends_on = [null_resource.database, null_resource.standing_database]
+  depends_on = [null_resource.database, null_resource.standing_database, null_resource.migrate]
 }
 
 resource "aws_vpc_security_group_ingress_rule" "db_from_preview" {

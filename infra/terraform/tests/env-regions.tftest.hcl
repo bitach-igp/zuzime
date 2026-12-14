@@ -297,3 +297,25 @@ run "staging_refuses_a_preview_registry_that_is_not_a_host" {
   variables { preview_ecr_registry = "zuz-preview" }
   expect_failures = [var.preview_ecr_registry]
 }
+
+# T-1556: the previews migrate their databases with staging's migrate task, so staging exports its family (the latest revision is run, as
+# for the db-tool) and its security group beside the db-tool ones. The family is known at plan time; the group id is not.
+run "staging_exports_the_migrate_task_to_the_previews" {
+  command = plan
+  module { source = "./envs/staging" }
+
+  assert {
+    condition     = aws_ssm_parameter.preview["migrate_task_definition"].value == "zuz-staging-migrate" && aws_ssm_parameter.preview["migrate_task_definition"].name == "/zuz/staging/preview/migrate_task_definition"
+    error_message = "the preview stacks read the migrate task's family from /zuz/staging/preview/migrate_task_definition"
+  }
+
+  assert {
+    condition     = contains(keys(aws_ssm_parameter.preview), "migrate_security_group_id") && aws_ssm_parameter.preview["migrate_security_group_id"].name == "/zuz/staging/preview/migrate_security_group_id"
+    error_message = "the preview stacks read the migrate task's security group from /zuz/staging/preview/migrate_security_group_id"
+  }
+
+  assert {
+    condition     = aws_ssm_parameter.preview["db_tool_task_definition"].value == aws_ecs_task_definition.db_tool.family && aws_ssm_parameter.preview["migrate_task_definition"].value != aws_ssm_parameter.preview["db_tool_task_definition"].value
+    error_message = "the db-tool export is unchanged and is not the migrate one"
+  }
+}
