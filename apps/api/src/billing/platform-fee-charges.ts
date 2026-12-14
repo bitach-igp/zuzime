@@ -16,7 +16,7 @@
 //
 // A revocation stops every new charge whose step 3 runs after it commits; a call already past step 3 may still reach the vendor (T-1524 "Race with a
 // charge"), and its answer is read through T-1530. Nothing logs; errors carry no account ref, party or IP. Money is bigint minor units.
-import { DomainError, money, uuidv7, type Money } from '@zuz/domain';
+import { DomainError, money, toWire, uuidv7, type Money } from '@zuz/domain';
 import { isPlatformChargePort, platformChargeKey, PlatformChargeError, type PlatformChargeRejection } from '@zuz/ports';
 import type { Database } from '../db.ts';
 import { openCase } from '../ops/cases.ts';
@@ -25,8 +25,8 @@ import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import type { FeatureFlags } from './capabilities.ts';
 import { FEE_FLAG, requireLiveFeeAuthorization, type FeeAccountHolder, type FeeAuthorizationService } from './fee-authorization.ts';
 
-export type FeeChargeUnconfirmedReason = 'window_expired' | 'charge_ref_mismatch' | 'gates_failed';
-const UNCONFIRMED_REASONS: readonly string[] = ['window_expired', 'charge_ref_mismatch', 'gates_failed'];
+export type FeeChargeUnconfirmedReason = 'window_expired' | 'charge_ref_mismatch' | 'gates_failed' | 'amount_mismatch';
+const UNCONFIRMED_REASONS: readonly string[] = ['window_expired', 'charge_ref_mismatch', 'gates_failed', 'amount_mismatch'];
 
 export type FeeChargeOutcome =
   | { status: 'unconfirmed'; reason: FeeChargeUnconfirmedReason }
@@ -69,9 +69,9 @@ export interface PlatformFeeChargesDeps {
   clock: () => Date;
 }
 
-/** The port's closed error union to the domain's (T-1526 table). */
-function mapPortError(e: unknown): unknown {
-  if (!(e instanceof PlatformChargeError)) return e;
+/** The port's closed error union to the domain's (T-1526 table). Anything else (an adapter's TypeError, a fetch failure) can carry vendor text: it fails closed, built fresh. */
+function mapPortError(e: unknown): DomainError {
+  if (!(e instanceof PlatformChargeError)) return new DomainError('PROVIDER_UNAVAILABLE', 'The payment provider is unavailable');
   switch (e.code) {
     case 'PROVIDER_UNAVAILABLE':
       return new DomainError('PROVIDER_UNAVAILABLE', 'The payment provider is unavailable');
@@ -92,12 +92,8 @@ export class PlatformFeeCharges {
 
   /** A workflow step: `idempotencyKey` is the calling workflow's key. Never called from an HTTP handler. */
   async charge(i: { holder: FeeAccountHolder; idempotencyKey: string; description: string }, now: Date): Promise<FeeChargeOutcome> {
-    const existing = await this.d.db.query<AttemptRow>(
-      `select c.id, c.authorization_id, c.amount_minor, c.currency, c.description, c.attempted_at, a.holder_kind, a.enrolment_id, a.institution_id
-         from billing.platform_fee_charge c join billing.fee_authorization a on a.id = c.authorization_id where c.idempotency_key = $1`,
-      [i.idempotencyKey],
-    );
-    if (existing.rows[0]) return this.replay(i, existing.rows[0], now);
+    const existing = await this.attemptOf(i.idempotencyKey);
+    if (existing) return this.replay(i, existing, now);
 
     if (!(await this.d.flags.isOn(FEE_FLAG))) throw new DomainError('FEATURE_OFF', 'The monthly fee is not enabled');
     const agreement = await this.d.authorizations.agreementInForce(now);
@@ -125,8 +121,12 @@ export class PlatformFeeCharges {
         if (!linked) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The charge source could not be recorded');
       });
     } catch (e) {
-      // a unique violation on the key is a concurrent first call: it answers as "a row exists"
-      if ((e as { code?: string } | undefined)?.code === '23505') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This charge was already attempted');
+      // a unique violation on the key is a concurrent first call that inserted first: this one answers as "a row exists" (the status replay decides)
+      if ((e as { code?: string } | undefined)?.code === '23505') {
+        const winner = await this.attemptOf(i.idempotencyKey);
+        if (!winner) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This charge was already attempted');
+        return this.replay(i, winner, now);
+      }
       throw e;
     }
 
@@ -136,21 +136,34 @@ export class PlatformFeeCharges {
     } catch (e) {
       throw mapPortError(e);
     }
-    await linkRef(this.d.db, { entityType: CHARGE_ENTITY, entityId: attemptId, provider: this.d.provider, externalId: answer.chargeRef });
+    // link first, so a mismatched charge is never left unlinked; false is also "this very link is already there" (a concurrent status replay)
+    if (!(await linkRef(this.d.db, { entityType: CHARGE_ENTITY, entityId: attemptId, provider: this.d.provider, externalId: answer.chargeRef }))) {
+      if ((await refOf(this.d.db, CHARGE_ENTITY, attemptId, this.d.provider)) !== answer.chargeRef) return this.finalise({ id: attemptId, authorization_id: auth.id }, 'charge_ref_mismatch', now);
+    }
+    if (answer.amount.minor !== auth.fee.minor || answer.amount.currency !== auth.fee.currency) return this.finalise({ id: attemptId, authorization_id: auth.id }, 'amount_mismatch', now, answer.amount);
     return answer.status === 'rejected'
       ? { status: 'rejected', authorizationId: auth.id, chargeRef: answer.chargeRef, amount: answer.amount, reason: answer.reason, replayed: false }
       : { status: answer.status, authorizationId: auth.id, chargeRef: answer.chargeRef, amount: answer.amount, replayed: false };
   }
 
+  private async attemptOf(idempotencyKey: string): Promise<AttemptRow | undefined> {
+    const r = await this.d.db.query<AttemptRow>(
+      `select c.id, c.authorization_id, c.amount_minor, c.currency, c.description, c.attempted_at, a.holder_kind, a.enrolment_id, a.institution_id
+         from billing.platform_fee_charge c join billing.fee_authorization a on a.id = c.authorization_id where c.idempotency_key = $1`,
+      [idempotencyKey],
+    );
+    return r.rows[0];
+  }
+
   /** A final outcome: the marker (first writer wins) and one case, together; every later call reads the marker and answers the same without a call. */
-  private async finalise(row: AttemptRow, reason: FeeChargeUnconfirmedReason, now: Date): Promise<FeeChargeOutcome> {
+  private async finalise(row: Pick<AttemptRow, 'id' | 'authorization_id'>, reason: FeeChargeUnconfirmedReason, now: Date, answered?: Money): Promise<FeeChargeOutcome> {
     await this.d.db.transaction(async (tx) => {
       await putMarker(tx, { kind: FINAL_MARKER, subjectId: row.id, value: reason });
       await openCase(tx, {
         kind: UNCONFIRMED_CASE,
         dedupeKey: `platform-fee-charge:${row.id}`,
         severity: 'high',
-        payload: { attemptId: row.id, authorizationId: row.authorization_id, reason },
+        payload: { attemptId: row.id, authorizationId: row.authorization_id, reason, ...(answered ? { answeredAmount: toWire(answered) } : {}) },
         now,
       });
     });
@@ -200,6 +213,7 @@ export class PlatformFeeCharges {
       // false is also "this very link is already there" (a concurrent replay of the same answer); anything else is a different charge
       if ((await refOf(this.d.db, CHARGE_ENTITY, row.id, this.d.provider)) !== answer.chargeRef) return this.finalise(row, 'charge_ref_mismatch', now);
     }
+    if (answer.amount.minor !== amount.minor || answer.amount.currency !== amount.currency) return this.finalise(row, 'amount_mismatch', now, answer.amount);
     return answer.status === 'rejected'
       ? { status: 'rejected', authorizationId: row.authorization_id, chargeRef: answer.chargeRef, amount: answer.amount, reason: answer.reason, replayed: true }
       : { status: answer.status, authorizationId: row.authorization_id, chargeRef: answer.chargeRef, amount: answer.amount, replayed: true };
