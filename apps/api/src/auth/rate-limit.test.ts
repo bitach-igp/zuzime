@@ -28,6 +28,23 @@ function build(limitPerMinute = 5) {
   return { limiter: new CeremonyRateLimiter({ repo: spy, index: (v, c) => pii.index(v, c), limitPerMinute }), seen };
 }
 
+describe('CeremonyRateLimiter bucket context and limit override (T-1509)', () => {
+  it('two limiters over one repository with different bucket contexts keep separate counts for one address', async () => {
+    const repo = new InMemoryIdentityRepository();
+    const make = (bucketContext?: string) => new CeremonyRateLimiter({ repo, index: (v, c) => pii.index(v, c), limitPerMinute: 2, ...(bucketContext ? { bucketContext } : {}) });
+    const [member, staff] = [make(), make('identity.auth_rate_bucket.staff')];
+    for (let i = 0; i < 2; i++) await member.check(from('203.0.113.7'));
+    await expect(member.check(from('203.0.113.7'))).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+    for (let i = 0; i < 2; i++) await staff.check(from('203.0.113.7'));
+    await expect(staff.check(from('203.0.113.7'))).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+  });
+  it('checkKey takes its own limit for one call', async () => {
+    const { limiter } = build(5);
+    for (let i = 0; i < 2; i++) await limiter.checkKey('k', 'ctx', new Date(T0), 'fixed', undefined, 2);
+    await expect(limiter.checkKey('k', 'ctx', new Date(T0), 'fixed', undefined, 2)).rejects.toMatchObject({ code: 'RATE_LIMITED', message: 'fixed' });
+  });
+});
+
 describe('CeremonyRateLimiter (T-1229)', () => {
   it('passes five calls from one address and refuses the sixth with RATE_LIMITED and the seconds to the end of the minute', async () => {
     const { limiter } = build();
