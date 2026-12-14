@@ -1,9 +1,9 @@
 // T-0659 (REQ-INS-022, REQ-INS-025): the provider registry a process runs on. `sim` binds every port to the
 // simulators; a per-port override binds `institution-banking` to the Crowded adapter and nothing else.
-import { AiraloEsimAdapter, FakeStripe, StripeBillingAdapter, StripeFundingAdapter, FederatedIdPRouter, AppleFederatedIdPAdapter, CoverGeniusInsuranceAdapter, GoogleFederatedIdPAdapter, WorkOsOrgIdPAdapter, computeCrowdedSignature, CrowdedClient, CrowdedInstitutionBankingAdapter, CrowdedMemberAccounts, CrowdedMemberCards, CrowdedHostedFunding, CrowdedMemberSubAccounts, CrowdedPerDiemAccounts, CrowdedMirror, EumSmsNotifyAdapter, SesNotifyAdapter, type EumSmsClientLike, type SesClientLike, FakeCrowded, InMemoryKeyLedger, SANDBOX_BASE_URL, type KeyLedger } from '@zuz/adapters';
+import { AiraloEsimAdapter, WebAuthnPasskeyAdapter, FakeStripe, StripeBillingAdapter, StripeFundingAdapter, FederatedIdPRouter, AppleFederatedIdPAdapter, CoverGeniusInsuranceAdapter, GoogleFederatedIdPAdapter, WorkOsOrgIdPAdapter, computeCrowdedSignature, CrowdedClient, CrowdedInstitutionBankingAdapter, CrowdedMemberAccounts, CrowdedMemberCards, CrowdedHostedFunding, CrowdedMemberSubAccounts, CrowdedPerDiemAccounts, CrowdedMirror, EumSmsNotifyAdapter, SesNotifyAdapter, type EumSmsClientLike, type SesClientLike, FakeCrowded, InMemoryKeyLedger, SANDBOX_BASE_URL, type KeyLedger } from '@zuz/adapters';
 import { generateKeyPairSync } from 'node:crypto';
 import { createMetrics, money, Secret } from '@zuz/domain';
-import { AuthSimulator, CompositeAuthPort, FxError, FxRouter, fixedClock, isFundingCreditPort, MemberAccountSimulator, MemberCardSimulator, NotifyError, ProviderRegistry, type AdvanceableClock, type AuthPort, type BillingPort, type EsimPort, type FederatedIdPPort, type FundingPort, type InstitutionBankingPort, type MemberAccountPort, type InsurancePort, type NotifyPort, type OrgIdPPort } from '@zuz/ports';
+import { AuthSimulator, CompositeAuthPort, SimPasskeyDevice, FxError, FxRouter, fixedClock, isFundingCreditPort, MemberAccountSimulator, MemberCardSimulator, NotifyError, ProviderRegistry, type AdvanceableClock, type AuthPort, type BillingPort, type EsimPort, type FederatedIdPPort, type FundingPort, type InstitutionBankingPort, type MemberAccountPort, type InsurancePort, type NotifyPort, type OrgIdPPort } from '@zuz/ports';
 import { PORTS } from '@zuz/ports';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { handle } from '@zuz/simulators';
@@ -13,7 +13,7 @@ import { loadRegistry } from './billing/capabilities.ts';
 import { assertProdSimulatorsSafe } from './flags/service.ts';
 import { PostgresVendorKeyLedger } from './institutions/crowded-keys.ts';
 import { createTestDatabase, type TestDatabase } from './test-db.ts';
-import { assertMemberCardBindings, assertNoRetiredBindings, createRegistry, crowdedWebhookSecrets, IGNORED_LIVE_BINDING_WARNING, LIVE_BINDING_WARNING, overridesFromConfig, RETIRED_BINDINGS, systemClock, type CrowdedBankingOverride, type CrowdedMemberOverride, type RegistryOverrides, type StripeOverride } from './registry.ts';
+import { assertMemberCardBindings, assertStaffAuthNotSimulated, assertNoRetiredBindings, createRegistry, crowdedWebhookSecrets, IGNORED_LIVE_BINDING_WARNING, LIVE_BINDING_WARNING, overridesFromConfig, RETIRED_BINDINGS, systemClock, type CrowdedBankingOverride, type CrowdedMemberOverride, type RegistryOverrides, type StripeOverride } from './registry.ts';
 
 const BASE = 'https://crowded.test/api/v1';
 const TOKEN = 'crowded-token-do-not-print';
@@ -1501,6 +1501,76 @@ describe('the auth port and its passkey leg (T-1213)', () => {
     const cfg = { ...sim, PROVIDER_AUTH_PASSKEY: 'webauthn' as const, AUTH_RP_ID: 'staging.zuzime.com', AUTH_ORIGINS: 'https://staging.zuzime.com' };
     expect(overridesFromConfig(cfg, db).authPasskey).toEqual(passkey);
     expect(() => overridesFromConfig({ ...cfg, AUTH_ORIGINS: undefined }, db)).toThrow(/AUTH_RP_ID and AUTH_ORIGINS/);
+  });
+});
+
+// T-1506 (TST-AUTH-009): a second, separate WebAuthn instance for staff; the member binding is untouched.
+describe('the staff passkey binding (T-1506)', () => {
+  const staff = { provider: 'webauthn' as const, rpId: 'admin.staging.zuzime.com', origins: ['https://admin.staging.zuzime.com'] };
+  const member = { provider: 'webauthn' as const, rpId: 'staging.zuzime.com', origins: ['https://staging.zuzime.com'] };
+
+  it('(e) under webauthn staffAuthPort is its own WebAuthnPasskeyAdapter naming the staff rpId and staff rpName, never the member port', async () => {
+    const { registry, staffAuthPort } = createRegistry('sim', systemClock(), { staffAuthPasskey: staff, authPasskey: member });
+    expect(staffAuthPort).toBeInstanceOf(WebAuthnPasskeyAdapter);
+    for (const market of MARKETS) expect(staffAuthPort).not.toBe(registry.resolve('auth', market));
+    const options = await staffAuthPort.registrationOptions({ id: 'u1', name: 'noa' });
+    expect(options.rpId).toBe('admin.staging.zuzime.com');
+    expect(options.rpName).toBe('Zuz staff');
+    expect((await staffAuthPort.authenticationOptions([])).rpId).toBe('admin.staging.zuzime.com');
+    // the member binding is unchanged
+    expect((await registry.resolve<AuthPort>('auth', 'IL').registrationOptions({ id: 'u1', name: 'noa' })).rpId).toBe('staging.zuzime.com');
+    expect(createRegistry('sim', systemClock(), { staffAuthPasskey: staff }).staffAuthPort).not.toBe(staffAuthPort);
+  });
+
+  it('(e) under sim staffAuthPort is the simulator and the member binding is unchanged', () => {
+    const { registry, simulators, staffAuthPort, providers } = createRegistry('sim');
+    expect(staffAuthPort).toBeInstanceOf(AuthSimulator);
+    for (const market of MARKETS) {
+      expect(registry.resolve('auth', market)).toBe(simulators.simulators.auth);
+      expect(staffAuthPort).not.toBe(registry.resolve('auth', market));
+    }
+    expect(staffAuthPort).not.toBe(simulators.simulators.auth);
+    expect(providers).toEqual(ALL_SIM);
+    const withMember = createRegistry('sim', systemClock(), { authPasskey: member });
+    expect(withMember.staffAuthPort).toBeInstanceOf(AuthSimulator);
+    for (const market of MARKETS) expect(withMember.staffAuthPort).not.toBe(withMember.registry.resolve('auth', market));
+    expect(withMember.registry.resolve('auth', 'US')).toBeInstanceOf(CompositeAuthPort);
+  });
+
+  it('under sim the staff port shares no state with the member port: a challenge the member issued is refused by staff', async () => {
+    const { simulators, staffAuthPort } = createRegistry('sim');
+    const memberSim = simulators.simulators.auth as AuthSimulator;
+    const options = await memberSim.registrationOptions({ id: 'u1', name: 'noa' });
+    const device = new SimPasskeyDevice();
+    const response = await device.register(options);
+    await expect(staffAuthPort.verifyRegistration(options, response)).rejects.toMatchObject({ code: 'CHALLENGE_MISMATCH' });
+    // the member accepts its own challenge, so the refusal is the staff instance's own memory, not a bad response
+    await expect(memberSim.verifyRegistration(options, response)).resolves.toMatchObject({ credentialId: response.credentialId });
+    // and the other way round
+    const staffOptions = await staffAuthPort.registrationOptions({ id: 'u2', name: 'lev' });
+    await expect(memberSim.verifyRegistration(staffOptions, await device.register(staffOptions))).rejects.toMatchObject({ code: 'CHALLENGE_MISMATCH' });
+  });
+
+  it('a bad staff override fails at boot, naming the field and not quoting a value', () => {
+    expect(() => createRegistry('sim', systemClock(), { staffAuthPasskey: { ...staff, rpId: 'Admin.ZuZime.com' } })).toThrow(/rpId/);
+    expect(() => createRegistry('sim', systemClock(), { staffAuthPasskey: { ...staff, origins: ['https://evil.example'] } })).toThrow(/origins/);
+  });
+
+  it('overridesFromConfig builds the staff override from the config, and only for webauthn', () => {
+    const db: SqlClient = { async query<R>() { return { rows: [] as R[], rowCount: 0 }; } };
+    expect(overridesFromConfig({ ...sim, STAFF_AUTH_PASSKEY: 'sim' }, db).staffAuthPasskey).toBeUndefined();
+    expect(overridesFromConfig(sim, db).staffAuthPasskey).toBeUndefined();
+    const cfg = { ...sim, STAFF_AUTH_PASSKEY: 'webauthn' as const, STAFF_AUTH_RP_ID: staff.rpId, STAFF_AUTH_ORIGIN: staff.origins[0] };
+    expect(overridesFromConfig(cfg, db).staffAuthPasskey).toEqual(staff);
+    expect(overridesFromConfig(cfg, db).authPasskey).toBeUndefined();
+  });
+
+  it('assertStaffAuthNotSimulated refuses prod on the simulator, naming the key and no value, and nothing else', () => {
+    const sim_ = createRegistry('sim');
+    expect(() => assertStaffAuthNotSimulated('prod', sim_)).toThrow(/^Production refuses to start: STAFF_AUTH_PASSKEY is sim/);
+    expect(() => assertStaffAuthNotSimulated('prod', sim_)).toThrow(/^[^\n]*$/);
+    for (const env of ['staging', 'preview', 'development', 'test', undefined]) expect(() => assertStaffAuthNotSimulated(env, sim_)).not.toThrow();
+    expect(() => assertStaffAuthNotSimulated('prod', createRegistry('sim', systemClock(), { staffAuthPasskey: { ...staff, rpId: 'admin.zuzime.com', origins: ['https://admin.zuzime.com'] } }))).not.toThrow();
   });
 });
 
