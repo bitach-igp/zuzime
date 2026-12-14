@@ -1176,8 +1176,25 @@ patching in the Dockerfile.
 `cross-spawn` older than 7.1.0 was not in the lockfile (an override forces `^7.1.0`, locked at 7.1.2). It came from two copies
 the lockfile cannot reach: the npm that the base image bundles (`/usr/local/lib/node_modules/npm`, cross-spawn 7.0.6) and Next's
 vendored `next/dist/compiled/cross-spawn` in the console and admin standalone output (the same file in Next 16.4.5 and
-16.5.1; only Next's CLI commands require it, never `server.js`). The app runtimes delete npm, and the admin and console build
-stages delete Next's copy from the standalone output before the runtime stage copies it. `tools/migrate` keeps npm (it passed the gate).
+16.5.1). The app runtimes delete npm. Next's copy is **replaced, not deleted** (T-1547): the admin and console build stages
+overwrite its directory with `tools/release/removed-cross-spawn`, a package named `zuz-removed-cross-spawn` (version 0.0.0, so
+it does not claim to be cross-spawn at any version, and the scanner is not fooled, only given nothing vulnerable to find) whose
+exported function throws a clear error if anything ever calls it. `tools/migrate` keeps npm (it passed the gate).
+
+T-1542 deleted the directory on the premise that only Next's CLI commands (`next upgrade`, `next info`) require it and the
+server never does. That was wrong: the standalone `server.js` runs `require('next/dist/server/lib/start-server')`, which
+loads `next/dist/lib/install-dependencies` and `next/dist/lib/helpers/install.js`, and that file requires
+`next/dist/compiled/cross-spawn` as soon as it loads. In staging (2026-12-14) the console and admin containers exited 1 at
+start with `Error: Cannot find module 'next/dist/compiled/cross-spawn'`. api, worker and jit have no Next and were not affected.
+
+The build now fails in three places, each with a loud exit: before the replacement if the vendored path is missing (a Next
+release moved or renamed it: look again at what the scanner reports), during it if any replaced directory is not exactly the two
+placeholder files (an original file survived, or the copy failed), and after it if node cannot `require` `next`,
+`next/dist/server/lib/start-server`, `next/dist/lib/install-dependencies` and `next/dist/compiled/cross-spawn` from
+`apps/<app>/.next/standalone/apps/<app>` (the same resolution `server.js` uses through the pnpm layout). When bumping Next,
+the guard is what to read first: if it fails, the new release requires something else the removal broke. If a future Next
+calls cross-spawn on the server path (not only on its CLI), the placeholder throws and the container fails loudly instead of
+running without it; the answer then is a Next version whose vendored copy is 7.1.0 or later, not a fake version number.
 
 ## Check it worked
 

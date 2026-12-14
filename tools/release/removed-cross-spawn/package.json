@@ -1,0 +1,8 @@
+{
+  "name": "zuz-removed-cross-spawn",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Placeholder (T-1547). Next's vendored cross-spawn (next/dist/compiled/cross-spawn) was removed from the standalone output to pass the critical-CVE gate; this stub keeps require() resolving and throws if it is ever called. It is not cross-spawn.",
+  "main": "index.js",
+  "license": "UNLICENSED"
+}
