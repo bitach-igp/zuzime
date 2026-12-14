@@ -1683,16 +1683,17 @@ run "the_release_role_pushes_release_images_and_nothing_else" {
   }
 
   # Everything it may do: push, read back what it pushed (release.yml's tag check, digest, SBOM pull, referrer lookup and scan wait),
-  # log in, the scan gate's Inspector findings and the registry's scan type, and get or create the release record (T-0087). Nothing else.
+  # log in, the scan gate's Inspector findings and coverage (the scan wait's DescribeImageScanFindings reaches Inspector as this role,
+  # T-1539) and the registry's scan type, and get or create the release record (T-0087). Nothing else.
   assert {
     condition = toset(flatten([for s in data.aws_iam_policy_document.release.statement : s.actions if s.effect == null || s.effect == "Allow"])) == toset([
       "ecr:PutImage", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload",
       "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:DescribeImageScanFindings", "ecr:DescribeImages",
       "ecr:GetDownloadUrlForLayer", "ecr:ListImages",
-      "ecr:GetAuthorizationToken", "inspector2:ListFindings", "ecr:GetRegistryScanningConfiguration",
+      "ecr:GetAuthorizationToken", "inspector2:ListCoverage", "inspector2:ListFindings", "ecr:GetRegistryScanningConfiguration",
       "ssm:GetParameter", "ssm:PutParameter",
     ])
-    error_message = "the release role pushes, reads back, logs in, reads the scan gate's inputs and gets or creates the release record, nothing else"
+    error_message = "the release role pushes, reads back, logs in, reads the scan wait's and the scan gate's inputs (Inspector coverage and findings) and gets or creates the release record, nothing else"
   }
 
   assert {
@@ -1720,6 +1721,55 @@ run "the_release_role_pushes_release_images_and_nothing_else" {
   assert {
     condition     = aws_iam_role.release.assume_role_policy == data.aws_iam_policy_document.trust_release.json && aws_iam_role_policy.release.policy == data.aws_iam_policy_document.release.json && aws_iam_role_policy.release.role == aws_iam_role.release.id
     error_message = "the release role carries its own trust and permissions"
+  }
+}
+
+# T-1539: with ENHANCED scanning ECR answers DescribeImageScanFindings from Amazon Inspector and makes that call as the caller's principal
+# (forward access sessions), so the release role's own identity policy needs both Inspector List actions. Run 49249211537 failed at the
+# scan wait with "not authorized to perform: inspector2:ListCoverage".
+run "the_release_role_reads_inspector_findings_and_coverage_and_no_more" {
+  command = apply
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  assert {
+    condition     = length([for s in data.aws_iam_policy_document.release.statement : s if anytrue([for a in s.actions : startswith(a, "inspector2:")])]) == 1
+    error_message = "exactly one release role statement holds an inspector2 action"
+  }
+
+  assert {
+    condition     = toset(flatten([for s in data.aws_iam_policy_document.release.statement : [for a in s.actions : a if startswith(a, "inspector2:")]])) == toset(["inspector2:ListCoverage", "inspector2:ListFindings"])
+    error_message = "the release role's inspector2 actions are exactly ListCoverage (ECR's scan wait, via forward access sessions) and ListFindings (that and the gate's list-findings)"
+  }
+
+  assert {
+    condition = alltrue([
+      for s in data.aws_iam_policy_document.release.statement :
+      (s.effect == null || s.effect == "Allow") && toset(s.resources) == toset(["*"]) && length(s.condition) == 0
+      if anytrue([for a in s.actions : startswith(a, "inspector2:")])
+    ])
+    error_message = "the Inspector statement is an Allow on exactly * with no condition block, like its sibling statements (List actions have no resource type)"
+  }
+}
+
+run "no_other_role_has_an_inspector_action" {
+  command = apply
+
+  module {
+    source = "./modules/oidc"
+  }
+
+  assert {
+    condition = !anytrue(flatten([
+      for s in concat(
+        data.aws_iam_policy_document.ci.statement, data.aws_iam_policy_document.ci_prod.statement,
+        data.aws_iam_policy_document.plan.statement, data.aws_iam_policy_document.staging_deploy.statement,
+        data.aws_iam_policy_document.handoff.statement, data.aws_iam_policy_document.preview_app.statement
+      ) : [for a in s.actions : startswith(a, "inspector2:")]
+    ]))
+    error_message = "no role but the release role has an inspector2 action (ListCoverage and ListFindings are the release role's alone)"
   }
 }
 
