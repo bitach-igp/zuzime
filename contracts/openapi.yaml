@@ -4363,6 +4363,195 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/StaffStepUpResult" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/team:
+    get:
+      operationId: listAdminTeam
+      tags: [admin]
+      summary: Zuz staff accounts (address masked) and the staff changes waiting for a second admin
+      description: >-
+        REQ-AUTH-011 (T-1488, ADR-020 sections 1 and 5). Staff token whose account holds a live `admin` grant; anyone else is 403 "Not permitted", the
+        same answer as for an unknown id. Removed accounts are not listed. No e-mail address leaves the API in clear.
+      security: [{ staff: [] }]
+      responses:
+        "200":
+          description: The team
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffTeam" }
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      operationId: proposeAdminStaffInvite
+      tags: [admin]
+      summary: Propose a new staff member (a second admin approves)
+      description: >-
+        REQ-AUTH-011. Creates an `invited` account with no role and no code; the change takes effect when another admin approves it, and the code is
+        in that answer. Until T-1494 only `admin` can be granted (422 VALIDATION_FAILED otherwise). A live address, or an open change, is 409
+        IDEMPOTENCY_CONFLICT. Staff token with a live `admin` grant only.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StaffInviteRequest" }
+      responses:
+        "201":
+          description: The proposed change
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffChangeResult" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/team/{id}:
+    patch:
+      operationId: proposeAdminStaffRoles
+      tags: [admin]
+      summary: Propose a new role set for a staff member (a second admin approves)
+      description: >-
+        REQ-AUTH-011, REQ-AUTH-012. `roles` replaces the set. Until T-1494 a set may hold only `admin`, or roles the member already has (removing
+        roles is allowed): anything else is 422 VALIDATION_FAILED. A set equal to the current one, or one that leaves fewer than two active admins,
+        is refused. Staff token with a live `admin` grant only.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StaffRolesRequest" }
+      responses:
+        "201":
+          description: The proposed change
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffChangeResult" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/team/{id}/removals:
+    post:
+      operationId: proposeAdminStaffRemoval
+      tags: [admin]
+      summary: Propose removing a staff member (a second admin approves)
+      description: REQ-AUTH-011, REQ-AUTH-012. A removal that would leave fewer than two active admins is 403. No body. Staff token with a live `admin` grant only.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      responses:
+        "201":
+          description: The proposed change
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffChangeResult" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/team/{id}/reenrolments:
+    post:
+      operationId: proposeAdminStaffReenrolment
+      tags: [admin]
+      summary: Propose a re-enrolment of a staff member's passkeys (a second admin approves)
+      description: >-
+        REQ-AUTH-011. On approval every passkey and session of the member is revoked and a 24 hour code is returned once to the approver. No body.
+        Staff token with a live `admin` grant only.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      responses:
+        "201":
+          description: The proposed change
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffChangeResult" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/team/{id}/reinstatements:
+    post:
+      operationId: proposeAdminStaffReinstatement
+      tags: [admin]
+      summary: Propose lifting a suspension (a second admin approves)
+      description: REQ-AUTH-011. Only a suspended account fits. No body. Staff token with a live `admin` grant only.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      responses:
+        "201":
+          description: The proposed change
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffChangeResult" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/team/{id}/suspensions:
+    post:
+      operationId: suspendAdminStaff
+      tags: [admin]
+      summary: Suspend a staff member at once (one admin)
+      description: >-
+        REQ-AUTH-011 (ADR-020 section 5). Immediate and exempt from the two-admin floor, the caller's own account included. Revokes every session and
+        step-up token, expires the member's open proposals, is audited and mailed to the staff alert address. Staff token with a live `admin` grant only.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StaffReasonRequest" }
+      responses:
+        "200":
+          description: The suspended member
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZuzStaffMember" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/team-changes/{id}/approve:
+    post:
+      operationId: approveAdminTeamChange
+      tags: [admin]
+      summary: Second approval of a staff change
+      description: >-
+        REQ-AUTH-011, REQ-AUTH-012. Must come from an admin who is neither the proposer nor the subject; the change applies in the same transaction.
+        An invite or a re-enrolment returns its code in `inviteCode` ONCE: only its hash is stored. A replay by the same approver answers the decision
+        with `inviteCodeShown: true` and no code (the Idempotency-Key is checked, but the replay is recognised by the approver's own recorded
+        decision, so a retry with another key is a replay too). The answer is `Cache-Control: no-store`. An id that is not a staff change is 404, as
+        is an unknown one. Staff token with a live `admin` grant only.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      responses:
+        "200":
+          description: The decided change
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffChangeDecision" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/team-changes/{id}/reject:
+    post:
+      operationId: rejectAdminTeamChange
+      tags: [admin]
+      summary: Turn a staff change down
+      description: >-
+        REQ-AUTH-011. Any admin except the proposer and the subject; a rejected invite removes the invited account. `reason` is required and is
+        not stored (the service has no field for it yet). Staff token with a live `admin` grant only.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StaffReasonRequest" }
+      responses:
+        "200":
+          description: The rejected change
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffChangeResult" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/flags:
     get:
       operationId: listAdminFlags
@@ -6323,6 +6512,66 @@ components:
         options: { type: object }
         stepUpToken: { type: string }
         expiresAt: { type: string, format: date-time }
+    ZuzStaffMember:
+      type: object
+      required: [id, displayName, emailMasked, status, roles, passkeys]
+      properties:
+        id: { type: string, format: uuid }
+        displayName: { type: string }
+        emailMasked: { type: string, description: "First character, three asterisks and the domain; never the address" }
+        status: { type: string, enum: [invited, active, suspended] }
+        roles: { type: array, items: { type: string, enum: [admin, compliance, finance, ops, support] } }
+        passkeys: { type: integer, minimum: 0 }
+        lastSignInAt: { type: string, format: date-time }
+    ZuzStaffChange:
+      type: object
+      required: [id, staffId, change, status, proposedBy, expiresAt]
+      properties:
+        id: { type: string, format: uuid, description: The approval request id }
+        staffId: { type: string, format: uuid }
+        change: { type: string, enum: [invite, roles, remove, reenrol, reinstate] }
+        roles: { type: array, items: { type: string, enum: [admin, compliance, finance, ops, support] } }
+        status: { type: string, enum: [pending, awaiting_second_approval, approved, rejected, expired] }
+        proposedBy: { type: string, format: uuid, description: The proposer's staff id }
+        expiresAt: { type: string, format: date-time }
+    StaffTeam:
+      type: object
+      required: [items, changes]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/ZuzStaffMember" } }
+        changes: { type: array, description: Open changes, items: { $ref: "#/components/schemas/ZuzStaffChange" } }
+    StaffChangeResult:
+      type: object
+      required: [change]
+      properties:
+        change: { $ref: "#/components/schemas/ZuzStaffChange" }
+    StaffChangeDecision:
+      type: object
+      required: [change]
+      properties:
+        change: { $ref: "#/components/schemas/ZuzStaffChange" }
+        inviteCode: { type: string, description: "An invite or re-enrolment code, in the first answer only; give it to the person in person" }
+        inviteCodeShown: { type: boolean, description: "A replay of an approve that issued a code: the code was shown once and is not repeated" }
+    StaffInviteRequest:
+      type: object
+      additionalProperties: false
+      required: [displayName, email, roles]
+      properties:
+        displayName: { type: string, minLength: 1, maxLength: 120 }
+        email: { type: string, format: email, maxLength: 254 }
+        roles: { type: array, minItems: 1, maxItems: 5, items: { type: string, enum: [admin, compliance, finance, ops, support] } }
+    StaffRolesRequest:
+      type: object
+      additionalProperties: false
+      required: [roles]
+      properties:
+        roles: { type: array, minItems: 1, maxItems: 5, items: { type: string, enum: [admin, compliance, finance, ops, support] } }
+    StaffReasonRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 500 }
     StepUpResult:
       type: object
       properties:
