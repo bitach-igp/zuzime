@@ -167,6 +167,10 @@ locals {
     staff_jwks_secret_arn      = module.secrets.arns["staff-jwks"]
     db_tool_task_definition    = aws_ecs_task_definition.db_tool.family
     db_tool_security_group_id  = aws_security_group.db_tool.id
+    # T-1556: the previews migrate their databases with this task (infra/preview/scripts/preview-db.sh migrate); the family runs its latest
+    # revision, as the db-tool does, so each release's migrate image reaches them without a new export.
+    migrate_task_definition   = module.migrate.task_definition_family
+    migrate_security_group_id = module.migrate.security_group_id
     # T-1319: the previews' own source registry, not the release replica in staging's region (which has no zuz-preview/* repositories).
     ecr_registry   = var.preview_ecr_registry
     hosted_zone_id = var.hosted_zone_id

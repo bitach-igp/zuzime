@@ -835,7 +835,27 @@ test('T-0079: deploy-staging calls deploy.yml with the release tag once the imag
   assert.match(job, /^ {4}needs: \[resolve, summary\]$/m);
   assert.match(job, /^ {4}uses: \.\/\.github\/workflows\/deploy\.yml$/m);
   assert.match(job, /^ {6}image_tag: \$\{\{ needs\.resolve\.outputs\.tag \}\}$/m);
-  assert.doesNotMatch(job, /environment:|secrets:/);
+  assert.doesNotMatch(job, /environment:/);
+});
+
+// T-1559: a called workflow reads an environment secret only if the caller passes it (docs.github.com, "Reuse workflows", "Using inputs and
+// secrets in a reusable workflow": "The caller workflow must still pass the secret", and without it the secret "resolves to an empty string
+// ... The workflow run doesn't show an error"). Release run 49410305815 reached deploy.yml's pager check with PAGER empty. Pass that one secret
+// by name, never `secrets: inherit` (which hands the called file every repository and organization secret).
+test('T-1559: deploy-staging passes the one secret deploy.yml reads, by name, and does not inherit', () => {
+  const job = jobText('deploy-staging');
+  const passed = yamlBlock(job, 'secrets:', 4).map((l) => l.trim());
+  assert.deepEqual(passed, ['PAGER_ENDPOINT: ${{ secrets.PAGER_ENDPOINT }}']);
+  assert.doesNotMatch(job, /\binherit\b/);
+  assert.doesNotMatch(releaseYml().replace(/^\s*#.*$/gm, ''), /secrets:\s*inherit/, 'no job of release.yml inherits every secret');
+  // What the called file declares is what the caller passes, and what it reads.
+  const deploy = fs.readFileSync(path.join(root, '.github/workflows/deploy.yml'), 'utf8').replace(/^\s*#.*$/gm, '');
+  const read = [...new Set([...deploy.matchAll(/\bsecrets\.([A-Za-z0-9_]+)/g)].map((m) => m[1]))].filter((n) => n !== 'GITHUB_TOKEN');
+  assert.deepEqual(read, ['PAGER_ENDPOINT']);
+  const declared = /^ {2}workflow_call:\n(?: {4}.*\n|\n)*?^ {4}secrets:\n((?: {6,}.*\n)+)/m.exec(deploy);
+  assert.ok(declared, 'workflow_call declares its secrets');
+  assert.deepEqual([...declared[1].matchAll(/^ {6}([A-Za-z0-9_]+):$/gm)].map((m) => m[1]), ['PAGER_ENDPOINT']);
+  assert.match(declared[1], /^ {8}required: true$/m);
 });
 
 test('T-0079: handoff needs deploy-staging, has no environment, exactly contents read and id-token write, and no prod credential but the two roles', () => {

@@ -38,6 +38,36 @@ Three options were considered:
    The create step is idempotent (`WHERE NOT EXISTS … \gexec`), so a re-run after a failed apply
    is safe.
 
+## How the database is migrated (T-1556)
+
+`null_resource.database` (or `standing_database`) only creates an EMPTY database. `null_resource.migrate` then runs staging's migrate task
+(`zuz-staging-migrate`: `db/prepare.mjs` on the release's `zuz/migrate` image, the one `terraform output migrate_task` describes in
+`envs/staging`) through `scripts/preview-db.sh migrate`, and the api and worker `depend_on` it, so no service starts, or rolls to a new image,
+before the schema is there. The script is the db-tool pattern: it assumes staging's `zuz-deploy` (so the ECS calls need no grant on the
+shared-account preview roles), runs the task on the migrate task's own subnets and security group, waits, and fails the apply unless the
+container exits 0 (a wait that gives up stops the task).
+
+- **Which database.** The task's default `PGDATABASE` is staging's REAL database (`club`). The only override is the container environment
+  `PGDATABASE=<preview db>`; the script refuses (exit 2, before any AWS call) every name but `preview_app` and `preview_<digits>` and any task
+  definition family that does not end in `-migrate`, and stops the task if ECS's response does not echo the override.
+- **When.** The image tag is a trigger, so it runs on every deploy of the standing instance and every push to a labelled PR; the migrations
+  are idempotent. It is its own resource, with neither `prevent_destroy` nor a destroy provisioner: replacing it changes no database, and the
+  standing database's resource (create only, `prevent_destroy`, `ignore_changes = [triggers]`) is untouched.
+- **Which migrations.** The release's image, not the PR's own: the task holds the master credentials, so a pull request's code must not run
+  there. A migration that landed after the last release reaches a preview with that release (the staging deploy updates the task definition).
+- **Roles.** `prepare.mjs` sets the service roles' passwords from the same secrets as staging and re-runs `roles.sql` (idempotent), which is how
+  `club_app` can log in to the preview database with `PGPASSWORD`. Two runs at the same moment can fail on `tuple concurrently updated` while
+  altering a role. That includes a preview migrating while a staging release runs its own migrate task: the staging release can be the one
+  that fails, and may need a re-run too. Re-run whichever workflow failed.
+- **Time limit.** `aws ecs wait tasks-stopped` gives up after about 10 minutes (100 polls, 6 seconds apart). The script then stops the task,
+  which can be partway through a migration. That is acceptable on a preview database: the migrations are idempotent and the next apply runs
+  the task again.
+- **Plans.** `null_resource.migrate` is replaced on every image tag and the api and worker `depend_on` it, so the `ecs-service` module's data
+  sources (`aws_region`, the policy documents) are read at apply time, not at plan time, and a plan also lists in-place updates of the services'
+  IAM roles and policies beside the image change. Expected; nothing is replaced or destroyed by it.
+- **Access.** Nothing new in `modules/oidc`: `zuz-github-ci` and `zuz-github-preview-app` only assume `zuz-deploy`, whose `PowerUserAccess`
+  already covers `ecs:RunTask` (the staging deploy runs this task the same way, `tools/release/deploy/run-migrate.sh`).
+
 ## How the app gets its database password
 
 `DATABASE_URL` is `postgres://club_app@<host>:5432/preview_<n>?sslmode=require` with **no
@@ -48,7 +78,8 @@ URL carries none, so the password stays in Secrets Manager only.
 Assumptions on the application side (owned by other task cards):
 
 - `club_app` exists on the staging instance with its password in that secret (T-0005 roles).
-- The api/worker images run migrations on boot when `MIGRATE_ON_BOOT=true` (T-0005 tooling).
+- The api and worker images do NOT migrate on boot (T-1556: the boot-time migrate switch the stack used to set had no reader in any code and is gone). The database is
+  prepared by staging's migrate task, see "How the database is migrated" below.
 - `apps/api/Dockerfile` and `apps/worker/Dockerfile` build the two images; the api exposes
   `GET /healthz` on port 3000 and serves the OpenAPI paths under `/v1`.
 
@@ -135,6 +166,9 @@ cancelled). The `preview` EAS profile (`apps/mobile/eas.json`) points at `https:
   workflow once by hand and check `https://preview.staging.zuzime.com/healthz`. (4) Build the `preview` profile with EAS. (5) Cost: two always-on
   Fargate tasks of 0.5 vCPU / 1 GB, about US$36 a month at us-east-1 list prices, plus small log and ECR storage; the RDS instance and ALB are
   staging's, shared.
+- **T-1556.** The migration needs staging's migrate task and its two new exports (`/zuz/staging/preview/migrate_task_definition` and
+  `migrate_security_group_id`): apply `envs/staging` (after any `envs/shared` change) before the preview workflows run, or the apply fails
+  reading the missing parameters. Nothing changes in `envs/shared`.
 
 ### Owner step for T-1534 (after the merge; a person, never an agent)
 
