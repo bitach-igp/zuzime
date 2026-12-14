@@ -204,8 +204,8 @@ jobs:
       # Ariga's release site, checked against the digest pinned here and the one Ariga publishes; no install script.
       - name: Install Atlas
         env:
-          ATLAS_VERSION: v1.3.8
-          ATLAS_SHA256: 00bbb0a28e41198ae4507f0130b7151ce002404ebe4b6a0c0e27c12ddb95bc86
+          ATLAS_VERSION: v1.4.4
+          ATLAS_SHA256: c002b9e1f850b6785a10f0398a3b6d64ed0497a53acec2e3f718df14f986721b
         run: |
           bin="atlas-linux-amd64-${ATLAS_VERSION}"
           base="https://release.ariga.io/atlas"
