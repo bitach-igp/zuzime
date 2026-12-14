@@ -40,7 +40,20 @@ export const WEB_HEADER_RULES = [
   { name: 'content-security-policy', test: (h) => (h('content-security-policy') ?? '').trim() !== '', need: 'a Content-Security-Policy header' },
 ];
 
-/** A handshake refused because of the protocol version (what a TLS 1.3 only host sends to a TLS 1.2 client). */
+/** What the load balancers' ELBSecurityPolicy-TLS13-1-2-Res-2021-06 allows at TLS 1.2 (T-1541): ECDHE with AES-GCM, nothing else. */
+export const TLS12_ALLOWED_CIPHERS = new Set(['ECDHE-ECDSA-AES128-GCM-SHA256', 'ECDHE-RSA-AES128-GCM-SHA256', 'ECDHE-ECDSA-AES256-GCM-SHA384', 'ECDHE-RSA-AES256-GCM-SHA384']);
+const TLS12_STRONG_OFFER = [...TLS12_ALLOWED_CIPHERS].join(':');
+/** CBC suites with and without forward secrecy, and RSA key exchange; no AEAD suite. A host on the Res policy shares none of them. */
+const TLS12_WEAK_OFFER = ['ECDHE-RSA-AES128-SHA256', 'ECDHE-RSA-AES256-SHA384', 'ECDHE-RSA-AES128-SHA', 'ECDHE-RSA-AES256-SHA', 'ECDHE-ECDSA-AES128-SHA256', 'ECDHE-ECDSA-AES256-SHA384', 'AES128-SHA256', 'AES256-SHA256', 'AES128-SHA', 'AES256-SHA'].join(':');
+/** node's OpenSSL refuses to offer TLS 1.0 and 1.1 at its default security level; lowering it for this probe only lets the hello go out. */
+const TLS_LEGACY_OFFER = 'DEFAULT:@SECLEVEL=0';
+
+/** The server's handshake-failure alert (no cipher in common). A local error such as "no ciphers available" is not this. */
+export function isHandshakeRefusal(e) {
+  return /alert[_ ]handshake[_ ]failure|ALERT_HANDSHAKE_FAILURE/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`);
+}
+
+/** A handshake refused because of the protocol version (what a host that does not offer TLS 1.1 sends to a TLS 1.1 client). */
 export function isVersionRefusal(e) {
   const text = `${e?.code ?? ''} ${e?.message ?? ''}`;
   return e?.code === 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION' || /protocol version|unsupported protocol/i.test(text);
@@ -49,13 +62,13 @@ export function isVersionRefusal(e) {
 /** Network failures that mean "nothing answered from here" (the admin host behind an allow-list or the VPN). */
 const REFUSAL_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
 
-/** What the TLS probes do: injected in the tests, node:tls in the CLI. Resolves with the negotiated protocol, rejects on failure. */
-export function realTlsProbe({ host, port, minVersion, maxVersion, timeoutMs = 10_000 }) {
+/** What the TLS probes do: injected in the tests, node:tls in the CLI. Resolves with the negotiated protocol and cipher, rejects on failure. */
+export function realTlsProbe({ host, port, minVersion, maxVersion, ciphers, timeoutMs = 10_000 }) {
   return new Promise((resolve, reject) => {
-    const socket = tls.connect({ host: host.replace(/^\[|\]$/g, ''), port, servername: host.replace(/^\[|\]$/g, ''), ...(minVersion ? { minVersion } : {}), ...(maxVersion ? { maxVersion } : {}), timeout: timeoutMs }, () => {
+    const socket = tls.connect({ host: host.replace(/^\[|\]$/g, ''), port, servername: host.replace(/^\[|\]$/g, ''), ...(minVersion ? { minVersion } : {}), ...(maxVersion ? { maxVersion } : {}), ...(ciphers ? { ciphers } : {}), timeout: timeoutMs }, () => {
       const protocol = socket.getProtocol();
       socket.end();
-      resolve({ protocol });
+      resolve({ protocol, cipher: socket.getCipher()?.name });
     });
     socket.once('timeout', () => {
       socket.destroy();
@@ -107,28 +120,48 @@ export function buildChecks() {
       },
     },
     {
-      name: 'api-tls13-only',
+      name: 'api-tls-modern',
       async run({ urls, tlsProbe }) {
         const t = urls.api;
         if (!t.https) skip('the API URL is http (local); nothing to negotiate');
         const target = { host: t.host, port: t.port };
-        let old;
-        try {
-          old = await tlsProbe({ ...target, maxVersion: 'TLSv1.2' });
-        } catch (e) {
-          // Only a protocol-version refusal is the answer wanted; a DNS, connect or certificate error says nothing about TLS 1.2.
-          if (!isVersionRefusal(e)) fail(`could not tell whether TLS 1.2 is refused: ${e instanceof Error ? e.message : String(e)}`);
-          old = undefined;
-        }
-        if (old) fail(`the API host completed a handshake at ${old.protocol} when offered TLS 1.2 at most`);
+        const why = (e) => (e instanceof Error ? e.message : String(e));
+        // 1. TLS 1.3 must be negotiated.
         let modern;
         try {
           modern = await tlsProbe({ ...target, minVersion: 'TLSv1.3' });
         } catch (e) {
-          fail(`the API host did not complete a TLS 1.3 handshake: ${e instanceof Error ? e.message : String(e)}`);
+          fail(`the API host did not complete a TLS 1.3 handshake: ${why(e)}`);
         }
         if (modern.protocol !== 'TLSv1.3') fail(`TLS 1.3 was asked for and ${modern.protocol} was negotiated`);
-        return 'TLS 1.2 refused, TLS 1.3 accepted';
+        // 2. TLS 1.2 is accepted (Android 7 to 9 have no TLS 1.3), and only with ECDHE and AES-GCM.
+        let strong;
+        try {
+          strong = await tlsProbe({ ...target, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', ciphers: TLS12_STRONG_OFFER });
+        } catch (e) {
+          fail(isHandshakeRefusal(e) ? `TLS 1.2 with ECDHE AES-GCM was refused: ${why(e)}` : `TLS 1.2 with ECDHE AES-GCM did not complete: ${why(e)}`);
+        }
+        if (strong.protocol !== 'TLSv1.2' || !TLS12_ALLOWED_CIPHERS.has(strong.cipher)) fail(`TLS 1.2 negotiated ${strong.cipher ?? 'no cipher'} at ${strong.protocol}, which is not an allowed TLS 1.2 cipher (ECDHE with AES-GCM)`);
+        let weak;
+        try {
+          weak = await tlsProbe({ ...target, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', ciphers: TLS12_WEAK_OFFER });
+        } catch (e) {
+          // Only the server's handshake-failure alert is the answer wanted; DNS, connect, timeout, certificate and local errors say nothing about the cipher policy.
+          if (!isHandshakeRefusal(e)) fail(`could not tell whether TLS 1.2 with a weak cipher is refused: ${why(e)}`);
+          weak = undefined;
+        }
+        if (weak) fail(`the API host completed a TLS 1.2 handshake with ${weak.cipher} when offered only CBC and non-forward-secret ciphers`);
+        // 3. TLS 1.1 and lower are refused.
+        let old;
+        try {
+          old = await tlsProbe({ ...target, minVersion: 'TLSv1', maxVersion: 'TLSv1.1', ciphers: TLS_LEGACY_OFFER });
+        } catch (e) {
+          // Either server alert is a refusal: protocol_version (70) or handshake_failure (40, which AWS ALBs are believed to send to an unsupported-version hello; confirmed at the first staging deploy). A DNS, connect, timeout, certificate or local client error says nothing about TLS 1.1.
+          if (!isVersionRefusal(e) && !isHandshakeRefusal(e)) fail(`could not tell whether TLS 1.1 and lower are refused: ${why(e)}`);
+          old = undefined;
+        }
+        if (old) fail(`the API host completed a handshake at ${old.protocol} when offered TLS 1.1 at most`);
+        return `TLS 1.3 negotiated, TLS 1.2 only with ECDHE AES-GCM (${strong.cipher}), TLS 1.1 and lower refused`;
       },
     },
     {

@@ -3,10 +3,17 @@
 import { randomBytes } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Secret, uuidv7 } from '@zuz/domain';
-import { AuthSimulator, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
+import { AuthSimulator, NotifySimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { AuditService } from '../audit/service.ts';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
+import { OtpService } from '../auth/otp.ts';
+import { PasskeyService } from '../auth/passkeys.ts';
+import { CeremonyRateLimiter } from '../auth/rate-limit.ts';
+import { InMemoryIdentityRepository } from '../auth/repository.ts';
+import { TokenService, generateSigningKey } from '../auth/tokens.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database } from '../db.ts';
+import { makeRequest } from '../test-http.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { StaffAuthService } from './staff-auth.ts';
 import { FOUNDING_INVITE_TTL_MS, INVITE_TTL_MS, REENROLMENT_INVITE_TTL_MS, inviteHash, newInviteCode } from './staff-invites.ts';
@@ -16,6 +23,8 @@ const START = '2026-12-14T09:00:00Z';
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+/** A limiter nothing reaches in these tests (the limit tests build their own). */
+const openLimiter = (d: Database) => new CeremonyRateLimiter({ repo: new PostgresIdentityRepository(d, pii), index: (v, c) => pii.index(v, c), limitPerMinute: 1000, bucketContext: 'identity.auth_rate_bucket.staff' });
 const NOT_VALID = { code: 'UNAUTHENTICATED', message: 'Invite code not valid' };
 
 let db: TestDatabase;
@@ -23,6 +32,7 @@ let clock: AdvanceableClock;
 let repo: StaffRepository;
 let svc: StaffAuthService;
 let port: AuthSimulator;
+let notify: NotifySimulator;
 const emails = new Map<string, string>();
 
 beforeEach(async () => {
@@ -30,7 +40,8 @@ beforeEach(async () => {
   clock = fixedClock(START) as AdvanceableClock;
   repo = new StaffRepository(db, pii);
   port = new AuthSimulator(clock);
-  svc = new StaffAuthService({ repo, port, audit: new AuditService(db), clock });
+  notify = new NotifySimulator();
+  svc = new StaffAuthService({ repo, port, audit: new AuditService(db), clock, limiter: openLimiter(db), notify, alertTo: 'alerts@zuz.example' });
   emails.clear();
 });
 afterEach(async () => db.close());
@@ -130,7 +141,7 @@ describe('T-1508 (c) the two-admin window', () => {
             }),
           ),
       };
-      const racing = new StaffAuthService({ repo: new StaffRepository(hooked, pii), port, audit: new AuditService(db), clock });
+      const racing = new StaffAuthService({ repo: new StaffRepository(hooked, pii), port, audit: new AuditService(db), clock, limiter: openLimiter(db) });
       await expect(racing.enrol({ code, response })).rejects.toMatchObject(NOT_VALID);
       expect((await db.query<{ status: string }>(`select status from identity.staff_account where id = $1`, [id])).rows[0]!.status).toBe('invited');
       expect(await count(`identity.staff_passkey where staff_id = $1`, [id])).toBe(0);
@@ -275,3 +286,236 @@ describe('T-1508 (i) and (j) nothing secret is stored or audited', () => {
 });
 
 const normalise = (code: string): string => code.split('-').join('');
+
+// ---- T-1509: passkey sign-in, failure alert, rate limits ----
+const STAFF_ERR = { code: 'UNAUTHENTICATED', message: 'Sign-in failed' };
+let attempts = 0;
+const newAttempt = () => `attempt-${++attempts}-${uuidv7()}`;
+async function staff(roles: string[] = ['ops']): Promise<{ id: string; device: SimPasskeyDevice }> {
+  const id = await account('invited', 'invite', roles);
+  const device = new SimPasskeyDevice();
+  const code = await invite(id, 'invite');
+  await svc.enrol({ code, response: await device.register((await svc.enrol({ code })).options!) });
+  return { id, device };
+}
+async function signIn(device: SimPasskeyDevice, over: { svc?: StaffAuthService; attemptId?: string; req?: ReturnType<typeof from> } = {}) {
+  const s = over.svc ?? svc;
+  const attemptId = over.attemptId ?? newAttempt();
+  const { options } = await s.signIn({ attemptId, ...(over.req ? { req: over.req } : {}) });
+  return s.signIn({ attemptId, response: await device.authenticate(options!), ...(over.req ? { req: over.req } : {}) });
+}
+const failedCount = async (id: string) => Number((await db.query<{ n: number }>(`select failed_assertions as n from identity.staff_account where id = $1`, [id])).rows[0]!.n);
+const from = (ip: string) => makeRequest({ method: 'POST', path: '/admin/auth/sign-in', headers: { 'x-forwarded-for': ip }, now: clock.now() });
+/** Fails one verification for a known account: a good ceremony and a tampered signature. */
+async function failOnce(device: SimPasskeyDevice) {
+  const attemptId = newAttempt();
+  const { options } = await svc.signIn({ attemptId });
+  const bad = { ...(await device.authenticate(options!)), signature: 'AAAA' };
+  return svc.signIn({ attemptId, response: bad }).catch((e: unknown) => e);
+}
+/** Runs `fn` right after the first statement containing `marker` (outside a transaction), the way a concurrent writer would land there. */
+function after(marker: string, fn: () => Promise<unknown>): StaffAuthService {
+  let done = false;
+  const hooked: Database = {
+    query: async <R,>(t: string, p?: readonly unknown[]) => {
+      const r = await db.query<R>(t, p);
+      if (!done && t.includes(marker)) {
+        done = true;
+        await fn();
+      }
+      return r;
+    },
+    transaction: (f) => db.transaction(f),
+  };
+  return new StaffAuthService({ repo: new StaffRepository(hooked, pii), port, audit: new AuditService(db), clock, limiter: openLimiter(db) });
+}
+
+describe('T-1509 (a) sign-in with a discoverable credential', () => {
+  it('options have an empty allow-list and user verification; the assertion answers a session that resolves and moves the counter', async () => {
+    const { id, device } = await staff();
+    const { options } = await svc.signIn({ attemptId: 'attempt-options' });
+    expect(options).toMatchObject({ allowCredentials: [], userVerification: 'required' });
+    const out = await signIn(device);
+    expect(out.session).toMatchObject({ staffId: id, roles: ['ops'] });
+    expect(await svc.resolveSession(out.sessionSecret!, clock.now())).toMatchObject({ staffId: id });
+    const row = (await db.query<{ counter: string; last_used_at: Date | null }>(`select counter, last_used_at from identity.staff_passkey where staff_id = $1`, [id])).rows[0]!;
+    expect(Number(row.counter)).toBe(1);
+    expect(row.last_used_at).not.toBeNull();
+    expect(await audits('zuz_staff.signed_in')).toHaveLength(1);
+  });
+  it('an attempt id outside 8 to 128 characters is a 422', async () => {
+    await expect(svc.signIn({ attemptId: 'short' })).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    await expect(svc.signIn({ attemptId: 'x'.repeat(129) })).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+  });
+});
+
+describe('T-1509 (b) every refusal is the same body', () => {
+  it('unknown credential, revoked passkey, suspended and removed accounts', async () => {
+    const stranger = new SimPasskeyDevice();
+    await stranger.register(await port.registrationOptions({ id: 'u', name: 'n' }));
+    const revoked = await staff();
+    await db.query(`update identity.staff_passkey set revoked_at = $2, revoked_reason = 'self' where staff_id = $1`, [revoked.id, START]);
+    const suspended = await staff();
+    await db.query(`update identity.staff_account set status = 'suspended' where id = $1`, [suspended.id]);
+    const removed = await staff();
+    await db.query(`update identity.staff_account set status = 'removed' where id = $1`, [removed.id]);
+    const sessions = await count(`identity.staff_session`);
+    const bodies = new Set<string>();
+    for (const d of [stranger, revoked.device, suspended.device, removed.device]) {
+      const e = await signIn(d).catch((x: unknown) => x);
+      expect(e).toMatchObject(STAFF_ERR);
+      bodies.add(JSON.stringify({ code: (e as { code: string }).code, message: (e as Error).message, extra: { ...(e as object) } }));
+    }
+    expect(bodies.size).toBe(1);
+    expect(await count(`identity.staff_session`)).toBe(sessions);
+  });
+});
+
+describe('T-1509 (c) replay and ceremony life', () => {
+  it('a replayed counter is refused; a ceremony is single-use and dies after 60 s', async () => {
+    const { device } = await staff();
+    await signIn(device);
+    device.cloneCounterTo(0);
+    await expect(signIn(device)).rejects.toMatchObject(STAFF_ERR);
+    const attemptId = newAttempt();
+    const { options } = await svc.signIn({ attemptId });
+    const response = await device.authenticate(options!);
+    await svc.signIn({ attemptId, response });
+    await expect(svc.signIn({ attemptId, response })).rejects.toMatchObject(STAFF_ERR);
+    const late = newAttempt();
+    const o2 = (await svc.signIn({ attemptId: late })).options!;
+    const r2 = await device.authenticate(o2);
+    clock.advance(61_000);
+    await expect(svc.signIn({ attemptId: late, response: r2 })).rejects.toMatchObject(STAFF_ERR);
+  });
+  it('a suspension landing after the passkey lookup still refuses, and creates no session', async () => {
+    const { id, device } = await staff();
+    const racing = after('from identity.staff_passkey', () => db.query(`update identity.staff_account set status = 'suspended' where id = $1`, [id]));
+    await expect(signIn(device, { svc: racing })).rejects.toMatchObject(STAFF_ERR);
+    expect(await count(`identity.staff_session where staff_id = $1`, [id])).toBe(1); // the enrolment's own
+  });
+  it('a counter raised by another assertion after the lookup makes this one a replay: no session, no counter write', async () => {
+    const { id, device } = await staff();
+    const racing = after('from identity.staff_passkey', () => db.query(`update identity.staff_passkey set counter = 5 where staff_id = $1`, [id]));
+    await expect(signIn(device, { svc: racing })).rejects.toMatchObject(STAFF_ERR);
+    expect(await count(`identity.staff_session where staff_id = $1`, [id])).toBe(1);
+    expect(Number((await db.query<{ counter: string }>(`select counter from identity.staff_passkey where staff_id = $1`, [id])).rows[0]!.counter)).toBe(5);
+  });
+});
+
+describe('T-1509 (d) repeated failures alert once and never lock out', () => {
+  it('five in a row write one audit row and send one alert without an address; a success resets; the sixth locks nothing', async () => {
+    const { id, device } = await staff();
+    for (let i = 0; i < 4; i++) expect(await failOnce(device)).toMatchObject(STAFF_ERR);
+    expect(await failedCount(id)).toBe(4);
+    await signIn(device);
+    expect(await failedCount(id)).toBe(0);
+    for (let i = 0; i < 4; i++) await failOnce(device);
+    expect(await audits('zuz_staff.sign_in_failures')).toHaveLength(0);
+    expect(notify.sent).toHaveLength(0);
+    await failOnce(device);
+    await failOnce(device);
+    expect(await audits('zuz_staff.sign_in_failures')).toEqual([{ actor_id: id, subject: id, payload: { failures: 5 } }]);
+    expect(notify.sent).toHaveLength(1);
+    expect(notify.sent[0]).toMatchObject({ channel: 'email', to: 'alerts@zuz.example', data: { staffId: id, displayName: 'Dana Staff' } });
+    expect(JSON.stringify(notify.sent[0]!.data)).not.toContain('@');
+    expect(JSON.stringify(notify.sent[0]!.data)).not.toContain(emails.get(id)!);
+    await expect(signIn(device)).resolves.toMatchObject({ session: { staffId: id } });
+  });
+  it('with no alert address the audit row stands alone', async () => {
+    const { id, device } = await staff();
+    const quiet = new StaffAuthService({ repo, port, audit: new AuditService(db), clock, limiter: openLimiter(db) });
+    for (let i = 0; i < 5; i++) {
+      const attemptId = newAttempt();
+      const { options } = await quiet.signIn({ attemptId });
+      await quiet.signIn({ attemptId, response: { ...(await device.authenticate(options!)), signature: 'AAAA' } }).catch(() => undefined);
+    }
+    expect(await audits('zuz_staff.sign_in_failures')).toHaveLength(1);
+    expect(await failedCount(id)).toBe(5);
+    expect(notify.sent).toHaveLength(0);
+  });
+});
+
+describe('T-1509 (e) member and staff ceremonies never mix', () => {
+  it('a member passkey does not sign in as staff, and the member service cannot take a staff ceremony', async () => {
+    const mrepo = new InMemoryIdentityRepository();
+    const otp = new OtpService(port, mrepo, clock);
+    const tokens = new TokenService(mrepo, await generateSigningKey(), { issuer: 'https://api.zuz.example', audience: 'https://api.zuz.example', clock });
+    const passkeys = new PasskeyService(port, mrepo, tokens, clock, otp);
+    const { otpId } = await otp.start({ phone: '+972501234567', locale: 'en' });
+    const v = await otp.verify({ otpId, code: SIM_OTP_CODE, purpose: 'register' });
+    const member = new SimPasskeyDevice();
+    const reg = { otpSessionToken: v.otpSessionToken!, deviceId: 'phone-1', deviceName: 'p' };
+    await passkeys.register({ ...reg, response: await member.register((await passkeys.register(reg)).options!) });
+    await expect(signIn(member)).rejects.toMatchObject(STAFF_ERR);
+    const staffMember = await staff();
+    const attemptId = newAttempt();
+    const { options } = await svc.signIn({ attemptId });
+    await expect(passkeys.authenticate({ deviceId: attemptId, response: await staffMember.device.authenticate(options!) })).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+  });
+});
+
+const limitedFor = () => {
+  const identity = new PostgresIdentityRepository(db, pii);
+  const index = (v: string, c: string) => pii.index(v, c);
+  const limiter = new CeremonyRateLimiter({ repo: identity, index, limitPerMinute: 10, bucketContext: 'identity.auth_rate_bucket.staff' });
+  return { member: new CeremonyRateLimiter({ repo: identity, index, limitPerMinute: 10 }), svc: new StaffAuthService({ repo, port, audit: new AuditService(db), clock, limiter }) };
+};
+describe('T-1509 (f) rate limits', () => {
+  const limited = limitedFor;
+  it('the 11th ceremony call from one address in a minute is 429; member calls from that address do not count', async () => {
+    const { member, svc: limitedSvc } = limited();
+    for (let i = 0; i < 10; i++) await member.check(from('203.0.113.7'));
+    for (let i = 0; i < 10; i++) await limitedSvc.signIn({ attemptId: newAttempt(), req: from('203.0.113.7') });
+    await expect(limitedSvc.signIn({ attemptId: newAttempt(), req: from('203.0.113.7') })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+    await limitedSvc.signIn({ attemptId: newAttempt(), req: from('198.51.100.9') });
+    await limitedSvc.signIn({ attemptId: newAttempt() }); // no address: not counted
+  });
+  it('five failed invite codes make the sixth call 429 even with a valid code; a valid code spends nothing', async () => {
+    const { svc: limitedSvc } = limited();
+    const good = await invite(await account(), 'founding');
+    const req = from('203.0.113.7');
+    for (let i = 0; i < 4; i++) await expect(limitedSvc.enrol({ code: newInviteCode(), req })).rejects.toMatchObject(NOT_VALID);
+    await expect(limitedSvc.enrol({ code: good, req })).resolves.toHaveProperty('options');
+    await expect(limitedSvc.enrol({ code: 'nonsense', req })).rejects.toMatchObject(NOT_VALID);
+    const e = await limitedSvc.enrol({ code: good, req }).catch((x: unknown) => x);
+    expect(e).toMatchObject({ code: 'RATE_LIMITED', message: 'Too many invite code attempts; try again in a minute' });
+    await expect(limitedSvc.enrol({ code: good, req: from('198.51.100.9') })).resolves.toHaveProperty('options');
+  });
+});
+
+describe('T-1509 (f2) a miss at the enrolment verify step counts', () => {
+  it('five verify calls with no ceremony from one address make the next call 429; without an address nothing counts', async () => {
+    const { svc: limitedSvc } = limitedFor();
+    const req = from('203.0.113.8');
+    const response = await new SimPasskeyDevice().register(await port.registrationOptions({ id: 'u', name: 'n' }));
+    for (let i = 0; i < 5; i++) await expect(limitedSvc.enrol({ code: newInviteCode(), response, req })).rejects.toMatchObject(NOT_VALID);
+    await expect(limitedSvc.enrol({ code: newInviteCode(), response, req })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+    for (let i = 0; i < 7; i++) await expect(limitedSvc.enrol({ code: newInviteCode(), response })).rejects.toMatchObject(NOT_VALID);
+  });
+  it('over budget, a verify call with a valid pending ceremony is 429 and leaves the ceremony unconsumed', async () => {
+    const { svc: limitedSvc } = limitedFor();
+    const code = await invite(await account(), 'founding');
+    const { options } = await limitedSvc.enrol({ code }); // no address: nothing counted
+    const response = await new SimPasskeyDevice().register(options!);
+    const req = from('203.0.113.9');
+    const junk = await new SimPasskeyDevice().register(await port.registrationOptions({ id: 'u', name: 'n' }));
+    for (let i = 0; i < 5; i++) await expect(limitedSvc.enrol({ code: newInviteCode(), response: junk, req })).rejects.toMatchObject(NOT_VALID);
+    await expect(limitedSvc.enrol({ code, response, req })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+    expect(await count(`identity.passkey_ceremony where kind = 'staff_registration' and consumed_at is null`)).toBe(1);
+    await expect(limitedSvc.enrol({ code, response, req: from('198.51.100.9') })).resolves.toHaveProperty('session'); // a real enrolment spends 1
+  });
+});
+
+describe('T-1509 (j) the sign-in audit row names the staff id only', () => {
+  it('no credential id, address or e-mail', async () => {
+    const { id, device } = await staff();
+    const limiter = new CeremonyRateLimiter({ repo: new PostgresIdentityRepository(db, pii), index: (v, c) => pii.index(v, c), limitPerMinute: 10, bucketContext: 'identity.auth_rate_bucket.staff' });
+    const limitedSvc = new StaffAuthService({ repo, port, audit: new AuditService(db), clock, limiter });
+    await signIn(device, { svc: limitedSvc, req: from('203.0.113.77') });
+    const rows = (await db.query<{ e: string }>(`select to_jsonb(e)::text as e from audit.entry e where action = 'zuz_staff.signed_in'`)).rows;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.e).toContain(id);
+    for (const secret of [device.credentialId, '203.0.113.77', emails.get(id)!]) expect(rows[0]!.e).not.toContain(secret);
+  });
+});

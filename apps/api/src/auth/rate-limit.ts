@@ -29,6 +29,8 @@ export interface CeremonyRateLimiterOptions {
   /** The PII blind index (`PiiCipher.index`). */
   index: (value: string, context: string) => Uint8Array;
   limitPerMinute: number;
+  /** The blind-index context of the per-address bucket; staff ceremonies pass their own so member and staff traffic never share a count (T-1509). */
+  bucketContext?: string;
 }
 
 export class CeremonyRateLimiter {
@@ -41,15 +43,15 @@ export class CeremonyRateLimiter {
   async check(req: HttpRequest): Promise<void> {
     const address = clientIp(req);
     if (address === undefined) return;
-    await this.checkKey(address, INDEX_CONTEXT, req.now, 'Too many sign-in attempts from this network; try again in a minute');
+    await this.checkKey(address, this.o.bucketContext ?? INDEX_CONTEXT, req.now, 'Too many sign-in attempts from this network; try again in a minute');
   }
 
-  /** Counts `subject` under `context` in the same one-minute window (a party id and an address never share a bucket); throws RATE_LIMITED with `detail` past the limit. With `via` the hit runs on that transaction client. `detail` is fixed copy: never the subject or other PII. */
-  async checkKey(subject: string, context: string, now: Date, detail: string, via?: SqlClient): Promise<void> {
+  /** Counts `subject` under `context` in the same one-minute window (a party id and an address never share a bucket); throws RATE_LIMITED with `detail` past the limit. With `via` the hit runs on that transaction client; `limit` overrides the limiter's own (T-1509: invite codes, 5). `detail` is fixed copy: never the subject or other PII. */
+  async checkKey(subject: string, context: string, now: Date, detail: string, via?: SqlClient, limit: number = this.o.limitPerMinute): Promise<void> {
     const at = now.getTime();
     const start = Math.floor(at / WINDOW_MS) * WINDOW_MS;
     const hits = await this.o.repo.hitAuthRate(this.o.index(subject, context), new Date(start).toISOString(), new Date(start - 2 * WINDOW_MS).toISOString(), via);
-    if (hits > this.o.limitPerMinute) {
+    if (hits > limit) {
       throw new DomainError('RATE_LIMITED', detail, { retryAfterSeconds: Math.max(1, Math.ceil((start + WINDOW_MS - at) / 1000)) });
     }
   }
