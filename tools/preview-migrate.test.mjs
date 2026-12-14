@@ -300,6 +300,10 @@ test('no preview role in modules/oidc gains an ECS action: the run-task calls ar
 test('the workflows still apply first and wait for health after: nothing new to order there', () => {
   for (const f of ['.github/workflows/preview.yml', '.github/workflows/preview-app.yml']) {
     const y = read(f);
-    assert.ok(y.indexOf('name: Terraform apply') < y.indexOf('name: Wait for the api to answer'), f);
+    const apply = y.indexOf('name: Terraform apply');
+    const health = y.indexOf('name: Wait for the api to answer');
+    assert.notEqual(apply, -1, `${f}: no Terraform apply step`);
+    assert.notEqual(health, -1, `${f}: no health wait step`);
+    assert.ok(apply < health, f);
   }
 });

@@ -56,8 +56,15 @@ container exits 0 (a wait that gives up stops the task).
 - **Which migrations.** The release's image, not the PR's own: the task holds the master credentials, so a pull request's code must not run
   there. A migration that landed after the last release reaches a preview with that release (the staging deploy updates the task definition).
 - **Roles.** `prepare.mjs` sets the service roles' passwords from the same secrets as staging and re-runs `roles.sql` (idempotent), which is how
-  `club_app` can log in to the preview database with `PGPASSWORD`. Two runs at the same moment (a preview beside a staging deploy) can fail on
-  `tuple concurrently updated` while altering a role; re-run the workflow.
+  `club_app` can log in to the preview database with `PGPASSWORD`. Two runs at the same moment can fail on `tuple concurrently updated` while
+  altering a role. That includes a preview migrating while a staging release runs its own migrate task: the staging release can be the one
+  that fails, and may need a re-run too. Re-run whichever workflow failed.
+- **Time limit.** `aws ecs wait tasks-stopped` gives up after about 10 minutes (100 polls, 6 seconds apart). The script then stops the task,
+  which can be partway through a migration. That is acceptable on a preview database: the migrations are idempotent and the next apply runs
+  the task again.
+- **Plans.** `null_resource.migrate` is replaced on every image tag and the api and worker `depend_on` it, so the `ecs-service` module's data
+  sources (`aws_region`, the policy documents) are read at apply time, not at plan time, and a plan also lists in-place updates of the services'
+  IAM roles and policies beside the image change. Expected; nothing is replaced or destroyed by it.
 - **Access.** Nothing new in `modules/oidc`: `zuz-github-ci` and `zuz-github-preview-app` only assume `zuz-deploy`, whose `PowerUserAccess`
   already covers `ecs:RunTask` (the staging deploy runs this task the same way, `tools/release/deploy/run-migrate.sh`).
 
