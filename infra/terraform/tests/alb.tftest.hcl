@@ -239,3 +239,53 @@ run "sso_start_rate_below_waf_minimum" {
 
   expect_failures = [var.sso_rate_limits]
 }
+
+# T-1541: every listener negotiates TLS 1.3 and TLS 1.2, and TLS 1.2 only with ECDHE and AES-GCM (no CBC, no RSA key exchange). Android 7 to 9 have
+# no TLS 1.3, so the floor is 1.2 (owner decision 2026-12-14). ELBSecurityPolicy-TLS13-1-2-Res-2021-06 is the AWS policy with exactly that cipher set
+# ("Security policies for your Application Load Balancer"); the plain TLS13-1-2-2021-06 still offers four CBC suites. The deploy smoke check api-tls-modern
+# (tools/smoke/checks.mjs) probes the same three things.
+run "the_public_listeners_accept_tls_13_and_12_with_strong_ciphers_only" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    webhook_listener = {
+      allowed_cidrs = ["203.0.113.0/24"]
+    }
+  }
+
+  assert {
+    condition     = aws_lb_listener.https.ssl_policy == "ELBSecurityPolicy-TLS13-1-2-Res-2021-06"
+    error_message = "T-1541: the 443 listener uses the TLS 1.3 + 1.2 restricted policy (ECDHE with AES-GCM at 1.2), not TLS13-1-2-2021-06 (which has CBC suites), the Ext policies (RSA key exchange) or TLS13-1-3 (no TLS 1.2: Android 7 to 9 could not connect)"
+  }
+
+  assert {
+    condition     = length(aws_lb_listener.webhooks) == 1 && aws_lb_listener.webhooks[0].ssl_policy == "ELBSecurityPolicy-TLS13-1-2-Res-2021-06"
+    error_message = "T-1541: the webhook listener uses the same policy"
+  }
+
+  assert {
+    condition     = length(output.listener_ssl_policies) == 2 && alltrue([for p in output.listener_ssl_policies : p == "ELBSecurityPolicy-TLS13-1-2-Res-2021-06"])
+    error_message = "T-1541: the module reports both listeners' policies and each is the restricted TLS 1.3 + 1.2 one"
+  }
+}
+
+run "an_internal_load_balancer_takes_the_same_policy" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    internal = true
+  }
+
+  assert {
+    condition     = aws_lb_listener.https.ssl_policy == "ELBSecurityPolicy-TLS13-1-2-Res-2021-06" && length(aws_lb_listener.webhooks) == 0
+    error_message = "T-1541: the module has one policy for every ALB (the README names the one policy); the internal and admin ALBs take it too"
+  }
+}
