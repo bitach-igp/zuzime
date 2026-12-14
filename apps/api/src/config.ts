@@ -306,6 +306,35 @@ export function authPasskeyConfig(config: { PROVIDER_AUTH_PASSKEY?: 'sim' | 'web
   return Object.freeze({ provider: 'webauthn', rpId: config.AUTH_RP_ID, origins: Object.freeze(splitAuthOrigins(config.AUTH_ORIGINS)) });
 }
 
+/** T-1506: the staff console's relying-party id for each deployed environment: the admin host (ADR-020 section 2). Never the member rpId. */
+export const STAFF_AUTH_RP_IDS = { staging: 'admin.staging.zuzime.com', prod: 'admin.zuzime.com' } as const;
+
+/**
+ * What is wrong with `STAFF_AUTH_ORIGIN`, by rule, never by value (T-1506): exactly one origin, and it is exactly `https://<STAFF_AUTH_RP_ID>`
+ * (no port, path, Android origin or list). `rpId` is undefined when it is absent or itself wrong: the equality rule is then skipped, the shape rules are not.
+ */
+export function staffAuthOriginProblems(raw: string, rpId: string | undefined): string[] {
+  if (raw.includes(',')) return ['must be one origin, not a list'];
+  if (raw.startsWith('android:')) return ['must not be an android origin: staff sign in on the web'];
+  if (raw.startsWith('http:')) return ['must be https, not http'];
+  if (rpId !== undefined && raw !== `https://${rpId}`) return ['must be exactly https://<STAFF_AUTH_RP_ID>, with no port, path or other host'];
+  if (rpId === undefined && !raw.startsWith('https://')) return ['must be https://<STAFF_AUTH_RP_ID>'];
+  return [];
+}
+
+/** What the staff WebAuthn adapter reads (T-1506): parsed and frozen. Absent while the staff passkey is `sim`. */
+export interface StaffAuthPasskeyConfig {
+  readonly provider: 'webauthn';
+  readonly rpId: string;
+  readonly origins: readonly string[];
+}
+
+export function staffAuthPasskeyConfig(config: { STAFF_AUTH_PASSKEY?: 'sim' | 'webauthn' | undefined; STAFF_AUTH_RP_ID?: string | undefined; STAFF_AUTH_ORIGIN?: string | undefined }): StaffAuthPasskeyConfig | undefined {
+  if (config.STAFF_AUTH_PASSKEY !== 'webauthn') return undefined;
+  if (config.STAFF_AUTH_RP_ID === undefined || config.STAFF_AUTH_ORIGIN === undefined) throw new Error('STAFF_AUTH_PASSKEY=webauthn needs STAFF_AUTH_RP_ID and STAFF_AUTH_ORIGIN');
+  return Object.freeze({ provider: 'webauthn', rpId: config.STAFF_AUTH_RP_ID, origins: Object.freeze([config.STAFF_AUTH_ORIGIN]) });
+}
+
 /** A JSON object of our insurance product codes to XCover policy types. The message never quotes the value. */
 const coverGeniusProducts = () =>
   z.string().transform((raw, ctx): Record<string, { policyType: string; policyTypeVersion?: number; commissionBps: bigint }> => {
@@ -562,6 +591,11 @@ const shared = {
   AUTH_RP_ID: z.string().refine(isRpIdHost, 'must be a lower-case DNS host such as zuzime.com, with no scheme, port, path, wildcard or trailing dot').optional(),
   /** Comma-separated: `https://<rpId>`, `https://<host under rpId>` or `android:apk-key-hash:<43 base64url characters>`. Checked against the rpId in `processRules`. */
   AUTH_ORIGINS: z.string().optional(),
+  /** T-1506: the staff console's own passkey binding, beside the member one: `sim` by default; `webauthn` needs both keys, and under `sim` neither may be set. Rules in `processRules`. */
+  STAFF_AUTH_PASSKEY: z.enum(['sim', 'webauthn']).default('sim'),
+  STAFF_AUTH_RP_ID: z.string().refine(isRpIdHost, 'must be a lower-case DNS host such as admin.zuzime.com, with no scheme, port, path, wildcard or trailing dot').optional(),
+  /** Exactly `https://<STAFF_AUTH_RP_ID>`: one origin. */
+  STAFF_AUTH_ORIGIN: z.string().optional(),
   /**
    * T-1195: plain, non-secret choice of FX providers (see `parseFxProviders`); both unset is today's single provider. Only used while the flag
    * `fx.secondProvider` is on, which the process reads once at boot. Checked together in `processRules`.
@@ -734,6 +768,29 @@ const processRules = (cfg: unknown, ctx: z.RefinementCtx) => {
       for (const message of authOriginProblems(origins, sound ? rpId : undefined, appEnv)) ctx.addIssue({ code: 'custom', path: ['AUTH_ORIGINS'], message });
     }
   }
+  // The staff passkey binding (T-1506), the same shape of rules. Issues sit on a key that IS present.
+  const staffPasskey = c['STAFF_AUTH_PASSKEY'];
+  const staffRpId = c['STAFF_AUTH_RP_ID'] as string | undefined;
+  const staffOrigin = c['STAFF_AUTH_ORIGIN'] as string | undefined;
+  const staffKeys = ['STAFF_AUTH_RP_ID', 'STAFF_AUTH_ORIGIN'] as const;
+  if (staffPasskey !== 'webauthn') {
+    for (const k of staffKeys) if (c[k] !== undefined) ctx.addIssue({ code: 'custom', path: [k], message: 'must not be set while STAFF_AUTH_PASSKEY is sim' });
+  } else {
+    for (const k of staffKeys) if (c[k] === undefined) ctx.addIssue({ code: 'custom', path: [k], message: 'required when STAFF_AUTH_PASSKEY=webauthn' });
+    const deployed = Object.values(STAFF_AUTH_RP_IDS) as string[];
+    const staffRequired = appEnv === 'staging' || appEnv === 'prod' ? STAFF_AUTH_RP_IDS[appEnv] : undefined;
+    if (staffRpId !== undefined) {
+      if (staffRequired !== undefined && staffRpId !== staffRequired) {
+        ctx.addIssue({ code: 'custom', path: ['STAFF_AUTH_RP_ID'], message: `must be exactly ${staffRequired} in ${String(appEnv)}` });
+      } else if (staffRequired === undefined && deployed.includes(staffRpId)) {
+        ctx.addIssue({ code: 'custom', path: ['STAFF_AUTH_RP_ID'], message: `is a deployed staff rpId (${STAFF_AUTH_RP_IDS.staging} is staging's, ${STAFF_AUTH_RP_IDS.prod} is prod's) and is refused in ${String(appEnv)}` });
+      }
+    }
+    if (staffOrigin !== undefined) {
+      const sound = staffRpId !== undefined && (staffRequired !== undefined ? staffRpId === staffRequired : !deployed.includes(staffRpId));
+      for (const message of staffAuthOriginProblems(staffOrigin, sound ? staffRpId : undefined)) ctx.addIssue({ code: 'custom', path: ['STAFF_AUTH_ORIGIN'], message });
+    }
+  }
   if (c.PII_DATA_KEY.reveal() === c.PII_INDEX_KEY.reveal()) {
     ctx.addIssue({ code: 'custom', path: ['PII_INDEX_KEY'], message: 'must differ from PII_DATA_KEY' });
   }
@@ -794,6 +851,7 @@ const missingProviderKeys = (env: Record<string, string | undefined>): string[] 
   if (env['PROVIDER_MEMBER_ACCOUNT'] === 'crowded') missing.push(...MEMBER_ACCOUNT_KEYS.filter((k) => !set(k) && !missing.includes(k)));
   if (env['PROVIDER_FUNDING'] === 'crowded' || FUNDING_ONLY_KEYS.some(set)) missing.push(...FUNDING_CROWDED_KEYS.filter((k) => !set(k) && !missing.includes(k)));
   if (env[AUTH_PASSKEY_PORT.env] === 'webauthn') missing.push(...AUTH_PASSKEY_PORT.adapters.webauthn.filter((k) => !set(k)));
+  if (env['STAFF_AUTH_PASSKEY'] === 'webauthn') missing.push(...['STAFF_AUTH_RP_ID', 'STAFF_AUTH_ORIGIN'].filter((k) => !set(k)));
   return missing;
 };
 
