@@ -1139,7 +1139,7 @@ that cannot reach public ECR, so its image is a private copy of the official Pos
   private repository (`zuz/postgres-tool`) and its tag (`16-alpine-<first 12 hex of the digest>`). Terraform reads it for the task
   definition (`<ecr_registry>/zuz/postgres-tool@<digest>`); the release workflow reads the same file. To move to a newer Postgres, change
   the file in a reviewed pull request (the digests come from `docker buildx imagetools inspect public.ecr.aws/docker/library/postgres:<tag>`
-  and its `linux/amd64` entry), and apply `envs/staging` once the next release run has copied it.
+  and its `linux/amd64` entry), and apply `envs/staging` once the `mirror postgres-tool` job of a release run is green (copied, and past the scan gate: Terraform runs the pinned digest whether or not that job passed, so the gate is only a reason to wait, not a block).
 - **The copy.** The `tool-images` job of `release.yml` runs on every release run, as the release role, with the app images: tag absent in
   `zuz/postgres-tool`, it copies the pinned digest (a carbon copy, `docker buildx imagetools create --prefer-index=false`) and reads
   back that ECR holds the same digest; tag present on the pinned digest, it skips the copy; tag present on another digest, it fails and
