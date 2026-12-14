@@ -1,5 +1,6 @@
 // Staff enrolment with an invite and staff sessions (T-1508, ADR-020 sections 1, 3, 5, 6): founding, invite and re-enrolment codes,
-// the two-admin window, and 8 h absolute / 30 min idle revocable sessions. No HTTP, rate limit, sign-in or step-up here (T-1509, T-1485).
+// the two-admin window, and 8 h absolute / 30 min idle revocable sessions (T-1508); passkey sign-in with a discoverable credential, the
+// repeated-failure alert and the per-address ceremony and invite-code limits (T-1509). No HTTP here (T-1485); step-up is staff-step-up.ts.
 import { randomBytes } from 'node:crypto';
 import { DomainError } from '@zuz/domain';
 import { passkeyCredentialId, type Clock, type NotifyPort, type PasskeyAuthenticationOptions, type PasskeyAuthenticationResponse, type PasskeyRegistrationOptions, type PasskeyRegistrationResponse } from '@zuz/ports';
@@ -19,6 +20,7 @@ const TOUCH_AFTER_MS = 60_000;
 const CEREMONY_TTL_MS = 60_000;
 export const INVITE_FAILURES_PER_MINUTE = 5;
 export const SIGN_IN_ALERT_AFTER = 5;
+const INVITE_LIMIT_DETAIL = 'Too many invite code attempts; try again in a minute';
 const INVITE_BUCKET = 'identity.auth_rate_bucket.staff_invite';
 const ATTEMPT_ID = /^.{8,128}$/s;
 /** The simulator behind the staff port is a full AuthPort; this service reaches only its passkey legs (registration, authentication), never OTP. */
@@ -58,11 +60,11 @@ export class StaffAuthService {
   private readonly port: StaffPasskeyLeg;
   private readonly audit: AuditService;
   private readonly clock: Clock;
-  private readonly limiter: CeremonyRateLimiter | undefined;
+  private readonly limiter: CeremonyRateLimiter;
   private readonly notify: NotifyPort | undefined;
   private readonly alertTo: string | undefined;
-  /** `limiter` is the staff-bucket limiter (its own `bucketContext`); `notify` and `alertTo` send the repeated-failure alert, and with either unset the audit row stands alone (T-1118). */
-  constructor(deps: { repo: StaffRepository; port: StaffPasskeyLeg; audit: AuditService; clock: Clock; limiter?: CeremonyRateLimiter; notify?: NotifyPort; alertTo?: string | undefined }) {
+  /** `limiter` is required: the staff-bucket limiter (its own `bucketContext`), so a missed wiring cannot switch the limits off. `notify` and `alertTo` send the repeated-failure alert, and with either unset the audit row stands alone (T-1118). */
+  constructor(deps: { repo: StaffRepository; port: StaffPasskeyLeg; audit: AuditService; clock: Clock; limiter: CeremonyRateLimiter; notify?: NotifyPort; alertTo?: string | undefined }) {
     this.limiter = deps.limiter;
     this.notify = deps.notify;
     this.alertTo = deps.alertTo;
@@ -75,7 +77,7 @@ export class StaffAuthService {
   /** `req` carries the address the console forwarded; without one nothing is counted (T-1231). */
   async enrol(input: { code: string; response?: PasskeyRegistrationResponse; req?: HttpRequest }): Promise<EnrolResult> {
     const now = this.clock.now();
-    if (input.req) await this.limiter?.check(input.req);
+    if (input.req) await this.limiter.check(input.req);
     if (!input.response) {
       const invite = await this.checkCode(input.code, input.req, now);
       const options = await this.port.registrationOptions({ id: invite.staffId, name: invite.displayName });
@@ -84,7 +86,12 @@ export class StaffAuthService {
     }
     const hash = inviteHash(input.code); // a malformed code is the same refusal as a dead one
     const pending = await this.repo.takeCeremony('staff_registration', hash, now);
-    if (!pending || now.getTime() - pending.issuedAt.getTime() > CEREMONY_TTL_MS) throw inviteNotValid();
+    if (!pending || now.getTime() - pending.issuedAt.getTime() > CEREMONY_TTL_MS) {
+      // A guess at the verify step is a failed code check like any other: it spends the address's budget before the refusal.
+      const address = input.req ? clientIp(input.req) : undefined;
+      if (address !== undefined) await this.repo.transaction((tx) => this.limiter.checkKey(address, INVITE_BUCKET, now, INVITE_LIMIT_DETAIL, tx.db, INVITE_FAILURES_PER_MINUTE));
+      throw inviteNotValid();
+    }
     let cred;
     try {
       cred = await this.port.verifyRegistration(pending.options as PasskeyRegistrationOptions, input.response);
@@ -129,7 +136,7 @@ export class StaffAuthService {
    * the sixth call is 429 even with a valid code.
    */
   private async checkCode(code: string, req: HttpRequest | undefined, now: Date): Promise<LiveInvite> {
-    const address = req && this.limiter ? clientIp(req) : undefined;
+    const address = req ? clientIp(req) : undefined;
     const live = (tx: StaffRepository): Promise<LiveInvite | undefined> => {
       try {
         return tx.findLiveInvite(inviteHash(code), now);
@@ -144,7 +151,7 @@ export class StaffAuthService {
     }
     try {
       await this.repo.transaction(async (tx) => {
-        await this.limiter!.checkKey(address, INVITE_BUCKET, now, 'Too many invite code attempts; try again in a minute', tx.db, INVITE_FAILURES_PER_MINUTE);
+        await this.limiter.checkKey(address, INVITE_BUCKET, now, INVITE_LIMIT_DETAIL, tx.db, INVITE_FAILURES_PER_MINUTE);
         const invite = await live(tx);
         if (invite) throw new LiveCode(invite); // rolls the hit back
       });
@@ -157,7 +164,7 @@ export class StaffAuthService {
 
   /** Discoverable-credential sign-in: no `response` answers options (empty allow-list); a `response` answers a session. */
   async signIn(input: { attemptId: string; response?: PasskeyAuthenticationResponse; req?: HttpRequest }): Promise<SignInResult> {
-    if (input.req) await this.limiter?.check(input.req);
+    if (input.req) await this.limiter.check(input.req);
     if (!ATTEMPT_ID.test(input.attemptId)) throw new DomainError('VALIDATION_FAILED', 'attemptId must be 8 to 128 characters');
     const now = this.clock.now();
     if (!input.response) {
@@ -201,7 +208,7 @@ export class StaffAuthService {
     });
     if (entry && this.notify && this.alertTo) {
       // The staff id and display name only, never an address. A mail outage must not change the refusal; the audit row has already stood.
-      await this.notify.send({ channel: 'email', to: this.alertTo, template: 'zuz_staff.sign_in_failures', locale: 'en', data: { staffId, displayName }, category: 'service' }, `zuz_staff.sign_in_failures:${entry.id}`).catch(() => undefined);
+      await this.notify.send({ channel: 'email', to: this.alertTo, template: 'zuz_staff.sign_in_failures', locale: 'en', data: { staffId, displayName }, category: 'service' }, `zuz_staff.sign_in_failures:${entry.id}`).catch(() => console.warn(JSON.stringify({ level: 'warn', event: 'zuz_staff.sign_in_failures.alert_not_sent' })));
     }
     throw signInFailed();
   }

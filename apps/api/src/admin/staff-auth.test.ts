@@ -23,6 +23,8 @@ const START = '2026-12-14T09:00:00Z';
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+/** A limiter nothing reaches in these tests (the limit tests build their own). */
+const openLimiter = (d: Database) => new CeremonyRateLimiter({ repo: new PostgresIdentityRepository(d, pii), index: (v, c) => pii.index(v, c), limitPerMinute: 1000, bucketContext: 'identity.auth_rate_bucket.staff' });
 const NOT_VALID = { code: 'UNAUTHENTICATED', message: 'Invite code not valid' };
 
 let db: TestDatabase;
@@ -39,7 +41,7 @@ beforeEach(async () => {
   repo = new StaffRepository(db, pii);
   port = new AuthSimulator(clock);
   notify = new NotifySimulator();
-  svc = new StaffAuthService({ repo, port, audit: new AuditService(db), clock, notify, alertTo: 'alerts@zuz.example' });
+  svc = new StaffAuthService({ repo, port, audit: new AuditService(db), clock, limiter: openLimiter(db), notify, alertTo: 'alerts@zuz.example' });
   emails.clear();
 });
 afterEach(async () => db.close());
@@ -139,7 +141,7 @@ describe('T-1508 (c) the two-admin window', () => {
             }),
           ),
       };
-      const racing = new StaffAuthService({ repo: new StaffRepository(hooked, pii), port, audit: new AuditService(db), clock });
+      const racing = new StaffAuthService({ repo: new StaffRepository(hooked, pii), port, audit: new AuditService(db), clock, limiter: openLimiter(db) });
       await expect(racing.enrol({ code, response })).rejects.toMatchObject(NOT_VALID);
       expect((await db.query<{ status: string }>(`select status from identity.staff_account where id = $1`, [id])).rows[0]!.status).toBe('invited');
       expect(await count(`identity.staff_passkey where staff_id = $1`, [id])).toBe(0);
@@ -325,7 +327,7 @@ function after(marker: string, fn: () => Promise<unknown>): StaffAuthService {
     },
     transaction: (f) => db.transaction(f),
   };
-  return new StaffAuthService({ repo: new StaffRepository(hooked, pii), port, audit: new AuditService(db), clock });
+  return new StaffAuthService({ repo: new StaffRepository(hooked, pii), port, audit: new AuditService(db), clock, limiter: openLimiter(db) });
 }
 
 describe('T-1509 (a) sign-in with a discoverable credential', () => {
@@ -422,7 +424,7 @@ describe('T-1509 (d) repeated failures alert once and never lock out', () => {
   });
   it('with no alert address the audit row stands alone', async () => {
     const { id, device } = await staff();
-    const quiet = new StaffAuthService({ repo, port, audit: new AuditService(db), clock });
+    const quiet = new StaffAuthService({ repo, port, audit: new AuditService(db), clock, limiter: openLimiter(db) });
     for (let i = 0; i < 5; i++) {
       const attemptId = newAttempt();
       const { options } = await quiet.signIn({ attemptId });
@@ -453,13 +455,14 @@ describe('T-1509 (e) member and staff ceremonies never mix', () => {
   });
 });
 
+const limitedFor = () => {
+  const identity = new PostgresIdentityRepository(db, pii);
+  const index = (v: string, c: string) => pii.index(v, c);
+  const limiter = new CeremonyRateLimiter({ repo: identity, index, limitPerMinute: 10, bucketContext: 'identity.auth_rate_bucket.staff' });
+  return { member: new CeremonyRateLimiter({ repo: identity, index, limitPerMinute: 10 }), svc: new StaffAuthService({ repo, port, audit: new AuditService(db), clock, limiter }) };
+};
 describe('T-1509 (f) rate limits', () => {
-  const limited = () => {
-    const identity = new PostgresIdentityRepository(db, pii);
-    const index = (v: string, c: string) => pii.index(v, c);
-    const limiter = new CeremonyRateLimiter({ repo: identity, index, limitPerMinute: 10, bucketContext: 'identity.auth_rate_bucket.staff' });
-    return { member: new CeremonyRateLimiter({ repo: identity, index, limitPerMinute: 10 }), svc: new StaffAuthService({ repo, port, audit: new AuditService(db), clock, limiter }) };
-  };
+  const limited = limitedFor;
   it('the 11th ceremony call from one address in a minute is 429; member calls from that address do not count', async () => {
     const { member, svc: limitedSvc } = limited();
     for (let i = 0; i < 10; i++) await member.check(from('203.0.113.7'));
@@ -478,6 +481,17 @@ describe('T-1509 (f) rate limits', () => {
     const e = await limitedSvc.enrol({ code: good, req }).catch((x: unknown) => x);
     expect(e).toMatchObject({ code: 'RATE_LIMITED', message: 'Too many invite code attempts; try again in a minute' });
     await expect(limitedSvc.enrol({ code: good, req: from('198.51.100.9') })).resolves.toHaveProperty('options');
+  });
+});
+
+describe('T-1509 (f2) a miss at the enrolment verify step counts', () => {
+  it('five verify calls with no ceremony from one address make the next call 429; without an address nothing counts', async () => {
+    const { svc: limitedSvc } = limitedFor();
+    const req = from('203.0.113.8');
+    const response = await new SimPasskeyDevice().register(await port.registrationOptions({ id: 'u', name: 'n' }));
+    for (let i = 0; i < 5; i++) await expect(limitedSvc.enrol({ code: newInviteCode(), response, req })).rejects.toMatchObject(NOT_VALID);
+    await expect(limitedSvc.enrol({ code: newInviteCode(), response, req })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+    for (let i = 0; i < 7; i++) await expect(limitedSvc.enrol({ code: newInviteCode(), response })).rejects.toMatchObject(NOT_VALID);
   });
 });
 

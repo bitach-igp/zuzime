@@ -10,6 +10,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { AuthSimulator, SimPasskeyDevice, fixedClock } from '@zuz/ports';
 import { AuditService } from '../audit/service.ts';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
+import { CeremonyRateLimiter } from '../auth/rate-limit.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
@@ -67,7 +69,7 @@ run('T-1508 the founding window on two real connections', () => {
     const heldP = new Promise<void>((r) => (held = r));
     let open!: () => void;
     const gate = new Promise<void>((r) => (open = r));
-    const mkSvc = (db: Database) => new StaffAuthService({ repo: new StaffRepository(db, pii), port, audit: new AuditService(db), clock });
+    const mkSvc = (db: Database) => new StaffAuthService({ repo: new StaffRepository(db, pii), port, audit: new AuditService(db), clock, limiter: new CeremonyRateLimiter({ repo: new PostgresIdentityRepository(db, pii), index: (v, c) => pii.index(v, c), limitPerMinute: 1000, bucketContext: 'identity.auth_rate_bucket.staff' }) });
     const plain = new StaffRepository(app, pii);
     const svcA = mkSvc(side(app, names.a, FOUNDING_LOCK, held, gate));
     const svcB = mkSvc(side(app, names.b, '\u0000never', () => undefined, Promise.resolve()));

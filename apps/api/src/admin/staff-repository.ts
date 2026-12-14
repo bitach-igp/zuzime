@@ -162,6 +162,12 @@ export class StaffRepository {
     return x && { sessionId: x.id, staffId: x.staff_id, displayName: x.display_name, expiresAt: x.expires_at, lastSeenAt: x.last_seen_at, revokedAt: x.revoked_at, status: x.status };
   }
 
+  /** True when the session exists for this account and is not revoked. */
+  async sessionLiveFor(sessionId: string, staffId: string): Promise<boolean> {
+    const r = await this.db.query(`select 1 from identity.staff_session where id = $1 and staff_id = $2 and revoked_at is null`, [sessionId, staffId]);
+    return r.rowCount > 0;
+  }
+
   async touchSession(id: string, now: Date): Promise<void> {
     await this.db.query(`update identity.staff_session set last_seen_at = $2 where id = $1`, [id, now]);
   }

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { AuthSimulator, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { AuditService } from '../audit/service.ts';
+import { CeremonyRateLimiter } from '../auth/rate-limit.ts';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database } from '../db.ts';
@@ -25,6 +26,7 @@ let auth: StaffAuthService;
 let su: StaffStepUpService;
 let identity: InMemoryIdentityRepository;
 let port: AuthSimulator;
+let limiter: CeremonyRateLimiter;
 
 beforeEach(async () => {
   db = await createTestDatabase();
@@ -32,8 +34,9 @@ beforeEach(async () => {
   repo = new StaffRepository(db, pii);
   port = new AuthSimulator(clock);
   identity = new InMemoryIdentityRepository();
-  auth = new StaffAuthService({ repo, port, audit: new AuditService(db), clock });
-  su = new StaffStepUpService({ repo, identity, port, audit: new AuditService(db), clock });
+  limiter = new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: 1000, bucketContext: 'identity.auth_rate_bucket.staff' });
+  auth = new StaffAuthService({ repo, port, audit: new AuditService(db), clock, limiter });
+  su = new StaffStepUpService({ repo, identity, port, audit: new AuditService(db), clock, limiter });
 });
 afterEach(async () => db.close());
 
@@ -46,8 +49,10 @@ async function staff(): Promise<{ id: string; device: SimPasskeyDevice; email: s
   await auth.enrol({ code, response: await device.register((await auth.enrol({ code })).options!) });
   return { id, device, email };
 }
-const keyOf = () => staffStepUpKey(randomUUID());
-async function stepUp(who: { id: string; device: SimPasskeyDevice }, key = keyOf(), service = su) {
+/** The key of a real, live session of this account. */
+const keyOf = async (who: { id: string }) => staffStepUpKey(await repo.insertSession({ staffId: who.id, secretHash: randomUUID(), now: clock.now(), expiresAt: new Date(clock.now().getTime() + 3_600_000) }));
+async function stepUp(who: { id: string; device: SimPasskeyDevice }, key?: string, service = su) {
+  key ??= await keyOf(who);
   const { options } = await service.start({ staffId: who.id, key });
   return service.complete({ staffId: who.id, key }, await who.device.authenticate(options));
 }
@@ -65,13 +70,13 @@ function racing(marker: string, fn: () => Promise<unknown>): StaffStepUpService 
     },
     transaction: (f) => db.transaction(f),
   };
-  return new StaffStepUpService({ repo: new StaffRepository(hooked, pii), identity, port, audit: new AuditService(db), clock });
+  return new StaffStepUpService({ repo: new StaffRepository(hooked, pii), identity, port, audit: new AuditService(db), clock, limiter });
 }
 
 describe('T-1509 (g) a fresh assertion mints a 5-minute token', () => {
   it('fresh through 5 minutes, refused at 5 minutes and one second; the token is stored as a hash under the key', async () => {
     const who = await staff();
-    const key = keyOf();
+    const key = await keyOf(who);
     const { stepUpToken, expiresAt } = await stepUp(who, key);
     const ctx = { staffId: who.id, key };
     const at = (ms: number) => new Date(clock.now().getTime() + ms);
@@ -84,13 +89,13 @@ describe('T-1509 (g) a fresh assertion mints a 5-minute token', () => {
   });
   it('the counter moves, the ceremony is single-use, and a suspension after the lookup refuses', async () => {
     const who = await staff();
-    const key = keyOf();
+    const key = await keyOf(who);
     const { options } = await su.start({ staffId: who.id, key });
     const response = await who.device.authenticate(options);
     await su.complete({ staffId: who.id, key }, response);
     expect(Number((await db.query<{ counter: string }>(`select counter from identity.staff_passkey where staff_id = $1`, [who.id])).rows[0]!.counter)).toBe(1);
     await expect(su.complete({ staffId: who.id, key }, response)).rejects.toMatchObject(DENIED);
-    const key2 = keyOf();
+    const key2 = await keyOf(who);
     const { options: o2 } = await su.start({ staffId: who.id, key: key2 });
     const r2 = await who.device.authenticate(o2);
     const late = racing('from identity.staff_passkey', () => db.query(`update identity.staff_account set status = 'suspended' where id = $1`, [who.id]));
@@ -99,7 +104,7 @@ describe('T-1509 (g) a fresh assertion mints a 5-minute token', () => {
   });
   it('a counter raised after the lookup makes the assertion a replay: no token', async () => {
     const who = await staff();
-    const key = keyOf();
+    const key = await keyOf(who);
     const { options } = await su.start({ staffId: who.id, key });
     const response = await who.device.authenticate(options);
     const late = racing('from identity.staff_passkey', () => db.query(`update identity.staff_passkey set counter = 9 where staff_id = $1`, [who.id]));
@@ -111,12 +116,12 @@ describe('T-1509 (g) a fresh assertion mints a 5-minute token', () => {
 describe('T-1509 (h) the token is bound to the staff session', () => {
   it('a token of one session is refused for another session of the same account; malformed keys are refused everywhere', async () => {
     const who = await staff();
-    const a = keyOf();
-    const b = keyOf();
+    const a = await keyOf(who);
+    const b = await keyOf(who);
     const { stepUpToken } = await stepUp(who, a);
     expect(await su.isFresh({ staffId: who.id, key: a }, stepUpToken, clock.now())).toBe(true);
     expect(await su.isFresh({ staffId: who.id, key: b }, stepUpToken, clock.now())).toBe(false);
-    for (const key of [`staff:${keyOf()}`, randomUUID(), `staff:${randomUUID()}x`, 'staff:', '']) {
+    for (const key of [`staff:${await keyOf(who)}`, randomUUID(), `staff:${randomUUID()}x`, 'staff:', '']) {
       const ctx = { staffId: who.id, key };
       await expect(su.start(ctx)).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'Step-up key not valid' });
       await expect(su.isFresh(ctx, stepUpToken, clock.now())).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
@@ -129,16 +134,34 @@ describe('T-1509 (h) the token is bound to the staff session', () => {
   });
 });
 
+describe('T-1509 (h2) the key names a live session of the account', () => {
+  it('a revoked session, another account\'s session and a session that does not exist are refused with the step-up error', async () => {
+    const who = await staff();
+    const other = await staff();
+    const run = async (key: string) => {
+      const { options } = await su.start({ staffId: who.id, key });
+      return su.complete({ staffId: who.id, key }, await who.device.authenticate(options)).catch((e: unknown) => e);
+    };
+    const revoked = await keyOf(who);
+    await db.query(`update identity.staff_session set revoked_at = $2, revoked_reason = 'sign_out' where id = $1`, [revoked.slice(6), START]);
+    for (const key of [revoked, await keyOf(other), staffStepUpKey(randomUUID())]) {
+      expect(await run(key)).toMatchObject(DENIED);
+      expect(await identity.findStepUp(key)).toBeUndefined();
+    }
+    await expect(run(await keyOf(who))).resolves.toHaveProperty('stepUpToken');
+  });
+});
+
 describe('T-1509 (i) another member passkey is refused', () => {
   it("staff B's assertion on staff A's step-up mints nothing; a suspended account cannot start one", async () => {
     const a = await staff();
     const b = await staff();
-    const key = keyOf();
+    const key = await keyOf(a);
     const { options } = await su.start({ staffId: a.id, key });
     await expect(su.complete({ staffId: a.id, key }, await b.device.authenticate(options))).rejects.toMatchObject(DENIED);
     expect(await identity.findStepUp(key)).toBeUndefined();
     await db.query(`update identity.staff_account set status = 'suspended' where id = $1`, [a.id]);
-    await expect(su.start({ staffId: a.id, key: keyOf() })).rejects.toMatchObject(DENIED);
+    await expect(su.start({ staffId: a.id, key: await keyOf(a) })).rejects.toMatchObject(DENIED);
   });
 });
 

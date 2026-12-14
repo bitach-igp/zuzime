@@ -36,8 +36,8 @@ export class StaffStepUpService {
   private readonly port: StaffPasskeyLeg;
   private readonly audit: AuditService;
   private readonly clock: Clock;
-  private readonly limiter: CeremonyRateLimiter | undefined;
-  constructor(deps: { repo: StaffRepository; identity: Pick<IdentityRepository, 'putStepUp' | 'findStepUp' | 'deleteStepUp'>; port: StaffPasskeyLeg; audit: AuditService; clock: Clock; limiter?: CeremonyRateLimiter }) {
+  private readonly limiter: CeremonyRateLimiter;
+  constructor(deps: { repo: StaffRepository; identity: Pick<IdentityRepository, 'putStepUp' | 'findStepUp' | 'deleteStepUp'>; port: StaffPasskeyLeg; audit: AuditService; clock: Clock; limiter: CeremonyRateLimiter }) {
     this.repo = deps.repo;
     this.identity = deps.identity;
     this.port = deps.port;
@@ -48,7 +48,7 @@ export class StaffStepUpService {
 
   async start(ctx: StaffStepUpContext, req?: HttpRequest): Promise<{ options: PasskeyAuthenticationOptions }> {
     assertKey(ctx.key);
-    if (req) await this.limiter?.check(req);
+    if (req) await this.limiter.check(req);
     const creds = await this.repo.listLivePasskeys(ctx.staffId); // none unless the account is active
     if (creds.length === 0) throw denied();
     const options = await this.port.authenticationOptions(creds);
@@ -59,7 +59,7 @@ export class StaffStepUpService {
 
   async complete(ctx: StaffStepUpContext, response: PasskeyAuthenticationResponse, req?: HttpRequest): Promise<{ stepUpToken: string; expiresAt: string }> {
     assertKey(ctx.key);
-    if (req) await this.limiter?.check(req);
+    if (req) await this.limiter.check(req);
     const now = this.clock.now();
     const pending = await this.repo.takeCeremony('staff_step_up', ctx.key, now);
     if (!pending || pending.staffId !== ctx.staffId || now.getTime() - pending.issuedAt.getTime() > CEREMONY_TTL_MS) throw denied();
@@ -76,7 +76,8 @@ export class StaffStepUpService {
     const newCounter = result.newCounter;
     // Lock order as sign-in: the account row, then the passkey row.
     const ok = await this.repo.transaction(async (tx) => {
-      if ((await tx.lockAccount(ctx.staffId)) !== 'active' || !(await tx.bumpPasskeyCounter(stored.credentialId, newCounter, now))) return false;
+      // The key names a staff session of this account that is still not revoked (read after the account lock, as sessions come after accounts).
+      if ((await tx.lockAccount(ctx.staffId)) !== 'active' || !(await tx.sessionLiveFor(ctx.key.slice('staff:'.length), ctx.staffId)) || !(await tx.bumpPasskeyCounter(stored.credentialId, newCounter, now))) return false;
       await this.audit.record({ actorId: ctx.staffId, actorRole: 'zuz_staff', action: 'zuz_staff.step_up', subject: ctx.staffId, reason: 'Step-up with a passkey' }, now, tx.db);
       return true;
     });
