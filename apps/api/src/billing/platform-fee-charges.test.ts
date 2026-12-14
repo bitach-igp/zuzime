@@ -57,7 +57,7 @@ function setup(o: Opts = {}) {
     flags,
     authorizations,
     port: 'port' in o ? o.port : sim,
-    provider: PROVIDER,
+    provider: `${PROVIDER}-${uuidv7()}`, // a provider per setup: every simulator numbers its charges from chg_000001 and the (provider, external id) link is unique (T-1533 no longer ignores a link that does not insert)
     accountRefOf: o.accountRefOf ?? (async (h) => (h.kind === 'member_enrolment' ? refs.get(h.enrolmentId) : undefined)),
     clock: () => clock.now(),
   });
@@ -201,10 +201,12 @@ describe('PlatformFeeCharges.charge (T-1527)', () => {
 
   it('G10 insufficient balance: rejected INSUFFICIENT_FUNDS is returned, linked, and not retried', async () => {
     const t = await ready({}, 100n);
-    const out = await t.charges.charge(input(t.holder), NOW);
+    const k = key();
+    const out = await t.charges.charge(input(t.holder, k), NOW);
     expect(out).toMatchObject({ status: 'rejected', reason: 'INSUFFICIENT_FUNDS', replayed: false });
     expect(t.sim.calls).toHaveLength(1);
-    expect((await refRows(t.d, 'platform_fee_charge')).filter((r) => out.status === 'rejected' && r.external_id === out.chargeRef)).toHaveLength(1);
+    const id = (await t.d.query<{ id: string }>(`select id from billing.platform_fee_charge where idempotency_key = $1`, [k])).rows[0]!.id;
+    expect((await refRows(t.d, 'platform_fee_charge')).filter((r) => r.entity_id === id && out.status === 'rejected' && r.external_id === out.chargeRef)).toHaveLength(1);
   });
 
   it('G11 the outage fixture: PROVIDER_UNAVAILABLE as a DomainError; the attempt and its source exist, no charge link', async () => {
