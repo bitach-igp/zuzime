@@ -192,6 +192,11 @@ export const ROUTES: readonly Route[] = [
   // Admin console (ADR-013): staff token only; the handlers refuse member and agent principals.
   { method: 'POST', path: '/kyc/sessions', operationId: 'startKycSession' },
   { method: 'GET', path: '/kyc/status', operationId: 'getKycStatus' },
+  { method: 'POST', path: '/admin/auth/enrol', operationId: 'enrolStaff', public: true },
+  { method: 'POST', path: '/admin/auth/sign-in', operationId: 'signInStaff', public: true },
+  { method: 'GET', path: '/admin/auth/session', operationId: 'getStaffSession', public: true },
+  { method: 'DELETE', path: '/admin/auth/session', operationId: 'signOutStaff', public: true },
+  { method: 'POST', path: '/admin/auth/step-up', operationId: 'stepUpStaff' },
   { method: 'GET', path: '/admin/flags', operationId: 'listAdminFlags' },
   { method: 'POST', path: '/admin/flags/{key}/flips', operationId: 'proposeFlagFlip' },
   { method: 'POST', path: '/admin/flag-flips/{id}/approve', operationId: 'approveFlagFlip' },
