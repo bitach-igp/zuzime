@@ -93,7 +93,7 @@ export class StaffRepository {
     return row && { options: row.options, staffId: row.party_id, issuedAt: row.issued_at };
   }
 
-  /** Serialises founding enrolments: held to the end of the transaction. */
+  /** Serialises every enrolment (the two-admin window is decided on one count): held to the end of the transaction. */
   async lockFounding(): Promise<void> {
     await this.db.query(`select pg_advisory_xact_lock(0x5a555a, 1508)`);
   }

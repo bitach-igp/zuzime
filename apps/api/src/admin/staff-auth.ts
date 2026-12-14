@@ -73,13 +73,13 @@ export class StaffAuthService {
         await this.audit.record({ actorId: invite.staffId, actorRole: 'zuz_staff', action: 'zuz_staff.founding_refused', subject: invite.staffId, reason: 'Founding invite refused: two admins are already active' }, now, tx.db);
         return undefined;
       }
+      // Only from the state the kind needs: a suspension or removal after the invite was issued is not undone by it (the throw rolls back).
+      if (!(await tx.claimAccount(invite.staffId, invite.kind === 'reenrolment' ? 'active' : 'invited', now))) throw inviteNotValid();
       if (invite.kind === 'reenrolment') {
         await tx.retirePasskeys(invite.staffId, now);
         await tx.revokeSessions(invite.staffId, 'reenrolment', now);
       }
       await tx.addPasskey({ credentialId: cred.credentialId, staffId: invite.staffId, publicKey: cred.publicKey, counter: cred.counter, now });
-      // Only from the state the kind needs: a suspension or removal after the invite was issued is not undone by it (the throw rolls back).
-      if (!(await tx.claimAccount(invite.staffId, invite.kind === 'reenrolment' ? 'active' : 'invited', now))) throw inviteNotValid();
       await tx.consumeInvite(invite.id, now);
       const entry = { actorId: invite.staffId, actorRole: 'zuz_staff', subject: invite.staffId };
       const issued = await this.createSessionOn(tx, invite.staffId, now);

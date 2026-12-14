@@ -6,6 +6,7 @@ import { Secret, uuidv7 } from '@zuz/domain';
 import { AuthSimulator, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { AuditService } from '../audit/service.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
+import type { Database } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { StaffAuthService } from './staff-auth.ts';
 import { FOUNDING_INVITE_TTL_MS, INVITE_TTL_MS, REENROLMENT_INVITE_TTL_MS, inviteHash, newInviteCode } from './staff-invites.ts';
@@ -21,13 +22,15 @@ let db: TestDatabase;
 let clock: AdvanceableClock;
 let repo: StaffRepository;
 let svc: StaffAuthService;
+let port: AuthSimulator;
 const emails = new Map<string, string>();
 
 beforeEach(async () => {
   db = await createTestDatabase();
   clock = fixedClock(START) as AdvanceableClock;
   repo = new StaffRepository(db, pii);
-  svc = new StaffAuthService({ repo, port: new AuthSimulator(clock), audit: new AuditService(db), clock });
+  port = new AuthSimulator(clock);
+  svc = new StaffAuthService({ repo, port, audit: new AuditService(db), clock });
   emails.clear();
 });
 afterEach(async () => db.close());
@@ -105,15 +108,31 @@ describe('T-1508 (c) the two-admin window', () => {
     expect(await audits('zuz_staff.founding_refused')).toHaveLength(0);
     expect(await activeAdmins()).toBe(2);
   });
-  it('an account suspended or removed after its invite was issued is not reactivated by enrolling', async () => {
+  it('an account suspended or removed after the invite row is locked is not reactivated by enrolling', async () => {
     for (const status of ['suspended', 'removed']) {
       const id = await account();
       const code = await invite(id, 'founding');
       const step1 = await svc.enrol({ code });
       const response = await new SimPasskeyDevice().register(step1.options!);
-      await db.query(`update identity.staff_account set status = $2 where id = $1`, [id, status]);
-      await expect(svc.enrol({ code, response })).rejects.toMatchObject(NOT_VALID);
-      expect((await db.query<{ status: string }>(`select status from identity.staff_account where id = $1`, [id])).rows[0]!.status).toBe(status);
+      // PGlite has one connection, so the concurrent change lands inside the transaction, right after the statement that locks the invite
+      // row (`for update of i`): findLiveInvite has already passed, so only claimAccount's status condition can refuse. The throw rolls the
+      // change back with everything else; the proof is that the enrolment is refused (an unconditional update would activate the account).
+      const hooked: Database = {
+        query: (t, p) => db.query(t, p),
+        transaction: (fn) =>
+          db.transaction((tx) =>
+            fn({
+              query: async <R,>(t: string, p?: readonly unknown[]) => {
+                const r = await tx.query<R>(t, p);
+                if (t.includes('for update of i')) await tx.query(`update identity.staff_account set status = $2 where id = $1`, [id, status]);
+                return r;
+              },
+            }),
+          ),
+      };
+      const racing = new StaffAuthService({ repo: new StaffRepository(hooked, pii), port, audit: new AuditService(db), clock });
+      await expect(racing.enrol({ code, response })).rejects.toMatchObject(NOT_VALID);
+      expect((await db.query<{ status: string }>(`select status from identity.staff_account where id = $1`, [id])).rows[0]!.status).toBe('invited');
       expect(await count(`identity.staff_passkey where staff_id = $1`, [id])).toBe(0);
       expect(await count(`identity.staff_session where staff_id = $1`, [id])).toBe(0);
       expect(await count(`identity.staff_invite where staff_id = $1 and consumed_at is not null`, [id])).toBe(0);
