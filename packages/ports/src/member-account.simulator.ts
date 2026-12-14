@@ -3,7 +3,7 @@
 // PROVIDER_UNAVAILABLE; they apply on the first create only. Refs mimic Crowded's (T-1161): `h:<chapter>` home, `o:<chapter>:<contact>`,
 // `d:<chapter>:<account>`, `p:<chapter>:<payment>`. Homes exist on first use. Every key is bound to an HMAC-SHA256 of its input under a
 // random per-instance key (as the Crowded key ledger does), so the keys, mobile index and subjects hold only keyed hashes and no name, email, mobile or date of birth is kept. The memo IS kept in the rows (`transactions` returns it); the privacy rule covers errors, logs and keys.
-// Controls (the vendor's side, for tests): fundHome, credit, setStatus, losePaymentAnswer, pendingPayment, advance; read-only:
+// Controls (the vendor's side, for tests): fundHome, credit, creditListedLater, adjustUnlisted, setStatus, losePaymentAnswer, pendingPayment, advance; read-only:
 // homeBalance, homeRows. A move is applied the moment it is accepted (a `pending` one too); the hold is always zero. Nothing here logs.
 import { createHmac, randomBytes } from 'node:crypto';
 import { money } from '@zuz/domain';
@@ -79,6 +79,8 @@ export class MemberAccountSimulator implements MemberAccountPort {
   private readonly homes = new Map<string, Home>();
   private readonly lost = new Set<string>();
   private readonly slow = new Set<string>();
+  /** Rows `transactions` yields only once the clock reaches the instant (ms): a balance that moved before its row was listed. */
+  private readonly listAt = new Map<MemberAccountTransaction, number>();
   private readonly contactIds = new Sequence('ct');
   private readonly accountIds = new Sequence('ac');
   private readonly paymentIds = new Sequence('pay');
@@ -202,7 +204,7 @@ export class MemberAccountSimulator implements MemberAccountPort {
     if (Number.isNaN(from) || Number.isNaN(to)) fail('VALIDATION_FAILED', 'from and to must be ISO instants');
     for (const row of [...a.rows]) {
       const t = Date.parse(row.postedAt);
-      if (t >= from && t < to) yield { ...row, amount: { ...row.amount } };
+      if (t >= from && t < to && (this.listAt.get(row) ?? 0) <= this.clock.now().getTime()) yield { ...row, amount: { ...row.amount } };
     }
   }
 
@@ -222,6 +224,21 @@ export class MemberAccountSimulator implements MemberAccountPort {
     this.requirePositiveUsd(amount);
     a.balance += amount.minor;
     this.post(a.rows, 'credit', amount.minor, 'Credit');
+  }
+
+  /** As `credit`, but the row is yielded by `transactions` only after the clock has advanced `listAfterMs` (its `postedAt` is now): the balance moves first, the listing follows. */
+  creditListedLater(accountRef: string, amount: Money, listAfterMs: number): void {
+    if (!Number.isSafeInteger(listAfterMs) || listAfterMs < 0) fail('VALIDATION_FAILED', 'listAfterMs must be a non-negative integer');
+    const a = this.accountOf(accountRef);
+    this.credit(accountRef, amount);
+    this.listAt.set(a.rows[a.rows.length - 1]!, this.clock.now().getTime() + listAfterMs);
+  }
+
+  /** Changes a per-diem balance by a signed, non-zero USD `delta` with NO transaction row: a bank movement the listing never shows (T-1443). */
+  adjustUnlisted(accountRef: string, delta: Money): void {
+    const a = this.accountOf(accountRef);
+    if (delta.currency !== 'USD' || typeof delta.minor !== 'bigint' || delta.minor === 0n) fail('VALIDATION_FAILED', 'delta must be a non-zero USD amount');
+    a.balance += delta.minor;
   }
 
   setStatus(accountRef: string, status: MemberAccountStatus): void {
