@@ -1328,6 +1328,170 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/team": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * Zuz staff accounts (address masked) and the staff changes waiting for a second admin
+         * @description REQ-AUTH-011 (T-1488, ADR-020 sections 1 and 5). Staff token whose account holds a live `admin` grant; anyone else is 403 "Not permitted", the same answer as for an unknown id. Removed accounts are not listed. No e-mail address leaves the API in clear.
+         */
+        readonly get: operations["listAdminTeam"];
+        readonly put?: never;
+        /**
+         * Propose a new staff member (a second admin approves)
+         * @description REQ-AUTH-011. Creates an `invited` account with no role and no code; the change takes effect when another admin approves it, and the code is in that answer. Until T-1494 only `admin` can be granted (422 VALIDATION_FAILED otherwise). A live address, or an open change, is 409 IDEMPOTENCY_CONFLICT. Staff token with a live `admin` grant only.
+         */
+        readonly post: operations["proposeAdminStaffInvite"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/team-changes/{id}/approve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Second approval of a staff change
+         * @description REQ-AUTH-011, REQ-AUTH-012. Must come from an admin who is neither the proposer nor the subject; the change applies in the same transaction. An invite or a re-enrolment returns its code in `inviteCode` ONCE: only its hash is stored. A replay by the same approver answers the decision with `inviteCodeShown: true` and no code (the Idempotency-Key is checked, but the replay is recognised by the approver's own recorded decision, so a retry with another key is a replay too). The answer is `Cache-Control: no-store`. An id that is not a staff change is 404, as is an unknown one. Staff token with a live `admin` grant only.
+         */
+        readonly post: operations["approveAdminTeamChange"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/team-changes/{id}/reject": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Turn a staff change down
+         * @description REQ-AUTH-011. Any admin except the proposer and the subject; a rejected invite removes the invited account. `reason` is required and is not stored (the service has no field for it yet). Staff token with a live `admin` grant only.
+         */
+        readonly post: operations["rejectAdminTeamChange"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/team/{id}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        /**
+         * Propose a new role set for a staff member (a second admin approves)
+         * @description REQ-AUTH-011, REQ-AUTH-012. `roles` replaces the set. Until T-1494 a set may hold only `admin`, or roles the member already has (removing roles is allowed): anything else is 422 VALIDATION_FAILED. A set equal to the current one, or one that leaves fewer than two active admins, is refused. Staff token with a live `admin` grant only.
+         */
+        readonly patch: operations["proposeAdminStaffRoles"];
+        readonly trace?: never;
+    };
+    readonly "/admin/team/{id}/reenrolments": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Propose a re-enrolment of a staff member's passkeys (a second admin approves)
+         * @description REQ-AUTH-011. On approval every passkey and session of the member is revoked and a 24 hour code is returned once to the approver. No body. Staff token with a live `admin` grant only.
+         */
+        readonly post: operations["proposeAdminStaffReenrolment"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/team/{id}/reinstatements": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Propose lifting a suspension (a second admin approves)
+         * @description REQ-AUTH-011. Only a suspended account fits. No body. Staff token with a live `admin` grant only.
+         */
+        readonly post: operations["proposeAdminStaffReinstatement"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/team/{id}/removals": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Propose removing a staff member (a second admin approves)
+         * @description REQ-AUTH-011, REQ-AUTH-012. A removal that would leave fewer than two active admins is 403. No body. Staff token with a live `admin` grant only.
+         */
+        readonly post: operations["proposeAdminStaffRemoval"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/team/{id}/suspensions": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Suspend a staff member at once (one admin)
+         * @description REQ-AUTH-011 (ADR-020 section 5). Immediate and exempt from the two-admin floor, the caller's own account included. Revokes every session and step-up token, expires the member's open proposals, is audited and mailed to the staff alert address. Staff token with a live `admin` grant only.
+         */
+        readonly post: operations["suspendAdminStaff"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/webhook-deliveries/{id}/replay": {
         readonly parameters: {
             readonly query?: never;
@@ -6663,6 +6827,16 @@ export interface components {
             readonly grant?: components["schemas"]["ApprovalRequest"];
             readonly staff?: components["schemas"]["TeamMember"];
         };
+        readonly StaffChangeDecision: {
+            readonly change: components["schemas"]["ZuzStaffChange"];
+            /** @description An invite or re-enrolment code, in the first answer only; give it to the person in person */
+            readonly inviteCode?: string;
+            /** @description A replay of an approve that issued a code: the code was shown once and is not repeated */
+            readonly inviteCodeShown?: boolean;
+        };
+        readonly StaffChangeResult: {
+            readonly change: components["schemas"]["ZuzStaffChange"];
+        };
         readonly StaffEnrolRequest: {
             /** @description The invite code the staff member was given */
             readonly code: string;
@@ -6690,9 +6864,21 @@ export interface components {
             /** Format: date-time */
             readonly sentAt: string;
         };
+        readonly StaffInviteRequest: {
+            readonly displayName: string;
+            /** Format: email */
+            readonly email: string;
+            readonly roles: readonly ("admin" | "compliance" | "finance" | "ops" | "support")[];
+        };
         readonly StaffName: {
             /** @description Role and the last four digits of the phone, e.g. Finance •••• 0109 */
             readonly displayName: string;
+        };
+        readonly StaffReasonRequest: {
+            readonly reason: string;
+        };
+        readonly StaffRolesRequest: {
+            readonly roles: readonly ("admin" | "compliance" | "finance" | "ops" | "support")[];
         };
         readonly StaffSession: {
             readonly displayName: string;
@@ -6760,6 +6946,11 @@ export interface components {
             readonly expiresAt?: string;
             readonly options?: Record<string, never>;
             readonly stepUpToken?: string;
+        };
+        readonly StaffTeam: {
+            /** @description Open changes */
+            readonly changes: readonly components["schemas"]["ZuzStaffChange"][];
+            readonly items: readonly components["schemas"]["ZuzStaffMember"][];
         };
         readonly StepUpRequest: {
             /** @description The authenticator's assertion; omit to receive options */
@@ -6953,6 +7144,40 @@ export interface components {
          * @enum {string}
          */
         readonly WebhookEventType: "member.onboarded" | "membership.status_changed" | "allowance.run.completed" | "collection.paid" | "payout.status_changed" | "roster.import.completed";
+        readonly ZuzStaffChange: {
+            /** @enum {string} */
+            readonly change: "invite" | "roles" | "remove" | "reenrol" | "reinstate";
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /**
+             * Format: uuid
+             * @description The approval request id
+             */
+            readonly id: string;
+            /**
+             * Format: uuid
+             * @description The proposer's staff id
+             */
+            readonly proposedBy: string;
+            readonly roles?: readonly ("admin" | "compliance" | "finance" | "ops" | "support")[];
+            /** Format: uuid */
+            readonly staffId: string;
+            /** @enum {string} */
+            readonly status: "pending" | "awaiting_second_approval" | "approved" | "rejected" | "expired";
+        };
+        readonly ZuzStaffMember: {
+            readonly displayName: string;
+            /** @description First character, three asterisks and the domain; never the address */
+            readonly emailMasked: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** Format: date-time */
+            readonly lastSignInAt?: string;
+            readonly passkeys: number;
+            readonly roles: readonly ("admin" | "compliance" | "finance" | "ops" | "support")[];
+            /** @enum {string} */
+            readonly status: "invited" | "active" | "suspended";
+        };
     };
     responses: {
         /** @description RFC 9457 problem details */
@@ -9089,6 +9314,250 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["StaffAssignment"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminTeam: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The team */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffTeam"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly proposeAdminStaffInvite: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["StaffInviteRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description The proposed change */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffChangeResult"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly approveAdminTeamChange: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The decided change */
+            readonly 200: {
+                headers: {
+                    readonly "Cache-Control"?: "no-store";
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffChangeDecision"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly rejectAdminTeamChange: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["StaffReasonRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description The rejected change */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffChangeResult"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly proposeAdminStaffRoles: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["StaffRolesRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description The proposed change */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffChangeResult"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly proposeAdminStaffReenrolment: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The proposed change */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffChangeResult"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly proposeAdminStaffReinstatement: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The proposed change */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffChangeResult"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly proposeAdminStaffRemoval: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The proposed change */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffChangeResult"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly suspendAdminStaff: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["StaffReasonRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description The suspended member */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["ZuzStaffMember"];
                 };
             };
             readonly default: components["responses"]["Problem"];
