@@ -69,7 +69,7 @@ import {
   PORTS,
 } from '@zuz/ports';
 import { SimulatorHost, type FxSecondProvider } from '@zuz/simulators';
-import { authPasskeyConfig, parseFxProviders, type FxProviderChoice } from './config.ts';
+import { authPasskeyConfig, parseFxProviders, staffAuthPasskeyConfig, type FxProviderChoice } from './config.ts';
 import type { Database, SqlClient } from './db.ts';
 import { PostgresVendorKeyLedger } from './institutions/crowded-keys.ts';
 import { DeliveryStatusStore } from './notify/delivery-status.ts';
@@ -294,11 +294,21 @@ export interface AuthPasskeyOverride {
   origins: readonly string[];
 }
 
+/** T-1506: the staff console's passkey binding: a WebAuthn adapter of its own, relying party the admin host. */
+export interface StaffAuthPasskeyOverride {
+  provider: 'webauthn';
+  rpId: string;
+  origins: readonly string[];
+}
+
 /** The provider name of the composed `auth` binding: the simulated OTP leg plus the WebAuthn passkey leg (T-1213). */
 export const AUTH_COMPOSITE_PROVIDER = 'sim+webauthn';
 
 /** The relying-party name the passkey prompt shows; the same as the simulator's. */
 const AUTH_RP_NAME = 'Zuz';
+
+/** The relying-party name the staff passkey prompt shows (T-1506). */
+const STAFF_AUTH_RP_NAME = 'Zuz staff';
 
 export interface RegistryOverrides {
   /** The process's `APP_ENV` (`overridesFromConfig` copies it). In `prod`, `createRegistry` refuses a retired binding (T-1149). */
@@ -314,6 +324,8 @@ export interface RegistryOverrides {
   orgIdp?: WorkOsOrgIdpOverride;
   federatedIdp?: OidcFederatedIdpOverride;
   authPasskey?: AuthPasskeyOverride;
+  /** T-1506: the staff passkey; absent, `staffAuthPort` is the auth simulator. Never shares the member adapter or its state. */
+  staffAuthPasskey?: StaffAuthPasskeyOverride;
   /** T-1195: the FX providers `FX_PROVIDERS` and `FX_PROVIDER_MODE` chose; used only while `fxSecondProvider` is true. */
   fxProviders?: FxProviderChoice;
   /** T-1195: `fx.secondProvider` as the process read it once at boot. Absent is off: the registry never reads a flag itself. */
@@ -336,6 +348,7 @@ export type ProviderSummary = {
   'notify-push': 'sim' | 'expo';
   /** Present (as `webauthn`) only when the passkey leg of `auth` is the WebAuthn adapter (T-1213); absent while it is the simulator. */
   'auth-passkey'?: 'webauthn';
+  'staff-auth-passkey'?: 'webauthn';
   /**
    * T-1195: present only when the process was given an FX list or booted with the flag on (absent: flag off and no list, today's single provider). `fx` is the provider names joined by `_` (or `simulator`
    * while the flag is off or there is no list), `fx-mode` only with a router, `fx-second-provider` the flag as booted. Names, never a secret.
@@ -472,7 +485,7 @@ export function createRegistry(
   clock: AdvanceableClock = systemClock(),
   overrides: RegistryOverrides = {},
   metrics?: Metrics,
-): { registry: ProviderRegistry; simulators: SimulatorHost; providers: ProviderSummary } {
+): { registry: ProviderRegistry; simulators: SimulatorHost; providers: ProviderSummary; staffAuthPort: StaffAuthPort } {
   // The config already refuses anything but `sim` and `sandbox` (T-0040); this guards a caller that skipped it. The mode only
   // labels the environment: a port runs a vendor adapter only through an override below.
   if (mode !== 'sim' && mode !== 'sandbox') throw new Error(`Provider mode "${mode}" is not accepted: use sim or sandbox, and choose vendors per port`);
@@ -675,6 +688,12 @@ export function createRegistry(
     for (const market of ['US', 'IL'] as const) simulators.registry.bind({ capability: 'auth', market, provider: AUTH_COMPOSITE_PROVIDER, mode: 'sim' });
     providers['auth-passkey'] = 'webauthn';
   }
+  // T-1506: the staff binding is its own adapter instance (its own consumed-challenge memory), never the member one.
+  const staffPasskey = overrides.staffAuthPasskey;
+  const staffAuthPort: StaffAuthPort = staffPasskey
+    ? new WebAuthnPasskeyAdapter({ rpId: staffPasskey.rpId, rpName: STAFF_AUTH_RP_NAME, origins: staffPasskey.origins, clock })
+    : simulators.simulators.auth;
+  if (staffPasskey) providers['staff-auth-passkey'] = 'webauthn';
   // T-1195: the second FX provider. With the flag off (or no list) the single simulator binding above stands, untouched.
   const fxChoice = overrides.fxProviders;
   if (fxChoice !== undefined || overrides.fxSecondProvider === true) {
@@ -702,7 +721,20 @@ export function createRegistry(
   // T-1475: in every environment, so a mis-shaped member-card binding stops the API and the worker at start, not every sweep.
   assertMemberCardBindings(simulators.registry);
   if (metrics) meterResolve(simulators.registry, metrics);
-  return { registry: simulators.registry, simulators, providers };
+  return { registry: simulators.registry, simulators, providers, staffAuthPort };
+}
+
+/** What the staff passkey binding is: the four passkey methods, whether the WebAuthn adapter or the auth simulator (T-1506). */
+export type StaffAuthPort = Pick<AuthPort, 'registrationOptions' | 'verifyRegistration' | 'authenticationOptions' | 'verifyAuthentication'>;
+
+/**
+ * T-1506: in production the staff passkey must be the WebAuthn adapter, not the simulator (which accepts any credential it is shown).
+ * Outside production it does nothing. One line naming the key, never a value.
+ */
+export function assertStaffAuthNotSimulated(appEnv: string | undefined, built: { staffAuthPort: StaffAuthPort }): void {
+  if (appEnv !== 'prod') return;
+  if (built.staffAuthPort instanceof WebAuthnPasskeyAdapter) return;
+  throw new Error('Production refuses to start: STAFF_AUTH_PASSKEY is sim, so staff passkeys would be simulated; set STAFF_AUTH_PASSKEY=webauthn with STAFF_AUTH_RP_ID and STAFF_AUTH_ORIGIN');
 }
 
 /**
@@ -826,6 +858,10 @@ export interface ProviderConfig {
   PROVIDER_AUTH_PASSKEY?: 'sim' | 'webauthn' | undefined;
   AUTH_RP_ID?: string | undefined;
   AUTH_ORIGINS?: string | undefined;
+  /** T-1506: the staff passkey, the same shape. */
+  STAFF_AUTH_PASSKEY?: 'sim' | 'webauthn' | undefined;
+  STAFF_AUTH_RP_ID?: string | undefined;
+  STAFF_AUTH_ORIGIN?: string | undefined;
   /** T-1195: plain names, checked by `parseFxProviders`; both unset is the single provider. */
   FX_PROVIDERS?: string | undefined;
   FX_PROVIDER_MODE?: string | undefined;
@@ -950,9 +986,11 @@ function marketplaceOverrides(config: ProviderConfig, db: SqlClient, fetch?: typ
 export function overridesFromConfig(config: ProviderConfig, db: SqlClient, warn?: (message: string) => void, fetch?: typeof globalThis.fetch): RegistryOverrides {
   // `fetch` is the transport for the marketplace and identity adapters (T-0042); tests inject a fake vendor, a process passes none.
   const passkey = authPasskeyConfig(config);
+  const staffPasskey = staffAuthPasskeyConfig(config);
   const marketplace: RegistryOverrides = {
     ...marketplaceOverrides(config, db, fetch),
     ...(passkey ? { authPasskey: { provider: 'webauthn', rpId: passkey.rpId, origins: passkey.origins } } : {}),
+    ...(staffPasskey ? { staffAuthPasskey: { provider: 'webauthn', rpId: staffPasskey.rpId, origins: staffPasskey.origins } } : {}),
   };
   const institutionBanking = crowdedOverride(config, db, warn);
   const memberAccount = memberOverride(config, db, institutionBanking !== undefined ? undefined : warn, fetch);

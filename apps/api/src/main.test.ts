@@ -356,6 +356,8 @@ describe('the entry point under plain Node (T-0021)', () => {
 
 // T-0043: prod boots on simulators only for ports whose flags are off.
 describe('simulators in production (T-0043)', () => {
+  // T-1506: the staff passkey guard runs first, so these older prod tests bind it, to reach the guard they are about.
+  const PROD_STAFF = { STAFF_AUTH_PASSKEY: 'webauthn', STAFF_AUTH_RP_ID: 'admin.zuzime.com', STAFF_AUTH_ORIGIN: 'https://admin.zuzime.com' };
   const GATED_ON_BY_DEFAULT = ['billing.stripe', 'billing.applePay', 'billing.googlePay'];
   const setFlags = async (value: boolean, keys: readonly string[]) => {
     await lite.exec(`set session_replication_role = replica;
@@ -368,7 +370,7 @@ describe('simulators in production (T-0043)', () => {
 
   it('refuses to boot in production on the auth simulator even with every billing flag at its default, and listens on nothing (T-1176)', async () => {
     const port = String(await freePort());
-    const err = await main({ ...env, APP_ENV: 'prod', PORT: port }).catch((e: unknown) => e);
+    const err = await main({ ...env, ...PROD_STAFF, APP_ENV: 'prod', PORT: port }).catch((e: unknown) => e);
     expect(String(err)).toMatch(/Production refuses to start: port auth \(\w+\) is a simulator/);
     expect(String(err)).not.toContain('246810');
     await expect(fetch(`http://127.0.0.1:${port}/v1/status`)).rejects.toThrow();
@@ -379,17 +381,37 @@ describe('simulators in production (T-0043)', () => {
     await new Promise((r) => setTimeout(r, 250)); // the wire server serves one client at a time; let the closed one go
     const port = String(await freePort());
     const passkey = { PROVIDER_AUTH_PASSKEY: 'webauthn', AUTH_RP_ID: 'zuzime.com', AUTH_ORIGINS: 'https://zuzime.com' };
-    const err = await main({ ...env, ...passkey, APP_ENV: 'prod', PORT: port }).catch((e: unknown) => e);
+    const err = await main({ ...env, ...passkey, ...PROD_STAFF, APP_ENV: 'prod', PORT: port }).catch((e: unknown) => e);
     expect(String(err)).toMatch(/Production refuses to start: port auth \(\w+\) is a simulator \(or its OTP leg is simulated\)/);
     expect(String(err)).not.toContain('246810');
     await expect(fetch(`http://127.0.0.1:${port}/v1/status`)).rejects.toThrow();
+  });
+
+  // T-1506 (TST-AUTH-009 f): the staff passkey is its own guard, checked before the member one so its own line is the one printed.
+  it('refuses to boot in production on a simulated staff passkey with one line naming the key and no value, and listens on nothing (T-1506)', async () => {
+    await new Promise((r) => setTimeout(r, 250));
+    const port = String(await freePort());
+    const err = await main({ ...env, STAFF_AUTH_PASSKEY: 'sim', APP_ENV: 'prod', PORT: port }).catch((e: unknown) => e);
+    expect(String(err)).toMatch(/Production refuses to start: STAFF_AUTH_PASSKEY is sim/);
+    expect((err as Error).message).not.toContain('\n');
+    await expect(fetch(`http://127.0.0.1:${port}/v1/status`)).rejects.toThrow();
+  });
+
+  it('boots in staging with the staff passkey on sim, until T-1497 wires Terraform (T-1506)', async () => {
+    await new Promise((r) => setTimeout(r, 250));
+    const api = await main({ ...env, APP_ENV: 'staging', PORT: String(await freePort()) });
+    try {
+      expect((await get(api.port, '/v1/status')).status).toBe(200);
+    } finally {
+      await api.shutdown();
+    }
   });
 
   it('refuses to start while a simulator port has a flag on, naming both, and listens on nothing', async () => {
     await new Promise((r) => setTimeout(r, 250)); // the wire server serves one client at a time; let the closed one go
     await setFlags(true, ['billing.stripe']);
     const port = String(await freePort());
-    const err = await main({ ...env, APP_ENV: 'prod', PORT: port }).catch((e: unknown) => e);
+    const err = await main({ ...env, ...PROD_STAFF, APP_ENV: 'prod', PORT: port }).catch((e: unknown) => e);
     expect(String(err)).toMatch(/port billing is a simulator but flag billing\.stripe is on/);
     await expect(fetch(`http://127.0.0.1:${port}/v1/status`)).rejects.toThrow();
   });
@@ -398,7 +420,7 @@ describe('simulators in production (T-0043)', () => {
     await new Promise((r) => setTimeout(r, 250)); // the wire server serves one client at a time; let the closed one go
     await setFlags(false, GATED_ON_BY_DEFAULT);
     await setFlags(true, ['card.virtual']);
-    const err = await main({ ...env, APP_ENV: 'prod', PORT: String(await freePort()) }).catch((e: unknown) => e);
+    const err = await main({ ...env, ...PROD_STAFF, APP_ENV: 'prod', PORT: String(await freePort()) }).catch((e: unknown) => e);
     expect(String(err)).toMatch(/port card-issuing is a simulator but flag card\.virtual is on/);
   });
 });
