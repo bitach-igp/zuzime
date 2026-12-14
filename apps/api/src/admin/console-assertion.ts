@@ -13,7 +13,7 @@ export const CONSOLE_ASSERTION_MAX_SECONDS = 60;
 export function looksLikeConsoleAssertion(token: string): boolean {
   try {
     const aud = decodeJwt(token).aud;
-    return aud === CONSOLE_AUDIENCE || (Array.isArray(aud) && aud.includes(CONSOLE_AUDIENCE));
+    return aud === CONSOLE_AUDIENCE;
   } catch {
     return false;
   }
@@ -29,6 +29,7 @@ export async function verifyConsoleAssertion(token: string, jwks: readonly JWK[]
   } catch {
     throw refused();
   }
+  if (payload.aud !== CONSOLE_AUDIENCE) throw refused(); // one audience, a string: an array that merely contains it is refused
   // `maxTokenAge` bounds the age, not the lifetime: a token issued now that expires in an hour is refused here.
   if (payload.exp! - payload.iat! > CONSOLE_ASSERTION_MAX_SECONDS) throw refused();
 }

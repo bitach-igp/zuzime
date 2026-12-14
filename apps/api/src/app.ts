@@ -187,7 +187,7 @@ export interface AppOptions {
   memberAccountOwners?: OwnerDetailsReader;
   /** Public JWKS of the admin console's staff-token key (ADR-013). Without it every /admin/* call is 401. */
   staffJwks?: readonly JWK[];
-  /** T-1506: the staff passkey port (the WebAuthn adapter, or the simulator). Without it, with no `staffJwks`, the five staff-auth operations answer FEATURE_OFF (T-1485). */
+  /** T-1506: the staff passkey port (the WebAuthn adapter, or the simulator). Without it, or with no `staffJwks`, the five staff-auth operations answer FEATURE_OFF (T-1485). */
   staffAuth?: StaffAuthPort;
   /** Feature flags; defaults to the two-person-approved store (FlagService). Tests inject StaticFlags. */
   flags?: FeatureFlags;

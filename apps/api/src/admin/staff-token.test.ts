@@ -29,7 +29,7 @@ describe('StaffTokenVerifier', () => {
     const { jwk, sign } = await keys();
     const v = new StaffTokenVerifier({ jwks: [jwk], clock: fixedClock(NOW.toISOString()) });
     const p = await v.verify(await sign({ roles: ['ops', 'compliance'], sid: 'sess-1' }));
-    expect(p).toEqual({ kind: 'staff', partyId: staffPartyId('zvi'), subject: 'zvi', roles: ['admin', 'ops', 'compliance'], sessionId: 'staff:sess-1', deviceId: 'admin-console' });
+    expect(p).toEqual({ kind: 'staff', partyId: staffPartyId('zvi'), subject: 'zvi', roles: ['admin', 'ops', 'compliance'], sessionId: 'staff:sess-1', sid: 'sess-1', deviceId: 'admin-console' });
     expect(staffPartyId('zvi')).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     expect(staffPartyId('zvi')).toBe(staffPartyId('zvi'));
     expect(staffPartyId('zvi')).not.toBe(staffPartyId('zv1'));
@@ -82,6 +82,9 @@ describe('the staff step-up key (T-1485, ADR-020 section 3)', () => {
     const v = new StaffTokenVerifier({ jwks: [jwk], clock: fixedClock(NOW.toISOString()) });
     const sid = '0192f5a0-0000-7000-8000-000000000001';
     expect((await v.verify(await sign({ sid }))).sessionId).toBe(`staff:${sid}`);
-    expect((await v.verify(await sign({}))).sessionId).toBe('staff:zvi');
+    const none = await v.verify(await sign({}));
+    expect(none.sessionId).toBe('staff:zvi');
+    expect(none.sid).toBeUndefined();
+    expect((await v.verify(await sign({ sid }))).sid).toBe(sid);
   });
 });

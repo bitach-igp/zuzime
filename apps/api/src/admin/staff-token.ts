@@ -57,7 +57,8 @@ export class StaffTokenVerifier {
     }
     if (typeof payload.sub !== 'string' || !payload.sub) throw new DomainError('UNAUTHENTICATED', 'Staff token has no subject');
     const roles = Array.isArray(payload['roles']) ? (payload['roles'] as unknown[]).filter((r): r is string => typeof r === 'string') : [];
-    return { kind: 'staff', partyId: staffPartyId(payload.sub), subject: payload.sub, roles: ['admin', ...roles.filter((r) => r !== 'admin')], sessionId: typeof payload['sid'] === 'string' && payload['sid'] ? staffStepUpKey(payload['sid']) : `staff:${payload.sub}`, deviceId: 'admin-console' };
+    const sid = typeof payload['sid'] === 'string' && payload['sid'] ? payload['sid'] : undefined;
+    return { kind: 'staff', partyId: staffPartyId(payload.sub), subject: payload.sub, roles: ['admin', ...roles.filter((r) => r !== 'admin')], sessionId: sid ? staffStepUpKey(sid) : `staff:${payload.sub}`, ...(sid ? { sid } : {}), deviceId: 'admin-console' };
   }
 }
 

@@ -148,8 +148,6 @@ describe('enrol, sign-in and the session (b), (c), (e)', () => {
     const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => undefined));
     const staffId = await account();
     const code = await invite(staffId);
-    const email = (await db.query<{ n: string }>(`select count(*) as n from identity.staff_account where id = $1`, [staffId])).rows.length; // the account exists
-    expect(email).toBe(1);
     const device = new SimPasskeyDevice();
     const token = await assertion();
     const step1 = await call('POST', '/v1/admin/auth/enrol', { code }, { authorization: `Bearer ${token}` });
@@ -246,7 +244,33 @@ describe('step-up through the route (i)', () => {
     expect([noSid.status, bodyOf(noSid)['code']]).toEqual([401, 'UNAUTHENTICATED']);
     const uuidSub = uuidv7();
     expect((await stepUp({}, await jwt(STAFF_AUDIENCE, { sub: uuidSub }))).status).toBe(401); // sub shaped like a session id, still no sid
-    const dead = await stepUp({ response: await device.authenticate(bodyOf(opts)['options']) }, await jwt(STAFF_AUDIENCE, { sub: staffId, claims: { sid: uuidv7() } }));
+    // A dead session: the ceremony is saved under its key (start), so the refusal comes from the session check in complete, not from a missing ceremony.
+    const deadToken = await jwt(STAFF_AUDIENCE, { sub: staffId, claims: { sid: uuidv7() } });
+    const deadOpts = await stepUp({}, deadToken);
+    expect(deadOpts.status).toBe(200);
+    const dead = await stepUp({ response: await device.authenticate(bodyOf(deadOpts)['options']) }, deadToken);
     expect(dead.status).toBe(401);
+    expect(await count('identity.step_up_token')).toBe(1); // still only the live session's
+  });
+});
+
+describe('request edges and the off state', () => {
+  it('a session secret over 256 characters is 401 on GET and DELETE', async () => {
+    const long = `zss_${'a'.repeat(300)}`;
+    expect((await asConsole('GET', '/v1/admin/auth/session', undefined, { 'x-staff-session': long })).status).toBe(401);
+    expect((await asConsole('DELETE', '/v1/admin/auth/session', undefined, { 'x-staff-session': long })).status).toBe(401);
+  });
+
+  it('the five operations answer FEATURE_OFF without staffAuth, and without staffJwks', async () => {
+    const jwk = { ...(await exportJWK((await generateKeyPair('ES256')).publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
+    const base = { db, registry: new SimulatorHost().registry, market: 'IL' as const, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', pii, clock: () => clock.now() };
+    for (const off of [createApp({ ...base, staffJwks: [jwk] }), createApp({ ...base, staffAuth: new AuthSimulator(clock) })]) {
+      for (const [method, path] of [['POST', 'enrol'], ['POST', 'sign-in'], ['GET', 'session'], ['DELETE', 'session'], ['POST', 'step-up']] as const) {
+        const r = await dispatch(off, { method, url: `/v1/admin/auth/${path}`, headers: { authorization: `Bearer ${await assertion()}` }, rawBody: method === 'POST' ? '{}' : '', now: clock.now() });
+        // step-up is not public: with no staff token it is 401 before the handler; the four public ones reach the FEATURE_OFF fallback
+        expect([path, r.status]).toEqual(path === 'step-up' ? [path, 401] : [path, 404]);
+        if (path !== 'step-up') expect(bodyOf(r)['code']).toBe('FEATURE_OFF');
+      }
+    }
   });
 });

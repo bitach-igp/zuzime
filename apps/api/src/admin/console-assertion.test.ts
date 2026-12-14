@@ -12,7 +12,7 @@ const clock = fixedClock(NOW.toISOString());
 async function keys() {
   const { privateKey, publicKey } = await generateKeyPair('ES256');
   const jwk = { ...(await exportJWK(publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
-  const sign = (o: { iss?: string; aud?: string; iat?: Date; exp?: Date; key?: CryptoKey; alg?: 'ES256' | 'ES384' } = {}) =>
+  const sign = (o: { iss?: string; aud?: string | string[]; iat?: Date; exp?: Date; key?: CryptoKey; alg?: 'ES256' | 'ES384' } = {}) =>
     new SignJWT({})
       .setProtectedHeader({ alg: 'ES256', kid: 'admin-1' })
       .setIssuer(o.iss ?? STAFF_ISSUER)
@@ -40,6 +40,7 @@ describe('verifyConsoleAssertion', () => {
       await sign({ iat: new Date(NOW.getTime() - 61_000), exp: new Date(NOW.getTime() - 1_000) }),
       await sign({ iat: new Date(NOW.getTime() + 5_000), exp: new Date(NOW.getTime() + 20_000) }),
       await other.sign(),
+      await sign({ aud: [CONSOLE_AUDIENCE, 'other'] }),
       'not.a.jwt',
       '',
     ];
@@ -65,6 +66,7 @@ describe('verifyConsoleAssertion', () => {
     expect(looksLikeConsoleAssertion(a)).toBe(true);
     expect(looksLikeStaffToken(a)).toBe(false);
     expect(looksLikeConsoleAssertion(await sign({ aud: STAFF_AUDIENCE }))).toBe(false);
+    expect(looksLikeConsoleAssertion(await sign({ aud: [CONSOLE_AUDIENCE] }))).toBe(false);
     expect(looksLikeConsoleAssertion('garbage')).toBe(false);
   });
 });

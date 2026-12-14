@@ -43,7 +43,7 @@ export function staffAuthHandlers(d: StaffAuthHandlerDeps): Record<string, Handl
   };
   const sessionSecret = (req: HttpRequest): string => {
     const s = req.headers['x-staff-session'];
-    if (!s) throw new DomainError('UNAUTHENTICATED', 'Staff session not valid');
+    if (!s || s.length > 256) throw new DomainError('UNAUTHENTICATED', 'Staff session not valid');
     return s;
   };
 
@@ -87,7 +87,7 @@ export function staffAuthHandlers(d: StaffAuthHandlerDeps): Record<string, Handl
   const stepUpStaff: Handler = async (req) => {
     const p = requireStaff(req);
     const sub = p.subject;
-    if (sub === undefined || !UUID.test(sub) || p.sessionId === `staff:${sub}`) throw new DomainError('UNAUTHENTICATED', 'Step-up needs a staff session');
+    if (sub === undefined || !UUID.test(sub) || p.sid === undefined) throw new DomainError('UNAUTHENTICATED', 'Step-up needs a staff session');
     const b = bodyOf(req.body === undefined ? { ...req, body: {} } : req, ['response']);
     const response = objectOrUndefined(b['response']) as PasskeyAuthenticationResponse | undefined;
     const ctx = { staffId: sub, key: p.sessionId };
