@@ -7,11 +7,11 @@
 import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { money, Secret, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
+import { staffFor } from '../test-staff.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -340,7 +340,7 @@ describe('(f) gates', () => {
     const y = await register(`+97250139${String(2600 + n)}`);
     const none = await dispatch(app, { method: 'GET', url: `/v1/p2p/recipients/${y.partyId}/last-context`, headers: {}, rawBody: '', now: NOW });
     expect(none.status).toBe(401);
-    const staff = await new SignJWT({ roles: ['admin'] }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject('carol').setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(staffKey);
+    const staff = await staffFor(db, 'carol', ['admin'], { key: staffKey, now: NOW }).then((x) => x.token(NOW));
     const res = await get(x, y.partyId, staff);
     expect(res.status).toBe(403);
     expect(res.body).toMatchObject({ code: 'FORBIDDEN' });

@@ -3,11 +3,11 @@
 // refuses. Phone numbers here are made up. The answer to a sender is the same whether or not the number is capped, opted out, or a member.
 import { randomBytes } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { NotifyError, type NotifySimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
+import { staffFor } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -46,7 +46,7 @@ const call = async (who: { id: string } | undefined, method: string, url: string
 const invite = (who: { id: string }, phone: string, a: App = app) => call(who, 'POST', '/v1/p2p/recipient-invites', { phone }, a);
 const list = async (who: { id: string }) => ((await call(who, 'GET', '/v1/p2p/recipient-invites')).body as { items: RecipientInviteView[] }).items;
 const staffToken = (sub: string, roles: string[]) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(T0.getTime() / 1000)).setExpirationTime(Math.floor(T0.getTime() / 1000) + 300).sign(keys.privateKey);
+  staffFor(db, sub, roles, { key: keys.privateKey, now: T0 }).then((x) => x.token(T0));
 const staff = (token: string | undefined, body?: unknown, a: App = app, method = 'POST') =>
   dispatch(a, { method, url: '/v1/admin/phone-opt-outs', headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now: T0 });
 const rows = async (sql: string, params: unknown[] = []) => (await db.query<Record<string, unknown>>(sql, params)).rows;

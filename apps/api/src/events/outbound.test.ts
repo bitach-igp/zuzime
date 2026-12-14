@@ -3,13 +3,13 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { EventsSimulator, RETRY_SCHEDULE_MS, fixedClock, type AdvanceableClock, type DeliveryAttempt, type EventsPort } from '@zuz/ports';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { dispatch } from '../server.ts';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
+import { staffFor } from '../test-staff.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { OutboxPublisher, enqueue } from '../transfers/outbox.ts';
 import { OutboundEventsService, assertPublicHttpsUrl } from './outbound.ts';
@@ -148,7 +148,7 @@ describe('webhook endpoint routes (T-0688, REQ-NOT-002)', () => {
     const base = { db: hdb, market: 'IL' as const, issuer: 'https://api.zuz.example', clock: () => NOW, staffJwks: [jwk] };
     on = createApp({ ...base, registry: host.registry, signingKey: await generateSigningKey(), flags: new StaticFlags(undefined, { 'webhooks.outbound': true }) });
     off = createApp({ ...base, registry: new SimulatorHost().registry, signingKey: await generateSigningKey(), flags: new StaticFlags() });
-    adminToken = await new SignJWT({ roles: ['admin'] }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject('ops-1').setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(pair.privateKey);
+    adminToken = await staffFor(db, 'ops-1', ['admin'], { key: pair.privateKey, now: NOW }).then((x) => x.token(NOW));
     await hdb.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Ohr', 'IL'), ($2, 'Seminary', 'IL')`, [ohr, sem]);
     for (const [name, inst, role] of [['rivka', ohr, 'admin'], ['coordinator', ohr, 'staff'], ['sarah', sem, 'admin']] as const) {
       who[name] = uuidv7(NOW);

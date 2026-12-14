@@ -3,10 +3,10 @@
 // B approves and a new membership quotes the new price, while a member on the earlier version keeps theirs. A bad
 // price, term or currency answers 422; a rejected version is never offered; a version is never edited.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
+import { staffFor, staffOf } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
@@ -23,7 +23,7 @@ const SUPPORT = { sub: 'support-1', roles: ['support'] };
 const CLUB = { 'esim.dataGb': { limit: '5', unit: 'gb', period: 'month' }, 'concierge.calls': { limit: '3', unit: 'calls', period: 'term' } };
 
 const token = (sub: string, roles: string[]) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown) =>
   dispatch(app, { method, url: `/v1${url}`, headers: { authorization: `Bearer ${await token(who.sub, who.roles)}` }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const proposal = (over: Record<string, unknown> = {}) => ({ planCode: 'club-il', name: 'Zuz Israel', market: 'IL', price: { minor: '18000', currency: 'ILS' }, termMonths: 10, entitlements: CLUB, reason: 'Launch price, approved by the board', ...over });
@@ -49,7 +49,7 @@ describe('plan versions (TST-ADM-006, T-0932)', () => {
     const r = await call(A, 'POST', '/admin/plans', proposal());
     expect(r.status).toBe(201);
     first = r.body as PlanVersionView;
-    expect(first).toMatchObject({ planCode: 'club-il', name: 'Zuz Israel', version: 1, market: 'IL', price: { minor: '18000', currency: 'ILS' }, termMonths: 10, fxMarkupBps: 75, state: 'proposed', offered: false, proposedBy: 'finance-a', approval: { status: 'awaiting_second_approval', approvals: 1 } });
+    expect(first).toMatchObject({ planCode: 'club-il', name: 'Zuz Israel', version: 1, market: 'IL', price: { minor: '18000', currency: 'ILS' }, termMonths: 10, fxMarkupBps: 75, state: 'proposed', offered: false, proposedBy: staffOf(db, 'finance-a').staffId, approval: { status: 'awaiting_second_approval', approvals: 1 } });
     await expect(join()).rejects.toMatchObject({ code: 'NOT_FOUND' });
 
     const self = await call(A, 'POST', '/admin/plans/club-il/versions/1/approve');

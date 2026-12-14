@@ -3,10 +3,10 @@
 // publishes nothing more; an unapproved or expired proposal publishes nothing; a non-admin gets 403; an effective date in the
 // past is 422; the published version appears in GET /legal/documents from its effective date and not before.
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
+import { staffFor } from '../test-staff.ts';
 import { AUDIT_CHAIN_LOCK } from '../audit/service.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
@@ -24,7 +24,7 @@ const A = { sub: 'admin-a', roles: ['admin'] };
 const B = { sub: 'admin-b', roles: ['admin'] };
 
 const token = (sub: string, roles: string[], at: Date) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(at.getTime() / 1000)).setExpirationTime(Math.floor(at.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, roles, { key: privateKey, now: at }).then((x) => x.token(at));
 let memberToken = '';
 const call = async (who: { sub: string; roles: string[] } | 'member' | undefined, method: string, url: string, body?: unknown, at = t0) => {
   clockNow = at; // the staff token is checked against the app's clock

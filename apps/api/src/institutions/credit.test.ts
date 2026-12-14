@@ -4,10 +4,11 @@
 // limit a run larger than the balance is refused; two runs started together on the last headroom pay once;
 // payouts never use the credit line.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { STAFF_AUDIENCE, STAFF_ISSUER, staffPartyId } from '../admin/staff-token.ts';
+import { staffPartyId } from '../admin/staff-token.ts';
+import { staffFor, staffOf } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -26,7 +27,7 @@ const NOW = new Date('2026-11-10T09:00:00Z');
 const FINANCE = uuidv7(NOW);
 
 const staff = (sub: string) =>
-  new SignJWT({ roles: ['admin'] }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, ['admin'], { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (method: string, url: string, token: string, body?: unknown, key?: string) =>
   dispatch(app, { method, url, headers: { authorization: `Bearer ${token}`, ...(key ? { 'idempotency-key': key } : {}) }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const balance = async (inst: string) => (await app.services.accounts.institutionBalance(inst, 'ILS')).minor;
@@ -105,7 +106,7 @@ describe('institution credit limits (T-0616, TST-INS-008)', () => {
     expect(await app.services.institutionCredit.limit(inst, 'ILS')).toEqual(money(500_000n, 'ILS'));
     expect((await app.services.institutionCredit.limit(inst, 'USD')).minor).toBe(0n);
     const trail = await app.services.audit.list(inst, 10);
-    expect(trail.find((e) => e.action === 'institution.credit.set')).toMatchObject({ actorId: staffPartyId('admin-b'), payload: { currency: 'ILS', fromMinor: '0', toMinor: '500000', proposedBy: staffPartyId('admin-a'), approvedBy: staffPartyId('admin-b') } });
+    expect(trail.find((e) => e.action === 'institution.credit.set')).toMatchObject({ actorId: staffPartyId(staffOf(db, 'admin-b').staffId), payload: { currency: 'ILS', fromMinor: '0', toMinor: '500000', proposedBy: staffPartyId(staffOf(db, 'admin-a').staffId), approvedBy: staffPartyId(staffOf(db, 'admin-b').staffId) } });
     expect(trail.map((e) => e.action)).toContain('institution.credit.propose');
     // A member token is refused.
     expect((await call('GET', `/v1/admin/institutions/${inst}/credit-limits`, financeToken)).status).toBe(403);

@@ -4,11 +4,11 @@
 // the jobs do next, and the tests pin that for the move's resume case (reopened), the orphan sweep's late-leg case (the leg is no longer skipped)
 // and the owner-rejected case (a second `open` writes nothing new).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
 import { MemberAccountSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from './staff-token.ts';
+import { staffFor, staffOf } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -43,7 +43,7 @@ const usd = (minor: bigint) => money(minor, 'USD');
 const AMOUNT = { minor: '2500', currency: 'USD' };
 
 const token = (sub: string, roles: string[]) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown) =>
   dispatch(app, { method, url: `/v1${url}`, headers: { authorization: `Bearer ${await token(who.sub, who.roles)}` }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const list = async (who: { sub: string; roles: string[] }, query = '') => ((await call(who, 'GET', `/admin/cases${query}`)).body as { items: OpsCase[] }).items;
@@ -156,7 +156,7 @@ describe('T-1340: the per-diem and allowance cases in the ops queue', () => {
     const before = await writes();
     const r = await decide(OPS, id, 'resolved');
     expect(r.status).toBe(200);
-    expect(r.body as OpsCase).toMatchObject({ status: 'resolved', decidedBy: 'ops-admin-a' });
+    expect(r.body as OpsCase).toMatchObject({ status: 'resolved', decidedBy: staffOf(db, 'ops-admin-a').staffId });
     expect(await writes()).toEqual(before);
     const audit = await db.query<{ action: string; payload: unknown }>(`select action, payload from audit.entry where subject = $1 order by seq`, [id]);
     expect(audit.rows).toEqual([{ action: 'case.resolved', payload: { kind: 'per_diem_move_resume_blocked' } }]);
@@ -182,7 +182,7 @@ describe('T-1340: the per-diem and allowance cases in the ops queue', () => {
     expect(((await call(FINANCE, 'GET', `/admin/cases/${id}`)).body as OpsCase).status).toBe('open');
     const d = await decide(FINANCE, id, 'dismissed', 'Settled at the bank');
     expect(d.status).toBe(200);
-    expect(d.body as OpsCase).toMatchObject({ status: 'dismissed', decidedBy: 'finance-b' });
+    expect(d.body as OpsCase).toMatchObject({ status: 'dismissed', decidedBy: staffOf(db, 'finance-b').staffId });
     expect(await writes()).toEqual(before);
 
     // Every other kind: resolve and dismiss write one audit row and nothing else.

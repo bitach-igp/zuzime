@@ -4,7 +4,7 @@
 // removal the member's institution calls answer 403 at once, on the token they already hold.
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -16,7 +16,8 @@ import { InstitutionAdmin } from './institutions.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { paymentReference } from '../institutions/deposits.ts';
-import { STAFF_AUDIENCE, STAFF_ISSUER, staffPartyId } from './staff-token.ts';
+import { staffPartyId } from './staff-token.ts';
+import { staffFor, staffOf } from '../test-staff.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -26,7 +27,7 @@ const NOW = new Date('2026-11-01T09:00:00Z');
 const MIRIAM = uuidv7(NOW);
 const YOSEF = uuidv7(NOW);
 const staffToken = (sub: string) =>
-  new SignJWT({ roles: ['admin'] }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, ['admin'], { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (method: string, url: string, opts: { body?: unknown; token?: string; key?: string } = {}) =>
   dispatch(app, { method, url, headers: { ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}), ...(opts.key ? { 'idempotency-key': opts.key } : {}) }, rawBody: opts.body === undefined ? '' : JSON.stringify(opts.body), now: NOW });
 /** What authenticate issues: the roles stored on the account at sign-in time. */
@@ -64,7 +65,7 @@ describe('admins onboard institutions and staff (T-0924, TST-ADM-004)', () => {
     const list = await call('GET', '/v1/admin/institutions', { token: a });
     expect((list.body as { items: { id: string }[] }).items.map((i) => i.id)).toEqual([yeshiva]);
     const trail = await app.services.audit.list(yeshiva, 10);
-    expect(trail.map((e) => [e.action, e.actorId])).toEqual([['institution.create', staffPartyId('admin-a')]]);
+    expect(trail.map((e) => [e.action, e.actorId])).toEqual([['institution.create', staffPartyId(staffOf(db, 'admin-a').staffId)]]);
     expect((await call('GET', '/v1/admin/institutions', { token: await signIn(MIRIAM) })).status).toBe(403);
   });
 
@@ -107,7 +108,7 @@ describe('admins onboard institutions and staff (T-0924, TST-ADM-004)', () => {
     expect((await call('GET', `/v1/institutions/${yeshiva}/collections?month=2026-11`, { token: before })).status).toBe(403);
     expect((await call('GET', `/v1/institutions/${yeshiva}/collections?month=2026-11`, { token: await signIn(MIRIAM) })).status).toBe(200);
     const grantEntry = (await app.services.audit.list(MIRIAM, 10)).find((e) => e.action === 'institution.staff.grant')!;
-    expect(grantEntry).toMatchObject({ actorId: staffPartyId('admin-b'), payload: { institutionId: yeshiva, role: 'finance', proposedBy: staffPartyId('admin-a'), approvedBy: staffPartyId('admin-b') } });
+    expect(grantEntry).toMatchObject({ actorId: staffPartyId(staffOf(db, 'admin-b').staffId), payload: { institutionId: yeshiva, role: 'finance', proposedBy: staffPartyId(staffOf(db, 'admin-a').staffId), approvedBy: staffPartyId(staffOf(db, 'admin-b').staffId) } });
     expect((await call('POST', `/v1/admin/staff-grants/${grant.id}/approve`, { token: await staffToken('admin-c') })).status).toBe(409);
   });
 

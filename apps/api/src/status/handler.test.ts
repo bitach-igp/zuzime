@@ -2,10 +2,10 @@
 // capability from the flags and the provider bindings, and the incident an admin attached to a
 // two-person kill-switch flip. No secrets and no provider names in the body.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { PORTS } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
+import { staffFor } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -23,7 +23,7 @@ let host: SimulatorHost;
 let privateKey: CryptoKey;
 let now = new Date('2026-11-01T09:00:00Z');
 const staffToken = (sub: string) =>
-  new SignJWT({ roles: ['ops'] }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(now.getTime() / 1000)).setExpirationTime(Math.floor(now.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, ['admin'], { key: privateKey, now }).then((x) => x.token(now));
 const call = (method: string, url: string, body?: unknown, token?: string) => dispatch(app, { method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now });
 const status = () => call('GET', '/v1/status');
 

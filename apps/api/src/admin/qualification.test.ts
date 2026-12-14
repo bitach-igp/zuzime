@@ -2,10 +2,10 @@
 // append-only, the member reads only a status and a reason category. The evidence list ships empty (owner decision T-1112), so the tests
 // inject a list of their own and prove the empty list refuses every decision. It gates no money. Fixture data only.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from './staff-token.ts';
+import { staffFor } from '../test-staff.ts';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -36,7 +36,7 @@ let staffCompliance: string;
 let staffSupport: string;
 
 const staffToken = (sub: string, roles: string[], now = T0) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(now.getTime() / 1000)).setExpirationTime(Math.floor(now.getTime() / 1000) + 300).sign(keys.privateKey);
+  staffFor(db, sub, roles, { key: keys.privateKey, now }).then((x) => x.token(now));
 const member = (w: string, method: string, url: string, body?: unknown, now: Date = T0, target: App = app) =>
   dispatch(target, { method, url: `/v1${url}`, headers: w ? { authorization: `Bearer ${(target === appOff ? offTokens : tokens)[w]}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now });
 const staff = (token: string | undefined, method: string, url: string, body?: unknown, now: Date = T0, target: App = app) =>

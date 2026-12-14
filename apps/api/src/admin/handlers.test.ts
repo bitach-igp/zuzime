@@ -2,21 +2,22 @@
 // TST-ADM-002: a flag flip needs two distinct admins and is audited; TST-ADM-001: the audit chain
 // is readable and verifiable through the API. Member tokens are refused on every admin route.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { loadRegistry, StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { STAFF_AUDIENCE, STAFF_ISSUER, staffPartyId } from './staff-token.ts';
+import { staffPartyId } from './staff-token.ts';
+import { staffFor, staffOf } from '../test-staff.ts';
 
 let db: TestDatabase;
 let app: App;
 let privateKey: CryptoKey;
 const NOW = new Date('2026-11-01T09:00:00Z');
 const staffToken = (sub: string, roles: string[] = ['ops']) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (method: string, url: string, body?: unknown, token?: string) =>
   dispatch(app, { method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 
@@ -53,7 +54,7 @@ describe('stored flags beside injected evaluation flags (T-0919)', () => {
     const pair = await generateKeyPair('ES256');
     const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-2', alg: 'ES256', use: 'sig' };
     const demo = createApp({ db, registry: new SimulatorHost().registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => NOW, flags: allOn });
-    const token = await new SignJWT({ roles: ['admin'] }).setProtectedHeader({ alg: 'ES256', kid: 'admin-2' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject('ada').setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(pair.privateKey);
+    const token = await staffFor(db, 'ada', ['admin'], { key: pair.privateKey, now: NOW, kid: 'admin-2' }).then((x) => x.token(NOW));
     const r = await dispatch(demo, { method: 'GET', url: '/v1/admin/flags', headers: { authorization: `Bearer ${token}` }, rawBody: '', now: NOW });
     expect(r.status).toBe(200);
     expect((r.body as { items: { key: string; value: boolean }[] }).items.find((f) => f.key === 'wallet.enabled')).toMatchObject({ value: false });
@@ -63,8 +64,8 @@ describe('stored flags beside injected evaluation flags (T-0919)', () => {
 
 describe('flag flips through the API (TST-ADM-002) and the audit chain (TST-ADM-001)', () => {
   it('lists flags with registry defaults, proposes a flip, needs a second distinct admin, then applies and audits it', async () => {
-    const a = await staffToken('ops-1');
-    const b = await staffToken('ops-2');
+    const a = await staffToken('ops-1', ['admin']);
+    const b = await staffToken('ops-2', ['admin']);
     const list = await call('GET', '/v1/admin/flags', undefined, a);
     expect(list.status).toBe(200);
     const flags = (list.body as { items: { key: string; value: boolean; money: boolean }[] }).items;
@@ -91,7 +92,7 @@ describe('flag flips through the API (TST-ADM-002) and the audit chain (TST-ADM-
     const audit = await call('GET', '/v1/admin/audit?subject=esim.airalo', undefined, a);
     expect(audit.status).toBe(200);
     const entries = (audit.body as { items: { action: string; actorId: string; hash: string; prevHash: string }[] }).items;
-    expect(entries[0]).toMatchObject({ action: 'flag.flip', actorId: staffPartyId('ops-2') });
+    expect(entries[0]).toMatchObject({ action: 'flag.flip', actorId: staffPartyId(staffOf(db, 'ops-2').staffId) });
     const verify = await call('POST', '/v1/admin/audit/verify', undefined, a);
     expect(verify.body).toMatchObject({ ok: true });
     const unknown = await call('POST', '/v1/admin/flags/not.a.flag/flips', { to: true, reason: 'x' }, a);

@@ -1,12 +1,12 @@
 // TST-WAL-014, TST-WAL-015 the member confirms which funder sees a per-diem (T-1362, REQ-WAL-014, REQ-WAL-015, REQ-AUTH-006): GET, POST and
 // DELETE /per-diem/{id}/funder write `org.member.funder_party_id`, from the candidates T-1367's `funderCandidates` answers, T1-verified only.
 // Over dispatch(app), PGlite and the MemberAccountSimulator.
-import { exportJWK, generateKeyPair, SignJWT, type JWK } from 'jose';
+import { exportJWK, generateKeyPair, type JWK } from 'jose';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { MemberAccountSimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
-import { STAFF_AUDIENCE, STAFF_ISSUER } from '../admin/staff-token.ts';
+import { staffFor } from '../test-staff.ts';
 import { AuditService } from '../audit/service.ts';
 import { createApp, type App } from '../app.ts';
 import type { Database } from '../db.ts';
@@ -55,7 +55,7 @@ async function build(o: { perDiem: boolean; bound: boolean; funderLink: boolean;
 
 /** An admin-console staff token (the `staffToken` helper of `identity/evidence-handlers.test.ts`): ES256, iss zuz-admin, aud zuz-api:admin. */
 const staffToken = (sub: string, roles: string[]) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(staffKeys.privateKey);
+  staffFor(db, sub, roles, { key: staffKeys.privateKey, now: NOW }).then((x) => x.token(NOW));
 
 async function person(): Promise<Person> {
   const phone = `+97250155${String(1000 + ++phones)}`;

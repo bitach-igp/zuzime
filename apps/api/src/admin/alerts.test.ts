@@ -2,14 +2,15 @@
 // kinds read as a queue, decided with a disposition and a note, audited per decision. The rules that
 // open them are T-0909; here the rows are seeded the way the recon job and those rules write them.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { STAFF_AUDIENCE, STAFF_ISSUER, staffPartyId } from './staff-token.ts';
+import { staffPartyId } from './staff-token.ts';
+import { staffFor, staffOf } from '../test-staff.ts';
 import type { Alert } from './alerts.ts';
 
 let db: TestDatabase;
@@ -20,7 +21,7 @@ const noa = uuidv7(new Date('2026-10-01T09:00:00Z'));
 const ids = { structuring: uuidv7(NOW), velocity: uuidv7(NOW), recon: uuidv7(NOW), balance: uuidv7(NOW) };
 
 const staffToken = async (sub: string, roles: string[] = ['ops']) =>
-  new SignJWT({ roles }).setProtectedHeader({ alg: 'ES256', kid: 'admin-1' }).setIssuer(STAFF_ISSUER).setAudience(STAFF_AUDIENCE).setSubject(sub).setIssuedAt(Math.floor(NOW.getTime() / 1000)).setExpirationTime(Math.floor(NOW.getTime() / 1000) + 300).sign(privateKey);
+  staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (method: string, url: string, body?: unknown, token?: string) =>
   dispatch(app, { method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const seed = (id: string, kind: string, severity: string, payload: Record<string, unknown>, openedAt: string) =>
@@ -61,19 +62,19 @@ describe('POST /admin/alerts/{id}/decisions', () => {
   it('in_review keeps the alert open and can be decided again; cleared is final, resolves the case and is audited', async () => {
     const review = await call('POST', `/v1/admin/alerts/${ids.velocity}/decisions`, { decision: 'in_review', note: 'checking the counterparties' }, await staffToken('ops-1'));
     expect(review.status).toBe(200);
-    expect(review.body).toMatchObject({ status: 'in_review', decidedBy: 'ops-1', decidedAt: NOW.toISOString(), note: 'checking the counterparties' });
+    expect(review.body).toMatchObject({ status: 'in_review', decidedBy: staffOf(db, 'ops-1').staffId, decidedAt: NOW.toISOString(), note: 'checking the counterparties' });
     expect((await db.query<{ status: string }>(`select status from ops.case where id = $1`, [ids.velocity])).rows[0]).toEqual({ status: 'investigating' });
 
     const cleared = await call('POST', `/v1/admin/alerts/${ids.velocity}/decisions`, { decision: 'cleared', note: 'tuition split across siblings' }, await staffToken('ops-2'));
     expect(cleared.status).toBe(200);
-    expect(cleared.body).toMatchObject({ status: 'cleared', decidedBy: 'ops-2', note: 'tuition split across siblings' });
-    expect((await db.query<{ status: string; resolved_by: string; resolution: string }>(`select status, resolved_by, resolution from ops.case where id = $1`, [ids.velocity])).rows[0]).toEqual({ status: 'resolved', resolved_by: staffPartyId('ops-2'), resolution: 'tuition split across siblings' });
+    expect(cleared.body).toMatchObject({ status: 'cleared', decidedBy: staffOf(db, 'ops-2').staffId, note: 'tuition split across siblings' });
+    expect((await db.query<{ status: string; resolved_by: string; resolution: string }>(`select status, resolved_by, resolution from ops.case where id = $1`, [ids.velocity])).rows[0]).toEqual({ status: 'resolved', resolved_by: staffPartyId(staffOf(db, 'ops-2').staffId), resolution: 'tuition split across siblings' });
     expect((await call('POST', `/v1/admin/alerts/${ids.velocity}/decisions`, { decision: 'in_review', note: 'again' }, await staffToken('ops-3'))).status).toBe(409);
 
     const audit = (await call('GET', `/v1/admin/audit?subject=${ids.velocity}`, undefined, await staffToken('ops-1'))).body as { items: { action: string; actorId: string; reason: string; payload: Record<string, unknown> }[] };
     expect(audit.items.map((e) => [e.action, e.actorId])).toEqual([
-      ['alert.cleared', staffPartyId('ops-2')],
-      ['alert.in_review', staffPartyId('ops-1')],
+      ['alert.cleared', staffPartyId(staffOf(db, 'ops-2').staffId)],
+      ['alert.in_review', staffPartyId(staffOf(db, 'ops-1').staffId)],
     ]);
     expect(audit.items[0]).toMatchObject({ reason: 'tuition split across siblings', payload: { kind: 'velocity', partyId: noa } });
   });
