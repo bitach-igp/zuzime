@@ -132,6 +132,17 @@ test('no image ships a cross-spawn older than 7.1.0: npm is removed from the app
   }
 });
 
+// T-1548: the release gate blocked zuz/migrate on cross-spawn 7.0.6 (CVE-2026-137199), which sits in the base image's bundled npm.
+// The migrate image runs `node db/prepare.mjs`, psql and the Atlas binary and never npm, so npm goes as root before USER node.
+test('the migrate image removes the base image\'s npm in its runtime stage (T-1548)', () => {
+  const npmRm = /rm -rf \/usr\/local\/lib\/node_modules\/npm \/usr\/local\/bin\/npm \/usr\/local\/bin\/npx/;
+  const text = fs.readFileSync(path.join(root, 'tools/migrate/Dockerfile'), 'utf8');
+  assert.match(text, npmRm, 'migrate removes the base image\'s npm');
+  assert.ok(text.search(npmRm) < text.indexOf('\nUSER node'), 'migrate removes npm before USER node');
+  assert.ok(text.search(npmRm) > text.lastIndexOf('\nFROM '), 'migrate removes npm in the runtime stage');
+  assert.ok(!/\b(npm|npx)\b/.test(text.replace(npmRm, '').replace(/^#.*$/gm, '')), 'nothing else in the migrate Dockerfile uses npm or npx');
+});
+
 // T-1547: T-1542 deleted Next's vendored cross-spawn on the premise that only Next's CLI requires it. The live console and
 // admin containers died at start (`Cannot find module 'next/dist/compiled/cross-spawn'`, required by
 // next/dist/lib/helpers/install.js while server.js loads `next/dist/server/lib/start-server`). The directory is now replaced
@@ -295,7 +306,7 @@ test('T-1424: on push, resolve (and so every job) waits for RELEASE_ON_MERGE; a 
   assert.deepEqual(gate.map((l) => l.trim()), ["if: ${{ github.event_name != 'push' || vars.RELEASE_ON_MERGE == 'true' }}"]);
   // Every other job reaches resolve through `needs`, so the gate skips the whole run on push.
   const jobs = yamlBlock(yml, 'jobs:', 0).filter((l) => /^ {2}[\w-]+:$/.test(l)).map((l) => l.trim().slice(0, -1));
-  assert.deepEqual(jobs, ['resolve', 'image', 'record', 'summary', 'deploy-staging', 'handoff']);
+  assert.deepEqual(jobs, ['resolve', 'image', 'record', 'tool-images', 'summary', 'deploy-staging', 'handoff']);
   const needs = {};
   for (const id of jobs.slice(1)) {
     const n = yamlBlock(yml, `${id}:`, 2).find((l) => /^ {4}needs:/.test(l));
