@@ -155,6 +155,10 @@ run "staging_cloudfront_takes_the_edge_certificate" {
     error_message = "every ALB listener (public with its webhook listener, admin, internal) serves the regional certificate"
   }
   assert {
+    condition     = length(flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_ssl_policies])) == 4 && alltrue([for p in flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_ssl_policies]) : p == "ELBSecurityPolicy-TLS13-1-3-2021-06"])
+    error_message = "T-1541: every ALB listener (public with its webhook listener, admin, internal) is on the TLS 1.3-only policy the api-tls13-only smoke check needs"
+  }
+  assert {
     condition     = module.network.client_vpn_server_certificate_arn == aws_acm_certificate_validation.this.certificate_arn
     error_message = "the Client VPN serves the regional certificate"
   }
@@ -237,6 +241,10 @@ run "prod_cloudfront_takes_the_edge_certificate" {
   assert {
     condition     = length(flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_certificate_arns])) == 4 && alltrue([for a in flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_certificate_arns]) : a == aws_acm_certificate_validation.this.certificate_arn])
     error_message = "prod: every ALB listener (public with its webhook listener, admin, internal) serves the regional certificate"
+  }
+  assert {
+    condition     = length(flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_ssl_policies])) == 4 && alltrue([for p in flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_ssl_policies]) : p == "ELBSecurityPolicy-TLS13-1-3-2021-06"])
+    error_message = "prod: T-1541: every ALB listener (public with its webhook listener, admin, internal) is on the TLS 1.3-only policy the api-tls13-only smoke check needs"
   }
   assert {
     condition     = module.network.client_vpn_server_certificate_arn == aws_acm_certificate_validation.this.certificate_arn

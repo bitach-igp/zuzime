@@ -1,4 +1,4 @@
-# Application Load Balancer with an HTTPS-only listener (TLS 1.3 policy), access logs, a regional
+# Application Load Balancer with an HTTPS-only listener (TLS 1.3-only policy, T-1541), access logs, a regional
 # WAF web ACL (AWS managed rule groups + rate limit) and an optional dedicated webhook listener
 # whose security group only admits the provider IP allow-list. Internal ALBs (admin) accept
 # traffic only from inside the VPC, which in practice means Client VPN users.
@@ -86,11 +86,19 @@ resource "aws_lb" "this" {
   }
 }
 
+# T-1541: TLS 1.3 only, for every listener of every ALB built from this module. The deploy smoke check api-tls13-only refuses a host that
+# completes a handshake at TLS 1.2, and ELBSecurityPolicy-TLS13-1-2-2021-06 (the previous value) also accepts TLS 1.2. The TLS13-1-3 policy is
+# AWS's plain TLS 1.3-only policy (TLS 1.2 column "No" in "Security policies for your Application Load Balancer"; ciphers TLS_AES_128_GCM_SHA256,
+# TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256). The FIPS and post-quantum variants are not wanted here.
+locals {
+  ssl_policy = "ELBSecurityPolicy-TLS13-1-3-2021-06"
+}
+
 resource "aws_lb_listener" "https" {
   load_balancer_arn = aws_lb.this.arn
   port              = 443
   protocol          = "HTTPS"
-  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  ssl_policy        = local.ssl_policy
   certificate_arn   = var.certificate_arn
   tags              = var.tags
 
@@ -110,7 +118,7 @@ resource "aws_lb_listener" "webhooks" {
   load_balancer_arn = aws_lb.this.arn
   port              = var.webhook_listener.port
   protocol          = "HTTPS"
-  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  ssl_policy        = local.ssl_policy
   certificate_arn   = var.certificate_arn
   tags              = var.tags
 
