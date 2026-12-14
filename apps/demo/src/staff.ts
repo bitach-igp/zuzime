@@ -75,6 +75,32 @@ export function assertLoopback(url: string, what: string): void {
   if (!LOOPBACK.has(host)) throw new Error(`refused: ${what} must be on this machine (localhost, 127.0.0.1 or ::1); the demo staff use public passkey seeds`);
 }
 
+/**
+ * `assertLoopback` for a Postgres URL, which `pg` reads more loosely than a URL parser: a `host` or `hostaddr` query parameter replaces the
+ * host (any letter case), and with no host in the URL `pg` takes PGHOST or PGHOSTADDR from the environment. All of those are refused unless
+ * they name this machine, so the checked host is the one `pg` connects to.
+ */
+export function assertLoopbackDatabase(url: string, what: string, env: Readonly<Record<string, string | undefined>> = process.env): void {
+  const hostless = /^[a-z][a-z0-9+.-]*:\/\/([^/@]*@)?(\/|\?|$)/i.test(url); // `postgres:///club`, `postgres://u:p@/club`
+  let parsed: URL;
+  try {
+    parsed = new URL(hostless ? url.replace(/^([a-z][a-z0-9+.-]*:\/\/)([^/@]*@)?/i, '$1placeholder') : url);
+  } catch {
+    throw new Error(`refused: ${what} is not a URL`);
+  }
+  for (const k of parsed.searchParams.keys()) {
+    if (['host', 'hostaddr'].includes(k.toLowerCase())) throw new Error(`refused: ${what} must not set host or hostaddr in its query; the demo staff use public passkey seeds`);
+  }
+  if (hostless) {
+    for (const name of ['PGHOST', 'PGHOSTADDR']) {
+      const v = env[name];
+      if (v && !LOOPBACK.has(v)) throw new Error(`refused: ${what} names no host and ${name} is not on this machine; the demo staff use public passkey seeds`);
+    }
+    return;
+  }
+  assertLoopback(url, what);
+}
+
 const apiBase = (target: StaffTarget): string => {
   const base = target.apiUrl.replace(/\/$/, '');
   return base.endsWith('/v1') ? base : `${base}/v1`;

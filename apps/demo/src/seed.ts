@@ -24,7 +24,7 @@ import { ApiError, createClient, type Schemas } from '@zuz/sdk';
 import { z } from 'zod';
 import { DEFAULT_PORT, DEFAULT_SIMULATOR_PORT } from './dev.ts';
 import { DEMO_PLANS, DEMO_PRICE_RULE, deviceIdOf, FUNDING, INSTITUTION, MISSING, passkeyOf, PERSONAS, rosterCsv, STAFF_PERSONAS, type Persona } from './personas.ts';
-import { assertLoopback, seedStaff, staffClients } from './staff.ts';
+import { assertLoopback, assertLoopbackDatabase, seedStaff, staffClients } from './staff.ts';
 
 export interface SeedTarget {
   /** The API's base URL, with or without /v1. */
@@ -393,7 +393,7 @@ const seedConfigSchema = z.object({
 /** The staff seed's handle from the CLI's environment. Refuses a missing key or a database that is not on this machine, before it connects. */
 export function staffHandleFromEnv(config: { DATABASE_URL?: string | undefined; PII_DATA_KEY?: string | undefined; PII_INDEX_KEY?: string | undefined; APP_ENV?: string | undefined }, connect: (url: string) => Database): NonNullable<SeedTarget['staff']> {
   if (!config.DATABASE_URL || !config.PII_DATA_KEY || !config.PII_INDEX_KEY) throw new Error('With ADMIN_API_SIGNING_KEY the seed also needs DATABASE_URL, PII_DATA_KEY and PII_INDEX_KEY, the ones the running demo uses (the staff accounts are real rows)');
-  assertLoopback(config.DATABASE_URL, 'DATABASE_URL for the staff seed');
+  assertLoopbackDatabase(config.DATABASE_URL, 'DATABASE_URL for the staff seed');
   return { db: connect(config.DATABASE_URL), pii: createPiiCipher({ dataKey: new Secret(config.PII_DATA_KEY), indexKey: new Secret(config.PII_INDEX_KEY) }), appEnv: config.APP_ENV };
 }
 

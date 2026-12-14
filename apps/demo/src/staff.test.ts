@@ -8,7 +8,7 @@ import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { randomBytes } from 'node:crypto';
 import { startDev, type RunningDev } from './dev.ts';
 import { STAFF_PASSKEY_SEEDS, STAFF_PERSONAS, staffPasskeyOf } from './personas.ts';
-import { seedStaff, seedStaffAccount, staffSignIn, staffToken, type StaffEnv } from './staff.ts';
+import { assertLoopbackDatabase, seedStaff, seedStaffAccount, staffSignIn, staffToken, type StaffEnv } from './staff.ts';
 import { seed, staffHandleFromEnv, type SeedTarget } from './seed.ts';
 
 let db: TestDatabase;
@@ -127,19 +127,46 @@ describe('the demo staff are real staff accounts (T-1489)', () => {
     }
   }, 60_000);
 
-  it('(a2d) the seed CLI refuses a database that is not on this machine before it connects', () => {
-    const keys = { PII_DATA_KEY: randomBytes(32).toString('base64'), PII_INDEX_KEY: randomBytes(32).toString('base64'), APP_ENV: 'development' };
-    let connected = 0;
-    const connect = (): never => {
-      connected++;
-      throw new Error('connected');
-    };
-    for (const DATABASE_URL of ['postgres://u:p@db.staging.internal:5432/club', 'postgres://u:p@10.1.2.3/club', 'postgres://u@club.rds.amazonaws.com/club']) {
-      expect(() => staffHandleFromEnv({ ...keys, DATABASE_URL }, connect)).toThrow(/on this machine/);
+  it('(a2d) the seed CLI refuses a database that is not on this machine before it connects, query parameters and PGHOST included', async () => {
+    const fresh = await createTestDatabase();
+    try {
+      const keys = { PII_DATA_KEY: randomBytes(32).toString('base64'), PII_INDEX_KEY: randomBytes(32).toString('base64'), APP_ENV: 'development' };
+      let connected = 0;
+      const connect = (): never => {
+        connected++;
+        throw new Error('connected');
+      };
+      const refused = [
+        'postgres://u:p@db.staging.internal:5432/club',
+        'postgres://u:p@10.1.2.3/club',
+        'postgres://u@club.rds.amazonaws.com/club',
+        'postgres://u:p@localhost/club?host=db.staging.internal',
+        'postgres://u:p@localhost/club?hostaddr=10.1.2.3',
+        'postgres://u:p@localhost/club?HOST=db.staging.internal',
+        'postgres://u:p@localhost/club?sslmode=disable&HostAddr=10.1.2.3',
+        'postgres://u:p@localhost/club?host=localhost',
+      ];
+      for (const DATABASE_URL of refused) expect(() => staffHandleFromEnv({ ...keys, DATABASE_URL }, connect)).toThrow(/on this machine|must not set host/);
+      // No host in the URL: pg takes PGHOST or PGHOSTADDR from the environment.
+      for (const url of ['postgres:///club', 'postgres://u:p@/club']) {
+        for (const name of ['PGHOST', 'PGHOSTADDR']) {
+          expect(() => assertLoopbackDatabase(url, 'DATABASE_URL', { [name]: 'db.staging.internal' })).toThrow(/names no host/);
+        }
+        expect(() => assertLoopbackDatabase(url, 'DATABASE_URL', { PGHOST: 'localhost' })).not.toThrow();
+        expect(() => assertLoopbackDatabase(url, 'DATABASE_URL', {})).not.toThrow();
+      }
+      expect(connected).toBe(0);
+      for (const url of ['postgres://u@localhost:5544/club', 'postgres://u@127.0.0.1/club?sslmode=disable', 'postgres://u@[::1]:5544/club']) {
+        expect(() => staffHandleFromEnv({ ...keys, DATABASE_URL: url }, connect)).toThrow('connected');
+      }
+      expect(connected).toBe(3);
+      expect(() => staffHandleFromEnv({ ...keys }, connect)).toThrow(/DATABASE_URL/);
+      // Refusals wrote nothing: nothing connected, so the fresh database holds no staff row.
+      const written = await fresh.query<{ n: string }>('select ((select count(*) from identity.staff_account) + (select count(*) from identity.staff_invite) + (select count(*) from audit.entry))::text as n');
+      expect(written.rows[0]!.n).toBe('0');
+    } finally {
+      await fresh.close();
     }
-    expect(() => staffHandleFromEnv({ ...keys, DATABASE_URL: 'postgres://u@localhost:5544/club' }, connect)).toThrow('connected');
-    expect(connected).toBe(1);
-    expect(() => staffHandleFromEnv({ ...keys }, connect)).toThrow(/DATABASE_URL/);
   });
 
   it('(a2e) a rerun on a still-invited account keeps its approval and only replaces the code', async () => {
