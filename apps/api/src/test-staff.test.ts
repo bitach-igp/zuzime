@@ -8,6 +8,7 @@ import { AuthSimulator, fixedClock } from '@zuz/ports';
 import { StaffAuthService } from './admin/staff-auth.ts';
 import { StaffRepository } from './admin/staff-repository.ts';
 import { StaffTokenVerifier, staffPartyId } from './admin/staff-token.ts';
+import { staffStepUpKey } from './admin/staff-step-up.ts';
 import { AuditService } from './audit/service.ts';
 import { PostgresIdentityRepository } from './auth/pg-repository.ts';
 import { CeremonyRateLimiter } from './auth/rate-limit.ts';
@@ -84,7 +85,7 @@ describe('staffFor (T-1493)', () => {
     expect(claims['sid']).toBe(s.sessionId);
     expect(claims['roles']).toEqual(['compliance']);
     const principal = await verifier.verify(token);
-    expect(principal).toMatchObject({ kind: 'staff', partyId: staffPartyId(s.staffId), subject: s.staffId, sessionId: s.sessionId });
+    expect(principal).toMatchObject({ kind: 'staff', partyId: staffPartyId(s.staffId), subject: s.staffId, sid: s.sessionId, sessionId: staffStepUpKey(s.sessionId) });
     expect(principal.roles).toContain('compliance');
     expect(await rows<{ id: string }>(`select id from identity.staff_session where id = $1 and staff_id = $2 and revoked_at is null`, [s.sessionId, s.staffId])).toHaveLength(1);
     expect((await service.resolveSession(s.sessionSecret, NOW)).sessionId).toBe(claims['sid']);
