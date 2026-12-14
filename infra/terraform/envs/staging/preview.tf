@@ -1,6 +1,6 @@
 # Support for per-PR preview environments (infra/preview, T-0010).
 #
-# 1. A "db-tool" Fargate task definition (psql in the official Postgres image) that infra/preview
+# 1. A "db-tool" Fargate task definition (psql in the official Postgres image, copied into private ECR by digest, T-1546) that infra/preview
 #    runs with `aws ecs run-task` to CREATE / DROP a per-PR database on this RDS instance. It
 #    runs inside the VPC with the RDS-managed master secret, so neither GitHub runners nor
 #    Terraform ever see a database password.
@@ -33,6 +33,18 @@ resource "aws_vpc_security_group_egress_rule" "db_tool_https" {
   security_group_id = aws_security_group.db_tool.id
   description       = "HTTPS to VPC endpoints"
   cidr_ipv4         = module.network.vpc_cidr
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
+}
+
+# T-1546: the db-tool image is a private copy (see tool-images.json), whose layers ECR serves from S3 at public addresses, as for the migrate
+# task (T-1545): tcp 443 to the S3 gateway endpoint's prefix list. A new rule beside the two above; the group is not replaced. Not
+# 0.0.0.0/0 (owner decision 2026-12-14): this is the group of the task that holds the database's master credentials.
+resource "aws_vpc_security_group_egress_rule" "db_tool_s3" {
+  security_group_id = aws_security_group.db_tool.id
+  description       = "HTTPS to S3 through the gateway endpoint (image layers)"
+  prefix_list_id    = module.network.s3_prefix_list_id
   from_port         = 443
   to_port           = 443
   ip_protocol       = "tcp"
@@ -86,6 +98,18 @@ resource "aws_iam_role_policy" "db_tool_execution" {
   policy = data.aws_iam_policy_document.db_tool_execution.json
 }
 
+# T-1546: the image is NOT public.ecr.aws/docker/library/postgres:16-alpine: public ECR has no VPC endpoint and serves layers from CloudFront,
+# which this task's group cannot reach. release.yml's tool-images job copies the pinned bytes (tool-images.json: the linux/amd64 manifest
+# digest) into the shared account's private repository zuz/postgres-tool, replication puts it in this stack's region, and the task runs it
+# by digest from var.ecr_registry (the replica in this region), as every service runs its image. The execution role pulls with the managed
+# ECS execution policy, like every other execution role here; the repository's Pull statement names zuz-staging-*-execution, which this
+# role (zuz-staging-db-tool-execution) matches.
+locals {
+  tool_images   = jsondecode(file("${path.module}/tool-images.json"))
+  db_tool_pin   = local.tool_images["postgres-tool"]
+  db_tool_image = "${var.ecr_registry}/${local.db_tool_pin.repository}@${local.db_tool_pin.digest}"
+}
+
 resource "aws_ecs_task_definition" "db_tool" {
   family                   = "${local.name}-db-tool"
   requires_compatibilities = ["FARGATE"]
@@ -94,10 +118,17 @@ resource "aws_ecs_task_definition" "db_tool" {
   memory                   = 512
   execution_role_arn       = aws_iam_role.db_tool_execution.arn
 
+  lifecycle {
+    precondition {
+      condition     = can(regex("^sha256:[0-9a-f]{64}$", local.db_tool_pin.digest)) && local.db_tool_pin.repository == "zuz/postgres-tool"
+      error_message = "tool-images.json: postgres-tool must pin zuz/postgres-tool by sha256:<64 hex> (T-1546); the task never runs a tag."
+    }
+  }
+
   container_definitions = jsonencode([
     {
       name      = "psql"
-      image     = "public.ecr.aws/docker/library/postgres:16-alpine"
+      image     = local.db_tool_image
       essential = true
       command   = ["psql", "--version"] # overridden per run by infra/preview/scripts/preview-db.sh
       environment = [

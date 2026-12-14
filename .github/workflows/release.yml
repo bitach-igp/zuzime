@@ -8,6 +8,7 @@
 # artifact and an OCI referrer on the ECR image, and the release FAILS on a critical finding that has a fix
 # (Amazon Inspector enhanced scanning) unless .github/security/image-scan-ignore.json excuses it. When every image passed, the record
 # job writes the five digests once to the SSM parameter /zuz/release/images/<tag>, which only the release role may write (T-0087).
+# T-1546: the `tool-images` job copies the pinned Postgres image for staging's preview db-tool into zuz/postgres-tool by digest and gates it.
 # T-0079: when the record job passed, `deploy-staging` calls deploy.yml with the tag (deploy, migrate, smoke on staging), then the `handoff`
 # job proposes the same commit to the AWS prod pipeline (assume the handoff role, chain to the pipeline's starter role, start one
 # execution). Prod is deployed and approved in AWS; nothing here waits for the soak (the pipeline's deploy build does), holds a prod
@@ -438,6 +439,234 @@ jobs:
             echo "$out"
             exit 1
           fi
+
+  # T-1546: tool images. The preview db-tool task (staging, psql in the official Postgres image) runs in private subnets that cannot reach
+  # public ECR (no VPC endpoint; layers come from CloudFront), so its image is a private copy: the pin in
+  # infra/terraform/envs/staging/tool-images.json (source, linux/amd64 manifest digest, repository zuz/<name>, tag) is copied BY DIGEST into
+  # club-shared's zuz/<name> as the release role (the only role the repository's push Deny lets in), and the digest the tag landed under must
+  # equal the pin. The repository is IMMUTABLE and kept forever, so a pinned digest stays pullable; replication puts it in the stack's region
+  # (envs/shared, zuz/ prefix) and envs/staging/preview.tf runs it by that digest. Then the same Inspector gate as the app images: enhanced
+  # scanning required, wait for the scan, fail on a critical finding with a fix unless the ignore list excuses it. Not part of the release
+  # record (the digest is pinned in Terraform, not per commit), and neither `record`, `summary` nor the deploy waits for it: a red job here
+  # leaves the app release as it is. Changing the pin is a reviewed change to the JSON file; the next run on main mirrors it.
+  tool-images:
+    name: mirror ${{ matrix.app }}
+    needs: resolve
+    runs-on: ubuntu-latest
+    # One copy per image at a time, never cancelled: two runs never race to push the same tag.
+    concurrency:
+      group: release-tool-image-${{ matrix.app }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { app: postgres-tool }
+    env:
+      APP: ${{ matrix.app }}
+      PIN: infra/terraform/envs/staging/tool-images.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Validate the scan exception list (mirror)
+        run: node tools/release/check-findings.mjs --ignore .github/security/image-scan-ignore.json
+
+      # Before any credential: the entry exists and every field has its shape. The source is an official image on public ECR, named
+      # by digest below, never by its floating tag.
+      - name: Read and validate the pin
+        id: pin
+        run: |
+          entry="$(jq -c --arg app "$APP" '.[$app] // empty' "$PIN")"
+          if [ -z "$entry" ]; then
+            echo "::error::${PIN} has no entry for ${APP}."
+            exit 1
+          fi
+          source="$(jq -r '.source // ""' <<<"$entry")"
+          digest="$(jq -r '.digest // ""' <<<"$entry")"
+          repository="$(jq -r '.repository // ""' <<<"$entry")"
+          tag="$(jq -r '.tag // ""' <<<"$entry")"
+          if ! [[ "$source" =~ ^public\.ecr\.aws/docker/library/[a-z0-9._-]+$ ]]; then
+            echo "::error::${APP}: source must be an official image on public ECR (public.ecr.aws/docker/library/<name>), got: ${source}"
+            exit 1
+          fi
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::${APP}: digest must be sha256:<64 hex>, got: ${digest}"
+            exit 1
+          fi
+          if [ "$repository" != "zuz/${APP}" ]; then
+            echo "::error::${APP}: repository must be zuz/${APP}, got: ${repository}"
+            exit 1
+          fi
+          if ! [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "::error::${APP}: tag is not a valid image tag: ${tag}"
+            exit 1
+          fi
+          {
+            echo "source=${source}"
+            echo "digest=${digest}"
+            echo "repository=${repository}"
+            echo "tag=${tag}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Assume the release role (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_RELEASE_ROLE_ARN }}
+          role-session-name: release-tool-${{ matrix.app }}-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to ECR (club-shared)
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registries: ${{ vars.AWS_SHARED_ACCOUNT_ID }}
+
+      # The repository is IMMUTABLE, so a tag cannot be pushed twice. Tag absent: copy. Tag present on the pinned digest: a rerun, skip the
+      # copy (the scan gate below still runs). Tag present on another digest: fail and copy nothing; the tag carries the first 12 hex of the
+      # digest, so this only happens if the tag was pushed outside this job.
+      - name: Is the pinned image already in private ECR?
+        id: existing
+        env:
+          REGISTRY_ID: ${{ vars.AWS_SHARED_ACCOUNT_ID }}
+          REPOSITORY: ${{ steps.pin.outputs.repository }}
+          TAG: ${{ steps.pin.outputs.tag }}
+          DIGEST: ${{ steps.pin.outputs.digest }}
+        run: |
+          if out="$(aws ecr describe-images --registry-id "$REGISTRY_ID" --repository-name "$REPOSITORY" --image-ids "imageTag=${TAG}" --output json 2>&1)"; then
+            :
+          elif grep -q ImageNotFoundException <<<"$out"; then
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            echo "$out"
+            exit 1
+          fi
+          have="$(jq -r '.imageDetails[0].imageDigest // empty' <<<"$out" 2>/dev/null || true)"
+          if [ "$have" != "$DIGEST" ]; then
+            echo "::error::${REPOSITORY}:${TAG} is already in ECR as ${have:-an unreadable digest}, but ${PIN} pins ${DIGEST}. Nothing was copied; the tag is immutable, so change the pin's tag if the pin is right."
+            exit 1
+          fi
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "${REPOSITORY}:${TAG} is already in ECR on the pinned digest (${DIGEST}); skipping the copy."
+
+      # The source by digest: the registry answers with exactly those bytes or the digest does not resolve. `imagetools create` copies the
+      # manifest and its blobs to the private repository under the pinned tag, unchanged. Public ECR rate-limits anonymous pulls, so each call retries.
+      # The digest the tag landed under is read back from ECR and must equal the pin, or the run fails.
+      - name: Copy the pinned image into private ECR
+        if: steps.existing.outputs.found == 'false'
+        env:
+          REGISTRY_ID: ${{ vars.AWS_SHARED_ACCOUNT_ID }}
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          SOURCE: ${{ steps.pin.outputs.source }}
+          REPOSITORY: ${{ steps.pin.outputs.repository }}
+          TAG: ${{ steps.pin.outputs.tag }}
+          DIGEST: ${{ steps.pin.outputs.digest }}
+        run: |
+          set -o pipefail
+          retry() {
+            for attempt in 1 2 3 4; do
+              if "$@"; then return 0; fi
+              echo "attempt ${attempt} failed: $*" >&2
+              sleep $((attempt * 15))
+            done
+            return 1
+          }
+          resolved="$(retry docker buildx imagetools inspect "${SOURCE}@${DIGEST}" --format '{{ .Manifest.Digest }}')"
+          if [ "$resolved" != "$DIGEST" ]; then
+            echo "::error::${SOURCE}@${DIGEST} resolved to ${resolved}."
+            exit 1
+          fi
+          # --prefer-index=false: a carbon copy of the one manifest. buildx's default wraps a single image in a new image index, which has
+          # another digest, and the tag would then be taken (immutable) by something other than the pin.
+          retry docker buildx imagetools create --prefer-index=false --tag "${REGISTRY}/${REPOSITORY}:${TAG}" "${SOURCE}@${DIGEST}"
+          landed="$(aws ecr describe-images --registry-id "$REGISTRY_ID" --repository-name "$REPOSITORY" --image-ids "imageTag=${TAG}" --query 'imageDetails[0].imageDigest' --output text)"
+          if [ "$landed" != "$DIGEST" ]; then
+            echo "::error::${REPOSITORY}:${TAG} landed as ${landed}, not the pinned ${DIGEST}. The tag is now taken in the immutable repository: pin the digest ECR reports and a new tag, or ask for the tag to be removed by an administrator."
+            exit 1
+          fi
+          echo "Copied ${SOURCE}@${DIGEST} to ${REPOSITORY}:${TAG}."
+
+      # The registry's scan type must be ENHANCED, or the findings query below answers an empty list and the gate would pass with no scan.
+      - name: Require enhanced scanning on the registry (mirror)
+        run: |
+          scan_type="$(aws ecr get-registry-scanning-configuration --query 'scanningConfiguration.scanType' --output text)"
+          if [ "$scan_type" != "ENHANCED" ]; then
+            echo "::error::The registry's scan type is ${scan_type}, not ENHANCED; apply infra/terraform/envs/shared (docs/setup/release.md)."
+            exit 1
+          fi
+
+      - name: Wait for the ECR scan of the mirrored image
+        env:
+          REGISTRY_ID: ${{ vars.AWS_SHARED_ACCOUNT_ID }}
+          REPOSITORY: ${{ steps.pin.outputs.repository }}
+          DIGEST: ${{ steps.pin.outputs.digest }}
+        run: |
+          deadline=$((SECONDS + 1200))
+          while true; do
+            if out="$(aws ecr describe-image-scan-findings --registry-id "$REGISTRY_ID" --repository-name "$REPOSITORY" --image-id "imageDigest=${DIGEST}" --max-results 1 --output json 2>&1)"; then
+              status="$(jq -r '.imageScanStatus.status' <<<"$out")"
+              completed="$(jq -r '.imageScanFindings.imageScanCompletedAt // empty' <<<"$out")"
+              echo "scan status: ${status}"
+              case "$status" in
+                COMPLETE)
+                  break
+                  ;;
+                ACTIVE)
+                  if [ -n "$completed" ]; then break; fi
+                  ;;
+                FAILED | UNSUPPORTED_IMAGE | SCAN_ELIGIBILITY_EXPIRED | LIMIT_EXCEEDED | FINDINGS_UNAVAILABLE | IMAGE_ARCHIVED)
+                  echo "::error::The ECR scan of ${REPOSITORY} ended as ${status}."
+                  exit 1
+                  ;;
+              esac
+            elif ! grep -q ScanNotFoundException <<<"$out"; then
+              echo "$out"
+              exit 1
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::The ECR scan of ${REPOSITORY} did not finish within 20 minutes."
+              exit 1
+            fi
+            sleep 15
+          done
+
+      # The same criteria as the app images: critical, with a fix (YES or PARTIAL), active or suppressed. Only the ignore list excuses a
+      # finding, by id (tools/release/ignore-list.mjs accepts the image zuz/postgres-tool).
+      - name: Fail on critical findings that have a fix (mirror)
+        env:
+          REPOSITORY: ${{ steps.pin.outputs.repository }}
+          DIGEST: ${{ steps.pin.outputs.digest }}
+          FINDINGS: ${{ runner.temp }}/findings-${{ matrix.app }}.json
+        run: |
+          set -o pipefail
+          criteria="$(jq -nc --arg digest "$DIGEST" --arg repo "$REPOSITORY" '{
+            ecrImageHash: [{comparison: "EQUALS", value: $digest}],
+            ecrImageRepositoryName: [{comparison: "EQUALS", value: $repo}],
+            severity: [{comparison: "EQUALS", value: "CRITICAL"}],
+            fixAvailable: [{comparison: "EQUALS", value: "YES"}, {comparison: "EQUALS", value: "PARTIAL"}],
+            findingStatus: [{comparison: "EQUALS", value: "ACTIVE"}, {comparison: "EQUALS", value: "SUPPRESSED"}]
+          }')"
+          aws inspector2 list-findings --filter-criteria "$criteria" --output json \
+            --query 'findings[].{id: packageVulnerabilityDetails.vulnerabilityId, package: packageVulnerabilityDetails.vulnerablePackages[0].name, fixedIn: packageVulnerabilityDetails.vulnerablePackages[0].fixedInVersion}' \
+            > "$FINDINGS"
+          node tools/release/check-findings.mjs --ignore .github/security/image-scan-ignore.json --image "${REPOSITORY}" --findings "$FINDINGS" | tee -a "$GITHUB_STEP_SUMMARY"
+          # pipefail makes a failing check fail this step even though tee succeeds.
+
+      - name: Record the mirror result
+        env:
+          FOUND: ${{ steps.existing.outputs.found }}
+          REPOSITORY: ${{ steps.pin.outputs.repository }}
+          TAG: ${{ steps.pin.outputs.tag }}
+          DIGEST: ${{ steps.pin.outputs.digest }}
+        run: |
+          if [ "$FOUND" = "true" ]; then state="already there, skipped"; else state="copied"; fi
+          echo "${REPOSITORY}:${TAG}: ${state}, ${DIGEST}, scanned" >> "$GITHUB_STEP_SUMMARY"
 
   summary:
     name: tag to deploy

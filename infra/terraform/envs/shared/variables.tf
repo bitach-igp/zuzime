@@ -143,9 +143,9 @@ variable "github_repository_subject" {
 }
 
 variable "ecr_repositories" {
-  description = "Apps with a release repository, zuz/<app>: release.yml pushes them (as zuz-github-release, T-0086), staging and prod run them."
+  description = "Apps with a release repository, zuz/<app>: release.yml pushes them (as zuz-github-release, T-0086), staging and prod run them. postgres-tool (T-1546) is not an app: it holds the pinned copy of the official Postgres image that staging's preview db-tool task runs (release.yml's tool-images job copies it by digest from envs/staging/tool-images.json); it takes part in the release set's push Deny, pull Allow, replication and Inspector scope, and has no release record entry."
   type        = list(string)
-  default     = ["api", "worker", "admin", "console", "migrate"]
+  default     = ["api", "worker", "admin", "console", "migrate", "postgres-tool"]
 }
 
 variable "preview_ecr_repositories" {
