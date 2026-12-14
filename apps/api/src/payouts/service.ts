@@ -554,7 +554,7 @@ export class PayoutService implements PayoutActivities {
     const mine = await this.d.db.query<{ decision: string }>('select decision from ops.approval_decision where request_id = $1 and decided_by = $2', [req.id, by.partyId]);
     if (mine.rows[0] && mine.rows[0].decision === decision && by.partyId !== req.requestedBy) return t;
     if (req.status !== 'awaiting_second_approval') throw new DomainError('IDEMPOTENCY_CONFLICT', `This payout is already ${req.status === 'approved' ? 'approved' : req.status}`);
-    const after = await this.d.approvals.decide(req.id, by, decision, now, reason);
+    const after = await this.d.approvals.decide(req.id, by, decision, now, { expectedKind: 'payout', ...(reason !== undefined ? { reason } : {}) });
     if (decision === 'reject') await this.unreserve(t);
     if (decision === 'reject') return this.d.transfers.apply(t.id, 'fail', now, { failureCode: REJECTED, reason: 'rejected by a second finance member' });
     if (after.status !== 'approved') return t;

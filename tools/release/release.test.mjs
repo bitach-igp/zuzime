@@ -102,7 +102,33 @@ test('every Dockerfile builds from the same digest-pinned node base', () => {
     for (const ref of nodeFroms) refs.add(ref);
   }
   assert.equal(refs.size, 1, `the Dockerfiles use different bases: ${[...refs].join(', ')}`);
-  assert.match([...refs][0], /^node:22\.22\.0-bookworm-slim@sha256:[0-9a-f]{64}$/);
+  assert.match([...refs][0], /^node:22\.24\.0-bookworm-slim@sha256:[0-9a-f]{64}$/);
+});
+
+test('the node base is at least 22.23.4 (T-1542: the release gate blocked 22.22.0 on node, openssl, perl and gnutls findings)', () => {
+  const m = fs.readFileSync(path.join(root, 'apps/api/Dockerfile'), 'utf8').match(/^FROM node:(\d+)\.(\d+)\.(\d+)-bookworm-slim@/m);
+  assert.ok(m, 'api Dockerfile has a versioned node base');
+  const [major, minor, patch] = m.slice(1).map(Number);
+  assert.equal(major, 22);
+  assert.ok(minor > 23 || (minor === 23 && patch >= 4), `node ${major}.${minor}.${patch} is older than 22.23.4`);
+});
+
+test('no image ships a cross-spawn older than 7.1.0: npm is removed from the app runtimes, Next\'s vendored copy from the standalone (T-1542)', () => {
+  const npmRm = /rm -rf \/usr\/local\/lib\/node_modules\/npm \/usr\/local\/bin\/npm \/usr\/local\/bin\/npx/;
+  for (const app of ['api', 'worker', 'admin', 'console']) {
+    const text = fs.readFileSync(path.join(root, 'apps', app, 'Dockerfile'), 'utf8');
+    assert.match(text, npmRm, `${app} removes the base image's npm`);
+    // npm is removed as root: before USER node
+    assert.ok(text.search(npmRm) < text.indexOf('\nUSER node'), `${app} removes npm before USER node`);
+    // ...and in the runtime stage (the last FROM), where it changes the shipped image.
+    assert.ok(text.search(npmRm) > text.lastIndexOf('\nFROM '), `${app} removes npm in the runtime stage`);
+  }
+  for (const app of ['admin', 'console']) {
+    const text = fs.readFileSync(path.join(root, 'apps', app, 'Dockerfile'), 'utf8');
+    const rm = text.indexOf("next/dist/compiled/cross-spawn'");
+    assert.ok(rm > text.indexOf(`pnpm --filter @zuz/${app} build`), `${app} drops Next's vendored cross-spawn once the app is built`);
+    assert.ok(rm < text.lastIndexOf('FROM '), `${app} drops it in the build stage, before the runtime stage copies the standalone`);
+  }
 });
 
 test('admin and console build @zuz/tokens before the app', () => {

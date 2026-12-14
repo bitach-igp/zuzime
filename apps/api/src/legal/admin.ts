@@ -82,7 +82,7 @@ export class LegalAdmin {
       const payload = { ...draft, effectiveAt: draft.effectiveAt.toISOString(), draftHash: hash };
       const req = await approvals.request({ kind: 'legal_publish', subject: `legal_publish:${draft.docKey}:${uuidv7(now)}`, scope: 'platform', requestedBy: by, payload }, now);
       // The request is new and holds two approvers, so the proposer's decision cannot complete it; both writes commit together.
-      return { proposal: toProposal(await approvals.decide(req.id, by, 'approve', now, 'proposed')), existing: false };
+      return { proposal: toProposal(await approvals.decide(req.id, by, 'approve', now, { expectedKind: 'legal_publish', reason: 'proposed' })), existing: false };
     });
   }
 
@@ -99,7 +99,7 @@ export class LegalAdmin {
     }
     return this.db.transaction(async (tx) => {
       const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
-      const approval = await new ApprovalService(txDb).decide(requestId, by, 'approve', now);
+      const approval = await new ApprovalService(txDb).decide(requestId, by, 'approve', now, { expectedKind: 'legal_publish' });
       if (approval.status !== 'approved') return toProposal(approval);
       const draft = toDraft(approval.payload);
       // Lock order: the approval row (decide), the document, the audit chain. A refusal below rolls the decision back too.

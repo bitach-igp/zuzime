@@ -146,7 +146,7 @@ export class InstitutionCredit {
     const p = req.payload as unknown as LimitPayload;
     if (p.limitMinor !== payload.limitMinor || p.currency !== payload.currency) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key proposed a different limit');
     if (req.approvals === 0) {
-      req = await this.approvals.decide(req.id, actor, 'approve', now, 'proposed');
+      req = await this.approvals.decide(req.id, actor, 'approve', now, { expectedKind: 'credit_limit', reason: 'proposed' });
       await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.credit.propose', subject: input.institutionId, reason, payload: { currency: limit.currency, limitMinor: payload.limitMinor, requestId: req.id } }, now);
     }
     return req;
@@ -158,7 +158,7 @@ export class InstitutionCredit {
     if (!pre || pre.kind !== 'credit_limit') throw new DomainError('NOT_FOUND', 'Credit limit proposal not found');
     // The decision may have changed since the proposal.
     if (pre.status === 'awaiting_second_approval') await this.kyb.require((pre.payload as unknown as LimitPayload).institutionId, 'credit');
-    const request = await this.approvals.decide(requestId, actor, 'approve', now);
+    const request = await this.approvals.decide(requestId, actor, 'approve', now, { expectedKind: 'credit_limit' });
     if (request.status !== 'approved') return { request };
     const p = request.payload as unknown as LimitPayload;
     // Keyed by the approval: a replay after a crash writes the row once.
