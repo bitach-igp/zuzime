@@ -12,7 +12,9 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN pnpm install --frozen-lockfile --filter @zuz/admin... \
  && pnpm --filter @zuz/tokens build \
  && pnpm --filter @zuz/admin build \
- && find apps/admin/.next/standalone -type d -path '*/next/dist/compiled/cross-spawn' -prune -exec rm -rf {} +
+ && find apps/admin/.next/standalone -type d -path '*/next/dist/compiled/cross-spawn' | grep -q . \
+ && find apps/admin/.next/standalone -type d -path '*/next/dist/compiled/cross-spawn' -prune -exec rm -rf {} + \
+ && ! find apps/admin/.next/standalone -type d -path '*/next/dist/compiled/cross-spawn' | grep -q .
 
 FROM node:22.24.0-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
 # T-1542: the runtime runs `node server.js` and never npm, and the base image's bundled npm carries cross-spawn 7.0.6 (the

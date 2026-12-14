@@ -1168,8 +1168,8 @@ tag, resolve its digest (`docker buildx imagetools inspect node:<tag> --format '
 
 The first real release build failed the critical-CVE gate on `node:22.22.0-bookworm-slim`: node (fixed in 22.23.0 and 22.23.4),
 the OpenSSL that node bundles, Debian's `libgnutls30` (fixed in 3.7.9-2+deb12u7) and `perl-base` (5.36.0-7+deb12u4). The
-tag `22.24.0-bookworm-slim` (index `sha256:bb1bfa8e...`, resolved from the Docker Hub registry on 2026-12-14) carries all of them: its Debian
-layer has deb12u7 and deb12u4 and node is 22.24.0, so no `apt-get upgrade` layer is added (it would make the image depend on
+tag `22.24.0-bookworm-slim` (index `sha256:bb1bfa8e...`, resolved from the Docker Hub registry on 2026-12-14) carries the Debian and node fixes: its Debian
+layer has deb12u7 and deb12u4 and node is 22.24.0 (its bundled OpenSSL was not read from the image; the next release gate confirms the OpenSSL findings are gone), so no `apt-get upgrade` layer is added (it would make the image depend on
 the day it was built; the digest pin keeps a build reproducible). When the gate blocks again, bump the tag as above rather than
 patching in the Dockerfile.
 

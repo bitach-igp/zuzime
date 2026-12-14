@@ -120,6 +120,8 @@ test('no image ships a cross-spawn older than 7.1.0: npm is removed from the app
     assert.match(text, npmRm, `${app} removes the base image's npm`);
     // npm is removed as root: before USER node
     assert.ok(text.search(npmRm) < text.indexOf('\nUSER node'), `${app} removes npm before USER node`);
+    // ...and in the runtime stage (the last FROM), where it changes the shipped image.
+    assert.ok(text.search(npmRm) > text.lastIndexOf('\nFROM '), `${app} removes npm in the runtime stage`);
   }
   for (const app of ['admin', 'console']) {
     const text = fs.readFileSync(path.join(root, 'apps', app, 'Dockerfile'), 'utf8');
