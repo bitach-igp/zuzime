@@ -11,6 +11,7 @@ import { createFeeAuthorizationModel } from './fee-authorization.model.ts';
 import { FeeAuthorizationView } from './fee-authorization.tsx';
 import { createPerDiemModel } from './per-diem.model.ts';
 import { PerDiemView } from './index.tsx';
+import { fmt } from '../(tabs)/home.model.ts';
 
 afterEach(cleanup);
 const settle = () => act(async () => undefined);
@@ -57,7 +58,7 @@ describe('WM6 and WM7 withdraw-only (T-1538)', () => {
     expect(document.body.textContent).not.toMatch(/\bfeeAuth\./);
     expect(screen.getByTestId('screen-fee-auth')).toBeTruthy();
     expect(screen.getByText(locale === 'en' ? 'Monthly fee' : 'דמי חודש')).toBeTruthy();
-    expect(screen.getByTestId('fee-auth-fee').textContent).toMatch(/5/);
+    expect(screen.getByTestId('fee-auth-fee').textContent).toContain(fmt({ minor: 500n, currency: 'USD' }, locale));
     expect(screen.getByTestId('fee-auth-live').textContent).toMatch(locale === 'en' ? /Authorized on/ : /אושר ב/);
     expect(screen.getByText(COPY[locale]['feeAuth.withdrawOnlyIntro'])).toBeTruthy();
     expect(screen.queryByTestId('fee-auth-authorize')).toBeNull();
