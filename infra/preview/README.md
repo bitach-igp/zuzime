@@ -140,7 +140,7 @@ cancelled). The `preview` EAS profile (`apps/mobile/eas.json`) points at `https:
 1. Apply `infra/terraform/envs/shared` targeted at `module.ecr` and `module.oidc` (in the same session as T-1531's re-apply, if that is still
    pending). This creates `zuz-preview-standing/<app>`, takes the preview-app role off `zuz-preview/*` and puts it on the new repositories.
 2. **Run `preview-app.yml` once on `main` immediately after the apply, in the same sitting** (Actions, "preview-app", Run workflow). It builds
-   `standing-<sha>` into `zuz-preview-standing` and moves the standing services to it. Until it has run, `preview-app.yml` fails at its push
+   `standing-<sha>` into `zuz-preview-standing` and moves the standing services to it. Until it has run, `preview-app.yml` fails at its describe step (the check just before the push)
    (no repository, or no permission on the old one): it fails closed.
 3. Why the same sitting: after the merge no standing image goes to `zuz-preview` any more, and the new rule there expires every tagged image 14
    days after it was *pushed* (`sinceImagePushed`). The image the standing services run today therefore expires 14 days after the last
