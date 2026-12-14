@@ -58,6 +58,33 @@ export class StaffRepository {
     return id;
   }
 
+  /** The non-removed account for an address, by blind index (the bootstrap's founding window, T-1486). */
+  async findAccountByEmail(email: string): Promise<{ id: string; status: string } | undefined> {
+    const r = await this.db.query<{ id: string; status: string }>(`select id, status from identity.staff_account where email_index = $1 and status <> 'removed'`, [this.pii.index(email.trim().toLowerCase(), EMAIL_INDEX)]);
+    return r.rows[0];
+  }
+
+  /** A live role grant; a founding admin's has no approval (the table's check ties that to the invite kind elsewhere). */
+  async grantRole(i: { staffId: string; role: string; now: Date; approvalId?: string }): Promise<void> {
+    await this.db.query(`insert into identity.staff_role (id, staff_id, role, granted_at, approval_id) values ($1, $2, $3, $4, $5)`, [uuidv7(i.now), i.staffId, i.role, i.now, i.approvalId ?? null]);
+  }
+
+  /** Revokes the account's own unconsumed founding invites, so a re-issued code replaces the lost one. */
+  async revokeFoundingInvitesOf(staffId: string, now: Date): Promise<number> {
+    const r = await this.db.query(`update identity.staff_invite set revoked_at = $2 where staff_id = $1 and kind = 'founding' and consumed_at is null and revoked_at is null returning id`, [staffId, now]);
+    return r.rowCount;
+  }
+
+  /** True when the account has a live non-founding invite or an open `zuz_staff_change` approval (subject `zuz_staff:<staffId>:<changeId>`). */
+  async hasPendingInviteOrChange(staffId: string, now: Date): Promise<boolean> {
+    const r = await this.db.query(
+      `select 1 from identity.staff_invite where staff_id = $1 and kind <> 'founding' and consumed_at is null and revoked_at is null and expires_at > $2
+       union all select 1 from ops.approval_request where kind = 'zuz_staff_change' and status in ('pending','awaiting_second_approval') and subject like $3`,
+      [staffId, now, `zuz_staff:${staffId}:%`],
+    );
+    return r.rowCount > 0;
+  }
+
   /** The one place an e-mail is opened: the caller asked for this account by id. */
   async emailOf(staffId: string): Promise<string | undefined> {
     const r = await this.db.query<{ email_sealed: Uint8Array }>(`select email_sealed from identity.staff_account where id = $1`, [staffId]);
