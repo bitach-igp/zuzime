@@ -18,7 +18,7 @@ envs/{shared,staging,prod}/   deployable roots: main.tf variables.tf outputs.tf 
 modules/
   network/            VPC, 3 AZ × {public, private, database} subnets, NAT, S3/Secrets/KMS/ECR/Logs endpoints,
                       flow logs, optional Client VPN (Identity Center SAML)
-  rds/                Postgres 16, Multi-AZ, gp3, CMK, 35-day PITR, PI, forced TLS, managed master secret, read replica
+  rds/                Postgres 16, Multi-AZ by default (`multi_az`; staging false, T-1540), gp3, CMK, 35-day PITR, PI, forced TLS, managed master secret, read replica
   ecs-service/        Fargate service + task def + roles + CMK log group + SG + CPU autoscaling + ALB rule
   alb/                HTTPS-only ALB (TLS 1.3 policy), access logs, regional WAF, webhook listener with IP allow-list
   cloudfront-waf/     Private KMS S3 origin + OAC + CloudFront (TLS 1.2_2021, logging) + CLOUDFRONT WAF + security headers
@@ -32,7 +32,7 @@ tests/                terraform test (plan mode, mocked provider): network, rds,
 
 Sizing in `envs/prod` follows the spec: api 2 × 1 vCPU/2 GB (2–8, CPU 60 %), jit same image
 (2–6), worker 2 × 0.5 vCPU/1 GB (2–6), RDS db.r7g.large Multi-AZ gp3 200 GB PITR 35 d + read
-replica, web apps on CloudFront. Staging is the same shape on db.t4g.large, one NAT, no replica.
+replica, web apps on CloudFront. Staging is the same shape on db.t4g.large, one NAT, no replica, and a single-AZ database (`db_multi_az`, default false: no standby, T-1540).
 
 Certificates: one ACM certificate per environment in the stack's region (ALBs, Client VPN) and one with the
 same names in us-east-1 for CloudFront (`aws_acm_certificate.edge` on the `aws.edge` provider; `edge_region`
@@ -286,4 +286,5 @@ for d in bootstrap envs/*; do (cd $d && terraform init -backend=false && terrafo
 IPs, that the database tier has no default route, the endpoint set and flow logs.
 `tests/rds.tftest.hcl` checks `storage_encrypted`, `multi_az`, `backup_retention_period = 35`,
 `publicly_accessible = false`, pilot sizing, managed master password and SG-only ingress.
+`tests/staging-rds.tftest.hcl` checks that the staging root's database is single-AZ by default and Multi-AZ only when `db_multi_az` is set, and that the prod root passes no `multi_az` (so the module's Multi-AZ default stands).
 `tests/ecs-service.tftest.hcl` checks private networking, Secrets-Manager-only secrets and scaling.

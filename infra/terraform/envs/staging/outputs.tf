@@ -25,6 +25,11 @@ output "rds_address" {
   value = module.rds.address
 }
 
+output "rds_multi_az" {
+  description = "Whether staging's database has a Multi-AZ standby (T-1540: false unless var.db_multi_az)."
+  value       = module.rds.multi_az
+}
+
 output "rds_master_user_secret_arn" {
   value = module.rds.master_user_secret_arn
 }

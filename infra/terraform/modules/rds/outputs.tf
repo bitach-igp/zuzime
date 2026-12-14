@@ -30,3 +30,8 @@ output "replica_address" {
 output "security_group_id" {
   value = aws_security_group.this.id
 }
+
+output "multi_az" {
+  description = "Whether the primary has a Multi-AZ standby (T-1540: staging runs single-AZ, prod Multi-AZ)."
+  value       = aws_db_instance.this.multi_az
+}

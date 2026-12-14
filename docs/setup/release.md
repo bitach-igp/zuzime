@@ -932,7 +932,7 @@ that commit's build as "already in ECR". Now:
 
 - **`zuz-github-release`** (`AWS_RELEASE_ROLE_ARN`) trusts exactly one subject, `release.yml` on `main` (`StringEquals`, no pull
   request, no environment). It may push to the release repositories `zuz/*`, read them back (the existing-tag check, the digest, the SBOM,
-  the scan wait), log in to ECR, and read Inspector findings and the registry's scan type; nothing else (no role to assume, no state, no
+  the scan wait), log in to ECR, and read Inspector findings and coverage (the scan wait's `DescribeImageScanFindings` is answered by Inspector under enhanced scanning and needs `inspector2:ListCoverage` as well as the ECR action) and the registry's scan type; nothing else (no role to assume, no state, no
   DNS). `release.yml` assumes it; `AWS_CI_ROLE_ARN` no longer appears in that file.
 - **`zuz-github-ci`** pushes only to the preview repositories `zuz-preview/*` (`preview.yml`) and only reads `zuz/*` (`deploy.yml`'s
   `verify` job). `ci_workflow_subjects` refuses `release.yml`. The Inspector and registry-scan reads moved to the release role.
@@ -995,6 +995,57 @@ Rollback: there is no plain revert once step 2 is applied. The release repositor
 module.ecr fails the plan), and their policies admit only `zuz-github-release` as a pusher. If the release role is broken, fix it
 forward by a reviewed pull request (the role, its policy, or `release_pusher_role_arns` in `envs/shared`); previews and deploys do not
 depend on it.
+
+### Scan wait permissions (T-1539)
+
+After T-1531's trust fix, release run 49249211537 assumed `zuz-github-release` and pushed the images, then every image job failed at
+"Wait for the ECR scan" (`aws ecr describe-image-scan-findings`):
+
+```
+An error occurred (AccessDeniedException) when calling the DescribeImageScanFindings operation: User: arn:aws:sts::993030884251:assumed-role/zuz-github-release/release-api-49249211537 is not authorized to perform: inspector2:ListCoverage on resource: arn:aws:inspector2:us-east-1:993030884251:/coverage/list because no identity-based policy allows the inspector2:ListCoverage action
+```
+
+- **Why ECR needs it.** With the registry on ENHANCED scanning, ECR answers `DescribeImageScanFindings` from Amazon Inspector and makes
+  that Inspector call as the caller's principal (AWS forward access sessions: the release role's own identity policy is evaluated for the
+  second call). The statement `InspectorReadScan` therefore holds two actions: `inspector2:ListCoverage` (the ECR call) and
+  `inspector2:ListFindings` (the ECR call and the gate's own `aws inspector2 list-findings`).
+- **Why `"*"` with no condition.** Both are List actions with no resource type, so IAM accepts only `"*"`. Global condition keys would
+  be possible; none is added, matching the sibling statements.
+- **Deliberately not granted:** `inspector2:Enable`, `Disable` and `ListAccountPermissions`. The admin who enables scanning (the
+  `envs/shared` apply) needs them; this role does not. A different AccessDenied after the apply is a new card: copy the log line, do not
+  widen by hand.
+
+**T-1539's apply (owner, after merge; the card applies nothing).** Same CloudShell session and working directory as T-1531's step 5a
+(`infra/terraform/envs/shared`, club-shared admin session, never a `zuz-*` role; `~/shared.tfvars` already holds `github_repository_subject`).
+Target the one policy resource, never the module (`-target=module.oidc` would also plan the module's other pending changes, e.g. T-1534's,
+which have their own roll-out):
+
+```
+terraform plan -var-file=$HOME/shared.tfvars -var-file=$HOME/shared-mail.tfvars.json -target=module.oidc.aws_iam_role_policy.release -out=release-inspector.tfplan
+```
+
+The address is `module.oidc.aws_iam_role_policy.release` (name `zuz-github-release-permissions`, attached to `aws_iam_role.release`).
+Read the plan: one in-place update, the `policy` attribute only, whose diff adds `inspector2:ListCoverage` to the `InspectorReadFindings`
+statement and renames its Sid to `InspectorReadScan` and nothing else. Then list the saved plan:
+
+```
+terraform show -json release-inspector.tfplan | jq -r '.resource_changes[] | select(.change.actions != ["no-op"]) | "\(.change.actions|join("+")) \(.address)"'
+```
+
+Expected output, exactly one line:
+
+```
+update module.oidc.aws_iam_role_policy.release
+```
+
+Any other line, any `create`, `delete`, `delete+create` or `read` action, a different address, or two lines (a `-target` also plans the
+target's dependencies; an address in `module.ecr` appearing means that module has drift or an unapplied change that is not this card's):
+abort, apply nothing, and report the listing. Otherwise `terraform apply release-inspector.tfplan` (the saved plan, never a fresh one). A
+`-target` run warns that the plan may be incomplete: expected.
+
+Then re-run the failed build: `gh workflow run release.yml --repo bitach-igp/zuzime --ref main -f ref=<sha>`; each image job passes "Wait
+for the ECR scan" (the log prints `scan status: COMPLETE`) and "Fail on critical findings that have a fix". IAM changes propagate in
+seconds; if the first retry still shows the same AccessDenied, wait a minute and re-run once.
 
 ## The release record (T-0087)
 
