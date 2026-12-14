@@ -339,6 +339,24 @@ test('T-0070, T-0076: prod\'s deploy role trusts the prod CI role alone; staging
   assert.doesNotMatch(prodTrust, /Federated|githubusercontent|condition/);
 });
 
+// T-1559: the called job's `secrets.PAGER_ENDPOINT` is empty unless the caller passes it (release run 49410305815: the pager check failed with
+// PAGER empty while vars.TERRAFORM_VARS, a variable, printed). The job keeps `environment: staging`, which is what the OIDC trust and the
+// environment's own secret value need; the declaration here makes a caller that forgets to pass it a startup error, not an empty string.
+test('T-1559: workflow_call declares PAGER_ENDPOINT as a required secret; the deploy job keeps its environment and reads it once per use', () => {
+  const on = block(lines, 'on:', 0).join('\n');
+  const call = /^ {2}workflow_call:\n((?: {4}.*\n)+)/m.exec(on);
+  assert.ok(call, 'workflow_call block');
+  const secrets = /^ {4}secrets:\n((?: {6,}.*\n)+)/m.exec(call[1]);
+  assert.ok(secrets, 'workflow_call declares secrets');
+  assert.deepEqual([...secrets[1].matchAll(/^ {6}([A-Za-z0-9_]+):$/gm)].map((m) => m[1]), ['PAGER_ENDPOINT']);
+  assert.match(secrets[1], /^ {8}required: true$/m);
+  // Only workflow_call carries it: the dispatch path declares no secrets (a dispatched run reads the environment's own).
+  assert.doesNotMatch(on.slice(on.indexOf('  workflow_dispatch:')), /secrets:/);
+  assert.match(deploy.lines.join('\n'), /^ {4}environment: staging$/m);
+  const code = codeOf(text);
+  assert.deepEqual([...code.matchAll(/\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}/g)].map((m) => m[1]), ['PAGER_ENDPOINT', 'PAGER_ENDPOINT']);
+});
+
 test('T-0076, T-0079: deploy.yml is started by workflow_call and workflow_dispatch alone: no pull_request_target, no push', () => {
   // zuz-github-staging-deploy trusts deploy.yml on environment:staging from main: the subject carries the caller's ref and this file as
   // job_workflow_ref, so a release.yml run on another branch cannot assume it. pull_request_target runs the file with a pull request's

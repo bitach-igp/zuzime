@@ -28,6 +28,12 @@ on:
         description: "Release tag from release.yml: sha-<12 lowercase hex characters>."
         type: string
         required: true
+    # T-1559: a called workflow reads PAGER_ENDPOINT only if its caller passes it, and a secret the caller leaves out is an empty string with
+    # no error (docs.github.com, "Reuse workflows"). release.yml's deploy-staging passes this one by name; a dispatched run needs no pass.
+    secrets:
+      PAGER_ENDPOINT:
+        description: "The pager integration's https:// URL, the secret of that name on staging; envs/staging takes it as pager_endpoint."
+        required: true
   workflow_dispatch:
     inputs:
       environment:
