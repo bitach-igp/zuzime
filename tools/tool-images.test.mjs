@@ -71,6 +71,22 @@ test('the pin file: every entry names its source, platform digest, private repos
   }
 });
 
+// T-1555: the Alpine image (16-alpine) copied fine but ended UNSUPPORTED_IMAGE in the ECR Inspector scan (release run 49388678269), so the
+// gate failed. The pin moves to the Debian image, a base Inspector supports. Whether the scan now passes is only known from a release run
+// that copies the image; these assertions pin what the file says, not what Inspector answers.
+test('postgres-tool is pinned to the Debian (bookworm) image, by the digests read from the registry on 2026-12-14', () => {
+  const e = pin()['postgres-tool'];
+  assert.equal(e.source, 'public.ecr.aws/docker/library/postgres');
+  assert.equal(e.sourceTag, '16-bookworm');
+  assert.equal(e.sourceIndexDigest, 'sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37');
+  assert.equal(e.platform, 'linux/amd64');
+  assert.equal(e.digest, 'sha256:d755a91aff87574a57060f86ecc0d55f83ccb51ceec6ec6f904c1210d018d998');
+  assert.equal(e.repository, 'zuz/postgres-tool');
+  assert.equal(e.tag, '16-bookworm-d755a91aff87', 'the mirror tag is the source tag and the first 12 hex of the amd64 digest');
+  assert.ok(e.tag.endsWith(e.digest.slice('sha256:'.length, 'sha256:'.length + 12)));
+  assert.doesNotMatch(JSON.stringify(pin()), /alpine/i, 'no Alpine tag or tag suffix is left in the pin file');
+});
+
 test('the repository is created by envs/shared: its name is in the release set, and it is not a preview or standing repository', () => {
   const release = sharedList('ecr_repositories');
   for (const name of Object.keys(pin())) assert.ok(release.includes(name), `${name} is in var.ecr_repositories (default ${release.join(', ')})`);
@@ -225,7 +241,7 @@ esac`);
   const r = spawnSync('bash', ['-e', join(dir, 'script.sh')], {
     env: {
       PATH: `${bin}:${process.env.PATH}`, GITHUB_OUTPUT: out, REGISTRY_ID: '111111111111', REGISTRY: '111111111111.dkr.ecr.us-east-1.amazonaws.com',
-      SOURCE: 'public.ecr.aws/docker/library/postgres', REPOSITORY: 'zuz/postgres-tool', TAG: '16-alpine-555555555555', DIGEST: PINNED, PIN: PIN_PATH,
+      SOURCE: 'public.ecr.aws/docker/library/postgres', REPOSITORY: 'zuz/postgres-tool', TAG: '16-bookworm-555555555555', DIGEST: PINNED, PIN: PIN_PATH,
     },
     encoding: 'utf8',
   });
@@ -249,10 +265,10 @@ maybe('the existing-image check: absent means copy, the pinned digest means skip
 maybe('the copy is a carbon copy of the digest, and a digest that lands differently fails the run', () => {
   const ok = runStep('Copy the pinned image into private ECR', { ecr: PINNED });
   assert.equal(ok.status, 0, ok.stdout);
-  assert.match(ok.calls, new RegExp(`docker buildx imagetools create --prefer-index=false --tag 111111111111\\.dkr\\.ecr\\.us-east-1\\.amazonaws\\.com/zuz/postgres-tool:16-alpine-555555555555 public\\.ecr\\.aws/docker/library/postgres@${PINNED}`));
+  assert.match(ok.calls, new RegExp(`docker buildx imagetools create --prefer-index=false --tag 111111111111\\.dkr\\.ecr\\.us-east-1\\.amazonaws\\.com/zuz/postgres-tool:16-bookworm-555555555555 public\\.ecr\\.aws/docker/library/postgres@${PINNED}`));
   const landed = runStep('Copy the pinned image into private ECR', { ecr: OTHER });
   assert.notEqual(landed.status, 0);
-  assert.match(landed.stdout, /::error::zuz\/postgres-tool:16-alpine-555555555555 landed as sha256:6+, not the pinned sha256:5+/);
+  assert.match(landed.stdout, /::error::zuz\/postgres-tool:16-bookworm-555555555555 landed as sha256:6+, not the pinned sha256:5+/);
   const moved = runStep('Copy the pinned image into private ECR', { ecr: PINNED, inspect: OTHER });
   assert.notEqual(moved.status, 0);
   assert.doesNotMatch(moved.calls, /imagetools create/, 'a source that does not resolve to the pinned digest is never copied');

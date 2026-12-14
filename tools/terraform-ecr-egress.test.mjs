@@ -91,7 +91,7 @@ test('the checker: a rule to the VPC range alone does not reach S3', () => {
 });
 
 test('the checker: the image is read from the task definition block, not from the file', () => {
-  const src = 'resource "aws_ecs_task_definition" "a" {\n  image = "123.dkr.ecr.eu-west-1.amazonaws.com/x@sha256:0"\n}\nresource "aws_ecs_task_definition" "b" {\n  image = "public.ecr.aws/docker/library/postgres:16-alpine"\n}\n';
+  const src = 'resource "aws_ecs_task_definition" "a" {\n  image = "123.dkr.ecr.eu-west-1.amazonaws.com/x@sha256:0"\n}\nresource "aws_ecs_task_definition" "b" {\n  image = "public.ecr.aws/docker/library/postgres:16-bookworm"\n}\n';
   assert.match(literalImage(resourceBlock(src, 'aws_ecs_task_definition', 'b')), /^public\.ecr\.aws\//);
   assert.doesNotMatch(literalImage(resourceBlock(src, 'aws_ecs_task_definition', 'a')), /^public\.ecr\.aws\//);
   assert.equal(resourceBlock(src, 'aws_ecs_task_definition', 'missing'), undefined);
