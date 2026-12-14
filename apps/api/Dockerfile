@@ -10,10 +10,14 @@ WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@10.28.0 --activate
 COPY --chown=node:node . .
 # npm is removed once the install is done: the base image's bundled npm carries cross-spawn 7.0.6 (fixed in 7.1.0, T-1542);
-# pnpm comes from corepack and the process starts with node, so nothing needs npm at run time.
+# pnpm comes from corepack and the process starts with node, so nothing needs npm at run time. The pnpm that `corepack prepare`
+# downloaded into root's cache bundles its own cross-spawn 7.0.6 (dist/node_modules/cross-spawn; release run 49388678269 blocked
+# on it, T-1549), and it is needed only for the install above: the shims and the cache go too.
 RUN pnpm install --frozen-lockfile --prod --filter @zuz/api... \
  && pnpm store prune \
  && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
+ && corepack disable \
+ && rm -rf /root/.cache/node/corepack \
  && chown -R node:node /app
 USER node
 WORKDIR /app/apps/api

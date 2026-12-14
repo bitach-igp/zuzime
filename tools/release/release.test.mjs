@@ -143,6 +143,42 @@ test('the migrate image removes the base image\'s npm in its runtime stage (T-15
   assert.ok(!/\b(npm|npx)\b/.test(text.replace(npmRm, '').replace(/^#.*$/gm, '')), 'nothing else in the migrate Dockerfile uses npm or npx');
 });
 
+// T-1549: run 49388678269 on main e9a696ec blocked zuz/api and zuz/worker on cross-spawn 7.0.6 (CVE-2026-137199) for image
+// digests that had passed in the first run. The SBOM names the file: /root/.cache/node/corepack/v1/pnpm/10.28.0/dist/node_modules/
+// cross-spawn, the pnpm that `corepack prepare` downloaded into root's cache at build time (pnpm bundles its own cross-spawn).
+// The runtime starts `node` and never pnpm, so the shims and the cache go once the install is done, as root, before USER node.
+test('api and worker remove corepack\'s pnpm download and shims once the install is done (T-1549)', () => {
+  for (const app of ['api', 'worker']) {
+    const text = fs.readFileSync(path.join(root, 'apps', app, 'Dockerfile'), 'utf8');
+    const code = text.replace(/^#.*$/gm, '');
+    const install = code.indexOf('pnpm install');
+    const store = code.indexOf('pnpm store prune');
+    const disable = code.indexOf('corepack disable');
+    const cache = code.indexOf('rm -rf /root/.cache/node/corepack');
+    assert.ok(install > 0 && store > install, `${app} installs, then prunes the store`);
+    assert.ok(disable > store, `${app} disables the corepack shims after the last pnpm command`);
+    assert.ok(cache > store, `${app} removes root's corepack cache (the pnpm download) after the last pnpm command`);
+    // one RUN: a later RUN would leave the cache in the layer that corepack prepare wrote, not in the one that installs
+    const run = code.slice(code.lastIndexOf('\nRUN ', install), code.indexOf('\nUSER node'));
+    assert.ok(run.includes('corepack disable') && run.includes('rm -rf /root/.cache/node/corepack'), `${app} removes it in the RUN that installs`);
+    assert.ok(!/\n(RUN|COPY|ADD|ENV) /.test(run.slice(1)), `${app} chains the removal to the install in one instruction, before USER node`);
+    assert.ok(code.indexOf('rm -rf /root/.cache/node/corepack') > code.lastIndexOf('\nFROM '), `${app} removes it in the runtime stage`);
+    assert.ok(code.indexOf('rm -rf /root/.cache/node/corepack') < code.indexOf('\nUSER node'), `${app} removes it as root`);
+    // nothing runs pnpm afterwards, and the cache has not been moved (COREPACK_HOME would put it somewhere the rm misses)
+    assert.ok(!/\bpnpm\b/.test(code.slice(cache + 'rm -rf /root/.cache/node/corepack'.length)), `${app} runs no pnpm after removing it`);
+    assert.ok(!/COREPACK_HOME/.test(code), `${app} keeps corepack's default cache directory, the one the rm names`);
+  }
+});
+
+test('admin and console ship no corepack download: it stays in the build stage (T-1549)', () => {
+  for (const app of ['admin', 'console']) {
+    const text = fs.readFileSync(path.join(root, 'apps', app, 'Dockerfile'), 'utf8');
+    const runtime = text.slice(text.lastIndexOf('\nFROM ')).replace(/^#.*$/gm, '');
+    assert.ok(!/corepack|pnpm/.test(runtime), `${app} runtime stage has no corepack or pnpm`);
+    assert.ok(!/COPY --from=build [^\n]*(\.cache|corepack)/.test(runtime), `${app} copies no corepack cache from the build stage`);
+  }
+});
+
 // T-1547: T-1542 deleted Next's vendored cross-spawn on the premise that only Next's CLI requires it. The live console and
 // admin containers died at start (`Cannot find module 'next/dist/compiled/cross-spawn'`, required by
 // next/dist/lib/helpers/install.js while server.js loads `next/dist/server/lib/start-server`). The directory is now replaced

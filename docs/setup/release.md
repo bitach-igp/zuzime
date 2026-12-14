@@ -1219,6 +1219,18 @@ the guard is what to read first: if it fails, the new release requires something
 calls cross-spawn on the server path (not only on its CLI), the placeholder throws and the container fails loudly instead of
 running without it; the answer then is a Next version whose vendored copy is 7.1.0 or later, not a fake version number.
 
+### The third cross-spawn: pnpm's own copy (T-1549)
+
+The gate's log line names the package and the fix, not the file. The SBOM of the run (artifact `sbom-api`, `sbom-worker`;
+`syft:location:0:path` of the component) does: the api and worker images carried a `cross-spawn` 7.0.6 at
+`/root/.cache/node/corepack/v1/pnpm/10.28.0/dist/node_modules/cross-spawn`, the pnpm that `corepack prepare` downloads into
+root's cache (pnpm bundles its own copy; the lockfile never sees it). The same image digests passed the gate on the first run of
+main e9a696ec and failed on its re-run (49388678269): the image did not change, the scanner's data did. The pnpm download is only
+needed for the install, so both Dockerfiles now run `corepack disable && rm -rf /root/.cache/node/corepack` in the install `RUN`
+(as root, before `USER node`). admin and console build with pnpm in a build stage that the runtime stage does not copy, so they
+never carried it. pnpm 10.34.10 bundles cross-spawn 7.1.2, so moving `packageManager` up is the other way out; it changes the
+lockfile tool for every CI job and was not needed for this.
+
 ## Check it worked
 
 ```sh
