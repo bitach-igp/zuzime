@@ -1226,8 +1226,10 @@ The gate's log line names the package and the fix, not the file. The SBOM of the
 `/root/.cache/node/corepack/v1/pnpm/10.28.0/dist/node_modules/cross-spawn`, the pnpm that `corepack prepare` downloads into
 root's cache (pnpm bundles its own copy; the lockfile never sees it). The same image digests passed the gate on the first run of
 main e9a696ec and failed on its re-run (49388678269): the image did not change, the scanner's data did. The pnpm download is only
-needed for the install, so both Dockerfiles now run `corepack disable && rm -rf /root/.cache/node/corepack` in the install `RUN`
-(as root, before `USER node`). admin and console build with pnpm in a build stage that the runtime stage does not copy, so they
+needed for the install, so in both Dockerfiles `corepack prepare`, the install and `corepack disable && rm -rf
+/root/.cache/node/corepack` are **one `RUN`** (as root, before `USER node`; `COPY` of the sources comes first). One instruction
+matters: a file deleted by a later `RUN` stays in the layer that wrote it under a whiteout, so with `corepack prepare` in a `RUN`
+of its own the pnpm download would still sit in a layer of the pushed image. Now it is created and deleted inside one layer. admin and console build with pnpm in a build stage that the runtime stage does not copy, so they
 never carried it. pnpm 10.34.10 bundles cross-spawn 7.1.2, so moving `packageManager` up is the other way out; it changes the
 lockfile tool for every CI job and was not needed for this.
 

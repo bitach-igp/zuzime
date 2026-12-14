@@ -146,26 +146,32 @@ test('the migrate image removes the base image\'s npm in its runtime stage (T-15
 // T-1549: run 49388678269 on main e9a696ec blocked zuz/api and zuz/worker on cross-spawn 7.0.6 (CVE-2026-137199) for image
 // digests that had passed in the first run. The SBOM names the file: /root/.cache/node/corepack/v1/pnpm/10.28.0/dist/node_modules/
 // cross-spawn, the pnpm that `corepack prepare` downloaded into root's cache at build time (pnpm bundles its own cross-spawn).
-// The runtime starts `node` and never pnpm, so the shims and the cache go once the install is done, as root, before USER node.
-test('api and worker remove corepack\'s pnpm download and shims once the install is done (T-1549)', () => {
+// The runtime starts `node` and never pnpm. A file deleted by a later RUN stays in the layer that wrote it (only a whiteout hides
+// it), so `corepack prepare` and the deletion of its cache are one RUN instruction: the cache is in no layer of the image.
+test('api and worker download pnpm and delete it again in one RUN, so no layer keeps it (T-1549)', () => {
   for (const app of ['api', 'worker']) {
     const text = fs.readFileSync(path.join(root, 'apps', app, 'Dockerfile'), 'utf8');
     const code = text.replace(/^#.*$/gm, '');
-    const install = code.indexOf('pnpm install');
-    const store = code.indexOf('pnpm store prune');
-    const disable = code.indexOf('corepack disable');
-    const cache = code.indexOf('rm -rf /root/.cache/node/corepack');
-    assert.ok(install > 0 && store > install, `${app} installs, then prunes the store`);
-    assert.ok(disable > store, `${app} disables the corepack shims after the last pnpm command`);
-    assert.ok(cache > store, `${app} removes root's corepack cache (the pnpm download) after the last pnpm command`);
-    // one RUN: a later RUN would leave the cache in the layer that corepack prepare wrote, not in the one that installs
-    const run = code.slice(code.lastIndexOf('\nRUN ', install), code.indexOf('\nUSER node'));
-    assert.ok(run.includes('corepack disable') && run.includes('rm -rf /root/.cache/node/corepack'), `${app} removes it in the RUN that installs`);
-    assert.ok(!/\n(RUN|COPY|ADD|ENV) /.test(run.slice(1)), `${app} chains the removal to the install in one instruction, before USER node`);
-    assert.ok(code.indexOf('rm -rf /root/.cache/node/corepack') > code.lastIndexOf('\nFROM '), `${app} removes it in the runtime stage`);
-    assert.ok(code.indexOf('rm -rf /root/.cache/node/corepack') < code.indexOf('\nUSER node'), `${app} removes it as root`);
-    // nothing runs pnpm afterwards, and the cache has not been moved (COREPACK_HOME would put it somewhere the rm misses)
-    assert.ok(!/\bpnpm\b/.test(code.slice(cache + 'rm -rf /root/.cache/node/corepack'.length)), `${app} runs no pnpm after removing it`);
+    // instructions with their continuation lines joined
+    const instructions = code.replace(/\\\n/g, ' ').split('\n').filter((l) => /^[A-Z]+ /.test(l));
+    const prepare = instructions.filter((l) => l.includes('corepack prepare'));
+    assert.equal(prepare.length, 1, `${app} has one corepack prepare`);
+    const run = prepare[0];
+    assert.match(run, /^RUN /, `${app} prepares pnpm in a RUN`);
+    const at = (needle) => run.indexOf(needle);
+    assert.ok(at('corepack enable') >= 0 && at('corepack enable') < at('corepack prepare'), `${app} enables corepack first`);
+    assert.ok(at('pnpm install') > at('corepack prepare'), `${app} installs after preparing pnpm, in the same RUN`);
+    assert.ok(at('pnpm store prune') > at('pnpm install'), `${app} prunes the store after the install`);
+    assert.ok(at('corepack disable') > at('pnpm store prune'), `${app} disables the corepack shims after the last pnpm command`);
+    assert.ok(at('rm -rf /root/.cache/node/corepack') > at('pnpm store prune'), `${app} removes root's corepack cache (the pnpm download) in the RUN that wrote it, after the last pnpm command`);
+    assert.ok(at('rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx') > at('pnpm install'), `${app} still removes npm after the install`);
+    assert.ok(at('chown -R node:node /app') > at('rm -rf /root/.cache/node/corepack'), `${app} chowns after the removals`);
+    // the sources are copied before the RUN that installs from them, and nothing pnpm or corepack follows
+    const idx = instructions.indexOf(run);
+    assert.ok(instructions.findIndex((l) => /^COPY /.test(l)) < idx, `${app} copies the sources before the install RUN`);
+    assert.ok(idx > instructions.findLastIndex((l) => /^FROM /.test(l)), `${app} does it in the runtime stage`);
+    assert.ok(instructions.indexOf('USER node') > idx, `${app} removes it as root, before USER node`);
+    assert.ok(!instructions.slice(idx + 1).some((l) => /\b(pnpm|corepack)\b/.test(l)), `${app} runs no pnpm or corepack after it`);
     assert.ok(!/COREPACK_HOME/.test(code), `${app} keeps corepack's default cache directory, the one the rm names`);
   }
 });
