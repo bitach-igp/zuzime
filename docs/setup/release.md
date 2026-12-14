@@ -310,7 +310,7 @@ gh variable set AWS_REGION             --repo bitach-igp/zuzime --body "<the reg
 gh variable set AWS_WORKLOAD_REGION    --repo bitach-igp/zuzime --body "<staging's region: envs/staging's region, eu-west-1 by default>"
 ```
 
-The deploy workflow also needs the GitHub environments `staging` and `prod` (required reviewers and a wait timer on prod), the environment variable `TERRAFORM_VARS` and the environment secret `PAGER_ENDPOINT` (on both): `docs/setup/deploy.md`, "Human steps".
+The deploy workflow also needs the GitHub environments `staging` and `prod` (required reviewers and a wait timer on prod), the environment variable `TERRAFORM_VARS` and the environment secret `PAGER_ENDPOINT` (on both): `docs/setup/deploy.md`, "Human steps". `release.yml`'s `deploy-staging` job passes `PAGER_ENDPOINT` to `deploy.yml` by name (T-1559): by the documentation's reading, a called workflow reads no secret its caller does not pass, even from the environment its job names (unproven until a real release run). That is an edit to the workflows; the secret stays where it is, on the environment `staging`. Owner step only if the first release run still shows an empty `PAGER`: see "Human steps" item 4 in `docs/setup/deploy.md` (a repository secret is an owner decision, not a default).
 
 | Variable | Where the value comes from | Used by |
 |---|---|---|
