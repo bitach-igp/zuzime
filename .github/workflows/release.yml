@@ -705,6 +705,11 @@ jobs:
     uses: ./.github/workflows/deploy.yml
     with:
       image_tag: ${{ needs.resolve.outputs.tag }}
+    # T-1559: the called job's `secrets.PAGER_ENDPOINT` is empty unless this job passes it (release run 49410305815 failed deploy.yml's pager
+    # check with PAGER empty), and a caller job cannot set `environment`, so the secret is passed by name: the value is the one on staging.
+    # Not `secrets: inherit`: that would hand deploy.yml every repository and organization secret, and it reads this one.
+    secrets:
+      PAGER_ENDPOINT: ${{ secrets.PAGER_ENDPOINT }}
 
   # T-0079: staging is green with this tag; propose the commit to the AWS prod pipeline, whose approval and deploy happen in AWS. No
   # environment (the handoff role trusts this file on main as a job without one, T-0078), and the only permissions the OIDC exchange needs.
