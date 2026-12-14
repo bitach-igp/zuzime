@@ -1187,6 +1187,20 @@ The digest in the five Dockerfiles is the multi-architecture index digest of `no
 tag, resolve its digest (`docker buildx imagetools inspect node:<tag> --format '{{.Manifest.Digest}}'`) and change all five
 `FROM` lines in one commit; the Dockerfile test fails if one is missed.
 
+### The Atlas pin of the migrate image (T-1550)
+
+`zuz/migrate` carries one Go program, `/usr/local/bin/atlas`, copied from `arigaio/atlas:<version>` (`ARG ATLAS_IMAGE` in
+`tools/migrate/Dockerfile`). Run 49388678269 blocked it on `github.com/andybalholm/brotli` (CVE-2026-111497, fixed in 1.2.7): the
+SBOM lists brotli v1.2.0 at that path, and `go version -m` of Ariga's release binaries shows v1.2.0 in Atlas 1.3.8, 1.3.9 and
+1.3.10 and v1.2.7 from 1.4.0 on. The pin is 1.4.4 (the newest tag on 2026-12-14, built with Go 1.26.11; 1.3.8 was Go 1.26.10). The
+image is taken by the OCI index digest of the 1.4.4 tag (`arigaio/atlas:1.4.4@sha256:8c75685f...`, from Docker Hub's
+`Docker-Content-Digest` of the tag; the amd64 manifest's `/atlas` is byte-identical to Ariga's `atlas-linux-amd64-v1.4.4`, SHA-256
+`c002b9e1...`, which is also what `release.ariga.io` publishes in `.sha256` and what `ci.yml` pins), and a `RUN ... sha256sum -c -`
+after the `COPY --from=atlas` fails the build if the binary is anything else. `release.test.mjs` holds the Dockerfile's checksum
+equal to `ATLAS_SHA256` in `ci.yml`. To move Atlas again follow `db/README.md` (Dockerfile `ARG` and checksum line,
+`ATLAS_IMAGE` in `db/migrate.mjs`, `ATLAS_VERSION` and `ATLAS_SHA256` in `ci.yml`, together) and read the SBOM's Go modules
+first: the same binary is what the gate scans.
+
 ### Why the base is 22.24.0 (T-1542)
 
 The first real release build failed the critical-CVE gate on `node:22.22.0-bookworm-slim`: node (fixed in 22.23.0 and 22.23.4),
@@ -1218,6 +1232,20 @@ placeholder files (an original file survived, or the copy failed), and after it 
 the guard is what to read first: if it fails, the new release requires something else the removal broke. If a future Next
 calls cross-spawn on the server path (not only on its CLI), the placeholder throws and the container fails loudly instead of
 running without it; the answer then is a Next version whose vendored copy is 7.1.0 or later, not a fake version number.
+
+### The third cross-spawn: pnpm's own copy (T-1549)
+
+The gate's log line names the package and the fix, not the file. The SBOM of the run (artifact `sbom-api`, `sbom-worker`;
+`syft:location:0:path` of the component) does: the api and worker images carried a `cross-spawn` 7.0.6 at
+`/root/.cache/node/corepack/v1/pnpm/10.28.0/dist/node_modules/cross-spawn`, the pnpm that `corepack prepare` downloads into
+root's cache (pnpm bundles its own copy; the lockfile never sees it). The same image digests passed the gate on the first run of
+main e9a696ec and failed on its re-run (49388678269): the image did not change, the scanner's data did. The pnpm download is only
+needed for the install, so in both Dockerfiles `corepack prepare`, the install and `corepack disable && rm -rf
+/root/.cache/node/corepack` are **one `RUN`** (as root, before `USER node`; `COPY` of the sources comes first). One instruction
+matters: a file deleted by a later `RUN` stays in the layer that wrote it under a whiteout, so with `corepack prepare` in a `RUN`
+of its own the pnpm download would still sit in a layer of the pushed image. Now it is created and deleted inside one layer. admin and console build with pnpm in a build stage that the runtime stage does not copy, so they
+never carried it. pnpm 10.34.10 bundles cross-spawn 7.1.2, so moving `packageManager` up is the other way out; it changes the
+lockfile tool for every CI job and was not needed for this.
 
 ## Check it worked
 
