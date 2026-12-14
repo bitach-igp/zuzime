@@ -50,3 +50,8 @@ output "listener_certificate_arns" {
 output "listener_ssl_policies" {
   value = concat([aws_lb_listener.https.ssl_policy], aws_lb_listener.webhooks[*].ssl_policy)
 }
+
+output "security_group_names" {
+  description = "T-1544: the name of every security group this module creates. EC2 allows one group per name in a VPC, so a root's test checks that no two modules in it share one."
+  value       = [aws_security_group.this.name]
+}

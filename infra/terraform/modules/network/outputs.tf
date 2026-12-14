@@ -39,3 +39,8 @@ output "client_vpn_source_cidrs" {
 output "client_vpn_server_certificate_arn" {
   value = one(aws_ec2_client_vpn_endpoint.this[*].server_certificate_arn)
 }
+
+output "security_group_names" {
+  description = "T-1544: the name of every security group this module creates. EC2 allows one group per name in a VPC, so a root's test checks that no two modules in it share one."
+  value       = concat([aws_security_group.endpoints.name], aws_security_group.vpn[*].name)
+}

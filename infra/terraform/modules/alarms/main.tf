@@ -133,11 +133,17 @@ resource "aws_sns_topic_policy" "this" {
 
 # The one pager subscription: its endpoint is a required variable. The tickets topic has no subscription here; the team
 # subscribes its tracker (an email address or an integration) to it, which is a choice of people, not of this module.
+# T-1544: SNS sends an https endpoint a SubscriptionConfirmation message and delivers nothing until the endpoint confirms it (opens the
+# SubscribeURL in the message). With endpoint_auto_confirms = true the provider WAITS for that (confirmation_timeout_in_minutes, default 1)
+# and fails the apply when it does not come, which is what staging's first apply did ("waiting for SNS Topic Subscription confirmation:
+# timeout"), leaving the subscription tainted. With false the provider creates the subscription and moves on; it stays "pending
+# confirmation" until the pager integration confirms it (many do by themselves; otherwise an operator opens the SubscribeURL: see the
+# "Confirm the pager subscription" step of docs/setup/deploy.md). Until then no page reaches the pager, so confirm it before relying on it.
 resource "aws_sns_topic_subscription" "pager" {
   topic_arn              = aws_sns_topic.this["pages"].arn
   protocol               = "https"
   endpoint               = var.pager_endpoint
-  endpoint_auto_confirms = true
+  endpoint_auto_confirms = false
 }
 
 # ---- RUN-02: JIT latency and errors (no dimensions) ---------------------------------------------------------------------

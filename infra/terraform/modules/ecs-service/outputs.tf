@@ -22,6 +22,11 @@ output "target_group_arn" {
   value = var.ingress == null ? null : aws_lb_target_group.this[0].arn
 }
 
+output "internal_target_group_arn" {
+  description = "T-1544: the second target group (for an internal ALB), or null."
+  value       = one(aws_lb_target_group.internal[*].arn)
+}
+
 output "log_group_name" {
   value = aws_cloudwatch_log_group.this.name
 }
@@ -42,4 +47,9 @@ output "iam_role_grants" {
     [for s in data.aws_iam_policy_document.execution.statement : { role = "execution", sid = s.sid == null ? "" : s.sid, actions = tolist(s.actions), resources = tolist(s.resources) }],
     var.task_policy_json == null ? [] : [for s in jsondecode(var.task_policy_json).Statement : { role = "task", sid = try(s.Sid, ""), actions = flatten([s.Action]), resources = flatten([s.Resource]) }],
   )
+}
+
+output "security_group_names" {
+  description = "T-1544: the name of every security group this module creates. EC2 allows one group per name in a VPC, so a root's test checks that no two modules in it share one."
+  value       = [aws_security_group.this.name]
 }

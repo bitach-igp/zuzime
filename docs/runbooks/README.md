@@ -46,7 +46,7 @@ From Tab 3 §9. Each names its runbook.
 
 Each row is an alarm in `infra/terraform/modules/alarms` whose description names the alert and its RUN
 (`apps/api/src/alarms-contract.test.ts` and `infra/terraform/tests/alarms.tftest.hcl` fail when a row has
-none). Pages go to the SNS topic `<env>-pages`, whose one subscription is the pager endpoint variable;
+none). Pages go to the SNS topic `<env>-pages`, whose one subscription is the pager endpoint variable (it pages only once confirmed: `docs/setup/deploy.md`, "Confirm the pager subscription");
 a failed backup job also pages; budget notices and non-money job failures go to `<env>-tickets`.
 
 ## On-call

@@ -573,7 +573,9 @@ describe('the console calls the API over the internal ALB (T-0069)', () => {
       expect(alb).not.toMatch(/vpc_cidr\s*=\s*"|0\.0\.0\.0\/0/);
       const rule = slice('resource "aws_lb_listener_rule" "api_internal" {', '\nresource "aws_vpc_security_group_ingress_rule" "api_il_from_internal_alb"');
       expect(rule).toMatch(/listener_arn\s*=\s*module\.internal_alb\.https_listener_arn/);
-      expect(rule).toMatch(/target_group_arn\s*=\s*module\.api\["il"\]\.target_group_arn/);
+      // T-1544: the service's second target group: a target group can belong to one load balancer, and target_group_arn is on the public ALB.
+      expect(rule).toMatch(/target_group_arn\s*=\s*module\.api\["il"\]\.internal_target_group_arn/);
+      expect(rule).not.toMatch(/module\.api\["il"\]\.target_group_arn/);
       expect(rule).toMatch(/values\s*=\s*\[local\.internal_api_host\]/);
       const sg = slice('resource "aws_vpc_security_group_ingress_rule" "api_il_from_internal_alb" {', '\n}\n');
       expect(sg).toMatch(/referenced_security_group_id\s*=\s*module\.internal_alb\.security_group_id/);

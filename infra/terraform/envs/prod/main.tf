@@ -765,19 +765,24 @@ module "api" {
     priority          = 10 + each.value.rule
     health_check_path = "/v1/status"
   }
+  # T-1544: the IL service also serves the internal ALB (aws_lb_listener_rule.api_internal below) from a target group of its own: one target
+  # group can belong to one load balancer, and this service's other group is on the public ALB.
+  internal_target_group = each.key == "il" ? { health_check_path = "/v1/status" } : null
 
   permissions_boundary_arn = aws_iam_policy.deploy_boundary.arn # T-1314
 }
 
-# The IL API service also takes the console's calls from the internal ALB: a second listener rule on the same target group, and the
-# task security group admits that ALB (the module's own rule admits the public one). The container port is the ecs-service module's default.
+# The IL API service also takes the console's calls from the internal ALB (T-1544): a listener rule that forwards to the service's second
+# target group (module.api["il"].internal_target_group_arn; the service registers its tasks in both, and a group can belong to only one load
+# balancer), and the task security group admits that ALB (the module's own rule admits the public one). The container port is the
+# ecs-service module's default.
 resource "aws_lb_listener_rule" "api_internal" {
   listener_arn = module.internal_alb.https_listener_arn
   priority     = 10
 
   action {
     type             = "forward"
-    target_group_arn = module.api["il"].target_group_arn
+    target_group_arn = module.api["il"].internal_target_group_arn
   }
 
   condition {
@@ -789,7 +794,7 @@ resource "aws_lb_listener_rule" "api_internal" {
 
 resource "aws_vpc_security_group_ingress_rule" "api_il_from_internal_alb" {
   security_group_id            = module.api["il"].security_group_id
-  description                  = "Container port from the internal load balancer (the console's calls)"
+  description                  = "Container port from the internal load balancer (calls from the console)"
   referenced_security_group_id = module.internal_alb.security_group_id
   from_port                    = 3000
   to_port                      = 3000
@@ -911,6 +916,9 @@ module "admin" {
   }
   secret_kms_key_arns = [module.kms_secrets.key_arn]
   log_kms_key_arn     = module.kms_logs.key_arn
+  # T-1544: module.admin_alb's group is already named "${local.name}-admin" (modules/alb names its group var.name) and EC2 allows one group
+  # per name in a VPC, so the service's group takes its own.
+  security_group_name = "${local.name}-admin-svc"
   ingress = {
     listener_arn          = module.admin_alb.https_listener_arn
     alb_security_group_id = module.admin_alb.security_group_id
