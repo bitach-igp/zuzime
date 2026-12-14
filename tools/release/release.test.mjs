@@ -126,8 +126,80 @@ test('no image ships a cross-spawn older than 7.1.0: npm is removed from the app
   for (const app of ['admin', 'console']) {
     const text = fs.readFileSync(path.join(root, 'apps', app, 'Dockerfile'), 'utf8');
     const rm = text.indexOf("next/dist/compiled/cross-spawn'");
-    assert.ok(rm > text.indexOf(`pnpm --filter @zuz/${app} build`), `${app} drops Next's vendored cross-spawn once the app is built`);
-    assert.ok(rm < text.lastIndexOf('FROM '), `${app} drops it in the build stage, before the runtime stage copies the standalone`);
+    assert.ok(rm > text.indexOf(`pnpm --filter @zuz/${app} build`), `${app} replaces Next's vendored cross-spawn once the app is built`);
+    assert.ok(!/-prune -exec rm -rf \{\} \+/.test(text), `${app} deletes the vendored directory: the server's startup requires it (T-1547)`);
+    assert.ok(rm < text.lastIndexOf('FROM '), `${app} replaces it in the build stage, before the runtime stage copies the standalone`);
+  }
+});
+
+// T-1547: T-1542 deleted Next's vendored cross-spawn on the premise that only Next's CLI requires it. The live console and
+// admin containers died at start (`Cannot find module 'next/dist/compiled/cross-spawn'`, required by
+// next/dist/lib/helpers/install.js while server.js loads `next/dist/server/lib/start-server`). The directory is now replaced
+// by a placeholder that is not cross-spawn, and the build proves the startup require chain resolves.
+const PLACEHOLDER = path.join(root, 'tools/release/removed-cross-spawn');
+const CS = "'*/next/dist/compiled/cross-spawn'";
+
+test('admin and console replace Next\'s vendored cross-spawn with the placeholder; they do not delete it (T-1547)', () => {
+  for (const app of ['admin', 'console']) {
+    const text = fs.readFileSync(path.join(root, 'apps', app, 'Dockerfile'), 'utf8');
+    const standalone = `apps/${app}/.next/standalone`;
+    // the T-1542 deletion is gone: nothing removes the vendored directory itself
+    assert.ok(!/-prune -exec rm -rf \{\} \+/.test(text), `${app} still deletes the vendored cross-spawn directory`);
+    // the build still fails loudly when the path is missing (before) ...
+    assert.ok(text.includes(`find ${standalone} -type d -path ${CS} | grep -q .`), `${app} must fail when the vendored path is missing`);
+    // ... writes the placeholder (copied from the repo, verified byte for byte, exactly two files) ...
+    assert.match(text, /cp tools\/release\/removed-cross-spawn\/index\.js tools\/release\/removed-cross-spawn\/package\.json "\$d"\//, `${app} copies the placeholder in`);
+    assert.match(text, /cmp "\$d\/index\.js" tools\/release\/removed-cross-spawn\/index\.js/, `${app} checks the placeholder index.js landed`);
+    assert.match(text, /cmp "\$d\/package\.json" tools\/release\/removed-cross-spawn\/package\.json/, `${app} checks the placeholder package.json landed`);
+    assert.match(text, /test "\$\(ls -A "\$d" \| wc -l\)" -eq 2/, `${app} fails if any original file survives next to the placeholder`);
+    // ... and the replacement is an `-exec ... {} +`, so a failing directory fails find and the RUN
+    assert.match(text, /-prune -exec sh -c '[^\n]*' sh \{\} \+/, `${app} replacement must propagate failure (-exec ... +)`);
+  }
+});
+
+test('the placeholder is honest: not cross-spawn at any version, loads, and throws when called (T-1547)', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(PLACEHOLDER, 'package.json'), 'utf8'));
+  assert.notEqual(pkg.name, 'cross-spawn');
+  assert.equal(pkg.name, 'zuz-removed-cross-spawn');
+  assert.equal(pkg.version, '0.0.0');
+  assert.match(pkg.description, /removed/i);
+  assert.deepEqual(fs.readdirSync(PLACEHOLDER).sort(), ['index.js', 'package.json']);
+  const r = spawnSync(process.execPath, ['-e', `
+    const f = require(${JSON.stringify(path.join(PLACEHOLDER, 'index.js'))});
+    if (typeof f !== 'function') throw new Error('not a function');
+    for (const call of [() => f('ls'), () => f.sync('ls')]) {
+      let threw = null;
+      try { call(); } catch (e) { threw = e; }
+      if (!(threw instanceof Error) || !/removed/.test(threw.message)) throw new Error('did not throw clearly');
+    }
+  `]);
+  assert.equal(r.status, 0, String(r.stderr));
+});
+
+test('admin and console prove the server\'s startup require chain resolves, after the replacement and before the runtime stage (T-1547)', () => {
+  for (const app of ['admin', 'console']) {
+    const text = fs.readFileSync(path.join(root, 'apps', app, 'Dockerfile'), 'utf8');
+    const replace = text.indexOf('cp tools/release/removed-cross-spawn/');
+    const guard = text.indexOf(`cd apps/${app}/.next/standalone/apps/${app} && node -e`);
+    assert.ok(replace > text.indexOf(`pnpm --filter @zuz/${app} build`), `${app} replaces after building`);
+    assert.ok(guard > replace, `${app} runs the require guard after the replacement`);
+    assert.ok(guard < text.lastIndexOf('\nFROM '), `${app} runs the guard in the build stage, before the runtime stage`);
+    const line = text.slice(guard, text.indexOf('\n', guard));
+    // exactly what server.js requires, then the module that failed live, then the vendored path itself
+    for (const mod of ['next', 'next/dist/server/lib/start-server', 'next/dist/lib/install-dependencies', 'next/dist/compiled/cross-spawn']) {
+      assert.ok(line.includes(`require('${mod}')`), `${app}'s guard requires ${mod}`);
+    }
+    // the guard is part of the same RUN chain as the replacement, so its failure fails the build
+    const run = text.slice(text.lastIndexOf('\nRUN find', guard), guard);
+    assert.ok(/ \\\n && \($/.test(run), `${app}'s guard must be chained with && to the replacement`);
+  }
+});
+
+test('no Dockerfile or doc still claims the server never requires the vendored cross-spawn (T-1547, T-1542 premise)', () => {
+  for (const file of ['apps/admin/Dockerfile', 'apps/console/Dockerfile', 'docs/setup/release.md']) {
+    const text = fs.readFileSync(path.join(root, file), 'utf8').replace(/\s+/g, ' ');
+    assert.ok(!/never (?:`)?server\.js/.test(text), `${file} still says only the CLI requires it, never server.js`);
+    assert.ok(!/only (?:its )?CLI commands such as `next upgrade` require it/.test(text), `${file} repeats the T-1542 premise`);
   }
 });
 
