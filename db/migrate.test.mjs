@@ -67,7 +67,7 @@ test('run() executes step by step and stops at the first failure', () => {
 
 test('ATLAS_IMAGE is pinned to the version the migrate image uses (T-0091)', () => {
   assert.doesNotMatch(ATLAS_IMAGE, /:latest$/);
-  assert.match(ATLAS_IMAGE, /^arigaio\/atlas:\d+\.\d+\.\d+$/);
+  assert.match(ATLAS_IMAGE, /^arigaio\/atlas:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$/);
   const dockerfile = fs.readFileSync(path.join(ROOT, 'tools/migrate/Dockerfile'), 'utf8');
   const m = /^ARG ATLAS_IMAGE=(\S+)$/m.exec(dockerfile);
   assert.ok(m, 'tools/migrate/Dockerfile declares ARG ATLAS_IMAGE=');

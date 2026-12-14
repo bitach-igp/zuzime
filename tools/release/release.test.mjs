@@ -143,6 +143,44 @@ test('the migrate image removes the base image\'s npm in its runtime stage (T-15
   assert.ok(!/\b(npm|npx)\b/.test(text.replace(npmRm, '').replace(/^#.*$/gm, '')), 'nothing else in the migrate Dockerfile uses npm or npx');
 });
 
+// T-1550: run 49388678269 blocked zuz/migrate on CVE-2026-111497 in github.com/andybalholm/brotli (fixed in 1.2.7). The SBOM puts
+// it in /usr/local/bin/atlas (a Go binary: `go version -m` of Atlas 1.3.8 lists brotli v1.2.0; 1.3.9 and 1.3.10 too; 1.4.0 and
+// later list v1.2.7). The Atlas binary is the only Go program in the image, so the pin moves, not a layer on top of it.
+test('the migrate image\'s Atlas is 1.4.0 or later, the first line built with brotli 1.2.7 (T-1550)', () => {
+  const text = fs.readFileSync(path.join(root, 'tools/migrate/Dockerfile'), 'utf8');
+  const m = text.match(/^ARG ATLAS_IMAGE=arigaio\/atlas:(\d+)\.(\d+)\.(\d+)(@sha256:[0-9a-f]{64})?$/m);
+  assert.ok(m, 'migrate Dockerfile pins ARG ATLAS_IMAGE=arigaio/atlas:<major.minor.patch>@sha256:<digest>');
+  const [major, minor] = m.slice(1, 3).map(Number);
+  assert.ok(major > 1 || (major === 1 && minor >= 4), `Atlas ${m.slice(1, 4).join('.')} is older than 1.4.0 (brotli 1.2.0, CVE-2026-111497)`);
+  // the three places that must agree (db/README.md) agree on that version, and CI pins a checksum for it
+  const version = m.slice(1, 4).join('.');
+  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // every regex metacharacter, backslash included (CodeQL js/incomplete-sanitization)
+  assert.match(fs.readFileSync(path.join(root, 'db/migrate.mjs'), 'utf8'), new RegExp(`ATLAS_IMAGE = 'arigaio/atlas:${escaped}(@sha256:[0-9a-f]{64})?'`));
+  const ci = fs.readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8');
+  assert.match(ci, new RegExp(`ATLAS_VERSION: v${escaped}\\s*$`, 'm'));
+  assert.match(ci, /ATLAS_SHA256: [0-9a-f]{64}\s*$/m);
+});
+
+// T-1550 (review): a tag can be moved and nothing in the image checked the binary. The reference carries the OCI index digest,
+// db/migrate.mjs (what a developer's `--docker` runs) names the same image, and the Dockerfile refuses a binary whose SHA-256 is
+// not ATLAS_SHA256 of ci.yml (Ariga's published checksum of the release binary the CI job installs).
+test('the migrate image takes Atlas by digest and checks the binary\'s SHA-256 against the one ci.yml pins (T-1550)', () => {
+  const text = fs.readFileSync(path.join(root, 'tools/migrate/Dockerfile'), 'utf8');
+  const arg = text.match(/^ARG ATLAS_IMAGE=(\S+)$/m)?.[1];
+  assert.match(arg ?? '', /^arigaio\/atlas:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$/, 'the Atlas image reference carries an @sha256 digest');
+  assert.equal(fs.readFileSync(path.join(root, 'db/migrate.mjs'), 'utf8').match(/ATLAS_IMAGE = '([^']+)'/)?.[1], arg, 'db/migrate.mjs runs the same image reference');
+  const ci = fs.readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8');
+  const ciSum = ci.match(/ATLAS_SHA256: ([0-9a-f]{64})\s*$/m)?.[1];
+  assert.ok(ciSum, 'ci.yml pins ATLAS_SHA256');
+  const code = text.replace(/^#.*$/gm, '');
+  const copy = code.indexOf('COPY --from=atlas /atlas /usr/local/bin/atlas');
+  const check = code.match(/^RUN echo "([0-9a-f]{64}) {2}\/usr\/local\/bin\/atlas" \| sha256sum -c -$/m);
+  assert.ok(copy > 0 && check, 'a RUN checks /usr/local/bin/atlas with sha256sum -c -');
+  assert.equal(check[1], ciSum, 'the Dockerfile checks the SHA-256 that ci.yml pins');
+  assert.ok(check.index > copy, 'the check follows the COPY of the binary');
+  assert.ok(check.index < code.indexOf('\nUSER node'), 'the check runs as root, before USER node');
+});
+
 // T-1547: T-1542 deleted Next's vendored cross-spawn on the premise that only Next's CLI requires it. The live console and
 // admin containers died at start (`Cannot find module 'next/dist/compiled/cross-spawn'`, required by
 // next/dist/lib/helpers/install.js while server.js loads `next/dist/server/lib/start-server`). The directory is now replaced
