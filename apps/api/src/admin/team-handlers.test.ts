@@ -163,6 +163,21 @@ describe('(c), (d) who may call', () => {
     expect([await count('identity.staff_account'), await count('ops.approval_request'), await count('audit.entry')]).toEqual(before);
   });
 
+  it('(c) the gate runs before validation: a non-admin with no Idempotency-Key, a short one, or an invalid body gets the same 403 as a valid request', async () => {
+    const [, , b] = [await person('anna'), await person('ben'), await person('cora')];
+    const fin = await person('fran', ['finance']);
+    const id = uuidv7();
+    for (const [m, p, body] of everyCall(b.staffId, id)) {
+      if (m === 'GET') continue;
+      for (const idem of [null, 'short']) for (const bad of [{ bogus: 1 }, [1], 'x']) {
+        const r = await call(m, p, { as: fin, idem, body: bad });
+        expect([m, p, idem, r.status, problem(r)]).toEqual([m, p, idem, 403, REFUSED]);
+      }
+      const valid = await call(m, p, { as: fin, ...(body ? { body } : {}) });
+      expect([m, p, valid.status, problem(valid)]).toEqual([m, p, 403, REFUSED]);
+    }
+  });
+
   it('(c) a non-admin cannot tell a known staff id, a known request, an unknown one or a malformed one apart', async () => {
     const [a, , b] = [await person('anna'), await person('ben'), await person('cora')];
     const fin = await person('fran', ['finance']);
