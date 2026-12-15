@@ -156,6 +156,19 @@ function clientOf(target: StaffTarget, key: StaffKey, session: StaffSignIn): Cli
   return createClient({
     baseUrl: apiBase(target),
     getAccessToken: () => staffToken(session, key),
+    // The guarded operations (T-1495) need a fresh staff step-up: the real ceremony as this persona, signed with the session's own token.
+    getStepUpToken: async () => {
+      const call = async (body: unknown): Promise<{ options?: PasskeyAuthenticationOptions; stepUpToken?: string }> => {
+        const res = await fetch(`${apiBase(target)}/admin/auth/step-up`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${await staffToken(session, key)}` }, body: JSON.stringify(body) });
+        if (!res.ok) throw new Error(`/admin/auth/step-up answered ${res.status}`);
+        return (await res.json()) as { options?: PasskeyAuthenticationOptions; stepUpToken?: string };
+      };
+      const begun = await call({});
+      if (!begun.options) throw new Error(`Step-up for ${session.sub} returned no options`);
+      const done = await call({ response: await (await staffPasskeyOf(session.sub)).authenticate(begun.options) });
+      if (!done.stepUpToken) throw new Error(`Step-up for ${session.sub} returned no token`);
+      return done.stepUpToken;
+    },
     newIdempotencyKey: () => {
       throw new Error('Every seed call names its idempotency key, so a rerun replays it');
     },

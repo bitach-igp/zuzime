@@ -33,13 +33,15 @@ export interface HttpAdminDataOptions {
 }
 
 /**
- * The API asked for a fresh staff step-up (401 STEP_UP_REQUIRED). It is an `AdminDataError` with the code `CONFLICT`, so a caller that does not
- * run the ceremony answers as it always did; a caller that does (`withStepUp`, through `asStepUpResult`) tells it apart by this class.
+ * The API asked for a fresh staff step-up (401 STEP_UP_REQUIRED). Deliberately NOT an `AdminDataError`: the route handlers' own
+ * `catch (e) { if (e instanceof AdminDataError) ... }` lines let it through untouched to `withStepUpRoute` (src/ui/step-up-route.ts), which
+ * answers the prompt, instead of reporting it as a CONFLICT. A scan test keeps every route handler that calls a guarded operation behind that wrapper.
  */
-export class StepUpRequiredError extends AdminDataError {
+export class StepUpRequiredError extends Error {
+  readonly code = 'STEP_UP_REQUIRED' as const;
   readonly stepUpRequired = true as const;
   constructor(message: string) {
-    super('CONFLICT', message);
+    super(message);
     this.name = 'StepUpRequiredError';
   }
 }

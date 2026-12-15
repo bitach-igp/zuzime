@@ -391,11 +391,12 @@ describe('the staff step-up on sensitive operations (T-1495, TST-AUTH-006 (f))',
     expect(seen.find((c) => c.path === '/admin/customers')?.stepUp).toBeNull();
   });
 
-  it('with no cookie the call goes out with an empty header and the API refusal surfaces as StepUpRequiredError, which is still a CONFLICT to callers that do not ask', async () => {
+  it('with no cookie the call goes out with an empty header and the API refusal surfaces as StepUpRequiredError, which no `AdminDataError` catch can swallow', async () => {
     const { data, seen } = await stepUpSetup(() => undefined, () => 'su_cookie-token');
     const err = await data.approveFlip('billing.stripe', WHO, WHEN).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(StepUpRequiredError);
-    expect(err).toMatchObject({ code: 'CONFLICT', stepUpRequired: true });
+    expect(err).toMatchObject({ code: 'STEP_UP_REQUIRED', stepUpRequired: true });
+    expect(err).not.toBeInstanceOf(AdminDataError); // route handlers' AdminDataError catches must not swallow it
     expect(seen.filter((c) => c.path.endsWith('/approve')).map((c) => c.stepUp)).toEqual(['']);
   });
 
