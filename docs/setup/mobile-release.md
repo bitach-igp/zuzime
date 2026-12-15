@@ -90,7 +90,7 @@ staging's API refuses, so the profile points at the standing preview API of `inf
 `https://preview.staging.zuzime.com`. It is deployed by `.github/workflows/preview-app.yml` on every push to `main` (and by hand) as its own
 role, `zuz-github-preview-app`, with simulators for every vendor and a database that is never dropped (`infra/preview/README.md`). `development`
 and `review` keep the staging API. Before a `preview` build works, an operator applies `envs/shared` and `envs/staging` and runs the workflow
-once (`specs/tasks/T-1482.md`, out-of-repo steps); until `https://preview.staging.zuzime.com/healthz` answers, a `preview` build cannot sign in.
+once (`specs/tasks/T-1482.md`, out-of-repo steps); until `https://preview.staging.zuzime.com/v1/status` answers, a `preview` build cannot sign in.
 
 **A `production` build is BLOCKED** until the owner has applied `envs/prod` with T-1174: `api.zuzime.com` is an A record to the public ALB,
 whose IL API rule also matches it (phase 1 launches IL only; a later market router is a separate decision). The record appears on that apply

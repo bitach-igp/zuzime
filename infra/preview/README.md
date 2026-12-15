@@ -81,7 +81,7 @@ Assumptions on the application side (owned by other task cards):
 - The api and worker images do NOT migrate on boot (T-1556: the boot-time migrate switch the stack used to set had no reader in any code and is gone). The database is
   prepared by staging's migrate task, see "How the database is migrated" below.
 - `apps/api/Dockerfile` and `apps/worker/Dockerfile` build the two images; the api exposes
-  `GET /healthz` on port 3000 and serves the OpenAPI paths under `/v1`.
+  `GET /v1/status` on port 3000 (public, the load balancer health check and the deploy workflows' wait; there is no `/healthz`, T-0063, T-1565) and serves the OpenAPI paths under `/v1`.
 
 ## GitHub configuration
 
@@ -138,7 +138,7 @@ terraform apply -var standing=true -var image_tag=standing-abc1234 \
 
 `.github/workflows/preview-app.yml` runs on every push to `main` and on `workflow_dispatch`. It builds the api and worker images, tags them
 `standing-<sha>` in `zuz-preview-standing/api` and `zuz-preview-standing/worker` (a rerun of a commit finds its images and skips the push), runs
-`terraform init -backend-config="key=preview/app.tfstate"` and `terraform apply -var standing=true`, then waits for `/healthz`. It **never
+`terraform init -backend-config="key=preview/app.tfstate"` and `terraform apply -var standing=true`, then waits for the api to answer `GET /v1/status` (the api serves no `/healthz`; T-1565). It **never
 destroys**: there is no destroy step, so a bad deploy is undone by the next run. One run at a time (`concurrency: preview-app`, nothing
 cancelled). The `preview` EAS profile (`apps/mobile/eas.json`) points at `https://preview.staging.zuzime.com`.
 
@@ -163,7 +163,7 @@ cancelled). The `preview` EAS profile (`apps/mobile/eas.json`) points at `https:
 - **Roll-out (a person, in this order).** (1) Verify the real `sub` of a `push` and of a `workflow_dispatch` job of `preview-app.yml` with the
   probe in `docs/setup/release.md` ("Verify the real subjects") and make `preview_app_subjects` match both. (2) Apply `envs/shared`, then
   `envs/staging` as an operator with `-var assume_role_name=OrganizationAccountAccessRole` (`zuz-deploy`'s trust is in a guarded set). (3) Run the
-  workflow once by hand and check `https://preview.staging.zuzime.com/healthz`. (4) Build the `preview` profile with EAS. (5) Cost: two always-on
+  workflow once by hand and check `https://preview.staging.zuzime.com/v1/status` (T-1565: the api serves no `/healthz`). (4) Build the `preview` profile with EAS. (5) Cost: two always-on
   Fargate tasks of 0.5 vCPU / 1 GB, about US$36 a month at us-east-1 list prices, plus small log and ECR storage; the RDS instance and ALB are
   staging's, shared.
 - **T-1556.** The migration needs staging's migrate task and its two new exports (`/zuz/staging/preview/migrate_task_definition` and
