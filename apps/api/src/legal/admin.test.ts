@@ -276,6 +276,8 @@ describe('legal documents: list the open proposals (TST-ADM-001, T-1621)', () =>
     const p2 = ((await post(B, draft('second text', { docKey: 'privacy' }), new Date(t0.getTime() + H))).body as Proposal).id;
     const done = ((await post(A, draft('approved text', { effectiveAt: new Date(t0.getTime() + 8 * DAY).toISOString() }), new Date(t0.getTime() + 2 * H))).body as Proposal).id;
     expect((await approve(B, done, new Date(t0.getTime() + 2 * H))).status).toBe(200);
+    // An open request of another kind is never listed.
+    await app.services.approvals.request({ kind: 'plan_version', subject: `plan:other:${uuidv7(t0)}`, scope: 'platform', requestedBy: { partyId: uuidv7(t0), role: 'admin' }, payload: {} }, new Date(t0.getTime() + 30_000));
     const r = await list(A, new Date(t0.getTime() + 3 * H));
     expect(r.status).toBe(200);
     expect(items(r).map((i) => i.id)).toEqual([p1, p2]);
