@@ -68,9 +68,20 @@ describe('the console config and Terraform agree (T-0914)', () => {
         expect(Object.keys((adminConfigSchema as unknown as { shape: Shape }).shape).filter((k) => k.startsWith(OLD_PREFIX))).toEqual([]);
       });
 
+      // T-1497: the internal ALB admits only named senders (T-0069); the admin console is one, beside the institution console.
+      it('lets the internal ALB admit the admin service as well as the console', () => {
+        const alb = bodyAfter(hcl, /^module "internal_alb" \{/m);
+        const m = alb.match(/^\s*allowed_security_group_ids\s*=\s*\[([^\]]*)\]/m);
+        expect(m, 'allowed_security_group_ids').not.toBeNull();
+        expect(m![1]!.split(',').map((x) => x.trim()).filter(Boolean).sort()).toEqual(['module.admin.security_group_id', 'module.console.security_group_id']);
+      });
+
       it('runs on the API and reaches each market under /v1', () => {
         expect(env.get('ADMIN_DATA')).toBe('"api"');
-        expect(env.get('ADMIN_API_URL_IL')).toMatch(/il\.api\}\/v1"$/);
+        // T-1497: the IL API is reached through the internal ALB (private addresses), never the public host, so the console's calls
+        // do not leave through the NAT gateway and every staff ceremony does not count against one address.
+        expect(env.get('ADMIN_API_URL_IL')).toMatch(/^"https:\/\/\$\{local\.internal_api_host\}\/v1"/);
+        expect(hcl).toMatch(/^\s*internal_api_host\s*=\s*"api-il-internal\.\$\{var\.domain\}"/m);
         // US is dormant by default (T-1179) and its URL is optional (T-1180): the fixed map never carries it, it is never pointed
         // at the IL API, and it comes only from the us entry of the market hosts.
         expect(env.has('ADMIN_API_URL_US')).toBe(false);

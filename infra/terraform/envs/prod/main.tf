@@ -116,6 +116,15 @@ locals {
     PROVIDER_NOTIFY_PUSH  = var.provider_notify_push
   }
 
+  # T-1497 (ADR-020 section 2, T-1506): the staff passkey binding runs the real WebAuthn adapter on the admin host, on every api and worker
+  # container (never jit: it has no auth routes). The rpId is the admin host and the only origin is https://<rpId>; the config refuses any
+  # other host for this environment at boot, so a domain other than the deployed one fails loudly. Prod refuses to boot on a simulated staff binding, so it has the real one from the start.
+  staff_auth_env = {
+    STAFF_AUTH_PASSKEY = "webauthn"
+    STAFF_AUTH_RP_ID   = local.hosts.admin
+    STAFF_AUTH_ORIGIN  = "https://${local.hosts.admin}"
+  }
+
   common_secrets = {
     PGPASSWORD      = module.secrets.arns["db-app-password"]
     JWT_SIGNING_KEY = module.secrets.arns["jwt-signing-key"]
@@ -732,8 +741,10 @@ module "internal_alb" {
   sso_rate_limits = null
 
   # The trust boundary (T-0069): the API believes the client address the sender forwards, so only the console's tasks may connect, not the VPC
-  # (Client VPN users are source-NATed into it and could forge x-forwarded-for).
-  allowed_security_group_ids = [module.console.security_group_id]
+  # (Client VPN users are source-NATed into it and could forge x-forwarded-for). T-1497: the admin console is the second sender: its staff ceremonies
+  # (a console assertion or a staff token, T-1485) carry the forwarded browser address the API counts, which they would not if the calls left
+  # through the NAT gateway (every staff member would count as one address).
+  allowed_security_group_ids = [module.console.security_group_id, module.admin.security_group_id]
   large_body_route           = { host = local.internal_api_host, path_regex = "^/v1/institutions/[0-9a-f-]+/rosters$" }
 }
 
@@ -751,7 +762,7 @@ module "api" {
   desired_count              = 2
   min_capacity               = 2
   max_capacity               = 8
-  environment                = merge(local.common_env, { SERVICE_ROLE = "api", MARKET = each.value.code }, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
+  environment                = merge(local.common_env, { SERVICE_ROLE = "api", MARKET = each.value.code }, local.staff_auth_env, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, { PROVIDER_WEBHOOK_SECRETS = module.secrets.arns["provider-webhook-secrets"] }, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
   database_access            = true
@@ -876,7 +887,7 @@ module "worker" {
   desired_count              = 2
   min_capacity               = 2
   max_capacity               = 6
-  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
+  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.staff_auth_env, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
   database_access            = true
@@ -908,7 +919,7 @@ module "admin" {
     ADMIN_ENVIRONMENT     = "production"
     ADMIN_BASE_URL        = "https://${local.hosts.admin}"
     ADMIN_DATA            = "api"
-    ADMIN_API_URL_IL      = "https://${local.market_hosts.il.api}/v1"
+    ADMIN_API_URL_IL      = "https://${local.internal_api_host}/v1" # internal ALB, not the public host (T-1497); US stays public
     ADMIN_API_SIGNING_KID = "zuz-${local.env}-admin-1"
   })
   secrets = {
