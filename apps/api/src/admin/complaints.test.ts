@@ -49,13 +49,13 @@ describe('logging a complaint', () => {
   });
 
   it('audits the actor with the staff member\'s own role, never admin (T-1494)', async () => {
-    const fin = await log('fin-role', { summary: 'support logged' }, ['support']);
+    const fin = await log('fin-role', { summary: 'finance logged' }, ['finance']);
     expect(fin.status).toBe(201);
     const ack = await call('POST', `/v1/admin/complaints/${(fin.body as Complaint).id}/acknowledge`, undefined, await staffToken('comp-role', ['support', 'compliance']));
     expect(ack.status).toBe(200);
     const audit = await call('GET', `/v1/admin/audit?subject=${noa}`, undefined, await staffToken('audit-reader', ['admin']));
     const roles = (audit.body as { items: { action: string; actorId: string; actorRole: string }[] }).items.filter((e) => e.action === 'complaint.opened' || e.action === 'complaint.acknowledged').filter((e) => [staffOf(db, 'fin-role').staffId, staffOf(db, 'comp-role').staffId].includes(e.actorId));
-    expect(roles.map((e) => [e.action, e.actorRole]).sort()).toEqual([['complaint.acknowledged', 'compliance'], ['complaint.opened', 'support']]);
+    expect(roles.map((e) => [e.action, e.actorRole]).sort()).toEqual([['complaint.acknowledged', 'compliance'], ['complaint.opened', 'finance']]);
   });
 
   it('validates the body and refuses a future openedAt', async () => {

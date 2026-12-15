@@ -26,9 +26,9 @@ const call = (method: string, url: string, body?: unknown, token?: string) =>
   dispatch(app, { method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 
 interface Row { op: string; method: string; url: string; body?: unknown; roles: readonly string[]; status: number }
-const COMPLAINT = ['support', 'ops', 'compliance', 'admin'];
-const ALERT = ['compliance', 'admin'];
-const CUSTOMER = ['support', 'ops', 'compliance', 'admin'];
+const COMPLAINT = ['support', 'ops', 'finance', 'compliance', 'admin'];
+const ALERT = ['finance', 'compliance', 'admin'];
+const CUSTOMER = ['support', 'ops', 'finance', 'compliance', 'admin'];
 const AUDIT = ['admin', 'compliance'];
 const complaint = { partyId: noa, channel: 'phone', category: 'card_decline', summary: 'Card declined' };
 // "status" is the normal answer for a role that is let in; ids that name no row answer 404, which is behind the role check.
@@ -79,7 +79,8 @@ describe('(a) one row per operation: the roles in the set are served, the others
 describe('(b) a staff member with one role inside and one outside is served', () => {
   it('a role outside the set plus a role in it is served', async () => {
     for (const row of ROWS) {
-      const outside = ALL.find((r) => !row.roles.includes(r))!;
+      const outside = ALL.find((r) => !row.roles.includes(r));
+      if (!outside) continue; // every staff role is let in (customers, complaints)
       const inside = row.roles[0]!;
       const both = await tokenFor(`${outside}+${inside}-b`, [outside, inside]);
       expect((await call(row.method, row.url, row.body, both)).status, row.op).toBe(row.status);

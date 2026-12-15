@@ -24,9 +24,9 @@ export interface AdminDeps {
 }
 
 // The roles each area asks for (T-1623, ADR-020 section 1); `admin` is listed because it is no longer implied (T-1494). The console's navigation is a convenience, this is the gate.
-const COMPLAINT_ROLES = ['support', 'ops', 'compliance', 'admin'] as const;
-const ALERT_ROLES = ['compliance', 'admin'] as const;
-const CUSTOMER_ROLES = ['support', 'ops', 'compliance', 'admin'] as const;
+const COMPLAINT_ROLES = ['support', 'ops', 'finance', 'compliance', 'admin'] as const;
+const ALERT_ROLES = ['finance', 'compliance', 'admin'] as const;
+const CUSTOMER_ROLES = ['support', 'ops', 'finance', 'compliance', 'admin'] as const;
 const AUDIT_ROLES = ['admin', 'compliance'] as const;
 
 /** Staff identity for the complaint and alert services: the staff id for stamps and the audit chain, and the principal's live role (first of admin, finance, compliance, ops, support; T-1494) for the audit's actor role. */
