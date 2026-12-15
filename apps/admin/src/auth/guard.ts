@@ -58,9 +58,18 @@ export async function decideAdminAccess(input: AccessInput): Promise<AccessDecis
 
 /** Copy for the sign-in page. The hardware-key reason is explicit so admins know what to fix. */
 export const SIGN_IN_REASON_TEXT: Readonly<Record<SignInReason, string>> = {
-  no_session: 'Sign in with your Identity Center account to continue.',
+  no_session: 'Sign in with your passkey to continue.',
   expired: 'Your session has expired. Sign in again.',
   invalid: 'Your session could not be verified. Sign in again.',
   sign_in_unavailable: 'Staff sign-in is not available yet.',
   hardware_key_required: 'Hardware key required: sign in with a phishing-resistant method (security key or passkey).',
 };
+
+/** The one failure line of sign-in and step-up: never says why (unknown account, bad assertion, expired ceremony and a 5xx all read the same). */
+export const SIGN_IN_FAILED_COPY = 'Sign-in failed. Use your Zuz staff passkey on this device or your security key.';
+/** The one line for every enrolment code problem (wrong, used, expired, malformed, rate limited, API down). */
+export const ENROL_INVALID_COPY = 'This code is not valid. Ask an admin for a new one.';
+/** The founding window is closed: Zuz already has its two admins. */
+export const ENROL_FOUNDING_COPY = 'Zuz already has its admins; ask one of them to invite you.';
+/** The passkey prompt was cancelled or failed during enrolment: not a code problem, so it does not say so. */
+export const ENROL_CANCELLED_COPY = 'Passkey setup did not finish. Try again.';

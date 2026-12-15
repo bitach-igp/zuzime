@@ -12,6 +12,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@zuz/demo": "workspace:*",
     "@zuz/domain": "workspace:*",
     "@zuz/ports": "workspace:*",
     "@zuz/sdk": "workspace:*",
