@@ -107,7 +107,7 @@ downloaded code (**verify**) allow JavaScript updates that do not change the app
 
 ## 4. Apple: H items
 
-1. Enrol the organization (Zuz, LLC) in the Apple Developer Program: legal entity name, a D-U-N-S number that matches, a website on
+1. Enrol the organization (ZuZ LLC) in the Apple Developer Program: legal entity name, a D-U-N-S number that matches, a website on
    `zuzime.com`, a `zuzime.com` e-mail. Lead time is often a week or more (**verify**). Two people get App Store Connect access.
 2. Note the **Team ID** (section 2) and put it into `apps/web/src/app-ids.ts`.
 3. Register the App ID `com.zuzime.app` with the capabilities **Associated Domains** and **Push Notifications**
@@ -124,7 +124,7 @@ downloaded code (**verify**) allow JavaScript updates that do not change the app
 
 ## 5. Google Play: H items
 
-1. Create a Play Console **organization** account for Zuz, LLC and complete identity verification. A new account may have to run a
+1. Create a Play Console **organization** account for ZuZ LLC and complete identity verification. A new account may have to run a
    closed test with a minimum number of testers for a minimum number of days before production access (**verify** the current
    numbers). Two people get access.
 2. Create the app: name Zuz, package `com.zuzime.app` (entered at the first upload; the package cannot be changed afterwards).
