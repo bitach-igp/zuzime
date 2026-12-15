@@ -4,12 +4,10 @@
 
 locals {
   az_count = length(var.availability_zones)
-  # /16 split into /20 blocks: 0-2 public, 3-5 private (app), 6-8 database; the Client VPN's own /24s
-  # sit at the start of block 9.
+  # /16 split into /20 blocks: 0-2 public, 3-5 private (app), 6-8 database. (T-1500: block 9's /24s were the Client VPN's; the VPN is gone.)
   public_cidrs   = [for i in range(local.az_count) : cidrsubnet(var.cidr, 4, i)]
   private_cidrs  = [for i in range(local.az_count) : cidrsubnet(var.cidr, 4, i + 3)]
   database_cidrs = [for i in range(local.az_count) : cidrsubnet(var.cidr, 4, i + 6)]
-  vpn_cidrs      = [for i in range(local.az_count) : cidrsubnet(var.cidr, 8, 144 + i)]
   nat_count      = var.single_nat_gateway ? 1 : local.az_count
 }
 
@@ -224,98 +222,6 @@ resource "aws_flow_log" "this" {
   log_destination = aws_cloudwatch_log_group.flow.arn
   iam_role_arn    = aws_iam_role.flow.arn
   tags            = merge(var.tags, { Name = var.name })
-}
-
-# ---- Client VPN (admin access, federated through Identity Center) -----------------------------
-
-resource "aws_cloudwatch_log_group" "vpn" {
-  count = var.client_vpn == null ? 0 : 1
-
-  name              = "/zuz/${var.name}/client-vpn"
-  retention_in_days = var.flow_log_retention_days
-  kms_key_id        = var.log_kms_key_arn
-  tags              = var.tags
-}
-
-resource "aws_cloudwatch_log_stream" "vpn" {
-  count = var.client_vpn == null ? 0 : 1
-
-  name           = "connections"
-  log_group_name = aws_cloudwatch_log_group.vpn[0].name
-}
-
-resource "aws_security_group" "vpn" {
-  count = var.client_vpn == null ? 0 : 1
-
-  name        = "${var.name}-client-vpn"
-  description = "Client VPN ENIs: all traffic out to the VPC"
-  vpc_id      = aws_vpc.this.id
-  tags        = merge(var.tags, { Name = "${var.name}-client-vpn" })
-}
-
-resource "aws_vpc_security_group_egress_rule" "vpn" {
-  count = var.client_vpn == null ? 0 : 1
-
-  security_group_id = aws_security_group.vpn[0].id
-  description       = "VPN clients to the VPC"
-  cidr_ipv4         = aws_vpc.this.cidr_block
-  ip_protocol       = "-1"
-}
-
-resource "aws_ec2_client_vpn_endpoint" "this" {
-  count = var.client_vpn == null ? 0 : 1
-
-  description            = "${var.name} admin access"
-  server_certificate_arn = var.client_vpn.server_certificate_arn
-  client_cidr_block      = var.client_vpn.client_cidr
-  split_tunnel           = true
-  vpc_id                 = aws_vpc.this.id
-  security_group_ids     = [aws_security_group.vpn[0].id]
-  transport_protocol     = "udp"
-  session_timeout_hours  = 8
-
-  authentication_options {
-    type              = "federated-authentication"
-    saml_provider_arn = var.client_vpn.saml_provider_arn
-  }
-
-  connection_log_options {
-    enabled               = true
-    cloudwatch_log_group  = aws_cloudwatch_log_group.vpn[0].name
-    cloudwatch_log_stream = aws_cloudwatch_log_stream.vpn[0].name
-  }
-
-  tags = merge(var.tags, { Name = "${var.name}-client-vpn" })
-}
-
-# Client VPN source-NATs every client to its network interface in the subnet it is associated with, so
-# the VPN gets subnets nothing else uses: then "came from these CIDRs" means "came through the VPN", and
-# the admin console's IP gate (REQ-AUTH-009) does not also pass the ECS tasks in the app subnets (T-0914).
-resource "aws_subnet" "vpn" {
-  count = var.client_vpn == null ? 0 : local.az_count
-
-  vpc_id                  = aws_vpc.this.id
-  cidr_block              = local.vpn_cidrs[count.index]
-  availability_zone       = var.availability_zones[count.index]
-  map_public_ip_on_launch = false
-  tags                    = merge(var.tags, { Name = "${var.name}-vpn-${var.availability_zones[count.index]}", Tier = "vpn" })
-}
-
-resource "aws_ec2_client_vpn_network_association" "this" {
-  count = var.client_vpn == null ? 0 : local.az_count
-
-  client_vpn_endpoint_id = aws_ec2_client_vpn_endpoint.this[0].id
-  subnet_id              = aws_subnet.vpn[count.index].id
-}
-
-resource "aws_ec2_client_vpn_authorization_rule" "vpc" {
-  count = var.client_vpn == null ? 0 : 1
-
-  client_vpn_endpoint_id = aws_ec2_client_vpn_endpoint.this[0].id
-  target_network_cidr    = aws_vpc.this.cidr_block
-  access_group_id        = var.client_vpn.access_group_id
-  authorize_all_groups   = var.client_vpn.access_group_id == null
-  description            = "Admin group reaches the VPC"
 }
 
 # T-0019: the boundary on each role this module creates, keyed by the role's resource name, so a root's tests can see

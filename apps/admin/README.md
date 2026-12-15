@@ -16,6 +16,10 @@ there is no identity provider and no setting for one (T-1492), and a stale key f
 The browser's address (`browserIpFrom`, `src/auth/client-ip.ts`) is the last `x-forwarded-for` entry, the one the console's own load balancer appended; earlier entries are
 client-supplied and never count, and `x-real-ip` is not read. It is used only to forward to the API (T-1490); the WAF and the API's limiters are what count it.
 
+## Staff access runbook (T-1498)
+
+Adding a staff member, replacing a lost passkey, offboarding, five failed sign-ins and the break-glass founding window (fewer than two active admins) are in [docs/runbooks/RUN-14-zuz-staff-access.md](../../docs/runbooks/RUN-14-zuz-staff-access.md). The screens it uses are A14 Team (`/team`) and My passkeys (`/account/passkeys`).
+
 ## Areas built
 
 | Card | Area | Where |

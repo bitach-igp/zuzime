@@ -46,10 +46,10 @@ run "one_route_exempted" {
   }
 
   variables {
-    large_body_route = {
+    large_body_routes = [{
       host       = "api-il.test.example"
       path_regex = "^/v1/institutions/[0-9a-f-]+/rosters$"
-    }
+    }]
   }
 
   # The rule group is still there, with exactly one override: that one rule, to count.
@@ -73,36 +73,353 @@ run "one_route_exempted" {
     error_message = "T-0068: no other managed rule group is overridden"
   }
 
-  # What the override relaxes is blocked again, everywhere but the one route: one rule per condition, after the managed groups.
-  # Each assertion filters by name before it indexes, so nothing indexes a rule that lacks the block.
+  # What the override relaxes is blocked again, everywhere but the one route: after the managed groups, one rule for the host, one for the
+  # method of that host and one for the path of that host and method (T-1500 names them by index; with one route that is host, method-0, path-0).
   assert {
-    condition = alltrue([
-      for n in ["host", "path", "method"] :
-      length([for r in aws_wafv2_web_acl.this.rule : r.priority if r.name == "body-size-outside-exempt-${n}"]) == 1
-    ])
-    error_message = "T-0068: one blocking rule each for host, path and method"
+    condition = (
+      [for r in aws_wafv2_web_acl.this.rule : r.name if startswith(r.name, "body-size-outside-exempt-")] == [for r in aws_wafv2_web_acl.this.rule : r.name if startswith(r.name, "body-size-outside-exempt-")]
+      && toset([for r in aws_wafv2_web_acl.this.rule : "${r.name}@${r.priority}" if startswith(r.name, "body-size-outside-exempt-")]) == toset(["body-size-outside-exempt-host@50", "body-size-outside-exempt-method-0@51", "body-size-outside-exempt-path-0@70"])
+    )
+    error_message = "T-0068: one blocking rule each for host (50), method (51) and path (70), nothing else"
   }
 
   assert {
     condition = alltrue([
       for r in [for r in aws_wafv2_web_acl.this.rule : r if startswith(r.name, "body-size-outside-exempt-")] :
-      r.priority > 12 && length(r.action[0].block) == 1 && length(r.statement[0].and_statement[0].statement) == 2 && length(r.statement[0].and_statement[0].statement[0].label_match_statement) == 1 && length(r.statement[0].and_statement[0].statement[1].not_statement) == 1
+      r.priority > 12 && length(r.action[0].block) == 1 && length(r.statement[0].and_statement[0].statement[0].label_match_statement) == 1 && r.statement[0].and_statement[0].statement[0].label_match_statement[0].key == "awswaf:managed:aws:core-rule-set:SizeRestrictions_Body"
     ])
-    error_message = "T-0068: each companion rule blocks after the managed groups: the label and not one exemption condition"
+    error_message = "T-0068: each companion rule blocks after the managed groups, and starts from the SizeRestrictions_BODY label"
+  }
+
+  # The host rule: labelled and not the one exempt host.
+  assert {
+    condition = (
+      length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-host"]).statement[0].and_statement[0].statement) == 2
+      && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-host"]).statement[0].and_statement[0].statement[1].not_statement[0].statement[0].regex_match_statement[0].regex_string == "^api-il\\.test\\.example\\.?(:[0-9]+)?$"
+    )
+    error_message = "T-0068: the host rule blocks a labelled request whose Host is not the exempt one"
+  }
+
+  # The path rule: labelled, on that host, with that method, and not that path.
+  assert {
+    condition = (
+      length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-path-0"]).statement[0].and_statement[0].statement) == 4
+      && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-path-0"]).statement[0].and_statement[0].statement[1].regex_match_statement[0].regex_string == "^api-il\\.test\\.example\\.?(:[0-9]+)?$"
+      && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-path-0"]).statement[0].and_statement[0].statement[2].byte_match_statement[0].search_string == "POST"
+      && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-path-0"]).statement[0].and_statement[0].statement[3].not_statement[0].statement[0].regex_match_statement[0].regex_string == "^/v1/institutions/[0-9a-f-]+/rosters$"
+    )
+    error_message = "T-0068: the path rule blocks a labelled request to the exempt host and method whose path is not the exempt one"
+  }
+}
+
+# T-1500: two routes on two hosts (the public ALB: the roster import on the API host and a legal-text proposal on the admin host). The exemption is an
+# OR over the routes: a request passes only when its host, its method for that host and its path for that host and method are listed together, so the
+# admin host's path is not exempt on the API host and the reverse.
+run "two_routes_on_two_hosts_are_an_or_not_a_mix" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    large_body_routes = [
+      { host = "api-il.test.example", path_regex = "^/v1/institutions/[0-9a-f-]+/rosters$" },
+      { host = "admin.test.example", path_regex = "^/legal/documents$" },
+    ]
+  }
+
+  # Hosts sort admin, api-il: the method rules are 51 (admin) and 52 (api-il), the path rules 70 and 71.
+  assert {
+    condition = toset([for r in aws_wafv2_web_acl.this.rule : "${r.name}@${r.priority}" if startswith(r.name, "body-size-outside-exempt-")]) == toset([
+      "body-size-outside-exempt-host@50",
+      "body-size-outside-exempt-method-0@51", "body-size-outside-exempt-method-1@52",
+      "body-size-outside-exempt-path-0@70", "body-size-outside-exempt-path-1@71",
+    ])
+    error_message = "T-1500: one host rule, one method rule per host, one path rule per host and method, with fixed priorities"
+  }
+
+  # The host rule exempts both hosts, as "labelled and not host A and not host B".
+  assert {
+    condition = (
+      length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-host"]).statement[0].and_statement[0].statement) == 3
+      && toset([for s in slice(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-host"]).statement[0].and_statement[0].statement, 1, 3) : s.not_statement[0].statement[0].regex_match_statement[0].regex_string]) == toset(["^api-il\\.test\\.example\\.?(:[0-9]+)?$", "^admin\\.test\\.example\\.?(:[0-9]+)?$"])
+    )
+    error_message = "T-1500: the host rule blocks a labelled request whose Host is neither exempt host"
+  }
+
+  # Each host's path rule names that host's own path and no other.
+  assert {
+    condition = alltrue([
+      for r in aws_wafv2_web_acl.this.rule : (
+        r.statement[0].and_statement[0].statement[1].regex_match_statement[0].regex_string == "^admin\\.test\\.example\\.?(:[0-9]+)?$"
+        ? r.statement[0].and_statement[0].statement[3].not_statement[0].statement[0].regex_match_statement[0].regex_string == "^/legal/documents$"
+        : r.statement[0].and_statement[0].statement[3].not_statement[0].statement[0].regex_match_statement[0].regex_string == "^/v1/institutions/[0-9a-f-]+/rosters$"
+      ) if startswith(r.name, "body-size-outside-exempt-path-")
+    ])
+    error_message = "T-1500: the admin host's path is exempt only on the admin host, and the roster path only on the API host"
   }
 
   assert {
     condition = alltrue([
-      for r in [for r in aws_wafv2_web_acl.this.rule : r if startswith(r.name, "body-size-outside-exempt-")] :
-      r.statement[0].and_statement[0].statement[0].label_match_statement[0].key == "awswaf:managed:aws:core-rule-set:SizeRestrictions_Body"
+      for r in aws_wafv2_web_acl.this.rule : (
+        length(r.statement[0].and_statement[0].statement) == 3
+        && r.statement[0].and_statement[0].statement[2].not_statement[0].statement[0].byte_match_statement[0].search_string == "POST"
+      ) if startswith(r.name, "body-size-outside-exempt-method-")
     ])
-    error_message = "T-0068: the companion rules match the SizeRestrictions_BODY label"
+    error_message = "T-1500: each host's method rule exempts POST and nothing else"
+  }
+}
+
+# T-1500: two paths on one host and method (the internal ALB: the roster import and the API's legal-text proposal) join into one expression.
+run "two_paths_on_one_host_join_into_one_expression" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    large_body_routes = [
+      { host = "api-il-internal.test.example", path_regex = "^/v1/institutions/[0-9a-f-]+/rosters$" },
+      { host = "api-il-internal.test.example", path_regex = "^/v1/admin/legal/documents$" },
+    ]
   }
 
   assert {
     condition     = length([for r in aws_wafv2_web_acl.this.rule : r if startswith(r.name, "body-size-outside-exempt-")]) == 3
-    error_message = "T-0068: exactly host, path and method, nothing else"
+    error_message = "T-1500: one host, one method and one path rule, whatever the number of paths"
   }
+
+  assert {
+    condition     = one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-path-0"]).statement[0].and_statement[0].statement[3].not_statement[0].statement[0].regex_match_statement[0].regex_string == "(^/v1/institutions/[0-9a-f-]+/rosters$)|(^/v1/admin/legal/documents$)"
+    error_message = "T-1500: the two paths are one alternation, each branch anchored"
+  }
+}
+
+# T-1500: a second method on the same host is its own group, so a path exempt for POST is not exempt for PUT.
+run "a_route_with_another_method_is_its_own_group" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    large_body_routes = [
+      { host = "a.test.example", path_regex = "^/one$" },
+      { host = "a.test.example", path_regex = "^/two$", method = "PUT" },
+    ]
+  }
+
+  assert {
+    condition     = length([for r in aws_wafv2_web_acl.this.rule : r if startswith(r.name, "body-size-outside-exempt-path-")]) == 2 && length([for r in aws_wafv2_web_acl.this.rule : r if startswith(r.name, "body-size-outside-exempt-method-")]) == 1
+    error_message = "T-1500: one path rule per host and method, one method rule per host"
+  }
+
+  assert {
+    condition = (
+      length(one([for r in aws_wafv2_web_acl.this.rule : r if startswith(r.name, "body-size-outside-exempt-method-")]).statement[0].and_statement[0].statement) == 4
+      && toset([for s in slice(one([for r in aws_wafv2_web_acl.this.rule : r if startswith(r.name, "body-size-outside-exempt-method-")]).statement[0].and_statement[0].statement, 2, 4) : s.not_statement[0].statement[0].byte_match_statement[0].search_string]) == toset(["POST", "PUT"])
+    )
+    error_message = "T-1500: the host's method rule exempts the two methods"
+  }
+}
+
+run "too_many_exempt_hosts_are_refused" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    large_body_routes = [for i in range(9) : { host = "h${i}.test.example", path_regex = "^/x$" }]
+  }
+
+  expect_failures = [var.large_body_routes]
+}
+
+# T-1500: the admin host's rules. Off by default; with a host, a per-address limit on /auth/ and, only for a non-empty country list, a geo rule.
+run "no_admin_rules_by_default" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  assert {
+    condition     = length([for r in aws_wafv2_web_acl.this.rule : r if startswith(r.name, "admin-")]) == 0
+    error_message = "T-1500: a load balancer with no admin host has no admin rule"
+  }
+
+  assert {
+    condition     = aws_lb.this.xff_header_processing_mode == "append" && aws_lb.this.drop_invalid_header_fields == true
+    error_message = "T-1500: every ALB appends to X-Forwarded-For (the AWS default, pinned) and drops invalid header fields"
+  }
+}
+
+run "admin_host_rate_rule_without_countries" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    admin_host_rules = { host = "Admin.test.example", auth_per_5_minutes = 100 }
+  }
+
+  assert {
+    condition     = length([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]) == 0 && length([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]) == 1
+    error_message = "T-1500: with no countries the admin host has the rate rule and no geo rule"
+  }
+
+  assert {
+    condition = (
+      one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).priority == 4
+      && length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).action[0].block) == 1
+      && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).statement[0].rate_based_statement[0].limit == 100
+    )
+    error_message = "T-1500: the admin rate rule blocks past 100 requests per address in 5 minutes, at priority 4 (after the SSO rules, before the managed groups)"
+  }
+
+  # The key is the address that connected to the ALB; the first X-Forwarded-For entry (FORWARDED_IP) is the client's to write.
+  assert {
+    condition = (
+      one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).statement[0].rate_based_statement[0].aggregate_key_type == "IP"
+      && length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).statement[0].rate_based_statement[0].forwarded_ip_config) == 0
+    )
+    error_message = "T-1500: the admin rate rule counts the connecting address (IP, no forwarded_ip_config), never the X-Forwarded-For header"
+  }
+
+  # Scoped by host (lower-cased) and by path (/auth/).
+  assert {
+    condition = (
+      one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).statement[0].rate_based_statement[0].scope_down_statement[0].and_statement[0].statement[0].regex_match_statement[0].regex_string == "^admin\\.test\\.example\\.?(:[0-9]+)?$"
+      && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).statement[0].rate_based_statement[0].scope_down_statement[0].and_statement[0].statement[1].regex_match_statement[0].regex_string == "^/auth/"
+    )
+    error_message = "T-1500: the admin rate rule counts only the admin host's /auth/ paths"
+  }
+}
+
+# T-1500: the admin host is matched so a Host variant the listener may still route to the admin service is counted too (fail closed): lower-cased, an optional
+# trailing dot, an optional port; nothing wider than that host.
+run "admin_host_match_covers_host_variants" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    admin_host_rules = { host = "Admin.test.example", countries = ["IL"] }
+  }
+
+  assert {
+    condition = (
+      alltrue([for h in ["admin.test.example", "admin.test.example.", "admin.test.example:443", "admin.test.example.:8443"] : can(regex(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).statement[0].rate_based_statement[0].scope_down_statement[0].and_statement[0].statement[0].regex_match_statement[0].regex_string, h))])
+      && !anytrue([for h in ["xadmin.test.example", "admin.test.example.evil.example", "admin-test.example", "admin.test.example:", "admin.test.example:44a", "api.test.example"] : can(regex(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).statement[0].rate_based_statement[0].scope_down_statement[0].and_statement[0].statement[0].regex_match_statement[0].regex_string, h))])
+    )
+    error_message = "T-1500: the admin rate rule matches the admin host with an optional trailing dot and port, and no other host"
+  }
+
+  assert {
+    condition = (
+      alltrue([for h in ["admin.test.example", "admin.test.example.", "admin.test.example:443", "admin.test.example.:8443"] : can(regex(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]).statement[0].and_statement[0].statement[0].regex_match_statement[0].regex_string, h))])
+      && !anytrue([for h in ["xadmin.test.example", "admin.test.example.evil.example", "admin-test.example", "admin.test.example:", "admin.test.example:44a", "api.test.example"] : can(regex(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]).statement[0].and_statement[0].statement[0].regex_match_statement[0].regex_string, h))])
+    )
+    error_message = "T-1500: the country rule matches the admin host with an optional trailing dot and port, and no other host"
+  }
+
+  assert {
+    condition = alltrue([
+      for r in aws_wafv2_web_acl.this.rule : alltrue([
+        for t in r.statement[0].rate_based_statement[0].scope_down_statement[0].and_statement[0].statement[0].regex_match_statement[0].text_transformation : t.type == "LOWERCASE"
+      ]) if r.name == "admin-auth-rate-limit"
+    ])
+    error_message = "T-1500: the Host is lower-cased before it is matched"
+  }
+}
+
+# T-1500: the roots exempt a route on the admin host and give the same host its admin rules; one regular expression serves both.
+run "the_admin_host_may_also_be_an_exempt_host" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    large_body_routes = [{ host = "admin.test.example", path_regex = "^/legal/documents$" }]
+    admin_host_rules  = { host = "admin.test.example", countries = ["IL"] }
+  }
+
+  assert {
+    condition     = length([for r in aws_wafv2_web_acl.this.rule : r if startswith(r.name, "body-size-outside-exempt-") || startswith(r.name, "admin-")]) == 5
+    error_message = "T-1500: the host rule, method rule, path rule, rate rule and country rule all plan together"
+  }
+}
+
+run "admin_host_country_allow_list" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    admin_host_rules = { host = "admin.test.example", countries = ["IL", "US"] }
+  }
+
+  assert {
+    condition     = length([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]) == 1 && length([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]) == 1
+    error_message = "T-1500: with countries the admin host has the geo rule beside the rate rule"
+  }
+
+  # "The admin host and not one of these countries" is blocked: no other host is touched.
+  assert {
+    condition = (
+      length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]).action[0].block) == 1
+      && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]).statement[0].and_statement[0].statement[0].regex_match_statement[0].regex_string == "^admin\\.test\\.example\\.?(:[0-9]+)?$"
+      && toset(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]).statement[0].and_statement[0].statement[1].not_statement[0].statement[0].geo_match_statement[0].country_codes) == toset(["IL", "US"])
+    )
+    error_message = "T-1500: the geo rule blocks the admin host from any country but IL and US, and matches no other host"
+  }
+
+  # Also on the connecting address, not the X-Forwarded-For header.
+  assert {
+    condition     = length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]).statement[0].and_statement[0].statement[1].not_statement[0].statement[0].geo_match_statement[0].forwarded_ip_config) == 0
+    error_message = "T-1500: the geo rule has no forwarded_ip_config: it reads the address that connected"
+  }
+}
+
+run "admin_country_codes_are_two_upper_case_letters" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    admin_host_rules = { host = "admin.test.example", countries = ["il"] }
+  }
+
+  expect_failures = [var.admin_host_rules]
+}
+
+run "admin_auth_limit_below_waf_minimum" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    admin_host_rules = { host = "admin.test.example", auth_per_5_minutes = 5 }
+  }
+
+  expect_failures = [var.admin_host_rules]
 }
 
 # T-0069: an internal ALB admits the VPC CIDR by default; naming security groups replaces that rule, one rule per group.

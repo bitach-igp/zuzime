@@ -335,16 +335,72 @@ describe('staging passes the passkey keys the config reads, and prod passes none
   });
 
   it('gives the api and worker services the keys and never jit', () => {
-    for (const name of ['api', 'worker']) expect(moduleBody(staging, name), name).toMatch(/environment\s*=\s*merge\([^\n]*local\.auth_passkey_env, local\.staff_alert_env/);
+    for (const name of ['api', 'worker']) expect(moduleBody(staging, name), name).toMatch(/environment\s*=\s*merge\([^\n]*local\.auth_passkey_env, local\.staff_auth_env, local\.staff_alert_env/);
     const jit = moduleBody(staging, 'jit');
     expect(jit).not.toMatch(/auth_passkey_env|PROVIDER_AUTH_PASSKEY|AUTH_RP_ID|AUTH_ORIGINS/);
     expect(block(staging, 'common_env')).not.toMatch(/PROVIDER_AUTH_PASSKEY|AUTH_RP_ID|AUTH_ORIGINS/);
   });
 
   it('leaves prod unchanged: no passkey key anywhere in its root', () => {
-    expect(prodHcl).not.toMatch(/PROVIDER_AUTH_PASSKEY|AUTH_RP_ID|AUTH_ORIGINS|auth_passkey_env|auth_android_apk_key_hashes/);
+    // The member leg only: STAFF_AUTH_RP_ID (T-1497) is a different key, so the member names must not follow a STAFF_ prefix or a word character.
+    expect(prodHcl).not.toMatch(/PROVIDER_AUTH_PASSKEY|(?<![A-Z_])AUTH_RP_ID|(?<![A-Z_])AUTH_ORIGINS|auth_passkey_env|auth_android_apk_key_hashes/);
     expect(read('infra/terraform/envs/prod/variables.tf')).not.toMatch(/auth_android_apk_key_hashes/);
   });
+});
+
+// T-1497 (ADR-020 section 2, T-1506): both roots run the staff passkey binding on the admin host, on the api and worker only.
+describe('staging and prod pass the staff passkey keys the config reads (T-1497)', () => {
+  const STAFF_KEYS = ['STAFF_AUTH_ORIGIN', 'STAFF_AUTH_PASSKEY', 'STAFF_AUTH_RP_ID'];
+  const moduleBody = (hcl: string, name: string) => hcl.slice(hcl.indexOf(`module "${name}" {`), hcl.indexOf('\nmodule "', hcl.indexOf(`module "${name}" {`) + 10));
+  const roots = [
+    { file: 'infra/terraform/envs/staging/main.tf', appEnv: 'staging', rpId: 'admin.staging.zuzime.com', other: 'admin.zuzime.com' },
+    { file: 'infra/terraform/envs/prod/main.tf', appEnv: 'prod', rpId: 'admin.zuzime.com', other: 'admin.staging.zuzime.com' },
+  ];
+
+  for (const { file, appEnv, rpId, other } of roots) {
+    describe(file, () => {
+      const hcl = read(file);
+
+      it('sets exactly the three keys, and both the API and the worker config read each of them', () => {
+        expect(keys(block(hcl, 'staff_auth_env')).sort()).toEqual(STAFF_KEYS);
+        for (const schema of [apiConfigSchema, workerConfigSchema]) {
+          for (const k of STAFF_KEYS) expect(Object.keys((schema as unknown as { shape: Shape }).shape), k).toContain(k);
+        }
+      });
+
+      it('chooses webauthn and takes the rpId and the single origin from the admin host', () => {
+        const body = block(hcl, 'staff_auth_env');
+        expect(body).toMatch(/STAFF_AUTH_PASSKEY\s*=\s*"webauthn"/);
+        expect(body).toMatch(/STAFF_AUTH_RP_ID\s*=\s*local\.hosts\.admin\s*$/m);
+        expect(body).toMatch(/STAFF_AUTH_ORIGIN\s*=\s*"https:\/\/\$\{local\.hosts\.admin\}"\s*$/m);
+        expect(block(hcl, 'hosts')).toMatch(/admin\s*=\s*"admin\.\$\{var\.domain\}"/);
+      });
+
+      it('gives the api and worker services the keys and never jit or the shared environment', () => {
+        for (const name of ['api', 'worker']) expect(moduleBody(hcl, name), name).toMatch(/environment\s*=\s*merge\([^\n]*local\.staff_auth_env/);
+        expect(moduleBody(hcl, 'jit')).not.toMatch(/staff_auth_env|STAFF_AUTH/);
+        expect(block(hcl, 'common_env')).not.toMatch(/STAFF_AUTH/);
+      });
+
+      it('passes values the config accepts for this environment, and refuses the other environment\'s host', () => {
+        const staff = { STAFF_AUTH_PASSKEY: 'webauthn', STAFF_AUTH_RP_ID: rpId, STAFF_AUTH_ORIGIN: `https://${rpId}` };
+        const raw = { ...VALID, APP_ENV: appEnv, PROVIDER_MODE_DEFAULT: 'sandbox', ...staff } as Record<string, string>;
+        const staffProblem = (load: (e: Record<string, string>) => unknown, e: Record<string, string>): string => {
+          try {
+            load(e);
+            return '';
+          } catch (err) {
+            return String((err as Error).message).split('\n').filter((l) => /STAFF_AUTH/.test(l)).join('\n');
+          }
+        };
+        for (const load of [loadApiConfig, loadWorkerConfig]) {
+          expect(staffProblem(load, raw), 'the Terraform values').toBe('');
+          expect(staffProblem(load, { ...raw, STAFF_AUTH_RP_ID: other, STAFF_AUTH_ORIGIN: `https://${other}` }), 'the other environment\'s host').toMatch(/STAFF_AUTH_RP_ID/);
+          expect(staffProblem(load, { ...raw, STAFF_AUTH_PASSKEY: 'sim' }), 'sim with the host keys set').toMatch(/must not be set while STAFF_AUTH_PASSKEY is sim/);
+        }
+      });
+    });
+  }
 });
 
 describe('the service roles Terraform passes are ones the processes know (T-0063)', () => {
@@ -425,7 +481,8 @@ describe('the authorisation service connects as club_jit with its own password (
   }
 });
 
-// T-0068: the console's roster import (900 KB) crosses the public ALB, whose WAF blocks bodies over 8 KB (SizeRestrictions_BODY).
+// T-0068: the console's roster import (900 KB) crosses the public ALB, whose WAF blocks bodies over 8 KB (SizeRestrictions_BODY). T-1500: the exempt route
+// is a list (the admin console's legal-text proposal joins it).
 // Without a terraform binary this is the proof; infra/terraform/tests/alb.tftest.hcl asserts the planned rules where one exists.
 describe('the WAF lets one route past the body-size rule and no other (T-0068)', () => {
   const alb = read('infra/terraform/modules/alb/main.tf');
@@ -442,8 +499,8 @@ describe('the WAF lets one route past the body-size rule and no other (T-0068)',
     expect(vars).toMatch(/default\s*=\s*\[\s*"AWSManagedRulesCommonRuleSet"/);
     expect(alb).toMatch(/managed_rule_group_statement\s*\{/);
     expect(alb).not.toMatch(/excluded_rule/);
-    // The only scope-downs are the two SSO rate rules' (T-1133): a managed group is never narrowed.
-    expect([...alb.matchAll(/scope_down_statement\s*\{/g)]).toHaveLength(2);
+    // The only scope-downs are the two SSO rate rules' (T-1133) and the admin /auth/ rate rule's (T-1500): a managed group is never narrowed.
+    expect([...alb.matchAll(/scope_down_statement\s*\{/g)]).toHaveLength(3);
     const managed = alb.slice(alb.indexOf('for_each = { for i, g in var.managed_rule_groups'), alb.indexOf('body-size-outside-exempt-host'));
     expect(managed).not.toMatch(/scope_down_statement/);
     expect([...alb.matchAll(/rule_action_override\s*"?\s*\{/g)]).toHaveLength(1);
@@ -452,52 +509,63 @@ describe('the WAF lets one route past the body-size rule and no other (T-0068)',
     expect(override).toMatch(/action_to_use\s*\{\s*count\s*\{\}/);
     expect(override).not.toMatch(/allow\s*\{/);
     // Only the common rule set, and only when a route is named.
-    expect(override).toMatch(/rule\.key == "AWSManagedRulesCommonRuleSet" && var\.large_body_route != null/);
+    expect(override).toMatch(/rule\.key == "AWSManagedRulesCommonRuleSet" && length\(var\.large_body_routes\) > 0/);
     // The override never turns the group's own action off.
     expect(alb).toMatch(/override_action\s*\{\s*none\s*\{\}/);
   });
 
-  it('blocks the labelled request when the host, the path or the method is not the exempt one, after the managed groups', () => {
+  it('blocks the labelled request when the host, the method for the host or the path for the host and method is not an exempt one, after the managed groups', () => {
+    const idx = '$' + '{exempt.value.index}';
     const parts = {
-      host: { leaf: /byte_match_statement[\s\S]*search_string\s*=\s*lower\(rule\.value\.host\)[\s\S]*single_header\s*\{\s*name\s*=\s*"host"[\s\S]*type\s*=\s*"LOWERCASE"/, priority: 50 },
-      path: { leaf: /regex_match_statement[\s\S]*regex_string\s*=\s*rule\.value\.path_regex[\s\S]*uri_path\s*\{\}/, priority: 51 },
-      method: { leaf: /byte_match_statement[\s\S]*search_string\s*=\s*rule\.value\.method[\s\S]*method\s*\{\}/, priority: 52 },
+      host: { name: 'body-size-outside-exempt-host', leaf: /regex_string\s*=\s*local\.host_regex\[exempt_host\.value\][\s\S]*single_header\s*\{\s*name\s*=\s*"host"[\s\S]*type\s*=\s*"LOWERCASE"/, priority: 50, nots: 1 },
+      method: { name: `body-size-outside-exempt-method-${idx}`, leaf: /search_string\s*=\s*exempt_method\.value[\s\S]*method\s*\{\}/, priority: /priority\s*=\s*51 \+ exempt\.value\.index/, nots: 1 },
+      path: { name: `body-size-outside-exempt-path-${idx}`, leaf: /regex_match_statement[\s\S]*regex_string\s*=\s*length\(exempt\.value\.paths\) == 1 \? exempt\.value\.paths\[0\] : join\("\|", \[for p in exempt\.value\.paths : "\(\$\{p\}\)"\]\)[\s\S]*uri_path\s*\{\}/, priority: /priority\s*=\s*70 \+ exempt\.value\.index/, nots: 1 },
     };
-    for (const [n, { leaf, priority }] of Object.entries(parts)) {
-      const r = rule(`body-size-outside-exempt-${n}`);
+    for (const [n, { name, leaf, priority, nots }] of Object.entries(parts)) {
+      const r = rule(name);
       expect(r, n).toMatch(/block\s*\{\}/);
       expect(r, n).toMatch(/key\s*=\s*"awswaf:managed:aws:core-rule-set:SizeRestrictions_Body"/);
-      // The provider allows three statement levels: and -> not -> one leaf, never deeper.
+      // The provider allows three statement levels: and -> not -> one leaf, never deeper; the "one of the routes" test is an and over nots, never an or.
       expect(r, n).toMatch(/and_statement[\s\S]*label_match_statement[\s\S]*not_statement/);
       expect([...r.matchAll(/and_statement\s*\{/g)], n).toHaveLength(1);
-      expect([...r.matchAll(/not_statement\s*\{/g)], n).toHaveLength(1);
+      expect([...r.matchAll(/not_statement\s*\{/g)], n).toHaveLength(nots);
       expect([...r.matchAll(/or_statement\s*\{/g)], n).toHaveLength(0);
       expect(r, n).toMatch(leaf);
-      expect(Number(/priority\s*=\s*(\d+)/.exec(r)?.[1]), n).toBe(priority);
-      expect(priority).toBeGreaterThan(10 + 3); // the managed groups take 10 + index (three by default)
-      expect(r, n).toMatch(/for_each\s*=\s*var\.large_body_route == null \? \[\] : \[var\.large_body_route\]/);
+      if (typeof priority === 'number') expect(Number(/priority\s*=\s*(\d+)/.exec(r)?.[1]), n).toBe(priority);
+      else expect(r, n).toMatch(priority);
     }
+    // The managed groups take 10 + index (three by default), the sso and admin rules 2 to 5, the webhook rule 100: the companion rules sit between.
+    expect(alb).toMatch(/priority\s*=\s*100\b/);
+    expect(70 + 19).toBeLessThan(100); // 20 host and method pairs at most (the variable's validation)
     expect([...alb.matchAll(/^\s*name\s*=\s*"body-size-outside-exempt-/gm)]).toHaveLength(3);
+    // The path and method rules also pin the host they are for.
+    for (const n of ['method', 'path']) expect(rule(parts[n as 'method' | 'path'].name), n).toMatch(/regex_string\s*=\s*local\.host_regex\[exempt(\.value\.host|\.key)\][\s\S]*single_header\s*\{\s*name\s*=\s*"host"/);
   });
 
-  it('is a module variable that defaults to no exemption, and the method defaults to POST', () => {
-    const v = vars.slice(vars.indexOf('variable "large_body_route"'), vars.indexOf('variable "rate_limit_per_5_minutes"'));
-    expect(v).toMatch(/default\s*=\s*null/);
+  it('is a module variable that defaults to no exemption, the method defaults to POST, and the list is bounded', () => {
+    const v = vars.slice(vars.indexOf('variable "large_body_routes"'), vars.indexOf('variable "admin_host_rules"'));
+    expect(v).toMatch(/type\s*=\s*list\(object\(/);
+    expect(v).toMatch(/default\s*=\s*\[\]/);
     expect(v).toMatch(/method\s*=\s*optional\(string,\s*"POST"\)/);
+    expect(v).toMatch(/<= 8 &&[\s\S]*<= 20/);
+    expect(v).toMatch(/<= 200/);
+    expect(vars).not.toMatch(/variable "large_body_route"/);
   });
 
   for (const file of ['infra/terraform/envs/staging/main.tf', 'infra/terraform/envs/prod/main.tf']) {
-    it(`${file}: only the public ALB exempts the roster import, on the IL API host the console calls`, () => {
+    it(`${file}: the public ALB exempts the roster import (IL API host) and the admin host's legal proposal, the internal ALB the roster import and the API's legal proposal`, () => {
       const hcl = read(file);
-      const alb = hcl.slice(hcl.indexOf('module "alb" {'), hcl.indexOf('module "admin_alb" {'));
-      const admin = hcl.slice(hcl.indexOf('module "admin_alb" {'), hcl.indexOf('# T-0069: the console-to-API hop'));
-      const route = /large_body_route\s*=\s*\{([^}]*)\}/.exec(alb)?.[1] ?? '';
-      expect(route).toMatch(/host\s*=\s*local\.market_hosts\["il"\]\.api/);
-      expect(route).toMatch(/path_regex\s*=\s*"\^\/v1\/institutions\/\[0-9a-f-\]\+\/rosters\$"/);
-      expect(route).not.toMatch(/method/);
-      expect(admin).not.toMatch(/large_body_route/);
-      // The one other exemption is the internal ALB's (T-0069), on the internal host the console calls.
-      expect(hcl.match(/large_body_route\s*=/g)).toHaveLength(2);
+      const alb = hcl.slice(hcl.indexOf('module "alb" {'), hcl.indexOf('module "internal_alb" {'));
+      const internal = hcl.slice(hcl.indexOf('module "internal_alb" {'), hcl.indexOf('module "api" {'));
+      const routes = (body: string) => [...(/large_body_routes\s*=\s*\[([\s\S]*?)\n\s*\]/.exec(body)?.[1] ?? '').matchAll(/host\s*=\s*([^,]+),\s*path_regex\s*=\s*([^}]+?)\s*\}/g)].map((m) => [m[1]!.trim(), m[2]!.trim()]);
+      // The roster import stays the first entry on both ALBs (T-0068).
+      expect(routes(alb)[0]).toEqual(['local.market_hosts["il"].api', '"^/v1/institutions/[0-9a-f-]+/rosters$"']);
+      expect(routes(internal)[0]).toEqual(['local.internal_api_host', '"^/v1/institutions/[0-9a-f-]+/rosters$"']);
+      expect(routes(alb)).toHaveLength(2);
+      expect(routes(internal)).toHaveLength(2);
+      expect(alb).not.toMatch(/method\s*=\s*"/);
+      expect(hcl.match(/large_body_routes\s*=/g)).toHaveLength(2);
+      expect(hcl).not.toMatch(/large_body_route\s*=/);
       // The path is the one the console posts to: the OpenAPI operation importRoster.
       expect(read('contracts/openapi.yaml')).toMatch(/\/institutions\/\{id\}\/rosters:\s+post:\s+operationId: importRoster/);
       expect(read('apps/console/src/api.ts')).toMatch(/c\.post\('\/institutions\/\{id\}\/rosters'/);
@@ -568,8 +636,8 @@ describe('the console calls the API over the internal ALB (T-0069)', () => {
       expect(alb).toMatch(/internal\s*=\s*true/);
       expect(alb).toMatch(/subnet_ids\s*=\s*module\.network\.private_subnet_ids/);
       expect(alb).toMatch(/host\s*=\s*local\.internal_api_host/);
-      // The trust boundary: only the console's task security group may connect, never the VPC CIDR (Client VPN users are inside it and could forge x-forwarded-for).
-      expect(alb).toMatch(/allowed_security_group_ids\s*=\s*\[module\.console\.security_group_id\]/);
+      // The trust boundary: only the two console services' task security groups may connect (T-1497 adds the admin service), never the VPC CIDR (anything else inside it could forge x-forwarded-for).
+      expect(alb).toMatch(/allowed_security_group_ids\s*=\s*\[module\.console\.security_group_id, module\.admin\.security_group_id\]/);
       expect(alb).not.toMatch(/vpc_cidr\s*=\s*"|0\.0\.0\.0\/0/);
       const rule = slice('resource "aws_lb_listener_rule" "api_internal" {', '\nresource "aws_vpc_security_group_ingress_rule" "api_il_from_internal_alb"');
       expect(rule).toMatch(/listener_arn\s*=\s*module\.internal_alb\.https_listener_arn/);
@@ -594,7 +662,7 @@ describe('the console calls the API over the internal ALB (T-0069)', () => {
     expect(alb).toMatch(/"https_internal"[\s\S]*?count\s*=\s*var\.internal && length\(var\.allowed_security_group_ids\) == 0 \? 1 : 0/);
     expect(alb).toMatch(/"https_from_security_group"[\s\S]*?count\s*=\s*var\.internal \? length\(var\.allowed_security_group_ids\) : 0[\s\S]*?referenced_security_group_id\s*=\s*var\.allowed_security_group_ids\[count\.index\]/);
     expect(alb).not.toMatch(/for_each\s*=\s*var\.internal \? toset\(var\.allowed/); // an unknown id (a service in the same apply) would fail a for_each at plan
-    expect(alb).not.toMatch(/description\s*=\s*"[^"]*Client VPN/);
+    expect(alb).not.toMatch(/Client VPN/);
   });
 
   it('the module ALB is internal-only when asked: no 0.0.0.0/0 ingress, the VPC CIDR instead', () => {
@@ -762,5 +830,45 @@ describe('the standing preview images (T-1534)', () => {
     expect(preview).toMatch(/image_repository\s*=\s*var\.standing \? "zuz-preview-standing" : "zuz-preview"/);
     expect(preview).toMatch(/image\s*=\s*"\$\{local\.cfg\.ecr_registry\}\/\$\{local\.image_repository\}\/api:\$\{var\.image_tag\}"/);
     expect(preview).toMatch(/image\s*=\s*"\$\{local\.cfg\.ecr_registry\}\/\$\{local\.image_repository\}\/worker:\$\{var\.image_tag\}"/);
+  });
+});
+
+// T-1500 (owner answer 8, no VPN): the admin console is public, so its host has two WAF rules of its own, keyed on the address that connected to the ALB,
+// and the load balancer's X-Forwarded-For handling is pinned. Without a terraform binary this is the proof; alb.tftest.hcl asserts the plan.
+describe('the public ALB protects the admin host and pins X-Forwarded-For (T-1500)', () => {
+  const alb = read('infra/terraform/modules/alb/main.tf');
+  const rule = (name: string) => {
+    const at = alb.indexOf(`name     = "${name}"`);
+    expect(at, name).toBeGreaterThan(-1);
+    return alb.slice(alb.lastIndexOf('dynamic "rule"', at), alb.indexOf('\n  dynamic "rule"', at));
+  };
+
+  it('appends to X-Forwarded-For and still drops invalid header fields', () => {
+    const lb = alb.slice(alb.indexOf('resource "aws_lb" "this"'), alb.indexOf('resource "aws_lb_listener" "https"'));
+    expect(lb).toMatch(/xff_header_processing_mode\s*=\s*"append"/);
+    expect(lb).toMatch(/drop_invalid_header_fields\s*=\s*true/);
+  });
+
+  it('counts the connecting address, never the forwarded one, in the rate rule and the geo rule', () => {
+    const code = alb.split('\n').filter((l) => !l.trim().startsWith('#')).join('\n');
+    expect(code).not.toMatch(/FORWARDED_IP|forwarded_ip_config/);
+    const rate = rule('admin-auth-rate-limit');
+    expect(rate).toMatch(/aggregate_key_type\s*=\s*"IP"/);
+    expect(rate).toMatch(/limit\s*=\s*rule\.value\.auth_per_5_minutes/);
+    // The host is a lower-cased regular expression with an optional trailing dot and port, never exact text (fail closed on a Host variant).
+    expect(rate).toMatch(/regex_string\s*=\s*local\.admin_host_regex[\s\S]*single_header\s*\{\s*name\s*=\s*"host"[\s\S]*type\s*=\s*"LOWERCASE"/);
+    expect(alb).toMatch(/host_regex\s*=\s*\{[^\n]*"\^\$\{replace\(h, ".", "\\\\\."\)\}\\\\\.\?\(:\[0-9\]\+\)\?\$"/);
+    expect(rate).not.toMatch(/byte_match_statement[\s\S]*name\s*=\s*"host"/);
+    expect(rate).toMatch(/regex_string\s*=\s*local\.admin_auth_path_regex/);
+    expect(alb).toMatch(/admin_auth_path_regex\s*=\s*"\^\/auth\/"/);
+    expect(rate).toMatch(/for_each\s*=\s*var\.admin_host_rules == null \? \[\] : \[var\.admin_host_rules\]/);
+  });
+
+  it('blocks the admin host, and only it, from outside the allowed countries, and only when some are named', () => {
+    const geo = rule('admin-country-allow-list');
+    expect(geo).toMatch(/block\s*\{\}/);
+    expect(geo).toMatch(/for_each\s*=\s*var\.admin_host_rules != null && try\(length\(var\.admin_host_rules\.countries\), 0\) > 0/);
+    expect(geo).toMatch(/and_statement[\s\S]*regex_string\s*=\s*local\.admin_host_regex[\s\S]*type\s*=\s*"LOWERCASE"[\s\S]*not_statement[\s\S]*geo_match_statement\s*\{\s*country_codes\s*=\s*rule\.value\.countries/);
+    expect(read('infra/terraform/modules/alb/variables.tf')).toMatch(/variable "admin_host_rules"[\s\S]*countries\s*=\s*optional\(list\(string\),\s*\[\]\)/);
   });
 });

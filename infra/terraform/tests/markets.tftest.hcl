@@ -215,11 +215,17 @@ run "staging_with_us_enabled_runs_one_service_per_market" {
     error_message = "T-0069: the internal API host has its own listener rule and DNS record, apart from the public API hosts"
   }
 
-  # T-0069: the internal ALB admits exactly one security group (the console's, an id unknown at plan time here: module.console is not
-  # overridden) and no VPC-wide rule.
+  # T-0069, T-1497: the internal ALB admits exactly two security groups (the console's and the admin service's, ids unknown at plan time here:
+  # neither module is overridden; envs/*/main.tf is checked as text for which two, apps/admin/src/infra-contract.test.ts) and no VPC-wide rule.
   assert {
-    condition     = module.internal_alb.security_group_ingress_rule_count == 1 && !module.internal_alb.vpc_cidr_ingress
-    error_message = "T-0069: the internal ALB admits the console's security group and not the whole VPC"
+    condition     = module.internal_alb.security_group_ingress_rule_count == 2 && !module.internal_alb.vpc_cidr_ingress
+    error_message = "T-1497: the internal ALB admits the console's and the admin service's security groups and not the whole VPC"
+  }
+
+  # T-1497: the admin console reaches the IL API through the internal ALB (no NAT gateway hop), under /v1.
+  assert {
+    condition     = module.admin.environment["ADMIN_API_URL_IL"] == "https://api-il-internal.staging.zuz.example/v1"
+    error_message = "T-1497: the admin console calls the IL API at the internal host, not the public one"
   }
 
   # T-1133: the SSO rate rules are on the public ALB, which the browser reaches, and off on the internal ALB, whose every request comes from a
@@ -287,11 +293,17 @@ run "prod_with_us_enabled_runs_one_service_per_market" {
     error_message = "T-0069: the internal API host has its own listener rule and DNS record, apart from the public API hosts"
   }
 
-  # T-0069: the internal ALB admits exactly one security group (the console's, an id unknown at plan time here: module.console is not
-  # overridden) and no VPC-wide rule.
+  # T-0069, T-1497: the internal ALB admits exactly two security groups (the console's and the admin service's, ids unknown at plan time here:
+  # neither module is overridden; envs/*/main.tf is checked as text for which two, apps/admin/src/infra-contract.test.ts) and no VPC-wide rule.
   assert {
-    condition     = module.internal_alb.security_group_ingress_rule_count == 1 && !module.internal_alb.vpc_cidr_ingress
-    error_message = "T-0069: the internal ALB admits the console's security group and not the whole VPC"
+    condition     = module.internal_alb.security_group_ingress_rule_count == 2 && !module.internal_alb.vpc_cidr_ingress
+    error_message = "T-1497: the internal ALB admits the console's and the admin service's security groups and not the whole VPC"
+  }
+
+  # T-1497: the admin console reaches the IL API through the internal ALB (no NAT gateway hop), under /v1.
+  assert {
+    condition     = module.admin.environment["ADMIN_API_URL_IL"] == "https://api-il-internal.zuz.example/v1"
+    error_message = "T-1497: the admin console calls the IL API at the internal host, not the public one"
   }
 
   # T-1133: the SSO rate rules are on the public ALB, which the browser reaches, and off on the internal ALB, whose every request comes from a
@@ -342,7 +354,7 @@ run "staging_defaults_to_il_only" {
 
   # The admin app has no US market without ADMIN_API_URL_US (T-1180): the key is absent, not pointed at the IL API.
   assert {
-    condition     = module.admin.environment["ADMIN_API_URL_IL"] == "https://api-il.staging.zuz.example/v1" && !contains(keys(module.admin.environment), "ADMIN_API_URL_US")
+    condition     = module.admin.environment["ADMIN_API_URL_IL"] == "https://api-il-internal.staging.zuz.example/v1" && !contains(keys(module.admin.environment), "ADMIN_API_URL_US")
     error_message = "T-1180: with US off, ADMIN_API_URL_US is not set (no fallback to the IL API)"
   }
 
@@ -438,7 +450,7 @@ run "prod_defaults_to_il_only" {
 
   # The admin app has no US market without ADMIN_API_URL_US (T-1180): the key is absent, not pointed at the IL API.
   assert {
-    condition     = module.admin.environment["ADMIN_API_URL_IL"] == "https://api-il.zuz.example/v1" && !contains(keys(module.admin.environment), "ADMIN_API_URL_US")
+    condition     = module.admin.environment["ADMIN_API_URL_IL"] == "https://api-il-internal.zuz.example/v1" && !contains(keys(module.admin.environment), "ADMIN_API_URL_US")
     error_message = "T-1180: with US off, ADMIN_API_URL_US is not set (no fallback to the IL API)"
   }
 }
@@ -834,6 +846,36 @@ run "staging_refuses_a_repeated_android_hash" {
   expect_failures = [var.auth_android_apk_key_hashes]
 }
 
+# T-1497 (ADR-020 section 2): staging runs the staff passkey binding on the admin host. Every api and worker container of every market gets the
+# three keys (jit none, and not the shared common_env), with the rpId and the single origin on admin.<domain>.
+run "staging_staff_passkey_binding_is_webauthn_on_the_admin_host" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.worker] : alltrue([for k, m in svc : m.environment["STAFF_AUTH_PASSKEY"] == "webauthn" && m.environment["STAFF_AUTH_RP_ID"] == "admin.staging.zuz.example" && m.environment["STAFF_AUTH_ORIGIN"] == "https://admin.staging.zuz.example"])])
+    error_message = "T-1497: every staging api and worker container runs the webauthn staff binding on admin.<domain>, one origin"
+  }
+
+  assert {
+    condition     = length(module.api) > 0 && length(module.worker) > 0
+    error_message = "T-1497: the assertion above must reach at least one api and one worker service"
+  }
+
+  assert {
+    condition     = alltrue([for k, m in module.jit : !contains(keys(m.environment), "STAFF_AUTH_PASSKEY") && !contains(keys(m.environment), "STAFF_AUTH_RP_ID") && !contains(keys(m.environment), "STAFF_AUTH_ORIGIN")])
+    error_message = "T-1497: the authorisation service has no auth routes and is given none of the staff keys"
+  }
+
+  assert {
+    condition     = !contains(keys(module.admin.environment), "STAFF_AUTH_PASSKEY") && !contains(keys(module.console.environment), "STAFF_AUTH_PASSKEY")
+    error_message = "T-1497: only the api and worker run the binding; the admin and console services carry no staff key"
+  }
+}
+
 run "prod_passes_no_passkey_keys" {
   command = plan
 
@@ -844,6 +886,36 @@ run "prod_passes_no_passkey_keys" {
   assert {
     condition     = alltrue([for svc in [module.api, module.jit, module.worker] : alltrue([for k, m in svc : !contains(keys(m.environment), "PROVIDER_AUTH_PASSKEY") && !contains(keys(m.environment), "AUTH_RP_ID") && !contains(keys(m.environment), "AUTH_ORIGINS")])])
     error_message = "T-1214: prod sets no passkey key, so it keeps the simulated auth port and refuses to boot on it"
+  }
+}
+
+# T-1497 (ADR-020 section 2): prod runs the staff passkey binding on the admin host. Every api and worker container of every market gets the
+# three keys (jit none, and not the shared common_env), with the rpId and the single origin on admin.<domain>.
+run "prod_staff_passkey_binding_is_webauthn_on_the_admin_host" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.worker] : alltrue([for k, m in svc : m.environment["STAFF_AUTH_PASSKEY"] == "webauthn" && m.environment["STAFF_AUTH_RP_ID"] == "admin.zuz.example" && m.environment["STAFF_AUTH_ORIGIN"] == "https://admin.zuz.example"])])
+    error_message = "T-1497: every prod api and worker container runs the webauthn staff binding on admin.<domain>, one origin"
+  }
+
+  assert {
+    condition     = length(module.api) > 0 && length(module.worker) > 0
+    error_message = "T-1497: the assertion above must reach at least one api and one worker service"
+  }
+
+  assert {
+    condition     = alltrue([for k, m in module.jit : !contains(keys(m.environment), "STAFF_AUTH_PASSKEY") && !contains(keys(m.environment), "STAFF_AUTH_RP_ID") && !contains(keys(m.environment), "STAFF_AUTH_ORIGIN")])
+    error_message = "T-1497: the authorisation service has no auth routes and is given none of the staff keys"
+  }
+
+  assert {
+    condition     = !contains(keys(module.admin.environment), "STAFF_AUTH_PASSKEY") && !contains(keys(module.console.environment), "STAFF_AUTH_PASSKEY")
+    error_message = "T-1497: only the api and worker run the binding; the admin and console services carry no staff key"
   }
 }
 
@@ -1540,4 +1612,142 @@ run "prod_no_stripe_anywhere" {
     condition     = contains(keys(module.secrets.arns), "crowded-api-token") && contains(keys(module.secrets.arns), "twilio-account-sid") && contains(keys(local.provider_secrets), "CROWDED_API_TOKEN")
     error_message = "T-1522: positive control: the Crowded and Twilio containers stay and Crowded's token is mapped"
   }
+}
+
+# T-1500 (owner answer 8, no VPN): staging's admin console is on the public ALB behind its WAF. A root test cannot read a child module's listener
+# rule or the Route 53 alias target (unknown at plan time), so the wiring is also read as text, as apps/admin/src/infra-contract.test.ts does for the
+# service; here the WAF and the load balancers' own outputs are asserted.
+run "staging_admin_console_is_on_the_public_alb_behind_the_waf" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  # Both admin rules' sources are the public ALB's: the per-address /auth/ limit is there (no country rule by default) and the internal ALB has neither.
+  assert {
+    condition     = contains(module.alb.waf_rule_names, "admin-auth-rate-limit") && !contains(module.alb.waf_rule_names, "admin-country-allow-list") && length([for n in module.internal_alb.waf_rule_names : n if startswith(n, "admin-")]) == 0
+    error_message = "T-1500: the public ALB carries the admin /auth/ rate rule and, with no countries set, no country rule; the internal ALB has no admin rule"
+  }
+
+  # The console reads the browser's address from the last X-Forwarded-For entry (T-1499): only `append` makes that entry the ALB's own.
+  assert {
+    condition     = module.alb.xff_header_processing_mode == "append" && module.internal_alb.xff_header_processing_mode == "append"
+    error_message = "T-1500: the ALBs append to X-Forwarded-For"
+  }
+
+  # Body size on both WAFs: the public ALB exempts the roster import (API host) and the admin host's legal proposal; the internal ALB exempts the
+  # roster import and the API's legal proposal, both on its one host.
+  assert {
+    condition = (
+      toset([for n in module.alb.waf_rule_names : n if startswith(n, "body-size-outside-exempt-")]) == toset(["body-size-outside-exempt-host", "body-size-outside-exempt-method-0", "body-size-outside-exempt-method-1", "body-size-outside-exempt-path-0", "body-size-outside-exempt-path-1"])
+      && toset([for n in module.internal_alb.waf_rule_names : n if startswith(n, "body-size-outside-exempt-")]) == toset(["body-size-outside-exempt-host", "body-size-outside-exempt-method-0", "body-size-outside-exempt-path-0"])
+    )
+    error_message = "T-1500: the public ALB exempts two hosts (the API's and the admin console's), the internal ALB one host with two paths"
+  }
+
+  assert {
+    condition     = aws_route53_record.admin.name == "admin.staging.zuz.example" && !strcontains(file("envs/staging/main.tf"), "module \"admin_alb\"") && !strcontains(file("envs/staging/main.tf"), "aws_iam_saml_provider") && !strcontains(file("envs/staging/main.tf"), "client_vpn") && strcontains(file("envs/staging/main.tf"), "name                   = module.alb.dns_name")
+    error_message = "T-1500: the admin record aliases the public ALB; there is no admin ALB, SAML provider or Client VPN in the root"
+  }
+}
+
+run "staging_admin_country_allow_list_is_on_when_countries_are_set" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    admin_allowed_countries = ["IL", "US"]
+  }
+
+  assert {
+    condition     = contains(module.alb.waf_rule_names, "admin-country-allow-list") && contains(module.alb.waf_rule_names, "admin-auth-rate-limit") && length([for n in module.internal_alb.waf_rule_names : n if startswith(n, "admin-")]) == 0
+    error_message = "T-1500: admin_allowed_countries turns the geo rule on, on the public ALB only"
+  }
+}
+
+run "staging_refuses_a_lower_case_country_code" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    admin_allowed_countries = ["il"]
+  }
+
+  expect_failures = [var.admin_allowed_countries]
+}
+
+# T-1500 (owner answer 8, no VPN): prod's admin console is on the public ALB behind its WAF. A root test cannot read a child module's listener
+# rule or the Route 53 alias target (unknown at plan time), so the wiring is also read as text, as apps/admin/src/infra-contract.test.ts does for the
+# service; here the WAF and the load balancers' own outputs are asserted.
+run "prod_admin_console_is_on_the_public_alb_behind_the_waf" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  # Both admin rules' sources are the public ALB's: the per-address /auth/ limit is there (no country rule by default) and the internal ALB has neither.
+  assert {
+    condition     = contains(module.alb.waf_rule_names, "admin-auth-rate-limit") && !contains(module.alb.waf_rule_names, "admin-country-allow-list") && length([for n in module.internal_alb.waf_rule_names : n if startswith(n, "admin-")]) == 0
+    error_message = "T-1500: the public ALB carries the admin /auth/ rate rule and, with no countries set, no country rule; the internal ALB has no admin rule"
+  }
+
+  # The console reads the browser's address from the last X-Forwarded-For entry (T-1499): only `append` makes that entry the ALB's own.
+  assert {
+    condition     = module.alb.xff_header_processing_mode == "append" && module.internal_alb.xff_header_processing_mode == "append"
+    error_message = "T-1500: the ALBs append to X-Forwarded-For"
+  }
+
+  # Body size on both WAFs: the public ALB exempts the roster import (API host) and the admin host's legal proposal; the internal ALB exempts the
+  # roster import and the API's legal proposal, both on its one host.
+  assert {
+    condition = (
+      toset([for n in module.alb.waf_rule_names : n if startswith(n, "body-size-outside-exempt-")]) == toset(["body-size-outside-exempt-host", "body-size-outside-exempt-method-0", "body-size-outside-exempt-method-1", "body-size-outside-exempt-path-0", "body-size-outside-exempt-path-1"])
+      && toset([for n in module.internal_alb.waf_rule_names : n if startswith(n, "body-size-outside-exempt-")]) == toset(["body-size-outside-exempt-host", "body-size-outside-exempt-method-0", "body-size-outside-exempt-path-0"])
+    )
+    error_message = "T-1500: the public ALB exempts two hosts (the API's and the admin console's), the internal ALB one host with two paths"
+  }
+
+  assert {
+    condition     = aws_route53_record.admin.name == "admin.zuz.example" && !strcontains(file("envs/prod/main.tf"), "module \"admin_alb\"") && !strcontains(file("envs/prod/main.tf"), "aws_iam_saml_provider") && !strcontains(file("envs/prod/main.tf"), "client_vpn") && strcontains(file("envs/prod/main.tf"), "name                   = module.alb.dns_name")
+    error_message = "T-1500: the admin record aliases the public ALB; there is no admin ALB, SAML provider or Client VPN in the root"
+  }
+}
+
+run "prod_admin_country_allow_list_is_on_when_countries_are_set" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    admin_allowed_countries = ["IL", "US"]
+  }
+
+  assert {
+    condition     = contains(module.alb.waf_rule_names, "admin-country-allow-list") && contains(module.alb.waf_rule_names, "admin-auth-rate-limit") && length([for n in module.internal_alb.waf_rule_names : n if startswith(n, "admin-")]) == 0
+    error_message = "T-1500: admin_allowed_countries turns the geo rule on, on the public ALB only"
+  }
+}
+
+run "prod_refuses_a_lower_case_country_code" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    admin_allowed_countries = ["il"]
+  }
+
+  expect_failures = [var.admin_allowed_countries]
 }

@@ -100,10 +100,15 @@ variable "webhook_provider_cidrs" {
   default     = []
 }
 
-variable "identity_center_saml_metadata" {
-  description = "SAML metadata XML of the Identity Center application for Client VPN; null leaves the VPN off."
-  type        = string
-  default     = null
+variable "admin_allowed_countries" {
+  description = "T-1500: ISO 3166 alpha-2 codes (upper case) the admin console's host admits; every other country is blocked at the WAF, by the address that connected. Empty (the default) adds no country rule."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for c in var.admin_allowed_countries : can(regex("^[A-Z]{2}$", c))])
+    error_message = "admin_allowed_countries are upper-case ISO 3166 alpha-2 codes, such as IL and US."
+  }
 }
 
 variable "db_instance_class" {

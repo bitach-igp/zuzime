@@ -131,7 +131,7 @@ run "staging_edge_certificate_is_made_in_us_east_1" {
   }
   assert {
     condition     = split(":", aws_acm_certificate.this.arn)[3] == "eu-west-1" && split(":", aws_acm_certificate_validation.this.certificate_arn)[3] == "eu-west-1"
-    error_message = "the regional certificate (ALBs, Client VPN) stays on the workload provider"
+    error_message = "the regional certificate (ALBs) stays on the workload provider"
   }
   assert {
     condition     = aws_acm_certificate.edge.domain_name == aws_acm_certificate.this.domain_name && toset(aws_acm_certificate.edge.subject_alternative_names) == toset(aws_acm_certificate.this.subject_alternative_names) && aws_acm_certificate.edge.validation_method == "DNS"
@@ -147,20 +147,14 @@ run "staging_edge_certificate_is_made_in_us_east_1" {
 run "staging_cloudfront_takes_the_edge_certificate" {
   command = plan
   module { source = "./envs/staging" }
-  # Turns the Client VPN on, so its server certificate can be checked (IAM wants at least 1000 characters of metadata).
-  variables { identity_center_saml_metadata = "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"https://identitycenter.example\"/>${join("", [for i in range(1000) : " "])}" }
 
   assert {
-    condition     = length(flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_certificate_arns])) == 4 && alltrue([for a in flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_certificate_arns]) : a == aws_acm_certificate_validation.this.certificate_arn])
-    error_message = "every ALB listener (public with its webhook listener, admin, internal) serves the regional certificate"
+    condition     = length(flatten([for m in [module.alb, module.internal_alb] : m.listener_certificate_arns])) == 3 && alltrue([for a in flatten([for m in [module.alb, module.internal_alb] : m.listener_certificate_arns]) : a == aws_acm_certificate_validation.this.certificate_arn])
+    error_message = "every ALB listener (public with its webhook listener, internal; T-1500: no admin ALB) serves the regional certificate"
   }
   assert {
-    condition     = length(flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_ssl_policies])) == 4 && alltrue([for p in flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_ssl_policies]) : p == "ELBSecurityPolicy-TLS13-1-2-Res-2021-06"])
-    error_message = "T-1541: every ALB listener (public with its webhook listener, admin, internal) is on the TLS 1.3 + 1.2 restricted policy (ECDHE with AES-GCM at 1.2) the api-tls-modern smoke check probes"
-  }
-  assert {
-    condition     = module.network.client_vpn_server_certificate_arn == aws_acm_certificate_validation.this.certificate_arn
-    error_message = "the Client VPN serves the regional certificate"
+    condition     = length(flatten([for m in [module.alb, module.internal_alb] : m.listener_ssl_policies])) == 3 && alltrue([for p in flatten([for m in [module.alb, module.internal_alb] : m.listener_ssl_policies]) : p == "ELBSecurityPolicy-TLS13-1-2-Res-2021-06"])
+    error_message = "T-1541: every ALB listener (public with its webhook listener, internal; T-1500: no admin ALB) is on the TLS 1.3 + 1.2 restricted policy (ECDHE with AES-GCM at 1.2) the api-tls-modern smoke check probes"
   }
 
   assert {
@@ -235,20 +229,14 @@ run "prod_edge_certificate_is_made_in_us_east_1" {
 run "prod_cloudfront_takes_the_edge_certificate" {
   command = plan
   module { source = "./envs/prod" }
-  # Turns the Client VPN on, so its server certificate can be checked (IAM wants at least 1000 characters of metadata).
-  variables { identity_center_saml_metadata = "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"https://identitycenter.example\"/>${join("", [for i in range(1000) : " "])}" }
 
   assert {
-    condition     = length(flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_certificate_arns])) == 4 && alltrue([for a in flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_certificate_arns]) : a == aws_acm_certificate_validation.this.certificate_arn])
-    error_message = "prod: every ALB listener (public with its webhook listener, admin, internal) serves the regional certificate"
+    condition     = length(flatten([for m in [module.alb, module.internal_alb] : m.listener_certificate_arns])) == 3 && alltrue([for a in flatten([for m in [module.alb, module.internal_alb] : m.listener_certificate_arns]) : a == aws_acm_certificate_validation.this.certificate_arn])
+    error_message = "prod: every ALB listener (public with its webhook listener, internal; T-1500: no admin ALB) serves the regional certificate"
   }
   assert {
-    condition     = length(flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_ssl_policies])) == 4 && alltrue([for p in flatten([for m in [module.alb, module.admin_alb, module.internal_alb] : m.listener_ssl_policies]) : p == "ELBSecurityPolicy-TLS13-1-2-Res-2021-06"])
-    error_message = "prod: T-1541: every ALB listener (public with its webhook listener, admin, internal) is on the TLS 1.3 + 1.2 restricted policy (ECDHE with AES-GCM at 1.2) the api-tls-modern smoke check probes"
-  }
-  assert {
-    condition     = module.network.client_vpn_server_certificate_arn == aws_acm_certificate_validation.this.certificate_arn
-    error_message = "prod: the Client VPN serves the regional certificate"
+    condition     = length(flatten([for m in [module.alb, module.internal_alb] : m.listener_ssl_policies])) == 3 && alltrue([for p in flatten([for m in [module.alb, module.internal_alb] : m.listener_ssl_policies]) : p == "ELBSecurityPolicy-TLS13-1-2-Res-2021-06"])
+    error_message = "prod: T-1541: every ALB listener (public with its webhook listener, internal; T-1500: no admin ALB) is on the TLS 1.3 + 1.2 restricted policy (ECDHE with AES-GCM at 1.2) the api-tls-modern smoke check probes"
   }
 
   assert {

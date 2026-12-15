@@ -1,6 +1,6 @@
-# T-1561, T-1499: staging's admin console runs with or without a Client VPN. The console has no IP gate and no ADMIN_VPN_CIDRS (owner
-# answer 8, no VPN), so the service always wants one task and scales 1 to 2, and the key is not passed. T-1561 had held the service
-# at 0 while the VPN's source list was empty, because that empty list made the console refuse to boot. Providers are mocked, so nothing
+# T-1561, T-1499, T-1500: staging's admin console always runs. The console has no IP gate and no ADMIN_VPN_CIDRS (owner answer 8, no VPN;
+# T-1500 removed the Client VPN itself), so the service always wants one task and scales 1 to 2, and the key is not passed. T-1561 had held
+# the service at 0 while the VPN's source list was empty, because that empty list made the console refuse to boot. (The file keeps its name.) Providers are mocked, so nothing
 # reaches AWS. The same mocks and inputs as markets.tftest.hcl.
 #
 # The module's `ignore_changes = [desired_count]` (autoscaling owns the count after the first apply) means the bounds of the scalable
@@ -153,7 +153,7 @@ run "staging_certificate" {
   }
 }
 
-run "staging_without_a_vpn_runs_the_admin_task" {
+run "staging_runs_the_admin_task" {
   command = plan
 
   module {
@@ -161,13 +161,8 @@ run "staging_without_a_vpn_runs_the_admin_task" {
   }
 
   assert {
-    condition     = length(module.network.client_vpn_source_cidrs) == 0
-    error_message = "T-1499: this run is the case without a Client VPN (no identity_center_saml_metadata)"
-  }
-
-  assert {
     condition     = module.admin.scaling.desired_count == 1 && module.admin.scaling.min_capacity == 1 && module.admin.scaling.max_capacity == 2
-    error_message = "T-1499: with no VPN the admin service still runs: one task, scaling 1 to 2, so the console boots and the stability wait passes"
+    error_message = "T-1499: the admin service runs: one task, scaling 1 to 2, so the console boots and the stability wait passes"
   }
 
   assert {
@@ -178,33 +173,5 @@ run "staging_without_a_vpn_runs_the_admin_task" {
   assert {
     condition     = module.console.scaling.min_capacity >= 1 && module.api["il"].scaling.min_capacity >= 1 && module.worker["il"].scaling.min_capacity >= 1
     error_message = "T-1499: the other services are untouched"
-  }
-}
-
-run "staging_with_a_vpn_runs_the_admin_task" {
-  command = plan
-
-  module {
-    source = "./envs/staging"
-  }
-
-  # IAM wants at least 1000 characters of metadata.
-  variables {
-    identity_center_saml_metadata = "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"https://identitycenter.example\"/>${join("", [for i in range(1000) : " "])}"
-  }
-
-  assert {
-    condition     = length(module.network.client_vpn_source_cidrs) > 0
-    error_message = "T-1499: this run is the case with a Client VPN"
-  }
-
-  assert {
-    condition     = module.admin.scaling.desired_count == 1 && module.admin.scaling.min_capacity == 1 && module.admin.scaling.max_capacity == 2
-    error_message = "T-1499: with a VPN the admin service runs exactly as without one: one task, scaling 1 to 2"
-  }
-
-  assert {
-    condition     = !contains(keys(module.admin.environment), "ADMIN_VPN_CIDRS")
-    error_message = "T-1499: a VPN no longer puts its subnets in the console's environment"
   }
 }
