@@ -211,16 +211,25 @@ run "standing_plan_has_the_passkey_keys_the_host_and_the_priority" {
     error_message = "T-1481: names are zuz-preview-app-* on database preview_app"
   }
 
-  # T-1556: the standing database is migrated by the migrate task on every deploy (the image tag is a trigger), in the migrate task's own group.
+  # T-1556: the standing database is migrated by the migrate task, in the migrate task's own group. T-1566: not once per image tag; what re-runs it is the
+  # database, the task's wiring and the content of db/ and the migrate Dockerfile (db_content, a sha256 hex computed from the checkout).
   assert {
     condition = (
       null_resource.migrate.triggers["db_name"] == "preview_app" &&
       null_resource.migrate.triggers["task_definition"] == "zuz-staging-migrate" &&
       null_resource.migrate.triggers["security_group"] == "sg-0000000000000000f" &&
-      null_resource.migrate.triggers["image_tag"] == "standing-abc1234" &&
       null_resource.migrate.triggers["role_arn"] == "arn:aws:iam::444444444444:role/zuz-deploy"
     )
-    error_message = "T-1556: the standing plan migrates preview_app with the migrate family in the migrate group, as zuz-deploy, once per image tag"
+    error_message = "T-1556: the standing plan migrates preview_app with the migrate family in the migrate group, as zuz-deploy"
+  }
+
+  assert {
+    condition = (
+      !contains(keys(null_resource.migrate.triggers), "image_tag") &&
+      can(regex("^[0-9a-f]{64}$", null_resource.migrate.triggers["db_content"])) &&
+      contains(keys(null_resource.migrate.triggers), "database_id")
+    )
+    error_message = "T-1566: the migration is not keyed on the api/worker image tag; it carries the content hash of what the migrate image ships and the id of the database resource"
   }
 
   assert {
@@ -548,9 +557,10 @@ run "per_pr_plan_is_unchanged_and_has_no_passkey_keys" {
       null_resource.migrate.triggers["db_name"] == "preview_123" &&
       null_resource.migrate.triggers["task_definition"] == "zuz-staging-migrate" &&
       null_resource.migrate.triggers["security_group"] == "sg-0000000000000000f" &&
-      null_resource.migrate.triggers["image_tag"] == "standing-abc1234"
+      !contains(keys(null_resource.migrate.triggers), "image_tag") &&
+      can(regex("^[0-9a-f]{64}$", null_resource.migrate.triggers["db_content"]))
     )
-    error_message = "T-1556: a per-PR plan migrates preview_<n> with the migrate family in the migrate group"
+    error_message = "T-1556, T-1566: a per-PR plan migrates preview_<n> with the migrate family in the migrate group, keyed on the db content and not on the image tag"
   }
 }
 
