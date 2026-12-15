@@ -9,7 +9,6 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { staffPartyId } from './staff-token.ts';
 import { staffFor, staffOf } from '../test-staff.ts';
 import type { Complaint } from './complaints.ts';
 
@@ -23,7 +22,7 @@ const staffToken = async (sub: string, roles: string[] = ['ops']) =>
   staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (method: string, url: string, body?: unknown, token?: string, now = NOW) =>
   dispatch(app, { method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now });
-const log = async (sub: string, body: Record<string, unknown>) => call('POST', '/v1/admin/complaints', { partyId: noa, channel: 'phone', category: 'card_decline', summary: 'Card declined at pharmacy twice', ...body }, await staffToken(sub));
+const log = async (sub: string, body: Record<string, unknown>, roles?: string[]) => call('POST', '/v1/admin/complaints', { partyId: noa, channel: 'phone', category: 'card_decline', summary: 'Card declined at pharmacy twice', ...body }, await staffToken(sub, roles));
 
 beforeAll(async () => {
   db = await createTestDatabase();
@@ -44,9 +43,19 @@ describe('logging a complaint', () => {
     expect(c.acknowledgedAt).toBeUndefined();
     const audit = await call('GET', `/v1/admin/audit?subject=${noa}`, undefined, await staffToken('ops-1'));
     const entries = (audit.body as { items: { action: string; actorId: string; payload: Record<string, unknown> }[] }).items;
-    expect(entries[0]).toMatchObject({ action: 'complaint.opened', actorId: staffPartyId(staffOf(db, 'ops-1').staffId), payload: { complaintId: c.id, channel: 'phone' } });
+    expect(entries[0]).toMatchObject({ action: 'complaint.opened', actorId: staffOf(db, 'ops-1').staffId, payload: { complaintId: c.id, channel: 'phone' } });
     // The member's text never enters the audit chain.
     expect(JSON.stringify(entries)).not.toContain('HYPERLINK');
+  });
+
+  it('audits the actor with the staff member\'s own role, never admin (T-1494)', async () => {
+    const fin = await log('fin-role', { summary: 'finance logged' }, ['finance']);
+    expect(fin.status).toBe(201);
+    const ack = await call('POST', `/v1/admin/complaints/${(fin.body as Complaint).id}/acknowledge`, undefined, await staffToken('comp-role', ['support', 'compliance']));
+    expect(ack.status).toBe(200);
+    const audit = await call('GET', `/v1/admin/audit?subject=${noa}`, undefined, await staffToken('ops-1'));
+    const roles = (audit.body as { items: { action: string; actorId: string; actorRole: string }[] }).items.filter((e) => e.action === 'complaint.opened' || e.action === 'complaint.acknowledged').filter((e) => [staffOf(db, 'fin-role').staffId, staffOf(db, 'comp-role').staffId].includes(e.actorId));
+    expect(roles.map((e) => [e.action, e.actorRole]).sort()).toEqual([['complaint.acknowledged', 'compliance'], ['complaint.opened', 'finance']]);
   });
 
   it('validates the body and refuses a future openedAt', async () => {
@@ -81,7 +90,7 @@ describe('acknowledge and resolve (TST-CMP-002)', () => {
     expect((await call('POST', `/v1/admin/complaints/${c.id}/resolve`, undefined, await staffToken('ops-3'), resolveAt)).status).toBe(409);
     expect((await call('POST', `/v1/admin/complaints/${uuidv7(NOW)}/resolve`, undefined, await staffToken('ops-3'))).status).toBe(404);
     const audit = (await call('GET', `/v1/admin/audit?subject=${noa}`, undefined, await staffToken('ops-1'))).body as { items: { action: string; actorId: string }[] };
-    expect(audit.items.slice(0, 2)).toEqual([expect.objectContaining({ action: 'complaint.resolved', actorId: staffPartyId(staffOf(db, 'ops-3').staffId) }), expect.objectContaining({ action: 'complaint.acknowledged', actorId: staffPartyId(staffOf(db, 'ops-2').staffId) })]);
+    expect(audit.items.slice(0, 2)).toEqual([expect.objectContaining({ action: 'complaint.resolved', actorId: staffOf(db, 'ops-3').staffId }), expect.objectContaining({ action: 'complaint.acknowledged', actorId: staffOf(db, 'ops-2').staffId })]);
   });
 
   it('resolving an open complaint acknowledges it in the same stroke with the same stamps', async () => {

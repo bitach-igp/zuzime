@@ -23,8 +23,12 @@ const DAY = 86_400_000;
 const A = { sub: 'admin-a', roles: ['admin'] };
 const B = { sub: 'admin-b', roles: ['admin'] };
 
-const token = (sub: string, roles: string[], at: Date) =>
-  staffFor(db, sub, roles, { key: privateKey, now: at }).then((x) => x.token(at));
+/** The clock moves days between calls, so the same person signs in again at `at` (T-1494 checks the session on every request). */
+const token = async (sub: string, roles: string[], at: Date) => {
+  const s = await staffFor(db, sub, roles, { key: privateKey, now: at });
+  await s.signIn(at);
+  return s.token(at);
+};
 let memberToken = '';
 const call = async (who: { sub: string; roles: string[] } | 'member' | undefined, method: string, url: string, body?: unknown, at = t0) => {
   clockNow = at; // the staff token is checked against the app's clock

@@ -682,7 +682,7 @@ export function createApp(o: AppOptions): App {
   // T-0066: money routes refuse a member with an unaccepted required document, behind legal.consentRequired.
   withConsentGate(handlers, CONSENT_GATED_OPERATIONS, { flags: s.flags, pending: (partyId, at) => legalService.pending(partyId, at) });
   for (const r of ROUTES) if (!handlers[r.operationId]) handlers[r.operationId] = notYet(r.operationId);
-  const staff = staffBearerMiddleware(o.staffJwks && o.staffJwks.length ? new StaffTokenVerifier({ jwks: o.staffJwks, clock: s.clock }) : undefined);
+  const staff = staffBearerMiddleware(o.staffJwks && o.staffJwks.length ? new StaffTokenVerifier({ jwks: o.staffJwks, clock: s.clock, repo: s.staffTeam.repo }) : undefined);
   const member = bearerMiddleware(s.tokens);
   // Staff tokens are recognised by audience and verified against the console's key; everything else is a member token.
   const authenticate = async (req: HttpRequest) => {

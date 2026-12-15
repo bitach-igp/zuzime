@@ -7,7 +7,6 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { staffPartyId } from '../admin/staff-token.ts';
 import { staffFor, staffOf } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -106,7 +105,7 @@ describe('institution credit limits (T-0616, TST-INS-008)', () => {
     expect(await app.services.institutionCredit.limit(inst, 'ILS')).toEqual(money(500_000n, 'ILS'));
     expect((await app.services.institutionCredit.limit(inst, 'USD')).minor).toBe(0n);
     const trail = await app.services.audit.list(inst, 10);
-    expect(trail.find((e) => e.action === 'institution.credit.set')).toMatchObject({ actorId: staffPartyId(staffOf(db, 'admin-b').staffId), payload: { currency: 'ILS', fromMinor: '0', toMinor: '500000', proposedBy: staffPartyId(staffOf(db, 'admin-a').staffId), approvedBy: staffPartyId(staffOf(db, 'admin-b').staffId) } });
+    expect(trail.find((e) => e.action === 'institution.credit.set')).toMatchObject({ actorId: staffOf(db, 'admin-b').staffId, payload: { currency: 'ILS', fromMinor: '0', toMinor: '500000', proposedBy: staffOf(db, 'admin-a').staffId, approvedBy: staffOf(db, 'admin-b').staffId } });
     expect(trail.map((e) => e.action)).toContain('institution.credit.propose');
     // A member token is refused.
     expect((await call('GET', `/v1/admin/institutions/${inst}/credit-limits`, financeToken)).status).toBe(403);

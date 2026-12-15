@@ -12,7 +12,7 @@ import { importJWK, SignJWT, type JWK } from 'jose';
 import { CONSOLE_AUDIENCE } from '@zuz/api/admin/console-assertion';
 import { StaffRepository } from '@zuz/api/admin/staff-repository';
 import { inviteHash, INVITE_TTL_MS, newInviteCode } from '@zuz/api/admin/staff-invites';
-import { STAFF_AUDIENCE, STAFF_ISSUER, staffPartyId } from '@zuz/api/admin/staff-token';
+import { STAFF_AUDIENCE, STAFF_ISSUER } from '@zuz/api/admin/staff-token';
 import { ApprovalService } from '@zuz/api/approvals/service';
 import { issueFoundingInvites } from '@zuz/api/bootstrap/bootstrap';
 import type { PiiCipher } from '@zuz/api/crypto/pii';
@@ -197,9 +197,9 @@ export async function seedStaffAccount(env: StaffEnv, persona: StaffPersona, rol
     let approvalId = earlier ? earlier.id : '';
     if (!found) {
       // Two admins decide a staff change: the proposer's request counts as the first approval, the second admin's decision approves it.
-      const proposer = { partyId: staffPartyId(approvers.proposer), role: 'admin' };
+      const proposer = { partyId: approvers.proposer, role: 'admin' };
       const request = await approvals.request({ kind: 'zuz_staff_change', subject: `zuz_staff:${staffId}:${uuidv7(now)}`, scope: 'platform', requestedBy: proposer, payload: { staffId, change: 'invite', roles: [...roles].sort(), proposedBy: approvers.proposer } }, now, { tx: tx.db });
-      const approved = await approvals.decide(request.id, { partyId: staffPartyId(approvers.approver), role: 'admin' }, 'approve', now, { expectedKind: 'zuz_staff_change', tx: tx.db });
+      const approved = await approvals.decide(request.id, { partyId: approvers.approver, role: 'admin' }, 'approve', now, { expectedKind: 'zuz_staff_change', tx: tx.db });
       if (approved.status !== 'approved') throw new Error(`The demo approval for ${persona.sub} is ${approved.status} after two admins`);
       approvalId = approved.id;
       for (const role of roles) await tx.grantRole({ staffId, role, now, approvalId });

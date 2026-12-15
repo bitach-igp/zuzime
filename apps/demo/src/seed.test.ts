@@ -12,7 +12,6 @@ import { exportJWK, generateKeyPair, type JWK } from 'jose';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import type { PasskeyAuthenticationOptions } from '@zuz/ports';
 import { createClient } from '@zuz/sdk';
-import { staffPartyId } from '@zuz/api/admin/staff-token';
 import { startDev, type RunningDev } from './dev.ts';
 import { deviceIdOf, INSTITUTION, passkeyOf, PERSONAS } from './personas.ts';
 import { formatTable, seed, type SeededPersona, type SeedTarget } from './seed.ts';
@@ -158,7 +157,7 @@ describe('demo yeshiva (T-0034)', () => {
   it('every seeded admin action is attributed to the staff id of the persona that did it, and two-person steps name two different staff ids (T-1489 c)', async () => {
     const { staff, institution } = await seed(target);
     const id = (sub: string): string => staff![sub]!;
-    const party = (sub: string): string => staffPartyId(id(sub));
+    const party = (sub: string): string => id(sub);
     const subs = Object.keys(staff!);
     expect(subs.sort()).toEqual(['staff-admin-1', 'staff-admin-2', 'staff-compliance-1', 'staff-compliance-2', 'staff-finance-1', 'staff-finance-2', 'staff-support-1']);
     // The institution: created by the first admin.

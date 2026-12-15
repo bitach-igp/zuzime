@@ -20,11 +20,18 @@ const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base
 export interface TestStaff {
   /** The `identity.staff_account` id: the token's `sub`. */
   staffId: string;
-  /** The live `identity.staff_session` id: the token's `sid`. */
+  /** The live `identity.staff_session` id: the token's `sid` (the newest one after `signIn`). */
   sessionId: string;
   /** The opaque session secret (the API keeps its hash), for `StaffAuthService.resolveSession`. */
   sessionSecret: string;
-  /** The roles the account holds, exactly as named (the verifier still adds `admin` until T-1494). */
+  /**
+   * Signs the account in again at `at`: a new session (8 hours, 30 idle minutes from `at`) that later tokens carry. For a test that moves
+   * its clock past the old session's idle or absolute limit and means the same person to act again (T-1494 checks the session on every request).
+   */
+  signIn(at: Date): Promise<void>;
+  /** The simulator passkey enrolled for the account, for tests that sign a step-up ceremony. */
+  device: SimPasskeyDevice;
+  /** The roles the account holds, exactly as named (the verifier reads the live grants and implies none, T-1494). */
   roles: readonly string[];
   /** A staff token signed with the test console key, issued at `now` (default: when the account was made). */
   token(now?: Date): Promise<string>;
@@ -65,18 +72,26 @@ export async function staffFor(db: Database, label: string, roles: readonly stri
   for (const role of roles) await repo.grantRole({ staffId, role, now, approvalId: uuidv7(now) });
   const clock = fixedClock(now.toISOString());
   const port = new AuthSimulator(clock);
-  const registered = await new SimPasskeyDevice().register(await port.registrationOptions({ id: staffId, name: label }) as PasskeyRegistrationOptions);
+  const device = new SimPasskeyDevice();
+  const registered = await device.register(await port.registrationOptions({ id: staffId, name: label }) as PasskeyRegistrationOptions);
   await repo.addPasskey({ credentialId: registered.credentialId, staffId, publicKey: registered.publicKey, counter: 0, now });
   const limiter = new CeremonyRateLimiter({ repo: new PostgresIdentityRepository(db, pii), index: (v, c) => pii.index(v, c), limitPerMinute: 1000, bucketContext: 'identity.auth_rate_bucket.staff' });
-  const { session, sessionSecret } = await new StaffAuthService({ repo, port, audit: new AuditService(db), clock, limiter }).createSession(staffId, now);
+  const service = new StaffAuthService({ repo, port, audit: new AuditService(db), clock, limiter });
+  const { session, sessionSecret } = await service.createSession(staffId, now);
   const sessionId = session.sessionId;
   const staff: TestStaff = {
     staffId,
     sessionId,
     sessionSecret,
+    device,
     roles: [...roles],
+    async signIn(at) {
+      const again = await service.createSession(staffId, at);
+      staff.sessionId = again.session.sessionId;
+      staff.sessionSecret = again.sessionSecret;
+    },
     token: (at = now) =>
-      new SignJWT({ roles: [...roles], sid: sessionId })
+      new SignJWT({ roles: [...roles], sid: staff.sessionId })
         .setProtectedHeader({ alg: 'ES256', kid: opts.kid ?? 'admin-1' })
         .setIssuer(STAFF_ISSUER)
         .setAudience(STAFF_AUDIENCE)
