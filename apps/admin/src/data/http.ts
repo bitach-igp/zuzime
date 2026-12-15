@@ -468,7 +468,8 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
 
     async staffAudit(staffId) {
       const r = await run(() => client.get('/admin/audit', { query: { subject: staffId, limit: 200 } }));
-      return r.items.map((e) => ({ seq: e.seq, at: e.at, actorId: e.actorId, actorRole: e.actorRole, action: e.action, reason: e.reason, payload: e.payload }));
+      // Only this person's rows: a row the API returns for another subject is dropped, never shown under this name.
+      return r.items.filter((e) => e.subject === staffId).map((e) => ({ seq: e.seq, at: e.at, actorId: e.actorId, actorRole: e.actorRole, action: e.action, reason: e.reason, payload: e.payload }));
     },
     async verifyAudit() {
       const r = await run(() => client.post('/admin/audit/verify'));

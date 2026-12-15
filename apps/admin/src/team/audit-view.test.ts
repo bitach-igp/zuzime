@@ -61,6 +61,18 @@ describe('what the screen loads (TST-ADM-001 d)', () => {
     expect(gone).toMatchObject({ kind: 'ok', view: { name: 'A former team member', status: undefined } });
   });
 
+  it('a compliance viewer, refused the team list but allowed the audit, still sees the rows by id, with no status', async () => {
+    const compliance = { subject: 'cmp-1', roles: ['compliance'] };
+    const m = memoryAdminData();
+    await expect(m.listTeam(compliance)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const r = await loadStaffAudit({ listTeam: m.listTeam, staffAudit: async () => [row({ actorId: B })], verifyAudit: m.verifyAudit }, A, compliance);
+    expect(r).toMatchObject({ kind: 'ok', view: { name: A, status: undefined, rows: [{ actor: B }] } });
+    // With no rows and no team to say the person exists, it is a 404.
+    expect(await loadStaffAudit({ listTeam: m.listTeam, staffAudit: async () => [], verifyAudit: m.verifyAudit }, A, compliance)).toEqual({ kind: 'notfound' });
+    // Any other failure of the team list is not swallowed.
+    await expect(loadStaffAudit(data({ listTeam: async () => { throw new AdminDataError('UNAVAILABLE', 'down'); } }), A, admin)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  });
+
   it('rows read newest first with the actor as a name when known, else the id, and the time in Jerusalem', async () => {
     const r = await loadStaffAudit(data({ staffAudit: async () => [row({ seq: 3, actorId: A, at: '2026-12-14T22:30:00Z', action: 'zuz_staff.enrolled' }), row({ seq: 2, actorId: 'system-owner', actorRole: 'bootstrap' })] }), A, admin);
     if (r.kind !== 'ok') throw new Error('expected ok');

@@ -64,10 +64,15 @@ const FORMER = 'A former team member';
 export async function loadStaffAudit(data: Pick<AdminData, 'listTeam' | 'staffAudit' | 'verifyAudit'>, staffId: string, viewer: AdminActor): Promise<StaffAuditLoad> {
   if (!isStaffId(staffId)) return { kind: 'notfound' };
   try {
-    const [team, entries, verdict] = await Promise.all([data.listTeam(viewer), data.staffAudit(staffId, viewer), data.verifyAudit(viewer)]);
-    const who = team.members.find((m) => m.id === staffId);
+    // The team list is admin-only; compliance may read the audit, so a 403 from it alone is not the page's 403: names and status are left out (ids shown).
+    const teamOf = data.listTeam(viewer).catch((e: unknown) => {
+      if (e instanceof AdminDataError && e.code === 'FORBIDDEN') return undefined;
+      throw e;
+    });
+    const [team, entries, verdict] = await Promise.all([teamOf, data.staffAudit(staffId, viewer), data.verifyAudit(viewer)]);
+    const who = team?.members.find((m) => m.id === staffId);
     if (!who && entries.length === 0) return { kind: 'notfound' };
-    const nameOf = (id: string) => team.members.find((m) => m.id === id)?.displayName ?? id;
+    const nameOf = (id: string) => team?.members.find((m) => m.id === id)?.displayName ?? id;
     const rows = [...entries].sort((a: StaffAuditRow, b: StaffAuditRow) => b.seq - a.seq).map((e): AuditRowView => ({
       seq: e.seq,
       at: jerusalem(e.at),
@@ -77,7 +82,7 @@ export async function loadStaffAudit(data: Pick<AdminData, 'listTeam' | 'staffAu
       reason: e.reason,
       payload: Object.keys(e.payload).length ? JSON.stringify(e.payload) : '',
     }));
-    return { kind: 'ok', view: { name: who?.displayName ?? FORMER, status: who?.status, rows, verdict } };
+    return { kind: 'ok', view: { name: who?.displayName ?? (team ? FORMER : staffId), status: who?.status, rows, verdict } };
   } catch (e) {
     if (e instanceof AdminDataError && e.code === 'FORBIDDEN') return { kind: 'forbidden', copy: AUDIT_FORBIDDEN_COPY };
     throw e;

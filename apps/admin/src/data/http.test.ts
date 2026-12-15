@@ -176,6 +176,14 @@ describe('httpAdminData', () => {
     await expect(data.staffAudit(id, actor)).rejects.toMatchObject({ code: 'FORBIDDEN' });
   });
 
+  it('staffAudit drops a row the API returns for another subject (T-1626)', async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const e = (seq: number, subject: string) => ({ seq, id: `e${seq}`, at: '2026-11-01T09:00:00Z', actorId: 'a', actorRole: 'admin', action: 'zuz_staff.invited', subject, reason: 'r', payload: {}, hash: 'h', prevHash: 'p' });
+    const d = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => ({ subject: 'zvi', roles: ['admin'] }), fetch: async () => Response.json({ items: [e(2, 'someone-else'), e(1, 'staff-1')] }) });
+    expect((await d.staffAudit('staff-1', { subject: 'zvi', roles: ['admin'] })).map((r) => r.seq)).toEqual([1]);
+  });
+
   it('the staff audit calls send no X-Step-Up header (T-1626)', async () => {
     const seen: Headers[] = [];
     // A recording fetch: the shared setup does not keep headers.
