@@ -134,6 +134,22 @@ index (`check-plan.sh` lists the addresses; a test fails if one of them no longe
 plan with the live roles, it also stops a deploy when someone changed a guarded role outside Terraform (for example `zuz-deploy-record`'s
 trust): the operator apply reverts that, after the operator has looked at who made the change (CloudTrail). Prod has no such step: prod's deploy role is not guarded yet, and GitHub no longer reaches it.
 
+## Staging's admin console starts when the VPN exists (T-1561, owner note)
+
+Staging's admin console cannot boot without `ADMIN_VPN_CIDRS`: its IP gate is the Client VPN's own subnets, and with no VPN there is
+no such list. A service that wants a task it cannot start is never stable, so the stability wait (step 10 in the table above; `aws ecs wait services-stable`) would fail every
+release. `envs/staging` therefore ties the admin service to the console's own `ADMIN_VPN_CIDRS` setting (the value Terraform passes it): while that
+setting is empty the service wants **no task** (desired count 0, and its scalable target held at 0 to 0), which is stable and passes the digest check of that step
+(one `COMPLETED` deployment on the release's admin digest; it never looks at running tasks). `admin.staging.<domain>` is unreachable meanwhile
+(its load balancer is internal and has no target), and the smoke check `admin-closed-outside-vpn` accepts that. The ECS tasks alarm
+(`desired - running`) stays at 0, so nothing pages for it.
+
+**What you do, and when:** nothing now. When you set `identity_center_saml_metadata` in staging's `TERRAFORM_VARS` (this builds the Client VPN
+and its subnets), the next staging deploy plans the admin service back to one task (scaling 1 to 2) and the console starts by itself (the service runs whenever the setting is non-empty, and also if a later card, T-1499, removes the setting
+altogether); there is no second switch to flip. `ADMIN_VPN_CIDRS` is not a value you set: Terraform fills it from the VPN's subnets. Production is unchanged
+(`envs/prod` keeps its own admin settings). The first deploy with this change shows one extra planned change in the whole-root plan: the
+admin service's scalable target, 1 to 0 and 2 to 0, in place; the migrate-only plan and the guarded-set check do not see it.
+
 ## A stuck deploy-in-progress mark
 
 A deploy that dies after the mark (step 6) leaves `/zuz/<env>/deploy-in-progress`, and the pipeline's soak gate refuses staging while it stands.
