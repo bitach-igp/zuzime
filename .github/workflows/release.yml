@@ -12,6 +12,10 @@
 # job proposes the same commit to the AWS prod pipeline (assume the handoff role, chain to the pipeline's starter role, start one
 # execution). Prod is deployed and approved in AWS; nothing here waits for the soak (the pipeline's deploy build does), holds a prod
 # credential or touches prod. One-time setup and the exception process: docs/setup/release.md.
+# T-1583: after staging deployed, the `remigrate-preview` job compares the tag staging ran before with the one just deployed (deploy.yml hands it out
+# as the output previous_tag) and, when `db/` or tools/migrate/Dockerfile changed, dispatches preview-app.yml on main with remigrate=true: the standing
+# preview is then migrated by the release that carries the migration, with no by-hand run. It holds actions: write (that one job), no AWS credential and
+# fails open: a release never fails because of it.
 # T-1424: a push run waits for the repository variable RELEASE_ON_MERGE=true (set it once the OIDC role works); until then `resolve`, and every
 # job that needs it, is skipped instead of failing at the role on every merge. A dispatch runs as before.
 name: release
@@ -551,3 +555,75 @@ jobs:
             echo
             echo "Execution \`${id}\` of \`${PIPELINE}\` is ${status}. Staging ran this tag: ${RUN_URL}. The pipeline verifies the commit, waits for the soak and for its approver, then deploys; approve it in AWS."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # T-1583: the standing preview (preview-app.yml) is migrated by the migrate task family staging runs. A push to main that adds a migration runs
+  # preview-app before its own release has deployed, so the preview is migrated by the PREVIOUS release (T-1566, "The one lag"). Once staging runs this
+  # release, compare it with the tag staging ran before (deploy.yml's output previous_tag, read from the deploy record BEFORE the deploy changed it,
+  # so this job needs no AWS credential): if db/ or the migrate Dockerfile differ, dispatch preview-app.yml on main with remigrate=true, the same run
+  # an operator would start by hand. The job's token is explicit, because the workflow default is read-only: `actions: write` (to dispatch a workflow
+  # of this repository; a dispatch started with the workflow's own token is the one event kind that does start another run) and `contents: read`
+  # (the checkout, for the diff). It has no id-token, no environment and no secret. It runs only on main and never in a fork. It FAILS OPEN: every
+  # path of the script ends 0 with a ::warning:: that names the by-hand run, and continue-on-error covers a step that dies before the script (the
+  # checkout), so a release is never red because of it. The two commits are validated as 40 lowercase hex and the pathspecs follow `--`.
+  remigrate-preview:
+    name: re-run the standing preview's migration
+    needs: [resolve, deploy-staging]
+    if: ${{ github.ref == 'refs/heads/main' && github.event.repository.fork == false }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Dispatch preview-app with remigrate when the release changed the migration set
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NEW_SHA: ${{ needs.resolve.outputs.sha }}
+          PREVIOUS_TAG: ${{ needs.deploy-staging.outputs.previous_tag }}
+        run: |
+          # No `set -e`: every path ends 0. A failure warns and names the by-hand run (preview-app, Run workflow, tick remigrate).
+          manual="Run preview-app by hand (Actions, preview-app, Run workflow, tick remigrate) if the standing preview's api exits with a missing relation."
+          warn() {
+            echo "::warning::$1 ${manual}"
+            echo "Preview re-migration: $1 ${manual}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          }
+          if ! [[ "$NEW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            warn "The released commit is not 40 lowercase hex characters, so nothing was compared."
+            exit 0
+          fi
+          if ! [[ "$PREVIOUS_TAG" =~ ^sha-[0-9a-f]{12}$ ]]; then
+            warn "The tag staging ran before this release is '${PREVIOUS_TAG:-empty}', not a release tag, so what changed cannot be told."
+            exit 0
+          fi
+          # The tag names a commit by its first 12 hex characters. rev-parse prefers a ref named like the prefix, so the answer must start with
+          # the hex: an object name only.
+          hex="${PREVIOUS_TAG#sha-}"
+          prev="$(git rev-parse --verify --quiet "${hex}^{commit}" 2>/dev/null)" || prev=""
+          if ! [[ "$prev" =~ ^[0-9a-f]{40}$ ]] || [[ "$prev" != "$hex"* ]]; then
+            warn "${PREVIOUS_TAG} does not name exactly one commit in this checkout, so what changed cannot be told."
+            exit 0
+          fi
+          if ! changed="$(git diff --name-only "$prev" "$NEW_SHA" -- ':(top)db' ':(top)tools/migrate/Dockerfile' 2>/dev/null)"; then
+            warn "The comparison of ${PREVIOUS_TAG} with the released commit failed, so what changed cannot be told."
+            exit 0
+          fi
+          if [ -z "$changed" ]; then
+            echo "This release changed neither db/ nor tools/migrate/Dockerfile since ${PREVIOUS_TAG}; the standing preview needs no re-migration."
+            exit 0
+          fi
+          echo "Changed since ${PREVIOUS_TAG} (first 20):"
+          printf '%s\n' "$changed" | head -n 20
+          if gh workflow run preview-app.yml --ref main -f remigrate=true; then
+            echo "Dispatched preview-app on main with remigrate=true: this release changed what the migrate image ships (db/ or tools/migrate/Dockerfile)." | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          else
+            warn "preview-app could not be dispatched with remigrate=true."
+          fi
+          exit 0

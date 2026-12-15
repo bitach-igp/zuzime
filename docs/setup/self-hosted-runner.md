@@ -72,6 +72,7 @@ Stays on `ubuntu-latest` (a fresh VM per run, never shared with pull-request cod
 | `release.yml:record` | mints an AWS OIDC token (the release role) and writes the release record of digests deploys trust (T-0087) |
 | `release.yml:summary` | part of the release chain; kept with it so `release.yml` is one trust domain |
 | `release.yml:handoff` | mints an AWS OIDC token (the prod handoff role, then the pipeline's starter role) to start the prod pipeline (T-0079) |
+| `release.yml:remigrate-preview` | holds the repository's only `actions: write` token, to dispatch `preview-app`, a workflow that assumes an AWS role (T-1583); part of the release chain |
 | `mobile-build.yml:build` | reads the `mobile-prod` environment's `EXPO_TOKEN` and submits store builds |
 
 Why: the machine is persistent and shared. A pull request, or a malicious package pulled in by `pnpm install`, can leave something

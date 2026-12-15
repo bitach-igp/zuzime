@@ -11,6 +11,9 @@
 # That skip trusts what it finds, so the repositories are the standing preview's own (T-1534): only this role can push there (ECR has no
 # image-tag condition, so the pull-request preview repositories, which every pull-request job can push to, could not be protected tag by tag). Their lifecycle
 # policy keeps the newest 5 standing- images, so the running image stays pullable through a quiet fortnight.
+# T-1583: a release that changed db/ or tools/migrate/Dockerfile dispatches this workflow on main with remigrate=true once it has deployed to staging
+# (release.yml, the remigrate-preview job), so the standing preview is migrated by the release that carries the migration. The by-hand remigrate run is
+# only for when that automatic run did not happen or failed.
 name: preview-app
 on:
   push:
@@ -18,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       remigrate:
-        description: "Run the database migration again on preview_app even though nothing it is keyed on changed (T-1566): use it once the release that carries a new migration has deployed to staging."
+        description: "Run the database migration again on preview_app even though nothing it is keyed on changed (T-1566). release.yml dispatches this with remigrate=true on its own once a release that changed db/ has deployed to staging (T-1583); tick it by hand only if that automatic run did not happen or failed."
         type: boolean
         default: false
 
@@ -150,7 +153,7 @@ jobs:
             fi
           fi
           if [ "$relevant" = 1 ]; then
-            msg="This push may change what the migrate image ships (db/ or tools/migrate/Dockerfile). preview_app is migrated by the release that is current now, which may not carry it yet: once its release has deployed to staging, run preview-app by hand with remigrate ticked (Run workflow). An api that exits with a missing relation until then is this."
+            msg="This push may change what the migrate image ships (db/ or tools/migrate/Dockerfile). preview_app is migrated by the release that is current now, which may not carry it yet: once its release has deployed to staging, release.yml dispatches preview-app with remigrate on its own (T-1583), so there is nothing to do; run preview-app by hand with remigrate ticked (Run workflow) only if that automatic run did not happen or failed. An api that exits with a missing relation until then is this."
             echo "::warning::${msg}"
             echo "Migration set may have changed: ${msg}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           fi
@@ -187,6 +190,6 @@ jobs:
             if body=$(curl -fsS --max-time 10 "$url") && printf '%s' "$body" | grep -q '"capabilities"'; then echo "healthy after ${i} tries"; exit 0; fi
             sleep 15
           done
-          echo "if a merged change added a migration, the preview is migrated by the release current at the push: once that release has deployed to staging, run preview-app by hand with remigrate ticked" >&2
+          echo "if a merged change added a migration, the preview is migrated by the release current at the push: once that release has deployed to staging, release.yml dispatches preview-app with remigrate on its own (T-1583); run preview-app by hand with remigrate ticked only if that automatic run did not happen or failed" >&2
           echo "the standing preview never became healthy at $url" >&2
           exit 1
