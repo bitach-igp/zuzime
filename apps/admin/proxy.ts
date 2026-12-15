@@ -40,7 +40,7 @@ export default async function proxy(request: NextRequest): Promise<NextResponse>
       { staff },
     );
   } catch (e) {
-    // The session lookup failed (a 5xx, a network error, a body that is not a session): a bare 500, never a redirect (not a silent sign-out) and
+    // The session lookup failed (CONSOLE_ASSERTION_INVALID: the console's own key or clock, T-1624; a 5xx, a network error, a body that is not a session): a bare 500, never a redirect (not a silent sign-out) and
     // never `next()` (not a pass). Nothing but the error's own message is logged: it never carries the cookie, the secret or the assertion.
     console.error('admin proxy: staff session lookup failed:', e instanceof Error ? `${e.name}: ${e.message}` : 'unknown error');
     const res = new NextResponse(null, { status: 500 });

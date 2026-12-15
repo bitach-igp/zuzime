@@ -41,7 +41,7 @@ describe('logging a complaint', () => {
     const c = r.body as Complaint;
     expect(c).toMatchObject({ partyId: noa, channel: 'phone', category: 'card_decline', summary: '=HYPERLINK("x") <b>declined</b> twice', status: 'open', openedAt: '2026-10-28T10:00:00.000Z', loggedBy: staffOf(db, 'ops-1').staffId, escalatedToBank: true });
     expect(c.acknowledgedAt).toBeUndefined();
-    const audit = await call('GET', `/v1/admin/audit?subject=${noa}`, undefined, await staffToken('ops-1'));
+    const audit = await call('GET', `/v1/admin/audit?subject=${noa}`, undefined, await staffToken('audit-reader', ['admin']));
     const entries = (audit.body as { items: { action: string; actorId: string; payload: Record<string, unknown> }[] }).items;
     expect(entries[0]).toMatchObject({ action: 'complaint.opened', actorId: staffOf(db, 'ops-1').staffId, payload: { complaintId: c.id, channel: 'phone' } });
     // The member's text never enters the audit chain.
@@ -53,7 +53,7 @@ describe('logging a complaint', () => {
     expect(fin.status).toBe(201);
     const ack = await call('POST', `/v1/admin/complaints/${(fin.body as Complaint).id}/acknowledge`, undefined, await staffToken('comp-role', ['support', 'compliance']));
     expect(ack.status).toBe(200);
-    const audit = await call('GET', `/v1/admin/audit?subject=${noa}`, undefined, await staffToken('ops-1'));
+    const audit = await call('GET', `/v1/admin/audit?subject=${noa}`, undefined, await staffToken('audit-reader', ['admin']));
     const roles = (audit.body as { items: { action: string; actorId: string; actorRole: string }[] }).items.filter((e) => e.action === 'complaint.opened' || e.action === 'complaint.acknowledged').filter((e) => [staffOf(db, 'fin-role').staffId, staffOf(db, 'comp-role').staffId].includes(e.actorId));
     expect(roles.map((e) => [e.action, e.actorRole]).sort()).toEqual([['complaint.acknowledged', 'compliance'], ['complaint.opened', 'finance']]);
   });
@@ -89,7 +89,7 @@ describe('acknowledge and resolve (TST-CMP-002)', () => {
     expect(res.body).toMatchObject({ status: 'resolved', resolvedAt: resolveAt.toISOString(), resolvedBy: staffOf(db, 'ops-3').staffId, acknowledgedBy: staffOf(db, 'ops-2').staffId, owner: staffOf(db, 'ops-2').staffId });
     expect((await call('POST', `/v1/admin/complaints/${c.id}/resolve`, undefined, await staffToken('ops-3'), resolveAt)).status).toBe(409);
     expect((await call('POST', `/v1/admin/complaints/${uuidv7(NOW)}/resolve`, undefined, await staffToken('ops-3'))).status).toBe(404);
-    const audit = (await call('GET', `/v1/admin/audit?subject=${noa}`, undefined, await staffToken('ops-1'))).body as { items: { action: string; actorId: string }[] };
+    const audit = (await call('GET', `/v1/admin/audit?subject=${noa}`, undefined, await staffToken('audit-reader', ['admin']))).body as { items: { action: string; actorId: string }[] };
     expect(audit.items.slice(0, 2)).toEqual([expect.objectContaining({ action: 'complaint.resolved', actorId: staffOf(db, 'ops-3').staffId }), expect.objectContaining({ action: 'complaint.acknowledged', actorId: staffOf(db, 'ops-2').staffId })]);
   });
 

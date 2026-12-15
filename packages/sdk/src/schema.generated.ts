@@ -117,7 +117,7 @@ export interface paths {
         };
         /**
          * Monitoring alerts, undecided first by severity then age
-         * @description REQ-CMP-001. Alerts are ops cases of the monitoring kinds; summary may quote member or merchant text. Staff token only.
+         * @description REQ-CMP-001. Alerts are ops cases of the monitoring kinds; summary may quote member or merchant text. Staff token only, with the finance, compliance or admin role (any other staff role is 403).
          */
         readonly get: operations["listAdminAlerts"];
         readonly put?: never;
@@ -139,7 +139,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Record a disposition on an alert
-         * @description REQ-CMP-001. in_review keeps the alert open and can be decided again; cleared and escalated are final. Every decision carries a note and is audited. Staff token only.
+         * @description REQ-CMP-001. in_review keeps the alert open and can be decided again; cleared and escalated are final. Every decision carries a note and is audited. Staff token only, with the finance, compliance or admin role (any other staff role is 403).
          */
         readonly post: operations["decideAdminAlert"];
         readonly delete?: never;
@@ -157,7 +157,7 @@ export interface paths {
         };
         /**
          * Audit entries for one subject, newest first
-         * @description REQ-ADM-001. Staff token only.
+         * @description REQ-ADM-001. Staff token only, with the admin or compliance role (any other staff role is 403).
          */
         readonly get: operations["listAdminAudit"];
         readonly put?: never;
@@ -179,7 +179,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Walk the audit hash chain and report the first break
-         * @description REQ-ADM-001. Staff token only.
+         * @description REQ-ADM-001. Staff token only, with the admin or compliance role (any other staff role is 403).
          */
         readonly post: operations["verifyAdminAudit"];
         readonly delete?: never;
@@ -199,7 +199,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Enrol a staff passkey with an invite code (two-step; omit `response` to get options)
-         * @description REQ-AUTH-009 (T-1485, ADR-020 section 3). Public: no member or staff token. The bearer is the console assertion, a 60 second ES256 JWT (`iss` zuz-admin, `aud` zuz-api:admin-auth, lifetime at most 60 seconds) signed with the console's staff key; any other bearer, or none, is 401 and saves nothing. Without `response` the answer is registration `options`; with the authenticator's `response` it is the session secret (shown once, never again) and the `StaffSession`. A dead, used or malformed code is one 401 body whatever was wrong with it. The founding window closing is 403. Staff ceremony calls share one per-address bucket of 10 a minute (own bucket, not the members'), and failed invite codes are limited to 5 a minute per address; past either 429 RATE_LIMITED with `retryAfterSeconds`. The address counted is the one the console forwarded, and only on a call that carried a valid assertion.
+         * @description REQ-AUTH-009 (T-1485, ADR-020 section 3). Public: no member or staff token. The bearer is the console assertion, a 60 second ES256 JWT (`iss` zuz-admin, `aud` zuz-api:admin-auth, lifetime at most 60 seconds) signed with the console's staff key; any other bearer, or none, is 401 `CONSOLE_ASSERTION_INVALID` (one body whatever was wrong with the assertion) and saves nothing. Without `response` the answer is registration `options`; with the authenticator's `response` it is the session secret (shown once, never again) and the `StaffSession`. A dead, used or malformed code is one 401 body whatever was wrong with it. The founding window closing is 403. Staff ceremony calls share one per-address bucket of 10 a minute (own bucket, not the members'), and failed invite codes are limited to 5 a minute per address; past either 429 RATE_LIMITED with `retryAfterSeconds`. The address counted is the one the console forwarded, and only on a call that carried a valid assertion.
          */
         readonly post: operations["enrolStaff"];
         readonly delete?: never;
@@ -261,14 +261,14 @@ export interface paths {
         };
         /**
          * The staff session behind a session secret
-         * @description REQ-AUTH-009 (T-1485). Public; the bearer is the console assertion and the session secret travels in `X-Staff-Session`. Moves the session's idle clock. An unknown, ended, expired, idle or revoked session is 401. The answer carries no e-mail address.
+         * @description REQ-AUTH-009 (T-1485). Public; the bearer is the console assertion and the session secret travels in `X-Staff-Session`. Moves the session's idle clock. The assertion is checked first: a bad one (missing, wrong key, expired, wrong audience) is 401 `CONSOLE_ASSERTION_INVALID`, one body whatever was wrong, and the secret is not looked up. An unknown, ended, expired, idle or revoked session is 401 `UNAUTHENTICATED`. The answer carries no e-mail address.
          */
         readonly get: operations["getStaffSession"];
         readonly put?: never;
         readonly post?: never;
         /**
          * Sign out and end the staff session behind a session secret
-         * @description REQ-AUTH-009 (T-1485). Public; the bearer is the console assertion and the session secret travels in `X-Staff-Session`. Idempotent: 204 whether the session was live or already over; a missing secret or assertion is 401.
+         * @description REQ-AUTH-009 (T-1485). Public; the bearer is the console assertion and the session secret travels in `X-Staff-Session`. Idempotent: 204 whether the session was live or already over; a bad console assertion is 401 `CONSOLE_ASSERTION_INVALID`, and a missing secret is 401 `UNAUTHENTICATED`.
          */
         readonly delete: operations["signOutStaff"];
         readonly options?: never;
@@ -425,13 +425,13 @@ export interface paths {
         };
         /**
          * Every complaint, open ones first by age
-         * @description REQ-CMP-002. The same rows feed the bank's export; the console computes both SLA clocks from openedAt. Summary is member text. Staff token only.
+         * @description REQ-CMP-002. The same rows feed the bank's export; the console computes both SLA clocks from openedAt. Summary is member text. Staff token only, with the support, ops, finance, compliance or admin role (any other staff role is 403).
          */
         readonly get: operations["listAdminComplaints"];
         readonly put?: never;
         /**
          * Log a complaint on a member's behalf
-         * @description REQ-CMP-002. Phone, email, bank and regulator complaints reach staff first; openedAt may be back-dated to when the complaint arrived (never the future) so the SLA clocks are honest. Staff token only.
+         * @description REQ-CMP-002. Phone, email, bank and regulator complaints reach staff first; openedAt may be back-dated to when the complaint arrived (never the future) so the SLA clocks are honest. Staff token only, with the support, ops, finance, compliance or admin role (any other staff role is 403).
          */
         readonly post: operations["openAdminComplaint"];
         readonly delete?: never;
@@ -451,7 +451,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Acknowledge an open complaint; stamps the staff subject and the API clock
-         * @description REQ-CMP-002. Only an open complaint can be acknowledged; the acknowledger becomes its owner. Staff token only.
+         * @description REQ-CMP-002. Only an open complaint can be acknowledged; the acknowledger becomes its owner. Staff token only, with the support, ops, finance, compliance or admin role (any other staff role is 403).
          */
         readonly post: operations["acknowledgeAdminComplaint"];
         readonly delete?: never;
@@ -471,7 +471,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Resolve an open or acknowledged complaint
-         * @description REQ-CMP-002. Resolving an open complaint acknowledges it in the same stroke. Staff token only.
+         * @description REQ-CMP-002. Resolving an open complaint acknowledges it in the same stroke. Staff token only, with the support, ops, finance, compliance or admin role (any other staff role is 403).
          */
         readonly post: operations["resolveAdminComplaint"];
         readonly delete?: never;
@@ -509,7 +509,7 @@ export interface paths {
         };
         /**
          * Customer search by exact phone, party id, invite email or roster name
-         * @description T-0907 (A01). Results carry the phone's last four digits only; the operator must know the full number to search by it. Staff token only.
+         * @description T-0907 (A01). Results carry the phone's last four digits only; the operator must know the full number to search by it. Staff token only, with the support, ops, finance, compliance or admin role (any other staff role is 403).
          */
         readonly get: operations["listAdminCustomers"];
         readonly put?: never;
@@ -529,7 +529,7 @@ export interface paths {
         };
         /**
          * Customer 360 read model
-         * @description T-0907 (A01). Identity (masked), memberships, purses, open cases, consents, assistant grants and the audit tail. Cards stay empty until the card programme (E04); no PAN is ever carried. Staff token only.
+         * @description T-0907 (A01). Identity (masked), memberships, purses, open cases, consents, assistant grants and the audit tail. Cards stay empty until the card programme (E04); no PAN is ever carried. Staff token only, with the support, ops, finance, compliance or admin role (any other staff role is 403).
          */
         readonly get: operations["getAdminCustomer"];
         readonly put?: never;
@@ -6546,7 +6546,7 @@ export interface components {
             /** @description INSUFFICIENT_FUNDS on an allowance run: what the institution holds */
             readonly balance?: components["schemas"]["Money"];
             /** @enum {string} */
-            readonly code: "UNAUTHENTICATED" | "STEP_UP_REQUIRED" | "RECOVERY_HOLD" | "FORBIDDEN" | "NOT_FOUND" | "VALIDATION_FAILED" | "INSUFFICIENT_FUNDS" | "LIMIT_EXCEEDED" | "QUOTE_EXPIRED" | "CARD_FROZEN" | "FEATURE_OFF" | "PROVIDER_UNAVAILABLE" | "IDEMPOTENCY_CONFLICT" | "RATE_LIMITED" | "AGENT_NOT_ALLOWED" | "CONSENT_REQUIRED";
+            readonly code: "UNAUTHENTICATED" | "STEP_UP_REQUIRED" | "RECOVERY_HOLD" | "FORBIDDEN" | "NOT_FOUND" | "VALIDATION_FAILED" | "INSUFFICIENT_FUNDS" | "LIMIT_EXCEEDED" | "QUOTE_EXPIRED" | "CARD_FROZEN" | "FEATURE_OFF" | "PROVIDER_UNAVAILABLE" | "IDEMPOTENCY_CONFLICT" | "RATE_LIMITED" | "AGENT_NOT_ALLOWED" | "CONSENT_REQUIRED" | "CONSOLE_ASSERTION_INVALID";
             /** @description VALIDATION_FAILED on a physical card order: the countries the card issuer mails to (REQ-CRD-010) */
             readonly countries?: readonly ("US" | "IL")[];
             /** @description INSUFFICIENT_FUNDS on an allowance run: the approved credit limit */
