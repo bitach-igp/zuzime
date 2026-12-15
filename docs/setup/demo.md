@@ -210,7 +210,7 @@ Start the demo stack with `STAFF_JWKS` from that file, then the console against 
 set -a; . ./.env.local-staff; set +a
 APP_ENV=development DATABASE_URL="postgres://postgres:postgres@localhost:5433/club" pnpm --filter @zuz/demo dev
 # in a second terminal, after `set -a; . ./.env.local-staff; set +a`
-NODE_ENV=development ADMIN_ENVIRONMENT=local ADMIN_BASE_URL=http://localhost:3100 ADMIN_VPN_CIDRS=127.0.0.0/8,::1/128 \
+NODE_ENV=development ADMIN_ENVIRONMENT=local ADMIN_BASE_URL=http://localhost:3100 \
 ADMIN_OIDC_ISSUER=http://localhost:4010/oidc ADMIN_OIDC_JWKS_URL=http://localhost:4010/oidc/jwks \
 ADMIN_OIDC_CLIENT_ID=zuz-admin-local ADMIN_OIDC_AUDIENCE=zuz-admin-local ADMIN_OIDC_CLIENT_SECRET=local-simulator-client \
 ADMIN_DATA=api ADMIN_API_URL_IL=http://localhost:3000/v1 ADMIN_API_URL_US=http://localhost:3000/v1 ADMIN_API_SIGNING_KID=local-staff-1 \

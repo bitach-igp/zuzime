@@ -76,7 +76,7 @@ export async function startStack({ logDir = fs.mkdtempSync(path.join(os.tmpdir()
       CI: '1', EXPO_NO_TELEMETRY: '1', EXPO_PUBLIC_API_URL: `http://localhost:${PORTS.api}`, EXPO_PUBLIC_APP_ENV: 'development',
     });
     const admin = start('admin', 'pnpm', ['exec', 'next', 'dev', '-p', String(PORTS.console)], path.join(ROOT, 'apps/admin'), {
-      NODE_ENV: 'development', ADMIN_ENVIRONMENT: 'local', ADMIN_BASE_URL: URLS.admin, ADMIN_VPN_CIDRS: '127.0.0.0/8,::1/128',
+      NODE_ENV: 'development', ADMIN_ENVIRONMENT: 'local', ADMIN_BASE_URL: URLS.admin,
       ADMIN_OIDC_ISSUER: `${URLS.panel}/oidc`, ADMIN_OIDC_JWKS_URL: `${URLS.panel}/oidc/jwks`,
       ADMIN_OIDC_CLIENT_ID: 'zuz-admin-local', ADMIN_OIDC_AUDIENCE: 'zuz-admin-local', ADMIN_OIDC_CLIENT_SECRET: 'local-simulator-client',
       ADMIN_DATA: 'api', ADMIN_API_URL_IL: URLS.api, ADMIN_API_URL_US: URLS.api, ADMIN_API_SIGNING_KID: KID,

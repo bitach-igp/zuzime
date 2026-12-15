@@ -13,7 +13,6 @@ afterEach(() => {
 
 describe('boot check (T-0918)', () => {
   it('a bad or missing setting writes one boot_failed line with key names only, then exits 1', () => {
-    vi.stubEnv('ADMIN_VPN_CIDRS', 'vpn-range-typo');
     vi.stubEnv('ADMIN_OIDC_CLIENT_SECRET', 'do-not-print-me');
     const lines: string[] = [];
     vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => (lines.push(String(chunk)), true));
@@ -24,8 +23,7 @@ describe('boot check (T-0918)', () => {
     const line = JSON.parse(lines[0]!) as Record<string, string>;
     expect(line).toMatchObject({ service: 'admin', event: 'boot_failed', error: 'ConfigError' });
     expect(line['message']).toMatch(/ADMIN_ENVIRONMENT/);
-    expect(line['message']).toMatch(/ADMIN_VPN_CIDRS: entry 1 is not a CIDR/);
-    expect(lines[0]).not.toContain('vpn-range-typo');
+    expect(line['message']).not.toMatch(/ADMIN_VPN_CIDRS/);
     expect(lines[0]).not.toContain('do-not-print-me');
   });
 });
@@ -36,7 +34,6 @@ describe('identity provider location (T-0919)', () => {
     NODE_ENV: 'development',
     ADMIN_ENVIRONMENT: 'local',
     ADMIN_BASE_URL: 'http://localhost:3100',
-    ADMIN_VPN_CIDRS: '127.0.0.0/8',
     ADMIN_OIDC_ISSUER: 'http://localhost:4010/oidc',
     ADMIN_OIDC_AUDIENCE: 'zuz-admin-local',
     ADMIN_OIDC_CLIENT_ID: 'zuz-admin-local',
@@ -109,7 +106,6 @@ describe('the identity provider is all or none (T-1507)', () => {
       NODE_ENV: 'production',
       ADMIN_ENVIRONMENT: 'staging',
       ADMIN_BASE_URL: 'https://admin.staging.zuz.example',
-      ADMIN_VPN_CIDRS: '10.8.0.0/16',
       ADMIN_DATA: 'api',
       ADMIN_API_URL_IL: 'https://api-il.staging.zuz.example/v1',
       ADMIN_API_SIGNING_KEY: JSON.stringify(signing),
@@ -120,6 +116,19 @@ describe('the identity provider is all or none (T-1507)', () => {
   it('(a) staging in api mode with none of the five keys parses, and oidcConfigured is false', async () => {
     const cfg = parseAdminConfig(await staging());
     expect(oidcConfigured(cfg)).toBe(false);
+  });
+
+  it('TST-AUTH-009 (a) staging and production parse without ADMIN_VPN_CIDRS, and a stale value is ignored', async () => {
+    const stg = await staging();
+    expect(stg).not.toHaveProperty('ADMIN_VPN_CIDRS');
+    expect(() => parseAdminConfig(stg)).not.toThrow();
+    const prod = { ...stg, NODE_ENV: 'production', ADMIN_ENVIRONMENT: 'production', ADMIN_BASE_URL: 'https://admin.zuz.example' };
+    expect(() => parseAdminConfig(prod)).not.toThrow();
+    for (const stale of ['10.8.0.0/16', '', 'vpn-range-typo']) {
+      const cfg = parseAdminConfig({ ...stg, ADMIN_VPN_CIDRS: stale });
+      expect(cfg).not.toHaveProperty('ADMIN_VPN_CIDRS');
+      expect(oidcConfigured(cfg)).toBe(false);
+    }
   });
 
   it('(b) any one to four of the five is a ConfigError naming the missing keys and quoting no value', async () => {
