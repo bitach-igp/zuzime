@@ -203,7 +203,9 @@ export default async function KybPage({ params, searchParams }: { params: Promis
             <label>
               Reasons, one per line
               <br />
-              <textarea name="reasons" rows={3} maxLength={2000} aria-invalid={problems.includes('reasons')} />
+              <textarea name="reasons" rows={3} maxLength={1000} aria-invalid={problems.includes('reasons')} />
+              <br />
+              <span className="muted">Up to 1 000 characters, one reason per line.</span>
             </label>
           </div>
           {problems.length ? (
