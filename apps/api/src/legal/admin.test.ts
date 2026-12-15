@@ -262,3 +262,80 @@ describe('legal documents: propose and approve (TST-LEGAL-065, T-0065)', () => {
     expect((await approve(B, '0192f3a4-0000-7000-8000-000000000000')).status).toBe(404);
   });
 });
+
+// T-1621: GET /admin/legal/documents lists the open proposals with their whole draft, so the second admin reads the text first.
+describe('legal documents: list the open proposals (TST-ADM-001, T-1621)', () => {
+  const list = (who: Parameters<typeof call>[0], at = t0) => call(who, 'GET', '/admin/legal/documents', undefined, at);
+  type Listed = Proposal & { docKey: string; title: { en: string; he: string }; body: { en: string; he: string }; material: boolean; effectiveAt: string; expiresAt: string };
+  const items = (r: { body?: unknown }) => (r.body as { items: Listed[] }).items;
+  const H = 3_600_000;
+
+  it('(a) lists the two open proposals oldest first with both bodies in full, not the approved nor the expired one', async () => {
+    const expired = ((await post(A, draft('expired text', { docKey: 'privacy' }), new Date(t0.getTime() - 8 * DAY))).body as Proposal).id;
+    const p1 = ((await post(A, draft('first text'))).body as Proposal).id;
+    const p2 = ((await post(B, draft('second text', { docKey: 'privacy' }), new Date(t0.getTime() + H))).body as Proposal).id;
+    const done = ((await post(A, draft('approved text', { effectiveAt: new Date(t0.getTime() + 8 * DAY).toISOString() }), new Date(t0.getTime() + 2 * H))).body as Proposal).id;
+    expect((await approve(B, done, new Date(t0.getTime() + 2 * H))).status).toBe(200);
+    // An open request of another kind is never listed.
+    await app.services.approvals.request({ kind: 'plan_version', subject: `plan:other:${uuidv7(t0)}`, scope: 'platform', requestedBy: { partyId: uuidv7(t0), role: 'admin' }, payload: {} }, new Date(t0.getTime() + 30_000));
+    const r = await list(A, new Date(t0.getTime() + 3 * H));
+    expect(r.status).toBe(200);
+    expect(items(r).map((i) => i.id)).toEqual([p1, p2]);
+    expect(items(r).map((i) => i.id)).not.toContain(expired);
+    expect(items(r)[0]).toMatchObject({
+      docKey: 'terms',
+      title: { en: 'Terms of use', he: 'תנאי שימוש' },
+      body: { en: 'first text', he: 'first text (he)' },
+      material: true,
+      changeSummary: { en: 'What changed', he: 'מה השתנה' },
+      effectiveAt: new Date(t0.getTime() + 7 * DAY).toISOString(),
+      status: 'awaiting_second_approval',
+      approvals: 1,
+    });
+    expect(items(r)[1]).toMatchObject({ docKey: 'privacy', body: { en: 'second text', he: 'second text (he)' } });
+  });
+
+  it('(a) a proposal drops out of the list the moment it expires', async () => {
+    const id = ((await post(A, draft('short lived'))).body as Proposal).id;
+    const exp = Date.parse(items(await list(A))[0]!.expiresAt);
+    expect(items(await list(A, new Date(exp - 1000))).map((i) => i.id)).toEqual([id]);
+    expect(items(await list(A, new Date(exp)))).toEqual([]);
+  });
+
+  it('(a) at most 20 are listed, the oldest first', async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 21; i++) ids.push(((await post(A, draft(`text ${i}`), new Date(t0.getTime() + i * 1000))).body as Proposal).id);
+    expect(items(await list(A, new Date(t0.getTime() + 60_000))).map((i) => i.id)).toEqual(ids.slice(0, 20));
+  });
+
+  it('(b) a finance, compliance, ops or support staff token and a member token are 403, and no token is 401', async () => {
+    await post(A, draft('hidden'));
+    for (const role of ['finance', 'compliance', 'ops', 'support']) {
+      const r = await list({ sub: `${role}-x`, roles: [role] });
+      expect([role, r.status]).toEqual([role, 403]);
+      expect(JSON.stringify(r.body)).not.toContain('hidden');
+    }
+    expect((await list('member')).status).toBe(403);
+    expect((await list(undefined)).status).toBe(401);
+  });
+
+  it('(c) the proposer and a second admin both see it; after the second approves it leaves the list and is in force from its date', async () => {
+    const id = ((await post(A, draft('for both'))).body as Proposal).id;
+    expect(items(await list(A)).map((i) => i.id)).toEqual([id]);
+    expect(items(await list(B)).map((i) => [i.id, i.body.en])).toEqual([[id, 'for both']]);
+    expect((await approve(B, id)).status).toBe(200);
+    expect(items(await list(A))).toEqual([]);
+    expect(items(await list(B))).toEqual([]);
+    expect(await inForce(new Date(t0.getTime() + 7 * DAY))).toMatchObject([{ docKey: 'terms', version: 1, body: { en: 'for both' } }]);
+  });
+
+  it('(d) a body of 200 000 Hebrew characters round-trips byte for byte', async () => {
+    const he = 'א'.repeat(200_000);
+    const sent = draft('x', { body: { en: 'long', he } });
+    expect((await post(A, sent)).status).toBe(201);
+    const got = items(await list(B))[0]!;
+    expect(got.body.he).toBe(he);
+    expect(Buffer.from(got.body.he).equals(Buffer.from(he))).toBe(true);
+    expect([...got.body.he]).toHaveLength(200_000);
+  });
+});

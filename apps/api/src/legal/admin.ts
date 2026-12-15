@@ -49,6 +49,7 @@ export interface LegalProposal extends LegalDraft {
 }
 
 const OPEN = ['pending', 'awaiting_second_approval'];
+const MAX_OPEN_LIST = 20;
 
 /** A hash of the whole draft, the effective date as an instant, so the same draft in another notation is the same draft. */
 export const draftHash = (d: LegalDraft): string =>
@@ -84,6 +85,20 @@ export class LegalAdmin {
       // The request is new and holds two approvers, so the proposer's decision cannot complete it; both writes commit together.
       return { proposal: toProposal(await approvals.decide(req.id, by, 'approve', now, { expectedKind: 'legal_publish', reason: 'proposed' })), existing: false };
     });
+  }
+
+  /** The open proposals (pending or awaiting a second approval, not yet expired), oldest first, at most 20, each with its whole draft. */
+  async listOpen(now: Date): Promise<LegalProposal[]> {
+    const ids = await this.db.query<{ id: string }>(
+      `select id from ops.approval_request where kind = 'legal_publish' and status = any($1::text[]) and expires_at > $2 order by created_at, id limit $3`,
+      [OPEN, now, MAX_OPEN_LIST],
+    );
+    const out: LegalProposal[] = [];
+    for (const r of ids.rows) {
+      const req = await this.approvals.get(r.id);
+      if (req) out.push(toProposal(req));
+    }
+    return out;
   }
 
   /** The second admin approves; the version publishes in the same transaction, once. */
@@ -208,6 +223,11 @@ export function legalAdminHandlers(admin: LegalAdmin): Record<string, Handler> {
       const draft = parseDraft(req.body, req.now);
       const r = await admin.propose(draft, { partyId: p.partyId, role: 'admin' }, req.now);
       return r.existing ? ok(wireProposal(r.proposal)) : created(wireProposal(r.proposal));
+    }),
+    // T-1621: a read, so the second admin sees counsel's text before approving it. Admin only; not a step-up operation.
+    listAdminLegalProposals: route(async (req) => {
+      requireStaff(req, 'admin');
+      return ok({ items: (await admin.listOpen(req.now)).map(wireProposal) });
     }),
     approveAdminLegalDocument: route(async (req) => {
       const p = requireStaff(req, 'admin');
