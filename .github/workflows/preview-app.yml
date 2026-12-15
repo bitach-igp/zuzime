@@ -147,9 +147,11 @@ jobs:
 
       - name: Wait for the api to answer
         run: |
-          url="${{ steps.url.outputs.url }}/healthz"
+          # the api serves no /healthz (the console and admin do); its public health route is /v1/status (T-0063, T-1565), the path the target group checks
+          url="${{ steps.url.outputs.url }}/v1/status"
           for i in $(seq 1 60); do
-            if curl -fsS --max-time 10 "$url" >/dev/null; then echo "healthy after ${i} tries"; exit 0; fi
+            # -f fails on any 4xx or 5xx; the body must also be the status document, so a 200 from something else in front of the api does not count
+            if body=$(curl -fsS --max-time 10 "$url") && printf '%s' "$body" | grep -q '"capabilities"'; then echo "healthy after ${i} tries"; exit 0; fi
             sleep 15
           done
           echo "the standing preview never became healthy at $url" >&2
