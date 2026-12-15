@@ -336,6 +336,26 @@ export class StaffRepository {
   }
 
   /**
+   * T-1625: `invited` accounts of an `invite` proposal that ended without ever being approved, though no `settleCancelled` ran for them (a request
+   * expired by SQL: ledger/0057 and 0058). Never enrolled by construction: no `identity.staff_invite` row exists, so no code was ever issued. An
+   * approved invite (its code may merely have expired: RUN-14 case A), an open one and a founding account are never listed. Answers the
+   * account and its latest invite request, in account id order.
+   */
+  async orphanedInvites(): Promise<{ staffId: string; requestId: string }[]> {
+    const r = await this.db.query<{ staff_id: string; request_id: string }>(
+      `select a.id as staff_id,
+              (select q.id from ops.approval_request q where q.kind = 'zuz_staff_change' and q.payload->>'change' = 'invite' and q.payload->>'staffId' = a.id::text order by q.created_at desc, q.id desc limit 1) as request_id
+         from identity.staff_account a
+        where a.status = 'invited' and a.created_via = 'invite'
+          and exists (select 1 from ops.approval_request q where q.kind = 'zuz_staff_change' and q.payload->>'change' = 'invite' and q.payload->>'staffId' = a.id::text)
+          and not exists (select 1 from ops.approval_request q where q.kind = 'zuz_staff_change' and q.payload->>'change' = 'invite' and q.payload->>'staffId' = a.id::text and q.status in ('pending','awaiting_second_approval','approved'))
+          and not exists (select 1 from identity.staff_invite i where i.staff_id = a.id)
+        order by a.id`,
+    );
+    return r.rows.map((x) => ({ staffId: x.staff_id, requestId: x.request_id }));
+  }
+
+  /**
    * Expires open `zuz_staff_change` requests past their time (`due`), or every open request a person proposed (`by`: their staff id and their
    * approval party id), locking the rows in id order first. Answers what was expired.
    */
