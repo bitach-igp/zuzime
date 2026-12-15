@@ -2,7 +2,7 @@
 // TST-ADM-001 (o). The concurrency cases (h2) and (m) run on real Postgres inside staff-auth.pg.test.ts (the shared database's admin count is
 // that file's to own). Admins are enrolled through T-1508's invite path with the staff simulator's passkey device.
 import { randomBytes } from 'node:crypto';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { AuthSimulator, NotifySimulator, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { ApprovalService } from '../approvals/service.ts';
@@ -11,6 +11,7 @@ import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { CeremonyRateLimiter } from '../auth/rate-limit.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database } from '../db.ts';
+import { SYSTEM_OWNER } from '../ledger/accounts.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { StaffAuthService } from './staff-auth.ts';
 import { INVITE_TTL_MS, inviteHash, newInviteCode } from './staff-invites.ts';
@@ -462,5 +463,94 @@ describe('list and input checks', () => {
     await expect(team.propose(a.actor, roles(b.id, ['admin']))).rejects.toMatchObject(CONFLICT);
     await expect(team.propose(a.actor, inviteOf('Bad', { email: 'not-an-address' }))).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
     await expect(team.propose(a.actor, { kind: 'remove', staffId: 'nope' })).rejects.toMatchObject(UNKNOWN);
+  });
+});
+
+describe('T-1625 TST-AUTH-011 (d) to (f), TST-ADM-001 (g): an invite expired outside the team service frees its address at the next team call', () => {
+  /** What ledger/0057 and 0058 do: the request goes to `expired` in SQL, with no settleCancelled, so the account stays `invited`. */
+  const expireBySql = async (requestId: string) => db.query(`update ops.approval_request set status = 'expired', decided_at = $2 where id = $1 and status in ('pending','awaiting_second_approval')`, [requestId, clock.now()]);
+  const removedAudits = async () => (await audits('zuz_staff.change_rejected')).filter((e) => e.payload['cause'] === 'expired');
+
+  it('(d) the account stays invited and keeps the address; the next team list removes it and the same address can be invited again', async () => {
+    const { a } = await trio();
+    const email = `late-${uuidv7()}@zuz.example`;
+    const p = await team.propose(a.actor, inviteOf('Late', { email }));
+    await expireBySql(p.requestId);
+    expect(await status(p.staffId)).toBe('invited');
+    await expect(repo.findAccountByEmail(email)).resolves.toMatchObject({ id: p.staffId, status: 'invited' });
+    const listed = await team.list();
+    expect(listed.members.map((m) => m.staffId)).not.toContain(p.staffId);
+    expect(await status(p.staffId)).toBe('removed');
+    const again = await team.propose(a.actor, inviteOf('Late', { email }));
+    expect(again.staffId).not.toBe(p.staffId);
+    expect(await status(again.staffId)).toBe('invited');
+  });
+
+  it('(d) any team call sweeps it: a proposal for the same address is not refused after the SQL expiry', async () => {
+    const { a } = await trio();
+    const email = `late-${uuidv7()}@zuz.example`;
+    const p = await team.propose(a.actor, inviteOf('Late', { email }));
+    await expireBySql(p.requestId);
+    await expect(team.propose(a.actor, inviteOf('Late', { email }))).resolves.toMatchObject({ change: 'invite' });
+    expect(await status(p.staffId)).toBe('removed');
+  });
+
+  it('(e) an approved invite whose code expired unused keeps its invited account (RUN-14 case A), and so do an open invite change and a founding account', async () => {
+    const { a, b } = await trio();
+    const approved = await team.propose(a.actor, inviteOf('Approved'));
+    await team.approve(approved.requestId, b.actor);
+    const open = await team.propose(a.actor, inviteOf('Open'));
+    const founding = await repo.createAccount({ displayName: 'Founder', email: `founder-${uuidv7()}@zuz.example`, status: 'invited', createdVia: 'founding', now: clock.now() });
+    await db.query(
+      `insert into ops.approval_request (id, kind, subject, scope, required, requested_by, status, expires_at, created_at, decided_at, payload) values ($1, 'zuz_staff_change', $2, 'platform', 2, $3, 'expired', $4, $5, $5, $6::jsonb)`,
+      [uuidv7(), `zuz_staff:${founding}:${uuidv7()}`, a.id, new Date(clock.now().getTime() + DAY), clock.now(), JSON.stringify({ staffId: founding, change: 'invite', proposedBy: a.id })],
+    );
+    // The two guards the cases above cannot isolate (the approved invite there also has a code row): an approved request with no code row, and an expired request whose account has one.
+    const insertInviteRequest = async (staffId: string, st: string) => db.query(
+      `insert into ops.approval_request (id, kind, subject, scope, required, requested_by, status, expires_at, created_at, decided_at, payload) values ($1, 'zuz_staff_change', $2, 'platform', 2, $3, $4, $5, $6, $6, $7::jsonb)`,
+      [uuidv7(), `zuz_staff:${staffId}:${uuidv7()}`, a.id, st, new Date(clock.now().getTime() + DAY), clock.now(), JSON.stringify({ staffId, change: 'invite', proposedBy: a.id })],
+    );
+    const approvedNoCode = await repo.createAccount({ displayName: 'NoCode', email: `nocode-${uuidv7()}@zuz.example`, status: 'invited', createdVia: 'invite', now: clock.now() });
+    await insertInviteRequest(approvedNoCode, 'approved');
+    const hasCode = await repo.createAccount({ displayName: 'HasCode', email: `hascode-${uuidv7()}@zuz.example`, status: 'invited', createdVia: 'invite', now: clock.now() });
+    await insertInviteRequest(hasCode, 'expired');
+    await repo.createInvite({ staffId: hasCode, kind: 'invite', approvalId: uuidv7(), codeHash: inviteHash(newInviteCode()), issuedAt: clock.now(), expiresAt: new Date(clock.now().getTime() + INVITE_TTL_MS) });
+    clock.advance(INVITE_TTL_MS + 1000); // the approved code is now past its time and was never used; the open request (7 days) is not
+    await team.list();
+    expect(await status(approved.staffId)).toBe('invited');
+    expect(await status(open.staffId)).toBe('invited');
+    expect(await status(founding)).toBe('invited');
+    expect(await status(approvedNoCode)).toBe('invited');
+    expect(await status(hasCode)).toBe('invited');
+    expect(await removedAudits()).toHaveLength(0);
+  });
+
+  it('(f) two concurrent team calls remove the account once and write one audit row', async () => {
+    const { a } = await trio();
+    const p = await team.propose(a.actor, inviteOf('Late'));
+    await expireBySql(p.requestId);
+    await Promise.all([team.list(), team.list(), team.expireDue()]);
+    expect(await status(p.staffId)).toBe('removed');
+    expect((await removedAudits()).filter((e) => e.subject === p.staffId)).toHaveLength(1);
+    await team.list();
+    expect((await removedAudits()).filter((e) => e.subject === p.staffId)).toHaveLength(1);
+    // The race itself: a sweep that read the account as orphaned before another call removed it finds it no longer `invited` once locked, and writes nothing.
+    const stale = vi.spyOn(StaffRepository.prototype, 'orphanedInvites').mockResolvedValue([{ staffId: p.staffId, requestId: p.requestId }]);
+    try {
+      await team.expireDue();
+      expect(stale).toHaveBeenCalled();
+    } finally {
+      stale.mockRestore();
+    }
+    expect((await removedAudits()).filter((e) => e.subject === p.staffId)).toHaveLength(1);
+  });
+
+  it('(g) the audit row names the account, the invite request and cause expired, acted by the system; the chain verifies', async () => {
+    const { a } = await trio();
+    const p = await team.propose(a.actor, inviteOf('Late'));
+    await expireBySql(p.requestId);
+    await team.list();
+    expect((await removedAudits()).filter((e) => e.subject === p.staffId)).toEqual([{ actor_id: SYSTEM_OWNER, subject: p.staffId, payload: { change: 'invite', requestId: p.requestId, cause: 'expired' } }]);
+    expect(await new AuditService(db).verify()).toMatchObject({ ok: true });
   });
 });

@@ -188,7 +188,17 @@ export class TeamService {
     return this.repo.transaction(async (tx) => {
       const expired = await tx.expireChanges(now, { due: true });
       for (const e of expired) await this.settleCancelled(tx, e.id, e.payload as unknown as Payload, 'expired', SYSTEM_OWNER, 'system', now);
-      return expired.length;
+      // T-1625: an invite request expired outside this service (SQL: ledger/0057, 0058) left its never-enrolled account `invited`, holding the address.
+      // The account row is locked, then re-checked by setStatus, so two concurrent calls remove it and audit it once.
+      const orphans = await tx.orphanedInvites();
+      await tx.lockAccounts(orphans.map((o) => o.staffId));
+      let removed = 0;
+      for (const o of orphans) {
+        if (!(await tx.setStatus(o.staffId, 'invited', 'removed', now))) continue;
+        removed++;
+        await this.audit.record({ actorId: SYSTEM_OWNER, actorRole: 'system', action: 'zuz_staff.change_rejected', subject: o.staffId, reason: 'A staff invite change ended: expired', payload: { change: 'invite', requestId: o.requestId, cause: 'expired' } }, now, tx.db);
+      }
+      return expired.length + removed;
     });
   }
 
@@ -281,6 +291,7 @@ export class TeamService {
     members: { staffId: string; displayName: string; email: string; status: string; roles: string[]; passkeys: number; lastSignInAt: string | null }[];
     changes: { requestId: string; staffId: string; change: StaffChange['kind']; roles?: string[]; proposedBy: string; status: string; approvals: number; expiresAt: string }[];
   }> {
+    await this.expireDue(); // T-1625: the /team load frees the address of an invite that expired outside this service
     const now = this.clock.now();
     const members = await Promise.all((await this.repo.listAccounts()).map(async ({ lastSignInAt, ...m }) => ({ ...m, email: maskEmail((await this.repo.emailOf(m.staffId)) ?? ''), lastSignInAt: lastSignInAt ? lastSignInAt.toISOString() : null })));
     const changes = (await this.repo.listOpenChanges(now)).map((c) => {

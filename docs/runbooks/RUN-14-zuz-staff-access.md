@@ -10,7 +10,7 @@ Pick the case.
 
 **A. New staff member**
 1. Admin 1 opens `/team`, section "Invite someone": name, work e-mail, roles, "Propose invite". No e-mail is sent and no code exists yet.
-2. Admin 2 opens `/team`, finds the row under "Open changes", and chooses Approve. The "Invite code" card shows the code once. Read it to the new person in person. A reload drops it. If the code is lost or expires before the person enrols, the account is still `Invited, not enrolled` and keeps the address, so a new invite is refused and "Re-enrol passkeys" is not offered (it needs an active account): propose "Remove" on that row (two admins), then invite the address again as a new person.
+2. Admin 2 opens `/team`, finds the row under "Open changes", and chooses Approve. The "Invite code" card shows the code once. Read it to the new person in person. A reload drops it. If the code is lost or expires before the person enrols, the account is still `Invited, not enrolled` and keeps the address, so a new invite is refused and "Re-enrol passkeys" is not offered (it needs an active account): propose "Remove" on that row (two admins), then invite the address again as a new person. An invite that expires before the second admin approves it frees the address by itself at the next `/team` load.
 3. The person opens `https://admin.<domain>/auth/enrol` within 72 hours, types the code and creates a passkey on their device.
 4. The same day they open `/account/passkeys` ("My passkeys") and add a second passkey or a security key (the page warns until there are two).
 
