@@ -55,3 +55,9 @@ output "security_group_names" {
   description = "T-1544: the name of every security group this module creates. EC2 allows one group per name in a VPC, so a root's test checks that no two modules in it share one."
   value       = [aws_security_group.this.name]
 }
+
+# T-1500: how the load balancer treats the client's X-Forwarded-For header, so a root test can check it is `append` on the public ALB (T-1499's
+# console reads the browser's address from the last entry, which only `append` guarantees the ALB wrote).
+output "xff_header_processing_mode" {
+  value = aws_lb.this.xff_header_processing_mode
+}

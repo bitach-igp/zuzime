@@ -1,7 +1,8 @@
 # Application Load Balancer with an HTTPS-only listener (TLS 1.3 and 1.2 with strong ciphers, T-1541), access logs, a regional
 # WAF web ACL (AWS managed rule groups + rate limit) and an optional dedicated webhook listener
-# whose security group only admits the provider IP allow-list. Internal ALBs (admin) accept
-# traffic only from inside the VPC, which in practice means Client VPN users.
+# whose security group only admits the provider IP allow-list. Internal ALBs (the console-to-API hop) admit only the
+# security groups the root names. T-1500: the public ALB also serves the admin console's host (no VPN), with two WAF rules of
+# its own (`admin_host_rules`) and the X-Forwarded-For handling pinned to append.
 
 resource "aws_security_group" "this" {
   name        = var.name
@@ -23,7 +24,7 @@ resource "aws_vpc_security_group_ingress_rule" "https_public" {
   ip_protocol       = "tcp"
 }
 
-# Internal ALB: by default anything inside the VPC (which includes Client VPN users, source-NATed into VPC addresses). With
+# Internal ALB: by default anything inside the VPC. With
 # allowed_security_group_ids it admits only those senders instead (T-0069): the API trusts the address an admitted sender forwards.
 resource "aws_vpc_security_group_ingress_rule" "https_internal" {
   count = var.internal && length(var.allowed_security_group_ids) == 0 ? 1 : 0
@@ -75,6 +76,10 @@ resource "aws_lb" "this" {
   security_groups            = [aws_security_group.this.id]
   subnets                    = var.subnet_ids
   drop_invalid_header_fields = true
+  # T-1500: the ALB appends the connecting address to the X-Forwarded-For the client sent (the AWS default, pinned and tested). The admin console
+  # (T-1499) reads the browser's address from the LAST entry, which only `append` guarantees is the ALB's own and not the client's; `preserve`
+  # would leave the client's header alone and `remove` would drop it.
+  xff_header_processing_mode = "append"
   enable_deletion_protection = var.deletion_protection
   idle_timeout               = 60
   tags                       = merge(var.tags, { Name = var.name })
@@ -151,6 +156,32 @@ resource "aws_wafv2_ip_set" "webhook_providers" {
 locals {
   sso_start_path_regex = "^/v1/institutions/[^/]+/sso(/link)?/start/?$"
   sso_other_path_regex = "^/v1/sso/(callback|exchange)/?$"
+  # T-1500: the admin console's ceremonies: sign-in, enrolment and the passkey pages, matched after URL decoding.
+  admin_auth_path_regex = "^/auth/"
+}
+
+# T-1500: the exempt large-body routes, grouped so the WAF can test "one of the listed routes" with the three statement levels the provider allows
+# (and -> not -> one leaf): by host, then by method within a host, then by path within a host and method. A request is exempt only when its
+# host, its method for that host and its path for that host and method are all listed together, so two routes are never mixed. Keys are sorted
+# (a map's keys always are), so the rule priorities are stable: 50 for the host rule, 51 + host index for a host's method rule, 70 + group index
+# for a group's path rule (the managed groups take 10 + index, the webhook rule 100).
+locals {
+  large_body_hosts = distinct([for r in var.large_body_routes : lower(r.host)])
+  large_body_host_rules = {
+    for h in local.large_body_hosts : h => {
+      index   = index(sort(local.large_body_hosts), h)
+      methods = distinct([for r in var.large_body_routes : r.method if lower(r.host) == h])
+    }
+  }
+  large_body_group_keys = sort(distinct([for r in var.large_body_routes : "${lower(r.host)} ${r.method}"]))
+  large_body_path_rules = {
+    for k in local.large_body_group_keys : k => {
+      index  = index(local.large_body_group_keys, k)
+      host   = split(" ", k)[0]
+      method = split(" ", k)[1]
+      paths  = [for r in var.large_body_routes : r.path_regex if "${lower(r.host)} ${r.method}" == k]
+    }
+  }
 }
 
 resource "aws_wafv2_web_acl" "this" {
@@ -253,6 +284,107 @@ resource "aws_wafv2_web_acl" "this" {
     }
   }
 
+  # T-1500: the admin console's own rules (admin_host_rules; null adds neither). Both count the address that connected to the ALB: `IP`, and a geo
+  # match with no forwarded_ip_config, never FORWARDED_IP (it reads the first X-Forwarded-For entry, which the client writes).
+  # The rate rule is per address on the admin host's /auth/ paths (sign-in, enrolment, passkey ceremonies): tighter than the global limit.
+  dynamic "rule" {
+    for_each = var.admin_host_rules == null ? [] : [var.admin_host_rules]
+    content {
+      name     = "admin-auth-rate-limit"
+      priority = 4
+      action {
+        block {}
+      }
+      statement {
+        rate_based_statement {
+          limit              = rule.value.auth_per_5_minutes
+          aggregate_key_type = "IP"
+          scope_down_statement {
+            and_statement {
+              statement {
+                byte_match_statement {
+                  positional_constraint = "EXACTLY"
+                  search_string         = lower(rule.value.host)
+                  field_to_match {
+                    single_header {
+                      name = "host"
+                    }
+                  }
+                  text_transformation {
+                    priority = 0
+                    type     = "LOWERCASE"
+                  }
+                }
+              }
+              statement {
+                regex_match_statement {
+                  regex_string = local.admin_auth_path_regex
+                  field_to_match {
+                    uri_path {}
+                  }
+                  text_transformation {
+                    priority = 0
+                    type     = "URL_DECODE"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "admin-auth-rate-limit"
+        sampled_requests_enabled   = true
+      }
+    }
+  }
+
+  # The optional country allow-list: the admin host from any country not listed is blocked, no other host is touched (default off).
+  dynamic "rule" {
+    for_each = var.admin_host_rules != null && try(length(var.admin_host_rules.countries), 0) > 0 ? [var.admin_host_rules] : []
+    content {
+      name     = "admin-country-allow-list"
+      priority = 5
+      action {
+        block {}
+      }
+      statement {
+        and_statement {
+          statement {
+            byte_match_statement {
+              positional_constraint = "EXACTLY"
+              search_string         = lower(rule.value.host)
+              field_to_match {
+                single_header {
+                  name = "host"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
+            }
+          }
+          statement {
+            not_statement {
+              statement {
+                geo_match_statement {
+                  country_codes = rule.value.countries
+                }
+              }
+            }
+          }
+        }
+      }
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "admin-country-allow-list"
+        sampled_requests_enabled   = true
+      }
+    }
+  }
+
   dynamic "rule" {
     for_each = { for i, g in var.managed_rule_groups : g => i + 10 }
     content {
@@ -269,7 +401,7 @@ resource "aws_wafv2_web_acl" "this" {
           # T-0068: the one rule counts (and labels) instead of blocking, only for the common rule set and only when a route is
           # exempted. The "body-size-outside-exempt-*" rules below block what carries the label anywhere else.
           dynamic "rule_action_override" {
-            for_each = rule.key == "AWSManagedRulesCommonRuleSet" && var.large_body_route != null ? [1] : []
+            for_each = rule.key == "AWSManagedRulesCommonRuleSet" && length(var.large_body_routes) > 0 ? [1] : []
             content {
               name = "SizeRestrictions_BODY"
               action_to_use {
@@ -287,11 +419,12 @@ resource "aws_wafv2_web_acl" "this" {
     }
   }
 
-  # T-0068: SizeRestrictions_BODY (counted above for the exempt route) blocks everywhere except POST on the exempt host and path.
-  # One rule per condition, each "labelled and not <one leaf>" (the provider allows three statement levels): a labelled request is
-  # blocked when the host, the path or the method is not the exempt one.
+  # T-0068: SizeRestrictions_BODY (counted above for the exempt routes) blocks everywhere except the listed routes (T-1500: a list).
+  # A labelled request is blocked when its host is not an exempt one, when its method is not one exempt for its host, or when its path is
+  # not one exempt for its host and method; with one route these are the three conditions of T-0068, one rule each, and the provider's three
+  # statement levels (and -> not -> leaf) hold for any number of routes.
   dynamic "rule" {
-    for_each = var.large_body_route == null ? [] : [var.large_body_route]
+    for_each = length(var.large_body_routes) == 0 ? [] : [1]
     content {
       name     = "body-size-outside-exempt-host"
       priority = 50
@@ -306,20 +439,24 @@ resource "aws_wafv2_web_acl" "this" {
               key   = "awswaf:managed:aws:core-rule-set:SizeRestrictions_Body"
             }
           }
-          statement {
-            not_statement {
-              statement {
-                byte_match_statement {
-                  positional_constraint = "EXACTLY"
-                  search_string         = lower(rule.value.host)
-                  field_to_match {
-                    single_header {
-                      name = "host"
+          dynamic "statement" {
+            for_each = local.large_body_hosts
+            iterator = exempt_host
+            content {
+              not_statement {
+                statement {
+                  byte_match_statement {
+                    positional_constraint = "EXACTLY"
+                    search_string         = exempt_host.value
+                    field_to_match {
+                      single_header {
+                        name = "host"
+                      }
                     }
-                  }
-                  text_transformation {
-                    priority = 0
-                    type     = "LOWERCASE"
+                    text_transformation {
+                      priority = 0
+                      type     = "LOWERCASE"
+                    }
                   }
                 }
               }
@@ -336,10 +473,11 @@ resource "aws_wafv2_web_acl" "this" {
   }
 
   dynamic "rule" {
-    for_each = var.large_body_route == null ? [] : [var.large_body_route]
+    for_each = local.large_body_host_rules
+    iterator = exempt
     content {
-      name     = "body-size-outside-exempt-path"
-      priority = 51
+      name     = "body-size-outside-exempt-method-${exempt.value.index}"
+      priority = 51 + exempt.value.index
       action {
         block {}
       }
@@ -352,10 +490,101 @@ resource "aws_wafv2_web_acl" "this" {
             }
           }
           statement {
+            byte_match_statement {
+              positional_constraint = "EXACTLY"
+              search_string         = exempt.key
+              field_to_match {
+                single_header {
+                  name = "host"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
+            }
+          }
+          dynamic "statement" {
+            for_each = exempt.value.methods
+            iterator = exempt_method
+            content {
+              not_statement {
+                statement {
+                  byte_match_statement {
+                    positional_constraint = "EXACTLY"
+                    search_string         = exempt_method.value
+                    field_to_match {
+                      method {}
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "NONE"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "body-size-outside-exempt-method-${exempt.value.index}"
+        sampled_requests_enabled   = true
+      }
+    }
+  }
+
+  dynamic "rule" {
+    for_each = local.large_body_path_rules
+    iterator = exempt
+    content {
+      name     = "body-size-outside-exempt-path-${exempt.value.index}"
+      priority = 70 + exempt.value.index
+      action {
+        block {}
+      }
+      statement {
+        and_statement {
+          statement {
+            label_match_statement {
+              scope = "LABEL"
+              key   = "awswaf:managed:aws:core-rule-set:SizeRestrictions_Body"
+            }
+          }
+          statement {
+            byte_match_statement {
+              positional_constraint = "EXACTLY"
+              search_string         = exempt.value.host
+              field_to_match {
+                single_header {
+                  name = "host"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
+            }
+          }
+          statement {
+            byte_match_statement {
+              positional_constraint = "EXACTLY"
+              search_string         = exempt.value.method
+              field_to_match {
+                method {}
+              }
+              text_transformation {
+                priority = 0
+                type     = "NONE"
+              }
+            }
+          }
+          statement {
             not_statement {
               statement {
                 regex_match_statement {
-                  regex_string = rule.value.path_regex
+                  regex_string = length(exempt.value.paths) == 1 ? exempt.value.paths[0] : join("|", [for p in exempt.value.paths : "(${p})"])
                   field_to_match {
                     uri_path {}
                   }
@@ -371,50 +600,7 @@ resource "aws_wafv2_web_acl" "this" {
       }
       visibility_config {
         cloudwatch_metrics_enabled = true
-        metric_name                = "body-size-outside-exempt-path"
-        sampled_requests_enabled   = true
-      }
-    }
-  }
-
-  dynamic "rule" {
-    for_each = var.large_body_route == null ? [] : [var.large_body_route]
-    content {
-      name     = "body-size-outside-exempt-method"
-      priority = 52
-      action {
-        block {}
-      }
-      statement {
-        and_statement {
-          statement {
-            label_match_statement {
-              scope = "LABEL"
-              key   = "awswaf:managed:aws:core-rule-set:SizeRestrictions_Body"
-            }
-          }
-          statement {
-            not_statement {
-              statement {
-                byte_match_statement {
-                  positional_constraint = "EXACTLY"
-                  search_string         = rule.value.method
-                  field_to_match {
-                    method {}
-                  }
-                  text_transformation {
-                    priority = 0
-                    type     = "NONE"
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-      visibility_config {
-        cloudwatch_metrics_enabled = true
-        metric_name                = "body-size-outside-exempt-method"
+        metric_name                = "body-size-outside-exempt-path-${exempt.value.index}"
         sampled_requests_enabled   = true
       }
     }

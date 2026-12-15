@@ -32,24 +32,13 @@ variable "interface_endpoints" {
 }
 
 variable "log_kms_key_arn" {
-  description = "CMK for the flow-log and VPN CloudWatch log groups."
+  description = "CMK for the flow-log CloudWatch log group."
   type        = string
 }
 
 variable "flow_log_retention_days" {
   type    = number
   default = 90
-}
-
-variable "client_vpn" {
-  description = "Client VPN settings; null disables it. saml_provider_arn is the Identity Center application's IAM SAML provider."
-  type = object({
-    server_certificate_arn = string
-    saml_provider_arn      = string
-    client_cidr            = optional(string, "10.255.0.0/22")
-    access_group_id        = optional(string)
-  })
-  default = null
 }
 
 variable "tags" {

@@ -17,10 +17,10 @@ bootstrap/            state bucket + lock table + CMK (local state, run once)
 envs/{shared,staging,prod}/   deployable roots: main.tf variables.tf outputs.tf versions.tf backend.hcl
 modules/
   network/            VPC, 3 AZ × {public, private, database} subnets, NAT, S3/Secrets/KMS/ECR/Logs endpoints,
-                      flow logs, optional Client VPN (Identity Center SAML)
+                      flow logs (T-1500: no Client VPN; the admin console is on the public ALB)
   rds/                Postgres 16, Multi-AZ by default (`multi_az`; staging false, T-1540), gp3, CMK, 35-day PITR, PI, forced TLS, managed master secret, read replica
   ecs-service/        Fargate service + task def + roles + CMK log group + SG + CPU autoscaling + ALB rule
-  alb/                HTTPS-only ALB (TLS 1.3 and 1.2, ECDHE + AES-GCM only: ELBSecurityPolicy-TLS13-1-2-Res-2021-06, T-1541), access logs, regional WAF, webhook listener with IP allow-list
+  alb/                HTTPS-only ALB (TLS 1.3 and 1.2, ECDHE + AES-GCM only: ELBSecurityPolicy-TLS13-1-2-Res-2021-06, T-1541; X-Forwarded-For appended, T-1500), access logs, regional WAF (managed rules, per-IP limits, the admin host's `/auth/` limit and optional country allow-list, body-size exemptions for named routes), webhook listener with IP allow-list
   cloudfront-waf/     Private KMS S3 origin + OAC + CloudFront (TLS 1.2_2021, logging) + CLOUDFRONT WAF + security headers
                       (WAF and CloudFront on the `aws.edge` provider, us-east-1; the bucket on the stack's region, T-1307)
   kms/                CMK with rotation, alias and service/cross-account policy
@@ -34,7 +34,7 @@ Sizing in `envs/prod` follows the spec: api 2 × 1 vCPU/2 GB (2–8, CPU 60 %), 
 (2–6), worker 2 × 0.5 vCPU/1 GB (2–6), RDS db.r7g.large Multi-AZ gp3 200 GB PITR 35 d + read
 replica, web apps on CloudFront. Staging is the same shape on db.t4g.large, one NAT, no replica, and a single-AZ database (`db_multi_az`, default false: no standby, T-1540).
 
-Certificates: one ACM certificate per environment in the stack's region (ALBs, Client VPN) and one with the
+Certificates: one ACM certificate per environment in the stack's region (ALBs) and one with the
 same names in us-east-1 for CloudFront (`aws_acm_certificate.edge` on the `aws.edge` provider; `edge_region`
 admits us-east-1 only, an AWS requirement for CloudFront certificates and CLOUDFRONT-scope WAF). Both validate
 through the same DNS records (T-1307).
@@ -174,9 +174,10 @@ through the same DNS records (T-1307).
    key material with `node tools/secrets/index.mjs --env <env> --region <region>` and load each vendor secret
    from its dashboard; `docs/setup/secrets.md` lists every container, its source and its rotation. `tfvars` never
    hold secrets and the RDS master password is generated and rotated by RDS itself.
-6. Client VPN: create the Identity Center application for the VPN, paste its SAML metadata into
-   `identity_center_saml_metadata`, re-apply. The admin app is reachable only through the VPN
-   (internal ALB in private subnets).
+6. The admin console needs no VPN (T-1500, owner answer 8): it is at `https://admin.<domain>` on the public ALB,
+   behind its WAF (the managed rules, the per-address limit, a tighter per-address limit on `/auth/`, and the optional
+   country allow-list `admin_allowed_countries`, default empty), and staff sign in with a Zuz staff passkey. There is
+   nothing to set up for it here.
 
 Webhook ingress is switched on by setting `webhook_provider_cidrs` to the provider's published
 egress ranges; it gets its own listener on 8443 whose security group admits only those ranges, plus

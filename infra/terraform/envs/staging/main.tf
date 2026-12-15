@@ -36,12 +36,19 @@ locals {
     # alias of the web distribution beside app.<domain>.
     apex    = var.domain
     console = "console.${var.domain}"
-    vpn     = "vpn.${var.domain}"
   }
 
   # T-0069: the console's own way to the IL API. It resolves to the internal ALB (private addresses, inside the VPC only), so the
   # console's calls do not leave through the NAT gateway and re-enter the public ALB.
   internal_api_host = "api-il-internal.${var.domain}"
+
+  # T-1500: the POST past the 8 KB body limit besides the roster import: a legal-text proposal (counsel's full text, both languages, up to 200 000
+  # characters each in the API's contract, T-0065; owner decision T-0072: legal text is published only through the admin console). The console has
+  # no page for it yet, so `/legal/documents` on the admin host is the path reserved for it (the card that builds the page must use it, or change
+  # this line with it); the console forwards the text to the API's operation, whose path is pinned to the OpenAPI document by a test
+  # (apps/admin/src/infra-contract.test.ts). No other console form can pass 8 KB in practice (see that test for the measurement).
+  admin_legal_proposal_path_regex = "^/legal/documents$"
+  api_legal_proposal_path_regex   = "^/v1/admin/legal/documents$"
 
   # One api, jit and worker service per market (T-0026): the same image with MARKET set, on the shared
   # database, KMS keys and secrets (party ids are unique across markets). `rule` offsets each market's
@@ -377,13 +384,6 @@ module "logs_bucket" {
   name   = "${local.name}-logs-${var.account_id}"
 }
 
-resource "aws_iam_saml_provider" "identity_center" {
-  count = var.identity_center_saml_metadata == null ? 0 : 1
-
-  name                   = "${local.name}-identity-center"
-  saml_metadata_document = var.identity_center_saml_metadata
-}
-
 module "network" {
   source             = "../../modules/network"
   availability_zones = local.availability_zones
@@ -391,10 +391,6 @@ module "network" {
   cidr               = "10.10.0.0/16"
   single_nat_gateway = var.single_nat_gateway
   log_kms_key_arn    = module.kms_logs.key_arn
-  client_vpn = var.identity_center_saml_metadata == null ? null : {
-    server_certificate_arn = aws_acm_certificate_validation.this.certificate_arn
-    saml_provider_arn      = aws_iam_saml_provider.identity_center[0].arn
-  }
 
   permissions_boundary_arn = aws_iam_policy.deploy_boundary.arn # T-0039
 }
@@ -661,21 +657,21 @@ module "alb" {
   deletion_protection = var.deletion_protection
   webhook_listener    = length(var.webhook_provider_cidrs) == 0 ? null : { allowed_cidrs = var.webhook_provider_cidrs }
 
-  # T-0068: the console's roster import (up to 900 KB) is the one body over 8 KB the WAF lets through; it calls the IL API host (CONSOLE_API_URL).
-  large_body_route = { host = local.market_hosts["il"].api, path_regex = "^/v1/institutions/[0-9a-f-]+/rosters$" }
-}
+  # T-0068: the console's roster import (up to 900 KB) is a body over 8 KB the WAF lets through; it calls the IL API host (CONSOLE_API_URL).
+  # T-1500: the admin console's legal-text proposals (counsel's full text, up to 2 x 200 000 characters in the API's contract, T-0065) are the
+  # other: a POST to the console's own path on the admin host, which crosses this ALB's WAF between the browser and the console.
+  large_body_routes = [
+    { host = local.market_hosts["il"].api, path_regex = "^/v1/institutions/[0-9a-f-]+/rosters$" },
+    { host = local.hosts.admin, path_regex = local.admin_legal_proposal_path_regex },
+  ]
 
-module "admin_alb" {
-  source              = "../../modules/alb"
-  name                = "${local.name}-admin"
-  internal            = true
-  vpc_id              = module.network.vpc_id
-  vpc_cidr            = module.network.vpc_cidr
-  subnet_ids          = module.network.private_subnet_ids
-  certificate_arn     = aws_acm_certificate_validation.this.certificate_arn
-  access_logs_bucket  = module.logs_bucket.bucket_name
-  log_kms_key_arn     = module.kms_logs.key_arn
-  deletion_protection = var.deletion_protection
+  # T-1500 (owner answer 8, no VPN): the admin console is public on this ALB, so its host has a tighter per-address limit on /auth/ and an
+  # optional country allow-list (var.admin_allowed_countries, default none).
+  admin_host_rules = {
+    host               = local.hosts.admin
+    auth_per_5_minutes = 100
+    countries          = var.admin_allowed_countries
+  }
 }
 
 # T-0069: the console-to-API hop. An internal ALB (private subnets, reachable from inside the VPC only) forwards to the IL API service, so the
@@ -699,12 +695,16 @@ module "internal_alb" {
   # sit on the public ALB, which the browser reaches directly.
   sso_rate_limits = null
 
-  # The trust boundary (T-0069): the API believes the client address the sender forwards, so only the console's tasks may connect, not the VPC
-  # (Client VPN users are source-NATed into it and could forge x-forwarded-for). T-1497: the admin console is the second sender: its staff ceremonies
+  # The trust boundary (T-0069): the API believes the client address the sender forwards, so only the two consoles' security groups may connect, not
+  # the VPC (anything else inside it could forge x-forwarded-for). T-1497: the admin console is the second sender: its staff ceremonies
   # (a console assertion or a staff token, T-1485) carry the forwarded browser address the API counts, which they would not if the calls left
   # through the NAT gateway (every staff member would count as one address).
   allowed_security_group_ids = [module.console.security_group_id, module.admin.security_group_id]
-  large_body_route           = { host = local.internal_api_host, path_regex = "^/v1/institutions/[0-9a-f-]+/rosters$" }
+  # T-0068: the roster import. T-1500: the API's legal-text proposal, which the admin console forwards from its own request (see the public ALB).
+  large_body_routes = [
+    { host = local.internal_api_host, path_regex = "^/v1/institutions/[0-9a-f-]+/rosters$" },
+    { host = local.internal_api_host, path_regex = local.api_legal_proposal_path_regex },
+  ]
 }
 
 module "api" {
@@ -886,14 +886,15 @@ module "admin" {
   }
   secret_kms_key_arns = [module.kms_secrets.key_arn]
   log_kms_key_arn     = module.kms_logs.key_arn
-  # T-1544: module.admin_alb's group is already named "${local.name}-admin" (modules/alb names its group var.name) and EC2 allows one group
-  # per name in a VPC, so the service's group takes its own.
+  # T-1544: the service's group keeps its own name, "-admin-svc" (an ALB's group is named after the ALB and EC2 allows one group per name in a
+  # VPC; T-1500 removed the internal admin ALB, the name stays so the group is not replaced).
   security_group_name = "${local.name}-admin-svc"
   ingress = {
-    listener_arn          = module.admin_alb.https_listener_arn
-    alb_security_group_id = module.admin_alb.security_group_id
+    # T-1500: the public ALB's HTTPS listener (and its WAF), no longer an internal ALB behind a VPN.
+    listener_arn          = module.alb.https_listener_arn
+    alb_security_group_id = module.alb.security_group_id
     host_headers          = [local.hosts.admin]
-    priority              = 10
+    priority              = 40
     health_check_path     = "/healthz"
   }
 
@@ -1055,8 +1056,8 @@ resource "aws_route53_record" "admin" {
   name    = local.hosts.admin
   type    = "A"
   alias {
-    name                   = module.admin_alb.dns_name
-    zone_id                = module.admin_alb.zone_id
+    name                   = module.alb.dns_name
+    zone_id                = module.alb.zone_id
     evaluate_target_health = false
   }
 }
@@ -1252,7 +1253,7 @@ module "alarms" {
   ingress_services = merge(
     { for k, m in module.api : "api-${k}" => { load_balancer_arn = module.alb.arn, target_group_arn = m.target_group_arn, run = "RUN-05" } },
     { for k, m in module.jit : "jit-${k}" => { load_balancer_arn = module.alb.arn, target_group_arn = m.target_group_arn, run = "RUN-02" } },
-    { admin = { load_balancer_arn = module.admin_alb.arn, target_group_arn = module.admin.target_group_arn, run = "RUN-05" } },
+    { admin = { load_balancer_arn = module.alb.arn, target_group_arn = module.admin.target_group_arn, run = "RUN-05" } },
     { console = { load_balancer_arn = module.alb.arn, target_group_arn = module.console.target_group_arn, run = "RUN-05" } },
   )
 

@@ -1,6 +1,6 @@
 # Domain and mail records (T-0057)
 
-The public zone lives in club-shared (`envs/shared`). Everything under it (the API hosts, `app.`, `console.`, `admin.`, `vpn.`)
+The public zone lives in club-shared (`envs/shared`). Everything under it (the API hosts, `app.`, `console.`, `admin.`)
 is written by the environment roots; the mail and certificate records below are written by the shared root.
 
 ## Order
@@ -134,7 +134,7 @@ a redirect. The entitlements and the Android filter name the apex `zuzime.com`, 
 | staging | `staging.zuzime.com` | `https://staging.zuzime.com/.well-known/...` (the host the `review` build uses; `app.staging.zuzime.com`, unchanged) |
 
 - **Certificates (T-1307).** Each environment has two ACM certificates with the same names, `domain_name = var.domain` (the apex) and the SAN
-  `*.<domain>`: one in the stack's region (`var.region`) for the ALBs and the Client VPN, and one in us-east-1 (`var.edge_region`, the `aws.edge`
+  `*.<domain>`: one in the stack's region (`var.region`) for the ALBs, and one in us-east-1 (`var.edge_region`, the `aws.edge`
   provider) for CloudFront, which takes certificates (and CLOUDFRONT-scope WAF) only there. Both cover the apex and `app.`; a wildcard alone would
   not cover the apex, the certificate's own name does. ACM's DNS validation CNAME is per domain and account and works in any region, so both
   certificates validate through the one set of records (`aws_route53_record.acm_validation`).

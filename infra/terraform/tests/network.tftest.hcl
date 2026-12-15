@@ -119,58 +119,21 @@ run "endpoints_and_flow_logs" {
     error_message = "flow logs must capture all traffic into a CMK-encrypted log group"
   }
 
+  # T-1500 (owner answer 8, no VPN): the module builds no Client VPN. Its resources, its own subnets and its input are gone, so the nine
+  # subnets are the whole of the network and nothing here is tied to a VPN or an Identity Center application.
   assert {
-    condition     = length(aws_ec2_client_vpn_endpoint.this) == 0
-    error_message = "Client VPN is off unless configured"
-  }
-}
-
-# T-0914: Client VPN source-NATs to its interface in the associated subnet, so it gets subnets of its own
-# and the admin console's IP gate can tell VPN traffic from the ECS tasks in the app subnets. Applied
-# against the mocks (nothing reaches AWS) so the association's subnet ids are known to compare.
-run "client_vpn_has_its_own_subnets" {
-  command = apply
-
-  module {
-    source = "./modules/network"
-  }
-
-  # A mocked apply invents ARNs as random strings; the flow log validates the two it is given.
-  override_resource {
-    target = aws_cloudwatch_log_group.flow
-    values = { arn = "arn:aws:logs:us-east-1:111111111111:log-group:/zuz/test/flow" }
-  }
-
-  override_resource {
-    target = aws_iam_role.flow
-    values = { arn = "arn:aws:iam::111111111111:role/zuz-test-flow" }
-  }
-
-  variables {
-    client_vpn = {
-      server_certificate_arn = "arn:aws:acm:us-east-1:111111111111:certificate/00000000-0000-0000-0000-000000000000"
-      saml_provider_arn      = "arn:aws:iam::111111111111:saml-provider/zuz-test"
-    }
+    condition     = length(aws_subnet.public) + length(aws_subnet.private) + length(aws_subnet.database) == 9
+    error_message = "T-1500: three tiers of three subnets, and no subnet for a VPN"
   }
 
   assert {
-    condition     = length(aws_subnet.vpn) == 3 && toset(aws_subnet.vpn[*].availability_zone) == toset(aws_subnet.private[*].availability_zone)
-    error_message = "expected one VPN subnet per AZ"
+    condition     = length(aws_subnet.public) == 3 && !strcontains(file("modules/network/main.tf"), "client_vpn") && !strcontains(file("modules/network/variables.tf"), "client_vpn") && !strcontains(file("modules/network/outputs.tf"), "client_vpn")
+    error_message = "T-1500: modules/network declares no Client VPN resource, input or output"
   }
 
   assert {
-    condition     = length(distinct(concat(aws_subnet.public[*].cidr_block, aws_subnet.private[*].cidr_block, aws_subnet.database[*].cidr_block, aws_subnet.vpn[*].cidr_block))) == 12
-    error_message = "the VPN subnets must not overlap any other tier"
-  }
-
-  assert {
-    condition     = toset(aws_ec2_client_vpn_network_association.this[*].subnet_id) == toset(aws_subnet.vpn[*].id)
-    error_message = "the VPN must be associated with its own subnets, never the app subnets"
-  }
-
-  assert {
-    condition     = output.client_vpn_source_cidrs == aws_subnet.vpn[*].cidr_block && length(setintersection(toset(output.client_vpn_source_cidrs), toset(aws_subnet.private[*].cidr_block))) == 0
-    error_message = "the console's IP gate must list the VPN subnets and nothing the ECS tasks run in"
+    condition     = output.security_group_names == [aws_security_group.endpoints.name]
+    error_message = "T-1500: the endpoints group is the module's only security group"
   }
 }
 
@@ -203,11 +166,24 @@ run "grants_are_listed" {
 }
 
 # T-1545: the S3 gateway endpoint's prefix list is an output so a task's security group can allow 443 to S3 (ECR image layers come from S3).
+# Applied against the mocks (nothing reaches AWS) so the endpoint's computed prefix list is known to compare. (T-1500: this run is now the module's apply;
+# the Client VPN run that used to apply the module first is gone, and a plan alone leaves the computed id unknown.)
 run "s3_prefix_list_is_exported" {
-  command = plan
+  command = apply
 
   module {
     source = "./modules/network"
+  }
+
+  # A mocked apply invents ARNs as random strings; the flow log validates the two it is given.
+  override_resource {
+    target = aws_cloudwatch_log_group.flow
+    values = { arn = "arn:aws:logs:us-east-1:111111111111:log-group:/zuz/test/flow" }
+  }
+
+  override_resource {
+    target = aws_iam_role.flow
+    values = { arn = "arn:aws:iam::111111111111:role/zuz-test-flow" }
   }
 
   assert {

@@ -21,7 +21,7 @@ variable "internal" {
 }
 
 variable "allowed_security_group_ids" {
-  description = "Internal ALB only. When non-empty, replaces the VPC-CIDR ingress: only these security groups may connect (T-0069). An empty list on an internal ALB reverts to the VPC-wide rule, which admits Client VPN users too."
+  description = "Internal ALB only. When non-empty, replaces the VPC-CIDR ingress: only these security groups may connect (T-0069). An empty list on an internal ALB reverts to the VPC-wide rule, which admits everything inside the VPC."
   type        = list(string)
   default     = []
 }
@@ -59,18 +59,56 @@ variable "managed_rule_groups" {
   ]
 }
 
-variable "large_body_route" {
+variable "large_body_routes" {
   description = <<-EOT
-    The one route allowed past the common rule set's SizeRestrictions_BODY (bodies over 8 KB): POST to a host and a path.
-    `host` is the exact lowercase Host header; `path_regex` is a full-match RE2 expression on the URI path.
-    null (the default) keeps the rule blocking everywhere. Every other route still blocks oversized bodies.
+    The routes allowed past the common rule set's SizeRestrictions_BODY (bodies over 8 KB): a POST (or the named method) to a host and a path.
+    `host` is the exact lowercase Host header; `path_regex` is a full-match RE2 expression on the URI path; `method` defaults to POST.
+    An empty list (the default) keeps the rule blocking everywhere. A request passes only when its host, its method for that host and its path
+    for that host and method all belong to one listed route (an OR over the routes, never a mix of two); every other route still blocks
+    oversized bodies. T-1500: a list, because the admin host's legal-text proposals join the roster import on the public ALB.
   EOT
-  type = object({
+  type = list(object({
     host       = string
     path_regex = string
     method     = optional(string, "POST")
+  }))
+  default = []
+
+  validation {
+    condition     = length(distinct([for r in var.large_body_routes : lower(r.host)])) <= 8 && length(distinct([for r in var.large_body_routes : "${lower(r.host)} ${r.method}"])) <= 20
+    error_message = "At most 8 exempt hosts and 20 host and method pairs (the WAF rule priorities are laid out for that)."
+  }
+
+  validation {
+    condition     = alltrue([for k in distinct([for r in var.large_body_routes : "${lower(r.host)} ${r.method}"]) : length(join("|", [for r in var.large_body_routes : "(${r.path_regex})" if "${lower(r.host)} ${r.method}" == k])) <= 200])
+    error_message = "The path expressions of one host and method must join into at most 200 characters (the WAF regular expression limit)."
+  }
+}
+
+variable "admin_host_rules" {
+  description = <<-EOT
+    T-1500 (owner answer 8, no VPN): the admin console is served from this ALB, so its host gets two rules of its own beside the global ones.
+    `auth_per_5_minutes` is a per-address limit on `^/auth/` paths of that host (sign-in, enrolment, passkey ceremonies), keyed on the address that
+    connected to the ALB (`IP`, never `FORWARDED_IP`, which trusts the first X-Forwarded-For entry, the one the client writes). `countries` is an
+    optional allow-list of ISO 3166 alpha-2 codes: when non-empty, the admin host is blocked from every other country (also by the connecting
+    address); empty (the default) adds no geo rule. null adds neither rule.
+  EOT
+  type = object({
+    host               = string
+    auth_per_5_minutes = optional(number, 100)
+    countries          = optional(list(string), [])
   })
   default = null
+
+  validation {
+    condition     = var.admin_host_rules == null ? true : (var.admin_host_rules.auth_per_5_minutes >= 10 && var.admin_host_rules.auth_per_5_minutes <= 2000)
+    error_message = "auth_per_5_minutes must be between 10 (the WAF minimum) and 2000 (the global limit's default)."
+  }
+
+  validation {
+    condition     = var.admin_host_rules == null ? true : alltrue([for c in var.admin_host_rules.countries : can(regex("^[A-Z]{2}$", c))])
+    error_message = "countries are upper-case ISO 3166 alpha-2 codes, such as IL and US."
+  }
 }
 
 variable "rate_limit_per_5_minutes" {

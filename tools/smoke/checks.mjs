@@ -68,9 +68,6 @@ export function isVersionRefusal(e) {
   return e?.code === 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION' || /protocol version|unsupported protocol/i.test(text);
 }
 
-/** Network failures that mean "nothing answered from here" (the admin host behind an allow-list or the VPN). */
-const REFUSAL_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
-
 /** What the TLS probes do: injected in the tests, node:tls in the CLI. Resolves with the negotiated protocol and cipher, rejects on failure. */
 export function realTlsProbe({ host, port, minVersion, maxVersion, ciphers, timeoutMs = 10_000 }) {
   return new Promise((resolve, reject) => {
@@ -206,25 +203,51 @@ export function buildChecks() {
       },
     },
     {
-      name: 'admin-closed-outside-vpn',
+      // T-1500 (owner answer 8, no VPN): the admin console is on the internet behind the WAF, so "closed from outside" is no longer true. What is
+      // true is that a stranger sees the sign-in page and nothing else: the page answers with the security headers, and every other path sends an
+      // unauthenticated request to sign-in (a redirect, or a 401) without a console page in the body.
+      name: 'admin-public-sign-in',
       async run({ client, urls, lookup = dns.promises.lookup }) {
         if (!urls.admin) skip('no admin URL given (--admin-url)');
-        // A name that does not resolve is a typo or a missing record, not a closed door.
+        // A name that does not resolve is a typo or a missing record (the apply creates it), not a console that is closed.
         try {
           await lookup(urls.admin.host.replace(/^\[|\]$/g, ''));
         } catch (e) {
-          fail(`the admin host does not resolve (${e?.code ?? 'error'}): that is not a refusal`);
+          fail(`the admin host does not resolve (${e?.code ?? 'error'}): the Route 53 record for it is missing or not yet propagated`);
         }
-        let r;
+        const wafRefusal = (path, r) => (r.status === 403 ? `admin ${path} answered 403: the WAF refused this runner (a country allow-list that omits it, or a rate rule), or the load balancer has no rule for the host` : undefined);
+        const failIf = (why) => why && fail(why);
+        let page;
+        let root;
         try {
-          r = await client.get(targetUrl(urls.admin, '/'));
+          page = await client.get(targetUrl(urls.admin, '/auth/sign-in'));
+          root = await client.get(targetUrl(urls.admin, '/'));
         } catch (e) {
-          const code = e?.cause?.code ?? e?.code;
-          if (REFUSAL_CODES.has(code) || e?.name === 'TimeoutError' || e?.name === 'AbortError') return `no answer from here (${code ?? e.name}): closed outside the VPN`;
-          fail(`the admin host failed in a way that is not a refusal: ${code ?? e?.name}: ${e instanceof Error ? e.message : String(e)}`);
+          fail(`the admin host did not answer: ${e?.cause?.code ?? e?.code ?? e?.name}: ${e instanceof Error ? e.message : String(e)}`);
         }
-        if (r.status !== 403) fail(`admin answered ${r.status} to a request from outside the VPN; only 403, a refusal or a timeout counts as closed`);
-        return 'refused with 403';
+        failIf(wafRefusal('/auth/sign-in', page));
+        if (page.status !== 200) fail(`admin GET /auth/sign-in answered ${page.status}, wanted 200`);
+        const missing = WEB_HEADER_RULES.filter((rule) => !rule.test(page.header)).map((rule) => rule.need);
+        if (missing.length) fail(`admin sign-in page lacks: ${missing.join('; ')}`);
+        failIf(wafRefusal('/', root));
+        if (root.status === 200) fail(`admin GET / answered 200 to a request with no session: the console would be open (${root.text.slice(0, 60).replace(/\s+/g, ' ')})`);
+        if (root.status === 401) {
+          if (root.text.length > 2000) fail('admin GET / answered 401 with a large body: it may carry console content');
+          return `sign-in page 200 with ${WEB_HEADER_RULES.map((x) => x.name).join(', ')}; GET / without a session answers 401`;
+        }
+        if (![302, 303, 307, 308].includes(root.status)) fail(`admin GET / answered ${root.status} to a request with no session; wanted a redirect to sign-in or 401`);
+        const location = root.header('location') ?? '';
+        const toSignIn = (() => {
+          try {
+            const u = new URL(location, urls.admin.origin);
+            return u.origin === urls.admin.origin && u.pathname === '/auth/sign-in';
+          } catch {
+            return false;
+          }
+        })();
+        if (!toSignIn) fail(`admin GET / redirected to ${location.slice(0, 80) || '(no location)'}, wanted this host's /auth/sign-in`);
+        if (root.text.length > 2000) fail('admin GET / redirected with a large body: it may carry console content');
+        return `sign-in page 200 with ${WEB_HEADER_RULES.map((x) => x.name).join(', ')}; GET / without a session redirects (${root.status}) to /auth/sign-in`;
       },
     },
     {

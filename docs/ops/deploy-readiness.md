@@ -46,7 +46,7 @@ today**, for four independent reasons, any one of which stops a launch:
 | 14 | Medium | Mail authentication (SPF, DKIM, DMARC) and CAA missing; the domain and account e-mails are `zuz.example` placeholders | `envs/shared/variables.tf`, `envs/prod/variables.tf:30` | T-0057 |
 | 15 | Medium | No image scan, no SBOM, base images pinned by tag only | `release.yml`, Dockerfiles | T-0049 |
 | 16 | Medium | The p99 under 300 ms target has no load test against a deployed JIT | no k6 or equivalent in repo | T-0055 |
-| 17 | Medium | No acceptance record: restore drill (RUN-08), alarm test, VPN reach, a full empty-account deploy | `docs/runbooks/RUN-08-*.md` "Last tested" | T-0060 |
+| 17 | Medium | No acceptance record: restore drill (RUN-08), alarm test, staff sign-in at `admin.<domain>`, a full empty-account deploy | `docs/runbooks/RUN-08-*.md` "Last tested" | T-0060 |
 | 19 | High | There is no JIT process: `SERVICE_ROLE` is read by nothing, so the "jit" ECS service is a second full copy of the API, and `club_jit` holds grants on two `cards` tables only, so pointing the service at it would break card authorisation (found starting T-0045, 2026-11-06) | `grep SERVICE_ROLE` over the code; `db/migrations/ledger/0007_cards.sql:37-39` | T-0063, T-0064, then T-0045 |
 | 18 | Low | Resolved 2026-12-13 (D1): removed, T-1478 and T-1479. (Was: `TEMPORAL_*` secrets and variables required by the config and Terraform, though workers run on the plain scheduler and no Temporal client is a dependency.) | `packages/domain/src/config.ts`, `apps/worker/README.md` | Decision D1 |
 
@@ -94,7 +94,6 @@ Cards that touch only `infra/` or only the app can run in parallel; T-0040 and T
 | Vendor contracts and sandbox credentials: Stripe, Twilio, Postmark, Expo, Airalo, Cover Genius, WorkOS, Apple, Google | Owner | each as `request_credential` / `put-secret-value`, never in the repo |
 | ADR-006: card processor, sponsor bank, KYC, FX and payout rails | Owner | blocks every money flag |
 | Apple Developer and Google Play accounts, store listings, privacy labels, review submission | Owner | T-0058 documents the steps |
-| Client VPN identity application and admin OIDC client | Admin | `infra/terraform/README.md` step 6 |
 | Pager vendor, on-call rota, `#incidents`, external status page | Owner | T-0054 takes the endpoint as a variable |
 | Legal text (terms, privacy, disclosures) and plan prices entered through the console | Counsel / Finance | two-person approved |
 | Penetration test, SOC 2 evidence, bank sign-off on `docs/bank-review/` | Owner | folders exist; sessions are scheduled outside the repo |
