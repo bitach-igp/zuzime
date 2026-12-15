@@ -11,8 +11,8 @@ This page describes the split once it is complete. Three rules apply earlier, ea
   request waits for the owner's "plan read" from then on. The hourly desktop checker obeys it too.
 - The rule against adding a path the private repository owns starts at T-1587 (the freeze). Until then new runbooks,
   infrastructure and operating docs are added here as before.
-- Desktop requests keep going to this repository's `handoff/desktop/` until T-1600 and T-1601 change that (section
-  "Desktop handoff").
+- Desktop requests keep going to this repository's `handoff/desktop/` until T-1600, which pauses new desktop steps until
+  T-1601 sends them to the private repository (section "Desktop handoff").
 
 Everything else here, the private repository included, is a plan until its card has merged.
 
@@ -45,8 +45,13 @@ refuses the change until it has one.
 | New desktop handoff requests, private cards | Private | From T-1601 (requests) and once the private repository exists (cards): created in `<private-repo>` (sections "Desktop handoff" and "Cards across two repositories"); no path in this repository. |
 | `handoff/` | Archive | Public and read-only from the cutover, as it stands when T-1600 merges. |
 
+Where two rows cover a path, the most specific row wins: the longest path prefix. `tools/` is Public except the three
+paths the private rows name, and `docs/ops/` is Private except `docs/ops/autopilot-log.md`. The test lists these
+overlaps and fails a new one.
+
 Moved paths are copied by T-1586 and removed from this repository by T-1598, T-1599 and T-1600. Until then both copies
-exist, and T-1587 stops the public copy from drifting.
+exist, and T-1587 stops the public copy from drifting. A removed path stays in this repository's git history, forks and
+clones: removal stops new copies and is not redaction (see "Already published" in `docs/setup/public-repo.md`).
 
 ## How the private repository reads public code
 
@@ -94,15 +99,17 @@ The rules below apply once the private repository exists (T-1585); until then ev
 
 ## Desktop handoff
 
-Until T-1600 merges, requests go to this repository's `handoff/desktop/`, as `handoff/README.md` and AGENTS.md say now.
-The private repository does not exist before T-1585, and nothing moves before the seed (T-1586).
+Until T-1600 merges, requests go to this repository's `handoff/desktop/`, as AGENTS.md says now. The private repository
+does not exist before T-1585, and nothing moves before the seed (T-1586). After that the cards run in this order:
 
-The end state comes in three steps:
-
-- T-1600 makes this repository's `handoff/` a read-only archive (a test pins its file list), and its README says new
-  requests go to the private repository.
-- T-1601 changes AGENTS.md and the agent skills to send new requests to the private repository's `handoff/desktop/`.
-- T-1603 (owner) moves the desktop checker to the private repository.
+- T-1585 (owner, step 13): the desktop checker is set to watch the private repository's `handoff/desktop/` as well as
+  this repository's. From then on one checker serves both.
+- T-1600: this repository's `handoff/` becomes a read-only archive (a test pins its file list) and its README says new
+  requests go to the private repository. The same card adds one sentence to AGENTS.md: start no card that needs a
+  desktop step until the agent rules are rewritten. So between T-1600 and T-1601 no desktop step starts.
+- T-1601: AGENTS.md and the agent skills send new requests to the private repository's `handoff/desktop/`, and the merge
+  gate reads their results from the private `handoff/done/`.
+- T-1603 (owner, step 4): the checker stops watching this repository's archive and serves the private repository alone.
 
 From T-1601 a request carries two extra lines beyond the format in `handoff/README.md`:
 
@@ -153,10 +160,11 @@ preview and site workflows are not guarded. If an apply is cut off anyway, the d
 
 ## Infrastructure changes during the cutover
 
-The hold runs from T-1604 (the public plan check paused) until T-1605 step 6 (the first green private plan, after the
-plan role's private trust is applied in T-1596). In that window an infrastructure pull request in either repository is
-held. That is any pull request that changes a file under `infra/`, including `.terraform.lock.hcl`, build specs,
-scripts and any policy or template a module reads.
+The hold runs from the merge of this page until T-1605 step 6 (the first green private plan, after the plan role's
+private trust is applied in T-1596). That is stricter than starting at T-1604, which is the owner's own set of steps
+for the hold (the public plan check paused, old plan comments deleted) and follows right after this merge. In the window
+an infrastructure pull request in either repository is held. That is any pull request that changes a file under
+`infra/`, including `.terraform.lock.hcl`, build specs, scripts and any policy or template a module reads.
 
 A held pull request merges only after the owner has run its plan by hand (T-1604 step 2 says how) and written
 "plan read" on the pull request, with no plan text.
@@ -175,10 +183,10 @@ A held pull request merges only after the owner has run its plan by hand (T-1604
 ## Cutover order
 
 Every card of the split, once each, in the order they run. Owner cards are marked. The hold of the previous section is
-marked from the card that starts it to the step that ends it.
+marked where it starts and where it ends.
 
-1. T-1584: this map.
-2. T-1604 (owner; the hold starts): pause the public plan check, hold infrastructure pull requests, tidy old plan comments, take the runner off this repository.
+1. T-1584 (the hold starts when it merges): this map.
+2. T-1604 (owner; the hold's own steps): pause the public plan check, hold infrastructure pull requests, tidy old plan comments, take the runner off this repository.
 3. T-1585 (owner): create the private repository, move the runner.
 4. T-1586: seed the private repository at one pinned public commit.
 5. T-1587: freeze the moved paths here.
@@ -212,10 +220,10 @@ The plain steps are in each card:
 
 - T-1604: now. Pause the public plan check, hold infrastructure pull requests, delete old plan comments, take the runner
   off this repository.
-- T-1585: create the private repository, move the runner.
+- T-1585: create the private repository, move the runner, point the desktop checker at both repositories.
 - T-1596: secrets, trust apply.
 - T-1597: two secrets before its merge.
 - T-1605: prod pipeline apply, first private deploy.
 - T-1598: turn the trust switch off after its merge.
-- T-1603: finish, including deleting old logs of the moved workflows.
+- T-1603: finish, including deleting old logs of the moved workflows and stopping the desktop checker from watching this repository.
 - T-1608: launch day.

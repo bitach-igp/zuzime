@@ -15,9 +15,9 @@ const doc = () => {
   assert.ok(existsSync(ROOT + DOC), `${DOC} is missing`);
   return read(DOC);
 };
-// Tracked files plus new ones not yet added, so the check also reads a file before it is committed.
+// Tracked and staged files (`git add` a new file before running this test); a stray untracked local file is ignored.
 const tracked = (...paths) =>
-  execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', ...paths], { cwd: ROOT, maxBuffer: 1 << 28 })
+  execFileSync('git', ['ls-files', '-z', '--cached', ...paths], { cwd: ROOT, maxBuffer: 1 << 28 })
     .toString('utf8')
     .split('\0')
     .filter(Boolean);
@@ -103,6 +103,28 @@ test('TST-SPL-002: every top-level directory and every workflow is in exactly on
   const uncovered = tracked().filter((f) => !exact.has(f) && !dirTokens.some((t) => f.startsWith(t)));
   assert.deepEqual(uncovered.slice(0, 20), [], `${uncovered.length} tracked files have no row in the table`);
 
+  // Where two rows cover a path the most specific row (longest prefix) wins. Overlaps across the Public and Private
+  // sides are the listed exceptions only: a new one fails until it is added here and explained in the doc.
+  const side = new Map();
+  for (const r of rows) for (const t of tokens(r[0])) side.set(t, r[1].split(/\s/)[0]);
+  const classOf = (path) => {
+    const hit = [...side.keys()].filter((t) => t === path || (t.endsWith('/') && path.startsWith(t))).sort((a, b) => b.length - a.length)[0];
+    return hit === undefined ? undefined : side.get(hit);
+  };
+  const overlaps = [];
+  for (const [a, sa] of side) for (const [b, sb] of side) if (a !== b && a.endsWith('/') && b.startsWith(a) && sa !== sb) overlaps.push(`${a} > ${b}`);
+  assert.deepEqual(overlaps.sort(), [
+    'docs/ops/ > docs/ops/autopilot-log.md',
+    'tools/ > tools/release/deploy/',
+    'tools/ > tools/release/prod/',
+    'tools/ > tools/runner/',
+  ]);
+  assert.match(doc(), /most specific row wins/, 'the doc must state the most-specific-row rule');
+  for (const [path, want] of [['tools/smoke/index.mjs', 'Public'], ['tools/runner/setup.sh', 'Private'], ['tools/release/deploy/deploy.sh', 'Private'], ['tools/release/release.test.mjs', 'Public'],
+    ['docs/ops/autopilot-log.md', 'Public'], ['docs/ops/store-review-log.md', 'Private'], ['infra/terraform/main.tf', 'Private'], ['handoff/README.md', 'Archive']]) {
+    assert.equal(classOf(path), want, `${path} resolves to ${classOf(path)}, expected ${want}`);
+  }
+
   // Every workflow file is in exactly one row, by its full path.
   const workflows = tracked('.github/workflows').filter((f) => /\.ya?ml$/.test(f));
   assert.ok(workflows.length >= 5, 'workflows not found');
@@ -135,7 +157,9 @@ test('TST-SPL-003: the cutover section names each card of the split once and in 
 test('TST-SPL-004: AGENTS.md links the map and carries the hold line', () => {
   const agents = read('AGENTS.md').replace(/\s+/g, ' ');
   assert.ok(agents.includes(DOC), `AGENTS.md does not link ${DOC}`);
-  for (const part of ['`<private-repo>`', '`infra/`', '"plan read"', 'T-1605 step 6', 'from T-1587 on']) assert.ok(agents.includes(part), `AGENTS.md split bullet lacks ${part}`);
+  for (const part of ['`<private-repo>`', '`infra/`', '"plan read"', 'T-1605 step 6']) assert.ok(agents.includes(part), `AGENTS.md split bullet lacks ${part}`);
+  // The naming rule is its own sentence with no start time; the freeze clause follows it with its own.
+  assert.match(agents, /Write the private repository's name only as `<private-repo>`, now and always\. From T-1587 on \(the freeze\) do not add a path/, 'AGENTS.md: naming rule must apply now, freeze from T-1587');
   assert.match(agents, /hourly desktop checker[^.]*obeys the same hold/, 'AGENTS.md must say the desktop checker obeys the hold');
   assert.ok(doc().includes('T-1605 step 6'), `${DOC} must name T-1605 step 6`);
 });
@@ -147,6 +171,7 @@ test('TST-SPL-005: the doc holds no account id, no ARN, no amount of money and n
   assert.deepEqual(ids, [], '12-digit numbers in the doc');
   assert.deepEqual([...text.matchAll(/\barn:\S*/gi)].map((m) => m[0]), [], 'ARNs in the doc');
   assert.deepEqual([...text.matchAll(/[$€₪£]\s?\d[\d,.]*|\bUSD\s?\d|\b\d[\d,.]*\s?(?:dollars|USD|EUR|ILS)\b/gi)].map((m) => m[0]), [], 'amounts of money in the doc');
+  assert.match(text, /not redaction/, 'the doc must say that removing a moved path is not redaction');
   assert.doesNotMatch(text, /accepted[- ]risk|risk (?:is |was )?accepted/i, 'an accepted-risk statement in the doc');
   // A GitHub plan tier ("Free plan", "Team plan", "Enterprise plan", "GitHub Team", "plan tier") is not for a public page.
   assert.doesNotMatch(text, /\b(?:free|team|pro|enterprise)\s+(?:plan|tier)\b|\bGitHub\s+(?:Free|Team|Pro|Enterprise)\b|\bplan\s+tier\b|\bpricing\s+tier\b/i, 'a plan tier in the doc');
