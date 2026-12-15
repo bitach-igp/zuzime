@@ -119,11 +119,13 @@ test('the script validates both commits as 40 lowercase hex and keeps them away 
 
 test('it dispatches preview-app.yml on main with remigrate=true and nothing else', () => {
   const s = code(scriptOf(stepText(jobText(), DISPATCH_STEP)));
-  const calls = [...s.matchAll(/\bgh [^\n]*/g)].map((m) => m[0].trim());
-  assert.equal(calls.length, 1, calls.join(' | '));
+  const all = [...s.matchAll(/\bgh [^\n]*/g)].map((m) => m[0].trim());
+  const calls = all.filter((c) => /^gh workflow/.test(c));
+  assert.equal(calls.length, 1, all.join(' | '));
+  assert.deepEqual(all.filter((c) => !/^gh workflow/.test(c)).map((c) => c.split(' ').slice(0, 3).join(' ')), ['gh run list', 'gh run view'], 'after the dispatch gh only lists and views runs');
   assert.match(calls[0], /^gh workflow run preview-app\.yml --ref main -f remigrate=true(;| |$)/);
   assert.equal([...calls[0].matchAll(/ -f /g)].length, 1, 'one input only');
-  assert.doesNotMatch(s, /gh api|gh run|--ref "?\$|-f remigrate=false|--field|--raw-field|-F /);
+  assert.doesNotMatch(s, /gh api|gh run (cancel|rerun|delete)|--ref "?\$|-f remigrate=false|--field|--raw-field|-F /);
 });
 
 test('every path of the script ends 0: no `exit 1`, no `set -e`, the failures warn', () => {
@@ -154,7 +156,7 @@ const hasBash = spawnSync('bash', ['-c', 'true']).status === 0;
 const maybe = hasBash ? test : test.skip;
 
 /** Runs the step's script. `git` and `gh` are stubs that log their argv; `git rev-parse` answers RESOLVE, `git diff` answers DIFF with DIFF_RC. */
-function run({ prev, newSha = NEW, resolve = PREV, diff = '', diffRc = '0', ghRc = '0', realGit = false, cwd }) {
+function run({ prev, newSha = NEW, resolve = PREV, diff = '', diffRc = '0', ghRc = '0', list, views, listRc = '0', realGit = false, cwd }) {
   const dir = mkdtempSync(join(tmpdir(), 'remigrate-'));
   try {
     const log = join(dir, 'calls.log');
@@ -172,7 +174,22 @@ esac
     }
     writeFileSync(join(dir, 'gh'), `#!/bin/bash
 printf 'gh %s\\n' "$*" >> '${log}'
-exit "\${GH_RC:-0}"
+case "$1 $2" in
+  "workflow run") exit "\${GH_WF_RC:-0}" ;;
+  "run list")
+    if [ "\${GH_LIST_RC:-0}" != 0 ]; then exit 1; fi
+    printf '%s' "$GH_LIST"
+    exit 0 ;;
+  "run view")
+    n=$(cat '${join(dir, 'views.n')}' 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > '${join(dir, 'views.n')}'
+    IFS=, read -ra seq <<< "\${GH_VIEWS:-completed:success}"
+    i=$((n - 1)); if [ "$i" -ge "\${#seq[@]}" ]; then i=$((\${#seq[@]} - 1)); fi
+    entry="\${seq[$i]}"
+    if [ "$entry" = error ]; then exit 1; fi
+    printf '{"status":"%s","conclusion":"%s"}' "\${entry%%:*}" "\${entry#*:}"
+    exit 0 ;;
+  *) echo "stub gh: unexpected $*" >&2; exit 97 ;;
+esac
 `);
     chmodSync(join(dir, 'gh'), 0o755);
     const script = scriptOf(stepText(jobText(), DISPATCH_STEP));
@@ -187,24 +204,33 @@ exit "\${GH_RC:-0}"
       RESOLVE: resolve,
       DIFF: diff,
       DIFF_RC: diffRc,
-      GH_RC: ghRc,
+      GH_WF_RC: ghRc,
+      GH_LIST_RC: listRc,
+      GH_LIST: list ?? DEFAULT_LIST,
+      ...(views === undefined ? {} : { GH_VIEWS: views }),
+      REMIGRATE_POLLS: '3',
+      REMIGRATE_INTERVAL: '0',
       ...(realGit ? { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' } : {}),
     };
-    // the runner's default shell: bash -e (-o pipefail), so a path that fell through on an error would show here
-    const r = spawnSync('/bin/bash', ['-e', '-o', 'pipefail', '-c', script], { env, encoding: 'utf8', ...(cwd ? { cwd } : {}) });
+    // a step without `shell:` gets `bash -e {0}` on a Linux runner (no pipefail; only an explicit `shell: bash` adds it), so a path that fell through on an error would show here
+    const r = spawnSync('/bin/bash', ['-e', '-c', script], { env, encoding: 'utf8', ...(cwd ? { cwd } : {}) });
     // with the real git the stub dir only holds gh: the calls log then has the gh lines
     return { ...r, calls: existsSync(log) ? readFileSync(log, 'utf8') : '', summary: existsSync(summary) ? readFileSync(summary, 'utf8') : '' };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+const DEFAULT_LIST = JSON.stringify([
+  { databaseId: 4242, status: 'queued', conclusion: '', createdAt: '2999-01-01T00:00:00Z' },
+  { databaseId: 1, status: 'completed', conclusion: 'success', createdAt: '2000-01-01T00:00:00Z' },
+]);
 const PREV_TAG = `sha-${'a'.repeat(12)}`;
 
 maybe('a release that changed db/ dispatches preview-app on main with remigrate=true, once, and compares exactly previous to new, limited to what the image ships', () => {
   const r = run({ prev: PREV_TAG, diff: 'db/migrations/ledger/0058_x.sql\ndb/migrations/ledger/atlas.sum\n' });
   assert.equal(r.status, 0, r.stderr);
   const lines = r.calls.split('\n').filter(Boolean);
-  assert.deepEqual(lines.filter((l) => l.startsWith('gh ')), ['gh workflow run preview-app.yml --ref main -f remigrate=true']);
+  assert.deepEqual(lines.filter((l) => l.startsWith('gh workflow')), ['gh workflow run preview-app.yml --ref main -f remigrate=true']);
   assert.ok(lines.includes(`git diff --name-only ${PREV} ${NEW} -- :(top)db :(top)tools/migrate/Dockerfile`), r.calls);
   assert.match(r.summary, /remigrate/);
   assert.doesNotMatch(r.stdout, /::warning::/);
@@ -230,6 +256,7 @@ maybe('fail open: no previous tag (none, unknown, empty, garbage, an option) can
     assert.match(r.stdout, /::warning::/, prev);
     assert.doesNotMatch(r.calls, /git diff|^gh /m, prev);
     assert.match(r.stdout, /preview-app/, 'the warning names the manual run');
+    if (prev && !['none', 'unknown'].includes(prev)) assert.ok(!r.stdout.includes(prev) && !r.summary.includes(prev), `the unvalidated tag is not echoed: ${prev}`);
   }
 });
 
@@ -322,6 +349,104 @@ maybe('the pathspec is anchored at the top of the repository and matches db/ and
   }
 });
 
+// ---- the dispatched run is followed: a pending run can be superseded by the next push (fix round 1) -------------------------------
+
+const followScript = () => code(scriptOf(stepText(jobText(), DISPATCH_STEP)));
+
+test('after the dispatch the job finds the run it started and polls it, with validated ids, for a bounded time that fits the job timeout', () => {
+  const s = followScript();
+  assert.match(s, /gh run list --workflow preview-app\.yml --event workflow_dispatch --branch main --limit 10 --json databaseId,status,conclusion,createdAt/);
+  assert.match(s, /gh run view "\$run_id" --json status,conclusion/);
+  assert.match(s, /\^\[0-9\]\+\$/, 'the run id is digits only before it reaches gh');
+  assert.ok(s.indexOf('[0-9]+$') < s.indexOf('gh run view'), 'validated before it is passed to gh');
+  assert.match(s, /createdAt >= \$since/, 'only a run created at or after the dispatch');
+  const polls = Number(/REMIGRATE_POLLS:-(\d+)/.exec(s)?.[1]);
+  const interval = Number(/REMIGRATE_INTERVAL:-(\d+)/.exec(s)?.[1]);
+  assert.equal(polls, 20);
+  assert.equal(interval, 30);
+  const timeout = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(jobText())?.[1]);
+  assert.ok(timeout >= 15, `timeout-minutes ${timeout}`);
+  assert.ok(timeout * 60 >= polls * interval + 240, 'the polling plus checkout, fetch and the calls fit inside the job timeout');
+  // still no write call beyond the dispatch
+  assert.doesNotMatch(s, /gh run (cancel|rerun|delete)|gh api/);
+});
+
+maybe('a dispatched run that completes with success is followed to the end and reported, with no warning', () => {
+  const r = run({ prev: PREV_TAG, diff: 'db/x.sql\n', views: 'queued:,in_progress:,completed:success' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /::warning::/);
+  assert.equal([...r.calls.matchAll(/^gh run view 4242 --json status,conclusion$/gm)].length, 3, r.calls);
+  assert.match(r.calls, /^gh run list --workflow preview-app\.yml --event workflow_dispatch --branch main --limit 10 --json databaseId,status,conclusion,createdAt$/m);
+  assert.match(r.summary, /4242/);
+  assert.match(r.summary, /success/);
+});
+
+maybe('the newest run created at or after the dispatch is the one followed, an older one is not', () => {
+  const list = JSON.stringify([
+    { databaseId: 7, status: 'completed', conclusion: 'success', createdAt: '2000-01-01T00:00:00Z' },
+    { databaseId: 9, status: 'queued', conclusion: '', createdAt: '2999-01-01T00:00:00Z' },
+    { databaseId: 8, status: 'queued', conclusion: '', createdAt: '2998-01-01T00:00:00Z' },
+  ]);
+  const r = run({ prev: PREV_TAG, diff: 'db/x.sql\n', list });
+  assert.match(r.calls, /^gh run view 9 /m);
+  assert.doesNotMatch(r.calls, /^gh run view (7|8) /m);
+});
+
+maybe('a run only older than the dispatch, or none yet, is not followed: after the polls the job warns that the outcome is unknown and exits 0', () => {
+  for (const list of ['[]', JSON.stringify([{ databaseId: 7, status: 'completed', conclusion: 'success', createdAt: '2000-01-01T00:00:00Z' }])]) {
+    const r = run({ prev: PREV_TAG, diff: 'db/x.sql\n', list });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /::warning::.*unknown/i);
+    assert.match(r.stdout, /remigrate/);
+    assert.doesNotMatch(r.calls, /^gh run view/m);
+    assert.match(r.summary, /unknown/i);
+  }
+});
+
+maybe('a dispatched run that is cancelled (superseded by a later push), fails, times out or is skipped makes the job warn, name the by-hand run, and still exit 0', () => {
+  for (const conclusion of ['cancelled', 'failure', 'timed_out', 'skipped', 'startup_failure']) {
+    const r = run({ prev: PREV_TAG, diff: 'db/x.sql\n', views: `queued:,completed:${conclusion}` });
+    assert.equal(r.status, 0, `${conclusion}: ${r.stderr}`);
+    assert.match(r.stdout, new RegExp(`::warning::.*${conclusion}`), conclusion);
+    assert.match(r.stdout, /preview-app/, conclusion);
+    assert.match(r.stdout, /remigrate/, conclusion);
+    assert.match(r.summary, new RegExp(conclusion), conclusion);
+  }
+  const c = run({ prev: PREV_TAG, diff: 'db/x.sql\n', views: 'completed:cancelled' });
+  assert.match(c.stdout, /later push|superseded/i, 'a cancelled run is explained: the next push replaces a pending one');
+});
+
+maybe('a run that never completes within the polls warns that the outcome is unknown, and exits 0', () => {
+  const r = run({ prev: PREV_TAG, diff: 'db/x.sql\n', views: 'in_progress:' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /::warning::.*unknown/i);
+  assert.equal([...r.calls.matchAll(/^gh run view /gm)].length, 3, 'bounded by the number of polls');
+});
+
+maybe('a failing run list or run view is retried, then ends as an unknown outcome with a warning and exit 0', () => {
+  let r = run({ prev: PREV_TAG, diff: 'db/x.sql\n', listRc: '1' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /::warning::.*unknown/i);
+  r = run({ prev: PREV_TAG, diff: 'db/x.sql\n', views: 'error,error,completed:success' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /::warning::/, 'a transient error is retried');
+  r = run({ prev: PREV_TAG, diff: 'db/x.sql\n', views: 'error' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /::warning::.*unknown/i);
+});
+
+maybe('ids and conclusions that are not what gh documents never reach a command or a log line: non-digit run ids are ignored, an odd conclusion is not echoed', () => {
+  const evil = JSON.stringify([{ databaseId: '1; echo pwned', status: 'queued', conclusion: '', createdAt: '2999-01-01T00:00:00Z' }]);
+  let r = run({ prev: PREV_TAG, diff: 'db/x.sql\n', list: evil });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.calls, /^gh run view/m);
+  assert.doesNotMatch(r.stdout + r.summary, /pwned/);
+  r = run({ prev: PREV_TAG, diff: 'db/x.sql\n', views: 'completed:::error::injected' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stdout + r.summary, /injected/);
+  assert.match(r.stdout, /::warning::/);
+});
+
 // ---- docs: the manual step is now the fallback -----------------------------------------------------------------------------------
 
 test('preview-app.yml says the run is automatic after a release and the by-hand run is only for when it did not happen or failed', () => {
@@ -335,6 +460,12 @@ test('preview-app.yml says the run is automatic after a release and the by-hand 
     assert.match(text, /remigrate/, name);
     assert.match(text, /T-1583|release\.yml/, `${name} names where it comes from`);
   }
+  // a later push can replace the pending automatic run: say so, and never tell the reader there is nothing to do
+  for (const [name, text] of [['the warning', warnStep], ['the wait failure', waitStep], ['the input description', input]]) {
+    assert.match(text, /supersed|later push/i, `${name} says the automatic run can be superseded`);
+    assert.doesNotMatch(text, /nothing to do/i, name);
+  }
+  assert.match(warnStep, /warns/, 'the release job warns when it sees that');
   // the words the T-1566 tests pin stay
   assert.match(warnStep, /deployed to staging/);
   assert.match(waitStep, /deployed to staging/);
@@ -356,6 +487,13 @@ test('docs/setup/deploy.md describes the new job: after deploy-staging, actions 
   assert.match(para, /remigrate/);
   assert.match(para, /only (needed )?(if|when) the automatic run/i);
   assert.match(para, /no AWS|never touches AWS|holds no AWS/i);
+  const item = para.slice(0, para.indexOf('\n'));
+  assert.match(item, /supersed/i, 'the automatic run can be superseded by a later push');
+  assert.match(item, /gh run list/);
+  assert.match(item, /20 polls of 30 s|20 x 30 s|20 times 30/i, 'the bounded wait is stated');
+  assert.match(item, /re-run(ning)? only (the )?`?remigrate-preview`? job/i, 're-running only this job reuses the original previous_tag');
+  assert.match(item, /previous_tag/);
+  assert.doesNotMatch(item, /nothing to do/i);
 });
 
 test('docs/setup/release.md and infra/preview/README.md say the lag is closed by the release, with the by-hand run kept as the fallback', () => {
@@ -364,12 +502,17 @@ test('docs/setup/release.md and infra/preview/README.md say the lag is closed by
   assert.match(sec, /T-1583/);
   assert.match(sec, /automatic/i);
   assert.match(sec, /only if the automatic run/i);
+  assert.match(sec, /supersed/i);
+  assert.doesNotMatch(sec, /nothing to do/i);
   const readme = read('infra/preview/README.md');
   const lag = readme.slice(readme.indexOf('**The one lag.**'), readme.indexOf('**After a manual database drop.**'));
   assert.match(lag, /T-1583/);
   assert.match(lag, /automatic/i);
   assert.match(lag, /only (needed )?(if|when) the automatic run/i);
   assert.match(lag, /remigrate/);
+  assert.match(lag, /supersed/i);
+  assert.doesNotMatch(readme, /there is nothing to do/i);
+  assert.doesNotMatch(lag, /nothing to do/i);
   assert.doesNotMatch(lag, /now nothing does until `db\/` changes\s+again\. Heal it by hand once/, 'the old "heal it by hand" is no longer the first answer');
 });
 
@@ -402,6 +545,8 @@ test('card T-1583 exists in the card format, names the Opus reviewer, lists the 
     'tools/release/runs-on.test.mjs',
     'docs/setup/self-hosted-runner.md',
     'docs/setup/deploy.md',
+    'docs/setup/release.md',
+    'infra/preview/README.md',
     'specs/tasks/T-1583.md',
     'specs/tasks/README.md',
     'docs/ops/autopilot-log.md',

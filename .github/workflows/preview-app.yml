@@ -12,8 +12,9 @@
 # image-tag condition, so the pull-request preview repositories, which every pull-request job can push to, could not be protected tag by tag). Their lifecycle
 # policy keeps the newest 5 standing- images, so the running image stays pullable through a quiet fortnight.
 # T-1583: a release that changed db/ or tools/migrate/Dockerfile dispatches this workflow on main with remigrate=true once it has deployed to staging
-# (release.yml, the remigrate-preview job), so the standing preview is migrated by the release that carries the migration. The by-hand remigrate run is
-# only for when that automatic run did not happen or failed.
+# (release.yml, the remigrate-preview job, which follows the run), so the standing preview is migrated by the release that carries the migration. That run
+# waits as the one pending run if another is in progress, and the next push to main cancels a pending run: the release job then warns. The by-hand
+# remigrate run is only for when the automatic run did not happen, was superseded or failed.
 name: preview-app
 on:
   push:
@@ -21,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       remigrate:
-        description: "Run the database migration again on preview_app even though nothing it is keyed on changed (T-1566). release.yml dispatches this with remigrate=true on its own once a release that changed db/ has deployed to staging (T-1583); tick it by hand only if that automatic run did not happen or failed."
+        description: "Run the database migration again on preview_app even though nothing it is keyed on changed (T-1566). release.yml dispatches this with remigrate=true on its own once a release that changed db/ has deployed to staging (T-1583) and follows the run; a later push to main can supersede it (one pending run per concurrency group), and the release job then warns. Tick it by hand only if that automatic run did not happen, was superseded or failed."
         type: boolean
         default: false
 
@@ -153,7 +154,7 @@ jobs:
             fi
           fi
           if [ "$relevant" = 1 ]; then
-            msg="This push may change what the migrate image ships (db/ or tools/migrate/Dockerfile). preview_app is migrated by the release that is current now, which may not carry it yet: once its release has deployed to staging, release.yml dispatches preview-app with remigrate on its own (T-1583), so there is nothing to do; run preview-app by hand with remigrate ticked (Run workflow) only if that automatic run did not happen or failed. An api that exits with a missing relation until then is this."
+            msg="This push may change what the migrate image ships (db/ or tools/migrate/Dockerfile). preview_app is migrated by the release that is current now, which may not carry it yet: once its release has deployed to staging, release.yml dispatches preview-app with remigrate on its own (T-1583) and follows that run. A later push to main can supersede it (one pending run per concurrency group; the release run's remigrate-preview job warns when it sees that): run preview-app by hand with remigrate ticked (Run workflow) only if that automatic run did not happen, was superseded or failed. An api that exits with a missing relation until then is this."
             echo "::warning::${msg}"
             echo "Migration set may have changed: ${msg}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           fi
@@ -190,6 +191,6 @@ jobs:
             if body=$(curl -fsS --max-time 10 "$url") && printf '%s' "$body" | grep -q '"capabilities"'; then echo "healthy after ${i} tries"; exit 0; fi
             sleep 15
           done
-          echo "if a merged change added a migration, the preview is migrated by the release current at the push: once that release has deployed to staging, release.yml dispatches preview-app with remigrate on its own (T-1583); run preview-app by hand with remigrate ticked only if that automatic run did not happen or failed" >&2
+          echo "if a merged change added a migration, the preview is migrated by the release current at the push: once that release has deployed to staging, release.yml dispatches preview-app with remigrate on its own (T-1583), but a later push to main can supersede that run (its remigrate-preview job warns); run preview-app by hand with remigrate ticked only if that automatic run did not happen, was superseded or failed" >&2
           echo "the standing preview never became healthy at $url" >&2
           exit 1

@@ -69,8 +69,11 @@ container exits 0 (a wait that gives up stops the task).
     only with a later run. Before T-1566 the next push healed it by accident (every tag re-ran the task); now nothing does until `db/` changes
     again, except the automatic run (T-1583): once that release has deployed to staging, `release.yml`'s `remigrate-preview` job compares the tag
     staging ran before with the one just deployed and, if `db/` or `tools/migrate/Dockerfile` changed, dispatches `preview-app` on `main` with
-    `remigrate=true` (it applies with `-replace=null_resource.migrate`; a push never does). The by-hand run (Actions, `preview-app`, Run workflow,
-    tick `remigrate`) is only needed if the automatic run did not happen or failed: that job fails open, so a warning on the release run says so.
+    `remigrate=true` (it applies with `-replace=null_resource.migrate`; a push never does) and follows that run. The automatic run can be
+    superseded by a later push: `preview-app` keeps one pending run per concurrency group, and a push to `main` that arrives while another run is in
+    progress cancels the pending dispatched run for one that does not remigrate. The job warns when it sees that (or a failed run, or an outcome it
+    could not see; it fails open, so the release stays green). The by-hand run (Actions, `preview-app`, Run workflow, tick `remigrate`) is
+    only needed if the automatic run did not happen, was superseded or failed.
     A per-PR preview heals when the PR's own `db/` changes (merging main into it does).
     If the standing preview's api exits with `relation "..." does not exist` after a migration merged, look at the release run's
     `remigrate-preview` job first, then run it by hand.

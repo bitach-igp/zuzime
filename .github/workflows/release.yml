@@ -571,7 +571,7 @@ jobs:
     if: ${{ github.ref == 'refs/heads/main' && github.event.repository.fork == false }}
     runs-on: ubuntu-latest
     continue-on-error: true
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       actions: write
       contents: read
@@ -600,7 +600,8 @@ jobs:
             exit 0
           fi
           if ! [[ "$PREVIOUS_TAG" =~ ^sha-[0-9a-f]{12}$ ]]; then
-            warn "The tag staging ran before this release is '${PREVIOUS_TAG:-empty}', not a release tag, so what changed cannot be told."
+            # The value is not echoed: it is not validated, and it ends up in a workflow command.
+            warn "The tag staging ran before this release is empty, none, unknown or not a release tag, so what changed cannot be told."
             exit 0
           fi
           # The tag names a commit by its first 12 hex characters. rev-parse prefers a ref named like the prefix, so the answer must start with
@@ -621,9 +622,59 @@ jobs:
           fi
           echo "Changed since ${PREVIOUS_TAG} (first 20):"
           printf '%s\n' "$changed" | head -n 20
-          if gh workflow run preview-app.yml --ref main -f remigrate=true; then
-            echo "Dispatched preview-app on main with remigrate=true: this release changed what the migrate image ships (db/ or tools/migrate/Dockerfile)." | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
-          else
+          # A little before the runner's clock, which may run slightly ahead of GitHub's: only a run created at or after this is ours.
+          since="$(date -u -d '10 seconds ago' +%Y-%m-%dT%H:%M:%SZ)"
+          if ! gh workflow run preview-app.yml --ref main -f remigrate=true; then
             warn "preview-app could not be dispatched with remigrate=true."
+            exit 0
+          fi
+          echo "Dispatched preview-app on main with remigrate=true: this release changed what the migrate image ships (db/ or tools/migrate/Dockerfile)." | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          # Follow the run. preview-app keeps one running and ONE pending run per concurrency group, and every push to main starts one: a
+          # dispatch that arrives while another run is in progress waits as the pending run, and the next push cancels it for a run that does
+          # not remigrate. So a dispatched run is not a migrated preview until it has completed with success. Bounded: polls x interval seconds
+          # (20 x 30 s = ten minutes, inside the job's timeout-minutes); each poll finds the run if it is not found yet, then reads its state.
+          polls="${REMIGRATE_POLLS:-20}"
+          interval="${REMIGRATE_INTERVAL:-30}"
+          [[ "$polls" =~ ^[0-9]+$ ]] || polls=20
+          [[ "$interval" =~ ^[0-9]+$ ]] || interval=30
+          run_id=""
+          status=""
+          conclusion=""
+          n=0
+          while [ "$n" -lt "$polls" ]; do
+            n=$((n + 1))
+            sleep "$interval"
+            if [ -z "$run_id" ]; then
+              if listed="$(gh run list --workflow preview-app.yml --event workflow_dispatch --branch main --limit 10 --json databaseId,status,conclusion,createdAt 2>/dev/null)"; then
+                candidate="$(jq -r --arg since "$since" '[.[] | select(.createdAt >= $since)] | sort_by(.createdAt) | last | .databaseId // empty' <<<"$listed" 2>/dev/null)" || candidate=""
+                # digits only: the id is passed to gh below
+                if [[ "$candidate" =~ ^[0-9]+$ ]]; then
+                  run_id="$candidate"
+                  echo "Following preview-app run ${run_id}."
+                fi
+              fi
+            fi
+            if [ -n "$run_id" ]; then
+              if view="$(gh run view "$run_id" --json status,conclusion 2>/dev/null)"; then
+                status="$(jq -r '.status // empty' <<<"$view" 2>/dev/null)" || status=""
+                conclusion="$(jq -r '.conclusion // empty' <<<"$view" 2>/dev/null)" || conclusion=""
+                if [ "$status" = "completed" ]; then break; fi
+              fi
+            fi
+          done
+          if [ -z "$run_id" ]; then
+            warn "The outcome of the dispatched preview-app run is unknown: it was not found among the recent runs within ${polls} polls."
+          elif [ "$status" != "completed" ]; then
+            warn "The outcome of preview-app run ${run_id} is unknown: it had not finished after ${polls} polls of ${interval} s."
+          elif [ "$conclusion" = "success" ]; then
+            echo "preview-app run ${run_id} completed with success: the standing preview is migrated by this release." | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          else
+            # The conclusion is GitHub's own word, but it reaches a log line: letters and underscores only.
+            if ! [[ "$conclusion" =~ ^[a-z_]{1,30}$ ]]; then conclusion="not recognised"; fi
+            why=""
+            if [ "$conclusion" = "cancelled" ]; then
+              why=" A cancelled run was most likely superseded by a later push to main (preview-app keeps one pending run per group, and the next push replaces it with a run that does not remigrate)."
+            fi
+            warn "preview-app run ${run_id} ended ${conclusion}, so the standing preview was not migrated by this release.${why}"
           fi
           exit 0
