@@ -484,6 +484,15 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       return staffMember(await run(() => client.post('/admin/team/{id}/suspensions', { path: { id: staffId }, body: { reason }, idempotencyKey: key })));
     },
 
+    async staffAudit(staffId) {
+      const r = await run(() => client.get('/admin/audit', { query: { subject: staffId, limit: 200 } }));
+      // Only this person's rows: a row the API returns for another subject is dropped, never shown under this name.
+      return r.items.filter((e) => e.subject === staffId).map((e) => ({ seq: e.seq, at: e.at, actorId: e.actorId, actorRole: e.actorRole, action: e.action, reason: e.reason, payload: e.payload }));
+    },
+    async verifyAudit() {
+      const r = await run(() => client.post('/admin/audit/verify'));
+      return { ok: r.ok, entries: r.entries, ...(r.brokenAtSeq !== undefined ? { brokenAtSeq: r.brokenAtSeq } : {}), ...(r.reason ? { reason: r.reason } : {}) };
+    },
     // A08 (T-1622). The list answers every open proposal's whole text (about 12 MB at the limits): it is read per request and handed on, never cached or logged.
     async listLegalProposals() {
       const [proposals, inForce] = await Promise.all([run(() => client.get('/admin/legal/documents')), run(() => client.get('/legal/documents'))]);
