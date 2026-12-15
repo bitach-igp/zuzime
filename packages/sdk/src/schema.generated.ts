@@ -117,7 +117,7 @@ export interface paths {
         };
         /**
          * Monitoring alerts, undecided first by severity then age
-         * @description REQ-CMP-001. Alerts are ops cases of the monitoring kinds; summary may quote member or merchant text. Staff token only.
+         * @description REQ-CMP-001. Alerts are ops cases of the monitoring kinds; summary may quote member or merchant text. Staff token only, with the finance, compliance or admin role (any other staff role is 403).
          */
         readonly get: operations["listAdminAlerts"];
         readonly put?: never;
@@ -139,7 +139,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Record a disposition on an alert
-         * @description REQ-CMP-001. in_review keeps the alert open and can be decided again; cleared and escalated are final. Every decision carries a note and is audited. Staff token only.
+         * @description REQ-CMP-001. in_review keeps the alert open and can be decided again; cleared and escalated are final. Every decision carries a note and is audited. Staff token only, with the finance, compliance or admin role (any other staff role is 403).
          */
         readonly post: operations["decideAdminAlert"];
         readonly delete?: never;
@@ -157,7 +157,7 @@ export interface paths {
         };
         /**
          * Audit entries for one subject, newest first
-         * @description REQ-ADM-001. Staff token only.
+         * @description REQ-ADM-001. Staff token only, with the admin or compliance role (any other staff role is 403).
          */
         readonly get: operations["listAdminAudit"];
         readonly put?: never;
@@ -179,7 +179,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Walk the audit hash chain and report the first break
-         * @description REQ-ADM-001. Staff token only.
+         * @description REQ-ADM-001. Staff token only, with the admin or compliance role (any other staff role is 403).
          */
         readonly post: operations["verifyAdminAudit"];
         readonly delete?: never;
@@ -425,13 +425,13 @@ export interface paths {
         };
         /**
          * Every complaint, open ones first by age
-         * @description REQ-CMP-002. The same rows feed the bank's export; the console computes both SLA clocks from openedAt. Summary is member text. Staff token only.
+         * @description REQ-CMP-002. The same rows feed the bank's export; the console computes both SLA clocks from openedAt. Summary is member text. Staff token only, with the support, ops, finance, compliance or admin role (any other staff role is 403).
          */
         readonly get: operations["listAdminComplaints"];
         readonly put?: never;
         /**
          * Log a complaint on a member's behalf
-         * @description REQ-CMP-002. Phone, email, bank and regulator complaints reach staff first; openedAt may be back-dated to when the complaint arrived (never the future) so the SLA clocks are honest. Staff token only.
+         * @description REQ-CMP-002. Phone, email, bank and regulator complaints reach staff first; openedAt may be back-dated to when the complaint arrived (never the future) so the SLA clocks are honest. Staff token only, with the support, ops, finance, compliance or admin role (any other staff role is 403).
          */
         readonly post: operations["openAdminComplaint"];
         readonly delete?: never;
@@ -451,7 +451,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Acknowledge an open complaint; stamps the staff subject and the API clock
-         * @description REQ-CMP-002. Only an open complaint can be acknowledged; the acknowledger becomes its owner. Staff token only.
+         * @description REQ-CMP-002. Only an open complaint can be acknowledged; the acknowledger becomes its owner. Staff token only, with the support, ops, finance, compliance or admin role (any other staff role is 403).
          */
         readonly post: operations["acknowledgeAdminComplaint"];
         readonly delete?: never;
@@ -471,7 +471,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Resolve an open or acknowledged complaint
-         * @description REQ-CMP-002. Resolving an open complaint acknowledges it in the same stroke. Staff token only.
+         * @description REQ-CMP-002. Resolving an open complaint acknowledges it in the same stroke. Staff token only, with the support, ops, finance, compliance or admin role (any other staff role is 403).
          */
         readonly post: operations["resolveAdminComplaint"];
         readonly delete?: never;
@@ -509,7 +509,7 @@ export interface paths {
         };
         /**
          * Customer search by exact phone, party id, invite email or roster name
-         * @description T-0907 (A01). Results carry the phone's last four digits only; the operator must know the full number to search by it. Staff token only.
+         * @description T-0907 (A01). Results carry the phone's last four digits only; the operator must know the full number to search by it. Staff token only, with the support, ops, finance, compliance or admin role (any other staff role is 403).
          */
         readonly get: operations["listAdminCustomers"];
         readonly put?: never;
@@ -529,7 +529,7 @@ export interface paths {
         };
         /**
          * Customer 360 read model
-         * @description T-0907 (A01). Identity (masked), memberships, purses, open cases, consents, assistant grants and the audit tail. Cards stay empty until the card programme (E04); no PAN is ever carried. Staff token only.
+         * @description T-0907 (A01). Identity (masked), memberships, purses, open cases, consents, assistant grants and the audit tail. Cards stay empty until the card programme (E04); no PAN is ever carried. Staff token only, with the support, ops, finance, compliance or admin role (any other staff role is 403).
          */
         readonly get: operations["getAdminCustomer"];
         readonly put?: never;
