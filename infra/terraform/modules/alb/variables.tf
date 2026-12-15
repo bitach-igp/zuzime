@@ -85,8 +85,8 @@ variable "large_body_routes" {
   }
 
   validation {
-    condition     = alltrue([for r in var.large_body_routes : can(regex("^[a-z0-9.-]+$", r.host))])
-    error_message = "large_body_routes[*].host may contain only lower-case letters, digits, dots and hyphens ([a-z0-9.-]): no upper case, port, slash, space or regular expression character (T-1629)."
+    condition     = alltrue([for r in var.large_body_routes : can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$", r.host))])
+    error_message = "large_body_routes[*].host must be a lower-case DNS name: labels of letters, digits and hyphens ([a-z0-9-], not starting or ending with a hyphen) joined by single dots, with no trailing dot, port, slash, space or regular expression character (T-1629)."
   }
 }
 
@@ -116,8 +116,8 @@ variable "admin_host_rules" {
   }
 
   validation {
-    condition     = var.admin_host_rules == null ? true : can(regex("^[a-z0-9.-]+$", var.admin_host_rules.host))
-    error_message = "admin_host_rules.host may contain only lower-case letters, digits, dots and hyphens ([a-z0-9.-]): no upper case, port, slash, space or regular expression character (T-1629)."
+    condition     = var.admin_host_rules == null ? true : can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$", var.admin_host_rules.host))
+    error_message = "admin_host_rules.host must be a lower-case DNS name: labels of letters, digits and hyphens ([a-z0-9-], not starting or ending with a hyphen) joined by single dots, with no trailing dot, port, slash, space or regular expression character (T-1629)."
   }
 }
 

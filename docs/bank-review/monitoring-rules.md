@@ -92,7 +92,8 @@ The job opens at most one case per pattern (`apps/worker/src/monitoring/job.ts:7
 | 4. Record | the case row and the audit chain | the API | stamps the staff subject, time and note; `cleared` sets the case `resolved`, the others `investigating`; writes an audit entry `alert.{disposition}` | `apps/api/src/admin/alerts.ts:117-130` |
 | 5. Close | the case | staff | `cleared` and `escalated` are final; `in_review` can be decided again | `apps/api/src/admin/alerts.ts:108`, `:116`, `:124` |
 
-The console is on the internet behind the public load balancer's web application firewall (`infra/terraform/modules/alb/main.tf:297`).
+The console is on the internet behind the public load balancer's web application firewall (the global per-address limit at
+`infra/terraform/modules/alb/main.tf:204-221`, the managed rules at `:395-410`, the tighter `/auth/` limit at `:297`).
 Staff sign in only with a passkey; the console asks the API about the session on every request, and the session ends after 8 hours or
 after 30 minutes without use (`apps/admin/src/auth/guard.ts:23-33`; `apps/api/src/admin/staff-auth.ts:17-18`). The API accepts admin
 calls only with a staff token tied to a live session and the account's live roles (`apps/api/src/admin/staff-token.ts:46-63`). The
@@ -110,9 +111,10 @@ are opened by the nightly reconciliation job (`apps/worker/src/recon/recon.ts:1-
 Open: the thresholds above are v1 and await compliance sign-off before `monitoring.rules` is turned on
 (`config/flags.json:189`). The compliance officer decides the values.
 
-Open: any staff member with a console session can decide an alert; the API checks for a staff token but
-no compliance role (`apps/api/src/admin/handlers.ts:129-137`; `apps/api/src/admin/staff-token.ts:57`,
-`:76`). Compliance decides whether decisions are limited to a compliance role.
+Open: the API limits the alert queue and decisions to the finance, compliance and admin roles
+(`apps/api/src/admin/handlers.ts:28`, `:130`, `:135`), enforced by `requireStaff`
+(`apps/api/src/admin/staff-token.ts:79-84`). Finance can decide an alert. Compliance decides whether
+decisions are limited to the compliance role alone.
 
 Open: `escalated` only records the decision (`apps/api/src/admin/alerts.ts:117-125`). Nothing in the
 code files a suspicious activity report, notifies the bank or freezes the member. Compliance and the

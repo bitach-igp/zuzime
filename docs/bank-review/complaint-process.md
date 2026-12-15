@@ -121,8 +121,8 @@ spreadsheet never runs member text as a formula (`apps/admin/src/compliance/sla.
 
 Who can run it: a staff member with one of the complaint roles (support, ops, finance, compliance or admin), signed in to the
 admin console (`apps/api/src/admin/handlers.ts:27`, `:104-107`). The console is on the internet behind the public load balancer's web
-application firewall (the managed rules, a per-address limit, and a tighter per-address limit on `/auth/` paths;
-`infra/terraform/modules/alb/main.tf:297`). Staff sign in only with a passkey on the console's own relying party. The console asks the API
+application firewall (the global per-address limit at `infra/terraform/modules/alb/main.tf:204-221`, the managed rules at `:395-410`, and a
+tighter per-address limit on `/auth/` paths at `:297`). Staff sign in only with a passkey on the console's own relying party. The console asks the API
 about the session on every request, and the session ends after 8 hours or after 30 minutes without use
 (`apps/admin/src/auth/staff-session.ts:45-50`; `apps/admin/src/auth/guard.ts:23-33`; `apps/api/src/admin/staff-auth.ts:17-18`). The API
 accepts an admin call only with a staff token tied to a live session, and reads the account's roles afresh on every call
@@ -143,6 +143,6 @@ Open: business days are Monday to Friday in UTC (`apps/admin/src/compliance/sla.
 working week is Sunday to Thursday. Compliance and the bank decide which week, and which time zone, the
 clocks use.
 
-Open: any console user can download the export; there is no role check
-(`apps/admin/app/compliance/complaints/export/route.ts:7`). Compliance decides whether it is limited to
-a compliance role.
+Open: the console's export route checks no role of its own (`apps/admin/app/compliance/complaints/export/route.ts:7`). The API's
+`COMPLAINT_ROLES` check exists but covers all five staff roles (`apps/api/src/admin/handlers.ts:27`, `:104-107`), so in practice any
+staff member with a role can export. Compliance decides whether it is limited to a compliance role.

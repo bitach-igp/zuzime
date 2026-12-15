@@ -12,22 +12,38 @@ const DIR = 'docs/bank-review/';
 const docs = () => readdirSync(ROOT + DIR).filter((f) => f.endsWith('.md')).sort();
 const lineCount = (p) => readFileSync(ROOT + p, 'utf8').replace(/\n$/, '').split('\n').length;
 
-// `path/to/file.ext:12`, `path:12-14`, and the short follow-ons `:13` or `:109-113` after a first citation in the same cell.
-const CITE = /`([\w@./-]+\.[a-z]+):(\d+)(?:-(\d+))?`/g;
+// `path/to/file.ext:12` or `path:12-14`, and the short follow-ons `:13` or `:109-113` that cite another line of the last full path before
+// them in the same block (a paragraph, or one table row). A follow-on with no full path before it in its block is prose about the format (README.md explains it) and is skipped.
+const CITE = /`([\w@./-]+\.[a-z]+):(\d+)(?:-(\d+))?`|`:(\d+)(?:-(\d+))?`/g;
+const blocks = (text) => text.split(/\n\s*\n/).flatMap((b) => (b.trimStart().startsWith('|') ? b.split('\n') : [b]));
 
-export const citations = (text) =>
-  [...text.matchAll(CITE)].map((m) => ({ path: m[1], from: Number(m[2]), to: Number(m[3] ?? m[2]) }));
+export const citations = (text) => {
+  const out = [];
+  for (const block of blocks(text)) {
+    let last;
+    for (const m of block.matchAll(CITE)) {
+      if (m[1]) {
+        last = m[1];
+        out.push({ path: m[1], from: Number(m[2]), to: Number(m[3] ?? m[2]) });
+      } else if (last) out.push({ path: last, from: Number(m[4]), to: Number(m[5] ?? m[4]), followOn: true });
+    }
+  }
+  return out;
+};
 
-test('the citation reader finds a single line and a range', () => {
-  assert.deepEqual(citations('see `a/b.ts:3` and `c.tsx:4-9`; not `d.ts` or `:5`'), [
+test('the citation reader finds a single line, a range and follow-ons', () => {
+  assert.deepEqual(citations('see `a/b.ts:3` and `c.tsx:4-9`, `:12`; not `d.ts`\n\nthen `:5`\n\n| x | `e.ts:1`, `:2-3` |\n| y | `:4` |'), [
     { path: 'a/b.ts', from: 3, to: 3 },
     { path: 'c.tsx', from: 4, to: 9 },
+    { path: 'c.tsx', from: 12, to: 12, followOn: true },
+    { path: 'e.ts', from: 1, to: 1 },
+    { path: 'e.ts', from: 2, to: 3, followOn: true },
   ]);
 });
 
 test('there are citations to check', () => {
   const n = docs().reduce((a, f) => a + citations(readFileSync(ROOT + DIR + f, 'utf8')).length, 0);
-  assert.ok(n > 300, `only ${n} citations found; the reader has drifted`);
+  assert.ok(n > 400, `only ${n} citations found; the reader has drifted`);
 });
 
 test('every bank-review citation names an existing file with that many lines', () => {

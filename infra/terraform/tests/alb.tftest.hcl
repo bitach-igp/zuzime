@@ -535,6 +535,62 @@ run "admin_host_3_is_refused" {
   expect_failures = [var.admin_host_rules]
 }
 
+run "large_body_host_4_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    large_body_routes = [{ host = "admin.example.com.", path_regex = "^/x$" }]
+  }
+
+  expect_failures = [var.large_body_routes]
+}
+
+run "admin_host_4_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    admin_host_rules = { host = "admin.example.com." }
+  }
+
+  expect_failures = [var.admin_host_rules]
+}
+
+run "large_body_host_5_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    large_body_routes = [{ host = "a..b", path_regex = "^/x$" }]
+  }
+
+  expect_failures = [var.large_body_routes]
+}
+
+run "admin_host_5_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    admin_host_rules = { host = "a..b" }
+  }
+
+  expect_failures = [var.admin_host_rules]
+}
+
 run "plain_lower_case_hosts_plan" {
   command = plan
 
