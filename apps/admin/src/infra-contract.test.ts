@@ -195,7 +195,7 @@ describe('the admin console request bodies against the WAF body limit (T-1500)',
     for (const l of limits) expect(Number.isFinite(Number(l.max)) || l.max in constants, `${l.file} ${l.name} ${l.max}`).toBe(true);
   });
 
-  it('has no admin console field that can post over 8 KB in Hebrew, and has no legal-text page yet', () => {
+  it('has no admin console field with a maxLength that can post over 8 KB in Hebrew, and has no legal-text page yet', () => {
     const constants: Record<string, number> = { NOTE_MAX: 500, REASON_MAX: 500, NICKNAME_MAX: 120 };
     const over = limits.filter((l) => (constants[l.max] ?? Number(l.max)) * HEBREW_URLENCODED_BYTES_PER_CHAR > WAF_LIMIT).map((l) => `${l.file}:${l.name}`);
     expect(over).toEqual([]);

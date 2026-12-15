@@ -119,7 +119,7 @@ export function parseDecisionForm(f: { status?: string | undefined; risk?: strin
 const PROBLEM_WORDS: Record<DecisionProblem, string> = {
   status: 'Choose an outcome.',
   risk: 'An approval names its risk rating: low, medium or high.',
-  reasons: 'Needs more information and Rejected say why: one reason per line.',
+  reasons: 'Needs more information and Rejected say why: one reason per line, at most 1 000 characters in all.',
 };
 export const decisionProblemWords = (p: DecisionProblem): string => PROBLEM_WORDS[p];
 export const decisionProblem = (v: string): DecisionProblem | undefined => (v in PROBLEM_WORDS ? (v as DecisionProblem) : undefined);
