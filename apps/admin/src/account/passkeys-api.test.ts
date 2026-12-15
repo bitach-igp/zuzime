@@ -8,6 +8,7 @@ const FRESH = 'su_fresh';
 let seen: { method: string; path: string; stepUp: string | null; auth: string | null; body: string }[] = [];
 let cookieToken: string | undefined;
 let lastOne = false;
+let ambiguous = false;
 
 const problem = (status: number, code: string, detail = code) => Response.json({ type: 'about:blank', title: code, status, code, detail }, { status, headers: { 'content-type': 'application/problem+json' } });
 const fakeFetch: typeof fetch = async (input, init) => {
@@ -18,6 +19,7 @@ const fakeFetch: typeof fetch = async (input, init) => {
   seen.push({ method, path: p, stepUp: h.get('x-step-up'), auth: h.get('authorization'), body: typeof init?.body === 'string' ? init.body : '' });
   if (method === 'GET') return Response.json({ items: [{ credentialIdHint: 'aB3_xZ', nickname: 'Laptop', createdAt: '2026-12-15T09:00:00.000Z' }] });
   if (h.get('x-step-up') !== FRESH) return problem(401, 'STEP_UP_REQUIRED');
+  if (method === 'DELETE' && ambiguous) return Response.json({ type: 'about:blank', title: 'x', status: 409, code: 'IDEMPOTENCY_CONFLICT', detail: 'Two of your passkeys end with the same characters, so this one cannot be picked out here', reason: 'ambiguous_hint' }, { status: 409, headers: { 'content-type': 'application/problem+json' } });
   if (method === 'DELETE') return lastOne ? problem(409, 'IDEMPOTENCY_CONFLICT', 'Add another passkey before removing this one') : new Response(null, { status: 204 });
   const body = JSON.parse(String(init?.body)) as { response?: unknown; nickname?: string };
   if (!body.response) return Response.json({ options: { challenge: 'c', excludeCredentials: [{ type: 'public-key', id: 'aB3_xZ-full-id' }] } });
@@ -31,6 +33,7 @@ beforeEach(() => {
   seen = [];
   cookieToken = undefined;
   lastOne = false;
+  ambiguous = false;
   vi.doMock('./passkeys-server.ts', async () => {
     const { passkeysApi } = await import('./passkeys-api.ts');
     const { createClient } = await import('@zuz/sdk'); // after the reset, so ApiError is the class passkeys-api.ts checks
@@ -69,6 +72,15 @@ describe('Remove (the route handler)', () => {
     lastOne = true;
     const r = await (await route())(new Request('https://admin.zuz.example/x', { method: 'POST' }), params('aB3_xZ'));
     expect(location(r)).toBe('/account/passkeys?error=CONFLICT');
+  });
+});
+
+describe('Remove: a hint shared by two of my passkeys', () => {
+  it('is error=AMBIGUOUS (its own words), not the last-passkey CONFLICT', async () => {
+    cookieToken = FRESH;
+    ambiguous = true;
+    const r = await (await route())(new Request('https://admin.zuz.example/x', { method: 'POST' }), params('aB3_xZ'));
+    expect(location(r)).toBe('/account/passkeys?error=AMBIGUOUS');
   });
 });
 

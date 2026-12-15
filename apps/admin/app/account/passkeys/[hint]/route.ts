@@ -6,7 +6,7 @@ import { currentActor } from '../../../../src/ui/actor.ts';
 import { withStepUpRoute } from '../../../../src/ui/step-up-route.ts';
 
 const BACK = '/account/passkeys';
-const KIND_CODE: Record<PasskeyError['kind'], string> = { conflict: 'CONFLICT', not_found: 'NOT_FOUND', invalid: 'INVALID', unavailable: 'UNAVAILABLE', failed: 'FAILED' };
+const KIND_CODE: Record<PasskeyError['kind'], string> = { conflict: 'CONFLICT', ambiguous: 'AMBIGUOUS', not_found: 'NOT_FOUND', invalid: 'INVALID', unavailable: 'UNAVAILABLE', failed: 'FAILED' };
 
 async function post(_request: Request, ctx: { params: Promise<{ hint: string }> }): Promise<Response> {
   await currentActor();

@@ -55,6 +55,7 @@ export function nicknameInput(raw: string): string | undefined {
 export function errorWords(code: string | undefined): string | undefined {
   if (code === undefined || code === 'STEP_UP_REQUIRED') return undefined; // the step-up prompt in the shell says its own line
   if (code === 'CONFLICT') return LAST_PASSKEY_REASON;
+  if (code === 'AMBIGUOUS') return 'Two of your passkeys end with the same characters, so this one cannot be removed from here. Add a new passkey; if you need the old one gone, a second admin can re-enrol you.';
   if (code === 'NOT_FOUND') return 'That passkey is no longer on your account.';
   if (code === 'UNAVAILABLE') return 'My passkeys needs the staff API, which this console is not connected to.';
   return 'The passkey was not removed. Try again.';

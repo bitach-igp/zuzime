@@ -17,7 +17,8 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { staffFor, type TestStaff } from '../test-staff.ts';
 import { CONSOLE_AUDIENCE } from './console-assertion.ts';
-import { credentialIdHint, parseNickname } from './staff-passkeys.ts';
+import { credentialIdHint, parseNickname, StaffPasskeyService } from './staff-passkeys.ts';
+import { StaffRepository } from './staff-repository.ts';
 import { STAFF_STEP_UP_OPS } from './staff-step-up-ops.ts';
 import { staffStepUpKey } from './staff-step-up.ts';
 import { STAFF_ISSUER } from './staff-token.ts';
@@ -223,6 +224,24 @@ describe('(c) removing a passkey', () => {
     expect(await live(ned.staffId)).toBe(1);
   });
 
+  it('two live passkeys of one account that share their last 6 characters: removing by that hint is 409 with its own reason, and revokes neither', async () => {
+    const pam = await who('pam');
+    const hint = credentialIdHint(pam.device.credentialId);
+    await db.query(`insert into identity.staff_passkey (credential_id, staff_id, public_key, counter, created_at) values ($1, $2, $3, 0, $4)`, [`collide-${uuidv7()}${hint}`.slice(-40), pam.staffId, Buffer.from('k'), clock.now()]);
+    expect(await live(pam.staffId)).toBe(2);
+    const r = await withStepUp(pam, 'DELETE', `/admin/auth/passkeys/${hint}`);
+    expect([r.status, bodyOf(r)['code'], bodyOf(r)['reason']]).toEqual([409, 'IDEMPOTENCY_CONFLICT', 'ambiguous_hint']);
+    expect(bodyOf(r)['detail']).not.toBe('Add another passkey before removing this one'); // the last-passkey 409 has no reason and other words
+    expect(await live(pam.staffId)).toBe(2);
+    expect(await auditRows('zuz_staff.passkey_revoked', pam.staffId)).toHaveLength(0);
+  });
+
+  it('the last-passkey 409 carries no ambiguity reason (the console tells them apart by it)', async () => {
+    const quo = await who('quo');
+    const r = await withStepUp(quo, 'DELETE', `/admin/auth/passkeys/${credentialIdHint(quo.device.credentialId)}`);
+    expect([r.status, bodyOf(r)['reason']]).toEqual([409, undefined]);
+  });
+
   it('without a step-up the removal is 401 STEP_UP_REQUIRED and revokes nothing', async () => {
     const oz = await who('oz');
     await addPasskey(oz);
@@ -335,5 +354,56 @@ describe('(g) every add and removal is one audit row naming the staff id, and th
     expect((await withStepUp(vic, 'DELETE', `/admin/auth/passkeys/${credentialIdHint(vic.device.credentialId)}`)).status).toBe(409);
     expect(await auditRows('zuz_staff.passkey_revoked', vic.staffId)).toHaveLength(1);
     expect(await new AuditService(db).verify()).toMatchObject({ ok: true });
+  });
+});
+
+/** A repository whose transactions record, in order, the account lock and every statement that touches the passkey table. */
+class Recording extends StaffRepository {
+  readonly events: string[];
+  constructor(events: string[], override?: Partial<StaffRepository>) {
+    super(db, pii);
+    this.events = events;
+    Object.assign(this, override ?? {});
+  }
+  override transaction<T>(fn: (tx: StaffRepository) => Promise<T>): Promise<T> {
+    return super.transaction(async (tx) => {
+      const events = this.events;
+      const wrapped = new Proxy(tx, {
+        get(t, k) {
+          if (k === 'lockAccount') return async (id: string) => (events.push('lock'), t.lockAccount(id));
+          if (k === 'db') return { ...t.db, query: (sql: string, p?: unknown[]) => (events.push(/staff_passkey/.test(sql) ? `passkeys${/for update/.test(sql) ? ':for-update' : ''}` : 'other'), t.db.query(sql, p)), transaction: t.db.transaction.bind(t.db) };
+          const v = (t as unknown as Record<string | symbol, unknown>)[k];
+          return typeof v === 'function' ? v.bind(wrapped) : v;
+        },
+      });
+      return fn(wrapped);
+    });
+  }
+}
+
+describe('the account lock that serialises removals (PGlite serialises transactions, so the race above is a behavioural check; this proves the lock)', () => {
+  it('remove takes the account lock BEFORE it reads the passkey rows, and reads them for update', async () => {
+    const events: string[] = [];
+    const tom = await who('tom');
+    await addPasskey(tom);
+    const service = new StaffPasskeyService({ repo: new Recording(events), port: new AuthSimulator(clock), audit: new AuditService(db), clock });
+    await service.remove(tom.staffId, credentialIdHint(tom.device.credentialId));
+    expect(events.filter((e) => e !== 'other').slice(0, 2)).toEqual(['lock', 'passkeys:for-update']);
+    expect(await live(tom.staffId)).toBe(1);
+  });
+
+  it('a registration whose credential id is taken between the check and the insert (the primary key) is a 409, not a 500', async () => {
+    const una = await who('una');
+    const vee = await who('vee');
+    const sim = new AuthSimulator(clock);
+    const repo = new Recording([], {});
+    // The duplicate check is blind (as when two registrations race): only the primary key stands between them.
+    const blind = new Proxy(repo, { get: (t, k) => (k === 'transaction' ? <T,>(fn: (tx: StaffRepository) => Promise<T>) => t.transaction((tx) => fn(new Proxy(tx, { get: (x, kk) => (kk === 'findPasskey' ? async () => undefined : typeof (x as never)[kk] === 'function' ? ((x as never)[kk] as (...a: unknown[]) => unknown).bind(x) : (x as never)[kk]) }))) : typeof (t as never)[k] === 'function' ? ((t as never)[k] as (...a: unknown[]) => unknown).bind(t) : (t as never)[k]) });
+    const service = new StaffPasskeyService({ repo: blind, port: sim, audit: new AuditService(db), clock });
+    const ctx = { staffId: una.staffId, key: staffStepUpKey(una.sessionId) };
+    const { options } = await service.start(ctx);
+    await expect(service.finish(ctx, await vee.device.register(options), undefined)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'That passkey is already on your account' });
+    expect(await live(vee.staffId)).toBe(1);
+    expect(await live(una.staffId)).toBe(1);
   });
 });

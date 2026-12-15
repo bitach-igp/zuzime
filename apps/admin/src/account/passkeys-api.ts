@@ -7,7 +7,7 @@ import type { PasskeyItem } from './passkeys-view.ts';
 
 /** A refusal the person should read, by kind; `message` is the API's own words (server-authored, no secret in it). */
 export class PasskeyError extends Error {
-  readonly kind: 'conflict' | 'not_found' | 'invalid' | 'unavailable' | 'failed';
+  readonly kind: 'conflict' | 'ambiguous' | 'not_found' | 'invalid' | 'unavailable' | 'failed';
   constructor(kind: PasskeyError['kind'], message: string) {
     super(message);
     this.name = 'PasskeyError';
@@ -27,7 +27,7 @@ const mapError = (e: unknown): never => {
   if (e instanceof ApiError) {
     const code = e.problem.code;
     if (code === 'STEP_UP_REQUIRED') throw new StepUpRequiredError(e.message);
-    if (code === 'IDEMPOTENCY_CONFLICT') throw new PasskeyError('conflict', e.message);
+    if (code === 'IDEMPOTENCY_CONFLICT') throw new PasskeyError(e.problem['reason'] === 'ambiguous_hint' ? 'ambiguous' : 'conflict', e.message);
     if (code === 'NOT_FOUND') throw new PasskeyError('not_found', e.message);
     if (code === 'VALIDATION_FAILED') throw new PasskeyError('invalid', e.message);
     if (code === 'FEATURE_OFF' || code === 'PROVIDER_UNAVAILABLE') throw new PasskeyError('unavailable', e.message);

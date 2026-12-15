@@ -40,6 +40,8 @@ describe('words', () => {
 
   it('the page words every refusal; STEP_UP_REQUIRED is left to the shell prompt', () => {
     expect(errorWords('CONFLICT')).toBe(LAST_PASSKEY_REASON);
+    expect(errorWords('AMBIGUOUS')).toMatch(/same characters/);
+    expect(errorWords('AMBIGUOUS')).not.toBe(errorWords('CONFLICT'));
     expect(errorWords('NOT_FOUND')).toMatch(/no longer/);
     expect(errorWords('FAILED')).toMatch(/not removed/);
     expect(errorWords('STEP_UP_REQUIRED')).toBeUndefined();

@@ -105,6 +105,16 @@ export class StaffPasskeyService {
     } catch {
       throw new DomainError('UNAUTHENTICATED', 'Passkey registration could not be verified');
     }
+    try {
+      return await this.insert(ctx, cred, nickname, now);
+    } catch (e) {
+      // Two registrations of one credential id racing (the id is the primary key): the loser is the same 409 as the duplicate check, not a 500.
+      if ((e as { code?: unknown }).code === '23505') throw alreadyOnAccount();
+      throw e;
+    }
+  }
+
+  private insert(ctx: PasskeyContext, cred: { credentialId: string; publicKey: string; counter: number }, nickname: string | undefined, now: Date): Promise<{ passkey: PasskeyView }> {
     return this.repo.transaction(async (tx) => {
       // Lock order as sign-in and step-up: the account row, then the session (shared), then the passkey rows.
       if ((await tx.lockAccount(ctx.staffId)) !== 'active' || !(await tx.sessionLiveFor(ctx.key.slice('staff:'.length), ctx.staffId, now, STAFF_SESSION_IDLE_MS))) throw new DomainError('UNAUTHENTICATED', 'Staff session not valid');
@@ -129,7 +139,7 @@ export class StaffPasskeyService {
       const live = (await livePasskeys(tx, staffId, true)).rows;
       const named = hint.length === HINT_LENGTH ? live.filter((r) => credentialIdHint(r.credential_id) === hint) : [];
       if (named.length === 0) throw notFound();
-      if (named.length > 1) throw new DomainError('IDEMPOTENCY_CONFLICT', 'More than one passkey ends with those characters; ask an admin');
+      if (named.length > 1) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Two of your passkeys end with the same characters, so this one cannot be picked out here', { reason: 'ambiguous_hint' });
       if (live.length <= 1) throw lastOne();
       const r = await tx.db.query(`update identity.staff_passkey set revoked_at = $3, revoked_reason = 'self' where credential_id = $1 and staff_id = $2 and revoked_at is null returning credential_id`, [named[0]!.credential_id, staffId, now]);
       if (r.rowCount !== 1) throw notFound();
