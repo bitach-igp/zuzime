@@ -5,9 +5,12 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { getConfig } from './src/config.ts';
 import { ADMIN_ROLES_HEADER, ADMIN_SESSION_HEADER, ADMIN_SUBJECT_HEADER, adminProxy } from './src/auth/proxy.ts';
 import { consoleSigner, type ConsoleSigner } from './src/auth/console-assertion.ts';
-import { clearedStaffSessionCookie, resolveStaffSession, STAFF_SESSION_COOKIE, type StaffResolver } from './src/auth/staff-session.ts';
+import { applySecurityHeaders, contentSecurityPolicy, newNonce } from './src/auth/security-headers.ts';
+import { clearedStaffSessionCookie, cookieName, resolveStaffSession, STAFF_SESSION_COOKIE_BASE, type StaffResolver } from './src/auth/staff-session.ts';
 
 const cfg = getConfig();
+// The session cookie's name on the wire: `__Host-` prefixed outside a local console. A cookie under the old bare name is not read (T-1510).
+const STAFF_COOKIE = cookieName(STAFF_SESSION_COOKIE_BASE, cfg.ADMIN_ENVIRONMENT);
 
 // The passkey session (T-1490): the API resolves the cookie's secret on every gated request. Memory data has no API, so no resolver.
 let signer: Promise<ConsoleSigner> | undefined;
@@ -23,20 +26,34 @@ const staff: StaffResolver | undefined =
     : undefined;
 
 export default async function proxy(request: NextRequest): Promise<NextResponse> {
-  const result = await adminProxy(
-    {
-      path: request.nextUrl.pathname,
-      search: request.nextUrl.search,
-      headers: request.headers,
-      staffCookie: request.cookies.get(STAFF_SESSION_COOKIE)?.value,
-    },
-    { staff },
-  );
+  // One nonce per request: the policy on the answer and on the request the pages see, where Next reads it to stamp its inline scripts.
+  const security = { environment: cfg.ADMIN_ENVIRONMENT, nonce: newNonce(), development: process.env.NODE_ENV === 'development' };
+  let result: Awaited<ReturnType<typeof adminProxy>>;
+  try {
+    result = await adminProxy(
+      {
+        path: request.nextUrl.pathname,
+        search: request.nextUrl.search,
+        headers: request.headers,
+        staffCookie: request.cookies.get(STAFF_COOKIE)?.value,
+      },
+      { staff },
+    );
+  } catch (e) {
+    // The session lookup failed (a 5xx, a network error, a body that is not a session): a bare 500, never a redirect (not a silent sign-out) and
+    // never `next()` (not a pass). Nothing but the error's own message is logged: it never carries the cookie, the secret or the assertion.
+    console.error('admin proxy: staff session lookup failed:', e instanceof Error ? `${e.name}: ${e.message}` : 'unknown error');
+    const res = new NextResponse(null, { status: 500 });
+    res.headers.set('cache-control', 'no-store');
+    applySecurityHeaders(res.headers, security);
+    return res;
+  }
   switch (result.kind) {
     case 'redirect': {
       const res = NextResponse.redirect(new URL(result.location, request.nextUrl.origin), { status: 303 });
       // A cookie that no longer resolves is cleared on the way to sign-in.
       if (result.clearStaffCookie) res.cookies.set(clearedStaffSessionCookie({ environment: cfg.ADMIN_ENVIRONMENT, protocol: request.nextUrl.protocol }));
+      applySecurityHeaders(res.headers, security);
       return res;
     }
     case 'next': {
@@ -48,10 +65,10 @@ export default async function proxy(request: NextRequest): Promise<NextResponse>
       if (result.subject) headers.set(ADMIN_SUBJECT_HEADER, result.subject);
       if (result.roles.length) headers.set(ADMIN_ROLES_HEADER, result.roles.join(','));
       if (result.sessionId) headers.set(ADMIN_SESSION_HEADER, result.sessionId);
+      headers.set('content-security-policy', contentSecurityPolicy(security));
       const res = NextResponse.next({ request: { headers } });
       res.headers.set('cache-control', 'no-store');
-      res.headers.set('x-frame-options', 'DENY');
-      res.headers.set('referrer-policy', 'no-referrer');
+      applySecurityHeaders(res.headers, security);
       return res;
     }
   }

@@ -3,9 +3,9 @@ import { exportJWK, generateKeyPair, jwtVerify, createLocalJWKSet } from 'jose';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { consoleSigner } from './console-assertion.ts';
 import { ENROL_FOUNDING_COPY, ENROL_INVALID_COPY, SIGN_IN_FAILED_COPY } from './guard.ts';
-import { STAFF_SESSION_COOKIE } from './staff-session.ts';
+import { cookieName, STAFF_SESSION_COOKIE_BASE } from './staff-session.ts';
 import {
-  ATTEMPT_COOKIE, AuthApiError, beginStepUpWith, finishStepUpWith, isSameOriginPost, lazySignOutApi, STEP_UP_COOKIE, beginStepUp, finishEnrol, finishSignIn, finishStepUp, normaliseCode, personaBranchAllowed, safeReturnTo, signOut, staffAuthApi, startEnrol, startSignIn, withStepUp,
+  ATTEMPT_COOKIE_BASE, AuthApiError, beginStepUpWith, finishStepUpWith, isSameOriginPost, lazySignOutApi, STEP_UP_COOKIE_BASE, beginStepUp, finishEnrol, finishSignIn, finishStepUp, normaliseCode, personaBranchAllowed, safeReturnTo, signOut, staffAuthApi, startEnrol, startSignIn, withStepUp,
   type CookieJar, type CookieWrite, type RelayDeps, type StaffAuthApi, type StepUpApi,
 } from './sign-in.ts';
 
@@ -16,6 +16,10 @@ const CODE_TYPED = ' abcde-fghjk 12345-67890-ABCDEF ';
 const ASSERTION = { id: 'cred-ASSERTION-ID', response: { signature: 'SIG-VALUE' } };
 const TOKEN = 'step-up-TOKEN-VALUE';
 const where = { environment: 'production', protocol: 'https:' };
+// The names on the wire outside a local console are `__Host-` prefixed (T-1510).
+const STAFF_SESSION_COOKIE = cookieName(STAFF_SESSION_COOKIE_BASE, where.environment);
+const ATTEMPT_COOKIE = cookieName(ATTEMPT_COOKIE_BASE, where.environment);
+const STEP_UP_COOKIE = cookieName(STEP_UP_COOKIE_BASE, where.environment);
 
 function jar(initial: Record<string, string> = {}) {
   const values = new Map(Object.entries(initial));
@@ -39,6 +43,43 @@ const failing = (status?: number): Partial<StaffAuthApi> => {
   const boom = () => Promise.reject(status ? new AuthApiError(status) : new TypeError('fetch failed'));
   return { signIn: boom, enrol: boom, signOut: boom };
 };
+
+describe('TST-AUTH-009 (c) of T-1510: the prefix rule for every cookie this flow owns', () => {
+  const owned = async (w: { environment: string; protocol: string }) => {
+    const { api } = fakeApi();
+    const c = jar();
+    const d = { ...deps(api, c.jar), where: w };
+    await startSignIn(d);
+    await finishSignIn(d, ASSERTION);
+    await finishStepUp({ api: { stepUp: async () => ({ stepUpToken: TOKEN, expiresAt: '2026-12-15T09:05:00.000Z' }) }, jar: c.jar, now: () => NOW, where: w }, ASSERTION);
+    await signOut({ api, jar: c.jar, where: w });
+    return c.writes;
+  };
+
+  it('outside local the session, attempt and step-up cookies, set and cleared, are __Host- prefixed, Secure, path /, with no Domain', async () => {
+    for (const environment of ['preview', 'staging', 'production']) {
+      const writes = await owned({ environment, protocol: 'https:' });
+      expect([...new Set(writes.map((w) => w.name))].sort()).toEqual(['__Host-zuz_admin_attempt', '__Host-zuz_admin_staff', '__Host-zuz_admin_stepup']);
+      for (const w of writes) {
+        expect(w).toMatchObject({ secure: true, path: '/', httpOnly: true, sameSite: 'strict' });
+        expect(w).not.toHaveProperty('domain');
+      }
+    }
+    // Behind the load balancer the console sees http; the cookie is still Secure and prefixed.
+    for (const w of await owned({ environment: 'staging', protocol: 'http:' })) expect(w).toMatchObject({ secure: true, name: expect.stringMatching(/^__Host-/) });
+  });
+
+  it('a local console keeps the plain names (a __Host- cookie cannot be set over http), Secure only over https', async () => {
+    for (const w of await owned({ environment: 'local', protocol: 'http:' })) expect(w).toMatchObject({ secure: false, name: expect.stringMatching(/^zuz_admin_(attempt|staff|stepup)$/) });
+    for (const w of await owned({ environment: 'local', protocol: 'https:' })) expect(w).toMatchObject({ secure: true, name: expect.stringMatching(/^zuz_admin_/) });
+  });
+
+  it('a staff cookie under the old bare name is not the session: sign-out finds no secret and tells the API nothing', async () => {
+    const { api, calls } = fakeApi();
+    await signOut({ api, jar: jar({ zuz_admin_staff: SECRET }).jar, where });
+    expect(calls).toEqual([]);
+  });
+});
 
 describe('TST-AUTH-009 (a) sign-in', () => {
   it('startSignIn sets the 60 s httpOnly strict attempt cookie and returns the options; finishSignIn sets the session cookie and the safe return_to', async () => {
