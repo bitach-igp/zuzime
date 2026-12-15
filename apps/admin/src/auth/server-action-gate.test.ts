@@ -197,7 +197,7 @@ describe('every gated action starts with the identity check (TST-AUTH-009 e)', (
     const { actions, problems } = scanServerActions(adminRoot);
     expect(problems).toEqual([]);
     // Positive controls: the scan sees the step-up actions, so an empty walk cannot pass.
-    expect(actions.map((a) => `${a.file}#${a.name}`).sort()).toEqual(['app/step-up.ts#beginStepUp', 'app/step-up.ts#finishStepUp']);
+    expect(actions.map((a) => `${a.file}#${a.name}`).sort()).toEqual(['app/account/passkeys/actions.ts#beginAddPasskey', 'app/account/passkeys/actions.ts#finishAddPasskey', 'app/step-up.ts#beginStepUp', 'app/step-up.ts#finishStepUp']);
   });
 
   it('negative controls: a planted inline action, an `export const` action, a src/ module, a default export and a re-export are each caught; gated ones and app/auth/ pass', () => {

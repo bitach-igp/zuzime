@@ -80,6 +80,7 @@ import { StaffTokenVerifier, staffBearerMiddleware } from './admin/staff-token.t
 import { looksLikeConsoleAssertion } from './admin/console-assertion.ts';
 import { StaffAuthService, type StaffPasskeyLeg } from './admin/staff-auth.ts';
 import { staffAuthHandlers } from './admin/staff-auth-handlers.ts';
+import { StaffPasskeyService, staffPasskeyHandlers } from './admin/staff-passkeys.ts';
 import { TeamService } from './admin/team.ts';
 import { staffTeamHandlers } from './admin/team-handlers.ts';
 import { StaffRepository } from './admin/staff-repository.ts';
@@ -302,13 +303,14 @@ function buildServices(o: AppOptions) {
   const pii = o.pii ?? createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
   const ceremonyRate = new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: o.authCeremonyRatePerMinute ?? 30 });
   // T-1485: staff ceremonies count in their own bucket (10 a minute per address), never the member one; the failure alert goes to STAFF_ALERT_EMAIL (read through orgIdp).
-  let staffAuthServices: { auth: StaffAuthService; stepUp: StaffStepUpService } | undefined;
+  let staffAuthServices: { auth: StaffAuthService; stepUp: StaffStepUpService; passkeys: StaffPasskeyService } | undefined;
   if (o.staffAuth) {
     const staffRepo = new StaffRepository(o.db, pii);
     const limiter = new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: 10, bucketContext: 'identity.auth_rate_bucket.staff' });
     staffAuthServices = {
       auth: new StaffAuthService({ repo: staffRepo, port: o.staffAuth, audit, clock, limiter, notify: notifyPort, alertTo: o.orgIdp?.staffAlertEmail }),
       stepUp: new StaffStepUpService({ repo: staffRepo, identity, port: o.staffAuth, audit, clock, limiter }),
+      passkeys: new StaffPasskeyService({ repo: staffRepo, port: o.staffAuth, audit, clock }), // T-1501: "My passkeys"
     };
   }
   // T-1488: the staff management service (T-1487) behind the /admin/team routes; the repository is the handlers' live-admin gate.
@@ -681,7 +683,8 @@ export function createApp(o: AppOptions): App {
     }),
     providerWebhook: s.webhooks.handler() as Handler,
     crowdedWebhook: s.crowdedWebhook.handler(),
-    ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffAuthHandlers({ ...s.staffAuthServices, jwks: o.staffJwks, clock: s.clock }) : {}),
+    ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffAuthHandlers({ auth: s.staffAuthServices.auth, stepUp: s.staffAuthServices.stepUp, jwks: o.staffJwks, clock: s.clock }) : {}),
+    ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffPasskeyHandlers(s.staffAuthServices.passkeys) : {}),
     ...(o.staffJwks && o.staffJwks.length ? staffTeamHandlers(s.staffTeam) : {}),
     ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit }), complaints: new ComplaintService(o.db, s.audit), alerts: new AlertService(o.db, s.audit) }),
   };

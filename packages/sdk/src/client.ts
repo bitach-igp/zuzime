@@ -97,6 +97,8 @@ const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when
   'post /institutions/{id}/webhook-endpoints': { idempotency: true, stepUp: false },
   'patch /institutions/{id}/webhook-endpoints/{endpointId}': { idempotency: true, stepUp: false },
   'post /admin/webhook-deliveries/{id}/replay': { idempotency: true, stepUp: true },
+  'post /admin/auth/passkeys': { idempotency: false, stepUp: true },
+  'delete /admin/auth/passkeys/{credentialId}': { idempotency: false, stepUp: true },
   'post /admin/team': { idempotency: true, stepUp: true },
   'patch /admin/team/{id}': { idempotency: true, stepUp: true },
   'post /admin/team/{id}/removals': { idempotency: true, stepUp: true },

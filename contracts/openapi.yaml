@@ -4384,6 +4384,73 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/StaffStepUpResult" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/auth/passkeys:
+    get:
+      operationId: listStaffPasskeys
+      tags: [admin]
+      summary: The caller's own live passkeys ("My passkeys")
+      description: >-
+        REQ-AUTH-009 (T-1501, ADR-020 section 5). Staff token only. Lists the signed-in staff member's own passkeys that are not revoked, oldest
+        first: the last 6 characters of the credential id (`credentialIdHint`, never the full id), the nickname, when it was added and when it last
+        signed in. Another account's passkeys never appear. No step-up needed.
+      security: [{ staff: [] }]
+      responses:
+        "200":
+          description: The caller's live passkeys
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffPasskeyList" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      operationId: addStaffPasskey
+      tags: [admin]
+      summary: Add a backup passkey or security key (two-step; omit `response` to get options)
+      description: >-
+        REQ-AUTH-009, REQ-AUTH-006 (T-1501, ADR-020 section 5). Staff token only, and a staff step-up of THIS session younger than 5 minutes in
+        `X-Step-Up` on both steps (a token from another session of the same account is 401 STEP_UP_REQUIRED). Without `response` the answer is
+        registration `options` whose `excludeCredentials` lists the account's live passkeys, saved as a 60 second ceremony of this session; with the
+        authenticator's `response` it is verified and the passkey added (`nickname`, at most 60 characters, is taken from this call). A credential
+        already on the account is 409 IDEMPOTENCY_CONFLICT. Audited as `zuz_staff.passkey_added`. Re-enrolment after a lost passkey is a two-person
+        change (proposeAdminStaffReenrolment), not this call.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/StepUp" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StaffPasskeyAddRequest" }
+      responses:
+        "200":
+          description: Registration options, or the added passkey once the response is verified
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffPasskeyAddResult" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/auth/passkeys/{credentialId}:
+    delete:
+      operationId: removeStaffPasskey
+      tags: [admin]
+      summary: Remove one of the caller's own passkeys, never the last
+      description: >-
+        REQ-AUTH-009, REQ-AUTH-006 (T-1501, ADR-020 section 5). Staff token only, with a staff step-up of THIS session younger than 5 minutes. The path
+        names the passkey by the `credentialIdHint` the list returned (the last 6 characters). Only the caller's own live passkey is found: another
+        account's, an unknown or an already removed one is 404. The last live passkey is 409 IDEMPOTENCY_CONFLICT "Add another passkey before removing
+        this one", so no one can lock themselves out. The passkey is revoked with reason `self` and no longer signs in. Audited as `zuz_staff.passkey_revoked`.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/StepUp" }
+        - name: credentialId
+          in: path
+          required: true
+          description: The `credentialIdHint` of one of the caller's own passkeys (6 characters)
+          schema: { type: string, minLength: 1, maxLength: 64 }
+      responses:
+        "204": { description: Removed }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/team:
     get:
       operationId: listAdminTeam
@@ -6574,6 +6641,30 @@ components:
         options: { type: object }
         stepUpToken: { type: string }
         expiresAt: { type: string, format: date-time }
+    StaffPasskeyList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/StaffPasskey" } }
+    StaffPasskey:
+      type: object
+      required: [credentialIdHint, createdAt]
+      properties:
+        credentialIdHint: { type: string, description: "The last 6 characters of the credential id; never the full id" }
+        nickname: { type: string, maxLength: 60, description: "Chosen by the staff member; untrusted text" }
+        createdAt: { type: string, format: date-time }
+        lastUsedAt: { type: string, format: date-time }
+    StaffPasskeyAddRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        nickname: { type: string, minLength: 1, maxLength: 60, description: A name for the new passkey, taken from the call that carries `response` }
+        response: { type: object, description: The authenticator's registration response; omit to receive options }
+    StaffPasskeyAddResult:
+      type: object
+      properties:
+        options: { type: object, description: "Passkey registration options; `excludeCredentials` lists the account's live passkeys" }
+        passkey: { $ref: "#/components/schemas/StaffPasskey" }
     ZuzStaffMember:
       type: object
       required: [id, displayName, emailMasked, status, roles, passkeys]
