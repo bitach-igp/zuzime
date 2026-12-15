@@ -328,3 +328,33 @@ describe('httpAdminData', () => {
     expect(calls.at(-1)).toMatchObject({ url: '/admin/plans/club-il/versions/2/reject', body: { reason: 'Not agreed' } });
   });
 });
+
+// TST-AUTH-009 (g, T-1490): staff tokens carry `sid` when the actor has a staff session, and keep today's claims otherwise.
+describe('staff token session id (TST-AUTH-009 g)', () => {
+  const SID = '01932e5a-0000-7000-8000-0000000000a1';
+  it('staffSigner puts sid in the token when given one and keeps today\'s claims otherwise', async () => {
+    const { privateKey, publicKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const verify = async (t: string) => (await jwtVerify(t, publicKey, { issuer: STAFF_ISSUER, audience: STAFF_AUDIENCE, algorithms: ['ES256'] })).payload;
+    const withSid = await verify(await signer.sign({ subject: 'staff-1', roles: ['ops'], sessionId: SID }));
+    expect(withSid).toMatchObject({ sub: 'staff-1', roles: ['ops'], sid: SID });
+    const without = await verify(await signer.sign({ subject: 'zvi', roles: ['ops'] }));
+    expect(without).toMatchObject({ sub: 'zvi', roles: ['ops'] });
+    expect(without).not.toHaveProperty('sid');
+    expect(Object.keys(without).sort()).toEqual(['aud', 'exp', 'iat', 'iss', 'roles', 'sub']);
+  });
+
+  it('httpAdminData sends the bearer with sid to the API', async () => {
+    const { privateKey, publicKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const seen: (string | null)[] = [];
+    const fetchImpl: typeof globalThis.fetch = async (_input, init) => {
+      seen.push(new Headers(init?.headers).get('authorization'));
+      return Response.json({ items: [] });
+    };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => ({ subject: 'staff-1', roles: ['ops'], sessionId: SID }), fetch: fetchImpl });
+    await data.listFlags();
+    const { payload } = await jwtVerify((seen[0] ?? '').slice(7), publicKey, { issuer: STAFF_ISSUER, audience: STAFF_AUDIENCE, algorithms: ['ES256'] });
+    expect(payload).toMatchObject({ sub: 'staff-1', sid: SID });
+  });
+});
