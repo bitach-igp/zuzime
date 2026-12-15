@@ -20,8 +20,9 @@ const tokens = read('../../../../packages/tokens/dist/css/tokens.css');
 
 describe('admin navigation (T-0677)', () => {
   it('lists the areas once, each with a unique code, a label and an absolute href', () => {
+    // T-1496 adds A14 (Team, admins only) after A12; A13 is the plans screen's own code in the spec (T-0933).
     // T-1139 deliberately adds A10 (referral codes) and A11 (qualification review), the two unused codes between A09 and A12; every other code and its order is unchanged.
-    expect(AREAS.map((a) => a.code)).toEqual(['A01', 'A02', 'A03', 'A04', 'A05', 'A06', 'A07', 'A08', 'A09', 'A10', 'A11', 'A12']);
+    expect(AREAS.map((a) => a.code)).toEqual(['A01', 'A02', 'A03', 'A04', 'A05', 'A06', 'A07', 'A08', 'A09', 'A10', 'A11', 'A12', 'A14']);
     expect(new Set(AREAS.map((a) => a.href)).size).toBe(AREAS.length);
     for (const a of AREAS) {
       expect(a.label.length).toBeGreaterThan(2);
@@ -54,6 +55,14 @@ describe('admin navigation by staff role (T-1139)', () => {
     expect(hrefs(['ops']).filter((h) => original.includes(h))).toEqual(original);
     expect(hrefs(['compliance'])).toEqual([...original.slice(0, 9), '/referrals', '/qualification', '/ops']);
     expect(hrefs([])).toEqual([...original.slice(0, 9), '/referrals', '/ops']);
+  });
+
+  it('shows the team entry to the admin role only, as the API gate does, linking to /team (T-1496)', () => {
+    expect(hrefs(['admin'])).toContain('/team');
+    expect(hrefs(['ops', 'admin'])).toContain('/team');
+    for (const roles of [[], ['finance'], ['ops'], ['support'], ['compliance'], ['Admin'], ['administrator']]) expect(hrefs(roles), roles.join(',')).not.toContain('/team');
+    expect(visibleAreas(['admin']).find((a) => a.href === '/team')?.label).toBe('Team');
+    expect(areaLabel('A14')).toBe('Team');
   });
 
   it('does not mutate the area list', () => {

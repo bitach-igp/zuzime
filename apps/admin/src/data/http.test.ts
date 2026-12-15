@@ -430,3 +430,86 @@ describe('the staff step-up on sensitive operations (T-1495, TST-AUTH-006 (f))',
     await expect(asStepUpResult(async () => { throw new Error('boom'); })).rejects.toThrow('boom');
   });
 });
+
+describe('the team calls (T-1496, TST-AUTH-011 e)', () => {
+  const WHO = { subject: '01932e5a-0000-7000-8000-00000000d0a1', roles: ['admin'] };
+  const NOW = new Date('2026-12-15T09:00:00Z');
+  const STAFF = '01932e5a-0000-7000-8000-00000000d0b1';
+  const CHG = '01932e5a-0000-7000-8000-00000000d0f1';
+  const member = { id: STAFF, displayName: 'Noa Ops', emailMasked: 'n***@zuz.example', status: 'active', roles: ['ops'], passkeys: 2, lastSignInAt: '2026-12-14T08:00:00Z' };
+  const change = { id: CHG, staffId: STAFF, change: 'roles', roles: ['ops', 'support'], status: 'awaiting_second_approval', proposedBy: WHO.subject, expiresAt: '2026-12-20T09:00:00Z' };
+
+  async function teamSetup(answer: (path: string, method: string) => Response | undefined = () => undefined) {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const seen: { method: string; path: string; idem: string | null; stepUp: string | null; body?: unknown }[] = [];
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const h = new Headers(init?.headers);
+      const path = url.pathname.replace(/^\/v1/, '');
+      const method = init?.method ?? 'GET';
+      seen.push({ method, path, idem: h.get('idempotency-key'), stepUp: h.get('x-step-up'), ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) });
+      const custom = answer(path, method);
+      if (custom) return custom;
+      if (method === 'GET') return Response.json({ items: [member], changes: [change] });
+      if (path.endsWith('/suspensions')) return Response.json({ ...member, status: 'suspended' });
+      if (path.includes('/team-changes/')) return Response.json({ change: { ...change, status: path.endsWith('/reject') ? 'rejected' : 'approved' } });
+      return Response.json({ change }, { status: 201 });
+    };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl, stepUpToken: async () => 'su_team-token' });
+    return { data, seen };
+  }
+
+  it('reads the list without a step-up and keeps the address masked, the roles and the open changes', async () => {
+    const { data, seen } = await teamSetup();
+    const team = await data.listTeam(WHO);
+    expect(team.members).toEqual([{ id: STAFF, displayName: 'Noa Ops', emailMasked: 'n***@zuz.example', status: 'active', roles: ['ops'], passkeys: 2, lastSignInAt: '2026-12-14T08:00:00Z' }]);
+    expect(team.changes).toEqual([change]);
+    expect(seen).toEqual([{ method: 'GET', path: '/admin/team', idem: null, stepUp: null }]);
+  });
+
+  it('every write carries the form key as Idempotency-Key and the step-up as X-Step-Up, on the right route with the right body', async () => {
+    const { data, seen } = await teamSetup();
+    await data.proposeTeamChange({ kind: 'invite', displayName: 'Rina', email: 'rina@zuz.example', roles: ['support'] }, 'key-invite-1', WHO, NOW);
+    await data.proposeTeamChange({ kind: 'roles', staffId: STAFF, roles: ['ops', 'support'] }, 'key-roles-1', WHO, NOW);
+    await data.proposeTeamChange({ kind: 'remove', staffId: STAFF }, 'key-remove-1', WHO, NOW);
+    await data.proposeTeamChange({ kind: 'reenrol', staffId: STAFF }, 'key-reenrol-1', WHO, NOW);
+    await data.proposeTeamChange({ kind: 'reinstate', staffId: STAFF }, 'key-reinstate-1', WHO, NOW);
+    await data.decideTeamChange(CHG, 'approve', 'key-approve-1', WHO, undefined, NOW);
+    await data.decideTeamChange(CHG, 'reject', 'key-reject-1', WHO, 'not now', NOW);
+    await data.suspendStaff(STAFF, 'left the team', 'key-suspend-1', WHO, NOW);
+    expect(seen).toEqual([
+      { method: 'POST', path: '/admin/team', idem: 'key-invite-1', stepUp: 'su_team-token', body: { displayName: 'Rina', email: 'rina@zuz.example', roles: ['support'] } },
+      { method: 'PATCH', path: `/admin/team/${STAFF}`, idem: 'key-roles-1', stepUp: 'su_team-token', body: { roles: ['ops', 'support'] } },
+      { method: 'POST', path: `/admin/team/${STAFF}/removals`, idem: 'key-remove-1', stepUp: 'su_team-token' },
+      { method: 'POST', path: `/admin/team/${STAFF}/reenrolments`, idem: 'key-reenrol-1', stepUp: 'su_team-token' },
+      { method: 'POST', path: `/admin/team/${STAFF}/reinstatements`, idem: 'key-reinstate-1', stepUp: 'su_team-token' },
+      { method: 'POST', path: `/admin/team-changes/${CHG}/approve`, idem: 'key-approve-1', stepUp: 'su_team-token' },
+      { method: 'POST', path: `/admin/team-changes/${CHG}/reject`, idem: 'key-reject-1', stepUp: 'su_team-token', body: { reason: 'not now' } },
+      { method: 'POST', path: `/admin/team/${STAFF}/suspensions`, idem: 'key-suspend-1', stepUp: 'su_team-token', body: { reason: 'left the team' } },
+    ]);
+  });
+
+  it('the approve answers the invite code when the API gives one, and says it was shown on a replay; a reject answers none', async () => {
+    const issued = await teamSetup((path) => (path.endsWith('/approve') ? Response.json({ change: { ...change, change: 'invite', status: 'approved' }, inviteCode: 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEEE' }) : undefined));
+    expect(await issued.data.decideTeamChange(CHG, 'approve', 'key-approve-2', WHO, undefined, NOW)).toMatchObject({ inviteCode: 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEEE' });
+    const replay = await teamSetup((path) => (path.endsWith('/approve') ? Response.json({ change: { ...change, change: 'invite', status: 'approved' }, inviteCodeShown: true }) : undefined));
+    const again = await replay.data.decideTeamChange(CHG, 'approve', 'key-approve-3', WHO, undefined, NOW);
+    expect(again.inviteCodeShown).toBe(true);
+    expect(again.inviteCode).toBeUndefined();
+    const rejected = await replay.data.decideTeamChange(CHG, 'reject', 'key-reject-2', WHO, 'no', NOW);
+    expect(rejected).toEqual({ change: expect.objectContaining({ status: 'rejected' }) });
+  });
+
+  it('with no step-up cookie a write surfaces StepUpRequiredError, and the API refusals map to the console codes', async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const answers = [problemOf(401, 'STEP_UP_REQUIRED', 'Confirm with your passkey to continue'), problemOf(403, 'FORBIDDEN', 'At least two active admins must remain'), problemOf(409, 'IDEMPOTENCY_CONFLICT', 'This change cannot be made now'), problemOf(404, 'NOT_FOUND', 'Staff member not found')];
+    const fetchImpl: typeof globalThis.fetch = async () => answers.shift()!;
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl, stepUpToken: async () => undefined });
+    await expect(data.proposeTeamChange({ kind: 'remove', staffId: STAFF }, 'key-remove-2', WHO, NOW)).rejects.toBeInstanceOf(StepUpRequiredError);
+    await expect(data.proposeTeamChange({ kind: 'remove', staffId: STAFF }, 'key-remove-2', WHO, NOW)).rejects.toMatchObject({ code: 'FORBIDDEN', message: 'At least two active admins must remain' });
+    await expect(data.suspendStaff(STAFF, 'x', 'key-suspend-2', WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(data.decideTeamChange(CHG, 'approve', 'key-approve-4', WHO, undefined, NOW)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+});

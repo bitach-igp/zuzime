@@ -3,7 +3,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type Deposit, type FlagState, type InstitutionDetail, type KybView, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding } from './types.ts';
+import { AdminDataError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type Deposit, type FlagState, type InstitutionDetail, type KybView, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
 
@@ -413,8 +413,154 @@ export function memoryAdminData(): AdminData {
       log(by, 'institution.kyb.decide', yeshiva.id, now, 'second approval');
     },
 
+    ...memoryTeam(log),
+
     async auditLog() {
       return [...audit].reverse();
+    },
+  };
+}
+
+// A14 Team (T-1496): the seeded staff list and the API's rules for it (T-1487, T-1488): two people for an invite, a role change, a removal, a re-enrolment
+// and a reinstatement (neither the proposer nor the subject approves); at least two active admins stay; suspension is one admin at once; an invite or
+// re-enrolment code is answered once, in the approve, and a replay says it was shown. The code is made here, never kept: only the approver's decision is.
+const STAFF_ROLES: readonly StaffRole[] = ['admin', 'compliance', 'finance', 'ops', 'support'];
+const FITS: Record<StaffChangeKind, readonly StaffMemberRow['status'][]> = { invite: ['invited'], roles: ['active'], remove: ['invited', 'active', 'suspended'], reenrol: ['active'], reinstate: ['suspended'] };
+const CODE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const newCode = (): string => {
+  const c = [...crypto.getRandomValues(new Uint8Array(26))].map((b) => CODE_ALPHABET[b % 32]!).join('');
+  return [c.slice(0, 5), c.slice(5, 10), c.slice(10, 15), c.slice(15, 20), c.slice(20)].join('-');
+};
+const staffId = (n: number) => `01932e5a-0000-7000-8000-00000000d${n.toString(16).padStart(3, '0')}`;
+export const MEMORY_TEAM = { danaAdmin: staffId(0xa1), eliAdmin: staffId(0xa2), noaOps: staffId(0xb1), yossiSuspended: staffId(0xc1), miriamInvited: staffId(0xe1), openInvite: '01932e5a-0000-7000-8000-00000000d0f1' } as const;
+
+function memoryTeam(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listTeam' | 'proposeTeamChange' | 'decideTeamChange' | 'suspendStaff'> {
+  const members: StaffMemberRow[] = [
+    { id: MEMORY_TEAM.danaAdmin, displayName: 'Dana Admin', emailMasked: 'd***@zuz.example', status: 'active', roles: ['admin'], passkeys: 2, lastSignInAt: '2026-12-14T08:00:00Z' },
+    { id: MEMORY_TEAM.eliAdmin, displayName: 'Eli Admin', emailMasked: 'e***@zuz.example', status: 'active', roles: ['admin', 'finance'], passkeys: 1, lastSignInAt: '2026-12-13T16:30:00Z' },
+    { id: MEMORY_TEAM.noaOps, displayName: 'Noa Ops', emailMasked: 'n***@zuz.example', status: 'active', roles: ['ops'], passkeys: 1 },
+    { id: MEMORY_TEAM.yossiSuspended, displayName: 'Yossi Support', emailMasked: 'y***@zuz.example', status: 'suspended', roles: ['support'], passkeys: 1, lastSignInAt: '2026-11-20T10:00:00Z' },
+    { id: MEMORY_TEAM.miriamInvited, displayName: 'Miriam New', emailMasked: 'm***@zuz.example', status: 'invited', roles: [], passkeys: 0 },
+  ];
+  const emails = new Map<string, string>(members.map((m) => [m.id, `${m.displayName.split(' ')[0]!.toLowerCase()}@zuz.example`]));
+  const changes: StaffChangeRow[] = [{ id: MEMORY_TEAM.openInvite, staffId: MEMORY_TEAM.miriamInvited, change: 'invite', roles: ['finance'], status: 'awaiting_second_approval', proposedBy: MEMORY_TEAM.eliAdmin, expiresAt: '2026-12-20T09:00:00Z' }];
+  const approvedBy = new Map<string, Set<string>>();
+  const replies = new Map<string, StaffChangeRow | StaffMemberRow>();
+  const isOpen = (c: StaffChangeRow) => c.status === 'pending' || c.status === 'awaiting_second_approval';
+  const requireAdmin = (by: AdminActor) => {
+    if (!by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Not permitted');
+  };
+  const requireKey = (key: string) => {
+    if (key.length < 8 || key.length > 128) throw new AdminDataError('INVALID', 'The idempotency key must be 8 to 128 characters');
+  };
+  const member = (id: string): StaffMemberRow => {
+    const m = members.find((x) => x.id === id);
+    if (!m) throw new AdminDataError('NOT_FOUND', 'Staff member not found');
+    return m;
+  };
+  const activeAdmins = () => members.filter((m) => m.status === 'active' && m.roles.includes('admin')).length;
+  const floor = (m: StaffMemberRow, kind: StaffChangeKind, roles: readonly string[] | undefined) => {
+    const drops = kind === 'remove' || (kind === 'roles' && !roles?.includes('admin'));
+    if (drops && m.status === 'active' && m.roles.includes('admin') && activeAdmins() - 1 < 2) throw new AdminDataError('FORBIDDEN', 'At least two active admins must remain');
+  };
+  const rolesOf = (roles: readonly string[]): StaffRole[] => {
+    const set = [...new Set(roles)].sort() as StaffRole[];
+    if (set.length === 0 || set.some((r) => !STAFF_ROLES.includes(r))) throw new AdminDataError('INVALID', `roles must be one or more of ${STAFF_ROLES.join(', ')}`);
+    return set;
+  };
+  return {
+    async listTeam(by) {
+      requireAdmin(by);
+      return structuredClone({ members, changes: changes.filter(isOpen) });
+    },
+    async proposeTeamChange(input, key, by, now) {
+      requireAdmin(by);
+      requireKey(key);
+      const again = replies.get(`${by.subject}:${key}`);
+      if (again) return structuredClone(again as StaffChangeRow);
+      const roles = input.kind === 'invite' || input.kind === 'roles' ? rolesOf(input.roles) : undefined;
+      let id: string;
+      if (input.kind === 'invite') {
+        const email = input.email.trim().toLowerCase();
+        if (!input.displayName.trim() || !email.includes('@')) throw new AdminDataError('INVALID', 'A name and an e-mail address are required');
+        if ([...emails.values()].includes(email)) throw new AdminDataError('CONFLICT', 'This change cannot be made now');
+        id = crypto.randomUUID();
+        members.push({ id, displayName: input.displayName.trim(), emailMasked: `${email[0]}***${email.slice(email.indexOf('@'))}`, status: 'invited', roles: [], passkeys: 0 });
+        emails.set(id, email);
+      } else {
+        const m = member(input.staffId);
+        if (!FITS[input.kind].includes(m.status) || changes.some((c) => isOpen(c) && c.staffId === m.id)) throw new AdminDataError('CONFLICT', 'This change cannot be made now');
+        if (input.kind === 'roles' && roles!.join() === m.roles.join()) throw new AdminDataError('CONFLICT', 'This change cannot be made now');
+        floor(m, input.kind, roles);
+        id = m.id;
+      }
+      const change: StaffChangeRow = { id: crypto.randomUUID(), staffId: id, change: input.kind, ...(roles ? { roles } : {}), status: 'awaiting_second_approval', proposedBy: by.subject, expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString() };
+      changes.push(change);
+      replies.set(`${by.subject}:${key}`, change);
+      log(by, `zuz_staff.${input.kind}.proposed`, id, now);
+      return structuredClone(change);
+    },
+    async decideTeamChange(id, decision, key, by, reason, now): Promise<StaffDecision> {
+      requireAdmin(by);
+      requireKey(key);
+      const change = changes.find((c) => c.id === id);
+      if (!change) throw new AdminDataError('NOT_FOUND', 'Change not found');
+      const carriesCode = change.change === 'invite' || change.change === 'reenrol';
+      // The same approver again (a double submit, a lost answer): the decision, never the code.
+      if (decision === 'approve' && approvedBy.get(id)?.has(by.subject)) return { change: structuredClone(change), ...(carriesCode ? { inviteCodeShown: true } : {}) };
+      if (!isOpen(change)) throw new AdminDataError('CONFLICT', 'This change cannot be made now');
+      if (by.subject === change.proposedBy || by.subject === change.staffId) throw new AdminDataError('FORBIDDEN', 'Not permitted'); // as the API: TeamService's one refusal body
+      const m = member(change.staffId);
+      if (decision === 'reject') {
+        if (!reason?.trim()) throw new AdminDataError('INVALID', 'reason must be 1 to 500 characters');
+        change.status = 'rejected';
+        if (change.change === 'invite') members.splice(members.indexOf(m), 1);
+        log(by, 'zuz_staff.change.rejected', m.id, now);
+        return { change: structuredClone(change) };
+      }
+      floor(m, change.change, change.roles);
+      change.status = 'approved';
+      approvedBy.set(id, new Set([by.subject]));
+      let inviteCode: string | undefined;
+      switch (change.change) {
+        case 'invite':
+          m.roles = [...(change.roles ?? [])];
+          inviteCode = newCode();
+          break;
+        case 'roles':
+          m.roles = [...(change.roles ?? [])];
+          break;
+        case 'remove':
+          members.splice(members.indexOf(m), 1);
+          break;
+        case 'reenrol':
+          m.passkeys = 0;
+          inviteCode = newCode();
+          break;
+        case 'reinstate':
+          m.status = 'active';
+          break;
+      }
+      log(by, 'zuz_staff.change.approved', m.id, now);
+      return { change: structuredClone(change), ...(inviteCode ? { inviteCode } : {}) };
+    },
+    async suspendStaff(id, reason, key, by, now) {
+      requireAdmin(by);
+      requireKey(key);
+      const again = replies.get(`${by.subject}:${key}`);
+      if (again) return structuredClone(again as StaffMemberRow);
+      if (!reason.trim() || reason.length > 500) throw new AdminDataError('INVALID', 'reason must be 1 to 500 characters');
+      const m = member(id);
+      if (m.status !== 'active') throw new AdminDataError('CONFLICT', 'This change cannot be made now');
+      // Single-person and exempt from the floor; every open change the person proposed expires (an unused invite goes with it).
+      for (const c of changes.filter((x) => isOpen(x) && x.proposedBy === id)) {
+        c.status = 'expired';
+        if (c.change === 'invite') members.splice(members.findIndex((x) => x.id === c.staffId), 1);
+      }
+      m.status = 'suspended';
+      replies.set(`${by.subject}:${key}`, m);
+      log(by, 'zuz_staff.suspended', id, now, reason.trim());
+      return structuredClone(m);
     },
   };
 }
