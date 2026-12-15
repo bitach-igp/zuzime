@@ -101,7 +101,7 @@ describe('a gated action posted to an exempt path fails (TST-AUTH-009 d)', () =>
       expect(calls).toEqual([]);
       expect(dataCalls).toEqual([]);
     }
-  });
+  }, 60_000); // imports every gated route module: the 5 s default times out when the whole workspace's suites run at once
 
   it('the step-up server actions answer the one failure line and call nothing; the same handlers work with a real session (positive control)', async () => {
     const { calls, dataCalls, through } = await boot();

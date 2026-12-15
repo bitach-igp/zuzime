@@ -1051,7 +1051,11 @@ export interface paths {
             readonly path?: never;
             readonly cookie?: never;
         };
-        readonly get?: never;
+        /**
+         * The open legal-text proposals with their full draft, oldest first
+         * @description REQ-ADM-001 (T-1621, enabling for T-1622). Staff token with the admin role (403 for any other staff role or a member, 401 without a token). Every proposal still `pending` or `awaiting_second_approval` whose `expiresAt` is in the future, oldest first, at most 20, each with the whole draft (both titles and bodies, `material`, `changeSummary`, `effectiveAt`), so the second admin reads the text before approving it. Approved, refused and expired requests are not listed. A read: no step-up token.
+         */
+        readonly get: operations["listAdminLegalProposals"];
         readonly put?: never;
         /**
          * Propose a new version of a legal document; it publishes only after a second admin approves it
@@ -8997,6 +9001,30 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["LedgerCorrection"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminLegalProposals: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The open proposals */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["LegalProposal"][];
+                    };
                 };
             };
             readonly 401: components["responses"]["Problem"];
