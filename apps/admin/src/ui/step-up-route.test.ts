@@ -168,14 +168,14 @@ describe('every route handler that reaches a guarded operation goes through with
 
   it('derives the guarded data methods from the SDK header table (positive control)', () => {
     expect(stepUpRows.size).toBeGreaterThanOrEqual(39);
-    expect([...guarded].sort()).toEqual(['approveFlip', 'approveKybDecision', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'killSwitch', 'proposeFlip', 'proposePlanVersion', 'proposePriceRule', 'recordDeposit']);
+    expect([...guarded].sort()).toEqual(['approveFlip', 'approveKybDecision', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeFlip', 'proposePlanVersion', 'proposePriceRule', 'proposeTeamChange', 'recordDeposit', 'suspendStaff']);
   });
 
   it('no route handler under app/ calls one without the wrapper, and the walk finds the twelve that do', () => {
     const problems = routes.map((f) => [path.relative(ADMIN, f), stepUpRouteProblems(fs.readFileSync(f, 'utf8'), guarded)] as const).filter(([, p]) => p.length > 0);
     expect(problems).toEqual([]);
     const wrapped = routes.filter((f) => /withStepUpRoute\(/.test(fs.readFileSync(f, 'utf8')));
-    expect(wrapped.length).toBe(12); // the eleven data-layer writes and the passkey removal (T-1501, which calls the passkey API, not AdminData)
+    expect(wrapped.length).toBe(13); // the eleven data-layer writes, the team route (T-1496) and the passkey removal (T-1501, which calls the passkey API, not AdminData)
   });
 
   it('negative controls: a planted handler without the wrapper, or with a non-exported one, is caught; an unrelated handler is not', () => {

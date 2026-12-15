@@ -3,6 +3,7 @@
 // once and sends the SAME form (same idempotency key) once more; a cancelled ceremony or a second refusal says so and sends nothing else.
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ONE_SHOT_EVENT, ONE_SHOT_HEADER, ONE_SHOT_LOST_COPY } from './one-shot.ts';
 import { STEP_UP_CANCELLED_COPY, STEP_UP_CONFIRMED_COPY, STEP_UP_ERROR, STEP_UP_FAILED_COPY, STEP_UP_NEEDED_COPY, STEP_UP_PROMPT_HEADER } from './step-up-copy.ts';
 
 const passkeyStepUp = vi.fn<() => Promise<boolean>>();
@@ -91,6 +92,34 @@ describe('StepUpPrompt', () => {
     await waitFor(() => expect(screen.getByTestId('step-up-message').textContent).toBe('Needs finance'));
     expect(passkeyStepUp).not.toHaveBeenCalled();
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('a one-shot answer (the invite code, T-1496) goes to the page as an event after the ceremony: no reload, no redirect, nothing kept', async () => {
+    const code = { kind: 'invite-code', code: 'K7M2Q-9XDAB-TT4HN-W9RBC-Z3FGHJ', hours: 72, change: 'invite' };
+    fetchMock.mockResolvedValueOnce(stepUpRefusal()).mockResolvedValueOnce(Response.json(code, { headers: { [ONE_SHOT_HEADER]: '1' } }));
+    passkeyStepUp.mockResolvedValue(true);
+    const heard: unknown[] = [];
+    const on = (e: Event) => void heard.push((e as CustomEvent).detail);
+    window.addEventListener(ONE_SHOT_EVENT, on);
+    try {
+      await mount();
+      fireEvent.submit(screen.getByTestId('deposit'));
+      await waitFor(() => expect(heard).toEqual([code]));
+    } finally {
+      window.removeEventListener(ONE_SHOT_EVENT, on);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(reload).not.toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('step-up-message')).toBeNull();
+  });
+
+  it('a one-shot answer that cannot be read says the code was not shown and points to a re-enrolment', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('not json', { status: 200, headers: { [ONE_SHOT_HEADER]: '1' } }));
+    await mount();
+    fireEvent.submit(screen.getByTestId('deposit'));
+    await waitFor(() => expect(screen.getByTestId('step-up-message').textContent).toBe(ONE_SHOT_LOST_COPY));
+    expect(reload).not.toHaveBeenCalled();
   });
 
   it('the sign-out form (under /auth/) is left to the browser', async () => {

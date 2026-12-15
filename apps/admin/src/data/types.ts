@@ -318,6 +318,50 @@ export interface QualificationDecisionInput {
   note?: string | undefined;
 }
 
+/** Zuz staff management (A14, T-1496, ADR-020 section 5). The API holds every rule; the console only shows and sends. */
+export type StaffRole = 'admin' | 'compliance' | 'finance' | 'ops' | 'support';
+export type StaffStatus = 'invited' | 'active' | 'suspended';
+export type StaffChangeKind = 'invite' | 'roles' | 'remove' | 'reenrol' | 'reinstate';
+export interface StaffMemberRow {
+  /** The staff id: what an actor's `subject` is. */
+  id: string;
+  /** Staff-entered text. */
+  displayName: string;
+  /** The API masks it: first character, three asterisks, the domain. */
+  emailMasked: string;
+  status: StaffStatus;
+  roles: StaffRole[];
+  passkeys: number;
+  lastSignInAt?: string | undefined;
+}
+export interface StaffChangeRow {
+  /** The approval request id. */
+  id: string;
+  staffId: string;
+  change: StaffChangeKind;
+  roles?: StaffRole[] | undefined;
+  status: 'pending' | 'awaiting_second_approval' | 'approved' | 'rejected' | 'expired';
+  /** The proposer's staff id. */
+  proposedBy: string;
+  expiresAt: string;
+}
+export interface StaffTeam {
+  members: StaffMemberRow[];
+  /** Open changes only. */
+  changes: StaffChangeRow[];
+}
+export type StaffProposal =
+  | { kind: 'invite'; displayName: string; email: string; roles: StaffRole[] }
+  | { kind: 'roles'; staffId: string; roles: StaffRole[] }
+  | { kind: 'remove' | 'reenrol' | 'reinstate'; staffId: string };
+export interface StaffDecision {
+  change: StaffChangeRow;
+  /** An invite or a re-enrolment code: in the first answer only, never stored, never logged. */
+  inviteCode?: string | undefined;
+  /** A replay of an approve that issued a code: it was shown once and is not repeated. */
+  inviteCodeShown?: boolean | undefined;
+}
+
 export interface AdminActor {
   subject: string;
   roles: readonly string[];
@@ -390,6 +434,15 @@ export interface AdminData {
   proposePlanVersion(input: PlanVersionInput, by: AdminActor, now: Date): Promise<PlanVersionRow>;
   /** A different finance member approves (it is offered from its effective date) or either rejects it with a reason. */
   decidePlanVersion(planCode: string, version: number, decision: 'approve' | 'reject', by: AdminActor, reason: string | undefined, now: Date): Promise<PlanVersionRow>;
+
+  /** A14 (T-1496): the staff list and the open changes. Zuz admins only; anyone else is FORBIDDEN. */
+  listTeam(by: AdminActor): Promise<StaffTeam>;
+  /** An invite, a role change, a removal, a re-enrolment or a reinstatement; a second admin approves. `key` is the form's attempt key (8 to 128 characters). */
+  proposeTeamChange(input: StaffProposal, key: string, by: AdminActor, now: Date): Promise<StaffChangeRow>;
+  /** A different admin, who is not the subject, approves (an invite or re-enrolment answers its code once) or rejects with a reason. */
+  decideTeamChange(id: string, decision: 'approve' | 'reject', key: string, by: AdminActor, reason: string | undefined, now: Date): Promise<StaffDecision>;
+  /** Immediate and single-person: one admin suspends any active account, their own included. */
+  suspendStaff(staffId: string, reason: string, key: string, by: AdminActor, now: Date): Promise<StaffMemberRow>;
 
   auditLog(): Promise<{ at: string; actor: string; action: string; subject: string; detail?: string | undefined }[]>;
 }
