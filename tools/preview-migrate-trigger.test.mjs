@@ -108,7 +108,7 @@ test('the hash covers files, not just names: a changed migration, atlas.sum or p
   assert.equal(recipe(base), recipe(reordered), 'file order does not matter (sorted)');
   const tf = stripComments(read('infra/preview/main.tf'));
   assert.match(tf, /"db\/\$\{f\}:\$\{filesha256\(/, 'the recipe in main.tf puts the path and the file hash in each line');
-  assert.match(tf, /^  migrate_content_hash {2}= /m, 'terraform fmt: the two consecutive locals have their equals signs aligned');
+  assert.match(tf, /^ {2}migrate_content_hash {2}= /m, 'terraform fmt: the two consecutive locals have their equals signs aligned');
 });
 
 test('the migration keeps every T-1556 guard: its own resource, after the database, no destroy path, services wait for it', () => {
