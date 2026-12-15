@@ -161,7 +161,7 @@ describe('httpAdminData', () => {
 
   it('the providers page tells a role that cannot read the audit log who can (T-1623)', async () => {
     const { default: ProvidersPage } = await import('../../app/providers/page.tsx');
-    expect(renderToStaticMarkup(await ProvidersPage())).toContain('The audit log is shown to admin and compliance staff.');
+    expect(renderToStaticMarkup(await ProvidersPage())).toContain('Flag audit history is visible to admin and compliance staff.');
   });
 
   it('proposes, approves and kills through the API and maps problems to AdminDataError', async () => {
