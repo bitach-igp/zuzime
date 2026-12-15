@@ -1,5 +1,5 @@
 // Staff token the console presents to the API (T-0906, ADR-013): 5 minutes, ES256, signed with the
-// console's own key, aud zuz-api:admin, sub = the staff id (or the Identity Center subject), roles from the
+// console's own key, aud zuz-api:admin, sub = the staff id, roles from the
 // session, and `sid` (the staff session id) when the actor has one (T-1490). The API holds only the public JWKS; nothing here ever sees a member token.
 import { importJWK, SignJWT, type CryptoKey, type JWK } from 'jose';
 

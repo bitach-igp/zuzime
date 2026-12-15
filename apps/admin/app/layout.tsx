@@ -19,6 +19,14 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
       <body>
         <div className={`banner ${cfg.ADMIN_ENVIRONMENT}`} role="status">
           {cfg.ADMIN_ENVIRONMENT.toUpperCase()} · {actor ? `signed in as ${actor.subject}` : 'not signed in'}
+          {actor ? (
+            <>
+              {' · '}
+              <form method="post" action="/auth/sign-out" className="inline">
+                <button type="submit">Sign out</button>
+              </form>
+            </>
+          ) : null}
         </div>
         <div className="shell">
           <nav aria-label="Areas">

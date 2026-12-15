@@ -131,7 +131,8 @@ async function framable(target: string): Promise<{ origin: string; close(): Prom
 }
 
 /**
- * A staff browser (not recorded) signed in to the console through the simulator identity provider. The
+ * A staff browser (not recorded) signed in to the console as Sam Support with her seeded passkey (T-1489, T-1492): the development
+ * sign-in page lists the staff personas (T-1491), and picking one signs the ceremony with that persona's passkey. The
  * console runs under `next dev`, which compiles each route on its first request; the very first sign-in of
  * a run can bounce between /auth/sign-in and the proxy while that happens, so each attempt is bounded and
  * the sign-in starts over, up to three times.
@@ -142,8 +143,7 @@ async function staffConsole(browser: Browser): Promise<{ context: BrowserContext
   for (let attempt = 1; ; attempt++) {
     try {
       await page.goto(URLS.console, { timeout: 90_000 });
-      await page.getByText('Sign in with Identity Center').click({ timeout: 60_000 });
-      await page.getByText('Sam Support').click({ timeout: 60_000 });
+      await page.getByTestId('persona-staff-support-1').click({ timeout: 60_000 });
       await page.waitForURL((u) => u.origin === URLS.console && !u.pathname.startsWith('/auth'), { timeout: 60_000 });
       return { context, page };
     } catch (e) {

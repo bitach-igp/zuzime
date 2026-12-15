@@ -7,7 +7,7 @@ import { AuditService } from '@zuz/api/audit/service';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { randomBytes } from 'node:crypto';
 import { startDev, type RunningDev } from './dev.ts';
-import { STAFF_PASSKEY_SEEDS, STAFF_PERSONAS, staffPasskeyOf } from './personas.ts';
+import { DEMO_PRICE_RULE, INSTITUTION, STAFF_PASSKEY_SEEDS, STAFF_PERSONAS, staffPasskeyOf } from './personas.ts';
 import { assertLoopbackDatabase, seedStaff, seedStaffAccount, staffSignIn, staffToken, type StaffEnv } from './staff.ts';
 import { seed, staffHandleFromEnv, type SeedTarget } from './seed.ts';
 
@@ -36,9 +36,11 @@ afterAll(async () => {
 });
 
 describe('the demo staff are real staff accounts (T-1489)', () => {
-  it('the demo list is the simulator identity provider\'s list until T-1492 deletes the issuer', async () => {
-    const { STAFF_PERSONAS: issuer } = await import('../../simulators/src/oidc.ts');
-    expect(STAFF_PERSONAS).toEqual(issuer);
+  it('(T-1492) the demo list is the one list: seven personas, one per role, two admins, unique keys, and the staff the seed names are in it', () => {
+    expect(STAFF_PERSONAS.map((p) => p.sub)).toEqual(['staff-support-1', 'staff-compliance-1', 'staff-compliance-2', 'staff-finance-1', 'staff-finance-2', 'staff-admin-1', 'staff-admin-2']);
+    expect(new Set(STAFF_PERSONAS.map((p) => p.sub)).size).toBe(STAFF_PERSONAS.length);
+    expect(admins.map((p) => p.sub)).toEqual([...INSTITUTION.admins]);
+    for (const sub of [INSTITUTION.compliance, INSTITUTION.secondCompliance, DEMO_PRICE_RULE.proposer, DEMO_PRICE_RULE.approver]) expect(STAFF_PERSONAS.map((p) => p.sub)).toContain(sub);
   });
 
   it('(a) a fresh seed makes two founding admins and every other persona as active accounts with its roles; the audit chain verifies', async () => {

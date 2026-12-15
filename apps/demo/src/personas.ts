@@ -50,7 +50,7 @@ export const INSTITUTION = {
   key: 'yeshiva',
   name: 'Yeshivat Zuz (demo)',
   market: 'IL' as Market,
-  /** Simulator identity-provider subjects (apps/simulators/src/oidc.ts): Ada proposes, Abe approves. */
+  /** Staff persona keys (`STAFF_PERSONAS` below): Ada proposes, Abe approves. */
   admins: ['staff-admin-1', 'staff-admin-2'] as const,
   /**
    * Cleo Compliance runs the yeshiva's automated KYB checks and decides it (T-0621, T-0622), with Rivka (T2)
@@ -90,7 +90,7 @@ export const DEMO_PRICE_RULE = {
   roundTo99: true,
   priority: 100,
   reason: 'Demo: 25% on cost for the simulator\'s Israel eSIM plans (illustrative; not a real margin)',
-  /** Zuz's two finance staff in the simulator identity provider (apps/simulators/src/oidc.ts). */
+  /** Zuz's two finance staff (`STAFF_PERSONAS` below). */
   proposer: 'staff-finance-1',
   approver: 'staff-finance-2',
 } as const;
@@ -126,7 +126,7 @@ export const deviceIdOf = (p: Persona): string => `demo-${p.key}`;
 const devices = new Map<string, Promise<SeededPasskey>>();
 export const passkeyOf = (p: Persona): Promise<SeededPasskey> => devices.get(p.key) ?? devices.set(p.key, SeededPasskey.fromSeed(p.key)).get(p.key)!;
 
-/** A Zuz staff persona (T-1489): one per console role, as the simulator identity provider lists them (apps/simulators/src/oidc.ts). */
+/** A Zuz staff persona (T-1489): one per console role. */
 export interface StaffPersona {
   sub: string;
   name: string;
@@ -135,10 +135,11 @@ export interface StaffPersona {
 }
 
 /**
- * The demo's Zuz staff. A copy of the simulator identity provider's list: `@zuz/simulators` does not export it, and importing its
- * entry point would pull `node:` modules into the member app's browser build, which imports this file. T-1492 deletes the issuer and
- * this becomes the only list. `sub` stays the stable persona key (seed code and the console picker name staff by it); the account's own
- * id is the staff id the seed signs tokens with.
+ * The demo's Zuz staff (T-1492: the one list, since the simulator's identity provider is gone). Kept here, not in `@zuz/simulators`:
+ * importing its entry point would pull `node:` modules into the member app's browser build, which imports this file. `sub` is the stable
+ * persona key (seed code and the console's sign-in page name staff by it); the account's own id is the staff id the seed signs tokens with.
+ * One per console role, a second admin for two-person flips, a second finance member for deposits (T-0615), and a second compliance
+ * member for payout accounts (T-0623).
  */
 export const STAFF_PERSONAS: readonly StaffPersona[] = [
   { sub: 'staff-support-1', name: 'Sam Support', email: 'sam.support@example.test', roles: ['support'] },

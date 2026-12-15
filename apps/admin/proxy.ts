@@ -1,17 +1,13 @@
 // Next.js proxy (the file Next 16 runs in front of every request; `middleware.ts` in older
 // versions). Adapts NextRequest to the pure gate in src/auth/proxy.ts. Config is read at boot and
 // crashes the process when anything is missing (constitution art. 6).
-import { createRemoteJWKSet } from 'jose';
 import { NextResponse, type NextRequest } from 'next/server';
-import { getConfig, oidcConfigured } from './src/config.ts';
+import { getConfig } from './src/config.ts';
 import { ADMIN_ROLES_HEADER, ADMIN_SESSION_HEADER, ADMIN_SUBJECT_HEADER, adminProxy } from './src/auth/proxy.ts';
-import { SESSION_COOKIE } from './src/auth/session.ts';
 import { consoleSigner, type ConsoleSigner } from './src/auth/console-assertion.ts';
 import { clearedStaffSessionCookie, resolveStaffSession, STAFF_SESSION_COOKIE, type StaffResolver } from './src/auth/staff-session.ts';
 
 const cfg = getConfig();
-// Without an identity provider no key set is built and every sign-in is closed (T-1507).
-const verifier = oidcConfigured(cfg) ? { jwks: createRemoteJWKSet(new URL(cfg.ADMIN_OIDC_JWKS_URL)), issuer: cfg.ADMIN_OIDC_ISSUER, audience: cfg.ADMIN_OIDC_AUDIENCE } : undefined;
 
 // The passkey session (T-1490): the API resolves the cookie's secret on every gated request. Memory data has no API, so no resolver.
 let signer: Promise<ConsoleSigner> | undefined;
@@ -32,10 +28,9 @@ export default async function proxy(request: NextRequest): Promise<NextResponse>
       path: request.nextUrl.pathname,
       search: request.nextUrl.search,
       headers: request.headers,
-      sessionCookie: request.cookies.get(SESSION_COOKIE)?.value,
       staffCookie: request.cookies.get(STAFF_SESSION_COOKIE)?.value,
     },
-    { verifier, staff },
+    { staff },
   );
   switch (result.kind) {
     case 'redirect': {
