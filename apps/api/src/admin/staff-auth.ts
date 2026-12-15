@@ -16,7 +16,8 @@ import type { LiveInvite, StaffRepository } from './staff-repository.ts';
 const MIN_MS = 60_000;
 export const STAFF_SESSION_ABSOLUTE_MS = 8 * 60 * MIN_MS;
 export const STAFF_SESSION_IDLE_MS = 30 * MIN_MS;
-const TOUCH_AFTER_MS = 60_000;
+/** `last_seen_at` moves only when it is more than this old (T-1508), so a busy console does not write on every request. */
+export const TOUCH_AFTER_MS = 60_000;
 const CEREMONY_TTL_MS = 60_000;
 export const INVITE_FAILURES_PER_MINUTE = 5;
 export const SIGN_IN_ALERT_AFTER = 5;

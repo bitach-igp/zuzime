@@ -6,7 +6,7 @@ Next.js back office (passkey sign-in; no VPN), areas A01-A08.
 
 `proxy.ts` runs in front of every request. There is no VPN and no IP gate (T-1499, owner answer 8): the console is protected
 by the passkey sign-in, step-up and (from T-1500) the WAF. The only session is the staff passkey session (T-1490, ADR-020): the
-`zuz_admin_staff` cookie's secret, which the API resolves on every gated request. Staff sign in with a Zuz staff passkey in every
+`__Host-zuz_admin_staff` cookie (plain `zuz_admin_staff` on a local console)'s secret, which the API resolves on every gated request. Staff sign in with a Zuz staff passkey in every
 environment but a local console, where the development sign-in page also lists the seeded persona passkeys (T-1491, T-1489). A request
 with no cookie, or one the API no longer resolves, is sent to `/auth/sign-in` with the reason (`no_session` or `expired`); only the
 sign-in, enrol and sign-out routes are exempt. The pure gate is `src/auth/proxy.ts`. All config is required at boot (`src/config.ts`);

@@ -23,7 +23,6 @@ import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts'
 import { StaffAuthService } from './staff-auth.ts';
 import { FOUNDING_INVITE_TTL_MS, inviteHash, newInviteCode } from './staff-invites.ts';
 import { StaffRepository } from './staff-repository.ts';
-import { staffPartyId } from './staff-token.ts';
 import { STAFF_FLOOR_LOCK, TeamService, type StaffActor } from './team.ts';
 
 const url = process.env['TEST_PG_URL'];
@@ -129,7 +128,7 @@ run('T-1487 team changes on two real connections', () => {
     const repo = new StaffRepository(app, pii);
     const id = await repo.createAccount({ displayName: 'Team Race', email: `team-${uuidv7()}@zuz.example`, status: 'active', createdVia: 'invite', now: clock.now() });
     for (const role of roles) await repo.grantRole({ staffId: id, role, now: clock.now(), approvalId: uuidv7() });
-    return { id, actor: { subject: id, partyId: staffPartyId(id) } };
+    return { id, actor: { subject: id, partyId: id } };
   };
   const settle = <T>(p: Promise<T>) => p.then((value) => ({ status: 'fulfilled' as const, value }), (reason: unknown) => ({ status: 'rejected' as const, reason }));
   const noAdmins = () => owner.query(`update identity.staff_role set revoked_at = now() where role = 'admin' and revoked_at is null`);

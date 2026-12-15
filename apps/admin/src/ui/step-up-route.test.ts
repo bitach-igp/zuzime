@@ -1,0 +1,190 @@
+// T-1495 (TST-AUTH-006): the console's route handlers over a fake API that answers 401 STEP_UP_REQUIRED until the step-up cookie holds a fresh token.
+// The real handlers and the real httpAdminData run; only the API, the identity header and the cookie are faked. Then a scan: a route handler that
+// calls a data method which reaches a guarded operation must go through `withStepUpRoute` (negative control with a planted handler).
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { exportJWK, generateKeyPair } from 'jose';
+import ts from 'typescript';
+import { staffSigner } from '../auth/staff-token.ts';
+import { STEP_UP_PROMPT_HEADER } from './step-up-copy.ts';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ADMIN = path.resolve(HERE, '../..');
+const APP = path.join(ADMIN, 'app');
+const YESHIVA = '01932e5a-0000-7000-8000-0000000000f1';
+const FRESH = 'su_fresh';
+const ACTOR = { subject: 'zvi', roles: ['admin', 'finance', 'compliance'], sessionId: '01932e5a-0000-7000-8000-00000000a0a0' };
+
+vi.mock('next/headers', () => ({ headers: async () => new Headers(), cookies: async () => ({ get: () => undefined }) }));
+
+let cookie: string | undefined;
+let seen: { method: string; path: string; stepUp: string | null; idem: string | null }[] = [];
+let conflict = false;
+
+const problemOf = (status: number, code: string) => Response.json({ type: 'about:blank', title: code, status, code, detail: code }, { status, headers: { 'content-type': 'application/problem+json' } });
+const dep = { id: '01932e5a-0000-7000-8000-00000000d001', institutionId: YESHIVA, amount: { minor: '10000', currency: 'ILS' }, rail: 'masav', bankReference: 'FT-1', valueDate: '2026-11-09', status: 'pending', approvals: 1, recordedByMe: true, createdAt: '2026-11-10T09:00:00Z' };
+const flag = { key: 'billing.stripe', value: true, default: true, owner: 'E', gates: 'S', money: false, pendingFlip: { id: 'req-1', kind: 'flag_flip', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'p', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } } };
+
+const fakeFetch: typeof fetch = async (input, init) => {
+  const url = new URL(String(input));
+  const h = new Headers(init?.headers);
+  const p = url.pathname.replace(/^\/v1/, '');
+  const method = init?.method ?? 'GET';
+  seen.push({ method, path: p, stepUp: h.get('x-step-up'), idem: h.get('idempotency-key') });
+  if (method === 'GET' && p === '/admin/flags') return Response.json({ items: [flag] });
+  if (method === 'POST' && h.get('x-step-up') !== FRESH) return problemOf(401, 'STEP_UP_REQUIRED');
+  if (conflict) return problemOf(409, 'IDEMPOTENCY_CONFLICT');
+  if (p.endsWith('/deposits')) return Response.json(dep, { status: 201 });
+  if (p.endsWith('/decisions')) return Response.json({ partyId: 'x', status: 'verified', revision: 2 });
+  return Response.json({ id: 'req-1', kind: 'flag_flip', subject: 's', status: 'approved', approvals: 2, requestedBy: 'p', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } });
+};
+
+beforeEach(async () => {
+  vi.resetModules();
+  cookie = undefined;
+  seen = [];
+  conflict = false;
+  const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+  const { httpAdminData } = await import('../data/http.ts'); // after the reset, so the handlers and the data layer share one error class
+  const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer: await staffSigner(await exportJWK(privateKey), 'admin-1'), actor: async () => ACTOR, fetch: fakeFetch, stepUpToken: async () => cookie });
+  vi.doMock('../data/index.ts', () => ({ getAdminData: async () => data }));
+  vi.doMock('./actor.ts', async (orig) => ({ ...(await orig<Record<string, unknown>>()), currentActor: async () => ACTOR }));
+});
+afterEach(() => {
+  vi.doUnmock('../data/index.ts');
+  vi.doUnmock('./actor.ts');
+});
+
+type Post = (r: Request, c: { params: Promise<Record<string, string>> }) => Promise<Response>;
+const load = async (rel: string) => ((await import(path.join(APP, rel))) as { POST: Post }).POST;
+const form = (entries: Record<string, string>, headers: Record<string, string> = {}) => new Request('https://admin.zuz.example/x', { method: 'POST', body: new URLSearchParams(entries), headers });
+const depositForm = { amount: '100.00', currency: 'ILS', rail: 'masav', bankReference: 'FT-1', valueDate: new Date().toISOString().slice(0, 10), key: 'form-key-1' };
+const params = (p: Record<string, string>) => ({ params: Promise.resolve(p) });
+const location = (r: Response) => r.headers.get('location');
+
+describe('a route handler that calls a guarded operation', () => {
+  it('deposit: without a step-up cookie the redirect says STEP_UP_REQUIRED (not CONFLICT); with a fresh one it records', async () => {
+    const POST = await load('institutions/[id]/deposits/route.ts');
+    const none = await POST(form(depositForm), params({ id: YESHIVA }));
+    expect([none.status, location(none)]).toEqual([303, `/institutions/${YESHIVA}?error=STEP_UP_REQUIRED`]);
+    cookie = FRESH;
+    const done = await POST(form(depositForm), params({ id: YESHIVA }));
+    expect(location(done)).toBe(`/institutions/${YESHIVA}?done=recorded`);
+    // the same form entries send the same idempotency key every time, and the cookie travels as X-Step-Up
+    const posts = seen.filter((c) => c.method === 'POST');
+    expect(posts.map((c) => [c.idem, c.stepUp])).toEqual([['form-key-1', ''], ['form-key-1', FRESH]]);
+  });
+
+  it('a fetch from the prompt gets 401 problem+json STEP_UP_REQUIRED instead of a redirect', async () => {
+    const POST = await load('institutions/[id]/deposits/route.ts');
+    const r = await POST(form(depositForm, { [STEP_UP_PROMPT_HEADER]: '1' }), params({ id: YESHIVA }));
+    expect(r.status).toBe(401);
+    expect(await r.json()).toMatchObject({ code: 'STEP_UP_REQUIRED' });
+  });
+
+  it('flag approve, kill switch and the qualification decision answer the same way (adminAction-based handlers too)', async () => {
+    const flip = await load('providers/[key]/flip/route.ts');
+    const kill = await load('providers/[key]/kill/route.ts');
+    const decide = await load('qualification/[id]/route.ts');
+    const a = await flip(form({ action: 'approve' }), params({ key: 'billing.stripe' }));
+    expect([a.status, location(a)]).toEqual([303, '/providers/billing.stripe?error=STEP_UP_REQUIRED']);
+    const k = await kill(form({}), params({ key: 'billing.stripe' }));
+    expect(location(k)).toBe('/providers/billing.stripe?error=STEP_UP_REQUIRED');
+    const q = await decide(form({ status: 'verified', revision: '1' }), params({ id: 'p1' }));
+    expect(location(q)).toBe('/qualification?error=STEP_UP_REQUIRED');
+    cookie = FRESH;
+    expect(location(await flip(form({ action: 'approve' }), params({ key: 'billing.stripe' })))).toBe('/providers/billing.stripe');
+    expect((await decide(form({ status: 'verified', revision: '1' }), params({ id: 'p1' }))).headers.get('location')).toBe('/qualification');
+  });
+
+  it('every other API refusal maps exactly as before (a conflict is still error=CONFLICT)', async () => {
+    const POST = await load('institutions/[id]/deposits/route.ts');
+    cookie = FRESH;
+    conflict = true;
+    expect(location(await POST(form(depositForm), params({ id: YESHIVA })))).toBe(`/institutions/${YESHIVA}?error=CONFLICT`);
+  });
+});
+
+// ---- the scan -------------------------------------------------------------------------------------------------------------------------
+
+const walk = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]));
+const CLIENT = fs.readFileSync(path.resolve(ADMIN, '../../packages/sdk/src/client.ts'), 'utf8');
+const stepUpRows = new Set([...CLIENT.matchAll(/^ {2}'((?:get|post|patch|delete) [^']+)': \{ idempotency: (?:true|false), stepUp: true \},$/gm)].map((m) => m[1]!));
+
+/** The AdminData methods (in http.ts) that reach a step-up operation: they call `client.<verb>('<path>')` of a stepUp row, or another such method. */
+export function guardedDataMethods(source: string, rows: ReadonlySet<string>): Set<string> {
+  const sf = ts.createSourceFile('http.ts', source, ts.ScriptTarget.Latest, true);
+  const direct = new Map<string, { paths: Set<string>; calls: Set<string> }>();
+  const visit = (n: ts.Node, method?: string): void => {
+    let m = method;
+    if (ts.isMethodDeclaration(n) && ts.isIdentifier(n.name) && n.parent && ts.isObjectLiteralExpression(n.parent)) {
+      m = n.name.text;
+      direct.set(m, direct.get(m) ?? { paths: new Set(), calls: new Set() });
+    }
+    if (m && ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+      const callee = n.expression;
+      const first = n.arguments[0];
+      if (/^(get|post|patch|delete)$/.test(callee.name.text) && first && ts.isStringLiteralLike(first)) direct.get(m)!.paths.add(`${callee.name.text} ${first.text}`);
+      if (ts.isIdentifier(callee.expression) && callee.expression.text === 'data') direct.get(m)!.calls.add(callee.name.text);
+    }
+    ts.forEachChild(n, (c) => visit(c, m));
+  };
+  visit(sf);
+  const guarded = new Set([...direct].filter(([, v]) => [...v.paths].some((p) => rows.has(p))).map(([k]) => k));
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const [k, v] of direct) if (!guarded.has(k) && [...v.calls].some((c) => guarded.has(c))) {
+        guarded.add(k);
+        grew = true;
+      }
+  }
+  return guarded;
+}
+
+/** Problems in one route handler source: it calls a guarded data method but does not export `POST = withStepUpRoute(...)`. */
+export function stepUpRouteProblems(source: string, guarded: ReadonlySet<string>): string[] {
+  const sf = ts.createSourceFile('route.ts', source, ts.ScriptTarget.Latest, true);
+  const called = new Set<string>();
+  const visit = (n: ts.Node): void => {
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && guarded.has(n.expression.name.text)) called.add(n.expression.name.text);
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  if (called.size === 0) return [];
+  const wrapped = sf.statements.some(
+    (s) =>
+      ts.isVariableStatement(s) &&
+      !!ts.getModifiers(s)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) &&
+      s.declarationList.declarations.some((d) => ts.isIdentifier(d.name) && d.name.text === 'POST' && !!d.initializer && ts.isCallExpression(d.initializer) && ts.isIdentifier(d.initializer.expression) && d.initializer.expression.text === 'withStepUpRoute'),
+  );
+  return wrapped ? [] : [`calls ${[...called].join(', ')} but does not export POST = withStepUpRoute(...)`];
+}
+
+describe('every route handler that reaches a guarded operation goes through withStepUpRoute', () => {
+  const guarded = guardedDataMethods(fs.readFileSync(path.join(ADMIN, 'src/data/http.ts'), 'utf8'), stepUpRows);
+  const routes = walk(APP).filter((f) => /\/route\.ts$/.test(f));
+
+  it('derives the guarded data methods from the SDK header table (positive control)', () => {
+    expect(stepUpRows.size).toBeGreaterThanOrEqual(39);
+    expect([...guarded].sort()).toEqual(['approveFlip', 'approveKybDecision', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeFlip', 'proposePlanVersion', 'proposePriceRule', 'proposeTeamChange', 'recordDeposit', 'suspendStaff']);
+  });
+
+  it('no route handler under app/ calls one without the wrapper, and the walk finds the twelve that do', () => {
+    const problems = routes.map((f) => [path.relative(ADMIN, f), stepUpRouteProblems(fs.readFileSync(f, 'utf8'), guarded)] as const).filter(([, p]) => p.length > 0);
+    expect(problems).toEqual([]);
+    const wrapped = routes.filter((f) => /withStepUpRoute\(/.test(fs.readFileSync(f, 'utf8')));
+    expect(wrapped.length).toBe(13); // the eleven data-layer writes, the team route (T-1496) and the passkey removal (T-1501, which calls the passkey API, not AdminData)
+  });
+
+  it('negative controls: a planted handler without the wrapper, or with a non-exported one, is caught; an unrelated handler is not', () => {
+    const planted = `import { getAdminData } from 'x';\nexport async function POST(r: Request) { await (await getAdminData()).approveFlip('k', by, now); return new Response(null); }`;
+    expect(stepUpRouteProblems(planted, guarded)).toHaveLength(1);
+    const notExported = `async function post() { await data.recordDeposit(); }\nconst POST = withStepUpRoute(() => '/x', post);`;
+    expect(stepUpRouteProblems(notExported, guarded)).toHaveLength(1);
+    const ok = `async function post() { await data.recordDeposit(); }\nexport const POST = withStepUpRoute(() => '/x', post);`;
+    expect(stepUpRouteProblems(ok, guarded)).toEqual([]);
+    expect(stepUpRouteProblems(`export async function POST() { await data.assignOpsCase(); }`, guarded)).toEqual([]);
+  });
+});

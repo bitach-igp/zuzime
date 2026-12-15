@@ -11,7 +11,7 @@ import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
-import { staffFor, staffOf } from '../test-staff.ts';
+import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { formatRate, invert, MANUAL_RATE_MAX_MS, MAX_RATE_MOVE_BPS, parseRate, PORT_RATE_TTL_MS, type RateService } from './rates.ts';
@@ -24,9 +24,13 @@ const NOW = new Date('2026-11-10T09:00:00Z');
 let now = NOW;
 const at = (ms: number) => new Date(NOW.getTime() + ms);
 
-const staffToken = async (sub: string, roles: string[]) =>
-  staffFor(db, sub, roles, { key: privateKey, now, ttlSeconds: 3600 }).then((x) => x.token(now));
-const call = async (method: string, url: string, token: string, body?: unknown) => dispatch(app, { method, url, headers: { authorization: `Bearer ${token}` }, rawBody: body === undefined ? '' : JSON.stringify(body), now });
+/** The clock moves past a session's idle limit between calls, so the same person signs in again at `now` (T-1494 checks the session on every request). */
+const staffToken = async (sub: string, roles: string[]) => {
+  const s = await staffFor(db, sub, roles, { key: privateKey, now, ttlSeconds: 3600 });
+  await s.signIn(now);
+  return s.token(now);
+};
+const call = async (method: string, url: string, token: string, body?: unknown) => dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${token}` }, now), rawBody: body === undefined ? '' : JSON.stringify(body), now });
 let finA = '';
 let finB = '';
 let ops = '';

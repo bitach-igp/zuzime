@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { staffFor, staffOf } from '../test-staff.ts';
+import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
@@ -25,7 +25,7 @@ const CLUB = { 'esim.dataGb': { limit: '5', unit: 'gb', period: 'month' }, 'conc
 const token = (sub: string, roles: string[]) =>
   staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown) =>
-  dispatch(app, { method, url: `/v1${url}`, headers: { authorization: `Bearer ${await token(who.sub, who.roles)}` }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+  dispatch(app, { method, url: `/v1${url}`, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${await token(who.sub, who.roles)}` }, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const proposal = (over: Record<string, unknown> = {}) => ({ planCode: 'club-il', name: 'Zuz Israel', market: 'IL', price: { minor: '18000', currency: 'ILS' }, termMonths: 10, entitlements: CLUB, reason: 'Launch price, approved by the board', ...over });
 const join = (planCode = 'club-il') => {
   const memberPartyId = uuidv7(NOW);

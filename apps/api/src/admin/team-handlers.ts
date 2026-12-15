@@ -8,14 +8,14 @@ import type { StaffRepository } from './staff-repository.ts';
 import { requireStaff } from './staff-token.ts';
 import type { StaffActor, StaffChange, TeamService } from './team.ts';
 
-/** The roles a team route may grant. Until T-1494 enforces roles every staff principal is effectively an admin, so only `admin` is grantable; T-1494 widens this to the five. */
-export const GRANTABLE_ROLES: readonly string[] = ['admin'];
+/** The roles a team route may grant: the five, now that a role means only itself (T-1494; the verifier reads live grants and implies nothing). */
+export const GRANTABLE_ROLES: readonly string[] = ['admin', 'compliance', 'finance', 'ops', 'support'];
 /** A uuid that names no request: a malformed request id is sent to the service as this, so it answers exactly as it does for an unknown one (and a non-admin gets `Not permitted` first). */
 const NO_REQUEST = '00000000-0000-0000-0000-000000000000';
 
 const refused = (): DomainError => new DomainError('FORBIDDEN', 'Not permitted'); // TeamService's refusal, word for word
 const invalid = (message: string): DomainError => new DomainError('VALIDATION_FAILED', message);
-const adminOnly = (): DomainError => invalid('Only the admin role can be granted until staff roles are enforced');
+const notGrantable = (): DomainError => invalid(`roles must be one or more of ${GRANTABLE_ROLES.join(', ')}`); // TeamService's own wording
 
 type ChangeKind = StaffChange['kind'];
 interface ChangeFields {
@@ -97,7 +97,7 @@ export function staffTeamHandlers(d: TeamHandlerDeps): Record<string, Handler> {
     const { actor } = await write(req);
     const b = bodyOf(req, ['displayName', 'email', 'roles']);
     const roles = rolesOf(b['roles']);
-    if (!roles.every((r) => GRANTABLE_ROLES.includes(r))) throw adminOnly();
+    if (!roles.every((r) => GRANTABLE_ROLES.includes(r))) throw notGrantable();
     const out = await d.team.propose(actor, { kind: 'invite', displayName: text(b['displayName'], 'displayName'), email: text(b['email'], 'email'), roles });
     return proposed(actor, out, roles);
   };
@@ -108,7 +108,7 @@ export function staffTeamHandlers(d: TeamHandlerDeps): Record<string, Handler> {
     // Removing roles is allowed: a role outside the grantable set passes only when the member already holds it.
     if (!roles.every((r) => GRANTABLE_ROLES.includes(r))) {
       const current = isUuidShape(id) ? await d.repo.liveRoles(id) : [];
-      if (!roles.every((r) => current.includes(r))) throw adminOnly();
+      if (!roles.every((r) => current.includes(r))) throw notGrantable();
     }
     return proposed(actor, await d.team.propose(actor, { kind: 'roles', staffId: id, roles }), roles);
   };

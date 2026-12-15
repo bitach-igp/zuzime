@@ -12,7 +12,7 @@ import { importJWK, SignJWT, type JWK } from 'jose';
 import { CONSOLE_AUDIENCE } from '@zuz/api/admin/console-assertion';
 import { StaffRepository } from '@zuz/api/admin/staff-repository';
 import { inviteHash, INVITE_TTL_MS, newInviteCode } from '@zuz/api/admin/staff-invites';
-import { STAFF_AUDIENCE, STAFF_ISSUER, staffPartyId } from '@zuz/api/admin/staff-token';
+import { STAFF_AUDIENCE, STAFF_ISSUER } from '@zuz/api/admin/staff-token';
 import { ApprovalService } from '@zuz/api/approvals/service';
 import { issueFoundingInvites } from '@zuz/api/bootstrap/bootstrap';
 import type { PiiCipher } from '@zuz/api/crypto/pii';
@@ -156,6 +156,19 @@ function clientOf(target: StaffTarget, key: StaffKey, session: StaffSignIn): Cli
   return createClient({
     baseUrl: apiBase(target),
     getAccessToken: () => staffToken(session, key),
+    // The guarded operations (T-1495) need a fresh staff step-up: the real ceremony as this persona, signed with the session's own token.
+    getStepUpToken: async () => {
+      const call = async (body: unknown): Promise<{ options?: PasskeyAuthenticationOptions; stepUpToken?: string }> => {
+        const res = await fetch(`${apiBase(target)}/admin/auth/step-up`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${await staffToken(session, key)}` }, body: JSON.stringify(body) });
+        if (!res.ok) throw new Error(`/admin/auth/step-up answered ${res.status}`);
+        return (await res.json()) as { options?: PasskeyAuthenticationOptions; stepUpToken?: string };
+      };
+      const begun = await call({});
+      if (!begun.options) throw new Error(`Step-up for ${session.sub} returned no options`);
+      const done = await call({ response: await (await staffPasskeyOf(session.sub)).authenticate(begun.options) });
+      if (!done.stepUpToken) throw new Error(`Step-up for ${session.sub} returned no token`);
+      return done.stepUpToken;
+    },
     newIdempotencyKey: () => {
       throw new Error('Every seed call names its idempotency key, so a rerun replays it');
     },
@@ -197,9 +210,9 @@ export async function seedStaffAccount(env: StaffEnv, persona: StaffPersona, rol
     let approvalId = earlier ? earlier.id : '';
     if (!found) {
       // Two admins decide a staff change: the proposer's request counts as the first approval, the second admin's decision approves it.
-      const proposer = { partyId: staffPartyId(approvers.proposer), role: 'admin' };
+      const proposer = { partyId: approvers.proposer, role: 'admin' };
       const request = await approvals.request({ kind: 'zuz_staff_change', subject: `zuz_staff:${staffId}:${uuidv7(now)}`, scope: 'platform', requestedBy: proposer, payload: { staffId, change: 'invite', roles: [...roles].sort(), proposedBy: approvers.proposer } }, now, { tx: tx.db });
-      const approved = await approvals.decide(request.id, { partyId: staffPartyId(approvers.approver), role: 'admin' }, 'approve', now, { expectedKind: 'zuz_staff_change', tx: tx.db });
+      const approved = await approvals.decide(request.id, { partyId: approvers.approver, role: 'admin' }, 'approve', now, { expectedKind: 'zuz_staff_change', tx: tx.db });
       if (approved.status !== 'approved') throw new Error(`The demo approval for ${persona.sub} is ${approved.status} after two admins`);
       approvalId = approved.id;
       for (const role of roles) await tx.grantRole({ staffId, role, now, approvalId });

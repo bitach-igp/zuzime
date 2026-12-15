@@ -5,6 +5,7 @@ import './styles.css';
 import { getConfig } from '../src/config.ts';
 import { currentActor } from '../src/ui/actor.ts';
 import { visibleAreas } from '../src/ui/nav.ts';
+import { StepUpPrompt } from './StepUpPrompt.tsx';
 
 export const metadata = { title: 'Zuz admin' };
 // Every page renders per request and reads its config then, never at build: one image serves every
@@ -21,6 +22,8 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
           {cfg.ADMIN_ENVIRONMENT.toUpperCase()} · {actor ? `signed in as ${actor.subject}` : 'not signed in'}
           {actor ? (
             <>
+              {' · '}
+              <a href="/account/passkeys">My passkeys</a>
               {' · '}
               <form method="post" action="/auth/sign-out" className="inline">
                 <button type="submit">Sign out</button>
@@ -40,7 +43,10 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
               </a>
             ))}
           </nav>
-          <main>{children}</main>
+          <main>
+            <StepUpPrompt />
+            {children}
+          </main>
         </div>
       </body>
     </html>

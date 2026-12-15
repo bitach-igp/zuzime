@@ -5,8 +5,9 @@ import { getAdminData } from '../../../src/data/index.ts';
 import { AdminDataError } from '../../../src/data/types.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 import { field } from '../../../src/ui/handler.ts';
+import { withStepUpRoute } from '../../../src/ui/step-up-route.ts';
 
-export async function POST(request: Request): Promise<Response> {
+async function post(request: Request): Promise<Response> {
   const to = (query: string) => new Response(null, { status: 303, headers: { location: `/catalogue?${query}` } });
   const by = await currentActor();
   const form = await request.formData();
@@ -20,3 +21,6 @@ export async function POST(request: Request): Promise<Response> {
   }
   return to('done=proposed');
 }
+
+// A step-up the API asks for is answered by the page's prompt, never reported as a conflict (T-1495).
+export const POST = withStepUpRoute(() => '/catalogue', post);
