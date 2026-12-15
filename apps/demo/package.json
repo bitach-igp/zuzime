@@ -2,6 +2,7 @@
   "name": "@zuz/demo",
   "version": "0.1.0",
   "private": true,
+  "license": "UNLICENSED",
   "type": "module",
   "exports": {
     "./personas": "./src/personas.ts"

@@ -49,3 +49,6 @@ corepack enable
 pnpm install
 pnpm test
 ```
+
+## Licence
+All rights reserved. Viewing and forking on GitHub is permitted by GitHub's terms; no other use is licensed. See [LICENSE](LICENSE).

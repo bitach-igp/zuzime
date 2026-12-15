@@ -2,6 +2,7 @@
   "name": "@zuz/tokens",
   "version": "0.1.0",
   "private": true,
+  "license": "UNLICENSED",
   "type": "module",
   "description": "Zuz design tokens: tokens.json compiled by Style Dictionary into CSS variables, a Tailwind preset, a React Native theme and flat JSON.",
   "exports": {
