@@ -38,8 +38,8 @@ resource "aws_vpc_security_group_egress_rule" "db_tool_https" {
   ip_protocol       = "tcp"
 }
 
-# T-1546: the db-tool image is a private copy (see tool-images.json), whose layers ECR serves from S3 at public addresses, as for the migrate
-# task (T-1545): tcp 443 to the S3 gateway endpoint's prefix list. A new rule beside the two above; the group is not replaced. Not
+# T-1546: the db-tool image is in private ECR (zuz/migrate since T-1558), whose layers ECR serves from S3 at public addresses, as for the
+# migrate task (T-1545): tcp 443 to the S3 gateway endpoint's prefix list. A new rule beside the two above; the group is not replaced. Not
 # 0.0.0.0/0 (owner decision 2026-12-14): this is the group of the task that holds the database's master credentials.
 resource "aws_vpc_security_group_egress_rule" "db_tool_s3" {
   security_group_id = aws_security_group.db_tool.id
@@ -98,18 +98,16 @@ resource "aws_iam_role_policy" "db_tool_execution" {
   policy = data.aws_iam_policy_document.db_tool_execution.json
 }
 
-# T-1546: the image is NOT the official one on public.ecr.aws (public.ecr.aws/docker/library/postgres): public ECR has no VPC endpoint and serves layers from CloudFront,
-# which this task's group cannot reach. release.yml's tool-images job copies the pinned bytes (tool-images.json: the linux/amd64 manifest
-# digest) into the shared account's private repository zuz/postgres-tool, replication puts it in this stack's region, and the task runs it
-# by digest from var.ecr_registry (the replica in this region), as every service runs its image. The execution role pulls with the managed
-# ECS execution policy, like every other execution role here; the repository's Pull statement names zuz-staging-*-execution, which this
-# role (zuz-staging-db-tool-execution) matches.
-locals {
-  tool_images   = jsondecode(file("${path.module}/tool-images.json"))
-  db_tool_pin   = local.tool_images["postgres-tool"]
-  db_tool_image = "${var.ecr_registry}/${local.db_tool_pin.repository}@${local.db_tool_pin.digest}"
-}
-
+# T-1558: the image is zuz/migrate, the release's own database-preparation image, by the release's migrate digest (the expression module.migrate
+# uses). It installs postgresql-client (psql), has no ENTRYPOINT (so the command overrides of infra/preview/scripts/preview-db.sh run as
+# given), runs as USER node with HOME=/tmp, and passes the release's Inspector gate. It replaces the private mirror of the official
+# Postgres image (T-1546, T-1555): every official Debian postgres image ships a gosu binary whose go/stdlib has CVE-2026-39821, which the
+# gate blocks and no newer image fixes. The task therefore follows the releases: a new migrate digest is a new revision of this task
+# definition (and nothing else here changes). It does not depend on module.migrate, so deploy.yml's migrate-only plan (-target=module.migrate)
+# never includes it (tools/db-tool-image.test.mjs walks the dependencies). The execution role pulls with the managed ECS execution policy,
+# like every other execution role here; the repository's Pull statement names zuz-staging-*-execution, which this role
+# (zuz-staging-db-tool-execution) matches. Not public.ecr.aws: it has no VPC endpoint and serves layers from CloudFront, which this task's group
+# cannot reach.
 resource "aws_ecs_task_definition" "db_tool" {
   family                   = "${local.name}-db-tool"
   requires_compatibilities = ["FARGATE"]
@@ -118,17 +116,10 @@ resource "aws_ecs_task_definition" "db_tool" {
   memory                   = 512
   execution_role_arn       = aws_iam_role.db_tool_execution.arn
 
-  lifecycle {
-    precondition {
-      condition     = can(regex("^sha256:[0-9a-f]{64}$", local.db_tool_pin.digest)) && local.db_tool_pin.repository == "zuz/postgres-tool"
-      error_message = "tool-images.json: postgres-tool must pin zuz/postgres-tool by sha256:<64 hex> (T-1546); the task never runs a tag."
-    }
-  }
-
   container_definitions = jsonencode([
     {
       name      = "psql"
-      image     = local.db_tool_image
+      image     = "${var.ecr_registry}/zuz/migrate@${var.image_digests["migrate"]}"
       essential = true
       command   = ["psql", "--version"] # overridden per run by infra/preview/scripts/preview-db.sh
       environment = [
