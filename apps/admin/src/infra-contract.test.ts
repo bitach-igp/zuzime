@@ -101,6 +101,71 @@ describe('the console config and Terraform agree (T-0914)', () => {
         expect([...required, ...API_MODE_KEYS].filter((k) => !passed.has(k))).toEqual([]);
       });
 
+      // T-1500 (owner answer 8, no VPN): the console is on the internet behind the public ALB's WAF, not on an internal ALB behind a Client VPN.
+      it('serves the admin host from the public ALB: its listener, its security group, its own priority, and the Route 53 alias', () => {
+        const ingress = bodyAfter(admin, /^\s*ingress\s*=\s*\{/m);
+        expect(ingress).toMatch(/^\s*listener_arn\s*=\s*module\.alb\.https_listener_arn\s*$/m);
+        expect(ingress).toMatch(/^\s*alb_security_group_id\s*=\s*module\.alb\.security_group_id\s*$/m);
+        expect(ingress).toMatch(/^\s*host_headers\s*=\s*\[local\.hosts\.admin\]\s*$/m);
+        expect(hcl).not.toMatch(/admin_alb/);
+        // The priority is free on the public listener: the api rules take 10 + the market's rule, the jit rules 20 +, the institution console 30.
+        const priorities = [...hcl.matchAll(/listener_arn\s*=\s*module\.alb\.https_listener_arn[\s\S]*?\n\s*priority\s*=\s*([^\n#]+)/g)].map((m) => m[1]!.trim()).sort();
+        expect(priorities).toEqual(['10 + each.value.rule', '20 + each.value.rule', '30', '40']);
+        expect(/^\s*priority\s*=\s*(\d+)/m.exec(ingress)?.[1]).toBe('40');
+        const record = bodyAfter(hcl, /^resource "aws_route53_record" "admin" \{/m);
+        expect(record).toMatch(/name\s*=\s*module\.alb\.dns_name/);
+        expect(record).toMatch(/zone_id\s*=\s*module\.alb\.zone_id/);
+        expect(record).toMatch(/name\s*=\s*local\.hosts\.admin/);
+      });
+
+      it('still alarms on the admin target group (5xx and unhealthy hosts) through the public ALB', () => {
+        expect(hcl).toMatch(/\{\s*admin\s*=\s*\{\s*load_balancer_arn\s*=\s*module\.alb\.arn,\s*target_group_arn\s*=\s*module\.admin\.target_group_arn,\s*run\s*=\s*"RUN-05"\s*\}\s*\}/);
+        // The alarms module makes the two alarms for every ingress service (modules/alarms/main.tf for_each = var.ingress_services).
+        const alarms = fs.readFileSync(path.join(ROOT, 'infra/terraform/modules/alarms/main.tf'), 'utf8');
+        expect(alarms.match(/for_each\s*=\s*var\.ingress_services/g)).toHaveLength(2);
+        expect(alarms).toMatch(/HTTPCode_Target_5XX_Count/);
+        expect(alarms).toMatch(/UnHealthyHostCount/);
+      });
+
+      it('has no Client VPN, no SAML provider and no identity_center_saml_metadata in the root, its variables or its outputs', () => {
+        const dir = path.join(ROOT, path.dirname(file));
+        for (const f of ['main.tf', 'variables.tf', 'outputs.tf']) {
+          const text = fs.readFileSync(path.join(dir, f), 'utf8');
+          expect(text, f).not.toMatch(/client_vpn|aws_iam_saml_provider|identity_center|aws_ec2_client_vpn|vpn\.\$\{var\.domain\}/);
+        }
+        expect(fs.readFileSync(path.join(dir, 'variables.tf'), 'utf8')).toMatch(/variable "admin_allowed_countries"[\s\S]*?default\s*=\s*\[\]/);
+      });
+
+      it('passes the admin host and an /auth/ limit of 100 to the public ALB, and the allow-list from var.admin_allowed_countries', () => {
+        const alb = bodyAfter(hcl, /^module "alb" \{/m);
+        const rules = bodyAfter(alb, /^\s*admin_host_rules\s*=\s*\{/m);
+        expect(rules).toMatch(/host\s*=\s*local\.hosts\.admin/);
+        expect(rules).toMatch(/auth_per_5_minutes\s*=\s*100\b/);
+        expect(rules).toMatch(/countries\s*=\s*var\.admin_allowed_countries/);
+        // The internal ALB, which every console task shares one address on, has no admin rule.
+        expect(bodyAfter(hcl, /^module "internal_alb" \{/m)).not.toMatch(/admin_host_rules/);
+      });
+
+      // T-1500 round 2, finding 3: a large admin body crosses two WAFs. The decision is below the `describe`.
+      it('exempts the legal-text proposal on the admin host (public ALB) and on the API (internal ALB), beside the roster import', () => {
+        const pub = bodyAfter(hcl, /^module "alb" \{/m);
+        const internal = bodyAfter(hcl, /^module "internal_alb" \{/m);
+        const routes = (body: string) => [...(/^\s*large_body_routes\s*=\s*\[([\s\S]*?)\n\s*\]/m.exec(body)?.[1] ?? '').matchAll(/host\s*=\s*([^,]+),\s*path_regex\s*=\s*([^}]+?)\s*\}/g)].map((m) => [m[1]!.trim(), m[2]!.trim()]);
+        expect(routes(pub)).toEqual([
+          ['local.market_hosts["il"].api', '"^/v1/institutions/[0-9a-f-]+/rosters$"'],
+          ['local.hosts.admin', 'local.admin_legal_proposal_path_regex'],
+        ]);
+        expect(routes(internal)).toEqual([
+          ['local.internal_api_host', '"^/v1/institutions/[0-9a-f-]+/rosters$"'],
+          ['local.internal_api_host', 'local.api_legal_proposal_path_regex'],
+        ]);
+        expect(hcl).toMatch(/^\s*admin_legal_proposal_path_regex\s*=\s*"\^\/legal\/documents\$"/m);
+        expect(hcl).toMatch(/^\s*api_legal_proposal_path_regex\s*=\s*"\^\/v1\/admin\/legal\/documents\$"/m);
+        // The API path is the OpenAPI operation under the server's /v1, and the route table serves it.
+        expect(fs.readFileSync(path.join(ROOT, 'contracts/openapi.yaml'), 'utf8')).toMatch(/\n {2}\/admin\/legal\/documents:\n {4}post:\n {6}operationId: proposeAdminLegalDocument/);
+        expect(fs.readFileSync(path.join(ROOT, 'apps/api/src/routes.ts'), 'utf8')).toMatch(/path: '\/admin\/legal\/documents', operationId: 'proposeAdminLegalDocument'/);
+      });
+
       it('health-checks a path the console serves and the proxy leaves to the load balancer (T-0917)', () => {
         const healthPath = /^\s*health_check_path\s*=\s*"([^"]+)"/m.exec(bodyAfter(admin, /^\s*ingress\s*=\s*\{/m))?.[1];
         expect(healthPath).toBe('/healthz');
@@ -111,4 +176,34 @@ describe('the console config and Terraform agree (T-0914)', () => {
       });
     });
   }
+});
+
+// T-1500 (round 2, finding 3), the measurement behind the body-size decision. The admin console's request bodies are the HTML forms its pages post
+// (`request.formData()` in each route handler: urlencoded, so every non-ASCII byte becomes three characters, and a Hebrew letter six) and the JSON
+// the console sends the API. The public ALB's WAF blocks a body over 8 192 bytes (SizeRestrictions_BODY) unless the route is exempt.
+describe('the admin console request bodies against the WAF body limit (T-1500)', () => {
+  const WAF_LIMIT = 8192;
+  const HEBREW_URLENCODED_BYTES_PER_CHAR = 6; // two UTF-8 bytes, each %XX
+  const appDir = path.join(ROOT, 'apps/admin/app');
+  const walk = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).flatMap((d) => (d.isDirectory() ? walk(path.join(dir, d.name)) : [path.join(dir, d.name)]));
+  const pages = walk(appDir).filter((f) => f.endsWith('.tsx'));
+  const limits = pages.flatMap((f) => [...fs.readFileSync(f, 'utf8').matchAll(/<(input|textarea)\b[^>]*\bname="([^"]+)"[^>]*\bmaxLength=\{(\w+)\}/g)].map((m) => ({ file: path.relative(appDir, f), name: m[2]!, max: m[3]! })));
+
+  it('has no field with a limit that cannot be read: every maxLength is a number or a known constant', () => {
+    const constants: Record<string, number> = { NOTE_MAX: 500, REASON_MAX: 500, NICKNAME_MAX: 120 };
+    expect(limits.length).toBeGreaterThan(10);
+    for (const l of limits) expect(Number.isFinite(Number(l.max)) || l.max in constants, `${l.file} ${l.name} ${l.max}`).toBe(true);
+  });
+
+  it('posts a body over 8 KB only from the KYB decision textarea (2000 characters; 12 000 bytes in Hebrew), and has no legal-text page yet', () => {
+    const constants: Record<string, number> = { NOTE_MAX: 500, REASON_MAX: 500, NICKNAME_MAX: 120 };
+    const over = limits.filter((l) => (constants[l.max] ?? Number(l.max)) * HEBREW_URLENCODED_BYTES_PER_CHAR > WAF_LIMIT).map((l) => `${l.file}:${l.name}`);
+    expect(over).toEqual(['institutions/[id]/kyb/page.tsx:reasons']);
+    // The one field is a textarea whose server side cuts each line to 500 characters; it is not exempted (a later card lowers maxLength to 1 000),
+    // and the unrelated legal-text proposal has no console page or route yet: the exemption's path (/legal/documents) is reserved for the card that builds it.
+    const source = walk(path.join(ROOT, 'apps/admin')).filter((f) => /\.(ts|tsx)$/.test(f) && !f.includes('node_modules') && !f.includes('.next') && !/infra-contract\.test\.ts$/.test(f));
+    const mentions = source.filter((f) => /admin\/legal|proposeAdminLegalDocument|legal\/documents/.test(fs.readFileSync(f, 'utf8'))).map((f) => path.relative(ROOT, f));
+    if (mentions.length === 0) expect(fs.existsSync(path.join(appDir, 'legal'))).toBe(false);
+    else expect(fs.existsSync(path.join(appDir, 'legal/documents/route.ts')), `the console calls the legal API from ${mentions.join(', ')}: its form must post to /legal/documents (the WAF exemption in envs/*/main.tf)`).toBe(true);
+  });
 });

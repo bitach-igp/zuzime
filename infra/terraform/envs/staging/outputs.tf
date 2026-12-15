@@ -48,10 +48,6 @@ output "deploy_record_role_arn" {
   value       = local.deploy_record_role_arn
 }
 
-output "client_vpn_endpoint_id" {
-  value = module.network.client_vpn_endpoint_id
-}
-
 output "preview_parameter_prefix" {
   description = "SSM prefix infra/preview reads."
   value       = "/zuz/staging/preview/"

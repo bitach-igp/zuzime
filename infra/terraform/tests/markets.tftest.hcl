@@ -1613,3 +1613,141 @@ run "prod_no_stripe_anywhere" {
     error_message = "T-1522: positive control: the Crowded and Twilio containers stay and Crowded's token is mapped"
   }
 }
+
+# T-1500 (owner answer 8, no VPN): staging's admin console is on the public ALB behind its WAF. A root test cannot read a child module's listener
+# rule or the Route 53 alias target (unknown at plan time), so the wiring is also read as text, as apps/admin/src/infra-contract.test.ts does for the
+# service; here the WAF and the load balancers' own outputs are asserted.
+run "staging_admin_console_is_on_the_public_alb_behind_the_waf" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  # Both admin rules' sources are the public ALB's: the per-address /auth/ limit is there (no country rule by default) and the internal ALB has neither.
+  assert {
+    condition     = contains(module.alb.waf_rule_names, "admin-auth-rate-limit") && !contains(module.alb.waf_rule_names, "admin-country-allow-list") && length([for n in module.internal_alb.waf_rule_names : n if startswith(n, "admin-")]) == 0
+    error_message = "T-1500: the public ALB carries the admin /auth/ rate rule and, with no countries set, no country rule; the internal ALB has no admin rule"
+  }
+
+  # The console reads the browser's address from the last X-Forwarded-For entry (T-1499): only `append` makes that entry the ALB's own.
+  assert {
+    condition     = module.alb.xff_header_processing_mode == "append" && module.internal_alb.xff_header_processing_mode == "append"
+    error_message = "T-1500: the ALBs append to X-Forwarded-For"
+  }
+
+  # Body size on both WAFs: the public ALB exempts the roster import (API host) and the admin host's legal proposal; the internal ALB exempts the
+  # roster import and the API's legal proposal, both on its one host.
+  assert {
+    condition = (
+      toset([for n in module.alb.waf_rule_names : n if startswith(n, "body-size-outside-exempt-")]) == toset(["body-size-outside-exempt-host", "body-size-outside-exempt-method-0", "body-size-outside-exempt-method-1", "body-size-outside-exempt-path-0", "body-size-outside-exempt-path-1"])
+      && toset([for n in module.internal_alb.waf_rule_names : n if startswith(n, "body-size-outside-exempt-")]) == toset(["body-size-outside-exempt-host", "body-size-outside-exempt-method-0", "body-size-outside-exempt-path-0"])
+    )
+    error_message = "T-1500: the public ALB exempts two hosts (the API's and the admin console's), the internal ALB one host with two paths"
+  }
+
+  assert {
+    condition     = aws_route53_record.admin.name == "admin.staging.zuz.example" && !strcontains(file("envs/staging/main.tf"), "module \"admin_alb\"") && !strcontains(file("envs/staging/main.tf"), "aws_iam_saml_provider") && !strcontains(file("envs/staging/main.tf"), "client_vpn") && strcontains(file("envs/staging/main.tf"), "name                   = module.alb.dns_name")
+    error_message = "T-1500: the admin record aliases the public ALB; there is no admin ALB, SAML provider or Client VPN in the root"
+  }
+}
+
+run "staging_admin_country_allow_list_is_on_when_countries_are_set" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    admin_allowed_countries = ["IL", "US"]
+  }
+
+  assert {
+    condition     = contains(module.alb.waf_rule_names, "admin-country-allow-list") && contains(module.alb.waf_rule_names, "admin-auth-rate-limit") && length([for n in module.internal_alb.waf_rule_names : n if startswith(n, "admin-")]) == 0
+    error_message = "T-1500: admin_allowed_countries turns the geo rule on, on the public ALB only"
+  }
+}
+
+run "staging_refuses_a_lower_case_country_code" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    admin_allowed_countries = ["il"]
+  }
+
+  expect_failures = [var.admin_allowed_countries]
+}
+
+# T-1500 (owner answer 8, no VPN): prod's admin console is on the public ALB behind its WAF. A root test cannot read a child module's listener
+# rule or the Route 53 alias target (unknown at plan time), so the wiring is also read as text, as apps/admin/src/infra-contract.test.ts does for the
+# service; here the WAF and the load balancers' own outputs are asserted.
+run "prod_admin_console_is_on_the_public_alb_behind_the_waf" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  # Both admin rules' sources are the public ALB's: the per-address /auth/ limit is there (no country rule by default) and the internal ALB has neither.
+  assert {
+    condition     = contains(module.alb.waf_rule_names, "admin-auth-rate-limit") && !contains(module.alb.waf_rule_names, "admin-country-allow-list") && length([for n in module.internal_alb.waf_rule_names : n if startswith(n, "admin-")]) == 0
+    error_message = "T-1500: the public ALB carries the admin /auth/ rate rule and, with no countries set, no country rule; the internal ALB has no admin rule"
+  }
+
+  # The console reads the browser's address from the last X-Forwarded-For entry (T-1499): only `append` makes that entry the ALB's own.
+  assert {
+    condition     = module.alb.xff_header_processing_mode == "append" && module.internal_alb.xff_header_processing_mode == "append"
+    error_message = "T-1500: the ALBs append to X-Forwarded-For"
+  }
+
+  # Body size on both WAFs: the public ALB exempts the roster import (API host) and the admin host's legal proposal; the internal ALB exempts the
+  # roster import and the API's legal proposal, both on its one host.
+  assert {
+    condition = (
+      toset([for n in module.alb.waf_rule_names : n if startswith(n, "body-size-outside-exempt-")]) == toset(["body-size-outside-exempt-host", "body-size-outside-exempt-method-0", "body-size-outside-exempt-method-1", "body-size-outside-exempt-path-0", "body-size-outside-exempt-path-1"])
+      && toset([for n in module.internal_alb.waf_rule_names : n if startswith(n, "body-size-outside-exempt-")]) == toset(["body-size-outside-exempt-host", "body-size-outside-exempt-method-0", "body-size-outside-exempt-path-0"])
+    )
+    error_message = "T-1500: the public ALB exempts two hosts (the API's and the admin console's), the internal ALB one host with two paths"
+  }
+
+  assert {
+    condition     = aws_route53_record.admin.name == "admin.zuz.example" && !strcontains(file("envs/prod/main.tf"), "module \"admin_alb\"") && !strcontains(file("envs/prod/main.tf"), "aws_iam_saml_provider") && !strcontains(file("envs/prod/main.tf"), "client_vpn") && strcontains(file("envs/prod/main.tf"), "name                   = module.alb.dns_name")
+    error_message = "T-1500: the admin record aliases the public ALB; there is no admin ALB, SAML provider or Client VPN in the root"
+  }
+}
+
+run "prod_admin_country_allow_list_is_on_when_countries_are_set" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    admin_allowed_countries = ["IL", "US"]
+  }
+
+  assert {
+    condition     = contains(module.alb.waf_rule_names, "admin-country-allow-list") && contains(module.alb.waf_rule_names, "admin-auth-rate-limit") && length([for n in module.internal_alb.waf_rule_names : n if startswith(n, "admin-")]) == 0
+    error_message = "T-1500: admin_allowed_countries turns the geo rule on, on the public ALB only"
+  }
+}
+
+run "prod_refuses_a_lower_case_country_code" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    admin_allowed_countries = ["il"]
+  }
+
+  expect_failures = [var.admin_allowed_countries]
+}

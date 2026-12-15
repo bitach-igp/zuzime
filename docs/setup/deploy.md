@@ -138,10 +138,25 @@ trust): the operator apply reverts that, after the operator has looked at who ma
 ## Staging's admin console always runs (T-1499, owner answer 8)
 
 Staging's admin console needs no VPN: it has no IP gate and no `ADMIN_VPN_CIDRS` setting (a stale value in the environment is ignored), and
-`envs/staging` always runs it, one task scaling 1 to 2, whether or not `identity_center_saml_metadata` builds a Client VPN. So the stability wait
-(step 10 in the table above; `aws ecs wait services-stable`) always has a task to wait for. Until the passkey sign-in ships (T-1490) sign-in is
-closed and every page redirects to `/auth/sign-in?reason=sign_in_unavailable`. The console stays on its internal load balancer until the public ALB
-and the WAF land (T-1500), so it is reachable from nowhere outside the VPC meanwhile.
+`envs/staging` always runs it, one task scaling 1 to 2. So the stability wait (step 10 in the table above; `aws ecs wait services-stable`) always
+has a task to wait for. Until the passkey sign-in ships (T-1490) sign-in is closed and every page redirects to
+`/auth/sign-in?reason=sign_in_unavailable`.
+
+Since T-1500 (owner answer 8, no VPN) the console is at `https://admin.<domain>` on the public load balancer, behind its WAF (the managed rules and the
+global per-address limit, a tighter per-address limit of 100 requests per 5 minutes on `/auth/`, and an optional country allow-list,
+`admin_allowed_countries`, empty by default), and staff sign in with a Zuz staff passkey. There is no Client VPN, no Identity Center SAML provider and no
+`identity_center_saml_metadata` variable any more; an existing environment's apply destroys the endpoint, its subnets and the provider, and the internal
+admin load balancer (the console's record moves to the public one).
+
+**Owner step before that apply, only where the internal admin load balancer exists (T-1500).** `deletion_protection` is on by default in both roots, and AWS refuses to
+delete a protected load balancer, so the apply would stop partway at `module.admin_alb`. Turn the protection off on that one load balancer first, as a one-time
+console or CLI step by the owner, never from a session: `aws elbv2 modify-load-balancer-attributes --load-balancer-arn <arn of <env-name>-admin>
+--attributes Key=deletion_protection.enabled,Value=false` (the internal one named `zuz-<env>-admin`, not the public `zuz-<env>`). Do not set the root's
+`deletion_protection` variable to false for this: it is one switch for the database and every other load balancer too. The plan then shows the
+destroy (state drift on that attribute is expected and harmless: the resource is being removed). A fresh environment, whose first apply never builds
+that load balancer, needs nothing. Check first with `aws elbv2 describe-load-balancers --names zuz-<env>-admin`. The load balancer appends the connecting address to `X-Forwarded-For`
+(`xff_header_processing_mode = "append"`), which the console's last-entry rule relies on. The smoke check `admin-public-sign-in` replaces
+`admin-closed-outside-vpn`: it now proves the sign-in page and its security headers, and that a request with no session is sent to sign-in.
 
 Staff sign-in on staging needs the staff passkey binding (T-1497): the api and worker run `STAFF_AUTH_PASSKEY=webauthn` on `admin.<domain>` (the config accepts only `admin.staging.zuzime.com` there, so any other staging domain fails at boot), and the console calls the IL API through the internal load balancer, which now admits the admin service too.
 
@@ -217,7 +232,7 @@ Do not wire `--strict` into a deploy gate until those land.
 |---|---|---|
 | `--base-url` | `SMOKE_BASE_URL` | the API host (`https://` origin) |
 | `--jit-url` | `SMOKE_JIT_URL` | the card-authorisation host |
-| `--admin-url` | `SMOKE_ADMIN_URL` | the admin host, tried from outside the VPN |
+| `--admin-url` | `SMOKE_ADMIN_URL` | the admin host (public since T-1500): the sign-in page and a sessionless request |
 | `--console-url` | `SMOKE_CONSOLE_URL` | the institution console host |
 | `--web-url` | `SMOKE_WEB_URL` | the parent portal host |
 | `--openapi-url` | `SMOKE_OPENAPI_URL` | where the environment serves its OpenAPI document |
@@ -227,7 +242,7 @@ Do not wire `--strict` into a deploy gate until those land.
 | `--allow-local` | `SMOKE_ALLOW_LOCAL=1` | accept `http://` for localhost, 127.0.0.1 and [::1] only (the unit tests; a developer's machine) |
 
 Output is one line per check, `PASS`, `SKIP` or `FAIL`, then a summary. `http://` is refused for every other host, as are URLs with a
-user name or password. A check whose URL was not given is skipped. `--strict` and every URL stop a skipped check from hiding a missing host. Run it from outside the VPN: the admin check needs that to mean anything. The TLS check connects
+user name or password. A check whose URL was not given is skipped. `--strict` and every URL stop a skipped check from hiding a missing host. The TLS check connects
 directly with `node:tls` and does not go through an HTTP proxy.
 
 ### The checks
@@ -239,7 +254,7 @@ directly with `node:tls` and does not go through an HTTP proxy.
 | `openapi-operations` | fetches `--openapi-url` and counts operations (paths times methods) | the served document has as many operations as `contracts/openapi.yaml` in this checkout. Run it from the commit that was deployed. |
 | `api-tls-modern` | four `node:tls` handshakes against the API host: `minVersion: TLSv1.3`; TLS 1.2 only, offering only the four ECDHE AES-GCM suites; TLS 1.2 only, offering only CBC and RSA-key-exchange suites; `minVersion: TLSv1`, `maxVersion: TLSv1.1` | TLS 1.3 is negotiated; TLS 1.2 completes with an ECDHE AES-GCM suite (Android 7 to 9 have no TLS 1.3); the CBC-only TLS 1.2 offer is refused with a handshake-failure alert; TLS 1.1 and lower are refused with either server alert, protocol_version (70) or handshake_failure (40; an ALB may send either). The load balancers' `ELBSecurityPolicy-TLS13-1-2-Res-2021-06` is what makes these true (T-1541). An ALB answers a hello that shares no cipher by closing the TCP connection with no TLS alert, and node reports that as `Client network socket disconnected before secure TLS connection was established` (code ECONNRESET; release run 49444327989 failed on it, T-1564). On either refusal probe (weak cipher, TLS 1.1 and lower) such a close counts as the refusal only when a control proves the host was answering: the check repeats the strong TLS 1.2 offer at once and the close is accepted only if that completes with an allowed cipher. If the control fails, times out or negotiates a cipher outside the policy, the check fails naming both errors (the close could not be told apart from a network failure); the PASS line then says which probe was refused by a close. Any other error on a refusal handshake (DNS, connect refused, timeout, certificate, a local cipher or protocol error) is a failure with no control: it does not show the version or cipher is refused, and a weak or old handshake that completes is a failure. Which refusal the real ALB gives the TLS 1.1 probe (alert 70, alert 40 or a silent close) is not yet observed; all three pass. The control cannot tell the load balancer's policy apart from a middlebox, or a one-off reset, that closes only an unusual hello while the strong offer still completes; the policy itself is pinned in Terraform. |
 | `jit-health` | `GET /v1/status` on the JIT host | 200 with `{"role":"jit","status":"ok"}`: the process is the authorisation role, not a second API. |
-| `admin-closed-outside-vpn` | resolves the admin host, then `GET /` | the name resolves, and the answer is 403, a refused or reset connection, or a timeout. A name that does not resolve, any other status (2xx, a redirect, 401, 404, 5xx) or any other error fails: only an explicit refusal proves the door is shut. |
+| `admin-public-sign-in` | resolves the admin host, then `GET /auth/sign-in` and `GET /` with no session (T-1500: the console is on the internet behind the WAF, so "closed from outside" is no longer true) | the name resolves; the sign-in page answers 200 with the security headers (`Strict-Transport-Security` of at least 180 days, `X-Content-Type-Options: nosniff`, frame protection, a `Content-Security-Policy`); and `GET /` without a session is a redirect (302, 303, 307 or 308) to this host's `/auth/sign-in`, or a 401, with a small body, never a 200 page. A 403 fails and says the WAF refused this runner (a country allow-list that omits it, or a rate rule), or the listener has no rule for the host; so does a name that does not resolve, a connection that fails or times out, a missing header, or any other status. |
 | `console-healthz` | `GET /healthz` on the console host | 200. |
 | `web-security-headers` | `GET /` on the web host | `Strict-Transport-Security` with max-age of at least 15552000 (180 days); `X-Content-Type-Options: nosniff`; frame protection (`X-Frame-Options` DENY or SAMEORIGIN, or a CSP `frame-ancestors`); a `Content-Security-Policy` header. A failure lists every missing one. The list is the floor for a site that serves pages; it does not judge the CSP's content. |
 | `webhook-bad-signature` | POSTs one forged delivery (a wrong signature) to `--webhook-path`, after checking the path stays on the API origin | exactly 401 with problem code `invalid_signature`. A 404 (the route sits behind the flag `institutions.usBanking`, default off, and answers `FEATURE_OFF` before it looks at the signature; or the path is wrong) is a SKIP, because no refusal was proven. A 2xx or any other answer fails. That a refused delivery claims no event id (T-0207) is not visible from outside and is proved by the API's own tests, not here. |

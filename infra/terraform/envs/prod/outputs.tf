@@ -38,10 +38,6 @@ output "deploy_role_arn" {
   value = aws_iam_role.deploy.arn
 }
 
-output "client_vpn_endpoint_id" {
-  value = module.network.client_vpn_endpoint_id
-}
-
 output "break_glass_role_arn" {
   value = length(aws_iam_role.break_glass) == 0 ? null : aws_iam_role.break_glass[0].arn
 }

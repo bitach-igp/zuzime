@@ -561,7 +561,6 @@ run "fence_plan" {
       strcontains(file("modules/ecs-service/main.tf"), "= \"/zuz/$${var.name}\""),
       strcontains(file("modules/migrate-task/main.tf"), "= \"/zuz/$${var.name}\""),
       strcontains(file("modules/network/main.tf"), "= \"/zuz/$${var.name}/vpc-flow-logs\""),
-      strcontains(file("modules/network/main.tf"), "= \"/zuz/$${var.name}/client-vpn\""),
       strcontains(file("modules/alb/main.tf"), "= \"aws-waf-logs-$${var.name}\""),
       strcontains(file("modules/secrets/main.tf"), "= \"$${var.prefix}/$${each.key}\""),
       strcontains(file("envs/prod/main.tf"), "= \"zuz/$${local.env}\""),

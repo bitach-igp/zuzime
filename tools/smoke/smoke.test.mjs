@@ -42,6 +42,9 @@ const goodTls = async ({ maxVersion, ciphers }) => {
   }
   return { protocol: 'TLSv1.3', cipher: 'TLS_AES_256_GCM_SHA384' };
 };
+/** The admin console as a stranger sees it (T-1500): the sign-in page with the security headers, and a redirect to it from every other path. */
+const SECURE = { 'strict-transport-security': 'max-age=63072000; includeSubDomains', 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'content-security-policy': "default-src 'self'; frame-ancestors 'none'" };
+const adminHandler = (q, res) => (q.url === '/auth/sign-in' ? res.writeHead(200, SECURE).end('<html>sign in</html>') : res.writeHead(303, { ...SECURE, location: '/auth/sign-in?next=%2F' }).end());
 /** A static server for the hosts the API does not play: web, console, admin. */
 const staticServer = (handler) => http.createServer((req, res) => handler(req, res));
 
@@ -67,7 +70,7 @@ const lines = () => {
 test('against a local createApp every check that can run passes, and each prints one line', async () => {
   const web = staticServer((_q, res) => res.writeHead(200, { 'strict-transport-security': 'max-age=31536000; includeSubDomains', 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'content-security-policy': "default-src 'self'" }).end('ok'));
   const consoleHost = staticServer((q, res) => res.writeHead(q.url === '/healthz' ? 200 : 404).end('{}'));
-  const admin = staticServer((_q, res) => res.writeHead(403).end('{}'));
+  const admin = staticServer(adminHandler);
   const [webUrl, consoleUrl, adminUrl] = await Promise.all([listen(web), listen(consoleHost), listen(admin)]);
   try {
     sent.length = 0;
@@ -79,6 +82,7 @@ test('against a local createApp every check that can run passes, and each prints
     assert.equal(out.length, buildChecks().length);
     assert.match(out.join('\n'), /PASS api-status: 200/);
     assert.match(out.join('\n'), /PASS jit-health/);
+    assert.match(out.join('\n'), /PASS admin-public-sign-in: sign-in page 200 .*redirects \(303\) to \/auth\/sign-in/);
     assert.match(out.join('\n'), /PASS webhook-bad-signature: 401 invalid_signature/);
     assert.match(out.join('\n'), /PASS money-route-needs-auth/);
     assert.match(out.join('\n'), /SKIP api-tag/);
@@ -90,7 +94,7 @@ test('against a local createApp every check that can run passes, and each prints
 
 test('no check sends anything but GET, HEAD or a deliberately invalid POST, and never a credential', async () => {
   sent.length = 0;
-  const closed = staticServer((_q, res) => res.writeHead(403).end('{}'));
+  const closed = staticServer(adminHandler);
   const open = staticServer((q, res) => res.writeHead(200, q.url === '/healthz' ? {} : { 'strict-transport-security': 'max-age=31536000', 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'content-security-policy': "default-src 'self'" }).end('{}'));
   const [closedUrl, openUrl] = await Promise.all([listen(closed), listen(open)]);
   const local = (u, l) => parseTarget(u, l, { allowLocal: true });
@@ -327,16 +331,36 @@ test('a close without a TLS alert is a refusal only when the strong-offer contro
   assert.deepEqual(strongOffers[1], { host: 'api.example', port: 443, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', ciphers: strongOffers[0].ciphers });
 });
 
-test('the admin check passes only on a 403 or a connection-level refusal, and fails on anything else', async () => {
-  const run = (impl, lookup = lookupOk) => buildChecks().find((x) => x.name === 'admin-closed-outside-vpn').run({ lookup, client: makeClient({ fetchImpl: async () => impl() }), urls: { admin: parseTarget('https://admin.example', 'admin') } });
+test('the admin check passes on the sign-in page with its headers and a sessionless redirect or 401, and fails on anything that would show the console or hide the host', async () => {
+  const run = (impl, lookup = lookupOk) => buildChecks().find((x) => x.name === 'admin-public-sign-in').run({ lookup, client: makeClient({ fetchImpl: async (url) => impl(new URL(url).pathname) }), urls: { admin: parseTarget('https://admin.example', 'admin') } });
+  const res = (status, headers = {}, body = '') => new globalThis.Response(body || null, { status, headers });
+  const page = () => res(200, SECURE, '<html>sign in</html>');
+  const redirect = (location = '/auth/sign-in?next=%2F', status = 303) => res(status, { ...SECURE, location });
   const net = (code) => () => { throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error(code), { code }) }); };
-  assert.match(await run(() => new globalThis.Response('{}', { status: 403 })), /403/);
-  for (const code of ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT']) assert.match(await run(net(code)), new RegExp(code));
-  assert.match(await run(() => { throw Object.assign(new Error('t'), { name: 'TimeoutError' }); }), /TimeoutError/);
-  for (const status of [200, 303, 401, 404, 500, 502]) await assert.rejects(() => run(() => new globalThis.Response('x', { status })), /only 403/, String(status));
-  await assert.rejects(() => run(net('CERT_HAS_EXPIRED')), /not a refusal/);
-  await assert.rejects(() => run(net('ENOTFOUND')), /not a refusal/);
-  await assert.rejects(() => run(() => new globalThis.Response('x', { status: 403 }), async () => { throw Object.assign(new Error('nx'), { code: 'ENOTFOUND' }); }), /does not resolve/);
+  // The good shapes: the console as a stranger sees it.
+  assert.match(await run((p) => (p === '/auth/sign-in' ? page() : redirect())), /200.*redirects \(303\) to \/auth\/sign-in/);
+  assert.match(await run((p) => (p === '/auth/sign-in' ? page() : redirect('https://admin.example/auth/sign-in', 307))), /\(307\)/);
+  assert.match(await run((p) => (p === '/auth/sign-in' ? page() : res(401, SECURE, '{}'))), /answers 401/);
+  // A page that is not the sign-in page, or lacks a header, is not the hardened console.
+  await assert.rejects(() => run((p) => (p === '/auth/sign-in' ? res(404) : redirect())), /answered 404, wanted 200/);
+  const without = (name) => Object.fromEntries(Object.entries(SECURE).filter(([k]) => k !== name));
+  const noHsts = without('strict-transport-security');
+  await assert.rejects(() => run((p) => (p === '/auth/sign-in' ? res(200, noHsts, 'x') : redirect())), /Strict-Transport-Security/);
+  const noCsp = without('content-security-policy');
+  await assert.rejects(() => run((p) => (p === '/auth/sign-in' ? res(200, noCsp, 'x') : redirect())), /Content-Security-Policy/);
+  // A request with no session must never be answered with a page.
+  await assert.rejects(() => run((p) => (p === '/auth/sign-in' ? page() : res(200, SECURE, '<nav>customers</nav>'))), /console would be open/);
+  for (const status of [404, 500, 502]) await assert.rejects(() => run((p) => (p === '/auth/sign-in' ? page() : res(status, SECURE))), /wanted a redirect to sign-in or 401/, String(status));
+  // A redirect elsewhere (another host, another path) or with a body is not the sign-in redirect.
+  await assert.rejects(() => run((p) => (p === '/auth/sign-in' ? page() : redirect('https://evil.example/auth/sign-in'))), /wanted this host's \/auth\/sign-in/);
+  await assert.rejects(() => run((p) => (p === '/auth/sign-in' ? page() : redirect('/customers'))), /wanted this host's \/auth\/sign-in/);
+  await assert.rejects(() => run((p) => (p === '/auth/sign-in' ? page() : res(303, { ...SECURE, location: '/auth/sign-in' }, 'x'.repeat(3000)))), /large body/);
+  // A WAF refusal (the old "closed" answer) now fails, and says why.
+  await assert.rejects(() => run(() => res(403)), /WAF refused this runner/);
+  await assert.rejects(() => run((p) => (p === '/auth/sign-in' ? page() : res(403))), /WAF refused this runner/);
+  // The host must answer: a refused or timed-out connection, or a name that does not resolve, is a failure, not a closed door.
+  for (const code of ['ECONNREFUSED', 'ETIMEDOUT', 'CERT_HAS_EXPIRED']) await assert.rejects(() => run(net(code)), new RegExp(`did not answer: ${code}`));
+  await assert.rejects(() => run(page, async () => { throw Object.assign(new Error('nx'), { code: 'ENOTFOUND' }); }), /does not resolve/);
 });
 
 test('the web header check names every missing header, and the webhook check fails on a 200 or a duplicate', async () => {

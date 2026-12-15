@@ -142,7 +142,7 @@ test('the audit reads the groups and rules that exist (a rename of the resource 
       if (b.type.startsWith('aws_vpc_security_group_')) rules++;
     }
   }
-  assert.ok(groups >= 7, `security groups found: ${groups}`);
+  assert.ok(groups >= 6, `security groups found: ${groups}`); // T-1500: 7 before the Client VPN's group went
   assert.ok(rules >= 20, `security group rules found: ${rules}`);
 });
 
