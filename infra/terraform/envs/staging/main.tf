@@ -846,17 +846,6 @@ module "worker" {
   permissions_boundary_arn = aws_iam_policy.deploy_boundary.arn # T-0039
 }
 
-# T-1561: the console's IP gate is the Client VPN's own subnets, and with no VPN (no identity_center_saml_metadata) that list is empty and
-# the console's config refuses to boot. A service that wants a task it can never start is never stable, and `aws ecs wait services-stable`
-# (the stability wait, step 10 in docs/setup/deploy.md) fails every release. So the service wants no task while the console's own
-# ADMIN_VPN_CIDRS is empty and starts by itself when it is not. The gate reads that key from the service's environment below, not from
-# the network module, so it cannot drift from what the console is given, and a card that removes the key (T-1499, no VPN) turns the
-# service on without touching this line: a missing key means the console needs no list, so it runs. The module ignores desired_count after
-# the first apply (autoscaling owns it), so on a service that exists the bounds of its scalable target are what move it: all three follow.
-locals {
-  admin_runs = lookup(module.admin.environment, "ADMIN_VPN_CIDRS", "unused") != ""
-}
-
 module "admin" {
   source        = "../../modules/ecs-service"
   name          = "${local.name}-admin"
@@ -867,17 +856,16 @@ module "admin" {
   image         = "${var.ecr_registry}/zuz/admin@${var.image_digests["admin"]}"
   cpu           = 512
   memory        = 1024
-  desired_count = local.admin_runs ? 1 : 0
-  min_capacity  = local.admin_runs ? 1 : 0
-  max_capacity  = local.admin_runs ? 2 : 0
+  desired_count = 1
+  min_capacity  = 1
+  max_capacity  = 2
   # Everything the console reads in `api` mode (T-0914; apps/admin/src/config.ts): club-wide data from the
-  # IL API, bindings from both (T-0913); its IP gate passes only the Client VPN's own subnets.
+  # IL API, bindings from both (T-0913). No IP gate and no VPN list (T-1499): the passkey sign-in decides.
   environment = merge(local.admin_us_env, {
     NODE_ENV              = "production"
     APP_ENV               = local.env
     ADMIN_ENVIRONMENT     = "staging"
     ADMIN_BASE_URL        = "https://${local.hosts.admin}"
-    ADMIN_VPN_CIDRS       = join(",", module.network.client_vpn_source_cidrs)
     ADMIN_DATA            = "api"
     ADMIN_API_URL_IL      = "https://${local.market_hosts.il.api}/v1"
     ADMIN_API_SIGNING_KID = "zuz-${local.env}-admin-1"

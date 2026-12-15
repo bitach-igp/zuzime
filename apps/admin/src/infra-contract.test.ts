@@ -63,7 +63,7 @@ describe('the console config and Terraform agree (T-0914)', () => {
         expect(SECRET_KEYS).toEqual(['ADMIN_API_SIGNING_KEY']);
       });
 
-      it('runs on the API, reaches each market under /v1, and gates on the VPN subnets', () => {
+      it('runs on the API and reaches each market under /v1', () => {
         expect(env.get('ADMIN_DATA')).toBe('"api"');
         expect(env.get('ADMIN_API_URL_IL')).toMatch(/il\.api\}\/v1"$/);
         // US is dormant by default (T-1179) and its URL is optional (T-1180): the fixed map never carries it, it is never pointed
@@ -72,14 +72,24 @@ describe('the console config and Terraform agree (T-0914)', () => {
         expect(hcl).not.toContain('admin_api_host_us');
         expect(bodyAfter(hcl, /^\s*admin_us_env\s*=\s*\{/m)).toMatch(/"ADMIN_API_URL_US"\s*=>\s*"https:\/\/\$\{h\.api\}\/v1"\s+if k == "us"/);
         expect(API_MODE_OPTIONAL_KEYS).toEqual(['ADMIN_API_URL_US']);
-        expect(env.get('ADMIN_VPN_CIDRS')).toBe('join(",", module.network.client_vpn_source_cidrs)');
+      });
+
+      // T-1499 (owner answer 8, no VPN): the console has no IP gate, so Terraform passes no address list.
+      it('passes no ADMIN_VPN_CIDRS and names no VPN source list in the admin module', () => {
+        expect([...env.keys(), ...secrets.keys()]).not.toContain('ADMIN_VPN_CIDRS');
+        expect(admin).not.toMatch(/ADMIN_VPN_CIDRS|client_vpn_source_cidrs/);
+        expect(required).not.toContain('ADMIN_VPN_CIDRS');
+        // The keys the console does require are all still passed (the guard against deleting too much).
+        const passed = new Set([...env.keys(), ...secrets.keys()]);
+        expect(required.length).toBeGreaterThan(0);
+        expect([...required, ...API_MODE_KEYS].filter((k) => !passed.has(k))).toEqual([]);
       });
 
       it('health-checks a path the console serves and the proxy leaves to the load balancer (T-0917)', () => {
         const healthPath = /^\s*health_check_path\s*=\s*"([^"]+)"/m.exec(bodyAfter(admin, /^\s*ingress\s*=\s*\{/m))?.[1];
         expect(healthPath).toBe('/healthz');
         expect(fs.existsSync(path.join(ROOT, 'apps/admin/app/healthz/route.ts'))).toBe(true);
-        // Next anchors each matcher to the whole path; a matched path goes through the VPN and SSO gate.
+        // Next anchors each matcher to the whole path; a matched path goes through the session gate.
         expect(PROXY_MATCHER.some((m) => new RegExp(`^${m}$`).test(healthPath!))).toBe(false);
         expect(PROXY_MATCHER.some((m) => new RegExp(`^${m}$`).test('/api/healthz'))).toBe(true);
       });

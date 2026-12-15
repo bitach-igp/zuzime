@@ -2,7 +2,6 @@
 // without Next. `proxy.ts` at the app root adapts NextRequest to this and NextResponse from it.
 import { decideAdminAccess, SSO_EXEMPT_PATHS, type GateVerdict, type SignInReason } from './guard.ts';
 import { verifySession, type SessionVerifier } from './session.ts';
-import { clientIpFrom, type Cidr } from './vpn.ts';
 
 export interface ProxyRequest {
   readonly path: string;
@@ -12,14 +11,12 @@ export interface ProxyRequest {
 }
 
 export interface ProxyEnv {
-  readonly cidrs: readonly Cidr[];
   /** Undefined when no identity provider is configured (T-1507): every sign-in is closed. */
   readonly verifier: SessionVerifier | undefined;
   readonly now?: Date;
 }
 
 export type ProxyResult =
-  | { readonly kind: 'forbidden'; readonly status: 403; readonly problem: { type: string; title: string; status: 403; code: 'FORBIDDEN'; detail: string } }
   | { readonly kind: 'redirect'; readonly location: string; readonly reason: SignInReason }
   | { readonly kind: 'next'; readonly subject: string | undefined; readonly roles: readonly string[] };
 
@@ -32,11 +29,8 @@ export async function adminProxy(req: ProxyRequest, env: ProxyEnv): Promise<Prox
   const { verifier } = env;
   const verify = (token: string): Promise<GateVerdict> =>
     verifier ? verifySession(token, env.now ? { ...verifier, now: env.now } : verifier) : Promise.resolve({ ok: false, reason: 'sign_in_unavailable' });
-  const decision = await decideAdminAccess({ signInClosed: verifier === undefined, path: req.path, clientIp: clientIpFrom(req.headers), sessionToken: req.sessionCookie, cidrs: env.cidrs, verify });
+  const decision = await decideAdminAccess({ signInClosed: verifier === undefined, path: req.path, sessionToken: req.sessionCookie, verify });
   switch (decision.kind) {
-    case 'forbidden_ip':
-      // Same body for every non-VPN caller: no hint about what exists behind the proxy.
-      return { kind: 'forbidden', status: 403, problem: { type: 'https://zuzime.com/problems/forbidden', title: 'Forbidden', status: 403, code: 'FORBIDDEN', detail: 'The admin console is reachable only over the VPN.' } };
     case 'redirect_sign_in': {
       const returnTo = `${req.path}${req.search ?? ''}`;
       const q = new URLSearchParams({ reason: decision.reason, return_to: returnTo });

@@ -1,9 +1,8 @@
 // The access decision behind the proxy (T-0116, REQ-AUTH-009). Pure: the proxy maps the result
-// to a 403 problem, a redirect to sign-in or a pass-through with the admin identity attached.
-import { isVpnIp, type Cidr } from './vpn.ts';
+// to a redirect to sign-in or a pass-through with the admin identity attached.
 import type { AdminSession, SessionFailure, SessionVerdict } from './session.ts';
 
-/** Paths that need the VPN but not a session yet (the sign-in flow itself). */
+/** Paths that need no session yet (the sign-in flow itself). */
 export const SSO_EXEMPT_PATHS: readonly string[] = ['/auth/sign-in', '/auth/start', '/auth/callback'];
 
 /** `sign_in_unavailable`: no identity provider is configured, so every sign-in is closed (T-1507, ADR-020). */
@@ -13,15 +12,12 @@ export type SignInReason = 'no_session' | 'sign_in_unavailable' | SessionFailure
 export type GateVerdict = SessionVerdict | { readonly ok: false; readonly reason: 'sign_in_unavailable' };
 
 export type AccessDecision =
-  | { readonly kind: 'forbidden_ip' }
   | { readonly kind: 'redirect_sign_in'; readonly reason: SignInReason }
   | { readonly kind: 'allow'; readonly session: AdminSession | undefined };
 
 export interface AccessInput {
   readonly path: string;
-  readonly clientIp: string | undefined;
   readonly sessionToken: string | undefined;
-  readonly cidrs: readonly Cidr[];
   /** True when no identity provider is configured: every gated path redirects with `sign_in_unavailable`, cookie or not. */
   readonly signInClosed?: boolean;
   readonly verify: (token: string) => Promise<GateVerdict>;
@@ -31,10 +27,9 @@ export interface AccessInput {
 export const SIGN_IN_UNAVAILABLE_PROBLEM = { type: 'https://zuzime.com/problems/not-found', title: 'Not Found', status: 404, code: 'NOT_FOUND', detail: 'Staff sign-in is not available yet.' } as const;
 
 export async function decideAdminAccess(input: AccessInput): Promise<AccessDecision> {
-  // 1. VPN first: nothing, not even the sign-in page, is reachable from outside (fail secure).
-  if (!isVpnIp(input.clientIp, input.cidrs)) return { kind: 'forbidden_ip' };
+  // 1. The sign-in flow itself needs no session. There is no IP gate (T-1499, owner answer 8).
   if (SSO_EXEMPT_PATHS.includes(input.path)) return { kind: 'allow', session: undefined };
-  // 2. SSO with a phishing-resistant authenticator.
+  // 2. The session: SSO with a phishing-resistant authenticator.
   if (input.signInClosed) return { kind: 'redirect_sign_in', reason: 'sign_in_unavailable' };
   if (!input.sessionToken) return { kind: 'redirect_sign_in', reason: 'no_session' };
   const verdict = await input.verify(input.sessionToken);
