@@ -1,14 +1,18 @@
 // httpAdminData (T-0906, ADR-013): every call carries a fresh 5-minute staff token for the acting
 // admin, responses map to the console's shapes, and API problems become AdminDataError codes.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair, jwtVerify } from 'jose';
 import { money } from '@zuz/domain';
 import { STAFF_AUDIENCE, STAFF_ISSUER, staffSigner } from '../auth/staff-token.ts';
 import { complaintSla, exportForBank } from '../compliance/sla.ts';
 import { customer360 } from '../customers/customer360.ts';
 import { withStepUp } from '../auth/sign-in.ts';
-import { asStepUpResult, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
+import { memoryAdminData } from './memory.ts';
 import { AdminDataError } from './types.ts';
+
+vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 
 const NOA = '01932e5a-0000-7000-8000-000000000001';
 const cmp1 = { id: '01932e5a-0000-7000-8000-00000000c001', partyId: NOA, channel: 'phone', category: 'card_decline', summary: 'Card declined at pharmacy twice', status: 'open', openedAt: '2026-10-28T10:00:00Z', loggedBy: 'ops-1', escalatedToBank: false };
@@ -49,6 +53,7 @@ async function setup(clock?: () => Promise<Date>) {
     { key: 'billing.stripe', value: true, default: true, owner: 'Ezra', gates: 'Subscriptions', money: false, changedAt: '2026-11-01T09:00:00Z', pendingFlip: { id: 'req-1', kind: 'flag_flip', subject: 'billing.stripe:false:2026-11-01', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'p-ops-1', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } } },
   ];
   let depositsOn = true;
+  let auditDenied: { status: number; code: string } | undefined;
   const fetchImpl: typeof globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
     url.pathname = url.pathname.replace(/^\/v1/, '');
@@ -94,11 +99,12 @@ async function setup(clock?: () => Promise<Date>) {
     if (url.pathname === '/admin/price-rules') return Response.json({ items: [rule1] });
     if (url.pathname === `/admin/price-rules/${rule1.id}/approve`) return problemOf(409, 'IDEMPOTENCY_CONFLICT', 'The proposer cannot approve');
     if (url.pathname === `/admin/price-rules/${rule1.id}/reject`) return Response.json({ ...rule1, state: 'rejected' });
+    if (url.pathname === '/admin/audit' && auditDenied) return problemOf(auditDenied.status, auditDenied.code, 'Needs one of: admin, compliance');
     if (url.pathname === '/admin/audit') return Response.json({ items: [{ seq: 1, id: 'e1', at: '2026-11-01T09:00:00Z', actorId: 'p-ops-2', actorRole: 'admin', action: 'flag.flip', subject: url.searchParams.get('subject'), reason: 'go live', payload: {}, hash: 'h', prevHash: 'genesis' }] });
     return new Response('nope', { status: 500 });
   };
   const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1', US: 'https://api-us.zuz.example/v1' }, signer, actor: async () => ({ subject: 'zvi', roles: ['ops'] }), fetch: fetchImpl, ...(clock ? { clock } : {}) });
-  return { data, calls, publicKey, depositsOff: () => void (depositsOn = false) };
+  return { data, calls, publicKey, depositsOff: () => void (depositsOn = false), denyAudit: (status: number, code: string) => void (auditDenied = { status, code }) };
 }
 
 describe('httpAdminData', () => {
@@ -137,6 +143,25 @@ describe('httpAdminData', () => {
     expect(log).toEqual([{ at: '2026-11-01T09:00:00Z', actor: 'p-ops-2', action: 'flag.flip', subject: 'billing.stripe', detail: 'go live' }]);
     expect(flagState({ key: 'wallet.enabled', value: true, default: false, owner: 'o', gates: 'g', money: true }).gatesTicked).toHaveLength(10);
     expect(flagState({ key: 'esim.airalo', value: true, default: false, owner: 'o', gates: 'g', money: false }).gatesTicked).toHaveLength(8);
+  });
+
+  it('auditLog() answers an empty, flagged list when the API refuses the role (T-1623), and still fails on other problems', async () => {
+    const { data, denyAudit } = await setup();
+    expect(auditRestricted(await data.auditLog())).toBe(false);
+    denyAudit(403, 'FORBIDDEN');
+    const log = await data.auditLog();
+    expect(log).toEqual([]);
+    expect(auditRestricted(log)).toBe(true);
+    expect(auditRestricted([])).toBe(false);
+    denyAudit(401, 'UNAUTHENTICATED');
+    await expect(data.auditLog()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    denyAudit(503, 'PROVIDER_UNAVAILABLE');
+    await expect(data.auditLog()).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  });
+
+  it('the providers page tells a role that cannot read the audit log who can (T-1623)', async () => {
+    const { default: ProvidersPage } = await import('../../app/providers/page.tsx');
+    expect(renderToStaticMarkup(await ProvidersPage())).toContain('The audit log is shown to admin and compliance staff.');
   });
 
   it('proposes, approves and kills through the API and maps problems to AdminDataError', async () => {

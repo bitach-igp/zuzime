@@ -230,6 +230,11 @@ const mapError = (e: unknown): never => {
   throw e;
 };
 
+const restrictedLogs = new WeakSet<object>();
+const restricted = <T extends object>(log: T): T => (restrictedLogs.add(log), log);
+/** True when `auditLog()` came back empty because the API answered 403: the log is "not shown to your role", not "nothing happened". */
+export const auditRestricted = (log: readonly unknown[]): boolean => restrictedLogs.has(log);
+
 export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(market: Market): Client; markets: readonly Market[] } {
   const clientFor = (baseUrl: string): Client =>
     createClient({
@@ -467,7 +472,14 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       const out: { at: string; actor: string; action: string; subject: string; detail?: string | undefined }[] = [];
       for (const f of flags) {
         if (!f.lastChangedAt) continue;
-        const r = await run(() => client.get('/admin/audit', { query: { subject: f.key, limit: 20 } }));
+        let r;
+        try {
+          r = await client.get('/admin/audit', { query: { subject: f.key, limit: 20 } });
+        } catch (e) {
+          // The audit log is shown to admin and compliance staff (T-1623): another role gets an empty list, flagged, not a failed page.
+          if (e instanceof ApiError && e.problem.code === 'FORBIDDEN') return restricted([]);
+          return mapError(e);
+        }
         for (const e of r.items) out.push({ at: e.at, actor: e.actorId, action: e.action, subject: e.subject, detail: e.reason });
       }
       return out.sort((a, b) => b.at.localeCompare(a.at));
