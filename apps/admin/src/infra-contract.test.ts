@@ -195,15 +195,24 @@ describe('the admin console request bodies against the WAF body limit (T-1500)',
     for (const l of limits) expect(Number.isFinite(Number(l.max)) || l.max in constants, `${l.file} ${l.name} ${l.max}`).toBe(true);
   });
 
-  it('posts a body over 8 KB only from the KYB decision textarea (2000 characters; 12 000 bytes in Hebrew), and has no legal-text page yet', () => {
+  it('has no admin console field that can post over 8 KB in Hebrew, and has no legal-text page yet', () => {
     const constants: Record<string, number> = { NOTE_MAX: 500, REASON_MAX: 500, NICKNAME_MAX: 120 };
     const over = limits.filter((l) => (constants[l.max] ?? Number(l.max)) * HEBREW_URLENCODED_BYTES_PER_CHAR > WAF_LIMIT).map((l) => `${l.file}:${l.name}`);
-    expect(over).toEqual(['institutions/[id]/kyb/page.tsx:reasons']);
-    // The one field is a textarea whose server side cuts each line to 500 characters; it is not exempted (a later card lowers maxLength to 1 000),
-    // and the unrelated legal-text proposal has no console page or route yet: the exemption's path (/legal/documents) is reserved for the card that builds it.
+    expect(over).toEqual([]);
+    // The KYB decision textarea, the largest field, takes 1 000 characters (T-1620); it is not exempted, and the unrelated legal-text proposal has no console page or route yet: the exemption's path (/legal/documents) is reserved for the card that builds it.
     const source = walk(path.join(ROOT, 'apps/admin')).filter((f) => /\.(ts|tsx)$/.test(f) && !f.includes('node_modules') && !f.includes('.next') && !/infra-contract\.test\.ts$/.test(f));
     const mentions = source.filter((f) => /admin\/legal|proposeAdminLegalDocument|legal\/documents/.test(fs.readFileSync(f, 'utf8'))).map((f) => path.relative(ROOT, f));
     if (mentions.length === 0) expect(fs.existsSync(path.join(appDir, 'legal'))).toBe(false);
     else expect(fs.existsSync(path.join(appDir, 'legal/documents/route.ts')), `the console calls the legal API from ${mentions.join(', ')}: its form must post to /legal/documents (the WAF exemption in envs/*/main.tf)`).toBe(true);
+  });
+
+  // T-1620 (c): the largest form, every field at its maximum, as the browser urlencodes it.
+  const kybBody = new URLSearchParams({ action: 'decide', key: '0198f1a2-7b3c-7d4e-8f5a-6b7c8d9e0f1a', status: 'approved_with_limits', risk: 'medium', reasons: '\u05D0'.repeat(1000) }).toString();
+  const kybBytes = Buffer.byteLength(kybBody);
+  it(`keeps the whole KYB decision body at its limits under ${WAF_LIMIT} bytes in Hebrew (${kybBytes} bytes)`, () => {
+    const reasons = limits.find((l) => l.file === path.join('institutions', '[id]', 'kyb', 'page.tsx') && l.name === 'reasons');
+    expect(reasons?.max).toBe('1000');
+    expect(kybBody).toContain('reasons=' + '%D7%90'.repeat(1000));
+    expect(kybBytes).toBeLessThan(WAF_LIMIT);
   });
 });
