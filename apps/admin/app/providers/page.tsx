@@ -10,6 +10,7 @@ export default async function ProvidersPage() {
     <>
       <h1>Providers and flags</h1>
       <p className="muted">A flag goes to 100% only when every release gate is ticked and two admins approve. The kill switch turns a flag off at once, by one admin, audited.</p>
+      <p className="muted">Flag audit history is visible to admin and compliance staff.</p>
       <table>
         <thead>
           <tr>
