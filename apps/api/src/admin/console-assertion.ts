@@ -19,9 +19,9 @@ export function looksLikeConsoleAssertion(token: string): boolean {
   }
 }
 
-/** Resolves for a valid assertion; every failure is the one `UNAUTHENTICATED` body, whatever was wrong with it. */
+/** Resolves for a valid assertion; every failure is the one `CONSOLE_ASSERTION_INVALID` body, whatever was wrong with it. */
 export async function verifyConsoleAssertion(token: string, jwks: readonly JWK[], clock: Clock): Promise<void> {
-  const refused = (): DomainError => new DomainError('UNAUTHENTICATED', 'Console assertion not valid');
+  const refused = (): DomainError => new DomainError('CONSOLE_ASSERTION_INVALID', 'Console assertion not valid');
   if (jwks.length === 0) throw refused();
   let payload;
   try {

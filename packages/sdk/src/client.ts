@@ -36,6 +36,8 @@ export interface RequestOptions<P extends Path, M extends HttpMethod> {
    * Throws on an operation whose contract has no such header; no effect where it is always sent.
    */
   stepUp?: true;
+  /** The staff session secret, sent as `x-staff-session` on the operations whose contract declares X-Staff-Session (T-1624); required there. */
+  staffSession?: string;
   signal?: AbortSignal;
 }
 
@@ -72,8 +74,11 @@ export interface ClientOptions {
 /**
  * Operations whose contract declares Idempotency-Key / X-Step-Up. A test keeps this in sync with the YAML.
  * `stepUp: 'when-asked'` marks the header declared inline as optional: sent only when the caller passes `stepUp: true`.
+ * `staffSession: true` marks the operations that declare X-Staff-Session (the staff session secret, T-1624); the field is absent elsewhere.
  */
-const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when-asked' }> = {
+const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when-asked'; staffSession?: true }> = {
+  'get /admin/auth/session': { idempotency: false, stepUp: false, staffSession: true },
+  'delete /admin/auth/session': { idempotency: false, stepUp: false, staffSession: true },
   'post /memberships': { idempotency: true, stepUp: true },
   'post /memberships/{id}/cancel': { idempotency: true, stepUp: false },
   'post /me/qualification/evidence': { idempotency: true, stepUp: false },
@@ -198,6 +203,10 @@ export function createClient(options: ClientOptions) {
     const op = `${String(method)} ${path}`;
     const needs = HEADER_OPS[op];
     if (opts.stepUp && !needs?.stepUp) throw new Error(`${op} does not take a step-up token (no X-Step-Up in the contract)`);
+    if (needs?.staffSession) {
+      if (!opts.staffSession) throw new Error(`${op} needs a staff session secret (X-Staff-Session)`);
+      headers['x-staff-session'] = opts.staffSession;
+    } else if (opts.staffSession !== undefined) throw new Error(`${op} does not take a staff session secret (no X-Staff-Session in the contract)`);
     if (needs?.idempotency) headers['idempotency-key'] = opts.idempotencyKey ?? newKey();
     if (needs?.stepUp === true || (needs?.stepUp === 'when-asked' && opts.stepUp)) {
       if (!options.getStepUpToken) throw new Error(`${String(method)} ${path} needs a step-up token (REQ-AUTH-006)`);
