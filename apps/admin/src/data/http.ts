@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -215,6 +215,24 @@ const priceRule = (r: Schemas['PriceRule']): PriceRuleRow => ({
 /** A staff account (T-1488) as A14 reads it: the address arrives masked and stays so. */
 export const staffMember = (m: Schemas['ZuzStaffMember']): StaffMemberRow => ({ id: m.id, displayName: m.displayName, emailMasked: m.emailMasked, status: m.status, roles: [...m.roles], passkeys: m.passkeys, ...(m.lastSignInAt ? { lastSignInAt: m.lastSignInAt } : {}) });
 export const staffChange = (c: Schemas['ZuzStaffChange']): StaffChangeRow => ({ id: c.id, staffId: c.staffId, change: c.change, ...(c.roles ? { roles: [...c.roles] } : {}), status: c.status, proposedBy: c.proposedBy, expiresAt: c.expiresAt });
+
+/** A legal proposal (T-1622) as A08 reads it: the whole draft, kept as the API sent it (plain text, shown as text). */
+export const legalProposal = (p: Schemas['LegalProposal']): LegalProposalRow => ({
+  id: p.id,
+  docKey: p.docKey,
+  title: { en: p.title.en, he: p.title.he },
+  body: { en: p.body.en, he: p.body.he },
+  ...(p.changeSummary ? { changeSummary: { en: p.changeSummary.en, he: p.changeSummary.he } } : {}),
+  material: p.material,
+  effectiveAt: p.effectiveAt,
+  expiresAt: p.expiresAt,
+  status: p.status,
+  approvals: p.approvals,
+  requestedBy: p.requestedBy,
+  ...(p.published ? { publishedVersion: p.published.version } : {}),
+});
+/** Only what the page shows of a text in force: the bodies stay behind. */
+const legalInForce = (d: Schemas['LegalDocument']): LegalInForce => ({ docKey: d.docKey, version: d.version, title: { en: d.title.en, he: d.title.he }, effectiveAt: d.effectiveAt });
 
 const mapError = (e: unknown): never => {
   if (e instanceof ApiError) {
@@ -459,6 +477,19 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     },
     async suspendStaff(staffId, reason, key) {
       return staffMember(await run(() => client.post('/admin/team/{id}/suspensions', { path: { id: staffId }, body: { reason }, idempotencyKey: key })));
+    },
+
+    // A08 (T-1622). The list answers every open proposal's whole text (about 12 MB at the limits): it is read per request and handed on, never cached or logged.
+    async listLegalProposals() {
+      const [proposals, inForce] = await Promise.all([run(() => client.get('/admin/legal/documents')), run(() => client.get('/legal/documents'))]);
+      return { inForce: inForce.items.map(legalInForce), proposals: proposals.items.map(legalProposal) } satisfies LegalOverview;
+    },
+    async proposeLegalDocument(input) {
+      const body = { docKey: input.docKey, title: input.title, body: input.body, ...(input.changeSummary ? { changeSummary: input.changeSummary } : {}), material: input.material, effectiveAt: input.effectiveAt };
+      return legalProposal(await run(() => client.post('/admin/legal/documents', { body })));
+    },
+    async approveLegalDocument(requestId) {
+      return legalProposal(await run(() => client.post('/admin/legal/documents/{requestId}/approve', { path: { requestId } })));
     },
 
     async auditLog() {
