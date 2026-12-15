@@ -89,9 +89,10 @@ describe('(a) the list covers every admin approve and reject and every team writ
     expect(STAFF_STEP_UP_OPS.filter((id) => !route(id)?.path.startsWith('/admin/'))).toEqual([]);
   });
 
-  it('the list has no duplicates and nothing from the ceremony routes', () => {
+  it('the list has no duplicates and nothing from the ceremony routes (the passkey add and remove, T-1501, are ordinary staff calls)', () => {
     expect(new Set(STAFF_STEP_UP_OPS).size).toBe(STAFF_STEP_UP_OPS.length);
-    expect(STAFF_STEP_UP_OPS.filter((id) => route(id)?.path.startsWith('/admin/auth/'))).toEqual([]);
+    expect(STAFF_STEP_UP_OPS.filter((id) => route(id)?.path.startsWith('/admin/auth/'))).toEqual(['addStaffPasskey', 'removeStaffPasskey']);
+    expect(STAFF_STEP_UP_OPS).not.toContain('listStaffPasskeys');
   });
 });
 

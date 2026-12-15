@@ -23,6 +23,8 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
           {actor ? (
             <>
               {' · '}
+              <a href="/account/passkeys">My passkeys</a>
+              {' · '}
               <form method="post" action="/auth/sign-out" className="inline">
                 <button type="submit">Sign out</button>
               </form>

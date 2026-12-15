@@ -208,6 +208,50 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/auth/passkeys": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The caller's own live passkeys ("My passkeys")
+         * @description REQ-AUTH-009 (T-1501, ADR-020 section 5). Staff token only. Lists the signed-in staff member's own passkeys that are not revoked, oldest first: the last 6 characters of the credential id (`credentialIdHint`, never the full id), the nickname, when it was added and when it last signed in. Another account's passkeys never appear. No step-up needed.
+         */
+        readonly get: operations["listStaffPasskeys"];
+        readonly put?: never;
+        /**
+         * Add a backup passkey or security key (two-step; omit `response` to get options)
+         * @description REQ-AUTH-009, REQ-AUTH-006 (T-1501, ADR-020 section 5). Staff token only, and a staff step-up of THIS session younger than 5 minutes in `X-Step-Up` on both steps (a token from another session of the same account is 401 STEP_UP_REQUIRED). Without `response` the answer is registration `options` whose `excludeCredentials` lists the account's live passkeys, saved as a 60 second ceremony of this session; with the authenticator's `response` it is verified and the passkey added (`nickname`, at most 60 characters, is taken from this call). A credential already on the account is 409 IDEMPOTENCY_CONFLICT. Audited as `zuz_staff.passkey_added`. Re-enrolment after a lost passkey is a two-person change (proposeAdminStaffReenrolment), not this call.
+         */
+        readonly post: operations["addStaffPasskey"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/auth/passkeys/{credentialId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        readonly post?: never;
+        /**
+         * Remove one of the caller's own passkeys, never the last
+         * @description REQ-AUTH-009, REQ-AUTH-006 (T-1501, ADR-020 section 5). Staff token only, with a staff step-up of THIS session younger than 5 minutes. The path names the passkey by the `credentialIdHint` the list returned (the last 6 characters). Only the caller's own live passkey is found: another account's, an unknown or an already removed one is 404. The last live passkey is 409 IDEMPOTENCY_CONFLICT "Add another passkey before removing this one", so no one can lock themselves out. The passkey is revoked with reason `self` and no longer signs in. Audited as `zuz_staff.passkey_revoked`.
+         */
+        readonly delete: operations["removeStaffPasskey"];
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/auth/session": {
         readonly parameters: {
             readonly query?: never;
@@ -6874,6 +6918,30 @@ export interface components {
             /** @description Role and the last four digits of the phone, e.g. Finance •••• 0109 */
             readonly displayName: string;
         };
+        readonly StaffPasskey: {
+            /** Format: date-time */
+            readonly createdAt: string;
+            /** @description The last 6 characters of the credential id; never the full id */
+            readonly credentialIdHint: string;
+            /** Format: date-time */
+            readonly lastUsedAt?: string;
+            /** @description Chosen by the staff member; untrusted text */
+            readonly nickname?: string;
+        };
+        readonly StaffPasskeyAddRequest: {
+            /** @description A name for the new passkey */
+            readonly nickname?: string;
+            /** @description The authenticator's registration response; omit to receive options */
+            readonly response?: Record<string, never>;
+        };
+        readonly StaffPasskeyAddResult: {
+            /** @description Passkey registration options; `excludeCredentials` lists the account's live passkeys */
+            readonly options?: Record<string, never>;
+            readonly passkey?: components["schemas"]["StaffPasskey"];
+        };
+        readonly StaffPasskeyList: {
+            readonly items: readonly components["schemas"]["StaffPasskey"][];
+        };
         readonly StaffReasonRequest: {
             readonly reason: string;
         };
@@ -7486,6 +7554,83 @@ export interface operations {
                     readonly "application/json": components["schemas"]["StaffEnrolResult"];
                 };
             };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listStaffPasskeys: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The caller's live passkeys */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffPasskeyList"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly addStaffPasskey: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["StaffPasskeyAddRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Registration options, or the added passkey once the response is verified */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffPasskeyAddResult"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly removeStaffPasskey: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                /** @description The `credentialIdHint` of one of the caller's own passkeys (6 characters) */
+                readonly credentialId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Removed */
+            readonly 204: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };

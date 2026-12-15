@@ -50,6 +50,9 @@ export const STAFF_STEP_UP_OPS: readonly string[] = [
   'proposeAdminStaffReenrolment',
   'proposeAdminStaffReinstatement',
   'suspendAdminStaff',
+  // "My passkeys" (T-1501, ADR-020 section 5): adding or removing one's own passkey. Under /admin/auth/ but not a ceremony route: it is an ordinary staff call.
+  'addStaffPasskey',
+  'removeStaffPasskey',
 ];
 
 /** One body for a missing, stale, forged or other-session token: the answer says nothing about which. */
