@@ -3,7 +3,6 @@ import { exportJWK, generateKeyPair, jwtVerify, createLocalJWKSet } from 'jose';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { consoleSigner } from './console-assertion.ts';
 import { ENROL_FOUNDING_COPY, ENROL_INVALID_COPY, SIGN_IN_FAILED_COPY } from './guard.ts';
-import { SESSION_COOKIE } from './session.ts';
 import { STAFF_SESSION_COOKIE } from './staff-session.ts';
 import {
   ATTEMPT_COOKIE, AuthApiError, beginStepUpWith, finishStepUpWith, isSameOriginPost, lazySignOutApi, STEP_UP_COOKIE, beginStepUp, finishEnrol, finishSignIn, finishStepUp, normaliseCode, personaBranchAllowed, safeReturnTo, signOut, staffAuthApi, startEnrol, startSignIn, withStepUp,
@@ -152,7 +151,7 @@ describe('TST-AUTH-009 (d) sign-out', () => {
 describe('TST-AUTH-009 (d) the sign-out route', () => {
   const BASE = 'https://admin.zuz.example';
   async function post(headers: Record<string, string>, api: Partial<StaffAuthApi> = failing(401)) {
-    const c = jar({ [STAFF_SESSION_COOKIE]: SECRET, [SESSION_COOKIE]: 'oidc-id-token' });
+    const c = jar({ [STAFF_SESSION_COOKIE]: SECRET });
     vi.resetModules();
     vi.doMock('./relay.ts', () => ({ signOutDeps: async () => ({ api: { ...fakeApi().api, ...api }, jar: c.jar, where }) }));
     vi.doMock('../config.ts', () => ({ getConfig: () => ({ ADMIN_BASE_URL: BASE }) }));
@@ -164,11 +163,10 @@ describe('TST-AUTH-009 (d) the sign-out route', () => {
     return { res, c, route };
   }
 
-  it('a same-origin POST clears the cookies (OIDC session included) even when the API fails, and answers 303 to sign-in on the configured origin', async () => {
+  it('a same-origin POST clears the cookies even when the API fails, and answers 303 to sign-in on the configured origin', async () => {
     const { res, c } = await post({ origin: BASE, 'sec-fetch-site': 'same-origin' });
     expect([res.status, res.headers.get('location')]).toEqual([303, `${BASE}/auth/sign-in`]);
     expect(c.last(STAFF_SESSION_COOKIE)).toMatchObject({ value: '', maxAge: 0 });
-    expect(c.last(SESSION_COOKIE)).toMatchObject({ value: '', maxAge: 0 });
     expect((await post({ origin: BASE })).res.status).toBe(303);
     // The shell's pages send no referrer, so a real form POST carries Origin: null; Sec-Fetch-Site vouches for it.
     const nullOrigin = await post({ 'sec-fetch-site': 'same-origin', origin: 'null' });
@@ -196,10 +194,11 @@ describe('TST-AUTH-009 (d) the sign-out route', () => {
     expect(c.last(STAFF_SESSION_COOKIE)).toMatchObject({ value: '', maxAge: 0 });
   });
 
-  it('signOut also clears the OIDC session cookie', async () => {
-    const c = jar({ [STAFF_SESSION_COOKIE]: SECRET, [SESSION_COOKIE]: 'oidc-id-token' });
+  it('signOut clears exactly the cookies this flow owns: the staff session, the step-up token and the ceremony attempt', async () => {
+    const c = jar({ [STAFF_SESSION_COOKIE]: SECRET });
     await signOut({ api: fakeApi().api, jar: c.jar, where });
-    expect(c.last(SESSION_COOKIE)).toMatchObject({ value: '', maxAge: 0, httpOnly: true });
+    expect(c.writes.map((w) => w.name).sort()).toEqual([ATTEMPT_COOKIE, STAFF_SESSION_COOKIE, STEP_UP_COOKIE].sort());
+    for (const w of c.writes) expect(w).toMatchObject({ value: '', maxAge: 0, httpOnly: true });
   });
 });
 

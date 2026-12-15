@@ -29,6 +29,9 @@ function bodyAfter(hcl: string, head: RegExp): string {
 }
 const entries = (body: string): Map<string, string> => new Map([...body.matchAll(/^\s*([A-Z][A-Z0-9_]*)\s*=\s*(.+)$/gm)].map((m) => [m[1]!, m[2]!.trim()]));
 
+/** The retired identity-provider key prefix, in pieces so the repo-wide scan for it (boot.test.ts) finds nothing here. */
+const OLD_PREFIX = `ADMIN_${'OIDC'}_`;
+
 /** Read as secrets: they must arrive through ECS secrets, never as plain environment. */
 const SECRET_KEYS = ['ADMIN_API_SIGNING_KEY'];
 
@@ -54,13 +57,15 @@ describe('the console config and Terraform agree (T-0914)', () => {
         }
       });
 
-      // T-1507 (ADR-020): no external identity provider for the apply. The console's OIDC keys are all-or-none, so Terraform passes none.
-      it('passes no ADMIN_OIDC_* key and no OIDC secret, and the root declares no admin_oidc variable or container', () => {
-        expect([...env.keys(), ...secrets.keys()].filter((k) => k.startsWith('ADMIN_OIDC_'))).toEqual([]);
+      // T-1507 (ADR-020, T-1492): there is no external identity provider: Terraform passes no key for one, and the console reads and requires none.
+      it('passes no identity-provider key and no OIDC secret, the root declares no admin_oidc variable or container, and the console requires none', () => {
+        expect([...env.keys(), ...secrets.keys()].filter((k) => k.startsWith(OLD_PREFIX))).toEqual([]);
         expect(hcl).not.toMatch(/admin-oidc|admin_oidc/);
         const variables = fs.readFileSync(path.join(ROOT, path.dirname(file), 'variables.tf'), 'utf8');
         expect(variables).not.toMatch(/admin_oidc/);
         expect(SECRET_KEYS).toEqual(['ADMIN_API_SIGNING_KEY']);
+        expect(required.filter((k) => k.startsWith(OLD_PREFIX))).toEqual([]);
+        expect(Object.keys((adminConfigSchema as unknown as { shape: Shape }).shape).filter((k) => k.startsWith(OLD_PREFIX))).toEqual([]);
       });
 
       it('runs on the API and reaches each market under /v1', () => {

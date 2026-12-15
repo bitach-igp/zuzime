@@ -2,7 +2,6 @@
 // every ceremony, so the session secret and the step-up token only ever travel API -> server -> httpOnly cookie, never to page script.
 // Every failure reads the same to the person; nothing here logs, and no code, secret, assertion or token goes into a message.
 import { consoleAssertion, type ConsoleSigner } from './console-assertion.ts';
-import { SESSION_COOKIE } from './session.ts';
 import { ENROL_FOUNDING_COPY, ENROL_INVALID_COPY, SIGN_IN_FAILED_COPY } from './guard.ts';
 import { clearedStaffSessionCookie, STAFF_SESSION_COOKIE, STAFF_SESSION_HEADER, staffSessionCookie } from './staff-session.ts';
 
@@ -182,7 +181,6 @@ export async function signOut(d: Pick<RelayDeps, 'api' | 'jar' | 'where'>): Prom
     // The cookie is cleared regardless: the browser is signed out even when the API could not be told.
   }
   d.jar.set(clearedStaffSessionCookie(d.where));
-  d.jar.set(clear(SESSION_COOKIE, d.where)); // the OIDC session, until T-1492 removes it: signing out ends every session this browser holds
   d.jar.set(clear(STEP_UP_COOKIE, d.where));
   d.jar.set(clear(ATTEMPT_COOKIE, d.where));
 }

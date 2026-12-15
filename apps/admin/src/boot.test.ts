@@ -1,10 +1,18 @@
 // T-0918: an unconfigured or misconfigured console stops at boot like the API and the worker. It writes one
 // JSON boot_failed line naming the keys, never their values, and exits 1. It no longer answers 500 with
 // an empty log.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { bootCheck } from './boot.ts';
-import { ConfigError, oidcConfigured, parseAdminConfig } from './config.ts';
+import { parseAdminConfig } from './config.ts';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+/** The retired identity-provider key prefix, spelled in pieces so this file never contains it (the scan below would flag it). */
+const OLD_PREFIX = `ADMIN_${'OIDC'}_`;
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -13,7 +21,7 @@ afterEach(() => {
 
 describe('boot check (T-0918)', () => {
   it('a bad or missing setting writes one boot_failed line with key names only, then exits 1', () => {
-    vi.stubEnv('ADMIN_OIDC_CLIENT_SECRET', 'do-not-print-me');
+    vi.stubEnv(`${OLD_PREFIX}CLIENT_SECRET`, 'do-not-print-me');
     const lines: string[] = [];
     vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => (lines.push(String(chunk)), true));
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
@@ -28,19 +36,9 @@ describe('boot check (T-0918)', () => {
   });
 });
 
-// T-0919: the simulator identity provider is allowed for a local console only, and only on this machine.
-describe('identity provider location (T-0919)', () => {
-  const local = {
-    NODE_ENV: 'development',
-    ADMIN_ENVIRONMENT: 'local',
-    ADMIN_BASE_URL: 'http://localhost:3100',
-    ADMIN_OIDC_ISSUER: 'http://localhost:4010/oidc',
-    ADMIN_OIDC_AUDIENCE: 'zuz-admin-local',
-    ADMIN_OIDC_CLIENT_ID: 'zuz-admin-local',
-    ADMIN_OIDC_CLIENT_SECRET: 'local-simulator-client',
-    ADMIN_OIDC_JWKS_URL: 'http://localhost:4010/oidc/jwks',
-    ADMIN_DATA: 'memory',
-  };
+// T-0923: the shared clock is local only.
+describe('boot with a real environment (T-0923)', () => {
+  const local = { NODE_ENV: 'development', ADMIN_ENVIRONMENT: 'local', ADMIN_BASE_URL: 'http://localhost:3100', ADMIN_DATA: 'memory' };
 
   /** A fresh process: the config is read once per module, so each case gets its own. */
   async function boot(env: Record<string, string>) {
@@ -53,22 +51,8 @@ describe('identity provider location (T-0919)', () => {
     return { exit, lines };
   }
 
-  it('preview with the simulator issuer on localhost exits 1 naming ADMIN_OIDC_ISSUER', async () => {
-    const { exit, lines } = await boot({ ...local, ADMIN_ENVIRONMENT: 'preview', NODE_ENV: 'preview' });
-    expect(exit).toHaveBeenCalledWith(1);
-    expect(lines).toHaveLength(1);
-    expect(JSON.parse(lines[0]!)).toMatchObject({ service: 'admin', event: 'boot_failed', error: 'ConfigError', message: expect.stringMatching(/ADMIN_OIDC_ISSUER: must be https and not a loopback host/) });
-    expect(lines[0]).not.toContain('localhost:4010');
-  });
-
-  it('local with the same issuer boots', async () => {
-    const { exit, lines } = await boot(local);
-    expect(exit).not.toHaveBeenCalled();
-    expect(lines).toEqual([]);
-  });
-
-  it('a shared clock is for local only: preview with ADMIN_CLOCK_URL exits 1 naming it (T-0923)', async () => {
-    const { exit, lines } = await boot({ ...local, ADMIN_ENVIRONMENT: 'preview', NODE_ENV: 'preview', ADMIN_OIDC_ISSUER: 'https://idp.zuz.example', ADMIN_OIDC_JWKS_URL: 'https://idp.zuz.example/jwks', ADMIN_CLOCK_URL: 'http://localhost:4010/health' });
+  it('a shared clock is for local only: preview with ADMIN_CLOCK_URL exits 1 naming it', async () => {
+    const { exit, lines } = await boot({ ...local, ADMIN_ENVIRONMENT: 'preview', NODE_ENV: 'preview', ADMIN_CLOCK_URL: 'http://localhost:4010/health' });
     expect(exit).toHaveBeenCalledWith(1);
     expect(JSON.parse(lines[0]!)).toMatchObject({ event: 'boot_failed', message: expect.stringMatching(/ADMIN_CLOCK_URL: a shared clock is for ADMIN_ENVIRONMENT=local only/) });
   });
@@ -79,83 +63,114 @@ describe('identity provider location (T-0919)', () => {
     expect(lines).toEqual([]);
   });
 
-  it('local with plain http to another host exits 1: the simulator issuer cannot be pointed off the machine', async () => {
-    const { exit, lines } = await boot({ ...local, ADMIN_OIDC_ISSUER: 'http://idp.example/oidc', ADMIN_OIDC_JWKS_URL: 'http://idp.example/oidc/jwks' });
-    expect(exit).toHaveBeenCalledWith(1);
-    const message = (JSON.parse(lines[0]!) as { message: string }).message;
-    expect(message).toMatch(/ADMIN_OIDC_ISSUER: http is allowed only for localhost/);
-    expect(message).toMatch(/ADMIN_OIDC_JWKS_URL: http is allowed only for localhost/);
-    expect(message).not.toContain('idp.example');
+  // T-1492 (a): no identity provider exists any more; a stale key from an old task definition or a developer's shell is ignored.
+  it('TST-AUTH-009 (a) a stale identity-provider key, valid or not, in any environment neither stops the boot nor reaches the config', async () => {
+    const stale = {
+      [`${OLD_PREFIX}ISSUER`]: 'http://idp.example/issuer', // plain http to another host: the old rules would have refused it
+      [`${OLD_PREFIX}JWKS_URL`]: 'not a url',
+      [`${OLD_PREFIX}CLIENT_SECRET`]: 'do-not-print-me',
+    };
+    for (const env of [local, { ...local, ADMIN_ENVIRONMENT: 'preview', NODE_ENV: 'preview' }]) {
+      const { exit, lines } = await boot({ ...env, ...stale });
+      expect(exit).not.toHaveBeenCalled();
+      expect(lines).toEqual([]);
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    }
+    const { exit, lines } = await boot({ ...(await deployed('staging')), ...stale });
+    expect(exit).not.toHaveBeenCalled();
+    expect(lines).toEqual([]);
+    for (const cfg of [parseAdminConfig({ ...local, ...stale }), parseAdminConfig({ ...(await deployed('production')), ...stale })]) {
+      expect(Object.keys(cfg).filter((k) => k.startsWith(OLD_PREFIX))).toEqual([]);
+    }
   });
 });
 
-// T-1507 (ADR-020): no external identity provider for the first apply. The five ADMIN_OIDC_* keys are all or none.
-describe('the identity provider is all or none (T-1507)', () => {
-  const OIDC_KEYS = ['ADMIN_OIDC_ISSUER', 'ADMIN_OIDC_AUDIENCE', 'ADMIN_OIDC_CLIENT_ID', 'ADMIN_OIDC_CLIENT_SECRET', 'ADMIN_OIDC_JWKS_URL'] as const;
-  const oidc: Record<(typeof OIDC_KEYS)[number], string> = {
-    ADMIN_OIDC_ISSUER: 'https://idp.zuz.example/oidc',
-    ADMIN_OIDC_AUDIENCE: 'zuz-admin-aud',
-    ADMIN_OIDC_CLIENT_ID: 'zuz-admin-client',
-    ADMIN_OIDC_CLIENT_SECRET: 'do-not-print-this-secret',
-    ADMIN_OIDC_JWKS_URL: 'https://idp.zuz.example/oidc/keys',
+async function deployed(environment: 'staging' | 'production'): Promise<Record<string, string>> {
+  const signing = await exportJWK((await generateKeyPair('ES256', { extractable: true })).privateKey);
+  return {
+    NODE_ENV: 'production',
+    ADMIN_ENVIRONMENT: environment,
+    ADMIN_BASE_URL: `https://admin.${environment === 'production' ? '' : 'staging.'}zuz.example`,
+    ADMIN_DATA: 'api',
+    ADMIN_API_URL_IL: 'https://api-il.zuz.example/v1',
+    ADMIN_API_SIGNING_KEY: JSON.stringify(signing),
+    ADMIN_API_SIGNING_KID: 'zuz-admin-1',
   };
+}
 
-  async function staging(): Promise<Record<string, string>> {
-    const signing = await exportJWK((await generateKeyPair('ES256', { extractable: true })).privateKey);
-    return {
-      NODE_ENV: 'production',
-      ADMIN_ENVIRONMENT: 'staging',
-      ADMIN_BASE_URL: 'https://admin.staging.zuz.example',
-      ADMIN_DATA: 'api',
-      ADMIN_API_URL_IL: 'https://api-il.staging.zuz.example/v1',
-      ADMIN_API_SIGNING_KEY: JSON.stringify(signing),
-      ADMIN_API_SIGNING_KID: 'zuz-staging-admin-1',
-    };
-  }
+describe('no identity provider settings (T-1492, ADR-020)', () => {
+  const local = { NODE_ENV: 'development', ADMIN_ENVIRONMENT: 'local', ADMIN_BASE_URL: 'http://localhost:3100', ADMIN_DATA: 'memory' };
 
-  it('(a) staging in api mode with none of the five keys parses, and oidcConfigured is false', async () => {
-    const cfg = parseAdminConfig(await staging());
-    expect(oidcConfigured(cfg)).toBe(false);
+  it('TST-AUTH-009 (a) a config without any identity-provider key parses in every environment', async () => {
+    expect(() => parseAdminConfig(local)).not.toThrow();
+    expect(() => parseAdminConfig({ ...local, ADMIN_ENVIRONMENT: 'preview', NODE_ENV: 'preview' })).not.toThrow();
+    for (const environment of ['staging', 'production'] as const) {
+      const env = await deployed(environment);
+      expect(() => parseAdminConfig(env)).not.toThrow();
+    }
   });
 
-  it('TST-AUTH-009 (a) staging and production parse without ADMIN_VPN_CIDRS, and a stale value is ignored', async () => {
-    const stg = await staging();
-    expect(stg).not.toHaveProperty('ADMIN_VPN_CIDRS');
-    expect(() => parseAdminConfig(stg)).not.toThrow();
-    const prod = { ...stg, NODE_ENV: 'production', ADMIN_ENVIRONMENT: 'production', ADMIN_BASE_URL: 'https://admin.zuz.example' };
-    expect(() => parseAdminConfig(prod)).not.toThrow();
-    for (const stale of ['10.8.0.0/16', '', 'vpn-range-typo']) {
-      const cfg = parseAdminConfig({ ...stg, ADMIN_VPN_CIDRS: stale });
+  it('a stale ADMIN_VPN_CIDRS is ignored too (T-1499)', async () => {
+    for (const environment of ['staging', 'production'] as const) {
+      const cfg = parseAdminConfig({ ...(await deployed(environment)), ADMIN_VPN_CIDRS: 'vpn-range-typo' });
       expect(cfg).not.toHaveProperty('ADMIN_VPN_CIDRS');
-      expect(oidcConfigured(cfg)).toBe(false);
     }
   });
+});
 
-  it('(b) any one to four of the five is a ConfigError naming the missing keys and quoting no value', async () => {
-    const base = await staging();
-    for (let n = 1; n <= 4; n++) {
-      const present = OIDC_KEYS.slice(0, n);
-      const missing = OIDC_KEYS.slice(n);
-      const env = { ...base, ...Object.fromEntries(present.map((k) => [k, oidc[k]])) };
-      let error: unknown;
-      try {
-        parseAdminConfig(env);
-      } catch (e) {
-        error = e;
+// T-1492 (d): the retired key prefix appears nowhere in the code or scripts that used to carry it. A walk, so a key put back anywhere in these trees fails.
+const SCANNED = ['apps/admin', 'apps/simulators/src', 'apps/demo/src', 'tools/screenshots'] as const;
+const SKIPPED_DIRS = new Set(['node_modules', '.next', 'dist', 'out', 'coverage', 'test-results']);
+const TEXT = /\.(?:[cm]?[jt]sx?|json|md|mjs|cjs|ya?ml|sh|css|html|txt|env)$/;
+
+function scan(root: string, dirs: readonly string[], needle: string): { visited: string[]; hits: string[] } {
+  const visited: string[] = [];
+  const hits: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!SKIPPED_DIRS.has(entry.name)) walk(full);
+      } else if (entry.isFile() && TEXT.test(entry.name)) {
+        const rel = path.relative(root, full).split(path.sep).join('/');
+        visited.push(rel);
+        if (fs.readFileSync(full, 'utf8').includes(needle)) hits.push(rel);
       }
-      expect(error).toBeInstanceOf(ConfigError);
-      const message = (error as Error).message;
-      for (const k of missing) expect(message).toContain(k);
-      for (const k of present) expect(message).not.toContain(`${k}:`);
-      for (const v of Object.values(oidc)) expect(message).not.toContain(v);
     }
+  };
+  for (const d of dirs) walk(path.join(root, d));
+  return { visited, hits };
+}
+
+describe('the retired identity-provider keys are gone from code and scripts (T-1492 d)', () => {
+  it('no file under the console, the simulators, the demo or the screenshot scripts names an ADMIN_ OIDC key', () => {
+    const { visited, hits } = scan(ROOT, SCANNED, OLD_PREFIX);
+    // The walk really reaches each tree: a path typo or a renamed directory would otherwise pass an empty scan.
+    for (const f of ['apps/admin/src/config.ts', 'apps/admin/proxy.ts', 'apps/admin/README.md', 'apps/simulators/src/server.ts', 'apps/demo/src/personas.ts', 'tools/screenshots/stack.mjs']) expect(visited).toContain(f);
+    expect(visited.length).toBeGreaterThan(100);
+    expect(hits).toEqual([]);
+    // The Playwright config sits beside src, not in it, and was one of the files that passed the keys.
+    expect(fs.readFileSync(path.join(ROOT, 'apps/demo/playwright.config.ts'), 'utf8')).not.toContain(OLD_PREFIX);
   });
 
-  it('(c) all five behave as before: configured, and the https and loopback rules still refuse a bad URL', async () => {
-    const env = { ...(await staging()), ...oidc };
-    expect(oidcConfigured(parseAdminConfig(env))).toBe(true);
-    expect(() => parseAdminConfig({ ...env, ADMIN_OIDC_ISSUER: 'http://idp.zuz.example/oidc' })).toThrow(/ADMIN_OIDC_ISSUER: must be https/);
-    expect(() => parseAdminConfig({ ...env, ADMIN_OIDC_JWKS_URL: 'https://localhost/keys' })).toThrow(/ADMIN_OIDC_JWKS_URL: must be https and not a loopback host/);
-    expect(() => parseAdminConfig({ ...env, ADMIN_OIDC_JWKS_URL: 'not a url' })).toThrow(/ADMIN_OIDC_JWKS_URL/);
+  it('the scan finds a stray key planted in each tree, so a clean result means something', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oidc-scan-'));
+    try {
+      for (const d of SCANNED) {
+        fs.mkdirSync(path.join(tmp, d, 'nested'), { recursive: true });
+        fs.writeFileSync(path.join(tmp, d, 'nested', 'clean.ts'), 'export const a = 1;\n');
+      }
+      expect(scan(tmp, SCANNED, OLD_PREFIX).hits).toEqual([]);
+      for (const [d, file] of [['apps/admin', 'src/x.ts'], ['apps/simulators/src', 'nested/y.mjs'], ['apps/demo/src', 'nested/z.md'], ['tools/screenshots', 'nested/w.json']] as const) {
+        const target = path.join(tmp, d, file);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, `ENV: ${OLD_PREFIX}ISSUER=x\n`);
+        expect(scan(tmp, SCANNED, OLD_PREFIX).hits).toContain(`${d}/${file}`);
+        fs.rmSync(target);
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

@@ -1,8 +1,9 @@
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { money } from '@zuz/domain';
 import { PORTS, type BillingPort, type FxPort } from '@zuz/ports';
 import { SimulatorHost } from './host.ts';
-import { handle } from './server.ts';
+import { createServer, handle } from './server.ts';
 
 describe('SimulatorHost', () => {
   it('runs a simulator for every port except the inbound agent gateway and binds both markets', () => {
@@ -88,5 +89,24 @@ describe('SimulatorHost', () => {
     expect(res.status).toBe(200);
     const { rawBody } = (res.body as { result: { rawBody: string } }).result;
     expect(JSON.parse(rawBody)).toMatchObject({ cardId: card.cardId, amount: { minor: '1250', currency: 'USD' } });
+  });
+});
+
+// T-1492: the panel no longer hosts an identity provider; staff sign in with persona passkeys (ADR-020).
+describe('the control panel serves no identity provider (T-1492)', () => {
+  it('everything under the old identity-provider prefix answers 404 through the real socket server, and the panel itself still answers', async () => {
+    const server = createServer(new SimulatorHost());
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const old = `/${'oidc'}`; // spelled in pieces: the repo-wide check for the retired provider finds nothing here
+      for (const p of [`${old}/.well-known/openid-configuration`, `${old}/authorize`, `${old}/jwks`]) {
+        const res = await fetch(`${base}${p}`);
+        expect([p, res.status]).toEqual([p, 404]);
+      }
+      expect((await fetch(`${base}/health`)).status).toBe(200);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

@@ -1,5 +1,5 @@
 // The recording harness (T-0920): Playwright starts the demo stack (src/record/stack.ts), the member app's
-// web build (T-0033), the admin console against the simulator identity provider (T-0919) and the institution
+// web build (T-0033), the admin console, signed in with persona passkeys (T-1492), and the institution
 // console with its local persona sign-in (T-0608, for REC-13 and REC-14), then records
 // each flow's harness page. A staff key pair is made here, per run: the API trusts its public half, and the
 // console and the stack's seed sign with the private half. Nothing here is a production key or setting.
@@ -63,11 +63,6 @@ export default defineConfig({
         NODE_ENV: 'development',
         ADMIN_ENVIRONMENT: 'local',
         ADMIN_BASE_URL: `http://localhost:${PORTS.console}`,
-        ADMIN_OIDC_ISSUER: `http://localhost:${PORTS.panel}/oidc`,
-        ADMIN_OIDC_JWKS_URL: `http://localhost:${PORTS.panel}/oidc/jwks`,
-        ADMIN_OIDC_CLIENT_ID: 'zuz-admin-local',
-        ADMIN_OIDC_AUDIENCE: 'zuz-admin-local',
-        ADMIN_OIDC_CLIENT_SECRET: 'local-simulator-client',
         ADMIN_DATA: 'api',
         ADMIN_API_URL_IL: `http://localhost:${PORTS.api}/v1`,
         ADMIN_API_URL_US: `http://localhost:${PORTS.api}/v1`,

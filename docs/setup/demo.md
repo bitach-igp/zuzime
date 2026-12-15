@@ -179,13 +179,12 @@ curl -s -X POST http://127.0.0.1:4099/mcp -H 'content-type: application/json' \
 - **Proposals.** `propose_p2p` leaves a pending intent that the member approves in the app with a passkey. Home shows "1 proposal waiting".
 - **Not yet wired.** `list_transactions`, `spending_summary` and `get_esim_usage` answer a tool error saying they are not available yet. The API has no transaction feed or eSIM usage endpoint behind them.
 
-## Sign in to the console as staff (T-0919)
+## Sign in to the console as staff (T-0919, T-1492)
 
-The console keeps its full Identity Center sign-in: discovery, authorization code, token, JWKS. Locally,
-the simulator panel answers it with a standards-shaped issuer at <http://localhost:4010/oidc>. Its
-`/authorize` shows a list of staff to pick from where a password form would be. The signing key is
-generated when the panel starts, and every ID token records a hardware key (`amr: ["hwk"]`), as
-Identity Center would require.
+Staff sign in with a passkey (ADR-020): a persona's seeded passkey on a local console, a Zuz staff passkey everywhere
+else. There is no identity provider, and the simulator panel hosts none. The demo seed (T-1489) makes the seven
+staff below as real staff accounts, each with a simulator passkey, so the console's development sign-in page lists
+them and signs in as the one you pick.
 
 | Staff | Roles |
 |---|---|
@@ -211,20 +210,13 @@ set -a; . ./.env.local-staff; set +a
 APP_ENV=development DATABASE_URL="postgres://postgres:postgres@localhost:5433/club" pnpm --filter @zuz/demo dev
 # in a second terminal, after `set -a; . ./.env.local-staff; set +a`
 NODE_ENV=development ADMIN_ENVIRONMENT=local ADMIN_BASE_URL=http://localhost:3100 \
-ADMIN_OIDC_ISSUER=http://localhost:4010/oidc ADMIN_OIDC_JWKS_URL=http://localhost:4010/oidc/jwks \
-ADMIN_OIDC_CLIENT_ID=zuz-admin-local ADMIN_OIDC_AUDIENCE=zuz-admin-local ADMIN_OIDC_CLIENT_SECRET=local-simulator-client \
 ADMIN_DATA=api ADMIN_API_URL_IL=http://localhost:3000/v1 ADMIN_API_URL_US=http://localhost:3000/v1 ADMIN_API_SIGNING_KID=local-staff-1 \
 pnpm --filter @zuz/admin exec next dev -p 3100
 ```
 
-Open <http://localhost:3100>, choose "Sign in with Identity Center", and pick the staff member.
-`zuz-admin-local` / `local-simulator-client` is the simulator issuer's client. It is not a secret: the
-issuer answers only to a request addressed to this machine (`localhost`, `127.0.0.0/8` or `::1`) and
-redirects only back to it.
-
-The console's config allows this issuer for `ADMIN_ENVIRONMENT=local` only. Outside `local`,
-`ADMIN_OIDC_ISSUER` and `ADMIN_OIDC_JWKS_URL` must be `https` and must not name this machine. In `local`,
-plain `http` is allowed only for this machine.
+Open <http://localhost:3100> and pick the staff member under "Local demo: sign in as seeded staff". That button
+exists on a development build with `ADMIN_ENVIRONMENT=local` only; a deployed console shows the passkey button and
+the invite-code link alone. A stale identity-provider key in your shell is ignored, not an error.
 
 The console's flag page shows the database's flags, not the demo's in-memory "all on". Flipping one there
 changes the stored flag, which the demo process does not read.
