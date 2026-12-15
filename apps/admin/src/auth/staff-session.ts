@@ -1,5 +1,6 @@
 // The staff passkey session, server side (T-1490, ADR-020 section 3): the `__Host-zuz_admin_staff` cookie holds the session secret and the
 // proxy resolves it through `GET /admin/auth/session` on every gated page request. Nothing here logs the secret or the assertion.
+import { ApiError, createClient } from '@zuz/sdk';
 import { consoleAssertion, type ConsoleSigner } from './console-assertion.ts';
 
 /** The cookie's base name. The name on the wire comes from `cookieName`; a cookie under the bare base name is never read outside a local console (T-1510). */
@@ -38,18 +39,40 @@ const isSession = (v: unknown): v is StaffSession => {
 };
 
 /**
- * Asks the API who the secret belongs to. A 401 is the one "signed out" answer (unknown, ended, expired, idle and revoked are the same
- * to the API). Anything else, a 5xx, a network error or a body that is not a session, throws: the page is an error page, never a silent
- * sign-out and never a pass. The browser's address, when known, is the only `x-forwarded-for` entry sent (T-1231).
+ * Asks the API who the secret belongs to, through the SDK client (T-1624): the console assertion is the bearer and the secret travels as
+ * `X-Staff-Session`. Only a 401 problem with the code `UNAUTHENTICATED` is "signed out" (unknown, ended, expired, idle and revoked are the same
+ * to the API). `CONSOLE_ASSERTION_INVALID` (the console's key or clock is at fault, not the person's session), any other 401 body (a gateway's,
+ * with no problem of its own), a 5xx, a network error or a body that is not a session all throw: the page is an error page, never a silent
+ * sign-out of every staff member and never a pass. The browser's address, when known, is the only `x-forwarded-for` entry sent (T-1231).
  */
 export async function resolveStaffSession(api: StaffSessionApi, secret: string, opts: { clientIp?: string | undefined } = {}): Promise<StaffSession | 'signed_out'> {
   const assertion = await consoleAssertion(api.signer, api.now?.());
-  const headers: Record<string, string> = { accept: 'application/json', authorization: `Bearer ${assertion}`, [STAFF_SESSION_HEADER]: secret };
-  if (opts.clientIp) headers['x-forwarded-for'] = opts.clientIp;
-  const res = await (api.fetch ?? globalThis.fetch)(`${api.baseUrl.replace(/\/$/, '')}/admin/auth/session`, { method: 'GET', headers, cache: 'no-store', signal: AbortSignal.timeout(5000) });
-  if (res.status === 401) return 'signed_out';
-  if (!res.ok) throw new Error(`Staff session lookup failed: HTTP ${res.status}`);
-  const body: unknown = await res.json();
+  const doFetch = api.fetch ?? globalThis.fetch;
+  // The SDK sets the method, URL and headers it owns; the hop and the cache mode ride on the fetch it is given. That fetch also reads whether a 401
+  // carried a problem body of its own: the SDK types a 401 with no problem (a gateway's page) as UNAUTHENTICATED too, which must not sign anyone out.
+  let problemCode: string | undefined;
+  const fetchWithHop: typeof fetch = async (input, init) => {
+    const res = await doFetch(input, { ...init, cache: 'no-store', headers: { ...(init?.headers as Record<string, string> | undefined), ...(opts.clientIp ? { 'x-forwarded-for': opts.clientIp } : {}) } });
+    if (res.status === 401) {
+      try {
+        const p: unknown = await res.clone().json();
+        const code = p !== null && typeof p === 'object' ? (p as { code?: unknown }).code : undefined;
+        if (typeof code === 'string' && /^[A-Z_]{1,40}$/.test(code)) problemCode = code;
+      } catch {
+        // not JSON: no code, so not "signed out"
+      }
+    }
+    return res;
+  };
+  const client = createClient({ baseUrl: api.baseUrl, fetch: fetchWithHop, getAccessToken: () => assertion });
+  let body: unknown;
+  try {
+    body = await client.get('/admin/auth/session', { staffSession: secret, signal: AbortSignal.timeout(5000) });
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401 && problemCode === 'UNAUTHENTICATED') return 'signed_out';
+    if (e instanceof ApiError) throw new Error(`Staff session lookup failed: HTTP ${e.status}${e.status === 401 && problemCode ? ` ${problemCode}` : ''}`, { cause: e });
+    throw e;
+  }
   if (!isSession(body)) throw new Error('Staff session lookup failed: unexpected body');
   return body;
 }

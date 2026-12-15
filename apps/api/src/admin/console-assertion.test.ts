@@ -47,7 +47,7 @@ describe('verifyConsoleAssertion', () => {
     const bodies = new Set<string>();
     for (const t of bad) {
       const e = await verifyConsoleAssertion(t, [jwk], clock).catch((x: unknown) => x);
-      expect(e).toMatchObject({ code: 'UNAUTHENTICATED' });
+      expect(e).toMatchObject({ code: 'CONSOLE_ASSERTION_INVALID' });
       bodies.add((e as Error).message);
     }
     expect(bodies.size).toBe(1);
@@ -57,7 +57,7 @@ describe('verifyConsoleAssertion', () => {
     const { jwk, sign } = await keys();
     const t = await sign();
     await expect(verifyConsoleAssertion(t, [jwk], fixedClock(new Date(NOW.getTime() + 59_000).toISOString()))).resolves.toBeUndefined();
-    await expect(verifyConsoleAssertion(t, [jwk], fixedClock(new Date(NOW.getTime() + 60_000).toISOString()))).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    await expect(verifyConsoleAssertion(t, [jwk], fixedClock(new Date(NOW.getTime() + 60_000).toISOString()))).rejects.toMatchObject({ code: 'CONSOLE_ASSERTION_INVALID' });
   });
 
   it('is told apart from a staff token by audience, so it can never be a staff principal', async () => {

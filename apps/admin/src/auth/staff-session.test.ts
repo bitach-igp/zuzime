@@ -39,6 +39,22 @@ describe('resolveStaffSession (TST-AUTH-009 c)', () => {
     await expect(resolveStaffSession((await setup(() => { throw new TypeError('fetch failed'); })).api, 's')).rejects.toThrow('fetch failed');
   });
 
+  // T-1624 (d): a dead session and a console that cannot prove itself are different answers.
+  it('(d) UNAUTHENTICATED resolves signed_out; CONSOLE_ASSERTION_INVALID, any other 401 body and a gateway 401 throw, naming the code and never the secret or the assertion', async () => {
+    const problem = (code: string) => Response.json({ type: `https://api.zuz.example/errors/${code.toLowerCase()}`, title: code, status: 401, code }, { status: 401, headers: { 'content-type': 'application/problem+json' } });
+    expect(await resolveStaffSession((await setup(() => problem('UNAUTHENTICATED'))).api, 'the-secret')).toBe('signed_out');
+    const bad = await setup(() => problem('CONSOLE_ASSERTION_INVALID'));
+    const err = await resolveStaffSession(bad.api, 'the-secret').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe('Staff session lookup failed: HTTP 401 CONSOLE_ASSERTION_INVALID');
+    const bearer = (bad.seen[0]?.headers.get('authorization') ?? '').slice(7);
+    expect((err as Error).message).not.toContain('the-secret');
+    expect((err as Error).message).not.toContain(bearer);
+    for (const other of [problem('STEP_UP_REQUIRED'), problem('FORBIDDEN'), new Response('<html>401</html>', { status: 401 }), new Response('', { status: 401 }), Response.json({ nothing: true }, { status: 401 })]) {
+      await expect(resolveStaffSession((await setup(() => other.clone())).api, 'the-secret')).rejects.toThrow(/^Staff session lookup failed: HTTP 401/);
+    }
+  });
+
   it('is never served from a cache and never waits forever, so a revoked session cannot hide and a hung API cannot hang a page', async () => {
     const { api, seen } = await setup(() => Response.json(SESSION));
     await resolveStaffSession(api, 's');
