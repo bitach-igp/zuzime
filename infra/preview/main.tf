@@ -46,6 +46,17 @@ locals {
     AUTH_ORIGINS          = "https://app.zuzime.com"
   }
 
+  # T-1566: what the migrate task would apply, as a hash of the checkout. The task runs staging's migrate task definition, the RELEASE's zuz/migrate
+  # image (`COPY db ./db`, tools/migrate/Dockerfile), never the image of the api/worker tag this stack deploys, so the tag says nothing about the
+  # migration. The image digest says too much: release.yml labels every image with its commit, so the digest changes on every release whatever
+  # changed. This is the content that image is built from, hashed from the files (path and sha256 of each, sorted): all of db/ (migrations,
+  # atlas.sum, prepare.mjs, roles.sql, certs; a superset of the build context on purpose, an extra run is harmless and a missed one is not)
+  # and the Dockerfile (Atlas version, base image). A COPY source added to the Dockerfile must be added here (tools/preview-migrate-trigger.test.mjs).
+  migrate_content_hash = sha256(join("\n", concat(
+    [for f in sort(fileset("${path.module}/../../db", "**")) : "db/${f}:${filesha256("${path.module}/../../db/${f}")}"],
+    ["tools/migrate/Dockerfile:${filesha256("${path.module}/../../tools/migrate/Dockerfile")}"],
+  )))
+
   # The password is not part of the URL: node-postgres (and libpq) read PGPASSWORD, which the
   # ECS secrets integration injects straight from Secrets Manager.
   database_url = "postgres://club_app@${local.cfg.rds_address}:${local.cfg.rds_port}/${local.db_name}?sslmode=verify-full&sslrootcert=/app/db/certs/rds-global-bundle.pem"
@@ -213,19 +224,26 @@ resource "null_resource" "standing_database" {
 # database and the services. Why the release's image and not the PR's: the task holds the master credentials, so only a release-built image
 # may run there (a pull request's own code must not); a migration newer than the last release reaches a preview with that release.
 # preview-db.sh refuses every name but preview_app and preview_<digits>, so this can never be pointed at staging's own database (club).
-# A create provisioner only: replacing or destroying it changes no database, so it carries neither prevent_destroy nor ignore_changes. The image
-# tag is a trigger, so every deploy (and every push to a pull request) runs it again; the standing database's own resource ignores its triggers
-# and is created once. A failed run taints it, and the next apply runs it again before the services are touched.
+# A create provisioner only: replacing or destroying it changes no database, so it carries neither prevent_destroy nor ignore_changes. A failed run
+# taints it, and the next apply runs it again before the services are touched.
+# T-1566: it used to be keyed on the api/worker image tag, so every deploy re-ran the task (about 5 minutes) with the same release image against a
+# schema it had already migrated. It now runs when its outcome could differ: on the first apply; when the database is new or was replaced (database_id:
+# an empty database is not migrated); when the database name changes; when the content of db/ or the migrate Dockerfile changes (db_content); and when
+# the task's wiring changes (cluster, family, subnets, group, region, role). Not on the image digest (it changes on every release) and not on the tag.
+# Accepted lag: a push that adds a migration is migrated by the release that is current at that moment, and the release that carries it reaches the
+# preview only when one of those triggers fires again or someone runs preview-app with remigrate=true (-replace=null_resource.migrate); README.
+# The standing database's own resource ignores its triggers and is created once.
 resource "null_resource" "migrate" {
   triggers = {
     db_name         = local.db_name
+    database_id     = one(concat(null_resource.database[*].id, null_resource.standing_database[*].id))
+    db_content      = local.migrate_content_hash
     cluster         = local.cfg.cluster_arn
     task_definition = local.cfg.migrate_task_definition
     subnets         = local.cfg.private_subnet_ids
     security_group  = local.cfg.migrate_security_group_id
     region          = var.region
     role_arn        = local.deploy_arn
-    image_tag       = var.image_tag
   }
 
   provisioner "local-exec" {

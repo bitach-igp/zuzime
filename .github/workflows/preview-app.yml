@@ -15,7 +15,12 @@ name: preview-app
 on:
   push:
     branches: [main]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      remigrate:
+        description: "Run the database migration again on preview_app even though nothing it is keyed on changed (T-1566): use it once the release that carries a new migration has deployed to staging."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -132,9 +137,16 @@ jobs:
       # apply only: there is no destroy anywhere in this workflow.
       - name: Terraform apply
         working-directory: infra/preview
+        env:
+          REMIGRATE: ${{ inputs.remigrate }}
         run: |
+          # T-1566: the migration runs when its own triggers change (the database, the content of db/ and the migrate Dockerfile, the task's wiring),
+          # not on every image tag. A by-hand run with remigrate=true replaces it once; a push (no input) never does.
+          replace=()
+          if [ "${REMIGRATE:-false}" = "true" ]; then replace=(-replace=null_resource.migrate); fi
           # why 30m: a full apply can run past 10 minutes, and a deploy that queues behind another must wait, not fail
           terraform apply -auto-approve -lock-timeout=30m \
+            ${replace[@]+"${replace[@]}"} \
             -var "standing=true" \
             -var "image_tag=${IMAGE_TAG}" \
             -var "staging_account_id=${{ vars.AWS_STAGING_ACCOUNT_ID }}" \
