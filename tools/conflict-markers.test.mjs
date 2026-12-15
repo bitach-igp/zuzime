@@ -2,7 +2,10 @@
 // merge-conflict marker. docs/ops/autopilot-log.md carried one for a day (T-1561's squash, #1020) because a
 // hand-resolved merge kept the markers, and every reader of the log (and the union merge that appends to it)
 // then treated them as log lines. A marker is a whole line: `<<<<<<< ` + a label, `=======` alone, or
-// `>>>>>>> ` + a label. A longer run of `=` (a licence rule, a setext underline) is not a marker.
+// `>>>>>>> ` + a label. A longer or shorter run of `=` (a licence rule, a setext underline) is not a marker.
+// On purpose, a line of exactly 7 `=` IS flagged, even where it is a legitimate markdown setext underline for a
+// 7-letter heading: it cannot be told from a conflict's middle line, and the detector is not weakened for it. A real
+// doc fixes the hit with another underline length or the ATX form (`# Heading`).
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -12,11 +15,10 @@ import { fileURLToPath } from 'node:url';
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const DIRS = ['docs', 'specs', 'tools', 'infra', '.github'];
 
-// Files that may contain a marker line on purpose (a fixture that demonstrates one). Path from the repo root,
-// with the reason; an entry whose file is gone fails the last test, so the list cannot go stale.
-const ALLOWED = new Map([
-  ['tools/conflict-markers.test.mjs', 'this file: its fixtures spell markers out'],
-]);
+// Files that may contain a marker line on purpose (a fixture that demonstrates one). Path from the repo root
+// mapped to the reason. Empty today: this file builds its markers with mark(), so no line in it is one. An entry
+// whose file is gone fails the last test; while the map is empty that test checks nothing.
+const ALLOWED = new Map();
 
 const mark = (c) => c.repeat(7);
 const isMarker = (line) => {
@@ -37,6 +39,8 @@ test('the detector flags the three marker lines and nothing else', () => {
   assert.deepEqual(markerLines(`${open}\r\n${mid}\r\n${close}\r\n`), [1, 2, 3], 'CRLF files count');
   assert.deepEqual(markerLines(mark('<')), [], 'a bare run of < has no label');
   assert.deepEqual(markerLines('='.repeat(8)), [], 'a longer rule is not a marker');
+  assert.deepEqual(markerLines('='.repeat(6)), [], 'a shorter rule is not a marker');
+  assert.deepEqual(markerLines(`Heading\n${mark('=')}`), [2], 'a 7-letter setext underline is flagged on purpose');
   assert.deepEqual(markerLines(` ${mid}\n${mid} x\n\`${open}\``), [], 'indented, trailing text or quoted is not a marker');
 });
 
@@ -51,7 +55,7 @@ test('no tracked text file under docs, specs, tools, infra or .github has a conf
   assert.deepEqual(hits, [], `leftover merge-conflict markers (resolve the merge, keep both sides' lines):\n${hits.join('\n')}`);
 });
 
-test('every allowlisted file exists and says why', () => {
+test('every allowlisted file exists and says why (vacuous while ALLOWED is empty)', () => {
   for (const [file, why] of ALLOWED) {
     assert.ok(existsSync(`${ROOT}/${file}`), `${file} is allowlisted but missing: drop the entry`);
     assert.ok(why.length > 0);
