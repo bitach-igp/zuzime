@@ -18,7 +18,7 @@ import { PostgresIdentityRepository } from '@zuz/api/auth/pg-repository';
 import { importSigningKey } from '@zuz/api/auth/tokens';
 import { loadRegistry, StaticFlags } from '@zuz/api/billing/capabilities';
 import { loadApiConfig } from '@zuz/api/config';
-import { createPiiCipher } from '@zuz/api/crypto/pii';
+import { createPiiCipher, type PiiCipher } from '@zuz/api/crypto/pii';
 import type { Database } from '@zuz/api/db';
 import { createPgDatabase } from '@zuz/api/pg';
 import { createRegistry, systemClock } from '@zuz/api/registry';
@@ -62,6 +62,9 @@ export interface RunningDev {
   apiPort: number;
   panelPort: number;
   app: App;
+  /** The database the API and the jobs use, and the cipher built from its PII keys: the staff seed (T-1489) writes the staff tables with both. */
+  db: Database;
+  pii: PiiCipher;
   simulators: SimulatorHost;
   clock: AdvanceableClock;
   jobs: string[];
@@ -150,7 +153,7 @@ export async function startDev(env: Record<string, string | undefined>, opts: De
     const signingKey = await importSigningKey(JSON.parse(config.JWT_SIGNING_KEY.reveal()) as JWK, config.JWT_SIGNING_KID);
     const clock = systemClock();
     const now = () => clock.now();
-    const { registry, simulators } = createRegistry(config.PROVIDER_MODE_DEFAULT, clock);
+    const { registry, simulators, staffAuthPort } = createRegistry(config.PROVIDER_MODE_DEFAULT, clock);
     const flags = new StaticFlags(undefined, Object.fromEntries(loadRegistry().map((f) => [f.key, true])));
     // The demo assistant (T-1017): an OAuth client on the panel. Its client id sits on a reserved .test host that
     // this process answers itself, so the API's SSRF guard (T-1003) stays as strict as anywhere else: it sees a
@@ -167,7 +170,7 @@ export async function startDev(env: Record<string, string | undefined>, opts: De
     };
     // The card authorisation reads the system accounts a converted purchase posts to and never creates one (T-0413).
     await provisionAuthorisationSystemAccounts(db);
-    const app = createApp({ db, registry, market: config.MARKET, signingKey, issuer: config.TOKEN_ISSUER, identity: new PostgresIdentityRepository(db, pii), pii, staffJwks: config.STAFF_JWKS, clock: now, flags, cimd, oauth: { consentUrl: `${demo.DEMO_WEB_ORIGINS[0]}/connect` } });
+    const app = createApp({ db, registry, market: config.MARKET, signingKey, issuer: config.TOKEN_ISSUER, identity: new PostgresIdentityRepository(db, pii), pii, staffJwks: config.STAFF_JWKS, staffAuth: staffAuthPort, clock: now, flags, cimd, oauth: { consentUrl: `${demo.DEMO_WEB_ORIGINS[0]}/connect` } });
     const jobs: Job[] = buildJobs({ app, db, registry, market: config.MARKET, clock: now, runs: pgRunLog(db), catalogue: loadCatalogueConfig() });
     const scheduler = new Scheduler(jobs, noLock, (event, fields) => log(event, fields));
 
@@ -204,6 +207,8 @@ export async function startDev(env: Record<string, string | undefined>, opts: De
       apiPort,
       panelPort,
       app,
+      db,
+      pii,
       simulators,
       clock,
       jobs: jobs.map((j) => j.name),

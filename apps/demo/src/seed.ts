@@ -5,20 +5,26 @@
 // gets one derived from the persona, and a persona that already exists is signed in instead of made
 // again, so a second run creates nothing and prints the same table.
 //
-// With a staff signing key (ADMIN_API_SIGNING_KEY, the console's key from .env.local-staff) it also onboards
+// With a staff signing key (ADMIN_API_SIGNING_KEY, the console's key from .env.local-staff) it first makes the demo's Zuz staff real
+// staff accounts (staff.ts, T-1489: the two admins through founding codes, the others as development-only seeded accounts, each with a
+// simulator passkey), signs them in through /admin/auth/sign-in, and then onboards
 // the demo yeshiva through /admin/* as two staff admins, grants its finance personas (one admin proposes,
 // the other approves), and imports its roster as the first finance persona (T-0034). T-0933: two finance staff
 // propose and approve a demo plan per market, and Ben then funds Dana's membership on the US one.
 //
 //   pnpm --filter @zuz/demo seed     (DEMO_API_URL and DEMO_PANEL_URL default to the dev ports)
 import { pathToFileURL } from 'node:url';
-import { importJWK, SignJWT, type JWK } from 'jose';
-import { loadConfig, toDecimal } from '@zuz/domain';
+import type { JWK } from 'jose';
+import { createPiiCipher, type PiiCipher } from '@zuz/api/crypto/pii';
+import type { Database } from '@zuz/api/db';
+import { createPgDatabase, type PgDatabase } from '@zuz/api/pg';
+import { loadConfig, Secret, toDecimal } from '@zuz/domain';
 import { SIM_OTP_CODE, type PasskeyAuthenticationOptions, type PasskeyRegistrationOptions } from '@zuz/ports';
 import { ApiError, createClient, type Schemas } from '@zuz/sdk';
 import { z } from 'zod';
 import { DEFAULT_PORT, DEFAULT_SIMULATOR_PORT } from './dev.ts';
-import { DEMO_PLANS, DEMO_PRICE_RULE, deviceIdOf, FUNDING, INSTITUTION, MISSING, passkeyOf, PERSONAS, rosterCsv, type Persona } from './personas.ts';
+import { DEMO_PLANS, DEMO_PRICE_RULE, deviceIdOf, FUNDING, INSTITUTION, MISSING, passkeyOf, PERSONAS, rosterCsv, STAFF_PERSONAS, type Persona } from './personas.ts';
+import { assertLoopback, assertLoopbackDatabase, seedStaff, staffClients } from './staff.ts';
 
 export interface SeedTarget {
   /** The API's base URL, with or without /v1. */
@@ -27,6 +33,11 @@ export interface SeedTarget {
   panelUrl: string;
   /** The console's private staff-token key and its kid; without it the yeshiva is not seeded. */
   staffKey?: { jwk: JWK; kid: string } | undefined;
+  /**
+   * What the staff seed needs (T-1489): the API's database and PII cipher (the demo's staff accounts are real, so the founding codes and the
+   * demo approvals are rows) and this process's `APP_ENV`, which must be development or test. Required with `staffKey`.
+   */
+  staff?: { db: Database; pii: PiiCipher; appEnv: string | undefined } | undefined;
 }
 
 export interface SeededInstitution {
@@ -43,6 +54,8 @@ export interface SeededInstitution {
 export interface SeedResult {
   personas: SeededPersona[];
   institution?: SeededInstitution | undefined;
+  /** The staff id of each seeded Zuz staff persona, by persona key (T-1489); needs the staff key. */
+  staff?: Record<string, string> | undefined;
   /** The demo's eSIM price rule and the plans the catalogue sync priced with it (T-0929); needs the staff key. */
   catalogue?: { rule: string; esimPlans: number } | undefined;
   /** The demo plans as finance left them (T-0933); needs the staff key. */
@@ -62,6 +75,7 @@ export interface SeededPersona {
 }
 
 type Client = ReturnType<typeof createClient>;
+type StaffClients = ReturnType<typeof staffClients>;
 
 /** The contract types the WebAuthn payloads as empty objects; the server reads the simulator's fields. */
 const wire = (response: object): Record<string, never> => response as Record<string, never>;
@@ -70,13 +84,17 @@ const wire = (response: object): Record<string, never> => response as Record<str
 const partyOf = (accessToken: string): string => (JSON.parse(Buffer.from(accessToken.split('.')[1] ?? '', 'base64url').toString('utf8')) as { sub: string }).sub;
 
 export async function seed(target: SeedTarget): Promise<SeedResult> {
+  if (target.staffKey) assertLoopback(target.apiUrl, 'the API the seed talks to'); // before the first write of any kind
   const personas: SeededPersona[] = [];
   for (const persona of PERSONAS) personas.push(await seedPersona(target, persona));
   if (!target.staffKey) return { personas };
-  const institution = await seedInstitution(target, target.staffKey, personas);
-  const catalogue = await seedCatalogue(target, target.staffKey);
-  const plans = await seedPlans(target, target.staffKey);
-  return { personas, institution, catalogue, plans, funding: await seedFunding(target, personas) };
+  if (!target.staff) throw new Error('The staff key is set but not the staff handle (the database, the PII cipher and APP_ENV): the demo staff are real accounts');
+  const staff = await seedStaff(target.staff, target, target.staffKey, STAFF_PERSONAS, new Date());
+  const clients = staffClients(target, target.staffKey);
+  const institution = await seedInstitution(target, clients, personas);
+  const catalogue = await seedCatalogue(target, clients);
+  const plans = await seedPlans(target, clients);
+  return { personas, staff, institution, catalogue, plans, funding: await seedFunding(target, personas) };
 }
 
 /**
@@ -84,8 +102,8 @@ export async function seed(target: SeedTarget): Promise<SeedResult> {
  * the admin API and approved by another, so a member can join on it. A rerun finds each version active and proposes
  * nothing; a version someone rejected is passed over and proposed again.
  */
-async function seedPlans(target: SeedTarget, key: { jwk: JWK; kid: string }): Promise<{ planCode: string; version: number; state: string }[]> {
-  const [proposer, approver] = await Promise.all([staffClient(target, key, DEMO_PRICE_RULE.proposer, ['finance']), staffClient(target, key, DEMO_PRICE_RULE.approver, ['finance'])]);
+async function seedPlans(target: SeedTarget, staff: StaffClients): Promise<{ planCode: string; version: number; state: string }[]> {
+  const [proposer, approver] = await Promise.all([staff.client(DEMO_PRICE_RULE.proposer), staff.client(DEMO_PRICE_RULE.approver)]);
   const { items } = await proposer.get('/admin/plans');
   const out: { planCode: string; version: number; state: string }[] = [];
   for (const plan of DEMO_PLANS) {
@@ -133,9 +151,9 @@ async function seedFunding(target: SeedTarget, personas: readonly SeededPersona[
  * admin API, approved by another. A rerun finds the active rule and proposes nothing. Then the nightly catalogue
  * sync runs now from the panel, so the club lists the plans at the rule's prices.
  */
-async function seedCatalogue(target: SeedTarget, key: { jwk: JWK; kid: string }): Promise<{ rule: string; esimPlans: number }> {
+async function seedCatalogue(target: SeedTarget, staff: StaffClients): Promise<{ rule: string; esimPlans: number }> {
   const { proposer: proposerSub, approver: approverSub, ...rule } = DEMO_PRICE_RULE;
-  const [proposer, approver] = await Promise.all([staffClient(target, key, proposerSub, ['finance']), staffClient(target, key, approverSub, ['finance'])]);
+  const [proposer, approver] = await Promise.all([staff.client(proposerSub), staff.client(approverSub)]);
   const same = (r: Schemas['PriceRule']) => r.kind === rule.kind && r.provider === rule.provider && r.skuPattern === rule.skuPattern && r.marginBps === rule.marginBps;
   const { items } = await proposer.get('/admin/price-rules');
   let current = items.find((r) => same(r) && r.state !== 'rejected');
@@ -157,8 +175,8 @@ async function panelJob(target: SeedTarget, name: string): Promise<unknown> {
  * and approved by the second, then the roster imported by the first finance persona, signed in again so
  * its token carries org_finance. A rerun finds the institution, the active staff and the keyed import.
  */
-async function seedInstitution(target: SeedTarget, key: { jwk: JWK; kid: string }, personas: readonly SeededPersona[]): Promise<SeededInstitution> {
-  const [proposer, approver] = await Promise.all(INSTITUTION.admins.map((sub) => staffClient(target, key, sub)));
+async function seedInstitution(target: SeedTarget, staff: StaffClients, personas: readonly SeededPersona[]): Promise<SeededInstitution> {
+  const [proposer, approver] = await Promise.all(INSTITUTION.admins.map((sub) => staff.client(sub)));
   const yeshiva = await proposer!.post('/admin/institutions', { body: { name: INSTITUTION.name, market: INSTITUTION.market, reason: 'Demo seed: the pilot yeshiva' }, idempotencyKey: `seed-${INSTITUTION.key}-create` });
   const finance = personas.filter((r) => r.persona.staff === 'finance');
   for (const f of finance) {
@@ -169,7 +187,7 @@ async function seedInstitution(target: SeedTarget, key: { jwk: JWK; kid: string 
     const done = await approver!.post('/admin/staff-grants/{id}/approve', { path: { id: grant.id } });
     if (done.staff?.role !== 'finance') throw new Error(`The finance grant for ${f.persona.key} is ${done.grant?.status ?? 'missing'} after the second approval`);
   }
-  await seedKyb(target, key, yeshiva.id, personas);
+  await seedKyb(target, staff, yeshiva.id, personas);
   const importer = finance[0];
   if (!importer) throw new Error('No finance persona to import the roster');
   const tokens = await signIn(target, importer.persona);
@@ -216,8 +234,8 @@ async function seedStudents(target: SeedTarget, personas: readonly SeededPersona
  * second compliance member, approves it, so the console can withdraw. A rerun finds each step done and
  * writes nothing.
  */
-async function seedKyb(target: SeedTarget, key: { jwk: JWK; kid: string }, institutionId: string, personas: readonly SeededPersona[]): Promise<void> {
-  const compliance = await staffClient(target, key, INSTITUTION.compliance, ['compliance']);
+async function seedKyb(target: SeedTarget, staff: StaffClients, institutionId: string, personas: readonly SeededPersona[]): Promise<void> {
+  const compliance = await staff.client(INSTITUTION.compliance);
   const path = { id: institutionId };
   const record = await compliance.get('/admin/institutions/{id}/kyb', { path });
   // A yeshiva seeded before T-0625 was checked by hand, with no registered name to hold an account in.
@@ -235,28 +253,9 @@ async function seedKyb(target: SeedTarget, key: { jwk: JWK; kid: string }, insti
   const accounts = (await compliance.get('/admin/institutions/{id}/payout-accounts', { path })).items;
   if (accounts[0]?.status === 'active') return;
   const account = accounts[0] ?? (await compliance.post('/admin/institutions/{id}/payout-accounts', { path, body: { iban: INSTITUTION.payoutIban, holderName: INSTITUTION.name, evidenceRef: 'demo-seed: bank account confirmation letter' }, idempotencyKey: `seed-${INSTITUTION.key}-payout-account` }));
-  const approver = await staffClient(target, key, INSTITUTION.secondCompliance, ['compliance']);
+  const approver = await staff.client(INSTITUTION.secondCompliance);
   const approved = await approver.post('/admin/payout-accounts/{id}/approve', { path: { id: account.id } });
   if (approved.status !== 'active') throw new Error(`The yeshiva's own account is ${approved.status} after a second compliance approval`);
-}
-
-/**
- * A staff client signing the console's 5-minute staff token (ADR-013) for a simulator identity-provider
- * subject, with that subject's roles. Development only: the key is the local pair from .env.local-staff,
- * never a deployed console's.
- */
-async function staffClient(target: SeedTarget, key: { jwk: JWK; kid: string }, subject: string, roles: readonly string[] = ['admin']): Promise<Client> {
-  const signer = await importJWK(key.jwk, 'ES256');
-  return createClient({
-    baseUrl: apiBase(target),
-    getAccessToken: async () => {
-      const now = Math.floor(Date.now() / 1000);
-      return new SignJWT({ roles: [...roles], sid: `seed:${subject}` }).setProtectedHeader({ alg: 'ES256', kid: key.kid }).setIssuer('zuz-admin').setAudience('zuz-api:admin').setSubject(subject).setIssuedAt(now).setExpirationTime(now + 300).sign(signer);
-    },
-    newIdempotencyKey: () => {
-      throw new Error('Every seed call names its idempotency key, so a rerun replays it');
-    },
-  });
 }
 
 async function seedPersona(target: SeedTarget, p: Persona): Promise<SeededPersona> {
@@ -381,14 +380,38 @@ const seedConfigSchema = z.object({
   /** The console's private staff key (a JWK as JSON) and kid, from .env.local-staff; optional. */
   ADMIN_API_SIGNING_KEY: z.string().optional(),
   ADMIN_API_SIGNING_KID: z.string().default('local-staff-1'),
+  /**
+   * With the staff key the seed also needs the running demo's database and PII keys (the staff accounts are real rows, T-1489) and
+   * APP_ENV, which must be development: set the same DATABASE_URL, PII_DATA_KEY and PII_INDEX_KEY the `pnpm dev` process runs with.
+   */
+  APP_ENV: z.string().optional(),
+  DATABASE_URL: z.string().optional(),
+  PII_DATA_KEY: z.string().optional(),
+  PII_INDEX_KEY: z.string().optional(),
 });
+
+/** The staff seed's handle from the CLI's environment. Refuses a missing key or a database that is not on this machine, before it connects. */
+export function staffHandleFromEnv(config: { DATABASE_URL?: string | undefined; PII_DATA_KEY?: string | undefined; PII_INDEX_KEY?: string | undefined; APP_ENV?: string | undefined }, connect: (url: string) => Database): NonNullable<SeedTarget['staff']> {
+  if (!config.DATABASE_URL || !config.PII_DATA_KEY || !config.PII_INDEX_KEY) throw new Error('With ADMIN_API_SIGNING_KEY the seed also needs DATABASE_URL, PII_DATA_KEY and PII_INDEX_KEY, the ones the running demo uses (the staff accounts are real rows)');
+  assertLoopbackDatabase(config.DATABASE_URL, 'DATABASE_URL for the staff seed');
+  return { db: connect(config.DATABASE_URL), pii: createPiiCipher({ dataKey: new Secret(config.PII_DATA_KEY), indexKey: new Secret(config.PII_INDEX_KEY) }), appEnv: config.APP_ENV };
+}
 
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   try {
     const config = loadConfig(seedConfigSchema, process.env);
     const staffKey = config.ADMIN_API_SIGNING_KEY ? { jwk: JSON.parse(config.ADMIN_API_SIGNING_KEY) as JWK, kid: config.ADMIN_API_SIGNING_KID } : undefined;
-    process.stdout.write(`${formatTable(await seed({ apiUrl: config.DEMO_API_URL, panelUrl: config.DEMO_PANEL_URL, staffKey }))}\n`);
+    let pool: PgDatabase | undefined;
+    try {
+      let staff: SeedTarget['staff'];
+      if (staffKey) {
+        staff = staffHandleFromEnv(config, (url) => (pool = createPgDatabase(url, { max: 2 })));
+      }
+      process.stdout.write(`${formatTable(await seed({ apiUrl: config.DEMO_API_URL, panelUrl: config.DEMO_PANEL_URL, staffKey, staff }))}\n`);
+    } finally {
+      await pool?.close();
+    }
   } catch (e) {
     process.stderr.write(`seed failed: ${e instanceof Error ? e.message : String(e)}\n`);
     process.exit(1);

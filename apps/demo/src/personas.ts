@@ -125,3 +125,41 @@ export const deviceIdOf = (p: Persona): string => `demo-${p.key}`;
 // One device per persona per process, so assertions made within the same millisecond still count up.
 const devices = new Map<string, Promise<SeededPasskey>>();
 export const passkeyOf = (p: Persona): Promise<SeededPasskey> => devices.get(p.key) ?? devices.set(p.key, SeededPasskey.fromSeed(p.key)).get(p.key)!;
+
+/** A Zuz staff persona (T-1489): one per console role, as the simulator identity provider lists them (apps/simulators/src/oidc.ts). */
+export interface StaffPersona {
+  sub: string;
+  name: string;
+  email: string;
+  roles: readonly string[];
+}
+
+/**
+ * The demo's Zuz staff. A copy of the simulator identity provider's list: `@zuz/simulators` does not export it, and importing its
+ * entry point would pull `node:` modules into the member app's browser build, which imports this file. T-1492 deletes the issuer and
+ * this becomes the only list. `sub` stays the stable persona key (seed code and the console picker name staff by it); the account's own
+ * id is the staff id the seed signs tokens with.
+ */
+export const STAFF_PERSONAS: readonly StaffPersona[] = [
+  { sub: 'staff-support-1', name: 'Sam Support', email: 'sam.support@example.test', roles: ['support'] },
+  { sub: 'staff-compliance-1', name: 'Cleo Compliance', email: 'cleo.compliance@example.test', roles: ['compliance'] },
+  { sub: 'staff-compliance-2', name: 'Carl Compliance', email: 'carl.compliance@example.test', roles: ['compliance'] },
+  { sub: 'staff-finance-1', name: 'Finn Finance', email: 'finn.finance@example.test', roles: ['finance'] },
+  { sub: 'staff-finance-2', name: 'Fern Finance', email: 'fern.finance@example.test', roles: ['finance'] },
+  { sub: 'staff-admin-1', name: 'Ada Admin', email: 'ada.admin@example.test', roles: ['admin'] },
+  { sub: 'staff-admin-2', name: 'Abe Admin', email: 'abe.admin@example.test', roles: ['admin'] },
+];
+
+/**
+ * Each staff persona's fixed passkey seed, like a member persona's key, so a re-run signs in with the credential the first run enrolled.
+ * Simulator only (anyone holding a seed can sign, the point of a demo): the relying party is `zuz.example`, never a real one.
+ */
+export const STAFF_PASSKEY_SEEDS: Readonly<Record<string, string>> = Object.fromEntries(STAFF_PERSONAS.map((p) => [p.sub, `zuz-demo-staff:${p.sub}`]));
+
+const staffDevices = new Map<string, Promise<SeededPasskey>>();
+/** One passkey per staff persona per process, so assertions made within the same millisecond still count up. */
+export const staffPasskeyOf = (sub: string): Promise<SeededPasskey> => {
+  const seed = STAFF_PASSKEY_SEEDS[sub];
+  if (!seed) throw new Error(`No staff persona ${sub}`);
+  return staffDevices.get(sub) ?? staffDevices.set(sub, SeededPasskey.fromSeed(seed)).get(sub)!;
+};
