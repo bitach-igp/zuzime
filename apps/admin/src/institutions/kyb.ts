@@ -94,6 +94,9 @@ export const canDispose = (c: KybCheckView, actor: AdminActor): boolean => isCom
 /** The second reviewer of a high-risk approval is compliance, and never its proposer. */
 export const canApprove = (k: Pick<KybView, 'pendingApproval'>, actor: AdminActor): boolean => isCompliance(actor) && !!k.pendingApproval && !k.pendingApproval.proposedByMe;
 
+/** The most the reasons field takes: a Hebrew letter is six urlencoded bytes, and the public WAF refuses a body over 8 192 (T-1620). */
+export const REASONS_MAX = 1000;
+
 export type DecisionProblem = 'status' | 'risk' | 'reasons';
 
 /** The decide form, checked before the call: an approval names its risk; the other outcomes say why. */
@@ -104,7 +107,10 @@ export function parseDecisionForm(f: { status?: string | undefined; risk?: strin
   const risk = (['low', 'medium', 'high'] as const).find((r) => r === f.risk);
   const approval = status === 'approved' || status === 'approved_with_limits';
   if (approval && !risk) problems.push('risk');
-  const reasons = (f.reasons ?? '').split('\n').map((r) => r.trim().slice(0, 500)).filter(Boolean);
+  // The browser counts a line break as one character and posts it as two (CRLF); the server counts the posted text without the carriage returns.
+  const raw = (f.reasons ?? '').replace(/\r\n/g, '\n');
+  if (raw.length > REASONS_MAX) problems.push('reasons');
+  const reasons = raw.split('\n').map((r) => r.trim().slice(0, 500)).filter(Boolean);
   if (!approval && status && !reasons.length) problems.push('reasons');
   if (problems.length || !status || !f.key) return { ok: false, problems: problems.length ? problems : ['status'] };
   return { ok: true, input: { status, ...(approval && risk ? { risk: risk as Risk } : {}), reasons, key: f.key } };
@@ -113,7 +119,7 @@ export function parseDecisionForm(f: { status?: string | undefined; risk?: strin
 const PROBLEM_WORDS: Record<DecisionProblem, string> = {
   status: 'Choose an outcome.',
   risk: 'An approval names its risk rating: low, medium or high.',
-  reasons: 'Needs more information and Rejected say why: one reason per line.',
+  reasons: 'Needs more information and Rejected say why: one reason per line, at most 1 000 characters in all.',
 };
 export const decisionProblemWords = (p: DecisionProblem): string => PROBLEM_WORDS[p];
 export const decisionProblem = (v: string): DecisionProblem | undefined => (v in PROBLEM_WORDS ? (v as DecisionProblem) : undefined);
