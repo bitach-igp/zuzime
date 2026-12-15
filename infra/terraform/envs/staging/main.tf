@@ -846,6 +846,15 @@ module "worker" {
   permissions_boundary_arn = aws_iam_policy.deploy_boundary.arn # T-0039
 }
 
+# T-1561: the console's IP gate is the Client VPN's own subnets, and with no VPN (no identity_center_saml_metadata) that list is empty and
+# the console's config refuses to boot. A service that wants a task it can never start is never stable, and `aws ecs wait services-stable`
+# (deploy step 10) fails every release. So the service wants no task while the list is empty and starts by itself when it is not: the
+# same value that fills ADMIN_VPN_CIDRS below, so there is no switch to forget. The module ignores desired_count after the first apply
+# (autoscaling owns it), so on a service that exists the bounds of its scalable target are what move it: all three follow the list.
+locals {
+  admin_runs = length(module.network.client_vpn_source_cidrs) > 0
+}
+
 module "admin" {
   source        = "../../modules/ecs-service"
   name          = "${local.name}-admin"
@@ -856,9 +865,9 @@ module "admin" {
   image         = "${var.ecr_registry}/zuz/admin@${var.image_digests["admin"]}"
   cpu           = 512
   memory        = 1024
-  desired_count = 1
-  min_capacity  = 1
-  max_capacity  = 2
+  desired_count = local.admin_runs ? 1 : 0
+  min_capacity  = local.admin_runs ? 1 : 0
+  max_capacity  = local.admin_runs ? 2 : 0
   # Everything the console reads in `api` mode (T-0914; apps/admin/src/config.ts): club-wide data from the
   # IL API, bindings from both (T-0913); its IP gate passes only the Client VPN's own subnets.
   environment = merge(local.admin_us_env, {

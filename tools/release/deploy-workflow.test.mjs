@@ -743,6 +743,22 @@ maybe('check-services: every service must pass, not only the first', () => {
   assert.match(r.stdout, /zuz-staging-api-il: stable on/);
 });
 
+maybe('check-services (T-1561): a service that wants no task (desired 0, nothing running) passes only on the same terms as every other', () => {
+  const name = 'zuz-staging-admin';
+  const idle = (deployment) => JSON.stringify({ services: [{ desiredCount: 0, runningCount: 0, pendingCount: 0, deployments: [deployment] }] });
+  const run = (deployment, image) => services({ [`svc_${name}`]: idle(deployment), td_arn_td_admin_1: td(image) }, { admin: name });
+  const ADMIN = `${REG}/zuz/admin@${DIG.admin}`;
+  // no running task is not a reason to fail: stable, one COMPLETED deployment, the release's admin digest
+  const ok = run(dep('PRIMARY', 'COMPLETED', 'arn:td/admin:1'), ADMIN);
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  assert.match(ok.stdout, /zuz-staging-admin: stable on/);
+  // ...and no check is skipped for it: a tag, another digest, a rollout that is not COMPLETED, or a second deployment still fails
+  assert.equal(run(dep('PRIMARY', 'COMPLETED', 'arn:td/admin:1'), `${REG}/zuz/admin:${TAG}`).status, 1, 'on a tag');
+  assert.equal(run(dep('PRIMARY', 'COMPLETED', 'arn:td/admin:1'), `${REG}/zuz/admin@${DIG.api}`).status, 1, 'on another digest');
+  assert.equal(run(dep('PRIMARY', 'IN_PROGRESS', 'arn:td/admin:1'), ADMIN).status, 1, 'still rolling');
+  assert.equal(run(dep('PRIMARY', 'FAILED', 'arn:td/admin:1'), ADMIN).status, 1, 'failed rollout');
+});
+
 maybe('check-services (T-0088): containers are keyed by the repository in the image, not the service name', () => {
   const one = (image, name = 'zuz-staging-jit-il', digests = DIGESTS) =>
     services({ [`svc_${name}`]: svc([dep('PRIMARY', 'COMPLETED', 'arn:td/x:1')]), td_arn_td_x_1: td(...[image].flat()) }, { s: name }, digests).status;

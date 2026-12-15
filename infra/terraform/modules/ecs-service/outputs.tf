@@ -53,3 +53,12 @@ output "security_group_names" {
   description = "T-1544: the name of every security group this module creates. EC2 allows one group per name in a VPC, so a root's test checks that no two modules in it share one."
   value       = [aws_security_group.this.name]
 }
+
+output "scaling" {
+  description = "T-1561: the task count the service is created with and the bounds of its scalable target, for a root's test. Once the service exists, desired_count is ignored (autoscaling owns it), so the bounds are what move a running service."
+  value = {
+    desired_count = var.desired_count
+    min_capacity  = aws_appautoscaling_target.this.min_capacity
+    max_capacity  = aws_appautoscaling_target.this.max_capacity
+  }
+}
