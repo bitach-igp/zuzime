@@ -335,16 +335,72 @@ describe('staging passes the passkey keys the config reads, and prod passes none
   });
 
   it('gives the api and worker services the keys and never jit', () => {
-    for (const name of ['api', 'worker']) expect(moduleBody(staging, name), name).toMatch(/environment\s*=\s*merge\([^\n]*local\.auth_passkey_env, local\.staff_alert_env/);
+    for (const name of ['api', 'worker']) expect(moduleBody(staging, name), name).toMatch(/environment\s*=\s*merge\([^\n]*local\.auth_passkey_env, local\.staff_auth_env, local\.staff_alert_env/);
     const jit = moduleBody(staging, 'jit');
     expect(jit).not.toMatch(/auth_passkey_env|PROVIDER_AUTH_PASSKEY|AUTH_RP_ID|AUTH_ORIGINS/);
     expect(block(staging, 'common_env')).not.toMatch(/PROVIDER_AUTH_PASSKEY|AUTH_RP_ID|AUTH_ORIGINS/);
   });
 
   it('leaves prod unchanged: no passkey key anywhere in its root', () => {
-    expect(prodHcl).not.toMatch(/PROVIDER_AUTH_PASSKEY|AUTH_RP_ID|AUTH_ORIGINS|auth_passkey_env|auth_android_apk_key_hashes/);
+    // The member leg only: STAFF_AUTH_RP_ID (T-1497) is a different key, so the member names must not follow a STAFF_ prefix or a word character.
+    expect(prodHcl).not.toMatch(/PROVIDER_AUTH_PASSKEY|(?<![A-Z_])AUTH_RP_ID|(?<![A-Z_])AUTH_ORIGINS|auth_passkey_env|auth_android_apk_key_hashes/);
     expect(read('infra/terraform/envs/prod/variables.tf')).not.toMatch(/auth_android_apk_key_hashes/);
   });
+});
+
+// T-1497 (ADR-020 section 2, T-1506): both roots run the staff passkey binding on the admin host, on the api and worker only.
+describe('staging and prod pass the staff passkey keys the config reads (T-1497)', () => {
+  const STAFF_KEYS = ['STAFF_AUTH_ORIGIN', 'STAFF_AUTH_PASSKEY', 'STAFF_AUTH_RP_ID'];
+  const moduleBody = (hcl: string, name: string) => hcl.slice(hcl.indexOf(`module "${name}" {`), hcl.indexOf('\nmodule "', hcl.indexOf(`module "${name}" {`) + 10));
+  const roots = [
+    { file: 'infra/terraform/envs/staging/main.tf', appEnv: 'staging', rpId: 'admin.staging.zuzime.com', other: 'admin.zuzime.com' },
+    { file: 'infra/terraform/envs/prod/main.tf', appEnv: 'prod', rpId: 'admin.zuzime.com', other: 'admin.staging.zuzime.com' },
+  ];
+
+  for (const { file, appEnv, rpId, other } of roots) {
+    describe(file, () => {
+      const hcl = read(file);
+
+      it('sets exactly the three keys, and both the API and the worker config read each of them', () => {
+        expect(keys(block(hcl, 'staff_auth_env')).sort()).toEqual(STAFF_KEYS);
+        for (const schema of [apiConfigSchema, workerConfigSchema]) {
+          for (const k of STAFF_KEYS) expect(Object.keys((schema as unknown as { shape: Shape }).shape), k).toContain(k);
+        }
+      });
+
+      it('chooses webauthn and takes the rpId and the single origin from the admin host', () => {
+        const body = block(hcl, 'staff_auth_env');
+        expect(body).toMatch(/STAFF_AUTH_PASSKEY\s*=\s*"webauthn"/);
+        expect(body).toMatch(/STAFF_AUTH_RP_ID\s*=\s*local\.hosts\.admin\s*$/m);
+        expect(body).toMatch(/STAFF_AUTH_ORIGIN\s*=\s*"https:\/\/\$\{local\.hosts\.admin\}"\s*$/m);
+        expect(block(hcl, 'hosts')).toMatch(/admin\s*=\s*"admin\.\$\{var\.domain\}"/);
+      });
+
+      it('gives the api and worker services the keys and never jit or the shared environment', () => {
+        for (const name of ['api', 'worker']) expect(moduleBody(hcl, name), name).toMatch(/environment\s*=\s*merge\([^\n]*local\.staff_auth_env/);
+        expect(moduleBody(hcl, 'jit')).not.toMatch(/staff_auth_env|STAFF_AUTH/);
+        expect(block(hcl, 'common_env')).not.toMatch(/STAFF_AUTH/);
+      });
+
+      it('passes values the config accepts for this environment, and refuses the other environment\'s host', () => {
+        const staff = { STAFF_AUTH_PASSKEY: 'webauthn', STAFF_AUTH_RP_ID: rpId, STAFF_AUTH_ORIGIN: `https://${rpId}` };
+        const raw = { ...VALID, APP_ENV: appEnv, PROVIDER_MODE_DEFAULT: 'sandbox', ...staff } as Record<string, string>;
+        const staffProblem = (load: (e: Record<string, string>) => unknown, e: Record<string, string>): string => {
+          try {
+            load(e);
+            return '';
+          } catch (err) {
+            return String((err as Error).message).split('\n').filter((l) => /STAFF_AUTH/.test(l)).join('\n');
+          }
+        };
+        for (const load of [loadApiConfig, loadWorkerConfig]) {
+          expect(staffProblem(load, raw), 'the Terraform values').toBe('');
+          expect(staffProblem(load, { ...raw, STAFF_AUTH_RP_ID: other, STAFF_AUTH_ORIGIN: `https://${other}` }), 'the other environment\'s host').toMatch(/STAFF_AUTH_RP_ID/);
+          expect(staffProblem(load, { ...raw, STAFF_AUTH_PASSKEY: 'sim' }), 'sim with the host keys set').toMatch(/must not be set while STAFF_AUTH_PASSKEY is sim/);
+        }
+      });
+    });
+  }
 });
 
 describe('the service roles Terraform passes are ones the processes know (T-0063)', () => {
@@ -568,8 +624,8 @@ describe('the console calls the API over the internal ALB (T-0069)', () => {
       expect(alb).toMatch(/internal\s*=\s*true/);
       expect(alb).toMatch(/subnet_ids\s*=\s*module\.network\.private_subnet_ids/);
       expect(alb).toMatch(/host\s*=\s*local\.internal_api_host/);
-      // The trust boundary: only the console's task security group may connect, never the VPC CIDR (Client VPN users are inside it and could forge x-forwarded-for).
-      expect(alb).toMatch(/allowed_security_group_ids\s*=\s*\[module\.console\.security_group_id\]/);
+      // The trust boundary: only the two console services' task security groups may connect (T-1497 adds the admin service), never the VPC CIDR (Client VPN users are inside it and could forge x-forwarded-for).
+      expect(alb).toMatch(/allowed_security_group_ids\s*=\s*\[module\.console\.security_group_id, module\.admin\.security_group_id\]/);
       expect(alb).not.toMatch(/vpc_cidr\s*=\s*"|0\.0\.0\.0\/0/);
       const rule = slice('resource "aws_lb_listener_rule" "api_internal" {', '\nresource "aws_vpc_security_group_ingress_rule" "api_il_from_internal_alb"');
       expect(rule).toMatch(/listener_arn\s*=\s*module\.internal_alb\.https_listener_arn/);

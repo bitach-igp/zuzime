@@ -143,6 +143,8 @@ Staging's admin console needs no VPN: it has no IP gate and no `ADMIN_VPN_CIDRS`
 closed and every page redirects to `/auth/sign-in?reason=sign_in_unavailable`. The console stays on its internal load balancer until the public ALB
 and the WAF land (T-1500), so it is reachable from nowhere outside the VPC meanwhile.
 
+Staff sign-in on staging needs the staff passkey binding (T-1497): the api and worker run `STAFF_AUTH_PASSKEY=webauthn` on `admin.<domain>` (the config accepts only `admin.staging.zuzime.com` there, so any other staging domain fails at boot), and the console calls the IL API through the internal load balancer, which now admits the admin service too.
+
 **What you do:** nothing; there is no switch to flip. T-1561's earlier hold (desired count 0, scalable target held at 0 to 0 while the VPN list was empty)
 is gone: the first staging deploy after T-1499 shows the admin service's scalable target moving 0 to 1 and 0 to 2 in the whole-root plan, in place,
 and the migrate-only plan and the guarded-set check do not see it.
