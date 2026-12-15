@@ -1,9 +1,8 @@
-// TST-AUTH-009 (REQ-AUTH-009, T-0116): the SSO and VPN gate. ADR-020 re-worded REQ-AUTH-009 (passkey on the console's own relying party); T-1492 and T-1499 replace this gate.
-// Given a non-VPN IP, when /admin is requested, then 403.
+// TST-AUTH-009 (REQ-AUTH-009, T-0116, T-1499): the session gate. There is no VPN and no IP check (owner answer 8, ADR-020):
+// Given a request from any address, when /admin is requested, then the session decides.
 import fs from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { parseCidr } from './vpn.ts';
 import { adminProxy, PROXY_MATCHER, type ProxyEnv } from './proxy.ts';
 import { SIGN_IN_REASON_TEXT } from './guard.ts';
 import { parseAdminConfig } from '../config.ts';
@@ -15,7 +14,7 @@ const NOW = new Date('2026-11-01T09:00:00Z');
 async function makeEnv() {
   const { privateKey, publicKey } = await generateKeyPair('ES256');
   const jwk = { ...(await exportJWK(publicKey)), kid: 'k1', alg: 'ES256', use: 'sig' };
-  const env: ProxyEnv = { cidrs: [parseCidr('10.8.0.0/16')!, parseCidr('fd00:1234::/48')!], verifier: { jwks: createLocalJWKSet({ keys: [jwk] }), issuer: ISSUER, audience: AUDIENCE }, now: NOW };
+  const env: ProxyEnv = { verifier: { jwks: createLocalJWKSet({ keys: [jwk] }), issuer: ISSUER, audience: AUDIENCE }, now: NOW };
   const token = (claims: Record<string, unknown>, opts: { exp?: Date; iss?: string } = {}) =>
     new SignJWT({ amr: ['hwk', 'mfa'], roles: ['ops'], ...claims })
       .setProtectedHeader({ alg: 'ES256', kid: 'k1' })
@@ -29,34 +28,36 @@ async function makeEnv() {
 }
 
 const headers = (h: Record<string, string>) => ({ get: (n: string) => h[n.toLowerCase()] ?? null });
-const req = (path: string, ip: string, cookie?: string) => ({ path, headers: headers({ 'x-forwarded-for': ip }), sessionCookie: cookie });
+const req = (path: string, ip: string | undefined, cookie?: string) => ({ path, headers: headers(ip === undefined ? {} : { 'x-forwarded-for': ip }), sessionCookie: cookie });
 
 describe('admin proxy (TST-AUTH-009)', () => {
-  it('a non-VPN IP gets 403 for every path, the sign-in page included, with the same body', async () => {
+  it('a request from any address reaches the session check: no 403 for the address, whatever the header says', async () => {
     const { env, token } = await makeEnv();
     const good = await token({});
-    for (const path of ['/', '/customers/abc', '/auth/sign-in', '/providers']) {
-      const r = await adminProxy(req(path, '203.0.113.9', good), env);
-      expect(r).toMatchObject({ kind: 'forbidden', status: 403, problem: { code: 'FORBIDDEN' } });
+    const addresses = ['203.0.113.9', '10.8.3.4', '::ffff:10.8.3.4', 'fd00:1234::7', '203.0.113.9, 10.8.1.1', 'not-an-ip', ''];
+    for (const ip of [...addresses, undefined]) {
+      for (const path of ['/', '/customers/abc', '/providers']) {
+        expect(await adminProxy(req(path, ip, good), env)).toEqual({ kind: 'next', subject: 'admin-1', roles: ['ops'] });
+        expect((await adminProxy(req(path, ip), env)).kind).toBe('redirect');
+      }
     }
-    // Spoofing: only the first hop of x-forwarded-for counts, and a missing or junk IP is never allowed.
-    expect((await adminProxy({ path: '/', headers: headers({ 'x-forwarded-for': '203.0.113.9, 10.8.1.1' }), sessionCookie: good }, env)).kind).toBe('forbidden');
-    expect((await adminProxy({ path: '/', headers: headers({}), sessionCookie: good }, env)).kind).toBe('forbidden');
-    expect((await adminProxy({ path: '/', headers: headers({ 'x-forwarded-for': 'not-an-ip' }), sessionCookie: good }, env)).kind).toBe('forbidden');
+    // The 403 problem is gone from the result type: nothing the gate answers carries a status.
+    const results = await Promise.all(addresses.map((ip) => adminProxy(req('/customers/abc', ip), env)));
+    for (const r of results) expect(r).not.toHaveProperty('problem');
   });
 
-  it('a VPN IP without a session is sent to sign-in with the return path; the sign-in flow itself passes', async () => {
+  it('without a session the return path is kept; the sign-in flow itself passes from any address', async () => {
     const { env } = await makeEnv();
-    const r = await adminProxy({ path: '/customers/abc', search: '?tab=cases', headers: headers({ 'x-forwarded-for': '10.8.3.4' }), sessionCookie: undefined }, env);
+    const r = await adminProxy({ path: '/customers/abc', search: '?tab=cases', headers: headers({ 'x-forwarded-for': '203.0.113.9' }), sessionCookie: undefined }, env);
     expect(r).toEqual({ kind: 'redirect', reason: 'no_session', location: '/auth/sign-in?reason=no_session&return_to=%2Fcustomers%2Fabc%3Ftab%3Dcases' });
-    for (const path of ['/auth/sign-in', '/auth/start', '/auth/callback']) expect((await adminProxy(req(path, '10.8.3.4'), env)).kind).toBe('next');
-    expect((await adminProxy({ path: '/', headers: headers({ 'x-forwarded-for': '::ffff:10.8.3.4' }), sessionCookie: undefined }, env)).kind).toBe('redirect');
-    expect((await adminProxy({ path: '/', headers: headers({ 'x-real-ip': 'fd00:1234::7' }), sessionCookie: undefined }, env)).kind).toBe('redirect');
+    for (const ip of ['203.0.113.9', '10.8.3.4', undefined]) {
+      for (const path of ['/auth/sign-in', '/auth/start', '/auth/callback']) expect((await adminProxy(req(path, ip), env)).kind).toBe('next');
+    }
   });
 
   it('a valid session signed by Identity Center with a phishing-resistant authenticator passes with its identity', async () => {
     const { env, token } = await makeEnv();
-    const r = await adminProxy(req('/customers/abc', '10.8.3.4', await token({ amr: ['fido'], roles: ['ops', 'compliance'] })), env);
+    const r = await adminProxy(req('/customers/abc', '203.0.113.9', await token({ amr: ['fido'], roles: ['ops', 'compliance'] })), env);
     expect(r).toEqual({ kind: 'next', subject: 'admin-1', roles: ['ops', 'compliance'] });
     expect((await adminProxy(req('/', '10.8.3.4', await token({ amr: ['swk', 'fido'] })), env)).kind).toBe('next');
   });
@@ -75,26 +76,25 @@ describe('admin proxy (TST-AUTH-009)', () => {
     expect(await reason('not.a.jwt')).toBe('invalid');
   });
 
-  // T-1507 (ADR-020): without an external identity provider every sign-in is closed; the VPN gate is unchanged and still first.
-  it('with no identity provider a VPN request is sent to sign-in with sign_in_unavailable, cookie or not; non-VPN stays 403', async () => {
+  // T-1507 (ADR-020): without an external identity provider every sign-in is closed, from any address.
+  it('with no identity provider every gated path is sent to sign-in with sign_in_unavailable, cookie or not, from any address', async () => {
     const { token } = await makeEnv();
-    const closed: ProxyEnv = { cidrs: [parseCidr('10.8.0.0/16')!], verifier: undefined, now: NOW };
+    const closed: ProxyEnv = { verifier: undefined, now: NOW };
     const location = '/auth/sign-in?reason=sign_in_unavailable&return_to=%2F';
-    expect(await adminProxy(req('/', '10.8.3.4', await token({})), closed)).toEqual({ kind: 'redirect', reason: 'sign_in_unavailable', location });
-    expect(await adminProxy(req('/', '10.8.3.4'), closed)).toEqual({ kind: 'redirect', reason: 'sign_in_unavailable', location });
-    expect(await adminProxy(req('/', '203.0.113.9', await token({})), closed)).toMatchObject({ kind: 'forbidden', status: 403, problem: { code: 'FORBIDDEN' } });
-    expect(await adminProxy(req('/auth/sign-in', '203.0.113.9'), closed)).toMatchObject({ kind: 'forbidden', status: 403 });
-    expect((await adminProxy(req('/auth/sign-in', '10.8.3.4'), closed)).kind).toBe('next');
+    for (const ip of ['10.8.3.4', '203.0.113.9']) {
+      expect(await adminProxy(req('/', ip, await token({})), closed)).toEqual({ kind: 'redirect', reason: 'sign_in_unavailable', location });
+      expect(await adminProxy(req('/', ip), closed)).toEqual({ kind: 'redirect', reason: 'sign_in_unavailable', location });
+      expect((await adminProxy(req('/auth/sign-in', ip), closed)).kind).toBe('next');
+    }
     expect(SIGN_IN_REASON_TEXT.sign_in_unavailable).toBe('Staff sign-in is not available yet.');
   });
 
-  it('boot config: the OIDC keys are all or none; every VPN and data setting is required; nothing falls back to a default', async () => {
+  it('boot config: the OIDC keys are all or none; every data setting is required; nothing falls back to a default', async () => {
     const signing = await exportJWK((await generateKeyPair('ES256', { extractable: true })).privateKey);
     const env = {
       NODE_ENV: 'production',
       ADMIN_ENVIRONMENT: 'production',
       ADMIN_BASE_URL: 'https://admin.zuz.example',
-      ADMIN_VPN_CIDRS: '10.8.0.0/16, fd00:1234::/48',
       ADMIN_OIDC_ISSUER: ISSUER,
       ADMIN_OIDC_AUDIENCE: AUDIENCE,
       ADMIN_OIDC_CLIENT_ID: 'client',
@@ -106,13 +106,7 @@ describe('admin proxy (TST-AUTH-009)', () => {
       ADMIN_API_SIGNING_KEY: JSON.stringify(signing),
       ADMIN_API_SIGNING_KID: 'admin-1',
     };
-    expect(parseAdminConfig(env).ADMIN_VPN_CIDRS.map((c) => c.text)).toEqual(['10.8.0.0/16', 'fd00:1234::/48']);
     expect(() => parseAdminConfig({ ...env, ADMIN_OIDC_CLIENT_SECRET: undefined })).toThrow(/ADMIN_OIDC_CLIENT_SECRET/);
-    expect(() => parseAdminConfig({ ...env, ADMIN_VPN_CIDRS: '0.0.0.0/33' })).toThrow();
-    // The boot log prints this message (T-0918): it names the key and the entry, never the value.
-    const bad = (() => { try { parseAdminConfig({ ...env, ADMIN_VPN_CIDRS: '10.8.0.0/16, vpn-range-typo' }); } catch (e) { return (e as Error).message; } return ''; })();
-    expect(bad).toMatch(/ADMIN_VPN_CIDRS: entry 2 is not a CIDR/);
-    expect(bad).not.toContain('vpn-range-typo');
     // ADR-013: the API binding needs its URL and signing key; the seeded store is for local and preview only.
     expect(() => parseAdminConfig({ ...env, ADMIN_API_SIGNING_KEY: undefined })).toThrow(/ADMIN_API_SIGNING_KEY/);
     // One API per market (T-0913): IL is required and boot names it when missing; US is optional (T-1180), and both set keep both.
@@ -134,6 +128,40 @@ describe('admin proxy (TST-AUTH-009)', () => {
   });
 });
 
+// TST-AUTH-009 (d): the identity headers belong to the proxy; whatever the client sends is dropped before the pages read them.
+describe('client-sent identity headers (TST-AUTH-009 d)', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it('x-zuz-admin-subject and x-zuz-admin-roles from the client never reach the pages', async () => {
+    vi.resetModules();
+    const signing = await exportJWK((await generateKeyPair('ES256', { extractable: true })).privateKey);
+    const env = {
+      NODE_ENV: 'production',
+      ADMIN_ENVIRONMENT: 'staging',
+      ADMIN_BASE_URL: 'https://admin.staging.zuz.example',
+      ADMIN_DATA: 'api',
+      ADMIN_API_URL_IL: 'https://api-il.staging.zuz.example/v1',
+      ADMIN_API_SIGNING_KEY: JSON.stringify(signing),
+      ADMIN_API_SIGNING_KID: 'zuz-staging-admin-1',
+    };
+    for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
+    const { NextRequest } = await import('next/server');
+    const { default: proxy } = await import('../../proxy.ts');
+    // An exempt path passes with no session, so the response carries the request headers the pages will see.
+    const res = await proxy(new NextRequest('https://admin.staging.zuz.example/auth/sign-in', { headers: { 'x-zuz-admin-subject': 'admin-1', 'x-zuz-admin-roles': 'super-admin', 'x-forwarded-for': '6.6.6.6' } }));
+    expect(res.status).toBe(200);
+    const forwarded = (res.headers.get('x-middleware-override-headers') ?? '').split(',');
+    expect(forwarded).toContain('x-forwarded-for');
+    expect(forwarded).not.toContain('x-zuz-admin-subject');
+    expect(forwarded).not.toContain('x-zuz-admin-roles');
+    // And no 403 for the address: the same call from anywhere is a pass-through, not a problem body.
+    expect(res.headers.get('content-type')).not.toBe('application/problem+json');
+  });
+});
+
 // T-1507: with no identity provider the sign-in routes answer a 404 problem and never reach the provider.
 describe('sign-in routes with no identity provider (T-1507)', () => {
   afterEach(() => {
@@ -148,7 +176,6 @@ describe('sign-in routes with no identity provider (T-1507)', () => {
       NODE_ENV: 'production',
       ADMIN_ENVIRONMENT: 'staging',
       ADMIN_BASE_URL: 'https://admin.staging.zuz.example',
-      ADMIN_VPN_CIDRS: '10.8.0.0/16',
       ADMIN_DATA: 'api',
       ADMIN_API_URL_IL: 'https://api-il.staging.zuz.example/v1',
       ADMIN_API_SIGNING_KEY: JSON.stringify(signing),
