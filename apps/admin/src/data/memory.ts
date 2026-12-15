@@ -509,7 +509,7 @@ function memoryTeam(log: (actor: AdminActor, action: string, subject: string, no
       // The same approver again (a double submit, a lost answer): the decision, never the code.
       if (decision === 'approve' && approvedBy.get(id)?.has(by.subject)) return { change: structuredClone(change), ...(carriesCode ? { inviteCodeShown: true } : {}) };
       if (!isOpen(change)) throw new AdminDataError('CONFLICT', 'This change cannot be made now');
-      if (by.subject === change.proposedBy || by.subject === change.staffId) throw new AdminDataError('SAME_APPROVER', 'Not permitted');
+      if (by.subject === change.proposedBy || by.subject === change.staffId) throw new AdminDataError('FORBIDDEN', 'Not permitted'); // as the API: TeamService's one refusal body
       const m = member(change.staffId);
       if (decision === 'reject') {
         if (!reason?.trim()) throw new AdminDataError('INVALID', 'reason must be 1 to 500 characters');

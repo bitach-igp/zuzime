@@ -131,11 +131,11 @@ describe('the invite code is shown once (TST-AUTH-011 d)', () => {
 
   it('the proposer cannot approve their own change, nor the person it is about; a missing key or change id is refused before the data layer', async () => {
     as(M.eliAdmin);
-    expect(location(await post({ action: 'approve', changeId: M.openInvite, key: KEY('9') }))).toBe('/team?error=SAME_APPROVER');
+    expect(location(await post({ action: 'approve', changeId: M.openInvite, key: KEY('9') }))).toBe('/team?error=NOT_DECIDER');
     expect(location(await post({ action: 'approve', changeId: M.openInvite }))).toBe('/team?error=INVALID');
     expect(location(await post({ action: 'approve', key: KEY('9') }))).toBe('/team?error=NOT_FOUND');
     expect(location(await post({ action: 'reject', changeId: M.openInvite, key: KEY('9') }))).toBe('/team?error=INVALID'); // a reason is required
-    expect(location(await post({ action: 'reject', changeId: M.openInvite, reason: 'not him', key: KEY('9') }))).toBe('/team?error=SAME_APPROVER');
+    expect(location(await post({ action: 'reject', changeId: M.openInvite, reason: 'not him', key: KEY('9') }))).toBe('/team?error=NOT_DECIDER');
     as(M.danaAdmin);
     expect(location(await post({ action: 'reject', changeId: M.openInvite, reason: 'not him', key: KEY('10') }))).toBe('/team?done=reject');
     expect((await current.listTeam(DANA)).members.map((m) => m.id)).not.toContain(M.miriamInvited); // a rejected invite removes the invited account
@@ -147,9 +147,9 @@ describe('the in-memory binding keeps the API rules (TST-AUTH-011 f)', () => {
     const data = memoryAdminData();
     const now = new Date('2026-12-15T09:00:00Z');
     const change = await data.proposeTeamChange({ kind: 'remove', staffId: M.noaOps }, KEY('a'), DANA, now);
-    await expect(data.decideTeamChange(change.id, 'approve', KEY('b'), DANA, undefined, now)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    await expect(data.decideTeamChange(change.id, 'approve', KEY('b'), DANA, undefined, now)).rejects.toMatchObject({ code: 'FORBIDDEN', message: 'Not permitted' });
     const noa: AdminActor = { subject: M.noaOps, roles: ['admin'] };
-    await expect(data.decideTeamChange(change.id, 'approve', KEY('c'), noa, undefined, now)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    await expect(data.decideTeamChange(change.id, 'approve', KEY('c'), noa, undefined, now)).rejects.toMatchObject({ code: 'FORBIDDEN', message: 'Not permitted' });
     await expect(data.proposeTeamChange({ kind: 'reenrol', staffId: M.noaOps }, KEY('d'), ELI, now)).rejects.toMatchObject({ code: 'CONFLICT' }); // one open change per person
     const done = await data.decideTeamChange(change.id, 'approve', KEY('e'), ELI, undefined, now);
     expect(done.change.status).toBe('approved');
@@ -231,6 +231,28 @@ describe('the route handler (T-1496)', () => {
     expect(prompted.status).toBe(401);
     expect(await prompted.json()).toMatchObject({ code: STEP_UP_ERROR });
     expect(location(await post(fields))).toBe(`/team?error=${STEP_UP_ERROR}`);
+  });
+});
+
+describe('the API own refusal of a self-approval (T-1496 review)', () => {
+  it('over the API binding, the real 403 Not permitted is worded for an admin as "a different admin decides", and for a non-admin as the 403 copy', async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const refusal = () => Response.json({ type: 'about:blank', title: 'Forbidden', status: 403, code: 'FORBIDDEN', detail: 'Not permitted' }, { status: 403, headers: { 'content-type': 'application/problem+json' } });
+    const api = (subject: string, roles: string[]) => httpAdminData({ apis: { IL: 'https://api-il.example/v1' }, signer, actor: async () => ({ subject, roles }), fetch: async () => refusal(), stepUpToken: async () => 'su_token' });
+    current = api(M.eliAdmin, ['admin']);
+    as(M.eliAdmin);
+    const own = await post({ action: 'approve', changeId: M.openInvite, key: KEY('r1') });
+    expect(location(own)).toBe('/team?error=NOT_DECIDER');
+    current = memoryAdminData(); // the page's own list read is not what is refused here
+    expect(await render({ error: 'NOT_DECIDER' })).toContain('A different admin, not the proposer or the person concerned, decides this change.');
+    current = api(M.eliAdmin, ['admin']);
+    expect(location(await post({ action: 'reject', changeId: M.openInvite, reason: 'x', key: KEY('r2') }))).toBe('/team?error=NOT_DECIDER');
+    // A proposal refused the same way, or a non-admin's approve, is not a self-approval.
+    expect(location(await post({ action: 'propose', kind: 'remove', staffId: M.noaOps, key: KEY('r3') }))).toBe('/team?error=FORBIDDEN');
+    current = api('fin-1', ['finance']);
+    as('fin-1', 'finance');
+    expect(location(await post({ action: 'approve', changeId: M.openInvite, key: KEY('r4') }))).toBe('/team?error=FORBIDDEN');
   });
 });
 

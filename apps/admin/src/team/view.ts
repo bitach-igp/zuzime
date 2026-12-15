@@ -166,14 +166,19 @@ export function parseProposal(f: ProposalForm): { ok: true; input: StaffProposal
 }
 
 /** The redirect's error code for a refusal: the API's floor refusal is its own word, so the page can say why. */
-export const errorCodeOf = (e: AdminDataError): string => (e.code === 'FORBIDDEN' && /two active admins/i.test(e.message) ? 'FLOOR' : e.code);
+/**
+ * The API refuses a proposer or subject who approves or rejects with the same FORBIDDEN 'Not permitted' it gives a non-admin (one refusal body per oracle).
+ * Told apart by the viewer: an admin who is deciding a change was refused for being the proposer or the person concerned.
+ */
+export const errorCodeOf = (e: AdminDataError, ctx: { deciding?: boolean; admin?: boolean } = {}): string =>
+  e.code !== 'FORBIDDEN' ? e.code : /two active admins/i.test(e.message) ? 'FLOOR' : ctx.deciding && ctx.admin ? 'NOT_DECIDER' : e.code;
 
 const ERROR_WORDS: Record<string, string> = {
   FORBIDDEN: 'The API refused this: only Zuz admins manage the team.',
   FLOOR: `At least ${ADMIN_FLOOR} active admins must remain, so nothing was changed.`,
   NOT_FOUND: 'That person or change is no longer there. Reload the list.',
   CONFLICT: 'This change cannot be made now: the person may already have an open change, or is not in the right state. Reload the list.',
-  SAME_APPROVER: 'A different admin, who is not the person concerned, decides this change.',
+  NOT_DECIDER: 'A different admin, not the proposer or the person concerned, decides this change.',
   INVALID: 'Check the form and try again.',
   CONFIRM: 'Tick the box to confirm the suspension.',
   UNAVAILABLE: 'The team service is not available right now.',

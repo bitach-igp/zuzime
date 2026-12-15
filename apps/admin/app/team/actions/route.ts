@@ -19,10 +19,11 @@ async function post(request: Request): Promise<Response> {
   const to = (query: string) => new Response(null, { status: 303, headers: { location: `/team?${query}` } });
   const key = field(form, 'key');
   if (!key) return to('error=INVALID');
+  const action = field(form, 'action');
   const data = await getAdminData();
   const now = new Date();
   try {
-    switch (field(form, 'action')) {
+    switch (action) {
       case 'propose': {
         const parsed = parseProposal({ kind: field(form, 'kind'), staffId: field(form, 'staffId'), displayName: field(form, 'displayName'), email: field(form, 'email'), roles: form.getAll('roles').filter((r): r is string => typeof r === 'string') });
         if (!parsed.ok) return to(`problem=${parsed.problems.join(',')}`);
@@ -31,7 +32,7 @@ async function post(request: Request): Promise<Response> {
       }
       case 'approve':
       case 'reject': {
-        const decision = field(form, 'action') === 'approve' ? 'approve' : 'reject';
+        const decision = action === 'approve' ? 'approve' : 'reject';
         const changeId = field(form, 'changeId');
         if (!changeId) return to('error=NOT_FOUND');
         const reason = field(form, 'reason');
@@ -58,7 +59,7 @@ async function post(request: Request): Promise<Response> {
         return to('error=INVALID');
     }
   } catch (e) {
-    if (e instanceof AdminDataError) return to(`error=${errorCodeOf(e)}`);
+    if (e instanceof AdminDataError) return to(`error=${errorCodeOf(e, { deciding: action === 'approve' || action === 'reject', admin: by.roles.includes('admin') })}`);
     throw e;
   }
 }

@@ -108,6 +108,8 @@ describe('the two-admin floor (TST-AUTH-012 c)', () => {
   it('the floor refusal from the API gets its own words, so the page can say why', () => {
     expect(errorCodeOf(new AdminDataError('FORBIDDEN', 'At least two active admins must remain'))).toBe('FLOOR');
     expect(errorCodeOf(new AdminDataError('FORBIDDEN', 'Not permitted'))).toBe('FORBIDDEN');
+    expect(errorCodeOf(new AdminDataError('FORBIDDEN', 'Not permitted'), { deciding: true, admin: true })).toBe('NOT_DECIDER');
+    expect(errorCodeOf(new AdminDataError('FORBIDDEN', 'Not permitted'), { deciding: true, admin: false })).toBe('FORBIDDEN');
     expect(errorWords('FLOOR')).toContain('At least 2 active admins');
     expect(errorWords('STEP_UP_REQUIRED')).toBeUndefined(); // the prompt words that one
   });
