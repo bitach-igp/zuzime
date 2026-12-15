@@ -3,11 +3,12 @@
 // Every failure reads the same to the person; nothing here logs, and no code, secret, assertion or token goes into a message.
 import { consoleAssertion, type ConsoleSigner } from './console-assertion.ts';
 import { ENROL_FOUNDING_COPY, ENROL_INVALID_COPY, SIGN_IN_FAILED_COPY } from './guard.ts';
-import { clearedStaffSessionCookie, STAFF_SESSION_COOKIE, STAFF_SESSION_HEADER, staffSessionCookie } from './staff-session.ts';
+import { clearedStaffSessionCookie, cookieName, STAFF_SESSION_COOKIE_BASE, STAFF_SESSION_HEADER, staffSessionCookie, staffCookieSecure } from './staff-session.ts';
 
-export const ATTEMPT_COOKIE = 'zuz_admin_attempt';
+/** Base names; the names on the wire come from `cookieName` (`__Host-` prefixed outside a local console, T-1510). */
+export const ATTEMPT_COOKIE_BASE = 'zuz_admin_attempt';
 export const ATTEMPT_SECONDS = 60;
-export const STEP_UP_COOKIE = 'zuz_admin_stepup';
+export const STEP_UP_COOKIE_BASE = 'zuz_admin_stepup';
 export const STEP_UP_SECONDS = 300;
 
 export interface CookieWrite {
@@ -84,8 +85,8 @@ export function staffAuthApi(o: { baseUrl: string; signer: ConsoleSigner; fetch?
   };
 }
 
-const write = (name: string, value: string, maxAge: number, where: RelayDeps['where']): CookieWrite => ({ name, value, httpOnly: true, secure: !(where.environment === 'local' && where.protocol === 'http:'), sameSite: 'strict', path: '/', maxAge });
-const clear = (name: string, where: RelayDeps['where']): CookieWrite => write(name, '', 0, where);
+const write = (base: string, value: string, maxAge: number, where: RelayDeps['where']): CookieWrite => ({ name: cookieName(base, where.environment), value, httpOnly: true, secure: staffCookieSecure(where.environment, where.protocol), sameSite: 'strict', path: '/', maxAge });
+const clear = (base: string, where: RelayDeps['where']): CookieWrite => write(base, '', 0, where);
 
 /** A same-origin relative path or `/`: refuses `//host`, `/\host`, absolute URLs, control characters and their percent-encoded forms. */
 export function safeReturnTo(raw: unknown): string {
@@ -117,7 +118,7 @@ export async function startSignIn(d: RelayDeps): Promise<{ ok: true; options: un
   try {
     const { options } = await d.api.signIn(attemptId, undefined, d.clientIp);
     if (!options) return { ok: false, message: SIGN_IN_FAILED_COPY };
-    d.jar.set(write(ATTEMPT_COOKIE, attemptId, ATTEMPT_SECONDS, d.where));
+    d.jar.set(write(ATTEMPT_COOKIE_BASE, attemptId, ATTEMPT_SECONDS, d.where));
     return { ok: true, options };
   } catch {
     return { ok: false, message: SIGN_IN_FAILED_COPY };
@@ -126,8 +127,8 @@ export async function startSignIn(d: RelayDeps): Promise<{ ok: true; options: un
 
 /** Step 2: the assertion under the attempt cookie's id. The cookie is cleared whatever happens; on success the session cookie is set. */
 export async function finishSignIn(d: RelayDeps, response: unknown, returnTo?: unknown): Promise<{ ok: true; returnTo: string } | Failed> {
-  const attemptId = d.jar.get(ATTEMPT_COOKIE);
-  d.jar.set(clear(ATTEMPT_COOKIE, d.where));
+  const attemptId = d.jar.get(cookieName(ATTEMPT_COOKIE_BASE, d.where.environment));
+  d.jar.set(clear(ATTEMPT_COOKIE_BASE, d.where));
   if (!attemptId || !response) return { ok: false, message: SIGN_IN_FAILED_COPY };
   try {
     const done = await d.api.signIn(attemptId, response, d.clientIp);
@@ -174,15 +175,15 @@ export async function finishEnrol(d: RelayDeps, rawCode: unknown, response: unkn
 
 /** Ends the session at the API (a failure there changes nothing here) and clears every cookie this flow owns, the step-up token included. */
 export async function signOut(d: Pick<RelayDeps, 'api' | 'jar' | 'where'>): Promise<void> {
-  const secret = d.jar.get(STAFF_SESSION_COOKIE);
+  const secret = d.jar.get(cookieName(STAFF_SESSION_COOKIE_BASE, d.where.environment));
   try {
     if (secret) await d.api.signOut(secret);
   } catch {
     // The cookie is cleared regardless: the browser is signed out even when the API could not be told.
   }
   d.jar.set(clearedStaffSessionCookie(d.where));
-  d.jar.set(clear(STEP_UP_COOKIE, d.where));
-  d.jar.set(clear(ATTEMPT_COOKIE, d.where));
+  d.jar.set(clear(STEP_UP_COOKIE_BASE, d.where));
+  d.jar.set(clear(ATTEMPT_COOKIE_BASE, d.where));
 }
 
 /**
@@ -242,7 +243,7 @@ export async function finishStepUp(d: { api: StepUpApi; jar: CookieJar; now: () 
     const done = await d.api.stepUp(response);
     if (!done.stepUpToken) return { ok: false, message: SIGN_IN_FAILED_COPY };
     const left = done.expiresAt ? Math.floor((new Date(done.expiresAt).getTime() - d.now().getTime()) / 1000) : STEP_UP_SECONDS;
-    d.jar.set(write(STEP_UP_COOKIE, done.stepUpToken, Number.isFinite(left) ? Math.max(0, Math.min(STEP_UP_SECONDS, left)) : 0, d.where));
+    d.jar.set(write(STEP_UP_COOKIE_BASE, done.stepUpToken, Number.isFinite(left) ? Math.max(0, Math.min(STEP_UP_SECONDS, left)) : 0, d.where));
     return { ok: true };
   } catch {
     return { ok: false, message: SIGN_IN_FAILED_COPY };

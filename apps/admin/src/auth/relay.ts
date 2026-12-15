@@ -42,9 +42,10 @@ export async function relayDeps(): Promise<RelayDeps> {
 
 /** The step-up call as the signed-in staff member: a staff token carrying their session id, signed per call. */
 export async function stepUpDeps() {
+  // First, before any config or key is read: a request the proxy did not identify (a server action posted to an exempt path) stops here (T-1510).
+  const actor = await currentActor();
   const cfg = apiConfig();
   const signer = await staffSigner(cfg.ADMIN_API_SIGNING_KEY, cfg.ADMIN_API_SIGNING_KID);
-  const actor = await currentActor();
   const clock = cfg.ADMIN_CLOCK_URL ? panelClock(cfg.ADMIN_CLOCK_URL) : undefined;
   const client = createClient({ baseUrl: cfg.ADMIN_API_URL_IL, getAccessToken: async () => signer.sign(actor, clock ? await clock() : undefined) });
   const api: StepUpApi = { stepUp: (response) => client.post('/admin/auth/step-up', { body: response ? { response: response as Record<string, never> } : {} }) };
