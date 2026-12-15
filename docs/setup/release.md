@@ -1159,8 +1159,14 @@ image fixes it (owner decision).
 api/worker image tag (about 5 minutes per standing deploy). It now re-runs only when its outcome could differ: first apply, a new or replaced
 database, a different database name, a change under `db/` or in `tools/migrate/Dockerfile` (hashed by Terraform from the checkout), or a change
 of the task's wiring. The migrate image's digest is not used: it changes on every release (each image carries its commit as a label). The
-consequence for a release that adds a migration: the standing preview is migrated by the release that was current at the push, so run `preview-app`
-by hand with `remigrate` ticked once the release has deployed to staging. Details and log lines: `infra/preview/README.md`, "How the database is migrated".
+consequence for a release that adds a migration: the standing preview is migrated by the release that was current at the push. Since T-1583 the
+release closes that itself: once it has deployed to staging, release.yml's `remigrate-preview` job dispatches `preview-app` on `main` with
+`remigrate=true` when `db/` or `tools/migrate/Dockerfile` changed since the tag staging ran before (job permissions `actions: write` and
+`contents: read` only, no AWS; it fails open; `docs/setup/deploy.md`, "The release chain") and follows that run. It can be superseded: `preview-app` keeps one pending run, and a push to
+`main` that arrives while another run is in progress cancels the pending dispatched run for one that does not remigrate; the job warns when it sees
+that (or a failed run, or an outcome it could not see). The automatic run is the normal path; run `preview-app` by hand with `remigrate` ticked
+only if the automatic run did not happen, was superseded or failed (the release run's warning says so). Details and log lines:
+`infra/preview/README.md`, "How the database is migrated".
 
 ## Scan exceptions
 
