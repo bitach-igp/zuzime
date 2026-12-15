@@ -2,9 +2,11 @@
 // The console's step-up prompt (T-1495, REQ-AUTH-006). Every POST form on a page goes through here: the form is sent with fetch; when the API
 // asks for a fresh step-up (401 STEP_UP_REQUIRED from `withStepUpRoute`) the passkey ceremony runs ONCE and the SAME form data (so the same
 // idempotency key) is sent ONCE more. A cancelled ceremony or a second refusal says so in neutral words and sends nothing else. A page loaded
-// with `?error=STEP_UP_REQUIRED` (a plain form post that was redirected) offers the ceremony so the next submit goes through.
+// with `?error=STEP_UP_REQUIRED` (a plain form post that was redirected) offers the ceremony so the next submit goes through. A one-shot answer
+// (header `x-zuz-one-shot`, the invite code of T-1496) is handed to the page as an event and never reloaded, redirected or stored.
 import { useEffect, useState } from 'react';
 import { passkeyStepUp } from '../src/auth/passkey.ts';
+import { isInviteCodeShown, ONE_SHOT_EVENT, ONE_SHOT_HEADER, ONE_SHOT_LOST_COPY } from '../src/ui/one-shot.ts';
 import { STEP_UP_CANCELLED_COPY, STEP_UP_CONFIRMED_COPY, STEP_UP_ERROR, STEP_UP_FAILED_COPY, STEP_UP_NEEDED_COPY, STEP_UP_PROMPT_HEADER } from '../src/ui/step-up-copy.ts';
 
 const asksForStepUp = async (res: Response): Promise<boolean> => {
@@ -45,6 +47,12 @@ export function StepUpPrompt() {
             if (!(await passkeyStepUp())) return setMessage(STEP_UP_CANCELLED_COPY);
             res = await send(); // once: the same entries, so the same idempotency key
             if (await asksForStepUp(res)) return setMessage(STEP_UP_FAILED_COPY);
+          }
+          // An answer that must be shown once (the invite code, T-1496) goes to the page's one-shot display in memory: no reload, no redirect, nothing kept.
+          if (res.ok && res.headers.get(ONE_SHOT_HEADER)) {
+            const shown: unknown = await res.json().catch(() => undefined);
+            if (!isInviteCodeShown(shown)) return setMessage(ONE_SHOT_LOST_COPY);
+            return void window.dispatchEvent(new CustomEvent(ONE_SHOT_EVENT, { detail: shown }));
           }
           if (res.redirected) return window.location.assign(res.url);
           if (res.ok) return window.location.reload();
