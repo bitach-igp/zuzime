@@ -321,6 +321,8 @@ export interface QualificationDecisionInput {
 export interface AdminActor {
   subject: string;
   roles: readonly string[];
+  /** The staff session id the proxy resolved (T-1490); absent for an OIDC session. */
+  sessionId?: string | undefined;
 }
 
 export interface AdminData {
