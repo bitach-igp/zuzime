@@ -14,11 +14,9 @@ const verifier = oidcConfigured(cfg) ? { jwks: createRemoteJWKSet(new URL(cfg.AD
 export default async function proxy(request: NextRequest): Promise<NextResponse> {
   const result = await adminProxy(
     { path: request.nextUrl.pathname, search: request.nextUrl.search, headers: request.headers, sessionCookie: request.cookies.get(SESSION_COOKIE)?.value },
-    { cidrs: cfg.ADMIN_VPN_CIDRS, verifier },
+    { verifier },
   );
   switch (result.kind) {
-    case 'forbidden':
-      return NextResponse.json(result.problem, { status: 403, headers: { 'content-type': 'application/problem+json', 'cache-control': 'no-store' } });
     case 'redirect':
       return NextResponse.redirect(new URL(result.location, request.nextUrl.origin), { status: 303 });
     case 'next': {

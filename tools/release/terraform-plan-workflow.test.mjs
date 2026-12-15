@@ -457,6 +457,47 @@ test('the comment carries the plan, is truncated with a pointer to the run when 
   assert.match(fs.readFileSync(path.join(dir, 'tfplan', 'comment.md'), 'utf8'), /no changes/i);
 });
 
+test('T-1568: terraform plan exit 0 and 2 end the job green with the plan in the comment, exit 1 ends it red', { skip: !haveTools }, () => {
+  // The runner starts every step as `bash -e -o pipefail`; the step's own `set -uo pipefail` does not turn -e off, so an unguarded
+  // `terraform plan -detailed-exitcode` that exits 2 (changes) ended the step on the spot, before the exit code was recorded.
+  const cases = [
+    { rc: '0', plan: 'No changes. Your infrastructure matches the configuration.\n', status: /No changes\./, red: false },
+    { rc: '2', plan: 'Plan: 1 to add, 2 to change, 0 to destroy.\n', status: /Changes planned\./, red: false },
+    { rc: '1', plan: 'Error: Failed to read the state.\n', status: /\*\*The plan failed\*\* \(exit 1\)\./, red: true },
+  ];
+  // The job is red when any step fails; "Fail when the plan failed" runs only when its `if` holds for the recorded exit code.
+  const holds = (expr, exitcode) => new Function(`return (${expr.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+    .replace(/steps\.check\.outputs\.ready/g, JSON.stringify('true'))
+    .replace(/steps\.plan\.outputs\.exitcode/g, JSON.stringify(exitcode))
+    .replace(/==/g, '===').replace(/!=/g, '!==')});`)();
+  for (const c of cases) {
+    const dir = tmp();
+    const bin = stubs(dir, { gh: ghStub, terraform: 'printf "%s" "$TF_PLAN_TEXT"; exit "$TF_PLAN_RC"' });
+    fs.mkdirSync(path.join(dir, 'tfplan'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'tfplan', 'notes.md'), '- The pager endpoint is a placeholder.\n');
+    const env = { TAG: 'sha-0123456789ab', TF_PLAN_RC: c.rc, TF_PLAN_TEXT: c.plan };
+    const planned = runStep('Terraform plan', env, dir, bin);
+    assert.equal(planned.status, 0, `rc ${c.rc}: the plan step itself ends green (${planned.stderr})`);
+    assert.equal(planned.outputs.exitcode, c.rc, `rc ${c.rc}: the exit code is recorded for the later steps`);
+    assert.match(fs.readFileSync(path.join(dir, 'GITHUB_STEP_SUMMARY'), 'utf8'), new RegExp(`\\(exit ${c.rc}\\)`));
+
+    const composed = runStep('Compose the plan comment', { EXITCODE: planned.outputs.exitcode, TAG: env.TAG, HEAD_SHA: 'abc123', COMMENT_PLAN_LIMIT: '60000' }, dir, bin);
+    assert.equal(composed.status, 0, composed.stderr);
+    const comment = fs.readFileSync(path.join(dir, 'tfplan', 'comment.md'), 'utf8');
+    assert.ok(comment.startsWith(MARKER));
+    assert.match(comment, c.status);
+    assert.doesNotMatch(comment, /failed before the plan ran/);
+    assert.ok(comment.includes(c.plan.trim()), `rc ${c.rc}: the plan is in the comment`);
+    const posted = runStep('Post or update the plan comment', { GH_TOKEN: 't', PR_NUMBER: '9', READY: 'true' }, dir, bin);
+    assert.equal(posted.status, 0, posted.stderr);
+
+    const failStep = step('Fail when the plan failed');
+    const failRuns = holds(failStep.if, planned.outputs.exitcode);
+    assert.equal(failRuns, c.red, `rc ${c.rc}: the failing step runs only for a real failure`);
+    if (failRuns) assert.notEqual(runStep('Fail when the plan failed', { EXITCODE: planned.outputs.exitcode }, dir, bin).status, 0);
+  }
+});
+
 test('a job that died before composing still leaves a comment pointing at the run', { skip: !haveTools }, () => {
   const dir = tmp();
   const bin = stubs(dir, { gh: ghStub });

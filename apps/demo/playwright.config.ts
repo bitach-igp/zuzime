@@ -63,7 +63,6 @@ export default defineConfig({
         NODE_ENV: 'development',
         ADMIN_ENVIRONMENT: 'local',
         ADMIN_BASE_URL: `http://localhost:${PORTS.console}`,
-        ADMIN_VPN_CIDRS: '127.0.0.0/8,::1/128',
         ADMIN_OIDC_ISSUER: `http://localhost:${PORTS.panel}/oidc`,
         ADMIN_OIDC_JWKS_URL: `http://localhost:${PORTS.panel}/oidc/jwks`,
         ADMIN_OIDC_CLIENT_ID: 'zuz-admin-local',

@@ -2,6 +2,7 @@
   "name": "@zuz/console",
   "version": "0.1.0",
   "private": true,
+  "license": "UNLICENSED",
   "type": "module",
   "scripts": {
     "dev": "next dev -p 3200",

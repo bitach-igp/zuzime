@@ -901,13 +901,12 @@ module "admin" {
   min_capacity  = 1
   max_capacity  = 2
   # Everything the console reads in `api` mode (T-0914; apps/admin/src/config.ts): club-wide data from the
-  # IL API, bindings from both (T-0913); its IP gate passes only the Client VPN's own subnets.
+  # IL API, bindings from both (T-0913). No IP gate and no VPN list (T-1499): the passkey sign-in decides.
   environment = merge(local.admin_us_env, {
     NODE_ENV              = "production"
     APP_ENV               = local.env
     ADMIN_ENVIRONMENT     = "production"
     ADMIN_BASE_URL        = "https://${local.hosts.admin}"
-    ADMIN_VPN_CIDRS       = join(",", module.network.client_vpn_source_cidrs)
     ADMIN_DATA            = "api"
     ADMIN_API_URL_IL      = "https://${local.market_hosts.il.api}/v1"
     ADMIN_API_SIGNING_KID = "zuz-${local.env}-admin-1"

@@ -1,7 +1,7 @@
 # T-1561: after the first apply autoscaling owns a service's desired_count (`ignore_changes` in modules/ecs-service), so a root that wants
 # an existing service to stop cannot do it with desired_count alone: the plan keeps the old count. The bounds of the scalable target are
-# what change, and Application Auto Scaling brings the service's count inside them. Staging's admin service relies on this (envs/staging,
-# staging-admin-vpn.tftest.hcl). A file of its own, because the state of a module's applied runs carries across the runs of one file.
+# what change, and Application Auto Scaling brings the service's count inside them. T-1561 relied on this to hold staging's admin service at 0
+# (staging-admin-vpn.tftest.hcl; T-1499 removed that hold, the module's behaviour is unchanged). A file of its own, because the state of a module's applied runs carries across the runs of one file.
 
 mock_provider "aws" {
   # The ECS service validates the ARNs it is given, and the run below applies.
