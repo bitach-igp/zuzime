@@ -422,7 +422,7 @@ run "admin_auth_limit_below_waf_minimum" {
   expect_failures = [var.admin_host_rules]
 }
 
-# T-1629: a host outside [a-z0-9.-] would widen or break the WAF's lower-cased regular expressions, so the plan refuses it.
+# T-1629: a host outside lowercase dot-separated labels would widen or break the WAF's lower-cased regular expressions, so the plan refuses it.
 run "large_body_host_0_is_refused" {
   command = plan
 
