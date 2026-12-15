@@ -160,7 +160,12 @@ test('TST-SPL-004: AGENTS.md links the map and carries the hold line', () => {
   for (const part of ['`<private-repo>`', '`infra/`', '"plan read"', 'T-1605 step 6']) assert.ok(agents.includes(part), `AGENTS.md split bullet lacks ${part}`);
   // The naming rule is its own sentence with no start time; the freeze clause follows it with its own.
   assert.match(agents, /Write the private repository's name only as `<private-repo>`, now and always\. From T-1587 on \(the freeze\) do not add a path/, 'AGENTS.md: naming rule must apply now, freeze from T-1587');
-  assert.match(agents, /hourly desktop checker[^.]*obeys the same hold/, 'AGENTS.md must say the desktop checker obeys the hold');
+  assert.match(
+    agents,
+    /hourly desktop checker \(see "Steps that need the desktop"\) merges no branch that changes a file under `infra\/` before the owner's "plan read"; the owner confirms the checker enforces this \(T-1604 step 2\), and until then its automatic merges of branches that touch `infra\/` are paused/,
+    'AGENTS.md must state the checker rule, the owner confirmation and the pause until then',
+  );
+  assert.doesNotMatch(doc(), /one checker serves both|obeys it too/, 'the doc must not state the checker capability as fact');
   assert.ok(doc().includes('T-1605 step 6'), `${DOC} must name T-1605 step 6`);
 });
 

@@ -8,7 +8,7 @@ This page describes the split once it is complete. Three rules apply earlier, ea
 
 - The hold on infrastructure pull requests (section "Infrastructure changes during the cutover") starts when this page
   merges, which is stricter than starting at T-1604: AGENTS.md carries it from that merge, so an infrastructure pull
-  request waits for the owner's "plan read" from then on. The hourly desktop checker obeys it too.
+  request waits for the owner's "plan read" from then on. The hourly desktop checker may not merge such a pull request either; the owner confirms it enforces this (T-1604 step 2).
 - The rule against adding a path the private repository owns starts at T-1587 (the freeze). Until then new runbooks,
   infrastructure and operating docs are added here as before.
 - Desktop requests keep going to this repository's `handoff/desktop/` until T-1600, which pauses new desktop steps until
@@ -102,13 +102,15 @@ The rules below apply once the private repository exists (T-1585); until then ev
 Until T-1600 merges, requests go to this repository's `handoff/desktop/`, as AGENTS.md says now. The private repository
 does not exist before T-1585, and nothing moves before the seed (T-1586). After that the cards run in this order:
 
-- T-1585 (owner, step 13): the desktop checker is set to watch the private repository's `handoff/desktop/` as well as
-  this repository's. From then on one checker serves both.
 - T-1600: this repository's `handoff/` becomes a read-only archive (a test pins its file list) and its README says new
   requests go to the private repository. The same card adds one sentence to AGENTS.md: start no card that needs a
-  desktop step until the agent rules are rewritten. So between T-1600 and T-1601 no desktop step starts.
-- T-1601: AGENTS.md and the agent skills send new requests to the private repository's `handoff/desktop/`, and the merge
-  gate reads their results from the private `handoff/done/`.
+  desktop step until the agent rules are rewritten. A request already in flight is finished before T-1600 merges, so
+  between T-1600 and T-1601 no desktop step starts.
+- T-1601: before it merges, the owner checks that the desktop checker can watch two repositories (this one and the
+  private one). If it cannot, the owner stops and tells the main session, and no request is sent to the private
+  repository until it can. Once the owner has verified this and set the checker to watch both, AGENTS.md and the agent
+  skills send new requests to the private repository's `handoff/desktop/`, and the merge gate reads their results from
+  the private `handoff/done/`.
 - T-1603 (owner, step 4): the checker stops watching this repository's archive and serves the private repository alone.
 
 From T-1601 a request carries two extra lines beyond the format in `handoff/README.md`:
@@ -209,7 +211,7 @@ marked where it starts and where it ends.
 22. T-1598: public removal, workflows and deploy tooling.
 23. T-1599: public removal, infrastructure.
 24. T-1600: public removal, docs and the handoff archive.
-25. T-1601: agent rules for two repositories.
+25. T-1601 (an owner check of the desktop checker comes first): agent rules for two repositories.
 26. T-1607: private cleanup after the cutover.
 27. T-1603 (owner): finish the split.
 28. T-1608 (owner; on launch day): turn on the stage schedule.
@@ -220,10 +222,11 @@ The plain steps are in each card:
 
 - T-1604: now. Pause the public plan check, hold infrastructure pull requests, delete old plan comments, take the runner
   off this repository.
-- T-1585: create the private repository, move the runner, point the desktop checker at both repositories.
+- T-1585: create the private repository, move the runner.
 - T-1596: secrets, trust apply.
 - T-1597: two secrets before its merge.
 - T-1605: prod pipeline apply, first private deploy.
 - T-1598: turn the trust switch off after its merge.
 - T-1603: finish, including deleting old logs of the moved workflows and stopping the desktop checker from watching this repository.
+- The owner's checks on the desktop checker: that it enforces the hold (T-1604 step 2) and that it can watch two repositories (before T-1601 merges).
 - T-1608: launch day.
