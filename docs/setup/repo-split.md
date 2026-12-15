@@ -183,6 +183,10 @@ A held pull request merges only after the owner has run its plan by hand (T-1604
 - The plan runs in a shell whose only AWS identity is the read-only plan role: in the AWS console, switch role to the
   plan role before opening CloudShell (CloudShell always carries the console identity, even after an assume-role inside
   it), or in a local terminal with no other AWS profile or credential configured. Never an administrator session.
+- If the switch into the plan role is refused, no plan is run and the pull request stays held: the plan role's trust is
+  not widened and no other role is used.
+- The seed pull request of T-1586 adds all of `infra/` to the private repository, so it is held the same way: the owner
+  reads its diff, runs its plan and writes "plan read".
 - The split's own cards that change Terraform in that window (T-1591, T-1602) follow the same rule. The owner's applies
   of them (T-1596, T-1605) read their plans anyway.
 
@@ -228,7 +232,7 @@ The plain steps are in each card:
   off this repository.
 - T-1585: create the private repository, move the runner.
 - T-1596: secrets, trust apply.
-- T-1597: two secrets before its merge.
+- T-1597: two secrets before it is built (the card waits for them).
 - T-1605: prod pipeline apply, first private deploy.
 - T-1598: turn the trust switch off after its merge.
 - T-1603: finish, including deleting old logs of the moved workflows and stopping the desktop checker from watching this repository.
