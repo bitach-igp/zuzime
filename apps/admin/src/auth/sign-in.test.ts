@@ -59,19 +59,43 @@ describe('TST-AUTH-009 (c) of T-1510: the prefix rule for every cookie this flow
   it('outside local the session, attempt and step-up cookies, set and cleared, are __Host- prefixed, Secure, path /, with no Domain', async () => {
     for (const environment of ['preview', 'staging', 'production']) {
       const writes = await owned({ environment, protocol: 'https:' });
-      expect([...new Set(writes.map((w) => w.name))].sort()).toEqual(['__Host-zuz_admin_attempt', '__Host-zuz_admin_staff', '__Host-zuz_admin_stepup']);
+      // The prefixed names are the live ones; sign-out also expires the three bare old names (T-1628 d).
+      expect([...new Set(writes.map((w) => w.name))].sort()).toEqual(['__Host-zuz_admin_attempt', '__Host-zuz_admin_staff', '__Host-zuz_admin_stepup', 'zuz_admin_attempt', 'zuz_admin_staff', 'zuz_admin_stepup']);
       for (const w of writes) {
         expect(w).toMatchObject({ secure: true, path: '/', httpOnly: true, sameSite: 'strict' });
         expect(w).not.toHaveProperty('domain');
       }
     }
     // Behind the load balancer the console sees http; the cookie is still Secure and prefixed.
-    for (const w of await owned({ environment: 'staging', protocol: 'http:' })) expect(w).toMatchObject({ secure: true, name: expect.stringMatching(/^__Host-/) });
+    const behind = await owned({ environment: 'staging', protocol: 'http:' });
+    for (const w of behind) expect(w).toMatchObject({ secure: true });
+    for (const w of behind.filter((x) => x.value !== '')) expect(w.name).toMatch(/^__Host-/); // what is set (not expired) is prefixed
   });
 
   it('a local console keeps the plain names (a __Host- cookie cannot be set over http), Secure only over https', async () => {
     for (const w of await owned({ environment: 'local', protocol: 'http:' })) expect(w).toMatchObject({ secure: false, name: expect.stringMatching(/^zuz_admin_(attempt|staff|stepup)$/) });
     for (const w of await owned({ environment: 'local', protocol: 'https:' })) expect(w).toMatchObject({ secure: true, name: expect.stringMatching(/^zuz_admin_/) });
+  });
+
+  // T-1628 (d): a cookie left under a pre-T-1510 bare name is never read; sign-out also expires it so it does not linger.
+  it('(T-1628 d) outside local sign-out expires the __Host- names and the three bare old names (path /, Secure, no Domain)', async () => {
+    const BARE = ['zuz_admin_staff', 'zuz_admin_stepup', 'zuz_admin_attempt'];
+    for (const environment of ['preview', 'staging', 'production']) {
+      const { api } = fakeApi();
+      const c = jar();
+      await signOut({ api, jar: c.jar, where: { environment, protocol: 'https:' } });
+      expect(c.writes.map((w) => w.name).sort()).toEqual([...BARE.map((b) => `__Host-${b}`), ...BARE].sort());
+      for (const w of c.writes) expect(w).toMatchObject({ value: '', maxAge: 0, path: '/', secure: true });
+      for (const w of c.writes) expect(w).not.toHaveProperty('domain');
+    }
+  });
+
+  it('(T-1628 d) inside local the bare names are the live ones: each is cleared once, and no __Host- name is written', async () => {
+    const { api } = fakeApi();
+    const c = jar();
+    await signOut({ api, jar: c.jar, where: { environment: 'local', protocol: 'http:' } });
+    expect(c.writes.map((w) => w.name).sort()).toEqual(['zuz_admin_attempt', 'zuz_admin_staff', 'zuz_admin_stepup']);
+    for (const w of c.writes) expect(w).toMatchObject({ value: '', maxAge: 0, path: '/' });
   });
 
   it('a staff cookie under the old bare name is not the session: sign-out finds no secret and tells the API nothing', async () => {
@@ -238,7 +262,8 @@ describe('TST-AUTH-009 (d) the sign-out route', () => {
   it('signOut clears exactly the cookies this flow owns: the staff session, the step-up token and the ceremony attempt', async () => {
     const c = jar({ [STAFF_SESSION_COOKIE]: SECRET });
     await signOut({ api: fakeApi().api, jar: c.jar, where });
-    expect(c.writes.map((w) => w.name).sort()).toEqual([ATTEMPT_COOKIE, STAFF_SESSION_COOKIE, STEP_UP_COOKIE].sort());
+    // The three live names, and (outside local) the three bare old names expired too (T-1628 d).
+    expect(c.writes.map((w) => w.name).sort()).toEqual([ATTEMPT_COOKIE, STAFF_SESSION_COOKIE, STEP_UP_COOKIE, 'zuz_admin_attempt', 'zuz_admin_staff', 'zuz_admin_stepup'].sort());
     for (const w of c.writes) expect(w).toMatchObject({ value: '', maxAge: 0, httpOnly: true });
   });
 });

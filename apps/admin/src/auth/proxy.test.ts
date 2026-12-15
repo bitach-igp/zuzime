@@ -284,6 +284,19 @@ describe('staff session through the Next proxy (TST-AUTH-009 b, c, h)', () => {
     expect(dead.headers.get('set-cookie') ?? '').toMatch(/^__Host-zuz_admin_staff=;/);
   });
 
+  it('(T-1628 c) a gate that throws logs one line starting "admin proxy: gate failed:" with the error and the problem code, and nothing of the cookie value', async () => {
+    const { api, call } = await boot();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    api.answer = () => Response.json({ code: 'CONSOLE_ASSERTION_INVALID' }, { status: 401 });
+    const res = await call('/customers/abc', { cookie: `__Host-zuz_admin_staff=${SECRET}` });
+    expect(res.status).toBe(500);
+    expect(log).toHaveBeenCalledTimes(1);
+    const line = log.mock.calls[0]!.map(String).join(' ');
+    expect(line).toMatch(/^admin proxy: gate failed:/);
+    expect(line).toMatch(/CONSOLE_ASSERTION_INVALID/);
+    expect(line).not.toContain(SECRET);
+  });
+
   it('(c) the cleared cookie is not Secure only for a local console over http', async () => {
     const { api, call } = await boot({ ADMIN_ENVIRONMENT: 'local', ADMIN_BASE_URL: 'http://localhost:3100' });
     api.answer = () => Response.json({ code: 'UNAUTHENTICATED' }, { status: 401 });
