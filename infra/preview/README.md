@@ -50,9 +50,31 @@ container exits 0 (a wait that gives up stops the task).
 - **Which database.** The task's default `PGDATABASE` is staging's REAL database (`club`). The only override is the container environment
   `PGDATABASE=<preview db>`; the script refuses (exit 2, before any AWS call) every name but `preview_app` and `preview_<digits>` and any task
   definition family that does not end in `-migrate`, and stops the task if ECS's response does not echo the override.
-- **When.** The image tag is a trigger, so it runs on every deploy of the standing instance and every push to a labelled PR; the migrations
-  are idempotent. It is its own resource, with neither `prevent_destroy` nor a destroy provisioner: replacing it changes no database, and the
-  standing database's resource (create only, `prevent_destroy`, `ignore_changes = [triggers]`) is untouched.
+- **When (T-1566).** Not on the api/worker image tag: the task runs the RELEASE's migrate image, so that tag says nothing about it, and the same
+  image against a database it already migrated applies nothing new (about 5 minutes for no change). `null_resource.migrate` re-runs when its
+  outcome could differ: on the first apply; when the database is new or was replaced (`database_id`, the id of `null_resource.database` or
+  `standing_database`: a recreated database is empty); when the database name changes; when `db_content` changes, a sha256 that Terraform
+  computes from the checkout over every file under `db/` (migrations, `atlas.sum`, `prepare.mjs`, `roles.sql`) and `tools/migrate/Dockerfile`; and
+  when the task's wiring changes (cluster, family, subnets, group, region, role). It is its own resource, with neither `prevent_destroy` nor a
+  destroy provisioner: replacing it changes no database, and the standing database's resource (create only, `prevent_destroy`,
+  `ignore_changes = [triggers]`) is untouched. A failed run taints it, so the next apply runs it again.
+  - **Why not the image digest.** The family is all this stack reads (the revision is not exported), and a digest would not help: `release.yml`
+    labels every image with its commit, so `zuz/migrate`'s digest changes on every release whatever changed, and a digest trigger re-runs about
+    as often as the tag did. The hash is of the content the image is built from. It covers all of `db/` (a superset of the build context, which
+    skips only `*.test.ts`): an edit to a README under `db/` costs one extra, harmless run; a missed one would leave the schema behind. A `COPY`
+    source added to `tools/migrate/Dockerfile` must be added to `local.migrate_content_hash` (`tools/preview-migrate-trigger.test.mjs` fails
+    until it is).
+  - **The one lag.** The task runs the release that is current when the apply runs. A push to main that adds a migration is deployed before its own
+    release is (the release takes minutes longer), so that apply migrates with the PREVIOUS release and the new migration reaches the preview
+    only with a later run. Before T-1566 the next push healed it by accident (every tag re-ran the task); now nothing does until `db/` changes
+    again. Heal it by hand once the release has deployed to staging: Actions, `preview-app`, Run workflow, tick `remigrate` (it applies with
+    `-replace=null_resource.migrate`; a push never does). A per-PR preview heals when the PR's own `db/` changes (merging main into it does).
+    If the standing preview's api exits with `relation "..." does not exist` after a migration merged, this is the first thing to try.
+    `preview-app.yml` says so on the run: on a push it compares the pushed commits with `db/` and `tools/migrate/Dockerfile` and, when they changed
+    (or the comparison cannot be made), emits a `::warning::` and a job-summary line naming the `remigrate` run; the "Wait for the api to answer"
+    failure message names it as well.
+  - **After a manual database drop.** Only a person drops `preview_app`. `standing_database` ignores its triggers, so it is not re-created by
+    itself either: run the same `remigrate` after re-creating it by hand, or the new database stays empty.
 - **Which migrations.** The release's image, not the PR's own: the task holds the master credentials, so a pull request's code must not run
   there. A migration that landed after the last release reaches a preview with that release (the staging deploy updates the task definition).
 - **Roles.** `prepare.mjs` sets the service roles' passwords from the same secrets as staging and re-runs `roles.sql` (idempotent), which is how
@@ -62,9 +84,11 @@ container exits 0 (a wait that gives up stops the task).
 - **Time limit.** `aws ecs wait tasks-stopped` gives up after about 10 minutes (100 polls, 6 seconds apart). The script then stops the task,
   which can be partway through a migration. That is acceptable on a preview database: the migrations are idempotent and the next apply runs
   the task again.
-- **Plans.** `null_resource.migrate` is replaced on every image tag and the api and worker `depend_on` it, so the `ecs-service` module's data
-  sources (`aws_region`, the policy documents) are read at apply time, not at plan time, and a plan also lists in-place updates of the services'
-  IAM roles and policies beside the image change. Expected; nothing is replaced or destroyed by it.
+- **Plans.** On a run where nothing above changed, `null_resource.migrate` is not in the plan: the apply only rolls the api and worker to the
+  new image (`0 added, 2 changed`-sized, no `local-exec` lines). When it is replaced, the api and worker `depend_on` it, so the `ecs-service`
+  module's data sources (`aws_region`, the policy documents) are read at apply time and the plan also lists in-place updates of the services' IAM
+  roles and policies beside the image change. Expected; nothing is replaced or destroyed by it. The first apply after T-1566 replaces it once
+  (its triggers lost `image_tag` and gained `database_id` and `db_content`).
 - **Access.** Nothing new in `modules/oidc`: `zuz-github-ci` and `zuz-github-preview-app` only assume `zuz-deploy`, whose `PowerUserAccess`
   already covers `ecs:RunTask` (the staging deploy runs this task the same way, `tools/release/deploy/run-migrate.sh`).
 

@@ -201,6 +201,8 @@ jobs:
 
       # -lock=false: the plan role may not write the lock table. No -out: there is never a saved plan to apply.
       # Exit codes (-detailed-exitcode): 0 no changes, 2 changes, anything else failed.
+      # T-1568: the runner starts this shell as `bash -e -o pipefail` and `set -uo pipefail` below does not clear -e, so the plan's exit code is
+      # taken with `|| rc=$?`; unguarded, exit 2 (changes, a normal result) ended the step before the code was recorded.
       - name: Terraform plan
         id: plan
         if: ${{ steps.check.outputs.ready == 'true' }}
@@ -209,8 +211,8 @@ jobs:
         run: |
           set -uo pipefail
           dir="$RUNNER_TEMP/tfplan"
-          terraform plan -no-color -input=false -lock=false -detailed-exitcode -var assume_role_name=zuz-plan -var "image_tag=${TAG}" -var-file="$RUNNER_TEMP/tfplan/pager.tfvars.json" -var-file="$RUNNER_TEMP/tfplan/digests.tfvars.json" > "$dir/plan.txt" 2>&1
-          rc=$?
+          rc=0
+          terraform plan -no-color -input=false -lock=false -detailed-exitcode -var assume_role_name=zuz-plan -var "image_tag=${TAG}" -var-file="$RUNNER_TEMP/tfplan/pager.tfvars.json" -var-file="$RUNNER_TEMP/tfplan/digests.tfvars.json" > "$dir/plan.txt" 2>&1 || rc=$?
           echo "exitcode=${rc}" >> "$GITHUB_OUTPUT"
           {
             echo "### Terraform plan: staging (exit ${rc})"
