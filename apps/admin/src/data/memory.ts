@@ -415,6 +415,15 @@ export function memoryAdminData(): AdminData {
 
     ...memoryTeam(log),
 
+    async staffAudit(staffId, by) {
+      requireAuditReader(by);
+      return audit.filter((a) => a.subject === staffId).map((a, i) => ({ seq: i + 1, at: a.at, actorId: a.actor, actorRole: 'admin', action: a.action, reason: a.detail ?? '', payload: {} })).reverse();
+    },
+    async verifyAudit(by) {
+      requireAuditReader(by);
+      return { ok: true, entries: audit.length };
+    },
+
     async auditLog() {
       return [...audit].reverse();
     },
@@ -433,6 +442,11 @@ const newCode = (): string => {
 };
 const staffId = (n: number) => `01932e5a-0000-7000-8000-00000000d${n.toString(16).padStart(3, '0')}`;
 export const MEMORY_TEAM = { danaAdmin: staffId(0xa1), eliAdmin: staffId(0xa2), noaOps: staffId(0xb1), yossiSuspended: staffId(0xc1), miriamInvited: staffId(0xe1), openInvite: '01932e5a-0000-7000-8000-00000000d0f1' } as const;
+
+/** The API's role set for the audit operations (T-1623). */
+const requireAuditReader = (by: AdminActor) => {
+  if (!by.roles.includes('admin') && !by.roles.includes('compliance')) throw new AdminDataError('FORBIDDEN', 'Needs one of: admin, compliance');
+};
 
 function memoryTeam(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listTeam' | 'proposeTeamChange' | 'decideTeamChange' | 'suspendStaff'> {
   const members: StaffMemberRow[] = [

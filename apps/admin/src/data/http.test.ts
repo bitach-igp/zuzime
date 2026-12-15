@@ -101,6 +101,7 @@ async function setup(clock?: () => Promise<Date>) {
     if (url.pathname === `/admin/price-rules/${rule1.id}/reject`) return Response.json({ ...rule1, state: 'rejected' });
     if (url.pathname === '/admin/audit' && auditDenied) return problemOf(auditDenied.status, auditDenied.code, 'Needs one of: admin, compliance');
     if (url.pathname === '/admin/audit') return Response.json({ items: [{ seq: 1, id: 'e1', at: '2026-11-01T09:00:00Z', actorId: 'p-ops-2', actorRole: 'admin', action: 'flag.flip', subject: url.searchParams.get('subject'), reason: 'go live', payload: {}, hash: 'h', prevHash: 'genesis' }] });
+    if (url.pathname === '/admin/audit/verify') return Response.json({ ok: false, entries: 9, brokenAtSeq: 4, reason: 'hash mismatch' });
     return new Response('nope', { status: 500 });
   };
   const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1', US: 'https://api-us.zuz.example/v1' }, signer, actor: async () => ({ subject: 'zvi', roles: ['ops'] }), fetch: fetchImpl, ...(clock ? { clock } : {}) });
@@ -157,6 +158,37 @@ describe('httpAdminData', () => {
     await expect(data.auditLog()).rejects.toMatchObject({ code: 'FORBIDDEN' });
     denyAudit(503, 'PROVIDER_UNAVAILABLE');
     await expect(data.auditLog()).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  });
+
+  it('staffAudit reads GET /admin/audit for the staff id at the 200 cap and verifyAudit posts the walk, neither with a step-up (T-1626)', async () => {
+    const { data, calls, denyAudit } = await setup();
+    const id = '01932e5a-0000-7000-8000-00000000d0a1';
+    const actor = { subject: 'zvi', roles: ['admin'] };
+    const rows = await data.staffAudit(id, actor);
+    expect(rows).toEqual([{ seq: 1, at: '2026-11-01T09:00:00Z', actorId: 'p-ops-2', actorRole: 'admin', action: 'flag.flip', reason: 'go live', payload: {} }]);
+    const read = calls.find((c) => c.url.startsWith('/admin/audit?'))!;
+    expect(read.method).toBe('GET');
+    expect(new URL(`http://x${read.url}`).searchParams.get('subject')).toBe(id);
+    expect(new URL(`http://x${read.url}`).searchParams.get('limit')).toBe('200');
+    expect(await data.verifyAudit(actor)).toEqual({ ok: false, entries: 9, brokenAtSeq: 4, reason: 'hash mismatch' });
+    expect(calls.find((c) => c.url === '/admin/audit/verify')).toMatchObject({ method: 'POST' });
+    denyAudit(403, 'FORBIDDEN');
+    await expect(data.staffAudit(id, actor)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+
+  it('the staff audit calls send no X-Step-Up header (T-1626)', async () => {
+    const seen: Headers[] = [];
+    // A recording fetch: the shared setup does not keep headers.
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const rec = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => ({ subject: 'zvi', roles: ['admin'] }), stepUpToken: async () => 'tok', fetch: async (input, init) => {
+      seen.push(new Headers(init?.headers));
+      return String(input).includes('/verify') ? Response.json({ ok: true, entries: 0 }) : Response.json({ items: [] });
+    } });
+    await rec.staffAudit('01932e5a-0000-7000-8000-00000000d0a1', { subject: 'zvi', roles: ['admin'] });
+    await rec.verifyAudit({ subject: 'zvi', roles: ['admin'] });
+    expect(seen).toHaveLength(2);
+    for (const h of seen) expect(h.has('x-step-up')).toBe(false);
   });
 
   it('the providers page tells a role that cannot read the audit log who can (T-1623)', async () => {
