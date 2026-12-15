@@ -310,7 +310,7 @@
       "file": "T-0919-console-home.png",
       "card": "T-0919",
       "app": "admin",
-      "persona": "Abe Admin (staff-admin-2, signed in through the simulator identity provider)",
+      "persona": "Abe Admin (staff-admin-2, signed in with his persona passkey)",
       "route": "/",
       "locale": "en",
       "viewport": {
@@ -320,22 +320,6 @@
       "theme": "light",
       "status": "recorded",
       "state": "Admin console Today page",
-      "flow": "admin-console"
-    },
-    {
-      "file": "T-0919-idp-picker.png",
-      "card": "T-0919",
-      "app": "simulator",
-      "persona": "none (the simulator identity provider's staff picker)",
-      "route": "/oidc/authorize",
-      "locale": "en",
-      "viewport": {
-        "width": 1200,
-        "height": 800
-      },
-      "theme": "light",
-      "status": "recorded",
-      "state": "The simulator identity provider's list of staff to sign in as",
       "flow": "admin-console"
     },
     {

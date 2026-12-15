@@ -495,22 +495,20 @@ const SCENARIOS = [
   },
   {
     id: 'admin-console',
-    title: 'Admin console: the identity provider picker and the Today page (Abe Admin, T-0919)',
+    title: 'Admin console: the Today page after signing in as Abe Admin with his persona passkey (T-0919, T-1492)',
     async run() {
-      const { context, page } = await open('T-0919-idp-picker.png');
+      const { context, page } = await open('T-0919-console-home.png');
+      // `next dev` compiles each route on its first request, so the first sign-in of a run can bounce; each attempt is bounded and starts over.
       for (let attempt = 1; ; attempt++) {
         try {
           await page.goto(URLS.admin, { timeout: 120_000 });
-          await page.getByText('Sign in with Identity Center').click({ timeout: 60_000 });
-          await page.getByText('Simulator identity provider').waitFor({ timeout: 60_000 });
+          await page.getByTestId('persona-staff-admin-2').click({ timeout: 60_000 });
+          await page.waitForURL((u) => u.origin === URLS.admin && !u.pathname.startsWith('/auth'), { timeout: 60_000 });
           break;
         } catch (err) {
           if (attempt === 3) throw err;
         }
       }
-      await shoot(page, 'T-0919-idp-picker.png');
-      await page.getByText('Abe Admin').click();
-      await page.waitForURL((u) => u.origin === URLS.admin && !u.pathname.startsWith('/auth'), { timeout: 60_000 });
       await page.getByText('Today').first().waitFor({ timeout: 60_000 });
       await shoot(page, 'T-0919-console-home.png');
       await context.close();

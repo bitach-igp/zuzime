@@ -5,7 +5,6 @@ import type { SimulatorHost} from './host.ts';
 import { type Simulators } from './host.ts';
 import { assistantRoute, type DemoAssistant } from './assistant.ts';
 import type { CrowdedHttpSimulator } from './crowded-http.ts';
-import { OidcIssuer } from './oidc.ts';
 
 type Json = Record<string, unknown> | unknown[] | string | number | boolean | null;
 
@@ -24,9 +23,8 @@ export interface PanelJobs {
   onClockAdvanced?(): Promise<void>;
 }
 
-/** What the socket binding adds: the OIDC issuer (T-0919), the request's headers, and the host's jobs (T-0920). */
+/** What the socket binding adds: the request's headers and the host's jobs (T-0920). */
 export interface PanelContext {
-  oidc?: OidcIssuer | undefined;
   headers?: Readonly<Record<string, string | string[] | undefined>>;
   jobs?: PanelJobs | undefined;
   /** The demo assistant (T-1017), an OAuth client of the API's authorization server. */
@@ -41,12 +39,6 @@ const json = (status: number, body: Json): PanelResponse => ({ status, body });
 export async function handle(host: SimulatorHost, method: string, url: string, rawBody = '', ctx: PanelContext = {}): Promise<PanelResponse> {
   const u = new URL(url, 'http://sim.local');
   const parts = u.pathname.split('/').filter(Boolean);
-  // The staff identity provider for the local console (T-0919); its token endpoint takes a form body.
-  if (parts[0] === 'oidc' && ctx.oidc) {
-    const hostHeader = ctx.headers?.['host'];
-    const r = await ctx.oidc.handle(method, u.pathname.slice('/oidc'.length), u.searchParams, rawBody, typeof hostHeader === 'string' ? hostHeader : undefined);
-    return { status: r.status, body: r.body, contentType: r.contentType, ...(r.headers ? { headers: r.headers } : {}) };
-  }
   if (parts[0] === 'assistant' && ctx.assistant) {
     const r = await assistantRoute(ctx.assistant, method, u.pathname.slice('/assistant'.length), u.searchParams);
     if (r) return { status: r.status, body: r.body as Json, ...(r.contentType ? { contentType: r.contentType } : {}), ...(r.headers ? { headers: r.headers } : {}) };
@@ -102,14 +94,13 @@ export async function handle(host: SimulatorHost, method: string, url: string, r
 }
 
 export function createServer(host: SimulatorHost, opts: { jobs?: PanelJobs; assistant?: DemoAssistant; crowded?: CrowdedHttpSimulator } = {}): http.Server {
-  const oidc = OidcIssuer.create();
   return http.createServer(async (req, res) => {
     let raw = '';
     req.setEncoding('utf8');
     for await (const chunk of req) raw += chunk;
     let out: PanelResponse;
     try {
-      out = await handle(host, req.method ?? 'GET', req.url ?? '/', raw, { oidc: await oidc, headers: req.headers, jobs: opts.jobs, assistant: opts.assistant, crowded: opts.crowded });
+      out = await handle(host, req.method ?? 'GET', req.url ?? '/', raw, { headers: req.headers, jobs: opts.jobs, assistant: opts.assistant, crowded: opts.crowded });
     } catch (e) {
       out = json(400, { error: 'bad_request', detail: (e as Error).message });
     }
