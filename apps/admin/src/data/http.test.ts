@@ -568,7 +568,8 @@ describe('the legal document calls (T-1622, TST-ADM-001 b)', () => {
   it('reads GET /admin/legal/documents (and the public texts in force) with no step-up, keeping the whole text and dropping the bodies in force', async () => {
     const { data, seen } = await setup();
     const o = await data.listLegalProposals(WHO);
-    expect(seen.map((c) => [c.method, c.path, c.stepUp])).toEqual([['GET', '/admin/legal/documents', null], ['GET', '/legal/documents', null]]);
+    // The two reads run side by side, so the order they arrive in is not part of the contract.
+    expect(seen.map((c) => [c.method, c.path, c.stepUp]).sort((x, y) => String(x[1]).localeCompare(String(y[1])))).toEqual([['GET', '/admin/legal/documents', null], ['GET', '/legal/documents', null]]);
     expect(o.proposals).toEqual([{ ...proposal }]);
     expect(o.inForce).toEqual([{ docKey: 'terms', version: 3, title: { en: 'Terms', he: 'תנאים' }, effectiveAt: '2026-09-01T00:00:00.000Z' }]);
   });
