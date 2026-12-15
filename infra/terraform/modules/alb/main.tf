@@ -165,6 +165,14 @@ locals {
 # host, its method for that host and its path for that host and method are all listed together, so two routes are never mixed. Keys are sorted
 # (a map's keys always are), so the rule priorities are stable: 50 for the host rule, 51 + host index for a host's method rule, 70 + group index
 # for a group's path rule (the managed groups take 10 + index, the webhook rule 100).
+# T-1500: an admin or exempt host is matched as a regular expression after LOWERCASE, never as exact text: the listener may route a Host that carries a
+# port (admin.<domain>:443) or a trailing dot, and an exact match would let that request past a rule written for the host (fail open). The regular
+# expression takes the lower-cased name, an optional trailing dot and an optional port, so any variant that reaches the host is also counted.
+locals {
+  host_regex       = { for h in distinct(concat(local.large_body_hosts, var.admin_host_rules == null ? [] : [lower(var.admin_host_rules.host)])) : h => "^${replace(h, ".", "\\.")}\\.?(:[0-9]+)?$" }
+  admin_host_regex = var.admin_host_rules == null ? null : local.host_regex[lower(var.admin_host_rules.host)]
+}
+
 locals {
   large_body_hosts = distinct([for r in var.large_body_routes : lower(r.host)])
   large_body_host_rules = {
@@ -302,9 +310,8 @@ resource "aws_wafv2_web_acl" "this" {
           scope_down_statement {
             and_statement {
               statement {
-                byte_match_statement {
-                  positional_constraint = "EXACTLY"
-                  search_string         = lower(rule.value.host)
+                regex_match_statement {
+                  regex_string = local.admin_host_regex
                   field_to_match {
                     single_header {
                       name = "host"
@@ -352,9 +359,8 @@ resource "aws_wafv2_web_acl" "this" {
       statement {
         and_statement {
           statement {
-            byte_match_statement {
-              positional_constraint = "EXACTLY"
-              search_string         = lower(rule.value.host)
+            regex_match_statement {
+              regex_string = local.admin_host_regex
               field_to_match {
                 single_header {
                   name = "host"
@@ -445,9 +451,8 @@ resource "aws_wafv2_web_acl" "this" {
             content {
               not_statement {
                 statement {
-                  byte_match_statement {
-                    positional_constraint = "EXACTLY"
-                    search_string         = exempt_host.value
+                  regex_match_statement {
+                    regex_string = local.host_regex[exempt_host.value]
                     field_to_match {
                       single_header {
                         name = "host"
@@ -490,9 +495,8 @@ resource "aws_wafv2_web_acl" "this" {
             }
           }
           statement {
-            byte_match_statement {
-              positional_constraint = "EXACTLY"
-              search_string         = exempt.key
+            regex_match_statement {
+              regex_string = local.host_regex[exempt.key]
               field_to_match {
                 single_header {
                   name = "host"
@@ -553,9 +557,8 @@ resource "aws_wafv2_web_acl" "this" {
             }
           }
           statement {
-            byte_match_statement {
-              positional_constraint = "EXACTLY"
-              search_string         = exempt.value.host
+            regex_match_statement {
+              regex_string = local.host_regex[exempt.value.host]
               field_to_match {
                 single_header {
                   name = "host"

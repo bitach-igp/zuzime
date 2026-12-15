@@ -146,7 +146,15 @@ Since T-1500 (owner answer 8, no VPN) the console is at `https://admin.<domain>`
 global per-address limit, a tighter per-address limit of 100 requests per 5 minutes on `/auth/`, and an optional country allow-list,
 `admin_allowed_countries`, empty by default), and staff sign in with a Zuz staff passkey. There is no Client VPN, no Identity Center SAML provider and no
 `identity_center_saml_metadata` variable any more; an existing environment's apply destroys the endpoint, its subnets and the provider, and the internal
-admin load balancer (the console's record moves to the public one). The load balancer appends the connecting address to `X-Forwarded-For`
+admin load balancer (the console's record moves to the public one).
+
+**Owner step before that apply, only where the internal admin load balancer exists (T-1500).** `deletion_protection` is on by default in both roots, and AWS refuses to
+delete a protected load balancer, so the apply would stop partway at `module.admin_alb`. Turn the protection off on that one load balancer first, as a one-time
+console or CLI step by the owner, never from a session: `aws elbv2 modify-load-balancer-attributes --load-balancer-arn <arn of <env-name>-admin>
+--attributes Key=deletion_protection.enabled,Value=false` (the internal one named `zuz-<env>-admin`, not the public `zuz-<env>`). Do not set the root's
+`deletion_protection` variable to false for this: it is one switch for the database and every other load balancer too. The plan then shows the
+destroy (state drift on that attribute is expected and harmless: the resource is being removed). A fresh environment, whose first apply never builds
+that load balancer, needs nothing. Check first with `aws elbv2 describe-load-balancers --names zuz-<env>-admin`. The load balancer appends the connecting address to `X-Forwarded-For`
 (`xff_header_processing_mode = "append"`), which the console's last-entry rule relies on. The smoke check `admin-public-sign-in` replaces
 `admin-closed-outside-vpn`: it now proves the sign-in page and its security headers, and that a request with no session is sent to sign-in.
 

@@ -517,7 +517,7 @@ describe('the WAF lets one route past the body-size rule and no other (T-0068)',
   it('blocks the labelled request when the host, the method for the host or the path for the host and method is not an exempt one, after the managed groups', () => {
     const idx = '$' + '{exempt.value.index}';
     const parts = {
-      host: { name: 'body-size-outside-exempt-host', leaf: /search_string\s*=\s*exempt_host\.value[\s\S]*single_header\s*\{\s*name\s*=\s*"host"[\s\S]*type\s*=\s*"LOWERCASE"/, priority: 50, nots: 1 },
+      host: { name: 'body-size-outside-exempt-host', leaf: /regex_string\s*=\s*local\.host_regex\[exempt_host\.value\][\s\S]*single_header\s*\{\s*name\s*=\s*"host"[\s\S]*type\s*=\s*"LOWERCASE"/, priority: 50, nots: 1 },
       method: { name: `body-size-outside-exempt-method-${idx}`, leaf: /search_string\s*=\s*exempt_method\.value[\s\S]*method\s*\{\}/, priority: /priority\s*=\s*51 \+ exempt\.value\.index/, nots: 1 },
       path: { name: `body-size-outside-exempt-path-${idx}`, leaf: /regex_match_statement[\s\S]*regex_string\s*=\s*length\(exempt\.value\.paths\) == 1 \? exempt\.value\.paths\[0\] : join\("\|", \[for p in exempt\.value\.paths : "\(\$\{p\}\)"\]\)[\s\S]*uri_path\s*\{\}/, priority: /priority\s*=\s*70 \+ exempt\.value\.index/, nots: 1 },
     };
@@ -539,7 +539,7 @@ describe('the WAF lets one route past the body-size rule and no other (T-0068)',
     expect(70 + 19).toBeLessThan(100); // 20 host and method pairs at most (the variable's validation)
     expect([...alb.matchAll(/^\s*name\s*=\s*"body-size-outside-exempt-/gm)]).toHaveLength(3);
     // The path and method rules also pin the host they are for.
-    for (const n of ['method', 'path']) expect(rule(parts[n as 'method' | 'path'].name), n).toMatch(/search_string\s*=\s*exempt(\.value\.host|\.key)[\s\S]*single_header\s*\{\s*name\s*=\s*"host"/);
+    for (const n of ['method', 'path']) expect(rule(parts[n as 'method' | 'path'].name), n).toMatch(/regex_string\s*=\s*local\.host_regex\[exempt(\.value\.host|\.key)\][\s\S]*single_header\s*\{\s*name\s*=\s*"host"/);
   });
 
   it('is a module variable that defaults to no exemption, the method defaults to POST, and the list is bounded', () => {
@@ -855,7 +855,10 @@ describe('the public ALB protects the admin host and pins X-Forwarded-For (T-150
     const rate = rule('admin-auth-rate-limit');
     expect(rate).toMatch(/aggregate_key_type\s*=\s*"IP"/);
     expect(rate).toMatch(/limit\s*=\s*rule\.value\.auth_per_5_minutes/);
-    expect(rate).toMatch(/search_string\s*=\s*lower\(rule\.value\.host\)/);
+    // The host is a lower-cased regular expression with an optional trailing dot and port, never exact text (fail closed on a Host variant).
+    expect(rate).toMatch(/regex_string\s*=\s*local\.admin_host_regex[\s\S]*single_header\s*\{\s*name\s*=\s*"host"[\s\S]*type\s*=\s*"LOWERCASE"/);
+    expect(alb).toMatch(/host_regex\s*=\s*\{[^\n]*"\^\$\{replace\(h, ".", "\\\\\."\)\}\\\\\.\?\(:\[0-9\]\+\)\?\$"/);
+    expect(rate).not.toMatch(/byte_match_statement[\s\S]*name\s*=\s*"host"/);
     expect(rate).toMatch(/regex_string\s*=\s*local\.admin_auth_path_regex/);
     expect(alb).toMatch(/admin_auth_path_regex\s*=\s*"\^\/auth\/"/);
     expect(rate).toMatch(/for_each\s*=\s*var\.admin_host_rules == null \? \[\] : \[var\.admin_host_rules\]/);
@@ -865,7 +868,7 @@ describe('the public ALB protects the admin host and pins X-Forwarded-For (T-150
     const geo = rule('admin-country-allow-list');
     expect(geo).toMatch(/block\s*\{\}/);
     expect(geo).toMatch(/for_each\s*=\s*var\.admin_host_rules != null && try\(length\(var\.admin_host_rules\.countries\), 0\) > 0/);
-    expect(geo).toMatch(/and_statement[\s\S]*search_string\s*=\s*lower\(rule\.value\.host\)[\s\S]*not_statement[\s\S]*geo_match_statement\s*\{\s*country_codes\s*=\s*rule\.value\.countries/);
+    expect(geo).toMatch(/and_statement[\s\S]*regex_string\s*=\s*local\.admin_host_regex[\s\S]*type\s*=\s*"LOWERCASE"[\s\S]*not_statement[\s\S]*geo_match_statement\s*\{\s*country_codes\s*=\s*rule\.value\.countries/);
     expect(read('infra/terraform/modules/alb/variables.tf')).toMatch(/variable "admin_host_rules"[\s\S]*countries\s*=\s*optional\(list\(string\),\s*\[\]\)/);
   });
 });

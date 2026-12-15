@@ -95,7 +95,7 @@ run "one_route_exempted" {
   assert {
     condition = (
       length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-host"]).statement[0].and_statement[0].statement) == 2
-      && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-host"]).statement[0].and_statement[0].statement[1].not_statement[0].statement[0].byte_match_statement[0].search_string == "api-il.test.example"
+      && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-host"]).statement[0].and_statement[0].statement[1].not_statement[0].statement[0].regex_match_statement[0].regex_string == "^api-il\\.test\\.example\\.?(:[0-9]+)?$"
     )
     error_message = "T-0068: the host rule blocks a labelled request whose Host is not the exempt one"
   }
@@ -104,7 +104,7 @@ run "one_route_exempted" {
   assert {
     condition = (
       length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-path-0"]).statement[0].and_statement[0].statement) == 4
-      && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-path-0"]).statement[0].and_statement[0].statement[1].byte_match_statement[0].search_string == "api-il.test.example"
+      && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-path-0"]).statement[0].and_statement[0].statement[1].regex_match_statement[0].regex_string == "^api-il\\.test\\.example\\.?(:[0-9]+)?$"
       && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-path-0"]).statement[0].and_statement[0].statement[2].byte_match_statement[0].search_string == "POST"
       && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-path-0"]).statement[0].and_statement[0].statement[3].not_statement[0].statement[0].regex_match_statement[0].regex_string == "^/v1/institutions/[0-9a-f-]+/rosters$"
     )
@@ -143,7 +143,7 @@ run "two_routes_on_two_hosts_are_an_or_not_a_mix" {
   assert {
     condition = (
       length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-host"]).statement[0].and_statement[0].statement) == 3
-      && toset([for s in slice(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-host"]).statement[0].and_statement[0].statement, 1, 3) : s.not_statement[0].statement[0].byte_match_statement[0].search_string]) == toset(["api-il.test.example", "admin.test.example"])
+      && toset([for s in slice(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-host"]).statement[0].and_statement[0].statement, 1, 3) : s.not_statement[0].statement[0].regex_match_statement[0].regex_string]) == toset(["^api-il\\.test\\.example\\.?(:[0-9]+)?$", "^admin\\.test\\.example\\.?(:[0-9]+)?$"])
     )
     error_message = "T-1500: the host rule blocks a labelled request whose Host is neither exempt host"
   }
@@ -152,7 +152,7 @@ run "two_routes_on_two_hosts_are_an_or_not_a_mix" {
   assert {
     condition = alltrue([
       for r in aws_wafv2_web_acl.this.rule : (
-        r.statement[0].and_statement[0].statement[1].byte_match_statement[0].search_string == "admin.test.example"
+        r.statement[0].and_statement[0].statement[1].regex_match_statement[0].regex_string == "^admin\\.test\\.example\\.?(:[0-9]+)?$"
         ? r.statement[0].and_statement[0].statement[3].not_statement[0].statement[0].regex_match_statement[0].regex_string == "^/legal/documents$"
         : r.statement[0].and_statement[0].statement[3].not_statement[0].statement[0].regex_match_statement[0].regex_string == "^/v1/institutions/[0-9a-f-]+/rosters$"
       ) if startswith(r.name, "body-size-outside-exempt-path-")
@@ -296,10 +296,68 @@ run "admin_host_rate_rule_without_countries" {
   # Scoped by host (lower-cased) and by path (/auth/).
   assert {
     condition = (
-      one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).statement[0].rate_based_statement[0].scope_down_statement[0].and_statement[0].statement[0].byte_match_statement[0].search_string == "admin.test.example"
+      one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).statement[0].rate_based_statement[0].scope_down_statement[0].and_statement[0].statement[0].regex_match_statement[0].regex_string == "^admin\\.test\\.example\\.?(:[0-9]+)?$"
       && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).statement[0].rate_based_statement[0].scope_down_statement[0].and_statement[0].statement[1].regex_match_statement[0].regex_string == "^/auth/"
     )
     error_message = "T-1500: the admin rate rule counts only the admin host's /auth/ paths"
+  }
+}
+
+# T-1500: the admin host is matched so a Host variant the listener may still route to the admin service is counted too (fail closed): lower-cased, an optional
+# trailing dot, an optional port; nothing wider than that host.
+run "admin_host_match_covers_host_variants" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    admin_host_rules = { host = "Admin.test.example", countries = ["IL"] }
+  }
+
+  assert {
+    condition = (
+      alltrue([for h in ["admin.test.example", "admin.test.example.", "admin.test.example:443", "admin.test.example.:8443"] : can(regex(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).statement[0].rate_based_statement[0].scope_down_statement[0].and_statement[0].statement[0].regex_match_statement[0].regex_string, h))])
+      && !anytrue([for h in ["xadmin.test.example", "admin.test.example.evil.example", "admin-test.example", "admin.test.example:", "admin.test.example:44a", "api.test.example"] : can(regex(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-auth-rate-limit"]).statement[0].rate_based_statement[0].scope_down_statement[0].and_statement[0].statement[0].regex_match_statement[0].regex_string, h))])
+    )
+    error_message = "T-1500: the admin rate rule matches the admin host with an optional trailing dot and port, and no other host"
+  }
+
+  assert {
+    condition = (
+      alltrue([for h in ["admin.test.example", "admin.test.example.", "admin.test.example:443", "admin.test.example.:8443"] : can(regex(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]).statement[0].and_statement[0].statement[0].regex_match_statement[0].regex_string, h))])
+      && !anytrue([for h in ["xadmin.test.example", "admin.test.example.evil.example", "admin-test.example", "admin.test.example:", "admin.test.example:44a", "api.test.example"] : can(regex(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]).statement[0].and_statement[0].statement[0].regex_match_statement[0].regex_string, h))])
+    )
+    error_message = "T-1500: the country rule matches the admin host with an optional trailing dot and port, and no other host"
+  }
+
+  assert {
+    condition = alltrue([
+      for r in aws_wafv2_web_acl.this.rule : alltrue([
+        for t in r.statement[0].rate_based_statement[0].scope_down_statement[0].and_statement[0].statement[0].regex_match_statement[0].text_transformation : t.type == "LOWERCASE"
+      ]) if r.name == "admin-auth-rate-limit"
+    ])
+    error_message = "T-1500: the Host is lower-cased before it is matched"
+  }
+}
+
+# T-1500: the roots exempt a route on the admin host and give the same host its admin rules; one regular expression serves both.
+run "the_admin_host_may_also_be_an_exempt_host" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    large_body_routes = [{ host = "admin.test.example", path_regex = "^/legal/documents$" }]
+    admin_host_rules  = { host = "admin.test.example", countries = ["IL"] }
+  }
+
+  assert {
+    condition     = length([for r in aws_wafv2_web_acl.this.rule : r if startswith(r.name, "body-size-outside-exempt-") || startswith(r.name, "admin-")]) == 5
+    error_message = "T-1500: the host rule, method rule, path rule, rate rule and country rule all plan together"
   }
 }
 
@@ -323,7 +381,7 @@ run "admin_host_country_allow_list" {
   assert {
     condition = (
       length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]).action[0].block) == 1
-      && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]).statement[0].and_statement[0].statement[0].byte_match_statement[0].search_string == "admin.test.example"
+      && one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]).statement[0].and_statement[0].statement[0].regex_match_statement[0].regex_string == "^admin\\.test\\.example\\.?(:[0-9]+)?$"
       && toset(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "admin-country-allow-list"]).statement[0].and_statement[0].statement[1].not_statement[0].statement[0].geo_match_statement[0].country_codes) == toset(["IL", "US"])
     )
     error_message = "T-1500: the geo rule blocks the admin host from any country but IL and US, and matches no other host"

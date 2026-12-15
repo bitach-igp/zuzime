@@ -428,7 +428,7 @@ resource "aws_acm_certificate_validation" "this" {
   validation_record_fqdns = [for r in aws_route53_record.acm_validation : r.fqdn]
 }
 
-# The same names again in us-east-1, for CloudFront alone (T-1307); the ALBs and the Client VPN keep the regional certificate above.
+# The same names again in us-east-1, for CloudFront alone (T-1307); the ALBs keep the regional certificate above.
 # ACM's DNS validation token is per domain and account and "works for any AWS Region" (ACM user guide, DNS validation), so this
 # certificate validates through the records above and plans no second set.
 data "aws_region" "edge" {
