@@ -38,11 +38,11 @@ Pick the case.
 
 ## Resolution path
 - New staff and re-enrolment: finished when the person is `Active` on `/team`, with at least two passkeys.
-- Offboarding: finished when the person no longer appears on `/team` (removed accounts are not listed). If a removal cannot proceed because of the floor, case E first.
+- Offboarding: finished when the person no longer appears on `/team` (removed accounts are not listed). If a removal cannot proceed because there is no second active admin to approve it, case E first.
 - Failed sign-ins: finished when the person signed in, or is suspended and the cause (lost key, cloned key) is noted in the ticket. A source that keeps coming back is a WAF question (out of scope here: ask the infrastructure owner to tune `admin-auth-rate-limit`).
 - An approval nobody takes up expires: the "Expires" column on `/team` shows when. Propose it again.
 - Do not write to the database by hand, and do not give anyone a role by any route other than the invite and role-change flows. A suspended person returns only through "Reinstate" (two admins).
-- A code that may have been seen by someone else: re-enrol (case B), which kills the old code, or suspend and remove.
+- A code that may have been seen by someone else: for an active account, re-enrol (case B), which kills the old code, or suspend and remove; for a person who never enrolled, only Remove (two admins) and a fresh invite.
 
 ## Staff message
 In person or on a call you place, not by e-mail: "Your admin console code is read out once and works once, for the next {72 hours | 24 hours}. Enrol at admin.<domain>/auth/enrol, then add a second key under My passkeys. If you lose a key, tell an admin; there is no self-service recovery." · Channel: in person or voice
@@ -52,5 +52,5 @@ In person or on a call you place, not by e-mail: "Your admin console code is rea
 - `GET /admin/team` (operation `listAdminTeam`, the same data the page renders) agrees: the status, roles and passkey count of the person.
 - The audit rows for each change are written (`zuz_staff.change_proposed`, `zuz_staff.change_approved`, then `zuz_staff.invited`, `zuz_staff.reenrolment_issued`, `zuz_staff.removed`, `zuz_staff.suspended`, `zuz_staff.reinstated`, `zuz_staff.enrolled`, `zuz_staff.signed_in`, `zuz_staff.sign_in_failures`), but the admin console has no screen that lists them for staff (Customer 360 shows a member's audit only). Follow-up: an audit view for staff subjects. Until then the `/team` state above is the check.
 - Case D: `/team` shows the person's Last sign-in after the incident, or the person suspended. Do not use "no further mail" as the proof: the mail is sent only at the fifth failure.
-- Case E: the worker log has no `founding_alert_undelivered`, and the founding mail arrived once per code.
+- Case E: the worker log has no `founding_alert_undelivered`, and the founding mail arrived once per code (until the `zuz_staff.*` SES templates exist it cannot: with no `STAFF_ALERT_EMAIL` the log shows `founding_alert_skipped`, with SES `founding_alert_undelivered`; tell the other admins directly).
 - Post-incident note within 2 business days for case D and E.
