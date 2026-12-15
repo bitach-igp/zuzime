@@ -137,9 +137,9 @@ trust): the operator apply reverts that, after the operator has looked at who ma
 ## Staging's admin console starts when the VPN exists (T-1561, owner note)
 
 Staging's admin console cannot boot without `ADMIN_VPN_CIDRS`: its IP gate is the Client VPN's own subnets, and with no VPN there is
-no such list. A service that wants a task it cannot start is never stable, so step 10 (`aws ecs wait services-stable`) would fail every
+no such list. A service that wants a task it cannot start is never stable, so the stability wait (step 10 in the table above; `aws ecs wait services-stable`) would fail every
 release. `envs/staging` therefore ties the admin service to that same list: while `module.network.client_vpn_source_cidrs` is empty the
-service wants **no task** (desired count 0, and its scalable target held at 0 to 0), which is stable and passes the digest check of step 10
+service wants **no task** (desired count 0, and its scalable target held at 0 to 0), which is stable and passes the digest check of that step
 (one `COMPLETED` deployment on the release's admin digest; it never looks at running tasks). `admin.staging.<domain>` is unreachable meanwhile
 (its load balancer is internal and has no target), and the smoke check `admin-closed-outside-vpn` accepts that. The ECS tasks alarm
 (`desired - running`) stays at 0, so nothing pages for it.

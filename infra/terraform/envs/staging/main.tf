@@ -848,11 +848,13 @@ module "worker" {
 
 # T-1561: the console's IP gate is the Client VPN's own subnets, and with no VPN (no identity_center_saml_metadata) that list is empty and
 # the console's config refuses to boot. A service that wants a task it can never start is never stable, and `aws ecs wait services-stable`
-# (deploy step 10) fails every release. So the service wants no task while the list is empty and starts by itself when it is not: the
-# same value that fills ADMIN_VPN_CIDRS below, so there is no switch to forget. The module ignores desired_count after the first apply
-# (autoscaling owns it), so on a service that exists the bounds of its scalable target are what move it: all three follow the list.
+# (the stability wait, step 10 in docs/setup/deploy.md) fails every release. So the service wants no task while the console's own
+# ADMIN_VPN_CIDRS is empty and starts by itself when it is not. The gate reads that key from the service's environment below, not from
+# the network module, so it cannot drift from what the console is given, and a card that removes the key (T-1499, no VPN) turns the
+# service on without touching this line: a missing key means the console needs no list, so it runs. The module ignores desired_count after
+# the first apply (autoscaling owns it), so on a service that exists the bounds of its scalable target are what move it: all three follow.
 locals {
-  admin_runs = length(module.network.client_vpn_source_cidrs) > 0
+  admin_runs = lookup(module.admin.environment, "ADMIN_VPN_CIDRS", "unused") != ""
 }
 
 module "admin" {

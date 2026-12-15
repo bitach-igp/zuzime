@@ -1,12 +1,12 @@
 # T-1561: staging's admin console runs only while its Client VPN exists. Without `identity_center_saml_metadata` there is no VPN,
 # `module.network.client_vpn_source_cidrs` (the console's ADMIN_VPN_CIDRS) is empty and the console's config refuses to boot, so a
-# service that wants one task never reaches steady state and `aws ecs wait services-stable` (deploy step 10) fails every release. The
+# service that wants one task never reaches steady state and `aws ecs wait services-stable` (the stability wait, step 10 in docs/setup/deploy.md) fails every release. The
 # service therefore wants no task, and may scale to none, while the list is empty; it asks for one (scaling 1 to 2) the moment the list
 # has an entry. Providers are mocked, so nothing reaches AWS. The same mocks and inputs as markets.tftest.hcl.
 #
 # The module's `ignore_changes = [desired_count]` (autoscaling owns the count after the first apply) means desired_count alone changes
 # nothing on a service that exists; the bounds of its scalable target are what move it. So all three are asserted, and
-# ecs-service.tftest.hcl asserts that the module keeps the first two apart.
+# ecs-service-scaling.tftest.hcl asserts that the module keeps the first two apart.
 
 # ARNs are validated at plan time, so the partition, region and account the mocks return must be real-looking.
 mock_provider "aws" {
