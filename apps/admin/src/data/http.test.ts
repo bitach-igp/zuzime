@@ -6,7 +6,8 @@ import { money } from '@zuz/domain';
 import { STAFF_AUDIENCE, STAFF_ISSUER, staffSigner } from '../auth/staff-token.ts';
 import { complaintSla, exportForBank } from '../compliance/sla.ts';
 import { customer360 } from '../customers/customer360.ts';
-import { flagState, httpAdminData, panelClock } from './http.ts';
+import { withStepUp } from '../auth/sign-in.ts';
+import { asStepUpResult, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { AdminDataError } from './types.ts';
 
 const NOA = '01932e5a-0000-7000-8000-000000000001';
@@ -356,5 +357,75 @@ describe('staff token session id (TST-AUTH-009 g)', () => {
     await data.listFlags();
     const { payload } = await jwtVerify((seen[0] ?? '').slice(7), publicKey, { issuer: STAFF_ISSUER, audience: STAFF_AUDIENCE, algorithms: ['ES256'] });
     expect(payload).toMatchObject({ sub: 'staff-1', sid: SID });
+  });
+});
+
+describe('the staff step-up on sensitive operations (T-1495, TST-AUTH-006 (f))', () => {
+  const WHO = { subject: 'zvi', roles: ['admin'] };
+  const WHEN = new Date('2026-11-10T09:00:00Z');
+  const FLIP_ID = '01932e5a-0000-7000-8000-00000000f001';
+  const flagRow = { key: 'billing.stripe', value: true, default: true, owner: 'Ezra', gates: 'Subscriptions', money: false, pendingFlip: { id: FLIP_ID, kind: 'flag_flip', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'p-1', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } } };
+  /** An API that wants a step-up of `fresh` on the approve: any other value (or none) is 401 STEP_UP_REQUIRED, as the real guard answers. */
+  async function stepUpSetup(cookie: () => string | undefined, fresh: () => string) {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const seen: { path: string; stepUp: string | null; idem: string | null }[] = [];
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const h = new Headers(init?.headers);
+      seen.push({ path: url.pathname.replace(/^\/v1/, ''), stepUp: h.get('x-step-up'), idem: h.get('idempotency-key') });
+      if (url.pathname.endsWith('/admin/flags')) return Response.json({ items: [flagRow] });
+      if (url.pathname.endsWith('/admin/customers')) return Response.json({ items: [] });
+      if (h.get('x-step-up') !== fresh()) return problemOf(401, 'STEP_UP_REQUIRED', 'Confirm with your passkey to continue');
+      return Response.json({ id: FLIP_ID, kind: 'flag_flip', subject: 's', status: 'approved', approvals: 2, requestedBy: 'p-1', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } });
+    };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => ({ subject: 'zvi', roles: ['admin'], sessionId: '01932e5a-0000-7000-8000-00000000a0a0' }), fetch: fetchImpl, stepUpToken: async () => cookie() });
+    return { data, seen };
+  }
+
+  it('sends X-Step-Up from the cookie on a listed call, and not on a read', async () => {
+    const { data, seen } = await stepUpSetup(() => 'su_cookie-token', () => 'su_cookie-token');
+    await data.approveFlip('billing.stripe', WHO, WHEN);
+    expect(seen.find((c) => c.path === `/admin/flag-flips/${FLIP_ID}/approve`)?.stepUp).toBe('su_cookie-token');
+    await data.searchCustomers('noa');
+    expect(seen.find((c) => c.path === '/admin/customers')?.stepUp).toBeNull();
+  });
+
+  it('with no cookie the call goes out with an empty header and the API refusal surfaces as StepUpRequiredError, which is still a CONFLICT to callers that do not ask', async () => {
+    const { data, seen } = await stepUpSetup(() => undefined, () => 'su_cookie-token');
+    const err = await data.approveFlip('billing.stripe', WHO, WHEN).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StepUpRequiredError);
+    expect(err).toMatchObject({ code: 'CONFLICT', stepUpRequired: true });
+    expect(seen.filter((c) => c.path.endsWith('/approve')).map((c) => c.stepUp)).toEqual(['']);
+  });
+
+  it('withStepUp runs the ceremony once and retries once; a cancelled ceremony sends nothing more; a second refusal is not looped', async () => {
+    let cookie: string | undefined;
+    let ceremonies = 0;
+    const { data, seen } = await stepUpSetup(() => cookie, () => 'su_new-token');
+    const attempt = () => asStepUpResult(() => data.approveFlip('billing.stripe', WHO, WHEN));
+    const done = await withStepUp(attempt, async () => ((ceremonies += 1), (cookie = 'su_new-token'), true));
+    expect(done.ok).toBe(true);
+    expect(ceremonies).toBe(1);
+    expect(seen.filter((c) => c.path.endsWith('/approve')).map((c) => c.stepUp)).toEqual(['', 'su_new-token']);
+
+    cookie = undefined;
+    seen.length = 0;
+    expect(await withStepUp(attempt, async () => false)).toEqual({ ok: false, code: 'STEP_UP_CANCELLED' });
+    expect(seen.filter((c) => c.path.endsWith('/approve'))).toHaveLength(1);
+
+    cookie = undefined;
+    seen.length = 0;
+    expect(await withStepUp(attempt, async () => true)).toEqual({ ok: false, code: 'STEP_UP_REQUIRED' }); // the cookie never arrived: one retry, then the answer
+    expect(seen.filter((c) => c.path.endsWith('/approve'))).toHaveLength(2);
+  });
+
+  it('keeps the idempotency key a caller passes across the retry, and turns other data errors into their code', async () => {
+    const { data, seen } = await stepUpSetup(() => undefined, () => 'x');
+    await asStepUpResult(() => data.recordDeposit('01932e5a-0000-7000-8000-0000000000f1', { amount: { minor: 1n, currency: 'ILS' }, rail: 'masav', bankReference: 'FT-1', valueDate: '2026-11-09', key: 'form-key-1' }, WHO, WHEN));
+    await asStepUpResult(() => data.recordDeposit('01932e5a-0000-7000-8000-0000000000f1', { amount: { minor: 1n, currency: 'ILS' }, rail: 'masav', bankReference: 'FT-1', valueDate: '2026-11-09', key: 'form-key-1' }, WHO, WHEN));
+    expect(seen.filter((c) => c.path.endsWith('/deposits')).map((c) => c.idem)).toEqual(['form-key-1', 'form-key-1']);
+    expect(await asStepUpResult(async () => { throw new (await import('./types.ts')).AdminDataError('NOT_FOUND', 'gone'); })).toEqual({ ok: false, code: 'NOT_FOUND' });
+    await expect(asStepUpResult(async () => { throw new Error('boom'); })).rejects.toThrow('boom');
   });
 });

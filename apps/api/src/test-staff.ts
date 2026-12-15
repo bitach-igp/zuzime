@@ -3,15 +3,19 @@
 // Role grants carry a random `approvalId` that points at no approval (staff_role needs one for anything but a founding admin's admin
 // grant); nothing reads approval provenance yet, so a test that starts to must create real approvals.
 import { randomBytes } from 'node:crypto';
-import { SignJWT } from 'jose';
+import { SignJWT, decodeJwt } from 'jose';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { AuthSimulator, SimPasskeyDevice, fixedClock, type PasskeyRegistrationOptions } from '@zuz/ports';
 import { StaffAuthService } from './admin/staff-auth.ts';
+import { staffStepUpKey } from './admin/staff-step-up.ts';
 import { StaffRepository } from './admin/staff-repository.ts';
 import { STAFF_AUDIENCE, STAFF_ISSUER, STAFF_TOKEN_TTL_MS } from './admin/staff-token.ts';
 import { AuditService } from './audit/service.ts';
 import { PostgresIdentityRepository } from './auth/pg-repository.ts';
+import type { IdentityRepository } from './auth/repository.ts';
+import { STEP_UP_TTL_MS } from './auth/step-up.ts';
 import { CeremonyRateLimiter } from './auth/rate-limit.ts';
+import { sha256Url } from './crypto/hash.ts';
 import { createPiiCipher } from './crypto/pii.ts';
 import type { Database } from './db.ts';
 
@@ -35,7 +39,51 @@ export interface TestStaff {
   roles: readonly string[];
   /** A staff token signed with the test console key, issued at `now` (default: when the account was made). */
   token(now?: Date): Promise<string>;
+  /**
+   * A staff step-up token for the account's CURRENT session (`staff:<sid>`, T-1495), valid 5 minutes from `at` (default: when the account was made),
+   * stored in the app's identity repository exactly as `StaffStepUpService.complete` stores it. For `X-Step-Up` on the operations in `STAFF_STEP_UP_OPS`.
+   * It skips the passkey ceremony (T-1509's tests cover that); pass `app.services.identity`.
+   */
+  stepUp(identity: StepUpStore, at?: Date): Promise<string>;
 }
+
+/** What a step-up token is written to: the app's identity repository. */
+export type StepUpStore = Pick<IdentityRepository, 'putStepUp'>;
+
+/** Writes a staff step-up token for session `sid`, as the staff ceremony would at `at`, and returns it. */
+export async function mintStaffStepUp(identity: StepUpStore, sid: string, at: Date): Promise<string> {
+  const token = `su_${randomBytes(24).toString('base64url')}`;
+  await identity.putStepUp({ sessionId: staffStepUpKey(sid), tokenHash: sha256Url(token), expiresAt: new Date(at.getTime() + STEP_UP_TTL_MS).toISOString() }, at.toISOString());
+  return token;
+}
+
+/**
+ * `headers` plus an `x-step-up` for the staff session in its bearer token, minted at `at`: for a test helper that sends many calls as one staff
+ * person. Headers without a staff bearer pass through untouched.
+ */
+export async function stepUpHeaders(identity: StepUpStore, headers: Record<string, string>, at: Date): Promise<Record<string, string>> {
+  const bearer = /^Bearer\s+(\S+)$/i.exec(headers['authorization'] ?? '');
+  const sid = bearer ? staffSessionOf(bearer[1]!) : undefined;
+  if (!sid) return headers;
+  // One token per session while it is fresh: parallel calls as one person must not each replace the other's token (the store keeps one per session).
+  const bySession = reused.get(identity) ?? new Map<string, { at: number; token: Promise<string> }>();
+  reused.set(identity, bySession);
+  const known = bySession.get(sid);
+  if (known && known.at <= at.getTime() && at.getTime() - known.at < STEP_UP_TTL_MS - 60_000) return { ...headers, 'x-step-up': await known.token };
+  const minted = { at: at.getTime(), token: mintStaffStepUp(identity, sid, at) };
+  bySession.set(sid, minted);
+  return { ...headers, 'x-step-up': await minted.token };
+}
+const reused = new WeakMap<StepUpStore, Map<string, { at: number; token: Promise<string> }>>();
+
+const staffSessionOf = (jwt: string): string | undefined => {
+  try {
+    const claims = decodeJwt(jwt);
+    return claims.aud === STAFF_AUDIENCE && typeof claims['sid'] === 'string' ? claims['sid'] : undefined;
+  } catch {
+    return undefined; // a member token or a malformed one: nothing to step up
+  }
+};
 
 export interface StaffForOptions {
   /** The test console's private key (the matching public JWK is what the test gives the app). */
@@ -99,6 +147,7 @@ export async function staffFor(db: Database, label: string, roles: readonly stri
         .setIssuedAt(Math.floor(at.getTime() / 1000))
         .setExpirationTime(Math.floor(at.getTime() / 1000) + (opts.ttlSeconds ?? STAFF_TOKEN_TTL_MS / 1000))
         .sign(opts.key),
+    stepUp: (identity, at = now) => mintStaffStepUp(identity, staff.sessionId, at),
   };
   madeWith.set(staff, { key: opts.key, kid: opts.kid ?? 'admin-1', ttlSeconds: opts.ttlSeconds ?? STAFF_TOKEN_TTL_MS / 1000 });
   byLabel.set(label, staff);

@@ -14,7 +14,7 @@ import { createPiiCipher } from '../crypto/pii.ts';
 import { makeRequest } from '../test-http.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { staffFor, type TestStaff } from '../test-staff.ts';
+import { staffFor, stepUpHeaders, type TestStaff } from '../test-staff.ts';
 import { StaffRepository } from './staff-repository.ts';
 import { STAFF_SESSION_ABSOLUTE_MS, STAFF_SESSION_IDLE_MS } from './staff-auth.ts';
 import { staffStepUpKey } from './staff-step-up.ts';
@@ -51,8 +51,8 @@ const tokenOf = (s: TestStaff, claims: { roles?: unknown } = {}) => mint({ sub: 
 const refusal = async (token: string) => verifier.verify(token).then(() => 'accepted', (e: { code: string; message: string }) => `${e.code}: ${e.message}`);
 const lastSeen = async (s: TestStaff) => (await db.query<{ last_seen_at: Date }>('select last_seen_at from identity.staff_session where id = $1', [s.sessionId])).rows[0]!.last_seen_at;
 const setSession = (s: TestStaff, col: 'last_seen_at' | 'expires_at', to: Date) => db.query(`update identity.staff_session set ${col} = $2 where id = $1`, [s.sessionId, to]);
-const call = (method: string, url: string, body?: unknown, token?: string) =>
-  dispatch(app, { method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now: START });
+const call = async (method: string, url: string, body?: unknown, token?: string) =>
+  dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, token ? { authorization: `Bearer ${token}` } : {}, START), rawBody: body === undefined ? '' : JSON.stringify(body), now: START });
 
 beforeAll(async () => {
   db = await createTestDatabase();

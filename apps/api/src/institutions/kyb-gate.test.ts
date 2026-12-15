@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { staffFor } from '../test-staff.ts';
+import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -32,7 +32,7 @@ const B = { sub: 'finance-b', roles: ['finance'] };
 const token = (who: { sub: string; roles: string[] }) =>
   staffFor(db, who.sub, who.roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown, key?: string) =>
-  dispatch(app, { method, url, headers: { authorization: `Bearer ${await token(who)}`, ...(key ? { 'idempotency-key': key } : {}) }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+  dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${await token(who)}`, ...(key ? { 'idempotency-key': key } : {}) }, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const balance = async (inst: string) => (await app.services.accounts.institutionBalance(inst, 'ILS')).minor;
 const refusal = async (p: Promise<unknown>): Promise<DomainError> => {
   const e = await p.then(() => undefined, (x: unknown) => x);

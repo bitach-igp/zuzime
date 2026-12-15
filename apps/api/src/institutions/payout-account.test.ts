@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { staffFor } from '../test-staff.ts';
+import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -30,7 +30,7 @@ const CARL = { sub: 'compliance-carl', roles: ['compliance'] };
 const token = (who: { sub: string; roles: string[] }) =>
   staffFor(db, who.sub, who.roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown, key?: string) =>
-  dispatch(app, { method, url, headers: { authorization: `Bearer ${await token(who)}`, ...(key ? { 'idempotency-key': key } : {}) }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+  dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${await token(who)}`, ...(key ? { 'idempotency-key': key } : {}) }, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const record = (inst: string, iban: string, holderName: string, key: string) => call(CLEO, 'POST', `/v1/admin/institutions/${inst}/payout-accounts`, { iban, holderName, evidenceRef: `kyb-file/${inst}/bank-letter.pdf` }, key);
 const payout = (inst: string, iban: string, minor: string, key: string) =>
   app.services.payouts.request(inst, { payee: { iban, name: 'Yeshivat Example' }, amount: { minor, currency: 'ILS' }, reference: 'transfer to own account' }, key, NOW, { kind: 'institution', requestedBy: FINANCE, requesterRole: 'finance' });

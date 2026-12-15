@@ -78,12 +78,13 @@ import { InstitutionUsFunding, usFundingHandlers } from './institutions/us-fundi
 import { BANK_PROVIDER, bankCreditVerifier, depositHandlers, InstitutionDeposits, paymentReference } from './institutions/deposits.ts';
 import { StaffTokenVerifier, staffBearerMiddleware } from './admin/staff-token.ts';
 import { looksLikeConsoleAssertion } from './admin/console-assertion.ts';
-import { StaffAuthService } from './admin/staff-auth.ts';
+import { StaffAuthService, type StaffPasskeyLeg } from './admin/staff-auth.ts';
 import { staffAuthHandlers } from './admin/staff-auth-handlers.ts';
 import { TeamService } from './admin/team.ts';
 import { staffTeamHandlers } from './admin/team-handlers.ts';
 import { StaffRepository } from './admin/staff-repository.ts';
 import { StaffStepUpService } from './admin/staff-step-up.ts';
+import { STAFF_STEP_UP_OPS, withStaffStepUp } from './admin/staff-step-up-ops.ts';
 import type { JWK } from 'jose';
 import { OtpService } from './auth/otp.ts';
 import { AuthEventDelivery, AuthEventOutbox } from './auth/auth-events.ts';
@@ -313,6 +314,11 @@ function buildServices(o: AppOptions) {
   // T-1488: the staff management service (T-1487) behind the /admin/team routes; the repository is the handlers' live-admin gate.
   const staffTeamRepo = new StaffRepository(o.db, pii);
   const staffTeam = { repo: staffTeamRepo, team: new TeamService({ repo: staffTeamRepo, approvals, audit, clock, notify: notifyPort, alertTo: o.orgIdp?.staffAlertEmail }) };
+  // T-1495: the freshness check behind the step-up guard on sensitive admin operations. It needs no passkey leg, only the identity store; an app
+  // with no staff ceremony wired (no `staffAuth`) still guards, and nobody can mint a token there, so every guarded call answers STEP_UP_REQUIRED.
+  const noStaffCeremony = (): never => { throw new Error('Staff ceremonies are not configured on this API'); };
+  const noStaffPort: StaffPasskeyLeg = { registrationOptions: noStaffCeremony, verifyRegistration: noStaffCeremony, authenticationOptions: noStaffCeremony, verifyAuthentication: noStaffCeremony };
+  const staffStepUpGuard = staffAuthServices?.stepUp ?? new StaffStepUpService({ repo: staffTeamRepo, identity, port: noStaffPort, audit, clock, limiter: new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: 10, bucketContext: 'identity.auth_rate_bucket.staff' }) });
   const socialLinks = new SocialLinks({ identity, pii, clock });
   const social = new SocialSignIn({ db: o.db, flags, port: () => o.registry.resolve<FederatedIdPPort>('federated-idp', o.market), identity, tokens, clock, events: authEvents });
   const orders = new AddonOrderService(o.db, ledger, accounts, new CreditService(entitlements), o.market);
@@ -486,7 +492,7 @@ function buildServices(o: AppOptions) {
   // webhook-replay job never marks an event the job applied as failed.
   const billingMode = o.registry.bindingFor('billing', o.market)?.mode;
   if (billingMode && billingMode !== 'sim') webhooks.bind(BILLING_WEBHOOK_PROVIDER, { verifier: billingWebhookVerifier(billingPort, flags), process: stripeEventProcessor(inbound) });
-  return { staffAuthServices, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
+  return { staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
 }
 
 /** T-0043: in prod, the reason a flag cannot be turned on (its port is a simulator), else undefined. */
@@ -681,6 +687,8 @@ export function createApp(o: AppOptions): App {
   };
   // T-0066: money routes refuse a member with an unaccepted required document, behind legal.consentRequired.
   withConsentGate(handlers, CONSENT_GATED_OPERATIONS, { flags: s.flags, pending: (partyId, at) => legalService.pending(partyId, at) });
+  // T-1495: sensitive admin operations need a staff step-up of this session (ADR-020 section 4).
+  withStaffStepUp(handlers, STAFF_STEP_UP_OPS, s.staffStepUpGuard);
   for (const r of ROUTES) if (!handlers[r.operationId]) handlers[r.operationId] = notYet(r.operationId);
   const staff = staffBearerMiddleware(o.staffJwks && o.staffJwks.length ? new StaffTokenVerifier({ jwks: o.staffJwks, clock: s.clock, repo: s.staffTeam.repo }) : undefined);
   const member = bearerMiddleware(s.tokens);
