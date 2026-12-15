@@ -1002,7 +1002,7 @@ After T-1531's trust fix, release run 49249211537 assumed `zuz-github-release` a
 "Wait for the ECR scan" (`aws ecr describe-image-scan-findings`):
 
 ```
-An error occurred (AccessDeniedException) when calling the DescribeImageScanFindings operation: User: arn:aws:sts::993030884251:assumed-role/zuz-github-release/release-api-49249211537 is not authorized to perform: inspector2:ListCoverage on resource: arn:aws:inspector2:us-east-1:993030884251:/coverage/list because no identity-based policy allows the inspector2:ListCoverage action
+An error occurred (AccessDeniedException) when calling the DescribeImageScanFindings operation: User: arn:aws:sts::<account-id>:assumed-role/zuz-github-release/release-api-49249211537 is not authorized to perform: inspector2:ListCoverage on resource: arn:aws:inspector2:us-east-1:<account-id>:/coverage/list because no identity-based policy allows the inspector2:ListCoverage action
 ```
 
 - **Why ECR needs it.** With the registry on ENHANCED scanning, ECR answers `DescribeImageScanFindings` from Amazon Inspector and makes
