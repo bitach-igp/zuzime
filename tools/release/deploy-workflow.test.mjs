@@ -686,7 +686,12 @@ maybe('run-migrate: a cancelled run (SIGTERM) stops the task', async () => {
 const servicesStub = `
 case "$2" in
   wait) [ -f "$STUB/wait_fails" ] && exit 255; exit 0 ;;
-  describe-services) cat "$STUB/svc_$(printf '%s\\n' "$*" | sed -E 's/.*--services ([^ ]+).*/\\1/')" ;;
+  describe-services)
+    # T-1563: svc_<name>.<n> answers the n-th call for that service when it exists, svc_<name> every other call.
+    name="$(printf '%s\\n' "$*" | sed -E 's/.*--services ([^ ]+).*/\\1/')"
+    n=$(( $(cat "$STUB/n_$name" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB/n_$name"
+    f="$STUB/svc_$name.$n"; [ -f "$f" ] || f="$STUB/svc_$name"
+    cat "$f" ;;
   describe-task-definition) cat "$STUB/td_$(printf '%s\\n' "$*" | sed -E 's/.*--task-definition ([^ ]+).*/\\1/' | tr '/:' '__')" ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
@@ -697,11 +702,13 @@ const td = (...images) => JSON.stringify({ taskDefinition: { containerDefinition
 const REPO = `${REG}/zuz/api`;
 const API = `${REPO}@${DIG.api}`;
 
-function services(files, names = { 'api-il': 'zuz-staging-api-il' }, digests = DIGESTS) {
+// T-1563: the script polls the rollout state; unless a test says otherwise it looks once and does not wait (no sleeping in tests).
+function services(files, names = { 'api-il': 'zuz-staging-api-il' }, digests = DIGESTS, env = {}) {
   return withSandbox(servicesStub, (sb) => {
     sb.write('names.json', JSON.stringify(names));
     for (const [k, v] of Object.entries(files)) sb.write(k, v);
-    return sb.run('check-services.sh', ['zuz-staging', path.join(sb.dir, 'names.json')], { TAG, DIGESTS: digests });
+    const r = sb.run('check-services.sh', ['zuz-staging', path.join(sb.dir, 'names.json')], { TAG, DIGESTS: digests, ROLLOUT_POLL_SECONDS: '0', ROLLOUT_TIMEOUT_SECONDS: '0', ...env });
+    return { ...r, calls: sb.calls() };
   });
 }
 
@@ -725,6 +732,95 @@ maybe('check-services: one COMPLETED deployment on the record\'s digests passes;
   assert.equal(services({ [svcFile]: svc([dep('PRIMARY', 'COMPLETED', 'arn:td/api:2')]), [newTd]: td() }).status, 1, 'no containers');
   assert.equal(services({}, {}).status, 1, 'no services listed');
   assert.equal(services({ wait_fails: '1', [svcFile]: svc([dep('PRIMARY', 'COMPLETED', 'arn:td/api:2')]), [newTd]: td(API) }).status, 255, 'the stability wait times out (the CLI waiter failed)');
+});
+
+// T-1563: after services-stable the PRIMARY deployment can stay IN_PROGRESS for a while (circuit breaker on); the check polls it to COMPLETED.
+const describeCalls = (r, name) => r.calls.split('\n').filter((l) => l.startsWith('ecs describe-services') && l.includes(`--services ${name} `)).length;
+maybe('check-services (T-1563): IN_PROGRESS that turns COMPLETED on the third poll passes, on the same digest check', () => {
+  const name = 'zuz-staging-api-il';
+  const inProgress = svc([dep('PRIMARY', 'IN_PROGRESS', 'arn:td/api:2')]);
+  const done = svc([dep('PRIMARY', 'COMPLETED', 'arn:td/api:2')]);
+  const poll = { ROLLOUT_POLL_SECONDS: '0', ROLLOUT_TIMEOUT_SECONDS: '60' };
+  const r = services({ [`svc_${name}.1`]: inProgress, [`svc_${name}.2`]: inProgress, [`svc_${name}`]: done, td_arn_td_api_2: td(API) }, undefined, DIGESTS, poll);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(describeCalls(r, name), 3, 'looked three times');
+  assert.match(r.stdout, /zuz-staging-api-il: stable on/);
+  // it passes only when the images are right: the same sequence on a tag fails once COMPLETED
+  const wrong = services({ [`svc_${name}.1`]: inProgress, [`svc_${name}`]: done, td_arn_td_api_2: td(`${REPO}:${TAG}`) }, undefined, DIGESTS, poll);
+  assert.equal(wrong.status, 1);
+  assert.equal(describeCalls(wrong, name), 2);
+});
+
+maybe('check-services (T-1563): IN_PROGRESS that never reaches COMPLETED fails once the timeout is spent, naming the last state', () => {
+  const name = 'zuz-staging-api-il';
+  const r = services({ [`svc_${name}`]: svc([dep('PRIMARY', 'IN_PROGRESS', 'arn:td/api:2')]), td_arn_td_api_2: td(API) }, undefined, DIGESTS, { ROLLOUT_POLL_SECONDS: '0', ROLLOUT_TIMEOUT_SECONDS: '1' });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.ok(describeCalls(r, name) > 1, 'it polled before giving up');
+  assert.match(r.stdout, /::error::zuz-staging-api-il: 1 deployment\(s\), rollout IN_PROGRESS \(last observed, \d+ poll\(s\)/);
+  assert.match(r.stdout, /circuit breaker may have rolled it back/);
+  assert.doesNotMatch(r.stdout, /stable on/);
+  // the timeout is bounded: a window of 0 looks once
+  const once = services({ [`svc_${name}`]: svc([dep('PRIMARY', 'IN_PROGRESS', 'arn:td/api:2')]), td_arn_td_api_2: td(API) });
+  assert.equal(once.status, 1);
+  assert.equal(describeCalls(once, name), 1);
+});
+
+maybe('check-services (T-1563): a FAILED or ROLLBACK_* rollout fails at once, without waiting out the timeout', () => {
+  const name = 'zuz-staging-api-il';
+  for (const state of ['FAILED', 'ROLLBACK_IN_PROGRESS', 'ROLLBACK_SUCCESSFUL']) {
+    const r = services({ [`svc_${name}`]: svc([dep('PRIMARY', state, 'arn:td/api:2')]), td_arn_td_api_2: td(API) }, undefined, DIGESTS, { ROLLOUT_POLL_SECONDS: '0', ROLLOUT_TIMEOUT_SECONDS: '600' });
+    assert.equal(r.status, 1, state);
+    assert.equal(describeCalls(r, name), 1, `${state}: one look, no polling`);
+    assert.match(r.stdout, new RegExp(`rollout ${state} \\(last observed`), state);
+    assert.match(r.stdout, /circuit breaker may have rolled it back/, state);
+  }
+});
+
+maybe('check-services (T-1563): COMPLETED on the wrong digest still fails, however long it took to get there', () => {
+  const name = 'zuz-staging-api-il';
+  const inProgress = svc([dep('PRIMARY', 'IN_PROGRESS', 'arn:td/api:1')]);
+  const done = svc([dep('PRIMARY', 'COMPLETED', 'arn:td/api:1')]);
+  const r = services({ [`svc_${name}.1`]: inProgress, [`svc_${name}`]: done, td_arn_td_api_1: td(`${REPO}@${hex('f')}`) }, undefined, DIGESTS, { ROLLOUT_POLL_SECONDS: '0', ROLLOUT_TIMEOUT_SECONDS: '60' });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stdout, /rollout COMPLETED/);
+  assert.match(r.stdout, /circuit breaker may have rolled it back/);
+});
+
+maybe('check-services (T-1563): two deployments that settle to one COMPLETED pass; two that never settle fail', () => {
+  const name = 'zuz-staging-api-il';
+  const two = svc([dep('PRIMARY', 'COMPLETED', 'arn:td/api:2'), dep('ACTIVE', 'COMPLETED', 'arn:td/api:1')]);
+  const one = svc([dep('PRIMARY', 'COMPLETED', 'arn:td/api:2')]);
+  const poll = { ROLLOUT_POLL_SECONDS: '0', ROLLOUT_TIMEOUT_SECONDS: '60' };
+  const settles = services({ [`svc_${name}.1`]: two, [`svc_${name}.2`]: two, [`svc_${name}`]: one, td_arn_td_api_2: td(API) }, undefined, DIGESTS, poll);
+  assert.equal(settles.status, 0, settles.stdout + settles.stderr);
+  assert.equal(describeCalls(settles, name), 3);
+  const stuck = services({ [`svc_${name}`]: two, td_arn_td_api_2: td(API) }, undefined, DIGESTS, { ROLLOUT_POLL_SECONDS: '0', ROLLOUT_TIMEOUT_SECONDS: '1' });
+  assert.equal(stuck.status, 1);
+  assert.ok(describeCalls(stuck, name) > 1);
+  assert.match(stuck.stdout, /2 deployment\(s\), rollout COMPLETED/);
+});
+
+maybe('check-services (T-1563): one timeout window for all services, each looked at least once; bad poll settings fail closed', () => {
+  const names = { 'api-il': 'zuz-staging-api-il', worker: 'zuz-staging-worker' };
+  const r = services(
+    {
+      'svc_zuz-staging-api-il': svc([dep('PRIMARY', 'IN_PROGRESS', 'arn:td/api:2')]),
+      td_arn_td_api_2: td(API),
+      'svc_zuz-staging-worker': svc([dep('PRIMARY', 'COMPLETED', 'arn:td/worker:1')]),
+      td_arn_td_worker_1: td(`${REG}/zuz/worker@${DIG.worker}`),
+    },
+    names,
+    DIGESTS,
+    { ROLLOUT_POLL_SECONDS: '0', ROLLOUT_TIMEOUT_SECONDS: '1' },
+  );
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /::error::zuz-staging-api-il/);
+  assert.match(r.stdout, /zuz-staging-worker: stable on/, 'the second service is still judged after the first timed out');
+  for (const bad of [{ ROLLOUT_TIMEOUT_SECONDS: 'soon' }, { ROLLOUT_POLL_SECONDS: '-1' }, { ROLLOUT_POLL_SECONDS: '' , ROLLOUT_TIMEOUT_SECONDS: '1.5' }]) {
+    const b = services({ 'svc_zuz-staging-api-il': svc([dep('PRIMARY', 'COMPLETED', 'arn:td/api:2')]), td_arn_td_api_2: td(API) }, undefined, DIGESTS, bad);
+    assert.equal(b.status, 1, JSON.stringify(bad));
+    assert.doesNotMatch(b.calls, /describe-services/, 'nothing is judged on bad settings');
+  }
 });
 
 maybe('check-services: every service must pass, not only the first', () => {
