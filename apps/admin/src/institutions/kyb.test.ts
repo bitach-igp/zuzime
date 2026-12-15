@@ -56,6 +56,12 @@ describe('KYB review (T-0926)', () => {
     expect(parseDecisionForm({ status: 'rejected', reasons: '  ', key: 'k1' })).toEqual({ ok: false, problems: ['reasons'] });
     expect(parseDecisionForm({ status: 'maybe', key: 'k1' })).toEqual({ ok: false, problems: ['status'] });
     expect(parseDecisionForm({ status: 'approved', risk: 'high', reasons: ' Board checked \n\n PEP chair ', key: 'k1' })).toEqual({ ok: true, input: { status: 'approved', risk: 'high', reasons: ['Board checked', 'PEP chair'], key: 'k1' } });
+    // T-1620 (a): the field takes 1 000 characters (the WAF's 8 KB body limit in Hebrew); the 500-per-line cut is unchanged.
+    const line = (n: number) => 'א'.repeat(n);
+    expect(parseDecisionForm({ status: 'rejected', reasons: line(1000), key: 'k1' })).toMatchObject({ ok: true, input: { reasons: [line(500)] } });
+    expect(parseDecisionForm({ status: 'rejected', reasons: line(1001), key: 'k1' })).toEqual({ ok: false, problems: ['reasons'] });
+    expect(parseDecisionForm({ status: 'approved', risk: 'low', reasons: `${line(499)}\r\n${line(500)}`, key: 'k1' })).toMatchObject({ ok: true, input: { reasons: [line(499), line(500)] } });
+    expect(parseDecisionForm({ status: 'rejected', reasons: `${line(500)}\n${line(500)}`, key: 'k1' })).toEqual({ ok: false, problems: ['reasons'] });
     expect(parseDecisionForm({ status: 'needs_more_info', risk: 'low', reasons: 'Bank letter', key: 'k1' })).toEqual({ ok: true, input: { status: 'needs_more_info', reasons: ['Bank letter'], key: 'k1' } });
   });
 });
