@@ -19,6 +19,7 @@ Out of scope: anything not named above. Stop and ask on conflict with the spec.
 - `[P]` only if no other open card touches the same files (safe in parallel); otherwise omit it.
 - `[MOD]`: AUTH, LED, WAL, CRD, PAY, INS, FX, PO, MKT, ESIM, AGT, NOT, ADM, CMP, SETUP.
 - **Files** lists every file the card may create or change. Can't list them? The card is too vague; slice again.
+- Cards are public: state what the code does and the test that proves it; follow `docs/setup/public-repo.md`.
 - **Test first** lists `TST-` ids; money and auth cards (LED, WAL, CRD, PAY, PO, FX, AUTH, AGT) always have one.
 
 ## Numbering

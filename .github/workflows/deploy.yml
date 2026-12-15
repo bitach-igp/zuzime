@@ -34,6 +34,13 @@ on:
       PAGER_ENDPOINT:
         description: "The pager integration's https:// URL, the secret of that name on staging; envs/staging takes it as pager_endpoint."
         required: true
+    # T-1583: the tag that was deployed BEFORE this run (what `deploy.sh previous` read from SSM: a release tag, `none` on a first deploy, or
+    # `unknown`), so the caller can tell what the release changed without an AWS credential of its own. release.yml's
+    # remigrate-preview job reads it, and runs only when this whole workflow succeeded.
+    outputs:
+      previous_tag:
+        description: "The release tag deployed to staging before this run (sha-<12 hex>), or none or unknown."
+        value: ${{ jobs.deploy.outputs.previous_tag }}
   workflow_dispatch:
     inputs:
       environment:
@@ -237,6 +244,9 @@ jobs:
     timeout-minutes: 150
     # zuz-github-staging-deploy trusts this file on environment:staging from main (infra/terraform/modules/oidc).
     environment: staging
+    # T-1583: the previous tag, for the workflow_call output above; read by the `previous` step before anything changed.
+    outputs:
+      previous_tag: ${{ steps.previous.outputs.value }}
     env:
       ENVIRONMENT: staging
       TAG: ${{ inputs.image_tag }}

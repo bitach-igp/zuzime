@@ -67,12 +67,19 @@ container exits 0 (a wait that gives up stops the task).
   - **The one lag.** The task runs the release that is current when the apply runs. A push to main that adds a migration is deployed before its own
     release is (the release takes minutes longer), so that apply migrates with the PREVIOUS release and the new migration reaches the preview
     only with a later run. Before T-1566 the next push healed it by accident (every tag re-ran the task); now nothing does until `db/` changes
-    again. Heal it by hand once the release has deployed to staging: Actions, `preview-app`, Run workflow, tick `remigrate` (it applies with
-    `-replace=null_resource.migrate`; a push never does). A per-PR preview heals when the PR's own `db/` changes (merging main into it does).
-    If the standing preview's api exits with `relation "..." does not exist` after a migration merged, this is the first thing to try.
+    again, except the automatic run (T-1583): once that release has deployed to staging, `release.yml`'s `remigrate-preview` job compares the tag
+    staging ran before with the one just deployed and, if `db/` or `tools/migrate/Dockerfile` changed, dispatches `preview-app` on `main` with
+    `remigrate=true` (it applies with `-replace=null_resource.migrate`; a push never does) and follows that run. The automatic run can be
+    superseded by a later push: `preview-app` keeps one pending run per concurrency group, and a push to `main` that arrives while another run is in
+    progress cancels the pending dispatched run for one that does not remigrate. The job warns when it sees that (or a failed run, or an outcome it
+    could not see; it fails open, so the release stays green). The by-hand run (Actions, `preview-app`, Run workflow, tick `remigrate`) is
+    only needed if the automatic run did not happen, was superseded or failed.
+    A per-PR preview heals when the PR's own `db/` changes (merging main into it does).
+    If the standing preview's api exits with `relation "..." does not exist` after a migration merged, look at the release run's
+    `remigrate-preview` job first, then run it by hand.
     `preview-app.yml` says so on the run: on a push it compares the pushed commits with `db/` and `tools/migrate/Dockerfile` and, when they changed
-    (or the comparison cannot be made), emits a `::warning::` and a job-summary line naming the `remigrate` run; the "Wait for the api to answer"
-    failure message names it as well.
+    (or the comparison cannot be made), emits a `::warning::` and a job-summary line naming the `remigrate` run and that the release dispatches it
+    itself; the "Wait for the api to answer" failure message says the same.
   - **After a manual database drop.** Only a person drops `preview_app`. `standing_database` ignores its triggers, so it is not re-created by
     itself either: run the same `remigrate` after re-creating it by hand, or the new database stays empty.
 - **Which migrations.** The release's image, not the PR's own: the task holds the master credentials, so a pull request's code must not run

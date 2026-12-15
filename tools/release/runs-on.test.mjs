@@ -36,6 +36,7 @@ const EXCEPTIONS = {
   'release.yml:record': 'mints an AWS OIDC token (the release role) and writes the release record of digests deploys trust (T-0087)',
   'release.yml:summary': 'part of the release chain; kept with it so release.yml is one trust domain',
   'release.yml:handoff': 'mints an AWS OIDC token (the prod handoff role, then the pipeline starter role) to start the prod pipeline (T-0079)',
+  'release.yml:remigrate-preview': 'holds the repository\'s only `actions: write` token, to dispatch preview-app, a workflow that assumes an AWS role (T-1583); part of the release chain',
   'mobile-build.yml:build': 'reads the mobile-prod environment EXPO_TOKEN and submits store builds',
 };
 
