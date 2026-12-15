@@ -23,7 +23,7 @@ const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base
 const REFUSED = { code: 'FORBIDDEN', detail: 'Not permitted' };
 const UNKNOWN = { code: 'NOT_FOUND', detail: 'Staff member not found' };
 const CONFLICT = { code: 'IDEMPOTENCY_CONFLICT', detail: 'This change cannot be made now' };
-const ADMIN_ONLY = { code: 'VALIDATION_FAILED', detail: 'Only the admin role can be granted until staff roles are enforced' };
+const NOT_A_ROLE = { code: 'VALIDATION_FAILED', detail: 'roles must be one or more of admin, compliance, finance, ops, support' };
 const TEAM_OPS = ['listAdminTeam', 'proposeAdminStaffInvite', 'proposeAdminStaffRoles', 'proposeAdminStaffRemoval', 'proposeAdminStaffReenrolment', 'proposeAdminStaffReinstatement', 'suspendAdminStaff', 'approveAdminTeamChange', 'rejectAdminTeamChange'];
 
 let db: TestDatabase;
@@ -254,24 +254,32 @@ describe('(f) Idempotency-Key', () => {
   });
 });
 
-describe('(g) only admin is grantable until T-1494', () => {
-  it('an invite with finance, or admin and finance, or an unknown role is 422 and creates nothing', async () => {
+describe('(g) every role is grantable (T-1494; TST-AUTH-009 (j))', () => {
+  it('an invite with finance, or admin and finance, or any of the five is accepted (201) and creates the account and its request; an unknown role is 422 and creates nothing', async () => {
     const a = await person('anna');
     const accounts = await count('identity.staff_account');
-    for (const roles of [['finance'], ['admin', 'finance'], ['compliance'], ['bogus']]) {
-      const r = await call('POST', '/admin/team', { as: a, body: { displayName: 'Noa Newhire', email: 'noa@zuz.example', roles } });
-      expect([r.status, problem(r)]).toEqual([422, ADMIN_ONLY]);
+    let made = 0;
+    for (const roles of [['finance'], ['admin', 'finance'], ['compliance'], ['ops'], ['support'], ['admin', 'compliance', 'finance', 'ops', 'support']]) {
+      const r = await call('POST', '/admin/team', { as: a, body: { displayName: 'Noa Newhire', email: `noa${++made}@zuz.example`, roles } });
+      expect([roles.join(), r.status, r.body['change']?.roles]).toEqual([roles.join(), 201, [...roles].sort()]);
     }
-    expect([await count('identity.staff_account'), await count('ops.approval_request')]).toEqual([accounts, 0]);
+    expect([await count('identity.staff_account'), await count('ops.approval_request')]).toEqual([accounts + made, made]);
+    for (const roles of [['bogus'], ['finance', 'bogus'], ['Admin']]) {
+      const r = await call('POST', '/admin/team', { as: a, body: { displayName: 'Noa Newhire', email: 'noa-x@zuz.example', roles } });
+      expect([r.status, problem(r)]).toEqual([422, NOT_A_ROLE]);
+    }
+    expect([await count('identity.staff_account'), await count('ops.approval_request')]).toEqual([accounts + made, made]);
   });
 
-  it('a role change adds nothing but admin: compliance is 422; removing roles (a subset of the current set) is allowed, with the floor still held', async () => {
-    const [a, b, c] = [await person('anna'), await person('ben'), await person('cora', ['admin', 'finance'])];
+  it('a role change may add or drop any of the five: compliance is accepted, removing roles is allowed with the floor still held, an unknown role is 422', async () => {
+    const [a, b, c, d] = [await person('anna'), await person('ben'), await person('cora', ['admin', 'finance']), await person('dov', ['admin', 'finance'])];
     const adding = await call('PATCH', `/admin/team/${b.staffId}`, { as: a, body: { roles: ['admin', 'compliance'] } });
-    expect([adding.status, problem(adding)]).toEqual([422, ADMIN_ONLY]);
-    const widening = await call('PATCH', `/admin/team/${c.staffId}`, { as: a, body: { roles: ['admin', 'finance', 'ops'] } });
-    expect([widening.status, problem(widening)]).toEqual([422, ADMIN_ONLY]);
-    expect(await count('ops.approval_request')).toBe(0);
+    expect([adding.status, adding.body['change']]).toEqual([201, expect.objectContaining({ change: 'roles', roles: ['admin', 'compliance'], staffId: b.staffId })]);
+    const widening = await call('PATCH', `/admin/team/${d.staffId}`, { as: a, body: { roles: ['admin', 'finance', 'ops'] } });
+    expect(widening.status).toBe(201);
+    const bogus = await call('PATCH', `/admin/team/${c.staffId}`, { as: a, body: { roles: ['admin', 'bogus'] } });
+    expect([bogus.status, problem(bogus)]).toEqual([422, NOT_A_ROLE]);
+    expect(await count('ops.approval_request')).toBe(2);
     const dropping = await call('PATCH', `/admin/team/${c.staffId}`, { as: a, body: { roles: ['finance'] } });
     expect(dropping.status).toBe(201);
     expect(dropping.body['change']).toMatchObject({ change: 'roles', roles: ['finance'], staffId: c.staffId });

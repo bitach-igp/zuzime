@@ -210,9 +210,18 @@ export class StaffRepository {
   }
 
   async findSession(secretHash: string): Promise<StaffSessionRow | undefined> {
+    return this.sessionWhere('s.secret_hash', secretHash);
+  }
+
+  /** The session and its account in one query, by the session id a staff token carries (T-1494). */
+  async findSessionById(sessionId: string): Promise<StaffSessionRow | undefined> {
+    return this.sessionWhere('s.id', sessionId);
+  }
+
+  private async sessionWhere(column: 's.secret_hash' | 's.id', value: string): Promise<StaffSessionRow | undefined> {
     const r = await this.db.query<{ id: string; staff_id: string; display_name: string; expires_at: Date; last_seen_at: Date; revoked_at: Date | null; status: string }>(
-      `select s.id, s.staff_id, a.display_name, s.expires_at, s.last_seen_at, s.revoked_at, a.status from identity.staff_session s join identity.staff_account a on a.id = s.staff_id where s.secret_hash = $1`,
-      [secretHash],
+      `select s.id, s.staff_id, a.display_name, s.expires_at, s.last_seen_at, s.revoked_at, a.status from identity.staff_session s join identity.staff_account a on a.id = s.staff_id where ${column} = $1`,
+      [value],
     );
     const x = r.rows[0];
     return x && { sessionId: x.id, staffId: x.staff_id, displayName: x.display_name, expiresAt: x.expires_at, lastSeenAt: x.last_seen_at, revokedAt: x.revoked_at, status: x.status };

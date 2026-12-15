@@ -4,7 +4,6 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { staffPartyId } from '../admin/staff-token.ts';
 import { staffFor, staffOf } from '../test-staff.ts';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -61,7 +60,7 @@ describe('POST /v1/admin/ledger-corrections (T-0685)', () => {
 
     const r = await propose(jid, 'key-propose-1');
     expect(r.status).toBe(201);
-    expect(body(r)).toMatchObject({ journalId: jid, reason: 'posted to the wrong wallet', status: 'awaiting_second_approval', required: 2, approvals: 0, requestedBy: staffPartyId(staffOf(db, 'fin-1').staffId) });
+    expect(body(r)).toMatchObject({ journalId: jid, reason: 'posted to the wrong wallet', status: 'awaiting_second_approval', required: 2, approvals: 0, requestedBy: staffOf(db, 'fin-1').staffId });
     expect(body(r)['reversal']).toBeUndefined();
     const again = await propose(jid, 'key-propose-1');
     expect(body(again)['id']).toBe(body(r)['id']);
@@ -100,7 +99,7 @@ describe('POST /v1/admin/ledger-corrections (T-0685)', () => {
 
     const audit = (await app.services.audit.list(`journal:${jid}`)).filter((e) => e.action === 'ledger_correction.execute');
     expect(audit).toHaveLength(1);
-    expect(audit[0]).toMatchObject({ actorId: staffPartyId(staffOf(db, 'fin-3').staffId), actorRole: 'finance', reason: 'posted to the wrong wallet', payload: { approvalId: id, reversalJournalId: rev.journalId } });
+    expect(audit[0]).toMatchObject({ actorId: staffOf(db, 'fin-3').staffId, actorRole: 'finance', reason: 'posted to the wrong wallet', payload: { approvalId: id, reversalJournalId: rev.journalId } });
 
     // replay: no second journal, no second audit entry, the same reversal
     const replay = await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-4');

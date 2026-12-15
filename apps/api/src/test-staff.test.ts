@@ -1,5 +1,5 @@
-// T-1493 (TST-AUTH-009 (a) to (c)): the test staff helper makes real staff rows and a token the verifier accepts. (d) is a local run
-// with the verifier's implied `admin` removed, cited in the PR.
+// T-1493 (TST-AUTH-009 (a) to (c)): the test staff helper makes real staff rows and a token the verifier accepts. (d) was a local run
+// with the verifier's implied `admin` removed; T-1494 removed it for good (staff-token.test.ts).
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { decodeJwt, exportJWK, generateKeyPair } from 'jose';
@@ -7,7 +7,7 @@ import { Secret } from '@zuz/domain';
 import { AuthSimulator, fixedClock } from '@zuz/ports';
 import { StaffAuthService } from './admin/staff-auth.ts';
 import { StaffRepository } from './admin/staff-repository.ts';
-import { StaffTokenVerifier, staffPartyId } from './admin/staff-token.ts';
+import { StaffTokenVerifier } from './admin/staff-token.ts';
 import { staffStepUpKey } from './admin/staff-step-up.ts';
 import { AuditService } from './audit/service.ts';
 import { PostgresIdentityRepository } from './auth/pg-repository.ts';
@@ -29,8 +29,8 @@ beforeAll(async () => {
   const pair = await generateKeyPair('ES256');
   key = pair.privateKey;
   const clock = fixedClock(NOW.toISOString());
-  verifier = new StaffTokenVerifier({ jwks: [{ ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' }], clock });
   const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  verifier = new StaffTokenVerifier({ jwks: [{ ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' }], clock, repo: new StaffRepository(db, pii) });
   const limiter = new CeremonyRateLimiter({ repo: new PostgresIdentityRepository(db, pii), index: (v, c) => pii.index(v, c), limitPerMinute: 1000, bucketContext: 'identity.auth_rate_bucket.staff' });
   service = new StaffAuthService({ repo: new StaffRepository(db, pii), port: new AuthSimulator(clock), audit: new AuditService(db), clock, limiter });
 }, 60_000);
@@ -85,7 +85,7 @@ describe('staffFor (T-1493)', () => {
     expect(claims['sid']).toBe(s.sessionId);
     expect(claims['roles']).toEqual(['compliance']);
     const principal = await verifier.verify(token);
-    expect(principal).toMatchObject({ kind: 'staff', partyId: staffPartyId(s.staffId), subject: s.staffId, sid: s.sessionId, sessionId: staffStepUpKey(s.sessionId) });
+    expect(principal).toMatchObject({ kind: 'staff', partyId: s.staffId, subject: s.staffId, sid: s.sessionId, sessionId: staffStepUpKey(s.sessionId) });
     expect(principal.roles).toContain('compliance');
     expect(await rows<{ id: string }>(`select id from identity.staff_session where id = $1 and staff_id = $2 and revoked_at is null`, [s.sessionId, s.staffId])).toHaveLength(1);
     expect((await service.resolveSession(s.sessionSecret, NOW)).sessionId).toBe(claims['sid']);
