@@ -223,7 +223,7 @@ describe('staff session through the Next proxy (TST-AUTH-009 b, c, h)', () => {
 
   it('(b) a resolved session reaches the pages on headers the proxy owns; whatever the client sent is dropped', async () => {
     const { api, call, jwks } = await boot();
-    const res = await call('/customers/abc', { cookie: `zuz_admin_staff=${SECRET}`, headers: { 'x-zuz-admin-subject': 'forged', 'x-zuz-admin-roles': 'super-admin', 'x-zuz-admin-session': 'forged-session', 'x-forwarded-for': '6.6.6.6, 203.0.113.9' } });
+    const res = await call('/customers/abc', { cookie: `__Host-zuz_admin_staff=${SECRET}`, headers: { 'x-zuz-admin-subject': 'forged', 'x-zuz-admin-roles': 'super-admin', 'x-zuz-admin-session': 'forged-session', 'x-forwarded-for': '6.6.6.6, 203.0.113.9' } });
     expect(res.status).toBe(200);
     expect(res.headers.get('x-middleware-request-x-zuz-admin-subject')).toBe(STAFF.staffId);
     expect(res.headers.get('x-middleware-request-x-zuz-admin-roles')).toBe('ops,finance');
@@ -243,14 +243,14 @@ describe('staff session through the Next proxy (TST-AUTH-009 b, c, h)', () => {
     expect(api.calls).toEqual([]);
   });
 
-  it('(c) a 401 redirects 303 to sign-in and clears the cookie with its attributes; a 500 throws', async () => {
+  it('(c) a 401 redirects 303 to sign-in and clears the cookie with its attributes; a 500 is a bare 500 (see security-headers.test.ts)', async () => {
     const { api, call } = await boot();
     api.answer = () => Response.json({ code: 'UNAUTHENTICATED' }, { status: 401 });
-    const res = await call('/customers/abc?tab=1', { cookie: `zuz_admin_staff=${SECRET}` });
+    const res = await call('/customers/abc?tab=1', { cookie: `__Host-zuz_admin_staff=${SECRET}` });
     expect(res.status).toBe(303);
     expect(new URL(res.headers.get('location') ?? '').pathname).toBe('/auth/sign-in');
     const set = res.headers.get('set-cookie') ?? '';
-    expect(set).toMatch(/^zuz_admin_staff=;/);
+    expect(set).toMatch(/^__Host-zuz_admin_staff=;/);
     expect(set).toMatch(/Max-Age=0/i);
     expect(set).toMatch(/HttpOnly/i);
     expect(set).toMatch(/Secure/i);
@@ -259,7 +259,8 @@ describe('staff session through the Next proxy (TST-AUTH-009 b, c, h)', () => {
     // Without a cookie there is nothing to clear.
     expect((await call('/customers/abc')).headers.get('set-cookie')).toBeNull();
     api.answer = () => new Response('boom', { status: 500 });
-    await expect(call('/customers/abc', { cookie: `zuz_admin_staff=${SECRET}` })).rejects.toThrow('HTTP 500');
+    const failed = await call('/customers/abc', { cookie: `__Host-zuz_admin_staff=${SECRET}` });
+    expect(failed.status).toBe(500);
   });
 
   it('(c) the cleared cookie is not Secure only for a local console over http', async () => {
@@ -267,6 +268,23 @@ describe('staff session through the Next proxy (TST-AUTH-009 b, c, h)', () => {
     api.answer = () => Response.json({ code: 'UNAUTHENTICATED' }, { status: 401 });
     const res = await call('/customers/abc', { cookie: `zuz_admin_staff=${SECRET}`, base: 'http://localhost:3100' });
     expect(res.headers.get('set-cookie') ?? '').not.toMatch(/Secure/i);
+    // A local console reads and clears the plain name, never the prefixed one (T-1510 c).
+    expect(res.status).toBe(303);
+    expect(res.headers.get('set-cookie') ?? '').toMatch(/^zuz_admin_staff=;/);
+    expect(api.calls).toHaveLength(1);
+    const prefixed = await call('/customers/abc', { cookie: `__Host-zuz_admin_staff=${SECRET}`, base: 'http://localhost:3100' });
+    expect(new URL(prefixed.headers.get('location') ?? '').searchParams.get('reason')).toBe('no_session');
+    expect(api.calls).toHaveLength(1);
+  });
+
+  // T-1510 (c): the old bare name is not a session outside local; the person signs in again.
+  it('(c) a cookie under the old name zuz_admin_staff is not honoured on a deployed console: no API lookup, a redirect to sign-in', async () => {
+    const { api, call } = await boot();
+    const res = await call('/customers/abc', { cookie: `zuz_admin_staff=${SECRET}` });
+    expect(res.status).toBe(303);
+    expect(new URL(res.headers.get('location') ?? '').searchParams.get('reason')).toBe('no_session');
+    expect(api.calls).toEqual([]);
+    expect(res.headers.get('set-cookie')).toBeNull();
   });
 
   it('(e) /auth/start and /auth/callback are gated like any path: they redirect 303 to sign-in, with a stale stray key for the old provider in the environment', async () => {
@@ -287,13 +305,12 @@ describe('staff session through the Next proxy (TST-AUTH-009 b, c, h)', () => {
     for (const m of ['log', 'info', 'warn', 'error', 'debug', 'trace'] as const) vi.spyOn(console, m).mockImplementation(grab);
     vi.spyOn(process.stdout, 'write').mockImplementation((chunk: unknown) => (grab(String(chunk)), true));
     vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => (grab(String(chunk)), true));
-    const cookie = `zuz_admin_staff=${SECRET}`;
+    const cookie = `__Host-zuz_admin_staff=${SECRET}`;
     await call('/customers/abc', { cookie });
     api.answer = () => Response.json({ code: 'UNAUTHENTICATED' }, { status: 401 });
     await call('/customers/abc', { cookie });
     api.answer = () => new Response('boom', { status: 500 });
-    const failure = await call('/customers/abc', { cookie }).catch((e: unknown) => e);
-    grab(failure);
+    grab((await call('/customers/abc', { cookie })).status);
     const forbidden = [SECRET, cookie, ...api.calls.map((c) => c.bearer)];
     expect(api.calls).toHaveLength(3);
     for (const needle of forbidden) for (const line of lines) expect(line).not.toContain(needle);

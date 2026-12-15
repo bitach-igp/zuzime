@@ -16,7 +16,6 @@ import { isPgError, PG } from '../db.ts';
 import { SYSTEM_OWNER } from '../ledger/accounts.ts';
 import { INVITE_TTL_MS, REENROLMENT_INVITE_TTL_MS, inviteHash, newInviteCode } from './staff-invites.ts';
 import type { StaffRepository } from './staff-repository.ts';
-import { staffPartyId } from './staff-token.ts';
 
 /** One lock for the two-admin floor, taken inside the decision's transaction before the admins are counted. */
 export const STAFF_FLOOR_LOCK = 'select pg_advisory_xact_lock(0x5a555a, 1487)';
@@ -261,7 +260,7 @@ export class TeamService {
     if (!isUuidShape(staffId)) throw unknown();
     const now = this.clock.now();
     const entry = await this.repo.transaction(async (tx) => {
-      const expired = await tx.expireChanges(now, { by: { staffId, partyId: staffPartyId(staffId) } });
+      const expired = await tx.expireChanges(now, { by: { staffId, partyId: staffId } });
       for (const e of expired) if (e.kind === KIND && (e.payload as unknown as Payload).change === 'invite') await tx.setStatus((e.payload as unknown as Payload).staffId, 'invited', 'removed', now);
       const state = (await tx.lockAccounts([staffId])).get(staffId);
       await this.requireAdmin(tx, actor);

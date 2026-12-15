@@ -6,7 +6,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { staffFor } from '../test-staff.ts';
+import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { AUDIT_CHAIN_LOCK } from '../audit/service.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
@@ -23,12 +23,16 @@ const DAY = 86_400_000;
 const A = { sub: 'admin-a', roles: ['admin'] };
 const B = { sub: 'admin-b', roles: ['admin'] };
 
-const token = (sub: string, roles: string[], at: Date) =>
-  staffFor(db, sub, roles, { key: privateKey, now: at }).then((x) => x.token(at));
+/** The clock moves days between calls, so the same person signs in again at `at` (T-1494 checks the session on every request). */
+const token = async (sub: string, roles: string[], at: Date) => {
+  const s = await staffFor(db, sub, roles, { key: privateKey, now: at });
+  await s.signIn(at);
+  return s.token(at);
+};
 let memberToken = '';
 const call = async (who: { sub: string; roles: string[] } | 'member' | undefined, method: string, url: string, body?: unknown, at = t0) => {
   clockNow = at; // the staff token is checked against the app's clock
-  return dispatch(app, { method, url: `/v1${url}`, headers: who === 'member' ? { authorization: `Bearer ${memberToken}` } : who ? { authorization: `Bearer ${await token(who.sub, who.roles, at)}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now: at });
+  return dispatch(app, { method, url: `/v1${url}`, headers: await stepUpHeaders(app.services.identity, who === 'member' ? { authorization: `Bearer ${memberToken}` } : who ? { authorization: `Bearer ${await token(who.sub, who.roles, at)}` } : {}, at), rawBody: body === undefined ? '' : JSON.stringify(body), now: at });
 };
 const draft = (text: string, over: Record<string, unknown> = {}) => ({
   docKey: 'terms',

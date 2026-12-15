@@ -200,6 +200,9 @@ describe('the contract (g), (h)', () => {
 
   it('an unknown body field is 422, as is an attemptId of 7 or 129 characters, a missing code, and a body that is not an object', async () => {
     const code = newInviteCode();
+    // step-up is not public: its body is parsed only for a live staff session (T-1494 refuses any other staff token before the handler)
+    const live = await enrolThroughRoutes();
+    const liveToken = await jwt(STAFF_AUDIENCE, { sub: live.staffId, claims: { sid: bodyOf(await signIn(live.device))['session'].sessionId } });
     const cases: [string, unknown][] = [
       ['enrol', { code, extra: 1 }],
       ['enrol', {}],
@@ -213,7 +216,7 @@ describe('the contract (g), (h)', () => {
       ['step-up', { extra: 1 }],
     ];
     for (const [op, body] of cases) {
-      const r = op === 'step-up' ? await call('POST', '/v1/admin/auth/step-up', body, { authorization: `Bearer ${await jwt(STAFF_AUDIENCE, { sub: uuidv7(), claims: { sid: uuidv7() } })}` }) : await asConsole('POST', `/v1/admin/auth/${op}`, body);
+      const r = op === 'step-up' ? await call('POST', '/v1/admin/auth/step-up', body, { authorization: `Bearer ${liveToken}` }) : await asConsole('POST', `/v1/admin/auth/${op}`, body);
       expect([op, r.status, bodyOf(r)['code']]).toEqual([op, 422, 'VALIDATION_FAILED']);
     }
     expect((await asConsole('POST', '/v1/admin/auth/sign-in', { attemptId: 'a'.repeat(8) })).status).toBe(200);
@@ -244,11 +247,11 @@ describe('step-up through the route (i)', () => {
     expect([noSid.status, bodyOf(noSid)['code']]).toEqual([401, 'UNAUTHENTICATED']);
     const uuidSub = uuidv7();
     expect((await stepUp({}, await jwt(STAFF_AUDIENCE, { sub: uuidSub }))).status).toBe(401); // sub shaped like a session id, still no sid
-    // A dead session: the ceremony is saved under its key (start), so the refusal comes from the session check in complete, not from a missing ceremony.
+    // A dead session: the token verifier refuses it before the handler, on start and on complete alike (T-1494).
     const deadToken = await jwt(STAFF_AUDIENCE, { sub: staffId, claims: { sid: uuidv7() } });
-    const deadOpts = await stepUp({}, deadToken);
-    expect(deadOpts.status).toBe(200);
-    const dead = await stepUp({ response: await device.authenticate(bodyOf(deadOpts)['options']) }, deadToken);
+    expect((await stepUp({}, deadToken)).status).toBe(401);
+    const liveOpts = await stepUp({}, staffToken);
+    const dead = await stepUp({ response: await device.authenticate(bodyOf(liveOpts)['options']) }, deadToken);
     expect(dead.status).toBe(401);
     expect(await count('identity.step_up_token')).toBe(1); // still only the live session's
   });

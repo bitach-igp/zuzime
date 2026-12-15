@@ -5,8 +5,9 @@ import { AdminDataError } from '../../../src/data/types.ts';
 import { parseVersionKey } from '../../../src/plans/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 import { field } from '../../../src/ui/handler.ts';
+import { withStepUpRoute } from '../../../src/ui/step-up-route.ts';
 
-export async function POST(request: Request, ctx: { params: Promise<{ planVersion: string }> }): Promise<Response> {
+async function post(request: Request, ctx: { params: Promise<{ planVersion: string }> }): Promise<Response> {
   const target = parseVersionKey(decodeURIComponent((await ctx.params).planVersion));
   const to = (query: string) => new Response(null, { status: 303, headers: { location: `/plans?${query}` } });
   if (!target) return to('error=NOT_FOUND');
@@ -23,3 +24,6 @@ export async function POST(request: Request, ctx: { params: Promise<{ planVersio
   }
   return to(`done=${decision}`);
 }
+
+// A step-up the API asks for is answered by the page's prompt, never reported as a conflict (T-1495).
+export const POST = withStepUpRoute(() => '/plans', post);

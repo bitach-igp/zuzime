@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { money, type Currency } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { staffFor, staffOf } from '../test-staff.ts';
+import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
@@ -25,7 +25,7 @@ const SUPPORT = { sub: 'support-1', roles: ['support'] };
 const token = (sub: string, roles: string[]) =>
   staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown) =>
-  dispatch(app, { method, url: `/v1${url}`, headers: { authorization: `Bearer ${await token(who.sub, who.roles)}` }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+  dispatch(app, { method, url: `/v1${url}`, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${await token(who.sub, who.roles)}` }, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const esimRule = (over: Record<string, unknown> = {}) => ({ kind: 'esim', provider: 'simulator', skuPattern: '^IL-', marginBps: 2500, floor: { minor: '0', currency: 'USD' }, roundTo99: true, priority: 10, reason: 'Launch margin for Israel eSIMs', ...over });
 
 /** The rules as the catalogue sync reads them (apps/worker/src/catalogue/sync.ts): active only. */

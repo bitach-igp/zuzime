@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk } from './types.ts';
+import { AdminDataError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -25,6 +25,36 @@ export interface HttpAdminDataOptions {
   fetch?: typeof fetch | undefined;
   /** When tokens are signed; the wall clock unless the demo shares its own (`panelClock`, local only). */
   clock?: (() => Promise<Date>) | undefined;
+  /**
+   * The staff step-up token of this request, from the httpOnly `zuz_admin_stepup` cookie (T-1491), or undefined when there is none (T-1495).
+   * Sent as `X-Step-Up` on every sensitive admin operation; with none the API answers 401 STEP_UP_REQUIRED, which surfaces as `StepUpRequiredError`.
+   */
+  stepUpToken?: (() => Promise<string | undefined>) | undefined;
+}
+
+/**
+ * The API asked for a fresh staff step-up (401 STEP_UP_REQUIRED). Deliberately NOT an `AdminDataError`: the route handlers' own
+ * `catch (e) { if (e instanceof AdminDataError) ... }` lines let it through untouched to `withStepUpRoute` (src/ui/step-up-route.ts), which
+ * answers the prompt, instead of reporting it as a CONFLICT. A scan test keeps every route handler that calls a guarded operation behind that wrapper.
+ */
+export class StepUpRequiredError extends Error {
+  readonly code = 'STEP_UP_REQUIRED' as const;
+  readonly stepUpRequired = true as const;
+  constructor(message: string) {
+    super(message);
+    this.name = 'StepUpRequiredError';
+  }
+}
+
+/** One data call as the `Result` that `withStepUp` retries on: `STEP_UP_REQUIRED` for the ask, the error code for any other `AdminDataError`, anything else thrown. */
+export async function asStepUpResult<T>(call: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; code: string }> {
+  try {
+    return { ok: true, value: await call() };
+  } catch (e) {
+    if (e instanceof StepUpRequiredError) return { ok: false, code: 'STEP_UP_REQUIRED' };
+    if (e instanceof AdminDataError) return { ok: false, code: e.code };
+    throw e;
+  }
 }
 
 /**
@@ -182,9 +212,14 @@ const priceRule = (r: Schemas['PriceRule']): PriceRuleRow => ({
   activatedAt: r.activatedAt,
 });
 
+/** A staff account (T-1488) as A14 reads it: the address arrives masked and stays so. */
+export const staffMember = (m: Schemas['ZuzStaffMember']): StaffMemberRow => ({ id: m.id, displayName: m.displayName, emailMasked: m.emailMasked, status: m.status, roles: [...m.roles], passkeys: m.passkeys, ...(m.lastSignInAt ? { lastSignInAt: m.lastSignInAt } : {}) });
+export const staffChange = (c: Schemas['ZuzStaffChange']): StaffChangeRow => ({ id: c.id, staffId: c.staffId, change: c.change, ...(c.roles ? { roles: [...c.roles] } : {}), status: c.status, proposedBy: c.proposedBy, expiresAt: c.expiresAt });
+
 const mapError = (e: unknown): never => {
   if (e instanceof ApiError) {
     const code = e.problem.code;
+    if (code === 'STEP_UP_REQUIRED') throw new StepUpRequiredError(e.message);
     if (code === 'NOT_FOUND') throw new AdminDataError('NOT_FOUND', e.message);
     if (code === 'IDEMPOTENCY_CONFLICT') throw new AdminDataError('CONFLICT', e.message);
     if (code === 'FORBIDDEN' || code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message);
@@ -201,6 +236,8 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       baseUrl,
       ...(o.fetch ? { fetch: o.fetch } : {}),
       getAccessToken: async () => o.signer.sign(await o.actor(), o.clock ? await o.clock() : undefined),
+      // The SDK asks only for the operations that declare X-Step-Up; no cookie sends an empty header, which the API refuses with STEP_UP_REQUIRED.
+      getStepUpToken: async () => (await o.stepUpToken?.()) ?? '',
     });
   const clients: Partial<Record<Market, Client>> = {};
   for (const m of MARKETS) {
@@ -399,6 +436,29 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     },
     async approveKybDecision(approvalId) {
       await run(() => client.post('/admin/kyb/decisions/{id}/approve', { path: { id: approvalId } }));
+    },
+
+    async listTeam() {
+      const r = await run(() => client.get('/admin/team'));
+      return { members: r.items.map(staffMember), changes: r.changes.map(staffChange) };
+    },
+    async proposeTeamChange(input, key) {
+      const idempotencyKey = key;
+      if (input.kind === 'invite') return staffChange((await run(() => client.post('/admin/team', { body: { displayName: input.displayName, email: input.email, roles: input.roles }, idempotencyKey }))).change);
+      const path = { id: input.staffId };
+      if (input.kind === 'roles') return staffChange((await run(() => client.patch('/admin/team/{id}', { path, body: { roles: input.roles }, idempotencyKey }))).change);
+      const route = { remove: '/admin/team/{id}/removals', reenrol: '/admin/team/{id}/reenrolments', reinstate: '/admin/team/{id}/reinstatements' } as const;
+      return staffChange((await run(() => client.post(route[input.kind], { path, idempotencyKey }))).change);
+    },
+    async decideTeamChange(id, decision, key, _by, reason) {
+      const path = { id };
+      const idempotencyKey = key;
+      if (decision === 'reject') return { change: staffChange((await run(() => client.post('/admin/team-changes/{id}/reject', { path, body: { reason: reason ?? '' }, idempotencyKey }))).change) };
+      const r = await run(() => client.post('/admin/team-changes/{id}/approve', { path, idempotencyKey }));
+      return { change: staffChange(r.change), ...(r.inviteCode ? { inviteCode: r.inviteCode } : {}), ...(r.inviteCodeShown ? { inviteCodeShown: true } : {}) };
+    },
+    async suspendStaff(staffId, reason, key) {
+      return staffMember(await run(() => client.post('/admin/team/{id}/suspensions', { path: { id: staffId }, body: { reason }, idempotencyKey: key })));
     },
 
     async auditLog() {

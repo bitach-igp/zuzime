@@ -6,8 +6,9 @@ import { AdminDataError } from '../../../../src/data/types.ts';
 import { depositPrefill, parseNote } from '../../../../src/ops/view.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 import { field } from '../../../../src/ui/handler.ts';
+import { withStepUpRoute } from '../../../../src/ui/step-up-route.ts';
 
-export async function POST(request: Request, ctx: { params: Promise<{ caseId: string }> }): Promise<Response> {
+async function post(request: Request, ctx: { params: Promise<{ caseId: string }> }): Promise<Response> {
   const { caseId } = await ctx.params;
   const back = `/ops/${encodeURIComponent(caseId)}`;
   const to = (query: string) => new Response(null, { status: 303, headers: { location: `${back}?${query}` } });
@@ -48,3 +49,6 @@ export async function POST(request: Request, ctx: { params: Promise<{ caseId: st
     throw e;
   }
 }
+
+// A step-up the API asks for is answered by the page's prompt, never reported as a conflict (T-1495).
+export const POST = withStepUpRoute(async (ctx) => `/ops/${encodeURIComponent((await ctx.params).caseId)}`, post);

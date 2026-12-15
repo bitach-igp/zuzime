@@ -1,0 +1,142 @@
+// @vitest-environment jsdom
+// T-1495: the shared step-up prompt (app/StepUpPrompt.tsx). A form post that the API refuses with STEP_UP_REQUIRED runs the passkey ceremony
+// once and sends the SAME form (same idempotency key) once more; a cancelled ceremony or a second refusal says so and sends nothing else.
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ONE_SHOT_EVENT, ONE_SHOT_HEADER, ONE_SHOT_LOST_COPY } from './one-shot.ts';
+import { STEP_UP_CANCELLED_COPY, STEP_UP_CONFIRMED_COPY, STEP_UP_ERROR, STEP_UP_FAILED_COPY, STEP_UP_NEEDED_COPY, STEP_UP_PROMPT_HEADER } from './step-up-copy.ts';
+
+const passkeyStepUp = vi.fn<() => Promise<boolean>>();
+vi.mock('../auth/passkey.ts', () => ({ passkeyStepUp: () => passkeyStepUp() }));
+
+const stepUpRefusal = () => Response.json({ type: 'about:blank', title: 'x', status: 401, code: STEP_UP_ERROR, detail: 'Confirm with your passkey to continue' }, { status: 401 });
+const redirected = (): Response => Object.defineProperties(new Response('', { status: 200 }), { redirected: { value: true }, url: { value: 'http://localhost:3000/institutions/i1?done=recorded' } });
+const assign = vi.fn();
+const reload = vi.fn();
+const setLocation = (search = '') => Object.defineProperty(window, 'location', { configurable: true, value: { href: `http://localhost:3000/institutions/i1${search}`, origin: 'http://localhost:3000', pathname: '/institutions/i1', search, assign, reload } });
+let fetchMock: ReturnType<typeof vi.fn>;
+
+async function mount() {
+  const { StepUpPrompt } = await import('../../app/StepUpPrompt.tsx');
+  return render(
+    <>
+      <StepUpPrompt />
+      <form method="post" action="/institutions/i1/deposits" data-testid="deposit">
+        <input name="key" defaultValue="form-key-1" />
+        <input name="amount" defaultValue="100.00" />
+        <button type="submit" name="intent" value="record">
+          Record
+        </button>
+      </form>
+      <form method="post" action="/auth/sign-out" data-testid="sign-out">
+        <button type="submit">Sign out</button>
+      </form>
+    </>,
+  );
+}
+const sent = () => fetchMock.mock.calls.map(([url, init]) => ({ url: String(url), headers: init.headers as Record<string, string>, entries: [...(init.body as FormData).entries()] }));
+
+beforeEach(() => {
+  setLocation();
+  fetchMock = vi.fn();
+  vi.stubGlobal('fetch', fetchMock);
+  passkeyStepUp.mockReset();
+  assign.mockReset();
+  reload.mockReset();
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe('StepUpPrompt', () => {
+  it('runs the ceremony once and resubmits the same form once, with the same idempotency key, then follows the redirect', async () => {
+    fetchMock.mockResolvedValueOnce(stepUpRefusal()).mockResolvedValueOnce(redirected());
+    passkeyStepUp.mockResolvedValue(true);
+    await mount();
+    fireEvent.click(screen.getByRole('button', { name: 'Record' })); // a real submit, so the pressed button travels with the form
+    await waitFor(() => expect(assign).toHaveBeenCalledWith('http://localhost:3000/institutions/i1?done=recorded'));
+    expect(passkeyStepUp).toHaveBeenCalledTimes(1);
+    const calls = sent();
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.url).toBe('http://localhost:3000/institutions/i1/deposits');
+    expect(calls[0]!.headers[STEP_UP_PROMPT_HEADER]).toBe('1');
+    expect(calls[1]!.entries).toEqual(calls[0]!.entries);
+    expect(calls[0]!.entries).toEqual(expect.arrayContaining([['key', 'form-key-1'], ['intent', 'record']]));
+  });
+
+  it('a cancelled ceremony shows the neutral line and sends nothing again', async () => {
+    fetchMock.mockResolvedValueOnce(stepUpRefusal());
+    passkeyStepUp.mockResolvedValue(false);
+    await mount();
+    fireEvent.submit(screen.getByTestId('deposit'));
+    await waitFor(() => expect(screen.getByTestId('step-up-message').textContent).toBe(STEP_UP_CANCELLED_COPY));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it('a second refusal after a good ceremony is not looped: one ceremony, two posts, then the failure line', async () => {
+    fetchMock.mockResolvedValue(stepUpRefusal());
+    passkeyStepUp.mockResolvedValue(true);
+    await mount();
+    fireEvent.submit(screen.getByTestId('deposit'));
+    await waitFor(() => expect(screen.getByTestId('step-up-message').textContent).toBe(STEP_UP_FAILED_COPY));
+    expect(passkeyStepUp).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('any other refusal is shown as it is and no ceremony runs', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ code: 'FORBIDDEN', detail: 'Needs finance' }, { status: 403 }));
+    await mount();
+    fireEvent.submit(screen.getByTestId('deposit'));
+    await waitFor(() => expect(screen.getByTestId('step-up-message').textContent).toBe('Needs finance'));
+    expect(passkeyStepUp).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('a one-shot answer (the invite code, T-1496) goes to the page as an event after the ceremony: no reload, no redirect, nothing kept', async () => {
+    const code = { kind: 'invite-code', code: 'K7M2Q-9XDAB-TT4HN-W9RBC-Z3FGHJ', hours: 72, change: 'invite' };
+    fetchMock.mockResolvedValueOnce(stepUpRefusal()).mockResolvedValueOnce(Response.json(code, { headers: { [ONE_SHOT_HEADER]: '1' } }));
+    passkeyStepUp.mockResolvedValue(true);
+    const heard: unknown[] = [];
+    const on = (e: Event) => void heard.push((e as CustomEvent).detail);
+    window.addEventListener(ONE_SHOT_EVENT, on);
+    try {
+      await mount();
+      fireEvent.submit(screen.getByTestId('deposit'));
+      await waitFor(() => expect(heard).toEqual([code]));
+    } finally {
+      window.removeEventListener(ONE_SHOT_EVENT, on);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(reload).not.toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('step-up-message')).toBeNull();
+  });
+
+  it('a one-shot answer that cannot be read says the code was not shown and points to a re-enrolment', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('not json', { status: 200, headers: { [ONE_SHOT_HEADER]: '1' } }));
+    await mount();
+    fireEvent.submit(screen.getByTestId('deposit'));
+    await waitFor(() => expect(screen.getByTestId('step-up-message').textContent).toBe(ONE_SHOT_LOST_COPY));
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('the sign-out form (under /auth/) is left to the browser', async () => {
+    await mount();
+    const notPrevented = fireEvent.submit(screen.getByTestId('sign-out'));
+    expect(notPrevented).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('a page loaded with error=STEP_UP_REQUIRED says so and offers the ceremony, once per press', async () => {
+    setLocation(`?error=${STEP_UP_ERROR}`);
+    passkeyStepUp.mockResolvedValue(true);
+    await mount();
+    await waitFor(() => expect(screen.getByTestId('step-up-message').textContent).toContain(STEP_UP_NEEDED_COPY));
+    fireEvent.click(screen.getByTestId('step-up-confirm'));
+    await waitFor(() => expect(screen.getByTestId('step-up-message').textContent).toBe(STEP_UP_CONFIRMED_COPY));
+    expect(passkeyStepUp).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('step-up-confirm')).toBeNull();
+  });
+});

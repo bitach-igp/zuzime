@@ -1,0 +1,97 @@
+'use client';
+// The console's step-up prompt (T-1495, REQ-AUTH-006). Every POST form on a page goes through here: the form is sent with fetch; when the API
+// asks for a fresh step-up (401 STEP_UP_REQUIRED from `withStepUpRoute`) the passkey ceremony runs ONCE and the SAME form data (so the same
+// idempotency key) is sent ONCE more. A cancelled ceremony or a second refusal says so in neutral words and sends nothing else. A page loaded
+// with `?error=STEP_UP_REQUIRED` (a plain form post that was redirected) offers the ceremony so the next submit goes through. A one-shot answer
+// (header `x-zuz-one-shot`, the invite code of T-1496) is handed to the page as an event and never reloaded, redirected or stored.
+import { useEffect, useState } from 'react';
+import { passkeyStepUp } from '../src/auth/passkey.ts';
+import { isInviteCodeShown, ONE_SHOT_EVENT, ONE_SHOT_HEADER, ONE_SHOT_LOST_COPY } from '../src/ui/one-shot.ts';
+import { STEP_UP_CANCELLED_COPY, STEP_UP_CONFIRMED_COPY, STEP_UP_ERROR, STEP_UP_FAILED_COPY, STEP_UP_NEEDED_COPY, STEP_UP_PROMPT_HEADER } from '../src/ui/step-up-copy.ts';
+
+const asksForStepUp = async (res: Response): Promise<boolean> => {
+  if (res.status !== 401) return false;
+  const body = (await res.clone().json().catch(() => ({}))) as { code?: unknown };
+  return body.code === STEP_UP_ERROR;
+};
+
+export function StepUpPrompt() {
+  const [message, setMessage] = useState<string | undefined>();
+  const [offer, setOffer] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('error') === STEP_UP_ERROR) {
+      setMessage(STEP_UP_NEEDED_COPY);
+      setOffer(true);
+    }
+    const onSubmit = (event: Event) => {
+      const form = event.target;
+      if (!(form instanceof HTMLFormElement) || event.defaultPrevented) return;
+      if (form.method.toLowerCase() !== 'post') return;
+      const action = new URL(form.action, window.location.href);
+      if (action.origin !== window.location.origin || action.pathname.startsWith('/auth/')) return;
+      event.preventDefault();
+      const submitter = (event as SubmitEvent).submitter;
+      const send = () => {
+        const body = new FormData(form);
+        if (submitter instanceof HTMLButtonElement && submitter.name) body.append(submitter.name, submitter.value);
+        return fetch(action.href, { method: 'POST', body, headers: { [STEP_UP_PROMPT_HEADER]: '1' }, credentials: 'same-origin' });
+      };
+      void (async () => {
+        setBusy(true);
+        setMessage(undefined);
+        try {
+          let res = await send();
+          if (await asksForStepUp(res)) {
+            if (!(await passkeyStepUp())) return setMessage(STEP_UP_CANCELLED_COPY);
+            res = await send(); // once: the same entries, so the same idempotency key
+            if (await asksForStepUp(res)) return setMessage(STEP_UP_FAILED_COPY);
+          }
+          // An answer that must be shown once (the invite code, T-1496) goes to the page's one-shot display in memory: no reload, no redirect, nothing kept.
+          if (res.ok && res.headers.get(ONE_SHOT_HEADER)) {
+            const shown: unknown = await res.json().catch(() => undefined);
+            if (!isInviteCodeShown(shown)) return setMessage(ONE_SHOT_LOST_COPY);
+            return void window.dispatchEvent(new CustomEvent(ONE_SHOT_EVENT, { detail: shown }));
+          }
+          if (res.redirected) return window.location.assign(res.url);
+          if (res.ok) return window.location.reload();
+          const problem = (await res.json().catch(() => ({}))) as { code?: string; detail?: string };
+          setMessage(problem.detail ?? problem.code ?? 'The action did not go through.');
+        } catch {
+          setMessage('The action did not go through. Check the connection and try again.');
+        } finally {
+          setBusy(false);
+        }
+      })();
+    };
+    document.addEventListener('submit', onSubmit);
+    return () => document.removeEventListener('submit', onSubmit);
+  }, []);
+
+  const confirm = async () => {
+    setBusy(true);
+    try {
+      const ok = await passkeyStepUp();
+      setMessage(ok ? STEP_UP_CONFIRMED_COPY : STEP_UP_CANCELLED_COPY);
+      if (ok) setOffer(false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!message) return null;
+  return (
+    <p role="alert" data-testid="step-up-message">
+      <span className="tag red">{message}</span>
+      {offer ? (
+        <>
+          {' '}
+          <button type="button" onClick={() => void confirm()} disabled={busy} data-testid="step-up-confirm">
+            Confirm with passkey
+          </button>
+        </>
+      ) : null}
+    </p>
+  );
+}

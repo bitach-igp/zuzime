@@ -1,8 +1,15 @@
-// The staff passkey session, server side (T-1490, ADR-020 section 3): the `zuz_admin_staff` cookie holds the session secret and the
+// The staff passkey session, server side (T-1490, ADR-020 section 3): the `__Host-zuz_admin_staff` cookie holds the session secret and the
 // proxy resolves it through `GET /admin/auth/session` on every gated page request. Nothing here logs the secret or the assertion.
 import { consoleAssertion, type ConsoleSigner } from './console-assertion.ts';
 
-export const STAFF_SESSION_COOKIE = 'zuz_admin_staff';
+/** The cookie's base name. The name on the wire comes from `cookieName`; a cookie under the bare base name is never read outside a local console (T-1510). */
+export const STAFF_SESSION_COOKIE_BASE = 'zuz_admin_staff';
+
+/**
+ * Every cookie this console owns is `__Host-` prefixed (Secure, path `/`, no `Domain`: the browser enforces all three) except on a local console,
+ * whose plain http origin cannot carry a `__Host-` cookie. A cookie under the old, bare name outside local is not read, so a person signs in again (T-1510).
+ */
+export const cookieName = (base: string, environment: string): string => (environment === 'local' ? base : `__Host-${base}`);
 export const STAFF_SESSION_HEADER = 'x-staff-session';
 
 export interface StaffSession {
@@ -48,7 +55,7 @@ export async function resolveStaffSession(api: StaffSessionApi, secret: string, 
 }
 
 export interface StaffCookie {
-  readonly name: typeof STAFF_SESSION_COOKIE;
+  readonly name: string;
   readonly value: string;
   readonly httpOnly: true;
   readonly secure: boolean;
@@ -62,7 +69,7 @@ export const staffCookieSecure = (environment: string, protocol: string): boolea
 
 export function staffSessionCookie(secret: string, expiresAt: string, now: Date, where: { environment: string; protocol: string }): StaffCookie {
   const seconds = Math.floor((new Date(expiresAt).getTime() - now.getTime()) / 1000);
-  return { name: STAFF_SESSION_COOKIE, value: secret, httpOnly: true, secure: staffCookieSecure(where.environment, where.protocol), sameSite: 'strict', path: '/', maxAge: Number.isFinite(seconds) ? Math.max(0, seconds) : 0 };
+  return { name: cookieName(STAFF_SESSION_COOKIE_BASE, where.environment), value: secret, httpOnly: true, secure: staffCookieSecure(where.environment, where.protocol), sameSite: 'strict', path: '/', maxAge: Number.isFinite(seconds) ? Math.max(0, seconds) : 0 };
 }
 
 /** The same cookie, emptied and expired now. */

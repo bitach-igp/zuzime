@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { staffFor } from '../test-staff.ts';
+import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -39,8 +39,8 @@ const staffToken = (sub: string, roles: string[], now = T0) =>
   staffFor(db, sub, roles, { key: keys.privateKey, now }).then((x) => x.token(now));
 const member = (w: string, method: string, url: string, body?: unknown, now: Date = T0, target: App = app) =>
   dispatch(target, { method, url: `/v1${url}`, headers: w ? { authorization: `Bearer ${(target === appOff ? offTokens : tokens)[w]}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now });
-const staff = (token: string | undefined, method: string, url: string, body?: unknown, now: Date = T0, target: App = app) =>
-  dispatch(target, { method, url: `/v1${url}`, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now });
+const staff = async (token: string | undefined, method: string, url: string, body?: unknown, now: Date = T0, target: App = app) =>
+  dispatch(target, { method, url: `/v1${url}`, headers: await stepUpHeaders(target.services.identity, token ? { authorization: `Bearer ${token}` } : {}, now), rawBody: body === undefined ? '' : JSON.stringify(body), now });
 const queue = (qs = '', token = staffCompliance, target: App = app) => staff(token, 'GET', `/admin/qualifications${qs}`, undefined, T0, target);
 // T-1237: a decision names the revision it decides. These tests decide whatever is pending now, so the helper reads the member's latest history
 // revision and adds it unless the body already says one (the stale-revision tests do).
@@ -487,8 +487,8 @@ describe('T-1218: a verified decision names an uploaded evidence document', () =
   const png = () => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), randomBytes(64)]);
   const DOC_RE = /^doc_[a-z]{26}$/;
   const ev: Record<string, { id: string; token: string }> = {};
-  const send = (target: App, token: string | undefined, method: string, url: string, body?: unknown, headers: Record<string, string> = {}) =>
-    dispatch(target, { method, url: `/v1${url}`, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers }, rawBody: body === undefined ? '' : JSON.stringify(body), now: T0 });
+  const send = async (target: App, token: string | undefined, method: string, url: string, body?: unknown, headers: Record<string, string> = {}) =>
+    dispatch(target, { method, url: `/v1${url}`, headers: await stepUpHeaders(target.services.identity, { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers }, T0), rawBody: body === undefined ? '' : JSON.stringify(body), now: T0 });
   const evMember = async (w: string): Promise<{ id: string; token: string }> => {
     const id = uuidv7(T0);
     await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, 'active', $4)`, [id, randomBytes(32), randomBytes(16), T0]);

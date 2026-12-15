@@ -9,8 +9,7 @@ import { loadRegistry, StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { staffPartyId } from './staff-token.ts';
-import { staffFor, staffOf } from '../test-staff.ts';
+import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -19,7 +18,7 @@ const NOW = new Date('2026-11-01T09:00:00Z');
 const staffToken = (sub: string, roles: string[] = ['ops']) =>
   staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (method: string, url: string, body?: unknown, token?: string) =>
-  dispatch(app, { method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+  dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, token ? { authorization: `Bearer ${token}` } : {}, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 
 beforeAll(async () => {
   db = await createTestDatabase();
@@ -92,7 +91,7 @@ describe('flag flips through the API (TST-ADM-002) and the audit chain (TST-ADM-
     const audit = await call('GET', '/v1/admin/audit?subject=esim.airalo', undefined, a);
     expect(audit.status).toBe(200);
     const entries = (audit.body as { items: { action: string; actorId: string; hash: string; prevHash: string }[] }).items;
-    expect(entries[0]).toMatchObject({ action: 'flag.flip', actorId: staffPartyId(staffOf(db, 'ops-2').staffId) });
+    expect(entries[0]).toMatchObject({ action: 'flag.flip', actorId: staffOf(db, 'ops-2').staffId });
     const verify = await call('POST', '/v1/admin/audit/verify', undefined, a);
     expect(verify.body).toMatchObject({ ok: true });
     const unknown = await call('POST', '/v1/admin/flags/not.a.flag/flips', { to: true, reason: 'x' }, a);

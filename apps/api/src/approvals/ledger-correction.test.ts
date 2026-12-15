@@ -4,8 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { staffPartyId } from '../admin/staff-token.ts';
-import { staffFor, staffOf } from '../test-staff.ts';
+import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { dispatch } from '../server.ts';
@@ -20,7 +19,7 @@ const acct = { usd: uuidv7(), usd2: uuidv7(), ils: uuidv7(), ils2: uuidv7() };
 const token = (sub: string, roles: string[]) =>
   staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (method: string, url: string, body: unknown, who: string, roles: string[] = ['finance'], headers: Record<string, string> = {}) =>
-  dispatch(app, { method, url, headers: { authorization: `Bearer ${await token(who, roles)}`, ...headers }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+  dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${await token(who, roles)}`, ...headers }, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const propose = (journalId: string, key: string, who = 'fin-1', reason = 'posted to the wrong wallet') => call('POST', '/v1/admin/ledger-corrections', { journalId, reason }, who, ['finance'], { 'idempotency-key': key });
 const body = (r: { body?: unknown }) => r.body as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -61,7 +60,7 @@ describe('POST /v1/admin/ledger-corrections (T-0685)', () => {
 
     const r = await propose(jid, 'key-propose-1');
     expect(r.status).toBe(201);
-    expect(body(r)).toMatchObject({ journalId: jid, reason: 'posted to the wrong wallet', status: 'awaiting_second_approval', required: 2, approvals: 0, requestedBy: staffPartyId(staffOf(db, 'fin-1').staffId) });
+    expect(body(r)).toMatchObject({ journalId: jid, reason: 'posted to the wrong wallet', status: 'awaiting_second_approval', required: 2, approvals: 0, requestedBy: staffOf(db, 'fin-1').staffId });
     expect(body(r)['reversal']).toBeUndefined();
     const again = await propose(jid, 'key-propose-1');
     expect(body(again)['id']).toBe(body(r)['id']);
@@ -100,7 +99,7 @@ describe('POST /v1/admin/ledger-corrections (T-0685)', () => {
 
     const audit = (await app.services.audit.list(`journal:${jid}`)).filter((e) => e.action === 'ledger_correction.execute');
     expect(audit).toHaveLength(1);
-    expect(audit[0]).toMatchObject({ actorId: staffPartyId(staffOf(db, 'fin-3').staffId), actorRole: 'finance', reason: 'posted to the wrong wallet', payload: { approvalId: id, reversalJournalId: rev.journalId } });
+    expect(audit[0]).toMatchObject({ actorId: staffOf(db, 'fin-3').staffId, actorRole: 'finance', reason: 'posted to the wrong wallet', payload: { approvalId: id, reversalJournalId: rev.journalId } });
 
     // replay: no second journal, no second audit entry, the same reversal
     const replay = await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-4');

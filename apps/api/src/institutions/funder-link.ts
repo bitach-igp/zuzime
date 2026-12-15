@@ -53,25 +53,25 @@ export class InstitutionFunderLink {
     this.d = d;
   }
 
-  async send(staffPartyId: string, institutionId: string, memberId: string, key: string, now: Date): Promise<FunderLinkSent> {
+  async send(staffParty: string, institutionId: string, memberId: string, key: string, now: Date): Promise<FunderLinkSent> {
     if (!(await this.d.flags.isOn(FUNDER_LINK_FLAG))) throw new DomainError('FEATURE_OFF', 'Funding links are not available');
-    const staff = await this.d.staffOf(staffPartyId);
+    const staff = await this.d.staffOf(staffParty);
     if (!staff || staff.institutionId !== institutionId || (staff.role !== 'finance' && staff.role !== 'admin')) throw notFound('Institution');
     const onRoster = isUuidShape(memberId) && (await this.d.db.query(`select 1 from org.member where id = $1 and institution_id = $2 and status <> 'removed'`, [memberId, institutionId])).rowCount;
     if (!onRoster) throw notFound('Member');
     const target = { memberId, institutionId };
 
-    const replay = await this.byKey(this.d.db, staffPartyId, key);
-    if (replay) return this.answer(replay, staffPartyId, target);
+    const replay = await this.byKey(this.d.db, staffParty, key);
+    if (replay) return this.answer(replay, staffParty, target);
 
     const token = randomBytes(24).toString('base64url');
     let out: { sent: FunderLinkSent; mail?: { to: string; memberName: string; institutionName: string; inviteId: string } };
     try {
-      out = await this.d.db.transaction((tx) => this.insert(tx, staffPartyId, staff.role, target, key, token, now));
+      out = await this.d.db.transaction((tx) => this.insert(tx, staffParty, staff.role, target, key, token, now));
     } catch (e) {
       if (!isPgError(e, PG.UNIQUE_VIOLATION)) throw e;
-      const raced = await this.byKey(this.d.db, staffPartyId, key);
-      if (raced) return this.answer(raced, staffPartyId, target);
+      const raced = await this.byKey(this.d.db, staffParty, key);
+      if (raced) return this.answer(raced, staffParty, target);
       throw await this.linkOpen(this.d.db, memberId);
     }
     if (out.mail) {
@@ -85,7 +85,7 @@ export class InstitutionFunderLink {
 
   private async insert(
     tx: SqlClient,
-    staffPartyId: string,
+    staffParty: string,
     role: 'finance' | 'admin' | 'staff',
     t: { memberId: string; institutionId: string },
     key: string,
@@ -100,8 +100,8 @@ export class InstitutionFunderLink {
     ).rows[0];
     if (!m || m.status === 'removed') throw notFound('Member');
     // A concurrent send of the same key may have landed while this one waited for the row.
-    const again = await this.byKey(tx, staffPartyId, key);
-    if (again) return { sent: this.answer(again, staffPartyId, t) };
+    const again = await this.byKey(tx, staffParty, key);
+    if (again) return { sent: this.answer(again, staffParty, t) };
     const counted = (await tx.query<{ n: string; oldest: string | Date | null }>(`select count(*) as n, min(created_at) as oldest from billing.funding_link_invite where kind = 'from_institution' and org_member_id = $1 and created_at > $2`, [t.memberId, new Date(now.getTime() - DAY_MS)])).rows[0]!;
     if (Number(counted.n) >= LINKS_PER_ENROLMENT_PER_DAY) {
       const frees = new Date(counted.oldest!).getTime() + DAY_MS;
@@ -123,10 +123,10 @@ export class InstitutionFunderLink {
     await tx.query(
       `insert into billing.funding_link_invite (id, idempotency_key, kind, member_party_id, org_member_id, institution_id, recipient_hash, token_hash, status, expires_at, last_sent_at, sent_by, created_at)
        values ($1, $2, 'from_institution', $3, $4, $5, $6, $7, 'open', $8, $9, $10, $9)`,
-      [id, key, m.member_party_id, t.memberId, t.institutionId, sha256Url(email), sha256Url(token), expires, now, staffPartyId],
+      [id, key, m.member_party_id, t.memberId, t.institutionId, sha256Url(email), sha256Url(token), expires, now, staffParty],
     );
     await this.d.audit.record(
-      { actorId: staffPartyId, actorRole: role === 'admin' ? 'org_admin' : 'org_finance', action: 'institution.funder_link.sent', subject: `institution:${t.institutionId}`, reason: "staff sent the roster's parent a sign-up link (REQ-INS-030)", payload: { enrolmentId: t.memberId } },
+      { actorId: staffParty, actorRole: role === 'admin' ? 'org_admin' : 'org_finance', action: 'institution.funder_link.sent', subject: `institution:${t.institutionId}`, reason: "staff sent the roster's parent a sign-up link (REQ-INS-030)", payload: { enrolmentId: t.memberId } },
       now,
       inTx(tx),
     );
@@ -139,9 +139,9 @@ export class InstitutionFunderLink {
    * `send` does (404 alike). Under the enrolment's `for update` lock (so it serialises with a send): a link past its days is marked
    * expired, then one conditional update cancels the open one; no row is 409 `no_open_link`. Nothing is sent and the address is not read.
    */
-  async cancel(staffPartyId: string, institutionId: string, memberId: string, now: Date): Promise<{ status: 'cancelled' }> {
+  async cancel(staffParty: string, institutionId: string, memberId: string, now: Date): Promise<{ status: 'cancelled' }> {
     if (!(await this.d.flags.isOn(FUNDER_LINK_FLAG))) throw new DomainError('FEATURE_OFF', 'Funding links are not available');
-    const staff = await this.d.staffOf(staffPartyId);
+    const staff = await this.d.staffOf(staffParty);
     if (!staff || staff.institutionId !== institutionId || (staff.role !== 'finance' && staff.role !== 'admin')) throw notFound('Institution');
     const onRoster = isUuidShape(memberId) && (await this.d.db.query(`select 1 from org.member where id = $1 and institution_id = $2 and status <> 'removed'`, [memberId, institutionId])).rowCount;
     if (!onRoster) throw notFound('Member');
@@ -156,7 +156,7 @@ export class InstitutionFunderLink {
       );
       if (!done.rows[0]) return true;
       await this.d.audit.record(
-        { actorId: staffPartyId, actorRole: staff.role === 'admin' ? 'org_admin' : 'org_finance', action: 'institution.funder_link.cancelled', subject: `institution:${institutionId}`, reason: "staff cancelled the enrolment's open sign-up link (REQ-INS-030)", payload: { enrolmentId: memberId } },
+        { actorId: staffParty, actorRole: staff.role === 'admin' ? 'org_admin' : 'org_finance', action: 'institution.funder_link.cancelled', subject: `institution:${institutionId}`, reason: "staff cancelled the enrolment's open sign-up link (REQ-INS-030)", payload: { enrolmentId: memberId } },
         now,
         inTx(tx),
       );

@@ -23,8 +23,8 @@ export interface AdminDeps {
   alerts: AlertService;
 }
 
-/** Staff identity for the complaint and alert services: SSO subject for stamps, party id and role for the audit chain. */
-const staffSubject = (p: ReturnType<typeof requireStaff>) => ({ subject: p.subject ?? p.partyId, partyId: p.partyId, role: 'admin' });
+/** Staff identity for the complaint and alert services: the staff id for stamps and the audit chain, and the principal's live role (first of admin, finance, compliance, ops, support; T-1494) for the audit's actor role. */
+const staffSubject = (p: ReturnType<typeof requireStaff>) => ({ subject: p.subject ?? p.partyId, partyId: p.partyId, role: staffActor(p).role });
 
 export const approvalBody = (a: ApprovalRequest) => ({ id: a.id, kind: a.kind, subject: a.subject, status: a.status, approvals: a.approvals, requestedBy: a.requestedBy, expiresAt: new Date(a.expiresAt).toISOString(), payload: a.payload });
 

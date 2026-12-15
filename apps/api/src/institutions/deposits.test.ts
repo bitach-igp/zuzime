@@ -16,7 +16,7 @@ import { exportJWK, generateKeyPair } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import type { BankRail } from '@zuz/ports';
-import { staffFor } from '../test-staff.ts';
+import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -40,7 +40,7 @@ const BLOCKED = uuidv7(NOW);
 const token = (sub: string, roles: string[]) =>
   staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (a: App, who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown, key?: string) =>
-  dispatch(a, { method, url, headers: { authorization: `Bearer ${await token(who.sub, who.roles)}`, ...(key ? { 'idempotency-key': key } : {}) }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+  dispatch(a, { method, url, headers: await stepUpHeaders(a.services.identity, { authorization: `Bearer ${await token(who.sub, who.roles)}`, ...(key ? { 'idempotency-key': key } : {}) }, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const A = { sub: 'finance-a', roles: ['finance'] };
 const B = { sub: 'finance-b', roles: ['finance'] };
 const SUPPORT = { sub: 'support-1', roles: ['support'] };
