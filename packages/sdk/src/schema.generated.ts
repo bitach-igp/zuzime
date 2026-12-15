@@ -199,7 +199,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Enrol a staff passkey with an invite code (two-step; omit `response` to get options)
-         * @description REQ-AUTH-009 (T-1485, ADR-020 section 3). Public: no member or staff token. The bearer is the console assertion, a 60 second ES256 JWT (`iss` zuz-admin, `aud` zuz-api:admin-auth, lifetime at most 60 seconds) signed with the console's staff key; any other bearer, or none, is 401 and saves nothing. Without `response` the answer is registration `options`; with the authenticator's `response` it is the session secret (shown once, never again) and the `StaffSession`. A dead, used or malformed code is one 401 body whatever was wrong with it. The founding window closing is 403. Staff ceremony calls share one per-address bucket of 10 a minute (own bucket, not the members'), and failed invite codes are limited to 5 a minute per address; past either 429 RATE_LIMITED with `retryAfterSeconds`. The address counted is the one the console forwarded, and only on a call that carried a valid assertion.
+         * @description REQ-AUTH-009 (T-1485, ADR-020 section 3). Public: no member or staff token. The bearer is the console assertion, a 60 second ES256 JWT (`iss` zuz-admin, `aud` zuz-api:admin-auth, lifetime at most 60 seconds) signed with the console's staff key; any other bearer, or none, is 401 `CONSOLE_ASSERTION_INVALID` (one body whatever was wrong with the assertion) and saves nothing. Without `response` the answer is registration `options`; with the authenticator's `response` it is the session secret (shown once, never again) and the `StaffSession`. A dead, used or malformed code is one 401 body whatever was wrong with it. The founding window closing is 403. Staff ceremony calls share one per-address bucket of 10 a minute (own bucket, not the members'), and failed invite codes are limited to 5 a minute per address; past either 429 RATE_LIMITED with `retryAfterSeconds`. The address counted is the one the console forwarded, and only on a call that carried a valid assertion.
          */
         readonly post: operations["enrolStaff"];
         readonly delete?: never;
@@ -261,14 +261,14 @@ export interface paths {
         };
         /**
          * The staff session behind a session secret
-         * @description REQ-AUTH-009 (T-1485). Public; the bearer is the console assertion and the session secret travels in `X-Staff-Session`. Moves the session's idle clock. An unknown, ended, expired, idle or revoked session is 401. The answer carries no e-mail address.
+         * @description REQ-AUTH-009 (T-1485). Public; the bearer is the console assertion and the session secret travels in `X-Staff-Session`. Moves the session's idle clock. The assertion is checked first: a bad one (missing, wrong key, expired, wrong audience) is 401 `CONSOLE_ASSERTION_INVALID`, one body whatever was wrong, and the secret is not looked up. An unknown, ended, expired, idle or revoked session is 401 `UNAUTHENTICATED`. The answer carries no e-mail address.
          */
         readonly get: operations["getStaffSession"];
         readonly put?: never;
         readonly post?: never;
         /**
          * Sign out and end the staff session behind a session secret
-         * @description REQ-AUTH-009 (T-1485). Public; the bearer is the console assertion and the session secret travels in `X-Staff-Session`. Idempotent: 204 whether the session was live or already over; a missing secret or assertion is 401.
+         * @description REQ-AUTH-009 (T-1485). Public; the bearer is the console assertion and the session secret travels in `X-Staff-Session`. Idempotent: 204 whether the session was live or already over; a bad console assertion is 401 `CONSOLE_ASSERTION_INVALID`, and a missing secret is 401 `UNAUTHENTICATED`.
          */
         readonly delete: operations["signOutStaff"];
         readonly options?: never;
@@ -6546,7 +6546,7 @@ export interface components {
             /** @description INSUFFICIENT_FUNDS on an allowance run: what the institution holds */
             readonly balance?: components["schemas"]["Money"];
             /** @enum {string} */
-            readonly code: "UNAUTHENTICATED" | "STEP_UP_REQUIRED" | "RECOVERY_HOLD" | "FORBIDDEN" | "NOT_FOUND" | "VALIDATION_FAILED" | "INSUFFICIENT_FUNDS" | "LIMIT_EXCEEDED" | "QUOTE_EXPIRED" | "CARD_FROZEN" | "FEATURE_OFF" | "PROVIDER_UNAVAILABLE" | "IDEMPOTENCY_CONFLICT" | "RATE_LIMITED" | "AGENT_NOT_ALLOWED" | "CONSENT_REQUIRED";
+            readonly code: "UNAUTHENTICATED" | "STEP_UP_REQUIRED" | "RECOVERY_HOLD" | "FORBIDDEN" | "NOT_FOUND" | "VALIDATION_FAILED" | "INSUFFICIENT_FUNDS" | "LIMIT_EXCEEDED" | "QUOTE_EXPIRED" | "CARD_FROZEN" | "FEATURE_OFF" | "PROVIDER_UNAVAILABLE" | "IDEMPOTENCY_CONFLICT" | "RATE_LIMITED" | "AGENT_NOT_ALLOWED" | "CONSENT_REQUIRED" | "CONSOLE_ASSERTION_INVALID";
             /** @description VALIDATION_FAILED on a physical card order: the countries the card issuer mails to (REQ-CRD-010) */
             readonly countries?: readonly ("US" | "IL")[];
             /** @description INSUFFICIENT_FUNDS on an allowance run: the approved credit limit */
