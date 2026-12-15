@@ -30,8 +30,8 @@ Three options were considered:
 2. **Neon-style branch** — would mean a second database vendor for previews only, with a schema
    that may drift from RDS Postgres 16; the spec names RDS as the database.
 3. **A one-off Fargate task running `psql`** (chosen) — `scripts/preview-db.sh` runs the staging
-   `db-tool` task definition (the official `postgres:16-bookworm` image, a Debian one since T-1555 (the Alpine image's scan ended `UNSUPPORTED_IMAGE`), copied by digest into private ECR as
-   `zuz/postgres-tool`: public ECR is not reachable from the private subnets, `docs/setup/release.md`, T-1546) in the private subnets with the
+   `db-tool` task definition (the release's own `zuz/migrate` image, which carries `psql`, by the same digest as the migrate task since T-1558, so it
+   follows the releases; public ECR is not reachable from the private subnets, `docs/setup/release.md`, T-1546) in the private subnets with the
    RDS-managed master secret injected by ECS. The runner only calls `ecs:RunTask` and waits. No
    database credential ever reaches the runner, the Terraform state or a log line. A
    `null_resource` with a destroy-time provisioner drops the database `WITH (FORCE)` on PR close.
