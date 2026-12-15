@@ -271,6 +271,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/admin/plans', operationId: 'proposeAdminPlanVersion' },
   { method: 'POST', path: '/admin/plans/{code}/versions/{version}/approve', operationId: 'approveAdminPlanVersion' },
   { method: 'POST', path: '/admin/plans/{code}/versions/{version}/reject', operationId: 'rejectAdminPlanVersion' },
+  { method: 'GET', path: '/admin/legal/documents', operationId: 'listAdminLegalProposals' },
   { method: 'POST', path: '/admin/legal/documents', operationId: 'proposeAdminLegalDocument' },
   { method: 'POST', path: '/admin/legal/documents/{requestId}/approve', operationId: 'approveAdminLegalDocument' },
 ];
