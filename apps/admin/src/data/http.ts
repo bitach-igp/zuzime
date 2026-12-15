@@ -25,6 +25,36 @@ export interface HttpAdminDataOptions {
   fetch?: typeof fetch | undefined;
   /** When tokens are signed; the wall clock unless the demo shares its own (`panelClock`, local only). */
   clock?: (() => Promise<Date>) | undefined;
+  /**
+   * The staff step-up token of this request, from the httpOnly `zuz_admin_stepup` cookie (T-1491), or undefined when there is none (T-1495).
+   * Sent as `X-Step-Up` on every sensitive admin operation; with none the API answers 401 STEP_UP_REQUIRED, which surfaces as `StepUpRequiredError`.
+   */
+  stepUpToken?: (() => Promise<string | undefined>) | undefined;
+}
+
+/**
+ * The API asked for a fresh staff step-up (401 STEP_UP_REQUIRED). Deliberately NOT an `AdminDataError`: the route handlers' own
+ * `catch (e) { if (e instanceof AdminDataError) ... }` lines let it through untouched to `withStepUpRoute` (src/ui/step-up-route.ts), which
+ * answers the prompt, instead of reporting it as a CONFLICT. A scan test keeps every route handler that calls a guarded operation behind that wrapper.
+ */
+export class StepUpRequiredError extends Error {
+  readonly code = 'STEP_UP_REQUIRED' as const;
+  readonly stepUpRequired = true as const;
+  constructor(message: string) {
+    super(message);
+    this.name = 'StepUpRequiredError';
+  }
+}
+
+/** One data call as the `Result` that `withStepUp` retries on: `STEP_UP_REQUIRED` for the ask, the error code for any other `AdminDataError`, anything else thrown. */
+export async function asStepUpResult<T>(call: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; code: string }> {
+  try {
+    return { ok: true, value: await call() };
+  } catch (e) {
+    if (e instanceof StepUpRequiredError) return { ok: false, code: 'STEP_UP_REQUIRED' };
+    if (e instanceof AdminDataError) return { ok: false, code: e.code };
+    throw e;
+  }
 }
 
 /**
@@ -185,6 +215,7 @@ const priceRule = (r: Schemas['PriceRule']): PriceRuleRow => ({
 const mapError = (e: unknown): never => {
   if (e instanceof ApiError) {
     const code = e.problem.code;
+    if (code === 'STEP_UP_REQUIRED') throw new StepUpRequiredError(e.message);
     if (code === 'NOT_FOUND') throw new AdminDataError('NOT_FOUND', e.message);
     if (code === 'IDEMPOTENCY_CONFLICT') throw new AdminDataError('CONFLICT', e.message);
     if (code === 'FORBIDDEN' || code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message);
@@ -201,6 +232,8 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       baseUrl,
       ...(o.fetch ? { fetch: o.fetch } : {}),
       getAccessToken: async () => o.signer.sign(await o.actor(), o.clock ? await o.clock() : undefined),
+      // The SDK asks only for the operations that declare X-Step-Up; no cookie sends an empty header, which the API refuses with STEP_UP_REQUIRED.
+      getStepUpToken: async () => (await o.stepUpToken?.()) ?? '',
     });
   const clients: Partial<Record<Market, Client>> = {};
   for (const m of MARKETS) {

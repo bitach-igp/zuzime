@@ -5,8 +5,9 @@ import { AdminDataError } from '../../../../src/data/types.ts';
 import { parseDepositForm } from '../../../../src/institutions/view.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 import { field } from '../../../../src/ui/handler.ts';
+import { withStepUpRoute } from '../../../../src/ui/step-up-route.ts';
 
-export async function POST(request: Request, ctx: { params: Promise<{ id: string }> }): Promise<Response> {
+async function post(request: Request, ctx: { params: Promise<{ id: string }> }): Promise<Response> {
   const { id } = await ctx.params;
   const back = `/institutions/${encodeURIComponent(id)}`;
   const to = (query: string) => new Response(null, { status: 303, headers: { location: `${back}?${query}` } });
@@ -23,3 +24,6 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
   }
   return to('done=recorded');
 }
+
+// A step-up the API asks for is answered by the page's prompt, never reported as a conflict (T-1495).
+export const POST = withStepUpRoute(async (ctx) => `/institutions/${encodeURIComponent((await ctx.params).id)}`, post);

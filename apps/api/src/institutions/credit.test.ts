@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { staffFor, staffOf } from '../test-staff.ts';
+import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -28,7 +28,7 @@ const FINANCE = uuidv7(NOW);
 const staff = (sub: string) =>
   staffFor(db, sub, ['admin'], { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (method: string, url: string, token: string, body?: unknown, key?: string) =>
-  dispatch(app, { method, url, headers: { authorization: `Bearer ${token}`, ...(key ? { 'idempotency-key': key } : {}) }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+  dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${token}`, ...(key ? { 'idempotency-key': key } : {}) }, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const balance = async (inst: string) => (await app.services.accounts.institutionBalance(inst, 'ILS')).minor;
 
 async function institution(heldMinor: bigint): Promise<string> {

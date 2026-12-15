@@ -6,7 +6,7 @@ import { Secret, uuidv7 } from '@zuz/domain';
 import { DocumentStoreError, DocumentStoreSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { staffFor } from '../test-staff.ts';
+import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -53,8 +53,8 @@ async function member(status: 'pending' | 'verified' | null = 'pending'): Promis
   return { id, token, offToken };
 }
 
-const send = (target: App, token: string | undefined, method: string, url: string, body?: unknown, headers: Record<string, string> = {}, now = T0) =>
-  dispatch(target, { method, url: `/v1${url}`, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers }, rawBody: body === undefined ? '' : JSON.stringify(body), now });
+const send = async (target: App, token: string | undefined, method: string, url: string, body?: unknown, headers: Record<string, string> = {}, now = T0) =>
+  dispatch(target, { method, url: `/v1${url}`, headers: await stepUpHeaders(target.services.identity, { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers }, now), rawBody: body === undefined ? '' : JSON.stringify(body), now });
 const upload = (token: string | undefined, body: unknown, k: string | null = key(), target: App = app) => send(target, token, 'POST', '/me/qualification/evidence', body, k === null ? {} : { 'idempotency-key': k });
 const envelope = (bytes: Buffer, contentType = 'application/pdf') => ({ contentType, base64: bytes.toString('base64') });
 const list = (token: string | undefined, id: string, target: App = app) => send(target, token, 'GET', `/admin/qualifications/${id}/evidence`);

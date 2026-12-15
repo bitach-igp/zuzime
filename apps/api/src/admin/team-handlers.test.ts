@@ -15,7 +15,7 @@ import { TOOLS } from '../mcp/tools/registry.ts';
 import { ROUTES } from '../routes.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { staffFor } from '../test-staff.ts';
+import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { inviteHash } from './staff-invites.ts';
 
 const START = new Date('2026-12-14T09:00:00Z');
@@ -51,7 +51,7 @@ async function call(method: string, path: string, o: { as?: Person | string; bod
   const token = typeof o.as === 'string' ? o.as : o.as?.token;
   if (token) headers['authorization'] = `Bearer ${token}`;
   if (method !== 'GET' && o.idem !== null) headers['idempotency-key'] = o.idem ?? `idem-${++seq}-${uuidv7()}`;
-  const r = await dispatch(app, { method, url: `/v1${path}`, headers, rawBody: o.body === undefined ? '' : JSON.stringify(o.body), now: START });
+  const r = await dispatch(app, { method, url: `/v1${path}`, headers: await stepUpHeaders(app.services.identity, headers, START), rawBody: o.body === undefined ? '' : JSON.stringify(o.body), now: START });
   return { status: r.status, body: (r.body ?? {}) as Body, headers: r.headers ?? {} };
 }
 const count = async (sql: string, p: unknown[] = []) => Number((await db.query<{ n: string }>(`select count(*) as n from ${sql}`, p)).rows[0]!.n);

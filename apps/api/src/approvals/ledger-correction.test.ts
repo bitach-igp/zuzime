@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { staffFor, staffOf } from '../test-staff.ts';
+import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { dispatch } from '../server.ts';
@@ -19,7 +19,7 @@ const acct = { usd: uuidv7(), usd2: uuidv7(), ils: uuidv7(), ils2: uuidv7() };
 const token = (sub: string, roles: string[]) =>
   staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (method: string, url: string, body: unknown, who: string, roles: string[] = ['finance'], headers: Record<string, string> = {}) =>
-  dispatch(app, { method, url, headers: { authorization: `Bearer ${await token(who, roles)}`, ...headers }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+  dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${await token(who, roles)}`, ...headers }, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const propose = (journalId: string, key: string, who = 'fin-1', reason = 'posted to the wrong wallet') => call('POST', '/v1/admin/ledger-corrections', { journalId, reason }, who, ['finance'], { 'idempotency-key': key });
 const body = (r: { body?: unknown }) => r.body as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 

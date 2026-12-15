@@ -9,7 +9,7 @@ import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { dispatch } from '../server.ts';
-import { staffFor } from '../test-staff.ts';
+import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { OutboxPublisher, enqueue } from '../transfers/outbox.ts';
 import { OutboundEventsService, assertPublicHttpsUrl } from './outbound.ts';
@@ -136,8 +136,8 @@ describe('webhook endpoint routes (T-0688, REQ-NOT-002)', () => {
   const who: Record<string, string> = {};
   const tok: Record<string, string> = {};
 
-  const call = (app: App, method: string, url: string, token: string, body?: unknown, key?: string) =>
-    dispatch(app, { method, url: `/v1${url}`, headers: { authorization: `Bearer ${token}`, ...(key ? { 'idempotency-key': key } : {}) }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+  const call = async (app: App, method: string, url: string, token: string, body?: unknown, key?: string) =>
+    dispatch(app, { method, url: `/v1${url}`, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${token}`, ...(key ? { 'idempotency-key': key } : {}) }, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
   type Created = { endpointId: string; secret: string; url: string };
 
   beforeAll(async () => {

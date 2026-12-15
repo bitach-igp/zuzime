@@ -6,7 +6,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { staffFor } from '../test-staff.ts';
+import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { AUDIT_CHAIN_LOCK } from '../audit/service.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
@@ -32,7 +32,7 @@ const token = async (sub: string, roles: string[], at: Date) => {
 let memberToken = '';
 const call = async (who: { sub: string; roles: string[] } | 'member' | undefined, method: string, url: string, body?: unknown, at = t0) => {
   clockNow = at; // the staff token is checked against the app's clock
-  return dispatch(app, { method, url: `/v1${url}`, headers: who === 'member' ? { authorization: `Bearer ${memberToken}` } : who ? { authorization: `Bearer ${await token(who.sub, who.roles, at)}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now: at });
+  return dispatch(app, { method, url: `/v1${url}`, headers: await stepUpHeaders(app.services.identity, who === 'member' ? { authorization: `Bearer ${memberToken}` } : who ? { authorization: `Bearer ${await token(who.sub, who.roles, at)}` } : {}, at), rawBody: body === undefined ? '' : JSON.stringify(body), now: at });
 };
 const draft = (text: string, over: Record<string, unknown> = {}) => ({
   docKey: 'terms',

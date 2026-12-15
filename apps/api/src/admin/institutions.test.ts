@@ -16,7 +16,7 @@ import { InstitutionAdmin } from './institutions.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { paymentReference } from '../institutions/deposits.ts';
-import { staffFor, staffOf } from '../test-staff.ts';
+import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -28,7 +28,7 @@ const YOSEF = uuidv7(NOW);
 const staffToken = (sub: string) =>
   staffFor(db, sub, ['admin'], { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (method: string, url: string, opts: { body?: unknown; token?: string; key?: string } = {}) =>
-  dispatch(app, { method, url, headers: { ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}), ...(opts.key ? { 'idempotency-key': opts.key } : {}) }, rawBody: opts.body === undefined ? '' : JSON.stringify(opts.body), now: NOW });
+  dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, { ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}), ...(opts.key ? { 'idempotency-key': opts.key } : {}) }, NOW), rawBody: opts.body === undefined ? '' : JSON.stringify(opts.body), now: NOW });
 /** What authenticate issues: the roles stored on the account at sign-in time. */
 const signIn = async (partyId: string) => {
   const u = (await app.services.identity.findUser(partyId))!;

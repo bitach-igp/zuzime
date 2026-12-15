@@ -7199,7 +7199,7 @@ export interface components {
         readonly Limit: number;
         /** @description The staff session secret (`zss_`, returned once by enrolStaff or signInStaff) */
         readonly StaffSessionSecret: string;
-        /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+        /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
         readonly StepUp: string;
     };
     requestBodies: never;
@@ -7281,7 +7281,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -7339,7 +7339,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path?: never;
@@ -7823,7 +7823,10 @@ export interface operations {
     readonly approveAdminCreditLimit: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -7843,6 +7846,7 @@ export interface operations {
                     };
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -7897,7 +7901,10 @@ export interface operations {
     readonly approveAdminDeposit: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -7914,13 +7921,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["InstitutionDeposit"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly rejectAdminDeposit: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -7943,13 +7954,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["InstitutionDeposit"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly approveFlagFlip: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -7966,6 +7981,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["ApprovalRequest"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -7995,7 +8011,10 @@ export interface operations {
     readonly proposeFlagFlip: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly key: string;
             };
@@ -8024,6 +8043,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["ApprovalRequest"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -8058,7 +8078,10 @@ export interface operations {
     readonly proposeAdminFxRate: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path?: never;
             readonly cookie?: never;
         };
@@ -8086,13 +8109,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["FxRate"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly approveAdminFxRate: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -8109,13 +8136,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["FxRate"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly rejectAdminFxRate: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -8138,6 +8169,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["FxRate"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -8229,6 +8261,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
@@ -8255,6 +8289,7 @@ export interface operations {
                     };
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -8292,6 +8327,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
@@ -8327,6 +8364,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["InstitutionDeposit"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -8396,6 +8434,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
@@ -8426,6 +8466,7 @@ export interface operations {
                     };
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -8530,6 +8571,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
@@ -8556,6 +8599,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["PayoutAccount"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -8591,6 +8635,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
@@ -8618,13 +8664,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["StaffAssignment"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly removeAdminInstitutionStaff: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
                 readonly partyId: string;
@@ -8648,6 +8698,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["InstitutionStaffMember"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -8685,7 +8736,10 @@ export interface operations {
     readonly approveAdminKybDecision: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -8705,6 +8759,7 @@ export interface operations {
                     };
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -8714,6 +8769,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path?: never;
             readonly cookie?: never;
@@ -8737,13 +8794,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["LedgerCorrection"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly approveAdminLedgerCorrection: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -8760,13 +8821,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["LedgerCorrection"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly rejectAdminLedgerCorrection: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -8789,13 +8854,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["LedgerCorrection"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly proposeAdminLegalDocument: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path?: never;
             readonly cookie?: never;
         };
@@ -8835,13 +8904,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["LegalProposal"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly approveAdminLegalDocument: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly requestId: string;
             };
@@ -8858,13 +8931,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["LegalProposal"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly approveAdminPayoutAccount: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -8881,6 +8958,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["PayoutAccount"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -8947,7 +9025,10 @@ export interface operations {
     readonly proposeAdminPlanVersion: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path?: never;
             readonly cookie?: never;
         };
@@ -8979,13 +9060,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["PlanVersion"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly approveAdminPlanVersion: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly code: string;
                 readonly version: number;
@@ -9003,13 +9088,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["PlanVersion"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly rejectAdminPlanVersion: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly code: string;
                 readonly version: number;
@@ -9033,6 +9122,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["PlanVersion"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9062,7 +9152,10 @@ export interface operations {
     readonly proposeAdminPriceRule: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path?: never;
             readonly cookie?: never;
         };
@@ -9081,13 +9174,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["PriceRule"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly approveAdminPriceRule: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -9104,13 +9201,17 @@ export interface operations {
                     readonly "application/json": components["schemas"]["PriceRule"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
     readonly rejectAdminPriceRule: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -9133,6 +9234,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["PriceRule"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9166,7 +9268,10 @@ export interface operations {
     readonly decideAdminQualification: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -9201,6 +9306,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["QualificationDecision"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9236,7 +9342,10 @@ export interface operations {
     readonly getAdminQualificationEvidence: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly documentId: string;
                 readonly id: components["parameters"]["Id"];
@@ -9299,7 +9408,10 @@ export interface operations {
     readonly approveAdminStaffGrant: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
             };
@@ -9316,6 +9428,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["StaffAssignment"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9346,6 +9459,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path?: never;
             readonly cookie?: never;
@@ -9365,6 +9480,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["StaffChangeResult"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9374,6 +9490,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
@@ -9392,6 +9510,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["StaffChangeDecision"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9401,6 +9520,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
@@ -9422,6 +9543,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["StaffChangeResult"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9431,6 +9553,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
@@ -9452,6 +9576,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["StaffChangeResult"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9461,6 +9586,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
@@ -9478,6 +9605,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["StaffChangeResult"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9487,6 +9615,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
@@ -9504,6 +9634,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["StaffChangeResult"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9513,6 +9644,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
@@ -9530,6 +9663,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["StaffChangeResult"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9539,6 +9673,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
@@ -9560,6 +9696,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["ZuzStaffMember"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9569,6 +9706,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: string;
@@ -9592,6 +9731,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["WebhookAttempt"];
                 };
             };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9889,7 +10029,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -9951,7 +10091,7 @@ export interface operations {
         readonly parameters: {
             readonly query?: never;
             readonly header: {
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -9983,7 +10123,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -10138,7 +10278,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -10534,7 +10674,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path?: never;
@@ -10820,7 +10960,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -10877,7 +11017,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -11337,7 +11477,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -11425,7 +11565,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -11485,7 +11625,7 @@ export interface operations {
         readonly parameters: {
             readonly query?: never;
             readonly header: {
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -11546,7 +11686,7 @@ export interface operations {
         readonly parameters: {
             readonly query?: never;
             readonly header: {
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -11753,7 +11893,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -11818,7 +11958,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -11851,7 +11991,7 @@ export interface operations {
         readonly parameters: {
             readonly query?: never;
             readonly header: {
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -11878,7 +12018,7 @@ export interface operations {
         readonly parameters: {
             readonly query?: never;
             readonly header: {
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -12122,7 +12262,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -12327,7 +12467,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path?: never;
@@ -12427,7 +12567,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path?: never;
@@ -12966,7 +13106,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path?: never;
@@ -13100,7 +13240,7 @@ export interface operations {
         readonly parameters: {
             readonly query?: never;
             readonly header: {
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -13493,7 +13633,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path?: never;
@@ -13523,7 +13663,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -13577,7 +13717,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -13722,7 +13862,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -13835,7 +13975,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -14077,7 +14217,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
@@ -14237,7 +14377,7 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Step-up token from stepUp, younger than 5 minutes (REQ-AUTH-006). */
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
                 readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path?: never;

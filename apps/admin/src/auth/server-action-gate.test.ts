@@ -26,7 +26,7 @@ const rel = (f: string) => path.relative(path.resolve(APP, '..'), f).split(path.
 const outsideAuth = (f: string) => !rel(f).startsWith('app/auth/');
 
 /** POST route handlers under app/ other than the passkey flow and the health check. */
-const gatedRoutes = () => walk(path.resolve(APP)).filter((f) => /\/route\.ts$/.test(f) && outsideAuth(f) && !f.includes('/healthz/') && /export async function POST/.test(fs.readFileSync(f, 'utf8')));
+const gatedRoutes = () => walk(path.resolve(APP)).filter((f) => /\/route\.ts$/.test(f) && outsideAuth(f) && !f.includes('/healthz/') && /export (async function|const) POST/.test(fs.readFileSync(f, 'utf8')));
 
 describe('a gated action posted to an exempt path fails (TST-AUTH-009 d)', () => {
   afterEach(() => {

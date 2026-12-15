@@ -9,7 +9,7 @@ import { loadRegistry, StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { staffFor, staffOf } from '../test-staff.ts';
+import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -18,7 +18,7 @@ const NOW = new Date('2026-11-01T09:00:00Z');
 const staffToken = (sub: string, roles: string[] = ['ops']) =>
   staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (method: string, url: string, body?: unknown, token?: string) =>
-  dispatch(app, { method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+  dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, token ? { authorization: `Bearer ${token}` } : {}, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 
 beforeAll(async () => {
   db = await createTestDatabase();

@@ -12,7 +12,7 @@ import type { Database, SqlClient } from '../db.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
-import { staffFor } from '../test-staff.ts';
+import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { ApprovalService, approversRequired, type ApprovalKind } from './service.ts';
 
 let db: TestDatabase;
@@ -298,7 +298,7 @@ describe('a route for one kind given a request of another is refused with nothin
     const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1502', alg: 'ES256', use: 'sig' };
     const app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => T });
     const token = (sub: string) => staffFor(db, sub, ['admin', 'finance', 'compliance'], { key: pair.privateKey, kid: 'admin-1502', now: T }).then((x) => x.token(T));
-    call = async (url, as) => dispatch(app, { method: 'POST', url, headers: { authorization: `Bearer ${await token(as)}` }, rawBody: '', now: T });
+    call = async (url, as) => dispatch(app, { method: 'POST', url, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${await token(as)}` }, T), rawBody: '', now: T });
     // An institution admin: OTP, passkey, a role token and a fresh step-up, as in the team tests.
     const sv = app.services;
     const started = await sv.otp.start({ phone: '+972501509001', locale: 'he' });

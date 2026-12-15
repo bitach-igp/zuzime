@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { PORTS } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
-import { staffFor } from '../test-staff.ts';
+import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -28,7 +28,7 @@ const staffToken = async (sub: string) => {
   await s.signIn(now);
   return s.token(now);
 };
-const call = (method: string, url: string, body?: unknown, token?: string) => dispatch(app, { method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now });
+const call = async (method: string, url: string, body?: unknown, token?: string) => dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, token ? { authorization: `Bearer ${token}` } : {}, now), rawBody: body === undefined ? '' : JSON.stringify(body), now });
 const status = () => call('GET', '/v1/status');
 
 /** Two distinct admins flip a flag; the proposal may carry an incident. */

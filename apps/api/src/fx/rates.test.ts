@@ -11,7 +11,7 @@ import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
-import { staffFor, staffOf } from '../test-staff.ts';
+import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { formatRate, invert, MANUAL_RATE_MAX_MS, MAX_RATE_MOVE_BPS, parseRate, PORT_RATE_TTL_MS, type RateService } from './rates.ts';
@@ -30,7 +30,7 @@ const staffToken = async (sub: string, roles: string[]) => {
   await s.signIn(now);
   return s.token(now);
 };
-const call = async (method: string, url: string, token: string, body?: unknown) => dispatch(app, { method, url, headers: { authorization: `Bearer ${token}` }, rawBody: body === undefined ? '' : JSON.stringify(body), now });
+const call = async (method: string, url: string, token: string, body?: unknown) => dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${token}` }, now), rawBody: body === undefined ? '' : JSON.stringify(body), now });
 let finA = '';
 let finB = '';
 let ops = '';
