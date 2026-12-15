@@ -53,6 +53,15 @@ export function isHandshakeRefusal(e) {
   return /alert[_ ]handshake[_ ]failure|ALERT_HANDSHAKE_FAILURE/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`);
 }
 
+/**
+ * node's error when the server closes the TCP connection during the handshake without sending a TLS alert: code ECONNRESET, message
+ * "Client network socket disconnected before secure TLS connection was established". An AWS ALB answers a hello that shares no cipher
+ * (and, believed, no version) this way. It is also what a dropped network looks like, so it is a refusal only next to a control (see api-tls-modern).
+ */
+export function isClosedWithoutAlert(e) {
+  return e?.code === 'ECONNRESET' || /Client network socket disconnected before secure TLS connection was established/i.test(e?.message ?? '');
+}
+
 /** A handshake refused because of the protocol version (what a host that does not offer TLS 1.1 sends to a TLS 1.1 client). */
 export function isVersionRefusal(e) {
   const text = `${e?.code ?? ''} ${e?.message ?? ''}`;
@@ -142,26 +151,48 @@ export function buildChecks() {
           fail(isHandshakeRefusal(e) ? `TLS 1.2 with ECDHE AES-GCM was refused: ${why(e)}` : `TLS 1.2 with ECDHE AES-GCM did not complete: ${why(e)}`);
         }
         if (strong.protocol !== 'TLSv1.2' || !TLS12_ALLOWED_CIPHERS.has(strong.cipher)) fail(`TLS 1.2 negotiated ${strong.cipher ?? 'no cipher'} at ${strong.protocol}, which is not an allowed TLS 1.2 cipher (ECDHE with AES-GCM)`);
+        // A refusal that arrives as a close with no alert is taken only when the strong offer, repeated right after it, still completes with an allowed
+        // cipher: that proves the host was answering, so the close was the policy and not the network. Any failure of the control fails the check.
+        const strongOffer = { ...target, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', ciphers: TLS12_STRONG_OFFER };
+        const control = async (what, closed) => {
+          let c;
+          try {
+            c = await tlsProbe(strongOffer);
+          } catch (e) {
+            fail(`could not tell whether ${what} refused: the host closed the connection without a TLS alert (${why(closed)}) and the control handshake (TLS 1.2 with ECDHE AES-GCM) failed right after it (${why(e)}), so the close could not be told apart from a network failure`);
+          }
+          if (c.protocol !== 'TLSv1.2' || !TLS12_ALLOWED_CIPHERS.has(c.cipher)) fail(`could not tell whether ${what} refused: the host closed the connection without a TLS alert (${why(closed)}) and the control handshake (TLS 1.2 with ECDHE AES-GCM) negotiated ${c.cipher ?? 'no cipher'} at ${c.protocol}, which is not an allowed TLS 1.2 cipher, so the close could not be told apart from a network failure`);
+        };
         let weak;
+        let weakClosed = false;
         try {
           weak = await tlsProbe({ ...target, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', ciphers: TLS12_WEAK_OFFER });
         } catch (e) {
-          // Only the server's handshake-failure alert is the answer wanted; DNS, connect, timeout, certificate and local errors say nothing about the cipher policy.
-          if (!isHandshakeRefusal(e)) fail(`could not tell whether TLS 1.2 with a weak cipher is refused: ${why(e)}`);
+          // The server's handshake-failure alert is the answer wanted; so is a close with no alert when the control proves the host answers. DNS, connect, timeout, certificate and local errors say nothing about the cipher policy.
+          if (!isHandshakeRefusal(e)) {
+            if (!isClosedWithoutAlert(e)) fail(`could not tell whether TLS 1.2 with a weak cipher is refused: ${why(e)}`);
+            await control('TLS 1.2 with a weak cipher is', e);
+            weakClosed = true;
+          }
           weak = undefined;
         }
         if (weak) fail(`the API host completed a TLS 1.2 handshake with ${weak.cipher} when offered only CBC and non-forward-secret ciphers`);
         // 3. TLS 1.1 and lower are refused.
         let old;
+        let oldClosed = false;
         try {
           old = await tlsProbe({ ...target, minVersion: 'TLSv1', maxVersion: 'TLSv1.1', ciphers: TLS_LEGACY_OFFER });
         } catch (e) {
-          // Either server alert is a refusal: protocol_version (70) or handshake_failure (40, which AWS ALBs are believed to send to an unsupported-version hello; confirmed at the first staging deploy). A DNS, connect, timeout, certificate or local client error says nothing about TLS 1.1.
-          if (!isVersionRefusal(e) && !isHandshakeRefusal(e)) fail(`could not tell whether TLS 1.1 and lower are refused: ${why(e)}`);
+          // Either server alert is a refusal: protocol_version (70) or handshake_failure (40, which AWS ALBs are believed to send to an unsupported-version hello; confirmed at the first staging deploy), and so is a close with no alert next to a control that completes. A DNS, connect, timeout, certificate or local client error says nothing about TLS 1.1.
+          if (!isVersionRefusal(e) && !isHandshakeRefusal(e)) {
+            if (!isClosedWithoutAlert(e)) fail(`could not tell whether TLS 1.1 and lower are refused: ${why(e)}`);
+            await control('TLS 1.1 and lower are', e);
+            oldClosed = true;
+          }
           old = undefined;
         }
         if (old) fail(`the API host completed a handshake at ${old.protocol} when offered TLS 1.1 at most`);
-        return `TLS 1.3 negotiated, TLS 1.2 only with ECDHE AES-GCM (${strong.cipher}), TLS 1.1 and lower refused`;
+        return `TLS 1.3 negotiated, TLS 1.2 only with ECDHE AES-GCM (${strong.cipher}${weakClosed ? ', weak offer refused by a close without an alert, host proven answering' : ''}), TLS 1.1 and lower refused${oldClosed ? ' (by a close without an alert, host proven answering)' : ''}`;
       },
     },
     {
