@@ -8,7 +8,7 @@ export interface ProxyRequest {
   readonly path: string;
   readonly search?: string;
   readonly headers: { get(name: string): string | null };
-  /** The `zuz_admin_staff` cookie's value: the staff session secret (T-1490). */
+  /** The `__Host-zuz_admin_staff` cookie's value (plain `zuz_admin_staff` on a local console): the staff session secret (T-1490). */
   readonly staffCookie?: string | undefined;
 }
 

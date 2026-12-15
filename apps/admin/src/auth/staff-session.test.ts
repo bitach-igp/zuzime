@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify } from 'jose';
 import { consoleSigner } from './console-assertion.ts';
-import { clearedStaffSessionCookie, resolveStaffSession, STAFF_SESSION_COOKIE, staffSessionCookie, type StaffSessionApi } from './staff-session.ts';
+import { clearedStaffSessionCookie, resolveStaffSession, cookieName, STAFF_SESSION_COOKIE_BASE, staffSessionCookie, type StaffSessionApi } from './staff-session.ts';
 
 const SESSION = { sessionId: '01932e5a-0000-7000-8000-0000000000a1', staffId: '01932e5a-0000-7000-8000-0000000000b1', displayName: 'Dana', roles: ['ops'], expiresAt: '2026-12-15T17:00:00.000Z' };
 const NOW = new Date('2026-12-15T09:00:00Z');
@@ -56,12 +56,30 @@ describe('resolveStaffSession (TST-AUTH-009 c)', () => {
 describe('the zuz_admin_staff cookie (TST-AUTH-009 f)', () => {
   it('is httpOnly, SameSite=Strict, path /, Secure outside local, with max-age to expiresAt', () => {
     const c = staffSessionCookie('the-secret', SESSION.expiresAt, NOW, { environment: 'production', protocol: 'https:' });
-    expect(c).toEqual({ name: STAFF_SESSION_COOKIE, value: 'the-secret', httpOnly: true, secure: true, sameSite: 'strict', path: '/', maxAge: 8 * 3600 });
-    expect(STAFF_SESSION_COOKIE).toBe('zuz_admin_staff');
+    expect(c).toEqual({ name: '__Host-zuz_admin_staff', value: 'the-secret', httpOnly: true, secure: true, sameSite: 'strict', path: '/', maxAge: 8 * 3600 });
+    expect(STAFF_SESSION_COOKIE_BASE).toBe('zuz_admin_staff');
     // Behind the load balancer the console sees http, and outside local it is still Secure.
     for (const environment of ['preview', 'staging', 'production']) expect(staffSessionCookie('s', SESSION.expiresAt, NOW, { environment, protocol: 'http:' }).secure).toBe(true);
     expect(staffSessionCookie('s', SESSION.expiresAt, NOW, { environment: 'local', protocol: 'https:' }).secure).toBe(true);
     expect(staffSessionCookie('s', SESSION.expiresAt, NOW, { environment: 'local', protocol: 'http:' }).secure).toBe(false);
+  });
+
+  // TST-AUTH-009 (c) of T-1510: the prefix rule. `__Host-` needs Secure, path / and no Domain; a local console over http cannot carry it.
+  it('(c) the name is __Host- prefixed outside local and plain in local, for the session cookie and its clearing; no Domain is ever set', () => {
+    for (const environment of ['preview', 'staging', 'production']) {
+      const where = { environment, protocol: 'https:' };
+      for (const c of [staffSessionCookie('s', SESSION.expiresAt, NOW, where), clearedStaffSessionCookie(where)]) {
+        expect(c).toMatchObject({ name: '__Host-zuz_admin_staff', secure: true, path: '/', httpOnly: true, sameSite: 'strict' });
+        expect(c).not.toHaveProperty('domain');
+      }
+    }
+    for (const protocol of ['http:', 'https:']) {
+      const where = { environment: 'local', protocol };
+      expect(staffSessionCookie('s', SESSION.expiresAt, NOW, where).name).toBe('zuz_admin_staff');
+      expect(clearedStaffSessionCookie(where).name).toBe('zuz_admin_staff');
+    }
+    expect(cookieName('zuz_admin_attempt', 'staging')).toBe('__Host-zuz_admin_attempt');
+    expect(cookieName('zuz_admin_stepup', 'local')).toBe('zuz_admin_stepup');
   });
 
   it('max-age follows expiresAt, never negative', () => {
@@ -72,6 +90,6 @@ describe('the zuz_admin_staff cookie (TST-AUTH-009 f)', () => {
   });
 
   it('the cleared cookie is empty and expires at once with the same attributes', () => {
-    expect(clearedStaffSessionCookie({ environment: 'production', protocol: 'https:' })).toEqual({ name: STAFF_SESSION_COOKIE, value: '', httpOnly: true, secure: true, sameSite: 'strict', path: '/', maxAge: 0 });
+    expect(clearedStaffSessionCookie({ environment: 'production', protocol: 'https:' })).toEqual({ name: '__Host-zuz_admin_staff', value: '', httpOnly: true, secure: true, sameSite: 'strict', path: '/', maxAge: 0 });
   });
 });
