@@ -9,7 +9,7 @@
 // pins the same triggers on a mocked plan.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -66,15 +66,28 @@ test('the migrate task definition is still read by family, so the trigger cannot
 test('db_content hashes everything the migrate image ships, computed by Terraform from the checkout (fileset + filesha256, sorted, paths included)', () => {
   const tf = stripComments(read('infra/preview/main.tf'));
   assert.match(triggersOf(migrate()), /db_content\s*=\s*local\.migrate_content_hash/);
-  const local = /migrate_content_hash\s*=\s*([\s\S]*?\n\s*\)\)\))/.exec(tf);
-  assert.ok(local, 'local.migrate_content_hash exists');
-  const expr = local[1];
+  const files = /^\s*migrate_content_files\s*=\s*(.*)$/m.exec(tf)?.[1];
+  const hash = /^\s*migrate_content_hash\s*=\s*(.*)$/m.exec(tf)?.[1];
+  assert.ok(files && hash, 'local.migrate_content_files and local.migrate_content_hash are single-line locals');
+  assert.match(hash, /local\.migrate_content_files/);
+  const expr = `${files}\n${hash}`;
   assert.match(expr, /sha256\(/);
   assert.match(expr, /sort\(fileset\(/);
   assert.match(expr, /filesha256\(/);
   // every COPY source of tools/migrate/Dockerfile (not a --from stage) is hashed, and so is the Dockerfile itself
   const docker = read('tools/migrate/Dockerfile');
-  const sources = [...docker.matchAll(/^COPY\s+((?:--\S+\s+)*)(\S+)\s+\S+\s*$/gm)].filter((m) => !/--from=/.test(m[1])).map((m) => m[2].replace(/\/$/, ''));
+  // every non-stage COPY line is parsed, and a line this parser cannot read (several sources, JSON form, a continuation, a heredoc) fails loudly
+  // instead of being skipped: a missed COPY source would leave the hash blind to content the image ships.
+  const sources = [];
+  for (const line of docker.split('\n').filter((l) => /^\s*COPY\b/i.test(l))) {
+    const parts = line.trim().split(/\s+/).slice(1);
+    const flags = parts.filter((x) => x.startsWith('--'));
+    const args = parts.filter((x) => !x.startsWith('--'));
+    assert.ok(!line.trimEnd().endsWith('\\') && !line.includes('<<') && !line.includes('['), `COPY line this test cannot read, extend it: ${line}`);
+    assert.ok(args.length >= 2, `COPY line without a source and a destination: ${line}`);
+    if (flags.some((f) => f.startsWith('--from='))) continue;
+    for (const src of args.slice(0, -1)) sources.push(src.replace(/\/$/, ''));
+  }
   assert.ok(sources.includes('db'), `the Dockerfile copies db: ${sources}`);
   for (const s of sources) assert.ok(expr.includes(`/${s}"`) || expr.includes(`"${s}/`) || expr.includes(`${s}/`) || expr.includes(`../../${s}`), `the hash must cover COPY source ${s}`);
   assert.match(expr, /tools\/migrate\/Dockerfile/, 'the Dockerfile is part of the content (atlas version, base image)');
@@ -95,6 +108,7 @@ test('the hash covers files, not just names: a changed migration, atlas.sum or p
   assert.equal(recipe(base), recipe(reordered), 'file order does not matter (sorted)');
   const tf = stripComments(read('infra/preview/main.tf'));
   assert.match(tf, /"db\/\$\{f\}:\$\{filesha256\(/, 'the recipe in main.tf puts the path and the file hash in each line');
+  assert.match(tf, /^  migrate_content_hash {2}= /m, 'terraform fmt: the two consecutive locals have their equals signs aligned');
 });
 
 test('the migration keeps every T-1556 guard: its own resource, after the database, no destroy path, services wait for it', () => {
@@ -202,4 +216,97 @@ test('card T-1566 exists in the index and the log; its REQ line has no dependenc
   const files = /^Files:\s*(.*)$/m.exec(card)?.[1] ?? '';
   for (const f of ['infra/preview/main.tf', '.github/workflows/preview-app.yml', 'tools/preview-migrate-trigger.test.mjs', 'specs/tasks/T-1566.md']) assert.ok(files.includes(f), f);
   assert.ok(readdirSync(join(REPO, 'tools')).includes('preview-migrate-trigger.test.mjs'));
+});
+
+// ---- the warning on a push that touches the migration set (fix round 1) --------------------------------------------------------
+
+const pushStep = () => {
+  const y = read('.github/workflows/preview-app.yml');
+  const start = y.indexOf('- name: Warn when this push changes the migration set');
+  assert.notEqual(start, -1, 'a step "Warn when this push changes the migration set"');
+  return y.slice(start, y.indexOf('\n      # apply only', start) === -1 ? y.indexOf('- name: Terraform apply') : y.indexOf('\n      # apply only', start));
+};
+
+function runWarn({ before, diffOut = '', diffRc = '0', fetchRc = '0' }) {
+  const dir = mkdtempSync(join(tmpdir(), 'preview-warn-'));
+  try {
+    const log = join(dir, 'git.log');
+    const summary = join(dir, 'summary.md');
+    writeFileSync(join(dir, 'git'), `#!/bin/bash
+echo "$*" >> '${log}'
+case "$1" in
+  fetch) exit "\${GIT_FETCH_RC:-0}" ;;
+  diff) printf '%s' "\${GIT_DIFF_OUT:-}"; exit "\${GIT_DIFF_RC:-0}" ;;
+  *) echo "stub git: unexpected $*" >&2; exit 97 ;;
+esac
+`);
+    chmodSync(join(dir, 'git'), 0o755);
+    const script = /run: \|\n((?:\s{10}.*\n|\n)+)/.exec(pushStep())?.[1];
+    assert.ok(script, 'the step has a run block');
+    const env = { PATH: `${dir}:/usr/bin:/bin`, GITHUB_SHA: 'b'.repeat(40), GITHUB_STEP_SUMMARY: summary, BEFORE_SHA: before, GIT_DIFF_OUT: diffOut, GIT_DIFF_RC: diffRc, GIT_FETCH_RC: fetchRc };
+    const r = spawnSync('/bin/bash', ['-e', '-c', script], { env, encoding: 'utf8' });
+    return { ...r, git: existsSync(log) ? readFileSync(log, 'utf8') : '', summary: existsSync(summary) ? readFileSync(summary, 'utf8') : '' };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const BEFORE = 'a'.repeat(40);
+
+test('push step: only on a push, before the apply, and the sha reaches the script through the environment', () => {
+  const y = read('.github/workflows/preview-app.yml');
+  const step = pushStep();
+  assert.match(step, /if: github\.event_name == 'push'/);
+  assert.match(step, /BEFORE_SHA: \$\{\{ github\.event\.before \}\}/);
+  assert.ok(y.indexOf('Warn when this push changes the migration set') < y.indexOf('name: Terraform apply'));
+});
+
+test('a push that touched db/ or the migrate Dockerfile warns (::warning:: and a job-summary line) and tells the operator to run remigrate', () => {
+  const r = runWarn({ before: BEFORE, diffOut: 'db/migrations/ledger/0058_x.sql\n' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^::warning::.*remigrate.*released|^::warning::.*remigrate/m);
+  assert.match(r.stdout, /deployed to staging/);
+  assert.match(r.summary, /remigrate/);
+  assert.match(r.git, new RegExp(`diff --name-only ${BEFORE} ${'b'.repeat(40)} -- db tools/migrate/Dockerfile`), 'the whole push (before to sha) is compared, limited to what the image ships');
+});
+
+test('a push that touched nothing the migrate image ships does not warn', () => {
+  const r = runWarn({ before: BEFORE, diffOut: '' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /::warning::/);
+  assert.equal(r.summary, '');
+});
+
+test('an all-zero before (a first push, a new branch) cannot be diffed: it warns and does not error, without calling git diff', () => {
+  const r = runWarn({ before: '0'.repeat(40) });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /::warning::.*remigrate/);
+  assert.match(r.summary, /remigrate/);
+  assert.doesNotMatch(r.git, /diff/);
+});
+
+test('failing open: an empty before, a before commit a shallow checkout cannot fetch, or a failed diff all warn and exit 0', () => {
+  for (const c of [{ before: '' }, { before: BEFORE, fetchRc: '1', diffRc: '128' }, { before: BEFORE, diffRc: '128' }]) {
+    const r = runWarn(c);
+    assert.equal(r.status, 0, JSON.stringify(c) + r.stderr);
+    assert.match(r.stdout, /::warning::.*remigrate/, JSON.stringify(c));
+  }
+  const fetchFailedButDiffWorks = runWarn({ before: BEFORE, fetchRc: '1', diffOut: '' });
+  assert.equal(fetchFailedButDiffWorks.status, 0);
+  assert.doesNotMatch(fetchFailedButDiffWorks.stdout, /::warning::/, 'a failed fetch alone is not a reason to warn when the diff answered');
+});
+
+test('the wait step, when the api never answers, names the remedy: remigrate once the release has deployed', () => {
+  const y = read('.github/workflows/preview-app.yml');
+  const wait = y.slice(y.indexOf('name: Wait for the api to answer'));
+  assert.match(wait, /remigrate/);
+  assert.match(wait, /deployed to staging/);
+  assert.match(wait, /never became healthy at \$url" >&2\n\s*exit 1/, 'the original message and exit stay as T-1565 pinned them');
+});
+
+test('the card keeps the stated limits: Terraform not run locally and CI runs it, and the owner decision under "Not in this card"', () => {
+  const card = read('specs/tasks/T-1566.md');
+  assert.match(card, /terraform fmt.{0,80}validate.{0,120}terraform test.{0,200}NOT run|NOT run.{0,300}terraform validate \+ test/is);
+  assert.match(card, /terraform validate \+ test/);
+  assert.match(card, /## Not in this card/);
+  assert.match(card, /dispatch(es|ing)? `?preview-app`? with `?remigrate/i);
 });

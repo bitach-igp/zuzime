@@ -70,6 +70,9 @@ container exits 0 (a wait that gives up stops the task).
     again. Heal it by hand once the release has deployed to staging: Actions, `preview-app`, Run workflow, tick `remigrate` (it applies with
     `-replace=null_resource.migrate`; a push never does). A per-PR preview heals when the PR's own `db/` changes (merging main into it does).
     If the standing preview's api exits with `relation "..." does not exist` after a migration merged, this is the first thing to try.
+    `preview-app.yml` says so on the run: on a push it compares the pushed commits with `db/` and `tools/migrate/Dockerfile` and, when they changed
+    (or the comparison cannot be made), emits a `::warning::` and a job-summary line naming the `remigrate` run; the "Wait for the api to answer"
+    failure message names it as well.
   - **After a manual database drop.** Only a person drops `preview_app`. `standing_database` ignores its triggers, so it is not re-created by
     itself either: run the same `remigrate` after re-creating it by hand, or the new database stays empty.
 - **Which migrations.** The release's image, not the PR's own: the task holds the master credentials, so a pull request's code must not run

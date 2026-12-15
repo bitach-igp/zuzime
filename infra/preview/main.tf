@@ -52,10 +52,8 @@ locals {
   # changed. This is the content that image is built from, hashed from the files (path and sha256 of each, sorted): all of db/ (migrations,
   # atlas.sum, prepare.mjs, roles.sql, certs; a superset of the build context on purpose, an extra run is harmless and a missed one is not)
   # and the Dockerfile (Atlas version, base image). A COPY source added to the Dockerfile must be added here (tools/preview-migrate-trigger.test.mjs).
-  migrate_content_hash = sha256(join("\n", concat(
-    [for f in sort(fileset("${path.module}/../../db", "**")) : "db/${f}:${filesha256("${path.module}/../../db/${f}")}"],
-    ["tools/migrate/Dockerfile:${filesha256("${path.module}/../../tools/migrate/Dockerfile")}"],
-  )))
+  migrate_content_files = [for f in sort(fileset("${path.module}/../../db", "**")) : "db/${f}:${filesha256("${path.module}/../../db/${f}")}"]
+  migrate_content_hash  = sha256(join("\n", concat(local.migrate_content_files, ["tools/migrate/Dockerfile:${filesha256("${path.module}/../../tools/migrate/Dockerfile")}"])))
 
   # The password is not part of the URL: node-postgres (and libpq) read PGPASSWORD, which the
   # ECS secrets integration injects straight from Secrets Manager.
