@@ -22,8 +22,12 @@ let app: App;
 let host: SimulatorHost;
 let privateKey: CryptoKey;
 let now = new Date('2026-11-01T09:00:00Z');
-const staffToken = (sub: string) =>
-  staffFor(db, sub, ['admin'], { key: privateKey, now }).then((x) => x.token(now));
+/** The clock moves past a session's 30 idle minutes, so the same person signs in again at `now` (T-1494 checks the session on every request). */
+const staffToken = async (sub: string) => {
+  const s = await staffFor(db, sub, ['admin'], { key: privateKey, now });
+  await s.signIn(now);
+  return s.token(now);
+};
 const call = (method: string, url: string, body?: unknown, token?: string) => dispatch(app, { method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now });
 const status = () => call('GET', '/v1/status');
 

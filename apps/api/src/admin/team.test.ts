@@ -15,7 +15,6 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { StaffAuthService } from './staff-auth.ts';
 import { INVITE_TTL_MS, inviteHash, newInviteCode } from './staff-invites.ts';
 import { StaffRepository } from './staff-repository.ts';
-import { staffPartyId } from './staff-token.ts';
 import { STAFF_FLOOR_LOCK, TeamService, type StaffActor } from './team.ts';
 
 const START = '2026-12-14T09:00:00Z';
@@ -42,7 +41,7 @@ interface Staff {
   secret: string;
   email: string;
 }
-const actorOf = (id: string): StaffActor => ({ subject: id, partyId: staffPartyId(id) });
+const actorOf = (id: string): StaffActor => ({ subject: id, partyId: id });
 
 beforeEach(async () => {
   db = await createTestDatabase();
@@ -382,9 +381,9 @@ describe('TST-AUTH-011 (n) suspension cancels the suspended person\'s open propo
     const d = await staff();
     const mine = await team.propose(a.actor, roles(c.id, ['admin', 'ops']));
     const invite = await team.propose(a.actor, inviteOf('Gone'));
-    const flag = await approvals.request({ kind: 'flag_flip', subject: 't1487:flag:a', scope: 'platform', requestedBy: { partyId: staffPartyId(a.id), role: 'admin' }, payload: {} }, clock.now());
+    const flag = await approvals.request({ kind: 'flag_flip', subject: 't1487:flag:a', scope: 'platform', requestedBy: { partyId: a.id, role: 'admin' }, payload: {} }, clock.now());
     const theirs = await team.propose(b.actor, roles(d.id, ['admin', 'ops']));
-    const theirFlag = await approvals.request({ kind: 'flag_flip', subject: 't1487:flag:b', scope: 'platform', requestedBy: { partyId: staffPartyId(b.id), role: 'admin' }, payload: {} }, clock.now());
+    const theirFlag = await approvals.request({ kind: 'flag_flip', subject: 't1487:flag:b', scope: 'platform', requestedBy: { partyId: b.id, role: 'admin' }, payload: {} }, clock.now());
     await db.query(`insert into identity.step_up_token (session_id, token_hash, expires_at) select 'staff:' || id::text, 'h', $2 from identity.staff_session where staff_id = any($1::uuid[])`, [[a.id, b.id], new Date(clock.now().getTime() + 60_000)]);
     await team.suspend(c.actor, a.id, 'Left the building');
     for (const id of [mine.requestId, invite.requestId, flag.id]) expect((await approvals.get(id))!.status, id).toBe('expired');

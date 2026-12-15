@@ -9,7 +9,6 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { staffPartyId } from './staff-token.ts';
 import { staffFor, staffOf } from '../test-staff.ts';
 import type { Alert } from './alerts.ts';
 
@@ -68,13 +67,13 @@ describe('POST /admin/alerts/{id}/decisions', () => {
     const cleared = await call('POST', `/v1/admin/alerts/${ids.velocity}/decisions`, { decision: 'cleared', note: 'tuition split across siblings' }, await staffToken('ops-2'));
     expect(cleared.status).toBe(200);
     expect(cleared.body).toMatchObject({ status: 'cleared', decidedBy: staffOf(db, 'ops-2').staffId, note: 'tuition split across siblings' });
-    expect((await db.query<{ status: string; resolved_by: string; resolution: string }>(`select status, resolved_by, resolution from ops.case where id = $1`, [ids.velocity])).rows[0]).toEqual({ status: 'resolved', resolved_by: staffPartyId(staffOf(db, 'ops-2').staffId), resolution: 'tuition split across siblings' });
+    expect((await db.query<{ status: string; resolved_by: string; resolution: string }>(`select status, resolved_by, resolution from ops.case where id = $1`, [ids.velocity])).rows[0]).toEqual({ status: 'resolved', resolved_by: staffOf(db, 'ops-2').staffId, resolution: 'tuition split across siblings' });
     expect((await call('POST', `/v1/admin/alerts/${ids.velocity}/decisions`, { decision: 'in_review', note: 'again' }, await staffToken('ops-3'))).status).toBe(409);
 
     const audit = (await call('GET', `/v1/admin/audit?subject=${ids.velocity}`, undefined, await staffToken('ops-1'))).body as { items: { action: string; actorId: string; reason: string; payload: Record<string, unknown> }[] };
     expect(audit.items.map((e) => [e.action, e.actorId])).toEqual([
-      ['alert.cleared', staffPartyId(staffOf(db, 'ops-2').staffId)],
-      ['alert.in_review', staffPartyId(staffOf(db, 'ops-1').staffId)],
+      ['alert.cleared', staffOf(db, 'ops-2').staffId],
+      ['alert.in_review', staffOf(db, 'ops-1').staffId],
     ]);
     expect(audit.items[0]).toMatchObject({ reason: 'tuition split across siblings', payload: { kind: 'velocity', partyId: noa } });
   });
