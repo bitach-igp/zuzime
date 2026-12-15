@@ -4,14 +4,27 @@ This repository stays public. A second, private repository holds infrastructure,
 docs and the desktop handoff. This page says where a path lives, what each repository runs, and the order the split is
 carried out in. Its rules sit on top of `docs/setup/public-repo.md`, which still governs everything written here.
 
+This page describes the split once it is complete. Three rules apply earlier, each from its own start:
+
+- The hold on infrastructure pull requests (section "Infrastructure changes during the cutover") starts when this page
+  merges, which is stricter than starting at T-1604: AGENTS.md carries it from that merge, so an infrastructure pull
+  request waits for the owner's "plan read" from then on. The hourly desktop checker obeys it too.
+- The rule against adding a path the private repository owns starts at T-1587 (the freeze). Until then new runbooks,
+  infrastructure and operating docs are added here as before.
+- Desktop requests keep going to this repository's `handoff/desktop/` until T-1600 and T-1601 change that (section
+  "Desktop handoff").
+
+Everything else here, the private repository included, is a plan until its card has merged.
+
 The private repository's name is not fixed. Every card and every doc writes it as `<private-repo>`, and
 `tools/repo-split-doc.test.mjs` fails a tracked file that names another repository in its place. Do not write the real
 name in a file, a commit message, a PR or a handoff request.
 
 ## What lives where
 
-A path belongs to the row that names it. A new top-level directory or workflow needs a row, and the test refuses the
-change until it has one.
+A path belongs to the row that names it, or to the row of the directory above it. A new file that no row covers (a new
+top-level path, a new workflow, a new root file, a new file under `docs/` or `.github/`) needs a row, and the test
+refuses the change until it has one.
 
 | Path | Repository | Note |
 |---|---|---|
@@ -23,13 +36,13 @@ change until it has one.
 | `.claude/` `.agents/` | Public | Agent skills, commands, reviewers and the skills lock. |
 | `.github/security/` | Public | The image scan gate's ignore list: the public build's scan gate reads it, so it stays with the build. |
 | `.github/workflows/ci.yml` `.github/workflows/release.yml` `.github/workflows/sandbox-contract.yml` `.github/workflows/mobile-build.yml` | Public | `release.yml` builds, scans, pushes and records images and does nothing else (T-1597). `mobile-build.yml`'s production profile keeps the `mobile-prod` environment's reviewers. |
-| `AGENTS.md` `CLAUDE.md` `README.md` `LICENSE` | Public | Root documents. The root build and lint configuration files stay with them. |
+| `AGENTS.md` `CLAUDE.md` `README.md` `LICENSE` `.dockerignore` `.editorconfig` `.env.example` `.gitattributes` `.gitignore` `.spectral.yaml` `eslint.config.js` `package.json` `pnpm-lock.yaml` `pnpm-workspace.yaml` `tsconfig.base.json` `turbo.json` | Public | The root documents and the root build, lint and ignore configuration. |
 | `infra/` | Private | All Terraform, with the node tests that read only it. |
 | `.github/workflows/deploy.yml` `.github/workflows/deploy-web.yml` `.github/workflows/terraform-plan.yml` `.github/workflows/preview.yml` `.github/workflows/preview-app.yml` `.github/workflows/loadtest.yml` | Private | The deploy, site, plan, preview and load-test workflows. The new `stage.yml` is private from the start. |
 | `tools/release/deploy/` `tools/release/prod/` `tools/runner/` | Private | Deploy and prod pipeline scripts and the runner setup, with the node tests that read only these files. |
 | `docs/ops/` `docs/runbooks/` `docs/security/` `docs/bank-review/` `review/` | Private | Operating docs, runbooks, security docs, bank review material and review records. `docs/ops/autopilot-log.md` is the one public page under `docs/ops/`. |
 | `docs/setup/bootstrap.md` `docs/setup/database.md` `docs/setup/deploy.md` `docs/setup/domain.md` `docs/setup/notify-aws.md` `docs/setup/prod-access.md` `docs/setup/prod-legacy.md` `docs/setup/prod-pipeline.md` `docs/setup/release.md` `docs/setup/secrets.md` `docs/setup/self-hosted-runner.md` | Private | The setup pages for infrastructure, deploys and operations. |
-| New desktop handoff requests, private cards | Private | Created in `<private-repo>` (section "Desktop handoff" and section "Cards across two repositories"); no path in this repository. |
+| New desktop handoff requests, private cards | Private | From T-1601 (requests) and once the private repository exists (cards): created in `<private-repo>` (sections "Desktop handoff" and "Cards across two repositories"); no path in this repository. |
 | `handoff/` | Archive | Public and read-only from the cutover, as it stands when T-1600 merges. |
 
 Moved paths are copied by T-1586 and removed from this repository by T-1598, T-1599 and T-1600. Until then both copies
@@ -68,6 +81,8 @@ Production approval stays a person in the AWS pipeline. No workflow in either re
 
 ## Cards across two repositories
 
+The rules below apply once the private repository exists (T-1585); until then every card is public.
+
 - Public cards stay here, in `specs/tasks/`. The split's own cards are indexed here.
 - Private work is carded in the private repository's `specs/tasks/`, with ids in the block T-8000 to T-8999, so the two
   folders never collide.
@@ -79,13 +94,22 @@ Production approval stays a person in the AWS pipeline. No workflow in either re
 
 ## Desktop handoff
 
-New requests go to the private repository's `handoff/desktop/`, with two extra lines beyond the format in
-`handoff/README.md`:
+Until T-1600 merges, requests go to this repository's `handoff/desktop/`, as `handoff/README.md` and AGENTS.md say now.
+The private repository does not exist before T-1585, and nothing moves before the seed (T-1586).
+
+The end state comes in three steps:
+
+- T-1600 makes this repository's `handoff/` a read-only archive (a test pins its file list), and its README says new
+  requests go to the private repository.
+- T-1601 changes AGENTS.md and the agent skills to send new requests to the private repository's `handoff/desktop/`.
+- T-1603 (owner) moves the desktop checker to the private repository.
+
+From T-1601 a request carries two extra lines beyond the format in `handoff/README.md`:
 
 - `Repo:` public or private;
 - `Commit:` the 40-hex commit the request applies to.
 
-This repository's `handoff/` is a read-only archive. No new public test reads a handoff result.
+No new public test reads a handoff result.
 
 ## Private repository settings
 

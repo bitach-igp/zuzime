@@ -96,6 +96,13 @@ test('TST-SPL-002: every top-level directory and every workflow is in exactly on
     assert.ok(whole === 1 || (whole === 0 && parts > 0), `top-level directory ${d}/ is not classified in exactly one row (whole ${whole}, parts ${parts})`);
   }
 
+  // Every tracked file is covered by a row: its exact path, or a directory token that is a prefix of it. A new file
+  // under docs/ or .github/, or a new root file, has no row until someone writes one.
+  const exact = new Set(seen.keys());
+  const dirTokens = [...seen.keys()].filter((t) => t.endsWith('/'));
+  const uncovered = tracked().filter((f) => !exact.has(f) && !dirTokens.some((t) => f.startsWith(t)));
+  assert.deepEqual(uncovered.slice(0, 20), [], `${uncovered.length} tracked files have no row in the table`);
+
   // Every workflow file is in exactly one row, by its full path.
   const workflows = tracked('.github/workflows').filter((f) => /\.ya?ml$/.test(f));
   assert.ok(workflows.length >= 5, 'workflows not found');
@@ -128,7 +135,9 @@ test('TST-SPL-003: the cutover section names each card of the split once and in 
 test('TST-SPL-004: AGENTS.md links the map and carries the hold line', () => {
   const agents = read('AGENTS.md').replace(/\s+/g, ' ');
   assert.ok(agents.includes(DOC), `AGENTS.md does not link ${DOC}`);
-  for (const part of ['`<private-repo>`', '`infra/`', '"plan read"']) assert.ok(agents.includes(part), `AGENTS.md hold line lacks ${part}`);
+  for (const part of ['`<private-repo>`', '`infra/`', '"plan read"', 'T-1605 step 6', 'from T-1587 on']) assert.ok(agents.includes(part), `AGENTS.md split bullet lacks ${part}`);
+  assert.match(agents, /hourly desktop checker[^.]*obeys the same hold/, 'AGENTS.md must say the desktop checker obeys the hold');
+  assert.ok(doc().includes('T-1605 step 6'), `${DOC} must name T-1605 step 6`);
 });
 
 test('TST-SPL-005: the doc holds no account id, no ARN, no amount of money and no accepted-risk statement', () => {
@@ -139,14 +148,22 @@ test('TST-SPL-005: the doc holds no account id, no ARN, no amount of money and n
   assert.deepEqual([...text.matchAll(/\barn:\S*/gi)].map((m) => m[0]), [], 'ARNs in the doc');
   assert.deepEqual([...text.matchAll(/[$€₪£]\s?\d[\d,.]*|\bUSD\s?\d|\b\d[\d,.]*\s?(?:dollars|USD|EUR|ILS)\b/gi)].map((m) => m[0]), [], 'amounts of money in the doc');
   assert.doesNotMatch(text, /accepted[- ]risk|risk (?:is |was )?accepted/i, 'an accepted-risk statement in the doc');
+  // A GitHub plan tier ("Free plan", "Team plan", "Enterprise plan", "GitHub Team", "plan tier") is not for a public page.
+  assert.doesNotMatch(text, /\b(?:free|team|pro|enterprise)\s+(?:plan|tier)\b|\bGitHub\s+(?:Free|Team|Pro|Enterprise)\b|\bplan\s+tier\b|\bpricing\s+tier\b/i, 'a plan tier in the doc');
 });
 
 // Every `bitach-igp/<name>` must name this repository (`zuzime`), its earlier name (`kesher-club`, in records) or the
 // literal `<private-repo>`. `bitach-igp/<name>` (a pattern in prose) names nothing and is ignored.
 const ALLOWED = new Set(['zuzime', 'kesher-club', '<private-repo>']);
+// Also refused, as a bare token: one lower-case word followed by the suffix "-private" (a made-up repository name).
+// It matches a single word then the suffix and nothing longer, so longer hyphenated terms already in the tree
+// (a key name, a build plugin name) do not match. A bare spelling of the placeholder without its angle brackets is
+// ordinary English in older cards and is not checked.
+const BARE = /(?<![\w.<>-])[a-z][a-z0-9]*-private(?![\w-])/g;
 export function badNames(text) {
   const bad = [];
   text.split('\n').forEach((line, i) => {
+    for (const m of line.matchAll(BARE)) bad.push({ line: i + 1, name: m[0] });
     for (const m of line.matchAll(/bitach-igp\/(<private-repo>|[A-Za-z0-9._-]+)/g)) {
       const name = m[1].replace(/\.git$/, '').replace(/[.-]+$/, '');
       if (!ALLOWED.has(name)) bad.push({ line: i + 1, name });
@@ -161,6 +178,8 @@ test('TST-SPL-006: no tracked file names a repository other than zuzime, kesher-
   assert.deepEqual(badNames(`see ${planted}.\nand ${planted}.git`).map((b) => b.line), [1, 2], 'a planted name must fail');
   assert.deepEqual(badNames('bitach-igp/zuzime and bitach-igp/zuzime.git and bitach-igp/kesher-club, bitach-igp/<private-repo>, bitach-igp/<name>.'), []);
   assert.equal(badNames(`${['bitach-igp', 'zuzime-infra'].join('/')}`).length, 1, 'a name that only starts with an allowed one must fail');
+  assert.equal(badNames(`the ${['zuz', 'private'].join('-')} repository`).length, 1, 'a bare <word>-private name must fail');
+  assert.deepEqual(badNames('`<private-repo>`, apple-private-key, student-spend-private, --private'), [], 'allowed spellings must pass');
 
   assert.ok(doc().includes('<private-repo>'), 'the doc must say <private-repo>');
   const failures = [];
