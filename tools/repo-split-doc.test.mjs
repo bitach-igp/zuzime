@@ -162,10 +162,12 @@ test('TST-SPL-004: AGENTS.md links the map and carries the hold line', () => {
   assert.match(agents, /Write the private repository's name only as `<private-repo>`, now and always\. From T-1587 on \(the freeze\) do not add a path/, 'AGENTS.md: naming rule must apply now, freeze from T-1587');
   assert.match(
     agents,
-    /hourly desktop checker \(see "Steps that need the desktop"\) merges no branch that changes a file under `infra\/` before the owner's "plan read"; the owner confirms the checker enforces this \(T-1604 step 2\), and until then its automatic merges of branches that touch `infra\/` are paused/,
-    'AGENTS.md must state the checker rule, the owner confirmation and the pause until then',
+    /From this merge until the owner reports T-1604 step 2 done, leave any pull request that changes a file under `infra\/` as a draft and do not mark its card done; the owner reads its diff and writes "plan read" first/,
+    'AGENTS.md must give agents the draft rule until T-1604 step 2 is reported done',
   );
-  assert.doesNotMatch(doc(), /one checker serves both|obeys it too/, 'the doc must not state the checker capability as fact');
+  assert.doesNotMatch(agents, /automatic merges[^.]*paused|checker[^.]*obeys/, 'AGENTS.md must not claim what the checker does');
+  assert.match(doc(), /agents leave such\s+a pull request a draft with its card not marked done/, 'the doc must carry the draft rule');
+  assert.doesNotMatch(doc(), /one checker serves both|obeys it too|may not merge such a pull request either/, 'the doc must not state the checker capability as fact');
   assert.ok(doc().includes('T-1605 step 6'), `${DOC} must name T-1605 step 6`);
 });
 

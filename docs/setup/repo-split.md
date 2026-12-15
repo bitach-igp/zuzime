@@ -8,7 +8,10 @@ This page describes the split once it is complete. Three rules apply earlier, ea
 
 - The hold on infrastructure pull requests (section "Infrastructure changes during the cutover") starts when this page
   merges, which is stricter than starting at T-1604: AGENTS.md carries it from that merge, so an infrastructure pull
-  request waits for the owner's "plan read" from then on. The hourly desktop checker may not merge such a pull request either; the owner confirms it enforces this (T-1604 step 2).
+  request waits for the owner's "plan read" from then on. Until the owner reports T-1604 step 2 done, agents leave such
+  a pull request a draft with its card not marked done, so the hourly desktop checker (which merges only a card marked
+  done) has nothing of that kind to merge. In that step the owner confirms the checker never merges such a branch without
+  "plan read", or turns its automatic merges off.
 - The rule against adding a path the private repository owns starts at T-1587 (the freeze). Until then new runbooks,
   infrastructure and operating docs are added here as before.
 - Desktop requests keep going to this repository's `handoff/desktop/` until T-1600, which pauses new desktop steps until
@@ -167,6 +170,7 @@ private trust is applied in T-1596). That is stricter than starting at T-1604, w
 for the hold (the public plan check paused, old plan comments deleted) and follows right after this merge. In the window
 an infrastructure pull request in either repository is held. That is any pull request that changes a file under
 `infra/`, including `.terraform.lock.hcl`, build specs, scripts and any policy or template a module reads.
+Until the owner reports T-1604 step 2 done, agents also keep such a pull request a draft with its card not marked done.
 
 A held pull request merges only after the owner has run its plan by hand (T-1604 step 2 says how) and written
 "plan read" on the pull request, with no plan text.
@@ -228,5 +232,5 @@ The plain steps are in each card:
 - T-1605: prod pipeline apply, first private deploy.
 - T-1598: turn the trust switch off after its merge.
 - T-1603: finish, including deleting old logs of the moved workflows and stopping the desktop checker from watching this repository.
-- The owner's checks on the desktop checker: that it enforces the hold (T-1604 step 2) and that it can watch two repositories (before T-1601 merges).
+- The owner's checks on the desktop checker: that it never merges an infrastructure branch without "plan read", or else its automatic merges are off (T-1604 step 2), and that it can watch two repositories (before T-1601 merges).
 - T-1608: launch day.
