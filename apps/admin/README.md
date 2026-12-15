@@ -1,20 +1,22 @@
 # apps/admin
 
-Next.js back office (SSO + VPN only), areas A01-A08.
+Next.js back office (passkey sign-in; no VPN), areas A01-A08.
 
 ## Access (T-0116, REQ-AUTH-009)
 
-`proxy.ts` runs in front of every request: the client IP (first hop of `x-forwarded-for`, as the
-ALB sets it) must be inside `ADMIN_VPN_CIDRS` or the answer is 403 for every path, the sign-in page
-included. Then the session cookie (the Identity Center ID token, ES256, verified against
+`proxy.ts` runs in front of every request. There is no VPN and no IP gate (T-1499, owner answer 8): the console is protected
+by the passkey sign-in, step-up and (from T-1500) the WAF. The session cookie (the Identity Center ID token, ES256, verified against
 `ADMIN_OIDC_JWKS_URL`) must carry a phishing-resistant `amr` (`hwk`, `fido`, `webauthn`), or the
-admin is sent to `/auth/sign-in` with the reason. The pure gate is `src/auth/proxy.ts`; the OIDC
+admin is sent to `/auth/sign-in` with the reason; only the sign-in flow itself is exempt. The pure gate is `src/auth/proxy.ts`; the OIDC
 code flow is `app/auth/{start,callback}`. All config is required at boot (`src/config.ts`), except the five
-`ADMIN_OIDC_*` keys, which are all or none (T-1507, ADR-020). Deployed environments set none: no external
+`ADMIN_OIDC_*` keys, which are all or none (T-1507, ADR-020); a stale `ADMIN_VPN_CIDRS` in the environment is ignored. Deployed environments set none: no external
 identity provider exists for the first apply, so sign-in is closed. Every gated path redirects to
-`/auth/sign-in?reason=sign_in_unavailable` ("Staff sign-in is not available yet."), `/auth/start` and
-`/auth/callback` answer a 404 problem, and the VPN gate still comes first. It stays closed until ADR-020's
+`/auth/sign-in?reason=sign_in_unavailable` ("Staff sign-in is not available yet."), and `/auth/start` and
+`/auth/callback` answer a 404 problem. It stays closed until ADR-020's
 passkey sign-in ships. The local demo and the screenshots stack keep passing all five (the simulator issuer).
+
+The browser's address (`browserIpFrom`, `src/auth/client-ip.ts`) is the last `x-forwarded-for` entry, the one the console's own load balancer appended; earlier entries are
+client-supplied and never count, and `x-real-ip` is not read. It is used only to forward to the API (T-1490); the WAF and the API's limiters are what count it.
 
 ## Areas built
 

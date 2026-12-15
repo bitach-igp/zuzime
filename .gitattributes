@@ -1,0 +1,3 @@
+# The autopilot log is append-only, one row per card: keep both sides of a local `git merge`. (T-1582)
+# Applies to local merges and tools that run git; GitHub's merge button and squash ignore it.
+docs/ops/autopilot-log.md merge=union

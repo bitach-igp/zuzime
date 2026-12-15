@@ -2,22 +2,6 @@
 // Never `process.env.X ?? 'default'`; the ESLint rule in the root config bans it as well.
 import { ConfigError, loadConfig } from '@zuz/domain';
 import { z } from 'zod';
-import { parseCidr, type Cidr } from './auth/vpn.ts';
-
-const cidrList = z
-  .string()
-  .min(1)
-  .transform((raw, ctx): readonly Cidr[] => {
-    const out: Cidr[] = [];
-    // The message names the entry by position, never by value: it reaches the boot log (T-0918).
-    for (const [i, part] of raw.split(',').map((s) => s.trim()).filter(Boolean).entries()) {
-      const cidr = parseCidr(part);
-      if (!cidr) ctx.addIssue({ code: 'custom', message: `entry ${i + 1} is not a CIDR` });
-      else out.push(cidr);
-    }
-    if (out.length === 0) ctx.addIssue({ code: 'custom', message: 'at least one CIDR is required' });
-    return out;
-  });
 
 /** The identity provider's endpoints (T-0919): checked against the environment the console runs in. */
 export const OIDC_URL_KEYS = ['ADMIN_OIDC_ISSUER', 'ADMIN_OIDC_JWKS_URL'] as const;
@@ -57,8 +41,6 @@ export const adminConfigSchema = z.object({
   ADMIN_ENVIRONMENT: z.enum(['local', 'preview', 'staging', 'production']),
   /** Public origin of this admin, used for the OIDC redirect_uri. */
   ADMIN_BASE_URL: z.string().url(),
-  /** Comma-separated CIDRs of the Client VPN. Requests from outside get 403 (REQ-AUTH-009). */
-  ADMIN_VPN_CIDRS: cidrList,
   /** The external identity provider (T-1507, ADR-020): all five keys or none. With none, every sign-in is closed. */
   ADMIN_OIDC_ISSUER: z.string().url().optional(),
   ADMIN_OIDC_AUDIENCE: z.string().min(1).optional(),
@@ -118,7 +100,6 @@ export const readAdminEnv = (): Record<string, string | undefined> => ({
   NODE_ENV: process.env.NODE_ENV,
   ADMIN_ENVIRONMENT: process.env.ADMIN_ENVIRONMENT,
   ADMIN_BASE_URL: process.env.ADMIN_BASE_URL,
-  ADMIN_VPN_CIDRS: process.env.ADMIN_VPN_CIDRS,
   ADMIN_OIDC_ISSUER: process.env.ADMIN_OIDC_ISSUER,
   ADMIN_OIDC_AUDIENCE: process.env.ADMIN_OIDC_AUDIENCE,
   ADMIN_OIDC_CLIENT_ID: process.env.ADMIN_OIDC_CLIENT_ID,
