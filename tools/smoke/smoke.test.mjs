@@ -11,7 +11,7 @@ import { StaticFlags } from '../../apps/api/src/billing/capabilities.ts';
 import { createApp } from '../../apps/api/src/app.ts';
 import { createServer } from '../../apps/api/src/server.ts';
 import { createTestDatabase } from '../../apps/api/src/test-db.ts';
-import { buildChecks, countOperations, runChecks, VERSION_HEADER } from './checks.mjs';
+import { buildChecks, countOperations, isClosedWithoutAlert, runChecks, VERSION_HEADER } from './checks.mjs';
 import { main, parseArgs } from './index.mjs';
 import { makeClient, parseTarget, targetUrl } from './lib.mjs';
 
@@ -205,7 +205,7 @@ test('the TLS check wants TLS 1.3, TLS 1.2 with a strong cipher only, and nothin
   await assert.rejects(() => run(async (o) => (o.maxVersion === 'TLSv1.2' && /GCM/.test(o.ciphers ?? '') ? Promise.reject(new Error('certificate has expired')) : goodTls(o))), /TLS 1.2 with ECDHE AES-GCM did not complete: certificate has expired/);
   await assert.rejects(() => run(async (o) => (o.maxVersion === 'TLSv1.2' && /GCM/.test(o.ciphers ?? '') ? { protocol: 'TLSv1.2', cipher: 'ECDHE-RSA-AES128-SHA256' } : goodTls(o))), /negotiated ECDHE-RSA-AES128-SHA256.*not an allowed/);
 
-  // A weak-only TLS 1.2 offer (CBC, no forward secrecy) must be refused, with the handshake-failure alert and nothing vaguer.
+  // A weak-only TLS 1.2 offer (CBC, no forward secrecy) must be refused, with the handshake-failure alert (a bare close with no alert is accepted only next to a control: see the T-1564 test below) and nothing vaguer.
   const seen = [];
   await run(async (o) => { seen.push(o); return goodTls(o); });
   const weak = seen.find((o) => o.maxVersion === 'TLSv1.2' && !/GCM/.test(o.ciphers ?? ''));
@@ -226,6 +226,105 @@ test('the TLS check wants TLS 1.3, TLS 1.2 with a strong cipher only, and nothin
   }
   // The old-protocol probe must be able to offer TLS 1.0 and 1.1 at all (node's floor is 1.2).
   assert.ok(seen.some((o) => o.maxVersion === 'TLSv1.1' && o.minVersion === 'TLSv1'));
+});
+
+test('isClosedWithoutAlert matches node\'s premature-close error and nothing else', () => {
+  const closed = Object.assign(new Error('Client network socket disconnected before secure TLS connection was established'), { code: 'ECONNRESET' });
+  assert.equal(isClosedWithoutAlert(closed), true);
+  // Either signal alone is enough: the code, or the message without a code.
+  assert.equal(isClosedWithoutAlert(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })), true);
+  assert.equal(isClosedWithoutAlert(new Error('Client network socket disconnected before secure TLS connection was established')), true);
+  for (const e of [
+    Object.assign(new Error('connect ECONNREFUSED 10.0.0.1:443'), { code: 'ECONNREFUSED' }),
+    Object.assign(new Error('getaddrinfo ENOTFOUND api.example'), { code: 'ENOTFOUND' }),
+    Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+    new Error('timed out'),
+    new Error('certificate has expired'),
+    Object.assign(new Error('no ciphers available'), { code: 'ERR_SSL_NO_CIPHERS_AVAILABLE' }),
+    Object.assign(new Error('ssl/tls alert handshake failure'), { code: 'ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE' }),
+    undefined,
+    null,
+    'Client network socket disconnected',
+  ]) assert.equal(isClosedWithoutAlert(e), false, String(e?.message ?? e));
+});
+
+// The ALB answers a hello that shares no cipher (or no version) by closing the TCP connection with no TLS alert (staging smoke run 49444327989).
+// A close counts as the policy's refusal only when a repeat of the strong TLS 1.2 offer, right after it, still completes: that control proves
+// the host was answering. Everything else stays fail-closed.
+test('a close without a TLS alert is a refusal only when the strong-offer control completes (weak-cipher and TLS 1.1 probes)', async () => {
+  const closedErr = () => Object.assign(new Error('Client network socket disconnected before secure TLS connection was established'), { code: 'ECONNRESET' });
+  const isStrong = (o) => o.maxVersion === 'TLSv1.2' && /GCM/.test(o.ciphers ?? '');
+  const isWeak = (o) => o.maxVersion === 'TLSv1.2' && !/GCM/.test(o.ciphers ?? '');
+  const isOld = (o) => o.maxVersion === 'TLSv1.1';
+  /** A probe that records every call; `probeIs` picks the probe whose answer is replaced by `answer`; `control` answers every strong call after the first (the check's own step 2 is the first). */
+  const harness = (probeIs, answer, control = goodTls) => {
+    const calls = [];
+    let strong = 0;
+    const probe = async (o) => {
+      calls.push(isStrong(o) ? 'strong' : isWeak(o) ? 'weak' : isOld(o) ? 'old' : 'tls13');
+      if (isStrong(o)) {
+        strong += 1;
+        return strong === 1 ? goodTls(o) : control(o);
+      }
+      return probeIs(o) ? answer() : goodTls(o);
+    };
+    return { calls, run: () => buildChecks().find((x) => x.name === 'api-tls-modern').run({ urls: { api: parseTarget('https://api.example', 'api') }, tlsProbe: probe }) };
+  };
+  const alert40 = () => Promise.reject(Object.assign(new Error('ssl/tls alert handshake failure'), { code: 'ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE' }));
+  const alert70 = () => Promise.reject(Object.assign(new Error('tlsv1 alert protocol version'), { code: 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION' }));
+  const closed = () => Promise.reject(closedErr());
+  const controlFails = () => Promise.reject(new Error('connect ECONNREFUSED'));
+  const probes = [
+    { label: 'weak-cipher', probeIs: isWeak, what: 'TLS 1.2 with a weak cipher is', completes: { protocol: 'TLSv1.2', cipher: 'AES128-SHA' }, completed: /completed a TLS 1.2 handshake with AES128-SHA/, order: ['tls13', 'strong', 'weak', 'strong', 'old'], silent: /weak offer refused by a close without an alert, host proven answering/ },
+    { label: 'TLS 1.1', probeIs: isOld, what: 'TLS 1.1 and lower are', completes: { protocol: 'TLSv1.1', cipher: 'AES128-SHA' }, completed: /completed a handshake at TLSv1.1/, order: ['tls13', 'strong', 'weak', 'old', 'strong'], silent: /TLS 1.1 and lower refused \(by a close without an alert, host proven answering\)/ },
+  ];
+  for (const { label, probeIs, what, completes, completed, order, silent } of probes) {
+    // closes without an alert + the control completes with an allowed cipher: the policy's refusal, so the check passes.
+    const ok = harness(probeIs, closed);
+    const line = await ok.run();
+    assert.match(line, /TLS 1.3 negotiated.*TLS 1.1 and lower refused/, label);
+    assert.match(line, silent, `${label}: the summary says the refusal was a silent close`);
+    assert.deepEqual(ok.calls, order, `${label}: the control runs right after the close`);
+    assert.equal(ok.calls.filter((c) => c === 'strong').length, 2, `${label}: one control`);
+
+    // closes + the control fails: indistinguishable from a network failure, both errors in the message.
+    const down = harness(probeIs, closed, controlFails);
+    await assert.rejects(() => down.run(), (e) => e.constructor.name === 'Fail' && e.message.includes(`could not tell whether ${what} refused`) && /told apart from a network failure/.test(e.message) && e.message.includes('Client network socket disconnected before secure TLS connection was established') && e.message.includes('connect ECONNREFUSED'), label);
+    // the control times out: same.
+    await assert.rejects(() => harness(probeIs, closed, () => Promise.reject(new Error('timed out'))).run(), /could not tell whether .* refused.*control handshake.*failed right after it \(timed out\).*told apart from a network failure/, label);
+    // closes + the control completes with a cipher the policy does not allow: not a pass either.
+    await assert.rejects(() => harness(probeIs, closed, async () => ({ protocol: 'TLSv1.2', cipher: 'ECDHE-RSA-AES128-SHA256' })).run(), /could not tell whether .* refused.*ECDHE-RSA-AES128-SHA256/, label);
+    await assert.rejects(() => harness(probeIs, closed, async () => ({ protocol: 'TLSv1.3', cipher: 'TLS_AES_256_GCM_SHA384' })).run(), /could not tell whether .* refused/, label);
+
+    // a timeout is never a refusal, and no control is run to rescue it.
+    const slow = harness(probeIs, () => Promise.reject(new Error('timed out')));
+    await assert.rejects(() => slow.run(), new RegExp(`could not tell whether ${what} refused: timed out`), label);
+    assert.equal(slow.calls.filter((c) => c === 'strong').length, 1, `${label}: no control after a timeout`);
+    // neither are connection refused, DNS, certificate or local OpenSSL errors.
+    for (const e of [Object.assign(new Error('connect ECONNREFUSED 10.0.0.1:443'), { code: 'ECONNREFUSED' }), Object.assign(new Error('getaddrinfo ENOTFOUND api.example'), { code: 'ENOTFOUND' }), new Error('certificate has expired'), Object.assign(new Error('no ciphers available'), { code: 'ERR_SSL_NO_CIPHERS_AVAILABLE' })]) {
+      const h = harness(probeIs, () => Promise.reject(e));
+      await assert.rejects(() => h.run(), new RegExp(`could not tell whether ${what} refused`), `${label}: ${e.message}`);
+      assert.equal(h.calls.filter((c) => c === 'strong').length, 1, `${label}: no control for ${e.message}`);
+    }
+    // a handshake that completes still fails, with no control.
+    const done = harness(probeIs, async () => completes);
+    await assert.rejects(() => done.run(), completed, label);
+    assert.equal(done.calls.filter((c) => c === 'strong').length, 1, `${label}: no control for a completed handshake`);
+  }
+
+  // An explicit alert still passes without any control: weak offer with alert 40; TLS 1.1 with alert 70 or 40.
+  for (const [probeIs, answer] of [[isWeak, alert40], [isOld, alert70], [isOld, alert40]]) {
+    const h = harness(probeIs, answer);
+    assert.match(await h.run(), /TLS 1.1 and lower refused/);
+    assert.equal(h.calls.filter((c) => c === 'strong').length, 1, 'an alert needs no control');
+    assert.doesNotMatch(await harness(probeIs, answer).run(), /without an alert/);
+  }
+  // The control is the strong TLS 1.2 offer itself, not a weaker one.
+  const seen = [];
+  await buildChecks().find((x) => x.name === 'api-tls-modern').run({ urls: { api: parseTarget('https://api.example', 'api') }, tlsProbe: async (o) => { seen.push(o); return isWeak(o) ? closed() : goodTls(o); } });
+  const strongOffers = seen.filter(isStrong);
+  assert.equal(strongOffers.length, 2);
+  assert.deepEqual(strongOffers[1], { host: 'api.example', port: 443, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', ciphers: strongOffers[0].ciphers });
 });
 
 test('the admin check passes only on a 403 or a connection-level refusal, and fails on anything else', async () => {
