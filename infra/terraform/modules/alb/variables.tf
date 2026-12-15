@@ -83,6 +83,11 @@ variable "large_body_routes" {
     condition     = alltrue([for k in distinct([for r in var.large_body_routes : "${lower(r.host)} ${r.method}"]) : length(join("|", [for r in var.large_body_routes : "(${r.path_regex})" if "${lower(r.host)} ${r.method}" == k])) <= 200])
     error_message = "The path expressions of one host and method must join into at most 200 characters (the WAF regular expression limit)."
   }
+
+  validation {
+    condition     = alltrue([for r in var.large_body_routes : can(regex("^[a-z0-9.-]+$", r.host))])
+    error_message = "large_body_routes[*].host may contain only lower-case letters, digits, dots and hyphens ([a-z0-9.-]): no upper case, port, slash, space or regular expression character (T-1629)."
+  }
 }
 
 variable "admin_host_rules" {
@@ -108,6 +113,11 @@ variable "admin_host_rules" {
   validation {
     condition     = var.admin_host_rules == null ? true : alltrue([for c in var.admin_host_rules.countries : can(regex("^[A-Z]{2}$", c))])
     error_message = "countries are upper-case ISO 3166 alpha-2 codes, such as IL and US."
+  }
+
+  validation {
+    condition     = var.admin_host_rules == null ? true : can(regex("^[a-z0-9.-]+$", var.admin_host_rules.host))
+    error_message = "admin_host_rules.host may contain only lower-case letters, digits, dots and hyphens ([a-z0-9.-]): no upper case, port, slash, space or regular expression character (T-1629)."
   }
 }
 

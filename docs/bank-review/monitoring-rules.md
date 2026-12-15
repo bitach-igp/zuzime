@@ -50,7 +50,7 @@ window, so one burst gives one finding (`apps/worker/src/monitoring/rules.ts:80-
 
 Sources:
 - Thresholds: `apps/worker/src/monitoring/rules.ts:59-64`; the hold line comes from
-  `apps/api/src/p2p/holds.ts:14`; one hour and one day are `packages/ports/src/base.ts:58-59`.
+  `apps/api/src/p2p/holds.ts:14`; one hour and one day are `packages/ports/src/base.ts:46-47`.
 - Structuring: `apps/worker/src/monitoring/rules.ts:134-159` (the "just under" test is line 139).
 - Velocity: `apps/worker/src/monitoring/rules.ts:161-186`; outgoing means P2P and payout
   (`apps/worker/src/monitoring/rules.ts:69-70`); severity line 180.
@@ -87,15 +87,16 @@ The job opens at most one case per pattern (`apps/worker/src/monitoring/job.ts:7
 | Step | Where | Who | How | Source |
 |---|---|---|---|---|
 | 1. Alert opens | `ops.case`, status `open`, with the rule, party, currency, counts, total, window, transfer ids and a summary | the monitoring job | one case per finding | `apps/worker/src/monitoring/job.ts:87-103` |
-| 2. Queue | admin console, compliance alert queue (`/admin/alerts`) | any signed-in staff member | undecided alerts first, worst severity first, then oldest | `apps/api/src/admin/alerts.ts:90-101`; `apps/admin/src/compliance/alerts.ts:6-8` |
-| 3. Decision | `POST /admin/alerts/{id}/decisions` | any signed-in staff member | one of `in_review`, `cleared`, `escalated`, with a note of 1 to 500 characters | `apps/api/src/admin/alerts.ts:13`, `:109-113`; `apps/api/src/admin/handlers.ts:128-133` |
+| 2. Queue | admin console, compliance alert queue (`/admin/alerts`) | staff with the finance, compliance or admin role | undecided alerts first, worst severity first, then oldest | `apps/api/src/admin/alerts.ts:90-101`; `apps/admin/src/compliance/alerts.ts:6-8` |
+| 3. Decision | `POST /admin/alerts/{id}/decisions` | staff with the finance, compliance or admin role | one of `in_review`, `cleared`, `escalated`, with a note of 1 to 500 characters | `apps/api/src/admin/alerts.ts:13`, `:109-113`; `apps/api/src/admin/handlers.ts:129-137` |
 | 4. Record | the case row and the audit chain | the API | stamps the staff subject, time and note; `cleared` sets the case `resolved`, the others `investigating`; writes an audit entry `alert.{disposition}` | `apps/api/src/admin/alerts.ts:117-130` |
 | 5. Close | the case | staff | `cleared` and `escalated` are final; `in_review` can be decided again | `apps/api/src/admin/alerts.ts:108`, `:116`, `:124` |
 
-Staff reach the console only over the VPN, signed in with SSO and a phishing-resistant authenticator
-(`apps/admin/src/auth/guard.ts:25-28`; `apps/admin/src/auth/session.ts:7-8`). The API accepts admin
-calls only with a staff token (`apps/api/src/admin/staff-token.ts:72-78`).
-
+The console is on the internet behind the public load balancer's web application firewall (`infra/terraform/modules/alb/main.tf:297`).
+Staff sign in only with a passkey; the console asks the API about the session on every request, and the session ends after 8 hours or
+after 30 minutes without use (`apps/admin/src/auth/guard.ts:23-33`; `apps/api/src/admin/staff-auth.ts:17-18`). The API accepts admin
+calls only with a staff token tied to a live session and the account's live roles (`apps/api/src/admin/staff-token.ts:46-63`). The
+alert queue and decisions are open to the finance, compliance and admin roles only (`apps/api/src/admin/handlers.ts:28`, `:129-136`).
 Proved by `apps/api/src/admin/alerts.test.ts:45` (queue order), `:61` (in_review then cleared, audited),
 `:81` (escalated is final), `:92` (validation) and `apps/admin/src/compliance/sla.test.ts:64`.
 
@@ -110,7 +111,7 @@ Open: the thresholds above are v1 and await compliance sign-off before `monitori
 (`config/flags.json:189`). The compliance officer decides the values.
 
 Open: any staff member with a console session can decide an alert; the API checks for a staff token but
-no compliance role (`apps/api/src/admin/handlers.ts:128-133`; `apps/api/src/admin/staff-token.ts:57`,
+no compliance role (`apps/api/src/admin/handlers.ts:129-137`; `apps/api/src/admin/staff-token.ts:57`,
 `:76`). Compliance decides whether decisions are limited to a compliance role.
 
 Open: `escalated` only records the decision (`apps/api/src/admin/alerts.ts:117-125`). Nothing in the

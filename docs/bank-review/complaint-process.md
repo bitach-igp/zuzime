@@ -51,7 +51,7 @@ The resolve clock shows a colour by business days open (`apps/admin/src/complian
 The queue lists breached and red complaints first, then oldest first within a colour
 (`apps/admin/src/compliance/sla.ts:80-85`).
 
-Acknowledging and resolving stamp the staff member's SSO subject and the API's clock, so the console and
+Acknowledging and resolving stamp the staff member's account id and the API's clock, so the console and
 the export read the same times (`apps/api/src/admin/complaints.ts:1-4`, `:130-160`). Resolving an open
 complaint acknowledges it in the same step with the same stamps
 (`apps/api/src/admin/complaints.ts:145-160`). A complaint only moves forward: a second acknowledge or a
@@ -119,12 +119,16 @@ A cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return is prefix
 spreadsheet never runs member text as a formula (`apps/admin/src/compliance/sla.ts:87-92`). Proved by
 `apps/admin/src/compliance/sla.test.ts:45` and `apps/api/src/admin/complaints.test.ts:95`.
 
-Who can run it: any staff member signed in to the admin console. The console is reachable only from
-the VPN, with SSO and a phishing-resistant authenticator (`apps/admin/src/auth/guard.ts:25-28`;
-`apps/admin/src/auth/session.ts:7-8`). The export route checks that a signed-in staff identity is
-present and nothing more (`apps/admin/app/compliance/complaints/export/route.ts:7`;
-`apps/admin/src/ui/actor.ts:6-11`). The console reads complaints from the API with a staff token
-(`apps/admin/src/data/http.ts:121-123`).
+Who can run it: a staff member with one of the complaint roles (support, ops, finance, compliance or admin), signed in to the
+admin console (`apps/api/src/admin/handlers.ts:27`, `:104-107`). The console is on the internet behind the public load balancer's web
+application firewall (the managed rules, a per-address limit, and a tighter per-address limit on `/auth/` paths;
+`infra/terraform/modules/alb/main.tf:297`). Staff sign in only with a passkey on the console's own relying party. The console asks the API
+about the session on every request, and the session ends after 8 hours or after 30 minutes without use
+(`apps/admin/src/auth/staff-session.ts:45-50`; `apps/admin/src/auth/guard.ts:23-33`; `apps/api/src/admin/staff-auth.ts:17-18`). The API
+accepts an admin call only with a staff token tied to a live session, and reads the account's roles afresh on every call
+(`apps/api/src/admin/staff-token.ts:46-63`). The export route checks that a signed-in staff identity is present
+(`apps/admin/app/compliance/complaints/export/route.ts:7`; `apps/admin/src/ui/actor.ts:6-11`); the role check is the API's, when the
+console reads the complaints with its staff token (`apps/admin/src/data/http.ts:2-3`).
 
 Open: the route's header comment says each download is audited
 (`apps/admin/app/compliance/complaints/export/route.ts:1`), but the route writes no audit entry

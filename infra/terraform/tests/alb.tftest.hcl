@@ -267,7 +267,7 @@ run "admin_host_rate_rule_without_countries" {
   }
 
   variables {
-    admin_host_rules = { host = "Admin.test.example", auth_per_5_minutes = 100 }
+    admin_host_rules = { host = "admin.test.example", auth_per_5_minutes = 100 }
   }
 
   assert {
@@ -303,7 +303,7 @@ run "admin_host_rate_rule_without_countries" {
   }
 }
 
-# T-1500: the admin host is matched so a Host variant the listener may still route to the admin service is counted too (fail closed): lower-cased, an optional
+# T-1500: the admin host is matched so a Host variant the listener may still route to the admin service is counted too (fail closed): the Host lower-cased by the WAF (T-1629: the variable itself must already be lower case), an optional
 # trailing dot, an optional port; nothing wider than that host.
 run "admin_host_match_covers_host_variants" {
   command = plan
@@ -313,7 +313,7 @@ run "admin_host_match_covers_host_variants" {
   }
 
   variables {
-    admin_host_rules = { host = "Admin.test.example", countries = ["IL"] }
+    admin_host_rules = { host = "admin.test.example", countries = ["IL"] }
   }
 
   assert {
@@ -420,6 +420,137 @@ run "admin_auth_limit_below_waf_minimum" {
   }
 
   expect_failures = [var.admin_host_rules]
+}
+
+# T-1629: a host outside [a-z0-9.-] would widen or break the WAF's lower-cased regular expressions, so the plan refuses it.
+run "large_body_host_0_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    large_body_routes = [{ host = "Admin.example.com", path_regex = "^/x$" }]
+  }
+
+  expect_failures = [var.large_body_routes]
+}
+
+run "admin_host_0_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    admin_host_rules = { host = "Admin.example.com" }
+  }
+
+  expect_failures = [var.admin_host_rules]
+}
+
+run "large_body_host_1_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    large_body_routes = [{ host = "admin.example.com:443", path_regex = "^/x$" }]
+  }
+
+  expect_failures = [var.large_body_routes]
+}
+
+run "admin_host_1_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    admin_host_rules = { host = "admin.example.com:443" }
+  }
+
+  expect_failures = [var.admin_host_rules]
+}
+
+run "large_body_host_2_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    large_body_routes = [{ host = "admin.example.com/", path_regex = "^/x$" }]
+  }
+
+  expect_failures = [var.large_body_routes]
+}
+
+run "admin_host_2_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    admin_host_rules = { host = "admin.example.com/" }
+  }
+
+  expect_failures = [var.admin_host_rules]
+}
+
+run "large_body_host_3_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    large_body_routes = [{ host = "a(b).example.com", path_regex = "^/x$" }]
+  }
+
+  expect_failures = [var.large_body_routes]
+}
+
+run "admin_host_3_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    admin_host_rules = { host = "a(b).example.com" }
+  }
+
+  expect_failures = [var.admin_host_rules]
+}
+
+run "plain_lower_case_hosts_plan" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    large_body_routes = [{ host = "api-il.test.example", path_regex = "^/x$" }]
+    admin_host_rules  = { host = "admin.test.example" }
+  }
+
+  assert {
+    condition     = length([for r in aws_wafv2_web_acl.this.rule : r if startswith(r.name, "admin-")]) > 0
+    error_message = "T-1629: a plain lower-case host still plans with its admin rules"
+  }
 }
 
 # T-0069: an internal ALB admits the VPC CIDR by default; naming security groups replaces that rule, one rule per group.
