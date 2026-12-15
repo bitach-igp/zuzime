@@ -245,14 +245,14 @@ test('envs/staging exports the migrate family and its group beside the db-tool o
   assert.match(exports, /db_tool_task_definition\s*=\s*aws_ecs_task_definition\.db_tool\.family/);
 });
 
-test('null_resource.migrate runs the migrate family in the migrate group, once per image tag, and can never drop or block anything', () => {
+test('null_resource.migrate runs the migrate family in the migrate group, never keyed on the api/worker image tag (T-1566), and can never drop or block anything', () => {
   const block = resourceBlock(preview(), 'null_resource', 'migrate');
   assert.doesNotMatch(block, /\bcount\s*=/, 'one migrate step for the standing stack and for every per-PR stack');
   assert.match(block, /preview-db\.sh migrate/);
   assert.match(block, /task_definition\s*=\s*local\.cfg\.migrate_task_definition/);
   assert.match(block, /security_group\s*=\s*local\.cfg\.migrate_security_group_id/);
   assert.doesNotMatch(block, /db_tool/, 'the migrate step never names the db-tool task or its group');
-  assert.match(block, /image_tag\s*=\s*var\.image_tag/, 'a new image re-runs the migration');
+  assert.doesNotMatch(block, /image_tag/, 'T-1566: the api/worker tag is not what the migrate task runs; see tools/preview-migrate-trigger.test.mjs for what re-runs it');
   assert.match(block, /db_name\s*=\s*local\.db_name/);
   assert.match(block, /PREVIEW_DB_NAME\s*=\s*self\.triggers\.db_name/);
   assert.doesNotMatch(block, /when\s*=\s*destroy/, 'replacing or destroying it does nothing to any database');

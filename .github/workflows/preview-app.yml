@@ -15,7 +15,12 @@ name: preview-app
 on:
   push:
     branches: [main]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      remigrate:
+        description: "Run the database migration again on preview_app even though nothing it is keyed on changed (T-1566): use it once the release that carries a new migration has deployed to staging."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -129,12 +134,40 @@ jobs:
         working-directory: infra/preview
         run: terraform init -backend-config=backend.hcl -backend-config="key=preview/app.tfstate"
 
+      # T-1566: the migration is no longer re-run on every image tag, so a push that adds a migration (migrated by the release that is current at the
+      # time, the previous one) is not healed by the next push any more. Say so where the operator looks, on the run itself. Fails open: a first push, a
+      # shallow checkout that cannot reach the previous commit or a failed diff warn rather than error.
+      - name: Warn when this push changes the migration set
+        if: github.event_name == 'push'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          relevant=1
+          if [[ -n "${BEFORE_SHA:-}" && ! "$BEFORE_SHA" =~ ^0+$ ]]; then
+            git fetch --no-tags --depth=1 origin "$BEFORE_SHA" >/dev/null 2>&1 || true
+            if changed="$(git diff --name-only "$BEFORE_SHA" "$GITHUB_SHA" -- db tools/migrate/Dockerfile 2>/dev/null)"; then
+              if [ -z "$changed" ]; then relevant=0; fi
+            fi
+          fi
+          if [ "$relevant" = 1 ]; then
+            msg="This push may change what the migrate image ships (db/ or tools/migrate/Dockerfile). preview_app is migrated by the release that is current now, which may not carry it yet: once its release has deployed to staging, run preview-app by hand with remigrate ticked (Run workflow). An api that exits with a missing relation until then is this."
+            echo "::warning::${msg}"
+            echo "Migration set may have changed: ${msg}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fi
+
       # apply only: there is no destroy anywhere in this workflow.
       - name: Terraform apply
         working-directory: infra/preview
+        env:
+          REMIGRATE: ${{ inputs.remigrate }}
         run: |
+          # T-1566: the migration runs when its own triggers change (the database, the content of db/ and the migrate Dockerfile, the task's wiring),
+          # not on every image tag. A by-hand run with remigrate=true replaces it once; a push (no input) never does.
+          replace=()
+          if [ "${REMIGRATE:-false}" = "true" ]; then replace=(-replace=null_resource.migrate); fi
           # why 30m: a full apply can run past 10 minutes, and a deploy that queues behind another must wait, not fail
           terraform apply -auto-approve -lock-timeout=30m \
+            ${replace[@]+"${replace[@]}"} \
             -var "standing=true" \
             -var "image_tag=${IMAGE_TAG}" \
             -var "staging_account_id=${{ vars.AWS_STAGING_ACCOUNT_ID }}" \
@@ -154,5 +187,6 @@ jobs:
             if body=$(curl -fsS --max-time 10 "$url") && printf '%s' "$body" | grep -q '"capabilities"'; then echo "healthy after ${i} tries"; exit 0; fi
             sleep 15
           done
+          echo "if a merged change added a migration, the preview is migrated by the release current at the push: once that release has deployed to staging, run preview-app by hand with remigrate ticked" >&2
           echo "the standing preview never became healthy at $url" >&2
           exit 1

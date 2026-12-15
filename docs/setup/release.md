@@ -1153,6 +1153,15 @@ image fixes it (owner decision).
   unused. Removing it from that list is a later apply of the shared stack by its owner; nothing here depends on it, and the card
   (T-1558) leaves `envs/shared` and `.github/security/image-scan-ignore.json` untouched.
 
+## The preview database is not re-migrated on every deploy (T-1566)
+
+`infra/preview`'s `null_resource.migrate` (T-1556) runs staging's migrate task against `preview_app` and `preview_<n>`. It used to re-run on every
+api/worker image tag (about 5 minutes per standing deploy). It now re-runs only when its outcome could differ: first apply, a new or replaced
+database, a different database name, a change under `db/` or in `tools/migrate/Dockerfile` (hashed by Terraform from the checkout), or a change
+of the task's wiring. The migrate image's digest is not used: it changes on every release (each image carries its commit as a label). The
+consequence for a release that adds a migration: the standing preview is migrated by the release that was current at the push, so run `preview-app`
+by hand with `remigrate` ticked once the release has deployed to staging. Details and log lines: `infra/preview/README.md`, "How the database is migrated".
+
 ## Scan exceptions
 
 `.github/security/image-scan-ignore.json` is the only sanctioned way past the scan gate. (Findings an Inspector suppression rule hides still count against the gate, and the gate refuses to run unless the registry is on enhanced scanning.) The gate looks at CRITICAL findings whose fix is available in full (YES) or in part (PARTIAL). It is reviewed like code: one pull
