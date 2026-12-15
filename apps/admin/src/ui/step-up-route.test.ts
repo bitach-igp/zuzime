@@ -36,6 +36,7 @@ const fakeFetch: typeof fetch = async (input, init) => {
   if (method === 'GET' && p === '/admin/flags') return Response.json({ items: [flag] });
   if (method === 'POST' && h.get('x-step-up') !== FRESH) return problemOf(401, 'STEP_UP_REQUIRED');
   if (conflict) return problemOf(409, 'IDEMPOTENCY_CONFLICT');
+  if (p.startsWith('/admin/legal/documents')) return Response.json({ id: 'req-l1', docKey: 'terms', title: { en: 'T', he: 'ת' }, body: { en: 'B', he: 'ג' }, material: false, effectiveAt: '2099-03-01T08:00:00Z', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'p', expiresAt: '2099-03-08T08:00:00Z' }, { status: 201 });
   if (p.endsWith('/deposits')) return Response.json(dep, { status: 201 });
   if (p.endsWith('/decisions')) return Response.json({ partyId: 'x', status: 'verified', revision: 2 });
   return Response.json({ id: 'req-1', kind: 'flag_flip', subject: 's', status: 'approved', approvals: 2, requestedBy: 'p', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } });
@@ -97,6 +98,21 @@ describe('a route handler that calls a guarded operation', () => {
     cookie = FRESH;
     expect(location(await flip(form({ action: 'approve' }), params({ key: 'billing.stripe' })))).toBe('/providers/billing.stripe');
     expect((await decide(form({ status: 'verified', revision: '1' }), params({ id: 'p1' }))).headers.get('location')).toBe('/qualification');
+  });
+
+  it('the legal routes (T-1622) answer the prompt with 401 or redirect to /legal with STEP_UP_REQUIRED, and go through with a fresh step-up', async () => {
+    const propose = await load('legal/documents/route.ts');
+    const approve = await load('legal/documents/[requestId]/approve/route.ts');
+    const legal = { docKey: 'terms', titleEn: 'T', titleHe: '\u05D0', bodyEn: 'B', bodyHe: '\u05D0', effectiveDate: '2099-03-01', effectiveTime: '10:00' };
+    const multipart = (headers: Record<string, string> = {}) => new Request('https://admin.zuz.example/legal/documents', { method: 'POST', body: Object.entries(legal).reduce((f, [k, v]) => (f.append(k, v), f), new FormData()), headers });
+    const ctx = params({ requestId: '01932e5a-0000-7000-8000-00000000f101' });
+    expect(location(await propose(multipart(), {} as never))).toBe('/legal?error=STEP_UP_REQUIRED');
+    expect(location(await approve(form({}), ctx))).toBe('/legal?error=STEP_UP_REQUIRED');
+    expect((await propose(multipart({ [STEP_UP_PROMPT_HEADER]: '1' }), {} as never)).status).toBe(401);
+    expect((await approve(form({}, { [STEP_UP_PROMPT_HEADER]: '1' }), ctx)).status).toBe(401);
+    cookie = FRESH;
+    expect(location(await propose(multipart(), {} as never))).toBe('/legal?done=proposed');
+    expect(location(await approve(form({}), ctx))).toBe('/legal?done=approved');
   });
 
   it('every other API refusal maps exactly as before (a conflict is still error=CONFLICT)', async () => {
@@ -168,14 +184,14 @@ describe('every route handler that reaches a guarded operation goes through with
 
   it('derives the guarded data methods from the SDK header table (positive control)', () => {
     expect(stepUpRows.size).toBeGreaterThanOrEqual(39);
-    expect([...guarded].sort()).toEqual(['approveFlip', 'approveKybDecision', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeFlip', 'proposePlanVersion', 'proposePriceRule', 'proposeTeamChange', 'recordDeposit', 'suspendStaff']);
+    expect([...guarded].sort()).toEqual(['approveFlip', 'approveKybDecision', 'approveLegalDocument', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeFlip', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeTeamChange', 'recordDeposit', 'suspendStaff']);
   });
 
-  it('no route handler under app/ calls one without the wrapper, and the walk finds the twelve that do', () => {
+  it('no route handler under app/ calls one without the wrapper, and the walk finds the fifteen that do', () => {
     const problems = routes.map((f) => [path.relative(ADMIN, f), stepUpRouteProblems(fs.readFileSync(f, 'utf8'), guarded)] as const).filter(([, p]) => p.length > 0);
     expect(problems).toEqual([]);
     const wrapped = routes.filter((f) => /withStepUpRoute\(/.test(fs.readFileSync(f, 'utf8')));
-    expect(wrapped.length).toBe(13); // the eleven data-layer writes, the team route (T-1496) and the passkey removal (T-1501, which calls the passkey API, not AdminData)
+    expect(wrapped.length).toBe(15); // the eleven data-layer writes, the team route (T-1496), the passkey removal (T-1501, which calls the passkey API, not AdminData) and the two legal routes (T-1622)
   });
 
   it('negative controls: a planted handler without the wrapper, or with a non-exported one, is caught; an unrelated handler is not', () => {
