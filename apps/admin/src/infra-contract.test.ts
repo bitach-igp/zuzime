@@ -190,20 +190,36 @@ describe('the admin console request bodies against the WAF body limit (T-1500)',
   const limits = pages.flatMap((f) => [...fs.readFileSync(f, 'utf8').matchAll(/<(input|textarea)\b[^>]*\bname="([^"]+)"[^>]*\bmaxLength=\{(\w+)\}/g)].map((m) => ({ file: path.relative(appDir, f), name: m[2]!, max: m[3]! })));
 
   it('has no field with a limit that cannot be read: every maxLength is a number or a known constant', () => {
-    const constants: Record<string, number> = { NOTE_MAX: 500, REASON_MAX: 500, NICKNAME_MAX: 120 };
+    const constants: Record<string, number> = { NOTE_MAX: 500, REASON_MAX: 500, NICKNAME_MAX: 120, TITLE_MAX: 200, BODY_MAX: 200_000, SUMMARY_MAX: 2_000 };
     expect(limits.length).toBeGreaterThan(10);
     for (const l of limits) expect(Number.isFinite(Number(l.max)) || l.max in constants, `${l.file} ${l.name} ${l.max}`).toBe(true);
   });
 
-  it('has no admin console field with a maxLength that can post over 8 KB in Hebrew, and has no legal-text page yet', () => {
-    const constants: Record<string, number> = { NOTE_MAX: 500, REASON_MAX: 500, NICKNAME_MAX: 120 };
-    const over = limits.filter((l) => (constants[l.max] ?? Number(l.max)) * HEBREW_URLENCODED_BYTES_PER_CHAR > WAF_LIMIT).map((l) => `${l.file}:${l.name}`);
-    expect(over).toEqual([]);
-    // The KYB decision textarea, the largest field, takes 1 000 characters (T-1620); it is not exempted, and the unrelated legal-text proposal has no console page or route yet: the exemption's path (/legal/documents) is reserved for the card that builds it.
-    const source = walk(path.join(ROOT, 'apps/admin')).filter((f) => /\.(ts|tsx)$/.test(f) && !f.includes('node_modules') && !f.includes('.next') && !/infra-contract\.test\.ts$/.test(f));
-    const mentions = source.filter((f) => /admin\/legal|proposeAdminLegalDocument|legal\/documents/.test(fs.readFileSync(f, 'utf8'))).map((f) => path.relative(ROOT, f));
-    if (mentions.length === 0) expect(fs.existsSync(path.join(appDir, 'legal'))).toBe(false);
-    else expect(fs.existsSync(path.join(appDir, 'legal/documents/route.ts')), `the console calls the legal API from ${mentions.join(', ')}: its form must post to /legal/documents (the WAF exemption in envs/*/main.tf)`).toBe(true);
+  const CONSTANTS: Record<string, number> = { NOTE_MAX: 500, REASON_MAX: 500, NICKNAME_MAX: 120, TITLE_MAX: 200, BODY_MAX: 200_000, SUMMARY_MAX: 2_000 };
+  const LEGAL_PAGE = path.join('legal', 'page.tsx');
+  const sourceFiles = () => walk(path.join(ROOT, 'apps/admin')).filter((f) => /\.(ts|tsx)$/.test(f) && !f.includes('node_modules') && !f.includes('.next') && !/infra-contract\.test\.ts$/.test(f));
+
+  // T-1622: the legal-text page is the one place a field can pass 8 KB, and its form posts to the one exempt path.
+  it('has no admin console field with a maxLength that can post over 8 KB in Hebrew, except the legal-text form that posts to the exempt /legal/documents', () => {
+    const over = limits.filter((l) => (CONSTANTS[l.max] ?? Number(l.max)) * HEBREW_URLENCODED_BYTES_PER_CHAR > WAF_LIMIT);
+    expect(over.filter((l) => l.file !== LEGAL_PAGE).map((l) => `${l.file}:${l.name}`)).toEqual([]);
+    expect(over.map((l) => l.name).sort()).toEqual(['bodyEn', 'bodyHe', 'summaryEn', 'summaryHe']);
+    // The page's own forms: exactly one posts a large field, its action is the literal path the WAF exempts, and it is multipart (UTF-8 bytes, not six characters a letter).
+    const page = fs.readFileSync(path.join(appDir, LEGAL_PAGE), 'utf8');
+    const forms = [...page.matchAll(/<form\b[\s\S]*?<\/form>/g)].map((m) => m[0]);
+    const large = forms.filter((f) => /name="body(En|He)"/.test(f));
+    expect(large).toHaveLength(1);
+    const action = /\baction="([^"]+)"/.exec(large[0]!)?.[1];
+    expect(action).toBe('/legal/documents');
+    expect(action).toMatch(/^\/legal\/documents$/); // the WAF's admin_legal_proposal_path_regex: no trailing slash, no query
+    expect(large[0]).toMatch(/encType="multipart\/form-data"/);
+    expect(forms.filter((f) => f !== large[0]).every((f) => !/name="(titleEn|titleHe|bodyEn|bodyHe|summaryEn|summaryHe)"/.test(f))).toBe(true);
+    // The route that takes it exists: the console's code that calls the legal API needs `app/legal/documents/route.ts` (T-1500), and nothing else posts to that path.
+    const mentions = sourceFiles().filter((f) => /admin\/legal|proposeAdminLegalDocument|legal\/documents/.test(fs.readFileSync(f, 'utf8'))).map((f) => path.relative(ROOT, f));
+    expect(mentions.length).toBeGreaterThan(0);
+    expect(fs.existsSync(path.join(appDir, 'legal/documents/route.ts')), `the console calls the legal API from ${mentions.join(', ')}: its form must post to /legal/documents (the WAF exemption in envs/*/main.tf)`).toBe(true);
+    const posters = pages.filter((f) => /action="\/legal\/documents"/.test(fs.readFileSync(f, 'utf8'))).map((f) => path.relative(appDir, f));
+    expect(posters).toEqual([LEGAL_PAGE]);
   });
 
   // T-1620 (c): the largest form, every field at its maximum, as the browser urlencodes it.

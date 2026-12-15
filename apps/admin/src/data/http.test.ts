@@ -538,3 +538,63 @@ describe('the team calls (T-1496, TST-AUTH-011 e)', () => {
     await expect(data.decideTeamChange(CHG, 'approve', 'key-approve-4', WHO, undefined, NOW)).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 });
+
+describe('the legal document calls (T-1622, TST-ADM-001 b)', () => {
+  const WHO = { subject: '01932e5a-0000-7000-8000-00000000d0a1', roles: ['admin'] };
+  const NOW = new Date('2026-12-15T09:00:00Z');
+  const REQ = '01932e5a-0000-7000-8000-00000000f101';
+  const proposal = { id: REQ, docKey: 'terms', title: { en: 'Terms', he: 'תנאים' }, body: { en: 'Body <b>one</b>', he: 'גוף' }, changeSummary: { en: 'Why', he: 'למה' }, material: true, effectiveAt: '2027-03-01T08:00:00.000Z', status: 'awaiting_second_approval', approvals: 1, requestedBy: WHO.subject, expiresAt: '2026-12-22T09:00:00.000Z' };
+  const inForce = { docKey: 'terms', version: 3, title: { en: 'Terms', he: 'תנאים' }, body: { en: 'Old', he: 'ישן' }, effectiveAt: '2026-09-01T00:00:00.000Z', hash: 'ab', material: false };
+
+  async function setup() {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const seen: { method: string; path: string; stepUp: string | null; idem: string | null; body?: unknown }[] = [];
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const h = new Headers(init?.headers);
+      const method = init?.method ?? 'GET';
+      const path = url.pathname.replace(/^\/v1/, '');
+      seen.push({ method, path, stepUp: h.get('x-step-up'), idem: h.get('idempotency-key'), ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) });
+      if (method === 'GET' && path === '/admin/legal/documents') return Response.json({ items: [proposal] });
+      if (method === 'GET' && path === '/legal/documents') return Response.json({ items: [inForce] });
+      if (path.endsWith('/approve')) return Response.json({ ...proposal, status: 'approved', approvals: 2, published: { ...inForce, version: 4 } });
+      return Response.json(proposal, { status: 201 });
+    };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl, stepUpToken: async () => 'su_legal-token' });
+    return { data, seen };
+  }
+
+  it('reads GET /admin/legal/documents (and the public texts in force) with no step-up, keeping the whole text and dropping the bodies in force', async () => {
+    const { data, seen } = await setup();
+    const o = await data.listLegalProposals(WHO);
+    // The two reads run side by side, so the order they arrive in is not part of the contract.
+    expect(seen.map((c) => [c.method, c.path, c.stepUp]).sort((x, y) => String(x[1]).localeCompare(String(y[1])))).toEqual([['GET', '/admin/legal/documents', null], ['GET', '/legal/documents', null]]);
+    expect(o.proposals).toEqual([{ ...proposal }]);
+    expect(o.inForce).toEqual([{ docKey: 'terms', version: 3, title: { en: 'Terms', he: 'תנאים' }, effectiveAt: '2026-09-01T00:00:00.000Z' }]);
+  });
+
+  it('propose and approve POST the right routes and bodies with X-Step-Up and no idempotency key', async () => {
+    const { data, seen } = await setup();
+    await data.proposeLegalDocument({ docKey: 'terms', title: proposal.title, body: proposal.body, changeSummary: proposal.changeSummary, material: true, effectiveAt: proposal.effectiveAt }, WHO, NOW);
+    await data.proposeLegalDocument({ docKey: 'privacy', title: proposal.title, body: proposal.body, material: false, effectiveAt: proposal.effectiveAt }, WHO, NOW);
+    const approved = await data.approveLegalDocument(REQ, WHO, NOW);
+    expect(seen).toEqual([
+      { method: 'POST', path: '/admin/legal/documents', stepUp: 'su_legal-token', idem: null, body: { docKey: 'terms', title: proposal.title, body: proposal.body, changeSummary: proposal.changeSummary, material: true, effectiveAt: proposal.effectiveAt } },
+      { method: 'POST', path: '/admin/legal/documents', stepUp: 'su_legal-token', idem: null, body: { docKey: 'privacy', title: proposal.title, body: proposal.body, material: false, effectiveAt: proposal.effectiveAt } },
+      { method: 'POST', path: `/admin/legal/documents/${REQ}/approve`, stepUp: 'su_legal-token', idem: null },
+    ]);
+    expect(approved).toMatchObject({ status: 'approved', approvals: 2, publishedVersion: 4 });
+  });
+
+  it('with no step-up cookie a write surfaces StepUpRequiredError; the API refusals map to the console codes', async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const answers = [problemOf(401, 'STEP_UP_REQUIRED', 'Confirm'), problemOf(409, 'IDEMPOTENCY_CONFLICT', 'own'), problemOf(422, 'VALIDATION_FAILED', 'field'), problemOf(404, 'NOT_FOUND', 'gone')];
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: async () => answers.shift()!, stepUpToken: async () => undefined });
+    await expect(data.approveLegalDocument(REQ, WHO, NOW)).rejects.toBeInstanceOf(StepUpRequiredError);
+    await expect(data.approveLegalDocument(REQ, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(data.approveLegalDocument(REQ, WHO, NOW)).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(data.approveLegalDocument(REQ, WHO, NOW)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+});
