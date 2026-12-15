@@ -13,11 +13,11 @@ ask, and the checklist a reviewer runs. It applies to people and to agents, to c
 - PR titles, bodies, review comments and bot comments, with their edit history.
 - Issues.
 - `handoff/` requests and results.
-- Repository variables (`vars.*`; T-1407).
+- Values read from repository variables (`vars.*`; T-1407): their values print unmasked in logs and step headers wherever a workflow uses them.
 
 ## Never commit, log or post
 
-- AWS account ids. Real ones: fixtures such as `111111111111` and `123456789012` are fine.
+- AWS account ids (real ones; fixtures such as `111111111111` and `123456789012` are fine).
 - Role and resource ARNs, and resource ids from a Terraform plan or state.
 - Internal hostnames and private addresses: load balancer and database endpoints, address allow-lists.
 - Credentials, and where they are kept. Secret names are fine.
@@ -44,7 +44,7 @@ ask, and the checklist a reviewer runs. It applies to people and to agents, to c
 ## Logs
 
 - A workflow reads ids and ARNs from secrets.
-- It masks (`::add-mask::`) any value it derives, before it prints anything.
+- It masks (`::add-mask::`) any value it derives, before it prints anything. Masking hides only the exact string: a transformed value (base64, a substring, a JSON field) is not masked unless it is masked too.
 - It prints no `env`, no `set -x`, no `terraform output` and no `aws sts get-caller-identity` result.
 - Terraform output reaches the log only as the redacted summary of T-1570 and T-1573.
 
@@ -65,7 +65,7 @@ Run it on the diff, the PR body and the commit message, and copy the numbered re
 6. No new artifact, job summary or comment carries a plan, a scan report or an id.
 7. The PR body and the commit message pass the same checks.
 
-A failed item is a CHANGES REQUESTED.
+A failed item makes the verdict CHANGES NEEDED.
 
 ## Already published
 
