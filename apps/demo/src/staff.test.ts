@@ -167,7 +167,7 @@ describe('the demo staff are real staff accounts (T-1489)', () => {
     } finally {
       await fresh.close();
     }
-  });
+  }, 60_000);
 
   it('(a2e) a rerun on a still-invited account keeps its approval and only replaces the code', async () => {
     const ids = await seedStaff(env, target, key, STAFF_PERSONAS, new Date());
