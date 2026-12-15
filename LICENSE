@@ -1,0 +1,36 @@
+ZuZ LLC, an Arizona limited liability company
+
+Copyright (c) 2026 ZuZ LLC. All rights reserved.
+
+This repository and everything in it (source code, documents, designs, configuration,
+data and other files) belong to ZuZ LLC, except the third-party components described
+below. It is visible on GitHub, but it is not open source.
+
+1. No licence. ZuZ LLC grants no licence and no right to use, copy, modify, merge,
+   publish, distribute, sublicense, sell, run or deploy this software, or to create
+   derivative works from it, whether for commercial or non-commercial purposes,
+   except as stated in section 2.
+
+2. The one exception. GitHub's Terms of Service give users of GitHub the right to view
+   and fork a public repository within the GitHub platform. That is the only
+   permission that exists. It comes from GitHub's terms, not from ZuZ LLC, and it
+   does not extend beyond what those terms say.
+
+3. Written agreement. Permission to use this software in any other way requires a
+   separate written agreement signed by ZuZ LLC. To ask for one, contact ZuZ LLC
+   through the repository owner.
+
+4. Names and logos. Trademarks, names and logos, including ZuZ and Israel Global Pay,
+   are not licensed.
+
+5. Patents. Nothing in this repository grants a licence under any patent.
+
+6. Third-party components. Some files and dependencies come from others and keep their
+   own licences, which are listed in their own files (for example under
+   .claude/skills/*/LICENSE and in the licence information of each package
+   dependency). This notice does not relicense them, and ZuZ LLC does not claim to own them.
+
+7. No warranty. The software is provided "as is", without warranty of any kind,
+   express or implied, including fitness for a particular purpose. To the extent the
+   law allows, ZuZ LLC is not liable for any claim, loss or damage that comes from
+   the software or from its use.
