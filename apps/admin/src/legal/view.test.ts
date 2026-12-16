@@ -1,9 +1,11 @@
 // T-1622 (A08 Legal documents). TST-ADM-001 (a) the form's limits, in code points, each failing field named; (e) a multipart body of 200 000 Hebrew characters per text
 // reaches the data layer unchanged through the real route handler; (f) the proposer's own proposal shows no Approve button, a second admin's does; (g) a text
 // holding markup is rendered as text. The routes and the page run for real over the in-memory store; only the identity header is faked.
+import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ADMIN_ROLES_HEADER, ADMIN_SESSION_HEADER, ADMIN_SUBJECT_HEADER } from '../auth/proxy.ts';
+import { jerusalem } from '../team/audit-view.ts';
 import { memoryAdminData, MEMORY_LEGAL as L, MEMORY_TEAM as M } from '../data/memory.ts';
 import type { AdminActor, AdminData, LegalProposalInput } from '../data/types.ts';
 import { jerusalemInstant, LEGAL_LIMITS, parseLegalForm, type LegalFormFields } from './view.ts';
@@ -194,5 +196,51 @@ describe('the page', () => {
     expect(html).toContain('cannot approve your own proposal');
     expect(html).toContain('Text (Hebrew): required');
     expect(html).toContain('Effective date and time');
+  });
+});
+
+describe('T-1633 clock changes, CRLF counting and Israel time on the page (TST-ADM-001 a to e)', () => {
+  const iso = (d: string, t: string) => jerusalemInstant(d, t)?.toISOString();
+  it('(a) the skipped spring hour is refused and the instants either side are exact', () => {
+    expect(jerusalemInstant('2027-03-26', '02:30')).toBeUndefined();
+    expect(jerusalemInstant('2027-03-26', '02:00')).toBeUndefined();
+    expect(iso('2027-03-26', '01:59')).toBe('2027-03-25T23:59:00.000Z');
+    expect(iso('2027-03-26', '03:00')).toBe('2027-03-26T00:00:00.000Z');
+    expect(problems({ effectiveDate: '2027-03-26', effectiveTime: '02:30' })).toEqual(['effectiveAt']);
+  });
+  it('(b) the repeated autumn hour is the first occurrence (summer time)', () => {
+    expect(iso('2027-10-31', '01:30')).toBe('2027-10-30T22:30:00.000Z');
+    expect(iso('2027-10-31', '00:59')).toBe('2027-10-30T21:59:00.000Z');
+    expect(iso('2027-10-31', '02:00')).toBe('2027-10-31T00:00:00.000Z');
+  });
+  it('(c) CRLF counts as one line break, is handed on as LF, and one more character still fails', () => {
+    const lf = (n: number) => 'a\n'.repeat(n / 2);
+    for (const [field, max] of [['bodyEn', LEGAL_LIMITS.body], ['summaryEn', LEGAL_LIMITS.summary]] as const) {
+      const raw = lf(max).replace(/\n/g, '\r\n');
+      expect(raw.length).toBeGreaterThan(max);
+      const extra = field === 'summaryEn' ? { summaryHe: HE } : {};
+      const r = parseLegalForm({ ...ok, ...extra, [field]: raw }, NOW);
+      expect(r.ok).toBe(true);
+      if (r.ok) {
+        const got = field === 'bodyEn' ? r.input.body.en : r.input.changeSummary!.en;
+        expect(got).toBe(lf(max));
+        expect(got).not.toContain('\r');
+      }
+      expect(problems({ ...extra, [field]: raw + 'a' })).toEqual([field]);
+    }
+    const r = parseLegalForm({ ...ok, bodyHe: 'x\ry\r\nz', summaryEn: 's\r\nt', summaryHe: 'u\rv' }, NOW);
+    expect(r.ok && [r.input.body.he, r.input.changeSummary!.en, r.input.changeSummary!.he]).toEqual(['x\ny\nz', 's\nt', 'u\nv']);
+  });
+  it('(d) jerusalem() shows Israel time and the page uses it without printing UTC', () => {
+    expect(jerusalem('2027-10-30T22:30:00.000Z')).toBe('2027-10-31 01:30');
+    expect(jerusalem('2027-01-15T07:30:00.000Z')).toBe('2027-01-15 09:30');
+    const src = readFileSync(new URL('../../app/legal/page.tsx', import.meta.url), 'utf8');
+    expect(src).toContain("from '../../src/team/audit-view.ts'");
+    expect(src).not.toContain('UTC');
+    expect(src).toContain('Israel time');
+  });
+  it('(e) winter and summer stay right', () => {
+    expect(iso('2027-01-15', '09:30')).toBe('2027-01-15T07:30:00.000Z');
+    expect(iso('2027-07-15', '09:30')).toBe('2027-07-15T06:30:00.000Z');
   });
 });
