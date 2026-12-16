@@ -406,4 +406,26 @@ describe('the account lock that serialises removals (PGlite serialises transacti
     expect(await live(vee.staffId)).toBe(1);
     expect(await live(una.staffId)).toBe(1);
   });
+
+  // T-1628 (a): only the passkey table's own key means "already on your account"; the same transaction appends the audit row.
+  it('(T-1628 a) a unique violation on another constraint (the audit row, after the passkey insert) is not the duplicate 409: it is rethrown and the transaction leaves no passkey and no audit row', async () => {
+    const una = await who('una');
+    const fresh = new SimPasskeyDevice(); // a credential id no account has
+    const sim = new AuthSimulator(clock);
+    const real = new AuditService(db);
+    const racing = Object.assign(Object.create(real) as AuditService, {
+      record: async () => {
+        throw Object.assign(new Error('duplicate key value violates unique constraint "entry_seq_key"'), { code: '23505', constraint: 'entry_seq_key' });
+      },
+    });
+    const service = new StaffPasskeyService({ repo: new Recording([], {}), port: sim, audit: racing, clock });
+    const ctx = { staffId: una.staffId, key: staffStepUpKey(una.sessionId) };
+    const { options } = await service.start(ctx);
+    const before = Number((await db.query<{ n: string }>(`select count(*) as n from audit.entry where action = 'zuz_staff.passkey_added'`)).rows[0]!.n);
+    const err = await service.finish(ctx, await fresh.register(options), undefined).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: '23505', constraint: 'entry_seq_key' });
+    expect(err).not.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await live(una.staffId)).toBe(1);
+    expect(Number((await db.query<{ n: string }>(`select count(*) as n from audit.entry where action = 'zuz_staff.passkey_added'`)).rows[0]!.n)).toBe(before);
+  });
 });

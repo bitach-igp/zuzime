@@ -139,8 +139,7 @@ trust): the operator apply reverts that, after the operator has looked at who ma
 
 Staging's admin console needs no VPN: it has no IP gate and no `ADMIN_VPN_CIDRS` setting (a stale value in the environment is ignored), and
 `envs/staging` always runs it, one task scaling 1 to 2. So the stability wait (step 10 in the table above; `aws ecs wait services-stable`) always
-has a task to wait for. Until the passkey sign-in ships (T-1490) sign-in is closed and every page redirects to
-`/auth/sign-in?reason=sign_in_unavailable`.
+has a task to wait for.
 
 Since T-1500 (owner answer 8, no VPN) the console is at `https://admin.<domain>` on the public load balancer, behind its WAF (the managed rules and the
 global per-address limit, a tighter per-address limit of 100 requests per 5 minutes on `/auth/`, and an optional country allow-list,

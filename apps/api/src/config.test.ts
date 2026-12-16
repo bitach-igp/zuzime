@@ -1323,3 +1323,43 @@ describe('staff passkey binding (T-1506)', () => {
     expect(staffAuthPasskeyConfig(both)?.rpId).toBe('admin.zuz.test');
   });
 });
+
+// T-1627 (b): a configured staff mailbox needs the three zuz_staff.* templates in the bound email vendor's map, or the process will not boot.
+describe('staff mail templates at boot (T-1627)', () => {
+  const NAMES = ['zuz_staff.sign_in_failures', 'zuz_staff.suspended', 'zuz_staff.founding_issued'];
+  const sesMap = (names: string[]) => JSON.stringify(Object.fromEntries(['auth.otp', ...names].map((n) => [n, { en: { subject: 's', html: '<p>h</p>' }, he: { subject: 's', html: '<p>h</p>' } }])));
+  const pmMap = (names: string[]) => JSON.stringify(Object.fromEntries(['auth.otp', ...names].map((n) => [n, { en: `${n}-en`, he: `${n}-he` }])));
+  const withSes = (names: string[], extra: Record<string, string> = {}) => ({ ...env, ...SETS['ses']!.choose, ...SETS['ses']!.keys, SES_TEMPLATES: sesMap(names), ...extra });
+  const withPm = (names: string[], extra: Record<string, string> = {}) => ({ ...env, ...SETS['postmark']!.choose, ...SETS['postmark']!.keys, POSTMARK_TEMPLATES: pmMap(names), ...extra });
+  const MAILBOX = { STAFF_ALERT_EMAIL: 'staff-alerts@zuz.example' };
+
+  for (const [vendor, build, key] of [['ses', withSes, 'SES_TEMPLATES'], ['postmark', withPm, 'POSTMARK_TEMPLATES']] as const) {
+    it(`${vendor}: a mailbox with a map missing a staff template refuses to boot, naming the template and never a value`, () => {
+      for (const missing of NAMES) {
+        const have = NAMES.filter((n) => n !== missing);
+        for (const load of [loadApiConfig, loadWorkerConfig]) {
+          const err = thrown(() => load(build(have, MAILBOX)));
+          const text = err.invalid.join(' ');
+          expect(text, missing).toContain(key);
+          expect(text, missing).toContain(missing);
+          for (const other of have) expect(text, `${missing} names only what is missing`).not.toContain(other);
+          expect(text).not.toContain('staff-alerts@zuz.example');
+        }
+      }
+      expect(thrown(() => loadApiConfig(build([], MAILBOX))).invalid.join(' ')).toMatch(/zuz_staff\.sign_in_failures.*zuz_staff\.suspended.*zuz_staff\.founding_issued/);
+    });
+    it(`${vendor}: all three present boots, and with no mailbox nothing is required`, () => {
+      expect(loadApiConfig(build(NAMES, MAILBOX)).STAFF_ALERT_EMAIL).toBe('staff-alerts@zuz.example');
+      expect(loadWorkerConfig(build(NAMES, MAILBOX)).STAFF_ALERT_EMAIL).toBe('staff-alerts@zuz.example');
+      expect(loadApiConfig(build([])).STAFF_ALERT_EMAIL).toBeUndefined();
+      expect(loadWorkerConfig(build([])).STAFF_ALERT_EMAIL).toBeUndefined();
+    });
+  }
+
+  it('a mailbox on the simulator asks for no template', () => {
+    expect(loadApiConfig({ ...env, ...MAILBOX }).STAFF_ALERT_EMAIL).toBe('staff-alerts@zuz.example');
+  });
+  it('the other vendor\'s map is not consulted: a postmark binding ignores a stale SES map', () => {
+    expect(loadApiConfig({ ...withPm(NAMES, MAILBOX), SES_REGION: 'il-central-1', SES_FROM: 'club@zuz.example', SES_TEMPLATES: sesMap([]) }).PROVIDER_NOTIFY_EMAIL).toBe('postmark');
+  });
+});

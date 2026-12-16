@@ -33,9 +33,10 @@ export function StepUpPrompt() {
       if (action.origin !== window.location.origin || action.pathname.startsWith('/auth/')) return;
       event.preventDefault();
       const submitter = (event as SubmitEvent).submitter;
+      // The pressed control travels with the form: a submit <button> or an <input type="submit"> of this form (T-1628).
+      const pressed = (submitter instanceof HTMLButtonElement && submitter.type === 'submit') || (submitter instanceof HTMLInputElement && submitter.type === 'submit') ? submitter : undefined;
       const send = () => {
-        const body = new FormData(form);
-        if (submitter instanceof HTMLButtonElement && submitter.name) body.append(submitter.name, submitter.value);
+        const body = pressed && pressed.form === form ? new FormData(form, pressed) : new FormData(form);
         return fetch(action.href, { method: 'POST', body, headers: { [STEP_UP_PROMPT_HEADER]: '1' }, credentials: 'same-origin' });
       };
       void (async () => {

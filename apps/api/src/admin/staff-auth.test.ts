@@ -2,7 +2,7 @@
 // TST-ADM-001 (j). The passkey is the staff simulator (a full AuthPort): the service is typed to reach only its registration leg.
 import { randomBytes } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { Secret, uuidv7 } from '@zuz/domain';
+import { Secret, createMetrics, uuidv7, type Metrics } from '@zuz/domain';
 import { AuthSimulator, NotifySimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { AuditService } from '../audit/service.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
@@ -433,6 +433,54 @@ describe('T-1509 (d) repeated failures alert once and never lock out', () => {
     expect(await audits('zuz_staff.sign_in_failures')).toHaveLength(1);
     expect(await failedCount(id)).toBe(5);
     expect(notify.sent).toHaveLength(0);
+  });
+});
+
+describe('T-1627 (c) the fifth failure puts zuz_staff.sign_in_failures', () => {
+  const withMetrics = (metrics: Metrics, over: { mail?: boolean } = {}) =>
+    new StaffAuthService({ repo, port, audit: new AuditService(db), clock, limiter: openLimiter(db), metrics, ...(over.mail === false ? {} : { notify, alertTo: 'alerts@zuz.example' }) });
+  const failVia = async (s: StaffAuthService, device: SimPasskeyDevice) => {
+    const attemptId = newAttempt();
+    const { options } = await s.signIn({ attemptId });
+    return s.signIn({ attemptId, response: { ...(await device.authenticate(options!)), signature: 'AAAA' } }).catch((e: unknown) => e);
+  };
+  const emitted = (lines: string[]) => lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((l) => 'zuz_staff.sign_in_failures' in l);
+
+  it('exactly the fifth failure puts 1, with no dimension: the fourth and the sixth do not', async () => {
+    const { id, device } = await staff();
+    const lines: string[] = [];
+    const s = withMetrics(createMetrics({ write: (l) => lines.push(l) }));
+    for (let i = 0; i < 4; i++) await failVia(s, device);
+    expect(emitted(lines)).toHaveLength(0);
+    expect(await failVia(s, device)).toMatchObject(STAFF_ERR);
+    expect(emitted(lines)).toHaveLength(1);
+    expect(emitted(lines)[0]).toMatchObject({ 'zuz_staff.sign_in_failures': 1 });
+    expect(lines.join('')).not.toContain(id);
+    expect(JSON.parse(lines[0]!)._aws.CloudWatchMetrics[0].Dimensions).toEqual([[]]);
+    await failVia(s, device);
+    expect(emitted(lines)).toHaveLength(1);
+    expect(await audits('zuz_staff.sign_in_failures')).toHaveLength(1);
+  });
+  it('it counts whether or not the mail can go, and a success in between restarts the count', async () => {
+    const { device } = await staff();
+    const lines: string[] = [];
+    const quiet = withMetrics(createMetrics({ write: (l) => lines.push(l) }), { mail: false });
+    for (let i = 0; i < 4; i++) await failVia(quiet, device);
+    await signIn(device, { svc: quiet });
+    for (let i = 0; i < 4; i++) await failVia(quiet, device);
+    expect(emitted(lines)).toHaveLength(0);
+    await failVia(quiet, device);
+    expect(emitted(lines)).toHaveLength(1);
+    expect(notify.sent).toHaveLength(0);
+  });
+  it('a sink that throws changes neither the answer, the audit row nor the mail', async () => {
+    const { id, device } = await staff();
+    const boom = { put: () => { throw new Error('sink down'); } } as unknown as Metrics;
+    const s = withMetrics(boom);
+    for (let i = 0; i < 4; i++) await failVia(s, device);
+    expect(await failVia(s, device)).toMatchObject(STAFF_ERR);
+    expect(await audits('zuz_staff.sign_in_failures')).toEqual([{ actor_id: id, subject: id, payload: { failures: 5 } }]);
+    expect(notify.sent).toHaveLength(1);
   });
 });
 

@@ -19,7 +19,7 @@ const NOW = new Date('2026-11-02T09:00:00Z');
 const noa = uuidv7(new Date('2026-10-01T09:00:00Z'));
 const ids = { structuring: uuidv7(NOW), velocity: uuidv7(NOW), recon: uuidv7(NOW), balance: uuidv7(NOW) };
 
-const staffToken = async (sub: string, roles: string[] = ['ops']) =>
+const staffToken = async (sub: string, roles: string[] = ['compliance']) =>
   staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (method: string, url: string, body?: unknown, token?: string) =>
   dispatch(app, { method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
@@ -70,7 +70,7 @@ describe('POST /admin/alerts/{id}/decisions', () => {
     expect((await db.query<{ status: string; resolved_by: string; resolution: string }>(`select status, resolved_by, resolution from ops.case where id = $1`, [ids.velocity])).rows[0]).toEqual({ status: 'resolved', resolved_by: staffOf(db, 'ops-2').staffId, resolution: 'tuition split across siblings' });
     expect((await call('POST', `/v1/admin/alerts/${ids.velocity}/decisions`, { decision: 'in_review', note: 'again' }, await staffToken('ops-3'))).status).toBe(409);
 
-    const audit = (await call('GET', `/v1/admin/audit?subject=${ids.velocity}`, undefined, await staffToken('ops-1'))).body as { items: { action: string; actorId: string; reason: string; payload: Record<string, unknown> }[] };
+    const audit = (await call('GET', `/v1/admin/audit?subject=${ids.velocity}`, undefined, await staffToken('audit-reader', ['admin']))).body as { items: { action: string; actorId: string; reason: string; payload: Record<string, unknown> }[] };
     expect(audit.items.map((e) => [e.action, e.actorId])).toEqual([
       ['alert.cleared', staffOf(db, 'ops-2').staffId],
       ['alert.in_review', staffOf(db, 'ops-1').staffId],
