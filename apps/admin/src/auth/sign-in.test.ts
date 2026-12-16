@@ -69,7 +69,14 @@ describe('TST-AUTH-009 (c) of T-1510: the prefix rule for every cookie this flow
     // Behind the load balancer the console sees http; the cookie is still Secure and prefixed.
     const behind = await owned({ environment: 'staging', protocol: 'http:' });
     for (const w of behind) expect(w).toMatchObject({ secure: true });
-    for (const w of behind.filter((x) => x.value !== '')) expect(w.name).toMatch(/^__Host-/); // what is set (not expired) is prefixed
+    // Set or cleared is the lifetime, not the value: every write carries a maxAge (a session cookie is not what these flows write).
+    for (const w of behind) expect(typeof w.maxAge, `${w.name} has no maxAge`).toBe('number');
+    const setWrites = behind.filter((x) => (x.maxAge ?? 0) > 0);
+    const clearedWrites = behind.filter((x) => x.maxAge === 0);
+    expect(setWrites.length + clearedWrites.length).toBe(behind.length);
+    expect(setWrites.length).toBeGreaterThan(0);
+    for (const w of setWrites) expect(w.name, `set write ${w.name}`).toMatch(/^__Host-/);
+    expect([...new Set(clearedWrites.map((w) => w.name))].sort()).toEqual(['__Host-zuz_admin_attempt', '__Host-zuz_admin_staff', '__Host-zuz_admin_stepup', 'zuz_admin_attempt', 'zuz_admin_staff', 'zuz_admin_stepup']);
   });
 
   it('a local console keeps the plain names (a __Host- cookie cannot be set over http), Secure only over https', async () => {
