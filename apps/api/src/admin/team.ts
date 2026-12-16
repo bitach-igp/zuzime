@@ -295,7 +295,7 @@ export class TeamService {
     try {
       await this.expireDue();
     } catch (e) {
-      console.warn(JSON.stringify({ level: 'warn', event: 'zuz_staff.expire_due_failed', error: e instanceof Error ? e.name : 'unknown' }));
+      console.warn(JSON.stringify({ level: 'warn', event: 'team.expire_due_failed', error: e instanceof Error ? e.name : 'unknown' }));
     }
     const now = this.clock.now();
     const members = await Promise.all((await this.repo.listAccounts()).map(async ({ lastSignInAt, ...m }) => ({ ...m, email: maskEmail((await this.repo.emailOf(m.staffId)) ?? ''), lastSignInAt: lastSignInAt ? lastSignInAt.toISOString() : null })));

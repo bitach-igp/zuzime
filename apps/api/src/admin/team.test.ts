@@ -570,7 +570,7 @@ describe('T-1638 TST-AUTH-009 (a) to (c): a failing expiry sweep never fails the
       expect(listed.changes.map((c) => c.requestId)).toEqual([p.requestId]);
       expect(warn).toHaveBeenCalledTimes(1);
       const line = String(warn.mock.calls[0]![0]);
-      expect(JSON.parse(line)).toEqual({ level: 'warn', event: 'zuz_staff.expire_due_failed', error: 'SweepBoom' });
+      expect(JSON.parse(line)).toEqual({ level: 'warn', event: 'team.expire_due_failed', error: 'SweepBoom' });
       expect(line).not.toMatch(/@|lock timeout/);
       for (const id of [a.id, b.id, p.staffId, p.requestId]) expect(line).not.toContain(id);
     } finally {
