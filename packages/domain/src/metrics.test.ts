@@ -50,6 +50,7 @@ describe('the EMF line', () => {
     metrics.put({ 'staff.sso_link_written': 1 });
     metrics.put({ 'staff.sso_invite_accepted': 1 });
     metrics.put({ 'auth.alert_undelivered': 1 });
+    metrics.put({ 'zuz_staff.sign_in_failures': 1 });
     metrics.deliveryEventsCertUnavailable('ses');
     const emitted = lines.flatMap((l) => (JSON.parse(l) as { _aws: { CloudWatchMetrics: { Metrics: { Name: string }[] }[] } })._aws.CloudWatchMetrics[0]!.Metrics.map((m) => m.Name));
     expect(emitted.sort()).toEqual(Object.keys(METRIC_DEFS).sort());

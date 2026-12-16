@@ -3,7 +3,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type Deposit, type FlagState, type InstitutionDetail, type KybView, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
+import { AdminDataError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type Deposit, type FlagState, type InstitutionDetail, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
 
@@ -414,6 +414,16 @@ export function memoryAdminData(): AdminData {
     },
 
     ...memoryTeam(log),
+    ...memoryLegal(log),
+
+    async staffAudit(staffId, by) {
+      requireAuditReader(by);
+      return audit.filter((a) => a.subject === staffId).map((a, i) => ({ seq: i + 1, at: a.at, actorId: a.actor, actorRole: 'admin', action: a.action, reason: a.detail ?? '', payload: {} })).reverse();
+    },
+    async verifyAudit(by) {
+      requireAuditReader(by);
+      return { ok: true, entries: audit.length };
+    },
 
     async auditLog() {
       return [...audit].reverse();
@@ -433,6 +443,11 @@ const newCode = (): string => {
 };
 const staffId = (n: number) => `01932e5a-0000-7000-8000-00000000d${n.toString(16).padStart(3, '0')}`;
 export const MEMORY_TEAM = { danaAdmin: staffId(0xa1), eliAdmin: staffId(0xa2), noaOps: staffId(0xb1), yossiSuspended: staffId(0xc1), miriamInvited: staffId(0xe1), openInvite: '01932e5a-0000-7000-8000-00000000d0f1' } as const;
+
+/** The API's role set for the audit operations (T-1623). */
+const requireAuditReader = (by: AdminActor) => {
+  if (!by.roles.includes('admin') && !by.roles.includes('compliance')) throw new AdminDataError('FORBIDDEN', 'Needs one of: admin, compliance');
+};
 
 function memoryTeam(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listTeam' | 'proposeTeamChange' | 'decideTeamChange' | 'suspendStaff'> {
   const members: StaffMemberRow[] = [
@@ -561,6 +576,61 @@ function memoryTeam(log: (actor: AdminActor, action: string, subject: string, no
       replies.set(`${by.subject}:${key}`, m);
       log(by, 'zuz_staff.suspended', id, now, reason.trim());
       return structuredClone(m);
+    },
+  };
+}
+
+// A08 Legal documents (T-1622): the API's rules for the two-person publish (T-0065): admins only; the proposer is the first of two approvers and so cannot
+// approve again (409, as IDEMPOTENCY_CONFLICT maps); an approval after the effective instant is refused (409); the version publishes on the second approval.
+export const MEMORY_LEGAL = { eliTerms: '01932e5a-0000-7000-8000-00000000f101', danaPrivacy: '01932e5a-0000-7000-8000-00000000f102' } as const;
+
+function memoryLegal(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listLegalProposals' | 'proposeLegalDocument' | 'approveLegalDocument'> {
+  const inForce: LegalInForce[] = [
+    { docKey: 'terms', version: 3, title: { en: 'Terms of service', he: 'תנאי שימוש' }, effectiveAt: '2026-09-01T00:00:00Z' },
+    { docKey: 'privacy', version: 2, title: { en: 'Privacy notice', he: 'הודעת פרטיות' }, effectiveAt: '2026-06-01T00:00:00Z' },
+  ];
+  const proposals: LegalProposalRow[] = [
+    { id: MEMORY_LEGAL.eliTerms, docKey: 'terms', title: { en: 'Terms of service', he: 'תנאי שימוש' }, body: { en: 'Section 1. The club is for members.\nSection 2. Keep your passkey safe.', he: 'סעיף 1. המועדון הוא לחברים.\nסעיף 2. שמרו על המפתח.' }, changeSummary: { en: 'Adds the passkey duty.', he: 'מוסיף את חובת המפתח.' }, material: true, effectiveAt: '2027-01-15T07:00:00Z', expiresAt: '2026-12-20T09:00:00Z', status: 'awaiting_second_approval', approvals: 1, requestedBy: MEMORY_TEAM.eliAdmin },
+    { id: MEMORY_LEGAL.danaPrivacy, docKey: 'privacy', title: { en: 'Privacy notice', he: 'הודעת פרטיות' }, body: { en: 'We keep what we need.', he: 'אנו שומרים רק את הנחוץ.' }, material: false, effectiveAt: '2027-01-20T07:00:00Z', expiresAt: '2026-12-21T09:00:00Z', status: 'awaiting_second_approval', approvals: 1, requestedBy: MEMORY_TEAM.danaAdmin },
+  ];
+  const requireAdmin = (by: AdminActor) => {
+    if (!by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Not permitted');
+  };
+  const open = (p: LegalProposalRow) => p.status === 'pending' || p.status === 'awaiting_second_approval';
+  const scheduledAfter = (docKey: string, at: string) => inForce.some((v) => v.docKey === docKey && Date.parse(v.effectiveAt) > Date.parse(at));
+  return {
+    async listLegalProposals(by) {
+      requireAdmin(by);
+      return structuredClone({ inForce, proposals: proposals.filter(open) });
+    },
+    async proposeLegalDocument(input, by, now) {
+      requireAdmin(by);
+      if (Date.parse(input.effectiveAt) < now.getTime() || scheduledAfter(input.docKey, input.effectiveAt)) throw new AdminDataError('INVALID', 'effectiveAt cannot be used');
+      const same = proposals.find((p) => open(p) && p.docKey === input.docKey && p.body.en === input.body.en && p.body.he === input.body.he && p.effectiveAt === input.effectiveAt);
+      if (same) return structuredClone(same);
+      const row: LegalProposalRow = { id: crypto.randomUUID(), docKey: input.docKey, title: { ...input.title }, body: { ...input.body }, ...(input.changeSummary ? { changeSummary: { ...input.changeSummary } } : {}), material: input.material, effectiveAt: input.effectiveAt, expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString(), status: 'awaiting_second_approval', approvals: 1, requestedBy: by.subject };
+      proposals.push(row);
+      log(by, 'legal_document.proposed', row.docKey, now);
+      return structuredClone(row);
+    },
+    async approveLegalDocument(requestId, by, now) {
+      requireAdmin(by);
+      const p = proposals.find((x) => x.id === requestId);
+      if (!p) throw new AdminDataError('NOT_FOUND', 'Legal document proposal not found');
+      if (!open(p) || Date.parse(p.expiresAt) <= now.getTime()) throw new AdminDataError('CONFLICT', 'Request expired');
+      if (Date.parse(p.effectiveAt) < now.getTime()) throw new AdminDataError('CONFLICT', 'The effective date has passed; propose the document again with a new effective date');
+      if (p.requestedBy === by.subject) throw new AdminDataError('CONFLICT', 'The proposer cannot approve their own proposal');
+      if (scheduledAfter(p.docKey, p.effectiveAt)) throw new AdminDataError('CONFLICT', 'A later version is already scheduled');
+      const version = Math.max(0, ...inForce.filter((v) => v.docKey === p.docKey).map((v) => v.version)) + 1;
+      p.status = 'approved';
+      p.approvals = 2;
+      p.publishedVersion = version;
+      const at = inForce.findIndex((v) => v.docKey === p.docKey);
+      const next: LegalInForce = { docKey: p.docKey, version, title: { ...p.title }, effectiveAt: p.effectiveAt };
+      if (at >= 0) inForce[at] = next;
+      else inForce.push(next);
+      log(by, 'legal_document.publish', `${p.docKey}:${version}`, now);
+      return structuredClone(p);
     },
   };
 }

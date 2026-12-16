@@ -444,7 +444,35 @@ export interface AdminData {
   /** Immediate and single-person: one admin suspends any active account, their own included. */
   suspendStaff(staffId: string, reason: string, key: string, by: AdminActor, now: Date): Promise<StaffMemberRow>;
 
+  /** T-1626: one staff member's audit rows, newest first (at most 200). Admin and compliance only; anyone else is FORBIDDEN. */
+  staffAudit(staffId: string, by: AdminActor): Promise<StaffAuditRow[]>;
+  /** T-1626: walk the audit chain and report the first break. Admin and compliance only. */
+  verifyAudit(by: AdminActor): Promise<AuditVerdict>;
+  /** A08 (T-1622): the texts in force and the open proposals in full. Admins only; anyone else is FORBIDDEN. The answer can be about 12 MB: read per request, never kept. */
+  listLegalProposals(by: AdminActor): Promise<LegalOverview>;
+  /** An admin proposes a new version of a legal text; the proposer is the first of two approvers. */
+  proposeLegalDocument(input: LegalProposalInput, by: AdminActor, now: Date): Promise<LegalProposalRow>;
+  /** A different admin approves; the version publishes on that approval. The proposer's own approval is a CONFLICT. */
+  approveLegalDocument(requestId: string, by: AdminActor, now: Date): Promise<LegalProposalRow>;
+
   auditLog(): Promise<{ at: string; actor: string; action: string; subject: string; detail?: string | undefined }[]>;
+}
+
+/** One audit chain row about a staff member (T-1626). `reason` and `payload` are staff or system text: shown as text. */
+export interface StaffAuditRow {
+  seq: number;
+  at: string;
+  actorId: string;
+  actorRole: string;
+  action: string;
+  reason: string;
+  payload: Record<string, unknown>;
+}
+export interface AuditVerdict {
+  ok: boolean;
+  entries: number;
+  brokenAtSeq?: number | undefined;
+  reason?: string | undefined;
 }
 
 export class AdminDataError extends Error {
@@ -457,4 +485,47 @@ export class AdminDataError extends Error {
     this.code = code;
     this.name = 'AdminDataError';
   }
+}
+
+/** Legal documents (A08, T-1622). Every text is plain text from staff or counsel: shown as text, never as markup. */
+export const LEGAL_DOC_KEYS = ['terms', 'privacy', 'cardholder', 'esim', 'insurance', 'p2p', 'funder'] as const;
+export type LegalDocKey = (typeof LEGAL_DOC_KEYS)[number];
+export interface LegalText {
+  en: string;
+  he: string;
+}
+export interface LegalInForce {
+  docKey: LegalDocKey;
+  version: number;
+  title: LegalText;
+  effectiveAt: string;
+}
+export interface LegalProposalRow {
+  id: string;
+  docKey: LegalDocKey;
+  title: LegalText;
+  body: LegalText;
+  changeSummary?: LegalText | undefined;
+  material: boolean;
+  effectiveAt: string;
+  expiresAt: string;
+  status: 'pending' | 'awaiting_second_approval' | 'approved' | 'rejected' | 'expired';
+  approvals: number;
+  /** The proposer's staff id: what an actor's `subject` is. */
+  requestedBy: string;
+  /** Present once approved: the version it published. */
+  publishedVersion?: number | undefined;
+}
+export interface LegalOverview {
+  inForce: LegalInForce[];
+  proposals: LegalProposalRow[];
+}
+export interface LegalProposalInput {
+  docKey: LegalDocKey;
+  title: LegalText;
+  body: LegalText;
+  changeSummary?: LegalText | undefined;
+  material: boolean;
+  /** An instant, RFC 3339 with Z. */
+  effectiveAt: string;
 }

@@ -687,6 +687,9 @@ const MEMBER_ACCOUNT_KEYS = ['CROWDED_BASE_URL', 'CROWDED_API_TOKEN', 'CROWDED_M
 const FUNDING_CROWDED_KEYS = ['CROWDED_BASE_URL', 'CROWDED_API_TOKEN', 'CROWDED_FUNDING_HMAC_KEY', 'CROWDED_ACH_HOLD_DAYS', 'CROWDED_REDIRECT_HOSTS'] as const;
 const FUNDING_ONLY_KEYS = FUNDING_CROWDED_KEYS.slice(2);
 
+/** The staff mails `StaffAuthService`, `TeamService` and the worker's founding alert send to `STAFF_ALERT_EMAIL` (T-1627). A test scans the sources so this list cannot lag. */
+export const STAFF_MAIL_TEMPLATES = ['zuz_staff.sign_in_failures', 'zuz_staff.suspended', 'zuz_staff.founding_issued'] as const;
+
 const processRules = (cfg: unknown, ctx: z.RefinementCtx) => {
   const c = cfg as {
     PROVIDER_MODE_DEFAULT: string;
@@ -710,6 +713,16 @@ const processRules = (cfg: unknown, ctx: z.RefinementCtx) => {
     if (c[arn] === undefined) continue;
     if (c[env] !== provider) ctx.addIssue({ code: 'custom', path: [arn], message: `requires ${env}=${provider}` });
     else if (c[set] === undefined) ctx.addIssue({ code: 'custom', path: [arn], message: `requires ${set} (an ARN with no configuration set receives nothing)` });
+  }
+  // T-1627: the three zuz_staff.* mails go to STAFF_ALERT_EMAIL, and a send whose template is missing from the bound vendor's map fails at send time, when no one is
+  // looking. So a configured mailbox needs the copy at boot. Names only in the message, never a value; a mailbox with no vendor template map (sim) asks for nothing.
+  if (c['STAFF_ALERT_EMAIL'] !== undefined) {
+    const mapKey = c['PROVIDER_NOTIFY_EMAIL'] === 'ses' ? 'SES_TEMPLATES' : c['PROVIDER_NOTIFY_EMAIL'] === 'postmark' ? 'POSTMARK_TEMPLATES' : undefined;
+    const map = mapKey === undefined ? undefined : (c[mapKey] as Record<string, unknown> | undefined);
+    if (mapKey !== undefined && map !== undefined) {
+      const absent = STAFF_MAIL_TEMPLATES.filter((n) => !Object.hasOwn(map, n));
+      if (absent.length > 0) ctx.addIssue({ code: 'custom', path: [mapKey], message: `required while STAFF_ALERT_EMAIL is set: missing the staff mail template(s) ${absent.join(', ')}` });
+    }
   }
   try {
     parseFxProviders(c['FX_PROVIDERS'] as string | undefined, c['FX_PROVIDER_MODE'] as string | undefined);
