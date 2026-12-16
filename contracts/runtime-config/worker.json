@@ -1,0 +1,241 @@
+{
+  "optional": [
+    "AIRALO_BASE_URL",
+    "AIRALO_CLIENT_ID",
+    "AIRALO_CLIENT_SECRET",
+    "APPLE_CLIENT_ID",
+    "APPLE_KEY_ID",
+    "APPLE_PRIVATE_KEY",
+    "APPLE_TEAM_ID",
+    "AUTH_CEREMONY_RATE_PER_MINUTE",
+    "AUTH_ORIGINS",
+    "AUTH_RP_ID",
+    "COVER_GENIUS_API_KEY",
+    "COVER_GENIUS_API_SECRET",
+    "COVER_GENIUS_BASE_URL",
+    "COVER_GENIUS_COMMISSION_DISCLOSURE",
+    "COVER_GENIUS_LICENSED_ENTITY",
+    "COVER_GENIUS_PARTNER_CODE",
+    "COVER_GENIUS_PRODUCTS",
+    "CROWDED_ACH_HOLD_DAYS",
+    "CROWDED_API_TOKEN",
+    "CROWDED_BASE_URL",
+    "CROWDED_BINDING",
+    "CROWDED_FUNDING_HMAC_KEY",
+    "CROWDED_MEMBER_HMAC_KEY",
+    "CROWDED_NONPROFIT_CHAPTER_ID",
+    "CROWDED_PAGE_TTL_MINUTES",
+    "CROWDED_REDIRECT_HOSTS",
+    "CROWDED_WEBHOOK_SECRETS",
+    "DATABASE_POOL_MAX",
+    "DOCUMENT_KEK",
+    "EUM_CONFIGURATION_SET",
+    "EUM_EVENTS_TOPIC_ARN",
+    "EUM_ORIGINATION_IDENTITY",
+    "EUM_REGION",
+    "EUM_SMS_TEMPLATES",
+    "EXPO_ACCESS_TOKEN",
+    "EXPO_TEMPLATES",
+    "FX_PROVIDERS",
+    "FX_PROVIDER_MODE",
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
+    "INVITES_PER_PHONE",
+    "MEMBER_APP_URL",
+    "ORG_SSO_DIRECTORIES",
+    "POSTMARK_FROM",
+    "POSTMARK_SERVER_TOKEN",
+    "POSTMARK_TEMPLATES",
+    "PROVIDER_AUTH_PASSKEY",
+    "PROVIDER_ESIM",
+    "PROVIDER_FEDERATED_IDP",
+    "PROVIDER_FUNDING",
+    "PROVIDER_INSTITUTION_BANKING",
+    "PROVIDER_INSURANCE",
+    "PROVIDER_MEMBER_ACCOUNT",
+    "PROVIDER_NOTIFY_EMAIL",
+    "PROVIDER_NOTIFY_PUSH",
+    "PROVIDER_NOTIFY_SMS",
+    "PROVIDER_ORG_IDP",
+    "RECIPIENT_CONTEXT_THRESHOLD_ILS_MINOR",
+    "RECIPIENT_CONTEXT_THRESHOLD_USD_MINOR",
+    "REQUEST_LINK_WEB_ORIGIN",
+    "SEND_WIZARD_ORGANIZATIONS",
+    "SES_CONFIGURATION_SET",
+    "SES_EVENTS_TOPIC_ARN",
+    "SES_FROM",
+    "SES_REGION",
+    "SES_TEMPLATES",
+    "STAFF_ALERT_EMAIL",
+    "STAFF_AUTH_ORIGIN",
+    "STAFF_AUTH_PASSKEY",
+    "STAFF_AUTH_RP_ID",
+    "STRIPE_API_KEY",
+    "STRIPE_PLAN_PRODUCTS",
+    "STRIPE_WEBHOOK_SECRET",
+    "SUB_ACCOUNT_PURPOSES",
+    "TWILIO_ACCOUNT_SID",
+    "TWILIO_AUTH_TOKEN",
+    "TWILIO_FROM_SMS",
+    "TWILIO_TEMPLATES",
+    "WORKOS_API_KEY",
+    "WORKOS_CLIENT_ID",
+    "WORKOS_WEBHOOK_SECRET"
+  ],
+  "providerPorts": [
+    {
+      "adapters": {
+        "webauthn": [
+          "AUTH_ORIGINS",
+          "AUTH_RP_ID"
+        ]
+      },
+      "env": "PROVIDER_AUTH_PASSKEY",
+      "port": "auth-passkey"
+    },
+    {
+      "adapters": {
+        "airalo": [
+          "AIRALO_BASE_URL",
+          "AIRALO_CLIENT_ID",
+          "AIRALO_CLIENT_SECRET"
+        ]
+      },
+      "env": "PROVIDER_ESIM",
+      "port": "esim"
+    },
+    {
+      "adapters": {
+        "oidc": [
+          "APPLE_CLIENT_ID",
+          "APPLE_KEY_ID",
+          "APPLE_PRIVATE_KEY",
+          "APPLE_TEAM_ID",
+          "GOOGLE_CLIENT_ID",
+          "GOOGLE_CLIENT_SECRET"
+        ]
+      },
+      "env": "PROVIDER_FEDERATED_IDP",
+      "port": "federated-idp"
+    },
+    {
+      "adapters": {
+        "stripe": [
+          "STRIPE_API_KEY",
+          "STRIPE_PLAN_PRODUCTS",
+          "STRIPE_WEBHOOK_SECRET"
+        ]
+      },
+      "env": "PROVIDER_FUNDING",
+      "port": "funding"
+    },
+    {
+      "adapters": {
+        "crowded": [
+          "CROWDED_API_TOKEN",
+          "CROWDED_BASE_URL",
+          "CROWDED_WEBHOOK_SECRETS"
+        ]
+      },
+      "env": "PROVIDER_INSTITUTION_BANKING",
+      "port": "institution-banking"
+    },
+    {
+      "adapters": {
+        "cover-genius": [
+          "COVER_GENIUS_API_KEY",
+          "COVER_GENIUS_API_SECRET",
+          "COVER_GENIUS_BASE_URL",
+          "COVER_GENIUS_COMMISSION_DISCLOSURE",
+          "COVER_GENIUS_LICENSED_ENTITY",
+          "COVER_GENIUS_PARTNER_CODE",
+          "COVER_GENIUS_PRODUCTS"
+        ]
+      },
+      "env": "PROVIDER_INSURANCE",
+      "port": "insurance"
+    },
+    {
+      "adapters": {
+        "postmark": [
+          "POSTMARK_FROM",
+          "POSTMARK_SERVER_TOKEN",
+          "POSTMARK_TEMPLATES"
+        ],
+        "ses": [
+          "SES_FROM",
+          "SES_REGION",
+          "SES_TEMPLATES"
+        ]
+      },
+      "env": "PROVIDER_NOTIFY_EMAIL",
+      "plain": {
+        "ses": [
+          "SES_CONFIGURATION_SET",
+          "SES_FROM",
+          "SES_REGION",
+          "SES_TEMPLATES"
+        ]
+      },
+      "port": "notify-email"
+    },
+    {
+      "adapters": {
+        "expo": [
+          "EXPO_ACCESS_TOKEN",
+          "EXPO_TEMPLATES"
+        ]
+      },
+      "env": "PROVIDER_NOTIFY_PUSH",
+      "port": "notify-push"
+    },
+    {
+      "adapters": {
+        "eum-sms": [
+          "EUM_ORIGINATION_IDENTITY",
+          "EUM_REGION",
+          "EUM_SMS_TEMPLATES"
+        ],
+        "twilio": [
+          "TWILIO_ACCOUNT_SID",
+          "TWILIO_AUTH_TOKEN",
+          "TWILIO_FROM_SMS",
+          "TWILIO_TEMPLATES"
+        ]
+      },
+      "env": "PROVIDER_NOTIFY_SMS",
+      "plain": {
+        "eum-sms": [
+          "EUM_CONFIGURATION_SET",
+          "EUM_ORIGINATION_IDENTITY",
+          "EUM_REGION",
+          "EUM_SMS_TEMPLATES"
+        ]
+      },
+      "port": "notify-sms"
+    },
+    {
+      "adapters": {
+        "workos": [
+          "WORKOS_API_KEY",
+          "WORKOS_CLIENT_ID",
+          "WORKOS_WEBHOOK_SECRET"
+        ]
+      },
+      "env": "PROVIDER_ORG_IDP",
+      "port": "org-idp"
+    }
+  ],
+  "required": [
+    "APP_ENV",
+    "DATABASE_URL",
+    "JWT_SIGNING_KEY",
+    "JWT_SIGNING_KID",
+    "MARKET",
+    "PII_DATA_KEY",
+    "PII_INDEX_KEY",
+    "PROVIDER_MODE_DEFAULT",
+    "STAFF_JWKS",
+    "TOKEN_ISSUER"
+  ]
+}
