@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -269,12 +269,46 @@ test('TST-PUB-050: git refusing the directory (dubious ownership) is named in a 
   const r = spawnSync(process.execPath, [TOOL], {
     cwd: bin,
     encoding: 'utf8',
-    env: { ...cleanEnv(), PATH: `${bin}:${process.env.PATH}` },
+    env: { ...cleanEnv(), PATH: `${bin}${delimiter}${process.env.PATH}` },
   });
   assert.equal(r.status, 2, `${r.stdout}${r.stderr}`);
   assert.match(r.stderr, /dubious ownership/);
   assert.match(r.stderr, /safe\.directory/);
   assert.ok(!r.stderr.includes('/somewhere'), 'the notice does not repeat git\'s path');
+});
+
+// The tool probes `git rev-parse --show-toplevel` and then `git ls-files -z`; either failure ends in the same two fixed
+// notices. The fake git answers `rev-parse` with a real temp directory and fails `ls-files`.
+test('TST-PUB-050: an ls-files failure after a good rev-parse gives the fixed notice, exit 2, and none of git\'s own text', () => {
+  const top = mkdtempSync(join(tmpdir(), 'public-text-top-'));
+  dirs.push(top);
+  const failing = (said) => {
+    const bin = mkdtempSync(join(tmpdir(), 'public-text-fakegit-'));
+    dirs.push(bin);
+    writeFileSync(
+      join(bin, 'git'),
+      `#!/bin/sh\nif [ "$1" = rev-parse ]; then echo '${top}'; exit 0; fi\necho "${said}" >&2\nexit 128\n`,
+      { mode: 0o755 },
+    );
+    return spawnSync(process.execPath, [TOOL], {
+      cwd: top,
+      encoding: 'utf8',
+      env: { ...cleanEnv(), PATH: `${bin}${delimiter}${process.env.PATH}` },
+    });
+  };
+  const plain = failing("fatal: index file corrupt in '/elsewhere/odd'");
+  assert.equal(plain.status, 2, `${plain.stdout}${plain.stderr}`);
+  assert.match(plain.stderr, /inside the git repository/);
+  assert.doesNotMatch(plain.stderr, /dubious ownership|safe\.directory/);
+  const dubious = failing("fatal: detected dubious ownership in repository at '/elsewhere/odd'");
+  assert.equal(dubious.status, 2, `${dubious.stdout}${dubious.stderr}`);
+  assert.match(dubious.stderr, /dubious ownership/);
+  assert.match(dubious.stderr, /safe\.directory/);
+  for (const r of [plain, dubious]) {
+    assert.ok(!r.stderr.includes('/elsewhere/odd'), 'the notice does not repeat a path from git\'s output');
+    assert.ok(!r.stderr.includes(top), 'the notice does not repeat the directory rev-parse printed');
+    assert.equal(r.stdout, '');
+  }
 });
 
 test('TST-PUB-053: an allow entry needs a reason; an entry without one fails the run', () => {
@@ -479,8 +513,11 @@ test('TST-PUB-057: AGENTS.md carries the rule sentence', () => {
 
 // Reads ci.yml by indentation (no YAML parser is a root dependency) and reports what would let a change skip or
 // ignore the `pnpm trace` step: an event filter in `on:`, an `if:` or `continue-on-error` on the step or the job,
-// a `needs:` beyond the `changes` job, a `changes` job whose `if:` (any lines of it) reads the change class, or a
-// missing step. Each problem is one fixed sentence so that a mutation is tied to its own reason.
+// a `needs:` beyond the `changes` job, a `changes` job whose `if:` (any lines of it) is not exactly the agent-and-draft
+// skip, or a missing step. Each problem is one fixed sentence so that a mutation is tied to its own reason.
+// The `if:` of the `changes` job, as `tools/release/ci-workflow.test.mjs` pins it (T-1424, T-1407).
+const AGENT_SKIP = "${{ !startsWith(github.head_ref, 'claude/') && github.event.pull_request.draft != true }}";
+const CHANGES_IF_PROBLEM = 'the changes job if is not the agent-and-draft skip';
 const indentOf = (l) => l.length - l.trimStart().length;
 // The `key:` line at `indent` and the lines under it that are indented deeper (a multi-line value or a list).
 function keyText(lines, indent, key) {
@@ -493,31 +530,61 @@ function keyText(lines, indent, key) {
   }
   return out.join('\n');
 }
+// The lines under the top-level `key:` of a workflow (null when there is none).
+function sectionOf(lines, key) {
+  const at = lines.findIndex((l) => l === `${key}:`);
+  if (at < 0) return null;
+  let end = lines.length;
+  for (let i = at + 1; i < lines.length; i += 1) if (lines[i].trim() !== '' && indentOf(lines[i]) === 0 && !lines[i].startsWith('#')) { end = i; break; }
+  return lines.slice(at + 1, end);
+}
+// The lines of one job: from under its `  name:` key to the next job's key.
+function jobBlock(jobs, name) {
+  const at = jobs.findIndex((l) => l.replace(/\s+#.*$/, '') === `  ${name}:`);
+  if (at < 0) return null;
+  let end = jobs.length;
+  for (let i = at + 1; i < jobs.length; i += 1) if (/^ {2}[A-Za-z0-9_-]+:\s*(?:#.*)?$/.test(jobs[i])) { end = i; break; }
+  return jobs.slice(at + 1, end);
+}
+// A job-level `if:` as one string: comments dropped, the `if:` key and a folded-scalar marker removed, the lines
+// joined, runs of whitespace made one space, `${{ }}` kept. null when the job has no `if:`.
+function normalisedIf(jobLines) {
+  const text = keyText(jobLines, 4, 'if');
+  if (text === null) return null;
+  const [first, ...rest] = text.split('\n');
+  return [first.replace(/^\s*if:/, ''), ...rest]
+    .map((l) => l.replace(/(^|\s)#.*$/, '').trim())
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[>|][+-]?(?: |$)/, '')
+    .trim();
+}
+const changesIfOf = (ci) => {
+  const jobs = sectionOf(ci.split('\n'), 'jobs');
+  const changes = jobs && jobBlock(jobs, 'changes');
+  return changes ? normalisedIf(changes) : null;
+};
+// A one-line flow mapping under an event, `  pull_request: {branches: [main]}`: the filter keys inside the braces.
+const FILTER_KEYS = 'paths-ignore|paths|branches-ignore|branches|tags-ignore|tags';
+function flowFilters(line) {
+  const flow = /^\s+[A-Za-z_-]+:\s*\{(?<body>.*)\}/.exec(line);
+  if (!flow) return [];
+  return [...flow.groups.body.matchAll(new RegExp(`(?:^|[{,])\\s*["']?(${FILTER_KEYS})["']?\\s*:`, 'g'))].map((m) => m[1]);
+}
 function traceProblems(ci) {
   const problems = [];
   const lines = ci.split('\n');
-  const topAt = (key) => lines.findIndex((l) => l === `${key}:`);
-  const section = (at) => {
-    if (at < 0) return null;
-    let end = lines.length;
-    for (let i = at + 1; i < lines.length; i += 1) if (lines[i].trim() !== '' && indentOf(lines[i]) === 0 && !lines[i].startsWith('#')) { end = i; break; }
-    return lines.slice(at + 1, end);
-  };
-  const on = section(topAt('on'));
+  const on = sectionOf(lines, 'on');
   if (!on) return ['no on: block'];
   for (const l of on) {
-    const m = /^\s+(paths|paths-ignore|branches|branches-ignore|tags|tags-ignore):/.exec(l);
+    const m = new RegExp(`^\\s+(${FILTER_KEYS}):`).exec(l);
     if (m) problems.push(`the on: block filters events (${m[1]})`);
+    for (const key of flowFilters(l)) problems.push(`the on: block filters events (${key})`);
   }
-  const jobs = section(topAt('jobs'));
+  const jobs = sectionOf(lines, 'jobs');
   if (!jobs) return [...problems, 'no jobs: section'];
-  const block = (name) => {
-    const at = jobs.findIndex((l) => l === `  ${name}:`);
-    if (at < 0) return null;
-    let end = jobs.length;
-    for (let i = at + 1; i < jobs.length; i += 1) if (/^ {2}[A-Za-z0-9_-]+:\s*$/.test(jobs[i])) { end = i; break; }
-    return jobs.slice(at + 1, end);
-  };
+  const block = (name) => jobBlock(jobs, name);
   const checks = block('checks');
   if (!checks) return [...problems, 'no checks job'];
   if (keyText(checks, 4, 'if')) problems.push('the checks job has a job-level if');
@@ -530,8 +597,7 @@ function traceProblems(ci) {
   const changes = block('changes');
   if (!changes) problems.push('no changes job');
   else {
-    const gate = keyText(changes, 4, 'if');
-    if (gate && /\b(?:outputs|docs_only|steps|needs|paths|files|diff|code)\b/.test(gate)) problems.push('the changes job if reads the change class');
+    if (normalisedIf(changes) !== AGENT_SKIP) problems.push(CHANGES_IF_PROBLEM);
   }
   // Steps: a line "      - " opens one; the step runs to the next such line or the end of the job.
   const steps = [];
@@ -561,22 +627,62 @@ test('TST-PUB-058: CI runs the lint through `pnpm trace`, which runs for every p
     return ci.replace(from, to);
   };
   const TRACE = '      - run: pnpm trace\n';
+  // A job's header lines are found by pattern, never by the literal `  checks:\n`, so a new key or a comment on the
+  // header does not break these cases: the text goes in right after the `checks:` key line.
+  const JOB_KEY = (name) => new RegExp(`^( {2}${name}:[^\\n]*\\n)`, 'm');
+  assert.equal(ci.match(/^ {2}checks:/gm)?.length, 1, 'ci.yml must have one checks job');
+  const inChecks = (text) => ci.replace(JOB_KEY('checks'), (head) => `${head}${text}`);
+  // The `on: pull_request:` block, rebuilt as the given one-line flow mapping.
+  const flowEvent = (flow) => {
+    assert.match(ci, /^ {2}pull_request:\n(?: {4}.*\n)+/m, 'ci.yml must have a block-form pull_request event');
+    return ci.replace(/^ {2}pull_request:\n(?: {4}.*\n)+/m, `  pull_request: ${flow}\n`);
+  };
+  // The `changes` job's own `if:` line(s), replaced (an empty string removes the key).
+  const CHANGES_IF = /^( {2}changes:\n(?: {4}.*\n)*?) {4}if: .*\n(?: {6}.*\n)*/m;
+  const changesIf = (text) => {
+    assert.match(ci, CHANGES_IF, 'the changes job must have an if');
+    return ci.replace(CHANGES_IF, (_, head) => `${head}${text}`);
+  };
   const cases = [
     [mutate(TRACE, "      - if: needs.changes.outputs.code != 'false'\n        run: pnpm trace\n"), ['the pnpm trace step has an if']],
     [mutate(TRACE, "      - run: pnpm trace\n        if: >-\n          needs.changes.outputs.code\n          != 'false'\n"), ['the pnpm trace step has an if']],
     [mutate(TRACE, '      - run: pnpm trace\n        continue-on-error: true\n'), ['the pnpm trace step has continue-on-error']],
     [mutate(TRACE, '      - run: pnpm lint\n'), ['expected one pnpm trace step, found 0']],
-    [mutate('  checks:\n', "  checks:\n    if: needs.changes.outputs.code != 'false'\n"), ['the checks job has a job-level if']],
-    [mutate('  checks:\n', "  checks:\n    if: >-\n      needs.changes.outputs.code\n      != 'false'\n"), ['the checks job has a job-level if']],
-    [mutate('  checks:\n', '  checks:\n    continue-on-error: true\n'), ['the checks job has continue-on-error']],
+    [inChecks("    if: needs.changes.outputs.code != 'false'\n"), ['the checks job has a job-level if']],
+    [inChecks("    if: >-\n      needs.changes.outputs.code\n      != 'false'\n"), ['the checks job has a job-level if']],
+    [inChecks('    continue-on-error: true\n'), ['the checks job has continue-on-error']],
     [ci.replace(/^( {2}checks:\n(?: {4}.*\n)*? {4})needs: changes$/m, '$1needs: [changes, semgrep]'), ['the checks job needs a job other than changes']],
     [mutate('on:\n  pull_request:\n', "on:\n  pull_request:\n    paths-ignore:\n      - '**.md'\n"), ['the on: block filters events (paths-ignore)']],
     [mutate('on:\n  pull_request:\n', "on:\n  pull_request:\n    branches: [main]\n"), ['the on: block filters events (branches)']],
-    [mutate('    name: changes\n', "    name: changes\n    if: >-\n      ${{ steps.classify.outputs.docs_only != 'true' }}\n"), ['the changes job if reads the change class']],
+    // T-1645 item 1: a one-line flow mapping under `on:` is read too, with the same sentence as the block form.
+    [flowEvent('{branches: [main]}'), ['the on: block filters events (branches)']],
+    [flowEvent("{types: [opened], paths-ignore: ['**.md']}"), ['the on: block filters events (paths-ignore)']],
+    [flowEvent('{ tags: [v1], branches-ignore: [wip] }'), ['the on: block filters events (tags)', 'the on: block filters events (branches-ignore)']],
+    [flowEvent("{'paths': ['src/**'], types: [opened]}"), ['the on: block filters events (paths)']],
+    // T-1645 item 2: the `changes` job's whole `if:` must be the agent-and-draft skip, nothing more, nothing less.
+    [changesIf("    if: ${{ !startsWith(github.head_ref, 'claude/') && github.event.pull_request.draft != true && steps.x.outputs.y }}\n"), [CHANGES_IF_PROBLEM]],
+    [changesIf("    if: >-\n      ${{ steps.classify.outputs.docs_only != 'true' }}\n"), [CHANGES_IF_PROBLEM]],
+    [changesIf("    if: ${{ !startsWith(github.head_ref, 'claude/') }}\n"), [CHANGES_IF_PROBLEM]],
+    [changesIf(''), [CHANGES_IF_PROBLEM]],
   ];
   for (const [text, want] of cases) assert.deepEqual(traceProblems(text), want);
-  // The draft and agent-branch skip of the `changes` job is not a change-class gate and is allowed.
-  assert.match(ci, /^ {4}if: \$\{\{ !startsWith\(github\.head_ref, 'claude\/'\)/m);
+  // The draft and agent-branch skip of the `changes` job is the one `if:` it may carry: this scan's expected text is
+  // the one `tools/release/ci-workflow.test.mjs` pins, and the claude/ test is read from the `changes` job's own block
+  // (Semgrep's `if:` has it too, so a line match anywhere in the file would pass with the job's removed).
+  const pinned = readFileSync(join(ROOT, 'tools/release/ci-workflow.test.mjs'), 'utf8');
+  assert.ok(pinned.includes(`const AGENT_SKIP = ${JSON.stringify(AGENT_SKIP)};`), 'the expected text must equal the one ci-workflow.test.mjs pins');
+  assert.equal(changesIfOf(ci), AGENT_SKIP);
+  assert.match(changesIfOf(ci), /^\$\{\{ !startsWith\(github\.head_ref, 'claude\/'\)/);
+  // Spellings that mean the same text pass: folded over lines, with comments, with a blank line; flow filters that are
+  // not filters (`types`) pass.
+  const same = [
+    "    if: >-\n      ${{ !startsWith(github.head_ref, 'claude/') &&\n      github.event.pull_request.draft != true }}\n",
+    "    if: ${{ !startsWith(github.head_ref, 'claude/')   &&   github.event.pull_request.draft != true }}  # agent PRs\n",
+    "    # the skip\n    if: >-\n      ${{ !startsWith(github.head_ref, 'claude/') # branch\n\n      && github.event.pull_request.draft != true }}\n",
+  ];
+  for (const text of same) assert.deepEqual(traceProblems(changesIf(text)), [], text);
+  assert.deepEqual(traceProblems(flowEvent('{types: [opened, synchronize]}')), []);
+  assert.deepEqual(traceProblems(flowEvent("{types: [opened], note: 'a, b'}")), []);
   // The classifier skips `pnpm test` for Markdown-only changes, which is why the lint cannot rest on its smoke test.
   const { classify } = await import(new URL('./release/ci-changes.mjs', import.meta.url));
   assert.equal(classify(['docs/setup/public-repo.md']).code, false, 'a Markdown-only change skips pnpm test');
