@@ -115,7 +115,7 @@ describe('the Crowded fake lists a book move in that shape (T-1448 K1)', () => {
   });
 });
 
-// The ACH payment as the chapter feed lists it: every row that is not a book row and is not the seed's own funding credit.
+// The chapter feed's Debit rows only (every Credit is dropped). In these tests the only debits are an ACH's two rows: no book move is made in them.
 const achRows = (feed: unknown[]): Record<string, unknown>[] => feed.map((x) => x as Record<string, unknown>).filter((x) => x['direction'] === 'Debit');
 const ACH_BODY = (key: string, counterpartyId = 'cp_1') => ({ type: 'achCounterparty', payments: [{ counterpartyId, amount: FIVE_DOLLARS, addenda: REF, idempotencyKey: key }] });
 const KEY_A = '3f1b8f2e-6d0a-4c43-9a57-2f6a3c1d9e11';
@@ -171,9 +171,17 @@ describe('an originated ACH from the home is not a book move (T-1448 K4, T-1631;
     const cover = BigInt(FIVE_DOLLARS);
     const w = await world(cover);
     expect(w.fake.checkingBalance(w.chapter)).toBe(cover);
-    await expect(w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY(KEY_A))).rejects.toMatchObject({ status: 400 });
+    await expect(w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY(KEY_A))).rejects.toMatchObject({ status: 400, code: 'PAYMENT_FAILED' });
     expect(w.fake.checkingBalance(w.chapter)).toBe(cover);
     expect(achRows(await w.feed())).toEqual([]);
+  });
+
+  it('K4 the boundary: checking holding exactly the amount plus the fee sends, and is left at zero', async () => {
+    const w = await world(BigInt(FIVE_DOLLARS) + FAKE_ACH_FEE);
+    const r = await w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY(KEY_A));
+    expect(r.status).toBe(201);
+    expect(w.fake.checkingBalance(w.chapter)).toBe(0n);
+    expect(achRows(await w.feed()).map((x) => x['type'])).toEqual(['achTransaction', 'feeTransaction']);
   });
 
   it('K4 a rejected ACH debits nothing and lists no row; a cancelled ACH returns the amount only, not the fee', async () => {
