@@ -17,12 +17,34 @@
 // deferral is NOT marked: NotifyService holds deferred messages in memory and nothing flushes them, so a later sweep (the 48h lookback
 // covers quiet hours) sends the row. A thrown notify error leaves the row unmarked for the next run. Errors never carry a ref or phone: a failed
 // listing or send is counted, never kept.
+//
+// T-1447, behind `notify.projectionNotices` (off): the same sweep reads the rows of `ledger.projection_entry` of the per-diem accounts instead of
+// calling `MemberAccountPort.transactions` (a second reader of rows the projection already holds); off, the path above is unchanged. The projection
+// needs no port: the sweep makes no vendor call. One notice per entry, claimed by sha256("projection-entry:{entryId}"), so a row listed again (the
+// same entry) is told once.
+// WHICH rows: the card's "high-water mark" is the set of CLAIMS, not a position. Every entry of the account posted inside the lookback (48 h) that holds
+// neither its own claim nor the bank path's claim for the same bank row is read, oldest-failures-last, at most `entryPage` (500) per account per run. A
+// position by `recorded_at` is not safe: ProjectionService records the CALLER's `now` (a backfill walks up to 12 windows with the one `now` of its run, a
+// retried hint or nightly repair brings its own), not the commit time, so a row can commit behind rows already told, and a mark past it would never tell
+// that member. The lookback on `posted_at` has no upper bound (a bank time ahead of ours must not hide a row).
+// A row whose send THROWS gets one `perdiem_notice_try` marker per attempt (subject: the entry id, seq: the attempt, capped at TRIES_RECORDED) and is read
+// after the rows with fewer attempts, so a poison row, or any number of them, cannot starve the rows behind it in the page; it is retried every run until the
+// lookback ends and is never given up early (a channel outage must not drop notices). A quiet-hours deferral is not an attempt.
+// Both paths dedupe: a row the bank path already told holds the bank path's claim and is not read here, and a projection notice writes the bank path's claim
+// FIRST and its own claim second, so a crash between the two leaves the bank claim (the row then counts as told for both sources: a miss would need the
+// reverse order, where a flag turned off would send it again); a crash before either is the replay the notify key absorbs, as on the bank path. The projection
+// notice's notify key (`perdiem-txn:{entry hash}`) differs from the bank path's, so the in-memory key store does not dedupe across the two sources: that is
+// carried by the claims, and, like the bank path, by the ONE-replica, no-overlap rule for this sweep (two overlapping sweeps can both pass the claim read).
+// An entry whose bank key has no `|` cannot be matched to the bank path's claim: it is counted in `failed`, skipped, and never sent (ProjectionService always
+// writes `<accountRef>|<transactionRef>`, so this is an invariant breach shown, not hidden).
+// The channel stays SMS as T-1224 sends it; push first with an SMS fallback is T-1613. The memo is not in the projection and is not in the notice.
 import { createHash } from 'node:crypto';
 import { isMemberAccountPort, type MemberAccountPort, type MemberAccountTransaction, type NotifyService } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import { findByClaim, putMarker } from '../ops/workflow-marker.ts';
+import { PROJECTION_ACCOUNT_REF, PROJECTION_ENTRY_REF } from '../ledger/projection.ts';
 import { PER_DIEM_FLAG, PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
 
 export const NOTICE_MARKER_KIND = 'perdiem_txn_notice';
@@ -30,6 +52,11 @@ export const DEBIT_TEMPLATE = 'wallet.perdiem.debit';
 export const CREDIT_TEMPLATE = 'wallet.perdiem.credit';
 export const DEFAULT_LOOKBACK_MS = 48 * 3_600_000;
 const PAGE = 200;
+export const PROJECTION_NOTICES_FLAG = 'notify.projectionNotices';
+export const TRY_MARKER_KIND = 'perdiem_notice_try';
+/** The attempts recorded per row: more would only grow the table; a row past it keeps its place at the back. */
+export const TRIES_RECORDED = 20;
+const ENTRY_PAGE = 500;
 
 export interface PerDiemNoticesDeps {
   db: Database;
@@ -40,6 +67,8 @@ export interface PerDiemNoticesDeps {
   identity: Pick<IdentityRepository, 'findUser'>;
   notify: Pick<NotifyService, 'send'>;
   lookbackMs?: number;
+  /** Entries read per account per run on the projection source (default 500). */
+  entryPage?: number;
 }
 
 export interface PerDiemNoticeSweep {
@@ -61,6 +90,9 @@ export interface PerDiemNoticeSweep {
 export const noticeHash = (provider: string, transactionRef: string): string => createHash('sha256').update(`${provider}:${transactionRef}`).digest('hex');
 export const noticeKey = (h: string): string => `perdiem-txn:${h}`;
 
+/** The claim of a projection entry's notice (T-1447): its own namespace, so it never meets a bank-path hash. */
+export const entryNoticeHash = (entryId: string): string => createHash('sha256').update(`projection-entry:${entryId}`).digest('hex');
+
 /** A name-based UUID from the hash: its first 32 hex digits, version nibble 8, variant bits 10. */
 export function noticeSubjectId(h: string): string {
   const variant = ((parseInt(h[16]!, 16) & 0x3) | 0x8).toString(16);
@@ -76,7 +108,9 @@ export class PerDiemNotices {
   async sweep(now: Date): Promise<PerDiemNoticeSweep> {
     const out: PerDiemNoticeSweep = { scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 };
     const port = this.d.port;
-    if (!(await this.d.flags.isOn(PER_DIEM_FLAG)) || !isMemberAccountPort(port)) return out;
+    if (!(await this.d.flags.isOn(PER_DIEM_FLAG))) return out;
+    if (await this.d.flags.isOn(PROJECTION_NOTICES_FLAG)) return this.sweepProjection(now, out);
+    if (!isMemberAccountPort(port)) return out;
     const from = new Date(now.getTime() - (this.d.lookbackMs ?? DEFAULT_LOOKBACK_MS)).toISOString();
     const to = now.toISOString();
 
@@ -112,27 +146,99 @@ export class PerDiemNotices {
       const h = noticeHash(this.d.provider, row.transactionRef);
       if ((await findByClaim(this.d.db, NOTICE_MARKER_KIND, h)) !== undefined) continue;
       if (phone === null) phone = (await this.d.identity.findUser(partyId))?.phone;
-      let delivered = false;
-      if (phone) {
-        try {
-          const o = await this.d.notify.send(
-            partyId,
-            { channel: 'sms', to: phone, template: row.kind === 'debit' ? DEBIT_TEMPLATE : CREDIT_TEMPLATE, locale: 'en', data: { amount: row.amount.minor.toString(), currency: row.amount.currency }, category: 'money' },
-            noticeKey(h),
-          );
-          if (o.action === 'deferred') {
-            out.deferred += 1;
-            continue;
-          }
-          if (o.action === 'sent' && o.delivery.status === 'failed') out.failed += 1; // permanent: marked below
-          else delivered = o.action === 'sent';
-        } catch {
-          out.failed += 1;
-          continue;
-        }
-      }
+      const told = await this.tell(out, partyId, phone, row.kind, row.amount.minor.toString(), row.amount.currency, h);
+      if (typeof told === 'string') continue;
       const won = await putMarker(this.d.db, { kind: NOTICE_MARKER_KIND, subjectId: noticeSubjectId(h), value: enrolmentId, claim: h });
-      if (won && delivered) out.sent += 1;
+      if (won && told.delivered) out.sent += 1;
+    }
+  }
+
+  /**
+   * One money SMS through NotifyService, the same for both sources. `'deferred'` (quiet hours) and `'threw'` (the send threw, counted as failed): leave the row
+   * unmarked for a later run; otherwise the row is answered and the caller marks it, `delivered` saying whether the channel took it (a permanent failure is counted).
+   */
+  private async tell(out: PerDiemNoticeSweep, partyId: string, phone: string | undefined, kind: 'credit' | 'debit', amount: string, currency: string, h: string): Promise<{ delivered: boolean } | 'deferred' | 'threw'> {
+    let delivered = false;
+    if (phone) {
+      try {
+        const o = await this.d.notify.send(
+          partyId,
+          { channel: 'sms', to: phone, template: kind === 'debit' ? DEBIT_TEMPLATE : CREDIT_TEMPLATE, locale: 'en', data: { amount, currency }, category: 'money' },
+          noticeKey(h),
+        );
+        if (o.action === 'deferred') {
+          out.deferred += 1;
+          return 'deferred';
+        }
+        if (o.action === 'sent' && o.delivery.status === 'failed') out.failed += 1; // permanent: marked by the caller
+        else delivered = o.action === 'sent';
+      } catch {
+        out.failed += 1;
+        return 'threw';
+      }
+    }
+    return { delivered };
+  }
+
+  /** The projection source (T-1447): see the header. No port, no vendor call. */
+  private async sweepProjection(now: Date, out: PerDiemNoticeSweep): Promise<PerDiemNoticeSweep> {
+    const from = new Date(now.getTime() - (this.d.lookbackMs ?? DEFAULT_LOOKBACK_MS));
+    let after = '00000000-0000-0000-0000-000000000000';
+    for (;;) {
+      const page = await this.d.db.query<{ id: string; subject_id: string; member_party_id: string }>(
+        `select a.id, a.subject_id, m.member_party_id from ledger.projection_account a
+           join ops.external_ref r on r.entity_type = $1 and r.entity_id = a.id and r.provider = $2
+           join org.member m on m.id = a.subject_id
+         where a.kind = 'per_diem' and m.status in ('verified', 'active') and m.member_party_id is not null and a.id > $3
+         order by a.id limit ${PAGE}`,
+        [PROJECTION_ACCOUNT_REF, this.d.provider, after],
+      );
+      for (const a of page.rows) await this.projectedAccount(a.id, a.subject_id, a.member_party_id, from, out);
+      if (page.rows.length < PAGE) return out;
+      after = page.rows[page.rows.length - 1]!.id;
+    }
+  }
+
+  private async projectedAccount(accountId: string, enrolmentId: string, partyId: string, from: Date, out: PerDiemNoticeSweep): Promise<void> {
+    // The claims are computed in SQL (sha256 is built in) so that an entry already claimed, by either source, never takes a place in the page.
+    const rows = (
+      await this.d.db.query<{ id: string; direction: 'credit' | 'debit'; amount_minor: string | bigint; currency: string; external_id: string; malformed: boolean; tries: string | number }>(
+        `select e.id, e.direction, e.amount_minor, e.currency::text as currency, x.external_id, strpos(x.external_id, '|') = 0 as malformed,
+                (select count(*) from ops.workflow_marker t where t.kind = $5 and t.subject_id = e.id) as tries
+           from ledger.projection_entry e
+           join ops.external_ref x on x.entity_type = $2 and x.entity_id = e.id and x.provider = $3
+          where e.account_id = $1 and e.posted_at >= $4
+            and not exists (
+              select 1 from ops.workflow_marker m where m.kind = $6 and m.claim in (
+                encode(sha256(convert_to('projection-entry:' || e.id::text, 'UTF8')), 'hex'),
+                encode(sha256(convert_to($3::text || ':' || substr(x.external_id, strpos(x.external_id, '|') + 1), 'UTF8')), 'hex')))
+          order by malformed, tries, e.posted_at, e.id limit ${this.d.entryPage ?? ENTRY_PAGE}`,
+        [accountId, PROJECTION_ENTRY_REF, this.d.provider, from, TRY_MARKER_KIND, NOTICE_MARKER_KIND],
+      )
+    ).rows;
+    out.scanned += rows.length;
+
+    let phone: string | undefined | null = null; // null: not looked up yet
+    for (const row of rows) {
+      if (row.malformed) {
+        out.failed += 1; // counted, never sent: the bank path's claim cannot be derived from this key
+        continue;
+      }
+      const h = entryNoticeHash(row.id);
+      // The bank path's claim for the same bank row: the entry's key is '<accountRef>|<transactionRef>' and an account ref never holds '|'.
+      const legacy = noticeHash(this.d.provider, row.external_id.slice(row.external_id.indexOf('|') + 1));
+      if (phone === null) phone = (await this.d.identity.findUser(partyId))?.phone;
+      const told = await this.tell(out, partyId, phone, row.direction, BigInt(row.amount_minor).toString(), row.currency, h);
+      if (told === 'threw') {
+        const tries = Number(row.tries);
+        if (tries < TRIES_RECORDED) await putMarker(this.d.db, { kind: TRY_MARKER_KIND, subjectId: row.id, seq: tries, value: enrolmentId });
+        continue;
+      }
+      if (told === 'deferred') continue;
+      // The bank path's claim FIRST (see the header for the crash order), then this source's own.
+      await putMarker(this.d.db, { kind: NOTICE_MARKER_KIND, subjectId: noticeSubjectId(legacy), value: enrolmentId, claim: legacy });
+      const won = await putMarker(this.d.db, { kind: NOTICE_MARKER_KIND, subjectId: noticeSubjectId(h), value: enrolmentId, claim: h });
+      if (won && told.delivered) out.sent += 1;
     }
   }
 }
