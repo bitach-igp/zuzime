@@ -104,18 +104,21 @@ const CRED = [
 ];
 
 // A paragraph rule matches over the paragraph with its lines joined by one space, so a phrase that a hard wrap
-// splits is still found. A blank line, a list item, a heading, a table row, a quote or a code fence starts a new
-// paragraph, so phrases are never joined across those. A hit is reported at the line where the match starts, one
-// per start line.
-const PARA_START = /^\s*(?:[-*+]\s|\d+[.)]\s|#|\||>|```|~~~)/;
+// splits is still found. A blank line, a list item, a quote or a fence line starts a new paragraph, and a heading,
+// a table row and every line inside a code fence is a paragraph of its own, so phrases are never joined across
+// those. A hit is reported at the line where the match starts, one per start line.
+const PARA_START = /^\s*(?:[-*+]\s|\d+[.)]\s|>)/;
+const SINGLE = /^\s*(?:#|\|)/;
+const FENCE = /^\s*(?:```|~~~)/;
 function paragraphRule(patterns) {
   return (lines) => {
     const hits = [];
     let para = [];
+    let fenced = false;
     const flush = () => {
       if (para.length === 0) return;
       let text = '';
-      const starts = [];
+      const starts = []; // offset of each line inside the joined text, ascending
       for (const { line, no } of para) {
         starts.push({ at: text.length, no });
         text += `${text ? ' ' : ''}${line.trim()}`;
@@ -123,17 +126,33 @@ function paragraphRule(patterns) {
       const seen = new Set();
       for (const re of patterns) {
         for (const m of text.matchAll(re)) {
-          let no = starts[0].no;
-          for (const s of starts) if (s.at <= m.index) no = s.no;
-          seen.add(no);
+          let lo = 0;
+          let hi = starts.length - 1;
+          while (lo < hi) {
+            const mid = (lo + hi + 1) >> 1;
+            if (starts[mid].at <= m.index) lo = mid;
+            else hi = mid - 1;
+          }
+          seen.add(starts[lo].no);
         }
       }
       hits.push(...seen);
       para = [];
     };
     lines.forEach((line, i) => {
-      if (line.trim() === '' || PARA_START.test(line)) flush();
-      if (line.trim() !== '') para.push({ line, no: i + 1 });
+      if (FENCE.test(line)) {
+        flush();
+        fenced = !fenced;
+        return;
+      }
+      if (line.trim() === '') return flush();
+      if (fenced || SINGLE.test(line)) {
+        flush();
+        para.push({ line, no: i + 1 });
+        return flush();
+      }
+      if (PARA_START.test(line)) flush();
+      para.push({ line, no: i + 1 });
     });
     flush();
     return hits;

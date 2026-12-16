@@ -214,15 +214,34 @@ test('TST-PUB-050: gap and credential phrases are matched across a hard-wrapped 
   assert.deepEqual(lines('Intro line.\n\nThe risk\nis accepted for now.\n'), ['x.md:3 gap-phrase']);
   assert.deepEqual(lines('The root password\nis kept in\na drawer.\n'), ['x.md:1 credential-location']);
   assert.deepEqual(lines('We accept\n  the risk.\n'), ['x.md:1 gap-phrase']);
-  // A blank line, a list item, a heading or a table row starts a new paragraph.
+  // A blank line, a list item, a heading, a table row or a quote starts a new paragraph.
   assert.deepEqual(lines('The risk\n\nis accepted.\n'), []);
   assert.deepEqual(lines('- The risk\n- is accepted\n'), []);
-  assert.deepEqual(lines('# The risk\nis accepted\n'), ['x.md:1 gap-phrase']);
   assert.deepEqual(lines('| The risk |\n| is accepted |\n'), []);
   assert.deepEqual(lines('The risk\n```\nis accepted\n```\n'), []);
+  // A heading and a table row are a paragraph of their own: the line after does not join them.
+  assert.deepEqual(lines('# The risk\nis accepted\n'), []);
+  assert.deepEqual(lines('The risk\n# is accepted\n'), []);
+  assert.deepEqual(lines('| The risk |\nis accepted\n'), []);
+  assert.deepEqual(lines('# The risk is accepted\n'), ['x.md:1 gap-phrase']);
+  // Fence contents are one line per paragraph: a phrase on one code line is found, a wrapped one is not.
+  assert.deepEqual(lines('```\nThe risk\nis accepted\n```\n'), []);
+  assert.deepEqual(lines('```\nnote: The risk is accepted.\n```\n'), ['x.md:2 gap-phrase']);
+  assert.deepEqual(lines('~~~\nThe root password is kept in a drawer\n~~~\ntext after\n'), ['x.md:2 credential-location']);
   // One hit per start line: two phrases on one line count once, a phrase on each of two lines counts twice.
   assert.deepEqual(lines('The risk is accepted and the gap is open.\n'), ['x.md:1 gap-phrase']);
   assert.deepEqual(lines('The risk is accepted.\nThe gap is open.\n'), ['x.md:1 gap-phrase', 'x.md:2 gap-phrase']);
+});
+
+test('TST-PUB-050: outside a git checkout the tool exits 2 with a notice, and never passes silently', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'public-text-nogit-'));
+  dirs.push(dir);
+  for (const ci of [undefined, 'true']) {
+    const env = { ...cleanEnv(), GIT_CEILING_DIRECTORIES: dirname(dir), ...(ci ? { GITHUB_ACTIONS: ci } : {}) };
+    const r = spawnSync(process.execPath, [TOOL], { cwd: dir, encoding: 'utf8', env });
+    assert.equal(r.status, 2, `${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, /inside the git repository/);
+  }
 });
 
 test('TST-PUB-053: an allow entry needs a reason; an entry without one fails the run', () => {
@@ -425,13 +444,62 @@ test('TST-PUB-057: AGENTS.md carries the rule sentence', () => {
   );
 });
 
+// Reads the `checks` job and its `pnpm trace` step out of ci.yml by indentation and reports what would let a hit
+// through: an `if:` or `continue-on-error` on the step or the job, a missing step, or a `changes` gate on docs-only
+// changes. (No YAML parser is a root dependency.)
+function traceProblems(ci) {
+  const problems = [];
+  const lines = ci.split('\n');
+  const jobsAt = lines.findIndex((l) => /^jobs:\s*$/.test(l));
+  if (jobsAt < 0) return ['no jobs: section'];
+  const jobHead = (l) => /^ {2}[A-Za-z0-9_-]+:\s*$/.test(l);
+  const block = (name) => {
+    const at = lines.findIndex((l, i) => i > jobsAt && l === `  ${name}:`);
+    if (at < 0) return null;
+    let end = lines.length;
+    for (let i = at + 1; i < lines.length; i += 1) if (jobHead(lines[i])) { end = i; break; }
+    return lines.slice(at + 1, end);
+  };
+  const checks = block('checks');
+  if (!checks) return ['no checks job'];
+  for (const l of checks) {
+    if (/^ {4}if:/.test(l)) problems.push('the checks job has a job-level if');
+    if (/^ {4}continue-on-error:/.test(l)) problems.push('the checks job has continue-on-error');
+  }
+  // Steps: a line "      - " opens one; the step runs to the next such line or the end of the job.
+  const steps = [];
+  for (const l of checks) {
+    if (/^ {6}- /.test(l)) steps.push([l]);
+    else if (steps.length > 0) steps[steps.length - 1].push(l);
+  }
+  const traced = steps.filter((st) => st.some((l) => /^ {6}(?:- | {2})run: pnpm trace\s*$/.test(l)));
+  if (traced.length !== 1) return [...problems, `expected one pnpm trace step, found ${traced.length}`];
+  for (const l of traced[0]) {
+    if (/^ {6}(?:- | {2})if:/.test(l)) problems.push('the pnpm trace step has an if');
+    if (/^ {6}(?:- | {2})continue-on-error:/.test(l)) problems.push('the pnpm trace step has continue-on-error');
+  }
+  const changes = block('changes') ?? [];
+  if (changes.some((l) => /^ {4}if:.*(?:docs_only|code)/.test(l))) problems.push('the changes job is gated on the change class');
+  return problems;
+}
+
 test('TST-PUB-058: CI runs the lint through `pnpm trace`, which runs for every change; the doc says so', async () => {
-  // `pnpm trace` is the one check that runs for every change, Markdown-only included (it is never gated in ci.yml).
+  // `pnpm trace` is the one check that runs for every change, Markdown-only included.
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   const steps = pkg.scripts.trace.split('&&').map((x) => x.trim());
   assert.deepEqual(steps, ['node tools/trace-check.mjs', 'node tools/public-text.mjs'], 'the trace script must chain the lint after the trace check');
   const ci = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
-  assert.match(ci, /^\s+- run: pnpm trace$/m, 'ci.yml runs `pnpm trace` with no `if:` on it');
+  assert.deepEqual(traceProblems(ci), [], 'the pnpm trace step must run for every change');
+  // The scan is not vacuous: each way of letting a change skip or ignore the step is seen.
+  const mutate = (from, to) => {
+    assert.ok(ci.includes(from), `ci.yml no longer contains ${from}`);
+    return ci.replace(from, to);
+  };
+  assert.notDeepEqual(traceProblems(mutate('      - run: pnpm trace\n', "      - if: needs.changes.outputs.code != 'false'\n        run: pnpm trace\n")), []);
+  assert.notDeepEqual(traceProblems(mutate('      - run: pnpm trace\n', '      - run: pnpm trace\n        continue-on-error: true\n')), []);
+  assert.notDeepEqual(traceProblems(mutate('  checks:\n', "  checks:\n    if: needs.changes.outputs.code != 'false'\n")), []);
+  assert.notDeepEqual(traceProblems(mutate('  checks:\n', '  checks:\n    continue-on-error: true\n')), []);
+  assert.notDeepEqual(traceProblems(mutate('      - run: pnpm trace\n', '      - run: pnpm lint\n')), []);
   // The classifier skips `pnpm test` for Markdown-only changes, which is why the lint cannot rest on its smoke test.
   const { classify } = await import(new URL('./release/ci-changes.mjs', import.meta.url));
   assert.equal(classify(['docs/setup/public-repo.md']).code, false, 'a Markdown-only change skips pnpm test');

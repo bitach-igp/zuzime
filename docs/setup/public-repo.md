@@ -81,8 +81,8 @@ A failed item makes the verdict CHANGES NEEDED.
   `credential-location` (where a credential or a copy of it is kept), in `.md` files only, so a CIDR in Terraform or
   a test passes.
 - The two phrase rules match over a paragraph with its lines joined, so a hard wrap does not hide a phrase. A blank
-  line, a list item, a heading, a table row, a quote or a code fence starts a new paragraph: a phrase is never joined
-  across those. A hit is reported at the line where the match starts. Phrases are statements; prose that only names
+  line, a list item, a quote or a code fence starts a new paragraph, and a heading, a table row and each line inside a
+  code fence is a paragraph of its own: a phrase is never joined across those. A hit is reported at the line where the match starts. Phrases are statements; prose that only names
   the topics ("risks and owner decisions go to the private docs") does not match.
 
 How it is used:
@@ -93,8 +93,7 @@ How it is used:
   `node tools/public-text.mjs`. `pnpm trace` is a step of `ci.yml` with no `if:` on it, so it runs for every change,
   a Markdown-only one included (`tools/release/ci-changes.mjs` skips `pnpm test` for those, so the smoke test in
   `tools/public-text.test.mjs`, TST-PUB-056, is not what guards them). A new hit above the baseline fails that step.
-  Run the same command before opening a change. Agent pull requests whose head branch starts with `claude/` run no CI
-  job (see the autopilot skill), so for them the author's own run and the reviewer checklist above are the check.
+  Run the same command before opening a change.
 - `tools/public-text-allow.json` holds `allow` entries (`path` glob, `rule` or `*`, `reason`) and `baseline`, one total
   per rule and nothing else. A rule whose total is above its baseline fails; at or below passes; a rule with no
   baseline entry counts from zero.
