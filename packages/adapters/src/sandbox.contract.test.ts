@@ -284,6 +284,8 @@ describe.skipIf(!(enabled && mirrorToken && crowded.chapterId))('Crowded mirror 
 const bookMoveOn = process.env.CROWDED_SANDBOX_BOOK_MOVE === '1';
 describe.skipIf(!(enabled && crowded.token && crowded.chapterId && bookMoveOn))('Crowded book move sandbox', () => {
   it('lists one 1-cent move from checking to a member wallet as a debit and a credit that share a transaction id and carry our reference', async () => {
+    // This block moves money: it runs against the Crowded SANDBOX host only, never a CROWDED_BASE_URL override. The token is the one the mirror block books with.
+    expect(crowded.baseUrl).toBe(SANDBOX_BASE_URL);
     const client = new CrowdedClient({ baseUrl: crowded.baseUrl, token: crowded.token!, fetch: globalThis.fetch });
     const unique = `${Date.now()}${randomInt(1000, 9999)}`;
     const accounts = new CrowdedMemberAccounts({ client, chapterId: crowded.chapterId!, hmacKey: randomBytes(32).toString('hex') });
@@ -314,6 +316,7 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && bookMoveOn))(
         await new Promise((resolve) => setTimeout(resolve, 1000));
       }
     }
-    if (failure !== undefined) throw new Error(`${(failure as Error).message}; the last rows seen: ${JSON.stringify(last)}`);
+    // The last rows seen, by safe fields only: the direction, the shared id and whether our reference is in the row. The vendor's text is never printed.
+    if (failure !== undefined) throw new Error(`${(failure as Error).message}; the last rows seen: ${JSON.stringify(last.map((r) => ({ direction: r.direction, transactionId: r.transactionId, hasReference: r.title.includes(reference) })))}`);
   }, 60_000);
 });

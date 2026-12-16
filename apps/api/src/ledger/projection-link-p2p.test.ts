@@ -12,6 +12,7 @@ import { linkRef } from '../ops/external-ref.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
 import { PERDIEM_ACCOUNT_REF } from '../wallet/member-accounts.ts';
+import { PAYMENT_REF } from '../wallet/per-diem-leg.ts';
 import { runPerDiemMove, type PerDiemMoveDeps } from '../wallet/per-diem-move.ts';
 import { ensureAccount, perDiemSource, ProjectionService, type ProjectionSource } from './projection.ts';
 import { homeSource } from './projection-home.ts';
@@ -156,7 +157,7 @@ async function crowdedWorld() {
   const acct = (kind: 'per_diem' | 'home', subjectId: string, accountRef: string) => ensureAccount(db, { kind, subjectId, accountRef, provider, currency: 'USD', market: 'US', now: day(1) });
   const accounts = { a: await acct('per_diem', w.a.id, w.a.account), b: await acct('per_diem', w.b.id, w.b.account), home: await acct('home', w.inst, chapter) };
   const deps: PerDiemMoveDeps = { db, flags: FLAGS, transfers: new TransferService(db), port: perDiem, provider, homeOf: async () => home };
-  return { ...w, fake, client, chapter, accounts, deps, ingest: async (...ids: string[]) => { for (const id of ids) await svc.ingestWindow({ accountId: id, ...WINDOW }); } };
+  return { ...w, fake, client, bank, provider, chapter, accounts, deps, ingest: async (...ids: string[]) => { for (const id of ids) await svc.ingestWindow({ accountId: id, ...WINDOW }); } };
 }
 
 describe('the production home source and an originated ACH (T-1448)', () => {
@@ -174,19 +175,43 @@ describe('the production home source and an originated ACH (T-1448)', () => {
     expect((await links(w.accounts.home)).rows).toHaveLength(0);
   });
 
-  it('K4 an originated ACH from the home lists as a row of another type with no payment ref: it posts on the home and is never linked as a book leg', async () => {
+  it('K4 an originated ACH from the home posts on the home; even when a source carries its payment ref and its instruction stored it, it is not linked as a book leg', async () => {
     const w = await crowdedWorld();
-    const transfersBefore = await count(`select count(*) as n from ops.transfer`);
     const r = await w.client.post(`/chapters/${w.chapter}/payments`, { type: 'achCounterparty', payments: [{ counterpartyId: 'cp_1', amount: FIVE_DOLLARS, addenda: 'ZUZ-k4', idempotencyKey: '3f1b8f2e-6d0a-4c43-9a57-2f6a3c1d9e10' }] });
-    expect((r.data as { status: string }).status).toBe('pending');
-    await w.ingest(w.accounts.home);
-    await w.ingest(w.accounts.home);
-    // The wire-in credit, the sender's funding credit and the ACH debit are the home's rows; none carries a payment ref, so none links.
+    const body = r.data as { id: string; status: string };
+    expect(body.status).toBe('pending');
+    // The ACH's instruction is an ops.transfer whose bank payment ref is stored under the ACH route's own entity type, not under `perdiem_payment`.
+    // (The institution US-funding route stores it under this type; the test makes the transfer so that a link COULD name one.)
+    const transfers = new TransferService(db);
+    const ach = await transfers.create({ idempotencyKey: `ach-k4-${w.k}-${uuidv7(day(1))}`, kind: 'payout', amount: usd(500n), note: 'originated ACH' }, day(1));
+    await linkRef(db, { entityType: 'institution_us_funding', entityId: ach.id, provider: w.provider, externalId: body.id });
+    // A TEST-LOCAL home source that, unlike the production one (K5), carries a payment ref: the id in the ACH row's own title (`ACH <payment id>`).
+    const carrying: ProjectionSource = {
+      kind: 'home',
+      provider: w.provider,
+      async *rows(ref, from, to) {
+        for await (const t of w.bank.transactions({ entityRef: ref, from, to })) {
+          if (t.postedAt.getTime() >= to.getTime()) continue;
+          const m = /^ACH (\S+)$/.exec(t.description);
+          yield { transactionRef: t.transactionRef, ...(m ? { paymentRef: m[1]! } : {}), kind: t.kind, amount: t.amount, postedAt: t.postedAt };
+        }
+      },
+      figures: async (ref) => ({ balance: (await w.bank.account(ref)).balance }),
+    };
+    const refs: string[] = [];
+    for await (const row of carrying.rows(w.chapter, day(1), day(3))) if (row.paymentRef !== undefined) refs.push(row.paymentRef);
+    expect(refs).toEqual([body.id]);
+    const svc = new ProjectionService({ db, flags: FLAGS, sources: { home: carrying } });
+    await svc.ingestWindow({ accountId: w.accounts.home, ...WINDOW });
+    await svc.ingestWindow({ accountId: w.accounts.home, ...WINDOW });
+    // The wire-in credit, the sender's funding credit and the ACH debit are the home's rows; the ACH row carried a ref that an ops.transfer holds, and links nothing.
     expect(await entries(w.accounts.home)).toBe(3n);
     expect((await db.query<{ direction: string }>(`select direction::text as direction from ledger.projection_entry where account_id = $1 order by direction`, [w.accounts.home])).rows.map((x) => x.direction)).toEqual(['credit', 'credit', 'debit']);
     expect((await links(w.accounts.home)).rows).toHaveLength(0);
-    // The ACH made no ops.transfer here and none of its rows names one.
-    expect(await count(`select count(*) as n from ops.transfer`)).toBe(transfersBefore);
-    expect(await count(`select count(*) as n from ledger.projection_link l join ledger.projection_entry e on e.id = l.entry_id where e.account_id = $1`, [w.accounts.home])).toBe(0n);
+    // The control that makes this assertion able to fail: had the same instruction stored its ref as a book leg's (`perdiem_payment`), the same row WOULD link.
+    // (A ref names one entity per provider, so the control re-files the same ref under the book-leg type.)
+    await db.query(`update ops.external_ref set entity_type = $1 where provider = $2 and external_id = $3`, [PAYMENT_REF, w.provider, body.id]);
+    await svc.ingestWindow({ accountId: w.accounts.home, ...WINDOW });
+    expect((await links(w.accounts.home)).rows.map((x) => [x.direction, x.transfer_id])).toEqual([['debit', ach.id]]);
   });
 });

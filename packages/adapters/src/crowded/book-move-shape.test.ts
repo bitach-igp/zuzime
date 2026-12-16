@@ -49,14 +49,18 @@ describe('assertBookMoveShape refusal fixtures (T-1448 K1a to K1d)', () => {
     expect(() => assertBookMoveShape([row('Debit', 'tx-1'), row('Hold', 'tx-1')], { reference: REF })).toThrow(/debit and a credit/);
   });
 
-  it('puts no listed text in its error', () => {
+  it('puts no listed text in its error (and does throw)', () => {
     const secret = 'Noa Example secret memo';
+    let thrown: unknown;
     try {
       assertBookMoveShape([row('Debit', 'tx-1', secret), row('Credit', 'tx-1', secret)], { reference: REF });
-      throw new Error('should have refused');
     } catch (e) {
-      expect(String((e as Error).message)).not.toContain(secret);
+      thrown = e;
     }
+    // The titles lack the reference, so the helper refuses on that rule; a helper that did not throw leaves `thrown` unset and fails here.
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toMatch(/reference/);
+    expect((thrown as Error).message).not.toContain(secret);
   });
 });
 
