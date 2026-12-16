@@ -638,3 +638,36 @@ describe('the legal document calls (T-1622, TST-ADM-001 b)', () => {
     await expect(data.approveLegalDocument(REQ, WHO, NOW)).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 });
+
+describe('T-1634 legal errors: the API field is carried and a failed read is "unavailable" (TST-ADM-001 a, b)', () => {
+  const WHO = { subject: '01932e5a-0000-7000-8000-00000000d0a1', roles: ['admin'] };
+  const NOW = new Date('2026-12-15T09:00:00Z');
+  const input = { docKey: 'terms' as const, title: { en: 'T', he: 'ת' }, body: { en: 'B', he: 'ג' }, material: false, effectiveAt: '2027-03-01T08:00:00.000Z' };
+  const refusal = (field: unknown) => Response.json({ type: 'about:blank', title: 'VALIDATION_FAILED', status: 422, code: 'VALIDATION_FAILED', detail: 'bad', field }, { status: 422, headers: { 'content-type': 'application/problem+json' } });
+  async function dataWith(fetchImpl: typeof globalThis.fetch) {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    return httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl, stepUpToken: async () => 'su_legal-token' });
+  }
+
+  it('(a) a refusal naming effectiveAt rejects with INVALID and the field; a script, a 65-character or a numeric field is dropped', async () => {
+    const answers = [refusal('effectiveAt'), refusal('<script>'), refusal('a'.repeat(65)), refusal(7), refusal('a'.repeat(64))];
+    const data = await dataWith(async () => answers.shift()!);
+    await expect(data.proposeLegalDocument(input, WHO, NOW)).rejects.toMatchObject({ code: 'INVALID', field: 'effectiveAt' });
+    for (let i = 0; i < 3; i++) {
+      const e = await data.proposeLegalDocument(input, WHO, NOW).catch((x: unknown) => x);
+      expect(e).toMatchObject({ code: 'INVALID' });
+      expect((e as { field?: unknown }).field).toBeUndefined();
+    }
+    await expect(data.proposeLegalDocument(input, WHO, NOW)).rejects.toMatchObject({ field: 'a'.repeat(64) });
+  });
+
+  it('(b) a 500 or a refused connection on the public read is UNAVAILABLE; a 403 on the admin read stays FORBIDDEN', async () => {
+    const adminOk = Response.json({ items: [] });
+    const route = (publicAnswer: () => Response, adminAnswer: () => Response = () => adminOk.clone()): typeof globalThis.fetch => async (input) => (new URL(String(input)).pathname.endsWith('/admin/legal/documents') ? adminAnswer() : publicAnswer());
+    await expect((await dataWith(route(() => problemOf(500, 'INTERNAL', 'boom')))).listLegalProposals(WHO)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    await expect((await dataWith(route(() => { throw new TypeError('fetch failed'); }))).listLegalProposals(WHO)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    await expect((await dataWith(route(() => Response.json({ items: [] }), () => problemOf(500, 'INTERNAL', 'boom')))).listLegalProposals(WHO)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    await expect((await dataWith(route(() => Response.json({ items: [] }), () => problemOf(403, 'FORBIDDEN', 'no')))).listLegalProposals(WHO)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+});

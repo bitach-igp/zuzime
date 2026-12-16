@@ -234,6 +234,13 @@ export const legalProposal = (p: Schemas['LegalProposal']): LegalProposalRow => 
 /** Only what the page shows of a text in force: the bodies stay behind. */
 const legalInForce = (d: Schemas['LegalDocument']): LegalInForce => ({ docKey: d.docKey, version: d.version, title: { en: d.title.en, he: d.title.he }, effectiveAt: d.effectiveAt });
 
+/** The field an API refusal names (T-1634), kept only when it is a short plain identifier. */
+const FIELD_SHAPE = /^[A-Za-z][A-Za-z0-9_.]*$/;
+const fieldOf = (problem: object): string | undefined => {
+  const f = (problem as { field?: unknown }).field;
+  return typeof f === 'string' && f.length <= 64 && FIELD_SHAPE.test(f) ? f : undefined;
+};
+
 const mapError = (e: unknown): never => {
   if (e instanceof ApiError) {
     const code = e.problem.code;
@@ -241,7 +248,7 @@ const mapError = (e: unknown): never => {
     if (code === 'NOT_FOUND') throw new AdminDataError('NOT_FOUND', e.message);
     if (code === 'IDEMPOTENCY_CONFLICT') throw new AdminDataError('CONFLICT', e.message);
     if (code === 'FORBIDDEN' || code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message);
-    if (code === 'VALIDATION_FAILED') throw new AdminDataError('INVALID', e.message);
+    if (code === 'VALIDATION_FAILED') throw new AdminDataError('INVALID', e.message, fieldOf(e.problem));
     if (code === 'FEATURE_OFF' || code === 'PROVIDER_UNAVAILABLE') throw new AdminDataError('UNAVAILABLE', e.message);
     throw new AdminDataError('CONFLICT', e.message);
   }
@@ -495,7 +502,16 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     },
     // A08 (T-1622). The list answers every open proposal's whole text (about 12 MB at the limits): it is read per request and handed on, never cached or logged.
     async listLegalProposals() {
-      const [proposals, inForce] = await Promise.all([run(() => client.get('/admin/legal/documents')), run(() => client.get('/legal/documents'))]);
+      // A 403 passes through; any other failure of either read is "not available" (T-1634), so one failed read never sends the page to the error page.
+      const read = async <T>(fn: () => Promise<T>): Promise<T> => {
+        try {
+          return await run(fn);
+        } catch (e) {
+          if (e instanceof AdminDataError && e.code === 'FORBIDDEN') throw e;
+          throw new AdminDataError('UNAVAILABLE', e instanceof Error ? e.message : 'The read failed');
+        }
+      };
+      const [proposals, inForce] = await Promise.all([read(() => client.get('/admin/legal/documents')), read(() => client.get('/legal/documents'))]);
       return { inForce: inForce.items.map(legalInForce), proposals: proposals.items.map(legalProposal) } satisfies LegalOverview;
     },
     async proposeLegalDocument(input) {
