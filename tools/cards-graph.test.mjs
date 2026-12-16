@@ -13,6 +13,8 @@ const REAL_TASKS = fileURLToPath(new URL('../specs/tasks', import.meta.url));
 
 const GRAPH = fileURLToPath(new URL('./cards/graph.mjs', import.meta.url));
 
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+
 function card(id, { head = '[P] [API]', title = `Title of ${id}`, req = '— (enabling)', status = 'open (sliced)', files = 'a.ts', extra = [] } = {}) {
   const lines = [`# ${id} ${head} ${title}`, `REQ: ${req} · Sprint: 1`, status === null ? '' : `STATUS${status.startsWith('(') ? ' ' : ': '}${status}`];
   lines.push(...extra);
@@ -943,6 +945,59 @@ test('S6 stale: the CLI smoke on the real tree runs and prints a count (no asser
     const real = spawnSync(process.execPath, [GRAPH, 'stale', '--tasks', REAL_TASKS, '--git-log', join(dir, 'log.txt')], { encoding: 'utf8' });
     assert.equal(real.status, 0, real.stderr);
     assert.match(real.stdout, /^stale \(\d+\):/m);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+// T-1655: a stale card is a warning, never a failure, so an unrelated PR cannot turn red on one. `staleWarnings` turns
+// the JSON of `stale --json` into the lines the real-tree test prints; `stale --check` is for a person or a status PR.
+/** One printed line per stale card: `graph: stale T-0001  STATUS+README  "PR pending"  merged as (#12)`. Warnings only. */
+function staleWarnings(stale) {
+  return stale.map((s) => {
+    const phrases = [...new Set(s.hits.map((h) => h.phrase))].map((p) => `"${p}"`).join(', ');
+    const merged = s.pr === null ? 'merged (no PR number)' : `merged as (#${s.pr})`;
+    return `graph: stale ${s.id}  ${s.hits.map((h) => h.source).join('+')}  ${phrases}  ${merged}`;
+  });
+}
+
+test('W1 stale warnings: one stale card is named in the warning list, and a test that only prints still passes', () => {
+  const dir = fixture({ 'T-0001': card('T-0001', { status: 'BUILT 2026-12-08, PR pending' }), 'T-0002': card('T-0002', { status: 'BUILT 2026-12-08 (#13)' }) });
+  try {
+    const cli = runGraph(dir, MERGED + 'feat(x): z [T-0002] (#13)\n', 'stale', '--json');
+    assert.equal(cli.status, 0, cli.stderr);
+    const warnings = staleWarnings(JSON.parse(cli.stdout));
+    assert.deepEqual(warnings, ['graph: stale T-0001  STATUS  "PR pending"  merged as (#12)']);
+    assert.equal(staleWarnings([]).length, 0);
+    // The warning is printed and is not an assertion: nothing here throws for a non-empty list.
+    for (const w of warnings) console.warn(w);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test('W2 stale warnings: the real tree prints each stale card as a warning and never fails on one (it still fails if graph.mjs crashes or its JSON shape changes)', (t) => {
+  const git = (...args) => spawnSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const shallow = git('rev-parse', '--is-shallow-repository');
+  if (shallow.status !== 0) return t.skip('graph: stale check skipped: not inside a git repository');
+  if (shallow.stdout.trim() === 'true') return t.skip('graph: stale check skipped: shallow clone, merged cards are hidden (git fetch --unshallow)');
+  const log = git('log', '--format=%s', 'HEAD');
+  if (log.status !== 0) return t.skip('graph: stale check skipped: git log failed');
+  const dir = mkdtempSync(join(tmpdir(), 'cards-graph-real-'));
+  try {
+    writeFileSync(join(dir, 'log.txt'), log.stdout);
+    const real = spawnSync(process.execPath, [GRAPH, 'stale', '--json', '--tasks', REAL_TASKS, '--git-log', join(dir, 'log.txt')], { encoding: 'utf8' });
+    assert.equal(real.status, 0, real.stderr);
+    const stale = JSON.parse(real.stdout);
+    assert.ok(Array.isArray(stale));
+    for (const s of stale) {
+      assert.match(s.id, /^T-\d{4}$/);
+      assert.ok(Array.isArray(s.hits) && s.hits.length > 0);
+      assert.ok(s.pr === null || Number.isInteger(s.pr));
+    }
+    // Warnings only: `graph: stale T-NNNN ...` lines on stderr, one per card; the count is never asserted.
+    for (const w of staleWarnings(stale)) console.warn(w);
+    if (stale.length > 0) console.warn(`graph: ${stale.length} stale card(s); set them right in the next status PR (node tools/cards/graph.mjs stale --git-log <file>)`);
   } finally {
     rmSync(dir, { recursive: true });
   }
