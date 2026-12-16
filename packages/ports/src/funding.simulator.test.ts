@@ -108,6 +108,19 @@ describe('FundingSimulator credit capability (T-0704)', () => {
     expect(isFundingCreditPort(null)).toBe(false);
   });
 
+  it('keeps the instance shape: no creditWallet at all without the option, an own function with it (T-1662, TST-WAL-003)', () => {
+    for (const sim of [new FundingSimulator(), new FundingSimulator(fixedClock()), new FundingSimulator(fixedClock(), {})]) {
+      expect('creditWallet' in sim).toBe(false);
+      expect(Object.keys(sim)).not.toContain('creditWallet');
+      expect(isFundingCreditPort(sim)).toBe(false);
+    }
+    const credit = new FundingSimulator(fixedClock(), { credit: true });
+    expect(Object.hasOwn(credit, 'creditWallet')).toBe(true);
+    expect(typeof credit.creditWallet).toBe('function');
+    expect(isFundingCreditPort(credit)).toBe(true);
+    expect(new FundingSimulator() instanceof FundingSimulator).toBe(true);
+  });
+
   it('failNext wins over pendNext when both are armed; pendNext then applies to the next credit', async () => {
     const sim = new FundingSimulator(fixedClock(), { credit: true });
     const loadId = await creditLoad(sim, 'succeeded', money(10_000n, 'USD'));

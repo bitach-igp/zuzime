@@ -33,7 +33,9 @@
 // debit (`achTransaction`, title `ACH {paymentId}`) and a separate fee row (`feeTransaction`, title `originatedACH fee`). The answer's `totalDebit` is
 // the sum, and a send is refused when the balance cannot cover it. The fee is a fixed SYNTHETIC test value (`FAKE_ACH_FEE`, also what the quote route
 // answers); no vendor price is copied here. A feed row's `type` is stored on the row (`bookTransaction`, `achTransaction`, `feeTransaction`); the
-// per-account feed still lists every row as `bookTransaction`, as before. A cancel of a pending ACH returns the AMOUNT only: the probe does not say
+// per-account feed (`GET .../accounts/{id}/transactions`) lists every row as `bookTransaction` EXCEPT these two (T-1632), which it lists with their own types
+// (`achTransaction`, `feeTransaction`): the originating code marks them (`accountFeedType`), nothing is inferred from the stored type. The sandbox's shape for
+// that feed is unobserved. A cancel of a pending ACH returns the AMOUNT only: the probe does not say
 // whether the sandbox returns the fee, so the fake does not, and no row for the fee is reversed.
 // Held collection funds and release-funds (T-0741, fake-only: the sandbox answers 403, README question 29): `fundHolding` (default false, as
 // the sandbox) gates `POST .../payments/release-funds`. The held pool is the net of the chapter's Succeeded hosted-collection payments less
@@ -151,7 +153,7 @@ export class FakeCrowded {
   private dropNextResponse = false;
   private armDrop = false;
   private dropStatus: number | undefined;
-  private readonly ledger: { id: string; chapterId: string; accountId: string; type: RowType; direction: 'Credit' | 'Debit'; amount: bigint; title: string; at: Date; collectPaymentId?: string; counterpartyId?: string; paymentId?: string }[] = [];
+  private readonly ledger: { id: string; chapterId: string; accountId: string; type: RowType; accountFeedType?: RowType; direction: 'Credit' | 'Debit'; amount: bigint; title: string; at: Date; collectPaymentId?: string; counterpartyId?: string; paymentId?: string }[] = [];
   private readonly contacts: Contact[] = [];
   private readonly wallets: Wallet[] = [];
   private contactSeq = 0;
@@ -695,10 +697,10 @@ export class FakeCrowded {
     a.balance += minor;
     this.ledger.push({ id: this.id('tx'), chapterId: a.chapterId, accountId: a.id, type: 'achTransaction', direction: 'Credit', amount: minor, title, at: this.now() });
   }
-  /** A debit row with no counterparty and no transaction id: an ACH debit (`achTransaction`, the default) or its fee (`feeTransaction`). */
-  private debit(a: Account, minor: bigint, title: string, type: Exclude<RowType, 'bookTransaction'> = 'achTransaction'): void {
+  /** A debit row with no counterparty and no transaction id: an ACH debit (`achTransaction`, the default) or its fee (`feeTransaction`). `accountFeedType` is set only by the rows an originated ACH writes (T-1632): the per-account feed answers it. */
+  private debit(a: Account, minor: bigint, title: string, type: Exclude<RowType, 'bookTransaction'> = 'achTransaction', accountFeedType?: RowType): void {
     a.balance -= minor;
-    this.ledger.push({ id: this.id('tx'), chapterId: a.chapterId, accountId: a.id, type, direction: 'Debit', amount: minor, title, at: this.now() });
+    this.ledger.push({ id: this.id('tx'), chapterId: a.chapterId, accountId: a.id, type, ...(accountFeedType ? { accountFeedType } : {}), direction: 'Debit', amount: minor, title, at: this.now() });
   }
 
   private page(items: unknown[], q: Record<string, string>): Response {
@@ -811,7 +813,7 @@ export class FakeCrowded {
       const max = q['filter[createdAt][max]'] ? new Date(q['filter[createdAt][max]']) : undefined;
       const rows = this.ledger
         .filter((t) => t.chapterId === ch.id && t.accountId === accountId && (!min || t.at >= min) && (!max || t.at <= max))
-        .map((t) => ({ id: t.id, accountId: t.accountId, type: 'bookTransaction', direction: t.direction, amount: wire(t.amount), title: t.title, createdAt: t.at.toISOString(), ...(t.collectPaymentId ? { collectPaymentId: t.collectPaymentId } : {}), ...(t.paymentId ? { transactionId: t.paymentId } : {}), ...(t.counterpartyId ? { counterparty: { accountId: t.counterpartyId } } : {}) }));
+        .map((t) => ({ id: t.id, accountId: t.accountId, type: t.accountFeedType ?? 'bookTransaction', direction: t.direction, amount: wire(t.amount), title: t.title, createdAt: t.at.toISOString(), ...(t.collectPaymentId ? { collectPaymentId: t.collectPaymentId } : {}), ...(t.paymentId ? { transactionId: t.paymentId } : {}), ...(t.counterpartyId ? { counterparty: { accountId: t.counterpartyId } } : {}) }));
       return this.page(rows, q);
     }
     if (method === 'POST' && rest === 'subaccounts') {
@@ -1117,8 +1119,8 @@ export class FakeCrowded {
       if (acct.balance < sent + FAKE_ACH_FEE) return err(400, 'Insufficient funds', 'PAYMENT_FAILED');
       const p: Payment = { id: this.id('pay'), chapterId: ch.id, method: 'ach', status: 'pending', amount: sent, counterpartyId: String(it['counterpartyId']), addenda: String(it['addenda'] ?? ''), key: String(it['idempotencyKey']), body: createHash('sha1').update(JSON.stringify(it)).digest('hex') };
       this.payments.push(p);
-      this.debit(acct, sent, `ACH ${p.id}`);
-      this.debit(acct, FAKE_ACH_FEE, ACH_FEE_TITLE, 'feeTransaction');
+      this.debit(acct, sent, `ACH ${p.id}`, 'achTransaction', 'achTransaction');
+      this.debit(acct, FAKE_ACH_FEE, ACH_FEE_TITLE, 'feeTransaction', 'feeTransaction');
       return ok({ id: p.id, method: 'ach', status: p.status, amount: wire(sent), addenda: p.addenda, counterpartyId: p.counterpartyId, totalDebit: wire(sent + FAKE_ACH_FEE), createdAt: this.now().toISOString() }, 201);
     });
   }
