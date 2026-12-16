@@ -6,7 +6,7 @@
 // and payment methods attached to a customer, which the sandbox does not hand out unattended.
 import { randomBytes, randomInt } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { fixedClock } from '@zuz/ports';
+import { fixedClock, InstitutionBankingError } from '@zuz/ports';
 import { notifyContract } from '@zuz/ports/contracts';
 import { ExpoPushNotifyAdapter } from './expo-push/expo-push.ts';
 import { createEumSmsClient } from './eum-sms/client.ts';
@@ -18,7 +18,9 @@ import { StripeBillingAdapter } from './stripe/billing.ts';
 import { StripeFundingAdapter } from './stripe/funding.ts';
 import { signStripePayload } from './stripe/signature.ts';
 import { assertBookMoveShape, bookMoveRows, type ListingRow } from './crowded/book-move-shape.ts';
-import { CrowdedClient, SANDBOX_BASE_URL } from './crowded/client.ts';
+import { CrowdedApiError, CrowdedClient, SANDBOX_BASE_URL } from './crowded/client.ts';
+import { CrowdedInstitutionBankingAdapter } from './crowded/institution-banking.ts';
+import { isRecord, toCents } from './crowded/map.ts';
 import { CrowdedMemberAccounts } from './crowded/member-accounts.ts';
 import { CrowdedMemberSubAccounts } from './crowded/member-sub-accounts.ts';
 import { CrowdedMirror } from './crowded/mirror.ts';
@@ -319,4 +321,114 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && bookMoveOn))(
     // The last rows seen, by safe fields only: the direction, the shared id and whether our reference is in the row. The vendor's text is never printed.
     if (failure !== undefined) throw new Error(`${(failure as Error).message}; the last rows seen: ${JSON.stringify(last.map((r) => ({ direction: r.direction, transactionId: r.transactionId, hasReference: r.title.includes(reference) })))}`);
   }, 60_000);
+});
+
+// Crowded ACH shape (T-1651, run by the desktop checker from handoff/desktop/T-1651-crowded-sandbox-shapes.md; an agent session never runs it): one 1-dollar
+// ACH (the smallest the API and `sendAch` take) from the platform chapter's checking account to a saved counterparty, then what the chapter feed and the
+// checking account's own feed (`GET .../accounts/{id}/transactions`) list for it, read once a second for up to 10 seconds, then a cancel (if the API
+// allows it) and the same two reads again. It records facts for docs/vendors/crowded/README.md; it asserts none of the shapes. Rows are told apart from
+// older ones by id (a read before the send is the baseline), so no clock is compared. OPT-IN like K2, for the same reason: on top of SANDBOX_CONTRACTS,
+// the token and the chapter it needs CROWDED_SANDBOX_ACH_PROBE=1, read from `process.env` (not the `env` helper) so that tools/release/sandbox-contract-workflow.test.mjs
+// does not ask for a workflow secret; sandbox-contract.yml does not set it. It runs against SANDBOX_BASE_URL only. The counterparty is the newest saved
+// recipient (a side-effect-free quote says whether it resolves to an internal account, which skips the ACH fee, so a recipient that does not is preferred);
+// with none, the block fails and nothing is sent.
+// Prints SAFE FIELDS only: a feed, a row's `type` (a plain word or `other`), its direction, whether it has a `transactionId` and a `counterparty`, whether our
+// addenda text is in its title, elsewhere in it, or not in it, and the second it first appeared; for the cancel, the HTTP status, the response's `status` word and
+// the NAMES of its fields. Never an amount, a fee, a balance, a vendor id or vendor text; a failure says the step and the HTTP status or error code only.
+const achProbeOn = process.env.CROWDED_SANDBOX_ACH_PROBE === '1';
+const plainWord = (v: unknown): string => (typeof v === 'string' && /^[A-Za-z_]{1,40}$/.test(v) ? v : 'other');
+class ProbeStop extends Error {}
+const safeFailure = (e: unknown): string =>
+  e instanceof ProbeStop ? e.message : e instanceof CrowdedApiError ? `HTTP ${e.status}${e.code !== undefined && /^[A-Z_]{1,40}$/.test(e.code) ? ` ${e.code}` : ''}` : e instanceof InstitutionBankingError ? e.code : e instanceof Error ? e.name : 'error';
+describe.skipIf(!(enabled && crowded.token && crowded.chapterId && achProbeOn))('Crowded ACH shape sandbox', () => {
+  it('originates one ACH, prints the safe fields of the rows both feeds list for it, cancels it if allowed and prints the rows that follow', async () => {
+    // This block moves money: the Crowded SANDBOX host only, never a CROWDED_BASE_URL override.
+    expect(crowded.baseUrl).toBe(SANDBOX_BASE_URL);
+    const chapterId = crowded.chapterId!;
+    const client = new CrowdedClient({ baseUrl: crowded.baseUrl, token: crowded.token!, fetch: globalThis.fetch });
+    const bank = new CrowdedInstitutionBankingAdapter({ client });
+    const unique = `${Date.now()}${randomInt(1000, 9999)}`;
+    const addenda = `ZUZ-sandbox-${unique}-ach`;
+    const lines: string[] = [];
+    let step = 'start';
+    let failure: string | undefined;
+    try {
+      step = 'find a counterparty';
+      const listed = await client.get(`/chapters/${chapterId}/counterparties`, { 'filter[type]': 'recipient', 'pagination[limit]': 5, 'pagination[offset]': 0 });
+      const items: unknown[] = Array.isArray(listed.data) ? listed.data : isRecord(listed.data) && Array.isArray(listed.data['counterparties']) ? listed.data['counterparties'] : [];
+      const candidates = items.filter(isRecord).map((x) => x['id']).filter((id): id is string | number => typeof id === 'string' || typeof id === 'number').map(String);
+      if (candidates.length === 0) throw new ProbeStop('the sandbox lists no saved recipient for the chapter');
+      let counterpartyRef: string | undefined;
+      let internal: boolean | undefined;
+      for (const id of candidates) {
+        let converts: boolean | undefined;
+        try {
+          const q = await client.post(`/chapters/${chapterId}/payments/quotes/ach`, { amount: toCents(money(100n, 'USD')), applyFee: true, sameDay: false, counterpartyId: id });
+          converts = isRecord(q.data) ? q.data['convertsToInstantTransfer'] === true : undefined;
+        } catch {
+          converts = undefined;
+        }
+        if (counterpartyRef === undefined || converts !== true) [counterpartyRef, internal] = [id, converts];
+        if (converts !== true) break;
+      }
+      lines.push(`counterparty: recipients listed=${candidates.length} chosen resolves to an internal account=${internal === undefined ? 'unknown' : internal ? 'yes' : 'no'}`);
+
+      step = 'read the baseline';
+      const from = new Date(Date.now() - 3_600_000).toISOString();
+      const checkingId = (await bank.account(chapterId)).accountRef.replace(/^a:/, '');
+      const feeds = { chapter: `/chapters/${chapterId}/transactions`, account: `/chapters/${chapterId}/accounts/${checkingId}/transactions` } as const;
+      const known = { chapter: new Set<string>(), account: new Set<string>() };
+      for (const feed of ['chapter', 'account'] as const) for await (const t of client.list(feeds[feed], { 'filter[createdAt][min]': from })) if (isRecord(t)) known[feed].add(String(t['id']));
+      // Rows that are new since `known`, read once a second for 10 seconds, with the second each first showed.
+      const watch = async (): Promise<Record<'chapter' | 'account', Map<string, string>>> => {
+        const seen = { chapter: new Map<string, string>(), account: new Map<string, string>() };
+        for (let second = 1; second <= 10; second++) {
+          for (const feed of ['chapter', 'account'] as const) {
+            for await (const t of client.list(feeds[feed], { 'filter[createdAt][min]': from })) {
+              if (!isRecord(t)) continue;
+              const id = String(t['id']);
+              if (known[feed].has(id) || seen[feed].has(id)) continue;
+              const tid = t['transactionId'];
+              const title = typeof t['title'] === 'string' ? t['title'] : '';
+              const where = title.includes(addenda) ? 'title' : JSON.stringify(t).includes(addenda) ? 'elsewhere' : 'no';
+              seen[feed].set(id, `type=${plainWord(t['type'])} direction=${plainWord(t['direction'])} transactionId=${(typeof tid === 'string' && tid !== '') || typeof tid === 'number' ? 'yes' : 'no'} counterparty=${isRecord(t['counterparty']) ? 'yes' : 'no'} addenda=${where} firstSeenAtSecond=${second}`);
+            }
+          }
+          if (second < 10) await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+        return seen;
+      };
+      const report = (phase: string, seen: Record<'chapter' | 'account', Map<string, string>>) => {
+        for (const feed of ['chapter', 'account'] as const) {
+          lines.push(`${phase} ${feed} feed: new rows=${seen[feed].size}`);
+          for (const row of seen[feed].values()) lines.push(`${phase} ${feed} feed row: ${row}`);
+          for (const id of seen[feed].keys()) known[feed].add(id);
+        }
+      };
+
+      step = 'send the ACH';
+      const sent = await bank.sendAch({ entityRef: chapterId, counterpartyRef: counterpartyRef!, amount: money(100n, 'USD'), addenda, idempotencyKey: `sandbox-ach-probe-${unique}` });
+      lines.push(`ach originated: status=${sent.status}`);
+
+      step = 'read the feeds after the send';
+      report('before cancel', await watch());
+
+      step = 'cancel';
+      try {
+        const r = await client.post(`/chapters/${chapterId}/payments/${sent.paymentRef.split(':')[1]}/cancel`);
+        const keys = isRecord(r.data) ? Object.keys(r.data).filter((k) => /^[A-Za-z_]{1,40}$/.test(k)).slice(0, 30).join(',') : '';
+        lines.push(`cancel: HTTP ${r.status} status=${isRecord(r.data) ? plainWord(r.data['status']) : 'other'} fields=${keys}`);
+      } catch (e) {
+        lines.push(`cancel: refused ${safeFailure(e)}`);
+      }
+
+      step = 'read the feeds after the cancel';
+      report('after cancel', await watch());
+    } catch (e) {
+      failure = `Crowded ACH shape probe failed at "${step}": ${safeFailure(e)}${['start', 'find a counterparty', 'read the baseline'].includes(step) ? '; nothing was sent' : ''}`;
+      lines.push(failure);
+    }
+    console.info(`crowded ach shape sandbox:\n${lines.join('\n')}`);
+    if (failure !== undefined) throw new Error(failure);
+  }, 180_000);
 });
