@@ -78,6 +78,10 @@ per `handoff/README.md`, push, wait for the checker's PASS on the branch before 
   if it conflicts after update-branch, keep both lines): date, card, PR, reviewer verdict, CI as of the final push.
   That file is a permitted shared file (a fourth exception to the card's-files-only rule).
 - After merging, report one line: card, PR, reviewer verdict, CI.
+- After a squash-merge, run `git log --format=%s origin/main > <file>` and `node tools/cards/graph.mjs stale --git-log <file>`;
+  any card it lists (its STATUS or README row still says the PR is pending, open or a draft) is set right in the next status
+  PR, the pattern of the `docs(specs): mark T-NNNN BUILT` PRs. `stale --check` is for a person or a status PR; it is not wired
+  into `pnpm test`, where the real-tree test only prints stale cards as warnings.
 - If a merge turns main red: open a revert PR immediately (same gate except the review: the owner's rule, since a
   revert restores code that was already reviewed), then reopen the card.
 - Commits also carry the trailers the session gives (Co-Authored-By, Claude-Session).
