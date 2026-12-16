@@ -89,6 +89,8 @@ interface BookPayment { id: string; chapterId: string; key: string; source: stri
 interface Release { chapterId: string; amount: bigint; key: string; at: Date }
 interface BookFixture { refuse?: string; status?: 'Rejected' | 'Pending'; lose?: boolean; settleIn?: number }
 interface Intent { id: string; chapterId: string; collectionId: string; email: string; contactId?: number; amount: bigint; paid?: { id: string; at: Date }; payments: IntentPayment[]; successUrl?: string; failureUrl?: string; payerIp?: string }
+/** The fee of an originated ACH, in minor units: a SYNTHETIC test value, not any vendor's price (T-1631). The quote route answers the same number. */
+export const FAKE_ACH_FEE = 25n;
 interface Payment { id: string; chapterId: string; method: 'ach'; status: 'pending' | 'processing' | 'sent' | 'returned' | 'canceled' | 'failed'; amount: bigint; counterpartyId: string; addenda: string; key: string; body: string }
 
 export interface FakeCrowdedOptions {
@@ -878,7 +880,7 @@ export class FakeCrowded {
       return i ? ok(this.intentJson(i)) : err(404, 'Intent not found');
     }
     if (method === 'POST' && rest === 'payments/release-funds') return this.releaseRoute(ch, d);
-    if (method === 'POST' && rest === 'payments/quotes/ach') return ok({ type: 'ach', amount: d['amount'], ...(this.quoteWithoutFee ? {} : { fee: { feeType: 'flat', amount: wire(25n) } }), totalDebit: wire(cents(d['amount']) + 25n), quotedAt: this.now().toISOString() });
+    if (method === 'POST' && rest === 'payments/quotes/ach') return ok({ type: 'ach', amount: d['amount'], ...(this.quoteWithoutFee ? {} : { fee: { feeType: 'flat', amount: wire(FAKE_ACH_FEE) } }), totalDebit: wire(cents(d['amount']) + FAKE_ACH_FEE), quotedAt: this.now().toISOString() });
     if (method === 'POST' && rest === 'payments' && d['type'] === 'book') return this.bookRoute(ch, d);
     if (method === 'POST' && rest === 'payments') return this.originate(ch, d);
     if (method === 'GET' && rest === 'payments') return this.bookList(ch, q);
