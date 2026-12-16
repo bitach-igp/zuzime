@@ -425,14 +425,19 @@ test('TST-PUB-057: AGENTS.md carries the rule sentence', () => {
   );
 });
 
-test('TST-PUB-058: the doc says when CI runs the lint, and that matches the CI classifier', async () => {
+test('TST-PUB-058: CI runs the lint through `pnpm trace`, which runs for every change; the doc says so', async () => {
+  // `pnpm trace` is the one check that runs for every change, Markdown-only included (it is never gated in ci.yml).
+  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  const steps = pkg.scripts.trace.split('&&').map((x) => x.trim());
+  assert.deepEqual(steps, ['node tools/trace-check.mjs', 'node tools/public-text.mjs'], 'the trace script must chain the lint after the trace check');
+  const ci = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  assert.match(ci, /^\s+- run: pnpm trace$/m, 'ci.yml runs `pnpm trace` with no `if:` on it');
+  // The classifier skips `pnpm test` for Markdown-only changes, which is why the lint cannot rest on its smoke test.
   const { classify } = await import(new URL('./release/ci-changes.mjs', import.meta.url));
-  // `pnpm test` (which holds this file's smoke test) runs when `code` is true.
-  assert.equal(classify(['tools/public-text.mjs']).code, true);
-  assert.equal(classify(['tools/public-text-allow.json']).code, true);
   assert.equal(classify(['docs/setup/public-repo.md']).code, false, 'a Markdown-only change skips pnpm test');
-  assert.equal(classify(['specs/tasks/T-1.md']).code, false);
+  assert.equal(classify(['tools/public-text.mjs']).code, true);
   const doc = readFileSync(join(ROOT, 'docs/setup/public-repo.md'), 'utf8').replace(/\s+/g, ' ');
-  assert.match(doc, /skips `pnpm test`/, 'the Lint section must say that a Markdown-only change skips pnpm test');
-  assert.doesNotMatch(doc, /CI runs it on every/);
+  assert.match(doc, /CI runs it through `pnpm trace`/, 'the Lint section must say CI runs the lint through pnpm trace');
+  assert.doesNotMatch(doc, /not linted by CI/);
+  assert.match(readFileSync(join(ROOT, 'AGENTS.md'), 'utf8'), /`pnpm trace` runs `node tools\/public-text\.mjs`/);
 });

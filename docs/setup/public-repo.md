@@ -89,11 +89,12 @@ How it is used:
 
 - Run `node tools/public-text.mjs`. It prints only the rules whose total rose and their counts, never a path or the
   text.
-- When it runs in CI: its smoke test (`tools/public-text.test.mjs`, TST-PUB-056) is part of `pnpm test`. The `changes`
-  job (`tools/release/ci-changes.mjs`) skips `pnpm test` for a change that touches only Markdown, `specs/`, `docs/` or
-  `handoff/` files, so such a change is not linted by CI. Run the command before opening it, and the reviewer checklist
-  above covers the diff. A change that touches any other file, `tools/` included, runs `pnpm test`. Wiring the
-  command into a step that always runs needs a change to `package.json` or `ci.yml`, which T-1574 does not carry.
+- When it runs in CI: CI runs it through `pnpm trace`, whose script is the trace check followed by
+  `node tools/public-text.mjs`. `pnpm trace` is a step of `ci.yml` with no `if:` on it, so it runs for every change,
+  a Markdown-only one included (`tools/release/ci-changes.mjs` skips `pnpm test` for those, so the smoke test in
+  `tools/public-text.test.mjs`, TST-PUB-056, is not what guards them). A new hit above the baseline fails that step.
+  Run the same command before opening a change. Agent pull requests whose head branch starts with `claude/` run no CI
+  job (see the autopilot skill), so for them the author's own run and the reviewer checklist above are the check.
 - `tools/public-text-allow.json` holds `allow` entries (`path` glob, `rule` or `*`, `reason`) and `baseline`, one total
   per rule and nothing else. A rule whose total is above its baseline fails; at or below passes; a rule with no
   baseline entry counts from zero.
