@@ -49,6 +49,16 @@
 // channel_not_allowed (the member's money allow-list has no push) goes on to the SMS, which meets the same gate, so a list with no SMS either ends suppressed there and the
 // row is marked; neither case is counted failed. A push whose send THROWS keeps T-1224's behaviour for a thrown send: counted failed, row unmarked,
 // retried next run; it does not fall back. The push carries what the SMS carries (template, amount and currency, locale en, category money) and nothing more.
+//
+// T-1646, push token hygiene at send time. (1) A device is a candidate only when its `lastSeenAt` is within PUSH_DEVICE_MAX_AGE_DAYS of the run's `now`
+// (inclusive); a member whose only tokens are older goes by SMS as a member with no token does, and nothing is cleared for age. (2) A push answered `failed`
+// with `INVALID_RECIPIENT` (the Expo adapter's ticket-time `DeviceNotRegistered`) clears that token from the device row it came from, through
+// `IdentityRepository.clearPushTokenIf(partyId, deviceId, token)`, a compare-and-clear: a newer registration on the same device is left alone, and no other
+// party's row is touched. The clear comes BEFORE the SMS fallback, which goes as for any failed push, so the notice is told once and `failed` is not counted when
+// the SMS is accepted. The cached reach drops the push for the rest of the run, so the member's later rows go by SMS with no push attempt. A clear that throws is
+// swallowed (the notice must still reach the member; the token is tried and cleared on a later notice). Any other failure code clears nothing. `tokensCleared`
+// counts clears that changed a row. Nothing here logs or returns a token, a phone or a device id. A push-only allow-list whose push fails sends no SMS (the SMS
+// ends `suppressed` as `channel_not_allowed` at the gate) and is counted `failed` once.
 import { createHash } from 'node:crypto';
 import { isMemberAccountPort, type MemberAccountPort, type MemberAccountTransaction, type NotifyService } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
@@ -63,6 +73,9 @@ export const DEBIT_TEMPLATE = 'wallet.perdiem.debit';
 export const CREDIT_TEMPLATE = 'wallet.perdiem.credit';
 export const DEFAULT_LOOKBACK_MS = 48 * 3_600_000;
 const PAGE = 200;
+/** A device unseen for longer than this (days, against the run's `now`) is not chosen for the push (T-1646). A builder default, not a product decision: changing it is this line. */
+export const PUSH_DEVICE_MAX_AGE_DAYS = 90;
+const DAY_MS = 86_400_000;
 export const PROJECTION_NOTICES_FLAG = 'notify.projectionNotices';
 export const TRY_MARKER_KIND = 'perdiem_notice_try';
 /** The attempts recorded per row: more would only grow the table; a row past it keeps its place at the back. */
@@ -75,7 +88,7 @@ export interface PerDiemNoticesDeps {
   port: MemberAccountPort | undefined;
   /** The ops.external_ref provider name of the per-diem binding. */
   provider: string;
-  identity: Pick<IdentityRepository, 'findUser' | 'listDevices'>;
+  identity: Pick<IdentityRepository, 'findUser' | 'listDevices' | 'clearPushTokenIf'>;
   notify: Pick<NotifyService, 'send'>;
   lookbackMs?: number;
   /** Entries read per account per run on the projection source (default 500). */
@@ -95,6 +108,8 @@ export interface PerDiemNoticeSweep {
   deferred: number;
   /** Rows left unmarked for the next run because the notice could not be sent. */
   failed: number;
+  /** Push tokens cleared from their device row this run because the push was answered `INVALID_RECIPIENT` (T-1646). */
+  tokensCleared: number;
 }
 
 /** The hex SHA-256 of `{provider}:{transactionRef}`: the notice's claim and the base of its notify key. */
@@ -103,10 +118,10 @@ export const noticeKey = (h: string): string => `perdiem-txn:${h}`;
 /** The notify key of the push (T-1613): the SMS keeps `noticeKey`, so a failed push's cached answer never meets the fallback SMS. */
 export const pushNoticeKey = (h: string): string => `${noticeKey(h)}:push`;
 
-/** How to reach a member: the phone, and the push token of the most recently seen device that has one. */
+/** How to reach a member: the phone, and the push token (with its device row) of the most recently seen device that has one and was seen within the age limit. */
 interface Reach {
   phone: string | undefined;
-  push: string | undefined;
+  push: { token: string; deviceId: string } | undefined;
 }
 
 /** The claim of a projection entry's notice (T-1447): its own namespace, so it never meets a bank-path hash. */
@@ -125,7 +140,7 @@ export class PerDiemNotices {
   }
 
   async sweep(now: Date): Promise<PerDiemNoticeSweep> {
-    const out: PerDiemNoticeSweep = { scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 };
+    const out: PerDiemNoticeSweep = { scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 };
     const port = this.d.port;
     if (!(await this.d.flags.isOn(PER_DIEM_FLAG))) return out;
     if (await this.d.flags.isOn(PROJECTION_NOTICES_FLAG)) return this.sweepProjection(now, out);
@@ -141,13 +156,13 @@ export class PerDiemNotices {
          order by r.entity_id limit ${PAGE}`,
         [PERDIEM_ACCOUNT_REF, this.d.provider, after],
       );
-      for (const a of page.rows) await this.account(port, a.entity_id, a.external_id, a.member_party_id, from, to, out);
+      for (const a of page.rows) await this.account(port, a.entity_id, a.external_id, a.member_party_id, from, to, now, out);
       if (page.rows.length < PAGE) return out;
       after = page.rows[page.rows.length - 1]!.entity_id;
     }
   }
 
-  private async account(port: MemberAccountPort, enrolmentId: string, accountRef: string, partyId: string, from: string, to: string, out: PerDiemNoticeSweep): Promise<void> {
+  private async account(port: MemberAccountPort, enrolmentId: string, accountRef: string, partyId: string, from: string, to: string, now: Date, out: PerDiemNoticeSweep): Promise<void> {
     const rows: MemberAccountTransaction[] = [];
     try {
       for await (const row of port.transactions({ accountRef, from, to })) rows.push(row);
@@ -164,7 +179,7 @@ export class PerDiemNotices {
     for (const row of rows) {
       const h = noticeHash(this.d.provider, row.transactionRef);
       if ((await findByClaim(this.d.db, NOTICE_MARKER_KIND, h)) !== undefined) continue;
-      reach ??= await this.reachOf(partyId);
+      reach ??= await this.reachOf(partyId, now);
       const told = await this.tell(out, partyId, reach, row.kind, row.amount.minor.toString(), row.amount.currency, h);
       if (typeof told === 'string') continue;
       const won = await putMarker(this.d.db, { kind: NOTICE_MARKER_KIND, subjectId: noticeSubjectId(h), value: enrolmentId, claim: h });
@@ -172,11 +187,13 @@ export class PerDiemNotices {
     }
   }
 
-  private async reachOf(partyId: string): Promise<Reach> {
+  private async reachOf(partyId: string, now: Date): Promise<Reach> {
     const phone = (await this.d.identity.findUser(partyId))?.phone;
     const devices = await this.d.identity.listDevices(partyId);
-    const push = devices.filter((d) => d.pushToken).sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))[0]?.pushToken;
-    return { phone, push };
+    // Only a device seen within the age limit (T-1646); an unparsable `lastSeenAt` is not within it.
+    const oldest = now.getTime() - PUSH_DEVICE_MAX_AGE_DAYS * DAY_MS;
+    const newest = devices.filter((d) => d.pushToken && Date.parse(d.lastSeenAt) >= oldest).sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))[0];
+    return { phone, push: newest?.pushToken ? { token: newest.pushToken, deviceId: newest.deviceId } : undefined };
   }
 
   /**
@@ -189,7 +206,7 @@ export class PerDiemNotices {
     let pushFailed = false;
     if (reach.push) {
       try {
-        const o = await this.d.notify.send(partyId, { channel: 'push', to: reach.push, template, locale: 'en', data: { amount, currency }, category: 'money' }, pushNoticeKey(h));
+        const o = await this.d.notify.send(partyId, { channel: 'push', to: reach.push.token, template, locale: 'en', data: { amount, currency }, category: 'money' }, pushNoticeKey(h));
         if (o.action === 'deferred') {
           out.deferred += 1;
           return 'deferred';
@@ -197,7 +214,10 @@ export class PerDiemNotices {
         if (o.action === 'suppressed' && o.reason === 'opted_out') return { delivered: false }; // an answer for every channel: marked, no SMS
         // 'channel_not_allowed': the member's allow-list leaves push out, which is no push to use; the SMS below goes through the same gate (an allow-list without SMS ends suppressed there).
         if (o.action === 'sent' && o.delivery.status !== 'failed') return { delivered: true }; // accepted: never followed by an SMS
-        if (o.action === 'sent') pushFailed = true; // permanent for the push: the SMS below is the fallback
+        if (o.action === 'sent') {
+          pushFailed = true; // permanent for the push: the SMS below is the fallback
+          if (o.delivery.failureCode === 'INVALID_RECIPIENT') await this.clearRefused(out, partyId, reach); // T-1646: the token is refused, so it is not tried again
+        }
       } catch {
         out.failed += 1;
         return 'threw';
@@ -224,6 +244,21 @@ export class PerDiemNotices {
     return { delivered };
   }
 
+  /**
+   * T-1646: clears the token a push was just refused with, from its own device row and only while the row still holds it. The reach drops the push either way (the
+   * token is refused for this run's later rows), and a clear that throws is swallowed: the SMS fallback must still go, and the token is cleared on a later notice.
+   */
+  private async clearRefused(out: PerDiemNoticeSweep, partyId: string, reach: Reach): Promise<void> {
+    const push = reach.push;
+    if (!push) return;
+    reach.push = undefined;
+    try {
+      if (await this.d.identity.clearPushTokenIf(partyId, push.deviceId, push.token)) out.tokensCleared += 1;
+    } catch {
+      // Never keep the error: it may carry a device or token.
+    }
+  }
+
   /** The projection source (T-1447): see the header. No port, no vendor call. */
   private async sweepProjection(now: Date, out: PerDiemNoticeSweep): Promise<PerDiemNoticeSweep> {
     const from = new Date(now.getTime() - (this.d.lookbackMs ?? DEFAULT_LOOKBACK_MS));
@@ -237,13 +272,13 @@ export class PerDiemNotices {
          order by a.id limit ${PAGE}`,
         [PROJECTION_ACCOUNT_REF, this.d.provider, after],
       );
-      for (const a of page.rows) await this.projectedAccount(a.id, a.subject_id, a.member_party_id, from, out);
+      for (const a of page.rows) await this.projectedAccount(a.id, a.subject_id, a.member_party_id, from, now, out);
       if (page.rows.length < PAGE) return out;
       after = page.rows[page.rows.length - 1]!.id;
     }
   }
 
-  private async projectedAccount(accountId: string, enrolmentId: string, partyId: string, from: Date, out: PerDiemNoticeSweep): Promise<void> {
+  private async projectedAccount(accountId: string, enrolmentId: string, partyId: string, from: Date, now: Date, out: PerDiemNoticeSweep): Promise<void> {
     // The claims are computed in SQL (sha256 is built in) so that an entry already claimed, by either source, never takes a place in the page.
     const rows = (
       await this.d.db.query<{ id: string; direction: 'credit' | 'debit'; amount_minor: string | bigint; currency: string; external_id: string; malformed: boolean; tries: string | number }>(
@@ -271,7 +306,7 @@ export class PerDiemNotices {
       const h = entryNoticeHash(row.id);
       // The bank path's claim for the same bank row: the entry's key is '<accountRef>|<transactionRef>' and an account ref never holds '|'.
       const legacy = noticeHash(this.d.provider, row.external_id.slice(row.external_id.indexOf('|') + 1));
-      reach ??= await this.reachOf(partyId);
+      reach ??= await this.reachOf(partyId, now);
       const told = await this.tell(out, partyId, reach, row.direction, BigInt(row.amount_minor).toString(), row.currency, h);
       if (told === 'threw') {
         const tries = Number(row.tries);

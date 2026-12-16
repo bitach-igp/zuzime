@@ -138,6 +138,12 @@ export interface IdentityRepository {
    * id survives a sign-out, so a token left behind by the previous user of a shared phone must not reach the next one.
    */
   setPushToken(partyId: string, deviceId: string, token: string | null): Promise<boolean>;
+  /**
+   * Compare-and-clear (T-1646): sets the push token of the party's own device row to null only when the row still holds exactly `token`;
+   * `true` when it cleared. A newer registration on the device (another token), a row already cleared and an unknown device all answer false
+   * and write nothing. It never touches another party's row on the same device id (unlike `setPushToken`, which moves a token between parties).
+   */
+  clearPushTokenIf(partyId: string, deviceId: string, token: string): Promise<boolean>;
 
   createSession(s: SessionFamily): Promise<void>;
   findSession(sessionId: string): Promise<SessionFamily | undefined>;
@@ -325,6 +331,12 @@ export class InMemoryIdentityRepository implements IdentityRepository {
     const without = (d: Device): Device => ({ partyId: d.partyId, deviceId: d.deviceId, firstSeenAt: d.firstSeenAt, lastSeenAt: d.lastSeenAt });
     this.put(this.devices, `${partyId}|${deviceId}`, token === null ? without(own) : { ...without(own), pushToken: token });
     for (const [key, d] of [...this.devices]) if (d.deviceId === deviceId && d.partyId !== partyId && d.pushToken) this.put(this.devices, key, without(d));
+    return true;
+  }
+  async clearPushTokenIf(partyId: string, deviceId: string, token: string) {
+    const own = this.devices.get(`${partyId}|${deviceId}`);
+    if (!own || own.pushToken !== token) return false;
+    this.put(this.devices, `${partyId}|${deviceId}`, { partyId: own.partyId, deviceId: own.deviceId, firstSeenAt: own.firstSeenAt, lastSeenAt: own.lastSeenAt });
     return true;
   }
 

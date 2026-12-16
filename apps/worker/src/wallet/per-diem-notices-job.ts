@@ -3,7 +3,7 @@
 // with WHICH port. The port and its provider name are resolved when the run starts, never at boot (the pattern of UsBankingRecon and
 // DepositReconcileJob): a market with no `member-account` binding does nothing and never throws, and with `wallet.perDiem` off nothing
 // is resolved and no vendor is called. T-1613: the notice goes by push to the member's most recently seen device with a token, by SMS when none or when the
-// push fails; the job only passes the sweep the identity store's `listDevices` beside `findUser`.
+// push fails; the job only passes the sweep the identity store's `listDevices` and `clearPushTokenIf` (T-1646) beside `findUser`.
 //
 // No overlap (T-1223 review notes): "never two" holds within one process and one notify key store only, so this job must not run twice
 // at once. Three layers: (1) the Scheduler times the next run from the END of the last (scheduler.ts, `runOnce`), so one worker never
@@ -33,8 +33,8 @@ export interface PerDiemNoticesJobDeps {
   port: () => MemberAccountPort | undefined;
   /** The `ops.external_ref` provider name of that binding; called with the port. */
   provider: () => string;
-  /** `findUser` for the phone and `listDevices` for the push token (T-1613): the member is told by push first, by SMS when none or when the push fails. */
-  identity: Pick<IdentityRepository, 'findUser' | 'listDevices'>;
+  /** `findUser` for the phone, `listDevices` for the push token (T-1613: told by push first, by SMS when none or when the push fails) and `clearPushTokenIf` for a token the push channel refused (T-1646). */
+  identity: Pick<IdentityRepository, 'findUser' | 'listDevices' | 'clearPushTokenIf'>;
   /**
    * Called once per run, after the flag and the port: a FRESH service each time, so its in-memory deferred list (quiet-hours rows with
    * phone numbers, never drained) is dropped after the sweep. `undefined` when `notify` is unbound: the run does nothing. `send` only:
@@ -46,7 +46,7 @@ export interface PerDiemNoticesJobDeps {
 
 export type PerDiemNoticesRun = PerDiemNoticeSweep | { skipped: 'running' };
 
-const nothing = (): PerDiemNoticeSweep => ({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+const nothing = (): PerDiemNoticeSweep => ({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
 
 export class PerDiemNoticesJob {
   private readonly d: PerDiemNoticesJobDeps;

@@ -179,6 +179,18 @@ export class PostgresIdentityRepository implements IdentityRepository {
     });
   }
 
+  async clearPushTokenIf(partyId: string, deviceId: string, token: string): Promise<boolean> {
+    // Sealed values carry a random IV, so the comparison is made on the opened value: the row is locked, read, compared and cleared in one transaction,
+    // and a registration racing it either lands first (the tokens differ: no clear) or waits for the lock and then overwrites the cleared row.
+    return this.db.transaction(async (tx) => {
+      const r = await tx.query<Pick<DeviceRow, 'push_token_sealed'>>(`select push_token_sealed from identity.device where party_id = $1 and device_id = $2 for update`, [partyId, deviceId]);
+      const sealed = r.rows[0]?.push_token_sealed;
+      if (!sealed || this.pii.open(sealed, COL.devicePushToken) !== token) return false;
+      await tx.query(`update identity.device set push_token_sealed = null where party_id = $1 and device_id = $2`, [partyId, deviceId]);
+      return true;
+    });
+  }
+
   // ---- sessions (REQ-AUTH-007) ----
 
   async createSession(s: SessionFamily): Promise<void> {

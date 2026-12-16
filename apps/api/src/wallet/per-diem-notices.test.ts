@@ -2,11 +2,13 @@
 // `wallet.perDiem`. Over the MemberAccountSimulator, the NotifySimulator behind a real NotifyService and the Postgres preference store, in PGlite.
 // Each test uses its own provider name, so the sweeps of different tests never see each other's accounts.
 // T-1447: with `notify.projectionNotices` on the same sweep reads `ledger.projection_entry` rows (ingested by ProjectionService from the same simulator) instead of the bank listing.
+// T-1646: push token hygiene at send time (H1 to H5): an age limit for the device, a refused token cleared by compare-and-clear.
 // T-1613: a notice goes by push when the member has a push token, by SMS when none is registered or the push comes back `failed` (N1 to N5, on both sources).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
 import { money, uuidv7 } from '@zuz/domain';
 import { fixedClock, MemberAccountError, MemberAccountSimulator, NotifyError, NotifyService, NotifySimulator, type AdvanceableClock, type Delivery, type MemberAccountPort, type MemberAccountTransaction, type Notification } from '@zuz/ports';
-import type { Device, UserAccount } from '../auth/repository.ts';
+import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import type { Database } from '../db.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { ensureAccount, perDiemSource, ProjectionService } from '../ledger/projection.ts';
@@ -15,7 +17,7 @@ import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
 import { putMarker } from '../ops/workflow-marker.ts';
-import { CREDIT_TEMPLATE, DEBIT_TEMPLATE, entryNoticeHash, noticeHash, noticeKey, noticeSubjectId, NOTICE_MARKER_KIND, PerDiemNotices } from './per-diem-notices.ts';
+import { CREDIT_TEMPLATE, DEBIT_TEMPLATE, entryNoticeHash, noticeHash, noticeKey, noticeSubjectId, NOTICE_MARKER_KIND, PerDiemNotices, PUSH_DEVICE_MAX_AGE_DAYS } from './per-diem-notices.ts';
 
 const T0 = '2026-12-07T09:00:00Z';
 const NOW = new Date('2026-12-07T09:30:00Z');
@@ -52,13 +54,18 @@ class FlakySms extends NotifySimulator {
   attempts = 0;
   /** While on, a push is answered `failed` (the answer is cached by key, as an adapter's key store does, whatever the channel of the repeat). */
   failPush = false;
+  /** The failure code of a failed push (T-1646): `INVALID_RECIPIENT` is what the Expo adapter reports for a token the ticket refused. */
+  pushFailureCode: NonNullable<Delivery['failureCode']> = 'INVALID_RECIPIENT';
+  /** Runs inside a push send, before the answer: a test changes the device row here, as a registration racing the sweep would. */
+  duringPush: (() => Promise<void>) | undefined;
   private readonly failedPushes = new Map<string, Delivery>();
   override async send(n: Notification, key: string): Promise<Delivery> {
     this.attempts += 1;
     const cached = this.failedPushes.get(key);
     if (cached) return cached;
+    if (n.channel === 'push') await this.duringPush?.();
     if (n.channel === 'push' && this.failPush) {
-      const failed: Delivery = { messageId: `msg-push-failed-${this.failedPushes.size}`, channel: 'push', status: 'failed', failureCode: 'INVALID_RECIPIENT' };
+      const failed: Delivery = { messageId: `msg-push-failed-${this.failedPushes.size}`, channel: 'push', status: 'failed', failureCode: this.pushFailureCode };
       this.failedPushes.set(key, failed);
       return failed;
     }
@@ -82,8 +89,8 @@ const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date; 
   const clock = fixedClock(T0) as AdvanceableClock;
   const bank = new Bank(clock);
   const sms = new FlakySms();
-  const users = new Map<string, UserAccount>();
-  const devices = new Map<string, Device[]>();
+  /** The real in-memory identity store: the sweep's `clearPushTokenIf` is the repository's own (T-1646), so a clear by device would show. */
+  const identity = new InMemoryIdentityRepository();
   const notify = new NotifyService(sms, new PostgresPreferenceStore(db), o.notifyAt ?? (() => NOW));
   const sweeper = (port: MemberAccountPort | 'none' = bank, projection: boolean = o.projection ?? false, database: Database = db) =>
     new PerDiemNotices({
@@ -91,7 +98,7 @@ const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date; 
       flags: new StaticFlags(undefined, { 'wallet.perDiem': o.flag ?? true, 'notify.projectionNotices': projection }),
       port: port === 'none' ? undefined : port,
       provider,
-      identity: { findUser: async (id) => users.get(id), listDevices: async (id) => devices.get(id) ?? [] },
+      identity,
       notify,
       ...(o.lookbackMs ? { lookbackMs: o.lookbackMs } : {}),
       ...(o.entryPage ? { entryPage: o.entryPage } : {}),
@@ -112,8 +119,8 @@ const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date; 
     if (opened.status === 'owner_rejected') throw new Error('unexpected');
     await linkRef(db, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolment, provider, externalId: opened.accountRef });
     const phone = s.phone === null ? undefined : (s.phone ?? `+97250${String(1000000 + phones)}`);
-    if (phone) users.set(party, { partyId: party, phone, status: 'active', roles: [], createdAt: T0 });
-    devices.set(party, (s.devices ?? []).map((d, i) => ({ partyId: party, deviceId: `dev-${i}`, firstSeenAt: T0, lastSeenAt: d.lastSeenAt, ...(d.token ? { pushToken: d.token } : {}) })));
+    if (phone) await identity.createUser({ partyId: party, phone, status: 'active', roles: [], createdAt: T0 });
+    for (const [i, d] of (s.devices ?? []).entries()) await identity.upsertDevice({ partyId: party, deviceId: `dev-${i}`, firstSeenAt: T0, lastSeenAt: d.lastSeenAt, ...(d.token ? { pushToken: d.token } : {}) });
     return { enrolment, party, accountRef: opened.accountRef, phone };
   };
   /** Posts the bank's rows into the projection as of `now` (their recorded_at), the way the backfill and the hint do; the bank's listing counter is then reset. */
@@ -126,7 +133,7 @@ const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date; 
     bank.silent = o.projection ?? false; // in projection mode the bank shows nothing to a sweep: only the projection can produce a notice
     return accountId;
   };
-  return { provider, clock, bank, sms, homeRef, sweeper, student, ingest };
+  return { provider, clock, bank, sms, homeRef, sweeper, student, ingest, identity };
 };
 
 const count = async (sql: string) => Number((await db.query<{ n: string }>(sql)).rows[0]!.n);
@@ -136,14 +143,14 @@ describe('PerDiemNotices (T-1223)', () => {
     const off = world({ flag: false });
     const s = await off.student();
     off.bank.credit(s.accountRef, USD(500n));
-    expect(await off.sweeper().sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+    expect(await off.sweeper().sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
     expect(off.bank.listCalls).toBe(0);
     expect(off.sms.sent).toHaveLength(0);
 
     const on = world();
     const t = await on.student();
     on.bank.credit(t.accountRef, USD(500n));
-    expect(await on.sweeper('none').sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+    expect(await on.sweeper('none').sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
     expect(on.bank.listCalls).toBe(0);
     expect(on.sms.sent).toHaveLength(0);
   });
@@ -155,7 +162,7 @@ describe('PerDiemNotices (T-1223)', () => {
     const mv = await w.bank.move({ fromRef: s.accountRef, toRef: w.homeRef, amount: USD(1234n), memo: 'Dinner with Dana Cohen' }, 'move-key-0001');
     expect(mv.status).toBe('sent');
     const r = await w.sweeper().sweep(NOW);
-    expect(r).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+    expect(r).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
     expect(w.sms.sent).toHaveLength(2);
     const credit = w.sms.sent.find((n) => n.template === CREDIT_TEMPLATE)!;
     const debit = w.sms.sent.find((n) => n.template === DEBIT_TEMPLATE)!;
@@ -227,7 +234,7 @@ describe('PerDiemNotices (T-1223)', () => {
     const s = await w.student();
     w.bank.credit(s.accountRef, USD(100n));
     w.sms.failNext = 1;
-    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 1 });
+    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 1, tokensCleared: 0 });
     expect(w.sms.sent).toHaveLength(0);
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, failed: 0 });
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0 });
@@ -252,7 +259,7 @@ describe('PerDiemNotices (T-1223)', () => {
     w.bank.credit(a.accountRef, USD(100n));
     w.bank.credit(b.accountRef, USD(200n));
     w.bank.unavailable.add(a.accountRef);
-    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 1, unavailableCodes: { PROVIDER_UNAVAILABLE: 1 }, deferred: 0, failed: 0 });
+    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 1, unavailableCodes: { PROVIDER_UNAVAILABLE: 1 }, deferred: 0, failed: 0, tokensCleared: 0 });
     expect(w.sms.sent.map((n) => n.to)).toEqual([b.phone]);
     w.bank.unavailable.clear();
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1 });
@@ -274,7 +281,7 @@ describe('PerDiemNotices (T-1223)', () => {
     const w = world();
     const gone = await w.student({ status: 'removed' });
     w.bank.credit(gone.accountRef, USD(100n));
-    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
     expect(w.bank.listCalls).toBe(0);
     expect(w.sms.sent).toHaveLength(0);
   });
@@ -327,7 +334,7 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     w.bank.credit(s.accountRef, USD(2500n));
     await w.bank.move({ fromRef: s.accountRef, toRef: w.homeRef, amount: USD(1234n), memo: 'Dinner with Dana Cohen' }, 'move-key-1447');
     await w.ingest(s);
-    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
     expect(w.bank.listCalls).toBe(0);
     expect(w.sms.sent.find((n) => n.template === CREDIT_TEMPLATE)).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '2500', currency: 'USD' } });
     expect(w.sms.sent.find((n) => n.template === DEBIT_TEMPLATE)).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '1234', currency: 'USD' } });
@@ -362,7 +369,7 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     const s = await w.student();
     w.bank.credit(s.accountRef, USD(700n));
     await w.ingest(s);
-    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
     expect(w.bank.listCalls).toBe(1);
     const row = (await collect(w.bank, s.accountRef))[0]!;
     expect(await count(`select count(*) n from ops.workflow_marker where kind = '${NOTICE_MARKER_KIND}' and claim = '${noticeHash(w.provider, row.transactionRef)}'`)).toBe(1);
@@ -373,7 +380,7 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     p.bank.credit(t.accountRef, USD(300n));
     await p.ingest(t);
     p.bank.silent = true;
-    expect(await p.sweeper().sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+    expect(await p.sweeper().sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
     expect(p.sms.sent).toHaveLength(0);
   });
 
@@ -388,7 +395,7 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     const t = await off.student();
     off.bank.credit(t.accountRef, USD(700n));
     await off.ingest(t);
-    expect(await off.sweeper('none').sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+    expect(await off.sweeper('none').sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
     expect(off.sms.sent).toHaveLength(0);
   });
 
@@ -509,7 +516,7 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
       const entry = uuidv7(NOW);
       await db.query(`insert into ledger.projection_entry (id, account_id, direction, amount_minor, currency, posted_at, recorded_at) values ($1, $2, 'credit', 100, 'USD', $3, $4)`, [entry, accountId, T0, NOW]);
       await linkRef(db, { entityType: 'projection_entry', entityId: entry, provider: w.provider, externalId: 'no-separator' });
-      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 1 });
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 1, tokensCleared: 0 });
       expect(w.sms.attempts).toBe(0);
       expect(await markers(s.enrolment)).toBe(0);
     });
@@ -570,7 +577,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       const w = world({ projection });
       const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
       await credited(w, s, 2500n);
-      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
       expect(pushes(w)).toHaveLength(1);
       expect(pushes(w)[0]).toMatchObject({ channel: 'push', to: TOKEN, template: CREDIT_TEMPLATE, locale: 'en', category: 'money', data: { amount: '2500', currency: 'USD' } });
       expect(texts(w)).toHaveLength(0);
@@ -589,12 +596,12 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       expect(pushes(w)).toHaveLength(0);
     });
 
-    it('N3 a push answered failed gives one SMS for the entry, and a replay sends nothing on either channel', async () => {
+    it('N3 a push answered failed (a refused token, cleared) gives one SMS for the entry, and a replay sends nothing on either channel', async () => {
       const w = world({ projection });
       const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
       w.sms.failPush = true;
       await credited(w, s, 2500n);
-      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 1 });
       expect(pushes(w)).toHaveLength(0); // the failed push is not a delivery
       expect(texts(w)).toHaveLength(1);
       expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, locale: 'en', category: 'money', data: { amount: '2500', currency: 'USD' } });
@@ -641,7 +648,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
       await new PostgresPreferenceStore(db).set(s.party, { channels: { money: ['sms'] } }, NOW);
       await credited(w, s, 2500n);
-      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
       expect(pushes(w)).toHaveLength(0);
       expect(texts(w)).toHaveLength(1);
       expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, data: { amount: '2500', currency: 'USD' } });
@@ -674,6 +681,144 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       expect(await markers(s.enrolment)).toBeGreaterThan(0);
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, failed: 0 });
       expect(w.sms.attempts).toBe(0);
+    });
+
+    // T-1646: push token hygiene at send time. The age limit, the clear of a refused token, and the pinned push-only case.
+    const DAY = 86_400_000;
+    const seen = (daysBefore: number, extraMs = 0) => new Date(NOW.getTime() - daysBefore * DAY - extraMs).toISOString();
+    const tokenOf = async (w: ReturnType<typeof world>, party: string) => (await w.identity.listDevices(party)).map((d) => d.pushToken);
+
+    it('H1 a push-only allow-list whose push is answered failed sends no SMS, counts the notice once, marks the row, and a replay sends nothing', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: seen(1) }] });
+      await new PostgresPreferenceStore(db).set(s.party, { channels: { money: ['push'] } }, NOW);
+      w.sms.failPush = true;
+      w.sms.pushFailureCode = 'PROVIDER_UNAVAILABLE'; // a failure that clears no token: this case is about the channel gate only
+      await credited(w, s, 2500n);
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 1, tokensCleared: 0 });
+      expect(texts(w)).toHaveLength(0); // the SMS met the gate: not in the member's allow-list, so it ended suppressed
+      expect(pushes(w)).toHaveLength(0);
+      expect(w.sms.attempts).toBe(1); // the one push
+      expect(await markers(s.enrolment)).toBeGreaterThan(0);
+      w.sms.failPush = false;
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: projection ? 0 : 1, sent: 0, failed: 0 });
+      expect(w.sms.attempts).toBe(1);
+      expect(texts(w)).toHaveLength(0);
+      expect(pushes(w)).toHaveLength(0);
+    });
+
+    it('H2 the newest device with a token is chosen only when seen within the age limit: 91 days goes by SMS, 89 days by push', async () => {
+      const old = world({ projection });
+      const a = await old.student({ devices: [{ token: 'ExponentPushToken[stale-newer]', lastSeenAt: seen(91) }, { token: 'ExponentPushToken[stale-older]', lastSeenAt: seen(120) }] });
+      await credited(old, a, 100n);
+      expect(await old.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1, failed: 0, tokensCleared: 0 });
+      expect(pushes(old)).toHaveLength(0);
+      expect(texts(old)).toHaveLength(1);
+      expect(texts(old)[0]).toMatchObject({ channel: 'sms', to: a.phone });
+      expect(old.sms.attempts).toBe(1); // no push attempt
+      expect(await tokenOf(old, a.party)).toEqual(['ExponentPushToken[stale-newer]', 'ExponentPushToken[stale-older]']); // an old token is not chosen, and not cleared
+
+      const fresh = world({ projection });
+      const b = await fresh.student({ devices: [{ token: 'ExponentPushToken[fresh]', lastSeenAt: seen(89) }, { token: 'ExponentPushToken[stale]', lastSeenAt: seen(120) }] });
+      await credited(fresh, b, 100n);
+      expect(await fresh.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1, failed: 0 });
+      expect(pushes(fresh).map((n) => n.to)).toEqual(['ExponentPushToken[fresh]']);
+      expect(texts(fresh)).toHaveLength(0);
+    });
+
+    it('H2 the age limit is PUSH_DEVICE_MAX_AGE_DAYS before the run\'s now, counted inclusive: the limit itself is chosen, one millisecond past it is not', async () => {
+      expect(PUSH_DEVICE_MAX_AGE_DAYS).toBe(90);
+      const at = world({ projection });
+      const a = await at.student({ devices: [{ token: TOKEN, lastSeenAt: seen(PUSH_DEVICE_MAX_AGE_DAYS) }] });
+      await credited(at, a, 100n);
+      expect(await at.sweeper().sweep(NOW)).toMatchObject({ sent: 1 });
+      expect(pushes(at)).toHaveLength(1);
+      const past = world({ projection });
+      const b = await past.student({ devices: [{ token: TOKEN, lastSeenAt: seen(PUSH_DEVICE_MAX_AGE_DAYS, 1) }] });
+      await credited(past, b, 100n);
+      expect(await past.sweeper().sweep(NOW)).toMatchObject({ sent: 1 });
+      expect(pushes(past)).toHaveLength(0);
+      expect(texts(past)).toHaveLength(1);
+    });
+
+    it('H3 a push answered failed INVALID_RECIPIENT clears that token from its device row, goes by SMS once, is not counted failed, and the next notice goes by SMS with no push attempt', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: seen(1) }] });
+      w.sms.failPush = true; // INVALID_RECIPIENT, the default of the simulator
+      await credited(w, s, 100n);
+      const first = await w.sweeper().sweep(NOW);
+      expect(first).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 1 });
+      expect(JSON.stringify(first)).not.toContain(TOKEN);
+      expect(await tokenOf(w, s.party)).toEqual([undefined]);
+      expect(texts(w)).toHaveLength(1);
+      expect(w.sms.attempts).toBe(2); // one push, one SMS
+      // The next notice for the member: no token on any device, so no push attempt.
+      await credited(w, s, 200n);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, failed: 0, tokensCleared: 0 });
+      expect(w.sms.attempts).toBe(3); // one SMS, no push
+      expect(texts(w).map((n) => n.data['amount'])).toEqual(expect.arrayContaining(['100', '200']));
+      expect(pushes(w)).toHaveLength(0);
+    });
+
+    it('H3 within one run, the rows after a cleared token for the same member go by SMS with no further push attempt', async () => {
+      const w = world({ projection: false });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: seen(1) }] });
+      w.sms.failPush = true;
+      w.bank.credit(s.accountRef, USD(100n));
+      w.bank.credit(s.accountRef, USD(200n));
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 2, failed: 0, tokensCleared: 1 });
+      expect(texts(w)).toHaveLength(2);
+      expect(w.sms.attempts).toBe(3); // one push for the first row, two SMS
+    });
+
+    it('H4 a device that registered another token between the push and the clear keeps the new token, and the notice still goes by SMS', async () => {
+      const w = world({ projection });
+      const NEW = 'ExponentPushToken[member-new]';
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: seen(1) }] });
+      w.sms.failPush = true;
+      w.sms.duringPush = async () => {
+        await w.identity.upsertDevice({ partyId: s.party, deviceId: 'dev-0', firstSeenAt: T0, lastSeenAt: NOW.toISOString(), pushToken: NEW });
+      };
+      await credited(w, s, 100n);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1, failed: 0, tokensCleared: 0 });
+      expect(await tokenOf(w, s.party)).toEqual([NEW]);
+      expect(texts(w)).toHaveLength(1);
+    });
+
+    it('H4 a refused token on a device row shared with another member clears nothing of the other member\'s row', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: seen(1) }] });
+      const other = randomUUID();
+      await w.identity.upsertDevice({ partyId: other, deviceId: 'dev-0', firstSeenAt: T0, lastSeenAt: seen(1), pushToken: TOKEN }); // the same install id and token under another party
+      w.sms.failPush = true;
+      await credited(w, s, 100n);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ tokensCleared: 1 });
+      expect(await tokenOf(w, s.party)).toEqual([undefined]);
+      expect(await tokenOf(w, other)).toEqual([TOKEN]);
+    });
+
+    it.each(['RATE_LIMITED', 'PROVIDER_UNAVAILABLE'] as const)('H5 a push answered failed %s clears nothing, and goes by SMS', async (code) => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: seen(1) }] });
+      w.sms.failPush = true;
+      w.sms.pushFailureCode = code;
+      await credited(w, s, 100n);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1, failed: 0, tokensCleared: 0 });
+      expect(await tokenOf(w, s.party)).toEqual([TOKEN]);
+      expect(texts(w)).toHaveLength(1);
+    });
+
+    it('a failed clear does not lose the notice: the SMS still goes, nothing is counted cleared, the token stays', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: seen(1) }] });
+      w.sms.failPush = true;
+      w.identity.clearPushTokenIf = async () => {
+        throw new Error('connection reset');
+      };
+      await credited(w, s, 100n);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1, failed: 0, tokensCleared: 0 });
+      expect(texts(w)).toHaveLength(1);
+      expect(await tokenOf(w, s.party)).toEqual([TOKEN]);
     });
   });
 
