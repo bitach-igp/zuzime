@@ -4,11 +4,13 @@
 //   node tools/cards/graph.mjs ready [--tasks specs/tasks] [--git-log <file|->] [--in-flight T-0001 T-0002] [--json]
 //   node tools/cards/graph.mjs lanes --max 3 [same options]
 //   node tools/cards/graph.mjs blocked|held [same options]   why a card is not ready, one line per card
+//   node tools/cards/graph.mjs stale [--check] [same options]  cards whose STATUS or README row still says the PR is pending, open or a draft after their merge (T-1653)
 //   node tools/cards/graph.mjs --why T-0723 [same options]    the classification evidence for one card
 //
 // A card's prose says whether it can be built: the first STATUS line, a title prefix (BLOCKED, SCOPING:, ...) and the
 // README index row are read into one status: ready | blocked | superseded | needs-owner | scoping | deferred.
 // `ready` and `lanes` keep only `ready` cards that no unmet `after` or in-flight card holds back.
+// A card whose first STATUS line says SLICED into named children is `sliced`: done when every child is done, held otherwise.
 //
 // Pass `git log --format=%s origin/main` as --git-log; without it only a card's own STATUS can mark it done.
 // The `[P]` marker is reported but never trusted: lanes are decided by the Files: lists.
@@ -127,6 +129,34 @@ function parseAfter(reqLine) {
   return [...found].sort();
 }
 
+// A first STATUS line that starts with SLICED names its children after "into": `into T-a to T-b`, `into T-a, T-b and T-c`
+// or `into six build cards: [T-a](T-a.md), ...`. The list ends at the first sentence end, `;` or ` (`.
+const SLICED_STATUS = /^SLICED\b/;
+const CHILD_RUN = 1000;
+
+function parseSliced(status) {
+  if (!SLICED_STATUS.test(status)) return null;
+  const at = /\binto\b/.exec(status);
+  if (!at) return { children: [], phrase: '' };
+  const rest = status.slice(at.index + at[0].length);
+  const end = rest.search(/\.(?:\s|$)|;| \(/);
+  const segment = (end < 0 ? rest : rest.slice(0, end)).trim();
+  const found = new Set();
+  const tok = /(T-\d{4})(?:\s*(?:to|\.\.)\s*(T-\d{4}))?/g;
+  let t;
+  while ((t = tok.exec(segment)) !== null) {
+    if (t[2] && num(t[2]) >= num(t[1]) && num(t[2]) - num(t[1]) < CHILD_RUN) {
+      for (let n = num(t[1]); n <= num(t[2]); n += 1) found.add(idOf(n));
+    } else {
+      found.add(t[1]);
+      if (t[2]) found.add(t[2]);
+    }
+  }
+  return { children: [...found].sort(), phrase: `into ${clipPhrase(segment)}` };
+}
+
+const clipPhrase = (t) => (t.length > 60 ? `${t.slice(0, 59)}…` : t);
+
 export function parseCard(text, warn = () => {}) {
   const lines = text.split(/\r?\n/);
   const head = /^#\s+(?:T-)?(T-\d{4})\s+((?:\[[^\]]*\]\s*)*)(.*)$/.exec(lines[0] ?? '');
@@ -154,6 +184,9 @@ export function parseCard(text, warn = () => {}) {
         return paths;
       });
   }
+  // null when the first STATUS line does not start with SLICED, [] when it names no child; a card is never its own child.
+  const sliced = parseSliced(status);
+  if (sliced !== null) sliced.children = sliced.children.filter((k) => k !== head[1]);
   return {
     id: head[1],
     title: head[3].trim(),
@@ -162,6 +195,8 @@ export function parseCard(text, warn = () => {}) {
     after: parseAfter(reqLine),
     files,
     status,
+    children: sliced === null ? null : sliced.children,
+    slicedPhrase: sliced === null ? '' : sliced.phrase,
     laterStatus,
     body: lines.slice(1).filter((l) => !/^STATUS\b/.test(l)).join('\n'),
     delivered: lines.some((l) => !/^STATUS\b/.test(l) && DELIVERED_LINE.test(l)),
@@ -203,7 +238,12 @@ export function classify(card) {
     ...(SETTLED_STATUS.test(card.status ?? '') ? [] : firstMatches(card.body ?? '', BODY_RULES, 'body')),
     ...firstMatches(card.index ?? '', INDEX_RULES, 'README'),
   ];
-  const status = CATEGORIES.find((c) => evidence.some((e) => e.category === c)) ?? 'ready';
+  let status = CATEGORIES.find((c) => evidence.some((e) => e.category === c)) ?? 'ready';
+  // A parent sliced into named children is judged by its children, whatever its "Was:" tail still says; "folded into" stays superseded.
+  if (status !== 'superseded' && (card.children ?? []).length > 0) {
+    status = 'sliced';
+    evidence.unshift({ source: 'STATUS', category: 'sliced', phrase: `SLICED ${card.slicedPhrase ?? ''}`.trim() });
+  }
   return { status, evidence };
 }
 
@@ -240,14 +280,48 @@ function isSpecSubject(subject) {
   return SPEC_DESCRIPTION.test(description);
 }
 
-/** Cards cited by the trailing [T-NNNN] tags of a merge subject (optionally followed by (#N)), minus spec merges. */
-export function doneFromLog(log) {
-  const done = new Set();
+/** Card id to the PR numbers of its merges: the trailing [T-NNNN] tags of a subject (optionally followed by (#N)), minus spec merges. */
+export function mergesFromLog(log) {
+  const merges = new Map();
   for (const line of String(log ?? '').split(/\r?\n/)) {
     const ids = trailingTags(line);
-    if (ids && !isSpecSubject(line)) for (const id of ids) done.add(id);
+    if (!ids || isSpecSubject(line)) continue;
+    const pr = /\(#(\d+)\)\s*$/.exec(line);
+    for (const id of ids) {
+      if (!merges.has(id)) merges.set(id, []);
+      if (pr) merges.get(id).push(Number(pr[1]));
+    }
   }
-  return done;
+  return merges;
+}
+
+/** Cards cited by the trailing [T-NNNN] tags of a merge subject (optionally followed by (#N)), minus spec merges. */
+export function doneFromLog(log) {
+  return new Set(mergesFromLog(log).keys());
+}
+
+// A STATUS or README cell that still says the PR is not merged: "PR pending", "PR open", or a draft reference "(#N, draft".
+// Only the text before a "Was:" tail counts: the tail is history.
+const STALE_PHRASE = /\bPR (?:pending|open)\b|\(#\d+,\s*draft\b/i;
+
+function stalePhrase(text) {
+  const m = STALE_PHRASE.exec(String(text ?? '').split(/\bWas:/i)[0]);
+  return m ? m[0] : null;
+}
+
+/** The cards whose merge is in the log while their first STATUS line or README cell still says the PR is pending, open or a draft. */
+export function staleCards(cards, merges) {
+  const stale = [];
+  for (const c of cards) {
+    const prs = merges.get(c.id);
+    if (!prs) continue;
+    const hits = [['STATUS', c.status], ['README', c.index]].flatMap(([source, text]) => {
+      const phrase = stalePhrase(text);
+      return phrase === null ? [] : [{ source, phrase }];
+    });
+    if (hits.length > 0) stale.push({ id: c.id, hits, pr: prs.length > 0 ? Math.min(...prs) : null });
+  }
+  return stale;
 }
 
 /** How many subjects end in a [T-NNNN] tag run (spec merges included): a measure of how much history the log holds. */
@@ -365,7 +439,8 @@ function cycles(cards) {
 
 export function analyse(cards, { log = '', inFlight = [], assumeDone = [], max = 3, warn = () => {} } = {}) {
   const known = new Set(cards.map((c) => c.id));
-  const merged = doneFromLog(log);
+  const merges = mergesFromLog(log);
+  const merged = new Set(merges.keys());
   // Closure starts only from cards that were really built: merged, STATUS DONE, or assumed. A RETIRED or
   // DECIDED card was never built, so its `after` proves nothing about the cards before it.
   const seeds = new Set(cards.filter((c) => merged.has(c.id) || /^DONE\b/.test(c.status)).map((c) => c.id));
@@ -398,9 +473,23 @@ export function analyse(cards, { log = '', inFlight = [], assumeDone = [], max =
 
   // Prose-only done (decided, done, delivered with a planning PR): accepted when the README row holds nothing and every
   // `after` card is done; repeated, because one such card can unblock the next.
+  // A parent sliced into named children is done when every child is (log, DONE, or prose-done); a child that is itself a
+  // sliced parent resolves in a later pass of the same loop.
   const delivered = [];
+  const slicedDone = [];
+  const slicedParents = cards.filter((c) => classify(c).status === 'sliced');
+  // A SLICED line that names no child stays as it was; it is worth a warning only while the card is open.
+  for (const c of cards) {
+    if (c.children?.length === 0 && !merged.has(c.id) && !done.has(c.id)) warn(`${c.id}: STATUS says SLICED but names no child card (no "into T-a to T-b"); kept as today`);
+  }
   for (let changed = true; changed; ) {
     changed = false;
+    for (const p of slicedParents) {
+      if (done.has(p.id) || !p.children.every((k) => done.has(k))) continue;
+      done.add(p.id);
+      slicedDone.push(p.id);
+      changed = true;
+    }
     for (const c of cards) {
       const viaStatus = SOFT_DONE_STATUS.test(c.status) && !DONE_STATUS.test(c.status);
       if (done.has(c.id) || !(viaStatus || c.delivered)) continue;
@@ -411,6 +500,7 @@ export function analyse(cards, { log = '', inFlight = [], assumeDone = [], max =
     }
   }
   delivered.sort((a, b) => a.id.localeCompare(b.id));
+  slicedDone.sort();
 
   const flying = new Set();
   for (const id of inFlight) {
@@ -426,6 +516,12 @@ export function analyse(cards, { log = '', inFlight = [], assumeDone = [], max =
   for (const c of cards) {
     if (done.has(c.id)) continue;
     const { status, evidence } = classify(c);
+    if (status === 'sliced') {
+      const open = c.children.filter((k) => !done.has(k)).map((k) => (known.has(k) ? k : `${k} (no such card)`));
+      const top = evidence.find((e) => e.category === status);
+      held.push({ id: c.id, status, phrase: top.phrase, source: top.source, reason: `sliced: ${open.join(', ')} not done` });
+      continue;
+    }
     if (status !== 'ready') {
       const top = evidence.find((e) => e.category === status);
       const reason = `${status}: "${top.phrase}" in ${top.source}`;
@@ -448,7 +544,7 @@ export function analyse(cards, { log = '', inFlight = [], assumeDone = [], max =
     if (c.files === null || c.files.length === 0) continue;
     if (running.every((r) => conflict(r, c) === null) && lanes.every((l) => conflict(l, c) === null)) lanes.push(c);
   }
-  return { ready, lanes, blocked, held, delivered, inferredDone };
+  return { ready, lanes, blocked, held, delivered, inferredDone, slicedDone, stale: staleCards(cards, merges), done, cardIds: known };
 }
 
 function brief(c) {
@@ -456,6 +552,16 @@ function brief(c) {
 }
 
 const clip = (t, n = 160) => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
+
+const cardExists = (result, id) => result.cardIds.has(id);
+
+/** `STATUS  "PR pending"  merged as (#12)`: the stale evidence of one card, with its id first when `withId` is set. */
+function staleLine(s, withId = true) {
+  const phrases = [...new Set(s.hits.map((h) => h.phrase))].map((p) => `"${p}"`).join(', ');
+  const sources = s.hits.map((h) => h.source).join('+');
+  const merged = s.pr === null ? 'merged (no PR number)' : `merged as (#${s.pr})`;
+  return withId ? `${s.id}  ${sources}  ${phrases}  ${merged}` : `${sources} ${phrases}, ${merged}`;
+}
 
 /** The classification evidence for one card, and where it ended up in this run. */
 function why(card, result) {
@@ -472,11 +578,18 @@ function why(card, result) {
   if (k.evidence.length === 0) out.push('  none: no hold phrase in the STATUS line, the title prefix or the README row');
   for (const e of k.evidence) out.push(`  ${e.source.padEnd(6)} ${e.category.padEnd(11)} "${e.phrase}"`);
   out.push(`after: ${card.after.length === 0 ? 'none' : card.after.join(', ')}`);
+  const stale = result.stale.find((s) => s.id === card.id);
+  out.push(`stale: ${stale ? staleLine(stale, false) : 'no'}`);
+  if (k.status === 'sliced') {
+    out.push('sliced into:');
+    for (const child of card.children) out.push(`  ${child} ${!result.done.has(child) && !cardExists(result, child) ? '(no such card)' : result.done.has(child) ? 'done' : 'not done'}`);
+  }
   out.push(`this run: ${where}`);
   return out.join('\n');
 }
 
-export function main(argv, warn = (m) => process.stderr.write(`graph: ${m}\n`)) {
+/** The text a command prints and its exit code: 1 only for `stale --check` with a stale card. */
+export function run(argv, warn = (m) => process.stderr.write(`graph: ${m}\n`)) {
   const opts = parseArgs(argv);
   const log = readLog(opts, warn);
   const cards = loadCards(opts.tasks, warn);
@@ -484,29 +597,38 @@ export function main(argv, warn = (m) => process.stderr.write(`graph: ${m}\n`)) 
   if (opts.why !== null) {
     const card = cards.find((c) => c.id === opts.why);
     if (!card) throw new Error(`--why ${opts.why}: no such card`);
-    return why(card, result);
+    return { out: why(card, result), code: 0 };
+  }
+  if (opts.command === 'stale') {
+    const code = opts.check && result.stale.length > 0 ? 1 : 0;
+    if (opts.json) return { out: JSON.stringify(result.stale, null, 2), code };
+    return { out: [`stale (${result.stale.length}):`, ...result.stale.map((s) => staleLine(s))].join('\n'), code };
   }
   if (opts.json) {
-    return JSON.stringify({ ready: result.ready.map(brief), lanes: result.lanes.map(brief), blocked: result.blocked, held: result.held, delivered: result.delivered.map((c) => c.id), inferredDone: result.inferredDone }, null, 2);
+    return { out: JSON.stringify({ ready: result.ready.map(brief), lanes: result.lanes.map(brief), blocked: result.blocked, held: result.held, delivered: result.delivered.map((c) => c.id), inferredDone: result.inferredDone }, null, 2), code: 0 };
   }
   const title = new Map(cards.map((c) => [c.id, c.title]));
   const line = (e) => `${e.id} ${e.reason}  ${clip(title.get(e.id) ?? '', 70)}`;
-  if (opts.command === 'blocked') return [`blocked (${result.blocked.length}):`, ...result.blocked.map(line)].join('\n');
-  if (opts.command === 'held') return [`held (${result.held.length}):`, ...result.held.map(line)].join('\n');
+  if (opts.command === 'blocked') return { out: [`blocked (${result.blocked.length}):`, ...result.blocked.map(line)].join('\n'), code: 0 };
+  if (opts.command === 'held') return { out: [`held (${result.held.length}):`, ...result.held.map(line)].join('\n'), code: 0 };
   const row = (c) => `${c.id}${c.parallel ? ' [P]' : '    '} ${c.module.padEnd(7)} ${c.title}`;
   const out = [`ready (${result.ready.length}):`, ...result.ready.map(row)];
   if (opts.command === 'lanes') out.push('', `lanes (max ${opts.max}):`, ...result.lanes.map(row));
-  out.push('', `blocked: ${result.blocked.length} (run \`blocked\`)`, `held: ${result.held.length} (superseded, needs-owner, scoping, deferred; run \`held\`)`);
+  out.push('', `blocked: ${result.blocked.length} (run \`blocked\`)`, `held: ${result.held.length} (superseded, needs-owner, scoping, deferred, sliced; run \`held\`)`);
   out.push(`delivered (${result.delivered.length}): ${result.delivered.map((c) => c.id).join(' ')}`);
   out.push(`inferred done (${result.inferredDone.length}): ${result.inferredDone.join(' ')}`);
-  return out.join('\n');
+  return { out: out.join('\n'), code: 0 };
 }
 
-const USAGE = 'usage: graph.mjs ready|lanes|blocked|held [--why T-NNNN] [--tasks dir] [--git-log file|-] [--allow-shallow] [--in-flight T-NNNN...] [--assume-done T-NNNN...] [--max n] [--json]';
+export function main(argv, warn) {
+  return run(argv, warn).out;
+}
+
+const USAGE = 'usage: graph.mjs ready|lanes|blocked|held|stale [--check] [--why T-NNNN] [--tasks dir] [--git-log file|-] [--allow-shallow] [--in-flight T-NNNN...] [--assume-done T-NNNN...] [--max n] [--json]';
 
 function parseArgs(argv) {
   const flagFirst = argv[0]?.startsWith('--');
-  const opts = { command: flagFirst ? 'ready' : argv[0], why: null, tasks: 'specs/tasks', gitLog: null, allowShallow: false, inFlight: [], assumeDone: [], max: 3, json: false };
+  const opts = { command: flagFirst ? 'ready' : argv[0], why: null, tasks: 'specs/tasks', gitLog: null, allowShallow: false, inFlight: [], assumeDone: [], max: 3, json: false, check: false };
   const value = (i, flag) => {
     const v = argv[i + 1];
     if (v === undefined || (v.startsWith('--') && v !== '-')) throw new Error(`${flag} needs a value`);
@@ -528,6 +650,7 @@ function parseArgs(argv) {
   for (let i = flagFirst ? 0 : 1; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--json') opts.json = true;
+    else if (a === '--check') opts.check = true;
     else if (a === '--allow-shallow') opts.allowShallow = true;
     else if (a === '--why') {
       opts.why = value(i++, a);
@@ -539,7 +662,8 @@ function parseArgs(argv) {
     else if (a === '--assume-done') i = ids(i, a, opts.assumeDone);
     else throw new Error(`unknown argument ${a}\n${USAGE}`);
   }
-  if (!['ready', 'lanes', 'blocked', 'held'].includes(opts.command)) throw new Error(USAGE);
+  if (!['ready', 'lanes', 'blocked', 'held', 'stale'].includes(opts.command)) throw new Error(USAGE);
+  if (opts.check && opts.command !== 'stale') throw new Error(`--check belongs to the stale command\n${USAGE}`);
   if (!Number.isInteger(opts.max) || opts.max < 1) throw new Error('--max must be a positive integer');
   return opts;
 }
@@ -572,7 +696,9 @@ export function readLog(opts, warn) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
-    process.stdout.write(`${main(process.argv.slice(2))}\n`);
+    const { out, code } = run(process.argv.slice(2));
+    process.stdout.write(`${out}\n`);
+    process.exitCode = code;
   } catch (e) {
     process.stderr.write(`graph: ${e.message}\n`);
     process.exit(1);
