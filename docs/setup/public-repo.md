@@ -82,18 +82,23 @@ A failed item makes the verdict CHANGES NEEDED.
   a test passes.
 - The two phrase rules match over a paragraph with its lines joined, so a hard wrap does not hide a phrase. A blank
   line, a list item, a quote or a code fence starts a new paragraph, and a heading, a table row and each line inside a
-  code fence is a paragraph of its own: a phrase is never joined across those. A hit is reported at the line where the match starts. Phrases are statements; prose that only names
-  the topics ("risks and owner decisions go to the private docs") does not match.
+  code fence is a paragraph of its own: a phrase is never joined across those. A fence closes only with the same
+  character, at least as many of it, and nothing else on the line; a fence that never closes is ignored, so the text
+  after a stray marker is joined and checked as usual. A hit is reported at the line where the match starts. Phrases
+  are statements; prose that only names the topics ("risks and owner decisions go to the private docs") does not match.
 
 How it is used:
 
 - Run `node tools/public-text.mjs`. It prints only the rules whose total rose and their counts, never a path or the
   text.
 - When it runs in CI: CI runs it through `pnpm trace`, whose script is the trace check followed by
-  `node tools/public-text.mjs`. `pnpm trace` is a step of `ci.yml` with no `if:` on it, so it runs for every change,
-  a Markdown-only one included (`tools/release/ci-changes.mjs` skips `pnpm test` for those, so the smoke test in
-  `tools/public-text.test.mjs`, TST-PUB-056, is not what guards them). A new hit above the baseline fails that step.
-  Run the same command before opening a change.
+  `node tools/public-text.mjs`. `pnpm trace` is a step of `ci.yml` with no `if:` on it or on its job, and `on:` has no
+  `paths` or `branches` filter, so it runs for every pull request CI runs on, a Markdown-only one included
+  (`tools/release/ci-changes.mjs` skips `pnpm test` for those, so the smoke test in `tools/public-text.test.mjs`,
+  TST-PUB-056, is not what guards them). Draft pull requests and `claude/` branches run no job at all (the `changes`
+  job's own condition, T-1407 and T-1424). A new hit above the baseline fails that step. Run the same command before
+  opening a change. `tools/public-text.test.mjs` (TST-PUB-058) fails if `ci.yml` gains an event filter, or an `if:`
+  or `continue-on-error` on the step or its job, or a `needs:` beyond `changes`.
 - `tools/public-text-allow.json` holds `allow` entries (`path` glob, `rule` or `*`, `reason`) and `baseline`, one total
   per rule and nothing else. A rule whose total is above its baseline fails; at or below passes; a rule with no
   baseline entry counts from zero.

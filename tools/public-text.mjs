@@ -109,12 +109,33 @@ const CRED = [
 // those. A hit is reported at the line where the match starts, one per start line.
 const PARA_START = /^\s*(?:[-*+]\s|\d+[.)]\s|>)/;
 const SINGLE = /^\s*(?:#|\|)/;
-const FENCE = /^\s*(?:```|~~~)/;
+// A fence opens with three or more backticks or tildes and closes with the same character, at least as many of
+// them, and nothing else on the line. A fence that never closes is ignored (its lines stay ordinary text), so a
+// stray marker cannot turn the rest of the file into one-line paragraphs.
+const FENCE_OPEN = /^\s*(?<mark>`{3,}|~{3,})/;
+function fenceMap(lines) {
+  const kind = new Array(lines.length).fill(0); // 0 text, 1 marker line, 2 fenced content
+  let open = null;
+  lines.forEach((line, i) => {
+    if (open) {
+      const m = FENCE_OPEN.exec(line);
+      if (m && m.groups.mark[0] === open.mark[0] && m.groups.mark.length >= open.mark.length && line.trim() === m.groups.mark) {
+        kind[open.at] = 1;
+        kind[i] = 1;
+        for (let k = open.at + 1; k < i; k += 1) kind[k] = 2;
+        open = null;
+      }
+    } else {
+      const m = FENCE_OPEN.exec(line);
+      if (m) open = { mark: m.groups.mark, at: i };
+    }
+  });
+  return kind;
+}
 function paragraphRule(patterns) {
   return (lines) => {
     const hits = [];
     let para = [];
-    let fenced = false;
     const flush = () => {
       if (para.length === 0) return;
       let text = '';
@@ -139,14 +160,11 @@ function paragraphRule(patterns) {
       hits.push(...seen);
       para = [];
     };
+    const kind = fenceMap(lines);
     lines.forEach((line, i) => {
-      if (FENCE.test(line)) {
-        flush();
-        fenced = !fenced;
-        return;
-      }
+      if (kind[i] === 1) return flush();
       if (line.trim() === '') return flush();
-      if (fenced || SINGLE.test(line)) {
+      if (kind[i] === 2 || SINGLE.test(line)) {
         flush();
         para.push({ line, no: i + 1 });
         return flush();
@@ -333,12 +351,26 @@ export function main(argv, root) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const refuse = (e) => {
+    const said = `${e?.stderr ?? ''}`;
+    console.error(
+      /dubious ownership|safe\.directory/i.test(said)
+        ? 'public-text: git refuses this directory (dubious ownership); mark it with `git config --global --add safe.directory <path>` and run again'
+        : 'public-text: run it inside the git repository',
+    );
+    process.exit(2);
+  };
   let root;
   try {
-    root = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-  } catch {
-    console.error('public-text: run it inside the git repository');
-    process.exit(2);
+    root = git(['rev-parse', '--show-toplevel']).trim();
+  } catch (e) {
+    refuse(e);
+  }
+  try {
+    trackedFiles(root);
+  } catch (e) {
+    refuse(e);
   }
   process.exitCode = main(process.argv.slice(2), root);
 }

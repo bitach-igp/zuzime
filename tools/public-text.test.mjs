@@ -228,6 +228,20 @@ test('TST-PUB-050: gap and credential phrases are matched across a hard-wrapped 
   assert.deepEqual(lines('```\nThe risk\nis accepted\n```\n'), []);
   assert.deepEqual(lines('```\nnote: The risk is accepted.\n```\n'), ['x.md:2 gap-phrase']);
   assert.deepEqual(lines('~~~\nThe root password is kept in a drawer\n~~~\ntext after\n'), ['x.md:2 credential-location']);
+  // A match on the last line of a long paragraph, and one that starts in the middle, are found at their start line.
+  assert.deepEqual(lines('one\ntwo\nthree\nThe risk is accepted\n'), ['x.md:4 gap-phrase']);
+  assert.deepEqual(lines('one\ntwo\nThe risk\nis accepted\nfive\n'), ['x.md:3 gap-phrase']);
+  assert.deepEqual(lines('one two three four five six seven eight nine ten eleven twelve\nthirteen The root password is kept\nin a drawer\n'), ['x.md:2 credential-location']);
+  // A fence closes only with the same character, at least as long, and nothing after it.
+  assert.deepEqual(lines('```\ncode\n~~~\nThe risk\n```\nThe risk\nis accepted\n'), ['x.md:6 gap-phrase'], 'a ~~~ line does not close a ``` fence');
+  assert.deepEqual(lines('````\n```\nThe risk\nis accepted\n```\n````\nThe risk\nis accepted\n'), ['x.md:7 gap-phrase'], 'a shorter fence inside a longer one is content');
+  assert.deepEqual(lines('```\nThe risk\nis accepted\n``` text\nmore\n```\nThe risk\nis accepted\n'), ['x.md:7 gap-phrase'], 'a closing fence has no text after it');
+  assert.deepEqual(lines('```js\nThe risk is accepted.\n```\n'), ['x.md:2 gap-phrase'], 'an info string is fine on the opening fence');
+  assert.deepEqual(lines('```\ncode\n~~~\nThe risk\nis accepted\n```\n'), [], 'a ~~~ line inside a ``` fence is content: the lines after it are still one per paragraph');
+  assert.deepEqual(lines('```\nx\n``` text\nThe risk\nis accepted\n```\n'), [], 'a fence line with text after it is content, not a close');
+  // An opening fence with no closing fence is ignored, so nothing after it is hidden from joining.
+  assert.deepEqual(lines('```\nThe risk\nis accepted\n'), ['x.md:2 gap-phrase']);
+  assert.deepEqual(lines('Intro\n\n~~~\n\n# Head\n\nThe risk\nis accepted\n'), ['x.md:7 gap-phrase']);
   // One hit per start line: two phrases on one line count once, a phrase on each of two lines counts twice.
   assert.deepEqual(lines('The risk is accepted and the gap is open.\n'), ['x.md:1 gap-phrase']);
   assert.deepEqual(lines('The risk is accepted.\nThe gap is open.\n'), ['x.md:1 gap-phrase', 'x.md:2 gap-phrase']);
@@ -242,6 +256,25 @@ test('TST-PUB-050: outside a git checkout the tool exits 2 with a notice, and ne
     assert.equal(r.status, 2, `${r.stdout}${r.stderr}`);
     assert.match(r.stderr, /inside the git repository/);
   }
+});
+
+test('TST-PUB-050: git refusing the directory (dubious ownership) is named in a notice and still exits 2', () => {
+  const bin = mkdtempSync(join(tmpdir(), 'public-text-fakegit-'));
+  dirs.push(bin);
+  writeFileSync(
+    join(bin, 'git'),
+    "#!/bin/sh\necho \"fatal: detected dubious ownership in repository at '/somewhere'\" >&2\nexit 128\n",
+    { mode: 0o755 },
+  );
+  const r = spawnSync(process.execPath, [TOOL], {
+    cwd: bin,
+    encoding: 'utf8',
+    env: { ...cleanEnv(), PATH: `${bin}:${process.env.PATH}` },
+  });
+  assert.equal(r.status, 2, `${r.stdout}${r.stderr}`);
+  assert.match(r.stderr, /dubious ownership/);
+  assert.match(r.stderr, /safe\.directory/);
+  assert.ok(!r.stderr.includes('/somewhere'), 'the notice does not repeat git\'s path');
 });
 
 test('TST-PUB-053: an allow entry needs a reason; an entry without one fails the run', () => {
@@ -444,27 +477,61 @@ test('TST-PUB-057: AGENTS.md carries the rule sentence', () => {
   );
 });
 
-// Reads the `checks` job and its `pnpm trace` step out of ci.yml by indentation and reports what would let a hit
-// through: an `if:` or `continue-on-error` on the step or the job, a missing step, or a `changes` gate on docs-only
-// changes. (No YAML parser is a root dependency.)
+// Reads ci.yml by indentation (no YAML parser is a root dependency) and reports what would let a change skip or
+// ignore the `pnpm trace` step: an event filter in `on:`, an `if:` or `continue-on-error` on the step or the job,
+// a `needs:` beyond the `changes` job, a `changes` job whose `if:` (any lines of it) reads the change class, or a
+// missing step. Each problem is one fixed sentence so that a mutation is tied to its own reason.
+const indentOf = (l) => l.length - l.trimStart().length;
+// The `key:` line at `indent` and the lines under it that are indented deeper (a multi-line value or a list).
+function keyText(lines, indent, key) {
+  const at = lines.findIndex((l) => indentOf(l) === indent && new RegExp(`^${key}:`).test(l.trimStart()));
+  if (at < 0) return null;
+  const out = [lines[at]];
+  for (let i = at + 1; i < lines.length; i += 1) {
+    if (lines[i].trim() !== '' && indentOf(lines[i]) <= indent) break;
+    out.push(lines[i]);
+  }
+  return out.join('\n');
+}
 function traceProblems(ci) {
   const problems = [];
   const lines = ci.split('\n');
-  const jobsAt = lines.findIndex((l) => /^jobs:\s*$/.test(l));
-  if (jobsAt < 0) return ['no jobs: section'];
-  const jobHead = (l) => /^ {2}[A-Za-z0-9_-]+:\s*$/.test(l);
-  const block = (name) => {
-    const at = lines.findIndex((l, i) => i > jobsAt && l === `  ${name}:`);
+  const topAt = (key) => lines.findIndex((l) => l === `${key}:`);
+  const section = (at) => {
     if (at < 0) return null;
     let end = lines.length;
-    for (let i = at + 1; i < lines.length; i += 1) if (jobHead(lines[i])) { end = i; break; }
+    for (let i = at + 1; i < lines.length; i += 1) if (lines[i].trim() !== '' && indentOf(lines[i]) === 0 && !lines[i].startsWith('#')) { end = i; break; }
     return lines.slice(at + 1, end);
   };
+  const on = section(topAt('on'));
+  if (!on) return ['no on: block'];
+  for (const l of on) {
+    const m = /^\s+(paths|paths-ignore|branches|branches-ignore|tags|tags-ignore):/.exec(l);
+    if (m) problems.push(`the on: block filters events (${m[1]})`);
+  }
+  const jobs = section(topAt('jobs'));
+  if (!jobs) return [...problems, 'no jobs: section'];
+  const block = (name) => {
+    const at = jobs.findIndex((l) => l === `  ${name}:`);
+    if (at < 0) return null;
+    let end = jobs.length;
+    for (let i = at + 1; i < jobs.length; i += 1) if (/^ {2}[A-Za-z0-9_-]+:\s*$/.test(jobs[i])) { end = i; break; }
+    return jobs.slice(at + 1, end);
+  };
   const checks = block('checks');
-  if (!checks) return ['no checks job'];
-  for (const l of checks) {
-    if (/^ {4}if:/.test(l)) problems.push('the checks job has a job-level if');
-    if (/^ {4}continue-on-error:/.test(l)) problems.push('the checks job has continue-on-error');
+  if (!checks) return [...problems, 'no checks job'];
+  if (keyText(checks, 4, 'if')) problems.push('the checks job has a job-level if');
+  if (keyText(checks, 4, 'continue-on-error')) problems.push('the checks job has continue-on-error');
+  const needs = keyText(checks, 4, 'needs');
+  if (needs) {
+    const names = needs.replace(/^\s*needs:/, '').split(/[\s,[\]-]+/).filter(Boolean);
+    if (names.some((n) => n !== 'changes')) problems.push('the checks job needs a job other than changes');
+  }
+  const changes = block('changes');
+  if (!changes) problems.push('no changes job');
+  else {
+    const gate = keyText(changes, 4, 'if');
+    if (gate && /\b(?:outputs|docs_only|steps|needs|paths|files|diff|code)\b/.test(gate)) problems.push('the changes job if reads the change class');
   }
   // Steps: a line "      - " opens one; the step runs to the next such line or the end of the job.
   const steps = [];
@@ -474,38 +541,49 @@ function traceProblems(ci) {
   }
   const traced = steps.filter((st) => st.some((l) => /^ {6}(?:- | {2})run: pnpm trace\s*$/.test(l)));
   if (traced.length !== 1) return [...problems, `expected one pnpm trace step, found ${traced.length}`];
-  for (const l of traced[0]) {
-    if (/^ {6}(?:- | {2})if:/.test(l)) problems.push('the pnpm trace step has an if');
-    if (/^ {6}(?:- | {2})continue-on-error:/.test(l)) problems.push('the pnpm trace step has continue-on-error');
-  }
-  const changes = block('changes') ?? [];
-  if (changes.some((l) => /^ {4}if:.*(?:docs_only|code)/.test(l))) problems.push('the changes job is gated on the change class');
+  // Normalise the step to keys at indent 8 ("      - if:" counts as a key at 8) so one scan serves both forms.
+  const flat = traced[0].map((l) => (l.startsWith('      - ') ? `        ${l.slice(8)}` : l));
+  if (keyText(flat, 8, 'if')) problems.push('the pnpm trace step has an if');
+  if (keyText(flat, 8, 'continue-on-error')) problems.push('the pnpm trace step has continue-on-error');
   return problems;
 }
 
-test('TST-PUB-058: CI runs the lint through `pnpm trace`, which runs for every change; the doc says so', async () => {
-  // `pnpm trace` is the one check that runs for every change, Markdown-only included.
+test('TST-PUB-058: CI runs the lint through `pnpm trace`, which runs for every pull request CI runs on; the doc says so', async () => {
+  // `pnpm trace` is the one check that runs for every such change, Markdown-only included.
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   const steps = pkg.scripts.trace.split('&&').map((x) => x.trim());
   assert.deepEqual(steps, ['node tools/trace-check.mjs', 'node tools/public-text.mjs'], 'the trace script must chain the lint after the trace check');
   const ci = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
-  assert.deepEqual(traceProblems(ci), [], 'the pnpm trace step must run for every change');
-  // The scan is not vacuous: each way of letting a change skip or ignore the step is seen.
+  assert.deepEqual(traceProblems(ci), [], 'the pnpm trace step must run for every pull request CI runs on');
+  // The scan is not vacuous: each way of letting a change skip or ignore the step is seen, for its own reason.
   const mutate = (from, to) => {
-    assert.ok(ci.includes(from), `ci.yml no longer contains ${from}`);
+    assert.equal(ci.split(from).length, 2, `ci.yml must contain ${from} exactly once`);
     return ci.replace(from, to);
   };
-  assert.notDeepEqual(traceProblems(mutate('      - run: pnpm trace\n', "      - if: needs.changes.outputs.code != 'false'\n        run: pnpm trace\n")), []);
-  assert.notDeepEqual(traceProblems(mutate('      - run: pnpm trace\n', '      - run: pnpm trace\n        continue-on-error: true\n')), []);
-  assert.notDeepEqual(traceProblems(mutate('  checks:\n', "  checks:\n    if: needs.changes.outputs.code != 'false'\n")), []);
-  assert.notDeepEqual(traceProblems(mutate('  checks:\n', '  checks:\n    continue-on-error: true\n')), []);
-  assert.notDeepEqual(traceProblems(mutate('      - run: pnpm trace\n', '      - run: pnpm lint\n')), []);
+  const TRACE = '      - run: pnpm trace\n';
+  const cases = [
+    [mutate(TRACE, "      - if: needs.changes.outputs.code != 'false'\n        run: pnpm trace\n"), ['the pnpm trace step has an if']],
+    [mutate(TRACE, "      - run: pnpm trace\n        if: >-\n          needs.changes.outputs.code\n          != 'false'\n"), ['the pnpm trace step has an if']],
+    [mutate(TRACE, '      - run: pnpm trace\n        continue-on-error: true\n'), ['the pnpm trace step has continue-on-error']],
+    [mutate(TRACE, '      - run: pnpm lint\n'), ['expected one pnpm trace step, found 0']],
+    [mutate('  checks:\n', "  checks:\n    if: needs.changes.outputs.code != 'false'\n"), ['the checks job has a job-level if']],
+    [mutate('  checks:\n', "  checks:\n    if: >-\n      needs.changes.outputs.code\n      != 'false'\n"), ['the checks job has a job-level if']],
+    [mutate('  checks:\n', '  checks:\n    continue-on-error: true\n'), ['the checks job has continue-on-error']],
+    [mutate('    needs: changes\n    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || \'"ubuntu-latest"\') }}\n    permissions:\n      contents: read\n    steps:\n      - uses: actions/checkout@v4\n      - uses: pnpm/action-setup@v4\n      - uses: actions/setup-node@v4\n        with:\n          node-version: 22\n          cache: pnpm\n      - run: pnpm install --frozen-lockfile\n      - run: pnpm lint\n', '    needs: [changes, semgrep]\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm lint\n'), ['the checks job needs a job other than changes']],
+    [mutate('on:\n  pull_request:\n', "on:\n  pull_request:\n    paths-ignore:\n      - '**.md'\n"), ['the on: block filters events (paths-ignore)']],
+    [mutate('on:\n  pull_request:\n', "on:\n  pull_request:\n    branches: [main]\n"), ['the on: block filters events (branches)']],
+    [mutate('    name: changes\n', "    name: changes\n    if: >-\n      ${{ steps.classify.outputs.docs_only != 'true' }}\n"), ['the changes job if reads the change class']],
+  ];
+  for (const [text, want] of cases) assert.deepEqual(traceProblems(text), want);
+  // The draft and agent-branch skip of the `changes` job is not a change-class gate and is allowed.
+  assert.match(ci, /^ {4}if: \$\{\{ !startsWith\(github\.head_ref, 'claude\/'\)/m);
   // The classifier skips `pnpm test` for Markdown-only changes, which is why the lint cannot rest on its smoke test.
   const { classify } = await import(new URL('./release/ci-changes.mjs', import.meta.url));
   assert.equal(classify(['docs/setup/public-repo.md']).code, false, 'a Markdown-only change skips pnpm test');
   assert.equal(classify(['tools/public-text.mjs']).code, true);
   const doc = readFileSync(join(ROOT, 'docs/setup/public-repo.md'), 'utf8').replace(/\s+/g, ' ');
   assert.match(doc, /CI runs it through `pnpm trace`/, 'the Lint section must say CI runs the lint through pnpm trace');
+  assert.match(doc, /every pull request CI runs on/);
   assert.doesNotMatch(doc, /not linted by CI/);
   assert.match(readFileSync(join(ROOT, 'AGENTS.md'), 'utf8'), /`pnpm trace` runs `node tools\/public-text\.mjs`/);
 });
