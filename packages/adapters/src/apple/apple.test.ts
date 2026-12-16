@@ -98,7 +98,8 @@ describe('AppleFederatedIdPAdapter', () => {
     await expect(a.exchangeCode('apple', { code: 'ok:noa', nonce: 'n1', redirectUri })).rejects.toMatchObject({ code: 'INVALID_CODE' });
     expect(appleFake.jwksFetches).toBe(2);
     void apple;
-  });
+    // Two fake providers, two key pairs: a loaded CI runner needs more than vitest's 5 s default.
+  }, 30_000);
 
   it('calls Apple /auth/revoke with the refresh token and is idempotent per key (REQ-AUTH-005)', async () => {
     const { apple, appleFake } = await fakedProviders(clock);
