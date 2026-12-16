@@ -124,11 +124,16 @@ describe('a gated action posted to an exempt path fails (TST-AUTH-009 d)', () =>
 /**
  * Every server action under app/ and src/, found with the TypeScript compiler (not a regex): a file-level 'use server' makes each export an action;
  * a 'use server' directive in a function body (any component or module) makes that function one. Returns what it found and every action that is
- * not provably gated: its first statement after the directive must mention `currentActor`, `adminAction` or `stepUpDeps` (the wrapper whose own first
- * statement is `currentActor()`, checked separately). Anything it cannot read (a re-export, an export that is not a function, an unresolved name)
+ * not provably gated: its first statement after the directive must be an awaited `currentActor(...)` (an expression statement, or the first declaration
+ * of a variable statement) or `return [await] adminAction(...)`; a mere mention of those names is not enough. The two step-up actions are the explicit
+ * allow list below. Anything it cannot read (a re-export, an export that is not a function, an unresolved name)
  * is a problem too. The passkey flow under app/auth/ is the exempt set: it runs before a session exists.
  */
-const IDENTITY = new Set(['currentActor', 'adminAction', 'stepUpDeps']);
+/** The only actions allowed to start with something else, each with its reason. A name the scan no longer finds fails the test (`staleAllow`). */
+export const STEP_UP_ALLOW: ReadonlyMap<string, string> = new Map([
+  ['app/step-up.ts#beginStepUp', 'the wrapper reaches stepUpDeps, whose first statement is the identity check; the step-up behaviour test proves it'],
+  ['app/step-up.ts#finishStepUp', 'the wrapper reaches stepUpDeps, whose first statement is the identity check; the step-up behaviour test proves it'],
+]);
 type Fn = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration;
 const isFn = (n: ts.Node | undefined): n is Fn => !!n && (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n));
 const unwrap = (e: ts.Expression | undefined): ts.Expression | undefined => {
@@ -142,17 +147,31 @@ const prologue = (statements: readonly ts.Statement[]): { hasUseServer: boolean;
   while (n < statements.length && directiveOf(statements[n]!) !== undefined) n++;
   return { hasUseServer: statements.slice(0, n).some((s) => directiveOf(s) === 'use server'), rest: statements.slice(n) };
 };
-const mentionsIdentity = (node: ts.Node): boolean => (ts.isIdentifier(node) && IDENTITY.has(node.text)) || ts.forEachChild(node, mentionsIdentity) === true;
+const isCallTo = (e: ts.Expression | undefined, name: string): boolean => {
+  const x = unwrap(e);
+  return !!x && ts.isCallExpression(x) && ts.isIdentifier(x.expression) && x.expression.text === name;
+};
+const isAwaitedCallTo = (e: ts.Expression | undefined, name: string): boolean => {
+  const x = unwrap(e);
+  return !!x && ts.isAwaitExpression(x) && isCallTo(x.expression, name);
+};
+/** `await currentActor(...)`, `const x = await currentActor(...)`, `return adminAction(...)` or `return await adminAction(...)`; nothing else. */
+const isIdentityFirst = (st: ts.Node): boolean => {
+  if (ts.isExpressionStatement(st)) return isAwaitedCallTo(st.expression, 'currentActor');
+  if (ts.isVariableStatement(st)) return isAwaitedCallTo(st.declarationList.declarations[0]?.initializer, 'currentActor');
+  if (ts.isReturnStatement(st)) return isCallTo(st.expression, 'adminAction') || (!!st.expression && ts.isAwaitExpression(unwrap(st.expression)!) && isCallTo((unwrap(st.expression) as ts.AwaitExpression).expression, 'adminAction'));
+  return false;
+};
 
 export interface ActionReport { readonly file: string; readonly name: string; readonly problem?: string }
 
-export function scanServerActions(root: string): { actions: ActionReport[]; problems: ActionReport[] } {
+export function scanServerActions(root: string, allow: ReadonlyMap<string, string> = new Map()): { actions: ActionReport[]; problems: ActionReport[]; staleAllow: string[] } {
   const actions: ActionReport[] = [];
   const check = (file: string, name: string, fn: Fn | undefined): void => {
     if (!fn) return void actions.push({ file, name, problem: 'not a function the scan can read' });
     const first: ts.Node | undefined = fn.body && ts.isBlock(fn.body) ? prologue(fn.body.statements).rest[0] : fn.body;
     if (!first) return void actions.push({ file, name, problem: 'empty body' });
-    actions.push(mentionsIdentity(first) ? { file, name } : { file, name, problem: 'first statement does not call the identity check' });
+    actions.push(isIdentityFirst(first) || allow.has(`${file}#${name}`) ? { file, name } : { file, name, problem: 'first statement is not an awaited identity call' });
   };
   for (const dir of ['app', 'src']) {
     for (const abs of walk(path.join(root, dir)).filter((f) => /\.(ts|tsx)$/.test(f))) {
@@ -187,15 +206,18 @@ export function scanServerActions(root: string): { actions: ActionReport[]; prob
       }
     }
   }
-  return { actions, problems: actions.filter((a) => a.problem !== undefined) };
+  const found = new Set(actions.map((a) => `${a.file}#${a.name}`));
+  return { actions, problems: actions.filter((a) => a.problem !== undefined), staleAllow: [...allow.keys()].filter((k) => !found.has(k)) };
 }
 
 describe('every gated action starts with the identity check (TST-AUTH-009 e)', () => {
   const adminRoot = path.resolve(APP, '..');
 
   it("no 'use server' function anywhere in app/ or src/ outside app/auth/ is ungated or unreadable", () => {
-    const { actions, problems } = scanServerActions(adminRoot);
+    const { actions, problems, staleAllow } = scanServerActions(adminRoot, STEP_UP_ALLOW);
     expect(problems).toEqual([]);
+    expect(staleAllow).toEqual([]);
+    expect([...STEP_UP_ALLOW.keys()]).toEqual(['app/step-up.ts#beginStepUp', 'app/step-up.ts#finishStepUp']);
     // Positive controls: the scan sees the step-up actions, so an empty walk cannot pass.
     expect(actions.map((a) => `${a.file}#${a.name}`).sort()).toEqual(['app/account/passkeys/actions.ts#beginAddPasskey', 'app/account/passkeys/actions.ts#finishAddPasskey', 'app/step-up.ts#beginStepUp', 'app/step-up.ts#finishStepUp']);
   }, 30_000);
@@ -225,6 +247,40 @@ describe('every gated action starts with the identity check (TST-AUTH-009 e)', (
       fs.rmSync(root, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('first statement rule: a mention, a void, a missing await, a conditional, a closure or a later call is caught; the awaited forms pass (TST-AUTH-009 b)', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zuz-first-'));
+    const bad = { 'mention.ts': 'const f = currentActor;', 'void.ts': 'void currentActor();', 'noawait.ts': 'currentActor();', 'cond.ts': 'if (x) await currentActor();', 'closure.ts': 'const run = async () => await currentActor();', 'late.ts': 'await other();\n  await currentActor();' };
+    const good = { 'plain.ts': 'await currentActor();', 'decl.ts': 'const by = await currentActor();', 'cast.ts': 'const by = (await currentActor()) as AdminActor;', 'ret.ts': "return adminAction('/x', run);", 'retawait.ts': "return await adminAction('/x', run);" };
+    try {
+      fs.mkdirSync(path.join(root, 'app'), { recursive: true });
+      fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+      for (const [f, body] of Object.entries({ ...bad, ...good })) fs.writeFileSync(path.join(root, 'app', f), `'use server';\nexport async function act(): Promise<unknown> {\n  ${body}\n  return 1;\n}\n`);
+      const { problems, actions } = scanServerActions(root);
+      expect(problems.map((p) => p.file).sort()).toEqual(Object.keys(bad).map((f) => `app/${f}`).sort());
+      for (const p of problems) expect(p.problem).toBe('first statement is not an awaited identity call');
+      expect(actions.filter((a) => a.problem === undefined).map((a) => a.file).sort()).toEqual(Object.keys(good).map((f) => `app/${f}`).sort());
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('the allow list cannot go stale: an entry naming an action the scan does not find is reported, and a listed action is accepted (TST-AUTH-009 c)', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zuz-allow-'));
+    try {
+      fs.mkdirSync(path.join(root, 'app'), { recursive: true });
+      fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'app', 'w.ts'), "'use server';\nexport async function wrapped(): Promise<void> {\n  return other();\n}\n");
+      expect(scanServerActions(root).problems.map((p) => p.name)).toEqual(['wrapped']);
+      const listed = scanServerActions(root, new Map([['app/w.ts#wrapped', 'reason']]));
+      expect(listed.problems).toEqual([]);
+      expect(listed.staleAllow).toEqual([]);
+      const stale = scanServerActions(root, new Map([['app/w.ts#wrapped', 'reason'], ['app/w.ts#gone', 'reason']]));
+      expect(stale.staleAllow).toEqual(['app/w.ts#gone']);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it('stepUpDeps, the wrapper the step-up actions go through, checks the identity first (before any config or key)', () => {
     const file = path.resolve(SRC, 'auth/relay.ts');
