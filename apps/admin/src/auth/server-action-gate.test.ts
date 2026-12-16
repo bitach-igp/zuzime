@@ -220,7 +220,7 @@ describe('every gated action starts with the identity check (TST-AUTH-009 e)', (
     expect([...STEP_UP_ALLOW.keys()]).toEqual(['app/step-up.ts#beginStepUp', 'app/step-up.ts#finishStepUp']);
     // Positive controls: the scan sees the step-up actions, so an empty walk cannot pass.
     expect(actions.map((a) => `${a.file}#${a.name}`).sort()).toEqual(['app/account/passkeys/actions.ts#beginAddPasskey', 'app/account/passkeys/actions.ts#finishAddPasskey', 'app/step-up.ts#beginStepUp', 'app/step-up.ts#finishStepUp']);
-  }, 30_000);
+  });
 
   it('negative controls: a planted inline action, an `export const` action, a src/ module, a default export and a re-export are each caught; gated ones and app/auth/ pass', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zuz-actions-'));
@@ -246,7 +246,7 @@ describe('every gated action starts with the identity check (TST-AUTH-009 e)', (
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
-  }, 30_000);
+  });
 
   it('first statement rule: a mention, a void, a missing await, a conditional, a closure or a later call is caught; the awaited forms pass (TST-AUTH-009 b)', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zuz-first-'));
@@ -263,7 +263,7 @@ describe('every gated action starts with the identity check (TST-AUTH-009 e)', (
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
-  }, 30_000);
+  });
 
   it('the allow list cannot go stale: an entry naming an action the scan does not find is reported, and a listed action is accepted (TST-AUTH-009 c)', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zuz-allow-'));
