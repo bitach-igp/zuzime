@@ -4,7 +4,7 @@
 // a refusal comes back on the redirect as a code the page words. A step-up the API asks for is answered by the page's prompt (T-1495).
 import { getAdminData } from '../../../src/data/index.ts';
 import { AdminDataError } from '../../../src/data/types.ts';
-import { errorCodeOf, parseLegalForm } from '../../../src/legal/view.ts';
+import { parseLegalForm, refusalQuery } from '../../../src/legal/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 import { withStepUpRoute } from '../../../src/ui/step-up-route.ts';
 
@@ -30,7 +30,7 @@ async function post(request: Request): Promise<Response> {
     await (await getAdminData()).proposeLegalDocument(parsed.input, by, now);
     return to('done=proposed');
   } catch (e) {
-    if (e instanceof AdminDataError) return to(`error=${errorCodeOf(e)}`);
+    if (e instanceof AdminDataError) return to(refusalQuery(e));
     throw e;
   }
 }
