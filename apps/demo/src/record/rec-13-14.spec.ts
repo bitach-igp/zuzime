@@ -17,7 +17,7 @@ const ils = (minor: bigint) => ({ minor: minor.toString(), currency: 'ILS' as co
 const DAY_MS = 86_400_000;
 const STUDENTS = INSTITUTION.roster.students.map((s) => s.persona);
 /** Zuz's own finance staff in the admin API (T-0614): one records a deposit, a different one approves it. */
-const ZUZ_FINANCE = [{ subject: 'staff-finance-1', roles: ['finance'] }, { subject: 'staff-finance-2', roles: ['finance'] }] as const;
+const ZUZ_FINANCE = [{ subject: 'staff-finance-1' }, { subject: 'staff-finance-2' }] as const;
 
 test.describe.configure({ mode: 'serial' });
 
@@ -30,7 +30,7 @@ async function yeshivaId(): Promise<string> {
 
 /** The yeshiva's shekel balance as Zuz finance reads it. */
 async function yeshivaBalance(id: string): Promise<bigint> {
-  const r = await staffApi<{ balances: { minor: string; currency: string }[] }>('GET', `/admin/institutions/${id}/deposits`, { subject: ZUZ_FINANCE[0].subject, roles: [...ZUZ_FINANCE[0].roles] });
+  const r = await staffApi<{ balances: { minor: string; currency: string }[] }>('GET', `/admin/institutions/${id}/deposits`, { subject: ZUZ_FINANCE[0].subject });
   return BigInt(r.balances.find((b) => b.currency === 'ILS')?.minor ?? '0');
 }
 
@@ -38,8 +38,8 @@ async function yeshivaBalance(id: string): Promise<bigint> {
 async function deposit(id: string, minor: bigint, bankReference: string): Promise<void> {
   const valueDate = (await panel.now()).toISOString().slice(0, 10);
   const [a, b] = ZUZ_FINANCE;
-  const recorded = await staffApi<{ id: string }>('POST', `/admin/institutions/${id}/deposits`, { subject: a.subject, roles: [...a.roles], key: `rec-deposit-${bankReference}`, body: { amount: ils(minor), rail: 'masav', bankReference, valueDate } });
-  await staffApi('POST', `/admin/deposits/${recorded.id}/approve`, { subject: b.subject, roles: [...b.roles] });
+  const recorded = await staffApi<{ id: string }>('POST', `/admin/institutions/${id}/deposits`, { subject: a.subject, key: `rec-deposit-${bankReference}`, body: { amount: ils(minor), rail: 'masav', bankReference, valueDate } });
+  await staffApi('POST', `/admin/deposits/${recorded.id}/approve`, { subject: b.subject });
 }
 
 /** The payout card's id and state text in the institution console's I09 list. */
