@@ -2,15 +2,18 @@
 // gate it (club-wide), release gate progress, pending two-person flips, and the kill switch.
 import { getAdminData } from '../../src/data/index.ts';
 import { providerRows } from '../../src/providers/bindings.ts';
+import { FLAG_AUDIT_EMPTY_COPY, FLAG_AUDIT_RESTRICTED_COPY, FLAG_AUDIT_UNAVAILABLE_COPY, loadFlagAudit } from '../../src/providers/audit-view.ts';
+import { currentActor } from '../../src/ui/actor.ts';
 
 export default async function ProvidersPage() {
   const data = await getAdminData();
   const rows = providerRows(await data.listBindings(), await data.listFlags());
+  const audit = await loadFlagAudit(data, await currentActor());
   return (
     <>
       <h1>Providers and flags</h1>
       <p className="muted">A flag goes to 100% only when every release gate is ticked and two admins approve. The kill switch turns a flag off at once, by one admin, audited.</p>
-      <p className="muted">Flag audit history is visible to admin and compliance staff.</p>
+      {audit.kind === 'ok' && audit.restricted ? <p className="muted">{FLAG_AUDIT_RESTRICTED_COPY}</p> : null}
       <table>
         <thead>
           <tr>
@@ -53,6 +56,33 @@ export default async function ProvidersPage() {
           ))}
         </tbody>
       </table>
+      <h2>Recent flag changes</h2>
+      {audit.kind === 'unavailable' ? <p className="muted">{FLAG_AUDIT_UNAVAILABLE_COPY}</p> : null}
+      {audit.kind === 'ok' && !audit.restricted && audit.rows.length === 0 ? <p className="muted">{FLAG_AUDIT_EMPTY_COPY}</p> : null}
+      {audit.kind === 'ok' && audit.rows.length > 0 ? (
+        <table>
+          <thead>
+            <tr>
+              <th>Time (Israel)</th>
+              <th>Action</th>
+              <th>Flag</th>
+              <th>Reason</th>
+              <th>By</th>
+            </tr>
+          </thead>
+          <tbody>
+            {audit.rows.map((r, i) => (
+              <tr key={`${r.at}:${r.flag}:${i}`}>
+                <td>{r.at}</td>
+                <td>{r.action}</td>
+                <td>{r.flag}</td>
+                <td>{r.reason}</td>
+                <td>{r.actorHref ? <a href={r.actorHref}>{r.actor}</a> : r.actor}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : null}
     </>
   );
 }
