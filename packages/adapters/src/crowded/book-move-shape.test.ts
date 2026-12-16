@@ -151,7 +151,7 @@ describe('an originated ACH from the home is not a book move (T-1448 K4, T-1631;
     const w = await world();
     const before = w.fake.checkingBalance(w.chapter);
     const r = await w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY(KEY_A));
-    const body = r.data as { amount: number; totalDebit: number };
+    const body = r.data as { amount: WireCents; totalDebit: WireCents };
     expect(BigInt(body.amount)).toBe(BigInt(FIVE_DOLLARS));
     expect(BigInt(body.totalDebit)).toBe(BigInt(FIVE_DOLLARS) + FAKE_ACH_FEE);
     expect(before - w.fake.checkingBalance(w.chapter)).toBe(BigInt(FIVE_DOLLARS) + FAKE_ACH_FEE);
