@@ -44,7 +44,7 @@ export function Enrol() {
       <p>
         <label htmlFor="invite-code">Invite code</label>
         <br />
-        <input id="invite-code" name="code" type="text" autoComplete="off" autoCapitalize="characters" spellCheck={false} value={code} onChange={(e) => setCode(e.target.value)} required />
+        <input id="invite-code" name="code" type="text" maxLength={160} autoComplete="off" autoCapitalize="characters" spellCheck={false} value={code} onChange={(e) => setCode(e.target.value)} required />
       </p>
       <p>
         <button className="primary" type="submit" disabled={busy || code.trim() === ''} data-testid="enrol-submit">
