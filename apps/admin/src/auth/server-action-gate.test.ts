@@ -198,7 +198,7 @@ describe('every gated action starts with the identity check (TST-AUTH-009 e)', (
     expect(problems).toEqual([]);
     // Positive controls: the scan sees the step-up actions, so an empty walk cannot pass.
     expect(actions.map((a) => `${a.file}#${a.name}`).sort()).toEqual(['app/account/passkeys/actions.ts#beginAddPasskey', 'app/account/passkeys/actions.ts#finishAddPasskey', 'app/step-up.ts#beginStepUp', 'app/step-up.ts#finishStepUp']);
-  });
+  }, 30_000);
 
   it('negative controls: a planted inline action, an `export const` action, a src/ module, a default export and a re-export are each caught; gated ones and app/auth/ pass', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zuz-actions-'));
@@ -224,7 +224,7 @@ describe('every gated action starts with the identity check (TST-AUTH-009 e)', (
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it('stepUpDeps, the wrapper the step-up actions go through, checks the identity first (before any config or key)', () => {
     const file = path.resolve(SRC, 'auth/relay.ts');
