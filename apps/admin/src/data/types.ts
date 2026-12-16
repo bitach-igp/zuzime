@@ -444,6 +444,10 @@ export interface AdminData {
   /** Immediate and single-person: one admin suspends any active account, their own included. */
   suspendStaff(staffId: string, reason: string, key: string, by: AdminActor, now: Date): Promise<StaffMemberRow>;
 
+  /** T-1626: one staff member's audit rows, newest first (at most 200). Admin and compliance only; anyone else is FORBIDDEN. */
+  staffAudit(staffId: string, by: AdminActor): Promise<StaffAuditRow[]>;
+  /** T-1626: walk the audit chain and report the first break. Admin and compliance only. */
+  verifyAudit(by: AdminActor): Promise<AuditVerdict>;
   /** A08 (T-1622): the texts in force and the open proposals in full. Admins only; anyone else is FORBIDDEN. The answer can be about 12 MB: read per request, never kept. */
   listLegalProposals(by: AdminActor): Promise<LegalOverview>;
   /** An admin proposes a new version of a legal text; the proposer is the first of two approvers. */
@@ -452,6 +456,23 @@ export interface AdminData {
   approveLegalDocument(requestId: string, by: AdminActor, now: Date): Promise<LegalProposalRow>;
 
   auditLog(): Promise<{ at: string; actor: string; action: string; subject: string; detail?: string | undefined }[]>;
+}
+
+/** One audit chain row about a staff member (T-1626). `reason` and `payload` are staff or system text: shown as text. */
+export interface StaffAuditRow {
+  seq: number;
+  at: string;
+  actorId: string;
+  actorRole: string;
+  action: string;
+  reason: string;
+  payload: Record<string, unknown>;
+}
+export interface AuditVerdict {
+  ok: boolean;
+  entries: number;
+  brokenAtSeq?: number | undefined;
+  reason?: string | undefined;
 }
 
 export class AdminDataError extends Error {
