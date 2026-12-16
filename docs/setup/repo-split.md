@@ -74,6 +74,13 @@ A private job checks out `bitach-igp/zuzime` with `actions/checkout`, at a full 
   this repository, is on `main`, and has its release record (T-1592).
 - Never a branch name. A branch moves between the check and the use; a commit does not.
 
+The runtime contract has a public half: `contracts/runtime-config/` (T-1589) holds, as sorted JSON, the configuration keys
+each process requires or accepts (`api.json`, `worker.json`, `admin.json`) and the metrics the apps emit with their
+dimensions (`metrics.json`), generated from the config schemas and `METRIC_DEFS`. It carries key and metric names only,
+never a value. The private repository checks its Terraform against these files at the commit it deploys (T-1590). A test
+in `apps/api` and one in `apps/admin` fail when a schema or a metric changes without the manifest; regenerate with
+`UPDATE_RUNTIME_MANIFEST=1 pnpm --filter @zuz/api test runtime-config-manifest` and the same with `@zuz/admin`.
+
 ## Images and releases
 
 This repository's `release.yml` builds, scans, pushes and records the images for a commit on `main`. It runs as the
