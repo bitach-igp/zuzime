@@ -6,7 +6,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { projectionAccountsSql, projectionEntriesSql } from './per-diem-notices.ts';
+import { PROJECTION_ACCOUNT_REF, PROJECTION_ENTRY_REF } from '../ledger/projection.ts';
+import { ENTRY_PAGE, NOTICE_MARKER_KIND, PAGE, projectionAccountsSql, projectionEntriesSql, TRY_MARKER_KIND } from './per-diem-notices.ts';
 
 const REQUEST = 'T-1648-projection-notice-plan.md';
 // The checker moves the request to handoff/done/ with its Result: read there first, then where it is committed (handoff/README.md).
@@ -23,24 +24,41 @@ const fill = (sql: string, binds: string[]): string =>
 // The request's steps are `N. docker exec -i kesher-pg-1648 psql -U postgres -d club -c "<sql>"`.
 const PSQL = 'docker exec -i kesher-pg-1648 psql -U postgres -d club -c';
 const statements = [...request.matchAll(new RegExp(`^(\\d+)\\. ${PSQL} "(.*)"$`, 'gm'))].map((m) => ({ step: Number(m[1]), sql: m[2] ?? '' }));
-const explained = statements.filter((s) => s.sql.startsWith('explain (analyze, buffers) ')).map((s) => s.sql.slice('explain (analyze, buffers) '.length));
+const FORCED = 'set enable_seqscan = off; ';
+const EXPLAIN = 'explain (analyze, buffers) ';
+// Each explained step: the planner's own choice, or with sequential scans off (the same statement, prefixed in the same -c).
+const explained = statements
+  .filter((s) => s.sql.startsWith(EXPLAIN) || s.sql.startsWith(FORCED + EXPLAIN))
+  .map((s) => ({ step: s.step, forced: s.sql.startsWith(FORCED), sql: s.sql.slice((s.sql.startsWith(FORCED) ? FORCED.length : 0) + EXPLAIN.length) }));
+// A paragraph of the request that starts with `start` (the Expected, per-step and Outcome lines are one line each).
+const paragraph = (start: string): string => request.split('\n').find((l) => l.startsWith(start)) ?? '';
 
 const ACCOUNT_ONE = '00000000-0000-4000-8002-000000000001';
 const NIL_UUID = '00000000-0000-0000-0000-000000000000';
-const ACCOUNTS_BINDS = ["'projection_account'", "'bankplan'", `'${NIL_UUID}'`];
-const ENTRIES_BINDS = [`'${ACCOUNT_ONE}'`, "'projection_entry'", "'bankplan'", "now() - interval '48 hours'", "'perdiem_notice_try'", "'perdiem_txn_notice'"];
+const ACCOUNTS_BINDS = [`'${PROJECTION_ACCOUNT_REF}'`, "'bankplan'", `'${NIL_UUID}'`];
+const ENTRIES_BINDS = [`'${ACCOUNT_ONE}'`, `'${PROJECTION_ENTRY_REF}'`, "'bankplan'", "now() - interval '48 hours'", `'${TRY_MARKER_KIND}'`, `'${NOTICE_MARKER_KIND}'`];
+const ACCOUNTS_SQL = fill(projectionAccountsSql(PAGE), ACCOUNTS_BINDS);
+const ENTRIES_SQL = fill(projectionEntriesSql(ENTRY_PAGE), ENTRIES_BINDS);
+const INDEXES = ['projection_entry_account_posted', 'workflow_marker_pkey', 'workflow_marker_kind_claim_key', 'external_ref_entity_type_entity_id_provider_key'];
 
 describe('desktop handoff T-1648 (TST-NOT-001)', () => {
-  it('explains exactly two statements: the account page, then the entry read', () => {
-    expect(explained).toHaveLength(2);
+  it('explains the account page and the entry read, each at the planner\'s choice (steps 21, 22) and with sequential scans off (23, 24)', () => {
+    expect(explained.map((e) => [e.step, e.forced])).toEqual([
+      [21, false],
+      [22, false],
+      [23, true],
+      [24, true],
+    ]);
   });
 
-  it("the account page is projectionAccountsSql(200) whole (the sweep's PAGE)", () => {
-    expect(explained[0]).toBe(fill(projectionAccountsSql(200), ACCOUNTS_BINDS));
+  it("the account page is projectionAccountsSql(PAGE) whole, both ways", () => {
+    expect(explained[0]?.sql).toBe(ACCOUNTS_SQL);
+    expect(explained[2]?.sql).toBe(ACCOUNTS_SQL);
   });
 
-  it("the entry read is projectionEntriesSql(500) whole (the sweep's ENTRY_PAGE)", () => {
-    expect(explained[1]).toBe(fill(projectionEntriesSql(500), ENTRIES_BINDS));
+  it("the entry read is projectionEntriesSql(ENTRY_PAGE) whole, both ways", () => {
+    expect(explained[1]?.sql).toBe(ENTRIES_SQL);
+    expect(explained[3]?.sql).toBe(ENTRIES_SQL);
   });
 
   it('applies the migrations of the branch as they are, with the CONNECT grant right after the roles', () => {
@@ -49,10 +67,27 @@ describe('desktop handoff T-1648 (TST-NOT-001)', () => {
     expect(request).not.toContain('merge-base HEAD');
   });
 
-  it('names the indexes the plan must use', () => {
-    for (const name of ['projection_entry_account_posted', 'workflow_marker_pkey', 'workflow_marker_kind_claim_key', 'external_ref_entity_type_entity_id_provider_key']) {
-      expect(request).toContain(name);
-    }
+  it('step 9 checks the four indexes, and the expectations name each index where it is used', () => {
+    const check = statements.find((x) => x.step === 9)?.sql ?? '';
+    for (const name of INDEXES) expect(check).toContain(`'${name}'`);
+    const expected = paragraph('Expected: step 7');
+    for (const name of INDEXES) expect(expected).toContain(name);
+    const account = paragraph('Step 21 (the account page)');
+    for (const name of ['external_ref_entity_type_entity_id_provider_key', 'member_pkey']) expect(account).toContain(name);
+    const entry = paragraph('Step 22 (the entry read)');
+    for (const name of ['projection_entry_account_posted', 'workflow_marker_pkey', 'workflow_marker_kind_claim_key', 'external_ref_entity_type_entity_id_provider_key']) expect(entry).toContain(name);
+    expect(entry).toContain('no `Seq Scan on projection_entry`');
+    expect(entry).toContain('no `Seq Scan on workflow_marker`');
+  });
+
+  it('a Seq Scan on external_ref is accepted only when the sequential-scans-off rerun names the index; FAILED is for a missing index or a rerun that cannot use it', () => {
+    expect(paragraph('Step 21 (the account page)')).toContain('a hash join with a Seq Scan on `external_ref` is accepted when step 23 names `external_ref_entity_type_entity_id_provider_key`');
+    expect(paragraph('Step 22 (the entry read)')).toContain('the same acceptance as step 21 holds with step 24');
+    const outcome = paragraph('Outcome, written in the Result');
+    expect(outcome).toMatch(/PASSED when step 9 shows the four indexes valid/);
+    expect(outcome).toMatch(/FAILED only when step 9 shows an index missing or not valid, or when step 23 or 24 \(sequential scans off\) still cannot name the index/);
+    expect(outcome).toMatch(/PARTIAL for any other difference/);
+    expect(outcome).toContain('PARTIAL is not a pass');
   });
 });
 
@@ -77,14 +112,20 @@ describe('desktop handoff T-1648 seed and statements run on the schema (TST-NOT-
     expect(await count('ops.external_ref')).toBe(20_200);
   }, 60_000);
 
+  it('step 9 finds the four indexes valid', async () => {
+    const r = await db.query<{ idx: string; indisvalid: boolean }>(statements.find((x) => x.step === 9)?.sql ?? '');
+    expect(r.rows.map((row) => row.idx).sort()).toEqual([...INDEXES].sort());
+    expect(r.rows.every((row) => row.indisvalid)).toBe(true);
+  });
+
   it('the account page returns the 190 accounts whose member is verified or active', async () => {
-    const r = await db.query(explained[0] ?? '');
+    const r = await db.query(explained[0]?.sql ?? '');
     expect(r.rows).toHaveLength(190);
   });
 
   it('the entry read of the first account returns the 6 entries of its window that hold no claim, none malformed', async () => {
     // Account 1 holds the entries g = 200, 400, ..., 1200 of the window; the seed claims the odd g of the window, so all 6 (even) are read.
-    const r = await db.query<{ id: string; malformed: boolean }>(explained[1] ?? '');
+    const r = await db.query<{ id: string; malformed: boolean }>(explained[1]?.sql ?? '');
     expect(r.rows).toHaveLength(6);
     expect(r.rows.every((row) => !row.malformed)).toBe(true);
   });

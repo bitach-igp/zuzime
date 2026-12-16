@@ -72,7 +72,7 @@ export const NOTICE_MARKER_KIND = 'perdiem_txn_notice';
 export const DEBIT_TEMPLATE = 'wallet.perdiem.debit';
 export const CREDIT_TEMPLATE = 'wallet.perdiem.credit';
 export const DEFAULT_LOOKBACK_MS = 48 * 3_600_000;
-const PAGE = 200;
+export const PAGE = 200;
 /** A device unseen for longer than this (days, against the run's `now`) is not chosen for the push (T-1646). A builder default, not a product decision: changing it is this line. */
 export const PUSH_DEVICE_MAX_AGE_DAYS = 90;
 const DAY_MS = 86_400_000;
@@ -80,7 +80,7 @@ export const PROJECTION_NOTICES_FLAG = 'notify.projectionNotices';
 export const TRY_MARKER_KIND = 'perdiem_notice_try';
 /** The attempts recorded per row: more would only grow the table; a row past it keeps its place at the back. */
 export const TRIES_RECORDED = 20;
-const ENTRY_PAGE = 500;
+export const ENTRY_PAGE = 500;
 
 export interface PerDiemNoticesDeps {
   db: Database;
