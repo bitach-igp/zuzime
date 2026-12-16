@@ -101,20 +101,20 @@ export function assertLoopbackDatabase(url: string, what: string, env: Readonly<
   assertLoopback(url, what);
 }
 
-const apiBase = (target: StaffTarget): string => {
+export const apiBase = (target: StaffTarget): string => {
   const base = target.apiUrl.replace(/\/$/, '');
   return base.endsWith('/v1') ? base : `${base}/v1`;
 };
 
 /** The console's 60-second assertion, the only credential the public staff-auth routes take (ADR-020 section 3). */
-async function consoleAssertion(key: StaffKey): Promise<string> {
-  const now = Math.floor(Date.now() / 1000);
+async function consoleAssertion(key: StaffKey, at: Date = new Date()): Promise<string> {
+  const now = Math.floor(at.getTime() / 1000);
   return new SignJWT({}).setProtectedHeader({ alg: 'ES256', kid: key.kid }).setIssuer(STAFF_ISSUER).setAudience(CONSOLE_AUDIENCE).setSubject('demo-seed').setIssuedAt(now).setExpirationTime(now + 60).sign(await importJWK(key.jwk, 'ES256'));
 }
 
 /** One call to a staff-auth route as the console. A failure names the route and the problem code, never a body that could hold a secret. */
-async function authCall<T>(target: StaffTarget, key: StaffKey, path: string, body: unknown): Promise<T> {
-  const res = await fetch(`${apiBase(target)}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${await consoleAssertion(key)}` }, body: JSON.stringify(body) });
+async function authCall<T>(target: StaffTarget, key: StaffKey, path: string, body: unknown, now?: Date): Promise<T> {
+  const res = await fetch(`${apiBase(target)}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${await consoleAssertion(key, now)}` }, body: JSON.stringify(body) });
   const text = await res.text();
   if (!res.ok) {
     let code = '';
@@ -136,11 +136,11 @@ async function enrol(target: StaffTarget, key: StaffKey, persona: StaffPersona, 
 }
 
 /** Signs a persona in with its passkey through `/admin/auth/sign-in` (a discoverable credential: the account comes back with the session). */
-export async function staffSignIn(target: StaffTarget, key: StaffKey, sub: string): Promise<StaffSignIn> {
+export async function staffSignIn(target: StaffTarget, key: StaffKey, sub: string, now?: Date): Promise<StaffSignIn> {
   const attemptId = `seed-${randomUUID()}`;
-  const { options } = await authCall<{ options: PasskeyAuthenticationOptions }>(target, key, '/admin/auth/sign-in', { attemptId });
+  const { options } = await authCall<{ options: PasskeyAuthenticationOptions }>(target, key, '/admin/auth/sign-in', { attemptId }, now);
   const response = await (await staffPasskeyOf(sub)).authenticate(options);
-  const done = await authCall<{ sessionSecret: string; session: { sessionId: string; staffId: string; roles: string[] } }>(target, key, '/admin/auth/sign-in', { attemptId, response });
+  const done = await authCall<{ sessionSecret: string; session: { sessionId: string; staffId: string; roles: string[] } }>(target, key, '/admin/auth/sign-in', { attemptId, response }, now);
   return { sub, staffId: done.session.staffId, sessionId: done.session.sessionId, sessionSecret: done.sessionSecret, roles: done.session.roles };
 }
 

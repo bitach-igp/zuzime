@@ -67,7 +67,7 @@ test('REC-11 club rates: published, then a two-person manual rate', async ({ bro
     if (r.request().method() === 'POST' && r.ok() && r.url().endsWith('/fx/quotes')) seen.quote = (await r.json()) as Quote;
   });
   type Rate = { id: string; version: number; mid: string; source: string; status: string };
-  const rates = async () => (await staffApi<{ items: Rate[] }>('GET', '/admin/fx/rates', { subject: 'staff-finance-1', roles: ['finance'] })).items;
+  const rates = async () => (await staffApi<{ items: Rate[] }>('GET', '/admin/fx/rates', { subject: 'staff-finance-1' })).items;
   const line = (r: Rate) => `v${r.version}  ${r.mid}  ${r.source}  ${r.status}`;
 
   await rec.caption('The worker publishes the FX provider\'s mid-rate every 5 minutes. The panel runs that job now.');
@@ -81,12 +81,12 @@ test('REC-11 club rates: published, then a two-person manual rate', async ({ bro
   await rec.caption(`Dana's quote prices from the published rate: ${first.rate}, so $100.00 gives ${money(BigInt(first.total.minor), 'ILS')}.`);
 
   await rec.caption('Finance sets a manual rate of 3.6500 with a reason (API: POST /admin/fx/rates as Finn). It does nothing until a second, different finance member approves.');
-  const proposed = await staffApi<Rate>('POST', '/admin/fx/rates', { subject: 'staff-finance-1', roles: ['finance'], body: { pair: 'USD/ILS', mid: '3.6500', reason: 'Recording REC-11: provider rate under review' } });
+  const proposed = await staffApi<Rate>('POST', '/admin/fx/rates', { subject: 'staff-finance-1', body: { pair: 'USD/ILS', mid: '3.6500', reason: 'Recording REC-11: provider rate under review' } });
   expect(proposed.status).not.toBe('active');
   await rec.consoleText('Club rates after Finn\'s proposal', (await rates()).slice(0, 5).map(line));
-  await expect(staffApi('POST', `/admin/fx/rates/${proposed.id}/approve`, { subject: 'staff-finance-1', roles: ['finance'] })).rejects.toThrow();
+  await expect(staffApi('POST', `/admin/fx/rates/${proposed.id}/approve`, { subject: 'staff-finance-1' })).rejects.toThrow();
   await rec.caption('Finn cannot approve his own rate. Fern, a second finance member, approves it (API: POST /admin/fx/rates/{id}/approve as Fern).');
-  const active = await staffApi<Rate>('POST', `/admin/fx/rates/${proposed.id}/approve`, { subject: 'staff-finance-2', roles: ['finance'] });
+  const active = await staffApi<Rate>('POST', `/admin/fx/rates/${proposed.id}/approve`, { subject: 'staff-finance-2' });
   expect([active.status, active.mid, active.source]).toEqual(['active', '3.650000', 'manual']);
   await rec.consoleText('Club rates after Fern\'s approval: the manual rate is active, and the worker publishes nothing while it is', (await rates()).slice(0, 5).map(line));
 

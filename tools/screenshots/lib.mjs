@@ -1,12 +1,15 @@
 // Shared by record.mjs and manifest.test.mjs (T-0073): reads the screenshot manifest and checks it against the
 // files under handoff/done. Pure Node, no Playwright, so the test runs anywhere `pnpm test` does.
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(here, '../..');
 export const DONE_DIR = path.join(ROOT, 'handoff/done');
+/** `require` anchored at apps/demo, where Playwright and jose are installed (T-1657). */
+export const demoRequire = createRequire(path.join(ROOT, 'apps/demo/package.json'));
 export const MANIFEST_PATH = path.join(here, 'manifest.json');
 
 export const APPS = ['mobile', 'console', 'admin', 'simulator'];

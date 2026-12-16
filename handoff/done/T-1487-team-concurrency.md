@@ -11,3 +11,10 @@ Steps (from repo root, PowerShell on Windows unless stated):
 8. docker rm -f t1487-pg
 Expected: step 4 applies every migration with `ok`; step 7 passes with none skipped: staff-auth.pg.test.ts runs 3 tests (the T-1508 founding race, the T-1487 floor race (h2) where one of two concurrent removals is refused with "At least two active admins must remain", and the same-member proposal race (m) where the second is refused with "This change cannot be made now"), and staff-schema.pg.test.ts 16.
 Report back: the output of step 7 (trimmed), the date, and any difference from the expected. Then step 8.
+
+## Result
+PASS, 2026-12-16 (Asia/Jerusalem ~10:50), runner worktree at main 01f5f89f, throwaway container t1487-pg (port 5527, removed).
+- Step 4: every migration applied, `ok` for ledger, identity, org, billing, legal, addons, notify, audit, agent.
+- Step 7: `Test Files 2 passed (2) | Tests 21 passed (21)`, none skipped. staff-auth.pg.test.ts (5 tests): the T-1508 founding race; both T-1487 floor-race cases (h2): A proposes removing B and C, C and B approve at once, exactly one succeeds; one approver on two connections approves two removals, exactly one succeeds; a proposal in flight when its proposer is suspended survives the expiry pass and its approval is refused; (m) two proposals for the same member on two connections, the account row lock lets one write and the other is a conflict. staff-schema.pg.test.ts: 16 passed.
+- Differences from the expected: staff-auth.pg.test.ts runs 5 tests (the request says 3), all pass. Steps 5 and 6 are followed by `grant connect on database club to club_app, club_jit`, which the request omits (without it club_app cannot connect, see the T-1505 result).
+- Container removed (step 8).

@@ -40,3 +40,7 @@ Steps 1 to 6 and 8: AWS CloudShell (bash) in club-shared with your admin session
 Expected: step 4 prints exactly the lines in step 5 (plus T-1531's, if pending); step 6 ends with "Apply complete! Resources: 9 added, 7 changed, 0 destroyed." (more changed if T-1531's lines were there); step 7's run is for the commit `main` is on (check the run URL; if it shows an older run, GitHub had not registered the new one yet, so watch the newest `workflow_dispatch` run instead) and ends green (the describe check, both pushes and the standing deploy); step 8 lists a `standing-<sha>` tag for the commit `main` is on.
 
 Report back: step 2's output; step 4's output; the last lines of step 6; the run URL and outcome from step 7; step 8's output. **If step 7 fails, report it at once:** the standing services are still on the image that is now expiring. A failure at "describe" means the apply did not take (the check fails closed).
+
+## Blocked
+Owner-only AWS apply, left for Zvi. The desktop checker does not run terraform apply or touch AWS (hard limit), and the request itself says not to run these steps. Nothing was executed. Zvi runs steps 1 to 8 (step 7 straight after step 6) and adds the `## Result`.
+Date: 2026-12-14
