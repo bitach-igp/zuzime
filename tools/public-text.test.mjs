@@ -569,7 +569,7 @@ test('TST-PUB-058: CI runs the lint through `pnpm trace`, which runs for every p
     [mutate('  checks:\n', "  checks:\n    if: needs.changes.outputs.code != 'false'\n"), ['the checks job has a job-level if']],
     [mutate('  checks:\n', "  checks:\n    if: >-\n      needs.changes.outputs.code\n      != 'false'\n"), ['the checks job has a job-level if']],
     [mutate('  checks:\n', '  checks:\n    continue-on-error: true\n'), ['the checks job has continue-on-error']],
-    [ci.replace(/^(  checks:\n(?: {4}.*\n)*? {4})needs: changes$/m, '$1needs: [changes, semgrep]'), ['the checks job needs a job other than changes']],
+    [ci.replace(/^( {2}checks:\n(?: {4}.*\n)*? {4})needs: changes$/m, '$1needs: [changes, semgrep]'), ['the checks job needs a job other than changes']],
     [mutate('on:\n  pull_request:\n', "on:\n  pull_request:\n    paths-ignore:\n      - '**.md'\n"), ['the on: block filters events (paths-ignore)']],
     [mutate('on:\n  pull_request:\n', "on:\n  pull_request:\n    branches: [main]\n"), ['the on: block filters events (branches)']],
     [mutate('    name: changes\n', "    name: changes\n    if: >-\n      ${{ steps.classify.outputs.docs_only != 'true' }}\n"), ['the changes job if reads the change class']],
