@@ -124,27 +124,58 @@ test('TST-PUB-050: more shapes of each rule fire, and prose that only names the 
   }
 });
 
-test('TST-PUB-051: fixtures pass: UUID tail, repeated digits, 123456789012, E.164 phone digits, a 64-hex digest', () => {
-  const digest = `${'f'.repeat(26)}123456789012${'e'.repeat(26)}`;
+test('TST-PUB-051: fixtures pass: UUID tail, hex digest, repeated digits, 123456789012, E.164 phone numbers, decimals', () => {
+  // The UUID tail and the digest carry a value that is NOT a fixture, so only the UUID and hex-run exclusions pass them.
+  const uuid = `0192f3a4-5b6c-7d8e-9f01-${ACC}`;
+  const digest = `${'f'.repeat(26)}${ACC}${'e'.repeat(26)}`;
   assert.equal(digest.length, 64);
   const dir = repo({
     'f.txt': [
-      '0192f3a4-5b6c-7d8e-9f01-123456789012',
+      uuid,
+      `id=${uuid.toUpperCase()}`,
+      digest,
+      `ab${ACC}`,
+      `${ACC}cd`,
+      `${ACC}0`,
+      `1${ACC}`,
       '111111111111',
       '123456789012',
       '000000000001',
       '+972501234567',
-      '972501234567',
-      digest,
+      '+447911123456',
+      'phone: 972501234567',
+      'tel:972501234567',
       'arn:aws:iam::123456789012:root',
       'arn:aws:iam::111111111111:role/x',
       '1234567890123 and 12345678901',
-      'price 0.123456789012',
+      `price 0.${ACC} and ${ACC}.5`,
     ].join('\n'),
   });
   assert.deepEqual(list(dir), []);
   const r = run(dir);
   assert.equal(r.status, 0, r.out);
+});
+
+test('TST-PUB-051: a non-fixture id next to a hyphen or an underscore, a bare phone-like number and a sentence end all count', () => {
+  const one = (text) => list(repo({ 'x.txt': `${text}\n` })).map((l) => l.split(' ')[1]);
+  for (const text of [
+    `bucket-${ACC}`,
+    `${ACC}-logs`,
+    `name_${ACC}`,
+    `${ACC}_x`,
+    `role ${ACC}.`,
+    `(${ACC})`,
+    `phone: ${ACC}`, // a phone word does not excuse a number that is not a 972 number
+    'ref 972501234567', // a bare 972 number with no phone context
+    'ref 447911123456',
+    `+${ACC}0`, // too long to be an id: no hit
+  ]) {
+    const want = text.startsWith('+') ? [] : ['account-id'];
+    assert.deepEqual(one(text), want, text);
+  }
+  // Two ids on one line are two hits; one of them inside a UUID is not.
+  assert.deepEqual(one(`${ACC} ${ACC2}`), ['account-id', 'account-id']);
+  assert.deepEqual(one(`0192f3a4-5b6c-7d8e-9f01-${ACC} ${ACC2}`), ['account-id']);
 });
 
 test('TST-PUB-052: internal-host, gap-phrase and credential-location fire in .md only; a CIDR in a .tf passes', () => {
@@ -166,6 +197,34 @@ test('TST-PUB-052: internal-host, gap-phrase and credential-location fire in .md
   );
 });
 
+test('TST-PUB-052: Docker host names are not internal hosts, and lines beside a decimal or an E.164 plus sign behave', () => {
+  const hosts = (text) => list(repo({ 'x.md': `${text}\n` })).map((l) => l.split(' ')[1]);
+  assert.deepEqual(hosts('--add-host=host.docker.internal:host-gateway'), []);
+  assert.deepEqual(hosts('use kubernetes.docker.internal here'), []);
+  assert.deepEqual(hosts('reach svc.internal, then host.docker.internal'), ['internal-host']);
+  assert.deepEqual(hosts('a service principal such as monitoring.rds.amazonaws.com is public'), []);
+  assert.deepEqual(hosts(`cache ${j('c1.abc.0001.euw1.', 'cache', '.amazonaws.com')}`), ['internal-host']);
+  assert.deepEqual(hosts(`${j('ec2-1-2-3-4.', 'compute', '-1.amazonaws.com')}`), ['internal-host']);
+  assert.deepEqual(hosts('versions 10.2 and 10.2.3 and 8.8.8.8 and 10.0.0.1.5'), []);
+});
+
+test('TST-PUB-050: gap and credential phrases are matched across a hard-wrapped paragraph, not across paragraphs', () => {
+  const lines = (text) => list(repo({ 'x.md': text })).map((l) => l.split(' ').join(' '));
+  // Wrapped inside a paragraph: reported at the line where the match starts.
+  assert.deepEqual(lines('Intro line.\n\nThe risk\nis accepted for now.\n'), ['x.md:3 gap-phrase']);
+  assert.deepEqual(lines('The root password\nis kept in\na drawer.\n'), ['x.md:1 credential-location']);
+  assert.deepEqual(lines('We accept\n  the risk.\n'), ['x.md:1 gap-phrase']);
+  // A blank line, a list item, a heading or a table row starts a new paragraph.
+  assert.deepEqual(lines('The risk\n\nis accepted.\n'), []);
+  assert.deepEqual(lines('- The risk\n- is accepted\n'), []);
+  assert.deepEqual(lines('# The risk\nis accepted\n'), ['x.md:1 gap-phrase']);
+  assert.deepEqual(lines('| The risk |\n| is accepted |\n'), []);
+  assert.deepEqual(lines('The risk\n```\nis accepted\n```\n'), []);
+  // One hit per start line: two phrases on one line count once, a phrase on each of two lines counts twice.
+  assert.deepEqual(lines('The risk is accepted and the gap is open.\n'), ['x.md:1 gap-phrase']);
+  assert.deepEqual(lines('The risk is accepted.\nThe gap is open.\n'), ['x.md:1 gap-phrase', 'x.md:2 gap-phrase']);
+});
+
 test('TST-PUB-053: an allow entry needs a reason; an entry without one fails the run', () => {
   const files = { 'a.txt': `account ${ACC}\n` };
   const entry = { path: 'a.txt', rule: 'account-id' };
@@ -184,9 +243,15 @@ test('TST-PUB-053: an allow entry needs a reason; an entry without one fails the
     { allow: [{ path: 'docs/**', rule: '*', reason: 'describes the lint rules' }], baseline: zeros },
   );
   assert.equal(run(dir).status, 0);
-  // An unknown rule name is refused too: a typo would exempt nothing and hide the intent.
-  const typo = run(repo(files, { allow: [{ path: 'a.txt', rule: 'no-such-rule', reason: 'x' }], baseline: zeros }));
-  assert.notEqual(typo.status, 0);
+  // An unknown rule name is refused for its own reason: the tree has no hit, so nothing else can fail the run.
+  const clean = { 'a.txt': 'nothing to see\n' };
+  const typo = run(repo(clean, { allow: [{ path: 'a.txt', rule: 'no-such-rule', reason: 'x' }], baseline: zeros }));
+  assert.equal(typo.status, 1, typo.out);
+  assert.match(typo.out, /allow entry 1 names an unknown rule/);
+  const fine = run(repo(clean, { allow: [{ path: 'a.txt', rule: 'account-id', reason: 'x' }], baseline: zeros }));
+  assert.equal(fine.status, 0, fine.out);
+  const noPath = run(repo(clean, { allow: [{ rule: 'account-id', reason: 'x' }], baseline: zeros }));
+  assert.match(noPath.out, /allow entry 1 has no path/);
 });
 
 test('TST-PUB-094: a total above its baseline fails; equal passes; below passes and leaves the baseline alone', () => {
@@ -220,11 +285,13 @@ test('TST-PUB-094: a total above its baseline fails; equal passes; below passes 
 test('TST-PUB-095: --baseline writes exactly one total per rule and no path or text, and only ever lowers', () => {
   const files = { 'one.txt': `${ACC} and ${ACC2}\n`, 'two.md': `${GAP}\n${CRED}\n` };
   const entry = { path: 'nowhere/**', rule: '*', reason: 'kept as it is' };
-  const dir = repo(files, { allow: [entry], baseline: {} });
+  const high = Object.fromEntries(RULES.map((r) => [r, 9]));
+  const dir = repo(files, { allow: [entry], baseline: high });
   const r = run(dir, ['--baseline']);
   assert.equal(r.status, 0, r.out);
   const raw = readFileSync(join(dir, ALLOW), 'utf8');
   const parsed = JSON.parse(raw);
+  assert.deepEqual(Object.keys(parsed).sort(), ['allow', 'baseline']);
   assert.deepEqual(Object.keys(parsed.baseline).sort(), RULES);
   assert.deepEqual(parsed.baseline, {
     'account-id': 2,
@@ -251,6 +318,22 @@ test('TST-PUB-095: --baseline writes exactly one total per rule and no path or t
   assert.equal(up.status, 1, up.out);
   assert.match(up.out, /account-id/);
   assert.equal(readFileSync(join(dir, ALLOW), 'utf8'), before);
+});
+
+test('TST-PUB-095: a rule with no baseline key counts as zero, in the check and in --baseline alike', () => {
+  const files = { 'one.txt': `${ACC}\n` };
+  // Missing key, one hit: the check fails and --baseline refuses to write it.
+  const dir = repo(files, { allow: [], baseline: { ...zeros, 'account-id': undefined } });
+  assert.equal(run(dir).status, 1);
+  const before = readFileSync(join(dir, ALLOW), 'utf8');
+  const up = run(dir, ['--baseline']);
+  assert.equal(up.status, 1, up.out);
+  assert.match(up.out, /account-id/);
+  assert.equal(readFileSync(join(dir, ALLOW), 'utf8'), before);
+  // Missing keys and no hit: --baseline fills in the zeros.
+  const empty = repo({ 'x.txt': 'nothing\n' }, { allow: [], baseline: {} });
+  assert.equal(run(empty, ['--baseline']).status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(join(empty, ALLOW), 'utf8')).baseline, zeros);
 });
 
 test('TST-PUB-096: --list --path prints hits under the prefix only, and --rule filters by rule', () => {
@@ -285,29 +368,43 @@ const DESCRIBING = [
   'specs/tasks/T-1577.md',
   'specs/tasks/T-1581.md',
 ];
+const TEXT_RULES = ['credential-location', 'gap-phrase', 'internal-host'];
 
-test('TST-PUB-097: each rule-describing file has a reasoned allow entry; a hit in another card fails', () => {
+test('TST-PUB-097: each rule-describing file has reasoned allow entries for the text rules only; a hit in another card fails', () => {
   const real = JSON.parse(readFileSync(REAL_ALLOW, 'utf8'));
   for (const f of DESCRIBING) {
-    const e = real.allow.find((x) => x.path === f);
-    assert.ok(e, `no allow entry for ${f}`);
-    assert.equal(e.reason, 'describes the lint rules', `${f} needs the reason "describes the lint rules"`);
-    assert.equal(e.rule, '*', `${f} is exempt from every rule`);
+    const entries = real.allow.filter((x) => x.path === f);
+    assert.deepEqual(entries.map((e) => e.rule).sort(), TEXT_RULES, `${f}: one entry per text rule, and no id rule`);
+    for (const e of entries) assert.equal(e.reason, 'describes the lint rules', `${f} needs the reason "describes the lint rules"`);
   }
   for (const e of real.allow) assert.ok(typeof e.reason === 'string' && e.reason.trim() !== '', `an entry has no reason: ${e.path}`);
-  // The test fixtures are exempt for the two id rules only.
-  const fx = real.allow.filter((e) => e.path === '**/*.test.*').map((e) => e.rule).sort();
+  // The test fixtures are exempt for the two id rules only, and only in code files.
+  const fx = real.allow.filter((e) => e.path === '**/*.test.{ts,tsx,mjs}').map((e) => e.rule).sort();
   assert.deepEqual(fx, ['account-id', 'arn-account']);
+  assert.ok(!real.allow.some((e) => e.rule === '*'), 'no entry exempts every rule');
 
-  // Same allow file, baseline at zero: a card on the list may describe a gap; another card may not.
+  // Same allow file, baseline at zero.
   const allow = { allow: real.allow, baseline: zeros };
-  const onList = run(repo({ 'specs/tasks/T-1575.md': `${GAP}\n${CRED}\n`, 'tools/x.test.mjs': `'${ACC}'\n` }, allow));
+  const onList = run(repo({ 'specs/tasks/T-1575.md': `${GAP}\n${CRED}\n${HOST}\n`, 'tools/x.test.mjs': `'${ACC}'\n` }, allow));
   assert.equal(onList.status, 0, onList.out);
   const off = run(repo({ 'specs/tasks/T-9999.md': `${GAP}\n` }, allow));
   assert.equal(off.status, 1, off.out);
   assert.match(off.out, /gap-phrase/);
-  const offTest = run(repo({ 'docs/x.test.md': `${GAP}\n` }, allow));
-  assert.equal(offTest.status, 1, 'a test file is not exempt for the text rules');
+  // The describing files are still checked for ids and ARNs.
+  for (const f of DESCRIBING.filter((x) => !x.endsWith('.test.mjs'))) {
+    const r = run(repo({ [f]: `${ACC}\n` }, allow));
+    assert.equal(r.status, 1, `${f}: an id in a describing file must fail (${r.out})`);
+  }
+  // A fixture exemption covers code test files, not Markdown or JSON that happen to carry .test. in the name.
+  for (const [f, text] of [
+    ['a/x.test.ts', `'${ACC}'`],
+    ['a/x.test.tsx', `'${ACC}'`],
+    ['a/x.test.mjs', `'${ACC}'`],
+  ]) assert.equal(run(repo({ [f]: `${text}\n` }, allow)).status, 0, f);
+  for (const f of ['docs/x.test.md', 'a/x.test.json', 'a/x.test.txt']) {
+    assert.equal(run(repo({ [f]: `${ACC}\n` }, allow)).status, 1, `${f} is not a code test file`);
+  }
+  assert.equal(run(repo({ 'docs/x.test.md': `${GAP}\n` }, allow)).status, 1, 'a test file is not exempt for the text rules');
 });
 
 test('TST-PUB-056: the real tree passes against the committed allow file', () => {
@@ -326,4 +423,16 @@ test('TST-PUB-057: AGENTS.md carries the rule sentence', () => {
       'Cards and docs state what the code does and the test that proves it; open risks, security findings and owner decisions go to the private ZuZ Project docs and are referenced by id (`PRV-NNN`), never restated.',
     ),
   );
+});
+
+test('TST-PUB-058: the doc says when CI runs the lint, and that matches the CI classifier', async () => {
+  const { classify } = await import(new URL('./release/ci-changes.mjs', import.meta.url));
+  // `pnpm test` (which holds this file's smoke test) runs when `code` is true.
+  assert.equal(classify(['tools/public-text.mjs']).code, true);
+  assert.equal(classify(['tools/public-text-allow.json']).code, true);
+  assert.equal(classify(['docs/setup/public-repo.md']).code, false, 'a Markdown-only change skips pnpm test');
+  assert.equal(classify(['specs/tasks/T-1.md']).code, false);
+  const doc = readFileSync(join(ROOT, 'docs/setup/public-repo.md'), 'utf8').replace(/\s+/g, ' ');
+  assert.match(doc, /skips `pnpm test`/, 'the Lint section must say that a Markdown-only change skips pnpm test');
+  assert.doesNotMatch(doc, /CI runs it on every/);
 });

@@ -69,20 +69,41 @@ A failed item makes the verdict CHANGES NEEDED.
 
 ## Lint
 
-`tools/public-text.mjs` (T-1574) reads the tracked files and counts, per rule, the text this page forbids: `account-id`
-and `arn-account` in every file type; `internal-host` (AWS-internal DNS names, `*.internal`, private IPv4 addresses),
-`gap-phrase` (a statement that a control is missing, a risk is accepted or a finding is open) and
-`credential-location` (where a credential or a copy of it is kept) in `.md` files only, so a CIDR in Terraform or a
-test passes. Fixtures pass: one repeated digit, `123456789012`, a UUID or hex run, an E.164 phone number.
+`tools/public-text.mjs` (T-1574) reads the tracked files and counts, per rule, the text this page forbids:
 
-- Run `node tools/public-text.mjs`. CI runs it as the smoke test of `tools/public-text.test.mjs` (in `pnpm test`); it
-  prints only the rules whose total rose and their counts, never a path or the text.
+- `account-id` and `arn-account`, in every file type. A 12-digit number counts unless it is a fixture (one repeated
+  digit, `123456789012`, eleven zeros and one digit), the last group of a UUID, part of a longer number or a hex or
+  word run (a letter or digit on either side), a decimal tail, or a phone number: a number behind a plus sign, or a
+  bare 972 number that a phone word (`tel`, `phone`, `mobile` and the like) leads. A hyphen or underscore beside the
+  digits does not hide an id. An id inside an ARN is counted once, as `arn-account`.
+- `internal-host` (AWS-internal DNS names, `*.internal` except Docker's own `*.docker.internal`, private IPv4
+  addresses), `gap-phrase` (a statement that a control is missing, a risk is accepted or a finding is open) and
+  `credential-location` (where a credential or a copy of it is kept), in `.md` files only, so a CIDR in Terraform or
+  a test passes.
+- The two phrase rules match over a paragraph with its lines joined, so a hard wrap does not hide a phrase. A blank
+  line, a list item, a heading, a table row, a quote or a code fence starts a new paragraph: a phrase is never joined
+  across those. A hit is reported at the line where the match starts. Phrases are statements; prose that only names
+  the topics ("risks and owner decisions go to the private docs") does not match.
+
+How it is used:
+
+- Run `node tools/public-text.mjs`. It prints only the rules whose total rose and their counts, never a path or the
+  text.
+- When it runs in CI: its smoke test (`tools/public-text.test.mjs`, TST-PUB-056) is part of `pnpm test`. The `changes`
+  job (`tools/release/ci-changes.mjs`) skips `pnpm test` for a change that touches only Markdown, `specs/`, `docs/` or
+  `handoff/` files, so such a change is not linted by CI. Run the command before opening it, and the reviewer checklist
+  above covers the diff. A change that touches any other file, `tools/` included, runs `pnpm test`. Wiring the
+  command into a step that always runs needs a change to `package.json` or `ci.yml`, which T-1574 does not carry.
 - `tools/public-text-allow.json` holds `allow` entries (`path` glob, `rule` or `*`, `reason`) and `baseline`, one total
-  per rule and nothing else. A rule whose total is above its baseline fails; at or below passes.
+  per rule and nothing else. A rule whose total is above its baseline fails; at or below passes; a rule with no
+  baseline entry counts from zero.
 - An `allow` entry needs a reason, and the reason must say why the text is not a disclosure. It is reviewed like code.
-  The files that describe these rules are exempt by explicit entries, reason "describes the lint rules".
-- `node tools/public-text.mjs --baseline` rewrites the totals. It refuses to raise one: a baseline only falls. Lowering it
-  is allowed and never required.
+  The files that describe these rules are exempt from the three Markdown rules by explicit entries, reason "describes the
+  lint rules"; they stay subject to the two id rules. Test fixtures are exempt from the two id rules only, in
+  `*.test.ts`, `*.test.tsx` and `*.test.mjs` files.
+- `node tools/public-text.mjs --baseline` rewrites the totals. It refuses to raise one (a missing entry counts as zero):
+  a baseline only falls. Lowering it is allowed and never required. Nothing checks a baseline edited by hand: a raised
+  total in the diff of `tools/public-text-allow.json` is for the reviewer to refuse.
 - `--list [--rule a,b] [--path <prefix>]` prints `file:line rule` for each hit, to find the text to rewrite. Run it
   locally only; never in CI, never committed or posted.
 - T-1575, T-1581 and T-1576 rewrite the existing hits and bring the baseline to zero.

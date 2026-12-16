@@ -2,56 +2,146 @@
   "allow": [
     {
       "path": "tools/public-text.mjs",
-      "rule": "*",
+      "rule": "credential-location",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "tools/public-text.mjs",
+      "rule": "gap-phrase",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "tools/public-text.mjs",
+      "rule": "internal-host",
       "reason": "describes the lint rules"
     },
     {
       "path": "tools/public-text.test.mjs",
-      "rule": "*",
+      "rule": "credential-location",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "tools/public-text.test.mjs",
+      "rule": "gap-phrase",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "tools/public-text.test.mjs",
+      "rule": "internal-host",
       "reason": "describes the lint rules"
     },
     {
       "path": "docs/setup/public-repo.md",
-      "rule": "*",
+      "rule": "credential-location",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "docs/setup/public-repo.md",
+      "rule": "gap-phrase",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "docs/setup/public-repo.md",
+      "rule": "internal-host",
       "reason": "describes the lint rules"
     },
     {
       "path": "specs/tasks/T-1569.md",
-      "rule": "*",
+      "rule": "credential-location",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "specs/tasks/T-1569.md",
+      "rule": "gap-phrase",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "specs/tasks/T-1569.md",
+      "rule": "internal-host",
       "reason": "describes the lint rules"
     },
     {
       "path": "specs/tasks/T-1574.md",
-      "rule": "*",
+      "rule": "credential-location",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "specs/tasks/T-1574.md",
+      "rule": "gap-phrase",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "specs/tasks/T-1574.md",
+      "rule": "internal-host",
       "reason": "describes the lint rules"
     },
     {
       "path": "specs/tasks/T-1575.md",
-      "rule": "*",
+      "rule": "credential-location",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "specs/tasks/T-1575.md",
+      "rule": "gap-phrase",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "specs/tasks/T-1575.md",
+      "rule": "internal-host",
       "reason": "describes the lint rules"
     },
     {
       "path": "specs/tasks/T-1576.md",
-      "rule": "*",
+      "rule": "credential-location",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "specs/tasks/T-1576.md",
+      "rule": "gap-phrase",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "specs/tasks/T-1576.md",
+      "rule": "internal-host",
       "reason": "describes the lint rules"
     },
     {
       "path": "specs/tasks/T-1577.md",
-      "rule": "*",
+      "rule": "credential-location",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "specs/tasks/T-1577.md",
+      "rule": "gap-phrase",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "specs/tasks/T-1577.md",
+      "rule": "internal-host",
       "reason": "describes the lint rules"
     },
     {
       "path": "specs/tasks/T-1581.md",
-      "rule": "*",
+      "rule": "credential-location",
       "reason": "describes the lint rules"
     },
     {
-      "path": "**/*.test.*",
+      "path": "specs/tasks/T-1581.md",
+      "rule": "gap-phrase",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "specs/tasks/T-1581.md",
+      "rule": "internal-host",
+      "reason": "describes the lint rules"
+    },
+    {
+      "path": "**/*.test.{ts,tsx,mjs}",
       "rule": "account-id",
       "reason": "test fixtures plant look-alike ids to prove the detector; fixtures are not account ids"
     },
     {
-      "path": "**/*.test.*",
+      "path": "**/*.test.{ts,tsx,mjs}",
       "rule": "arn-account",
       "reason": "test fixtures plant look-alike ids to prove the detector; fixtures are not account ids"
     }

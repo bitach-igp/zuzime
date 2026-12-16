@@ -19,34 +19,39 @@ export const ALLOW_FILE = 'tools/public-text-allow.json';
 
 const isMd = (file) => /\.md$/i.test(file);
 
-// A 12-digit number is a fixture when it is one repeated digit, the AWS documentation id, eleven zeros and one
-// digit, or (outside an ARN, see `phone`) an E.164 phone number.
+// A 12-digit number is a fixture when it is one repeated digit, the AWS documentation id, or eleven zeros and one
+// digit.
 const fixture = (id) => /^(\d)\1{11}$/.test(id) || id === '123456789012' || /^0{11}\d$/.test(id);
 
 const ARN = /(?<![\w-])arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:(?<id>\d{12})(?!\d)/gi;
-// Not inside a UUID, a hex run or a longer number; not the tail of a decimal; not behind a plus sign (E.164).
-const BARE_ID = /(?<![\w-])(?<!\d\.)(?<!\+)(?<id>\d{12})(?![\w-])(?!\.\d)/g;
-// Israel's country code (the product's market): a bare 972 followed by nine digits is a phone number.
-const phone = (id) => /^972\d{9}$/.test(id);
+// A UUID's last group is 12 hex characters: when they are all digits it looks like an id but is not one.
+const UUID = /(?<![0-9A-Za-z])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-(?<id>[0-9a-f]{12})(?![0-9A-Za-z])/gi;
+// Not inside a longer number or a hex or word run (a letter or digit on either side); a hyphen or an underscore
+// does not hide an id (`name-<id>`). Not the tail or head of a decimal; not behind a plus sign (E.164).
+const BARE_ID = /(?<![0-9A-Za-z])(?<!\d\.)(?<!\+)(?<id>\d{12})(?![0-9A-Za-z])(?!\.\d)/g;
+// A bare Israeli number (country code 972, nine more digits) is a phone number only when a phone word leads it.
+const PHONE_WORD = /\b(?:tel|phone|mobile|msisdn|whatsapp|sms|e\.?164|fax)\b[^\d]{0,20}$/i;
+const phone = (id, before) => /^972\d{9}$/.test(id) && PHONE_WORD.test(before);
 
-function accountIds(line) {
-  const inArn = new Set();
+function arnIds(line) {
+  const at = new Set();
   let n = 0;
   for (const m of line.matchAll(ARN)) {
-    inArn.add(m.index + m[0].length - m.groups.id.length);
+    at.add(m.index + m[0].length - m.groups.id.length);
     if (!fixture(m.groups.id)) n += 1;
   }
-  return { arn: n, inArn };
+  return { n, at };
 }
 
-const countArn = (line) => accountIds(line).arn;
+const countArn = (line) => arnIds(line).n;
 
 function countBareIds(line) {
-  const { inArn } = accountIds(line);
+  const skip = arnIds(line).at; // an id in an ARN is the arn-account rule's hit, not counted twice
+  for (const m of line.matchAll(UUID)) skip.add(m.index + m[0].length - m.groups.id.length);
   let n = 0;
   for (const m of line.matchAll(BARE_ID)) {
-    if (inArn.has(m.index)) continue; // the arn-account rule's hit, not counted twice
-    if (!fixture(m.groups.id) && !phone(m.groups.id)) n += 1;
+    if (skip.has(m.index)) continue;
+    if (!fixture(m.groups.id) && !phone(m.groups.id, line.slice(0, m.index))) n += 1;
   }
   return n;
 }
@@ -84,8 +89,7 @@ const GAP = [
   String.raw`\b(?:is|are|was|were|remains?)\s+(?:currently\s+|still\s+)?not\s+(?:yet\s+)?(?:enforced|encrypted|protected|monitored|rate[ -]limited|audited|in\s+place)\b`,
   String.raw`\b(?:control|check|safeguard|mitigation|protection)s?\s+(?:is|are)\s+(?:missing|absent|lacking|not\s+(?:in\s+place|present|implemented))\b`,
   String.raw`\bmissing\s+(?:a\s+|an\s+|the\s+)?(?:security\s+)?(?:control|safeguard|mitigation)\b`,
-].map((s) => new RegExp(s, 'i'));
-const countGap = (line) => (GAP.some((re) => re.test(line)) ? 1 : 0);
+].map((x) => new RegExp(x, 'gi'));
 
 const SECRET_NOUN =
   String.raw`(?:passwords?|passphrases?|credentials?|secrets?|tokens?|api[ -]?keys?|private\s+keys?|signing\s+keys?|recovery\s+codes?|backup\s+codes?|seed\s+phrases?|mfa\s+seeds?)`;
@@ -93,19 +97,57 @@ const CRED = [
   // "<credential> ... kept in / stored on / written down at ..."
   new RegExp(
     String.raw`\b${SECRET_NOUN}\b[^.\n]{0,60}?\b(?:kept|stored|saved|held|written(?:\s+down)?|printed|stashed|pasted|lives?|sits?)\s+(?:in|on|at|inside|under|with|by)\b`,
-    'i',
+    'gi',
   ),
   // "a copy of the <credential>"
-  new RegExp(String.raw`\bcop(?:y|ies)\s+of\s+(?:the\s+|a\s+|an\s+|our\s+|your\s+)?(?:\w+\s+){0,2}(?:passwords?|credentials?|secrets?|keys?|tokens?|recovery\s+codes?)\b`, 'i'),
+  new RegExp(String.raw`\bcop(?:y|ies)\s+of\s+(?:the\s+|a\s+|an\s+|our\s+|your\s+)?(?:\w+\s+){0,2}(?:passwords?|credentials?|secrets?|keys?|tokens?|recovery\s+codes?)\b`, 'gi'),
 ];
-const countCred = (line) => (CRED.some((re) => re.test(line)) ? 1 : 0);
+
+// A paragraph rule matches over the paragraph with its lines joined by one space, so a phrase that a hard wrap
+// splits is still found. A blank line, a list item, a heading, a table row, a quote or a code fence starts a new
+// paragraph, so phrases are never joined across those. A hit is reported at the line where the match starts, one
+// per start line.
+const PARA_START = /^\s*(?:[-*+]\s|\d+[.)]\s|#|\||>|```|~~~)/;
+function paragraphRule(patterns) {
+  return (lines) => {
+    const hits = [];
+    let para = [];
+    const flush = () => {
+      if (para.length === 0) return;
+      let text = '';
+      const starts = [];
+      for (const { line, no } of para) {
+        starts.push({ at: text.length, no });
+        text += `${text ? ' ' : ''}${line.trim()}`;
+      }
+      const seen = new Set();
+      for (const re of patterns) {
+        for (const m of text.matchAll(re)) {
+          let no = starts[0].no;
+          for (const s of starts) if (s.at <= m.index) no = s.no;
+          seen.add(no);
+        }
+      }
+      hits.push(...seen);
+      para = [];
+    };
+    lines.forEach((line, i) => {
+      if (line.trim() === '' || PARA_START.test(line)) flush();
+      if (line.trim() !== '') para.push({ line, no: i + 1 });
+    });
+    flush();
+    return hits;
+  };
+}
+
+const perLine = (count) => (lines) => lines.flatMap((line, i) => Array.from({ length: count(line) }, () => i + 1));
 
 export const RULES = [
-  { id: 'account-id', mdOnly: false, count: countBareIds },
-  { id: 'arn-account', mdOnly: false, count: countArn },
-  { id: 'internal-host', mdOnly: true, count: countHosts },
-  { id: 'gap-phrase', mdOnly: true, count: countGap },
-  { id: 'credential-location', mdOnly: true, count: countCred },
+  { id: 'account-id', mdOnly: false, find: perLine(countBareIds) },
+  { id: 'arn-account', mdOnly: false, find: perLine(countArn) },
+  { id: 'internal-host', mdOnly: true, find: perLine(countHosts) },
+  { id: 'gap-phrase', mdOnly: true, find: paragraphRule(GAP) },
+  { id: 'credential-location', mdOnly: true, find: paragraphRule(CRED) },
 ];
 const RULE_IDS = RULES.map((r) => r.id).sort();
 
@@ -130,6 +172,11 @@ export function globToRegExp(glob) {
       }
     } else if (c === '*') re += '[^/]*';
     else if (c === '?') re += '[^/]';
+    else if (c === '{' && glob.indexOf('}', i) > i) {
+      const end = glob.indexOf('}', i);
+      re += `(?:${glob.slice(i + 1, end).split(',').map((x) => x.replace(/[.+^${}()|[\]\\*?]/g, '\\$&')).join('|')})`;
+      i = end;
+    }
     else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
   return new RegExp(`^${re}$`);
@@ -188,12 +235,7 @@ export function scan(root, allow) {
     const rules = RULES.filter((r) => (!r.mdOnly || isMd(file)) && !skipped(r.id));
     if (rules.length === 0) continue;
     const lines = buf.toString('utf8').split('\n');
-    for (let i = 0; i < lines.length; i += 1) {
-      for (const r of rules) {
-        const n = r.count(lines[i]);
-        for (let k = 0; k < n; k += 1) hits.push({ file, line: i + 1, rule: r.id });
-      }
-    }
+    for (const r of rules) for (const line of r.find(lines)) hits.push({ file, line, rule: r.id });
   }
   return hits;
 }
@@ -242,10 +284,10 @@ export function main(argv, root) {
 
   const now = totals(hits);
   if (o.baseline) {
-    const raised = RULE_IDS.filter((r) => r in baseline && now[r] > baseline[r]);
+    const raised = RULE_IDS.filter((r) => now[r] > (baseline[r] ?? 0)); // a missing key counts as zero, as in the check
     if (raised.length > 0) {
       console.error(
-        `public-text: refusing to raise a baseline total (${raised.map((r) => `${r}: ${now[r]} above ${baseline[r]}`).join(', ')}); a baseline only falls`,
+        `public-text: refusing to raise a baseline total (${raised.map((r) => `${r}: ${now[r]} above ${baseline[r] ?? 0}`).join(', ')}); a baseline only falls`,
       );
       return 1;
     }
