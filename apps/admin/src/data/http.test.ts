@@ -13,6 +13,7 @@ import { memoryAdminData } from './memory.ts';
 import { AdminDataError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
+vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
 
 const NOA = '01932e5a-0000-7000-8000-000000000001';
 const cmp1 = { id: '01932e5a-0000-7000-8000-00000000c001', partyId: NOA, channel: 'phone', category: 'card_decline', summary: 'Card declined at pharmacy twice', status: 'open', openedAt: '2026-10-28T10:00:00Z', loggedBy: 'ops-1', escalatedToBank: false };
@@ -199,9 +200,11 @@ describe('httpAdminData', () => {
     for (const h of seen) expect(h.has('x-step-up')).toBe(false);
   });
 
-  it('the providers page tells a role that cannot read the audit log who can (T-1623)', async () => {
+  it('the providers page no longer prints the role line when the log is readable (T-1623, T-1637: the line follows auditRestricted)', async () => {
     const { default: ProvidersPage } = await import('../../app/providers/page.tsx');
-    expect(renderToStaticMarkup(await ProvidersPage())).toContain('Flag audit history is visible to admin and compliance staff.');
+    const html = renderToStaticMarkup(await ProvidersPage());
+    expect(html).not.toContain('Flag audit history is');
+    expect(html).toContain('Recent flag changes');
   });
 
   it('proposes, approves and kills through the API and maps problems to AdminDataError', async () => {
