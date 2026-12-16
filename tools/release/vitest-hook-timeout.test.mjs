@@ -19,3 +19,34 @@ for (const app of ['api', 'worker']) {
     assert.doesNotMatch(code, /\b(include|exclude|pool|environment|testTimeout|poolOptions|fileParallelism|projects|workspace)\b/);
   });
 }
+
+// T-1644: apps/admin walks its own tree with the TypeScript compiler in a few tests, which a loaded runner pushes past vitest's 5 s default.
+// Its config sets one package-level testTimeout (the opposite of api/worker above, which leave it alone); a per-test limit stays only where
+// a test needs more than that value.
+function listTests(dir) {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) return e.name === 'node_modules' ? [] : listTests(full);
+    return /\.test\.tsx?$/.test(e.name) ? [full] : [];
+  });
+}
+
+test('apps/admin vitest config sets testTimeout to at least 30 000, and no admin test carries a per-test limit at or below it', () => {
+  const text = fs.readFileSync(path.join(root, 'apps', 'admin', 'vitest.config.ts'), 'utf8');
+  const code = text.replace(/^\s*\/\/.*$/gm, '');
+  const m = /testTimeout:\s*([\d_]+)/.exec(code);
+  assert.ok(m, 'testTimeout is set');
+  const floor = Number(m[1].replaceAll('_', ''));
+  assert.ok(floor >= 30_000, `testTimeout is ${m[1]}`);
+  const files = listTests(path.join(root, 'apps', 'admin', 'src'));
+  assert.ok(files.length > 0, 'the walk finds the admin test files');
+  const tooLow = [];
+  for (const file of files) {
+    const body = fs.readFileSync(file, 'utf8');
+    for (const lim of body.matchAll(/\},\s*([\d_]+)\s*\)|\btimeout:\s*([\d_]+)|\btestTimeout:\s*([\d_]+)/g)) {
+      const n = Number((lim[1] ?? lim[2] ?? lim[3]).replaceAll('_', ''));
+      if (n <= 30_000) tooLow.push(`${path.relative(root, file)}: ${lim[0]}`);
+    }
+  }
+  assert.deepEqual(tooLow, []);
+});
