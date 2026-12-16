@@ -19,3 +19,16 @@ Steps (from repo root, PowerShell on Windows unless stated):
 16. docker rm -f t1523-pg
 Expected: step 4 applies billing 0008 with `ok` (earlier migrations applied in the same run on a fresh database) and Atlas accepts `atlas.sum`; step 5 applies nothing ("No migration files to execute"); step 6 and step 7 succeed (INSERT 0 1); step 8 (a second revocation of the same authorization) fails on the unique constraint on authorization_id; step 9 (update) and step 10 (delete) fail with `permission denied`; step 11 fails with `permission denied for table fee_agreement_version`; step 12 (institution grant, no enrolment) succeeds (INSERT 0 1); step 13 (institution grant with an enrolment) fails on `fee_authorization_holder`; step 14 shows a count of 2 (the member grant and the institution grant); step 15 lists SELECT for club_app on fee_agreement_version and INSERT and SELECT on the other three tables, and no UPDATE or DELETE.
 Report back: the output of steps 4 to 15 (trimmed, including the error text of the refused steps 8 to 11 and 13), the date, and any difference from the expected. Then step 16.
+
+## Result
+Run 2026-12-14 (Asia/Jerusalem, ~01:15) by the desktop checker, runner worktree at main 19a1e928, Docker 29.10.1, postgres:16 (container t1523-pg, port 5523, removed afterwards). Outcome: PASS, every step matched Expected.
+- Step 4: `Migrating to version 0055 (55 migrations in total)`; billing applied `ok` (Atlas accepted atlas.sum). Step 5: `No migration files to execute`.
+- Step 6 and 7: `INSERT 0 1`.
+- Step 8: `ERROR: duplicate key value violates unique constraint "fee_authorization_revocation_authorization_id_key"`.
+- Step 9: `ERROR: permission denied for table fee_authorization`. Step 10: `ERROR: permission denied for table fee_authorization_revocation`.
+- Step 11: `ERROR: permission denied for table fee_agreement_version`.
+- Step 12: `INSERT 0 1`. Step 13: `ERROR: new row for relation "fee_authorization" violates check constraint "fee_authorization_holder"`.
+- Step 14: count 2.
+- Step 15: club_app has SELECT on fee_agreement_version; INSERT and SELECT on fee_authorization, fee_authorization_revocation, platform_fee_charge; no UPDATE or DELETE.
+- Step 16: container removed.
+Note: a first attempt at steps 6 to 15 ran out of order because of a runner scripting slip (the container was removed), so the whole sequence was re-run on a fresh container; the results above are from that clean run.

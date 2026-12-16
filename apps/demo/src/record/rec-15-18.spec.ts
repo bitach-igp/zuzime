@@ -18,7 +18,7 @@ test.describe.configure({ mode: 'serial' });
 async function yeshivaBalance(): Promise<bigint> {
   const { items } = await staffApi<{ items: { id: string; name: string }[] }>('GET', '/admin/institutions');
   const id = items.find((i) => i.name === INSTITUTION.name)!.id;
-  const r = await staffApi<{ balances: { minor: string; currency: string }[] }>('GET', `/admin/institutions/${id}/deposits`, { subject: 'staff-finance-1', roles: ['finance'] });
+  const r = await staffApi<{ balances: { minor: string; currency: string }[] }>('GET', `/admin/institutions/${id}/deposits`, { subject: 'staff-finance-1' });
   return BigInt(r.balances.find((b) => b.currency === 'ILS')?.minor ?? '0');
 }
 

@@ -1,7 +1,6 @@
 // Re-takes every screenshot in tools/screenshots/manifest.json (T-0073) against the local stack: the T-0031
 // process seeded by T-0032 and T-0034, the member app's web build (T-0033), the admin console (T-0919) and the
-// institution console (T-0608). Playwright is the pre-installed one (`require('playwright')` with its Chromium, no
-// install); every image is taken at deviceScaleFactor 2 and keeps its file name, so the cards that link it stay valid.
+// institution console (T-0608). Playwright is apps/demo's (`demoRequire('@playwright/test')`, its Chromium installed by `playwright install chromium`); every image is taken at deviceScaleFactor 2 and keeps its file name, so the cards that link it stay valid.
 //
 //   node tools/screenshots/record.mjs                         start the stack, re-take everything, stop the stack
 //   node tools/screenshots/record.mjs --only add-money,close  only these scenarios (a scenario can need the state an
@@ -14,16 +13,14 @@
 // image the manifest does not list. Development only: keys are made for the run and never written into an image.
 /* global document, history, dispatchEvent, PopStateEvent -- these run inside the browser page (page.evaluate) */
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadManifest, ROOT } from './lib.mjs';
+import { demoRequire, loadManifest, ROOT } from './lib.mjs';
 import { startStack, URLS } from './stack.mjs';
 
-const require = createRequire(import.meta.url);
-const demoRequire = createRequire(path.join(ROOT, 'apps/demo/package.json'));
-const { chromium } = require('playwright');
-const { importJWK, SignJWT } = demoRequire('jose');
+// Playwright lives under apps/demo, not here (T-1657): its own `playwright` package is not linked there under pnpm, so this takes the
+// `chromium` that `@playwright/test` (apps/demo's dependency, the one the recordings use) exports.
+const { chromium } = demoRequire('@playwright/test');
 const DAY_MS = 86_400_000;
 
 // ---------------------------------------------------------------- arguments
@@ -39,6 +36,7 @@ const outDir = path.resolve(flag('--out') ?? path.join(ROOT, 'handoff/done'));
 const load = (rel) => import(pathToFileURL(path.join(ROOT, rel)).href);
 const { PERSONAS, deviceIdOf, passkeyOf } = await load('apps/demo/src/personas.ts');
 const { createClient } = await load('packages/sdk/src/index.ts');
+const { recordStaff } = await load('apps/demo/src/record/staff-api.ts');
 const wire = (r) => r;
 
 let staffKey; // { jwk, kid }, set once the stack is up
@@ -56,25 +54,11 @@ const panel = {
   now: async () => new Date((await (await fetch(`${URLS.panel}/health`)).json()).clock),
 };
 
-/** Calls the admin API as staff, signing a 5-minute staff token with the run's own key at the API's clock. */
-async function staffApi(method, pathname, { subject = 'staff-support-1', roles = ['support'], body, key } = {}) {
-  const at = Math.floor((await panel.now()).getTime() / 1000);
-  const token = await new SignJWT({ roles, sid: `screenshots:${subject}` })
-    .setProtectedHeader({ alg: 'ES256', kid: staffKey.kid })
-    .setIssuer('zuz-admin')
-    .setAudience('zuz-api:admin')
-    .setSubject(subject)
-    .setIssuedAt(at)
-    .setExpirationTime(at + 300)
-    .sign(await importJWK(staffKey.jwk, 'ES256'));
-  const res = await fetch(`${URLS.api}${pathname}`, {
-    method,
-    headers: { authorization: `Bearer ${token}`, accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...(key ? { 'idempotency-key': key } : {}) },
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-  });
-  const json = await res.json();
-  if (!res.ok) throw new Error(`${method} ${pathname} answered ${res.status}: ${JSON.stringify(json)}`);
-  return json;
+/** Calls the admin API as real staff (T-1657): the persona signs in with its passkey at the API's clock, guarded calls step up. */
+let staffCaller;
+async function staffApi(method, pathname, { subject = 'staff-support-1', body, key } = {}) {
+  staffCaller ??= recordStaff({ apiUrl: URLS.api, key: staffKey, apiNow: () => panel.now() });
+  return staffCaller.call(method, pathname, { persona: subject, ...(body !== undefined ? { body } : {}), ...(key ? { key } : {}) });
 }
 
 /** A persona's own API client, signed in with the seeded passkey; every money call gets a fresh passkey step-up. */
@@ -117,8 +101,8 @@ async function yeshivaId() {
 /** A Masav deposit recorded by one Zuz finance member and approved by another, as production would (money-flows 12). */
 async function deposit(id, minor, bankReference) {
   const valueDate = (await panel.now()).toISOString().slice(0, 10);
-  const recorded = await staffApi('POST', `/admin/institutions/${id}/deposits`, { subject: 'staff-finance-1', roles: ['finance'], key: `shots-deposit-${bankReference}`, body: { amount: { minor: String(minor), currency: 'ILS' }, rail: 'masav', bankReference, valueDate } });
-  await staffApi('POST', `/admin/deposits/${recorded.id}/approve`, { subject: 'staff-finance-2', roles: ['finance'] });
+  const recorded = await staffApi('POST', `/admin/institutions/${id}/deposits`, { subject: 'staff-finance-1', key: `shots-deposit-${bankReference}`, body: { amount: { minor: String(minor), currency: 'ILS' }, rail: 'masav', bankReference, valueDate } });
+  await staffApi('POST', `/admin/deposits/${recorded.id}/approve`, { subject: 'staff-finance-2' });
 }
 
 // ---------------------------------------------------------------- browser helpers

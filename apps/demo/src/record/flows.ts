@@ -15,10 +15,11 @@ import { connect, type AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, type Browser, type BrowserContext, type FrameLocator, type Page } from '@playwright/test';
-import { importJWK, SignJWT, type JWK } from 'jose';
+import type { JWK } from 'jose';
 import type { PasskeyAuthenticationOptions } from '@zuz/ports';
 import { createClient } from '@zuz/sdk';
 import { deviceIdOf, passkeyOf, PERSONAS } from '../personas.ts';
+import { recordStaff } from './staff-api.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const OUT = path.resolve(here, '../../out');
@@ -408,30 +409,14 @@ export async function cardSpend(partyId: string, amountMinor: bigint): Promise<{
 // ---- the staff API, for steps with no screen and reads after the clock moved ----
 
 /**
- * Calls the admin API as staff, signing the console's 5-minute staff token with the run's local key
- * (playwright.config.ts). It signs at the API's clock, so it still works after the panel moved that clock
- * days ahead, which the console itself, signing at real time, cannot.
+ * Calls the admin API as real staff (T-1657): the persona signs in with its seeded passkey at the API's clock (the panel's), its token
+ * carries the account's and the session's ids, and a guarded call steps up. The key is the run's own (playwright.config.ts). A rejected
+ * call throws `<METHOD> <path> answered <status>: <code>`.
  */
-export async function staffApi<T>(method: string, pathname: string, opts: { subject?: string; roles?: string[]; body?: unknown; key?: string } = {}): Promise<T> {
-  const jwk = JSON.parse(recordEnv('RECORD_STAFF_KEY')) as JWK;
-  const kid = recordEnv('RECORD_STAFF_KID');
-  const at = Math.floor((await panel.now()).getTime() / 1000);
-  const token = await new SignJWT({ roles: opts.roles ?? ['support'], sid: `record:${opts.subject ?? 'staff-support-1'}` })
-    .setProtectedHeader({ alg: 'ES256', kid })
-    .setIssuer('zuz-admin')
-    .setAudience('zuz-api:admin')
-    .setSubject(opts.subject ?? 'staff-support-1')
-    .setIssuedAt(at)
-    .setExpirationTime(at + 300)
-    .sign(await importJWK(jwk, 'ES256'));
-  const res = await fetch(`${URLS.api}${pathname}`, {
-    method,
-    headers: { authorization: `Bearer ${token}`, accept: 'application/json', ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}), ...(opts.key ? { 'idempotency-key': opts.key } : {}) },
-    ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-  });
-  const json = (await res.json()) as T;
-  if (!res.ok) throw new Error(`${method} ${pathname} answered ${res.status}: ${JSON.stringify(json)}`);
-  return json;
+let staffCaller: ReturnType<typeof recordStaff> | undefined;
+export async function staffApi<T>(method: string, pathname: string, opts: { subject?: string; body?: unknown; key?: string } = {}): Promise<T> {
+  staffCaller ??= recordStaff({ apiUrl: URLS.api, key: { jwk: JSON.parse(recordEnv('RECORD_STAFF_KEY')) as JWK, kid: recordEnv('RECORD_STAFF_KID') }, apiNow: () => panel.now() });
+  return staffCaller.call<T>(method, pathname, { persona: opts.subject ?? 'staff-support-1', ...(opts.body !== undefined ? { body: opts.body } : {}), ...(opts.key ? { key: opts.key } : {}) });
 }
 
 /** A value playwright.config.ts put in the environment for this run; missing means the config did not run. */
