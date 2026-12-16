@@ -140,3 +140,29 @@ describe('StepUpPrompt', () => {
     expect(screen.queryByTestId('step-up-confirm')).toBeNull();
   });
 });
+
+// T-1628 (f): the submitter's own name and value travel once, whichever kind of submit control pressed it.
+describe('StepUpPrompt submitter (TST-AUTH-006 f, T-1628)', () => {
+  const decisions = () => sent().flatMap((c) => c.entries.filter(([k]) => k === 'decision').map(([, v]) => v));
+  it.each([
+    ['an <input type="submit">', 'approve', <input key="a" type="submit" name="decision" value="approve" />],
+    ['a <button>', 'reject', <button key="r" type="submit" name="decision" value="reject">Reject</button>],
+  ])('%s sends its own decision once', async (_kind, value, control) => {
+    fetchMock.mockResolvedValueOnce(Response.json({}, { status: 200 }));
+    const { StepUpPrompt } = await import('../../app/StepUpPrompt.tsx');
+    render(
+      <>
+        <StepUpPrompt />
+        <form method="post" action="/approvals/a1/decide" data-testid="decide">
+          <input name="key" defaultValue="form-key-2" />
+          {control}
+        </form>
+      </>,
+    );
+    const button = document.querySelector<HTMLElement>(`[name="decision"][value="${value}"]`)!;
+    fireEvent.click(button);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(decisions()).toEqual([value]);
+    expect(sent()[0]!.entries).toEqual(expect.arrayContaining([['key', 'form-key-2']]));
+  });
+});

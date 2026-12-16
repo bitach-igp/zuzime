@@ -109,7 +109,9 @@ export class StaffPasskeyService {
       return await this.insert(ctx, cred, nickname, now);
     } catch (e) {
       // Two registrations of one credential id racing (the id is the primary key): the loser is the same 409 as the duplicate check, not a 500.
-      if ((e as { code?: unknown }).code === '23505') throw alreadyOnAccount();
+      // Only the passkey table's own key: the audit row joins the transaction, and its unique violation (a chain race) is not a duplicate passkey (T-1628).
+      const pg = e as { code?: unknown; constraint?: unknown };
+      if (pg.code === '23505' && pg.constraint === 'staff_passkey_pkey') throw alreadyOnAccount();
       throw e;
     }
   }

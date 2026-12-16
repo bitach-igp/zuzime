@@ -2,6 +2,7 @@
 // yield a staff principal, and only with a live session of an active account. Roles are read from identity.staff_role on every request
 // and never from the token; `admin` is implied for nobody. TST-AUTH-009 (a) to (h), (j) lives in team-handlers.test.ts, (i) in
 // staff-cutover.test.ts, TST-ADM-001 (l) here. PGlite with the real migrations; the verifier gets its own mutable clock.
+import { readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from 'jose';
@@ -292,5 +293,14 @@ describe('over the wire: the roles gate (b), (f), the staff id in approvals (g) 
     const svc = app.services.staffAuthServices!.stepUp;
     expect(await svc.isFresh({ staffId: s.staffId, key: principal.sessionId }, stepUpToken, START)).toBe(true);
     expect(await svc.isFresh({ staffId: s.staffId, key: staffStepUpKey(uuidv7()) }, stepUpToken, START)).toBe(false);
+  });
+});
+
+// T-1628 (e): the header says what the subject is (a staff id of the passkey session), not an identity provider's.
+describe('(T-1628 e) staff-token.ts names no identity provider subject', () => {
+  it('the source has no "Identity Center" and no "OIDC"', () => {
+    const src = readFileSync(new URL('./staff-token.ts', import.meta.url), 'utf8');
+    expect(src).not.toMatch(/Identity Center/i);
+    expect(src).not.toMatch(/OIDC/);
   });
 });
