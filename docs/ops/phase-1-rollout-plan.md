@@ -3,7 +3,8 @@
 Written 2026-12-02 from the repository at `origin/main` (7fab3ec and later), `docs/ops/deploy-readiness.md`,
 `docs/ops/phase-1-decisions.md`, `docs/ops/phase-1-gap-analysis.md`, ADR-019 and the 2026-12-02 team call
 (`docs/vendors/crowded/README.md`). It is a plan, not a decision record: every "decide" row is the owner's.
-Card status was read from the index and the commit log on 2026-12-02; check a card before starting it.
+Sections 3, 5 and 6 were refreshed on 2026-12-16 (T-1652) from `git log origin/main` at 20080ee9 and the card files;
+the other sections are as written on 2026-12-02. Check a card before starting it.
 
 Not checked here: current App Store and Google Play policy text, review times, and enrolment lead times. Every store
 statement below is from memory of the published rules and is marked **verify**. Nothing was rendered on a device.
@@ -37,22 +38,26 @@ Source: T-1114 (needs owner decision), phase 1 notes, the 2026-12-02 call ("Zuz 
 - **Off in phase 1:** eSIM, insurance, concierge, Stripe billing, the assistant (MCP) surface, WorkOS staff SSO,
   Hebrew polish beyond what exists. They stay built and dark.
 
-## 3. Where we are today (read from the repo, 2026-12-02)
+## 3. Where we are today (read from the repo on 2026-12-16, `origin/main` at 20080ee9)
 
 | Area | State | Evidence |
 |---|---|---|
 | Member app screens | Built against simulators, 23 screens recorded | `handoff/done/`, `tools/screenshots/` |
 | Release pipeline (build, deploy, smoke, alarms, secrets, mail records, legal pages, web site) | Merged: T-0040 to T-0057, T-0061, T-0062 | commit log |
-| **Mobile release plumbing (T-0058)** | **Not built.** No `ios.bundleIdentifier`, `android.package`, associated domains, `eas.json`, build workflow or `docs/setup/mobile-release.md` | `apps/mobile/app.json` has none of them |
-| **Native bindings (T-0059)** | **Not built.** Passkeys are WebAuthn on web or seeded in dev, the session lives in localStorage, device facts and push registration are unbound. "A store build cannot ship on a browser shim" | `apps/mobile/README.md`, the card |
-| **Staging acceptance (T-0060)** | **Not done.** Nothing has been deployed from nothing and recorded | no `docs/ops/staging-acceptance.md` |
-| **Prod trust split (T-0070)** | **Not built.** Any workflow, a pull request's included, can reach the prod deploy role | the card |
+| **Mobile release plumbing (T-0058)** | **Merged** (#480, 2026-12-03): reverse-DNS ids, EAS profiles, associated domains, `mobile-build.yml`, `docs/setup/mobile-release.md`. The signed `eas build` per platform and the store accounts are person steps | commit log, `docs/setup/mobile-release.md` |
+| **Native bindings (T-0059)** | **Sliced** into T-1250 to T-1259 (#612). T-1250 to T-1258 are merged (#617, #623, #625, #934, #627, #631, #616, #628, #632). **T-1259, the real-device checks (a desktop handoff), is the open part** | card STATUS lines, commit log |
+| **Staging acceptance (T-0060)** | **Not recorded.** There is no `docs/ops/staging-acceptance.md` | no such file on `main` |
+| **Staging deploy** | Release runs deploy staging. The checks that failed after one are fixed by T-1561 (#1020), T-1563 (#1021), T-1564 (#1022) and T-1499 (#1029); a green run after all four is not recorded in the log, and each of those cards names what stays unverified until the next staging release. The passkey leg on staging is T-1214 (#590, merged) | autopilot log rows for those cards, card STATUS lines |
+| **Prod trust split (T-0070)** | **Merged** (#479, 2026-12-03): per-environment trust, with a Terraform test in `infra/terraform/tests/oidc.tftest.hcl` | commit log |
+| **Store readiness (T-1260 to T-1269, cut 2026-12-08)** | T-1260 to T-1263 and T-1265 to T-1269 merged (#614, #626, #629, #624, #630, #615, #619, #621, #613). **T-1264 (store screenshots) is waiting** on staging and a person, as its STATUS says. The review-account sign-in path (T-1175) is done through T-1210 to T-1214 | card STATUS lines, autopilot log |
 | Production boots with money flags off (T-0040, T-0043) | Merged | commit log |
 | Phase 1 features (T-1101 to T-1105, T-1109, T-1110, T-1113, T-1135 to T-1139) | Built, dark behind flags | autopilot log |
-| Money design | ADR-019: bank first, per-diem under an institution, fees as platform charges. Per-diem cards T-1159 to T-1165 in progress | ADR-019, task index |
-| Real vendor contact | **None against Crowded's sandbox** except dated probes. Everything above ran on simulators | team call 2026-12-02, README |
+| Money design | ADR-019: bank first, per-diem under an institution, fees as platform charges. Per-diem cards since 2026-12-02: T-1159 to T-1163 and T-1165 merged (#461, #462, #467, #569, #577, #471); T-1164 waiting, as its card says. Projection and notices: T-1438 to T-1448, T-1613 and T-1631 merged; **T-1632 open**. Dark behind `ledger.projection`, `ledger.projection.cardAuthorizations`, `notify.projectionNotices` and `wallet.perDiem`, all default false | ADR-019, card STATUS lines, `config/flags.json` |
+| Real vendor contact | Dated probes against Crowded's sandbox on 2026-12-06 and 2026-12-07 (`docs/vendors/crowded/README.md`); everything else ran on simulators and fakes | README, commit log |
+| Repository split and staff-console work, 2026-12-14 to 16 | The split is cut as T-1584 to T-1614 (map: `docs/setup/repo-split.md`, T-1584, #1060). Desktop results: T-1505, T-1625, T-1487, T-1494 and T-1523 PASS; T-1534 blocked as owner-only; T-1492 failed and is carded as T-1657 (merged, #1109) and T-1659 | `handoff/done/`, commit log |
 
-So the critical path for the store is **T-0058, then T-0059, then a real device build**, not the vendors.
+So the path for the store now runs through T-0060 (staging acceptance, H), T-1259 (real-device checks), T-1264 (store
+screenshots from staging) and the person steps in W0 and W3, not through new app code.
 
 ## 4. Decisions needed first (owner; nothing below can start without D1 and D2)
 
@@ -81,36 +86,36 @@ Legend: **P** = agent pipeline (card, test first, review, merge). **H** = a pers
 
 ### W1. A real staging (P and H)
 
-| # | Item | Who | Done when |
-|---|---|---|---|
-| 1.1 | **T-0070** per-environment CI roles so prod is reachable only from the prod job | P | The card's check: a `pull_request` run cannot assume a prod role |
-| 1.2 | Generate and load secrets with the T-0056 tool (`docs/setup/secrets.md`); WorkOS stays out | H | Secrets exist, none printed |
-| 1.3 | **T-0060** staging acceptance: deploy from nothing, smoke suite green, one sign-in, one add-money, one P2P send against the simulators from a development build, a webhook delivered, a worker kill and recovery, an alarm fired on purpose, a restore drill | H with P writing the record | `docs/ops/staging-acceptance.md` filled with commands and results |
-| 1.4 | Staging serves the API the device build will use (a stable HTTPS URL) | H | Smoke green, URL recorded |
+| # | Item | Who | Done when | Status 2026-12-16 |
+|---|---|---|---|---|
+| 1.1 | **T-0070** per-environment CI roles so prod is reachable only from the prod job | P | The card's check: a `pull_request` run cannot assume a prod role | Merged, T-0070 (#479); the check is `infra/terraform/tests/oidc.tftest.hcl` |
+| 1.2 | Generate and load secrets with the T-0056 tool (`docs/setup/secrets.md`); WorkOS stays out | H | Secrets exist, none printed | H; no record in the repository |
+| 1.3 | **T-0060** staging acceptance: deploy from nothing, smoke suite green, one sign-in, one add-money, one P2P send against the simulators from a development build, a webhook delivered, a worker kill and recovery, an alarm fired on purpose, a restore drill | H with P writing the record | `docs/ops/staging-acceptance.md` filled with commands and results | Open: T-0060 has no record file |
+| 1.4 | Staging serves the API the device build will use (a stable HTTPS URL) | H | Smoke green, URL recorded | H; staging deploys run (section 3); the recorded smoke-green run is part of 1.3 |
 
 ### W2. The mobile build (P; the critical path)
 
-| # | Item | Who | Done when |
-|---|---|---|---|
-| 2.1 | **T-0058** reverse-DNS ids from D1, associated domains (`webcredentials:`, `applinks:`) matching the files T-0048 serves, `assetlinks` fingerprint input, `eas.json` profiles (development, preview, production), per-environment config, `mobile-build.yml`, `docs/setup/mobile-release.md` | P, after D1 | Card tests pass; `eas build` produces a signed artifact for each platform (H runs it once with the store credentials) |
-| 2.2 | **T-0059** native passkeys with the RP domain, secure token store, device facts, push registration and removal on sign-out, deep links. **Highest technical risk on the page:** passkeys need a development build, a real device and the associated-domain files live on the domain | P, after 2.1 | Card tests pass; sign-in with a passkey works on one real iPhone and one real Android phone (H) |
-| 2.3 | A device pass of the phase 1 screens (sign-in, consent, profile, intent screen, invites, request link, settings, close account), including Dynamic Type and Hebrew RTL | H | A short list of defects, fixed by P |
-| 2.4 | TestFlight internal build and Play internal testing build installed by the team | H | Both installed, signed in, no crash on the first run |
+| # | Item | Who | Done when | Status 2026-12-16 |
+|---|---|---|---|---|
+| 2.1 | **T-0058** reverse-DNS ids from D1, associated domains (`webcredentials:`, `applinks:`) matching the files T-0048 serves, `assetlinks` fingerprint input, `eas.json` profiles (development, preview, production), per-environment config, `mobile-build.yml`, `docs/setup/mobile-release.md` | P, after D1 | Card tests pass; `eas build` produces a signed artifact for each platform (H runs it once with the store credentials) | Card merged, T-0058 (#480); the first signed build is H and not recorded |
+| 2.2 | **T-0059** native passkeys with the RP domain, secure token store, device facts, push registration and removal on sign-out, deep links. **Highest technical risk on the page:** passkeys need a development build, a real device and the associated-domain files live on the domain | P, after 2.1 | Card tests pass; sign-in with a passkey works on one real iPhone and one real Android phone (H) | Sliced into T-1250 to T-1259; T-1250 to T-1258 merged (section 3); T-1259, the real-device run, is open |
+| 2.3 | A device pass of the phase 1 screens (sign-in, consent, profile, intent screen, invites, request link, settings, close account), including Dynamic Type and Hebrew RTL | H | A short list of defects, fixed by P | Open (H) |
+| 2.4 | TestFlight internal build and Play internal testing build installed by the team | H | Both installed, signed in, no crash on the first run | Open (H) |
 
 ### W3. Store readiness (H with P drafting)
 
-| # | Item | Who | Notes |
-|---|---|---|---|
-| 3.1 | Privacy policy and terms live on the domain (T-0048 pages) with the real entity and contact | H, P drafts | Counsel reads them. The URL goes in both listings |
-| 3.2 | **Account deletion in the app.** The close-account flow exists (T-0526, `app/settings/close.tsx`); confirm it also deletes or anonymises the account and say so in the listing. **Verify** the store rule on in-app deletion | P checks, H confirms | A reviewer can find it in two taps |
-| 3.3 | Apple privacy "nutrition label" and Google Data safety form, filled from what the app actually collects (identity, phone, device id, push token, financial info, contacts if used) | H, P drafts a table | One source table in `docs/setup/mobile-release.md` |
-| 3.4 | Sign in with Apple parity if any social login is on (ADR-004: built, `auth.social.enabled` off). Keep it off in phase 1 and passkey-first | P | Fewer review questions |
-| 3.5 | Export compliance (encryption declaration), age rating, content rights, category (Finance) | H | Answers recorded |
-| 3.6 | **Financial-services declarations.** Google asks financial apps to declare features and licensing; Apple has rules for money-transfer apps. **Verify** both. The answer depends on D2 and on counsel (T-0759, T-1106) | H with counsel | A written position per store before submission |
-| 3.7 | Listing: name, subtitle, description, keywords, support URL, screenshots at the required sizes. The recorder (`tools/screenshots`) takes real views; Hebrew and English | P produces, H approves | Screenshots from staging, no simulator-only labels |
-| 3.8 | **Review notes and a review account.** Plain explanation of the product, how to sign in (a passkey cannot be entered by a reviewer, so give a review path), what is on and what is off, and the contact for questions (D4) | P drafts, H owns | Reviewer can reach every phase 1 screen without us |
-| 3.9 | Remove anything a reviewer could call a dead end: a button for a switched-off feature, "coming soon" copy, placeholder names. **Verify** the rule on hidden or dormant features and on minimum functionality | P | The capability gate (T-1113) already hides off features; recheck every screen |
-| 3.10 | eSIM, insurance and any in-app purchase of digital goods: keep off. If they return, **verify** the in-app purchase rules first | owner | Not in phase 1 |
+| # | Item | Who | Notes  Status 2026-12-16 |
+|---|---|---|---|---|
+| 3.1 | Privacy policy and terms live on the domain (T-0048 pages) with the real entity and contact | H, P drafts | Counsel reads them. The URL goes in both listings | Pages merged, T-0048 (becf522f); counsel's reading and the live entity details are H, open |
+| 3.2 | **Account deletion in the app.** The close-account flow exists (T-0526, `app/settings/close.tsx`); confirm it also deletes or anonymises the account and say so in the listing. **Verify** the store rule on in-app deletion | P checks, H confirms | A reviewer can find it in two taps | Entry point T-1260 (#614) and erasure T-1261 (#626) merged, behind `phase1.accountErasure` (default false); the first submission's preconditions are T-1656 (NEEDS OWNER, PRV-203) |
+| 3.3 | Apple privacy "nutrition label" and Google Data safety form, filled from what the app actually collects (identity, phone, device id, push token, financial info, contacts if used) | H, P drafts a table | One source table in `docs/setup/mobile-release.md` | Source table merged (`docs/setup/mobile-release.md` section 7); filling both forms is H, open |
+| 3.4 | Sign in with Apple parity if any social login is on (ADR-004: built, `auth.social.enabled` off). Keep it off in phase 1 and passkey-first | P | Fewer review questions | `auth.social.enabled` is false in `config/flags.json`; no card changes it |
+| 3.5 | Export compliance (encryption declaration), age rating, content rights, category (Finance) | H | Answers recorded | Open (H) |
+| 3.6 | **Financial-services declarations.** Google asks financial apps to declare features and licensing; Apple has rules for money-transfer apps. **Verify** both. The answer depends on D2 and on counsel (T-0759, T-1106) | H with counsel | A written position per store before submission | Open (H with counsel) |
+| 3.7 | Listing: name, subtitle, description, keywords, support URL, screenshots at the required sizes. The recorder (`tools/screenshots`) takes real views; Hebrew and English | P produces, H approves | Screenshots from staging, no simulator-only labels | Listing text T-1262 (#629) and the size-mode recorder T-1263 (#624) merged; T-1264 (screenshots from staging) is waiting on staging and a person |
+| 3.8 | **Review notes and a review account.** Plain explanation of the product, how to sign in (a passkey cannot be entered by a reviewer, so give a review path), what is on and what is off, and the contact for questions (D4) | P drafts, H owns | Reviewer can reach every phase 1 screen without us | Review notes T-1265 (#630) merged; the review-account sign-in path T-1175 is done through T-1210 to T-1214 (#570, #575, #563, #580, #590); the blanks and the recording stay H |
+| 3.9 | Remove anything a reviewer could call a dead end: a button for a switched-off feature, "coming soon" copy, placeholder names. **Verify** the rule on hidden or dormant features and on minimum functionality | P | The capability gate (T-1113) already hides off features; recheck every screen | T-1266 (#615), T-1267 (#619) and T-1268 (#621) merged, with the sweep record `docs/ops/dead-end-sweep.md`; the store review log template is T-1269 (#613) |
+| 3.10 | eSIM, insurance and any in-app purchase of digital goods: keep off. If they return, **verify** the in-app purchase rules first | owner | Not in phase 1 | Unchanged: not in phase 1 |
 
 ### W4. Submit and iterate
 
@@ -129,23 +134,37 @@ A flag flips only when its row is fully ticked. Source: `docs/ops/phase-1-gap-an
 | Gate | Needs | Owner | Status |
 |---|---|---|---|
 | Crowded production account and IT contact | Production keys, base URL, a named IT contact (the call named Kyle and Daniel). The sandbox is reachable with our key since 2026-12-06 (README probe block). | Ezra, Zvi | Open (sandbox done) |
-| Crowded answers in writing (README Q49 to Q76, ADR-019 section 7) | Per-diem endpoints, fund holding, returns and reserve, white-label terms, platform-charges, receipt API | Ezra | Open; all second-hand today |
+| Crowded answers in writing (README Q49 to Q76, ADR-019 section 7) | Per-diem endpoints, fund holding, returns and reserve, white-label terms, platform-charges, receipt API | Ezra | Open; per-diem accounts, digital cards and book transfers observed in the sandbox on 2026-12-06 and 2026-12-07 (README probe sections) |
 | i3 bank approval of the structure | Crowded sends the checklist once compliance confirms | Crowded, Ezra | Open; a launch gate (T-1114) |
 | Counsel | Section 25F and what a donor may claim, whether the foundation qualifies, whose money is in a sub-account, fee authorization, closure | Ezra | Open; none of it verified |
 | Individuals outside an institution | Compliance answer (ADR-019 consequence (e)) | Crowded | Open; the main Phase 1 gap |
 | KYC | A provider or the bank's own (T-1112) | Owner | Open |
 | Israeli rails | ILS wallets and payouts | Crowded | No date; do not promise shekels in phase 1 |
 | Wallet confirmation | `wallet.enabled` confirmed for the first partner | Owner | Open |
-| Engineering to turn on | T-1159 to T-1165 per-diem, T-0737 platform charges, T-1107 and T-1108 receipts, the Crowded adapter against the real sandbox, T-1114 checklist | P | Several waiting on the rows above |
+| Engineering to turn on | T-1159 to T-1165 per-diem, T-0737 platform charges, T-1107 and T-1108 receipts, the Crowded adapter against the real sandbox, T-1114 checklist | P | Per-diem: T-1159 to T-1163 and T-1165 merged, T-1164 waiting; the projection, notices and reconciliation cards are merged and dark (section 3); Crowded per-diem and card adapters bound by config, T-1192 (#568); sandbox contract suites run weekly, T-1384 (#755); T-0737, T-1107, T-1108 and T-1114 are RESCOPED (STATUS lines of 2026-12-02); platform charges T-1145 and the rest wait on the rows above |
 
-## 6. Calendar (target; D0 = 2026-12-02)
+### What remains on 2026-12-16
+
+Facts with card ids and flag names only. A person's step is **H**; nothing here is a decision.
+
+- **Track A.** T-0060 (staging acceptance recorded), T-1259 (real-device checks, a desktop handoff), T-1264 (store
+  screenshots from staging), the store accounts and forms (W0 0.2 and 0.3; W3 3.3, 3.5 and 3.6; all H), and the
+  preconditions of the first store submission in T-1656. The money flags `wallet.enabled`, `p2p.enabled` and
+  `wallet.perDiem` default false in `config/flags.json`.
+- **Track B.** The W5 rows above. Each gate that waits on someone outside the pipeline reads Open. The cards that
+  wait on them are T-1164 and T-1145; the open card on the projection feed is T-1632.
+
+## 6. Calendar (target; D0 = 2026-12-02; past windows read on 2026-12-16)
+
+"Done" lists merged cards by id (evidence is in section 3 and the card STATUS lines). "Still planned" is the original
+wording and carries no new date.
 
 | Window | Track A | Track B |
 |---|---|---|
-| **Dec 2 to 5** | D1, D2, D5 decided. W0 started: enrol Apple and Google, buy the domain, GitHub and AWS setup | IT call with Daniel and Kyle: white-label terms, production account, written answers requested (sandbox already works) |
-| **Dec 6 to 12** | T-0070; staging up (1.2 to 1.4); T-0058 merged | Counsel engaged on 25F and the foundation |
-| **Dec 13 to 19** | T-0059 merged; first signed builds on two real phones (2.4); T-0060 recorded | Crowded sandbox run against our adapter begins |
-| **Dec 20 to 24** | Device pass (2.3); listing, labels, review notes (W3); TestFlight external, Play closed testing | i3 checklist received |
+| **Dec 2 to 5** | Done: D1 and D2 decided 2026-12-03 (section 4); T-0058 merged (#480) and T-0070 merged (#479), both 2026-12-03. W0 (enrolment, domain, GitHub and AWS setup) is H and not recorded here | Done: ADR-019 (#452) and the team call recorded in `docs/vendors/crowded/README.md` (#464, #468); per-diem ports and adapters T-1159, T-1160, T-1161 and T-1165 merged 2026-12-02 (#461, #462, #467, #471) |
+| **Dec 6 to 12** | Done: the review-account sign-in path T-1210 to T-1214 (2026-12-07); T-0059 sliced and T-1250 to T-1252, T-1254 to T-1258 merged (2026-12-08); the store-readiness cards T-1260 to T-1263 and T-1265 to T-1269 merged (2026-12-08). Staging up (1.2 to 1.4): H, not recorded | Done: sandbox probes 2026-12-06 and 2026-12-07 (README); T-1162, T-1163 and T-1192 merged 2026-12-07; the projection cards T-1439, T-1441, T-1444, T-1445 and T-1446 merged 2026-12-11. Counsel: H, not recorded here |
+| **Dec 13 to 19** | Done so far: T-1253 merged (#934); the staging deploy fixes T-1561, T-1563, T-1564 and T-1499 merged 2026-12-15. Still planned: T-1259 (first signed builds on two real phones, 2.4; the card is open); T-0060 recorded (open) | Done so far: T-1438, T-1440, T-1442 and T-1443 (2026-12-14), T-1447, T-1448, T-1613 and T-1631 (2026-12-16) merged; T-1632 open. Still planned: Crowded sandbox run against our adapter begins |
+| **Dec 20 to 24** | Device pass (2.3); listing, labels, review notes (W3; the listing text T-1262, the review notes T-1265 and the label source table are merged); TestFlight external, Play closed testing | i3 checklist received |
 | **Dec 25 to 31** | Submit (4.2) by about Dec 24 to 26 so a rejection can still be answered; approval held for release | Gate status review on Dec 29 |
 | **Jan 1 onward** | Release to the closed cohort (4.4) | Flip each flag as its gate completes |
 
