@@ -554,3 +554,48 @@ describe('T-1625 TST-AUTH-011 (d) to (f), TST-ADM-001 (g): an invite expired out
     expect(await new AuditService(db).verify()).toMatchObject({ ok: true });
   });
 });
+
+describe('T-1638 TST-AUTH-009 (a) to (c): a failing expiry sweep never fails the team read', () => {
+  const failing = () => vi.spyOn(StaffRepository.prototype, 'orphanedInvites').mockRejectedValue(Object.assign(new Error('lock timeout for ada@zuz.example'), { name: 'SweepBoom' }));
+
+  it('(a) list() resolves with the members and the open changes and writes one warn line without an address or an id', async () => {
+    const { a, b } = await trio();
+    const p = await team.propose(a.actor, inviteOf('Open'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const sweep = failing();
+    try {
+      const listed = await team.list();
+      expect(sweep).toHaveBeenCalled();
+      expect(listed.members.map((m) => m.staffId)).toEqual(expect.arrayContaining([a.id, b.id]));
+      expect(listed.changes.map((c) => c.requestId)).toEqual([p.requestId]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      const line = String(warn.mock.calls[0]![0]);
+      expect(JSON.parse(line)).toEqual({ level: 'warn', event: 'zuz_staff.expire_due_failed', error: 'SweepBoom' });
+      expect(line).not.toMatch(/@|lock timeout/);
+      for (const id of [a.id, b.id, p.staffId, p.requestId]) expect(line).not.toContain(id);
+    } finally {
+      sweep.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it('(b) propose still rejects on the same failure: the guard is list()\'s only', async () => {
+    const { a } = await trio();
+    const sweep = failing();
+    try {
+      await expect(team.propose(a.actor, inviteOf('Nope'))).rejects.toThrow('lock timeout');
+    } finally {
+      sweep.mockRestore();
+    }
+  });
+
+  it('(c) a failing listOpenChanges still rejects list()', async () => {
+    await trio();
+    const read = vi.spyOn(StaffRepository.prototype, 'listOpenChanges').mockRejectedValue(new Error('read failed'));
+    try {
+      await expect(team.list()).rejects.toThrow('read failed');
+    } finally {
+      read.mockRestore();
+    }
+  });
+});
