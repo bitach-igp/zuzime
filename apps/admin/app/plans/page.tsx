@@ -118,7 +118,7 @@ export default async function PlansPage({ searchParams }: { searchParams: Promis
             <label>
               Plan code
               <br />
-              <input name="planCode" placeholder="club-il" required aria-invalid={problems.includes('code')} />
+              <input name="planCode" maxLength={40} placeholder="club-il" required aria-invalid={problems.includes('code')} />
             </label>
             <label>
               Name (for a new plan)
@@ -139,27 +139,27 @@ export default async function PlansPage({ searchParams }: { searchParams: Promis
             <label>
               Price for the term
               <br />
-              <input name="price" inputMode="decimal" placeholder="180.00" required aria-invalid={problems.includes('price')} />
+              <input name="price" maxLength={20} inputMode="decimal" placeholder="180.00" required aria-invalid={problems.includes('price')} />
             </label>
             <label>
               Term, months
               <br />
-              <input name="termMonths" inputMode="numeric" defaultValue="10" required aria-invalid={problems.includes('term')} />
+              <input name="termMonths" maxLength={6} inputMode="numeric" defaultValue="10" required aria-invalid={problems.includes('term')} />
             </label>
             <label>
               eSIM data a month, GB
               <br />
-              <input name="dataGb" inputMode="numeric" placeholder="5" aria-invalid={problems.includes('data')} />
+              <input name="dataGb" maxLength={6} inputMode="numeric" placeholder="5" aria-invalid={problems.includes('data')} />
             </label>
             <label>
               Concierge calls a term
               <br />
-              <input name="conciergeCalls" inputMode="numeric" placeholder="3" aria-invalid={problems.includes('calls')} />
+              <input name="conciergeCalls" maxLength={6} inputMode="numeric" placeholder="3" aria-invalid={problems.includes('calls')} />
             </label>
             <label>
               FX markup, percent
               <br />
-              <input name="fxMarkup" inputMode="decimal" defaultValue="0.75" aria-invalid={problems.includes('fx')} />
+              <input name="fxMarkup" maxLength={20} inputMode="decimal" defaultValue="0.75" aria-invalid={problems.includes('fx')} />
             </label>
             <label>
               Offered from (optional)

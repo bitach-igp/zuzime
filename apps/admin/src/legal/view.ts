@@ -35,7 +35,7 @@ const PROBLEM_WORDS: Record<LegalProblem, string> = {
   bodyHe: `Text (Hebrew): required, plain text, at most ${LEGAL_LIMITS.body} characters.`,
   summaryEn: `Change summary (English): give both languages or neither, at most ${LEGAL_LIMITS.summary} characters.`,
   summaryHe: `Change summary (Hebrew): give both languages or neither, at most ${LEGAL_LIMITS.summary} characters.`,
-  effectiveAt: 'Effective date and time: choose a valid moment that is not in the past (Israel time).',
+  effectiveAt: 'Effective date and time: choose a valid moment that is not in the past (Israel time); a time skipped by the clock change is not a moment.',
 };
 export const problemWords = (p: string | undefined): string | undefined => (p && p in PROBLEM_WORDS ? PROBLEM_WORDS[p as LegalProblem] : undefined);
 
@@ -55,6 +55,8 @@ export const doneWords = (code: string | undefined): string | undefined => (code
 /** The redirect code of an API refusal. */
 export const errorCodeOf = (e: AdminDataError): string => (e.code === 'FORBIDDEN' || e.code === 'NOT_FOUND' || e.code === 'INVALID' || e.code === 'UNAVAILABLE' ? e.code : 'CONFLICT');
 
+/** A browser's form post sends a line break as CRLF though `maxLength` counted it once: every CR LF (and a lone CR) becomes LF before counting. */
+const lf = (s: string | undefined): string | undefined => s?.replace(/\r\n?/g, '\n');
 const cp = (s: string): number => [...s].length;
 /** A control character other than the listed whitespace, DEL, or a bidirectional override or isolate: the API's own rule. */
 function hasForbidden(s: string, allowWhitespace: boolean): boolean {
@@ -83,14 +85,17 @@ export function jerusalemInstant(date: string | undefined, time: string | undefi
   const [y, mo, day, h, mi] = [Number(d[1]), Number(d[2]), Number(d[3]), Number(t[1]), Number(t[2])];
   if (mo < 1 || mo > 12 || day < 1 || day > new Date(Date.UTC(y, mo, 0)).getUTCDate()) return undefined;
   const wall = Date.UTC(y, mo - 1, day, h, mi);
-  // Two passes settle the offset on either side of a clock change.
-  let at = wall - zoneOffsetMinutes(wall) * 60_000;
-  at = wall - zoneOffsetMinutes(at) * 60_000;
-  return new Date(at);
+  // The offsets a day either side are the two a clock change can choose between; a candidate counts only when the instant formats back to the same wall time.
+  // The skipped spring hour has none (refused); the repeated autumn hour has two, and the earlier instant (summer time) is taken.
+  const DAY = 86_400_000;
+  const offsets = new Set([zoneOffsetMinutes(wall - DAY), zoneOffsetMinutes(wall + DAY)]);
+  const real = [...offsets].map((o) => wall - o * 60_000).filter((at) => zoneOffsetMinutes(at) * 60_000 === wall - at);
+  return real.length > 0 ? new Date(Math.min(...real)) : undefined;
 }
 
 /** The form's fields against the API's limits; every failing field is named. A past or impossible effective instant is refused. */
-export function parseLegalForm(f: LegalFormFields, now: Date): LegalParse {
+export function parseLegalForm(raw: LegalFormFields, now: Date): LegalParse {
+  const f: LegalFormFields = { ...raw, bodyEn: lf(raw.bodyEn), bodyHe: lf(raw.bodyHe), summaryEn: lf(raw.summaryEn), summaryHe: lf(raw.summaryHe) };
   const problems: LegalProblem[] = [];
   const docKey = LEGAL_DOC_KEYS.find((k) => k === f.docKey);
   if (!docKey) problems.push('docKey');

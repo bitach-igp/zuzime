@@ -1,6 +1,7 @@
 // One flag: the switch-on checklist (release gates), the two-person flip, and the kill switch.
 import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../src/data/index.ts';
+import { flagErrorWords } from '../../../src/providers/flag-errors.ts';
 import { isMoneyFlag } from '../../../src/providers/money-flags.ts';
 import { APPROVALS_REQUIRED, evaluateFlip, gatesFor } from '../../../src/providers/release-gates.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
@@ -14,7 +15,7 @@ export default async function FlagPage({ params, searchParams }: { params: Promi
   const gates = gatesFor(key);
   const pending = flag.pendingFlip;
   const evaluation = evaluateFlip(key, flag.gatesTicked, pending?.approvals ?? [], pending?.to ?? true);
-  const error = typeof sp['error'] === 'string' ? sp['error'] : undefined;
+  const error = flagErrorWords(typeof sp['error'] === 'string' ? sp['error'] : undefined);
   const base = `/providers/${encodeURIComponent(key)}`;
   return (
     <>
