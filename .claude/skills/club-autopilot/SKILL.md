@@ -32,11 +32,30 @@ Read `AGENTS.md` and `CLAUDE.md` first. This skill is the loop, not the rules.
    own branch.
 
 ## Merge gate (all must hold)
-- Every required check green (re-run once if flaky; never merge on red or pending).
-- Agent PRs (head branch `claude/...`) skip CI (T-1424, owner decision 2026-12-10): `ci.yml` runs no job for them, so there are no checks to wait for. The local gate is the gate: run `pnpm typecheck`, `pnpm lint`, `pnpm test` and `pnpm trace` (plus `pnpm db:lint` after a migration) and paste the commands and counts in the PR body. A run started by hand (`workflow_dispatch`) on the branch still runs CI. A PR from any other branch keeps the rule above.
+The gate tests the merge result, not an older tree (T-1643). Read the facts from the REST API, pass them to `mergeGate()` in
+`tools/release/merge-gate.mjs` (pure, no network) and do what its `next` says: `merge`, `update-branch`, `dispatch`, `wait` or `refuse`.
+- The tested head contains the current base tip: `GET compare/{baseTip}...{head}` has `behind_by === 0` (`headContainsBase`).
+  If not, `PUT .../pulls/N/update-branch` (never a rebase or force-push) and start over on the new head. Two PRs that each pass alone
+  can break `main` together, so a green run for an older head or an older base proves nothing.
+- A green full CI run on that exact head: the run's `head_sha` is the head, `changes` succeeded, and every job of the base branch's
+  `ci.yml` (matrix expanded, T-0098) succeeded, or was skipped by its own `if:` while `changes` succeeded. A run for another sha does not count.
+  A `pull_request` run whose `changes` job is skipped (the `claude/` and draft skip, T-1424, T-1407) is not a run at all, even when GitHub
+  reports it completed without a failure. Never merge on red or pending; a failed or cancelled run, or one whose jobs differ from the
+  base list, answers `refuse`. Re-run the failed jobs of that run once if flaky (`POST .../actions/runs/{id}/rerun-failed-jobs`, not a
+  new dispatch); after that the head needs a fix commit.
+- Money, auth and infra cards get one dispatched full run first when the PR is on a `claude/` branch or is a draft (`fullRunRequired`: the card's
+  Reviewer line names `reviewer-money`, or the PR changes `db/migrations/`, `infra/` or `.github/workflows/`): `gh api -X POST repos/bitach-igp/zuzime/actions/workflows/ci.yml/dispatches -f ref=<head branch>`
+  (the `workflow_dispatch` trigger in `ci.yml`; `changes` classifies everything on a dispatch), then wait for it. One dispatched run per head:
+  a second dispatch on the same ref cancels the first, so re-dispatch only after a new head, never after a failed run.
+- Any other agent PR (`claude/` branch or draft, not a money, auth or infra card) has no CI to wait for: the local gate is the gate.
+  Run `pnpm typecheck`, `pnpm lint`, `pnpm test` and `pnpm trace` (plus `pnpm db:lint` after a migration) on the head that contains
+  the base tip and paste the commands and counts in the PR body; pass `localGate: 'green'` for that head. A PR from any other branch waits for the run its pushes start.
+- Serial merges: one PR at a time. Immediately before `PUT .../pulls/N/merge` (with `sha` = the tested head, T-0098) read `baseTip` again;
+  if the base moved, go back to the first rule. Two merges are never in flight together.
+- The hourly desktop checker that also merges ready branches is outside this repository: it does not run this helper, and its own merge
+  rule is changed on the PC, not here.
 - Reviewer said APPROVE on the final diff (re-review after any fix commit).
 - Any real-Postgres handoff for the card has a `## Result` with a passing outcome in `handoff/done/` on the branch (a `## Blocked` section is not a pass).
-- Up to date with main (update-branch, then wait for CI again; an agent PR on a `claude/` branch has no CI, so re-run the local gate instead, T-1424).
 - No open owner decision on the card.
 If a merge is refused, do not work around it: label `ready-to-merge` and leave the PR open (apply that label only when the gate above is otherwise fully met; never on a `needs-human` PR, and never mark such a PR done, so the checker skips it); the hourly desktop
 checker merges ready PRs whose card is done and CI is green (see AGENTS.md, "Steps that need the desktop").
