@@ -10,7 +10,7 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
       <h1>Customer 360</h1>
       <form method="get" className="card">
         <label>
-          Name, phone, email or id <input name="q" defaultValue={q} autoComplete="off" />
+          Name, phone, email or id <input name="q" maxLength={200} defaultValue={q} autoComplete="off" />
         </label>{' '}
         <button className="primary" type="submit">
           Search
