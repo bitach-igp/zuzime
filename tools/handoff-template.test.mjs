@@ -64,7 +64,7 @@ test('requests from T-1659 on never compute a merge base, and a roles.sql reques
     const text = readFileSync(dir + f, 'utf8');
     assert.ok(!text.includes('merge-base HEAD'), `${f}: name the base commit as a literal sha, not merge-base HEAD`);
     if (text.includes('db/roles.sql') && logins.test(text)) {
-      assert.ok(text.includes('grant connect on database'), `${f}: a service-role login needs its own grant connect step`);
+      assert.ok(/grant connect on database/i.test(text), `${f}: a service-role login needs its own grant connect step`);
     }
   }
 });
