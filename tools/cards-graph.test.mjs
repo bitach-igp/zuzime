@@ -726,3 +726,207 @@ test('the --json shape: blocked excludes held cards; held and delivered are new'
     rmSync(dir, { recursive: true });
   }
 });
+
+// T-1653: `stale` lists cards whose STATUS or README row still says the PR is pending, open or a draft after the merge
+// is in the log; a card SLICED into children is done when its children are, never ready.
+const row = (id, status) => `| [${id}](${id}.md) | SETUP | Title of ${id} | — | later · ${status} |`;
+const MERGED = 'feat(x): y [T-0001] (#12)\n';
+const runGraph = (dir, log, ...args) => {
+  const file = join(dir, 'log.txt');
+  writeFileSync(file, log);
+  return spawnSync(process.execPath, [GRAPH, ...args, '--tasks', dir, '--git-log', file], { encoding: 'utf8' });
+};
+const staleIds = (dir, log) => analyse(loadCards(dir), { log }).stale;
+
+test('S1 stale: a "PR pending" card whose merge is in the log is listed with the merge subject\'s (#N); a slicing merge alone is not a merge', () => {
+  const dir = fixture({ 'T-0001': card('T-0001', { status: 'BUILT 2026-12-08, PR pending' }) });
+  try {
+    const stale = staleIds(dir, `docs(tasks): cut cards [T-0001] (#11)\n${MERGED}`);
+    assert.deepEqual(stale.map((s) => [s.id, s.pr, s.hits.map((h) => [h.source, h.phrase])]), [['T-0001', 12, [['STATUS', 'PR pending']]]]);
+    assert.deepEqual(staleIds(dir, 'docs(tasks): cut cards [T-0001] (#11)\nspec: more cards [T-0001] (#13)\n'), []);
+    const cli = runGraph(dir, `${MERGED}`, 'stale');
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.match(cli.stdout, /^stale \(1\):$/m);
+    assert.match(cli.stdout, /^T-0001 {2}STATUS {2}"PR pending" {2}merged as \(#12\)$/m);
+    // The lowest PR number of the card's code merges is the one reported, whatever the log order.
+    assert.equal(staleIds(dir, 'fix(x): later follow-up [T-0001] (#40)\nfeat(x): y [T-0001] (#12)\n')[0].pr, 12);
+    // A merge with no (#N) is still a merge.
+    assert.equal(staleIds(dir, 'feat(x): y [T-0001]\n')[0].pr, null);
+    assert.match(runGraph(dir, 'feat(x): y [T-0001]\n', 'stale').stdout, /merged \(no PR number\)/);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test('S2 stale: the README cell form, the "PR open" form and the draft form are each listed, from their own source', () => {
+  const dir = fixture(
+    {
+      'T-0001': card('T-0001', { status: 'BUILT 2026-12-08 (#12)' }),
+      'T-0002': card('T-0002', { status: 'BUILT 2026-12-16 (#83, draft)' }),
+      'T-0003': card('T-0003', { status: 'PR open (#5)' }),
+      'T-0004': card('T-0004', { status: 'BUILT 2026-12-08, PR pending' }),
+    },
+    [row('T-0001', 'BUILT, PR pending'), row('T-0002', 'BUILT 2026-12-16 (#83)'), row('T-0004', 'BUILT 2026-12-08, PR pending')],
+  );
+  try {
+    const log = ['feat(a): a [T-0001] (#12)', 'feat(b): b [T-0002] (#83)', 'feat(c): c [T-0003] (#5)', 'feat(d): d [T-0004] (#6)'].join('\n');
+    const stale = staleIds(dir, log);
+    const by = Object.fromEntries(stale.map((s) => [s.id, s.hits.map((h) => `${h.source}:${h.phrase}`)]));
+    assert.deepEqual(by, { 'T-0001': ['README:PR pending'], 'T-0002': ['STATUS:(#83, draft'], 'T-0003': ['STATUS:PR open'], 'T-0004': ['STATUS:PR pending', 'README:PR pending'] });
+    const text = runGraph(dir, log, 'stale').stdout;
+    assert.match(text, /^T-0001 {2}README {2}"PR pending" {2}merged as \(#12\)$/m);
+    assert.match(text, /^T-0002 {2}STATUS {2}"\(#83, draft" {2}merged as \(#83\)$/m);
+    assert.match(text, /^T-0004 {2}STATUS\+README /m);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test('S3 stale: a card with a PR number is not listed, nor is "PR pending" with no merge in the log, nor a Was: tail', () => {
+  const dir = fixture(
+    {
+      'T-0001': card('T-0001', { status: 'BUILT 2026-12-08 (#12)' }),
+      'T-0002': card('T-0002', { status: 'BUILT 2026-12-08, PR pending' }),
+      'T-0003': card('T-0003', { status: 'BUILT 2026-12-16 (#14). Was: BUILT, PR pending' }),
+    },
+    [row('T-0003', 'BUILT (#14). Was: PR open')],
+  );
+  try {
+    assert.deepEqual(staleIds(dir, 'feat(a): a [T-0001] (#12)\nfeat(c): c [T-0003] (#14)\n'), []);
+    const cli = runGraph(dir, 'feat(a): a [T-0001] (#12)\n', 'stale');
+    assert.match(cli.stdout, /^stale \(0\):$/m);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test('S4 stale: --check exits 1 with a stale card and 0 without; --json has one object per stale card; the other commands ignore stale cards', () => {
+  const dir = fixture({ 'T-0001': card('T-0001', { status: 'BUILT, PR pending' }), 'T-0002': card('T-0002', { status: 'BUILT (#9, draft)' }), 'T-0003': card('T-0003', { status: 'BUILT (#10)' }) });
+  try {
+    const log = 'feat(a): a [T-0001] (#12)\nfeat(b): b [T-0002] (#9)\nfeat(c): c [T-0003] (#10)\n';
+    const checked = runGraph(dir, log, 'stale', '--check');
+    assert.equal(checked.status, 1);
+    assert.match(checked.stdout, /^T-0001 /m, 'the list is still printed');
+    const plain = runGraph(dir, log, 'stale');
+    assert.equal(plain.status, 0, 'without --check the command only lists');
+    const json = runGraph(dir, log, 'stale', '--json');
+    assert.equal(json.status, 0, json.stderr);
+    const out = JSON.parse(json.stdout);
+    assert.ok(Array.isArray(out));
+    assert.deepEqual(out.map((s) => [s.id, s.pr]), [['T-0001', 12], ['T-0002', 9]]);
+    assert.deepEqual(out[0].hits, [{ source: 'STATUS', phrase: 'PR pending' }]);
+    const clean = runGraph(dir, 'feat(c): c [T-0003] (#10)\n', 'stale', '--check');
+    assert.equal(clean.status, 0, clean.stderr);
+    assert.match(clean.stdout, /^stale \(0\):$/m);
+    const bad = spawnSync(process.execPath, [GRAPH, 'ready', '--check', '--tasks', dir, '--git-log', '/dev/null'], { encoding: 'utf8' });
+    assert.notEqual(bad.status, 0, '--check belongs to stale');
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test('S4b stale: --why prints the stale evidence and the merge', () => {
+  const dir = fixture({ 'T-0001': card('T-0001', { status: 'BUILT, PR pending' }), 'T-0002': card('T-0002', { status: 'BUILT (#10)' }) });
+  try {
+    const why = runGraph(dir, MERGED, '--why', 'T-0001');
+    assert.equal(why.status, 0, why.stderr);
+    assert.match(why.stdout, /^stale: STATUS "PR pending", merged as \(#12\)$/m);
+    assert.match(runGraph(dir, MERGED, '--why', 'T-0002').stdout, /^stale: no$/m);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test('S5 sliced: a parent SLICED into children is done when every child is, held (naming the open ones) otherwise, and never ready', () => {
+  const parent = (status) => ({
+    'T-0010': card('T-0010', { status, files: 'p.ts' }),
+    'T-0011': card('T-0011', { files: 'a.ts' }),
+    'T-0012': card('T-0012', { files: 'b.ts' }),
+    'T-0013': card('T-0013', { files: 'c.ts' }),
+  });
+  const dir = fixture({ ...parent('SLICED 2026-12-07 into T-0011 to T-0013 (build cards below).'), 'T-0014': card('T-0014', { req: '— (after T-0010)', files: 'd.ts' }) });
+  try {
+    const all = ['feat(a): a [T-0011] (#1)', 'feat(b): b [T-0012] (#2)', 'feat(c): c [T-0013] (#3)'].join('\n');
+    const done = analyse(loadCards(dir), { log: all });
+    assert.ok(!done.ready.some((c) => c.id === 'T-0010') && !done.held.some((h) => h.id === 'T-0010') && !done.blocked.some((b) => b.id === 'T-0010'));
+    assert.deepEqual(done.ready.map((c) => c.id), ['T-0014'], 'a card after the done parent is ready');
+    assert.deepEqual(done.slicedDone, ['T-0010']);
+
+    const open = analyse(loadCards(dir), { log: 'feat(a): a [T-0011] (#1)\nfeat(b): b [T-0012] (#2)\n' });
+    assert.ok(!open.ready.some((c) => c.id === 'T-0010'), 'never ready');
+    assert.deepEqual(open.held.filter((h) => h.id === 'T-0010').map((h) => [h.status, h.reason]), [['sliced', 'sliced: T-0013 not done']]);
+    assert.ok(open.blocked.some((b) => b.id === 'T-0014'), 'a card after the held parent waits');
+    assert.deepEqual(open.slicedDone, []);
+
+    const none = analyse(loadCards(dir), { log: '' });
+    assert.match(none.held.find((h) => h.id === 'T-0010').reason, /T-0011, T-0012, T-0013 not done/);
+
+    const cli = runGraph(dir, 'feat(a): a [T-0011] (#1)\nfeat(b): b [T-0012] (#2)\n', 'held');
+    assert.match(cli.stdout, /^T-0010 sliced: T-0013 not done /m);
+    const ready = runGraph(dir, 'feat(a): a [T-0011] (#1)\n', 'ready');
+    assert.doesNotMatch(ready.stdout, /^T-0010 /m);
+    const why = runGraph(dir, 'feat(a): a [T-0011] (#1)\nfeat(b): b [T-0012] (#2)\n', '--why', 'T-0010');
+    assert.match(why.stdout, /^T-0010: sliced/m);
+    assert.match(why.stdout, /T-0011 done/);
+    assert.match(why.stdout, /T-0013 not done/);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test('S5b sliced: the child list forms, a child done by its own STATUS, a chain of parents, and the cases that keep today\'s class', () => {
+  const kids = (c) => parseCard(`# T-0020 [SETUP] P\nREQ: — · Sprint: 1\nSTATUS: ${c}\nFiles: a.ts\n`).children;
+  assert.deepEqual(kids('SLICED 2026-12-07 into T-0021 to T-0023 (build cards below). Design scouted.'), ['T-0021', 'T-0022', 'T-0023']);
+  assert.deepEqual(kids('SLICED 2026-12-09 into T-0021, T-0023 and T-0025. T-0099 is merged.'), ['T-0021', 'T-0023', 'T-0025']);
+  assert.deepEqual(kids('SLICED 2026-12-10 (review applied) into six build cards: [T-0031](T-0031.md), [T-0032](T-0032.md). T-0001 is merged. Was: SCOPING CARD'), ['T-0031', 'T-0032']);
+  assert.deepEqual(kids('SLICED 2026-12-07 into T-0021..T-0022; later'), ['T-0021', 'T-0022']);
+  assert.deepEqual(kids('SLICED 2026-12-16'), []);
+  assert.equal(kids('BUILT 2026-12-16 (#3). Was: SLICED into T-0021 to T-0022'), null, 'only a first STATUS line that starts with SLICED');
+
+  const warnings = [];
+  parseCard('# T-0020 [SETUP] P\nREQ: — · Sprint: 1\nSTATUS: SLICED 2026-12-16\nFiles: a.ts\n', (m) => warnings.push(m));
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /T-0020.*SLICED.*no child/);
+
+  const dir = fixture({
+    'T-0001': card('T-0001', { status: 'SLICED 2026-12-07 into T-0002 to T-0003.' }),
+    'T-0002': card('T-0002', { status: 'SLICED 2026-12-07 into T-0004.' }),
+    'T-0003': card('T-0003', { status: 'DONE 2026-12-08' }),
+    'T-0004': card('T-0004'),
+    'T-0005': card('T-0005', { status: 'SLICED 2026-12-16' }),
+    'T-0006': card('T-0006', { status: 'SLICED 2026-12-08 into T-0004 (folded into that build card; this card is not built itself).' }),
+    'T-0007': card('T-0007', { status: 'SLICED 2026-12-08 into T-0008 and T-0099.' }),
+    'T-0008': card('T-0008', { status: 'DONE 2026-12-08' }),
+  });
+  try {
+    const open = analyse(loadCards(dir), { log: '' });
+    assert.deepEqual(open.held.filter((h) => h.status === 'sliced').map((h) => [h.id, h.reason]), [
+      ['T-0001', 'sliced: T-0002 not done'],
+      ['T-0002', 'sliced: T-0004 not done'],
+      ['T-0007', 'sliced: T-0099 (no such card) not done'],
+    ]);
+    assert.ok(open.held.some((h) => h.id === 'T-0006' && h.status === 'superseded'), '"folded into" keeps the superseded class');
+    assert.ok(open.ready.some((c) => c.id === 'T-0005'), 'a SLICED line with no child stays as today');
+
+    const closed = analyse(loadCards(dir), { log: 'feat(x): y [T-0004] (#7)\n' });
+    assert.deepEqual(closed.slicedDone, ['T-0001', 'T-0002']);
+    assert.ok(!closed.ready.some((c) => c.id === 'T-0001' || c.id === 'T-0002'), 'a chain resolves through the grandchild');
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test('S6 stale: the CLI smoke on the real tree runs and prints a count (no assertion on the count)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cards-graph-log-'));
+  try {
+    writeFileSync(join(dir, 'log.txt'), '');
+    const real = spawnSync(process.execPath, [GRAPH, 'stale', '--tasks', REAL_TASKS, '--git-log', join(dir, 'log.txt')], { encoding: 'utf8' });
+    assert.equal(real.status, 0, real.stderr);
+    assert.match(real.stdout, /^stale \(\d+\):/m);
+    const why = spawnSync(process.execPath, [GRAPH, '--why', 'T-1175', '--tasks', REAL_TASKS, '--git-log', join(dir, 'log.txt')], { encoding: 'utf8' });
+    assert.equal(why.status, 0, why.stderr);
+    assert.match(why.stdout, /^T-1175: sliced/m);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
