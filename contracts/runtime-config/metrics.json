@@ -1,0 +1,116 @@
+{
+  "metrics": [
+    {
+      "dimensions": [],
+      "name": "auth.alert_undelivered"
+    },
+    {
+      "dimensions": [],
+      "name": "jit.decision_ms"
+    },
+    {
+      "dimensions": [],
+      "name": "jit.error"
+    },
+    {
+      "dimensions": [
+        "job"
+      ],
+      "name": "job.age_s"
+    },
+    {
+      "dimensions": [
+        "job"
+      ],
+      "name": "job.failure"
+    },
+    {
+      "dimensions": [
+        "provider"
+      ],
+      "name": "notify.delivery_events.cert_unavailable"
+    },
+    {
+      "dimensions": [
+        "port"
+      ],
+      "name": "provider.error",
+      "optional": [
+        "provider"
+      ]
+    },
+    {
+      "dimensions": [],
+      "name": "recon.break_oldest_h"
+    },
+    {
+      "dimensions": [],
+      "name": "recon.break_open_usd"
+    },
+    {
+      "dimensions": [],
+      "name": "staff.deprovision_lag_s"
+    },
+    {
+      "dimensions": [
+        "reason"
+      ],
+      "name": "staff.deprovision_refused"
+    },
+    {
+      "dimensions": [],
+      "name": "staff.directory_unlinked"
+    },
+    {
+      "dimensions": [
+        "reason"
+      ],
+      "name": "staff.drift_corrected"
+    },
+    {
+      "dimensions": [],
+      "name": "staff.drift_finish_abandoned"
+    },
+    {
+      "dimensions": [
+        "reason"
+      ],
+      "name": "staff.drift_refused"
+    },
+    {
+      "dimensions": [],
+      "name": "staff.sso_invite_accepted"
+    },
+    {
+      "dimensions": [],
+      "name": "staff.sso_link_written"
+    },
+    {
+      "dimensions": [
+        "reason"
+      ],
+      "name": "staff.sso_refused"
+    },
+    {
+      "dimensions": [
+        "market",
+        "state"
+      ],
+      "name": "transfer.stuck"
+    },
+    {
+      "dimensions": [
+        "market"
+      ],
+      "name": "webhook.lag_s"
+    },
+    {
+      "dimensions": [
+        "provider",
+        "reason"
+      ],
+      "name": "webhook.rejected"
+    }
+  ],
+  "namespace": "Zuz"
+}

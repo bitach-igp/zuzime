@@ -1,0 +1,23 @@
+{
+  "apiModeOptional": [
+    "ADMIN_API_URL_US"
+  ],
+  "apiModeRequired": [
+    "ADMIN_API_SIGNING_KEY",
+    "ADMIN_API_SIGNING_KID",
+    "ADMIN_API_URL_IL"
+  ],
+  "optional": [
+    "ADMIN_API_SIGNING_KEY",
+    "ADMIN_API_SIGNING_KID",
+    "ADMIN_API_URL_IL",
+    "ADMIN_API_URL_US",
+    "ADMIN_CLOCK_URL"
+  ],
+  "required": [
+    "ADMIN_BASE_URL",
+    "ADMIN_DATA",
+    "ADMIN_ENVIRONMENT",
+    "NODE_ENV"
+  ]
+}

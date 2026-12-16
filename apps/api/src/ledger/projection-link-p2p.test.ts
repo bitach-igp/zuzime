@@ -184,6 +184,7 @@ describe('the production home source and an originated ACH (T-1448)', () => {
     // (The institution US-funding route stores it under this type; the test makes the transfer so that a link COULD name one.)
     const transfers = new TransferService(db);
     const ach = await transfers.create({ idempotencyKey: `ach-k4-${w.k}-${uuidv7(day(1))}`, kind: 'payout', amount: usd(500n), note: 'originated ACH' }, day(1));
+    // The literal stands for "some entity type other than the book-leg one" (it is the US-funding route's own, not exported there).
     await linkRef(db, { entityType: 'institution_us_funding', entityId: ach.id, provider: w.provider, externalId: body.id });
     // A TEST-LOCAL home source that, unlike the production one (K5), carries a payment ref: the id in the ACH row's own title (`ACH <payment id>`).
     const carrying: ProjectionSource = {
