@@ -17,6 +17,7 @@ import { SesNotifyAdapter } from './ses/ses.ts';
 import { StripeBillingAdapter } from './stripe/billing.ts';
 import { StripeFundingAdapter } from './stripe/funding.ts';
 import { signStripePayload } from './stripe/signature.ts';
+import { assertBookMoveShape, bookMoveRows, type ListingRow } from './crowded/book-move-shape.ts';
 import { CrowdedClient, SANDBOX_BASE_URL } from './crowded/client.ts';
 import { CrowdedMemberAccounts } from './crowded/member-accounts.ts';
 import { CrowdedMemberSubAccounts } from './crowded/member-sub-accounts.ts';
@@ -270,4 +271,49 @@ describe.skipIf(!(enabled && mirrorToken && crowded.chapterId))('Crowded mirror 
     expect(await mirror.readBack({ chapterRef: crowded.chapterId!, memo: out.memo })).toMatchObject({ status: 'found', result: { status: 'booked', paymentRef: a?.paymentRef } });
     console.info(`crowded mirror sandbox statuses: ${seen.filter((x) => x.startsWith('POST') && x.includes('/payments')).join('; ')}`);
   });
+});
+
+// Crowded book move (T-1448 K2): one 1-cent book move between the platform chapter's checking account and the wallet this block opens, then the
+// chapter's transaction listing is read (one read a second, up to 10 seconds) and must show it as two rows, a Debit and a Credit, with one shared
+// bank transaction id and our reference text on both (`assertBookMoveShape`, the helper the fake is held to in crowded/book-move-shape.test.ts).
+// OPT-IN: it moves money (one cent, which stays in the made-up wallet), and the scheduled `crowded` job moves none, so on top of SANDBOX_CONTRACTS, the
+// token and the chapter it needs CROWDED_SANDBOX_BOOK_MOVE=1, which sandbox-contract.yml does not set: a scheduled run skips this block and a person runs
+// it on demand. The flag is read straight from `process.env` on purpose: tools/release/sandbox-contract-workflow.test.mjs requires every name read through the `env`
+// helper above to be a workflow secret, and wiring this one into the weekly run is its own small card (the workflow and that test). If a row lacks the shared id or our text,
+// the PR says so, the link rule is revisited, and the fake is changed to match the sandbox, not the other way round.
+const bookMoveOn = process.env.CROWDED_SANDBOX_BOOK_MOVE === '1';
+describe.skipIf(!(enabled && crowded.token && crowded.chapterId && bookMoveOn))('Crowded book move sandbox', () => {
+  it('lists one 1-cent move from checking to a member wallet as a debit and a credit that share a transaction id and carry our reference', async () => {
+    const client = new CrowdedClient({ baseUrl: crowded.baseUrl, token: crowded.token!, fetch: globalThis.fetch });
+    const unique = `${Date.now()}${randomInt(1000, 9999)}`;
+    const accounts = new CrowdedMemberAccounts({ client, chapterId: crowded.chapterId!, hmacKey: randomBytes(32).toString('hex') });
+    const member = await accounts.ensureAccount({ partyId: `book-move-${unique}`, firstName: 'Sandbox', lastName: 'BookMove', email: `book-move-${unique}@example.test`, mobile: `+1415555${String(randomInt(0, 10000)).padStart(4, '0')}` }, `book-move-ensure-${unique}`);
+    const accountRef = (member as { accountRef: string }).accountRef;
+    const walletId = accountRef.replace(/^a:/, '');
+    expect(walletId).toMatch(/^\d+$/);
+    const reference = `ZUZ-sandbox-${unique}-book`;
+    const since = new Date(Date.now() - 60_000).toISOString();
+    const [booked] = await new CrowdedMirror({ client, chapterId: crowded.chapterId! }).bookBatch(
+      [{ direction: 'from_checking', accountRef, amount: money(1n, 'USD'), memo: reference, idempotencyKey: `sandbox-book-move-${unique}` }],
+      crowded.chapterId!,
+    );
+    expect(booked?.status).toBe('booked');
+    // The listing may trail the booking: read it once a second for up to 10 seconds, and fail with the last rows seen.
+    let last: ListingRow[] = [];
+    let failure: unknown;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const feed: unknown[] = [];
+      for await (const t of client.list(`/chapters/${crowded.chapterId}/transactions`, { 'filter[createdAt][min]': since })) feed.push(t);
+      last = bookMoveRows(feed, walletId);
+      try {
+        assertBookMoveShape(last, { reference });
+        failure = undefined;
+        break;
+      } catch (e) {
+        failure = e;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+    }
+    if (failure !== undefined) throw new Error(`${(failure as Error).message}; the last rows seen: ${JSON.stringify(last)}`);
+  }, 60_000);
 });
