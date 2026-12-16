@@ -11,11 +11,22 @@ and carry on with the rest of the card.
 Task: T-NNNN · Branch: <branch> · Needs: docker | device | browser | secrets | other
 Why: one line on why the cloud can't do it
 Steps (from repo root, PowerShell on Windows unless stated):
-1. <exact command>
-2. <exact command>
+1. pnpm install --frozen-lockfile
+2. pnpm --filter @zuz/tokens build
+3. <exact command>
 Expected: <what success looks like>
 Report back: <logs / output / screenshot to commit>
 ```
+
+Steps every request needs:
+- A fresh runner worktree: `pnpm install --frozen-lockfile`, then `pnpm --filter @zuz/tokens build`, before
+  any step that runs the demo, a console, the recordings or the screenshots (a fresh worktree has no
+  `packages/tokens/dist`).
+- A request that creates the `club_app` or `club_jit` role: right after the roles exist, its own
+  `psql -c "grant connect on database club to club_app, club_jit"` step (one `-c` per dependent statement).
+- A step that writes or edits a file (an env file, a key) runs a committed script (`node tools/...mjs`, or a
+  `.ps1` under the request's card), never an inline PowerShell one-liner (its quoting can leave the file
+  empty). The request's Expected says how to check the file is not empty without printing its contents.
 
 Rules for requests: exact commands only, no "set up X"; no step may ask for a password, a payment, a
 production deploy or deleting anything outside the repo.
