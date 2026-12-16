@@ -24,6 +24,14 @@ Steps every request needs:
   `packages/tokens/dist`).
 - A request that creates the `club_app` or `club_jit` role: right after the roles exist, its own
   `psql -c "grant connect on database club to club_app, club_jit"` step (one `-c` per dependent statement).
+  `db/roles.sql` grants CONNECT to nobody; deployed databases get it from `db/prepare.mjs` step 2 and CI from
+  its service-roles step, so a throwaway database needs the grant in the request; add `club_readonly` to it
+  when the request logs in as that role.
+- A request that needs an earlier tree (the commit before the card, to apply migrations up to the previous
+  one) names it as a literal commit sha written when the request is committed (the `main` commit the branch
+  started from), e.g. `git worktree add --detach t-base <sha>`; never `git merge-base HEAD origin/main` or
+  any other base computed when the step runs, because the checker may run it after the merge, when that is
+  `main` itself.
 - A step that writes or edits a file (an env file, a key) runs a committed script (`node tools/...mjs`, or a
   `.ps1` under the request's card), never an inline PowerShell one-liner (its quoting can leave the file
   empty). The request's Expected says how to check the file is not empty without printing its contents.
