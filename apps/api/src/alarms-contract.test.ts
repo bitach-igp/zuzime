@@ -123,6 +123,7 @@ describe('runbook alert table and alarms (T-0054)', () => {
       staff_drift_finish_abandoned: ['staff.drift_finish_abandoned', []],
       staff_deprovision_lag: ['staff.deprovision_lag_s', []],
       auth_alert_undelivered: ['auth.alert_undelivered', []],
+      zuz_staff_sign_in_failures: ['zuz_staff.sign_in_failures', []],
     };
     for (const [resource, [metric, dims]] of Object.entries(expected)) {
       const body = new RegExp(`resource "aws_cloudwatch_metric_alarm" "${resource}" \\{([\\s\\S]*?)\\n\\}`).exec(src)?.[1];
@@ -150,6 +151,24 @@ describe('runbook alert table and alarms (T-0054)', () => {
       expect(body(r), r).toMatch(/alarm_description\s*=\s*".*\(ticket\).*RUN-10/);
     }
     for (const r of ['staff_drift_guard_ticket', 'staff_drift_guard_standing']) expect(body(r), r).toContain('reason = "guard_half"');
+  });
+
+  it('Zuz staff sign-in failures page through RUN-14, and a mailed-only row never names a metric that has an alarm (T-1627)', () => {
+    const row = alertRows().find((r) => r.alert === 'Zuz staff sign-in failures');
+    expect(row?.runs).toEqual(['RUN-14']);
+    const found = descriptions();
+    expect(found.filter((d) => d.includes('Zuz staff sign-in failures') && d.includes('RUN-14'))).toHaveLength(1);
+    const src = moduleSource();
+    const body = /resource "aws_cloudwatch_metric_alarm" "zuz_staff_sign_in_failures" \{([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
+    expect(body).toContain('alarm_actions       = [local.pages_arn]');
+    expect(body).toContain('treat_missing_data  = "notBreaching"');
+    // The mailed section lists the mails that have no alarm: none of its rows may name a metric (or audit action) an alarm reads.
+    const mailed = read('docs/runbooks/README.md').split(/^## Mailed alerts \(no alarm\)\s*$/m)[1]?.split(/^## /m)[0] ?? '';
+    const rows = mailed.split('\n').filter((l) => l.startsWith('|') && !/^\|\s*(Mail|-)/.test(l));
+    expect(rows.length).toBeGreaterThan(0);
+    const alarmed = new Set([...src.matchAll(/metric_name\s*=\s*"([^"]+)"/g)].map((m) => m[1] ?? ''));
+    for (const r of rows) for (const name of [...r.matchAll(/`([a-z_.]+\.[a-z_.]+)`/g)].map((m) => m[1] ?? '')) expect(alarmed.has(name), `${name} has an alarm but is listed as mailed only`).toBe(false);
+    expect(METRIC_DEFS['zuz_staff.sign_in_failures'].dimensions).toEqual([]);
   });
 
   it('provider.error splits by provider only as a second dimension set, and webhook.rejected has no alarm (T-0689)', () => {
