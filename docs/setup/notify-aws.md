@@ -49,7 +49,7 @@ The SMS statement is built by the same module, so it takes effect with `ses_enab
    the request with a use-case description (transactional one-time codes, receipts and statements to members who signed up).
 5. **Bind the adapter**: `provider_notify_email = "ses"`, `ses_region`, `ses_from` (an address under the identity's domain),
    `ses_templates`, and `ses_configuration_set = "zuz-<env>"` (the module's `configuration_set_name`; another name is denied by the
-   policy). Same for SMS: `provider_notify_sms = "eum-sms"` with `eum_region`, `eum_origination_identity`, `eum_sms_templates`.
+   policy). When `staff_alert_email` is set, merge the three `zuz_staff.*` templates from "Zuz staff mails" below into `ses_templates`. Same for SMS: `provider_notify_sms = "eum-sms"` with `eum_region`, `eum_origination_identity`, `eum_sms_templates`.
 6. **DMARC**: read the aggregate reports for two clean weeks, then raise `dmarc_policy` as in `docs/setup/domain.md`.
 
 ## Prod's shared identity and number
@@ -110,6 +110,51 @@ environment's name). Staging first, after T-1426 and T-1427 are deployed. A pers
    topic's SNS send), an alarm on any visible message in it, and an alarm on the api metric `notify.delivery_events.cert_unavailable{provider}` (Sum at least 5 in each of
    three 5-minute periods; quiet until the api emits it). A message SNS drops after the last retry lands in the queue; read or redrive it by hand.
 6. Turning off is the reverse: `subscribe = false` first, then `delivery_events = null` (topics, destination and env together).
+
+## Zuz staff mails (T-1627)
+
+Three mails go to `STAFF_ALERT_EMAIL` through the notify port: `zuz_staff.sign_in_failures`, `zuz_staff.suspended` and
+`zuz_staff.founding_issued`. Under SES a send whose template name is missing from `ses_templates` fails, so merge this block into
+the map (step 5). The `he` copy is the English copy on purpose: the mailbox is the security lead's and the console has no Hebrew.
+The text part is optional and left out to keep the block small. Placeholders are only the data keys each send passes (ids, a display name, a time); no member data, no address, no code. The values
+are HTML-escaped in `html`. The block is checked by `apps/api/src/staff-mail-templates.test.ts` against the sends in the source, and a
+process with `STAFF_ALERT_EMAIL` set refuses to boot when its email binding's map lacks any of the three names (for Postmark, the same
+names in `POSTMARK_TEMPLATES`, mapped to your own template aliases).
+
+```json
+{
+  "zuz_staff.sign_in_failures": {
+    "en": {
+      "subject": "Zuz staff: five failed sign-ins",
+      "html": "<p>Five failed passkey sign-ins in a row on the staff account {{displayName}} ({{staffId}}). Open the team page, then follow RUN-14 case D.</p>"
+    },
+    "he": {
+      "subject": "Zuz staff: five failed sign-ins",
+      "html": "<p>Five failed passkey sign-ins in a row on the staff account {{displayName}} ({{staffId}}). Open the team page, then follow RUN-14 case D.</p>"
+    }
+  },
+  "zuz_staff.suspended": {
+    "en": {
+      "subject": "Zuz staff: account suspended",
+      "html": "<p>The staff account {{staffId}} was suspended by {{actorId}}. Follow RUN-14 if this was not expected.</p>"
+    },
+    "he": {
+      "subject": "Zuz staff: account suspended",
+      "html": "<p>The staff account {{staffId}} was suspended by {{actorId}}. Follow RUN-14 if this was not expected.</p>"
+    }
+  },
+  "zuz_staff.founding_issued": {
+    "en": {
+      "subject": "Zuz staff: founding code issued",
+      "html": "<p>A founding code was issued for {{displayName}} (invite {{inviteId}}), valid until {{expiresAt}}. Tell the other admins in person. Follow RUN-14 case E.</p>"
+    },
+    "he": {
+      "subject": "Zuz staff: founding code issued",
+      "html": "<p>A founding code was issued for {{displayName}} (invite {{inviteId}}), valid until {{expiresAt}}. Tell the other admins in person. Follow RUN-14 case E.</p>"
+    }
+  }
+}
+```
 
 ## Not here
 

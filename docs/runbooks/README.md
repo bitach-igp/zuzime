@@ -22,7 +22,7 @@ to search for one at 03:00.
 | [RUN-11 Staff SSO link](RUN-11-staff-sso-link.md) | A staff SSO link written, or a staff invite accepted through institution SSO (any occurrence pages during the pilot) | Confirm with the institution's admin that the person expected to link; if not, unlink the identity and close the account's sessions | Find how it was reached (a fixated IdP session, a leaked invite), review the audit, rotate what leaked | Email the staff member whose account was linked |
 | [RUN-12 Load credit refused](RUN-12-load-credit-refused.md) | An open `load_credit_refused` case, or `transfer-stuck-submitted-{market}` for a card load whose vendor credit answers `pending` | Read the case `reasonCode` and `attempt`; check the credit markers (a vendor-answered refusal reads `refused`; account and validation codes leave none); never re-send or post a journal by hand | Fix the cause per `reasonCode` (member funding account, account status, funding source), then decide the case; the next sweep credits with key `{workflowId}:credit:{n+1}` and posts one journal | "Your top-up is taking longer than usual to reach your wallet. We are looking into it." |
 | [RUN-13 Security alert undelivered](RUN-13-security-alert-undelivered.md) | `auth.alert_undelivered`: a new-device or passkey-added alert given up after 8 tries or left the 7-day window unsent (a ticket) | List the stopped events by party id; `gave_up` means the push provider, `expired` means the worker (check job-stale); do NOT degrade the notify binding | Check each sign-in against the member's sessions; reach the member by email or SMS when it is not clearly theirs; revoke sessions and go to RUN-07 if they do not recognise it | "A new device signed in to your Zuz account… If it was not you, tell us now." |
-| [RUN-14 Zuz staff access](RUN-14-zuz-staff-access.md) | A mail to `STAFF_ALERT_EMAIL` for five failed Zuz staff sign-ins (`zuz_staff.sign_in_failures`); a new staff member, a lost passkey or an offboarding; fewer than two active admins | Ask the person; check the WAF rule `admin-auth-rate-limit`; suspend on `/team` when the person is not the one trying; for a missing second admin, the bootstrap's founding window | Two-person changes on `/team` (invite 72 h, re-enrolment 24 h, removal after suspension); break-glass by whoever has deploy access | In person only, never the code by e-mail |
+| [RUN-14 Zuz staff access](RUN-14-zuz-staff-access.md) | A page (alarm "Zuz staff sign-in failures") and a mail to `STAFF_ALERT_EMAIL` for five failed Zuz staff sign-ins (`zuz_staff.sign_in_failures`); a new staff member, a lost passkey or an offboarding; fewer than two active admins | Ask the person; check the WAF rule `admin-auth-rate-limit`; suspend on `/team` when the person is not the one trying; for a missing second admin, the bootstrap's founding window | Two-person changes on `/team` (invite 72 h, re-enrolment 24 h, removal after suspension); break-glass by whoever has deploy access | In person only, never the code by e-mail |
 
 ## Alerts that page
 
@@ -44,6 +44,7 @@ From Tab 3 §9. Each names its runbook.
 | Staff removal abandoned | one or more `staff.drift_finish_abandoned` in 5 minutes | RUN-10 |
 | Staff SSO link written | one or more `staff.sso_link_written` in 5 minutes | RUN-11 |
 | Staff SSO invite accepted | one or more `staff.sso_invite_accepted` in 5 minutes | RUN-11 |
+| Zuz staff sign-in failures | one or more `zuz_staff.sign_in_failures` in 5 minutes (five failed passkey sign-ins in a row on one staff account) | RUN-14 |
 
 Each row is an alarm in `infra/terraform/modules/alarms` whose description names the alert and its RUN
 (`apps/api/src/alarms-contract.test.ts` and `infra/terraform/tests/alarms.tftest.hcl` fail when a row has
@@ -52,11 +53,10 @@ a failed backup job also pages; budget notices and non-money job failures go to 
 
 ## Mailed alerts (no alarm)
 
-These reach `STAFF_ALERT_EMAIL` as a mail and an audit row, not as a CloudWatch alarm, so they are not in the table above. Their runbook is RUN-14.
+These reach `STAFF_ALERT_EMAIL` as a mail and an audit row, not as a CloudWatch alarm, so they are not in the table above. Their runbook is RUN-14. (The fifth failed staff sign-in also mails, but it pages through the alarm "Zuz staff sign-in failures" above.)
 
 | Mail | When | RUN |
 |---|---|---|
-| Five failed Zuz staff sign-ins (`zuz_staff.sign_in_failures`) | the fifth failed sign-in in a row on one active staff account | RUN-14 |
 | Zuz staff suspended (`zuz_staff.suspended`) | any suspension | RUN-14 |
 | Founding code issued (`zuz_staff.founding_issued`) | each code the bootstrap issues; the worker log line `founding_alert_undelivered` means the mail did not go | RUN-14 |
 

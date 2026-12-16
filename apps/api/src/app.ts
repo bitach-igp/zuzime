@@ -308,7 +308,7 @@ function buildServices(o: AppOptions) {
     const staffRepo = new StaffRepository(o.db, pii);
     const limiter = new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: 10, bucketContext: 'identity.auth_rate_bucket.staff' });
     staffAuthServices = {
-      auth: new StaffAuthService({ repo: staffRepo, port: o.staffAuth, audit, clock, limiter, notify: notifyPort, alertTo: o.orgIdp?.staffAlertEmail }),
+      auth: new StaffAuthService({ repo: staffRepo, port: o.staffAuth, audit, clock, limiter, notify: notifyPort, alertTo: o.orgIdp?.staffAlertEmail, metrics: stdoutMetrics }),
       stepUp: new StaffStepUpService({ repo: staffRepo, identity, port: o.staffAuth, audit, clock, limiter }),
       passkeys: new StaffPasskeyService({ repo: staffRepo, port: o.staffAuth, audit, clock }), // T-1501: "My passkeys"
     };

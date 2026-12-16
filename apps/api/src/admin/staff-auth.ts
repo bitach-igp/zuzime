@@ -2,7 +2,7 @@
 // the two-admin window, and 8 h absolute / 30 min idle revocable sessions (T-1508); passkey sign-in with a discoverable credential, the
 // repeated-failure alert and the per-address ceremony and invite-code limits (T-1509). No HTTP here (T-1485); step-up is staff-step-up.ts.
 import { randomBytes } from 'node:crypto';
-import { DomainError } from '@zuz/domain';
+import { DomainError, guarded, type Metrics } from '@zuz/domain';
 import { passkeyCredentialId, type Clock, type NotifyPort, type PasskeyAuthenticationOptions, type PasskeyAuthenticationResponse, type PasskeyRegistrationOptions, type PasskeyRegistrationResponse } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
 import type { CeremonyRateLimiter } from '../auth/rate-limit.ts';
@@ -64,11 +64,13 @@ export class StaffAuthService {
   private readonly limiter: CeremonyRateLimiter;
   private readonly notify: NotifyPort | undefined;
   private readonly alertTo: string | undefined;
-  /** `limiter` is required: the staff-bucket limiter (its own `bucketContext`), so a missed wiring cannot switch the limits off. `notify` and `alertTo` send the repeated-failure alert, and with either unset the audit row stands alone (T-1118). */
-  constructor(deps: { repo: StaffRepository; port: StaffPasskeyLeg; audit: AuditService; clock: Clock; limiter: CeremonyRateLimiter; notify?: NotifyPort; alertTo?: string | undefined }) {
+  private readonly metrics: Metrics | undefined;
+  /** `limiter` is required: the staff-bucket limiter (its own `bucketContext`), so a missed wiring cannot switch the limits off. `notify` and `alertTo` send the repeated-failure alert, and with either unset the audit row stands alone (T-1118). `metrics` puts `zuz_staff.sign_in_failures` at the fifth failure, mail or not (T-1627; best effort). */
+  constructor(deps: { repo: StaffRepository; port: StaffPasskeyLeg; audit: AuditService; clock: Clock; limiter: CeremonyRateLimiter; notify?: NotifyPort; alertTo?: string | undefined; metrics?: Metrics }) {
     this.limiter = deps.limiter;
     this.notify = deps.notify;
     this.alertTo = deps.alertTo;
+    this.metrics = deps.metrics ? guarded(deps.metrics) : undefined;
     this.repo = deps.repo;
     this.port = deps.port;
     this.audit = deps.audit;
@@ -206,6 +208,8 @@ export class StaffAuthService {
       if ((await tx.recordFailure(staffId)) !== SIGN_IN_ALERT_AFTER) return undefined;
       return this.audit.record({ actorId: staffId, actorRole: 'zuz_staff', action: 'zuz_staff.sign_in_failures', subject: staffId, reason: 'Five failed assertions in a row', payload: { failures: SIGN_IN_ALERT_AFTER } }, now, tx.db);
     });
+    // The page (T-1627): one count, no dimension, exactly where the audit row was written, before and apart from the mail. It never changes the refusal.
+    if (entry) this.metrics?.put({ 'zuz_staff.sign_in_failures': 1 });
     if (entry && this.notify && this.alertTo) {
       // The staff id and display name only, never an address. A mail outage must not change the refusal; the audit row has already stood.
       await this.notify.send({ channel: 'email', to: this.alertTo, template: 'zuz_staff.sign_in_failures', locale: 'en', data: { staffId, displayName }, category: 'service' }, `zuz_staff.sign_in_failures:${entry.id}`).catch(() => console.warn(JSON.stringify({ level: 'warn', event: 'zuz_staff.sign_in_failures.alert_not_sent' })));
