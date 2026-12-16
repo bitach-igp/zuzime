@@ -238,6 +238,39 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       expect((await repo.listDevices(b)).map((d) => d.pushToken)).toEqual(['ExponentPushToken[same]']);
     });
 
+    // T-1646: the compare-and-clear the money-notice sweep uses on a token its push was refused with. Never `setPushToken(.., null)`, which clears by device.
+    it('clearPushTokenIf clears a device token only when the row still holds that token, and says whether it did', async () => {
+      const repo = await make();
+      const partyId = randomUUID();
+      await repo.upsertDevice({ partyId, deviceId: 'd1', firstSeenAt: at(0), lastSeenAt: at(3), pushToken: 'ExponentPushToken[one]' });
+      await repo.upsertDevice({ partyId, deviceId: 'd2', firstSeenAt: at(0), lastSeenAt: at(4), pushToken: 'ExponentPushToken[two]' });
+      // A mismatch (the device registered a newer token meanwhile) leaves the row alone.
+      expect(await repo.clearPushTokenIf(partyId, 'd1', 'ExponentPushToken[old]')).toBe(false);
+      expect((await repo.listDevices(partyId)).map((d) => d.pushToken)).toEqual(['ExponentPushToken[one]', 'ExponentPushToken[two]']);
+      // A match clears that row only, and keeps the rest of it.
+      expect(await repo.clearPushTokenIf(partyId, 'd1', 'ExponentPushToken[one]')).toBe(true);
+      expect(await repo.listDevices(partyId)).toEqual([
+        { partyId, deviceId: 'd1', firstSeenAt: at(0), lastSeenAt: at(3) },
+        { partyId, deviceId: 'd2', firstSeenAt: at(0), lastSeenAt: at(4), pushToken: 'ExponentPushToken[two]' },
+      ]);
+      // Cleared already: nothing to clear.
+      expect(await repo.clearPushTokenIf(partyId, 'd1', 'ExponentPushToken[one]')).toBe(false);
+    });
+
+    it("clearPushTokenIf never touches another party's row on the same device id, and answers false for an unknown device", async () => {
+      const repo = await make();
+      const [a, b] = [randomUUID(), randomUUID()];
+      const row = (partyId: string) => ({ partyId, deviceId: 'shared', firstSeenAt: at(0), lastSeenAt: at(0), pushToken: 'ExponentPushToken[same]' });
+      await repo.upsertDevice(row(a));
+      await repo.upsertDevice(row(b));
+      expect(await repo.clearPushTokenIf(a, 'shared', 'ExponentPushToken[same]')).toBe(true);
+      expect((await repo.listDevices(a)).map((d) => d.pushToken)).toEqual([undefined]);
+      expect((await repo.listDevices(b)).map((d) => d.pushToken)).toEqual(['ExponentPushToken[same]']);
+      expect(await repo.clearPushTokenIf(a, 'nope', 'ExponentPushToken[same]')).toBe(false);
+      expect(await repo.clearPushTokenIf(randomUUID(), 'shared', 'ExponentPushToken[same]')).toBe(false);
+      expect((await repo.listDevices(b)).map((d) => d.pushToken)).toEqual(['ExponentPushToken[same]']);
+    });
+
     it('rotates a refresh family, finds it by the current and by a rotated hash, and revokes it once', async () => {
       const repo = await make();
       const partyId = randomUUID();
