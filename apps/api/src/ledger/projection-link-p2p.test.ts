@@ -175,7 +175,7 @@ describe('the production home source and an originated ACH (T-1448)', () => {
     expect((await links(w.accounts.home)).rows).toHaveLength(0);
   });
 
-  it('K4 an originated ACH from the home posts on the home; even when a source carries its payment ref and its instruction stored it, it is not linked as a book leg', async () => {
+  it('K4 an originated ACH from the home posts on the home as the ACH debit and its separate fee debit (T-1631); even when a source carries its payment ref and its instruction stored it, neither is linked as a book leg', async () => {
     const w = await crowdedWorld();
     const r = await w.client.post(`/chapters/${w.chapter}/payments`, { type: 'achCounterparty', payments: [{ counterpartyId: 'cp_1', amount: FIVE_DOLLARS, addenda: 'ZUZ-k4', idempotencyKey: '3f1b8f2e-6d0a-4c43-9a57-2f6a3c1d9e10' }] });
     const body = r.data as { id: string; status: string };
@@ -205,9 +205,10 @@ describe('the production home source and an originated ACH (T-1448)', () => {
     const svc = new ProjectionService({ db, flags: FLAGS, sources: { home: carrying } });
     await svc.ingestWindow({ accountId: w.accounts.home, ...WINDOW });
     await svc.ingestWindow({ accountId: w.accounts.home, ...WINDOW });
-    // The wire-in credit, the sender's funding credit and the ACH debit are the home's rows; the ACH row carried a ref that an ops.transfer holds, and links nothing.
-    expect(await entries(w.accounts.home)).toBe(3n);
-    expect((await db.query<{ direction: string }>(`select direction::text as direction from ledger.projection_entry where account_id = $1 order by direction`, [w.accounts.home])).rows.map((x) => x.direction)).toEqual(['credit', 'credit', 'debit']);
+    // The wire-in credit, the sender's funding credit, the ACH debit and the ACH's separate fee debit are the home's rows; the ACH row carried a ref that an
+    // ops.transfer holds, and links nothing; the fee row carries no ref at all.
+    expect(await entries(w.accounts.home)).toBe(4n);
+    expect((await db.query<{ direction: string }>(`select direction::text as direction from ledger.projection_entry where account_id = $1 order by direction`, [w.accounts.home])).rows.map((x) => x.direction)).toEqual(['credit', 'credit', 'debit', 'debit']);
     expect((await links(w.accounts.home)).rows).toHaveLength(0);
     // The control that makes this assertion able to fail: had the same instruction stored its ref as a book leg's (`perdiem_payment`), the same row WOULD link.
     // (A ref names one entity per provider, so the control re-files the same ref under the book-leg type.)

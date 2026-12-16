@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { money } from '@zuz/domain';
 import { institutionBankingContract } from '@zuz/ports/contracts';
 import { CrowdedClient, redact } from './client.ts';
-import { FakeCrowded } from './fake-crowded.ts';
+import { FAKE_ACH_FEE, FakeCrowded } from './fake-crowded.ts';
 import { CrowdedInstitutionBankingAdapter, InMemoryKeyLedger, type CrowdedInstitutionBankingOptions, type KeyLedger } from './institution-banking.ts';
 import { InstitutionBankingError } from '@zuz/ports';
 
@@ -334,14 +334,14 @@ describe('hardening', () => {
     expect(h.fake.calls).toHaveLength(before);
   });
 
-  it('after a restart the same ACH key reaches the same payment: Crowded dedupes our UUID', async () => {
+  it('after a restart the same ACH key reaches the same payment: Crowded dedupes our UUID, and the balance fell by the amount and the fee once (T-1631)', async () => {
     const h = harness();
     const entityRef = await approvedEntity(h);
     h.fake.fund(entityRef, 100_000n);
     const a = await h.adapter.sendAch(ach(entityRef));
     expect(await restarted(h).sendAch(ach(entityRef))).toEqual(a);
     expect(h.fake.calls.filter((c) => c.method === 'POST' && c.path.endsWith('/payments')).map((c) => ((c.body as { data: { payments: { idempotencyKey: string }[] } }).data.payments[0]!.idempotencyKey))).toHaveLength(2);
-    expect((await h.adapter.account(entityRef)).balance.minor).toBe(90_000n);
+    expect((await h.adapter.account(entityRef)).balance.minor).toBe(90_000n - FAKE_ACH_FEE);
   });
 
   describe('a 409 DUPLICATE_REQUEST on an ACH create is in flight (T-0695)', () => {
@@ -352,7 +352,7 @@ describe('hardening', () => {
       return { waits, sleep: async (ms: number) => void waits.push(ms) };
     };
 
-    it('retries the same key after a wait and returns the payment the first call made: one payment at the fake', async () => {
+    it('retries the same key after a wait and returns the payment the first call made: one payment at the fake, debited the amount and the fee once (T-1631)', async () => {
       const s = withSleep();
       const h = harness({ sleep: s.sleep });
       const entityRef = await approvedEntity(h);
@@ -364,7 +364,7 @@ describe('hardening', () => {
       expect(h.fake.count('payments')).toBe(1);
       expect(new Set(creates(h).map(wireKey)).size).toBe(1);
       expect(creates(h)).toHaveLength(3);
-      expect((await h.adapter.account(entityRef)).balance.minor).toBe(90_000n);
+      expect((await h.adapter.account(entityRef)).balance.minor).toBe(90_000n - FAKE_ACH_FEE);
       expect(await h.adapter.sendAch(ach(entityRef))).toEqual(r);
     });
 

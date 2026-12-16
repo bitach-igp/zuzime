@@ -1,12 +1,12 @@
 // T-1448 K1, K1a to K1d, K4 (TST-LED-003, REQ-LED-003): the shape of one booked move in a chapter's transaction listing, asserted by one helper that the
 // sandbox block (K2) uses too. One booked payment lists as exactly two rows, a Debit and a Credit, that share one bank transaction id and carry our
-// reference text. The refusal fixtures K1a to K1d are what keep the helper honest: each breaks exactly one rule. The fake is read once after the
+// reference text. T-1631 (K4): an originated ACH lists as the sandbox does, two debits of other types and no shared id. The refusal fixtures K1a to K1d are what keep the helper honest: each breaks exactly one rule. The fake is read once after the
 // booking answer (it lists synchronously). All people are made up (example.test, 555 numbers).
 import { describe, expect, it } from 'vitest';
 import { assertBookMoveShape, bookMoveRows, type ListingRow } from './book-move-shape.ts';
 import { bookWireKey, type WireCents } from './book.ts';
 import { CrowdedClient } from './client.ts';
-import { FakeCrowded } from './fake-crowded.ts';
+import { FAKE_ACH_FEE, FakeCrowded } from './fake-crowded.ts';
 
 const TOKEN = 'crowded_test_token_not_a_secret';
 const BASE = 'https://sandbox.fake.invalid/api/v1';
@@ -64,11 +64,11 @@ describe('assertBookMoveShape refusal fixtures (T-1448 K1a to K1d)', () => {
   });
 });
 
-async function world() {
+async function world(funded = 10_000n) {
   const fake = new FakeCrowded({ token: TOKEN, pageSize: 2 });
   const chapter = fake.seedChapter();
   const client = new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch: fake.fetch });
-  fake.fund(chapter, 10_000n);
+  fake.fund(chapter, funded);
   const c = await client.post(`/chapters/${chapter}/contacts`, [{ firstName: 'Dovid', lastName: 'Levi', mobile: '+14155552001', email: 'dovid@example.test' }]);
   const contactId = (c.data as { id: number }[])[0]!.id;
   const a = await client.post(`/chapters/${chapter}/accounts`, { items: [{ contactId, product: 'wallet' }], idempotencyKey: bookWireKey('t-1448:acct:', chapter) });
@@ -94,6 +94,8 @@ describe('the Crowded fake lists a book move in that shape (T-1448 K1)', () => {
     expect(rows.map((x) => x.direction).sort()).toEqual(['Credit', 'Debit']);
     expect(rows[0]!.transactionId).toBe(String(item['paymentId']));
     // The debit is on the checking account and the credit on the wallet, each naming the other as counterparty.
+    // The chapter feed's row type comes from the row: a book row is `bookTransaction` (T-1631).
+    expect(raw.map((x) => x as Record<string, unknown>).filter((x) => x['title'] === REF).map((x) => x['type'])).toEqual(['bookTransaction', 'bookTransaction']);
     const sides = raw.map((x) => x as Record<string, unknown>).filter((x) => x['title'] === REF).map((x) => [x['direction'], String(x['accountId']), (x['counterparty'] as { accountId: string }).accountId]);
     expect(sides).toEqual(expect.arrayContaining([['Debit', w.checkingId, w.walletId], ['Credit', w.walletId, w.checkingId]]));
     expect(sides).toHaveLength(2);
@@ -113,19 +115,96 @@ describe('the Crowded fake lists a book move in that shape (T-1448 K1)', () => {
   });
 });
 
-describe('an originated ACH from the home is not a book move (T-1448 K4, fake only)', () => {
-  it('K4 the fake lists it as one row of another type with no transaction id; the helper refuses it, and so it does an ACH with a separate fee row', async () => {
+// The chapter feed's Debit rows only (every Credit is dropped). In these tests the only debits are an ACH's two rows: no book move is made in them.
+const achRows = (feed: unknown[]): Record<string, unknown>[] => feed.map((x) => x as Record<string, unknown>).filter((x) => x['direction'] === 'Debit');
+const ACH_BODY = (key: string, counterpartyId = 'cp_1') => ({ type: 'achCounterparty', payments: [{ counterpartyId, amount: FIVE_DOLLARS, addenda: REF, idempotencyKey: key }] });
+const KEY_A = '3f1b8f2e-6d0a-4c43-9a57-2f6a3c1d9e11';
+
+describe('an originated ACH from the home is not a book move (T-1448 K4, T-1631; fake only)', () => {
+  it('K4 the fake lists it as two debits, an achTransaction and a feeTransaction, neither with a transaction id or a counterparty; the helper refuses them (two debits)', async () => {
     const w = await world();
-    const r = await w.client.post(`/chapters/${w.chapter}/payments`, { type: 'achCounterparty', payments: [{ counterpartyId: 'cp_1', amount: FIVE_DOLLARS, addenda: REF, idempotencyKey: bookWireKey('t-1448:ach:', w.chapter) }] });
+    const r = await w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY(KEY_A));
     const paymentId = String((r.data as { id: string }).id);
-    const listed = (await w.feed()).map((x) => x as Record<string, unknown>).filter((x) => String(x['title']).includes(paymentId));
-    expect(listed).toHaveLength(1);
-    expect(listed[0]).toMatchObject({ type: 'achTransaction', direction: 'Debit' });
-    expect(listed[0]).not.toHaveProperty('transactionId');
+    const listed = achRows(await w.feed());
+    expect(listed.map((x) => [x['type'], x['direction'], x['accountId']])).toEqual([
+      ['achTransaction', 'Debit', w.checkingId],
+      ['feeTransaction', 'Debit', w.checkingId],
+    ]);
+    expect(listed[0]!['title']).toBe(`ACH ${paymentId}`);
+    expect(listed[0]!['amount']).toBe(Number(FIVE_DOLLARS));
+    expect(listed[1]!['amount']).toBe(Number(FAKE_ACH_FEE));
+    for (const x of listed) {
+      expect(x).not.toHaveProperty('transactionId');
+      expect(x).not.toHaveProperty('counterparty');
+    }
     const rows: ListingRow[] = listed.map((x) => ({ direction: String(x['direction']), title: String(x['title']) }));
-    expect(() => assertBookMoveShape(rows, { reference: REF })).toThrow(/two rows/);
-    // As the live sandbox lists an originated ACH (the vendor README, webhook probe): the debit and a separate fee debit, neither with a shared id.
-    expect(() => assertBookMoveShape([...rows, { direction: 'Debit', title: 'originatedACH fee' }], { reference: REF })).toThrow(/debit and a credit/);
-    expect(() => assertBookMoveShape([{ direction: 'Debit', transactionId: 'tx-1', title: REF }, { direction: 'Debit', transactionId: 'tx-1', title: REF }], { reference: REF })).toThrow(/debit and a credit/);
+    expect(rows).toHaveLength(2);
+    // Two debits and no credit: refused on the debit/credit rule (the rows share no id and carry no reference either, but that rule comes first).
+    expect(() => assertBookMoveShape(rows, { reference: REF })).toThrow(/debit and a credit/);
+    // The ACH debit alone is one row: refused too.
+    expect(() => assertBookMoveShape(rows.slice(0, 1), { reference: REF })).toThrow(/two rows/);
+    // Even with a shared id and our reference on both, two debits are not a book move.
+    expect(() => assertBookMoveShape(rows.map((x) => ({ ...x, transactionId: 'tx-1', title: REF })), { reference: REF })).toThrow(/debit and a credit/);
+  });
+
+  it('K4 the checking balance falls by the amount plus the fee, and the answer\'s totalDebit is that sum', async () => {
+    const w = await world();
+    const before = w.fake.checkingBalance(w.chapter);
+    const r = await w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY(KEY_A));
+    const body = r.data as { amount: WireCents; totalDebit: WireCents };
+    expect(BigInt(body.amount)).toBe(BigInt(FIVE_DOLLARS));
+    expect(BigInt(body.totalDebit)).toBe(BigInt(FIVE_DOLLARS) + FAKE_ACH_FEE);
+    expect(before - w.fake.checkingBalance(w.chapter)).toBe(BigInt(FIVE_DOLLARS) + FAKE_ACH_FEE);
+    // The two rows add up to the fall in the balance.
+    expect(achRows(await w.feed()).reduce((n, x) => n + BigInt(x['amount'] as number), 0n)).toBe(before - w.fake.checkingBalance(w.chapter));
+    // A repeat of the key answers the first payment and debits nothing more.
+    await w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY(KEY_A));
+    expect(before - w.fake.checkingBalance(w.chapter)).toBe(BigInt(FIVE_DOLLARS) + FAKE_ACH_FEE);
+    expect(achRows(await w.feed())).toHaveLength(2);
+    // The quote answers the same fee as the send charges.
+    const q = await w.client.post(`/chapters/${w.chapter}/payments/quotes/ach`, { amount: FIVE_DOLLARS });
+    expect(BigInt((q.data as { totalDebit: number }).totalDebit)).toBe(BigInt(body.totalDebit));
+  });
+
+  it('K4 a send the balance covers only without the fee is refused, and debits nothing', async () => {
+    // Exactly the amount in checking: enough for the amount, not for the amount plus the fee.
+    const cover = BigInt(FIVE_DOLLARS);
+    const w = await world(cover);
+    expect(w.fake.checkingBalance(w.chapter)).toBe(cover);
+    await expect(w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY(KEY_A))).rejects.toMatchObject({ status: 400, code: 'PAYMENT_FAILED' });
+    expect(w.fake.checkingBalance(w.chapter)).toBe(cover);
+    expect(achRows(await w.feed())).toEqual([]);
+  });
+
+  it('K4 the boundary: checking holding exactly the amount plus the fee sends, and is left at zero', async () => {
+    const w = await world(BigInt(FIVE_DOLLARS) + FAKE_ACH_FEE);
+    const r = await w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY(KEY_A));
+    expect(r.status).toBe(201);
+    expect(w.fake.checkingBalance(w.chapter)).toBe(0n);
+    expect(achRows(await w.feed()).map((x) => x['type'])).toEqual(['achTransaction', 'feeTransaction']);
+  });
+
+  it('K4 a rejected ACH debits nothing and lists no row; a cancelled ACH returns the amount only, not the fee', async () => {
+    const w = await world();
+    const start = w.fake.checkingBalance(w.chapter);
+    const rej = await w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY(KEY_A, 'ach_rejected_201_x'));
+    expect(rej.data).toMatchObject({ status: 'Rejected' });
+    expect(w.fake.checkingBalance(w.chapter)).toBe(start);
+    expect(achRows(await w.feed())).toEqual([]);
+
+    const ok = await w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY('3f1b8f2e-6d0a-4c43-9a57-2f6a3c1d9e12'));
+    const id = String((ok.data as { id: string }).id);
+    await w.client.post(`/chapters/${w.chapter}/payments/${id}/cancel`, {});
+    // The fee is not returned (the vendor notes do not say the sandbox returns it; the fake's header says so).
+    expect(start - w.fake.checkingBalance(w.chapter)).toBe(FAKE_ACH_FEE);
+    const all = (await w.feed()).map((x) => x as Record<string, unknown>);
+    expect(all.filter((x) => x['type'] === 'feeTransaction')).toHaveLength(1);
+    expect(all.filter((x) => String(x['title']) === `ACH ${id} cancelled`).map((x) => x['direction'])).toEqual(['Credit']);
+  });
+
+  it('K4 the feed row type comes from the row: a wire-in is an achTransaction credit, as before', async () => {
+    const w = await world();
+    const types = (await w.feed()).map((x) => x as Record<string, unknown>).filter((x) => x['title'] === 'Wire in').map((x) => [x['type'], x['direction']]);
+    expect(types).toEqual([['achTransaction', 'Credit']]);
   });
 });
