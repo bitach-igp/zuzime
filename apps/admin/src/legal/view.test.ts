@@ -1,12 +1,14 @@
 // T-1622 (A08 Legal documents). TST-ADM-001 (a) the form's limits, in code points, each failing field named; (e) a multipart body of 200 000 Hebrew characters per text
 // reaches the data layer unchanged through the real route handler; (f) the proposer's own proposal shows no Approve button, a second admin's does; (g) a text
 // holding markup is rendered as text. The routes and the page run for real over the in-memory store; only the identity header is faked.
+import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ADMIN_ROLES_HEADER, ADMIN_SESSION_HEADER, ADMIN_SUBJECT_HEADER } from '../auth/proxy.ts';
+import { jerusalem } from '../team/audit-view.ts';
 import { memoryAdminData, MEMORY_LEGAL as L, MEMORY_TEAM as M } from '../data/memory.ts';
-import type { AdminActor, AdminData, LegalProposalInput } from '../data/types.ts';
-import { jerusalemInstant, LEGAL_LIMITS, parseLegalForm, type LegalFormFields } from './view.ts';
+import { AdminDataError, type AdminActor, type AdminData, type LegalProposalInput } from '../data/types.ts';
+import { errorWords, FIELD_WORDS, jerusalemInstant, LEGAL_LIMITS, loadLegal, parseLegalForm, refusalQuery, type LegalFormFields } from './view.ts';
 
 const NOW = new Date('2026-12-15T09:00:00Z');
 const HE = 'א';
@@ -194,5 +196,88 @@ describe('the page', () => {
     expect(html).toContain('cannot approve your own proposal');
     expect(html).toContain('Text (Hebrew): required');
     expect(html).toContain('Effective date and time');
+  });
+});
+
+describe('T-1633 clock changes, CRLF counting and Israel time on the page (TST-ADM-001 a to e)', () => {
+  const iso = (d: string, t: string) => jerusalemInstant(d, t)?.toISOString();
+  it('(a) the skipped spring hour is refused and the instants either side are exact', () => {
+    expect(jerusalemInstant('2027-03-26', '02:30')).toBeUndefined();
+    expect(jerusalemInstant('2027-03-26', '02:00')).toBeUndefined();
+    expect(iso('2027-03-26', '01:59')).toBe('2027-03-25T23:59:00.000Z');
+    expect(iso('2027-03-26', '03:00')).toBe('2027-03-26T00:00:00.000Z');
+    expect(problems({ effectiveDate: '2027-03-26', effectiveTime: '02:30' })).toEqual(['effectiveAt']);
+  });
+  it('(b) the repeated autumn hour is the first occurrence (summer time)', () => {
+    expect(iso('2027-10-31', '01:30')).toBe('2027-10-30T22:30:00.000Z');
+    expect(iso('2027-10-31', '00:59')).toBe('2027-10-30T21:59:00.000Z');
+    expect(iso('2027-10-31', '02:00')).toBe('2027-10-31T00:00:00.000Z');
+  });
+  it('(c) CRLF counts as one line break, is handed on as LF, and one more character still fails', () => {
+    const lf = (n: number) => 'a\n'.repeat(n / 2);
+    for (const [field, max] of [['bodyEn', LEGAL_LIMITS.body], ['summaryEn', LEGAL_LIMITS.summary]] as const) {
+      const raw = lf(max).replace(/\n/g, '\r\n');
+      expect(raw.length).toBeGreaterThan(max);
+      const extra = field === 'summaryEn' ? { summaryHe: HE } : {};
+      const r = parseLegalForm({ ...ok, ...extra, [field]: raw }, NOW);
+      expect(r.ok).toBe(true);
+      if (r.ok) {
+        const got = field === 'bodyEn' ? r.input.body.en : r.input.changeSummary!.en;
+        expect(got).toBe(lf(max));
+        expect(got).not.toContain('\r');
+      }
+      expect(problems({ ...extra, [field]: raw + 'a' })).toEqual([field]);
+    }
+    const r = parseLegalForm({ ...ok, bodyHe: 'x\ry\r\nz', summaryEn: 's\r\nt', summaryHe: 'u\rv' }, NOW);
+    expect(r.ok && [r.input.body.he, r.input.changeSummary!.en, r.input.changeSummary!.he]).toEqual(['x\ny\nz', 's\nt', 'u\nv']);
+  });
+  it('(d) jerusalem() shows Israel time and the page uses it without printing UTC', () => {
+    expect(jerusalem('2027-10-30T22:30:00.000Z')).toBe('2027-10-31 01:30');
+    expect(jerusalem('2027-01-15T07:30:00.000Z')).toBe('2027-01-15 09:30');
+    const src = readFileSync(new URL('../../app/legal/page.tsx', import.meta.url), 'utf8');
+    expect(src).toContain("from '../../src/team/audit-view.ts'");
+    expect(src).not.toContain('UTC');
+    expect(src).toContain('Israel time');
+  });
+  it('(e) winter and summer stay right', () => {
+    expect(iso('2027-01-15', '09:30')).toBe('2027-01-15T07:30:00.000Z');
+    expect(iso('2027-07-15', '09:30')).toBe('2027-07-15T06:30:00.000Z');
+  });
+});
+
+describe('T-1634 legal console errors (TST-ADM-001 c to f)', () => {
+  const read = (e: unknown) => ({ listLegalProposals: async () => { throw e; } });
+  it('(c) loadLegal answers unavailable with the copy, forbidden for a FORBIDDEN, and rethrows a plain Error', async () => {
+    expect(await loadLegal(read(new AdminDataError('UNAVAILABLE', 'x')), DANA)).toEqual({ kind: 'unavailable', copy: 'The legal documents are not available right now. Try again shortly.' });
+    expect(await loadLegal(read(new AdminDataError('FORBIDDEN', 'x')), DANA)).toMatchObject({ kind: 'forbidden' });
+    await expect(loadLegal(read(new Error('boom')), DANA)).rejects.toThrow('boom');
+  });
+  it('(d) the redirect query names a known field and leaves an unknown one out; the route uses it', async () => {
+    expect(`/legal?${refusalQuery(new AdminDataError('INVALID', 'x', 'effectiveAt'))}`).toBe('/legal?error=INVALID&field=effectiveAt');
+    expect(`/legal?${refusalQuery(new AdminDataError('INVALID', 'x', 'nope'))}`).toBe('/legal?error=INVALID');
+    expect(`/legal?${refusalQuery(new AdminDataError('FORBIDDEN', 'x', 'effectiveAt'))}`).toBe('/legal?error=FORBIDDEN');
+    as(M.danaAdmin);
+    current = { ...current, proposeLegalDocument: async () => { throw new AdminDataError('INVALID', 'x', 'effectiveAt'); } };
+    const { POST } = await import('../../app/legal/documents/route.ts');
+    const r = await POST(proposeRequest({ docKey: 'terms', titleEn: 'T', titleHe: HE, bodyEn: 'B', bodyHe: HE, effectiveDate: '2027-03-01', effectiveTime: '10:00' }), {});
+    expect(location(r)).toBe('/legal?error=INVALID&field=effectiveAt');
+  });
+  it('(e) every API field has words, and an unknown field gets the plain INVALID line', async () => {
+    for (const f of ['docKey', 'material', 'effectiveAt', 'title', 'body', 'changeSummary']) expect(FIELD_WORDS[f]).toMatch(/^The API refused the /);
+    as(M.danaAdmin);
+    expect(await render({ error: 'INVALID', field: 'effectiveAt' })).toContain('The API refused the effective date');
+    const plain = errorWords('INVALID')!;
+    expect(await render({ error: 'INVALID', field: 'nope' })).toContain(plain.slice(0, 40));
+    expect(await render({ error: 'INVALID' })).toContain(plain.slice(0, 40));
+    expect(await render({ error: 'INVALID', field: 'nope' })).not.toContain('The API refused the effective');
+  });
+  it('(f) the page renders the unavailable branch, and shows it without the form', async () => {
+    const src = readFileSync(new URL('../../app/legal/page.tsx', import.meta.url), 'utf8');
+    expect(src).toContain("loaded.kind === 'unavailable'");
+    as(M.danaAdmin);
+    current = { ...current, listLegalProposals: async () => { throw new AdminDataError('UNAVAILABLE', 'x'); } };
+    const html = await render();
+    expect(html).toContain('The legal documents are not available right now. Try again shortly.');
+    expect(html).not.toContain('Propose a new version');
   });
 });

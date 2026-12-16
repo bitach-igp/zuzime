@@ -3,14 +3,14 @@
 // read-only text box or a text node, never into markup. The list answers up to about 12 MB, so this page is rendered per request and nothing of it is kept.
 // The propose form posts multipart/form-data to `/legal/documents`, the one console path the public WAF lets past 8 KB (T-1500).
 import { getAdminData } from '../../src/data/index.ts';
-import { DOC_LABELS, doneWords, errorWords, LEGAL_LIMITS, loadLegal, problemWords, STATUS_WORDS, type ProposalView } from '../../src/legal/view.ts';
+import { DOC_LABELS, doneWords, errorWords, fieldWords, LEGAL_LIMITS, loadLegal, problemWords, STATUS_WORDS, type ProposalView } from '../../src/legal/view.ts';
 import { LEGAL_DOC_KEYS } from '../../src/data/types.ts';
+import { jerusalem } from '../../src/team/audit-view.ts';
 import { currentActor } from '../../src/ui/actor.ts';
 
 const TITLE_MAX = LEGAL_LIMITS.title;
 const BODY_MAX = LEGAL_LIMITS.body;
 const SUMMARY_MAX = LEGAL_LIMITS.summary;
-const when = (iso: string) => iso.slice(0, 16).replace('T', ' ');
 
 /** A text, read-only and scrollable: the browser shows it as typed, whatever characters it holds. */
 function Text({ label, value, lang, rows }: { label: string; value: string; lang: 'en' | 'he'; rows: number }) {
@@ -30,7 +30,7 @@ function Proposal({ p, me }: { p: ProposalView; me: string }) {
         <strong>{p.title.en}</strong> <span className="muted">/</span> <span lang="he" dir="rtl">{p.title.he}</span>
       </p>
       <p className="muted">
-        <span className="tag amber">{STATUS_WORDS[p.status]}</span> Proposed by {p.requestedBy === me ? 'you' : p.requestedBy} · {p.approvals} of 2 approvals · effective {when(p.effectiveAt)} UTC · expires {when(p.expiresAt)} UTC ·{' '}
+        <span className="tag amber">{STATUS_WORDS[p.status]}</span> Proposed by {p.requestedBy === me ? 'you' : p.requestedBy} · {p.approvals} of 2 approvals · effective {jerusalem(p.effectiveAt)} Israel time · expires {jerusalem(p.expiresAt)} Israel time ·{' '}
         {p.material ? 'material: members must accept it again' : 'not material'}
       </p>
       {p.changeSummary ? (
@@ -63,7 +63,7 @@ export default async function LegalPage({ searchParams }: { searchParams: Promis
   const one = (k: string) => (typeof sp[k] === 'string' ? sp[k] : undefined);
   const actor = await currentActor();
   const loaded = await loadLegal(await getAdminData(), actor);
-  if (loaded.kind === 'forbidden') {
+  if (loaded.kind === 'forbidden' || loaded.kind === 'unavailable') {
     return (
       <>
         <h1>CMS and legal</h1>
@@ -73,7 +73,7 @@ export default async function LegalPage({ searchParams }: { searchParams: Promis
       </>
     );
   }
-  const error = errorWords(one('error'));
+  const error = (one('error') === 'INVALID' ? fieldWords(one('field')) : undefined) ?? errorWords(one('error'));
   const done = doneWords(one('done'));
   const problems = (one('problem') ?? '').split(',').map(problemWords).filter((p) => p !== undefined);
   return (
@@ -94,7 +94,7 @@ export default async function LegalPage({ searchParams }: { searchParams: Promis
       {loaded.documents.map((d) => (
         <section key={d.docKey} data-testid={`document-${d.docKey}`}>
           <h2>{d.label}</h2>
-          <p className="muted">{d.inForce ? `In force: version ${d.inForce.version}, ${d.inForce.title.en}, effective ${when(d.inForce.effectiveAt)} UTC` : 'No version published yet.'}</p>
+          <p className="muted">{d.inForce ? `In force: version ${d.inForce.version}, ${d.inForce.title.en}, effective ${jerusalem(d.inForce.effectiveAt)} Israel time` : 'No version published yet.'}</p>
           {d.proposals.length === 0 ? <p className="muted">No open proposal.</p> : d.proposals.map((p) => <Proposal key={p.id} p={p} me={actor.subject} />)}
         </section>
       ))}

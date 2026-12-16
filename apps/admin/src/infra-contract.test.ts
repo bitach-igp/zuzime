@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { PROXY_MATCHER } from './auth/proxy.ts';
 import { adminConfigSchema, API_MODE_KEYS, API_MODE_OPTIONAL_KEYS } from './config.ts';
@@ -187,15 +188,72 @@ describe('the admin console request bodies against the WAF body limit (T-1500)',
   const appDir = path.join(ROOT, 'apps/admin/app');
   const walk = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).flatMap((d) => (d.isDirectory() ? walk(path.join(dir, d.name)) : [path.join(dir, d.name)]));
   const pages = walk(appDir).filter((f) => f.endsWith('.tsx'));
-  const limits = pages.flatMap((f) => [...fs.readFileSync(f, 'utf8').matchAll(/<(input|textarea)\b[^>]*\bname="([^"]+)"[^>]*\bmaxLength=\{(\w+)\}/g)].map((m) => ({ file: path.relative(appDir, f), name: m[2]!, max: m[3]! })));
+  const CONSTANTS: Record<string, number> = { NOTE_MAX: 500, REASON_MAX: 500, NICKNAME_MAX: 120, TITLE_MAX: 200, BODY_MAX: 200_000, SUMMARY_MAX: 2_000 };
+  // T-1639: not a text field, so no length to bound.
+  const NON_TEXT_TYPES = new Set(['hidden', 'checkbox', 'radio', 'date', 'time', 'submit']);
+  type Field = { file: string; name: string; max: string | undefined };
 
-  it('has no field with a limit that cannot be read: every maxLength is a number or a known constant', () => {
-    const constants: Record<string, number> = { NOTE_MAX: 500, REASON_MAX: 500, NICKNAME_MAX: 120, TITLE_MAX: 200, BODY_MAX: 200_000, SUMMARY_MAX: 2_000 };
-    expect(limits.length).toBeGreaterThan(10);
-    for (const l of limits) expect(Number.isFinite(Number(l.max)) || l.max in constants, `${l.file} ${l.name} ${l.max}`).toBe(true);
+  /** Every JSX `input` / `textarea` with a `name`, read by the compiler (an arrow function in an attribute, a multi-line element or a controlled input does not hide it); `max` is the source text of `maxLength`, or undefined when absent. */
+  function scanFields(fileName: string, text: string): Field[] {
+    const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const found: Field[] = [];
+    const attrText = (a: ts.JsxAttribute): string | undefined => {
+      const i = a.initializer;
+      if (!i) return undefined;
+      if (ts.isStringLiteral(i)) return i.text;
+      if (ts.isJsxExpression(i) && i.expression) return ts.isStringLiteralLike(i.expression) ? i.expression.text : i.expression.getText(sf);
+      return undefined;
+    };
+    const visit = (n: ts.Node): void => {
+      if ((ts.isJsxSelfClosingElement(n) || ts.isJsxOpeningElement(n)) && (n.tagName.getText(sf) === 'input' || n.tagName.getText(sf) === 'textarea')) {
+        const attrs = new Map<string, ts.JsxAttribute>();
+        for (const a of n.attributes.properties) if (ts.isJsxAttribute(a)) attrs.set(a.name.getText(sf), a);
+        const name = attrs.get('name');
+        const type = attrs.get('type');
+        if (name && !attrs.has('readOnly') && !(type && NON_TEXT_TYPES.has(attrText(type) ?? ''))) {
+          const max = attrs.get('maxLength');
+          found.push({ file: fileName, name: attrText(name) ?? name.getText(sf), max: max ? attrText(max) : undefined });
+        }
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+    return found;
+  }
+  const allFields = pages.flatMap((f) => scanFields(path.relative(appDir, f), fs.readFileSync(f, 'utf8')));
+  const limits = allFields.filter((l): l is Field & { max: string } => l.max !== undefined);
+
+  // T-1639 (a), (b): a field with no maxLength used to be invisible to the regex; now it is listed, and an empty walk cannot pass.
+  it('has no named text field under apps/admin/app without a maxLength, and the scan saw them all', () => {
+    expect(allFields.length).toBeGreaterThan(30);
+    expect(allFields.filter((l) => l.max === undefined).map((l) => `${l.file}:${l.name}`)).toEqual([]);
   });
 
-  const CONSTANTS: Record<string, number> = { NOTE_MAX: 500, REASON_MAX: 500, NICKNAME_MAX: 120, TITLE_MAX: 200, BODY_MAX: 200_000, SUMMARY_MAX: 2_000 };
+  it('reports a field with no maxLength, whatever else the element holds, and skips hidden, read-only and non-text ones (positive control)', () => {
+    const fixture = [
+      'export const X = () => (<form>',
+      '  <input name="x" />',
+      '  <input name="y" onChange={(e) => f(e)} />',
+      '  <textarea name="z" />',
+      '  <input name="w" maxLength={5} />',
+      '  <input type="hidden" name="h" />',
+      '  <input type="checkbox" name="c" />',
+      '  <input type="date" name="d" />',
+      '  <input name="r" readOnly />',
+      '  <textarea readOnly />',
+      '</form>);',
+    ].join('\n');
+    const seen = scanFields('fixture.tsx', fixture);
+    expect(seen.map((s) => s.name)).toEqual(['x', 'y', 'z', 'w']);
+    expect(seen.filter((s) => s.max === undefined).map((s) => s.name)).toEqual(['x', 'y', 'z']);
+    expect(seen.find((s) => s.name === 'w')?.max).toBe('5');
+  });
+
+  it('has no field with a limit that cannot be read: every maxLength is a number or a known constant', () => {
+    expect(limits.length).toBeGreaterThan(10);
+    for (const l of limits) expect(Number.isFinite(Number(l.max)) || l.max in CONSTANTS, `${l.file} ${l.name} ${l.max}`).toBe(true);
+  });
+
   const LEGAL_PAGE = path.join('legal', 'page.tsx');
   const sourceFiles = () => walk(path.join(ROOT, 'apps/admin')).filter((f) => /\.(ts|tsx)$/.test(f) && !f.includes('node_modules') && !f.includes('.next') && !/infra-contract\.test\.ts$/.test(f));
 
