@@ -2,7 +2,8 @@
 // per-diem account, read from the bank's listing. The body is `PerDiemNotices.sweep(now)` (T-1223); this module only decides WHEN and
 // with WHICH port. The port and its provider name are resolved when the run starts, never at boot (the pattern of UsBankingRecon and
 // DepositReconcileJob): a market with no `member-account` binding does nothing and never throws, and with `wallet.perDiem` off nothing
-// is resolved and no vendor is called.
+// is resolved and no vendor is called. T-1613: the notice goes by push to the member's most recently seen device with a token, by SMS when none or when the
+// push fails; the job only passes the sweep the identity store's `listDevices` beside `findUser`.
 //
 // No overlap (T-1223 review notes): "never two" holds within one process and one notify key store only, so this job must not run twice
 // at once. Three layers: (1) the Scheduler times the next run from the END of the last (scheduler.ts, `runOnce`), so one worker never
@@ -32,7 +33,8 @@ export interface PerDiemNoticesJobDeps {
   port: () => MemberAccountPort | undefined;
   /** The `ops.external_ref` provider name of that binding; called with the port. */
   provider: () => string;
-  identity: Pick<IdentityRepository, 'findUser'>;
+  /** `findUser` for the phone and `listDevices` for the push token (T-1613): the member is told by push first, by SMS when none or when the push fails. */
+  identity: Pick<IdentityRepository, 'findUser' | 'listDevices'>;
   /**
    * Called once per run, after the flag and the port: a FRESH service each time, so its in-memory deferred list (quiet-hours rows with
    * phone numbers, never drained) is dropped after the sweep. `undefined` when `notify` is unbound: the run does nothing. `send` only:
