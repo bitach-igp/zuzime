@@ -83,6 +83,24 @@ describe('boot with a real environment (T-0923)', () => {
     expect([staging.exit.mock.calls.length, staging.lines]).toEqual([0, []]);
   });
 
+  // T-1640 (b), (c): the base-URL rule reads the parsed host, so the look-alikes a string check would accept are refused.
+  it('TST-AUTH-009 (b) local refuses look-alike base URLs whose parsed host is not local, naming ADMIN_BASE_URL and not the value', async () => {
+    for (const url of ['http://localhost@evil.example:3001', 'http://localhost.evil.example:3001', 'http://localhost:3001@evil.example', 'http://127.0.0.1.evil.example', 'http://evil.example#@localhost']) {
+      const { exit, lines } = await boot({ ...local, ADMIN_BASE_URL: url });
+      expect([url, exit.mock.calls.length, lines.length]).toEqual([url, 1, 1]);
+      expect(JSON.parse(lines[0]!)).toMatchObject({ event: 'boot_failed', message: expect.stringMatching(/ADMIN_BASE_URL/) });
+      expect(lines[0], url).not.toContain('evil.example');
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('TST-AUTH-009 (c) local boots on http://user@localhost:3001 (the host is localhost)', async () => {
+    const { exit, lines } = await boot({ ...local, ADMIN_BASE_URL: 'http://user@localhost:3001' });
+    expect(exit).not.toHaveBeenCalled();
+    expect(lines).toEqual([]);
+  });
+
   // T-1492 (a): no identity provider exists any more; a stale key from an old task definition or a developer's shell is ignored.
   it('TST-AUTH-009 (a) a stale identity-provider key, valid or not, in any environment neither stops the boot nor reaches the config', async () => {
     const stale = {
