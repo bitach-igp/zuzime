@@ -4,12 +4,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { exportJWK, generateKeyPair } from 'jose';
-import { describe, expect, it } from 'vitest';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
 import { staffSigner } from '../auth/staff-token.ts';
 import { auditRestricted, httpAdminData } from '../data/http.ts';
 import { memoryAdminData } from '../data/memory.ts';
 import { AdminDataError, type AdminData } from '../data/types.ts';
+import { providerRows } from './bindings.ts';
 import { FLAG_AUDIT_LIMIT, flagAuditRows, loadFlagAudit } from './audit-view.ts';
+
+const held = vi.hoisted(() => ({ data: undefined as unknown as AdminData }));
+vi.mock('../data/index.ts', () => ({ getAdminData: async () => held.data }));
+vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['admin'] }) }));
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const page = fs.readFileSync(path.join(here, '../../app/providers/page.tsx'), 'utf8');
@@ -90,17 +96,19 @@ describe('the page source (d)', () => {
 });
 
 describe('an audit read that fails (e)', () => {
-  it('UNAVAILABLE gives the unavailable state, and the bindings are still read', async () => {
+  it('UNAVAILABLE gives the unavailable state', async () => {
+    expect(await loadFlagAudit({ auditLog: async () => { throw new AdminDataError('UNAVAILABLE', 'down'); } }, viewer('admin'))).toEqual({ kind: 'unavailable' });
+  });
+  it('the rendered page shows the unavailable text and still shows the bindings table', async () => {
     const mem = memoryAdminData();
-    let bindingsRead = 0;
-    const data = { ...mem, listBindings: async () => (bindingsRead++, mem.listBindings()), auditLog: async () => { throw new AdminDataError('UNAVAILABLE', 'down'); } };
-    expect(await loadFlagAudit(data, viewer('admin'))).toEqual({ kind: 'unavailable' });
-    expect(bindingsRead).toBe(0);
-    await data.listBindings();
-    expect(bindingsRead).toBe(1);
-    // The page reads the bindings before the audit and does not let the audit failure throw.
-    expect(page.indexOf('listBindings')).toBeGreaterThan(-1);
-    expect(page.indexOf('listBindings')).toBeLessThan(page.indexOf('loadFlagAudit('));
+    held.data = { ...mem, auditLog: async () => { throw new AdminDataError('UNAVAILABLE', 'down'); } };
+    const { default: ProvidersPage } = await import('../../app/providers/page.tsx');
+    const html = renderToStaticMarkup(await ProvidersPage());
+    expect(html).toContain('The flag audit history is not available right now.');
+    const bindings = await mem.listBindings();
+    expect(bindings.length).toBeGreaterThan(0);
+    expect(html).toContain(`<strong>${providerRows(bindings, await mem.listFlags())[0]?.port}</strong>`);
+    expect(html).not.toContain('No flag changes recorded.');
   });
   it('a failure that is not a data error still throws', async () => {
     await expect(loadFlagAudit({ auditLog: async () => { throw new Error('boom'); } }, viewer('admin'))).rejects.toThrow('boom');
