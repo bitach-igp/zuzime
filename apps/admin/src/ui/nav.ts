@@ -9,14 +9,19 @@ export interface Area {
 }
 
 export const AREAS: readonly Area[] = [
-  { code: 'A01', label: 'Customer 360', href: '/customers' },
-  { code: 'A02', label: 'Compliance queues', href: '/compliance' },
-  { code: 'A03', label: 'Ops queues', href: '/compliance/complaints' },
+  // T-1636: A01, A02, A03 and A08 mirror the API's named role sets (apps/api/src/admin/handlers.ts); the API stays the gate.
+  // CUSTOMER_ROLES
+  { code: 'A01', label: 'Customer 360', href: '/customers', roles: ['support', 'ops', 'finance', 'compliance', 'admin'] },
+  // ALERT_ROLES
+  { code: 'A02', label: 'Compliance queues', href: '/compliance', roles: ['finance', 'compliance', 'admin'] },
+  // COMPLAINT_ROLES
+  { code: 'A03', label: 'Ops queues', href: '/compliance/complaints', roles: ['support', 'ops', 'finance', 'compliance', 'admin'] },
   { code: 'A04', label: 'Ledger explorer', href: '/ledger' },
   { code: 'A05', label: 'Catalogue and pricing', href: '/catalogue' },
   { code: 'A06', label: 'Plans and niches', href: '/plans' },
   { code: 'A07', label: 'Providers and flags', href: '/providers' },
-  { code: 'A08', label: 'CMS and legal', href: '/legal' },
+  // listAdminLegalProposals asks requireStaff(req, 'admin') (T-1621).
+  { code: 'A08', label: 'CMS and legal', href: '/legal', roles: ['admin'] },
   { code: 'A09', label: 'Institutions', href: '/institutions' },
   { code: 'A10', label: 'Referral codes', href: '/referrals' },
   { code: 'A11', label: 'Qualification review', href: '/qualification', roles: ['compliance'] },
