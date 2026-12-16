@@ -112,7 +112,7 @@ export default async function CataloguePage({ searchParams }: { searchParams: Pr
             <label>
               Provider
               <br />
-              <input name="provider" placeholder="simulator" required aria-invalid={problems.includes('provider')} />
+              <input name="provider" maxLength={40} placeholder="simulator" required aria-invalid={problems.includes('provider')} />
             </label>
             <label>
               Vendor SKU pattern
@@ -122,12 +122,12 @@ export default async function CataloguePage({ searchParams }: { searchParams: Pr
             <label>
               Margin, percent of cost
               <br />
-              <input name="margin" inputMode="decimal" placeholder="25" required aria-invalid={problems.includes('margin')} />
+              <input name="margin" maxLength={20} inputMode="decimal" placeholder="25" required aria-invalid={problems.includes('margin')} />
             </label>
             <label>
               Floor
               <br />
-              <input name="floor" inputMode="decimal" placeholder="0.00" aria-invalid={problems.includes('floor')} />
+              <input name="floor" maxLength={20} inputMode="decimal" placeholder="0.00" aria-invalid={problems.includes('floor')} />
             </label>
             <label>
               Currency
@@ -140,7 +140,7 @@ export default async function CataloguePage({ searchParams }: { searchParams: Pr
             <label>
               Priority
               <br />
-              <input name="priority" inputMode="numeric" defaultValue="100" aria-invalid={problems.includes('priority')} />
+              <input name="priority" maxLength={6} inputMode="numeric" defaultValue="100" aria-invalid={problems.includes('priority')} />
             </label>
             <label>
               <input type="checkbox" name="roundTo99" defaultChecked /> Round up to .99

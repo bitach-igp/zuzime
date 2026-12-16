@@ -93,7 +93,7 @@ export default async function InstitutionPage({ params, searchParams }: { params
                 <label>
                   Amount
                   <br />
-                  <input name="amount" inputMode="decimal" placeholder="20,000.00" required aria-invalid={problems.includes('amount')} />
+                  <input name="amount" maxLength={20} inputMode="decimal" placeholder="20,000.00" required aria-invalid={problems.includes('amount')} />
                 </label>
                 <label>
                   Currency
@@ -185,7 +185,7 @@ export default async function InstitutionPage({ params, searchParams }: { params
                             </button>
                           </form>{' '}
                           <form method="post" action={`${base}/deposits/${encodeURIComponent(d.id)}/reject`} className="inline">
-                            <input name="reason" placeholder="Reason" required aria-label="Reason to reject" />{' '}
+                            <input name="reason" placeholder="Reason" maxLength={500} required aria-label="Reason to reject" />{' '}
                             <button type="submit">Reject</button>
                           </form>
                         </>
