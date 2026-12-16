@@ -6,13 +6,15 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { fixedClock, MemberAccountError, MemberAccountSimulator, NotifyError, NotifyService, NotifySimulator, type AdvanceableClock, type Delivery, type MemberAccountPort, type MemberAccountTransaction, type Notification } from '@zuz/ports';
 import type { UserAccount } from '../auth/repository.ts';
+import type { Database } from '../db.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { ensureAccount, perDiemSource, ProjectionService } from '../ledger/projection.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
-import { CREDIT_TEMPLATE, DEBIT_TEMPLATE, noticeHash, noticeKey, noticeSubjectId, NOTICE_MARKER_KIND, PerDiemNotices } from './per-diem-notices.ts';
+import { putMarker } from '../ops/workflow-marker.ts';
+import { CREDIT_TEMPLATE, DEBIT_TEMPLATE, entryNoticeHash, noticeHash, noticeKey, noticeSubjectId, NOTICE_MARKER_KIND, PerDiemNotices } from './per-diem-notices.ts';
 
 const T0 = '2026-12-07T09:00:00Z';
 const NOW = new Date('2026-12-07T09:30:00Z');
@@ -43,10 +45,13 @@ class Bank extends MemberAccountSimulator {
 class FlakySms extends NotifySimulator {
   failNext = 0;
   failedDeliveries = 0;
+  /** Amounts (minor units) whose sends always throw: a poison row. */
+  poison = new Set<string>();
   /** Every call to send, including a repeat of a key the simulator would answer from memory. */
   attempts = 0;
   override async send(n: Notification, key: string): Promise<Delivery> {
     this.attempts += 1;
+    if (n.channel === 'sms' && this.poison.has(n.data['amount'] as string)) throw new NotifyError('PROVIDER_UNAVAILABLE', 'Simulated poison row');
     if (this.failedDeliveries > 0) {
       this.failedDeliveries -= 1;
       return { messageId: 'msg-failed', channel: n.channel, status: 'failed', failureCode: 'RATE_LIMITED' };
@@ -61,22 +66,23 @@ class FlakySms extends NotifySimulator {
 
 let seq = 0;
 let phones = 0;
-const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date; projection?: boolean } = {}) => {
+const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date; projection?: boolean; entryPage?: number } = {}) => {
   const provider = `bank${++seq}`;
   const clock = fixedClock(T0) as AdvanceableClock;
   const bank = new Bank(clock);
   const sms = new FlakySms();
   const users = new Map<string, UserAccount>();
   const notify = new NotifyService(sms, new PostgresPreferenceStore(db), o.notifyAt ?? (() => NOW));
-  const sweeper = (port: MemberAccountPort | 'none' = bank, projection: boolean = o.projection ?? false) =>
+  const sweeper = (port: MemberAccountPort | 'none' = bank, projection: boolean = o.projection ?? false, database: Database = db) =>
     new PerDiemNotices({
-      db,
+      db: database,
       flags: new StaticFlags(undefined, { 'wallet.perDiem': o.flag ?? true, 'notify.projectionNotices': projection }),
       port: port === 'none' ? undefined : port,
       provider,
       identity: { findUser: async (id) => users.get(id) },
       notify,
       ...(o.lookbackMs ? { lookbackMs: o.lookbackMs } : {}),
+      ...(o.entryPage ? { entryPage: o.entryPage } : {}),
     });
   const homeRef = `h:chap${seq}`;
   bank.fundHome(homeRef, USD(1_000_000n));
@@ -299,7 +305,6 @@ describe('PerDiemNotices (T-1223)', () => {
 
 describe('PerDiemNotices from the projection (T-1447)', () => {
   const markers = (enrolment: string) => count(`select count(*) n from ops.workflow_marker where kind = '${NOTICE_MARKER_KIND}' and value = '${enrolment}'`);
-  const markOf = async (accountId: string) => (await db.query<{ value: string }>(`select value from ops.workflow_marker where kind = 'perdiem_notice_mark' and subject_id = $1 order by seq desc limit 1`, [accountId])).rows[0]?.value;
 
   it('a projected row produces one notice, with no bank listing, no memo, no journal and no transfer', async () => {
     const journals = await count('select count(*) n from ledger.journal');
@@ -323,13 +328,13 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
   it('the same row re-listed produces none, and a row listed later produces exactly one', async () => {
     const w = world({ projection: true });
     const s = await w.student();
-    const inGrace = new Date('2026-12-07T09:08:00Z'); // the mark does not pass the row yet, so every sweep reads it again
+    const inGrace = new Date('2026-12-07T09:08:00Z'); // soon after the row was recorded: nothing about the sweep depends on that age
     w.bank.credit(s.accountRef, USD(700n));
     await w.ingest(s);
     expect((await w.sweeper().sweep(inGrace)).sent).toBe(1);
     await w.ingest(s, new Date('2026-12-07T09:06:00Z')); // the bank is listed again: the row is already posted
     expect(await count(`select count(*) n from ops.external_ref where entity_type = 'projection_entry' and provider = '${w.provider}'`)).toBe(1); // one entry, listed twice
-    expect(await w.sweeper().sweep(inGrace)).toMatchObject({ scanned: 1, sent: 0, failed: 0 });
+    expect(await w.sweeper().sweep(inGrace)).toMatchObject({ scanned: 0, sent: 0, failed: 0 });
     expect(w.sms.attempts).toBe(1); // not even tried a second time
     w.bank.credit(s.accountRef, USD(900n));
     await w.ingest(s, new Date('2026-12-07T09:07:00Z'));
@@ -381,8 +386,9 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     await up.ingest(a);
     expect(await up.sweeper(up.bank, false).sweep(NOW)).toMatchObject({ sent: 1 }); // told by the bank path
     up.bank.silent = true;
-    expect(await up.sweeper(up.bank, true).sweep(NOW)).toMatchObject({ scanned: 1, sent: 0 }); // flag turned on: the projection holds the same row
+    expect(await up.sweeper(up.bank, true).sweep(NOW)).toMatchObject({ scanned: 0, sent: 0 }); // flag turned on: the projection holds the same row, already claimed by the bank path
     expect(up.sms.sent).toHaveLength(1);
+    expect(up.sms.attempts).toBe(1);
 
     const down = world({ projection: true });
     const b = await down.student();
@@ -420,64 +426,116 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     expect(await markers(nophone.enrolment)).toBeGreaterThan(0);
   });
 
-  it('quiet hours leave the row unmarked and the mark behind it; a later sweep sends it once', async () => {
+  it('quiet hours leave the row unmarked; a later sweep sends it once', async () => {
     let at = new Date('2026-12-07T21:30:00Z'); // 23:30 in Asia/Jerusalem
     const w = world({ projection: true, notifyAt: () => at });
     const s = await w.student();
     w.bank.credit(s.accountRef, USD(100n));
-    const accountId = await w.ingest(s);
+    await w.ingest(s);
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 0, deferred: 1 });
     expect(await markers(s.enrolment)).toBe(0);
-    expect(await markOf(accountId)).toBeUndefined();
     at = new Date('2026-12-08T06:00:00Z');
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1, deferred: 0 });
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0 });
     expect(w.sms.sent).toHaveLength(1);
   });
 
-  describe('the per-account high-water mark', () => {
-    it('moves to the last resolved row once it is 10 minutes old, and not before', async () => {
+  // The high-water mark is the set of claims (T-1447 review): `recorded_at` is the CALLER's `now` of an ingest (a backfill run uses the run's start for every window it walks, a retried
+  // hint or nightly repair its own), not the commit time, so no ordering by it can tell which rows were already seen.
+  describe('rows are read by their claim, not by when they were recorded', () => {
+    it('a row recorded behind rows already told (a late or retried ingest) is still told', async () => {
       const w = world({ projection: true });
       const s = await w.student();
-      w.bank.credit(s.accountRef, USD(100n));
-      const accountId = await w.ingest(s); // recorded 09:05
-      expect(await w.sweeper().sweep(new Date('2026-12-07T09:08:00Z'))).toMatchObject({ scanned: 1, sent: 1 });
-      expect(await markOf(accountId)).toBeUndefined(); // inside the grace: a row committed late could still land before it
-      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 0 });
-      expect(await markOf(accountId)).toMatch(/^2026-12-07T09:05:00\.000Z\|[0-9a-f-]{36}$/);
-      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 0, sent: 0 }); // nothing at or below the mark is read again
-    });
-
-    it('a row recorded at or before the mark is not read; the mark is per account', async () => {
-      const w = world({ projection: true });
-      const a = await w.student();
-      const b = await w.student();
-      w.bank.credit(a.accountRef, USD(500n));
-      const accountA = await w.ingest(a);
-      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1 });
-      expect(await markOf(accountA)).toBeDefined();
-      w.bank.credit(a.accountRef, USD(600n));
-      await w.ingest(a, new Date('2026-12-07T09:04:00Z')); // recorded before A's mark
-      w.bank.credit(b.accountRef, USD(700n));
-      await w.ingest(b); // B has no mark yet: its row is read
+      w.bank.credit(s.accountRef, USD(500n));
+      await w.ingest(s); // recorded 09:05
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1 });
-      expect(w.sms.sent.map((n) => n.data.amount)).toEqual(['500', '700']);
+      w.bank.credit(s.accountRef, USD(600n));
+      await w.ingest(s, new Date('2026-12-07T09:01:00Z')); // committed after, recorded four minutes BEFORE the first
+      w.bank.credit(s.accountRef, USD(700n));
+      await w.ingest(s, new Date('2026-12-07T09:02:00Z'));
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 2 });
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 0, sent: 0 });
+      expect(w.sms.sent.map((n) => n.data.amount)).toEqual(['500', '600', '700']);
     });
 
-    it('stops at the first row not resolved, so a row whose send failed is read again', async () => {
+    it('a row whose send keeps throwing cannot starve later rows: a failing row goes behind the others', async () => {
+      const w = world({ projection: true, entryPage: 3 });
+      const s = await w.student();
+      for (const a of [1n, 2n, 3n]) w.bank.credit(s.accountRef, USD(a)); // three poison rows, oldest ids
+      await w.ingest(s, new Date('2026-12-07T09:05:00Z'));
+      for (const a of [20n, 21n, 22n, 23n]) w.bank.credit(s.accountRef, USD(a));
+      await w.ingest(s, new Date('2026-12-07T09:06:00Z'));
+      w.sms.poison = new Set(['1', '2', '3']);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 3, sent: 0, failed: 3 }); // the page holds only the three poison rows
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 3 }); // now the rows that never failed come first
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, failed: 2 });
+      expect(w.sms.sent.map((n) => n.data.amount).sort()).toEqual(['20', '21', '22', '23']);
+      w.sms.poison.clear(); // the channel is back: the failing rows are still there to be told, never given up
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 3, failed: 0 });
+      expect(w.sms.sent.map((n) => n.data.amount).sort()).toEqual(['1', '2', '20', '21', '22', '23', '3']);
+    });
+
+    it('501 rows behind a poison row are all told, within the page of 500', async () => {
       const w = world({ projection: true });
       const s = await w.student();
-      w.bank.credit(s.accountRef, USD(100n));
-      const accountId = await w.ingest(s, new Date('2026-12-07T09:05:00Z'));
-      w.bank.credit(s.accountRef, USD(200n));
+      w.sms.poison = new Set(['1']);
+      w.bank.credit(s.accountRef, USD(1n));
+      await w.ingest(s, new Date('2026-12-07T09:05:00Z'));
+      for (let i = 0; i < 501; i++) w.bank.credit(s.accountRef, USD(BigInt(10 + i)));
       await w.ingest(s, new Date('2026-12-07T09:06:00Z'));
-      w.sms.failNext = 1; // the first row's send throws, the second goes
-      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 1, failed: 1 });
-      expect(await markOf(accountId)).toBeUndefined();
-      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 1, failed: 0 });
-      expect(await markOf(accountId)).toMatch(/^2026-12-07T09:06:00\.000Z\|/);
-      expect(w.sms.sent.map((n) => n.data.amount).sort()).toEqual(['100', '200']);
+      let sent = 0;
+      for (let i = 0; i < 3; i++) sent += (await w.sweeper().sweep(NOW)).sent;
+      expect(sent).toBe(501);
+      expect(w.sms.sent).toHaveLength(501);
+    }, 120_000);
+
+    it('an entry whose bank key has no separator is counted as failed and skipped, never sent', async () => {
+      const w = world({ projection: true });
+      const s = await w.student();
+      const accountId = await w.ingest(s);
+      const entry = uuidv7(NOW);
+      await db.query(`insert into ledger.projection_entry (id, account_id, direction, amount_minor, currency, posted_at, recorded_at) values ($1, $2, 'credit', 100, 'USD', $3, $4)`, [entry, accountId, T0, NOW]);
+      await linkRef(db, { entityType: 'projection_entry', entityId: entry, provider: w.provider, externalId: 'no-separator' });
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 1 });
+      expect(w.sms.attempts).toBe(0);
+      expect(await markers(s.enrolment)).toBe(0);
     });
+  });
+
+  it('an entry holding only its own claim (the entry-id key) is not read or sent', async () => {
+    const w = world({ projection: true });
+    const s = await w.student();
+    w.bank.credit(s.accountRef, USD(700n));
+    await w.ingest(s);
+    const id = (await db.query<{ entity_id: string }>(`select entity_id from ops.external_ref where entity_type = 'projection_entry' and provider = $1`, [w.provider])).rows[0]!.entity_id;
+    const h = entryNoticeHash(id);
+    await putMarker(db, { kind: NOTICE_MARKER_KIND, subjectId: noticeSubjectId(h), value: s.enrolment, claim: h });
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 0, sent: 0 });
+    expect(w.sms.attempts).toBe(0);
+  });
+
+  it('a crash between the two claim writes leaves the bank path\'s claim, so neither source tells the member again', async () => {
+    const w = world({ projection: true });
+    const s = await w.student();
+    w.bank.credit(s.accountRef, USD(700n));
+    await w.ingest(s);
+    let inserts = 0;
+    const crashing = new Proxy(db, {
+      get: (t, p, r) =>
+        p === 'query'
+          ? (sql: string, params?: readonly unknown[]) => {
+              if (/insert into ops\.workflow_marker/.test(sql) && ++inserts === 2) throw new Error('crash between the writes');
+              return t.query(sql, params);
+            }
+          : Reflect.get(t, p, r),
+    });
+    await expect(w.sweeper(w.bank, true, crashing).sweep(NOW)).rejects.toThrow('crash between');
+    expect(w.sms.sent).toHaveLength(1);
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 0, sent: 0 }); // the projection sweep, run again
+    w.bank.silent = false;
+    expect(await w.sweeper(w.bank, false).sweep(NOW)).toMatchObject({ scanned: 1, sent: 0 }); // the flag turned off: the bank path finds its claim
+    expect(w.sms.sent).toHaveLength(1);
+    expect(w.sms.attempts).toBe(1);
   });
 });
 
