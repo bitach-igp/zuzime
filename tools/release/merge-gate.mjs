@@ -15,6 +15,12 @@
 //   agentOrDraft      the head branch starts with `claude/` or the PR is a draft
 //   localGate         'green' | 'red' | undefined: the local gate's result on this head (only read when no full run is required)
 // Output: { ok, reasons, next } with next one of merge, update-branch, dispatch, wait, refuse; ok is next === 'merge'.
+//
+// The caller's part (the skill spells it out): `runs` are the ci.yml runs for head only, each with its jobs read with filter=latest
+// (filter=all lists a re-run's jobs twice and the run then differs from the base list). The helper sees only the runs it is given: a
+// run that was dispatched but is not yet listed is invisible to it, so it answers `dispatch` again. After a `dispatch` the caller must
+// not call it again until a workflow_dispatch run for head is listed, and must never dispatch twice for one head (a second dispatch on
+// the same ref cancels the first run). That is the caller's responsibility; nothing here can enforce it.
 
 export const REASONS = Object.freeze({
   behind: 'the base moved since this head: merge the base in and test again',

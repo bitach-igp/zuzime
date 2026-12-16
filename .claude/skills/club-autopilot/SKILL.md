@@ -43,10 +43,19 @@ The gate tests the merge result, not an older tree (T-1643). Read the facts from
   reports it completed without a failure. Never merge on red or pending; a failed or cancelled run, or one whose jobs differ from the
   base list, answers `refuse`. Re-run the failed jobs of that run once if flaky (`POST .../actions/runs/{id}/rerun-failed-jobs`, not a
   new dispatch); after that the head needs a fix commit.
+- Building the input (`{o}/{r}` is the repository). `jobs`: the job names of the base branch's `ci.yml`, matrix expanded, as T-0098 reads them.
+  `runs`: only runs of the `ci.yml` workflow for the head, never every workflow:
+  `GET /repos/{o}/{r}/actions/workflows/ci.yml/runs?head_sha=<head>` (no `event` filter: `pull_request` and `workflow_dispatch` runs both count).
+  Each run's `jobs`: `GET /repos/{o}/{r}/actions/runs/{id}/jobs?filter=latest` (name and conclusion). Never `filter=all`: after a re-run
+  it lists the failed jobs twice, and the duplicated names end in `refuse` (jobs differ from the base list).
 - Money, auth and infra cards get one dispatched full run first when the PR is on a `claude/` branch or is a draft (`fullRunRequired`: the card's
-  Reviewer line names `reviewer-money`, or the PR changes `db/migrations/`, `infra/` or `.github/workflows/`): `gh api -X POST repos/bitach-igp/zuzime/actions/workflows/ci.yml/dispatches -f ref=<head branch>`
-  (the `workflow_dispatch` trigger in `ci.yml`; `changes` classifies everything on a dispatch), then wait for it. One dispatched run per head:
-  a second dispatch on the same ref cancels the first, so re-dispatch only after a new head, never after a failed run.
+  Reviewer line names `reviewer-money`, or the PR changes `db/migrations/`, `infra/` or `.github/workflows/`): on `dispatch`, call
+  `POST /repos/{o}/{r}/actions/workflows/ci.yml/dispatches -f ref=<head branch>` (the `workflow_dispatch` trigger in `ci.yml`; `changes`
+  classifies everything on a dispatch), then wait for it. One dispatched run per head: a second dispatch on the same ref cancels the first,
+  so re-dispatch only after a new head, never after a failed run. The helper cannot see a run that was dispatched but is not yet listed:
+  after a `dispatch`, do not call `mergeGate()` again until a `workflow_dispatch` run with `head_sha` equal to the head appears in the runs list
+  (poll the list), and never dispatch twice for one head. Calling it earlier would answer `dispatch` again.
+- A `wait` that lasts more than 30 minutes with no run appearing for the head is reported to the user as a stuck PR (no auto-label, no re-dispatch).
 - Any other agent PR (`claude/` branch or draft, not a money, auth or infra card) has no CI to wait for: the local gate is the gate.
   Run `pnpm typecheck`, `pnpm lint`, `pnpm test` and `pnpm trace` (plus `pnpm db:lint` after a migration) on the head that contains
   the base tip and paste the commands and counts in the PR body; pass `localGate: 'green'` for that head. A PR from any other branch waits for the run its pushes start.

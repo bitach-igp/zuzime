@@ -34,6 +34,9 @@ const dispatched = (o = {}) => fullRun({ event: 'workflow_dispatch', ...o });
 const gate = (over = {}) =>
   mergeGate({ head: HEAD, baseTip: BASE, headContainsBase: true, jobs: JOBS, runs: [], fullRunRequired: false, agentOrDraft: false, ...over });
 
+/** The caller's `agentOrDraft`: the head branch starts with `claude/` or the PR is a draft. */
+const agentOrDraftOf = ({ branch, draft }) => branch.startsWith('claude/') || draft === true;
+
 test('MG1 a head that does not contain the base tip answers update-branch, whatever its runs say', () => {
   // The #1069 and #1077 case: both heads were green alone, the base moved when the first one merged.
   const green = [fullRun()];
@@ -52,6 +55,10 @@ test('MG1 a head that does not contain the base tip answers update-branch, whate
 test('MG1 input that cannot be read as facts throws rather than guessing', () => {
   assert.throws(() => gate({ headContainsBase: undefined }), TypeError);
   assert.throws(() => gate({ head: '' }), TypeError);
+  assert.throws(() => gate({ baseTip: undefined }), TypeError);
+  assert.throws(() => gate({ baseTip: '' }), TypeError);
+  assert.throws(() => gate({ agentOrDraft: undefined }), TypeError);
+  assert.throws(() => gate({ fullRunRequired: undefined }), TypeError);
   assert.throws(() => gate({ jobs: [] }), TypeError);
   assert.throws(() => gate({ runs: undefined }), TypeError);
   assert.throws(() => gate({ fullRunRequired: 'yes' }), TypeError);
@@ -85,6 +92,18 @@ test('MG3 a skipped job counts only when changes succeeded; a skipped changes ma
   assert.equal(failedChanges.next, 'refuse');
   // changes success but the run itself did not succeed: not full.
   assert.equal(gate({ runs: [fullRun({ conclusion: 'failure' })] }).next, 'refuse');
+  // The base job list may omit `changes`: it is always expected, and a run that has it is not "extra".
+  assert.equal(gate({ jobs: JOBS.filter((j) => j !== 'changes'), runs: [fullRun()] }).next, 'merge');
+  // A run with no `changes` job cannot be full, whatever its other jobs say.
+  const noChanges = JOBS.filter((j) => j !== 'changes');
+  assert.equal(gate({ runs: [run({ jobs: noChanges })] }).next, 'refuse');
+  assert.equal(gate({ jobs: noChanges, runs: [run({ jobs: noChanges })] }).next, 'refuse');
+  // A run with no `jobs` array at all (the caller did not read them) is never full: refuse once completed, wait while pending.
+  const bare = fullRun();
+  delete bare.jobs;
+  assert.equal(gate({ runs: [bare] }).next, 'refuse');
+  assert.equal(gate({ runs: [{ ...bare, status: 'in_progress', conclusion: null }] }).next, 'wait');
+  assert.equal(gate({ runs: [{ ...bare, status: 'queued', conclusion: null, jobs: [] }] }).next, 'wait');
   // an in-progress run is not full even when every job so far succeeded.
   assert.equal(gate({ runs: [fullRun({ status: 'in_progress', conclusion: null })] }).next, 'wait');
 });
@@ -114,6 +133,16 @@ test('MG4 a money card on a claude/ branch whose only run is the skipped pull_re
   assert.equal(done.ok, true);
   // A local gate result never replaces the dispatched run on a money card.
   assert.equal(gate({ ...money, localGate: 'green', runs: [skipped] }).next, 'dispatch');
+});
+
+test('MG4 a dispatched run that is not listed yet is invisible: the helper answers dispatch again, so the caller must wait for it to be listed', () => {
+  const money = { fullRunRequired: true, agentOrDraft: true };
+  const input = { ...money, runs: [skippedRun()] };
+  // Same facts before and after the caller's POST .../dispatches: the answer cannot change until the run is listed.
+  assert.equal(gate(input).next, 'dispatch');
+  assert.equal(gate(input).next, 'dispatch');
+  // Once the dispatched run is listed (queued), the answer is wait: the caller polls the list before asking again.
+  assert.equal(gate({ ...money, runs: [skippedRun(), dispatched({ status: 'queued', conclusion: null, jobs: [] })] }).next, 'wait');
 });
 
 test('MG4 a ready PR from another branch is never dispatched: its run comes from synchronize or ready_for_review', () => {
@@ -160,6 +189,9 @@ test('MG6 a failed, cancelled or extra-job run answers refuse with its own reaso
 
   // A failed run is not answered by a later full run of the same sha or by a green local gate.
   assert.equal(gate({ runs: [failedRun, fullRun()] }).next, 'refuse');
+  for (const o of [{ fullRunRequired: false, agentOrDraft: true }, { fullRunRequired: true, agentOrDraft: true }, {}]) {
+    assert.equal(gate({ ...o, localGate: 'green', runs: [failedRun] }).next, 'refuse');
+  }
 });
 
 test('MG6 a failed dispatched run on a money claude/ head answers refuse, never a second dispatch', () => {
@@ -184,9 +216,19 @@ test('MG8 a skipped pull_request run is never full and never failed under any ru
   assert.equal(gate({ fullRunRequired: false, agentOrDraft: true, runs: [skipped] }).next, 'wait');
   assert.equal(gate({ fullRunRequired: false, agentOrDraft: true, localGate: 'green', runs: [skipped] }).next, 'merge');
   assert.equal(gate({ fullRunRequired: false, agentOrDraft: true, localGate: 'red', runs: [skipped] }).next, 'refuse');
-  // Alone on a non-money draft from another branch: the same (agentOrDraft is true for a draft).
-  assert.equal(gate({ fullRunRequired: false, agentOrDraft: true, localGate: 'green', runs: [skipped] }).next, 'merge');
-  assert.equal(gate({ fullRunRequired: false, agentOrDraft: true, runs: [skipped] }).reasons[0], REASONS.localGateMissing);
+  // Alone on a non-money DRAFT from another branch (not claude/): agentOrDraft is true only because of the draft.
+  const draftElsewhere = { branch: 'feature/x', draft: true };
+  assert.equal(draftElsewhere.branch.startsWith('claude/'), false);
+  const draft = { fullRunRequired: false, agentOrDraft: agentOrDraftOf(draftElsewhere) };
+  assert.equal(draft.agentOrDraft, true);
+  assert.equal(gate({ ...draft, runs: [skipped] }).next, 'wait');
+  assert.equal(gate({ ...draft, runs: [skipped] }).reasons[0], REASONS.localGateMissing);
+  assert.equal(gate({ ...draft, localGate: 'green', runs: [skipped] }).next, 'merge');
+  // The same branch once ready (not a draft) is not agentOrDraft: a skipped run there is no answer but wait.
+  const ready = { fullRunRequired: false, agentOrDraft: agentOrDraftOf({ branch: 'feature/x', draft: false }) };
+  assert.equal(gate({ ...ready, localGate: 'green', runs: [skipped] }).next, 'wait');
+  // And a money card on that draft is dispatched.
+  assert.equal(gate({ fullRunRequired: true, agentOrDraft: draft.agentOrDraft, runs: [skipped] }).next, 'dispatch');
   // With a money card it never answers merge, with or without localGate, and is never refused as failed.
   for (const localGate of [undefined, 'green', 'red']) {
     const r = gate({ fullRunRequired: true, agentOrDraft: true, localGate, runs: [skipped] });
@@ -208,6 +250,13 @@ test('MG7 the skill text names the helper, the base tip rule, the dispatch for m
   assert.ok(skillText.includes('ci.yml/dispatches'), 'names the dispatch call');
   assert.match(skillText, /money, auth and infra[^\n]*(dispatch)|(dispatch)[^\n]*money, auth and infra/i, 'ties the dispatch to money, auth and infra cards');
   assert.match(skillText, /desktop checker[^\n]*outside this repository|outside this repository[^\n]*desktop checker/i, 'says the desktop checker is outside this repository');
+  assert.ok(skillText.includes('never dispatch twice'), 'pins one dispatch per head');
+  assert.match(skillText, /do not call `mergeGate\(\)` again until a `workflow_dispatch` run/, 'waits for the dispatched run to be listed');
+  assert.ok(skillText.includes('actions/workflows/ci.yml/runs?head_sha='), 'runs: only ci.yml runs for the head');
+  assert.ok(skillText.includes('filter=latest') && skillText.includes('Never `filter=all`'), 'jobs are read with filter=latest, never filter=all');
+  assert.ok(skillText.includes('{o}/{r}'), 'API paths use {o}/{r} placeholders');
+  assert.match(skillText, /more than 30 minutes[^\n]*stuck PR/, 'a long wait is reported as a stuck PR');
+  assert.ok(!skillText.includes('repos/bitach-igp/zuzime/actions/workflows'), 'the dispatch path has no hard-coded repository');
   assert.ok(!skillText.includes('Up to date with main'), 'the old up-to-date rule is replaced');
   assert.ok(!/The local gate is the gate\./.test(skillText), 'the unconditional local-gate rule is replaced');
   assert.match(skillText, /update-branch/, 'keeps update-branch (never a rebase or force-push)');
