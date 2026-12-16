@@ -976,7 +976,7 @@ test('W1 stale warnings: one stale card is named in the warning list, and a test
   }
 });
 
-test('W2 stale warnings: the real tree prints each stale card as a warning and always passes', (t) => {
+test('W2 stale warnings: the real tree prints each stale card as a warning and never fails on one (it still fails if graph.mjs crashes or its JSON shape changes)', (t) => {
   const git = (...args) => spawnSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   const shallow = git('rev-parse', '--is-shallow-repository');
   if (shallow.status !== 0) return t.skip('graph: stale check skipped: not inside a git repository');
