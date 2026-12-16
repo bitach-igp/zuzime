@@ -291,7 +291,12 @@ export class TeamService {
     members: { staffId: string; displayName: string; email: string; status: string; roles: string[]; passkeys: number; lastSignInAt: string | null }[];
     changes: { requestId: string; staffId: string; change: StaffChange['kind']; roles?: string[]; proposedBy: string; status: string; approvals: number; expiresAt: string }[];
   }> {
-    await this.expireDue(); // T-1625: the /team load frees the address of an invite that expired outside this service
+    // T-1625: the /team load frees the address of an invite that expired outside this service. T-1638: the read does not need the sweep (listOpenChanges leaves out an expired request), so a sweep error is logged and the read goes on.
+    try {
+      await this.expireDue();
+    } catch (e) {
+      console.warn(JSON.stringify({ level: 'warn', event: 'team.expire_due_failed', error: e instanceof Error ? e.name : 'unknown' }));
+    }
     const now = this.clock.now();
     const members = await Promise.all((await this.repo.listAccounts()).map(async ({ lastSignInAt, ...m }) => ({ ...m, email: maskEmail((await this.repo.emailOf(m.staffId)) ?? ''), lastSignInAt: lastSignInAt ? lastSignInAt.toISOString() : null })));
     const changes = (await this.repo.listOpenChanges(now)).map((c) => {
