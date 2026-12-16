@@ -3,10 +3,11 @@
 // read-only text box or a text node, never into markup. The list answers up to about 12 MB, so this page is rendered per request and nothing of it is kept.
 // The propose form posts multipart/form-data to `/legal/documents`, the one console path the public WAF lets past 8 KB (T-1500).
 import { getAdminData } from '../../src/data/index.ts';
-import { DOC_LABELS, doneWords, errorWords, LEGAL_LIMITS, loadLegal, problemWords, STATUS_WORDS, type ProposalView } from '../../src/legal/view.ts';
+import { DOC_LABELS, doneWords, errorWords, fieldWords, LEGAL_LIMITS, loadLegal, problemWords, STATUS_WORDS, type ProposalView } from '../../src/legal/view.ts';
 import { LEGAL_DOC_KEYS } from '../../src/data/types.ts';
 import { jerusalem } from '../../src/team/audit-view.ts';
 import { currentActor } from '../../src/ui/actor.ts';
+import { KeepDraft } from './KeepDraft.tsx';
 
 const TITLE_MAX = LEGAL_LIMITS.title;
 const BODY_MAX = LEGAL_LIMITS.body;
@@ -63,7 +64,7 @@ export default async function LegalPage({ searchParams }: { searchParams: Promis
   const one = (k: string) => (typeof sp[k] === 'string' ? sp[k] : undefined);
   const actor = await currentActor();
   const loaded = await loadLegal(await getAdminData(), actor);
-  if (loaded.kind === 'forbidden') {
+  if (loaded.kind === 'forbidden' || loaded.kind === 'unavailable') {
     return (
       <>
         <h1>CMS and legal</h1>
@@ -73,7 +74,7 @@ export default async function LegalPage({ searchParams }: { searchParams: Promis
       </>
     );
   }
-  const error = errorWords(one('error'));
+  const error = (one('error') === 'INVALID' ? fieldWords(one('field')) : undefined) ?? errorWords(one('error'));
   const done = doneWords(one('done'));
   const problems = (one('problem') ?? '').split(',').map(problemWords).filter((p) => p !== undefined);
   return (
@@ -101,6 +102,7 @@ export default async function LegalPage({ searchParams }: { searchParams: Promis
 
       <h2>Propose a new version</h2>
       <form method="post" action="/legal/documents" encType="multipart/form-data" className="card" aria-label="Propose a legal text">
+        <KeepDraft />
         {problems.length ? (
           <ul role="alert">
             {problems.map((p) => (

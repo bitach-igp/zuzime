@@ -5,6 +5,7 @@ import { AdminDataError, LEGAL_DOC_KEYS, type AdminActor, type LegalDocKey, type
 
 export const LEGAL_LIMITS = { title: 200, body: 200_000, summary: 2_000 } as const;
 export const FORBIDDEN_COPY = 'Only Zuz admins manage the legal documents';
+export const UNAVAILABLE_COPY = 'The legal documents are not available right now. Try again shortly.';
 export const ZONE = 'Asia/Jerusalem';
 
 export const DOC_LABELS: Record<LegalDocKey, string> = { terms: 'Terms of service', privacy: 'Privacy notice', cardholder: 'Cardholder agreement', esim: 'eSIM terms', insurance: 'Insurance terms', p2p: 'Payments between members', funder: 'Funder agreement' };
@@ -44,13 +45,27 @@ const ERROR_WORDS: Record<string, string> = {
   NOT_FOUND: 'That proposal no longer exists.',
   CONFLICT: 'The API refused it. You cannot approve your own proposal; a proposal that expired, whose effective date has passed, or that falls before a version already scheduled cannot be approved. Propose again with a later date.',
   INVALID: 'The API refused a field of the proposal, for example an effective date before a version already scheduled. Check the form and try again.',
-  UNAVAILABLE: 'The legal documents are not available right now. Try again shortly.',
+  UNAVAILABLE: UNAVAILABLE_COPY,
   INVALID_FORM: 'The form was incomplete.',
   STEP_UP_REQUIRED: 'Confirm with your passkey, then submit again.',
 };
 export const errorWords = (code: string | undefined): string | undefined => (code ? ERROR_WORDS[code] : undefined);
 export const DONE_WORDS: Record<string, string> = { proposed: 'Proposed. A second admin approves it and it publishes.', approved: 'Approved and published.' };
 export const doneWords = (code: string | undefined): string | undefined => (code ? DONE_WORDS[code] : undefined);
+
+/** What the page says when the API refused one named field of the proposal (T-1634); the keys are the API's own field names. */
+export const FIELD_WORDS: Record<string, string> = {
+  docKey: 'The API refused the document: choose one of the listed documents.',
+  material: 'The API refused the material-change choice. Check it and try again.',
+  effectiveAt: 'The API refused the effective date: it must be a valid moment that is not in the past, and not before a version already scheduled.',
+  title: 'The API refused the title: it is required, plain text and within the length limit.',
+  body: 'The API refused the text: it is required, plain text and within the length limit.',
+  changeSummary: 'The API refused the change summary: give both languages or neither, within the length limit.',
+};
+export const fieldWords = (f: string | undefined): string | undefined => (f !== undefined && Object.hasOwn(FIELD_WORDS, f) ? FIELD_WORDS[f] : undefined);
+
+/** The redirect query of an API refusal: the code, and for an INVALID the refused field when it is a known one. */
+export const refusalQuery = (e: AdminDataError): string => `error=${errorCodeOf(e)}${errorCodeOf(e) === 'INVALID' && fieldWords(e.field) ? `&field=${e.field}` : ''}`;
 
 /** The redirect code of an API refusal. */
 export const errorCodeOf = (e: AdminDataError): string => (e.code === 'FORBIDDEN' || e.code === 'NOT_FOUND' || e.code === 'INVALID' || e.code === 'UNAVAILABLE' ? e.code : 'CONFLICT');
@@ -128,7 +143,7 @@ export interface DocumentView {
   inForce?: LegalInForce | undefined;
   proposals: ProposalView[];
 }
-export type LegalLoad = { kind: 'forbidden'; copy: string } | { kind: 'ok'; documents: DocumentView[] };
+export type LegalLoad = { kind: 'forbidden'; copy: string } | { kind: 'unavailable'; copy: string } | { kind: 'ok'; documents: DocumentView[] };
 
 const isOpen = (p: LegalProposalRow) => p.status === 'pending' || p.status === 'awaiting_second_approval';
 
@@ -153,6 +168,7 @@ export async function loadLegal(data: { listLegalProposals(by: AdminActor): Prom
     return { kind: 'ok', documents: legalView(await data.listLegalProposals(viewer), viewer) };
   } catch (e) {
     if (e instanceof AdminDataError && e.code === 'FORBIDDEN') return { kind: 'forbidden', copy: FORBIDDEN_COPY };
+    if (e instanceof AdminDataError && e.code === 'UNAVAILABLE') return { kind: 'unavailable', copy: UNAVAILABLE_COPY };
     throw e;
   }
 }
