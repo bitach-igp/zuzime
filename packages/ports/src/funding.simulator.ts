@@ -7,7 +7,10 @@
 // and `failHosted(loadId, code)` play the payer. With `{ credit: true }` it also does the credit step (T-0704):
 // `creditWallet` credits a settled load once; accountRef "acct_unknown" is NOT_FOUND; the controls `failNext`, `pendNext`
 // and `outageNext` shape the next credit; `creditCount(loadId)` shows how many credits a load got. Without the option
-// there is no `creditWallet`, so `isFundingCreditPort` is false.
+// there is no `creditWallet`, so `isFundingCreditPort` is false. The capability is attached in the constructor through a typed
+// cast, not declared as a class field: Playwright's Babel (and Metro's) refuses a `declare` field (T-1662), and a plain optional
+// field would be an own `undefined`, so `'creditWallet' in sim` would turn true. The public name is `FundingSimulatorBase` plus
+// the optional capability, exported at the bottom as a type and a value.
 // Refund rule (T-1411): only a settled load is refunded, so a failed or returned one is VALIDATION_FAILED, except under a key that
 // already made a refund (its replay runs first). `refundCount(loadId?)` shows how many refunds were made; `loseNextRefundAnswer()`
 // makes the next refund and then answers PROVIDER_UNAVAILABLE in its place, as a vendor whose answer was lost.
@@ -35,7 +38,7 @@ export function addBusinessDays(from: Date, days: number): Date {
   return d;
 }
 
-export class FundingSimulator implements FundingPort, FundingStatementPort, Partial<FundingCreditPort> {
+class FundingSimulatorBase implements FundingPort, FundingStatementPort {
   private readonly loads = new Map<string, Load>();
   private readonly idem = new IdempotencyStore<Load>();
   private readonly events = new Map<string, { eventId: string; load: Load }>();
@@ -53,8 +56,7 @@ export class FundingSimulator implements FundingPort, FundingStatementPort, Part
   outageAfterPages: number | undefined;
 
   readonly clock: Clock;
-  /** Set only with `{ credit: true }`; `creditWallet` is removed from the instance otherwise. */
-  declare creditWallet?: (input: { loadId: string; accountRef: string; amount: Money }, idempotencyKey: string) => Promise<CreditResult>;
+  // `creditWallet` is set in the constructor only with `{ credit: true }`; there is no such member otherwise (no `declare` field: T-1662).
   private readonly credits = new Map<string, number>();
   private readonly creditIdem = new IdempotencyStore<CreditResult>();
   private readonly pendingKeys = new Set<string>();
@@ -65,7 +67,7 @@ export class FundingSimulator implements FundingPort, FundingStatementPort, Part
 
   constructor(clock: Clock = fixedClock(), opts: { credit?: boolean } = {}) {
     this.clock = clock;
-    if (opts.credit) this.creditWallet = (input, key) => this.credit(input, key);
+    if (opts.credit) (this as Partial<FundingCreditPort>).creditWallet = (input, key) => this.credit(input, key);
   }
 
   /** Control-panel hook: the next credit (a call that would move money) is refused with this code, final for its key. */
@@ -315,3 +317,7 @@ export class FundingSimulator implements FundingPort, FundingStatementPort, Part
     return l;
   }
 }
+
+/** The funding simulator; `creditWallet` exists only when built with `{ credit: true }` (T-0704). */
+export type FundingSimulator = FundingSimulatorBase & Partial<FundingCreditPort>;
+export const FundingSimulator = FundingSimulatorBase as new (clock?: Clock, opts?: { credit?: boolean }) => FundingSimulator;
