@@ -47,14 +47,14 @@ Source: T-1114 (needs owner decision), phase 1 notes, the 2026-12-02 call ("Zuz 
 | **Mobile release plumbing (T-0058)** | **Merged** (#480, 2026-12-03): reverse-DNS ids, EAS profiles, associated domains, `mobile-build.yml`, `docs/setup/mobile-release.md`. The signed `eas build` per platform and the store accounts are person steps | commit log, `docs/setup/mobile-release.md` |
 | **Native bindings (T-0059)** | **Sliced** into T-1250 to T-1259 (#612). T-1250 to T-1258 are merged (#617, #623, #625, #934, #627, #631, #616, #628, #632). **T-1259, the real-device checks (a desktop handoff), is the open part** | card STATUS lines, commit log |
 | **Staging acceptance (T-0060)** | **Not recorded.** There is no `docs/ops/staging-acceptance.md` | no such file on `main` |
-| **Staging deploy** | Release runs deploy staging. The checks that failed after one are fixed by T-1561 (#1020), T-1563 (#1021), T-1564 (#1022) and T-1499 (#1029); a green run after all four is not recorded in the log, and each of those cards names what stays unverified until the next staging release. The passkey leg on staging is T-1214 (#590, merged) | autopilot log rows for those cards, card STATUS lines |
-| **Prod trust split (T-0070)** | **Merged** (#479, 2026-12-03): per-environment trust, with a Terraform test in `infra/terraform/tests/oidc.tftest.hcl` | commit log |
+| **Staging deploy** | Release runs deploy staging. The checks that failed after one are addressed by T-1561 (#1020), T-1563 (#1021), T-1564 (#1022) and T-1499 (#1029), merged per the commit log; a green run after all four is not recorded, and each of those cards names what stays unverified until the next staging release. The passkey leg on staging is T-1214 (#590, merged); its STATUS names what a store review still needs: the app ids in `apps/web/src/app-ids.ts` (T-0058, H), T-0060, the `auth_android_apk_key_hashes` setting, and native passkeys in the app (T-1252 merged, T-1259 open) | autopilot log rows for those cards, card STATUS lines |
+| **Prod trust split (T-0070)** | **Merged** (#479, 2026-12-03). The apply and the card's check are not recorded in the repository | commit log |
 | **Store readiness (T-1260 to T-1269, cut 2026-12-08)** | T-1260 to T-1263 and T-1265 to T-1269 merged (#614, #626, #629, #624, #630, #615, #619, #621, #613). **T-1264 (store screenshots) is waiting** on staging and a person, as its STATUS says. The review-account sign-in path (T-1175) is done through T-1210 to T-1214 | card STATUS lines, autopilot log |
 | Production boots with money flags off (T-0040, T-0043) | Merged | commit log |
 | Phase 1 features (T-1101 to T-1105, T-1109, T-1110, T-1113, T-1135 to T-1139) | Built, dark behind flags | autopilot log |
 | Money design | ADR-019: bank first, per-diem under an institution, fees as platform charges. Per-diem cards since 2026-12-02: T-1159 to T-1163 and T-1165 merged (#461, #462, #467, #569, #577, #471); T-1164 waiting, as its card says. Projection and notices: T-1438 to T-1448, T-1613 and T-1631 merged; **T-1632 open**. Dark behind `ledger.projection`, `ledger.projection.cardAuthorizations`, `notify.projectionNotices` and `wallet.perDiem`, all default false | ADR-019, card STATUS lines, `config/flags.json` |
 | Real vendor contact | Dated probes against Crowded's sandbox on 2026-12-06 and 2026-12-07 (`docs/vendors/crowded/README.md`); everything else ran on simulators and fakes | README, commit log |
-| Repository split and staff-console work, 2026-12-14 to 16 | The split is cut as T-1584 to T-1614 (map: `docs/setup/repo-split.md`, T-1584, #1060). Desktop results: T-1505, T-1625, T-1487, T-1494 and T-1523 PASS; T-1534 blocked as owner-only; T-1492 failed and is carded as T-1657 (merged, #1109) and T-1659 | `handoff/done/`, commit log |
+| Repository split, 2026-12-14 to 16 | The split is cut as T-1584 to T-1614 (map: `docs/setup/repo-split.md`, T-1584, #1060); T-1657 merged (#1109) | commit log |
 
 So the path for the store now runs through T-0060 (staging acceptance, H), T-1259 (real-device checks), T-1264 (store
 screenshots from staging) and the person steps in W0 and W3, not through new app code.
@@ -88,7 +88,7 @@ Legend: **P** = agent pipeline (card, test first, review, merge). **H** = a pers
 
 | # | Item | Who | Done when | Status 2026-12-16 |
 |---|---|---|---|---|
-| 1.1 | **T-0070** per-environment CI roles so prod is reachable only from the prod job | P | The card's check: a `pull_request` run cannot assume a prod role | Merged, T-0070 (#479); the check is `infra/terraform/tests/oidc.tftest.hcl` |
+| 1.1 | **T-0070** per-environment CI roles so prod is reachable only from the prod job | P | The card's check: a `pull_request` run cannot assume a prod role | Merged, T-0070 (#479); the apply and the check are not recorded in the repository |
 | 1.2 | Generate and load secrets with the T-0056 tool (`docs/setup/secrets.md`); WorkOS stays out | H | Secrets exist, none printed | H; no record in the repository |
 | 1.3 | **T-0060** staging acceptance: deploy from nothing, smoke suite green, one sign-in, one add-money, one P2P send against the simulators from a development build, a webhook delivered, a worker kill and recovery, an alarm fired on purpose, a restore drill | H with P writing the record | `docs/ops/staging-acceptance.md` filled with commands and results | Open: T-0060 has no record file |
 | 1.4 | Staging serves the API the device build will use (a stable HTTPS URL) | H | Smoke green, URL recorded | H; staging deploys run (section 3); the recorded smoke-green run is part of 1.3 |
@@ -104,7 +104,7 @@ Legend: **P** = agent pipeline (card, test first, review, merge). **H** = a pers
 
 ### W3. Store readiness (H with P drafting)
 
-| # | Item | Who | Notes  Status 2026-12-16 |
+| # | Item | Who | Notes | Status 2026-12-16 |
 |---|---|---|---|---|
 | 3.1 | Privacy policy and terms live on the domain (T-0048 pages) with the real entity and contact | H, P drafts | Counsel reads them. The URL goes in both listings | Pages merged, T-0048 (becf522f); counsel's reading and the live entity details are H, open |
 | 3.2 | **Account deletion in the app.** The close-account flow exists (T-0526, `app/settings/close.tsx`); confirm it also deletes or anonymises the account and say so in the listing. **Verify** the store rule on in-app deletion | P checks, H confirms | A reviewer can find it in two taps | Entry point T-1260 (#614) and erasure T-1261 (#626) merged, behind `phase1.accountErasure` (default false); the first submission's preconditions are T-1656 (NEEDS OWNER, PRV-203) |
@@ -149,7 +149,10 @@ Facts with card ids and flag names only. A person's step is **H**; nothing here 
 
 - **Track A.** T-0060 (staging acceptance recorded), T-1259 (real-device checks, a desktop handoff), T-1264 (store
   screenshots from staging), the store accounts and forms (W0 0.2 and 0.3; W3 3.3, 3.5 and 3.6; all H), and the
-  preconditions of the first store submission in T-1656. The money flags `wallet.enabled`, `p2p.enabled` and
+  preconditions of the first store submission in T-1656. Person steps (H) that section 5 marks open: 1.2 (secrets),
+  2.3 (device pass), 2.4 (TestFlight and Play internal builds), 3.1 (counsel's reading of the policy pages and the
+  live entity details) and 3.8 (the blanks and the recording that `docs/setup/store-review-notes.md`, T-1265, leaves
+  to a person). The money flags `wallet.enabled`, `p2p.enabled` and
   `wallet.perDiem` default false in `config/flags.json`.
 - **Track B.** The W5 rows above. Each gate that waits on someone outside the pipeline reads Open. The cards that
   wait on them are T-1164 and T-1145; the open card on the projection feed is T-1632.
@@ -161,9 +164,9 @@ wording and carries no new date.
 
 | Window | Track A | Track B |
 |---|---|---|
-| **Dec 2 to 5** | Done: D1 and D2 decided 2026-12-03 (section 4); T-0058 merged (#480) and T-0070 merged (#479), both 2026-12-03. W0 (enrolment, domain, GitHub and AWS setup) is H and not recorded here | Done: ADR-019 (#452) and the team call recorded in `docs/vendors/crowded/README.md` (#464, #468); per-diem ports and adapters T-1159, T-1160, T-1161 and T-1165 merged 2026-12-02 (#461, #462, #467, #471) |
-| **Dec 6 to 12** | Done: the review-account sign-in path T-1210 to T-1214 (2026-12-07); T-0059 sliced and T-1250 to T-1252, T-1254 to T-1258 merged (2026-12-08); the store-readiness cards T-1260 to T-1263 and T-1265 to T-1269 merged (2026-12-08). Staging up (1.2 to 1.4): H, not recorded | Done: sandbox probes 2026-12-06 and 2026-12-07 (README); T-1162, T-1163 and T-1192 merged 2026-12-07; the projection cards T-1439, T-1441, T-1444, T-1445 and T-1446 merged 2026-12-11. Counsel: H, not recorded here |
-| **Dec 13 to 19** | Done so far: T-1253 merged (#934); the staging deploy fixes T-1561, T-1563, T-1564 and T-1499 merged 2026-12-15. Still planned: T-1259 (first signed builds on two real phones, 2.4; the card is open); T-0060 recorded (open) | Done so far: T-1438, T-1440, T-1442 and T-1443 (2026-12-14), T-1447, T-1448, T-1613 and T-1631 (2026-12-16) merged; T-1632 open. Still planned: Crowded sandbox run against our adapter begins |
+| **Dec 2 to 5** | Done: T-0058 merged (#480) and T-0070 merged (#479), both 2026-12-03. W0 (enrolment, domain, GitHub and AWS setup) is H and not recorded here | Done: ADR-019 (#452) and the team call recorded in `docs/vendors/crowded/README.md` (#464, #468); per-diem ports and adapters T-1159, T-1160, T-1161 and T-1165 merged 2026-12-02 (#461, #462, #467, #471) |
+| **Dec 6 to 12** | Done: the review-account sign-in path T-1210 to T-1214 (2026-12-07); T-0059 sliced and T-1250 to T-1252, T-1254 to T-1258 merged (2026-12-08); the store-readiness cards T-1260 to T-1263 and T-1265 to T-1269 merged (2026-12-08). Staging up (1.2 to 1.4): H, not recorded | Done: sandbox probes 2026-12-06 and 2026-12-07 (README); T-1162, T-1163 and T-1192 merged 2026-12-07; the projection cards T-1439 (#885), T-1441 (#883), T-1444 (#886), T-1445 (#874) and T-1446 (#887) merged 2026-12-11. Counsel: H, not recorded here |
+| **Dec 13 to 19** | Done so far: T-0059's build cards T-1250 to T-1258 are all merged (T-1253 on 2026-12-13, #934); the staging deploy cards T-1561, T-1563, T-1564 and T-1499 merged 2026-12-15 (#1020, #1021, #1022, #1029). Still planned: T-1259 (real-device passkey checks; the card is open); first signed builds on two real phones (2.4, H); T-0060 recorded (open) | Done so far: T-1438, T-1440, T-1442 and T-1443 (2026-12-14), T-1447 (#1079), T-1448, T-1613 and T-1631 (2026-12-16) merged; T-1632 open. Still planned: Crowded sandbox run against our adapter begins |
 | **Dec 20 to 24** | Device pass (2.3); listing, labels, review notes (W3; the listing text T-1262, the review notes T-1265 and the label source table are merged); TestFlight external, Play closed testing | i3 checklist received |
 | **Dec 25 to 31** | Submit (4.2) by about Dec 24 to 26 so a rejection can still be answered; approval held for release | Gate status review on Dec 29 |
 | **Jan 1 onward** | Release to the closed cohort (4.4) | Flip each flag as its gate completes |
