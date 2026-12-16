@@ -25,3 +25,13 @@ Steps (from repo root, PowerShell on Windows unless stated):
 22. git worktree remove --force t1494-pre
 Expected: step 6 applies every migration through 0056; step 12 lists the demo's requests by status (the seeded two-person steps are decided, so most are `approved`; any `pending` or `awaiting_second_approval` row is open); step 13 prints the number of open requests that carry the legacy shape, which is what step 16 must expire from the demo (it may be 0 when the seed left none open: say so, do not force a row); step 15 inserts one open control request of the legacy shape (version 8, variant 10, no staff account) so the migration's positive case is exercised on real Postgres, INSERT 0 1; step 16 applies only `0057_staff_cutover_expiry` with `ok` and Atlas accepts `atlas.sum`; step 17 shows the step 13 count plus 1 more `expired` than step 12, and no other status count changed; step 18 lists those expired ids, each with decided true, and includes 0192a000-0000-7000-8000-0000000014a1; step 19 succeeds (DO) and step 20 equals step 17 (the migration is safe to run again).
 Report back: the expired count (step 13's number plus the control row, as read from step 17 against step 12), the outputs of steps 12, 13, 17, 18 and 20 (trimmed), the date, and any difference from the expected. Then steps 21 and 22, and move this request to `handoff/done/` with the `## Result` section.
+
+## Result
+PASS, 2026-12-16 (Asia/Jerusalem ~10:55), runner worktree at main 01f5f89f, pre-card worktree t1494-pre at f759ec0c, container t1494-pg (port 5524); container, worktree and the demo dev server (stopped by its PID with taskkill) removed.
+- Step 6: pre-card code applied migrations through 0056 (`Migrating to version 0056 (56 migrations in total)`, `ok` for all nine schemas).
+- Step 7: the one-liner as written produced an empty .env.local-staff under PowerShell quoting, so the same code ran from a temporary script file in t1494-pre/apps/demo (removed with the worktree); throwaway ES256 keys only.
+- Step 11: demo seed ran (exit 0). Step 12: approved 10. Step 13: legacy_shaped_open 0 (the seed left no open request, so no row was forced).
+- Step 15: `INSERT 0 1` (control row 0192a000-0000-7000-8000-0000000014a1).
+- Step 16 (repo root, main): `Migrating to version 0058 from 0056 (2 migrations in total)`, `-- migrating version 0057`, `-- migrating version 0058`, `ok` for all nine; Atlas accepted atlas.sum. Difference: the request expects 0057 only, main also carries 0058 (the T-1625 repeat), which applied after it.
+- Step 17: approved 10, expired 1 (step 12 plus the control row; no other count changed). Step 18: 0192a000-0000-7000-8000-0000000014a1 expired, decided t. Step 19: `DO`. Step 20: equal to step 17 (safe to run again).
+- Steps 21 and 22 done.
