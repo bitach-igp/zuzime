@@ -42,7 +42,8 @@
 // the SAME chapter, in both directions; any other pairing (per-diem to wallet, to another chapter's account, checking to checking) is a failed
 // VALIDATION_ERROR item. A per-diem side that is Frozen or Closed fails ACCOUNT_FROZEN or ACCOUNT_CLOSED (a wallet side still fails ACCOUNT_UNAVAILABLE).
 // The fixture emails apply to a contact: `ownerfail@example.test` creates it Failed (with an id), `frozen@example.test` makes its accounts Frozen,
-// `outage@example.test` answers 503. The two transaction rows of one booked payment share a `transactionId`, which is the payment's id.
+// `outage@example.test` answers 503. The two transaction rows of one booked payment share a `transactionId`, which is the payment's id (on the chapter
+// feed too since T-1448, as the account feed and the `finance.transaction.created` events carry it; `assertBookMoveShape` reads the chapter feed).
 // Cards (T-1169, for the card adapter; the five routes are CONFIRMED in the docs, what a repeat does is not): `GET .../cards` (the filter
 // `filter[depositProduct][]`, a comma list or one value; the default shows checking and wallet cards only, as the docs say), `GET .../cards/{id}` (404 for
 // a card of another chapter) and `POST .../cards/{id}/freeze|unfreeze|close|report-lost|report-stolen` with no body and no key. The lifecycle is the docs':
@@ -898,7 +899,7 @@ export class FakeCrowded {
     if (method === 'GET' && rest === 'transactions') {
       const min = q['filter[createdAt][min]'] ? new Date(q['filter[createdAt][min]']) : undefined;
       const max = q['filter[createdAt][max]'] ? new Date(q['filter[createdAt][max]']) : undefined;
-      const rows = this.ledger.filter((t) => t.chapterId === ch.id && (!min || t.at >= min) && (!max || t.at <= max)).map((t) => ({ id: t.id, accountId: t.accountId, type: t.counterpartyId ? 'bookTransaction' : 'achTransaction', direction: t.direction, amount: wire(t.amount), title: t.title, createdAt: t.at.toISOString(), ...(t.counterpartyId ? { counterparty: { accountId: t.counterpartyId } } : {}) }));
+      const rows = this.ledger.filter((t) => t.chapterId === ch.id && (!min || t.at >= min) && (!max || t.at <= max)).map((t) => ({ id: t.id, accountId: t.accountId, type: t.counterpartyId ? 'bookTransaction' : 'achTransaction', direction: t.direction, amount: wire(t.amount), title: t.title, createdAt: t.at.toISOString(), ...(t.paymentId ? { transactionId: t.paymentId } : {}), ...(t.counterpartyId ? { counterparty: { accountId: t.counterpartyId } } : {}) }));
       return this.page(rows, q);
     }
     const card = this.cardRoute(ch, method, rest, q);
