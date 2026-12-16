@@ -9,6 +9,9 @@ export const API_MODE_KEYS = ['ADMIN_API_URL_IL', 'ADMIN_API_SIGNING_KEY', 'ADMI
 /** Read in api mode but not required: without ADMIN_API_URL_US the console has no US market (T-1180). */
 export const API_MODE_OPTIONAL_KEYS = ['ADMIN_API_URL_US'] as const;
 
+/** The hosts a local console may answer on (`URL.hostname` keeps the brackets of an IPv6 literal). */
+const LOCAL_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]']);
+
 export const adminConfigSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'preview', 'staging', 'production']),
   /** Drives the environment banner in the shell (staging vs prod). */
@@ -39,6 +42,8 @@ export const adminConfigSchema = z.object({
   /** Local only (T-0923): the demo's shared clock, the simulator panel's `/health`, which staff tokens are signed at. */
   ADMIN_CLOCK_URL: z.string().url().optional(),
 }).superRefine((c, ctx) => {
+  // `local` drops the __Host- cookie prefix and Secure over http and enables persona passkeys, so it is for a console on this machine only (T-1628).
+  if (c.ADMIN_ENVIRONMENT === 'local' && !LOCAL_HOSTS.has(new URL(c.ADMIN_BASE_URL).hostname)) ctx.addIssue({ code: 'custom', path: ['ADMIN_BASE_URL'], message: 'ADMIN_ENVIRONMENT=local needs a base URL on localhost, 127.0.0.1 or [::1]' });
   if (c.ADMIN_CLOCK_URL !== undefined && c.ADMIN_ENVIRONMENT !== 'local') ctx.addIssue({ code: 'custom', path: ['ADMIN_CLOCK_URL'], message: 'a shared clock is for ADMIN_ENVIRONMENT=local only' });
   if (c.ADMIN_DATA === 'memory' && c.ADMIN_ENVIRONMENT !== 'local' && c.ADMIN_ENVIRONMENT !== 'preview') ctx.addIssue({ code: 'custom', path: ['ADMIN_DATA'], message: 'memory data is allowed in local and preview only' });
   if (c.ADMIN_DATA === 'api') for (const k of API_MODE_KEYS) if (c[k] === undefined) ctx.addIssue({ code: 'custom', path: [k], message: `${k} is required when ADMIN_DATA=api` });

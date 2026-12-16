@@ -1,6 +1,7 @@
 // Next.js proxy (the file Next 16 runs in front of every request; `middleware.ts` in older
 // versions). Adapts NextRequest to the pure gate in src/auth/proxy.ts. Config is read at boot and
 // crashes the process when anything is missing (constitution art. 6).
+import { ApiError } from '@zuz/sdk';
 import { NextResponse, type NextRequest } from 'next/server';
 import { getConfig } from './src/config.ts';
 import { ADMIN_ROLES_HEADER, ADMIN_SESSION_HEADER, ADMIN_SUBJECT_HEADER, adminProxy } from './src/auth/proxy.ts';
@@ -40,9 +41,10 @@ export default async function proxy(request: NextRequest): Promise<NextResponse>
       { staff },
     );
   } catch (e) {
-    // The session lookup failed (a 5xx, a network error, a body that is not a session): a bare 500, never a redirect (not a silent sign-out) and
-    // never `next()` (not a pass). Nothing but the error's own message is logged: it never carries the cookie, the secret or the assertion.
-    console.error('admin proxy: staff session lookup failed:', e instanceof Error ? `${e.name}: ${e.message}` : 'unknown error');
+    // The gate failed (the session lookup: CONSOLE_ASSERTION_INVALID, the console's own key or clock, T-1624; a 5xx, a network error, a body that is not a session; or anything else it throws): a bare 500, never a redirect (not a silent sign-out) and
+    // never `next()` (not a pass). Only the error's name and message and the API's problem code are logged: none of them carries the cookie, the secret or the assertion.
+    const api = e instanceof ApiError ? e : e instanceof Error && e.cause instanceof ApiError ? e.cause : undefined;
+    console.error('admin proxy: gate failed:', e instanceof Error ? `${e.name}: ${e.message}` : 'unknown error', ...(api ? [`(problem code ${api.code})`] : []));
     const res = new NextResponse(null, { status: 500 });
     res.headers.set('cache-control', 'no-store');
     applySecurityHeaders(res.headers, security);

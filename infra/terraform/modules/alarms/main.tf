@@ -397,6 +397,26 @@ resource "aws_cloudwatch_metric_alarm" "us_banking_errors" {
 }
 
 
+# ---- RUN-14: Zuz staff sign-in failures (T-1627) -----------------------------------------------------------------------------
+# Five failed passkey sign-ins in a row on one active staff account. The API puts one dimensionless count when it writes the audit row (the staff
+# id is never a dimension), so the page does not depend on the mail to STAFF_ALERT_EMAIL going out. No failures is the normal state.
+
+resource "aws_cloudwatch_metric_alarm" "zuz_staff_sign_in_failures" {
+  alarm_name          = "${var.name}-zuz-staff-sign-in-failures"
+  alarm_description   = "Zuz staff sign-in failures: five failed passkey sign-ins in a row on one staff account (1 or more in 5 minutes). Runbook RUN-14 (Zuz staff access)."
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 1
+  datapoints_to_alarm = 1
+  namespace           = local.namespace
+  metric_name         = "zuz_staff.sign_in_failures"
+  statistic           = "Sum"
+  period              = 300
+  threshold           = 1
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [local.pages_arn]
+  tags                = var.tags
+}
+
 # ---- RUN-11: staff SSO links (T-1126 option D, T-1141) -------------------------------------------------------------------------
 # A staff SSO link is how an IdP-account takeover or a leaked invite shows up, and during the pilot a legitimate one is rare. The API emits one
 # dimensionless count per link written and one per invite accepted through SSO (the log line beside each carries the institution id). Any

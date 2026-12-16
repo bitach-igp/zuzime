@@ -184,6 +184,8 @@ export async function signOut(d: Pick<RelayDeps, 'api' | 'jar' | 'where'>): Prom
   d.jar.set(clearedStaffSessionCookie(d.where));
   d.jar.set(clear(STEP_UP_COOKIE_BASE, d.where));
   d.jar.set(clear(ATTEMPT_COOKIE_BASE, d.where));
+  // Outside local a cookie under a bare pre-T-1510 name is never read; it is expired too, so it does not linger (T-1628). Inside local the bare names are the live ones, cleared above.
+  if (d.where.environment !== 'local') for (const base of [STAFF_SESSION_COOKIE_BASE, STEP_UP_COOKIE_BASE, ATTEMPT_COOKIE_BASE]) d.jar.set({ ...clear(base, d.where), name: base, secure: true });
 }
 
 /**

@@ -1,5 +1,5 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
-import { fromWire, toWire, money } from '@zuz/domain';
+import { ERROR_CODES, fromWire, toWire, money } from '@zuz/domain';
 import { ApiError, createClient, operationHeaders, type Schemas } from './client.ts';
 import fs from 'node:fs';
 
@@ -25,6 +25,7 @@ const headersOf = (c: Call) => Object.fromEntries(Object.entries((c.init.headers
 interface ParsedOp {
   idempotency: boolean;
   stepUp: boolean | 'when-asked';
+  staffSession: boolean;
   line: number;
 }
 
@@ -45,11 +46,12 @@ function parseContract(): { ops: Map<string, ParsedOp>; componentsLine: number }
     if (p) path = p[1]!;
     const m = /^ {4}(get|post|patch|delete):\s*$/.exec(line);
     if (m) {
-      cur = { idempotency: false, stepUp: false, line: i };
+      cur = { idempotency: false, stepUp: false, staffSession: false, line: i };
       ops.set(`${m[1]!} ${path}`, cur);
     }
     if (!cur) continue;
     if (line.includes('#/components/parameters/IdempotencyKey')) cur.idempotency = true;
+    if (line.includes('#/components/parameters/StaffSessionSecret') || /\{ name: X-Staff-Session, in: header/.test(line)) cur.staffSession = true;
     if (line.includes('#/components/parameters/StepUp')) cur.stepUp = true;
     else if (/\{ name: X-Step-Up, in: header/.test(line)) cur.stepUp = 'when-asked';
   }
@@ -202,8 +204,36 @@ describe('sdk client', () => {
 
   it('the header table matches the contract: every op with Idempotency-Key / X-Step-Up is listed, and nothing else', () => {
     const { ops } = parseContract();
-    const expected = Object.fromEntries([...ops].filter(([, v]) => v.idempotency || v.stepUp).map(([k, v]) => [k, { idempotency: v.idempotency, stepUp: v.stepUp }]));
+    const expected = Object.fromEntries([...ops].filter(([, v]) => v.idempotency || v.stepUp || v.staffSession).map(([k, v]) => [k, { idempotency: v.idempotency, stepUp: v.stepUp, ...(v.staffSession ? { staffSession: true } : {}) }]));
     expect(operationHeaders).toEqual(expected);
+  });
+
+  it('(c, T-1624) the rows with staffSession: true are exactly the operations that declare X-Staff-Session', () => {
+    const { ops } = parseContract();
+    const declared = [...ops].filter(([, v]) => v.staffSession).map(([k]) => k).sort();
+    expect(declared).toEqual(['delete /admin/auth/session', 'get /admin/auth/session']);
+    expect(Object.entries(operationHeaders).filter(([, v]) => v.staffSession).map(([k]) => k).sort()).toEqual(declared);
+  });
+
+  it('(c, T-1624) get /admin/auth/session sends x-staff-session and no x-step-up or idempotency-key; without staffSession it throws before any fetch; no other operation sends the header', async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 200, body: {} }));
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'assertion', getStepUpToken: () => 'su', newIdempotencyKey: () => 'generated-key' });
+    await api.get('/admin/auth/session', { staffSession: 'zss_secret' });
+    const h = headersOf(calls[0]!);
+    expect(h['x-staff-session']).toBe('zss_secret');
+    expect(h['authorization']).toBe('Bearer assertion');
+    expect(h['x-step-up']).toBeUndefined();
+    expect(h['idempotency-key']).toBeUndefined();
+    await api.delete('/admin/auth/session', { staffSession: 'zss_secret' });
+    expect(headersOf(calls[1]!)['x-staff-session']).toBe('zss_secret');
+    await expect(api.get('/admin/auth/session')).rejects.toThrow(/X-Staff-Session/);
+    await expect(api.get('/admin/auth/session', { staffSession: '' })).rejects.toThrow(/X-Staff-Session/);
+    await expect(api.delete('/admin/auth/session')).rejects.toThrow(/X-Staff-Session/);
+    expect(calls).toHaveLength(2); // the refused calls never fetched
+    await expect(api.get('/me/capabilities', { staffSession: 'zss_secret' })).rejects.toThrow(/does not take a staff session/);
+    await api.get('/me/capabilities');
+    expect(headersOf(calls[2]!)['x-staff-session']).toBeUndefined();
+    expect(calls).toHaveLength(3);
   });
 
   it('exactly two operations take the step-up when asked', () => {
@@ -217,6 +247,13 @@ describe('sdk client', () => {
     // a parsed operation never comes from a line after `components:`
     expect(componentsLine).toBeGreaterThan(0);
     for (const [, v] of ops) expect(v.line).toBeLessThan(componentsLine);
+  });
+
+  it('(f, T-1624) the Problem.code enum in the contract equals ERROR_CODES minus the internal UNBALANCED, in order', () => {
+    const yaml = fs.readFileSync(new URL('../../../contracts/openapi.yaml', import.meta.url), 'utf8');
+    const m = /^ {4}Problem:\n[\s\S]*?\n {8}code:\n {10}type: string\n {10}enum: \[([^\]]+)\]/m.exec(yaml);
+    expect(m, 'Problem.code enum not found').not.toBeNull();
+    expect(m![1]!.split(',').map((c) => c.trim())).toEqual(Object.keys(ERROR_CODES).filter((c) => c !== 'UNBALANCED'));
   });
 
   it('regenerated types are in sync with the contract (run `pnpm --filter @zuz/sdk generate`)', () => {

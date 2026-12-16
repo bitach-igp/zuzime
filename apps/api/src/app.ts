@@ -308,7 +308,7 @@ function buildServices(o: AppOptions) {
     const staffRepo = new StaffRepository(o.db, pii);
     const limiter = new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: 10, bucketContext: 'identity.auth_rate_bucket.staff' });
     staffAuthServices = {
-      auth: new StaffAuthService({ repo: staffRepo, port: o.staffAuth, audit, clock, limiter, notify: notifyPort, alertTo: o.orgIdp?.staffAlertEmail }),
+      auth: new StaffAuthService({ repo: staffRepo, port: o.staffAuth, audit, clock, limiter, notify: notifyPort, alertTo: o.orgIdp?.staffAlertEmail, metrics: stdoutMetrics }),
       stepUp: new StaffStepUpService({ repo: staffRepo, identity, port: o.staffAuth, audit, clock, limiter }),
       passkeys: new StaffPasskeyService({ repo: staffRepo, port: o.staffAuth, audit, clock }), // T-1501: "My passkeys"
     };
@@ -696,7 +696,11 @@ export function createApp(o: AppOptions): App {
   const staff = staffBearerMiddleware(o.staffJwks && o.staffJwks.length ? new StaffTokenVerifier({ jwks: o.staffJwks, clock: s.clock, repo: s.staffTeam.repo }) : undefined);
   const member = bearerMiddleware(s.tokens);
   // Staff tokens are recognised by audience and verified against the console's key; everything else is a member token.
+  // T-1624: the four public staff-auth routes take the console assertion as their bearer and verify it themselves, so whatever the bearer is
+  // (a staff token, a member token, an assertion with the wrong audience) must reach them untouched and answer their one CONSOLE_ASSERTION_INVALID body.
+  const consoleOnly = new Set(ROUTES.filter((r) => ['enrolStaff', 'signInStaff', 'getStaffSession', 'signOutStaff'].includes(r.operationId)).map((r) => `${r.method} ${r.path}`));
   const authenticate = async (req: HttpRequest) => {
+    if (consoleOnly.has(`${req.method} ${req.path}`)) return req;
     // A console assertion (T-1485) is no principal: the staff-auth handlers verify it themselves, and the member verifier must not see it.
     const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers['authorization'] ?? '');
     if (bearer && looksLikeConsoleAssertion(bearer[1]!)) return req;

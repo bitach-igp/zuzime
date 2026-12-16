@@ -32,8 +32,12 @@ const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base
 /** The founding lock's statement carries this literal (`lockFounding`). */
 const FOUNDING_LOCK = '0x5a555a';
 
-/** The pool, each transaction tagged with the side's name and, after the statement containing the marker, held until `gate` opens. */
-const side = (base: Database, name: string, marker: string, held: () => void, gate: Promise<void>): Database => ({
+/**
+ * The pool, each transaction tagged with the side's name and, after the statement containing the marker, held until `gate` opens. With `bind`, the statement's
+ * parameters must also name it: the account-lock text `from identity.staff_account where id = any` is also sent by `expireDue` (T-1625) with the ids of the orphaned
+ * invites, none when there are none, and holding there would hold side A before it has locked anything (B then never waits). `bind` is the subject's id.
+ */
+const side = (base: Database, name: string, marker: string, held: () => void, gate: Promise<void>, bind?: string): Database => ({
   query: (t, p) => base.query(t, p),
   transaction: (fn) =>
     base.transaction(async (raw) => {
@@ -41,7 +45,7 @@ const side = (base: Database, name: string, marker: string, held: () => void, ga
       const tx: SqlClient = {
         query: async (t, p) => {
           const r = await raw.query(t, p);
-          if (t.includes(marker)) {
+          if (t.includes(marker) && (bind === undefined || JSON.stringify(p ?? []).includes(bind))) {
             held();
             await gate;
           }
@@ -191,7 +195,7 @@ run('T-1487 team changes on two real connections', () => {
     let open!: () => void;
     const gate = new Promise<void>((r) => (open = r));
     const LOCK = 'from identity.staff_account where id = any';
-    const proposing = mkTeam(side(app, names.a, LOCK, held, gate));
+    const proposing = mkTeam(side(app, names.a, LOCK, held, gate, t.id));
     const suspending = mkTeam(side(app, names.b, '\u0000never', () => undefined, Promise.resolve()));
     let pa, sb;
     try {
@@ -220,7 +224,7 @@ run('T-1487 team changes on two real connections', () => {
     let open!: () => void;
     const gate = new Promise<void>((r) => (open = r));
     const LOCK = 'from identity.staff_account where id = any';
-    const sideA = mkTeam(side(app, names.a, LOCK, held, gate));
+    const sideA = mkTeam(side(app, names.a, LOCK, held, gate, t.id));
     const sideB = mkTeam(side(app, names.b, '\u0000never', () => undefined, Promise.resolve()));
     let a, b;
     try {
