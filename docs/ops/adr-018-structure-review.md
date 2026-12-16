@@ -226,7 +226,7 @@ money" the owner has ruled out. Under option 2 there is no platform member chapt
 their own sub-account. The nonprofit's own checking account holds the nonprofit's money, for example donations not yet
 allocated, and that money is the nonprofit's, not Zuz's.
 
-**What Zuz's own account holds.** One Zuz LLC operating account, at Crowded or any bank, that is never a hop in a
+**What Zuz's own account holds.** One ZuZ LLC operating account, at Crowded or any bank, that is never a hop in a
 customer flow:
 - **In:** platform charges collected through `platform-charges` (section 4) into what the docs call the partner's
   "platform charge account" (`postman-2sBXwnuYMb.md:10482`); any FX markup Crowded remits to the platform (the mechanism
