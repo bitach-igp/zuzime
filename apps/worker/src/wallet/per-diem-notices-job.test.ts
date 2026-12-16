@@ -1,6 +1,7 @@
 // TST-NOT-001 the worker hosts the per-diem notice sweep (T-1224, REQ-NOT-001): a `market` job on the module's 5-minute cycle, the port
 // resolved WHEN the job runs, off with `wallet.perDiem`. The sweep body is T-1223's; these tests cover the hosting: the table row, the
 // lazy resolution, no vendor call with the flag off, one notice per row across runs, no overlap, and a failed run that does not stop the next.
+// T-1613: the job hands the sweep the identity store's `listDevices`, so a member with a registered push token is told by push (the real app's identity store).
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '@zuz/api/app';
 import { generateSigningKey } from '@zuz/api/auth/tokens';
@@ -71,6 +72,10 @@ async function market(o: { flag: boolean; bound?: boolean; projection?: boolean 
     await app.services.identity.createUser({ partyId: party, phone, status: 'active', roles: [], createdAt: T0 });
     return { enrolment, party, accountRef: opened.accountRef, phone };
   };
+  /** Registers a device with a push token for the member, the way the app's identity store holds it (T-1257). */
+  const device = async (partyId: string, token: string, lastSeenAt: string, deviceId = 'dev-1') => {
+    await app.services.identity.upsertDevice({ partyId, deviceId, firstSeenAt: T0, lastSeenAt, pushToken: token });
+  };
   /** The bank's rows posted into the projection as of 09:05, then the bank's listing counter reset (T-1447). */
   const ingest = async (s: { enrolment: string; accountRef: string }) => {
     const now = new Date('2026-12-07T09:05:00Z');
@@ -79,7 +84,7 @@ async function market(o: { flag: boolean; bound?: boolean; projection?: boolean 
     await svc.ingestWindow({ accountId, from: new Date('2026-12-07T08:00:00Z'), to: now, now });
     bank.listCalls = 0;
   };
-  return { bank, app, job, jobs, sms, factoryCalls, student, ingest, registry: built.registry };
+  return { bank, app, job, jobs, sms, factoryCalls, student, device, ingest, registry: built.registry };
 }
 
 describe('the per-diem notices job in the table (T-1224)', () => {
@@ -174,7 +179,7 @@ describe('with `notify.projectionNotices` on (T-1447)', () => {
         throw new Error('resolved the port with the projection on');
       },
       provider: () => DEPS_PROVIDER,
-      identity: { findUser: async () => undefined },
+      identity: { findUser: async () => undefined, listDevices: async () => [] },
       notify: () => ({ send: async () => ({ action: 'sent' }) }) as unknown as Pick<NotifyService, 'send'>,
       clock: () => NOW,
     });
@@ -182,10 +187,40 @@ describe('with `notify.projectionNotices` on (T-1447)', () => {
   });
 });
 
+describe('the job hands the sweep the device list (T-1613)', () => {
+  const TOKEN = 'ExponentPushToken[job-device]';
+
+  it('a member with a registered push token is told by push, once across two runs, and gets no SMS', async () => {
+    const m = await market({ flag: true });
+    const s = await m.student();
+    await m.device(s.party, TOKEN, '2026-12-07T08:00:00Z');
+    m.bank.credit(s.accountRef, USD(700n));
+    expect(await m.job!.run()).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+    expect(await m.job!.run()).toMatchObject({ sent: 0 });
+    expect(m.sms.sent.map((n) => [n.channel, n.to, n.data['amount']])).toEqual([['push', TOKEN, '700']]);
+  });
+
+  it('the same on the projection source, and a member with no token still gets the SMS', async () => {
+    const m = await market({ flag: true, projection: true });
+    const withToken = await m.student();
+    const without = await m.student();
+    await m.device(withToken.party, TOKEN, '2026-12-07T08:00:00Z');
+    await m.device(without.party, 'ExponentPushToken[unused]', '2026-12-07T08:00:00Z', 'dev-2');
+    await m.app.services.identity.setPushToken(without.party, 'dev-2', null); // a device row that holds no token (own device id: a shared one would clear the other member's token)
+    m.bank.credit(withToken.accountRef, USD(700n));
+    m.bank.credit(without.accountRef, USD(900n));
+    await m.ingest(withToken);
+    await m.ingest(without);
+    expect(await m.job!.run()).toMatchObject({ scanned: 2, sent: 2, failed: 0 });
+    expect(await m.job!.run()).toMatchObject({ sent: 0 });
+    expect(m.sms.sent.map((n) => [n.channel, n.to, n.data['amount']]).sort()).toEqual([['push', TOKEN, '700'], ['sms', without.phone, '900']]);
+  });
+});
+
 describe('PerDiemNoticesJob (T-1224)', () => {
   const flagsOn = new StaticFlags(undefined, { 'wallet.perDiem': true });
   const noNotify = { send: async () => ({ action: 'sent' }) } as unknown as Pick<NotifyService, 'send'>;
-  const deps = (port: () => MemberAccountPort | undefined) => ({ db, flags: flagsOn, port, provider: () => DEPS_PROVIDER, identity: { findUser: async () => undefined }, notify: () => noNotify, clock: () => NOW });
+  const deps = (port: () => MemberAccountPort | undefined) => ({ db, flags: flagsOn, port, provider: () => DEPS_PROVIDER, identity: { findUser: async () => undefined, listDevices: async () => [] }, notify: () => noNotify, clock: () => NOW });
 
   it('never overlaps itself: a call while a run is going is skipped, and the next call after it ends runs', async () => {
     let release: (() => void) | undefined;
@@ -257,7 +292,7 @@ describe('under the scheduler (T-1224)', () => {
         return undefined;
       },
       provider: () => DEPS_PROVIDER,
-      identity: { findUser: async () => undefined },
+      identity: { findUser: async () => undefined, listDevices: async () => [] },
       notify: () => ({ send: async () => ({ action: 'sent' }) }) as unknown as Pick<NotifyService, 'send'>,
     });
     const table: Job = { name: 'per-diem-notices', scope: 'market', everyMs: PER_DIEM_NOTICES_CYCLE_MS, run: () => job.run() };

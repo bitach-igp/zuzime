@@ -2,10 +2,11 @@
 // `wallet.perDiem`. Over the MemberAccountSimulator, the NotifySimulator behind a real NotifyService and the Postgres preference store, in PGlite.
 // Each test uses its own provider name, so the sweeps of different tests never see each other's accounts.
 // T-1447: with `notify.projectionNotices` on the same sweep reads `ledger.projection_entry` rows (ingested by ProjectionService from the same simulator) instead of the bank listing.
+// T-1613: a notice goes by push when the member has a push token, by SMS when none is registered or the push comes back `failed` (N1 to N5, on both sources).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { fixedClock, MemberAccountError, MemberAccountSimulator, NotifyError, NotifyService, NotifySimulator, type AdvanceableClock, type Delivery, type MemberAccountPort, type MemberAccountTransaction, type Notification } from '@zuz/ports';
-import type { UserAccount } from '../auth/repository.ts';
+import type { Device, UserAccount } from '../auth/repository.ts';
 import type { Database } from '../db.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { ensureAccount, perDiemSource, ProjectionService } from '../ledger/projection.ts';
@@ -49,8 +50,18 @@ class FlakySms extends NotifySimulator {
   poison = new Set<string>();
   /** Every call to send, including a repeat of a key the simulator would answer from memory. */
   attempts = 0;
+  /** While on, a push is answered `failed` (the answer is cached by key, as an adapter's key store does, whatever the channel of the repeat). */
+  failPush = false;
+  private readonly failedPushes = new Map<string, Delivery>();
   override async send(n: Notification, key: string): Promise<Delivery> {
     this.attempts += 1;
+    const cached = this.failedPushes.get(key);
+    if (cached) return cached;
+    if (n.channel === 'push' && this.failPush) {
+      const failed: Delivery = { messageId: `msg-push-failed-${this.failedPushes.size}`, channel: 'push', status: 'failed', failureCode: 'INVALID_RECIPIENT' };
+      this.failedPushes.set(key, failed);
+      return failed;
+    }
     if (n.channel === 'sms' && this.poison.has(n.data['amount'] as string)) throw new NotifyError('PROVIDER_UNAVAILABLE', 'Simulated poison row');
     if (this.failedDeliveries > 0) {
       this.failedDeliveries -= 1;
@@ -72,6 +83,7 @@ const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date; 
   const bank = new Bank(clock);
   const sms = new FlakySms();
   const users = new Map<string, UserAccount>();
+  const devices = new Map<string, Device[]>();
   const notify = new NotifyService(sms, new PostgresPreferenceStore(db), o.notifyAt ?? (() => NOW));
   const sweeper = (port: MemberAccountPort | 'none' = bank, projection: boolean = o.projection ?? false, database: Database = db) =>
     new PerDiemNotices({
@@ -79,7 +91,7 @@ const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date; 
       flags: new StaticFlags(undefined, { 'wallet.perDiem': o.flag ?? true, 'notify.projectionNotices': projection }),
       port: port === 'none' ? undefined : port,
       provider,
-      identity: { findUser: async (id) => users.get(id) },
+      identity: { findUser: async (id) => users.get(id), listDevices: async (id) => devices.get(id) ?? [] },
       notify,
       ...(o.lookbackMs ? { lookbackMs: o.lookbackMs } : {}),
       ...(o.entryPage ? { entryPage: o.entryPage } : {}),
@@ -87,7 +99,7 @@ const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date; 
   const homeRef = `h:chap${seq}`;
   bank.fundHome(homeRef, USD(1_000_000n));
   /** An enrolment with an open per-diem account linked under this world's provider. */
-  const student = async (s: { status?: string; phone?: string | null } = {}) => {
+  const student = async (s: { status?: string; phone?: string | null; devices?: { token?: string; lastSeenAt: string }[] } = {}) => {
     const inst = uuidv7(NOW);
     await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [inst]);
     const party = uuidv7(NOW);
@@ -101,6 +113,7 @@ const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date; 
     await linkRef(db, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolment, provider, externalId: opened.accountRef });
     const phone = s.phone === null ? undefined : (s.phone ?? `+97250${String(1000000 + phones)}`);
     if (phone) users.set(party, { partyId: party, phone, status: 'active', roles: [], createdAt: T0 });
+    devices.set(party, (s.devices ?? []).map((d, i) => ({ partyId: party, deviceId: `dev-${i}`, firstSeenAt: T0, lastSeenAt: d.lastSeenAt, ...(d.token ? { pushToken: d.token } : {}) })));
     return { enrolment, party, accountRef: opened.accountRef, phone };
   };
   /** Posts the bank's rows into the projection as of `now` (their recorded_at), the way the backfill and the hint do; the bank's listing counter is then reset. */
@@ -536,6 +549,169 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     expect(await w.sweeper(w.bank, false).sweep(NOW)).toMatchObject({ scanned: 1, sent: 0 }); // the flag turned off: the bank path finds its claim
     expect(w.sms.sent).toHaveLength(1);
     expect(w.sms.attempts).toBe(1);
+  });
+});
+
+describe('PerDiemNotices by push first (T-1613)', () => {
+  const TOKEN = 'ExponentPushToken[member-one]';
+  const markers = (enrolment: string) => count(`select count(*) n from ops.workflow_marker where kind = '${NOTICE_MARKER_KIND}' and value = '${enrolment}'`);
+  const pushes = (w: ReturnType<typeof world>) => w.sms.sent.filter((n) => n.channel === 'push');
+  const texts = (w: ReturnType<typeof world>) => w.sms.sent.filter((n) => n.channel === 'sms');
+
+  // The same five cases over both sources: the bank listing (flag off) and the projection (`notify.projectionNotices` on) share one `tell`.
+  describe.each([{ source: 'the bank listing', projection: false }, { source: 'the projection', projection: true }])('on $source', ({ projection }) => {
+    /** One credited row of `amount`, visible to the sweep of this source. */
+    const credited = async (w: ReturnType<typeof world>, s: { enrolment: string; accountRef: string }, amount: bigint) => {
+      w.bank.credit(s.accountRef, USD(amount));
+      if (projection) await w.ingest(s);
+    };
+
+    it('N1 a member with one device token gets one push and no SMS', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
+      await credited(w, s, 2500n);
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+      expect(pushes(w)).toHaveLength(1);
+      expect(pushes(w)[0]).toMatchObject({ channel: 'push', to: TOKEN, template: CREDIT_TEMPLATE, locale: 'en', category: 'money', data: { amount: '2500', currency: 'USD' } });
+      expect(texts(w)).toHaveLength(0);
+      expect(w.sms.attempts).toBe(1);
+      expect(await markers(s.enrolment)).toBeGreaterThan(0);
+    });
+
+    it('N2 a member with no push token gets one SMS and no push attempt (characterization)', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ lastSeenAt: '2026-12-07T08:00:00Z' }] }); // a device that never registered a token
+      await credited(w, s, 2500n);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1, failed: 0 });
+      expect(texts(w)).toHaveLength(1);
+      expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, data: { amount: '2500', currency: 'USD' } });
+      expect(w.sms.attempts).toBe(1); // the one SMS: no push was tried
+      expect(pushes(w)).toHaveLength(0);
+    });
+
+    it('N3 a push answered failed gives one SMS for the entry, and a replay sends nothing on either channel', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
+      w.sms.failPush = true;
+      await credited(w, s, 2500n);
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+      expect(pushes(w)).toHaveLength(0); // the failed push is not a delivery
+      expect(texts(w)).toHaveLength(1);
+      expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, locale: 'en', category: 'money', data: { amount: '2500', currency: 'USD' } });
+      expect(w.sms.attempts).toBe(2); // one push, one SMS
+      expect(await markers(s.enrolment)).toBeGreaterThan(0);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: projection ? 0 : 1, sent: 0, failed: 0 }); // the bank lists the row again; the marker answers it
+      w.sms.failPush = false; // even with the push channel back, the answered entry is not told again
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0 });
+      expect(w.sms.attempts).toBe(2);
+      expect(texts(w)).toHaveLength(1);
+      expect(pushes(w)).toHaveLength(0);
+    });
+
+    it('N4 a push accepted, then a replay: nothing more on either channel', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
+      await credited(w, s, 700n);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1 });
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: projection ? 0 : 1, sent: 0, failed: 0 });
+      expect(pushes(w)).toHaveLength(1);
+      expect(texts(w)).toHaveLength(0);
+      expect(w.sms.attempts).toBe(1);
+    });
+
+    it('N5 a member with two devices with a token gets one push, on the more recently seen device, and no SMS', async () => {
+      const w = world({ projection });
+      const newer = 'ExponentPushToken[newer-device]';
+      const s = await w.student({
+        devices: [
+          { token: newer, lastSeenAt: '2026-12-07T09:00:00Z' },
+          { lastSeenAt: '2026-12-07T09:20:00Z' }, // the newest of all has no token: it is not a candidate
+          { token: 'ExponentPushToken[older-device]', lastSeenAt: '2026-12-07T08:00:00Z' },
+        ],
+      });
+      await credited(w, s, 900n);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1 });
+      expect(pushes(w).map((n) => n.to)).toEqual([newer]);
+      expect(texts(w)).toHaveLength(0);
+      expect(w.sms.attempts).toBe(1);
+    });
+
+    it('a member with a token whose money allow-list is SMS only gets exactly one SMS and no push, and a replay sends nothing', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
+      await new PostgresPreferenceStore(db).set(s.party, { channels: { money: ['sms'] } }, NOW);
+      await credited(w, s, 2500n);
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+      expect(pushes(w)).toHaveLength(0);
+      expect(texts(w)).toHaveLength(1);
+      expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, data: { amount: '2500', currency: 'USD' } });
+      expect(w.sms.attempts).toBe(1); // the push never reached the adapter: the gate answered it
+      expect(await markers(s.enrolment)).toBeGreaterThan(0);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: projection ? 0 : 1, sent: 0, failed: 0 });
+      expect(w.sms.attempts).toBe(1);
+      expect(texts(w)).toHaveLength(1);
+    });
+
+    it('an allow-list with neither push nor SMS ends suppressed: nothing sent, not counted failed, the row marked', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
+      await new PostgresPreferenceStore(db).set(s.party, { channels: { money: ['email'] } }, NOW);
+      await credited(w, s, 100n);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 0, failed: 0, deferred: 0 });
+      expect(w.sms.attempts).toBe(0);
+      expect(await markers(s.enrolment)).toBeGreaterThan(0);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, failed: 0 });
+      expect(w.sms.attempts).toBe(0);
+    });
+
+    it('an opted-out member with a token gets neither a push nor an SMS, and the row is marked', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
+      await new PostgresPreferenceStore(db).set(s.party, { optOut: ['money'] }, NOW);
+      await credited(w, s, 100n);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 0, failed: 0 });
+      expect(w.sms.attempts).toBe(0);
+      expect(await markers(s.enrolment)).toBeGreaterThan(0);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, failed: 0 });
+      expect(w.sms.attempts).toBe(0);
+    });
+  });
+
+  it('the push carries the amount and currency only: no memo, name, ref or balance (the SMS\'s own shape)', async () => {
+    const w = world();
+    const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
+    w.bank.credit(s.accountRef, USD(2500n));
+    await w.bank.move({ fromRef: s.accountRef, toRef: w.homeRef, amount: USD(1234n), memo: 'Dinner with Dana Cohen' }, 'move-key-1613');
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 2 });
+    expect(pushes(w).map((n) => [n.template, n.data])).toEqual(expect.arrayContaining([[CREDIT_TEMPLATE, { amount: '2500', currency: 'USD' }], [DEBIT_TEMPLATE, { amount: '1234', currency: 'USD' }]]));
+    expect(JSON.stringify(w.sms.sent)).not.toMatch(/Dana|Dinner|Credit|d:chap|Noa/);
+  });
+
+  it('a failed push for a member with no phone has no fallback: counted failed, marked, not retried', async () => {
+    const w = world();
+    const s = await w.student({ phone: null, devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
+    w.sms.failPush = true;
+    w.bank.credit(s.accountRef, USD(100n));
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 0, failed: 1 });
+    expect(texts(w)).toHaveLength(0);
+    expect(await markers(s.enrolment)).toBe(1);
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, failed: 0 });
+    expect(w.sms.attempts).toBe(1);
+  });
+
+  it('quiet hours still defer through NotifyService before the channel: the row is left unmarked, and a later sweep pushes it once', async () => {
+    let at = new Date('2026-12-07T21:30:00Z'); // 23:30 in Asia/Jerusalem
+    const w = world({ notifyAt: () => at });
+    const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
+    w.bank.credit(s.accountRef, USD(100n));
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 0, deferred: 1, failed: 0 });
+    expect(w.sms.attempts).toBe(0);
+    expect(await markers(s.enrolment)).toBe(0);
+    at = new Date('2026-12-08T06:00:00Z');
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, deferred: 0 });
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0 });
+    expect(pushes(w)).toHaveLength(1);
+    expect(texts(w)).toHaveLength(0);
   });
 });
 

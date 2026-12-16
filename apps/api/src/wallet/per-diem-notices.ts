@@ -37,7 +37,18 @@
 // carried by the claims, and, like the bank path, by the ONE-replica, no-overlap rule for this sweep (two overlapping sweeps can both pass the claim read).
 // An entry whose bank key has no `|` cannot be matched to the bank path's claim: it is counted in `failed`, skipped, and never sent (ProjectionService always
 // writes `<accountRef>|<transactionRef>`, so this is an invariant breach shown, not hidden).
-// The channel stays SMS as T-1224 sends it; push first with an SMS fallback is T-1613. The memo is not in the projection and is not in the notice.
+// The memo is not in the projection and is not in the notice.
+//
+// T-1613, the channel (both sources, one `tell`): a member with a push token is told by PUSH, and by SMS only when none is registered or the push comes back
+// `failed`. The token is the one on the member's most recently seen device that has one (`listDevices`, newest `lastSeenAt`: the pattern of dunning and eSIM
+// notices), looked up once per account per run and only when a row needs telling. A push the channel accepted is never followed by an SMS. The push has its own
+// notify key (`{noticeKey}:push`) and the SMS keeps `{noticeKey}` as before: an adapter caches a delivery per key, so a failed push under the SMS's key would answer
+// the fallback with the failed push. The claim marker is written after either channel's answer, so a replay after the fallback sends nothing on either. The
+// existing gate (opt-out, per-channel allow-list, quiet hours: NotifyService) runs ahead of the channel, per send and unchanged: a push deferred by quiet hours
+// leaves the row unmarked as an SMS does; a push 'suppressed' as opted out is an answer for every channel: marked, no SMS; a push 'suppressed' as
+// channel_not_allowed (the member's money allow-list has no push) goes on to the SMS, which meets the same gate, so a list with no SMS either ends suppressed there and the
+// row is marked; neither case is counted failed. A push whose send THROWS keeps T-1224's behaviour for a thrown send: counted failed, row unmarked,
+// retried next run; it does not fall back. The push carries what the SMS carries (template, amount and currency, locale en, category money) and nothing more.
 import { createHash } from 'node:crypto';
 import { isMemberAccountPort, type MemberAccountPort, type MemberAccountTransaction, type NotifyService } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
@@ -64,7 +75,7 @@ export interface PerDiemNoticesDeps {
   port: MemberAccountPort | undefined;
   /** The ops.external_ref provider name of the per-diem binding. */
   provider: string;
-  identity: Pick<IdentityRepository, 'findUser'>;
+  identity: Pick<IdentityRepository, 'findUser' | 'listDevices'>;
   notify: Pick<NotifyService, 'send'>;
   lookbackMs?: number;
   /** Entries read per account per run on the projection source (default 500). */
@@ -89,6 +100,14 @@ export interface PerDiemNoticeSweep {
 /** The hex SHA-256 of `{provider}:{transactionRef}`: the notice's claim and the base of its notify key. */
 export const noticeHash = (provider: string, transactionRef: string): string => createHash('sha256').update(`${provider}:${transactionRef}`).digest('hex');
 export const noticeKey = (h: string): string => `perdiem-txn:${h}`;
+/** The notify key of the push (T-1613): the SMS keeps `noticeKey`, so a failed push's cached answer never meets the fallback SMS. */
+export const pushNoticeKey = (h: string): string => `${noticeKey(h)}:push`;
+
+/** How to reach a member: the phone, and the push token of the most recently seen device that has one. */
+interface Reach {
+  phone: string | undefined;
+  push: string | undefined;
+}
 
 /** The claim of a projection entry's notice (T-1447): its own namespace, so it never meets a bank-path hash. */
 export const entryNoticeHash = (entryId: string): string => createHash('sha256').update(`projection-entry:${entryId}`).digest('hex');
@@ -141,42 +160,67 @@ export class PerDiemNotices {
     }
     out.scanned += rows.length;
 
-    let phone: string | undefined | null = null; // null: not looked up yet
+    let reach: Reach | undefined; // not looked up yet
     for (const row of rows) {
       const h = noticeHash(this.d.provider, row.transactionRef);
       if ((await findByClaim(this.d.db, NOTICE_MARKER_KIND, h)) !== undefined) continue;
-      if (phone === null) phone = (await this.d.identity.findUser(partyId))?.phone;
-      const told = await this.tell(out, partyId, phone, row.kind, row.amount.minor.toString(), row.amount.currency, h);
+      reach ??= await this.reachOf(partyId);
+      const told = await this.tell(out, partyId, reach, row.kind, row.amount.minor.toString(), row.amount.currency, h);
       if (typeof told === 'string') continue;
       const won = await putMarker(this.d.db, { kind: NOTICE_MARKER_KIND, subjectId: noticeSubjectId(h), value: enrolmentId, claim: h });
       if (won && told.delivered) out.sent += 1;
     }
   }
 
+  private async reachOf(partyId: string): Promise<Reach> {
+    const phone = (await this.d.identity.findUser(partyId))?.phone;
+    const devices = await this.d.identity.listDevices(partyId);
+    const push = devices.filter((d) => d.pushToken).sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))[0]?.pushToken;
+    return { phone, push };
+  }
+
   /**
-   * One money SMS through NotifyService, the same for both sources. `'deferred'` (quiet hours) and `'threw'` (the send threw, counted as failed): leave the row
-   * unmarked for a later run; otherwise the row is answered and the caller marks it, `delivered` saying whether the channel took it (a permanent failure is counted).
+   * One money notice through NotifyService, the same for both sources: by push when the member has a token, by SMS when not or when the push is answered `failed`
+   * (T-1613). `'deferred'` (quiet hours) and `'threw'` (a send threw, counted as failed): leave the row unmarked for a later run; otherwise the row is answered and
+   * the caller marks it, `delivered` saying whether a channel took it (a permanent failure is counted, once).
    */
-  private async tell(out: PerDiemNoticeSweep, partyId: string, phone: string | undefined, kind: 'credit' | 'debit', amount: string, currency: string, h: string): Promise<{ delivered: boolean } | 'deferred' | 'threw'> {
-    let delivered = false;
-    if (phone) {
+  private async tell(out: PerDiemNoticeSweep, partyId: string, reach: Reach, kind: 'credit' | 'debit', amount: string, currency: string, h: string): Promise<{ delivered: boolean } | 'deferred' | 'threw'> {
+    const template = kind === 'debit' ? DEBIT_TEMPLATE : CREDIT_TEMPLATE;
+    let pushFailed = false;
+    if (reach.push) {
       try {
-        const o = await this.d.notify.send(
-          partyId,
-          { channel: 'sms', to: phone, template: kind === 'debit' ? DEBIT_TEMPLATE : CREDIT_TEMPLATE, locale: 'en', data: { amount, currency }, category: 'money' },
-          noticeKey(h),
-        );
+        const o = await this.d.notify.send(partyId, { channel: 'push', to: reach.push, template, locale: 'en', data: { amount, currency }, category: 'money' }, pushNoticeKey(h));
         if (o.action === 'deferred') {
           out.deferred += 1;
           return 'deferred';
         }
-        if (o.action === 'sent' && o.delivery.status === 'failed') out.failed += 1; // permanent: marked by the caller
+        if (o.action === 'suppressed' && o.reason === 'opted_out') return { delivered: false }; // an answer for every channel: marked, no SMS
+        // 'channel_not_allowed': the member's allow-list leaves push out, which is no push to use; the SMS below goes through the same gate (an allow-list without SMS ends suppressed there).
+        if (o.action === 'sent' && o.delivery.status !== 'failed') return { delivered: true }; // accepted: never followed by an SMS
+        if (o.action === 'sent') pushFailed = true; // permanent for the push: the SMS below is the fallback
+      } catch {
+        out.failed += 1;
+        return 'threw';
+      }
+    }
+    let delivered = false;
+    let smsFailed = false;
+    if (reach.phone) {
+      try {
+        const o = await this.d.notify.send(partyId, { channel: 'sms', to: reach.phone, template, locale: 'en', data: { amount, currency }, category: 'money' }, noticeKey(h));
+        if (o.action === 'deferred') {
+          out.deferred += 1;
+          return 'deferred';
+        }
+        if (o.action === 'sent' && o.delivery.status === 'failed') smsFailed = true; // permanent: marked by the caller
         else delivered = o.action === 'sent';
       } catch {
         out.failed += 1;
         return 'threw';
       }
     }
+    // A notice no channel took, after a failed push or a failed SMS, is counted once; a member with no phone and no push, or an opt-out, is not a failure.
+    if (!delivered && (smsFailed || pushFailed)) out.failed += 1;
     return { delivered };
   }
 
@@ -218,7 +262,7 @@ export class PerDiemNotices {
     ).rows;
     out.scanned += rows.length;
 
-    let phone: string | undefined | null = null; // null: not looked up yet
+    let reach: Reach | undefined; // not looked up yet
     for (const row of rows) {
       if (row.malformed) {
         out.failed += 1; // counted, never sent: the bank path's claim cannot be derived from this key
@@ -227,8 +271,8 @@ export class PerDiemNotices {
       const h = entryNoticeHash(row.id);
       // The bank path's claim for the same bank row: the entry's key is '<accountRef>|<transactionRef>' and an account ref never holds '|'.
       const legacy = noticeHash(this.d.provider, row.external_id.slice(row.external_id.indexOf('|') + 1));
-      if (phone === null) phone = (await this.d.identity.findUser(partyId))?.phone;
-      const told = await this.tell(out, partyId, phone, row.direction, BigInt(row.amount_minor).toString(), row.currency, h);
+      reach ??= await this.reachOf(partyId);
+      const told = await this.tell(out, partyId, reach, row.direction, BigInt(row.amount_minor).toString(), row.currency, h);
       if (told === 'threw') {
         const tries = Number(row.tries);
         if (tries < TRIES_RECORDED) await putMarker(this.d.db, { kind: TRY_MARKER_KIND, subjectId: row.id, seq: tries, value: enrolmentId });
