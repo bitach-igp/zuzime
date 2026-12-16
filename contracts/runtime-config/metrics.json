@@ -110,6 +110,10 @@
         "reason"
       ],
       "name": "webhook.rejected"
+    },
+    {
+      "dimensions": [],
+      "name": "zuz_staff.sign_in_failures"
     }
   ],
   "namespace": "Zuz"
