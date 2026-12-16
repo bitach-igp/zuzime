@@ -67,6 +67,8 @@ export const METRIC_DEFS = {
   // A delivery event (T-1426) answered 503 because the SNS signing certificate could not be fetched (T-1427, from the T-1426 review). Nothing is stored for it, so without
   // this an attack that burns the certificate budget is invisible. provider: ses | eum-sms (the notify vendor, never an id). The alarm is T-1428's.
   'notify.delivery_events.cert_unavailable': { unit: 'Count', dimensions: ['provider'] },
+  // Five failed passkey sign-ins in a row on one Zuz staff account (T-1627, RUN-14): one count at the fifth, no dimension (a staff id is never a dimension). Pages.
+  'zuz_staff.sign_in_failures': { unit: 'Count', dimensions: [] },
 } as const satisfies Record<string, MetricDef>;
 export type MetricName = keyof typeof METRIC_DEFS;
 

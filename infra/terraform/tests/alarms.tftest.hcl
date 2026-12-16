@@ -148,6 +148,36 @@ run "every_alert_row_has_an_alarm_naming_its_run" {
   }
 }
 
+# T-1627: five failed passkey sign-ins in a row on one staff account page through RUN-14. One dimensionless count at the fifth failure, so any
+# occurrence in five minutes pages; no failures is the normal state, so missing data is quiet.
+run "zuz_staff_sign_in_failures_page" {
+  command = apply
+
+  module {
+    source = "./modules/alarms"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.zuz_staff_sign_in_failures.namespace == "Zuz" && aws_cloudwatch_metric_alarm.zuz_staff_sign_in_failures.metric_name == "zuz_staff.sign_in_failures" && try(length(aws_cloudwatch_metric_alarm.zuz_staff_sign_in_failures.dimensions), 0) == 0
+    error_message = "the staff sign-in alarm reads the dimensionless zuz_staff.sign_in_failures series the API emits"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.zuz_staff_sign_in_failures.statistic == "Sum" && aws_cloudwatch_metric_alarm.zuz_staff_sign_in_failures.threshold == 1 && aws_cloudwatch_metric_alarm.zuz_staff_sign_in_failures.comparison_operator == "GreaterThanOrEqualToThreshold" && aws_cloudwatch_metric_alarm.zuz_staff_sign_in_failures.period == 300 && aws_cloudwatch_metric_alarm.zuz_staff_sign_in_failures.evaluation_periods == 1 && aws_cloudwatch_metric_alarm.zuz_staff_sign_in_failures.datapoints_to_alarm == 1
+    error_message = "one zuz_staff.sign_in_failures in five minutes pages"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.zuz_staff_sign_in_failures.treat_missing_data == "notBreaching" && contains(aws_cloudwatch_metric_alarm.zuz_staff_sign_in_failures.alarm_actions, aws_sns_topic.this["pages"].arn)
+    error_message = "missing data is not breaching (no failures is the normal state) and the alarm goes to the pages topic"
+  }
+
+  assert {
+    condition     = strcontains(aws_cloudwatch_metric_alarm.zuz_staff_sign_in_failures.alarm_description, "Zuz staff sign-in failures") && strcontains(aws_cloudwatch_metric_alarm.zuz_staff_sign_in_failures.alarm_description, "RUN-14")
+    error_message = "the alert table row Zuz staff sign-in failures needs an alarm whose description names it and RUN-14"
+  }
+}
+
 run "staff_sso_link_alarms_page_on_any_occurrence" {
   command = apply
 
