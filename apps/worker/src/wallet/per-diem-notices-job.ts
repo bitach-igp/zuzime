@@ -12,13 +12,15 @@
 // ASSUMPTION, owner decision pending: the notify adapters dedupe a key in memory, so a crash between the send and its marker, or a
 // lock lost with a dropped connection, can still send a row twice. Until a durable notify-key store or a claim-before-send exists,
 // run ONE worker replica per market.
+// With `notify.projectionNotices` on (T-1447) the sweep reads the projection's rows and makes no vendor call, so the job asks for no port: the
+// `member-account` binding is not resolved. It still needs `notify`, and the provider name (the projection's accounts are keyed under it).
 // NEVER call NotifyService.flush() from here: its deferred list holds duplicates and phone numbers, counts each copy as sent, and a
 // flush racing a sweep can send twice (T-1223 review notes). A quiet-hours row stays unmarked and a later sweep sends it.
 import type { IdentityRepository } from '@zuz/api/auth/repository';
 import type { FeatureFlags } from '@zuz/api/billing/capabilities';
 import type { Database } from '@zuz/api/db';
 import { PER_DIEM_FLAG } from '@zuz/api/wallet/member-accounts';
-import { PerDiemNotices, type PerDiemNoticeSweep } from '@zuz/api/wallet/per-diem-notices';
+import { PerDiemNotices, PROJECTION_NOTICES_FLAG, type PerDiemNoticeSweep } from '@zuz/api/wallet/per-diem-notices';
 import type { MemberAccountPort, NotifyService } from '@zuz/ports';
 
 export const PER_DIEM_NOTICES_CYCLE_MS = 5 * 60_000;
@@ -26,7 +28,7 @@ export const PER_DIEM_NOTICES_CYCLE_MS = 5 * 60_000;
 export interface PerDiemNoticesJobDeps {
   db: Database;
   flags: FeatureFlags;
-  /** Called when a run starts, only with `wallet.perDiem` on: the market's per-diem binding, or `undefined` when none is bound. */
+  /** Called when a run starts, only with `wallet.perDiem` on and `notify.projectionNotices` off: the market's per-diem binding, or `undefined` when none is bound. */
   port: () => MemberAccountPort | undefined;
   /** The `ops.external_ref` provider name of that binding; called with the port. */
   provider: () => string;
@@ -57,8 +59,10 @@ export class PerDiemNoticesJob {
     try {
       // Flag first: with it off nothing is resolved, so nothing that could call a vendor is built.
       if (!(await this.d.flags.isOn(PER_DIEM_FLAG))) return nothing();
-      const port = this.d.port();
-      if (!port) return nothing();
+      // The projection source needs no port (T-1447); with it off the port is resolved as before.
+      const projection = await this.d.flags.isOn(PROJECTION_NOTICES_FLAG);
+      const port = projection ? undefined : this.d.port();
+      if (!projection && !port) return nothing();
       const notify = this.d.notify();
       if (!notify) return nothing();
       const sweeper = new PerDiemNotices({ db: this.d.db, flags: this.d.flags, port, provider: this.d.provider(), identity: this.d.identity, notify });

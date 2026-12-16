@@ -245,6 +245,13 @@
     "turnOnTrigger": "Meta verification + templates approved"
   },
   {
+    "key": "notify.projectionNotices",
+    "defaultProd": false,
+    "owner": "Zvi",
+    "gates": "Per-diem money notices read from the projection (ledger.projection_entry) instead of a second bank listing (T-1447)",
+    "turnOnTrigger": "ledger.projection is on and its backfill has run for a week without a break; T-1613 merged, so the channel is push first with an SMS fallback"
+  },
+  {
     "key": "wallet.subAccounts",
     "defaultProd": false,
     "owner": "Zvi",

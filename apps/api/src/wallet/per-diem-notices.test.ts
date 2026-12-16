@@ -1,11 +1,13 @@
 // TST-NOT-001 PerDiemNotices (T-1223, REQ-NOT-001, REQ-CRD-005): one money notice per posted row of a per-diem account, never two, behind
 // `wallet.perDiem`. Over the MemberAccountSimulator, the NotifySimulator behind a real NotifyService and the Postgres preference store, in PGlite.
 // Each test uses its own provider name, so the sweeps of different tests never see each other's accounts.
+// T-1447: with `notify.projectionNotices` on the same sweep reads `ledger.projection_entry` rows (ingested by ProjectionService from the same simulator) instead of the bank listing.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { fixedClock, MemberAccountError, MemberAccountSimulator, NotifyError, NotifyService, NotifySimulator, type AdvanceableClock, type Delivery, type MemberAccountPort, type MemberAccountTransaction, type Notification } from '@zuz/ports';
 import type { UserAccount } from '../auth/repository.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
+import { ensureAccount, perDiemSource, ProjectionService } from '../ledger/projection.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
@@ -14,6 +16,8 @@ import { CREDIT_TEMPLATE, DEBIT_TEMPLATE, noticeHash, noticeKey, noticeSubjectId
 
 const T0 = '2026-12-07T09:00:00Z';
 const NOW = new Date('2026-12-07T09:30:00Z');
+/** When the projection recorded a row by default: 25 minutes before NOW, so past the mark's 10-minute grace. */
+const RECORDED = new Date('2026-12-07T09:05:00Z');
 const USD = (n: bigint) => money(n, 'USD');
 
 let db: TestDatabase;
@@ -26,8 +30,11 @@ class Bank extends MemberAccountSimulator {
   listCalls = 0;
   unavailable = new Set<string>();
   failWith: Error | undefined;
+  /** Lists nothing (a bank that does not show a row the projection holds). */
+  silent = false;
   override async *transactions(input: { accountRef: string; from: string; to: string }): AsyncGenerator<MemberAccountTransaction> {
     this.listCalls += 1;
+    if (this.silent) return;
     if (this.unavailable.has(input.accountRef)) throw this.failWith ?? new MemberAccountError('PROVIDER_UNAVAILABLE', 'The bank is unavailable');
     yield* super.transactions(input);
   }
@@ -36,7 +43,10 @@ class Bank extends MemberAccountSimulator {
 class FlakySms extends NotifySimulator {
   failNext = 0;
   failedDeliveries = 0;
+  /** Every call to send, including a repeat of a key the simulator would answer from memory. */
+  attempts = 0;
   override async send(n: Notification, key: string): Promise<Delivery> {
+    this.attempts += 1;
     if (this.failedDeliveries > 0) {
       this.failedDeliveries -= 1;
       return { messageId: 'msg-failed', channel: n.channel, status: 'failed', failureCode: 'RATE_LIMITED' };
@@ -51,17 +61,17 @@ class FlakySms extends NotifySimulator {
 
 let seq = 0;
 let phones = 0;
-const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date } = {}) => {
+const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date; projection?: boolean } = {}) => {
   const provider = `bank${++seq}`;
   const clock = fixedClock(T0) as AdvanceableClock;
   const bank = new Bank(clock);
   const sms = new FlakySms();
   const users = new Map<string, UserAccount>();
   const notify = new NotifyService(sms, new PostgresPreferenceStore(db), o.notifyAt ?? (() => NOW));
-  const sweeper = (port: MemberAccountPort | 'none' = bank) =>
+  const sweeper = (port: MemberAccountPort | 'none' = bank, projection: boolean = o.projection ?? false) =>
     new PerDiemNotices({
       db,
-      flags: new StaticFlags(undefined, { 'wallet.perDiem': o.flag ?? true }),
+      flags: new StaticFlags(undefined, { 'wallet.perDiem': o.flag ?? true, 'notify.projectionNotices': projection }),
       port: port === 'none' ? undefined : port,
       provider,
       identity: { findUser: async (id) => users.get(id) },
@@ -87,7 +97,17 @@ const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date }
     if (phone) users.set(party, { partyId: party, phone, status: 'active', roles: [], createdAt: T0 });
     return { enrolment, party, accountRef: opened.accountRef, phone };
   };
-  return { provider, clock, bank, sms, homeRef, sweeper, student };
+  /** Posts the bank's rows into the projection as of `now` (their recorded_at), the way the backfill and the hint do; the bank's listing counter is then reset. */
+  const ingest = async (s: { enrolment: string; accountRef: string }, now: Date = RECORDED) => {
+    const accountId = await ensureAccount(db, { kind: 'per_diem', subjectId: s.enrolment, accountRef: s.accountRef, provider, currency: 'USD', market: 'IL', now });
+    bank.silent = false;
+    const projection = new ProjectionService({ db, flags: new StaticFlags(undefined, { 'ledger.projection': true, 'wallet.perDiem': true }), sources: { per_diem: perDiemSource(bank, provider) } });
+    await projection.ingestWindow({ accountId, from: new Date('2026-12-07T08:00:00Z'), to: now, now });
+    bank.listCalls = 0;
+    bank.silent = o.projection ?? false; // in projection mode the bank shows nothing to a sweep: only the projection can produce a notice
+    return accountId;
+  };
+  return { provider, clock, bank, sms, homeRef, sweeper, student, ingest };
 };
 
 const count = async (sql: string) => Number((await db.query<{ n: string }>(sql)).rows[0]!.n);
@@ -274,6 +294,190 @@ describe('PerDiemNotices (T-1223)', () => {
     await w.sweeper().sweep(NOW);
     expect(await count('select count(*) n from ledger.journal')).toBe(journals);
     expect(await count('select count(*) n from ops.transfer')).toBe(transfers);
+  });
+});
+
+describe('PerDiemNotices from the projection (T-1447)', () => {
+  const markers = (enrolment: string) => count(`select count(*) n from ops.workflow_marker where kind = '${NOTICE_MARKER_KIND}' and value = '${enrolment}'`);
+  const markOf = async (accountId: string) => (await db.query<{ value: string }>(`select value from ops.workflow_marker where kind = 'perdiem_notice_mark' and subject_id = $1 order by seq desc limit 1`, [accountId])).rows[0]?.value;
+
+  it('a projected row produces one notice, with no bank listing, no memo, no journal and no transfer', async () => {
+    const journals = await count('select count(*) n from ledger.journal');
+    const transfers = await count('select count(*) n from ops.transfer');
+    const w = world({ projection: true });
+    const s = await w.student();
+    w.bank.credit(s.accountRef, USD(2500n));
+    await w.bank.move({ fromRef: s.accountRef, toRef: w.homeRef, amount: USD(1234n), memo: 'Dinner with Dana Cohen' }, 'move-key-1447');
+    await w.ingest(s);
+    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+    expect(w.bank.listCalls).toBe(0);
+    expect(w.sms.sent.find((n) => n.template === CREDIT_TEMPLATE)).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '2500', currency: 'USD' } });
+    expect(w.sms.sent.find((n) => n.template === DEBIT_TEMPLATE)).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '1234', currency: 'USD' } });
+    expect(w.sms.sent).toHaveLength(2);
+    expect(JSON.stringify(w.sms.sent)).not.toMatch(/Dana|Dinner|Credit|d:chap|Noa/);
+    expect(await markers(s.enrolment)).toBe(4); // per entry: its own marker and the bank-path claim (see the switch test)
+    expect(await count('select count(*) n from ledger.journal')).toBe(journals);
+    expect(await count('select count(*) n from ops.transfer')).toBe(transfers);
+  });
+
+  it('the same row re-listed produces none, and a row listed later produces exactly one', async () => {
+    const w = world({ projection: true });
+    const s = await w.student();
+    const inGrace = new Date('2026-12-07T09:08:00Z'); // the mark does not pass the row yet, so every sweep reads it again
+    w.bank.credit(s.accountRef, USD(700n));
+    await w.ingest(s);
+    expect((await w.sweeper().sweep(inGrace)).sent).toBe(1);
+    await w.ingest(s, new Date('2026-12-07T09:06:00Z')); // the bank is listed again: the row is already posted
+    expect(await count(`select count(*) n from ops.external_ref where entity_type = 'projection_entry' and provider = '${w.provider}'`)).toBe(1); // one entry, listed twice
+    expect(await w.sweeper().sweep(inGrace)).toMatchObject({ scanned: 1, sent: 0, failed: 0 });
+    expect(w.sms.attempts).toBe(1); // not even tried a second time
+    w.bank.credit(s.accountRef, USD(900n));
+    await w.ingest(s, new Date('2026-12-07T09:07:00Z'));
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1 });
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0 });
+    expect(w.sms.attempts).toBe(2);
+    expect(w.sms.sent.map((n) => n.data.amount)).toEqual(['700', '900']);
+  });
+
+  it('flag off keeps today\'s path byte for byte: the bank listing, the bank-path claim, and the projection ignored', async () => {
+    const w = world();
+    const s = await w.student();
+    w.bank.credit(s.accountRef, USD(700n));
+    await w.ingest(s);
+    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+    expect(w.bank.listCalls).toBe(1);
+    const row = (await collect(w.bank, s.accountRef))[0]!;
+    expect(await count(`select count(*) n from ops.workflow_marker where kind = '${NOTICE_MARKER_KIND}' and claim = '${noticeHash(w.provider, row.transactionRef)}'`)).toBe(1);
+    expect(await markers(s.enrolment)).toBe(1);
+
+    const p = world(); // a projection row the (empty) bank does not list: flag off reads the bank only
+    const t = await p.student();
+    p.bank.credit(t.accountRef, USD(300n));
+    await p.ingest(t);
+    p.bank.silent = true;
+    expect(await p.sweeper().sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+    expect(p.sms.sent).toHaveLength(0);
+  });
+
+  it('flag on needs no member-account port: a market with no binding still notices from the projection', async () => {
+    const w = world({ projection: true });
+    const s = await w.student();
+    w.bank.credit(s.accountRef, USD(700n));
+    await w.ingest(s);
+    expect(await w.sweeper('none').sweep(NOW)).toMatchObject({ scanned: 1, sent: 1 });
+    expect(w.bank.listCalls).toBe(0);
+    const off = world({ projection: true, flag: false }); // wallet.perDiem still gates everything
+    const t = await off.student();
+    off.bank.credit(t.accountRef, USD(700n));
+    await off.ingest(t);
+    expect(await off.sweeper('none').sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+    expect(off.sms.sent).toHaveLength(0);
+  });
+
+  it('switching the source never tells a member twice about a row, in either direction', async () => {
+    const up = world();
+    const a = await up.student();
+    up.bank.credit(a.accountRef, USD(700n));
+    await up.ingest(a);
+    expect(await up.sweeper(up.bank, false).sweep(NOW)).toMatchObject({ sent: 1 }); // told by the bank path
+    up.bank.silent = true;
+    expect(await up.sweeper(up.bank, true).sweep(NOW)).toMatchObject({ scanned: 1, sent: 0 }); // flag turned on: the projection holds the same row
+    expect(up.sms.sent).toHaveLength(1);
+
+    const down = world({ projection: true });
+    const b = await down.student();
+    down.bank.credit(b.accountRef, USD(800n));
+    await down.ingest(b);
+    expect(await down.sweeper(down.bank, true).sweep(NOW)).toMatchObject({ sent: 1 }); // told from the projection
+    down.bank.silent = false;
+    expect(await down.sweeper(down.bank, false).sweep(NOW)).toMatchObject({ scanned: 1, sent: 0 }); // flag turned off again: the bank lists it
+    expect(down.sms.sent).toHaveLength(1);
+  });
+
+  it('a row older than the lookback is not noticed', async () => {
+    const w = world({ projection: true, lookbackMs: 60 * 60_000 });
+    const s = await w.student();
+    w.bank.credit(s.accountRef, USD(100n)); // posted at T0
+    await w.ingest(s);
+    expect(await w.sweeper().sweep(new Date(NOW.getTime() + 2 * 3_600_000))).toMatchObject({ scanned: 0, sent: 0 });
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1 });
+  });
+
+  it('the member rules are the bank path\'s: removed gets nothing, an opt-out and a missing phone are marked', async () => {
+    const w = world({ projection: true });
+    const gone = await w.student({ status: 'removed' });
+    const quiet = await w.student();
+    const nophone = await w.student({ phone: null });
+    await new PostgresPreferenceStore(db).set(quiet.party, { optOut: ['money'] }, NOW);
+    for (const s of [gone, quiet, nophone]) {
+      w.bank.credit(s.accountRef, USD(100n));
+      await w.ingest(s);
+    }
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 0, failed: 0 });
+    expect(w.sms.sent).toHaveLength(0);
+    expect(await markers(gone.enrolment)).toBe(0);
+    expect(await markers(quiet.enrolment)).toBeGreaterThan(0);
+    expect(await markers(nophone.enrolment)).toBeGreaterThan(0);
+  });
+
+  it('quiet hours leave the row unmarked and the mark behind it; a later sweep sends it once', async () => {
+    let at = new Date('2026-12-07T21:30:00Z'); // 23:30 in Asia/Jerusalem
+    const w = world({ projection: true, notifyAt: () => at });
+    const s = await w.student();
+    w.bank.credit(s.accountRef, USD(100n));
+    const accountId = await w.ingest(s);
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 0, deferred: 1 });
+    expect(await markers(s.enrolment)).toBe(0);
+    expect(await markOf(accountId)).toBeUndefined();
+    at = new Date('2026-12-08T06:00:00Z');
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1, deferred: 0 });
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0 });
+    expect(w.sms.sent).toHaveLength(1);
+  });
+
+  describe('the per-account high-water mark', () => {
+    it('moves to the last resolved row once it is 10 minutes old, and not before', async () => {
+      const w = world({ projection: true });
+      const s = await w.student();
+      w.bank.credit(s.accountRef, USD(100n));
+      const accountId = await w.ingest(s); // recorded 09:05
+      expect(await w.sweeper().sweep(new Date('2026-12-07T09:08:00Z'))).toMatchObject({ scanned: 1, sent: 1 });
+      expect(await markOf(accountId)).toBeUndefined(); // inside the grace: a row committed late could still land before it
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 0 });
+      expect(await markOf(accountId)).toMatch(/^2026-12-07T09:05:00\.000Z\|[0-9a-f-]{36}$/);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 0, sent: 0 }); // nothing at or below the mark is read again
+    });
+
+    it('a row recorded at or before the mark is not read; the mark is per account', async () => {
+      const w = world({ projection: true });
+      const a = await w.student();
+      const b = await w.student();
+      w.bank.credit(a.accountRef, USD(500n));
+      const accountA = await w.ingest(a);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1 });
+      expect(await markOf(accountA)).toBeDefined();
+      w.bank.credit(a.accountRef, USD(600n));
+      await w.ingest(a, new Date('2026-12-07T09:04:00Z')); // recorded before A's mark
+      w.bank.credit(b.accountRef, USD(700n));
+      await w.ingest(b); // B has no mark yet: its row is read
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1 });
+      expect(w.sms.sent.map((n) => n.data.amount)).toEqual(['500', '700']);
+    });
+
+    it('stops at the first row not resolved, so a row whose send failed is read again', async () => {
+      const w = world({ projection: true });
+      const s = await w.student();
+      w.bank.credit(s.accountRef, USD(100n));
+      const accountId = await w.ingest(s, new Date('2026-12-07T09:05:00Z'));
+      w.bank.credit(s.accountRef, USD(200n));
+      await w.ingest(s, new Date('2026-12-07T09:06:00Z'));
+      w.sms.failNext = 1; // the first row's send throws, the second goes
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 1, failed: 1 });
+      expect(await markOf(accountId)).toBeUndefined();
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 1, failed: 0 });
+      expect(await markOf(accountId)).toMatch(/^2026-12-07T09:06:00\.000Z\|/);
+      expect(w.sms.sent.map((n) => n.data.amount).sort()).toEqual(['100', '200']);
+    });
   });
 });
 
