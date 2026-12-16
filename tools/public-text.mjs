@@ -248,8 +248,9 @@ export function loadAllow(root) {
   return { allow, baseline, data, problems };
 }
 
+// stderr is piped, not inherited: a failure is reported by `refuse` as a fixed sentence, never as git's own text (T-1645).
 function trackedFiles(root) {
-  return execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'buffer', maxBuffer: 256 * 1024 * 1024 })
+  return execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'buffer', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024 })
     .toString('utf8')
     .split('\0')
     .filter(Boolean);
