@@ -599,3 +599,37 @@ describe('T-1638 TST-AUTH-009 (a) to (c): a failing expiry sweep never fails the
     }
   });
 });
+
+describe('T-1649 TST-AUTH-009 (E1) (E2): expireDue locks accounts only when an orphaned invite is to be removed', () => {
+  const expireBySql = async (requestId: string) => db.query(`update ops.approval_request set status = 'expired', decided_at = $2 where id = $1 and status in ('pending','awaiting_second_approval')`, [requestId, clock.now()]);
+  const locks = () => vi.spyOn(StaffRepository.prototype, 'lockAccounts');
+
+  it('(E1) with no orphaned invite expireDue makes no lockAccounts call and returns 0', async () => {
+    await trio();
+    const spy = locks();
+    try {
+      await expect(team.expireDue()).resolves.toBe(0);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('(E2) with two orphaned invites expireDue makes one lockAccounts call holding both ids, and removes both', async () => {
+    const { a } = await trio();
+    const p1 = await team.propose(a.actor, inviteOf('Late1'));
+    const p2 = await team.propose(a.actor, inviteOf('Late2'));
+    await expireBySql(p1.requestId);
+    await expireBySql(p2.requestId);
+    const spy = locks();
+    try {
+      await expect(team.expireDue()).resolves.toBe(2);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect([...spy.mock.calls[0]![0]].sort()).toEqual([p1.staffId, p2.staffId].sort());
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await status(p1.staffId)).toBe('removed');
+    expect(await status(p2.staffId)).toBe('removed');
+  });
+});
