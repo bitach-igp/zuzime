@@ -599,3 +599,33 @@ describe('T-1638 TST-AUTH-009 (a) to (c): a failing expiry sweep never fails the
     }
   });
 });
+
+describe('T-1649 TST-AUTH-009 (E1) (E2): expireDue locks accounts only when an invite is orphaned', () => {
+  it('(E1) with no orphaned invite expireDue makes no lockAccounts call', async () => {
+    await trio();
+    const lock = vi.spyOn(StaffRepository.prototype, 'lockAccounts');
+    try {
+      await expect(team.expireDue()).resolves.toBe(0);
+      expect(lock).not.toHaveBeenCalled();
+    } finally {
+      lock.mockRestore();
+    }
+  });
+
+  it('(E2) with two orphaned invites it makes one lockAccounts call with both ids', async () => {
+    const { a } = await trio();
+    const p1 = await team.propose(a.actor, inviteOf('LateOne'));
+    const p2 = await team.propose(a.actor, inviteOf('LateTwo'));
+    for (const p of [p1, p2]) {
+      await db.query(`update ops.approval_request set status = 'expired', decided_at = $2 where id = $1`, [p.requestId, clock.now()]);
+    }
+    const lock = vi.spyOn(StaffRepository.prototype, 'lockAccounts');
+    try {
+      await expect(team.expireDue()).resolves.toBe(2);
+      expect(lock).toHaveBeenCalledTimes(1);
+      expect([...lock.mock.calls[0]![0]].sort()).toEqual([p1.staffId, p2.staffId].sort());
+    } finally {
+      lock.mockRestore();
+    }
+  });
+});

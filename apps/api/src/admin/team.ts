@@ -191,7 +191,7 @@ export class TeamService {
       // T-1625: an invite request expired outside this service (SQL: ledger/0057, 0058) left its never-enrolled account `invited`, holding the address.
       // The account row is locked, then re-checked by setStatus, so two concurrent calls remove it and audit it once.
       const orphans = await tx.orphanedInvites();
-      await tx.lockAccounts(orphans.map((o) => o.staffId));
+      if (orphans.length > 0) await tx.lockAccounts(orphans.map((o) => o.staffId)); // T-1649: nothing to remove, nothing to lock
       let removed = 0;
       for (const o of orphans) {
         if (!(await tx.setStatus(o.staffId, 'invited', 'removed', now))) continue;
