@@ -324,14 +324,16 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && bookMoveOn))(
 });
 
 // Crowded ACH shape (T-1651, run by the desktop checker from handoff/desktop/T-1651-crowded-sandbox-shapes.md; an agent session never runs it): one 1-dollar
-// ACH (the smallest the API and `sendAch` take) from the platform chapter's checking account to a saved counterparty, then what the chapter feed and the
+// ACH (the adapter's minimum, 100 cents) from the platform chapter's checking account to a saved counterparty, then what the chapter feed and the
 // checking account's own feed (`GET .../accounts/{id}/transactions`) list for it, read once a second for up to 10 seconds, then a cancel (if the API
 // allows it) and the same two reads again. It records facts for docs/vendors/crowded/README.md; it asserts none of the shapes. Rows are told apart from
-// older ones by id (a read before the send is the baseline), so no clock is compared. OPT-IN like K2, for the same reason: on top of SANDBOX_CONTRACTS,
-// the token and the chapter it needs CROWDED_SANDBOX_ACH_PROBE=1, read from `process.env` (not the `env` helper) so that tools/release/sandbox-contract-workflow.test.mjs
-// does not ask for a workflow secret; sandbox-contract.yml does not set it. It runs against SANDBOX_BASE_URL only. The counterparty is the newest saved
-// recipient (a side-effect-free quote says whether it resolves to an internal account, which skips the ACH fee, so a recipient that does not is preferred);
-// with none, the block fails and nothing is sent.
+// older ones by id: a read before the send is the baseline. Both feeds are read with a 7-day lower bound on the PC clock, so only a clock wrong by days could
+// hide a row. OPT-IN like K2, for the same reason: on top of SANDBOX_CONTRACTS, the token and the chapter it needs CROWDED_SANDBOX_ACH_PROBE=1, read from
+// `process.env` (not the `env` helper) so that tools/release/sandbox-contract-workflow.test.mjs does not ask for a workflow secret; sandbox-contract.yml does
+// not set it. It runs against SANDBOX_BASE_URL only. The counterparty is the first saved recipient the list gives whose side-effect-free quote answers and
+// does not say it resolves to an internal account (the block avoids those, so that the debit and fee rows both show); a recipient whose quote errors is
+// skipped, and with none usable the block fails and nothing is sent. Once the ACH is sent the cancel always runs (a `finally`), even when a read failed;
+// an unknown outcome of the send itself is printed and not retried, and the failure then says an ACH may be outstanding.
 // Prints SAFE FIELDS only: a feed, a row's `type` (a plain word or `other`), its direction, whether it has a `transactionId` and a `counterparty`, whether our
 // addenda text is in its title, elsewhere in it, or not in it, and the second it first appeared; for the cancel, the HTTP status, the response's `status` word and
 // the NAMES of its fields. Never an amount, a fee, a balance, a vendor id or vendor text; a failure says the step and the HTTP status or error code only.
@@ -352,6 +354,38 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && achProbeOn))(
     const lines: string[] = [];
     let step = 'start';
     let failure: string | undefined;
+    let sent: { paymentRef: string; status: string } | undefined;
+    let outstanding = false;
+    let canceled = false;
+    const from = new Date(Date.now() - 7 * 86_400_000).toISOString();
+    const feeds: Record<'chapter' | 'account', string> = { chapter: `/chapters/${chapterId}/transactions`, account: '' };
+    const known = { chapter: new Set<string>(), account: new Set<string>() };
+    // Rows that are new since `known`, read once a second for 10 seconds, with the second each first showed.
+    const watch = async (): Promise<Record<'chapter' | 'account', Map<string, string>>> => {
+      const seen = { chapter: new Map<string, string>(), account: new Map<string, string>() };
+      for (let second = 1; second <= 10; second++) {
+        for (const feed of ['chapter', 'account'] as const) {
+          for await (const t of client.list(feeds[feed], { 'filter[createdAt][min]': from })) {
+            if (!isRecord(t)) continue;
+            const id = String(t['id']);
+            if (known[feed].has(id) || seen[feed].has(id)) continue;
+            const tid = t['transactionId'];
+            const title = typeof t['title'] === 'string' ? t['title'] : '';
+            const where = title.includes(addenda) ? 'title' : JSON.stringify(t).includes(addenda) ? 'elsewhere' : 'no';
+            seen[feed].set(id, `type=${plainWord(t['type'])} direction=${plainWord(t['direction'])} transactionId=${(typeof tid === 'string' && tid !== '') || typeof tid === 'number' ? 'yes' : 'no'} counterparty=${isRecord(t['counterparty']) ? 'yes' : 'no'} addenda=${where} firstSeenAtSecond=${second}`);
+          }
+        }
+        if (second < 10) await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+      return seen;
+    };
+    const report = (phase: string, seen: Record<'chapter' | 'account', Map<string, string>>) => {
+      for (const feed of ['chapter', 'account'] as const) {
+        lines.push(`${phase} ${feed} feed: new rows=${seen[feed].size}`);
+        for (const row of seen[feed].values()) lines.push(`${phase} ${feed} feed row: ${row}`);
+        for (const id of seen[feed].keys()) known[feed].add(id);
+      }
+    };
     try {
       step = 'find a counterparty';
       const listed = await client.get(`/chapters/${chapterId}/counterparties`, { 'filter[type]': 'recipient', 'pagination[limit]': 5, 'pagination[offset]': 0 });
@@ -359,76 +393,72 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && achProbeOn))(
       const candidates = items.filter(isRecord).map((x) => x['id']).filter((id): id is string | number => typeof id === 'string' || typeof id === 'number').map(String);
       if (candidates.length === 0) throw new ProbeStop('the sandbox lists no saved recipient for the chapter');
       let counterpartyRef: string | undefined;
-      let internal: boolean | undefined;
       for (const id of candidates) {
-        let converts: boolean | undefined;
         try {
           const q = await client.post(`/chapters/${chapterId}/payments/quotes/ach`, { amount: toCents(money(100n, 'USD')), applyFee: true, sameDay: false, counterpartyId: id });
-          converts = isRecord(q.data) ? q.data['convertsToInstantTransfer'] === true : undefined;
+          if (isRecord(q.data) && q.data['convertsToInstantTransfer'] !== true) {
+            counterpartyRef = id;
+            break;
+          }
         } catch {
-          converts = undefined;
+          // a recipient whose quote errors is skipped
         }
-        if (counterpartyRef === undefined || converts !== true) [counterpartyRef, internal] = [id, converts];
-        if (converts !== true) break;
       }
-      lines.push(`counterparty: recipients listed=${candidates.length} chosen resolves to an internal account=${internal === undefined ? 'unknown' : internal ? 'yes' : 'no'}`);
+      lines.push(`counterparty: recipients listed=${candidates.length} usable (quote answered, not an internal account)=${counterpartyRef === undefined ? 'none' : 'one'}`);
+      if (counterpartyRef === undefined) throw new ProbeStop('no listed recipient has a quote that answers and says it is not an internal account');
 
       step = 'read the baseline';
-      const from = new Date(Date.now() - 3_600_000).toISOString();
       const checkingId = (await bank.account(chapterId)).accountRef.replace(/^a:/, '');
-      const feeds = { chapter: `/chapters/${chapterId}/transactions`, account: `/chapters/${chapterId}/accounts/${checkingId}/transactions` } as const;
-      const known = { chapter: new Set<string>(), account: new Set<string>() };
+      feeds.account = `/chapters/${chapterId}/accounts/${checkingId}/transactions`;
       for (const feed of ['chapter', 'account'] as const) for await (const t of client.list(feeds[feed], { 'filter[createdAt][min]': from })) if (isRecord(t)) known[feed].add(String(t['id']));
-      // Rows that are new since `known`, read once a second for 10 seconds, with the second each first showed.
-      const watch = async (): Promise<Record<'chapter' | 'account', Map<string, string>>> => {
-        const seen = { chapter: new Map<string, string>(), account: new Map<string, string>() };
-        for (let second = 1; second <= 10; second++) {
-          for (const feed of ['chapter', 'account'] as const) {
-            for await (const t of client.list(feeds[feed], { 'filter[createdAt][min]': from })) {
-              if (!isRecord(t)) continue;
-              const id = String(t['id']);
-              if (known[feed].has(id) || seen[feed].has(id)) continue;
-              const tid = t['transactionId'];
-              const title = typeof t['title'] === 'string' ? t['title'] : '';
-              const where = title.includes(addenda) ? 'title' : JSON.stringify(t).includes(addenda) ? 'elsewhere' : 'no';
-              seen[feed].set(id, `type=${plainWord(t['type'])} direction=${plainWord(t['direction'])} transactionId=${(typeof tid === 'string' && tid !== '') || typeof tid === 'number' ? 'yes' : 'no'} counterparty=${isRecord(t['counterparty']) ? 'yes' : 'no'} addenda=${where} firstSeenAtSecond=${second}`);
-            }
-          }
-          if (second < 10) await new Promise((resolve) => setTimeout(resolve, 1000));
-        }
-        return seen;
-      };
-      const report = (phase: string, seen: Record<'chapter' | 'account', Map<string, string>>) => {
-        for (const feed of ['chapter', 'account'] as const) {
-          lines.push(`${phase} ${feed} feed: new rows=${seen[feed].size}`);
-          for (const row of seen[feed].values()) lines.push(`${phase} ${feed} feed row: ${row}`);
-          for (const id of seen[feed].keys()) known[feed].add(id);
-        }
-      };
 
       step = 'send the ACH';
-      const sent = await bank.sendAch({ entityRef: chapterId, counterpartyRef: counterpartyRef!, amount: money(100n, 'USD'), addenda, idempotencyKey: `sandbox-ach-probe-${unique}` });
+      try {
+        sent = await bank.sendAch({ entityRef: chapterId, counterpartyRef, amount: money(100n, 'USD'), addenda, idempotencyKey: `sandbox-ach-probe-${unique}` });
+      } catch (e) {
+        // A refusal sent nothing; any other answer (a 409, a timeout, an outage) leaves the outcome unknown. The send is never retried.
+        outstanding = !(e instanceof InstitutionBankingError && (e.code === 'REJECTED' || e.code === 'VALIDATION_FAILED'));
+        throw e;
+      }
       lines.push(`ach originated: status=${sent.status}`);
 
       step = 'read the feeds after the send';
       report('before cancel', await watch());
-
-      step = 'cancel';
-      try {
-        const r = await client.post(`/chapters/${chapterId}/payments/${sent.paymentRef.split(':')[1]}/cancel`);
-        const keys = isRecord(r.data) ? Object.keys(r.data).filter((k) => /^[A-Za-z_]{1,40}$/.test(k)).slice(0, 30).join(',') : '';
-        lines.push(`cancel: HTTP ${r.status} status=${isRecord(r.data) ? plainWord(r.data['status']) : 'other'} fields=${keys}`);
-      } catch (e) {
-        lines.push(`cancel: refused ${safeFailure(e)}`);
-      }
-
-      step = 'read the feeds after the cancel';
-      report('after cancel', await watch());
     } catch (e) {
-      failure = `Crowded ACH shape probe failed at "${step}": ${safeFailure(e)}${['start', 'find a counterparty', 'read the baseline'].includes(step) ? '; nothing was sent' : ''}`;
+      failure = `Crowded ACH shape probe failed at "${step}": ${safeFailure(e)}${sent === undefined && !outstanding ? '; nothing was sent' : ''}`;
       lines.push(failure);
+    } finally {
+      // Once the ACH exists the cancel runs whatever failed before it.
+      if (sent !== undefined) {
+        try {
+          const r = await client.post(`/chapters/${chapterId}/payments/${sent.paymentRef.split(':')[1]}/cancel`);
+          canceled = true;
+          const keys = isRecord(r.data) ? Object.keys(r.data).filter((k) => /^[A-Za-z_]{1,40}$/.test(k)).slice(0, 30).join(',') : '';
+          lines.push(`cancel: HTTP ${r.status} status=${isRecord(r.data) ? plainWord(r.data['status']) : 'other'} fields=${keys}`);
+        } catch (e) {
+          lines.push(`cancel: refused ${safeFailure(e)}`);
+        }
+        if (failure === undefined) {
+          try {
+            step = 'read the feeds after the cancel';
+            report('after cancel', await watch());
+          } catch (e) {
+            failure = `Crowded ACH shape probe failed at "${step}": ${safeFailure(e)}`;
+            lines.push(failure);
+          }
+        }
+        if (failure !== undefined) {
+          const note = canceled ? 'the ACH was sent and the cancel went through' : 'an ACH may be outstanding: the cancel did not go through, cancel it in the Crowded app';
+          failure += `; ${note}`;
+          lines.push(note);
+        }
+      } else if (outstanding) {
+        const note = 'the outcome of the send is unknown and was not retried: an ACH may be outstanding, look for it in the Crowded app';
+        failure += `; ${note}`;
+        lines.push(note);
+      }
+      console.info(`crowded ach shape sandbox:\n${lines.join('\n')}`);
     }
-    console.info(`crowded ach shape sandbox:\n${lines.join('\n')}`);
     if (failure !== undefined) throw new Error(failure);
   }, 180_000);
 });
