@@ -18,7 +18,7 @@ import { CREDIT_TEMPLATE, DEBIT_TEMPLATE, entryNoticeHash, noticeHash, noticeKey
 
 const T0 = '2026-12-07T09:00:00Z';
 const NOW = new Date('2026-12-07T09:30:00Z');
-/** When the projection recorded a row by default: 25 minutes before NOW, so past the mark's 10-minute grace. */
+/** When the projection recorded a row by default: 25 minutes before NOW; nothing in the sweep depends on that age. */
 const RECORDED = new Date('2026-12-07T09:05:00Z');
 const USD = (n: bigint) => money(n, 'USD');
 
@@ -328,13 +328,13 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
   it('the same row re-listed produces none, and a row listed later produces exactly one', async () => {
     const w = world({ projection: true });
     const s = await w.student();
-    const inGrace = new Date('2026-12-07T09:08:00Z'); // soon after the row was recorded: nothing about the sweep depends on that age
+    const soonAfter = new Date('2026-12-07T09:08:00Z'); // soon after the row was recorded: nothing about the sweep depends on that age
     w.bank.credit(s.accountRef, USD(700n));
     await w.ingest(s);
-    expect((await w.sweeper().sweep(inGrace)).sent).toBe(1);
+    expect((await w.sweeper().sweep(soonAfter)).sent).toBe(1);
     await w.ingest(s, new Date('2026-12-07T09:06:00Z')); // the bank is listed again: the row is already posted
     expect(await count(`select count(*) n from ops.external_ref where entity_type = 'projection_entry' and provider = '${w.provider}'`)).toBe(1); // one entry, listed twice
-    expect(await w.sweeper().sweep(inGrace)).toMatchObject({ scanned: 0, sent: 0, failed: 0 });
+    expect(await w.sweeper().sweep(soonAfter)).toMatchObject({ scanned: 0, sent: 0, failed: 0 });
     expect(w.sms.attempts).toBe(1); // not even tried a second time
     w.bank.credit(s.accountRef, USD(900n));
     await w.ingest(s, new Date('2026-12-07T09:07:00Z'));
