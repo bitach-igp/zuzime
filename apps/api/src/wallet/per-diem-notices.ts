@@ -45,8 +45,9 @@
 // notify key (`{noticeKey}:push`) and the SMS keeps `{noticeKey}` as before: an adapter caches a delivery per key, so a failed push under the SMS's key would answer
 // the fallback with the failed push. The claim marker is written after either channel's answer, so a replay after the fallback sends nothing on either. The
 // existing gate (opt-out, per-channel allow-list, quiet hours: NotifyService) runs ahead of the channel, per send and unchanged: a push deferred by quiet hours
-// leaves the row unmarked as an SMS does; a push 'suppressed' (opted out, or push not in the member's allow-list for money) is an answer and is marked, with NO SMS
-// (builder default; whether it falls back is open, see the card). A push whose send THROWS keeps T-1224's behaviour for a thrown send: counted failed, row unmarked,
+// leaves the row unmarked as an SMS does; a push 'suppressed' as opted out is an answer for every channel: marked, no SMS; a push 'suppressed' as
+// channel_not_allowed (the member's money allow-list has no push) goes on to the SMS, which meets the same gate, so a list with no SMS either ends suppressed there and the
+// row is marked; neither case is counted failed. A push whose send THROWS keeps T-1224's behaviour for a thrown send: counted failed, row unmarked,
 // retried next run; it does not fall back. The push carries what the SMS carries (template, amount and currency, locale en, category money) and nothing more.
 import { createHash } from 'node:crypto';
 import { isMemberAccountPort, type MemberAccountPort, type MemberAccountTransaction, type NotifyService } from '@zuz/ports';
@@ -193,9 +194,10 @@ export class PerDiemNotices {
           out.deferred += 1;
           return 'deferred';
         }
-        if (o.action === 'suppressed') return { delivered: false }; // an answer: marked, no SMS
-        if (o.delivery.status !== 'failed') return { delivered: true }; // accepted: never followed by an SMS
-        pushFailed = true; // permanent for the push: the SMS below is the fallback
+        if (o.action === 'suppressed' && o.reason === 'opted_out') return { delivered: false }; // an answer for every channel: marked, no SMS
+        // 'channel_not_allowed': the member's allow-list leaves push out, which is no push to use; the SMS below goes through the same gate (an allow-list without SMS ends suppressed there).
+        if (o.action === 'sent' && o.delivery.status !== 'failed') return { delivered: true }; // accepted: never followed by an SMS
+        if (o.action === 'sent') pushFailed = true; // permanent for the push: the SMS below is the fallback
       } catch {
         out.failed += 1;
         return 'threw';

@@ -635,6 +635,46 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       expect(texts(w)).toHaveLength(0);
       expect(w.sms.attempts).toBe(1);
     });
+
+    it('a member with a token whose money allow-list is SMS only gets exactly one SMS and no push, and a replay sends nothing', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
+      await new PostgresPreferenceStore(db).set(s.party, { channels: { money: ['sms'] } }, NOW);
+      await credited(w, s, 2500n);
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0 });
+      expect(pushes(w)).toHaveLength(0);
+      expect(texts(w)).toHaveLength(1);
+      expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, data: { amount: '2500', currency: 'USD' } });
+      expect(w.sms.attempts).toBe(1); // the push never reached the adapter: the gate answered it
+      expect(await markers(s.enrolment)).toBeGreaterThan(0);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: projection ? 0 : 1, sent: 0, failed: 0 });
+      expect(w.sms.attempts).toBe(1);
+      expect(texts(w)).toHaveLength(1);
+    });
+
+    it('an allow-list with neither push nor SMS ends suppressed: nothing sent, not counted failed, the row marked', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
+      await new PostgresPreferenceStore(db).set(s.party, { channels: { money: ['email'] } }, NOW);
+      await credited(w, s, 100n);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 0, failed: 0, deferred: 0 });
+      expect(w.sms.attempts).toBe(0);
+      expect(await markers(s.enrolment)).toBeGreaterThan(0);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, failed: 0 });
+      expect(w.sms.attempts).toBe(0);
+    });
+
+    it('an opted-out member with a token gets neither a push nor an SMS, and the row is marked', async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
+      await new PostgresPreferenceStore(db).set(s.party, { optOut: ['money'] }, NOW);
+      await credited(w, s, 100n);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 0, failed: 0 });
+      expect(w.sms.attempts).toBe(0);
+      expect(await markers(s.enrolment)).toBeGreaterThan(0);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, failed: 0 });
+      expect(w.sms.attempts).toBe(0);
+    });
   });
 
   it('the push carries the amount and currency only: no memo, name, ref or balance (the SMS\'s own shape)', async () => {
@@ -657,16 +697,6 @@ describe('PerDiemNotices by push first (T-1613)', () => {
     expect(await markers(s.enrolment)).toBe(1);
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, failed: 0 });
     expect(w.sms.attempts).toBe(1);
-  });
-
-  it('the opt-out gate still stands ahead of the channel: an opted-out member gets neither a push nor an SMS, and the row is marked', async () => {
-    const w = world();
-    const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
-    await new PostgresPreferenceStore(db).set(s.party, { optOut: ['money'] }, NOW);
-    w.bank.credit(s.accountRef, USD(100n));
-    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 0, failed: 0 });
-    expect(w.sms.attempts).toBe(0);
-    expect(await markers(s.enrolment)).toBe(1);
   });
 
   it('quiet hours still defer through NotifyService before the channel: the row is left unmarked, and a later sweep pushes it once', async () => {
