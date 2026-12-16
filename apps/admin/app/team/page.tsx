@@ -157,6 +157,7 @@ export default async function TeamPage({ searchParams }: { searchParams: Promise
               <td>{m.passkeys}</td>
               <td>{m.lastSignInAt ? when(m.lastSignInAt) : '—'}</td>
               <td>
+                <a href={`/team/${m.id}/audit`}>Audit</a>{' '}
                 {view.canPropose ? (
                   <>
                     {m.roleChange.allowed ? (

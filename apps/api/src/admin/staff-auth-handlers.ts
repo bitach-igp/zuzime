@@ -35,10 +35,10 @@ export interface StaffAuthHandlerDeps {
 }
 
 export function staffAuthHandlers(d: StaffAuthHandlerDeps): Record<string, Handler> {
-  /** The one gate of the public routes: a valid console assertion, or 401. Nothing else about the caller is learned from it. */
+  /** The one gate of the public routes: a valid console assertion, or 401 `CONSOLE_ASSERTION_INVALID` (one body, whatever was wrong). Nothing else about the caller is learned from it. */
   const assertConsole = async (req: HttpRequest): Promise<void> => {
     const m = /^Bearer\s+(\S+)$/i.exec(req.headers['authorization'] ?? '');
-    if (!m) throw new DomainError('UNAUTHENTICATED', 'Console assertion not valid');
+    if (!m) throw new DomainError('CONSOLE_ASSERTION_INVALID', 'Console assertion not valid');
     await verifyConsoleAssertion(m[1]!, d.jwks, d.clock);
   };
   const sessionSecret = (req: HttpRequest): string => {

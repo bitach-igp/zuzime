@@ -263,6 +263,40 @@ describe('staff session through the Next proxy (TST-AUTH-009 b, c, h)', () => {
     expect(failed.status).toBe(500);
   });
 
+  it('(e, T-1624) CONSOLE_ASSERTION_INVALID is a bare 500 with the security headers and no Set-Cookie (the staff cookie is not cleared, nobody is signed out); UNAUTHENTICATED still redirects and clears', async () => {
+    const { api, call } = await boot();
+    const cookie = `__Host-zuz_admin_staff=${SECRET}`;
+    api.answer = () => Response.json({ type: 'https://api.zuz.example/errors/console-assertion-invalid', title: 'Console assertion invalid', status: 401, code: 'CONSOLE_ASSERTION_INVALID' }, { status: 401 });
+    const failed = await call('/customers/abc', { cookie });
+    expect(failed.status).toBe(500);
+    expect(failed.headers.get('set-cookie')).toBeNull();
+    expect(failed.headers.get('location')).toBeNull();
+    expect(failed.headers.get('cache-control')).toBe('no-store');
+    expect(failed.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(failed.headers.get('content-security-policy')).toBeTruthy();
+    // the same for a 401 with no problem body of its own (a gateway): not a sign-out either
+    api.answer = () => new Response('<html>unauthorized</html>', { status: 401 });
+    const gateway = await call('/customers/abc', { cookie });
+    expect([gateway.status, gateway.headers.get('set-cookie')]).toEqual([500, null]);
+    api.answer = () => Response.json({ code: 'UNAUTHENTICATED' }, { status: 401 });
+    const dead = await call('/customers/abc', { cookie });
+    expect(dead.status).toBe(303);
+    expect(dead.headers.get('set-cookie') ?? '').toMatch(/^__Host-zuz_admin_staff=;/);
+  });
+
+  it('(T-1628 c) a gate that throws logs one line starting "admin proxy: gate failed:" with the error and the problem code, and nothing of the cookie value', async () => {
+    const { api, call } = await boot();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    api.answer = () => Response.json({ code: 'CONSOLE_ASSERTION_INVALID' }, { status: 401 });
+    const res = await call('/customers/abc', { cookie: `__Host-zuz_admin_staff=${SECRET}` });
+    expect(res.status).toBe(500);
+    expect(log).toHaveBeenCalledTimes(1);
+    const line = log.mock.calls[0]!.map(String).join(' ');
+    expect(line).toMatch(/^admin proxy: gate failed:/);
+    expect(line).toMatch(/CONSOLE_ASSERTION_INVALID/);
+    expect(line).not.toContain(SECRET);
+  });
+
   it('(c) the cleared cookie is not Secure only for a local console over http', async () => {
     const { api, call } = await boot({ ADMIN_ENVIRONMENT: 'local', ADMIN_BASE_URL: 'http://localhost:3100' });
     api.answer = () => Response.json({ code: 'UNAUTHENTICATED' }, { status: 401 });

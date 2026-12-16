@@ -115,6 +115,59 @@ describe('the console assertion on enrol and sign-in (a), (d)', () => {
   });
 });
 
+describe('a console that cannot prove itself is not a dead session (T-1624, TST-AUTH-009 a, b)', () => {
+  const PUBLIC_ROUTES: readonly (readonly [string, string, unknown])[] = [
+    ['POST', '/v1/admin/auth/enrol', { code: 'invite-code-0001' }],
+    ['POST', '/v1/admin/auth/sign-in', { attemptId: 'attempt-0001' }],
+    ['GET', '/v1/admin/auth/session', undefined],
+    ['DELETE', '/v1/admin/auth/session', undefined],
+  ];
+
+  it('(a) an expired, wrong-key, wrong-audience and missing assertion each answer 401 CONSOLE_ASSERTION_INVALID with one identical body on all four public routes', async () => {
+    const stale = new Date(clock.now().getTime() - 61_000);
+    const bad: Record<string, string | undefined> = {
+      missing: undefined,
+      expired: await jwt(CONSOLE_AUDIENCE, { iat: stale, exp: new Date(stale.getTime() + 60_000) }),
+      wrongKey: await jwt(CONSOLE_AUDIENCE, { key: otherKey }),
+      wrongAudience: await jwt(STAFF_AUDIENCE),
+    };
+    const bodies = new Set<string>();
+    for (const [method, url, body] of PUBLIC_ROUTES) {
+      for (const [why, t] of Object.entries(bad)) {
+        const r = await call(method, url, body, { 'x-staff-session': 'zss_whatever', ...(t === undefined ? {} : { authorization: `Bearer ${t}` }) });
+        expect([why, method, url, r.status, bodyOf(r)['code']]).toEqual([why, method, url, 401, 'CONSOLE_ASSERTION_INVALID']);
+        const { traceId: _traceId, ...rest } = bodyOf(r);
+        bodies.add(JSON.stringify(rest));
+      }
+    }
+    expect(bodies.size).toBe(1);
+  });
+
+  it('(b) a valid assertion with an unknown, revoked or idle session is 401 UNAUTHENTICATED; a bad assertion with a live secret is CONSOLE_ASSERTION_INVALID', async () => {
+    const { device } = await enrolThroughRoutes();
+    const live = bodyOf(await signIn(device))['sessionSecret'] as string;
+    const ended = bodyOf(await signIn(device))['sessionSecret'] as string;
+    expect((await asConsole('DELETE', '/v1/admin/auth/session', undefined, { 'x-staff-session': ended })).status).toBe(204);
+    for (const secret of ['zss_unknown_secret', ended]) {
+      const r = await asConsole('GET', '/v1/admin/auth/session', undefined, { 'x-staff-session': secret });
+      expect([r.status, bodyOf(r)['code']]).toEqual([401, 'UNAUTHENTICATED']);
+    }
+    // a bad assertion never reveals whether the secret is live: the live and the dead secret answer the same body
+    const wrong = await jwt(CONSOLE_AUDIENCE, { key: otherKey });
+    for (const secret of [live, 'zss_unknown_secret']) {
+      const r = await call('GET', '/v1/admin/auth/session', undefined, { authorization: `Bearer ${wrong}`, 'x-staff-session': secret });
+      expect([r.status, bodyOf(r)['code']]).toEqual([401, 'CONSOLE_ASSERTION_INVALID']);
+    }
+    // the bad-assertion DELETE did not end the live session
+    await call('DELETE', '/v1/admin/auth/session', undefined, { authorization: `Bearer ${wrong}`, 'x-staff-session': live });
+    expect((await asConsole('GET', '/v1/admin/auth/session', undefined, { 'x-staff-session': live })).status).toBe(200);
+    // idle: past the idle window with a valid assertion at the new time
+    clock.advance(31 * 60_000);
+    const idle = await asConsole('GET', '/v1/admin/auth/session', undefined, { 'x-staff-session': live });
+    expect([idle.status, bodyOf(idle)['code']]).toEqual([401, 'UNAUTHENTICATED']);
+  });
+});
+
 describe('enrol, sign-in and the session (b), (c), (e)', () => {
   it('a founding enrolment answers options, then a session secret and a StaffSession with roles [admin]', async () => {
     const { step1, done, staffId } = await enrolThroughRoutes();

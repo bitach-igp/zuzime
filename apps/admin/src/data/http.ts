@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -216,6 +216,24 @@ const priceRule = (r: Schemas['PriceRule']): PriceRuleRow => ({
 export const staffMember = (m: Schemas['ZuzStaffMember']): StaffMemberRow => ({ id: m.id, displayName: m.displayName, emailMasked: m.emailMasked, status: m.status, roles: [...m.roles], passkeys: m.passkeys, ...(m.lastSignInAt ? { lastSignInAt: m.lastSignInAt } : {}) });
 export const staffChange = (c: Schemas['ZuzStaffChange']): StaffChangeRow => ({ id: c.id, staffId: c.staffId, change: c.change, ...(c.roles ? { roles: [...c.roles] } : {}), status: c.status, proposedBy: c.proposedBy, expiresAt: c.expiresAt });
 
+/** A legal proposal (T-1622) as A08 reads it: the whole draft, kept as the API sent it (plain text, shown as text). */
+export const legalProposal = (p: Schemas['LegalProposal']): LegalProposalRow => ({
+  id: p.id,
+  docKey: p.docKey,
+  title: { en: p.title.en, he: p.title.he },
+  body: { en: p.body.en, he: p.body.he },
+  ...(p.changeSummary ? { changeSummary: { en: p.changeSummary.en, he: p.changeSummary.he } } : {}),
+  material: p.material,
+  effectiveAt: p.effectiveAt,
+  expiresAt: p.expiresAt,
+  status: p.status,
+  approvals: p.approvals,
+  requestedBy: p.requestedBy,
+  ...(p.published ? { publishedVersion: p.published.version } : {}),
+});
+/** Only what the page shows of a text in force: the bodies stay behind. */
+const legalInForce = (d: Schemas['LegalDocument']): LegalInForce => ({ docKey: d.docKey, version: d.version, title: { en: d.title.en, he: d.title.he }, effectiveAt: d.effectiveAt });
+
 const mapError = (e: unknown): never => {
   if (e instanceof ApiError) {
     const code = e.problem.code;
@@ -229,6 +247,11 @@ const mapError = (e: unknown): never => {
   }
   throw e;
 };
+
+const restrictedLogs = new WeakSet<object>();
+const restricted = <T extends object>(log: T): T => (restrictedLogs.add(log), log);
+/** True when `auditLog()` came back empty because the API answered 403: the log is "not shown to your role", not "nothing happened". */
+export const auditRestricted = (log: readonly unknown[]): boolean => restrictedLogs.has(log);
 
 export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(market: Market): Client; markets: readonly Market[] } {
   const clientFor = (baseUrl: string): Client =>
@@ -461,13 +484,42 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       return staffMember(await run(() => client.post('/admin/team/{id}/suspensions', { path: { id: staffId }, body: { reason }, idempotencyKey: key })));
     },
 
+    async staffAudit(staffId) {
+      const r = await run(() => client.get('/admin/audit', { query: { subject: staffId, limit: 200 } }));
+      // Only this person's rows: a row the API returns for another subject is dropped, never shown under this name.
+      return r.items.filter((e) => e.subject === staffId).map((e) => ({ seq: e.seq, at: e.at, actorId: e.actorId, actorRole: e.actorRole, action: e.action, reason: e.reason, payload: e.payload }));
+    },
+    async verifyAudit() {
+      const r = await run(() => client.post('/admin/audit/verify'));
+      return { ok: r.ok, entries: r.entries, ...(r.brokenAtSeq !== undefined ? { brokenAtSeq: r.brokenAtSeq } : {}), ...(r.reason ? { reason: r.reason } : {}) };
+    },
+    // A08 (T-1622). The list answers every open proposal's whole text (about 12 MB at the limits): it is read per request and handed on, never cached or logged.
+    async listLegalProposals() {
+      const [proposals, inForce] = await Promise.all([run(() => client.get('/admin/legal/documents')), run(() => client.get('/legal/documents'))]);
+      return { inForce: inForce.items.map(legalInForce), proposals: proposals.items.map(legalProposal) } satisfies LegalOverview;
+    },
+    async proposeLegalDocument(input) {
+      const body = { docKey: input.docKey, title: input.title, body: input.body, ...(input.changeSummary ? { changeSummary: input.changeSummary } : {}), material: input.material, effectiveAt: input.effectiveAt };
+      return legalProposal(await run(() => client.post('/admin/legal/documents', { body })));
+    },
+    async approveLegalDocument(requestId) {
+      return legalProposal(await run(() => client.post('/admin/legal/documents/{requestId}/approve', { path: { requestId } })));
+    },
+
     async auditLog() {
       // The API audits per subject; the console's log is the union over the flags that changed.
       const flags = await data.listFlags();
       const out: { at: string; actor: string; action: string; subject: string; detail?: string | undefined }[] = [];
       for (const f of flags) {
         if (!f.lastChangedAt) continue;
-        const r = await run(() => client.get('/admin/audit', { query: { subject: f.key, limit: 20 } }));
+        let r;
+        try {
+          r = await client.get('/admin/audit', { query: { subject: f.key, limit: 20 } });
+        } catch (e) {
+          // The audit log is shown to admin and compliance staff (T-1623): another role gets an empty list, flagged, not a failed page.
+          if (e instanceof ApiError && e.problem.code === 'FORBIDDEN') return restricted([]);
+          return mapError(e);
+        }
         for (const e of r.items) out.push({ at: e.at, actor: e.actorId, action: e.action, subject: e.subject, detail: e.reason });
       }
       return out.sort((a, b) => b.at.localeCompare(a.at));

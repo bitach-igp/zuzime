@@ -63,6 +63,26 @@ describe('boot with a real environment (T-0923)', () => {
     expect(lines).toEqual([]);
   });
 
+  // T-1628 (b): `local` drops the __Host- prefix and Secure over http, so it is for a console on this machine only.
+  it('TST-AUTH-009 (b) local boots on a localhost, 127.0.0.1 or [::1] base URL, fails on any other host naming ADMIN_BASE_URL and not its value; staging boots on that other host', async () => {
+    for (const url of ['http://localhost:3001', 'http://127.0.0.1:3001', 'http://[::1]:3001']) {
+      const { exit, lines } = await boot({ ...local, ADMIN_BASE_URL: url });
+      expect([url, exit.mock.calls.length, lines]).toEqual([url, 0, []]);
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    }
+    const remote = 'https://admin.staging.zuzime.com';
+    const bad = await boot({ ...local, ADMIN_BASE_URL: remote });
+    expect(bad.exit).toHaveBeenCalledWith(1);
+    expect(bad.lines).toHaveLength(1);
+    expect(JSON.parse(bad.lines[0]!)).toMatchObject({ event: 'boot_failed', message: expect.stringMatching(/ADMIN_BASE_URL/) });
+    expect(bad.lines[0]).not.toContain('zuzime.com');
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    const staging = await boot({ ...(await deployed('staging')), ADMIN_BASE_URL: remote });
+    expect([staging.exit.mock.calls.length, staging.lines]).toEqual([0, []]);
+  });
+
   // T-1492 (a): no identity provider exists any more; a stale key from an old task definition or a developer's shell is ignored.
   it('TST-AUTH-009 (a) a stale identity-provider key, valid or not, in any environment neither stops the boot nor reaches the config', async () => {
     const stale = {

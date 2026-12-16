@@ -1,14 +1,18 @@
 // httpAdminData (T-0906, ADR-013): every call carries a fresh 5-minute staff token for the acting
 // admin, responses map to the console's shapes, and API problems become AdminDataError codes.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair, jwtVerify } from 'jose';
 import { money } from '@zuz/domain';
 import { STAFF_AUDIENCE, STAFF_ISSUER, staffSigner } from '../auth/staff-token.ts';
 import { complaintSla, exportForBank } from '../compliance/sla.ts';
 import { customer360 } from '../customers/customer360.ts';
 import { withStepUp } from '../auth/sign-in.ts';
-import { asStepUpResult, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
+import { memoryAdminData } from './memory.ts';
 import { AdminDataError } from './types.ts';
+
+vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 
 const NOA = '01932e5a-0000-7000-8000-000000000001';
 const cmp1 = { id: '01932e5a-0000-7000-8000-00000000c001', partyId: NOA, channel: 'phone', category: 'card_decline', summary: 'Card declined at pharmacy twice', status: 'open', openedAt: '2026-10-28T10:00:00Z', loggedBy: 'ops-1', escalatedToBank: false };
@@ -49,6 +53,7 @@ async function setup(clock?: () => Promise<Date>) {
     { key: 'billing.stripe', value: true, default: true, owner: 'Ezra', gates: 'Subscriptions', money: false, changedAt: '2026-11-01T09:00:00Z', pendingFlip: { id: 'req-1', kind: 'flag_flip', subject: 'billing.stripe:false:2026-11-01', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'p-ops-1', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } } },
   ];
   let depositsOn = true;
+  let auditDenied: { status: number; code: string } | undefined;
   const fetchImpl: typeof globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
     url.pathname = url.pathname.replace(/^\/v1/, '');
@@ -94,11 +99,13 @@ async function setup(clock?: () => Promise<Date>) {
     if (url.pathname === '/admin/price-rules') return Response.json({ items: [rule1] });
     if (url.pathname === `/admin/price-rules/${rule1.id}/approve`) return problemOf(409, 'IDEMPOTENCY_CONFLICT', 'The proposer cannot approve');
     if (url.pathname === `/admin/price-rules/${rule1.id}/reject`) return Response.json({ ...rule1, state: 'rejected' });
+    if (url.pathname === '/admin/audit' && auditDenied) return problemOf(auditDenied.status, auditDenied.code, 'Needs one of: admin, compliance');
     if (url.pathname === '/admin/audit') return Response.json({ items: [{ seq: 1, id: 'e1', at: '2026-11-01T09:00:00Z', actorId: 'p-ops-2', actorRole: 'admin', action: 'flag.flip', subject: url.searchParams.get('subject'), reason: 'go live', payload: {}, hash: 'h', prevHash: 'genesis' }] });
+    if (url.pathname === '/admin/audit/verify') return Response.json({ ok: false, entries: 9, brokenAtSeq: 4, reason: 'hash mismatch' });
     return new Response('nope', { status: 500 });
   };
   const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1', US: 'https://api-us.zuz.example/v1' }, signer, actor: async () => ({ subject: 'zvi', roles: ['ops'] }), fetch: fetchImpl, ...(clock ? { clock } : {}) });
-  return { data, calls, publicKey, depositsOff: () => void (depositsOn = false) };
+  return { data, calls, publicKey, depositsOff: () => void (depositsOn = false), denyAudit: (status: number, code: string) => void (auditDenied = { status, code }) };
 }
 
 describe('httpAdminData', () => {
@@ -137,6 +144,64 @@ describe('httpAdminData', () => {
     expect(log).toEqual([{ at: '2026-11-01T09:00:00Z', actor: 'p-ops-2', action: 'flag.flip', subject: 'billing.stripe', detail: 'go live' }]);
     expect(flagState({ key: 'wallet.enabled', value: true, default: false, owner: 'o', gates: 'g', money: true }).gatesTicked).toHaveLength(10);
     expect(flagState({ key: 'esim.airalo', value: true, default: false, owner: 'o', gates: 'g', money: false }).gatesTicked).toHaveLength(8);
+  });
+
+  it('auditLog() answers an empty, flagged list when the API refuses the role (T-1623), and still fails on other problems', async () => {
+    const { data, denyAudit } = await setup();
+    expect(auditRestricted(await data.auditLog())).toBe(false);
+    denyAudit(403, 'FORBIDDEN');
+    const log = await data.auditLog();
+    expect(log).toEqual([]);
+    expect(auditRestricted(log)).toBe(true);
+    expect(auditRestricted([])).toBe(false);
+    denyAudit(401, 'UNAUTHENTICATED');
+    await expect(data.auditLog()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    denyAudit(503, 'PROVIDER_UNAVAILABLE');
+    await expect(data.auditLog()).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  });
+
+  it('staffAudit reads GET /admin/audit for the staff id at the 200 cap and verifyAudit posts the walk, neither with a step-up (T-1626)', async () => {
+    const { data, calls, denyAudit } = await setup();
+    const id = '01932e5a-0000-7000-8000-00000000d0a1';
+    const actor = { subject: 'zvi', roles: ['admin'] };
+    const rows = await data.staffAudit(id, actor);
+    expect(rows).toEqual([{ seq: 1, at: '2026-11-01T09:00:00Z', actorId: 'p-ops-2', actorRole: 'admin', action: 'flag.flip', reason: 'go live', payload: {} }]);
+    const read = calls.find((c) => c.url.startsWith('/admin/audit?'))!;
+    expect(read.method).toBe('GET');
+    expect(new URL(`http://x${read.url}`).searchParams.get('subject')).toBe(id);
+    expect(new URL(`http://x${read.url}`).searchParams.get('limit')).toBe('200');
+    expect(await data.verifyAudit(actor)).toEqual({ ok: false, entries: 9, brokenAtSeq: 4, reason: 'hash mismatch' });
+    expect(calls.find((c) => c.url === '/admin/audit/verify')).toMatchObject({ method: 'POST' });
+    denyAudit(403, 'FORBIDDEN');
+    await expect(data.staffAudit(id, actor)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+
+  it('staffAudit drops a row the API returns for another subject (T-1626)', async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const e = (seq: number, subject: string) => ({ seq, id: `e${seq}`, at: '2026-11-01T09:00:00Z', actorId: 'a', actorRole: 'admin', action: 'zuz_staff.invited', subject, reason: 'r', payload: {}, hash: 'h', prevHash: 'p' });
+    const d = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => ({ subject: 'zvi', roles: ['admin'] }), fetch: async () => Response.json({ items: [e(2, 'someone-else'), e(1, 'staff-1')] }) });
+    expect((await d.staffAudit('staff-1', { subject: 'zvi', roles: ['admin'] })).map((r) => r.seq)).toEqual([1]);
+  });
+
+  it('the staff audit calls send no X-Step-Up header (T-1626)', async () => {
+    const seen: Headers[] = [];
+    // A recording fetch: the shared setup does not keep headers.
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const rec = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => ({ subject: 'zvi', roles: ['admin'] }), stepUpToken: async () => 'tok', fetch: async (input, init) => {
+      seen.push(new Headers(init?.headers));
+      return String(input).includes('/verify') ? Response.json({ ok: true, entries: 0 }) : Response.json({ items: [] });
+    } });
+    await rec.staffAudit('01932e5a-0000-7000-8000-00000000d0a1', { subject: 'zvi', roles: ['admin'] });
+    await rec.verifyAudit({ subject: 'zvi', roles: ['admin'] });
+    expect(seen).toHaveLength(2);
+    for (const h of seen) expect(h.has('x-step-up')).toBe(false);
+  });
+
+  it('the providers page tells a role that cannot read the audit log who can (T-1623)', async () => {
+    const { default: ProvidersPage } = await import('../../app/providers/page.tsx');
+    expect(renderToStaticMarkup(await ProvidersPage())).toContain('Flag audit history is visible to admin and compliance staff.');
   });
 
   it('proposes, approves and kills through the API and maps problems to AdminDataError', async () => {
@@ -511,5 +576,65 @@ describe('the team calls (T-1496, TST-AUTH-011 e)', () => {
     await expect(data.proposeTeamChange({ kind: 'remove', staffId: STAFF }, 'key-remove-2', WHO, NOW)).rejects.toMatchObject({ code: 'FORBIDDEN', message: 'At least two active admins must remain' });
     await expect(data.suspendStaff(STAFF, 'x', 'key-suspend-2', WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
     await expect(data.decideTeamChange(CHG, 'approve', 'key-approve-4', WHO, undefined, NOW)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+});
+
+describe('the legal document calls (T-1622, TST-ADM-001 b)', () => {
+  const WHO = { subject: '01932e5a-0000-7000-8000-00000000d0a1', roles: ['admin'] };
+  const NOW = new Date('2026-12-15T09:00:00Z');
+  const REQ = '01932e5a-0000-7000-8000-00000000f101';
+  const proposal = { id: REQ, docKey: 'terms', title: { en: 'Terms', he: 'תנאים' }, body: { en: 'Body <b>one</b>', he: 'גוף' }, changeSummary: { en: 'Why', he: 'למה' }, material: true, effectiveAt: '2027-03-01T08:00:00.000Z', status: 'awaiting_second_approval', approvals: 1, requestedBy: WHO.subject, expiresAt: '2026-12-22T09:00:00.000Z' };
+  const inForce = { docKey: 'terms', version: 3, title: { en: 'Terms', he: 'תנאים' }, body: { en: 'Old', he: 'ישן' }, effectiveAt: '2026-09-01T00:00:00.000Z', hash: 'ab', material: false };
+
+  async function setup() {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const seen: { method: string; path: string; stepUp: string | null; idem: string | null; body?: unknown }[] = [];
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const h = new Headers(init?.headers);
+      const method = init?.method ?? 'GET';
+      const path = url.pathname.replace(/^\/v1/, '');
+      seen.push({ method, path, stepUp: h.get('x-step-up'), idem: h.get('idempotency-key'), ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) });
+      if (method === 'GET' && path === '/admin/legal/documents') return Response.json({ items: [proposal] });
+      if (method === 'GET' && path === '/legal/documents') return Response.json({ items: [inForce] });
+      if (path.endsWith('/approve')) return Response.json({ ...proposal, status: 'approved', approvals: 2, published: { ...inForce, version: 4 } });
+      return Response.json(proposal, { status: 201 });
+    };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl, stepUpToken: async () => 'su_legal-token' });
+    return { data, seen };
+  }
+
+  it('reads GET /admin/legal/documents (and the public texts in force) with no step-up, keeping the whole text and dropping the bodies in force', async () => {
+    const { data, seen } = await setup();
+    const o = await data.listLegalProposals(WHO);
+    // The two reads run side by side, so the order they arrive in is not part of the contract.
+    expect(seen.map((c) => [c.method, c.path, c.stepUp]).sort((x, y) => String(x[1]).localeCompare(String(y[1])))).toEqual([['GET', '/admin/legal/documents', null], ['GET', '/legal/documents', null]]);
+    expect(o.proposals).toEqual([{ ...proposal }]);
+    expect(o.inForce).toEqual([{ docKey: 'terms', version: 3, title: { en: 'Terms', he: 'תנאים' }, effectiveAt: '2026-09-01T00:00:00.000Z' }]);
+  });
+
+  it('propose and approve POST the right routes and bodies with X-Step-Up and no idempotency key', async () => {
+    const { data, seen } = await setup();
+    await data.proposeLegalDocument({ docKey: 'terms', title: proposal.title, body: proposal.body, changeSummary: proposal.changeSummary, material: true, effectiveAt: proposal.effectiveAt }, WHO, NOW);
+    await data.proposeLegalDocument({ docKey: 'privacy', title: proposal.title, body: proposal.body, material: false, effectiveAt: proposal.effectiveAt }, WHO, NOW);
+    const approved = await data.approveLegalDocument(REQ, WHO, NOW);
+    expect(seen).toEqual([
+      { method: 'POST', path: '/admin/legal/documents', stepUp: 'su_legal-token', idem: null, body: { docKey: 'terms', title: proposal.title, body: proposal.body, changeSummary: proposal.changeSummary, material: true, effectiveAt: proposal.effectiveAt } },
+      { method: 'POST', path: '/admin/legal/documents', stepUp: 'su_legal-token', idem: null, body: { docKey: 'privacy', title: proposal.title, body: proposal.body, material: false, effectiveAt: proposal.effectiveAt } },
+      { method: 'POST', path: `/admin/legal/documents/${REQ}/approve`, stepUp: 'su_legal-token', idem: null },
+    ]);
+    expect(approved).toMatchObject({ status: 'approved', approvals: 2, publishedVersion: 4 });
+  });
+
+  it('with no step-up cookie a write surfaces StepUpRequiredError; the API refusals map to the console codes', async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const answers = [problemOf(401, 'STEP_UP_REQUIRED', 'Confirm'), problemOf(409, 'IDEMPOTENCY_CONFLICT', 'own'), problemOf(422, 'VALIDATION_FAILED', 'field'), problemOf(404, 'NOT_FOUND', 'gone')];
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: async () => answers.shift()!, stepUpToken: async () => undefined });
+    await expect(data.approveLegalDocument(REQ, WHO, NOW)).rejects.toBeInstanceOf(StepUpRequiredError);
+    await expect(data.approveLegalDocument(REQ, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(data.approveLegalDocument(REQ, WHO, NOW)).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(data.approveLegalDocument(REQ, WHO, NOW)).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 });

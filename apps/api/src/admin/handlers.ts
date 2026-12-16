@@ -23,6 +23,12 @@ export interface AdminDeps {
   alerts: AlertService;
 }
 
+// The roles each area asks for (T-1623, ADR-020 section 1); `admin` is listed because it is no longer implied (T-1494). The console's navigation is a convenience, this is the gate.
+const COMPLAINT_ROLES = ['support', 'ops', 'finance', 'compliance', 'admin'] as const;
+const ALERT_ROLES = ['finance', 'compliance', 'admin'] as const;
+const CUSTOMER_ROLES = ['support', 'ops', 'finance', 'compliance', 'admin'] as const;
+const AUDIT_ROLES = ['admin', 'compliance'] as const;
+
 /** Staff identity for the complaint and alert services: the staff id for stamps and the audit chain, and the principal's live role (first of admin, finance, compliance, ops, support; T-1494) for the audit's actor role. */
 const staffSubject = (p: ReturnType<typeof requireStaff>) => ({ subject: p.subject ?? p.partyId, partyId: p.partyId, role: staffActor(p).role });
 
@@ -67,7 +73,7 @@ export function adminHandlers(d: AdminDeps): Record<string, Handler> {
     }),
 
     listAdminAudit: route(async (req) => {
-      requireStaff(req);
+      requireStaff(req, ...AUDIT_ROLES);
       const subject = (req.query['subject'] ?? '').trim();
       if (!subject) throw new DomainError('VALIDATION_FAILED', 'subject is required');
       const limit = Math.min(200, Math.max(1, Number(req.query['limit'] ?? 50) || 50));
@@ -76,31 +82,31 @@ export function adminHandlers(d: AdminDeps): Record<string, Handler> {
     }),
 
     verifyAdminAudit: route(async (req) => {
-      requireStaff(req);
+      requireStaff(req, ...AUDIT_ROLES);
       return ok(await d.audit.verify());
     }),
 
     listAdminCustomers: route(async (req) => {
-      requireStaff(req);
+      requireStaff(req, ...CUSTOMER_ROLES);
       const q = (req.query['q'] ?? '').trim();
       if (!q || q.length > 200) throw new DomainError('VALIDATION_FAILED', 'q must be 1 to 200 characters');
       return ok({ items: await d.customers.search(q) });
     }),
 
     getAdminCustomer: route(async (req) => {
-      requireStaff(req);
+      requireStaff(req, ...CUSTOMER_ROLES);
       const c = await d.customers.get(req.params['id'] ?? '');
       if (!c) throw new DomainError('NOT_FOUND', 'Customer not found');
       return ok(c);
     }),
 
     listAdminComplaints: route(async (req) => {
-      requireStaff(req);
+      requireStaff(req, ...COMPLAINT_ROLES);
       return ok({ items: await d.complaints.list() });
     }),
 
     openAdminComplaint: route(async (req) => {
-      const p = requireStaff(req);
+      const p = requireStaff(req, ...COMPLAINT_ROLES);
       const b = req.body as { partyId?: unknown; channel?: unknown; category?: unknown; summary?: unknown; escalatedToBank?: unknown; openedAt?: unknown };
       if (typeof b.partyId !== 'string' || typeof b.channel !== 'string' || typeof b.category !== 'string' || typeof b.summary !== 'string') throw new DomainError('VALIDATION_FAILED', 'partyId, channel, category and summary are required');
       if (b.escalatedToBank !== undefined && typeof b.escalatedToBank !== 'boolean') throw new DomainError('VALIDATION_FAILED', 'escalatedToBank must be a boolean');
@@ -111,22 +117,22 @@ export function adminHandlers(d: AdminDeps): Record<string, Handler> {
     }),
 
     acknowledgeAdminComplaint: route(async (req) => {
-      const p = requireStaff(req);
+      const p = requireStaff(req, ...COMPLAINT_ROLES);
       return ok(await d.complaints.acknowledge(req.params['id'] ?? '', staffSubject(p), req.now));
     }),
 
     resolveAdminComplaint: route(async (req) => {
-      const p = requireStaff(req);
+      const p = requireStaff(req, ...COMPLAINT_ROLES);
       return ok(await d.complaints.resolve(req.params['id'] ?? '', staffSubject(p), req.now));
     }),
 
     listAdminAlerts: route(async (req) => {
-      requireStaff(req);
+      requireStaff(req, ...ALERT_ROLES);
       return ok({ items: await d.alerts.list() });
     }),
 
     decideAdminAlert: route(async (req) => {
-      const p = requireStaff(req);
+      const p = requireStaff(req, ...ALERT_ROLES);
       const b = req.body as { decision?: unknown; note?: unknown };
       if (typeof b.decision !== 'string' || typeof b.note !== 'string') throw new DomainError('VALIDATION_FAILED', 'decision and note are required');
       return ok(await d.alerts.decide(req.params['id'] ?? '', b.decision as Disposition, b.note, staffSubject(p), req.now));
