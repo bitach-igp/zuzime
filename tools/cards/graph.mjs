@@ -157,11 +157,6 @@ function parseSliced(status) {
 
 const clipPhrase = (t) => (t.length > 60 ? `${t.slice(0, 59)}…` : t);
 
-/** The cards a first STATUS line that starts with SLICED names as its children: null when it does not start with SLICED, [] when it names none. */
-export function slicedChildren(status) {
-  return parseSliced(status)?.children ?? null;
-}
-
 export function parseCard(text, warn = () => {}) {
   const lines = text.split(/\r?\n/);
   const head = /^#\s+(?:T-)?(T-\d{4})\s+((?:\[[^\]]*\]\s*)*)(.*)$/.exec(lines[0] ?? '');
@@ -189,8 +184,9 @@ export function parseCard(text, warn = () => {}) {
         return paths;
       });
   }
+  // null when the first STATUS line does not start with SLICED, [] when it names no child; a card is never its own child.
   const sliced = parseSliced(status);
-  if (sliced !== null && sliced.children.length === 0) warn(`${head[1]}: STATUS says SLICED but names no child card (no "into T-a to T-b"); kept as today`);
+  if (sliced !== null) sliced.children = sliced.children.filter((k) => k !== head[1]);
   return {
     id: head[1],
     title: head[3].trim(),
@@ -482,6 +478,10 @@ export function analyse(cards, { log = '', inFlight = [], assumeDone = [], max =
   const delivered = [];
   const slicedDone = [];
   const slicedParents = cards.filter((c) => classify(c).status === 'sliced');
+  // A SLICED line that names no child stays as it was; it is worth a warning only while the card is open.
+  for (const c of cards) {
+    if (c.children?.length === 0 && !merged.has(c.id) && !done.has(c.id)) warn(`${c.id}: STATUS says SLICED but names no child card (no "into T-a to T-b"); kept as today`);
+  }
   for (let changed = true; changed; ) {
     changed = false;
     for (const p of slicedParents) {
@@ -553,8 +553,7 @@ function brief(c) {
 
 const clip = (t, n = 160) => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
 
-/** The classification evidence for one card, and where it ended up in this run. */
-const known = (result, id) => result.cardIds.has(id);
+const cardExists = (result, id) => result.cardIds.has(id);
 
 /** `STATUS  "PR pending"  merged as (#12)`: the stale evidence of one card, with its id first when `withId` is set. */
 function staleLine(s, withId = true) {
@@ -564,6 +563,7 @@ function staleLine(s, withId = true) {
   return withId ? `${s.id}  ${sources}  ${phrases}  ${merged}` : `${sources} ${phrases}, ${merged}`;
 }
 
+/** The classification evidence for one card, and where it ended up in this run. */
 function why(card, result) {
   const k = classify(card);
   const where = result.delivered.some((c) => c.id === card.id)
@@ -582,7 +582,7 @@ function why(card, result) {
   out.push(`stale: ${stale ? staleLine(stale, false) : 'no'}`);
   if (k.status === 'sliced') {
     out.push('sliced into:');
-    for (const child of card.children) out.push(`  ${child} ${!result.done.has(child) && !known(result, child) ? '(no such card)' : result.done.has(child) ? 'done' : 'not done'}`);
+    for (const child of card.children) out.push(`  ${child} ${!result.done.has(child) && !cardExists(result, child) ? '(no such card)' : result.done.has(child) ? 'done' : 'not done'}`);
   }
   out.push(`this run: ${where}`);
   return out.join('\n');

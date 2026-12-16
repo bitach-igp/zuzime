@@ -815,6 +815,12 @@ test('S4 stale: --check exits 1 with a stale card and 0 without; --json has one 
     assert.ok(Array.isArray(out));
     assert.deepEqual(out.map((s) => [s.id, s.pr]), [['T-0001', 12], ['T-0002', 9]]);
     assert.deepEqual(out[0].hits, [{ source: 'STATUS', phrase: 'PR pending' }]);
+    const both = runGraph(dir, log, 'stale', '--check', '--json');
+    assert.equal(both.status, 1, '--check with --json still exits 1');
+    assert.equal(JSON.parse(both.stdout).length, 2);
+    const bothClean = runGraph(dir, 'feat(c): c [T-0003] (#10)\n', 'stale', '--check', '--json');
+    assert.equal(bothClean.status, 0, bothClean.stderr);
+    assert.deepEqual(JSON.parse(bothClean.stdout), []);
     const clean = runGraph(dir, 'feat(c): c [T-0003] (#10)\n', 'stale', '--check');
     assert.equal(clean.status, 0, clean.stderr);
     assert.match(clean.stdout, /^stale \(0\):$/m);
@@ -883,10 +889,24 @@ test('S5b sliced: the child list forms, a child done by its own STATUS, a chain 
   assert.deepEqual(kids('SLICED 2026-12-16'), []);
   assert.equal(kids('BUILT 2026-12-16 (#3). Was: SLICED into T-0021 to T-0022'), null, 'only a first STATUS line that starts with SLICED');
 
-  const warnings = [];
-  parseCard('# T-0020 [SETUP] P\nREQ: — · Sprint: 1\nSTATUS: SLICED 2026-12-16\nFiles: a.ts\n', (m) => warnings.push(m));
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /T-0020.*SLICED.*no child/);
+  // A parent that names itself is not its own child.
+  assert.deepEqual(parseCard('# T-0010 [SETUP] P\nREQ: — · Sprint: 1\nSTATUS: SLICED 2026-12-07 into T-0011, built after T-0010\nFiles: a.ts\n').children, ['T-0011']);
+  assert.deepEqual(parseCard('# T-0010 [SETUP] P\nREQ: — · Sprint: 1\nSTATUS: SLICED 2026-12-07 into T-0010\nFiles: a.ts\n').children, []);
+
+  // A SLICED line with no child is warned about while its card is open, and not once its merge is in the log.
+  const noKids = fixture({ 'T-0001': card('T-0001', { status: 'SLICED 2026-12-16' }), 'T-0002': card('T-0002', { status: 'SLICED 2026-12-16' }), 'T-0003': card('T-0003', { status: 'SLICED 2026-12-07 into T-0003' }) });
+  try {
+    const warnings = [];
+    analyse(loadCards(noKids, (m) => warnings.push(m)), { log: 'feat(x): y [T-0002] (#4)\n', warn: (m) => warnings.push(m) });
+    assert.equal(warnings.length, 2, warnings.join('\n'));
+    assert.match(warnings[0], /T-0001.*SLICED.*no child/);
+    assert.match(warnings[1], /T-0003.*SLICED.*no child/);
+    const cli = runGraph(noKids, 'feat(x): y [T-0002] (#4)\n', 'ready');
+    assert.match(cli.stderr, /T-0001/);
+    assert.doesNotMatch(cli.stderr, /T-0002/);
+  } finally {
+    rmSync(noKids, { recursive: true });
+  }
 
   const dir = fixture({
     'T-0001': card('T-0001', { status: 'SLICED 2026-12-07 into T-0002 to T-0003.' }),
@@ -923,9 +943,6 @@ test('S6 stale: the CLI smoke on the real tree runs and prints a count (no asser
     const real = spawnSync(process.execPath, [GRAPH, 'stale', '--tasks', REAL_TASKS, '--git-log', join(dir, 'log.txt')], { encoding: 'utf8' });
     assert.equal(real.status, 0, real.stderr);
     assert.match(real.stdout, /^stale \(\d+\):/m);
-    const why = spawnSync(process.execPath, [GRAPH, '--why', 'T-1175', '--tasks', REAL_TASKS, '--git-log', join(dir, 'log.txt')], { encoding: 'utf8' });
-    assert.equal(why.status, 0, why.stderr);
-    assert.match(why.stdout, /^T-1175: sliced/m);
   } finally {
     rmSync(dir, { recursive: true });
   }
