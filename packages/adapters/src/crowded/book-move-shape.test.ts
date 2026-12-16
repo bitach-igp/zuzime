@@ -1,6 +1,6 @@
 // T-1448 K1, K1a to K1d, K4 (TST-LED-003, REQ-LED-003): the shape of one booked move in a chapter's transaction listing, asserted by one helper that the
 // sandbox block (K2) uses too. One booked payment lists as exactly two rows, a Debit and a Credit, that share one bank transaction id and carry our
-// reference text. T-1631 (K4): an originated ACH lists as the sandbox does, two debits of other types and no shared id. The refusal fixtures K1a to K1d are what keep the helper honest: each breaks exactly one rule. The fake is read once after the
+// reference text. T-1631 (K4): an originated ACH lists as the sandbox does, two debits of other types and no shared id. T-1632 (K5): the checking account's own feed lists those two rows with their own types too. The refusal fixtures K1a to K1d are what keep the helper honest: each breaks exactly one rule. The fake is read once after the
 // booking answer (it lists synchronously). All people are made up (example.test, 555 numbers).
 import { describe, expect, it } from 'vitest';
 import { assertBookMoveShape, bookMoveRows, type ListingRow } from './book-move-shape.ts';
@@ -78,7 +78,13 @@ async function world(funded = 10_000n) {
     for await (const t of client.list(`/chapters/${chapter}/transactions`)) out.push(t);
     return out;
   };
-  return { fake, chapter, client, walletId, feed, checkingId: fake.checkingId(chapter) };
+  /** One account's own feed, `GET .../accounts/{id}/transactions` (T-1632). */
+  const accountFeed = async (accountId: string): Promise<Record<string, unknown>[]> => {
+    const out: Record<string, unknown>[] = [];
+    for await (const t of client.list(`/chapters/${chapter}/accounts/${accountId}/transactions`)) out.push(t as Record<string, unknown>);
+    return out;
+  };
+  return { fake, chapter, client, walletId, feed, accountFeed, checkingId: fake.checkingId(chapter) };
 }
 
 describe('the Crowded fake lists a book move in that shape (T-1448 K1)', () => {
@@ -206,5 +212,62 @@ describe('an originated ACH from the home is not a book move (T-1448 K4, T-1631;
     const w = await world();
     const types = (await w.feed()).map((x) => x as Record<string, unknown>).filter((x) => x['title'] === 'Wire in').map((x) => [x['type'], x['direction']]);
     expect(types).toEqual([['achTransaction', 'Credit']]);
+  });
+});
+
+// T-1632 (K5): the per-account feed (`GET .../accounts/{id}/transactions`) answers `bookTransaction` for every row EXCEPT the two rows an originated ACH writes. Each test
+// pairs the per-account answer with the chapter feed's, which reads the stored type.
+const typesOf = (rows: Record<string, unknown>[], title: string | RegExp): unknown[] => rows.filter((x) => (typeof title === 'string' ? x['title'] === title : title.test(String(x['title'])))).map((x) => x['type']);
+
+describe('the per-account feed lists an originated ACH\'s two rows with their own types (T-1632 K5; fake only)', () => {
+  it('K5 changes: the checking account lists the ACH debit as achTransaction and the fee row as feeTransaction, neither with a transaction id', async () => {
+    const w = await world();
+    const r = await w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY(KEY_A));
+    const paymentId = String((r.data as { id: string }).id);
+    const own = (await w.accountFeed(w.checkingId)).filter((x) => x['direction'] === 'Debit');
+    expect(own.map((x) => [x['type'], x['title'], x['accountId']])).toEqual([
+      ['achTransaction', `ACH ${paymentId}`, w.checkingId],
+      ['feeTransaction', 'originatedACH fee', w.checkingId],
+    ]);
+    for (const x of own) {
+      expect(x).not.toHaveProperty('transactionId');
+      expect(x).not.toHaveProperty('counterparty');
+    }
+    // The chapter feed is not touched: it answers the same two types.
+    expect(achRows(await w.feed()).map((x) => x['type'])).toEqual(['achTransaction', 'feeTransaction']);
+  });
+
+  it('K5 unchanged, a wallet row: creditWallet lists as bookTransaction on the wallet\'s feed and as achTransaction on the chapter feed', async () => {
+    const w = await world();
+    w.fake.creditWallet(Number(w.walletId), 700n, { title: 'Wallet top-up' });
+    expect(typesOf(await w.accountFeed(w.walletId), 'Wallet top-up')).toEqual(['bookTransaction']);
+    expect(typesOf((await w.feed()).map((x) => x as Record<string, unknown>), 'Wallet top-up')).toEqual(['achTransaction']);
+  });
+
+  it('K5 unchanged, a checking credit: Wire in, and the credit a cancelled ACH returns, list as bookTransaction on checking\'s feed and achTransaction on the chapter feed', async () => {
+    const w = await world();
+    const ok = await w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY(KEY_A));
+    const id = String((ok.data as { id: string }).id);
+    await w.client.post(`/chapters/${w.chapter}/payments/${id}/cancel`, {});
+    const own = await w.accountFeed(w.checkingId);
+    const chapter = (await w.feed()).map((x) => x as Record<string, unknown>);
+    for (const title of ['Wire in', `ACH ${id} cancelled`]) {
+      expect(typesOf(own, title)).toEqual(['bookTransaction']);
+      expect(typesOf(chapter, title)).toEqual(['achTransaction']);
+    }
+  });
+
+  it('K5 unchanged, the other checking debits: Set balance lists as bookTransaction on checking\'s feed and achTransaction on the chapter feed', async () => {
+    const w = await world();
+    w.fake.setChecking(w.chapter, 1_000n);
+    expect(typesOf(await w.accountFeed(w.checkingId), 'Set balance')).toEqual(['bookTransaction']);
+    expect(typesOf((await w.feed()).map((x) => x as Record<string, unknown>), 'Set balance')).toEqual(['achTransaction']);
+  });
+
+  it('K5 unchanged, a book leg: a booked move lists as bookTransaction on the checking account\'s and on the wallet\'s feed', async () => {
+    const w = await world();
+    await w.client.post(`/chapters/${w.chapter}/payments`, { type: 'book', payments: [{ sourceAccountId: w.checkingId, destinationAccountId: w.walletId, amount: ONE, description: REF, idempotencyKey: bookWireKey('t-1632:pay:', w.chapter) }] });
+    expect(typesOf(await w.accountFeed(w.checkingId), REF)).toEqual(['bookTransaction']);
+    expect(typesOf(await w.accountFeed(w.walletId), REF)).toEqual(['bookTransaction']);
   });
 });
