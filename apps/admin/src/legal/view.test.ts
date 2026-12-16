@@ -7,8 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ADMIN_ROLES_HEADER, ADMIN_SESSION_HEADER, ADMIN_SUBJECT_HEADER } from '../auth/proxy.ts';
 import { jerusalem } from '../team/audit-view.ts';
 import { memoryAdminData, MEMORY_LEGAL as L, MEMORY_TEAM as M } from '../data/memory.ts';
-import type { AdminActor, AdminData, LegalProposalInput } from '../data/types.ts';
-import { jerusalemInstant, LEGAL_LIMITS, parseLegalForm, type LegalFormFields } from './view.ts';
+import { AdminDataError, type AdminActor, type AdminData, type LegalProposalInput } from '../data/types.ts';
+import { errorWords, FIELD_WORDS, jerusalemInstant, LEGAL_LIMITS, loadLegal, parseLegalForm, refusalQuery, type LegalFormFields } from './view.ts';
 
 const NOW = new Date('2026-12-15T09:00:00Z');
 const HE = 'א';
@@ -242,5 +242,42 @@ describe('T-1633 clock changes, CRLF counting and Israel time on the page (TST-A
   it('(e) winter and summer stay right', () => {
     expect(iso('2027-01-15', '09:30')).toBe('2027-01-15T07:30:00.000Z');
     expect(iso('2027-07-15', '09:30')).toBe('2027-07-15T06:30:00.000Z');
+  });
+});
+
+describe('T-1634 legal console errors (TST-ADM-001 c to f)', () => {
+  const read = (e: unknown) => ({ listLegalProposals: async () => { throw e; } });
+  it('(c) loadLegal answers unavailable with the copy, forbidden for a FORBIDDEN, and rethrows a plain Error', async () => {
+    expect(await loadLegal(read(new AdminDataError('UNAVAILABLE', 'x')), DANA)).toEqual({ kind: 'unavailable', copy: 'The legal documents are not available right now. Try again shortly.' });
+    expect(await loadLegal(read(new AdminDataError('FORBIDDEN', 'x')), DANA)).toMatchObject({ kind: 'forbidden' });
+    await expect(loadLegal(read(new Error('boom')), DANA)).rejects.toThrow('boom');
+  });
+  it('(d) the redirect query names a known field and leaves an unknown one out; the route uses it', async () => {
+    expect(`/legal?${refusalQuery(new AdminDataError('INVALID', 'x', 'effectiveAt'))}`).toBe('/legal?error=INVALID&field=effectiveAt');
+    expect(`/legal?${refusalQuery(new AdminDataError('INVALID', 'x', 'nope'))}`).toBe('/legal?error=INVALID');
+    expect(`/legal?${refusalQuery(new AdminDataError('FORBIDDEN', 'x', 'effectiveAt'))}`).toBe('/legal?error=FORBIDDEN');
+    as(M.danaAdmin);
+    current = { ...current, proposeLegalDocument: async () => { throw new AdminDataError('INVALID', 'x', 'effectiveAt'); } };
+    const { POST } = await import('../../app/legal/documents/route.ts');
+    const r = await POST(proposeRequest({ docKey: 'terms', titleEn: 'T', titleHe: HE, bodyEn: 'B', bodyHe: HE, effectiveDate: '2027-03-01', effectiveTime: '10:00' }), {});
+    expect(location(r)).toBe('/legal?error=INVALID&field=effectiveAt');
+  });
+  it('(e) every API field has words, and an unknown field gets the plain INVALID line', async () => {
+    for (const f of ['docKey', 'material', 'effectiveAt', 'title', 'body', 'changeSummary']) expect(FIELD_WORDS[f]).toMatch(/^The API refused the /);
+    as(M.danaAdmin);
+    expect(await render({ error: 'INVALID', field: 'effectiveAt' })).toContain('The API refused the effective date');
+    const plain = errorWords('INVALID')!;
+    expect(await render({ error: 'INVALID', field: 'nope' })).toContain(plain.slice(0, 40));
+    expect(await render({ error: 'INVALID' })).toContain(plain.slice(0, 40));
+    expect(await render({ error: 'INVALID', field: 'nope' })).not.toContain('The API refused the effective');
+  });
+  it('(f) the page renders the unavailable branch, and shows it without the form', async () => {
+    const src = readFileSync(new URL('../../app/legal/page.tsx', import.meta.url), 'utf8');
+    expect(src).toContain("loaded.kind === 'unavailable'");
+    as(M.danaAdmin);
+    current = { ...current, listLegalProposals: async () => { throw new AdminDataError('UNAVAILABLE', 'x'); } };
+    const html = await render();
+    expect(html).toContain('The legal documents are not available right now. Try again shortly.');
+    expect(html).not.toContain('Propose a new version');
   });
 });

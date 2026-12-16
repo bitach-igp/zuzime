@@ -17,6 +17,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { inviteHash } from './staff-invites.ts';
+import { StaffRepository } from './staff-repository.ts';
 
 const START = new Date('2026-12-14T09:00:00Z');
 const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
@@ -382,5 +383,21 @@ describe('(e) the contract', () => {
       expect(block.includes('components/parameters/IdempotencyKey'), r.operationId).toBe(r.method !== 'GET');
       expect(block).toContain('security: [{ staff: [] }]');
     }
+  });
+});
+
+describe('T-1638 TST-AUTH-009 (d): an expiry-sweep failure leaves the team answers standing', () => {
+  it('suspendAdminStaff answers 200 with the suspended member, the account is suspended, and listAdminTeam answers 200', async () => {
+    const [a, , c] = [await person('anna'), await person('ben'), await person('cora')];
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const sweep = vi.spyOn(StaffRepository.prototype, 'orphanedInvites').mockRejectedValue(new Error('serialisation failure'));
+    const suspended = await call('POST', `/admin/team/${c.staffId}/suspensions`, { as: a, body: { reason: 'laptop lost' } });
+    expect(suspended.status).toBe(200);
+    expect(suspended.body).toMatchObject({ id: c.staffId, status: 'suspended' });
+    expect((await db.query<{ status: string }>('select status from identity.staff_account where id = $1', [c.staffId])).rows[0]!.status).toBe('suspended');
+    const listed = await call('GET', '/admin/team', { as: a });
+    expect(listed.status).toBe(200);
+    expect(sweep).toHaveBeenCalled();
+    expect(listed.body['items'].find((m: Body) => m['id'] === c.staffId)).toMatchObject({ status: 'suspended' });
   });
 });

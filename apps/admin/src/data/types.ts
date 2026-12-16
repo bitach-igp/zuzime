@@ -477,12 +477,16 @@ export interface AuditVerdict {
 
 export class AdminDataError extends Error {
   readonly code: 'NOT_FOUND' | 'CONFLICT' | 'FORBIDDEN' | 'GATES_INCOMPLETE' | 'SAME_APPROVER' | 'UNAVAILABLE' | 'INVALID';
+  /** The request field an API refusal named (T-1634): a short identifier, or absent. */
+  readonly field?: string | undefined;
   constructor(
     code: 'NOT_FOUND' | 'CONFLICT' | 'FORBIDDEN' | 'GATES_INCOMPLETE' | 'SAME_APPROVER' | 'UNAVAILABLE' | 'INVALID',
     message: string,
+    field?: string,
   ) {
     super(message);
     this.code = code;
+    if (field !== undefined) this.field = field;
     this.name = 'AdminDataError';
   }
 }
