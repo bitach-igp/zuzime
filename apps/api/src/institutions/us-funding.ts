@@ -30,7 +30,8 @@ import { DEPOSITS_FLAG, paymentReference, type InstitutionDeposits } from './dep
 import type { KybGate } from './kyb-gate.ts';
 import { US_BANKING_FLAG, type InstitutionUsBanking } from './us-banking.ts';
 
-const ENTITY_TYPE = 'institution_us_funding';
+/** The `ops.external_ref` entity type under which a US funding ACH's bank payment ref is stored. */
+export const US_FUNDING_REF_TYPE = 'institution_us_funding';
 const QUOTE_TTL_MS = 10 * 60_000;
 /** A claim older than this was abandoned (a crash, or an unavailable provider): the sweep may claim it again. */
 const SENDING_STALE_MS = 10 * 60_000;
@@ -297,7 +298,7 @@ export class InstitutionUsFunding {
         if (!counterpartyRef || !isAddenda(req.reference)) throw new InstitutionBankingError('VALIDATION_FAILED', 'The transfer cannot be described to the bank');
         const sent = await port.sendAch({ entityRef: acct.ref, counterpartyRef, amount, addenda: req.reference, idempotencyKey: key });
         await this.d.db.transaction(async (tx) => {
-          await linkRef(tx, { entityType: ENTITY_TYPE, entityId: requestId, provider: acct.provider ?? 'simulator', externalId: sent.paymentRef });
+          await linkRef(tx, { entityType: US_FUNDING_REF_TYPE, entityId: requestId, provider: acct.provider ?? 'simulator', externalId: sent.paymentRef });
           await this.append(tx, requestId, 'sent', null, { paymentRef: sent.paymentRef, status: sent.status }, now);
         });
         if (sent.status === 'rejected' || sent.status === 'returned') await this.openCase(req, sent.status, now);
@@ -327,7 +328,7 @@ export class InstitutionUsFunding {
 
   /** The provider's word on an ACH this card sent (a T-0649 event or a poll): recorded when it changed; a return or rejection opens a case. */
   async onProviderAch(paymentRef: string, status: AchStatus, now: Date): Promise<void> {
-    const r = (await this.d.db.query<{ entity_id: string }>('select entity_id from ops.external_ref where entity_type = $1 and external_id = $2', [ENTITY_TYPE, paymentRef])).rows[0];
+    const r = (await this.d.db.query<{ entity_id: string }>('select entity_id from ops.external_ref where entity_type = $1 and external_id = $2', [US_FUNDING_REF_TYPE, paymentRef])).rows[0];
     if (!r) return;
     const req = (await this.d.db.query<RequestRow>('select * from org.us_funding_request where id = $1', [r.entity_id])).rows[0];
     if (!req) return;
