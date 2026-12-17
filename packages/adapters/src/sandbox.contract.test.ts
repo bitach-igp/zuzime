@@ -20,6 +20,7 @@ import { signStripePayload } from './stripe/signature.ts';
 import { assertBookMoveShape, bookMoveRows, type ListingRow } from './crowded/book-move-shape.ts';
 import { CrowdedApiError, CrowdedClient, SANDBOX_BASE_URL } from './crowded/client.ts';
 import { CrowdedInstitutionBankingAdapter } from './crowded/institution-banking.ts';
+import { contactShape, runContactProbe } from './crowded/contact-probe.ts';
 import { isRecord, toCents } from './crowded/map.ts';
 import { CrowdedMemberAccounts } from './crowded/member-accounts.ts';
 import { CrowdedMemberSubAccounts } from './crowded/member-sub-accounts.ts';
@@ -291,7 +292,9 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && bookMoveOn))(
     const client = new CrowdedClient({ baseUrl: crowded.baseUrl, token: crowded.token!, fetch: globalThis.fetch });
     const unique = `${Date.now()}${randomInt(1000, 9999)}`;
     const accounts = new CrowdedMemberAccounts({ client, chapterId: crowded.chapterId!, hmacKey: randomBytes(32).toString('hex') });
-    const member = await accounts.ensureAccount({ partyId: `book-move-${unique}`, firstName: 'Sandbox', lastName: 'BookMove', email: `book-move-${unique}@example.test`, mobile: `+1415555${String(randomInt(0, 10000)).padStart(4, '0')}` }, `book-move-ensure-${unique}`);
+    // The details are variant d of the contact probe below (an example.com email and a mobile outside the 555 exchange: the docs' own example shapes), since
+    // the sandbox refused the example.test email with a 555 mobile (T-1667). The probe's result decides which shape stays.
+    const member = await accounts.ensureAccount({ partyId: `book-move-${unique}`, firstName: 'Sandbox', lastName: 'BookMove', ...contactShape('d', `book-move-${unique}`) }, `book-move-ensure-${unique}`);
     const accountRef = (member as { accountRef: string }).accountRef;
     const walletId = accountRef.replace(/^a:/, '');
     expect(walletId).toMatch(/^\d+$/);
@@ -321,6 +324,33 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && bookMoveOn))(
     // The last rows seen, by safe fields only: the direction, the shared id and whether our reference is in the row. The vendor's text is never printed.
     if (failure !== undefined) throw new Error(`${(failure as Error).message}; the last rows seen: ${JSON.stringify(last.map((r) => ({ direction: r.direction, transactionId: r.transactionId, hasReference: r.title.includes(reference) })))}`);
   }, 60_000);
+});
+
+// Crowded contact validation (T-1667, run by the owner on the PC from handoff/desktop/T-1667-crowded-contact-probe.md; an agent session never runs it): which
+// contact details does the sandbox refuse? The T-1651 run of the book-move block above failed with VALIDATION_FAILED from `ensureAccount`, which hides which
+// request Crowded refused and why. This block talks to the sandbox through `CrowdedClient` directly and tries four variants of a made-up contact, one at a
+// time, stopping at the first one both requests accept: (a) the shape the tests sent (an `example.test` email, a 555 mobile), (b) an `example.com` email with
+// that mobile, (c) that email with a mobile outside the 555 exchange, (d) `example.com` with a mobile outside it. Each variant reads the lookup that
+// `findOrCreateContact` reads, then sends its create once (never again: a create that gets no answer is printed as an unknown outcome and stops the probe).
+// Prints SAFE FIELDS only: the variant, the request that failed, the HTTP status, the error `type` and `code` when they are plain tokens, or `accepted`; never
+// the vendor's message or body, an email or a mobile (crowded/contact-probe.ts, with its tests). Details are fresh per variant and made up (see that file for
+// why they cannot be a real person's). It deletes nothing: sandbox contacts persist (no delete route is known), up to four per run. It sends no money.
+// OPT-IN like K2 and the ACH block: on top of SANDBOX_CONTRACTS, the token and the chapter it needs CROWDED_SANDBOX_CONTACT_PROBE=1, read from `process.env`
+// (not the `env` helper) so that tools/release/sandbox-contract-workflow.test.mjs does not ask for a workflow secret; sandbox-contract.yml does not set it.
+// SANDBOX_BASE_URL only.
+const contactProbeOn = process.env.CROWDED_SANDBOX_CONTACT_PROBE === '1';
+describe.skipIf(!(enabled && crowded.token && crowded.chapterId && contactProbeOn))('Crowded contact validation sandbox', () => {
+  it('tries four made-up contact variants one at a time and prints which request the sandbox refuses, by status, type and code only', async () => {
+    // The Crowded SANDBOX host only, never a CROWDED_BASE_URL override: this check comes before anything is sent.
+    expect(crowded.baseUrl).toBe(SANDBOX_BASE_URL);
+    const client = new CrowdedClient({ baseUrl: crowded.baseUrl, token: crowded.token!, fetch: globalThis.fetch });
+    const lines: string[] = [];
+    const result = await runContactProbe(client, crowded.chapterId!, { unique: `${Date.now()}${randomInt(1000, 9999)}`, print: (line) => lines.push(line) });
+    // One console call, so the owner copies the lines together.
+    console.info(`${lines.join('\n')}\ncrowded contact probe: ${result.status === 'accepted' ? `first accepted variant: ${result.variant}` : result.status === 'none' ? 'no variant was accepted' : `stopped at variant ${result.variant}`}`);
+    // A refusal of every variant is itself the result; only a stop (no answer, auth, 429, 5xx) fails the run.
+    expect(result.status).not.toBe('stopped');
+  }, 120_000);
 });
 
 // Crowded ACH shape (T-1651, run by the desktop checker from handoff/desktop/T-1651-crowded-sandbox-shapes.md; an agent session never runs it): one 1-dollar
