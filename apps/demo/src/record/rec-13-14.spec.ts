@@ -3,13 +3,14 @@
 // simulator panel, the member app, and the admin console's view of the money.
 // REC-13: Zuz finance records a ₪20,000.00 Masav deposit and a second finance member approves it; Rivka
 // withdraws ₪6,000.00 to the yeshiva's own verified account; it cools off 24 hours as the account's first payout
-// over ₪2,000, then waits for Shimon, then the rail settles it; the yeshiva holds ₪14,000.00.
+// over ₪2,000 (its ₪6,000.00 is set aside in the yeshiva's own payout reserve while it waits, T-0550), then waits for
+// Shimon, then the rail settles it; the yeshiva holds ₪14,000.00.
 // REC-14: Rivka makes a weekly ₪2,000.00 schedule for the three students who joined from their invites, previews
 // and runs it; ₪6,000.00 is over ₪5,000, so Shimon approves; each student's shekel purse gains 200,000 agorot.
 // Every amount is asserted against docs/bank-review/money-flows.md §13 and §14 in minor units.
 import { expect, test } from '@playwright/test';
 import { INSTITUTION, PERSONAS } from '../personas.ts';
-import { customerByApi, fillSteady, homeAvailable, minorOf, money, openInstitution, openRecording, panel, partyByPhone, reopenMember, signInInstitution, signInMember, staffApi, switchMember, URLS, vendorIdOf, type Recording } from './flows.ts';
+import { customerByApi, fillSteady, homeAvailable, memberApi, minorOf, money, openInstitution, openRecording, panel, partyByPhone, reopenMember, signInInstitution, signInMember, staffApi, switchMember, URLS, vendorIdOf, type Recording } from './flows.ts';
 
 const phone = (key: string) => PERSONAS.find((p) => p.key === key)!.phone;
 const units = (minor: bigint): string => minor.toLocaleString('en-US');
@@ -28,10 +29,20 @@ async function yeshivaId(): Promise<string> {
   return found.id;
 }
 
-/** The yeshiva's shekel balance as Zuz finance reads it. */
+/** The yeshiva's shekel balance as Zuz finance reads it: its account (the master), what payouts and allowances can spend, not what sits in its payout reserve. */
 async function yeshivaBalance(id: string): Promise<bigint> {
   const r = await staffApi<{ balances: { minor: string; currency: string }[] }>('GET', `/admin/institutions/${id}/deposits`, { subject: ZUZ_FINANCE[0].subject });
   return BigInt(r.balances.find((b) => b.currency === 'ILS')?.minor ?? '0');
+}
+
+/**
+ * The yeshiva's shekel money as its finance staff read it on the dashboard (T-0634, T-0555): `available` is the master,
+ * `reserved` its payout reserve (payouts waiting on their approver, T-0550), `owned` the two together.
+ */
+async function yeshivaMoney(api: Awaited<ReturnType<typeof memberApi>>, id: string): Promise<{ available: bigint; reserved: bigint; owned: bigint }> {
+  const d = await api.get('/institutions/{id}/dashboard', { path: { id } });
+  const ils = (rows: readonly { minor: string; currency: string }[]) => BigInt(rows.find((m) => m.currency === 'ILS')?.minor ?? '0');
+  return { available: ils(d.available), reserved: ils(d.reserved), owned: ils(d.balances) };
 }
 
 /** A Masav transfer in, recorded by one Zuz finance member and approved by another (money-flows §12). */
@@ -53,10 +64,13 @@ test('REC-13 institution withdrawal to its own account', async ({ browser }) => 
   const rec = await openRecording(browser, { id: 'REC-13', name: 'institution-withdrawal', title: 'The yeshiva withdraws to its own bank account (money-flows §13)', persona: 'rivka', institution: true, memberPane: false });
   const yeshiva = await yeshivaId();
   const start = await yeshivaBalance(yeshiva);
+  const rivka = await memberApi('rivka');
+  const before = await yeshivaMoney(rivka, yeshiva);
 
   await rec.caption('The yeshiva pays ₪20,000.00 into Zuz by Masav, quoting its payment reference. Zuz finance records it; a second finance member approves it; only then does it post.');
   await deposit(yeshiva, 2_000_000n, 'MASAV-REC13-0001');
   expect(await yeshivaBalance(yeshiva)).toBe(start + 2_000_000n);
+  expect((await yeshivaMoney(rivka, yeshiva)).owned).toBe(before.owned + 2_000_000n);
   await rec.adminPage(`/institutions/${yeshiva}`, 'the yeshiva after the deposit', '.card:has(h2:text-is("Money"))');
   await rec.caption(`API: POST /admin/institutions/{id}/deposits, then /admin/deposits/{id}/approve by a different finance member. Journal deposit: Dr partner_settlement ILS 2,000,000; Cr the yeshiva's account ILS 2,000,000.`);
 
@@ -74,8 +88,15 @@ test('REC-13 institution withdrawal to its own account', async ({ browser }) => 
   await rec.institution.getByTestId('payouts-available').waitFor({ timeout: 120_000 });
   const first = await latestPayout(rec);
   expect(first.state.toLowerCase()).toContain('cool');
-  await rec.caption(`Cooling off: it is the account's first payout and above ₪2,000.00 (200,000 agorot), so it waits 24 hours with nothing moved. The balance is still ${money(start + 2_000_000n, 'ILS')}.`);
-  expect(await yeshivaBalance(yeshiva)).toBe(start + 2_000_000n);
+  // The payout waits, and its ₪6,000.00 moves from the yeshiva's account to its own payout reserve (T-0550): the account reads
+  // 1,400,000, the reserve holds 600,000, and the yeshiva still owns all 2,000,000 (nothing has left it).
+  expect(await yeshivaBalance(yeshiva)).toBe(start + 1_400_000n);
+  const cooling = await yeshivaMoney(rivka, yeshiva);
+  expect(cooling.reserved).toBe(before.reserved + 600_000n);
+  expect(cooling.owned).toBe(before.owned + 2_000_000n);
+  await expect.poll(async () => minorOf(await available.innerText()), { timeout: 60_000 }).toBe(start + 1_400_000n);
+  await rec.caption(`Cooling off: it is the account's first payout and above ₪2,000.00 (200,000 agorot), so it waits 24 hours and nothing leaves the yeshiva. The ${money(600_000n, 'ILS')} is set aside in its own payout reserve so nothing else can spend it: ${money(cooling.available, 'ILS')} is available and the yeshiva still holds ${money(cooling.owned, 'ILS')}.`);
+  await rec.caption("Journal payout {key}:reserve: Dr the yeshiva's account ILS 600,000; Cr its payout reserve ILS 600,000. Between its own accounts: nothing reaches partner_settlement yet.");
 
   await rec.caption('A day later: the panel moves the shared clock 24 hours and runs the payout sweep, as the worker would every minute.');
   await panel.advance(DAY_MS + 60_000);
@@ -93,7 +114,12 @@ test('REC-13 institution withdrawal to its own account', async ({ browser }) => 
   await rec.institution.getByTestId(`approve-${first.id}`).click();
   await expect.poll(async () => (await latestPayout(rec)).state.toLowerCase(), { timeout: 60_000 }).not.toContain('approv');
   expect(await yeshivaBalance(yeshiva)).toBe(start + 1_400_000n);
-  await rec.caption(`Journal payout: Dr the yeshiva's account ILS 600,000; Cr partner_settlement ILS 600,000. The yeshiva holds ${money(start + 1_400_000n, 'ILS')}.`);
+  // The clock moved a day: her first bearer has expired, so she signs in again.
+  const rivkaLater = await memberApi('rivka');
+  const approved = await yeshivaMoney(rivkaLater, yeshiva);
+  expect(approved.reserved).toBe(before.reserved);
+  expect(approved.owned).toBe(before.owned + 1_400_000n);
+  await rec.caption(`Journal payout {key}:settle: Dr the yeshiva's payout reserve ILS 600,000; Cr partner_settlement ILS 600,000. The yeshiva holds ${money(start + 1_400_000n, 'ILS')}.`);
 
   const signed = (await panel.hook('payout', 'nextWebhook', { payoutId: await vendorIdOf(first.id) })).result as { headers: Record<string, string>; rawBody: string };
   const hook = await fetch(`${URLS.api}/hooks/payout`, { method: 'POST', headers: { 'content-type': 'application/json', ...signed.headers }, body: signed.rawBody });
@@ -103,6 +129,9 @@ test('REC-13 institution withdrawal to its own account', async ({ browser }) => 
   await rec.caption('The rail settles it: its signed status webhook arrives once and the payout reads Paid. Nothing more posts; a failure would have reversed the journal.');
   const after = await yeshivaBalance(yeshiva);
   expect(after).toBe(start + 1_400_000n);
+  const settled = await yeshivaMoney(rivkaLater, yeshiva);
+  expect(settled.reserved).toBe(before.reserved);
+  expect(settled.owned).toBe(before.owned + 1_400_000n);
   await rec.consoleText('The yeshiva, through the staff API (the clock was moved)', [`Balance ILS  ${money(after, 'ILS')}  (${units(after)} agorot)`, '', `Deposit   +${units(2_000_000n)}`, `Payout    −${units(600_000n)}  settled to •••• ${INSTITUTION.payoutIban.slice(-4)}`]);
   await rec.caption(`Booked: ₪20,000.00 in, ₪6,000.00 out to the yeshiva's own account, ${money(after, 'ILS')} left. Exactly the worked example.`);
   await rec.finish();
