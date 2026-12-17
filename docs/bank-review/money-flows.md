@@ -536,7 +536,7 @@ the API's member payout, which no recording shows.
   allowance run or credit check can spend it meanwhile (`:348-418`). Its account then
   reads the amount less, its reserve the amount more, and what it owns, the dashboard's `balances` (account plus
   reserve, T-0555), is unchanged (`apps/api/src/institutions/dashboard.ts`; `apps/api/src/ledger/accounts.ts:181-198`).
-  The account counts as known once a payout to it settled (`:486`).
+  The account counts as known once a payout to it settled (`apps/api/src/payouts/service.ts:486`).
 - Second approver: above ₪5,000.00 (500,000 agorot) a finance member of the same institution who is not the
   requester approves, with a passkey (`apps/api/src/payouts/service.ts:301-303`, `:426-430`;
   `apps/api/src/approvals/service.ts:11-12`). The worker resumes payouts whose cooling-off ended or whose
