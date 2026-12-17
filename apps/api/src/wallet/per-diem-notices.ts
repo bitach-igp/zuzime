@@ -72,7 +72,7 @@ export const NOTICE_MARKER_KIND = 'perdiem_txn_notice';
 export const DEBIT_TEMPLATE = 'wallet.perdiem.debit';
 export const CREDIT_TEMPLATE = 'wallet.perdiem.credit';
 export const DEFAULT_LOOKBACK_MS = 48 * 3_600_000;
-const PAGE = 200;
+export const PAGE = 200;
 /** A device unseen for longer than this (days, against the run's `now`) is not chosen for the push (T-1646). A builder default, not a product decision: changing it is this line. */
 export const PUSH_DEVICE_MAX_AGE_DAYS = 90;
 const DAY_MS = 86_400_000;
@@ -80,7 +80,7 @@ export const PROJECTION_NOTICES_FLAG = 'notify.projectionNotices';
 export const TRY_MARKER_KIND = 'perdiem_notice_try';
 /** The attempts recorded per row: more would only grow the table; a row past it keeps its place at the back. */
 export const TRIES_RECORDED = 20;
-const ENTRY_PAGE = 500;
+export const ENTRY_PAGE = 500;
 
 export interface PerDiemNoticesDeps {
   db: Database;
@@ -117,6 +117,33 @@ export const noticeHash = (provider: string, transactionRef: string): string => 
 export const noticeKey = (h: string): string => `perdiem-txn:${h}`;
 /** The notify key of the push (T-1613): the SMS keeps `noticeKey`, so a failed push's cached answer never meets the fallback SMS. */
 export const pushNoticeKey = (h: string): string => `${noticeKey(h)}:push`;
+
+/**
+ * The page of per-diem projection accounts the projection sweep reads (T-1447, T-1648): $1 the `projection_account` ref type, $2 the provider, $3 the last
+ * account id of the previous page. The text the sweep runs; `per-diem-notices-plan.test.ts` ties the desktop request's explained copy to it.
+ */
+export const projectionAccountsSql = (page: number): string =>
+  `select a.id, a.subject_id, m.member_party_id from ledger.projection_account a
+           join ops.external_ref r on r.entity_type = $1 and r.entity_id = a.id and r.provider = $2
+           join org.member m on m.id = a.subject_id
+         where a.kind = 'per_diem' and m.status in ('verified', 'active') and m.member_party_id is not null and a.id > $3
+         order by a.id limit ${page}`;
+
+/**
+ * The entries of one account the projection sweep reads (T-1648): $1 the account id, $2 the `projection_entry` ref type, $3 the provider, $4 the start of the
+ * lookback, $5 the try-marker kind, $6 the notice-marker kind. The text the sweep runs; `per-diem-notices-plan.test.ts` ties the desktop request's explained copy to it.
+ */
+export const projectionEntriesSql = (entryPage: number): string =>
+  `select e.id, e.direction, e.amount_minor, e.currency::text as currency, x.external_id, strpos(x.external_id, '|') = 0 as malformed,
+                (select count(*) from ops.workflow_marker t where t.kind = $5 and t.subject_id = e.id) as tries
+           from ledger.projection_entry e
+           join ops.external_ref x on x.entity_type = $2 and x.entity_id = e.id and x.provider = $3
+          where e.account_id = $1 and e.posted_at >= $4
+            and not exists (
+              select 1 from ops.workflow_marker m where m.kind = $6 and m.claim in (
+                encode(sha256(convert_to('projection-entry:' || e.id::text, 'UTF8')), 'hex'),
+                encode(sha256(convert_to($3::text || ':' || substr(x.external_id, strpos(x.external_id, '|') + 1), 'UTF8')), 'hex')))
+          order by malformed, tries, e.posted_at, e.id limit ${entryPage}`;
 
 /** How to reach a member: the phone, and the push token (with its device row) of the most recently seen device that has one and was seen within the age limit. */
 interface Reach {
@@ -264,14 +291,7 @@ export class PerDiemNotices {
     const from = new Date(now.getTime() - (this.d.lookbackMs ?? DEFAULT_LOOKBACK_MS));
     let after = '00000000-0000-0000-0000-000000000000';
     for (;;) {
-      const page = await this.d.db.query<{ id: string; subject_id: string; member_party_id: string }>(
-        `select a.id, a.subject_id, m.member_party_id from ledger.projection_account a
-           join ops.external_ref r on r.entity_type = $1 and r.entity_id = a.id and r.provider = $2
-           join org.member m on m.id = a.subject_id
-         where a.kind = 'per_diem' and m.status in ('verified', 'active') and m.member_party_id is not null and a.id > $3
-         order by a.id limit ${PAGE}`,
-        [PROJECTION_ACCOUNT_REF, this.d.provider, after],
-      );
+      const page = await this.d.db.query<{ id: string; subject_id: string; member_party_id: string }>(projectionAccountsSql(PAGE), [PROJECTION_ACCOUNT_REF, this.d.provider, after]);
       for (const a of page.rows) await this.projectedAccount(a.id, a.subject_id, a.member_party_id, from, now, out);
       if (page.rows.length < PAGE) return out;
       after = page.rows[page.rows.length - 1]!.id;
@@ -282,16 +302,7 @@ export class PerDiemNotices {
     // The claims are computed in SQL (sha256 is built in) so that an entry already claimed, by either source, never takes a place in the page.
     const rows = (
       await this.d.db.query<{ id: string; direction: 'credit' | 'debit'; amount_minor: string | bigint; currency: string; external_id: string; malformed: boolean; tries: string | number }>(
-        `select e.id, e.direction, e.amount_minor, e.currency::text as currency, x.external_id, strpos(x.external_id, '|') = 0 as malformed,
-                (select count(*) from ops.workflow_marker t where t.kind = $5 and t.subject_id = e.id) as tries
-           from ledger.projection_entry e
-           join ops.external_ref x on x.entity_type = $2 and x.entity_id = e.id and x.provider = $3
-          where e.account_id = $1 and e.posted_at >= $4
-            and not exists (
-              select 1 from ops.workflow_marker m where m.kind = $6 and m.claim in (
-                encode(sha256(convert_to('projection-entry:' || e.id::text, 'UTF8')), 'hex'),
-                encode(sha256(convert_to($3::text || ':' || substr(x.external_id, strpos(x.external_id, '|') + 1), 'UTF8')), 'hex')))
-          order by malformed, tries, e.posted_at, e.id limit ${this.d.entryPage ?? ENTRY_PAGE}`,
+        projectionEntriesSql(this.d.entryPage ?? ENTRY_PAGE),
         [accountId, PROJECTION_ENTRY_REF, this.d.provider, from, TRY_MARKER_KIND, NOTICE_MARKER_KIND],
       )
     ).rows;
