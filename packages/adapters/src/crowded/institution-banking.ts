@@ -201,9 +201,14 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
     }
   }
 
+  /**
+   * The chapter's own open account: its checking product (T-1665). The chapter's accounts list also holds the wallets of its contacts, and the
+   * sandbox lists them before the checking account (observed on the sandbox 2026-12-17), so the first open account of any product is not the chapter's. A
+   * chapter with no open checking account is not approved (the same rule as `checkingAccountId` in book.ts).
+   */
   private async openAccount(chapterId: string): Promise<{ id: string; balance: Money; accountNumber: unknown }> {
     for await (const a of this.c.list(`/chapters/${chapterId}/accounts`)) {
-      if (isRecord(a) && String(a['status']).toLowerCase() === 'open') return { id: str(a['id']), balance: fromCents(a['balance'], a['currency']), accountNumber: a['accountNumber'] };
+      if (isRecord(a) && String(a['product']).toLowerCase() === 'checking' && String(a['status']).toLowerCase() === 'open') return { id: str(a['id']), balance: fromCents(a['balance'], a['currency']), accountNumber: a['accountNumber'] };
     }
     throw new InstitutionBankingError('NOT_APPROVED', 'The application is not approved');
   }

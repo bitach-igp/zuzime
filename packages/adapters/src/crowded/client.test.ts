@@ -46,6 +46,85 @@ describe('CrowdedClient', () => {
     expect(again).toEqual(rows);
   });
 
+  // T-1665: `GET /chapters/{id}/accounts` was observed on the sandbox 2026-12-17 answering `{ "data": { "data": [...], "meta": { "pagination": ... } } }`
+  // (no top-level `meta`), while the counterparty, chapter and contact lists answer a flat `{ "data": [...], "meta": ... }`.
+  // `list` reads both shapes; `get` still returns the envelope as it always did.
+  describe('a nested list answer (T-1665)', () => {
+    const nested = (items: unknown[], total?: number) => ({ data: { data: items, meta: { pagination: total === undefined ? {} : { total } } } });
+    const pager = (rows: unknown[], size: number, shape: (items: unknown[]) => unknown) =>
+      vi.fn(async (u: string | URL | Request) => {
+        const off = Number(new URL(String(u)).searchParams.get('pagination[offset]'));
+        return json(200, shape(rows.slice(off, off + size)));
+      });
+    const read = async (f: typeof globalThis.fetch, limit?: number) => {
+      const got: unknown[] = [];
+      for await (const x of client(f).list('/things', {}, limit)) got.push(x);
+      return got;
+    };
+
+    it('lists the items of `data.data`', async () => {
+      const f = vi.fn(async () => json(200, nested([{ id: 'a' }, { id: 'b' }], 2)));
+      expect(await read(f)).toEqual([{ id: 'a' }, { id: 'b' }]);
+      expect(f).toHaveBeenCalledTimes(1);
+    });
+
+    it('pages by `data.meta.pagination.total`', async () => {
+      const rows = [1, 2, 3, 4, 5];
+      const f = pager(rows, 2, (items) => nested(items, 5));
+      expect(await read(f, 2)).toEqual(rows);
+      expect(f).toHaveBeenCalledTimes(3);
+      // The last page is full: only the total tells the list to stop, so there is no third call.
+      const full = pager([1, 2, 3, 4], 2, (items) => nested(items, 4));
+      expect(await read(full, 2)).toEqual([1, 2, 3, 4]);
+      expect(full).toHaveBeenCalledTimes(2);
+    });
+
+    it('stops at a short page when the nested meta has no total', async () => {
+      const rows = [1, 2, 3, 4, 5];
+      const f = pager(rows, 2, (items) => nested(items));
+      expect(await read(f, 2)).toEqual(rows);
+      expect(f).toHaveBeenCalledTimes(3);
+    });
+
+    it('falls back to the top-level meta for the total when the nested meta has none', async () => {
+      const rows = [1, 2, 3, 4];
+      // A full last page would ask once more under the short-page rule; the top-level total ends it at two calls.
+      const f = pager(rows, 2, (items) => ({ data: { data: items }, meta: { pagination: { total: 4 } } }));
+      expect(await read(f, 2)).toEqual(rows);
+      expect(f).toHaveBeenCalledTimes(2);
+      // The same when the nested meta is there but holds no pagination.
+      const g = pager(rows, 2, (items) => ({ data: { data: items, meta: {} }, meta: { pagination: { total: 4 } } }));
+      expect(await read(g, 2)).toEqual(rows);
+      expect(g).toHaveBeenCalledTimes(2);
+    });
+
+    it('the nested total wins over a different top-level one', async () => {
+      const rows = [1, 2, 3, 4];
+      const f = pager(rows, 2, (items) => ({ data: { data: items, meta: { pagination: { total: 4 } } }, meta: { pagination: { total: 99 } } }));
+      expect(await read(f, 2)).toEqual(rows);
+      expect(f).toHaveBeenCalledTimes(2);
+    });
+
+    it('an empty `data.data` yields nothing and stops after one call', async () => {
+      const f = vi.fn(async () => json(200, nested([], 7)));
+      expect(await read(f)).toEqual([]);
+      expect(f).toHaveBeenCalledTimes(1);
+    });
+
+    it('a record whose `data` is not an array yields nothing and does not loop', async () => {
+      for (const body of [{ data: { data: { id: 'a' } } }, { data: { data: 'x', meta: { pagination: { total: 5 } } } }, { data: { id: 'a' } }, { data: { meta: { pagination: { total: 5 } } } }, { data: null }, {}]) {
+        const f = vi.fn(async () => json(200, body));
+        expect(await read(f)).toEqual([]);
+        expect(f).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it('`get` still returns the envelope as sent: data is the record, meta is the top-level one', async () => {
+      const r = await client(async () => json(200, { data: { data: [1], meta: { pagination: { total: 1 } } } })).get('/things');
+      expect(r).toEqual({ status: 200, data: { data: [1], meta: { pagination: { total: 1 } } }, meta: {} });
+    });
+  });
+
   it('keeps the status and code of an error, flags outages and credentials, and never carries the token', async () => {
     const seen: number[] = [];
     const f = vi.fn(async () => json(403, { type: 'ForbiddenError', statusCode: 403, message: 'No access', requestId: 'r1' }));

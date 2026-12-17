@@ -494,7 +494,7 @@ describe('hardening', () => {
   it('an account in another currency is refused', async () => {
     const h = harness();
     const entityRef = await approvedEntity(h);
-    const b = restarted(h, (url) => (url.includes('/accounts') ? json(200, { data: [{ id: 'a1', status: 'Open', accountNumber: '000123456789', currency: 'ILS', balance: '100' }], meta: { pagination: { total: 1 } } }) : undefined));
+    const b = restarted(h, (url) => (url.includes('/accounts') ? json(200, { data: [{ id: 'a1', product: 'checking', status: 'Open', accountNumber: '000123456789', currency: 'ILS', balance: '100' }], meta: { pagination: { total: 1 } } }) : undefined));
     await expect(b.account(entityRef)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
   });
 });
@@ -656,5 +656,62 @@ describe('ledger failures (T-0735, TST-INS-006)', () => {
     state.armed = false;
     await h.adapter.createEntity(NEW('key-ledger-0002'));
     expect([h.fake.count('organizations'), h.fake.count('chapters')]).toEqual([1, 1]);
+  });
+});
+
+// T-1665: the accounts list of a chapter, observed on the sandbox 2026-12-17: `{ "data": { "data": [...], "meta": ... } }` with no top-level
+// `meta`, the wallets of the chapter's contacts before its checking account, every one Open. `account` is the chapter's own account, so it is the
+// checking one; before this card the nested list read as empty and `account` answered NOT_APPROVED for an approved chapter. Ids here are made up.
+describe('the accounts list answers nested, wallets before checking (T-1665)', () => {
+  const acct = (id: string | number, product: string, status: string, bal: string, accountNumber: string) => ({ id, name: product, status, accountNumber, routingNumber: '000000000', currency: 'USD', balance: bal, hold: '0', available: bal, product });
+  const wallet1 = acct(1001, 'wallet', 'Open', '500', '9000000011');
+  const wallet2 = acct(1002, 'wallet', 'Open', '700', '9000000022');
+  const checking = acct('chk-0001', 'checking', 'Open', '123456', '0001234567');
+  const nested = (items: unknown[], pageSize = 100) => (url: string): Response | undefined => {
+    if (!/\/chapters\/[^/]+\/accounts\?/.test(url)) return undefined;
+    const q = new URL(url).searchParams;
+    const off = Number(q.get('pagination[offset]') ?? 0);
+    const lim = Math.min(Number(q.get('pagination[limit]') ?? 10), pageSize);
+    return json(200, { data: { data: items.slice(off, off + lim), meta: { pagination: { total: items.length, limit: lim, offset: off } } } });
+  };
+  const flat = (items: unknown[]) => (url: string): Response | undefined => (/\/chapters\/[^/]+\/accounts\?/.test(url) ? json(200, { data: items, meta: { pagination: { total: items.length } } }) : undefined);
+
+  it('answers the checking account, not the first open one', async () => {
+    const h = harness();
+    const entityRef = await approvedEntity(h);
+    const b = restarted(h, nested([wallet1, wallet2, checking]));
+    const a = await b.account(entityRef);
+    expect(a.accountRef).toBe('chk-0001');
+    expect(a.balance).toEqual(money(123_456n, 'USD'));
+    expect(a.last4).toBe('4567');
+  });
+
+  it('finds the checking account on a later page, by the nested total', async () => {
+    const h = harness();
+    const entityRef = await approvedEntity(h);
+    const b = restarted(h, nested([wallet1, wallet2, checking], 2));
+    expect((await b.account(entityRef)).accountRef).toBe('chk-0001');
+  });
+
+  it('a flat list with the wallets first answers the checking account too', async () => {
+    const h = harness();
+    const entityRef = await approvedEntity(h);
+    const b = restarted(h, flat([wallet1, wallet2, checking]));
+    expect((await b.account(entityRef)).accountRef).toBe('chk-0001');
+  });
+
+  it('is NOT_APPROVED when no checking account is open: wallets alone, a closed or pending checking, an empty list', async () => {
+    const h = harness();
+    const entityRef = await approvedEntity(h);
+    for (const items of [[wallet1, wallet2], [wallet1, { ...checking, status: 'Closed' }], [wallet1, { ...checking, status: 'Pending' }], []]) {
+      await expect(restarted(h, nested(items)).account(entityRef)).rejects.toMatchObject({ code: 'NOT_APPROVED' });
+      await expect(restarted(h, flat(items)).account(entityRef)).rejects.toMatchObject({ code: 'NOT_APPROVED' });
+    }
+  });
+
+  it('the approval gate of a quote needs the checking account too', async () => {
+    const h = harness();
+    const entityRef = await approvedEntity(h);
+    await expect(restarted(h, nested([wallet1, wallet2])).quoteAch({ entityRef, amount: money(10_000n, 'USD') })).rejects.toMatchObject({ code: 'NOT_APPROVED' });
   });
 });
