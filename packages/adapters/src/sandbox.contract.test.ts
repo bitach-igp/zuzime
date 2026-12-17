@@ -147,7 +147,7 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId))('Crowded membe
     const hmacKey = randomBytes(32).toString('hex');
     const build = () => new CrowdedMemberAccounts({ client: new CrowdedClient({ baseUrl: crowded.baseUrl, token: crowded.token!, fetch: spyFetch }), chapterId: crowded.chapterId!, hmacKey });
     const unique = `${Date.now()}${randomInt(1000, 9999)}`;
-    const member = { partyId: `sandbox-${unique}`, firstName: 'Sandbox', lastName: 'Member', email: `sandbox-${unique}@example.test`, mobile: `+1415555${String(randomInt(0, 10000)).padStart(4, '0')}` };
+    const member = { partyId: `sandbox-${unique}`, firstName: 'Sandbox', lastName: 'Member', email: `sandbox-${unique}@example.com`, mobile: `+1415555${String(randomInt(0, 10000)).padStart(4, '0')}` };
     const adapter = build();
     const first = await adapter.ensureAccount(member, `sandbox-key-${unique}`);
     expect(first.status).toBe('open');
@@ -181,7 +181,7 @@ describe.skip('Crowded member sub-accounts sandbox', () => {
     const hmacKey = randomBytes(32).toString('hex');
     const build = () => new CrowdedMemberSubAccounts({ client: new CrowdedClient({ baseUrl: crowded.baseUrl, token: crowded.token!, fetch: spyFetch }), parentChapterId: nonprofitChapterId, hmacKey });
     const unique = `${Date.now()}${randomInt(1000, 9999)}`;
-    const input = { partyId: `sandbox-${unique}`, purpose: 'Sandbox check', inviteEmail: `sandbox-${unique}@example.test` };
+    const input = { partyId: `sandbox-${unique}`, purpose: 'Sandbox check', inviteEmail: `sandbox-${unique}@example.com` };
     const adapter = build();
     const first = await adapter.ensureSubAccount(input, `sandbox-key-${unique}`);
     expect(first.status).toBe('open');
@@ -208,7 +208,7 @@ describe.skip('Crowded per-diem accounts sandbox', () => {
     const adapter = new CrowdedPerDiemAccounts({ client: new CrowdedClient({ baseUrl: crowded.baseUrl, token: crowded.token!, fetch: globalThis.fetch }), hmacKey });
     const unique = `${Date.now()}${randomInt(1000, 9999)}`;
     const home = `h:${institutionChapterId}`;
-    const input = { subjectId: `sandbox-${unique}`, homeRef: home, owner: { firstName: 'Sandbox', lastName: 'Student', email: `sandbox-${unique}@example.test`, mobile: `+1202555${unique.slice(-4)}` } };
+    const input = { subjectId: `sandbox-${unique}`, homeRef: home, owner: { firstName: 'Sandbox', lastName: 'Student', email: `sandbox-${unique}@example.com`, mobile: `+1202555${unique.slice(-4)}` } };
     const first = await adapter.openAccount(input, `sandbox-open-${unique}`);
     if (!('accountRef' in first)) throw new Error(`the owner was ${first.status}`);
     expect(await adapter.openAccount(input, `sandbox-open-${unique}-b`)).toEqual(first);
@@ -255,7 +255,7 @@ describe.skipIf(!(enabled && mirrorToken && crowded.chapterId))('Crowded mirror 
     const client = new CrowdedClient({ baseUrl: crowded.baseUrl, token: mirrorToken!, fetch: spyFetch });
     const unique = `${Date.now()}${randomInt(1000, 9999)}`;
     const accounts = new CrowdedMemberAccounts({ client, chapterId: crowded.chapterId!, hmacKey: randomBytes(32).toString('hex') });
-    const member = await accounts.ensureAccount({ partyId: `mirror-${unique}`, firstName: 'Sandbox', lastName: 'Mirror', email: `mirror-${unique}@example.test`, mobile: `+1415555${String(randomInt(0, 10000)).padStart(4, '0')}` }, `mirror-ensure-${unique}`);
+    const member = await accounts.ensureAccount({ partyId: `mirror-${unique}`, firstName: 'Sandbox', lastName: 'Mirror', email: `mirror-${unique}@example.com`, mobile: `+1415555${String(randomInt(0, 10000)).padStart(4, '0')}` }, `mirror-ensure-${unique}`);
     const accountRef = (member as { accountRef: string }).accountRef;
     const mirror = new CrowdedMirror({ client, chapterId: crowded.chapterId! });
     const one = money(1n, 'USD');
@@ -291,7 +291,7 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && bookMoveOn))(
     const client = new CrowdedClient({ baseUrl: crowded.baseUrl, token: crowded.token!, fetch: globalThis.fetch });
     const unique = `${Date.now()}${randomInt(1000, 9999)}`;
     const accounts = new CrowdedMemberAccounts({ client, chapterId: crowded.chapterId!, hmacKey: randomBytes(32).toString('hex') });
-    const member = await accounts.ensureAccount({ partyId: `book-move-${unique}`, firstName: 'Sandbox', lastName: 'BookMove', email: `book-move-${unique}@example.test`, mobile: `+1415555${String(randomInt(0, 10000)).padStart(4, '0')}` }, `book-move-ensure-${unique}`);
+    const member = await accounts.ensureAccount({ partyId: `book-move-${unique}`, firstName: 'Sandbox', lastName: 'BookMove', email: `book-move-${unique}@example.com`, mobile: `+1415555${String(randomInt(0, 10000)).padStart(4, '0')}` }, `book-move-ensure-${unique}`);
     const accountRef = (member as { accountRef: string }).accountRef;
     const walletId = accountRef.replace(/^a:/, '');
     expect(walletId).toMatch(/^\d+$/);
