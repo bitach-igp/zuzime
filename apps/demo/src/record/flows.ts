@@ -39,6 +39,7 @@ export const URLS = {
 } as const;
 
 const SIZE = { width: 1600, height: 900 };
+
 /** "$1,234.50", "₪367.22", "−$3.00" → minor units. The money on a screen, as the ledger would count it. */
 export function minorOf(text: string): bigint {
   const m = /([−-])?\s*[$₪]\s*([\d,]+)(?:\.(\d{2}))?/.exec(text);
