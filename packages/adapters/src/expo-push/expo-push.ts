@@ -17,6 +17,17 @@ export interface ExpoPushOptions {
 
 export const EXPO_TOKEN = /^Expo(nent)?PushToken\[[\w-]+\]$/;
 
+/**
+ * T-1663: the shape of an Expo ticket id. Expo's docs show ticket ids as UUIDs. `getDelivery` asks Expo about an id it does not hold
+ * only when the id has this shape; any other id is `UNKNOWN_MESSAGE` with no call. The check keeps the NotifyChannelRouter (which asks
+ * sms, email, then push in turn) from calling Expo for Twilio, SES, simulator and `*_err_*` ids. EUM SMS and Postmark ids are UUID-shaped
+ * too, so one of those costs one Expo lookup that answers no receipt (`UNKNOWN_MESSAGE`, so the router moves on). It is a heuristic: if
+ * Expo's id format changes, a real ticket id would be refused as unknown (the sturdier fix is to persist ticket ids).
+ */
+export const EXPO_TICKET_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type ExpoReceipt = { status: 'ok' | 'error'; details?: { error?: string } };
+
 export function render(template: string, locale: 'en' | 'he', data: Record<string, string>): string {
   return template.replace(/\{\{(\w+)\}\}/g, (_m, k: string) => data[k] ?? '');
 }
@@ -66,20 +77,57 @@ export class ExpoPushNotifyAdapter implements NotifyPort {
 
   async getDelivery(messageId: string): Promise<Delivery> {
     const known = this.receipts.get(messageId);
-    if (!known) throw new NotifyError('UNKNOWN_MESSAGE', 'Unknown message id');
+    if (!known) return this.readUnheld(messageId);
     if (known.status !== 'queued') return known;
     let res: Response;
     try {
-      res = await this.fetchImpl(`${this.base}/getReceipts`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ ids: [messageId] }) });
+      res = await this.fetchReceipts(messageId);
     } catch {
       return known;
     }
     if (!res.ok) return known;
-    const body = (await res.json()) as { data?: Record<string, { status: 'ok' | 'error'; details?: { error?: string } }> };
+    const body = (await res.json()) as { data?: Record<string, ExpoReceipt> };
     const r = body.data?.[messageId];
     if (!r) return known;
-    const d: Delivery = r.status === 'ok' ? { messageId, channel: 'push', status: 'sent' } : { messageId, channel: 'push', status: 'failed', failureCode: r.details?.error === 'DeviceNotRegistered' ? 'INVALID_RECIPIENT' : 'PROVIDER_UNAVAILABLE' };
+    const d = fromReceipt(messageId, r);
     this.receipts.set(messageId, d);
     return d;
   }
+
+  /**
+   * T-1663: an id this instance does not hold (a restart, or another worker sent it). A UUID-shaped id is asked of Expo; the answer is
+   * cached only when final. No receipt in a good answer is `UNKNOWN_MESSAGE` (not ready yet, or not an Expo ticket: an EUM or Postmark id
+   * reaches here through the router), never cached and never `queued`, so the caller reads again next run and the router moves on. A
+   * non-2xx, an unreadable body or a transport failure is `PROVIDER_UNAVAILABLE` (Expo is failing; retryable). No status is made up.
+   */
+  private async readUnheld(messageId: string): Promise<Delivery> {
+    if (!EXPO_TICKET_ID.test(messageId)) throw new NotifyError('UNKNOWN_MESSAGE', 'Unknown message id');
+    let res: Response;
+    try {
+      res = await this.fetchReceipts(messageId);
+    } catch {
+      throw new NotifyError('PROVIDER_UNAVAILABLE', 'Expo push unreachable');
+    }
+    if (!res.ok) throw new NotifyError('PROVIDER_UNAVAILABLE', `Expo push returned ${res.status}`);
+    let body: { data?: Record<string, ExpoReceipt> };
+    try {
+      body = (await res.json()) as typeof body;
+    } catch {
+      throw new NotifyError('PROVIDER_UNAVAILABLE', 'Expo push returned an unreadable receipt answer');
+    }
+    const r = body.data?.[messageId];
+    if (!r) throw new NotifyError('UNKNOWN_MESSAGE', 'Expo push holds no receipt for this message id');
+    const d = fromReceipt(messageId, r);
+    this.receipts.set(messageId, d);
+    return d;
+  }
+
+  private fetchReceipts(messageId: string): Promise<Response> {
+    return this.fetchImpl(`${this.base}/getReceipts`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ ids: [messageId] }) });
+  }
+}
+
+/** A receipt's final answer: ok is sent; DeviceNotRegistered is INVALID_RECIPIENT; any other error is PROVIDER_UNAVAILABLE. */
+function fromReceipt(messageId: string, r: ExpoReceipt): Delivery {
+  return r.status === 'ok' ? { messageId, channel: 'push', status: 'sent' } : { messageId, channel: 'push', status: 'failed', failureCode: r.details?.error === 'DeviceNotRegistered' ? 'INVALID_RECIPIENT' : 'PROVIDER_UNAVAILABLE' };
 }

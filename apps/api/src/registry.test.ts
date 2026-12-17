@@ -501,6 +501,30 @@ describe('Stripe and notification bindings (T-0041)', () => {
     await expect(port.getDelivery('nobody')).rejects.toBeInstanceOf(NotifyError);
   });
 
+  it('a lookup for a message the push route did not send reaches the simulator, and a UUID-shaped one costs one Expo lookup that answers no receipt (T-1663)', async () => {
+    const urls: string[] = [];
+    const fetch: typeof globalThis.fetch = async (input) => {
+      urls.push(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      return Response.json({ data: {} });
+    };
+    const { registry } = createRegistry('sandbox', systemClock(), overridesFromConfig({ ...sim, ...smsSet, ...emailSet, ...pushSet }, nodb, undefined, fetch));
+    const port = registry.resolve<NotifyPort>('notify', 'IL');
+    const expoCalls = () => urls.filter((u) => u.startsWith('https://exp.host/')).length;
+    const base = { template: 'money.received', locale: 'en' as const, data: { amount: '$5', from: 'Dani' }, category: 'money' as const };
+    // The simulator's `msg_` id is not UUID-shaped: no request to Expo.
+    const wa = await port.send({ ...base, channel: 'whatsapp', to: '+12025550111' }, 'route-wa-2');
+    expect((await port.getDelivery(wa.messageId)).channel).toBe('whatsapp');
+    expect(expoCalls()).toBe(0);
+    // A Postmark-style and an EUM-style id that no sms or email adapter holds (after a restart): one Expo lookup each, no receipt,
+    // and the router still ends at the simulator with UNKNOWN_MESSAGE as before. EUM's own docs example is not hex: no lookup at all.
+    await expect(port.getDelivery('a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d')).rejects.toMatchObject({ code: 'UNKNOWN_MESSAGE' });
+    expect(expoCalls()).toBe(1);
+    await expect(port.getDelivery('862a8790-60c0-4430-9b2b-658bd0123456')).rejects.toMatchObject({ code: 'UNKNOWN_MESSAGE' });
+    expect(expoCalls()).toBe(2);
+    await expect(port.getDelivery('862a8790-60c0-4430-9b2b-658bdexample')).rejects.toMatchObject({ code: 'UNKNOWN_MESSAGE' });
+    expect(expoCalls()).toBe(2);
+  });
+
   it('a channel left on sim keeps the simulator while the others are routed', async () => {
     const { registry, simulators } = bind({ ...sim, ...smsSet });
     const port = registry.resolve<NotifyPort>('notify', 'US');
