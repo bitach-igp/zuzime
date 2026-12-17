@@ -61,7 +61,7 @@ function fakeExpoUuid() {
   let n = 0;
   const receipts = new Map<string, Receipt>();
   const calls = { send: 0, getReceipts: 0 };
-  const mode: { receipts: 'normal' | 'status' | 'throw'; status: number } = { receipts: 'normal', status: 500 };
+  const mode: { receipts: 'normal' | 'status' | 'throw' | 'garbled'; status: number } = { receipts: 'normal', status: 500 };
   const fetchImpl: typeof globalThis.fetch = (async (input: URL | RequestInfo, init?: RequestInit) => {
     const url = String(input);
     const body = JSON.parse(String(init?.body ?? 'null')) as never;
@@ -76,6 +76,7 @@ function fakeExpoUuid() {
       calls.getReceipts++;
       if (mode.receipts === 'throw') throw new TypeError('network down');
       if (mode.receipts === 'status') return new Response('upstream', { status: mode.status });
+      if (mode.receipts === 'garbled') return new Response('<html>not json</html>', { status: 200 });
       const { ids } = body as { ids: string[] };
       return Response.json({ data: Object.fromEntries(ids.filter((i) => receipts.has(i)).map((i) => [i, receipts.get(i)])) });
     }
@@ -119,18 +120,18 @@ describe('ExpoPushNotifyAdapter getDelivery for an id it does not hold (T-1663)'
     expect(expo.calls.getReceipts).toBe(1);
   });
 
-  it('N4 a receipt Expo does not have yet is PROVIDER_UNAVAILABLE, never queued and never cached: a later call asks again', async () => {
+  it('N4 a receipt Expo does not have is UNKNOWN_MESSAGE, never queued and never cached: a later call asks again', async () => {
     const expo = fakeExpoUuid();
     const a = adapterOver(expo);
-    await expect(a.getDelivery(ID)).rejects.toMatchObject({ name: 'NotifyError', code: 'PROVIDER_UNAVAILABLE' });
-    await expect(a.getDelivery(ID)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(a.getDelivery(ID)).rejects.toMatchObject({ name: 'NotifyError', code: 'UNKNOWN_MESSAGE' });
+    await expect(a.getDelivery(ID)).rejects.toMatchObject({ code: 'UNKNOWN_MESSAGE' });
     expect(expo.calls.getReceipts).toBe(2);
     expo.receipts.set(ID, { status: 'ok' });
     expect((await a.getDelivery(ID)).status).toBe('sent');
     expect(expo.calls.getReceipts).toBe(3);
   });
 
-  it('N5 a non-2xx answer or a transport failure is PROVIDER_UNAVAILABLE and caches nothing', async () => {
+  it('N5 a non-2xx answer, an unreadable body or a transport failure is PROVIDER_UNAVAILABLE and caches nothing', async () => {
     const expo = fakeExpoUuid();
     expo.receipts.set(ID, { status: 'ok' });
     const a = adapterOver(expo);
@@ -141,9 +142,11 @@ describe('ExpoPushNotifyAdapter getDelivery for an id it does not hold (T-1663)'
     }
     expo.mode.receipts = 'throw';
     await expect(a.getDelivery(ID)).rejects.toMatchObject({ name: 'NotifyError', code: 'PROVIDER_UNAVAILABLE' });
+    expo.mode.receipts = 'garbled';
+    await expect(a.getDelivery(ID)).rejects.toMatchObject({ name: 'NotifyError', code: 'PROVIDER_UNAVAILABLE' });
     expo.mode.receipts = 'normal';
     expect((await a.getDelivery(ID)).status).toBe('sent');
-    expect(expo.calls.getReceipts).toBe(6);
+    expect(expo.calls.getReceipts).toBe(7);
   });
 
   it('N6 an id that is not UUID-shaped is UNKNOWN_MESSAGE and makes no call at all', async () => {
