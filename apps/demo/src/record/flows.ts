@@ -21,6 +21,7 @@ import { createClient } from '@zuz/sdk';
 import { deviceIdOf, passkeyOf, PERSONAS } from '../personas.ts';
 import { recordStaff } from './staff-api.ts';
 import { passFirstRun } from './first-run.ts';
+import { clockMoved } from './clock.ts';
 import { DEFAULT_WHO, WHO_IDS, type WhoAnswers } from './who.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -38,8 +39,6 @@ export const URLS = {
 } as const;
 
 const SIZE = { width: 1600, height: 900 };
-/** How far the API's clock may run ahead of real time before the console's own sign-in stops working. */
-const CLOCK_SKEW_MS = 60_000;
 
 /** "$1,234.50", "₪367.22", "−$3.00" → minor units. The money on a screen, as the ledger would count it. */
 export function minorOf(text: string): bigint {
@@ -172,7 +171,10 @@ export async function openRecording(browser: Browser, rec: { id: string; name: s
   await new Promise<void>((resolve) => harness.listen(0, 'localhost', resolve));
   const page = await context.newPage();
   await page.goto(`http://localhost:${(harness.address() as AddressInfo).port}/rec`);
-  const staff = await staffConsole(browser);
+  // The admin console signs its own sign-in at real time and the API checks it at the shared clock (60 s old at most), so once an
+  // earlier recording has moved the clock (REC-13 moves it a day) that sign-in is refused and the staff browser cannot be had. Such a
+  // recording never needs it: `console360` then reads the staff API and `adminPage` says so (T-1673).
+  const staff = clockMoved(await panel.now()) ? undefined : await staffConsole(browser);
   const setPane = (html: string, note: string) => page.evaluate(([h, n]) => {
     document.getElementById('c360')!.innerHTML = h!;
     document.getElementById('note')!.textContent = n!;
@@ -188,7 +190,7 @@ export async function openRecording(browser: Browser, rec: { id: string; name: s
     async console360(partyId, note) {
       // After a clock move the console's own staff sign-in, signed at real time, no longer reaches the API;
       // the booked result is then read through the staff API at the API's clock, and the pane says so.
-      if ((await panel.now()).getTime() - Date.now() > CLOCK_SKEW_MS) {
+      if (!staff || clockMoved(await panel.now())) {
         const { balances } = await customerByApi(partyId);
         const line = (c: 'USD' | 'ILS') => `${c}  available ${money(balances[c].available, c)}  holds ${money(balances[c].holds, c)}`;
         await setPane(`<pre>${['Customer 360 through the staff API (the clock was moved)', '', line('USD'), line('ILS')].join('\n')}</pre>`, `· ${note}`);
@@ -211,6 +213,7 @@ export async function openRecording(browser: Browser, rec: { id: string; name: s
       await page.waitForTimeout(1500);
     },
     async adminPage(pathname, note, selector = 'main') {
+      if (!staff) throw new Error('adminPage needs the staff console, which cannot sign in once an earlier recording has moved the clock; read the page through the staff API');
       await staff.page.goto(`${URLS.console}${pathname}`);
       const png = await staff.page.locator(selector).first().screenshot();
       await setPane(`<img alt="Admin console" src="data:image/png;base64,${png.toString('base64')}">`, `· ${note}`);
@@ -223,7 +226,7 @@ export async function openRecording(browser: Browser, rec: { id: string; name: s
       const video = page.video();
       await page.waitForTimeout(1500);
       await context.close();
-      await staff.context.close();
+      await staff?.context.close();
       await new Promise((resolve) => harness.close(resolve));
       await framed?.close();
       if (!video) throw new Error('No video was recorded');
