@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { money } from '@zuz/domain';
 import { FundingAccountError, type EnsureAccountInput, type EnsuredAccount, type FundingTransaction } from '@zuz/ports';
 import { fundingAccountContract } from '@zuz/ports/contracts';
+import type { WireCents } from './book.ts';
 import { CrowdedClient } from './client.ts';
 import { FakeCrowded } from './fake-crowded.ts';
 import { CrowdedMemberAccounts } from './member-accounts.ts';
@@ -62,6 +63,28 @@ const collect = async (it: AsyncIterable<FundingTransaction>) => {
   return out;
 };
 const posts = (fake: FakeCrowded, suffix: string) => fake.calls.filter((c) => c.method === 'POST' && c.path.endsWith(suffix));
+
+describe('CrowdedMemberAccounts over a list row as the sandbox lists it (T-1672)', () => {
+  it('reads the description from `summary` (the `title` is the bank\'s own label) and the transaction ref from the row\'s `id` (keys observed on the sandbox 2026-12-17; values made up)', async () => {
+    const h = harness();
+    const ensured = refs(await h.adapter.ensureAccount(SARAH, 'ensure-key-0001'));
+    const at = '2026-11-03T09:00:00.000Z';
+    const c25: WireCents = 25;
+    const c5: WireCents = 5;
+    const rows = [
+      { id: '9001', accountId: String(walletOf(ensured.accountRef)), type: 'bookTransaction', direction: 'Credit', amount: c25, title: 'Book payment', summary: 'ZUZ-funding-memo', createdAt: at, transactionTags: [], counterparty: { accountId: '3001' } },
+      { id: '9002', accountId: String(walletOf(ensured.accountRef)), type: 'bookTransaction', direction: 'Debit', amount: c5, title: 'Card purchase', summary: '', createdAt: at, transactionTags: [] },
+    ];
+    const fetch: typeof globalThis.fetch = async (input, init) =>
+      /\/accounts\/\d+\/transactions$/.test(new URL(String(input)).pathname) && (init?.method ?? 'GET') === 'GET'
+        ? new Response(JSON.stringify({ data: rows, meta: { pagination: { total: 2 } } }), { status: 200, headers: { 'content-type': 'application/json' } })
+        : h.fake.fetch(input, init);
+    const adapter = new CrowdedMemberAccounts({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch }), chapterId: h.chapterId, hmacKey: MAC_KEY, ledger: h.ledger, now: () => h.clock.t });
+    const got = await collect(adapter.transactions({ accountRef: ensured.accountRef, from: '2026-01-01T00:00:00Z', to: '2027-01-01T00:00:00Z' }));
+    expect(got.map((t) => [t.kind, t.description])).toEqual([['credit', 'ZUZ-funding-memo'], ['debit', 'Card purchase']]);
+    expect(new Set(got.map((t) => t.transactionRef)).size).toBe(2);
+  });
+});
 
 describe('CrowdedMemberAccounts over the fake (T-0699)', () => {
   it('two calls with one party make one contact and one wallet account at the vendor', async () => {

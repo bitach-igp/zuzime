@@ -41,7 +41,7 @@ import {
 } from '@zuz/ports';
 import { bookWireKey, BookShapeError, checkingAccountId, getBookPayment, listBookPayments, postBookPayments, type BookAnswer, type BookItem, type BookRow } from './book.ts';
 import { CrowdedApiError, type CrowdedClient } from './client.ts';
-import { date, fromCents, fundingRef, isRecord, low, parseFundingRef, str } from './map.ts';
+import { date, fromCents, fundingRef, isRecord, low, parseFundingRef, rowText, str } from './map.ts';
 
 export interface CrowdedMirrorOptions {
   client: CrowdedClient;
@@ -280,7 +280,8 @@ export class CrowdedMirror implements MirrorPort {
       const seen = new Set<string>();
       for await (const t of this.c.list(`/chapters/${this.chapterId}/transactions`, { 'filter[createdAt][min]': input.from.toISOString(), 'filter[createdAt][max]': input.to.toISOString() })) {
         if (!isRecord(t) || low(t['type']) !== 'booktransaction') continue;
-        const id = str(t['id']);
+        // The two rows of one book move share their `id` (observed on the sandbox 2026-12-17, T-1672): a row is the pair of `id` and the account it is on.
+        const id = `${str(t['id'])}-${str(t['accountId'])}`;
         const at = date(t['createdAt']);
         if (seen.has(id) || at < input.from || at >= input.to) continue;
         seen.add(id);
@@ -292,7 +293,7 @@ export class CrowdedMirror implements MirrorPort {
           direction: low(t['direction']) === 'debit' ? 'debit' : 'credit',
           amount: money(amount.minor < 0n ? -amount.minor : amount.minor, 'USD'),
           ...(cp ? { counterpartyAccountRef: this.accountOut(cp, checking, this.chapterId) } : {}),
-          description: typeof t['title'] === 'string' ? t['title'].slice(0, 200) : '',
+          description: rowText(t).slice(0, 200),
           at,
         });
       }

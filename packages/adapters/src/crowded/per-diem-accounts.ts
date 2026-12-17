@@ -53,7 +53,7 @@ import { bookWireKey, checkingAccountId, getBookPayment, listBookPayments, postB
 import { CrowdedApiError, type CrowdedClient } from './client.ts';
 import { callCrowded, chapterPath, createAccount, findOrCreateContact, readAccount, type AccountScope, type ContactErrors, type ContactFailureCode } from './contact-accounts.ts';
 import { guardLedger, InMemoryKeyLedger, type KeyLedger } from './institution-banking.ts';
-import { E164, EMAIL, fromCents, isRecord, low, macOf, parseHomeRef, parsePerDiemRef, perDiemRef, text, validDate } from './map.ts';
+import { E164, EMAIL, fromCents, isRecord, low, macOf, parseHomeRef, parsePerDiemRef, perDiemRef, rowText, text, validDate } from './map.ts';
 
 export interface CrowdedPerDiemAccountsOptions {
   client: CrowdedClient;
@@ -528,7 +528,7 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
       amount,
       postedAt: created.toISOString(),
       // The vendor's text: untrusted, passed through as data only.
-      memo: typeof row['title'] === 'string' ? row['title'] : '',
+      memo: rowText(row),
     };
   }
 }

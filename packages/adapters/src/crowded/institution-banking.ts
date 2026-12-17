@@ -45,7 +45,7 @@ import {
   type WebhookResult,
 } from '@zuz/ports';
 import { CrowdedApiError, CrowdedTransportError, type CrowdedClient } from './client.ts';
-import { achStatus, applicationStatus, collectedStatus, date, fromCents, isRecord, last4, parseRef, ref, splitName, str, toCents, uuidFromKey } from './map.ts';
+import { achStatus, applicationStatus, collectedStatus, date, fromCents, isRecord, last4, parseRef, ref, rowText, splitName, str, toCents, uuidFromKey } from './map.ts';
 
 /** Remembers key -> result (with the body it was made for) so a retry answers the same object. */
 export interface KeyLedger {
@@ -535,7 +535,7 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
       seen.add(id);
       const kind = String(t['direction']).toLowerCase() === 'debit' ? 'debit' : 'credit';
       const amount = fromCents(t['amount']);
-      yield { transactionRef: ref(chapterId!, id), kind, amount: { ...amount, minor: amount.minor < 0n ? -amount.minor : amount.minor }, postedAt: date(t['createdAt']), description: String(t['title'] ?? t['summary'] ?? '').slice(0, 200) };
+      yield { transactionRef: ref(chapterId!, id), kind, amount: { ...amount, minor: amount.minor < 0n ? -amount.minor : amount.minor }, postedAt: date(t['createdAt']), description: rowText(t).slice(0, 200) };
     }
   }
 

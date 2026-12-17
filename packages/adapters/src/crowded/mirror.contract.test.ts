@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { money } from '@zuz/domain';
 import { MirrorError, type MirrorBalance, type MirrorLeg, type MirrorLegResult, type MirrorMovement, type MirrorPayment, type MirrorPort, type MirrorReadBack } from '@zuz/ports';
 import { mirrorContract } from '@zuz/ports/contracts';
-import { bookWireKey, listBookPayments } from './book.ts';
+import { bookWireKey, listBookPayments, type WireCents } from './book.ts';
 import { CrowdedClient } from './client.ts';
 import { FakeCrowded } from './fake-crowded.ts';
 import { CrowdedMirror, READBACK_MAX_PAGES } from './mirror.ts';
@@ -302,6 +302,28 @@ describe('CrowdedMirror over the fake (T-0719)', () => {
       })(),
     ).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
     expect(yielded).toEqual([]);
+  });
+
+  it('movements read a list row as the sandbox lists it: the memo from `summary`, and the two rows of one book move, which share an `id`, stay two movements (T-1672; keys observed on the sandbox 2026-12-17)', async () => {
+    const { h } = await setup();
+    const checking = h.chapterId;
+    const at = '2026-11-03T09:00:00.000Z';
+    const c25: WireCents = 25;
+    const c100: WireCents = 100;
+    // The exact key set observed (made-up values): both rows of the move share `id` and `title`; our memo is only in `summary`.
+    const base = { id: '9001', type: 'bookTransaction', amount: c25, title: 'Book payment', summary: 'ZUZ-key-leg-0001', createdAt: at, transactionTags: [] };
+    const debit = { ...base, accountId: '3001', direction: 'Debit', counterparty: { accountId: '4001' } };
+    const credit = { ...base, accountId: '4001', direction: 'Credit', counterparty: { accountId: '3001' } };
+    const ach = { id: '9002', accountId: '3001', type: 'bookTransaction', direction: 'Debit', amount: c100, title: 'ACH', summary: 'ACH', createdAt: at, transactionTags: [] };
+    h.tap.before = (method, path) => (method === 'GET' && path === `/chapters/${checking}/transactions` ? json(200, { data: [debit, credit, ach], meta: { pagination: { total: 3 } } }) : undefined);
+    const rows = await collect(h.mirror.movements({ from: new Date('2026-01-01T00:00:00Z'), to: new Date('2027-01-01T00:00:00Z') }));
+    expect(rows).toHaveLength(3);
+    expect(new Set(rows.map((r) => r.transactionRef)).size).toBe(3);
+    expect(rows.map((r) => r.direction)).toEqual(['debit', 'credit', 'debit']);
+    expect(rows.slice(0, 2).map((r) => r.description)).toEqual(['ZUZ-key-leg-0001', 'ZUZ-key-leg-0001']);
+    expect(rows[2]!.description).toBe('ACH');
+    expect(rows.slice(0, 2).map((r) => r.counterpartyAccountRef)).toEqual(['a:4001', 'a:3001']);
+    expect(Object.keys(rows[0]!)).not.toContain('paymentRef');
   });
 
   it('balances are { status, balance, hold, available }; hold is kept apart and an unknown status reads frozen', async () => {

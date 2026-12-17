@@ -5,6 +5,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { money } from '@zuz/domain';
 import { institutionBankingContract } from '@zuz/ports/contracts';
+import type { WireCents } from './book.ts';
 import { CrowdedClient, redact } from './client.ts';
 import { FAKE_ACH_FEE, FakeCrowded } from './fake-crowded.ts';
 import { CrowdedInstitutionBankingAdapter, InMemoryKeyLedger, type CrowdedInstitutionBankingOptions, type KeyLedger } from './institution-banking.ts';
@@ -280,6 +281,21 @@ const first = async (it: AsyncIterable<{ amount: { minor: bigint } }>) => {
   for await (const x of it) return x;
   return undefined;
 };
+
+describe('transactions read a list row as the sandbox lists it (T-1672; keys observed on the sandbox 2026-12-17, values made up)', () => {
+  it('the description is the row\'s `summary` (our memo), the `title` only when the summary is missing or empty', async () => {
+    const h = harness();
+    const entityRef = await approvedEntity(h);
+    const at = '2026-11-03T09:00:00.000Z';
+    const cents: WireCents = 25;
+    const row = (id: string, over: Record<string, unknown>) => ({ id, accountId: '3001', type: 'bookTransaction', direction: 'Debit', amount: cents, title: 'Book payment', summary: 'ZUZ-memo', createdAt: at, transactionTags: [], ...over });
+    const rows = [row('9001', {}), row('9002', { summary: '', title: 'Wire in' }), row('9003', { summary: undefined, title: 'Check deposit' })];
+    const adapter = restarted(h, (url, init) => (new URL(url).pathname.endsWith(`/chapters/${entityRef}/transactions`) && (init?.method ?? 'GET') === 'GET' ? json(200, { data: rows, meta: { pagination: { total: 3 } } }) : undefined));
+    const out: { description: string }[] = [];
+    for await (const t of adapter.transactions({ entityRef, from: new Date('2026-01-01T00:00:00Z'), to: new Date('2027-01-01T00:00:00Z') })) out.push(t);
+    expect(out.map((t) => t.description)).toEqual(['ZUZ-memo', 'Wire in', 'Check deposit']);
+  });
+});
 
 describe('hardening', () => {
   it('a fee the payer covered comes off the amount; a fee that does not fit the payment is refused', async () => {
