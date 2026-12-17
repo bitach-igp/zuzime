@@ -225,7 +225,13 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     identity: s.identity,
     // A NEW NotifyService per run, built only after the flag check: its deferred list (quiet-hours rows, phone included, never flushed)
     // is dropped with the run instead of growing for the life of the process. No `notify` binding means no notice and no throw.
-    notify: () => (registry.bindingFor('notify', market) ? new NotifyService(registry.resolve<NotifyPort>('notify', market), new PostgresPreferenceStore(db), clock) : undefined),
+    // T-1647: it also carries the port's `getDelivery`, for the receipt of a push the channel accepted as `queued`.
+    notify: () => {
+      if (!registry.bindingFor('notify', market)) return undefined;
+      const port = registry.resolve<NotifyPort>('notify', market);
+      const service = new NotifyService(port, new PostgresPreferenceStore(db), clock);
+      return { send: (partyId, n, key) => service.send(partyId, n, key), getDelivery: (id) => port.getDelivery(id) };
+    },
     clock,
   });
   // Allowance clean-up (T-1294): the orphan-leg sweep then the pending-payment resume, hosted together. The binding and its provider name are read when
