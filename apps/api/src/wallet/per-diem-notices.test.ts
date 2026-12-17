@@ -5,7 +5,9 @@
 // T-1646: push token hygiene at send time (H1 to H5): an age limit for the device, a refused token cleared by compare-and-clear.
 // T-1613: a notice goes by push when the member has a push token, by SMS when none is registered or the push comes back `failed` (N1 to N5, on both sources).
 // T-1647 part A: a push the channel accepted as `queued` leaves a receipt marker; the sweep reads the receipt after a minimum age and writes the done marker for `ok`,
-// the failed marker for a failure (no token cleared and no SMS yet: part B), and gives up on a receipt that stays pending past the maximum age (R2, R3, R6, R8's try-marker half).
+// the failed marker for a failure, and gives up on a receipt that stays pending past the maximum age (R2, R3, R6, R8's try-marker half).
+// T-1647 part B: a receipt read as failed is an SMS owed (R1, R3b, R4, R4b, R5, R7, R8): the token a refused receipt names is cleared when the device row still holds it, the SMS
+// goes once under the notice's SMS key, and only the markers (never an in-process cache) keep a second run from sending again.
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { money, uuidv7 } from '@zuz/domain';
@@ -35,6 +37,7 @@ import {
   RECEIPT_MAX_AGE_MS,
   RECEIPT_MIN_AGE_MS,
   RECEIPT_TRY_KIND,
+  type PerDiemNoticesDeps,
   type PerDiemNotify,
 } from './per-diem-notices.ts';
 
@@ -77,6 +80,10 @@ class FlakySms extends NotifySimulator {
   pushFailureCode: NonNullable<Delivery['failureCode']> = 'INVALID_RECIPIENT';
   /** Runs inside a push send, before the answer: a test changes the device row here, as a registration racing the sweep would. */
   duringPush: (() => Promise<void>) | undefined;
+  /** Runs inside an SMS send, before the answer: a test holds a run here so that an overlapping run meets it mid-send (T-1647 R8). */
+  duringSms: (() => Promise<void>) | undefined;
+  /** The key of every SMS send, in order (T-1647: the fallback goes under the notice's own key). */
+  smsKeys: string[] = [];
   /** While on, an accepted push is answered `queued`, as an Expo ticket is, and `receipt` is what `getDelivery` then says (T-1647). Off: the simulator's own `sent`. */
   queuePush = false;
   /** The receipt of every queued push: `pending` is still `queued`; `DeviceNotRegistered` and `MessageRateExceeded` are what the Expo adapter maps to `INVALID_RECIPIENT` and `PROVIDER_UNAVAILABLE`; `throws` is a receipt lookup that fails. */
@@ -89,6 +96,10 @@ class FlakySms extends NotifySimulator {
     const cached = this.failedPushes.get(key);
     if (cached) return cached;
     if (n.channel === 'push') await this.duringPush?.();
+    if (n.channel === 'sms') {
+      this.smsKeys.push(key);
+      await this.duringSms?.();
+    }
     if (n.channel === 'push' && this.failPush) {
       const failed: Delivery = { messageId: `msg-push-failed-${this.failedPushes.size}`, channel: 'push', status: 'failed', failureCode: this.pushFailureCode };
       this.failedPushes.set(key, failed);
@@ -129,13 +140,13 @@ const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date; 
   /** The real in-memory identity store: the sweep's `clearPushTokenIf` is the repository's own (T-1646), so a clear by device would show. */
   const identity = new InMemoryIdentityRepository();
   const notify = new NotifyService(sms, new PostgresPreferenceStore(db), o.notifyAt ?? (() => NOW));
-  const sweeper = (port: MemberAccountPort | 'none' = bank, projection: boolean = o.projection ?? false, database: Database = db, notifier: PerDiemNotify = notifierOf(notify, sms)) =>
+  const sweeper = (port: MemberAccountPort | 'none' = bank, projection: boolean = o.projection ?? false, database: Database = db, notifier: PerDiemNotify = notifierOf(notify, sms), ids: PerDiemNoticesDeps['identity'] = identity) =>
     new PerDiemNotices({
       db: database,
       flags: new StaticFlags(undefined, { 'wallet.perDiem': o.flag ?? true, 'notify.projectionNotices': projection }),
       port: port === 'none' ? undefined : port,
       provider,
-      identity,
+      identity: ids,
       notify: notifier,
       ...(o.lookbackMs ? { lookbackMs: o.lookbackMs } : {}),
       ...(o.entryPage ? { entryPage: o.entryPage } : {}),
@@ -173,7 +184,7 @@ const world = (o: { flag?: boolean; lookbackMs?: number; notifyAt?: () => Date; 
   /** A second sweep instance sharing only the database: its own NotifyService and its own adapter object (T-1647 R8). */
   const independent = () => {
     const sms2 = new FlakySms();
-    return { sms2, sweeper: () => sweeper(bank, o.projection ?? false, db, notifierOf(new NotifyService(sms2, new PostgresPreferenceStore(db), o.notifyAt ?? (() => NOW)), sms2)) };
+    return { sms2, sweeper: (database: Database = db) => sweeper(bank, o.projection ?? false, database, notifierOf(new NotifyService(sms2, new PostgresPreferenceStore(db), o.notifyAt ?? (() => NOW)), sms2)) };
   };
   return { provider, clock, bank, sms, homeRef, sweeper, student, ingest, identity, independent };
 };
@@ -185,14 +196,14 @@ describe('PerDiemNotices (T-1223)', () => {
     const off = world({ flag: false });
     const s = await off.student();
     off.bank.credit(s.accountRef, USD(500n));
-    expect(await off.sweeper().sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+    expect(await off.sweeper().sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
     expect(off.bank.listCalls).toBe(0);
     expect(off.sms.sent).toHaveLength(0);
 
     const on = world();
     const t = await on.student();
     on.bank.credit(t.accountRef, USD(500n));
-    expect(await on.sweeper('none').sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+    expect(await on.sweeper('none').sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
     expect(on.bank.listCalls).toBe(0);
     expect(on.sms.sent).toHaveLength(0);
   });
@@ -204,7 +215,7 @@ describe('PerDiemNotices (T-1223)', () => {
     const mv = await w.bank.move({ fromRef: s.accountRef, toRef: w.homeRef, amount: USD(1234n), memo: 'Dinner with Dana Cohen' }, 'move-key-0001');
     expect(mv.status).toBe('sent');
     const r = await w.sweeper().sweep(NOW);
-    expect(r).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+    expect(r).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
     expect(w.sms.sent).toHaveLength(2);
     const credit = w.sms.sent.find((n) => n.template === CREDIT_TEMPLATE)!;
     const debit = w.sms.sent.find((n) => n.template === DEBIT_TEMPLATE)!;
@@ -276,7 +287,7 @@ describe('PerDiemNotices (T-1223)', () => {
     const s = await w.student();
     w.bank.credit(s.accountRef, USD(100n));
     w.sms.failNext = 1;
-    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 1, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 1, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
     expect(w.sms.sent).toHaveLength(0);
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, failed: 0 });
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0 });
@@ -301,7 +312,7 @@ describe('PerDiemNotices (T-1223)', () => {
     w.bank.credit(a.accountRef, USD(100n));
     w.bank.credit(b.accountRef, USD(200n));
     w.bank.unavailable.add(a.accountRef);
-    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 1, unavailableCodes: { PROVIDER_UNAVAILABLE: 1 }, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 1, unavailableCodes: { PROVIDER_UNAVAILABLE: 1 }, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
     expect(w.sms.sent.map((n) => n.to)).toEqual([b.phone]);
     w.bank.unavailable.clear();
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1 });
@@ -323,7 +334,7 @@ describe('PerDiemNotices (T-1223)', () => {
     const w = world();
     const gone = await w.student({ status: 'removed' });
     w.bank.credit(gone.accountRef, USD(100n));
-    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
     expect(w.bank.listCalls).toBe(0);
     expect(w.sms.sent).toHaveLength(0);
   });
@@ -376,7 +387,7 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     w.bank.credit(s.accountRef, USD(2500n));
     await w.bank.move({ fromRef: s.accountRef, toRef: w.homeRef, amount: USD(1234n), memo: 'Dinner with Dana Cohen' }, 'move-key-1447');
     await w.ingest(s);
-    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
     expect(w.bank.listCalls).toBe(0);
     expect(w.sms.sent.find((n) => n.template === CREDIT_TEMPLATE)).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '2500', currency: 'USD' } });
     expect(w.sms.sent.find((n) => n.template === DEBIT_TEMPLATE)).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '1234', currency: 'USD' } });
@@ -411,7 +422,7 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     const s = await w.student();
     w.bank.credit(s.accountRef, USD(700n));
     await w.ingest(s);
-    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+    expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
     expect(w.bank.listCalls).toBe(1);
     const row = (await collect(w.bank, s.accountRef))[0]!;
     expect(await count(`select count(*) n from ops.workflow_marker where kind = '${NOTICE_MARKER_KIND}' and claim = '${noticeHash(w.provider, row.transactionRef)}'`)).toBe(1);
@@ -422,7 +433,7 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     p.bank.credit(t.accountRef, USD(300n));
     await p.ingest(t);
     p.bank.silent = true;
-    expect(await p.sweeper().sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+    expect(await p.sweeper().sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
     expect(p.sms.sent).toHaveLength(0);
   });
 
@@ -437,7 +448,7 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     const t = await off.student();
     off.bank.credit(t.accountRef, USD(700n));
     await off.ingest(t);
-    expect(await off.sweeper('none').sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+    expect(await off.sweeper('none').sweep(NOW)).toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
     expect(off.sms.sent).toHaveLength(0);
   });
 
@@ -558,7 +569,7 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
       const entry = uuidv7(NOW);
       await db.query(`insert into ledger.projection_entry (id, account_id, direction, amount_minor, currency, posted_at, recorded_at) values ($1, $2, 'credit', 100, 'USD', $3, $4)`, [entry, accountId, T0, NOW]);
       await linkRef(db, { entityType: 'projection_entry', entityId: entry, provider: w.provider, externalId: 'no-separator' });
-      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 1, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 1, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
       expect(w.sms.attempts).toBe(0);
       expect(await markers(s.enrolment)).toBe(0);
     });
@@ -619,7 +630,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       const w = world({ projection });
       const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
       await credited(w, s, 2500n);
-      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
       expect(pushes(w)).toHaveLength(1);
       expect(pushes(w)[0]).toMatchObject({ channel: 'push', to: TOKEN, template: CREDIT_TEMPLATE, locale: 'en', category: 'money', data: { amount: '2500', currency: 'USD' } });
       expect(texts(w)).toHaveLength(0);
@@ -643,7 +654,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
       w.sms.failPush = true;
       await credited(w, s, 2500n);
-      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 1, receiptExpired: 0, receiptLookupFailed: 0 });
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 1, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
       expect(pushes(w)).toHaveLength(0); // the failed push is not a delivery
       expect(texts(w)).toHaveLength(1);
       expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, locale: 'en', category: 'money', data: { amount: '2500', currency: 'USD' } });
@@ -690,7 +701,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
       await new PostgresPreferenceStore(db).set(s.party, { channels: { money: ['sms'] } }, NOW);
       await credited(w, s, 2500n);
-      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
       expect(pushes(w)).toHaveLength(0);
       expect(texts(w)).toHaveLength(1);
       expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, data: { amount: '2500', currency: 'USD' } });
@@ -737,7 +748,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       w.sms.failPush = true;
       w.sms.pushFailureCode = 'PROVIDER_UNAVAILABLE'; // a failure that clears no token: this case is about the channel gate only
       await credited(w, s, 2500n);
-      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 1, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+      expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 1, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
       expect(texts(w)).toHaveLength(0); // the SMS met the gate: not in the member's allow-list, so it ended suppressed
       expect(pushes(w)).toHaveLength(0);
       expect(w.sms.attempts).toBe(1); // the one push
@@ -789,7 +800,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       w.sms.failPush = true; // INVALID_RECIPIENT, the default of the simulator
       await credited(w, s, 100n);
       const first = await w.sweeper().sweep(NOW);
-      expect(first).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 1, receiptExpired: 0, receiptLookupFailed: 0 });
+      expect(first).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 1, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
       expect(JSON.stringify(first)).not.toContain(TOKEN);
       expect(await tokenOf(w, s.party)).toEqual([undefined]);
       expect(texts(w)).toHaveLength(1);
@@ -902,7 +913,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
   });
 });
 
-describe('PerDiemNotices reads the push receipt, part A: record and read (T-1647)', () => {
+describe('PerDiemNotices reads the push receipt (T-1647)', () => {
   const TOKEN = 'ExponentPushToken[receipt-one]';
   const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
   /** `minutes` after NOW, or `ms` when given: the clock of a later sweep. */
@@ -928,9 +939,14 @@ describe('PerDiemNotices reads the push receipt, part A: record and read (T-1647
     await db.query(`update ops.workflow_marker set created_at = $1 where kind = $2 and value like $3`, [when, RECEIPT_MARKER_KIND, `%"partyId":"${party}"%`]);
   };
 
-  // Every test starts without another test's receipts in range: they are parked beyond any age the sweep reads.
+  // Every test starts without another test's receipts in range: they are parked beyond any age the sweep reads, and an SMS another test left owed (a failed marker with no
+  // answer) is closed, because an owed SMS is read whatever its age.
   beforeEach(async () => {
     await db.query(`update ops.workflow_marker set created_at = 'infinity' where kind = $1`, [RECEIPT_MARKER_KIND]);
+    await db.query(
+      `insert into ops.workflow_marker (kind, subject_id, seq, value, claim) select $1, subject_id, 1, 'test_reset', 'reset:' || subject_id::text from ops.workflow_marker where kind = $2 on conflict do nothing`,
+      [RECEIPT_DONE_KIND, RECEIPT_FAILED_KIND],
+    );
   });
 
   describe.each([{ source: 'the bank listing', projection: false }, { source: 'the projection', projection: true }])('on $source', ({ projection }) => {
@@ -938,10 +954,10 @@ describe('PerDiemNotices reads the push receipt, part A: record and read (T-1647
       w.bank.credit(s.accountRef, USD(amount));
       if (projection) await w.ingest(s);
     };
-    /** A member with one token, a push the channel queued, and the receipt marker moved to NOW. */
-    const queued = async (w: ReturnType<typeof world>, amount = 2500n) => {
+    /** A member with one token (and a phone, unless `noPhone`), a push the channel queued, and the receipt marker moved to NOW. */
+    const queued = async (w: ReturnType<typeof world>, amount = 2500n, noPhone = false) => {
       w.sms.queuePush = true;
-      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: seen }] });
+      const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: seen }], ...(noPhone ? { phone: null } : {}) });
       await credited(w, s, amount);
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1, failed: 0 });
       await receiptAt(s.party, NOW);
@@ -1024,42 +1040,216 @@ describe('PerDiemNotices reads the push receipt, part A: record and read (T-1647
       expect(w.sms.receiptReads).toHaveLength(1);
       expect((await receiptRows(s.party)).map((r) => r.kind)).toEqual([RECEIPT_MARKER_KIND]);
       w.sms.receipt = 'ok';
-      expect(await w.sweeper().sweep(at(25))).toMatchObject({ receiptLookupFailed: 0 });
+      expect(await w.sweeper().sweep(at(25))).toMatchObject({ receiptLookupFailed: 0, receiptFallbacks: 0 });
       expect(w.sms.receiptReads).toHaveLength(2);
       expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toHaveLength(1);
     });
 
-    it('a receipt read as failed writes the failed marker and nothing else (part A sends nothing new): no token cleared, no SMS, no done marker, never read again, never expired', async () => {
-      const w = world({ projection });
-      const s = await queued(w);
-      w.sms.receipt = 'DeviceNotRegistered';
-      expect(await w.sweeper().sweep(at(20))).toMatchObject({ failed: 0, tokensCleared: 0, receiptExpired: 0, sent: 0 });
+    /** A member whose push was queued (at NOW) and whose receipt will read `code`; the notify clock of a run is the world's `notifyAt`. */
+    const failedReceipt = async (code: 'DeviceNotRegistered' | 'MessageRateExceeded', o: { notifyAt?: () => Date; noPhone?: boolean } = {}) => {
+      const w = world({ projection, ...(o.notifyAt ? { notifyAt: o.notifyAt } : {}) });
+      const s = await queued(w, 2500n, o.noPhone === true);
+      w.sms.receipt = code;
+      const claim = (await ofKind(s.party, RECEIPT_MARKER_KIND))[0]!.claim!;
+      return { w, s, claim };
+    };
+    const QUIET = new Date('2026-12-07T21:30:00Z'); // 23:30 in Asia/Jerusalem
+    const OPEN = new Date('2026-12-08T06:00:00Z'); // 08:00, quiet hours over
+    const smsOf = (sms: FlakySms) => sms.sent.filter((n) => n.channel === 'sms');
+    /** One more run on fresh objects (its own NotifyService and adapter), `minutes` after NOW: no in-process cache carries over. */
+    const runAgain = async (w: ReturnType<typeof world>, minutes: number) => {
+      const again = w.independent();
+      const result = await again.sweeper().sweep(at(minutes));
+      return { ...again, result };
+    };
+
+    it('R1 a receipt DeviceNotRegistered read 20 minutes later clears the token and sends one SMS under the notice key; a second run with fresh objects sends nothing and clears nothing', async () => {
+      const { w, s, claim } = await failedReceipt('DeviceNotRegistered');
+      expect(await w.sweeper().sweep(at(20))).toMatchObject({ tokensCleared: 1, receiptFallbacks: 1, failed: 0, deferred: 0, receiptExpired: 0, sent: 0 });
+      expect(await tokenOf(w, s.party)).toEqual([undefined]);
+      expect(texts(w)).toHaveLength(1);
+      expect(texts(w)[0]).toMatchObject({ to: s.phone, template: CREDIT_TEMPLATE, data: { amount: '2500', currency: 'USD' }, category: 'money' });
+      expect(w.sms.smsKeys).toEqual([noticeKey(claim)]); // the notice's own SMS key, which an accepted push never used
       expect(await ofKind(s.party, RECEIPT_FAILED_KIND)).toEqual([expect.objectContaining({ seq: 0, value: 'INVALID_RECIPIENT' })]);
-      expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toHaveLength(0);
-      expect(await ofKind(s.party, RECEIPT_TRY_KIND)).toHaveLength(0);
-      expect(texts(w)).toHaveLength(0);
-      expect(w.sms.attempts).toBe(1); // the one push
-      expect(await tokenOf(w, s.party)).toEqual([TOKEN]);
-      expect(await w.sweeper().sweep(at(60))).toMatchObject({ tokensCleared: 0, receiptExpired: 0 });
-      expect(await w.sweeper().sweep(at(0, RECEIPT_MAX_AGE_MS + 3_600_000))).toMatchObject({ tokensCleared: 0, receiptExpired: 0 }); // an owed receipt is not given up by age
+      expect(await ofKind(s.party, RECEIPT_TRY_KIND)).toEqual([expect.objectContaining({ seq: 0 })]);
+      expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toEqual([expect.objectContaining({ seq: 1, value: 'fallback' })]);
       expect(w.sms.receiptReads).toHaveLength(1);
+      // A later run builds new objects, so only the markers can stop a second SMS.
+      const again = await runAgain(w, 30);
+      expect(again.result).toMatchObject({ tokensCleared: 0, receiptFallbacks: 0, failed: 0, deferred: 0 });
+      expect(smsOf(again.sms2)).toHaveLength(0);
+      expect(again.sms2.attempts).toBe(0);
+      expect(texts(w)).toHaveLength(1);
+      expect(await ofKind(s.party, RECEIPT_TRY_KIND)).toHaveLength(1);
+      expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toHaveLength(1);
+    });
+
+    it('R3b a receipt failed with another error sends one SMS and leaves the token', async () => {
+      const { w, s } = await failedReceipt('MessageRateExceeded');
+      expect(await w.sweeper().sweep(at(20))).toMatchObject({ tokensCleared: 0, receiptFallbacks: 1, failed: 0 });
+      expect(await ofKind(s.party, RECEIPT_FAILED_KIND)).toEqual([expect.objectContaining({ value: 'PROVIDER_UNAVAILABLE' })]);
+      expect(await tokenOf(w, s.party)).toEqual([TOKEN]);
+      expect(texts(w)).toHaveLength(1);
+      expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toEqual([expect.objectContaining({ seq: 1, value: 'fallback' })]);
+      expect(smsOf((await runAgain(w, 30)).sms2)).toHaveLength(0);
+      expect(texts(w)).toHaveLength(1);
+    });
+
+    it('R4 a device that registered another token before the receipt keeps it (the row\'s hash is not the marker\'s), and the SMS still goes', async () => {
+      const { w, s } = await failedReceipt('DeviceNotRegistered');
+      const NEW = 'ExponentPushToken[receipt-new]';
+      await w.identity.upsertDevice({ partyId: s.party, deviceId: 'dev-0', firstSeenAt: T0, lastSeenAt: at(5).toISOString(), pushToken: NEW });
+      expect(await w.sweeper().sweep(at(20))).toMatchObject({ tokensCleared: 0, receiptFallbacks: 1 });
+      expect(await tokenOf(w, s.party)).toEqual([NEW]);
+      expect(texts(w)).toHaveLength(1);
+      expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toHaveLength(1);
+    });
+
+    it('R4 a device row that holds no token at the read is left alone, and the SMS still goes', async () => {
+      const { w, s } = await failedReceipt('DeviceNotRegistered');
+      expect(await w.identity.clearPushTokenIf(s.party, 'dev-0', TOKEN)).toBe(true); // another path cleared it already
+      expect(await w.sweeper().sweep(at(20))).toMatchObject({ tokensCleared: 0, receiptFallbacks: 1 });
+      expect(await tokenOf(w, s.party)).toEqual([undefined]);
+      expect(texts(w)).toHaveLength(1);
+    });
+
+    it('R4b a token registered between the read and the clear stays (the clear is a compare-and-clear), and the SMS still goes', async () => {
+      const { w, s } = await failedReceipt('DeviceNotRegistered');
+      const NEW = 'ExponentPushToken[receipt-race]';
+      const racing: PerDiemNoticesDeps['identity'] = {
+        findUser: (p) => w.identity.findUser(p),
+        listDevices: (p) => w.identity.listDevices(p),
+        clearPushTokenIf: async (p, d, t) => {
+          await w.identity.upsertDevice({ partyId: p, deviceId: d, firstSeenAt: T0, lastSeenAt: at(19).toISOString(), pushToken: NEW }); // lands after the row was read, before the clear
+          return w.identity.clearPushTokenIf(p, d, t);
+        },
+      };
+      expect(await w.sweeper(w.bank, projection, db, notifierOf(new NotifyService(w.sms, new PostgresPreferenceStore(db), () => NOW), w.sms), racing).sweep(at(20))).toMatchObject({ tokensCleared: 0, receiptFallbacks: 1 });
+      expect(await tokenOf(w, s.party)).toEqual([NEW]);
+      expect(texts(w)).toHaveLength(1);
+    });
+
+    it('R5 an SMS fallback in quiet hours is deferred: no done marker, no SMS; the next run outside quiet hours sends it once, and the run after that sends nothing', async () => {
+      let notifyNow = NOW;
+      const { w, s } = await failedReceipt('DeviceNotRegistered', { notifyAt: () => notifyNow });
+      notifyNow = QUIET;
+      expect(await w.sweeper().sweep(at(20))).toMatchObject({ deferred: 1, receiptFallbacks: 0, failed: 0 });
+      expect(texts(w)).toHaveLength(0);
       expect(await ofKind(s.party, RECEIPT_FAILED_KIND)).toHaveLength(1);
       expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toHaveLength(0);
+      notifyNow = OPEN;
+      const second = await runAgain(w, 30);
+      expect(second.result).toMatchObject({ deferred: 0, receiptFallbacks: 1, tokensCleared: 0 });
+      expect(smsOf(second.sms2)).toHaveLength(1);
+      expect(second.sms2.receiptReads).toHaveLength(0); // an owed SMS does not ask for the receipt again
+      expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toEqual([expect.objectContaining({ seq: 1, value: 'fallback' })]);
+      expect((await ofKind(s.party, RECEIPT_TRY_KIND)).map((r) => r.seq)).toEqual([0, 1]); // the deferral took attempt 0, the send attempt 1
+      const third = await runAgain(w, 40);
+      expect(smsOf(third.sms2)).toHaveLength(0);
+      expect(third.sms2.attempts).toBe(0);
       expect(texts(w)).toHaveLength(0);
     });
-  });
 
-  it('a receipt failed with another error is recorded under that error\'s code, the token stays', async () => {
-    const w = world();
-    w.sms.queuePush = true;
-    const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: seen }] });
-    w.bank.credit(s.accountRef, USD(300n));
-    await w.sweeper().sweep(NOW);
-    await receiptAt(s.party, NOW);
-    w.sms.receipt = 'MessageRateExceeded';
-    await w.sweeper().sweep(at(20));
-    expect(await ofKind(s.party, RECEIPT_FAILED_KIND)).toEqual([expect.objectContaining({ value: 'PROVIDER_UNAVAILABLE' })]);
-    expect(await tokenOf(w, s.party)).toEqual([TOKEN]);
+    it('R7 an SMS deferred past RECEIPT_MAX_AGE is still owed: it is read on every run whatever its age, goes on a later run once, and is never expired', async () => {
+      let notifyNow = NOW;
+      const { w, s } = await failedReceipt('DeviceNotRegistered', { notifyAt: () => notifyNow });
+      notifyNow = QUIET;
+      expect(await w.sweeper().sweep(at(20))).toMatchObject({ deferred: 1 });
+      expect(await w.sweeper().sweep(at(0, RECEIPT_MAX_AGE_MS + 60_000))).toMatchObject({ deferred: 1, receiptExpired: 0 }); // past the age limit, still read
+      notifyNow = OPEN;
+      const later = w.independent();
+      expect(await later.sweeper().sweep(at(0, RECEIPT_MAX_AGE_MS + 3_600_000))).toMatchObject({ deferred: 0, receiptFallbacks: 1, receiptExpired: 0 });
+      expect(smsOf(later.sms2)).toHaveLength(1);
+      expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toEqual([expect.objectContaining({ seq: 1, value: 'fallback' })]);
+      expect(smsOf((await runAgain(w, 25 * 60 + 5)).sms2)).toHaveLength(0);
+      expect(texts(w)).toHaveLength(0);
+      expect(w.sms.receiptReads).toHaveLength(1); // the receipt itself was read once
+    });
+
+    it('R8 (SMS) two overlapping runs over the same failed receipt, with separate NotifyService and adapter objects, send one SMS, count one fallback and write one done marker', async () => {
+      const { w, s } = await failedReceipt('DeviceNotRegistered');
+      const other = w.independent();
+      other.sms2.queuePush = true;
+      other.sms2.receipt = 'DeviceNotRegistered';
+      const hold = () => new Promise<void>((r) => setTimeout(r, 40)); // the run in the middle of its SMS is still there when the other one looks
+      w.sms.duringSms = hold;
+      other.sms2.duringSms = hold;
+      const [a, b] = await Promise.all([w.sweeper().sweep(at(20)), other.sweeper().sweep(at(20))]);
+      expect(a.receiptFallbacks + b.receiptFallbacks).toBe(1);
+      expect(a.tokensCleared + b.tokensCleared).toBe(1);
+      expect(texts(w).length + smsOf(other.sms2).length).toBe(1);
+      expect(await ofKind(s.party, RECEIPT_TRY_KIND)).toEqual([expect.objectContaining({ seq: 0 })]);
+      expect(await ofKind(s.party, RECEIPT_FAILED_KIND)).toHaveLength(1);
+      expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toHaveLength(1);
+      expect(await tokenOf(w, s.party)).toEqual([undefined]);
+    });
+
+    it('R8 (re-read) a run that listed the owed SMS before another run finished it does not send again: it re-reads the done marker after winning its own attempt', async () => {
+      let notifyNow = NOW;
+      const { w, s } = await failedReceipt('DeviceNotRegistered', { notifyAt: () => notifyNow });
+      notifyNow = QUIET;
+      await w.sweeper().sweep(at(20)); // deferred: owed, attempt 0 taken
+      notifyNow = OPEN;
+      const first = w.independent();
+      const second = w.independent();
+      let finished: Promise<unknown> | undefined;
+      // The second run lists the owed receipt, and the first run then completes (SMS and done marker) before the second goes on.
+      const slow = {
+        query: async (sql: string, params?: readonly unknown[]) => {
+          const r = await db.query(sql, params);
+          if (/as tries/.test(sql) && r.rows.length > 0 && !finished) finished = first.sweeper().sweep(at(30));
+          if (finished) await finished;
+          return r;
+        },
+        transaction: db.transaction.bind(db),
+      } as unknown as Database;
+      const result = await second.sweeper(slow).sweep(at(30));
+      expect(result).toMatchObject({ receiptFallbacks: 0, deferred: 0 });
+      expect(smsOf(first.sms2)).toHaveLength(1);
+      expect(smsOf(second.sms2)).toHaveLength(0);
+      expect(second.sms2.attempts).toBe(0);
+      expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toHaveLength(1);
+    });
+
+    it('an expired marker written beside a failed one does not cancel the SMS: it is owed, goes once, and its done marker is its own', async () => {
+      const { w, s, claim } = await failedReceipt('DeviceNotRegistered');
+      const receipt = (await ofKind(s.party, RECEIPT_MARKER_KIND))[0]!;
+      await putMarker(db, { kind: RECEIPT_FAILED_KIND, subjectId: receipt.subject_id, value: 'INVALID_RECIPIENT' });
+      await putMarker(db, { kind: RECEIPT_DONE_KIND, subjectId: receipt.subject_id, value: 'expired', claim }); // a slow read finished after another run's expiry query listed it
+      expect(await w.sweeper().sweep(at(20))).toMatchObject({ receiptFallbacks: 1, tokensCleared: 1, receiptExpired: 0 });
+      expect(texts(w)).toHaveLength(1);
+      expect((await ofKind(s.party, RECEIPT_DONE_KIND)).map((r) => [r.seq, r.value])).toEqual([[0, 'expired'], [1, 'fallback']]);
+      expect(smsOf((await runAgain(w, 30)).sms2)).toHaveLength(0);
+      expect(texts(w)).toHaveLength(1);
+    });
+
+    it('a receipt whose SMS throws stays owed: counted failed, no done marker, and the next run sends it once', async () => {
+      const { w, s } = await failedReceipt('DeviceNotRegistered');
+      w.sms.failNext = 1;
+      expect(await w.sweeper().sweep(at(20))).toMatchObject({ failed: 1, receiptFallbacks: 0 });
+      expect(texts(w)).toHaveLength(0);
+      expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toHaveLength(0);
+      expect(await w.sweeper().sweep(at(25))).toMatchObject({ failed: 0, receiptFallbacks: 1, tokensCleared: 0 });
+      expect(texts(w)).toHaveLength(1);
+      expect(await ofKind(s.party, RECEIPT_TRY_KIND)).toHaveLength(2);
+      expect(await w.sweeper().sweep(at(30))).toMatchObject({ receiptFallbacks: 0 });
+      expect(texts(w)).toHaveLength(1);
+    });
+
+    it('a member who opted out of money gets no SMS fallback: the done marker is written, nothing is counted as sent or failed', async () => {
+      const { w, s } = await failedReceipt('MessageRateExceeded');
+      await new PostgresPreferenceStore(db).set(s.party, { optOut: ['money'] }, NOW);
+      expect(await w.sweeper().sweep(at(20))).toMatchObject({ receiptFallbacks: 0, failed: 0, deferred: 0 });
+      expect(texts(w)).toHaveLength(0);
+      expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toEqual([expect.objectContaining({ seq: 1, value: 'suppressed' })]);
+    });
+
+    it('a member with no phone gets no SMS fallback: the done marker is written and the token is still cleared', async () => {
+      const { w, s } = await failedReceipt('DeviceNotRegistered', { noPhone: true });
+      expect(await w.sweeper().sweep(at(20))).toMatchObject({ receiptFallbacks: 0, failed: 0, tokensCleared: 1 });
+      expect(texts(w)).toHaveLength(0);
+      expect(await ofKind(s.party, RECEIPT_DONE_KIND)).toEqual([expect.objectContaining({ seq: 1, value: 'no_phone' })]);
+    });
   });
 
   it('R8 (try marker) two overlapping runs over the same receipt, with separate NotifyService and adapter objects, write one try marker and one done marker', async () => {
