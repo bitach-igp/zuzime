@@ -57,3 +57,6 @@ after cancel account feed: new rows=0
 - One $1 sandbox ACH was sent and the cancel was refused (HTTP 400), so it may still be outstanding in the sandbox.
 - Shape facts: one Debit `bookTransaction` row per feed within 1 second; no `transactionId`, no `counterparty`, our addenda text not in the row; no new rows after the cancel.
 - Step 4 (K2, two-row book move) not rerun. Log (PC only): C:\dev\bitach\IGP\06-ops\t1651-probe-live.log.
+
+### Rerun of step 4 (K2 book move), 2026-12-17 ~14:15 Asia/Jerusalem, at Zvi's request
+Same setup as the ACH rerun (main 52064569, user-scope variables loaded). FAIL, `1 failed | 14 skipped`, 0.7 s: `FundingAccountError: The funding provider refused the member details` (`VALIDATION_FAILED`) from `CrowdedMemberAccounts.ensureAccount` (src/sandbox.contract.test.ts:294, member-accounts.ts:122), before any move. Nothing was sent. So the vendor now answers (no 403), but the sandbox refuses the test's member contact details; the K2 two-row shape is still unverified. Needs a look at the contact payload the test builds (a code or sandbox-data question, not a credential one). Log (PC only): C:\dev\bitach\IGP\06-ops\t1651-k2-live.log.
