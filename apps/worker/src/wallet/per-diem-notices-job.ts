@@ -48,7 +48,7 @@ export interface PerDiemNoticesJobDeps {
 
 export type PerDiemNoticesRun = PerDiemNoticeSweep | { skipped: 'running' };
 
-const nothing = (): PerDiemNoticeSweep => ({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0 });
+const nothing = (): PerDiemNoticeSweep => ({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0, receiptFallbacksAbandoned: 0 });
 
 export class PerDiemNoticesJob {
   private readonly d: PerDiemNoticesJobDeps;
