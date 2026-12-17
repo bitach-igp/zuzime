@@ -5,7 +5,7 @@
 // shared clock days ahead, past what the console's own staff sign-in (signed at real time) accepts.
 import { expect, test } from '@playwright/test';
 import { PERSONAS } from '../personas.ts';
-import { backToHome, cardSpend, reopenMember, customerByApi, homeAvailable, minorOf, openRecording, panel, partyByPhone, signInMember, usd } from './flows.ts';
+import { answerWho, backToHome, cardSpend, reopenMember, customerByApi, homeAvailable, minorOf, openRecording, panel, partyByPhone, signInMember, usd } from './flows.ts';
 
 const phone = (key: string) => PERSONAS.find((p) => p.key === key)!.phone;
 
@@ -151,6 +151,8 @@ test('REC-05 P2P send', async ({ browser }) => {
   await rec.caption('M13: the recipient is Avi\'s member id. The server resolves and verifies him; the screen trusts nothing it was told.');
   await rec.member.getByTestId('recipient-input').fill(avi);
   await rec.member.getByTestId('recipient-continue').click();
+  await rec.caption('The send wizard asks who this is for: the sender states the recipient\'s name, what they are, their tie to Israel, the basis and the organization. It is the sender\'s statement, not checked against Avi\'s own profile.');
+  await answerWho(rec, 'Avi Example');
   await rec.member.getByTestId('amount-purse-USD').click();
   await rec.member.getByTestId('amount-input').fill('25');
   await rec.member.getByTestId('amount-continue').click();

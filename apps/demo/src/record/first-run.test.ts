@@ -59,6 +59,8 @@ describe('passFirstRun (T-1664)', () => {
     const { frame, clicks } = scripted([{}, { profile: true }]);
     await expect(passFirstRun(frame, fast)).rejects.toThrow(/screen-profile-onboarding/);
     expect(clicks).toEqual([]);
+    // T-1666: the message says where the fix lives, so a desktop result names it instead of a guess.
+    await expect(passFirstRun(scripted([{ profile: true }]).frame, fast)).rejects.toThrow(/demo seed states every persona's profile/);
   });
 
   it('nothing ever shows: throws "Home did not show" within the deadline, naming the last screen seen', async () => {

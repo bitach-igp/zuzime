@@ -9,6 +9,7 @@ import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { startDev, type RunningDev } from './dev.ts';
+import { DEMO_SEND_ORGANIZATION } from './personas.ts';
 
 let db: TestDatabase;
 let dev: RunningDev;
@@ -84,6 +85,12 @@ describe('one process, one registry, one clock (T-0031)', () => {
     const pair = (await (await fetch(`http://127.0.0.1:${dev.apiPort}/v1/auth/token/refresh`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${refresh}` }, body: JSON.stringify({ deviceId: 'demo-1' }) })).json()) as { accessToken: string };
     access = pair.accessToken;
     expect(await usd()).toEqual({ available: before.available + 5_000n, holds: before.holds });
+  });
+
+  it('the send wizard has the demo organization to offer, so a P2P send can be completed (T-1666)', async () => {
+    const res = await api('GET', '/p2p/organizations');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ items: [{ id: DEMO_SEND_ORGANIZATION.id, name: DEMO_SEND_ORGANIZATION.name }] });
   });
 
   it('lets the member app on another localhost port call the API, and no other origin (T-0033)', async () => {
