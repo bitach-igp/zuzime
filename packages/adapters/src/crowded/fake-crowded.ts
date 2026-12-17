@@ -114,7 +114,7 @@ const BOOK_ROW_TITLE = 'Book payment';
  * One row as the transaction feeds LIST it (the chapter feed and an account's feed), in the shape OBSERVED on the sandbox 2026-12-17 (T-1672): the keys
  * `id, accountId, type, direction, amount, title, summary, createdAt, transactionTags`, plus `counterparty` on a book row. The two rows of one booked payment
  * share their `id` (here the payment's id) and carry our text (the description) in `summary`, while their `title` is the bank's own label and equal in
- * both. There is NO `transactionId` key on a list row (a webhook payload is another shape). Any other row keeps its text in both `title` and `summary`.
+ * both. There is NO `transactionId` key on a list row (a webhook payload is another shape). Any other row keeps its text in both `title` and `summary`: that is assumed, not observed on the sandbox (only book-move rows were printed).
  * `collectPaymentId` stays on a wallet row a collection payment credited (a key the 2026-12-17 probe did not exercise).
  * ONE KNOWN DEVIATION, kept on purpose: an ACCOUNT's feed still adds `transactionId` (the payment's id) to a book row, because the per-diem adapter's `paymentRef`
  * reads it (per-diem-accounts.ts, UNCONFIRMED in ADR-019) and the sandbox does not list it. T-1672 leaves that reader to its own card (the follow-up in its
