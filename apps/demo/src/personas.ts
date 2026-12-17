@@ -157,6 +157,14 @@ export const STAFF_PERSONAS: readonly StaffPersona[] = [
  */
 export const STAFF_PASSKEY_SEEDS: Readonly<Record<string, string>> = Object.fromEntries(STAFF_PERSONAS.map((p) => [p.sub, `zuz-demo-staff:${p.sub}`]));
 
+/**
+ * The staff persona the recordings' console browser signs in as (T-1664). The console's Today page reads the compliance alerts, which
+ * the API gives to finance, compliance and admin only; Sam Support is none of them, so the page threw `AdminDataError: Needs one of: finance,
+ * compliance, admin`. An admin the recordings' staff API does not use (its sessions and passkey counters stay apart), as the screenshot
+ * script's console is.
+ */
+export const RECORDING_CONSOLE_STAFF = 'staff-admin-2';
+
 const staffDevices = new Map<string, Promise<SeededPasskey>>();
 /** One passkey per staff persona per process, so assertions made within the same millisecond still count up. */
 export const staffPasskeyOf = (sub: string): Promise<SeededPasskey> => {

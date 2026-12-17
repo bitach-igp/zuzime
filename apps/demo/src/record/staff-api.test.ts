@@ -1,11 +1,11 @@
-// T-1657 (REQ-AUTH-009, TST-AUTH-009 (a) to (c)): the recordings call the admin API as real staff. A persona signs in with its passkey at the
+// T-1657 (REQ-AUTH-009, TST-AUTH-009 (a) to (c)); T-1664 (e) adds the console recording's staff persona: the recordings call the admin API as real staff. A persona signs in with its passkey at the
 // API's clock, the token carries the account's and the session's real ids, a moved clock signs in again, and a guarded call steps up.
 import { randomBytes } from 'node:crypto';
 import { decodeJwt, exportJWK, generateKeyPair, type JWK } from 'jose';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { startDev, type RunningDev } from '../dev.ts';
-import { STAFF_PERSONAS } from '../personas.ts';
+import { RECORDING_CONSOLE_STAFF, STAFF_PERSONAS } from '../personas.ts';
 import { seedStaff, type StaffEnv } from '../staff.ts';
 import { recordStaff } from './staff-api.ts';
 
@@ -86,5 +86,18 @@ describe('the recordings call the admin API as real staff (T-1657)', () => {
     await expect(api.call('POST', `/admin/fx/rates/${proposed.id}/approve`, { persona: 'staff-finance-1' })).rejects.toThrow(/answered 4\d\d/);
     const active = await api.call<Rate>('POST', `/admin/fx/rates/${proposed.id}/approve`, { persona: 'staff-finance-2' });
     expect(active.status).toBe('active');
+  }, 120_000);
+
+  it('(e) T-1664: the console recording signs in as a persona whose roles the Today page and Customer 360 accept; the old persona was refused the alerts', async () => {
+    const api = staff();
+    const persona = STAFF_PERSONAS.find((p) => p.sub === RECORDING_CONSOLE_STAFF);
+    expect(persona).toBeDefined();
+    expect(persona!.roles.some((r) => ['finance', 'compliance', 'admin'].includes(r))).toBe(true);
+    // The Today page reads these four lists at once (apps/admin/app/page.tsx); Customer 360 reads the customer.
+    for (const path of ['/admin/alerts', '/admin/complaints', '/admin/bindings', '/admin/flags', '/admin/customers?q=nobody']) {
+      await expect(api.call('GET', path, { persona: RECORDING_CONSOLE_STAFF }), path).resolves.toBeDefined();
+    }
+    // Why the persona changed: support is not in the alerts' roles, so the Today page threw AdminDataError FORBIDDEN.
+    await expect(api.call('GET', '/admin/alerts', { persona: 'staff-support-1' })).rejects.toThrow(/answered 403: FORBIDDEN/);
   }, 120_000);
 });

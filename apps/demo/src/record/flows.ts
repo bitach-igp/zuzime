@@ -18,7 +18,7 @@ import { expect, type Browser, type BrowserContext, type FrameLocator, type Page
 import type { JWK } from 'jose';
 import type { PasskeyAuthenticationOptions } from '@zuz/ports';
 import { createClient } from '@zuz/sdk';
-import { deviceIdOf, passkeyOf, PERSONAS } from '../personas.ts';
+import { deviceIdOf, passkeyOf, PERSONAS, RECORDING_CONSOLE_STAFF } from '../personas.ts';
 import { recordStaff } from './staff-api.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -132,7 +132,7 @@ async function framable(target: string): Promise<{ origin: string; close(): Prom
 }
 
 /**
- * A staff browser (not recorded) signed in to the console as Sam Support with her seeded passkey (T-1489, T-1492): the development
+ * A staff browser (not recorded) signed in to the console as an admin (`RECORDING_CONSOLE_STAFF`, T-1664) with his seeded passkey (T-1489, T-1492): the development
  * sign-in page lists the staff personas (T-1491), and picking one signs the ceremony with that persona's passkey. The
  * console runs under `next dev`, which compiles each route on its first request; the very first sign-in of
  * a run can bounce between /auth/sign-in and the proxy while that happens, so each attempt is bounded and
@@ -144,7 +144,7 @@ async function staffConsole(browser: Browser): Promise<{ context: BrowserContext
   for (let attempt = 1; ; attempt++) {
     try {
       await page.goto(URLS.console, { timeout: 90_000 });
-      await page.getByTestId('persona-staff-support-1').click({ timeout: 60_000 });
+      await page.getByTestId(`persona-${RECORDING_CONSOLE_STAFF}`).click({ timeout: 60_000 });
       await page.waitForURL((u) => u.origin === URLS.console && !u.pathname.startsWith('/auth'), { timeout: 60_000 });
       return { context, page };
     } catch (e) {
@@ -290,10 +290,36 @@ export async function fillSteady(frame: FrameLocator, fields: Readonly<Record<st
   throw new Error(`The form would not keep its values: ${Object.keys(fields).join(', ')}`);
 }
 
-/** Signs the persona in to the member app with its seeded passkey and waits for Home. */
+/**
+ * Signs the persona in to the member app with its seeded passkey and waits for Home. Before Home a member can be
+ * asked two things once (T-1138, T-1113): the profile step (`profile-save`, no skip while its flag is on) and the
+ * 'What do you want to do today?' choice (`intent-skip`, 'Skip to home'). The persona answers each the way a
+ * member does, with the screen's own controls (the 'Other' category, then Continue; Skip to home), and a persona
+ * who is not asked goes straight to Home. The screens hand over to each other, so each step looks at what is
+ * there now, acts with a short bound, and looks again; the whole sign-in has one deadline.
+ */
 export async function signInMember(rec: Recording): Promise<void> {
   await rec.member.getByText('Sign in with passkey').click();
-  await rec.member.getByTestId('home-purse-USD').waitFor({ timeout: 60_000 });
+  const home = rec.member.getByTestId('home-purse-USD');
+  const skip = rec.member.getByTestId('intent-skip');
+  const category = rec.member.getByTestId('profile-category-other');
+  const save = rec.member.getByTestId('profile-save');
+  const deadline = Date.now() + 90_000;
+  while (Date.now() < deadline) {
+    if (await home.isVisible()) return;
+    // A screen can hand over to the next while the click is on its way: a refused click is looked at again.
+    if (await skip.isVisible()) await skip.click({ timeout: 5_000 }).catch(() => undefined);
+    else if (await save.isVisible()) {
+      if (await save.isDisabled()) await category.click({ timeout: 5_000 }).catch(() => undefined);
+      else await save.click({ timeout: 5_000 }).catch(() => undefined);
+    }
+    await rec.page.waitForTimeout(500);
+  }
+  try {
+    await home.waitFor({ timeout: 1_000 });
+  } catch {
+    throw new Error(`Home did not show after sign-in; the member app reads: ${(await rec.page.frameLocator('#member').locator('body').innerText()).slice(0, 400)}`);
+  }
 }
 
 /**
