@@ -11,10 +11,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair, type JWK } from 'jose';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import type { PasskeyAuthenticationOptions } from '@zuz/ports';
-import { createClient } from '@zuz/sdk';
+import { ApiError, createClient } from '@zuz/sdk';
 import { startDev, type RunningDev } from './dev.ts';
 import { deviceIdOf, INSTITUTION, passkeyOf, PERSONAS } from './personas.ts';
-import { formatTable, seed, type SeededPersona, type SeedTarget } from './seed.ts';
+import { formatTable, seed, seedRecipientProfile, type SeededPersona, type SeedTarget } from './seed.ts';
 
 let db: TestDatabase;
 let dev: RunningDev;
@@ -75,6 +75,26 @@ describe('demo seed (T-0032)', () => {
       expect(principal.partyId).toBe(byKey(rows, p.key).partyId);
     }
   }, 60_000);
+
+  it('every persona has the recipient profile the member app asks for after sign-in, set once (T-1666)', async () => {
+    const rows = (await seed(target)).personas;
+    const stored = await db.query<{ party_id: string; category: string }>('select party_id, category from identity.recipient_profile');
+    expect(stored.rows.map((r) => r.party_id).sort()).toEqual(rows.map((r) => r.partyId).sort());
+    expect(new Set(stored.rows.map((r) => r.category))).toEqual(new Set(['other']));
+    const history = await count('identity.recipient_profile_history');
+    expect(history).toBe(PERSONAS.length);
+    await seed(target);
+    expect(await count('identity.recipient_profile_history')).toBe(history);
+    // Through the API as the member app reads it: a set category is what lets sign-in land on Home (routeIfProfileUnset).
+    const dana = PERSONAS.find((p) => p.key === 'dana')!;
+    const anon = createClient({ baseUrl: target.apiUrl });
+    const deviceId = deviceIdOf(dana);
+    const { options } = await anon.post('/auth/passkeys/authenticate', { body: { deviceId } });
+    const response = (await (await passkeyOf(dana)).authenticate(options as unknown as PasskeyAuthenticationOptions)) as unknown as Record<string, never>;
+    const { tokens } = await anon.post('/auth/passkeys/authenticate', { body: { deviceId, response } });
+    const member = createClient({ baseUrl: target.apiUrl, getAccessToken: () => tokens!.accessToken });
+    expect((await member.get('/me/recipient-profile')).category).toBe('other');
+  }, 120_000);
 
   it('prints no token, and says nothing is left unseeded now that Ben funds Dana', async () => {
     const table = formatTable(await seed(target));
@@ -194,4 +214,28 @@ describe('demo yeshiva (T-0034)', () => {
     expect(result.institution).toBeUndefined();
     expect(formatTable(result)).toContain('ADMIN_API_SIGNING_KEY');
   }, 60_000);
+});
+
+describe('seedRecipientProfile (T-1666)', () => {
+  type Fake = Parameters<typeof seedRecipientProfile>[0];
+  const refusal = (status: number, code: string) => new ApiError(status, { type: 'about:blank', title: code, status, code } as unknown as ConstructorParameters<typeof ApiError>[1]);
+
+  it('sets the category when none is stored, and writes nothing when one is', async () => {
+    const calls: string[] = [];
+    const unset = { get: async () => ({ category: null }), patch: async (_p: string, o: { body: { category: string } }) => void calls.push(`patch ${o.body.category}`) } as unknown as Fake;
+    await seedRecipientProfile(unset);
+    expect(calls).toEqual(['patch other']);
+    const set = { get: async () => ({ category: 'rabbi' }), patch: async () => void calls.push('patch again') } as unknown as Fake;
+    await seedRecipientProfile(set);
+    expect(calls).toEqual(['patch other']);
+  });
+
+  it('leaves the step alone when the flag is off (FEATURE_OFF), and throws any other failure', async () => {
+    const off = { get: async () => { throw refusal(404, 'FEATURE_OFF'); }, patch: async () => { throw new Error('must not patch'); } } as unknown as Fake;
+    await expect(seedRecipientProfile(off)).resolves.toBeUndefined();
+    const down = { get: async () => { throw refusal(503, 'PROVIDER_UNAVAILABLE'); }, patch: async () => undefined } as unknown as Fake;
+    await expect(seedRecipientProfile(down)).rejects.toThrow();
+    const offOnPatch = { get: async () => ({ category: null }), patch: async () => { throw refusal(404, 'FEATURE_OFF'); } } as unknown as Fake;
+    await expect(seedRecipientProfile(offOnPatch)).resolves.toBeUndefined();
+  });
 });

@@ -30,6 +30,7 @@ import { createServer as createPanel, DemoAssistant, DEMO_ASSISTANT_CLIENT_ID, D
 import { z } from 'zod';
 import { buildJobs, loadCatalogueConfig, pgRunLog } from '@zuz/worker/jobs';
 import { noLock, Scheduler, type Job } from '@zuz/worker/scheduler';
+import { DEMO_SEND_ORGANIZATION } from './personas.ts';
 
 export const DEFAULT_PORT = 3000;
 export const DEFAULT_SIMULATOR_PORT = 4010;
@@ -86,6 +87,7 @@ async function devEnv(env: Record<string, string | undefined>, apiPort: number):
     MARKET: 'US',
     TOKEN_ISSUER: `http://localhost:${apiPort}`,
     JWT_SIGNING_KID: 'demo-1',
+    SEND_WIZARD_ORGANIZATIONS: JSON.stringify([DEMO_SEND_ORGANIZATION]),
     ...env,
     PORT: String(apiPort),
   };
@@ -170,7 +172,7 @@ export async function startDev(env: Record<string, string | undefined>, opts: De
     };
     // The card authorisation reads the system accounts a converted purchase posts to and never creates one (T-0413).
     await provisionAuthorisationSystemAccounts(db);
-    const app = createApp({ db, registry, market: config.MARKET, signingKey, issuer: config.TOKEN_ISSUER, identity: new PostgresIdentityRepository(db, pii), pii, staffJwks: config.STAFF_JWKS, staffAuth: staffAuthPort, clock: now, flags, cimd, oauth: { consentUrl: `${demo.DEMO_WEB_ORIGINS[0]}/connect` } });
+    const app = createApp({ db, registry, market: config.MARKET, signingKey, issuer: config.TOKEN_ISSUER, identity: new PostgresIdentityRepository(db, pii), pii, staffJwks: config.STAFF_JWKS, staffAuth: staffAuthPort, clock: now, flags, cimd, oauth: { consentUrl: `${demo.DEMO_WEB_ORIGINS[0]}/connect` }, ...(config.SEND_WIZARD_ORGANIZATIONS ? { sendWizardOrganizations: config.SEND_WIZARD_ORGANIZATIONS } : {}) });
     const jobs: Job[] = buildJobs({ app, db, registry, market: config.MARKET, clock: now, runs: pgRunLog(db), catalogue: loadCatalogueConfig() });
     const scheduler = new Scheduler(jobs, noLock, (event, fields) => log(event, fields));
 

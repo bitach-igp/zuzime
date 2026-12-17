@@ -21,6 +21,7 @@ import { createClient } from '@zuz/sdk';
 import { deviceIdOf, passkeyOf, PERSONAS } from '../personas.ts';
 import { recordStaff } from './staff-api.ts';
 import { passFirstRun } from './first-run.ts';
+import { DEFAULT_WHO, WHO_IDS, type WhoAnswers } from './who.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const OUT = path.resolve(here, '../../out');
@@ -361,11 +362,29 @@ export async function openPath(rec: Recording, pathname: string): Promise<void> 
   }, pathname);
 }
 
-/** M13 → M14 → M15 from Home: the recipient's member id, the purse, the amount, up to the confirm sheet. */
-export async function sendFromHome(rec: Recording, to: string, currency: 'USD' | 'ILS', amount: string): Promise<void> {
+/**
+ * The send wizard's "Who is this for?" screen (T-1185, T-1186), which follows the recipient step while `phase1.sendWizard` and
+ * `phase1.recipientContext` are on (T-1666): the recipient's name, what they are, their connection to Israel, the basis and the
+ * organization, each with the screen's own control, then Next. The five answers are the sender's statement, fictional here.
+ */
+export async function answerWho(rec: Recording, name: string, answers: Partial<Omit<WhoAnswers, 'name'>> = {}): Promise<void> {
+  const a = { ...DEFAULT_WHO, ...answers, name };
+  await rec.member.getByTestId(WHO_IDS.screen).waitFor({ timeout: 60_000 });
+  await fillSteady(rec.page.frameLocator('#member'), { [WHO_IDS.name]: a.name, [WHO_IDS.connection]: a.connection });
+  await rec.member.getByTestId(WHO_IDS.category(a.category)).click();
+  await rec.member.getByTestId(WHO_IDS.basis(a.basis)).click();
+  // The organization list loads from the API; the only entry is preselected and still shown, so clicking it is the same answer.
+  await rec.member.getByTestId(WHO_IDS.organization(a.organizationId)).click({ timeout: 60_000 });
+  await expect(rec.member.getByTestId(WHO_IDS.next)).toBeEnabled({ timeout: 30_000 });
+  await rec.member.getByTestId(WHO_IDS.next).click();
+}
+
+/** M13 → (who) → M14 → M15 from Home: the recipient's member id, the wizard's answers, the purse, the amount, up to the confirm sheet. */
+export async function sendFromHome(rec: Recording, to: string, currency: 'USD' | 'ILS', amount: string, recipientName = 'Demo recipient'): Promise<void> {
   await rec.member.getByTestId('home-quick-send').click();
   await rec.member.getByTestId('recipient-input').fill(to);
   await rec.member.getByTestId('recipient-continue').click();
+  await answerWho(rec, recipientName);
   await rec.member.getByTestId(`amount-purse-${currency}`).click();
   await rec.member.getByTestId('amount-input').fill(amount);
   await rec.member.getByTestId('amount-continue').click();

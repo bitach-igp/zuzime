@@ -43,7 +43,7 @@ export async function passFirstRun(member: FirstRunFrame, opts: FirstRunOptions 
     const intent = await member.getByTestId(FIRST_RUN_IDS.intent).isVisible();
     const profile = await member.getByTestId(FIRST_RUN_IDS.profile).isVisible();
     if (profile) {
-      throw new Error(`The member app asks for the recipient profile (${FIRST_RUN_IDS.profile}); the recordings do not answer it`);
+      throw new Error(`The member app asks for the recipient profile (${FIRST_RUN_IDS.profile}); the recordings do not answer it; the demo seed states every persona's profile (T-1666), so this persona was made some other way`);
     }
     if (intent) {
       lastSeen = FIRST_RUN_IDS.intent;
