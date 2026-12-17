@@ -525,6 +525,27 @@ describe('Stripe and notification bindings (T-0041)', () => {
     expect(expoCalls()).toBe(2);
   });
 
+  it('the configured Expo access token reaches the receipt requests as well as the send (T-1670)', async () => {
+    const expo: { endpoint: string; authorization: string | null }[] = [];
+    const held = '0190a1b2-c3d4-4e5f-8a6b-000000000001';
+    const unheld = '0190a1b2-c3d4-4e5f-8a6b-000000000002';
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.startsWith('https://exp.host/')) return Response.json({});
+      expo.push({ endpoint: url.split('/').pop() ?? '', authorization: new Headers(init?.headers).get('authorization') });
+      if (url.endsWith('/send')) return Response.json({ data: [{ status: 'ok', id: held }] });
+      return Response.json({ data: { [held]: { status: 'ok' }, [unheld]: { status: 'ok' } } });
+    };
+    const { registry } = createRegistry('sandbox', systemClock(), overridesFromConfig({ ...sim, ...smsSet, ...emailSet, ...pushSet }, nodb, undefined, fetch));
+    const port = registry.resolve<NotifyPort>('notify', 'IL');
+    const base = { template: 'money.received', locale: 'en' as const, data: { amount: '$5', from: 'Dani' }, category: 'money' as const };
+    const d = await port.send({ ...base, channel: 'push', to: 'ExponentPushToken[abc]' }, 'route-push-t1670');
+    expect((await port.getDelivery(d.messageId)).status).toBe('sent');
+    expect((await port.getDelivery(unheld)).status).toBe('sent');
+    expect(expo.map((r) => r.endpoint)).toEqual(['send', 'getReceipts', 'getReceipts']);
+    for (const r of expo) expect(r.authorization).toBe(`Bearer ${EXPO_TOKEN}`);
+  });
+
   it('a channel left on sim keeps the simulator while the others are routed', async () => {
     const { registry, simulators } = bind({ ...sim, ...smsSet });
     const port = registry.resolve<NotifyPort>('notify', 'US');
