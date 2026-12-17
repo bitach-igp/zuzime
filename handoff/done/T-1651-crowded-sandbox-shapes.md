@@ -73,3 +73,12 @@ Same setup as the ACH rerun (main 52064569, user-scope variables loaded). FAIL, 
 
 ### K2 on main 797c5baa (both fixes merged: #1145, #1148), 2026-12-17 ~16:05 Asia/Jerusalem
 Same result, confirmed on main: the block runs to its assertion and FAILS in 17.9 s with `The rows of a book move share one bank transaction id; the last rows seen: [{"direction":"Credit","hasReference":false},{"direction":"Debit","hasReference":false}]`. The sandbox lists a Debit and a Credit row for the book move, with no shared bank transaction id and no reference in either title. The fake and `assertBookMoveShape` need to change to match (see the test's own comment). One more cent moved to a throwaway sandbox wallet. Log (PC only): 06-ops\t1651-k2-main.log.
+
+### K2 re-run with the field mapping fix (T-1672), 2026-12-17 ~20:05 Asia/Jerusalem, run by the owner
+Main 10c42321 (T-1672, #1155 merged), the same variables as before, one cent moved to a throwaway sandbox wallet. The owner pasted the K2 block's printed line (the vitest summary line was not pasted; the printed booleans meet every condition of the block's assertion):
+```
+crowded book move sandbox: sharedId=true; rows=[{"direction":"Credit","hasId":true,"hasReference":true,"idIsPaymentId":false},{"direction":"Debit","hasId":true,"hasReference":true,"idIsPaymentId":false}]
+```
+- The two rows of a book move share one `id`, and our reference is in both rows' `summary`. PASSED.
+- `idIsPaymentId=false`: the shared row id is not the payment id.
+- The owner also received the bank's email confirmation of the $1 sandbox ACH, so it went through; the cancel's HTTP 400 is explained by that.
