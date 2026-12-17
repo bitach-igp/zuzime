@@ -51,8 +51,10 @@
 // the SAME chapter, in both directions; any other pairing (per-diem to wallet, to another chapter's account, checking to checking) is a failed
 // VALIDATION_ERROR item. A per-diem side that is Frozen or Closed fails ACCOUNT_FROZEN or ACCOUNT_CLOSED (a wallet side still fails ACCOUNT_UNAVAILABLE).
 // The fixture emails apply to a contact: `ownerfail@example.test` creates it Failed (with an id), `frozen@example.test` makes its accounts Frozen,
-// `outage@example.test` answers 503. The two transaction rows of one booked payment share a `transactionId`, which is the payment's id (on the chapter
-// feed too since T-1448, as the account feed and the `finance.transaction.created` events carry it; `assertBookMoveShape` reads the chapter feed).
+// `outage@example.test` answers 503. The two transaction rows of one booked payment share one `id` (the payment's id) and carry our text in `summary`, their
+// `title` being the bank's own label: the shape OBSERVED on the sandbox 2026-12-17 (T-1672, see `listRow`; `assertBookMoveShape` reads the chapter feed). A
+// list row has no `transactionId` key, except that an ACCOUNT's feed still adds one to a book row for the per-diem reader (see `listRow`); the webhook
+// payloads are another shape and the fake does not send them.
 // Cards (T-1169, for the card adapter; the five routes are CONFIRMED in the docs, what a repeat does is not): `GET .../cards` (the filter
 // `filter[depositProduct][]`, a comma list or one value; the default shows checking and wallet cards only, as the docs say), `GET .../cards/{id}` (404 for
 // a card of another chapter) and `POST .../cards/{id}/freeze|unfreeze|close|report-lost|report-stolen` with no body and no key. The lifecycle is the docs':
@@ -104,6 +106,36 @@ export const FAKE_ACH_FEE = 25n;
 const ACH_FEE_TITLE = 'originatedACH fee';
 /** The `type` a listed row carries on the chapter feed: it comes from the row, never inferred from its counterparty. */
 type RowType = 'bookTransaction' | 'achTransaction' | 'feeTransaction';
+/** One stored ledger row (what both transaction feeds list). */
+type LedgerRow = { id: string; chapterId: string; accountId: string; type: RowType; accountFeedType?: RowType; direction: 'Credit' | 'Debit'; amount: bigint; title: string; at: Date; collectPaymentId?: string; counterpartyId?: string; paymentId?: string };
+/** The `title` of a booked move's two rows: the bank's own label, equal in both rows and not our text (T-1672). A made-up word; the sandbox's value is not recorded. */
+const BOOK_ROW_TITLE = 'Book payment';
+/**
+ * One row as the transaction feeds LIST it (the chapter feed and an account's feed), in the shape OBSERVED on the sandbox 2026-12-17 (T-1672): the keys
+ * `id, accountId, type, direction, amount, title, summary, createdAt, transactionTags`, plus `counterparty` on a book row. The two rows of one booked payment
+ * share their `id` (here the payment's id) and carry our text (the description) in `summary`, while their `title` is the bank's own label and equal in
+ * both. There is NO `transactionId` key on a list row (a webhook payload is another shape). Any other row keeps its text in both `title` and `summary`: that is assumed, not observed on the sandbox (only book-move rows were printed).
+ * `collectPaymentId` stays on a wallet row a collection payment credited (a key the 2026-12-17 probe did not exercise).
+ * ONE KNOWN DEVIATION, kept on purpose: an ACCOUNT's feed still adds `transactionId` (the payment's id) to a book row, because the per-diem adapter's `paymentRef`
+ * reads it (per-diem-accounts.ts, UNCONFIRMED in ADR-019) and the sandbox does not list it. T-1672 leaves that reader to its own card (the follow-up in its
+ * Out of scope); the chapter feed has no such key.
+ */
+function listRow(t: LedgerRow, type: RowType, opts: { accountFeed?: boolean } = {}): Record<string, unknown> {
+  return {
+    id: t.paymentId ?? t.id,
+    accountId: t.accountId,
+    type,
+    direction: t.direction,
+    amount: wire(t.amount),
+    title: t.paymentId ? BOOK_ROW_TITLE : t.title,
+    summary: t.title,
+    createdAt: t.at.toISOString(),
+    transactionTags: [],
+    ...(t.collectPaymentId ? { collectPaymentId: t.collectPaymentId } : {}),
+    ...(opts.accountFeed && t.paymentId ? { transactionId: t.paymentId } : {}),
+    ...(t.counterpartyId ? { counterparty: { accountId: t.counterpartyId } } : {}),
+  };
+}
 interface Payment { id: string; chapterId: string; method: 'ach'; status: 'pending' | 'processing' | 'sent' | 'returned' | 'canceled' | 'failed'; amount: bigint; counterpartyId: string; addenda: string; key: string; body: string }
 
 export interface FakeCrowdedOptions {
@@ -153,7 +185,7 @@ export class FakeCrowded {
   private dropNextResponse = false;
   private armDrop = false;
   private dropStatus: number | undefined;
-  private readonly ledger: { id: string; chapterId: string; accountId: string; type: RowType; accountFeedType?: RowType; direction: 'Credit' | 'Debit'; amount: bigint; title: string; at: Date; collectPaymentId?: string; counterpartyId?: string; paymentId?: string }[] = [];
+  private readonly ledger: LedgerRow[] = [];
   private readonly contacts: Contact[] = [];
   private readonly wallets: Wallet[] = [];
   private contactSeq = 0;
@@ -813,7 +845,7 @@ export class FakeCrowded {
       const max = q['filter[createdAt][max]'] ? new Date(q['filter[createdAt][max]']) : undefined;
       const rows = this.ledger
         .filter((t) => t.chapterId === ch.id && t.accountId === accountId && (!min || t.at >= min) && (!max || t.at <= max))
-        .map((t) => ({ id: t.id, accountId: t.accountId, type: t.accountFeedType ?? 'bookTransaction', direction: t.direction, amount: wire(t.amount), title: t.title, createdAt: t.at.toISOString(), ...(t.collectPaymentId ? { collectPaymentId: t.collectPaymentId } : {}), ...(t.paymentId ? { transactionId: t.paymentId } : {}), ...(t.counterpartyId ? { counterparty: { accountId: t.counterpartyId } } : {}) }));
+        .map((t) => listRow(t, t.accountFeedType ?? 'bookTransaction', { accountFeed: true }));
       return this.page(rows, q);
     }
     if (method === 'POST' && rest === 'subaccounts') {
@@ -915,7 +947,7 @@ export class FakeCrowded {
     if (method === 'GET' && rest === 'transactions') {
       const min = q['filter[createdAt][min]'] ? new Date(q['filter[createdAt][min]']) : undefined;
       const max = q['filter[createdAt][max]'] ? new Date(q['filter[createdAt][max]']) : undefined;
-      const rows = this.ledger.filter((t) => t.chapterId === ch.id && (!min || t.at >= min) && (!max || t.at <= max)).map((t) => ({ id: t.id, accountId: t.accountId, type: t.type, direction: t.direction, amount: wire(t.amount), title: t.title, createdAt: t.at.toISOString(), ...(t.paymentId ? { transactionId: t.paymentId } : {}), ...(t.counterpartyId ? { counterparty: { accountId: t.counterpartyId } } : {}) }));
+      const rows = this.ledger.filter((t) => t.chapterId === ch.id && (!min || t.at >= min) && (!max || t.at <= max)).map((t) => listRow(t, t.type));
       return this.page(rows, q);
     }
     const card = this.cardRoute(ch, method, rest, q);

@@ -2,7 +2,7 @@
 // ids as strings, the account number cut to four digits, a funder's name split, and a stable UUID for our keys.
 import { describe, expect, it } from 'vitest';
 import { money } from '@zuz/domain';
-import { achStatus, applicationStatus, collectedStatus, E164, EMAIL, fromCents, last4, macOf, parseRef, ref, splitName, str, toCents, uuidFromKey, validDate } from './map.ts';
+import { achStatus, applicationStatus, collectedStatus, E164, EMAIL, fromCents, last4, macOf, parseRef, ref, rowText, splitName, str, toCents, uuidFromKey, validDate } from './map.ts';
 
 describe('cents <-> Money', () => {
   it('round-trips 0 and 1, and reads 2^53 + 1 exactly from a string', () => {
@@ -112,5 +112,17 @@ describe('Crowded input validators', () => {
     // `<= now` compares the instant: midnight UTC of today is in, and the day before the clock's date is too.
     expect(validDate('2026-11-19', new Date('2026-11-19T00:00:00Z'))).toBe(true);
     expect(validDate('2026-11-19', new Date('2026-11-18T23:59:59Z'))).toBe(false);
+  });
+});
+
+// T-1672: the text of a transaction LIST row. Observed on the sandbox 2026-12-17: our memo is in `summary`, and `title` is the bank's own label.
+describe('rowText (T-1672)', () => {
+  it('reads the summary first, the title when the summary is missing, empty or not text, and an empty string for neither', () => {
+    expect(rowText({ title: 'Book payment', summary: 'ZUZ-memo' })).toBe('ZUZ-memo');
+    expect(rowText({ title: 'Wire in' })).toBe('Wire in');
+    for (const summary of ['', '   ', null, 7, {}, ['x']]) expect(rowText({ title: 'Wire in', summary })).toBe('Wire in');
+    expect(rowText({ summary: 'only a summary' })).toBe('only a summary');
+    expect(rowText({})).toBe('');
+    expect(rowText({ title: 4, summary: null })).toBe('');
   });
 });

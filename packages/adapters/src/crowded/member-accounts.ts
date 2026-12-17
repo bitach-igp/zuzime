@@ -33,7 +33,7 @@ import {
 import type { CrowdedClient } from './client.ts';
 import { guardLedger, InMemoryKeyLedger, type KeyLedger } from './institution-banking.ts';
 import { callCrowded, chapterPath, createAccount, findOrCreateContact, readAccount, type AccountScope, type ContactErrors, type ContactFailureCode } from './contact-accounts.ts';
-import { E164, EMAIL, fromCents, fundingRef, isRecord, low, macOf, parseFundingRef, str, text, validDate } from './map.ts';
+import { E164, EMAIL, fromCents, fundingRef, isRecord, low, macOf, parseFundingRef, rowText, str, text, validDate } from './map.ts';
 
 export interface CrowdedMemberAccountsOptions {
   client: CrowdedClient;
@@ -221,7 +221,7 @@ export class CrowdedMemberAccounts implements FundingAccountPort {
       amount,
       postedAt: created.toISOString(),
       // The vendor's text: untrusted, passed through as data only.
-      description: typeof row['title'] === 'string' ? row['title'] : '',
+      description: rowText(row),
       ...(cp !== undefined && cp !== null && cp !== '' ? { collectPaymentId: str(cp) } : {}),
     };
   }

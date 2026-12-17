@@ -45,7 +45,7 @@ import {
   type WebhookResult,
 } from '@zuz/ports';
 import { CrowdedApiError, CrowdedTransportError, type CrowdedClient } from './client.ts';
-import { achStatus, applicationStatus, collectedStatus, date, fromCents, isRecord, last4, parseRef, ref, splitName, str, toCents, uuidFromKey } from './map.ts';
+import { achStatus, applicationStatus, collectedStatus, date, fromCents, isRecord, last4, parseRef, ref, rowText, splitName, str, toCents, uuidFromKey } from './map.ts';
 
 /** Remembers key -> result (with the body it was made for) so a retry answers the same object. */
 export interface KeyLedger {
@@ -530,12 +530,16 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
     const rows = this.c.list(`/chapters/${chapterId}/transactions`, { 'filter[createdAt][min]': input.from.toISOString(), 'filter[createdAt][max]': input.to.toISOString() });
     for await (const t of this.guard(rows)) {
       if (!isRecord(t)) continue;
+      // The two rows of one book move share their `id` (observed on the sandbox 2026-12-17, T-1672): a row is the pair `id` and `accountId`. A book row (one that
+      // names a `counterparty`) refs as `chapter:id:accountId`; any other row keeps `chapter:id`, so a recon match of a row's ref against a payment ref still holds.
       const id = str(t['id']);
-      if (seen.has(id)) continue;
-      seen.add(id);
+      const accountId = t['accountId'] === undefined || t['accountId'] === null ? undefined : str(t['accountId']);
+      const key = `${id}\u0000${accountId ?? ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       const kind = String(t['direction']).toLowerCase() === 'debit' ? 'debit' : 'credit';
       const amount = fromCents(t['amount']);
-      yield { transactionRef: ref(chapterId!, id), kind, amount: { ...amount, minor: amount.minor < 0n ? -amount.minor : amount.minor }, postedAt: date(t['createdAt']), description: String(t['title'] ?? t['summary'] ?? '').slice(0, 200) };
+      yield { transactionRef: accountId !== undefined && isRecord(t['counterparty']) ? ref(chapterId!, id, accountId) : ref(chapterId!, id), kind, amount: { ...amount, minor: amount.minor < 0n ? -amount.minor : amount.minor }, postedAt: date(t['createdAt']), description: rowText(t).slice(0, 200) };
     }
   }
 

@@ -512,6 +512,23 @@ describe('CrowdedPerDiemAccounts over the fake (T-1161)', () => {
     expect(`p:${h.chapters[0]}:${home[0]!.paymentId}`).toBe(p);
   });
 
+  it('reads a list row as the sandbox lists it: the memo from `summary` (the `title` is the bank\'s label), the row\'s own `id` as the transaction ref, and no paymentRef from a row with no `transactionId` (T-1672; keys observed on the sandbox 2026-12-17)', async () => {
+    let rowsOf: (accountId: string) => unknown[] = () => [];
+    const h = harness({ wrap: (real) => async (input, init) => {
+      const m = /\/accounts\/(\d+)\/transactions$/.exec(new URL(String(input)).pathname);
+      return m && (init?.method ?? 'GET') === 'GET' ? new Response(JSON.stringify({ data: rowsOf(m[1]!), meta: { pagination: { total: rowsOf(m[1]!).length } } }), { status: 200, headers: { 'content-type': 'application/json' } }) : real(input, init);
+    } });
+    const a = await openIn(h);
+    const id = String(accountIdOf(a.accountRef));
+    const at = '2026-11-03T09:00:00.000Z';
+    const c900: WireCents = 900;
+    // The key set observed: id, accountId, type, direction, amount, title, summary, createdAt, transactionTags (+ counterparty on a book row). Made-up values.
+    rowsOf = (accountId) => [{ id: '9001', accountId, type: 'bookTransaction', direction: 'Credit', amount: c900, title: 'Book payment', summary: 'ZUZ-per-diem-memo', createdAt: at, transactionTags: [], counterparty: { accountId: '3001' } }];
+    const rows = await collect(h.adapter.transactions({ accountRef: a.accountRef, ...window }));
+    expect(rows).toEqual([{ transactionRef: `t:${h.chapters[0]}:9001`, kind: 'credit', amount: USD(900n), postedAt: at, memo: 'ZUZ-per-diem-memo' }]);
+    expect(id).toMatch(/^\d+$/);
+  });
+
   it('answers a 429, a 5xx, a transport error, an unreadable body and an unknown status as PROVIDER_UNAVAILABLE with fixed text, never the vendor message', async () => {
     const echo = 'ECHO-Dovid-Levi-+14155551001-s1@example.test';
     const mode: { v: 'ok' | 'echo500' | 'reset' | 'html' | 'weird' } = { v: 'ok' };

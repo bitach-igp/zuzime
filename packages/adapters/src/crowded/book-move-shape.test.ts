@@ -1,6 +1,7 @@
 // T-1448 K1, K1a to K1d, K4 (TST-LED-003, REQ-LED-003): the shape of one booked move in a chapter's transaction listing, asserted by one helper that the
 // sandbox block (K2) uses too. One booked payment lists as exactly two rows, a Debit and a Credit, that share one bank transaction id and carry our
-// reference text. T-1631 (K4): an originated ACH lists as the sandbox does, two debits of other types and no shared id. T-1632 (K5): the checking account's own feed lists those two rows with their own types too. The refusal fixtures K1a to K1d are what keep the helper honest: each breaks exactly one rule. The fake is read once after the
+// reference text. T-1672 (observed on the sandbox 2026-12-17): the shared id is the row's `id` (a list row has no `transactionId` key) and our reference
+// text is in the row's `summary` (the `title` does not carry it). T-1631 (K4): an originated ACH lists as the sandbox does, two debits of other types and no shared id. T-1632 (K5): the checking account's own feed lists those two rows with their own types too. The refusal fixtures K1a to K1d are what keep the helper honest: each breaks exactly one rule. The fake is read once after the
 // booking answer (it lists synchronously). All people are made up (example.test, 555 numbers).
 import { describe, expect, it } from 'vitest';
 import { assertBookMoveShape, bookMoveRows, type ListingRow } from './book-move-shape.ts';
@@ -14,7 +15,12 @@ const REF = 'ZUZ-k1-book-move';
 /** Crowded's wire amount is integer cents as a JSON number (see `WireCents`). */
 const ONE: WireCents = 1;
 const FIVE_DOLLARS: WireCents = 500;
-const row = (direction: string, transactionId: string | undefined, title = REF): ListingRow => ({ direction, ...(transactionId !== undefined ? { transactionId } : {}), title });
+const row = (direction: string, id: string | undefined, summary = REF): ListingRow => ({ direction, ...(id !== undefined ? { id } : {}), summary });
+/** A list row with exactly the key set observed on the sandbox 2026-12-17 (made-up values), the listing of `GET .../transactions` as the sandbox answers it. */
+const observed = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+  id: 'tx-1', accountId: 'acct-a', type: 'bookTransaction', direction: 'Debit', amount: ONE, title: 'Book transfer', summary: REF, createdAt: '2026-12-17T12:00:00.000Z', transactionTags: [],
+  counterparty: { accountId: 'acct-b' }, ...over,
+});
 
 describe('assertBookMoveShape refusal fixtures (T-1448 K1a to K1d)', () => {
   it('accepts a debit and a credit that share a transaction id and carry the reference', () => {
@@ -64,6 +70,56 @@ describe('assertBookMoveShape refusal fixtures (T-1448 K1a to K1d)', () => {
   });
 });
 
+describe('bookMoveRows and assertBookMoveShape read the rows as the sandbox lists them (T-1672 K6; keys observed on the sandbox 2026-12-17, values made up)', () => {
+  const debit = observed();
+  const credit = observed({ accountId: 'acct-b', direction: 'Credit', counterparty: { accountId: 'acct-a' } });
+
+  it('K6a reads the shared id from `id` and our reference from `summary`: the two rows of a book move are accepted', () => {
+    const rows = bookMoveRows([debit, credit], 'acct-b');
+    expect(rows).toEqual([{ direction: 'Debit', id: 'tx-1', summary: REF }, { direction: 'Credit', id: 'tx-1', summary: REF }]);
+    expect(() => assertBookMoveShape(rows, { reference: REF })).not.toThrow();
+    // `title` is whatever the bank calls the booking: equal in both rows and not our text. It is never read.
+    expect(debit['title']).toBe(credit['title']);
+    expect(String(debit['title']).includes(REF)).toBe(false);
+  });
+
+  it('K6b refuses a reference that is only in `title`, or on one row only; a summary that contains it among other text is accepted', () => {
+    const inTitle = [observed({ title: REF, summary: 'Book transfer' }), observed({ title: REF, summary: 'Book transfer', accountId: 'acct-b', direction: 'Credit', counterparty: { accountId: 'acct-a' } })];
+    expect(() => assertBookMoveShape(bookMoveRows(inTitle, 'acct-b'), { reference: REF })).toThrow(/reference/);
+    const oneSide = [debit, observed({ accountId: 'acct-b', direction: 'Credit', summary: 'Book transfer', counterparty: { accountId: 'acct-a' } })];
+    expect(() => assertBookMoveShape(bookMoveRows(oneSide, 'acct-b'), { reference: REF })).toThrow(/reference/);
+    const longer = [observed({ summary: `${REF} extra` }), observed({ accountId: 'acct-b', direction: 'Credit', summary: `memo ${REF}`, counterparty: { accountId: 'acct-a' } })];
+    expect(() => assertBookMoveShape(bookMoveRows(longer, 'acct-b'), { reference: REF })).not.toThrow();
+  });
+
+  it('K6c refuses two rows with different `id`s, whatever a `transactionId` key says (a list row has none, so it is not read)', () => {
+    const apart = [observed({ id: 'tx-1', transactionId: 'same' }), observed({ id: 'tx-2', transactionId: 'same', accountId: 'acct-b', direction: 'Credit', counterparty: { accountId: 'acct-a' } })];
+    expect(() => assertBookMoveShape(bookMoveRows(apart, 'acct-b'), { reference: REF })).toThrow(/transaction id/);
+    const together = [observed({ id: 'tx-1', transactionId: 'a' }), observed({ id: 'tx-1', transactionId: 'b', accountId: 'acct-b', direction: 'Credit', counterparty: { accountId: 'acct-a' } })];
+    expect(() => assertBookMoveShape(bookMoveRows(together, 'acct-b'), { reference: REF })).not.toThrow();
+    // Only a `transactionId`, no `id`: there is no shared id to read.
+    const { id: _a, ...noId } = debit;
+    const { id: _b, ...noIdCredit } = credit;
+    expect(bookMoveRows([{ ...noId, transactionId: 'x' }, { ...noIdCredit, transactionId: 'x' }], 'acct-b')).toEqual([{ direction: 'Debit', summary: REF }, { direction: 'Credit', summary: REF }]);
+    expect(() => assertBookMoveShape(bookMoveRows([{ ...noId, transactionId: 'x' }, { ...noIdCredit, transactionId: 'x' }], 'acct-b'), { reference: REF })).toThrow(/transaction id/);
+  });
+
+  it('K6d reads a numeric `id` as its string, and a `summary` that is not text as no text', () => {
+    expect(bookMoveRows([observed({ id: 42 }), observed({ id: 42, accountId: 'acct-b', direction: 'Credit', counterparty: { accountId: 'acct-a' } })], 'acct-b').map((r) => r.id)).toEqual(['42', '42']);
+    const odd = bookMoveRows([observed({ summary: null }), observed({ summary: 7, accountId: 'acct-b', direction: 'Credit', counterparty: { accountId: 'acct-a' } })], 'acct-b');
+    expect(odd.map((r) => r.summary)).toEqual(['', '']);
+    expect(() => assertBookMoveShape(odd, { reference: REF })).toThrow(/reference/);
+  });
+
+  it('K6e the originated ACH debit row (type `bookTransaction`, no counterparty, our addenda in no key) is one row on checking and none on the wallet: refused', () => {
+    const { counterparty: _c, ...ach } = observed({ summary: 'ACH payment' });
+    expect(bookMoveRows([ach], 'acct-b')).toEqual([]);
+    const own = bookMoveRows([ach], 'acct-a');
+    expect(own).toHaveLength(1);
+    expect(() => assertBookMoveShape(own, { reference: REF })).toThrow(/two rows/);
+  });
+});
+
 async function world(funded = 10_000n) {
   const fake = new FakeCrowded({ token: TOKEN, pageSize: 2 });
   const chapter = fake.seedChapter();
@@ -98,13 +154,47 @@ describe('the Crowded fake lists a book move in that shape (T-1448 K1)', () => {
     const rows = bookMoveRows(raw, w.walletId);
     assertBookMoveShape(rows, { reference: REF });
     expect(rows.map((x) => x.direction).sort()).toEqual(['Credit', 'Debit']);
-    expect(rows[0]!.transactionId).toBe(String(item['paymentId']));
+    // The shared id is the rows' `id` (T-1672, observed on the sandbox 2026-12-17); the fake makes it the payment's id.
+    expect(rows[0]!.id).toBe(String(item['paymentId']));
     // The debit is on the checking account and the credit on the wallet, each naming the other as counterparty.
-    // The chapter feed's row type comes from the row: a book row is `bookTransaction` (T-1631).
-    expect(raw.map((x) => x as Record<string, unknown>).filter((x) => x['title'] === REF).map((x) => x['type'])).toEqual(['bookTransaction', 'bookTransaction']);
-    const sides = raw.map((x) => x as Record<string, unknown>).filter((x) => x['title'] === REF).map((x) => [x['direction'], String(x['accountId']), (x['counterparty'] as { accountId: string }).accountId]);
+    // The chapter feed's row type comes from the row: a book row is `bookTransaction` (T-1631). Our reference is in `summary`, not in `title`.
+    const ours = raw.map((x) => x as Record<string, unknown>).filter((x) => x['summary'] === REF);
+    expect(ours.map((x) => x['type'])).toEqual(['bookTransaction', 'bookTransaction']);
+    expect(ours.map((x) => String(x['title']).includes(REF))).toEqual([false, false]);
+    expect(ours[0]!['title']).toBe(ours[1]!['title']);
+    const sides = ours.map((x) => [x['direction'], String(x['accountId']), (x['counterparty'] as { accountId: string }).accountId]);
     expect(sides).toEqual(expect.arrayContaining([['Debit', w.checkingId, w.walletId], ['Credit', w.walletId, w.checkingId]]));
     expect(sides).toHaveLength(2);
+  });
+
+  it('K6f the fake lists every row with exactly the keys observed on the sandbox 2026-12-17 (id, accountId, type, direction, amount, title, summary, createdAt, transactionTags, plus counterparty on a book row), and no `transactionId` on the chapter feed', async () => {
+    const w = await world();
+    await w.client.post(`/chapters/${w.chapter}/payments`, { type: 'book', payments: [{ sourceAccountId: w.checkingId, destinationAccountId: w.walletId, amount: ONE, description: REF, idempotencyKey: bookWireKey('t-1672:pay:', w.chapter) }] });
+    await w.client.post(`/chapters/${w.chapter}/payments`, ACH_BODY(KEY_A));
+    w.fake.creditWallet(Number(w.walletId), 700n, { title: 'Wallet top-up' });
+    const KEYS = ['accountId', 'amount', 'createdAt', 'direction', 'id', 'summary', 'title', 'transactionTags', 'type'];
+    const chapter = (await w.feed()).map((x) => x as Record<string, unknown>);
+    expect(chapter.length).toBeGreaterThanOrEqual(5);
+    for (const x of chapter) {
+      expect(Object.keys(x).filter((k) => k !== 'counterparty').sort()).toEqual(KEYS);
+      expect('counterparty' in x).toBe(x['summary'] === REF);
+    }
+    // The two rows of the book move share `id` and `title`; no other pair of rows shares an id.
+    const book = chapter.filter((x) => x['summary'] === REF);
+    expect(book).toHaveLength(2);
+    expect(book[0]!['id']).toBe(book[1]!['id']);
+    expect(book[0]!['title']).toBe(book[1]!['title']);
+    expect(new Set(chapter.map((x) => x['id'])).size).toBe(chapter.length - 1);
+    // The ACH debit's text is in `title` and `summary` as the fake writes it; it carries no `counterparty`.
+    expect(chapter.filter((x) => x['type'] === 'achTransaction' && x['direction'] === 'Debit').every((x) => !('counterparty' in x))).toBe(true);
+    // An account's feed lists the same keys; its one known deviation (a `transactionId` on a book row, for the per-diem reader) is pinned here so that its follow-up card must remove it.
+    for (const id of [w.checkingId, w.walletId]) {
+      for (const x of await w.accountFeed(id)) {
+        const keys = Object.keys(x).filter((k) => k !== 'counterparty' && k !== 'collectPaymentId' && k !== 'transactionId').sort();
+        expect(keys).toEqual(KEYS);
+        expect('transactionId' in x).toBe(x['summary'] === REF);
+      }
+    }
   });
 
   it('K1 a move whose rows are listed with another payment in the chapter still selects exactly its own two', async () => {
@@ -117,7 +207,7 @@ describe('the Crowded fake lists a book move in that shape (T-1448 K1)', () => {
     expect(rows).toHaveLength(4);
     expect(() => assertBookMoveShape(rows, { reference: REF })).toThrow(/two rows/);
     // Selected by the payment's own reference (as a caller that knows it does), the pair is accepted.
-    assertBookMoveShape(rows.filter((x) => x.title === REF), { reference: REF });
+    assertBookMoveShape(rows.filter((x) => x.summary === REF), { reference: REF });
   });
 });
 
@@ -143,14 +233,14 @@ describe('an originated ACH from the home is not a book move (T-1448 K4, T-1631;
       expect(x).not.toHaveProperty('transactionId');
       expect(x).not.toHaveProperty('counterparty');
     }
-    const rows: ListingRow[] = listed.map((x) => ({ direction: String(x['direction']), title: String(x['title']) }));
+    const rows: ListingRow[] = listed.map((x) => ({ direction: String(x['direction']), summary: String(x['summary']) }));
     expect(rows).toHaveLength(2);
     // Two debits and no credit: refused on the debit/credit rule (the rows share no id and carry no reference either, but that rule comes first).
     expect(() => assertBookMoveShape(rows, { reference: REF })).toThrow(/debit and a credit/);
     // The ACH debit alone is one row: refused too.
     expect(() => assertBookMoveShape(rows.slice(0, 1), { reference: REF })).toThrow(/two rows/);
     // Even with a shared id and our reference on both, two debits are not a book move.
-    expect(() => assertBookMoveShape(rows.map((x) => ({ ...x, transactionId: 'tx-1', title: REF })), { reference: REF })).toThrow(/debit and a credit/);
+    expect(() => assertBookMoveShape(rows.map((x) => ({ ...x, id: 'tx-1', summary: REF })), { reference: REF })).toThrow(/debit and a credit/);
   });
 
   it('K4 the checking balance falls by the amount plus the fee, and the answer\'s totalDebit is that sum', async () => {
@@ -267,7 +357,9 @@ describe('the per-account feed lists an originated ACH\'s two rows with their ow
   it('K5 unchanged, a book leg: a booked move lists as bookTransaction on the checking account\'s and on the wallet\'s feed', async () => {
     const w = await world();
     await w.client.post(`/chapters/${w.chapter}/payments`, { type: 'book', payments: [{ sourceAccountId: w.checkingId, destinationAccountId: w.walletId, amount: ONE, description: REF, idempotencyKey: bookWireKey('t-1632:pay:', w.chapter) }] });
-    expect(typesOf(await w.accountFeed(w.checkingId), REF)).toEqual(['bookTransaction']);
-    expect(typesOf(await w.accountFeed(w.walletId), REF)).toEqual(['bookTransaction']);
+    // Our reference is in `summary` (T-1672), the `title` being the bank's own label.
+    const bySummary = (rows: Record<string, unknown>[]) => rows.filter((x) => x['summary'] === REF).map((x) => x['type']);
+    expect(bySummary(await w.accountFeed(w.checkingId))).toEqual(['bookTransaction']);
+    expect(bySummary(await w.accountFeed(w.walletId))).toEqual(['bookTransaction']);
   });
 });

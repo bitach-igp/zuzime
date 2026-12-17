@@ -58,6 +58,11 @@ export const E164 = /^\+[1-9]\d{7,14}$/;
 export const EMAIL = /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/;
 export const USD = (minor: bigint): Money => money(minor, 'USD');
 export const text = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
+/**
+ * The text of a transaction LIST row (T-1672). Observed on the sandbox 2026-12-17: the memo we booked with (our reference) is in `summary`, while `title`
+ * is the bank's own label and equal in both rows of a book move. So the text is the `summary` when it is text, else the `title`, else ''. Untrusted: data only.
+ */
+export const rowText = (row: Record<string, unknown>): string => (text(row['summary']) ? row['summary'] : typeof row['title'] === 'string' ? row['title'] : '');
 
 export function validDate(s: string, now: Date): boolean {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);

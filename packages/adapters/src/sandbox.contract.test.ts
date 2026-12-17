@@ -277,7 +277,8 @@ describe.skipIf(!(enabled && mirrorToken && crowded.chapterId))('Crowded mirror 
 
 // Crowded book move (T-1448 K2): one 1-cent book move between the platform chapter's checking account and the wallet this block opens, then the
 // chapter's transaction listing is read (one read a second, up to 10 seconds) and must show it as two rows, a Debit and a Credit, with one shared
-// bank transaction id and our reference text on both (`assertBookMoveShape`, the helper the fake is held to in crowded/book-move-shape.test.ts).
+// bank transaction id (the rows' `id`; a list row has no `transactionId`) and our reference text in the `summary` of both (`assertBookMoveShape`, the helper
+// the fake is held to in crowded/book-move-shape.test.ts). T-1672 corrected the field names after the owner's run of 2026-12-17 (`id`, `summary`).
 // OPT-IN: it moves money (one cent, which stays in the made-up wallet), and the scheduled `crowded` job moves none, so on top of SANDBOX_CONTRACTS, the
 // token and the chapter it needs CROWDED_SANDBOX_BOOK_MOVE=1, which sandbox-contract.yml does not set: a scheduled run skips this block and a person runs
 // it on demand. The flag is read straight from `process.env` on purpose: tools/release/sandbox-contract-workflow.test.mjs requires every name read through the `env`
@@ -318,8 +319,11 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && bookMoveOn))(
         await new Promise((resolve) => setTimeout(resolve, 1000));
       }
     }
-    // The last rows seen, by safe fields only: the direction, the shared id and whether our reference is in the row. The vendor's text is never printed.
-    if (failure !== undefined) throw new Error(`${(failure as Error).message}; the last rows seen: ${JSON.stringify(last.map((r) => ({ direction: r.direction, transactionId: r.transactionId, hasReference: r.title.includes(reference) })))}`);
+    // The last rows seen, by safe fields only: the direction, whether the rows share one `id`, whether our reference is in the row's `summary`, and whether the
+    // shared id is the payment's id (the booking answer's `paymentRef`: evidence for the per-diem reader's `paymentRef`, T-1672). Booleans, never an id or the vendor's text.
+    const safe = last.map((r) => ({ direction: r.direction, hasId: r.id !== undefined && r.id !== '', hasReference: r.summary.includes(reference), idIsPaymentId: r.id !== undefined && r.id === booked?.paymentRef }));
+    console.info(`crowded book move sandbox: sharedId=${last.length === 2 && last[0]!.id !== undefined && last[0]!.id === last[1]!.id}; rows=${JSON.stringify(safe)}`);
+    if (failure !== undefined) throw new Error(`${(failure as Error).message}; the last rows seen: ${JSON.stringify(safe)}`);
   }, 60_000);
 });
 
