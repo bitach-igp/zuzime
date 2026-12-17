@@ -20,6 +20,7 @@ import type { PasskeyAuthenticationOptions } from '@zuz/ports';
 import { createClient } from '@zuz/sdk';
 import { deviceIdOf, passkeyOf, PERSONAS } from '../personas.ts';
 import { recordStaff } from './staff-api.ts';
+import { passFirstRun } from './first-run.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const OUT = path.resolve(here, '../../out');
@@ -290,10 +291,14 @@ export async function fillSteady(frame: FrameLocator, fields: Readonly<Record<st
   throw new Error(`The form would not keep its values: ${Object.keys(fields).join(', ')}`);
 }
 
-/** Signs the persona in to the member app with its seeded passkey and waits for Home. */
+/**
+ * Signs the persona in to the member app with its seeded passkey and waits for Home. Every recording opens a fresh
+ * browser context, so each persona's first sign-in there shows "What do you want to do today?" (T-1113, once per
+ * persona per device); `passFirstRun` skips it with its own button, as a member does.
+ */
 export async function signInMember(rec: Recording): Promise<void> {
   await rec.member.getByText('Sign in with passkey').click();
-  await rec.member.getByTestId('home-purse-USD').waitFor({ timeout: 60_000 });
+  await passFirstRun(rec.member, { log: (line) => console.log(line) });
 }
 
 /**

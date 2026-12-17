@@ -1,0 +1,12 @@
+Task: T-1664 · Branch: claude/t-1664 · Needs: browser · Base: 622ad5dd01708c739c42e540f60e1ae36737dd8d
+Why: The T-1662 desktop run (PR #1134, step 4) failed: REC-01 timed out in `signInMember` because the member app showed "What do you want to do today?" (T-1113) instead of Home, and the admin console home raised `AdminDataError: Needs one of: finance, compliance, admin` for the support persona. T-1664 skips the intent screen in the recordings and makes the console home read alerts and complaints only for the roles that may see them, so the recordings are run again; only a desktop with a browser can run them. This request supersedes T-1662's (d).
+Steps (from repo root, PowerShell on Windows unless stated; each step is one command, run them in order, and a step that fails stops the run; they run on this branch's head and need no earlier tree):
+1. pnpm install --frozen-lockfile
+2. pnpm --filter @zuz/tokens build
+3. pnpm --filter @zuz/demo exec playwright install chromium
+4. pnpm --filter @zuz/demo record --grep "REC-0[1-5]"
+5. pnpm --filter @zuz/demo record --grep "REC-1[0-8]"
+6. node tools/screenshots/record.mjs --only admin-console
+7. node --test tools/screenshots/manifest.test.mjs tools/screenshots/lib.test.mjs
+Expected: ports 3000, 3100, 3200, 4010, 4099 and 8081 are free before steps 4 to 6. Step 2 leaves `packages/tokens/dist` (a fresh runner worktree has none). Steps 4 and 5 end with every selected recording passing (REC-01 to REC-05 and REC-10 to REC-18), no step prints a 401 from `/admin/*`, and no step prints `'declare' fields must first be transformed` or `No tests found`. No step's log shows `AdminDataError` or `Needs one of`. No recording fails in `signInMember` or with `Home did not show`. Step 6 takes `T-0919-console-home.png` into `handoff/done/` and ends "every recorded entry was taken". Step 7 passes. No step asks for a password, a payment, a deploy or a write outside the repo.
+Report back: the pass/fail line of each recording from steps 4 and 5, the `first-run:` lines the recordings print (which persona skipped the intent screen), the tails of steps 6 and 7 (trimmed), the new `handoff/done/T-0919-console-home.png`, the date, and any difference from the expected (name any `/admin/*` status that is not 2xx, with the route and the problem code, never a token). If any recording stops on `screen-profile-onboarding`, name the recording and the persona.
