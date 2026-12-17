@@ -46,6 +46,18 @@ describe('CrowdedClient', () => {
     expect(again).toEqual(rows);
   });
 
+  it('reads a list nested one level deeper (the accounts list answers data.data with its own meta)', async () => {
+    const rows = [1, 2, 3];
+    const f = vi.fn(async (u: string | URL | Request) => {
+      const off = Number(new URL(String(u)).searchParams.get('pagination[offset]'));
+      return json(200, { data: { data: rows.slice(off, off + 2), meta: { pagination: { total: 3 } } } });
+    });
+    const got: unknown[] = [];
+    for await (const x of client(f).list('/accounts', {}, 2)) got.push(x);
+    expect(got).toEqual(rows);
+    expect(f).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps the status and code of an error, flags outages and credentials, and never carries the token', async () => {
     const seen: number[] = [];
     const f = vi.fn(async () => json(403, { type: 'ForbiddenError', statusCode: 403, message: 'No access', requestId: 'r1' }));

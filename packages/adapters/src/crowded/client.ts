@@ -99,10 +99,13 @@ export class CrowdedClient {
   async *list(path: string, query: Record<string, string | number | undefined> = {}, limit = 100): AsyncGenerator<unknown> {
     for (let offset = 0; ; ) {
       const r = await this.get(path, { ...query, 'pagination[limit]': limit, 'pagination[offset]': offset });
-      const items = Array.isArray(r.data) ? r.data : [];
+      // Most lists answer `data: [...]` with `meta.pagination`; the accounts list answers `data: { data: [...], meta }` (seen in the sandbox, 2026-12-17).
+      const inner = isRecord(r.data) && Array.isArray(r.data['data']) ? r.data : undefined;
+      const items = Array.isArray(r.data) ? r.data : inner && Array.isArray(inner['data']) ? inner['data'] : [];
       yield* items;
       offset += items.length;
-      const pg = isRecord(r.meta['pagination']) ? r.meta['pagination'] : undefined;
+      const meta = inner && isRecord(inner['meta']) ? inner['meta'] : r.meta;
+      const pg = isRecord(meta['pagination']) ? meta['pagination'] : undefined;
       const total = pg && typeof pg['total'] === 'number' ? pg['total'] : undefined;
       if (items.length === 0 || (total !== undefined ? offset >= total : items.length < limit)) return;
     }
