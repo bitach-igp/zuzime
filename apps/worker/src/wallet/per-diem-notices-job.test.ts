@@ -2,6 +2,7 @@
 // resolved WHEN the job runs, off with `wallet.perDiem`. The sweep body is T-1223's; these tests cover the hosting: the table row, the
 // lazy resolution, no vendor call with the flag off, one notice per row across runs, no overlap, and a failed run that does not stop the next.
 // T-1646: it also hands the sweep `clearPushTokenIf`, so a token the push channel refused is cleared from the app's identity store.
+// T-1647 part A: the job hands the sweep the notify port's `getDelivery`, so a push receipt is read through the registry's notify binding.
 // T-1613: the job hands the sweep the identity store's `listDevices`, so a member with a registered push token is told by push (the real app's identity store).
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '@zuz/api/app';
@@ -12,8 +13,9 @@ import { linkRef } from '@zuz/api/ops/external-ref';
 import { createRegistry } from '@zuz/api/registry';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { PERDIEM_ACCOUNT_REF } from '@zuz/api/wallet/member-accounts';
+import { RECEIPT_DONE_KIND, RECEIPT_MARKER_KIND, RECEIPT_MIN_AGE_MS, type PerDiemNotify } from '@zuz/api/wallet/per-diem-notices';
 import { money, uuidv7 } from '@zuz/domain';
-import { fixedClock, MemberAccountSimulator, type AdvanceableClock, type MemberAccountPort, type MemberAccountTransaction, type NotifyService } from '@zuz/ports';
+import { fixedClock, MemberAccountSimulator, type AdvanceableClock, type MemberAccountPort, type MemberAccountTransaction } from '@zuz/ports';
 import { buildJobs, loadCatalogueConfig, pgRunLog } from '../jobs.ts';
 import { noLock, Scheduler, type Job } from '../scheduler.ts';
 import { PER_DIEM_NOTICES_CYCLE_MS, PerDiemNoticesJob } from './per-diem-notices-job.ts';
@@ -98,7 +100,7 @@ describe('the per-diem notices job in the table (T-1224)', () => {
   it('a market with no per-diem binding runs, sends nothing and resolves nothing until asked, even with the flag on', async () => {
     const m = await market({ flag: true, bound: false });
     expect(m.registry.bindingFor('member-account', 'IL')).toBeUndefined();
-    await expect(m.job!.run()).resolves.toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
+    await expect(m.job!.run()).resolves.toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 });
     expect(m.sms.sent).toHaveLength(0);
   });
 
@@ -123,7 +125,7 @@ describe('the per-diem notices job in the table (T-1224)', () => {
     m.bank.credit(s.accountRef, USD(500n));
     const real = m.registry.bindingFor.bind(m.registry);
     vi.spyOn(m.registry, 'bindingFor').mockImplementation((c, mk) => (c === 'notify' ? undefined : real(c, mk)));
-    await expect(m.job!.run()).resolves.toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
+    await expect(m.job!.run()).resolves.toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 });
     expect(m.sms.sent).toHaveLength(0);
   });
 });
@@ -137,7 +139,7 @@ describe('with the flag on and the simulator bound (T-1224)', () => {
     const base = m.factoryCalls.n;
     const first = await m.job!.run();
     expect(m.factoryCalls.n).toBeGreaterThan(base);
-    expect(first).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
+    expect(first).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 });
     expect(await m.job!.run()).toMatchObject({ scanned: 2, sent: 0 });
     expect(m.sms.sent).toHaveLength(2);
     expect(m.sms.sent.map((n) => n.to)).toEqual([s.phone, s.phone]);
@@ -153,7 +155,7 @@ describe('with `notify.projectionNotices` on (T-1447)', () => {
     m.bank.credit(s.accountRef, USD(900n));
     await m.ingest(s);
     const base = m.factoryCalls.n;
-    expect(await m.job!.run()).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
+    expect(await m.job!.run()).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 });
     expect(await m.job!.run()).toMatchObject({ sent: 0 });
     expect(m.factoryCalls.n).toBe(base);
     expect(m.bank.listCalls).toBe(0);
@@ -181,7 +183,7 @@ describe('with `notify.projectionNotices` on (T-1447)', () => {
       },
       provider: () => DEPS_PROVIDER,
       identity: { findUser: async () => undefined, listDevices: async () => [], clearPushTokenIf: async () => false },
-      notify: () => ({ send: async () => ({ action: 'sent' }) }) as unknown as Pick<NotifyService, 'send'>,
+      notify: () => ({ send: async () => ({ action: 'sent' }) }) as unknown as PerDiemNotify,
       clock: () => NOW,
     });
     await expect(job.run()).resolves.toMatchObject({ scanned: 0, sent: 0 });
@@ -196,7 +198,7 @@ describe('the job hands the sweep the device list (T-1613)', () => {
     const s = await m.student();
     await m.device(s.party, TOKEN, '2026-12-07T08:00:00Z');
     m.bank.credit(s.accountRef, USD(700n));
-    expect(await m.job!.run()).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
+    expect(await m.job!.run()).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 });
     expect(await m.job!.run()).toMatchObject({ sent: 0 });
     expect(m.sms.sent.map((n) => [n.channel, n.to, n.data['amount']])).toEqual([['push', TOKEN, '700']]);
   });
@@ -228,7 +230,7 @@ describe('the job hands the sweep the compare-and-clear for a refused token (T-1
     vi.spyOn(m.sms, 'send').mockImplementation(async (n, key) => (n.channel === 'push' && n.to === REFUSED ? { messageId: 'msg-refused', channel: 'push', status: 'failed', failureCode: 'INVALID_RECIPIENT' } : real(n, key)));
     await m.device(s.party, REFUSED, '2026-12-07T08:00:00Z');
     m.bank.credit(s.accountRef, USD(700n));
-    expect(await m.job!.run()).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 1 });
+    expect(await m.job!.run()).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 1, receiptExpired: 0 });
     expect((await m.app.services.identity.listDevices(s.party)).map((d) => d.pushToken)).toEqual([undefined]);
     expect(m.sms.sent.map((n) => [n.channel, n.to, n.data['amount']])).toEqual([['sms', s.phone, '700']]);
     m.bank.credit(s.accountRef, USD(900n));
@@ -237,9 +239,44 @@ describe('the job hands the sweep the compare-and-clear for a refused token (T-1
   });
 });
 
+describe('the job hands the sweep the receipt lookup (T-1647)', () => {
+  it('a push the channel queued is read back through the notify binding\'s getDelivery once it is old enough, and a receipt that is ok is answered with the done marker', async () => {
+    const m = await market({ flag: true });
+    const s = await m.student();
+    const TOKEN = 'ExponentPushToken[job-receipt]';
+    const real = m.sms.send.bind(m.sms);
+    // The simulator answers a push `sent`; an Expo ticket is `queued` and its receipt comes later.
+    vi.spyOn(m.sms, 'send').mockImplementation(async (n, key) => {
+      const d = await real(n, key);
+      return n.channel === 'push' ? { ...d, status: 'queued' } : d;
+    });
+    const lookups: string[] = [];
+    vi.spyOn(m.sms, 'getDelivery').mockImplementation(async (messageId) => {
+      lookups.push(messageId);
+      return { messageId, channel: 'push', status: 'sent' };
+    });
+    await m.device(s.party, TOKEN, '2026-12-07T08:00:00Z');
+    m.bank.credit(s.accountRef, USD(700n));
+    expect(await m.job!.run()).toMatchObject({ scanned: 1, sent: 1, failed: 0, receiptExpired: 0 });
+    const pushed = m.sms.sent.filter((n) => n.channel === 'push');
+    expect(pushed).toHaveLength(1);
+    expect(lookups).toEqual([]); // the receipt is not asked for in the run that sent the push
+    const mark = async () => Number((await db.query<{ n: string }>(`select count(*) n from ops.workflow_marker where kind = $1 and subject_id in (select subject_id from ops.workflow_marker where kind = $2 and value like $3)`, [RECEIPT_DONE_KIND, RECEIPT_MARKER_KIND, `%"partyId":"${s.party}"%`])).rows[0]!.n);
+    expect(await mark()).toBe(0);
+    // The markers carry the database's clock: move this member's receipt to the job clock's NOW minus the minimum age.
+    await db.query(`update ops.workflow_marker set created_at = $1 where kind = $2 and value like $3`, [new Date(NOW.getTime() - RECEIPT_MIN_AGE_MS), RECEIPT_MARKER_KIND, `%"partyId":"${s.party}"%`]);
+    await m.job!.run();
+    expect(lookups).toEqual([pushed[0]!.messageId]);
+    expect(await mark()).toBe(1);
+    await m.job!.run();
+    expect(lookups).toHaveLength(1);
+    expect(m.sms.sent.filter((n) => n.channel === 'sms')).toHaveLength(0);
+  });
+});
+
 describe('PerDiemNoticesJob (T-1224)', () => {
   const flagsOn = new StaticFlags(undefined, { 'wallet.perDiem': true });
-  const noNotify = { send: async () => ({ action: 'sent' }) } as unknown as Pick<NotifyService, 'send'>;
+  const noNotify = { send: async () => ({ action: 'sent' }) } as unknown as PerDiemNotify;
   const deps = (port: () => MemberAccountPort | undefined) => ({ db, flags: flagsOn, port, provider: () => DEPS_PROVIDER, identity: { findUser: async () => undefined, listDevices: async () => [], clearPushTokenIf: async () => false }, notify: () => noNotify, clock: () => NOW });
 
   it('never overlaps itself: a call while a run is going is skipped, and the next call after it ends runs', async () => {
@@ -275,14 +312,14 @@ describe('PerDiemNoticesJob (T-1224)', () => {
   // Type-level guard: the job's notify type has `send` and no `flush`, so a call to flush stops compiling (checked by `pnpm typecheck`).
   it('is handed `send` only: its notify type has no flush', () => {
     const d = deps(() => undefined);
-    // @ts-expect-error flush is not on Pick<NotifyService, 'send'>
+    // @ts-expect-error flush is not on PerDiemNotify
     const f: unknown = d.notify()?.flush;
     expect(f).toBeUndefined();
   });
 
   it('builds a fresh notify service per run, after the flag and the port, so nothing deferred persists between runs', async () => {
     const made: object[] = [];
-    const job = new PerDiemNoticesJob({ ...deps(() => new Bank(fixedClock(T0) as AdvanceableClock) as MemberAccountPort), notify: () => { const n = { send: noNotify.send }; made.push(n); return n; } });
+    const job = new PerDiemNoticesJob({ ...deps(() => new Bank(fixedClock(T0) as AdvanceableClock) as MemberAccountPort), notify: () => { const n: PerDiemNotify = { send: noNotify.send, getDelivery: noNotify.getDelivery }; made.push(n); return n; } });
     await job.run();
     await job.run();
     expect(made).toHaveLength(2);
@@ -293,7 +330,7 @@ describe('PerDiemNoticesJob (T-1224)', () => {
 
   it('with no notify binding it returns zeros without throwing', async () => {
     const job = new PerDiemNoticesJob({ ...deps(() => new Bank(fixedClock(T0) as AdvanceableClock) as MemberAccountPort), notify: () => undefined });
-    await expect(job.run()).resolves.toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
+    await expect(job.run()).resolves.toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 });
   });
 });
 
@@ -313,7 +350,7 @@ describe('under the scheduler (T-1224)', () => {
       },
       provider: () => DEPS_PROVIDER,
       identity: { findUser: async () => undefined, listDevices: async () => [], clearPushTokenIf: async () => false },
-      notify: () => ({ send: async () => ({ action: 'sent' }) }) as unknown as Pick<NotifyService, 'send'>,
+      notify: () => ({ send: async () => ({ action: 'sent' }) }) as unknown as PerDiemNotify,
     });
     const table: Job = { name: 'per-diem-notices', scope: 'market', everyMs: PER_DIEM_NOTICES_CYCLE_MS, run: () => job.run() };
     const lines: string[] = [];

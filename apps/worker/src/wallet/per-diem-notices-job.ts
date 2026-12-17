@@ -4,6 +4,7 @@
 // DepositReconcileJob): a market with no `member-account` binding does nothing and never throws, and with `wallet.perDiem` off nothing
 // is resolved and no vendor is called. T-1613: the notice goes by push to the member's most recently seen device with a token, by SMS when none or when the
 // push fails; the job only passes the sweep the identity store's `listDevices` and `clearPushTokenIf` (T-1646) beside `findUser`.
+// T-1647 part A: the `notify` it passes also carries `getDelivery`, so the sweep can read the receipt of a push the channel accepted as `queued`.
 //
 // No overlap (T-1223 review notes): "never two" holds within one process and one notify key store only, so this job must not run twice
 // at once. Three layers: (1) the Scheduler times the next run from the END of the last (scheduler.ts, `runOnce`), so one worker never
@@ -21,8 +22,8 @@ import type { IdentityRepository } from '@zuz/api/auth/repository';
 import type { FeatureFlags } from '@zuz/api/billing/capabilities';
 import type { Database } from '@zuz/api/db';
 import { PER_DIEM_FLAG } from '@zuz/api/wallet/member-accounts';
-import { PerDiemNotices, PROJECTION_NOTICES_FLAG, type PerDiemNoticeSweep } from '@zuz/api/wallet/per-diem-notices';
-import type { MemberAccountPort, NotifyService } from '@zuz/ports';
+import { PerDiemNotices, PROJECTION_NOTICES_FLAG, type PerDiemNotify, type PerDiemNoticeSweep } from '@zuz/api/wallet/per-diem-notices';
+import type { MemberAccountPort } from '@zuz/ports';
 
 export const PER_DIEM_NOTICES_CYCLE_MS = 5 * 60_000;
 
@@ -37,16 +38,16 @@ export interface PerDiemNoticesJobDeps {
   identity: Pick<IdentityRepository, 'findUser' | 'listDevices' | 'clearPushTokenIf'>;
   /**
    * Called once per run, after the flag and the port: a FRESH service each time, so its in-memory deferred list (quiet-hours rows with
-   * phone numbers, never drained) is dropped after the sweep. `undefined` when `notify` is unbound: the run does nothing. `send` only:
-   * this job never flushes.
+   * phone numbers, never drained) is dropped after the sweep. `undefined` when `notify` is unbound: the run does nothing. `send` through
+   * the gate, and `getDelivery` of the notify port behind it for a push receipt (T-1647): this job never flushes.
    */
-  notify: () => Pick<NotifyService, 'send'> | undefined;
+  notify: () => PerDiemNotify | undefined;
   clock?: () => Date;
 }
 
 export type PerDiemNoticesRun = PerDiemNoticeSweep | { skipped: 'running' };
 
-const nothing = (): PerDiemNoticeSweep => ({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 });
+const nothing = (): PerDiemNoticeSweep => ({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 });
 
 export class PerDiemNoticesJob {
   private readonly d: PerDiemNoticesJobDeps;

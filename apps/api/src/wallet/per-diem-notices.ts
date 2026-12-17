@@ -59,8 +59,22 @@
 // swallowed (the notice must still reach the member; the token is tried and cleared on a later notice). Any other failure code clears nothing. `tokensCleared`
 // counts clears that changed a row. Nothing here logs or returns a token, a phone or a device id. A push-only allow-list whose push fails sends no SMS (the SMS
 // ends `suppressed` as `channel_not_allowed` at the gate) and is counted `failed` once.
+//
+// T-1647 PART A, the push receipt, record and read. A push the channel ACCEPTED as `queued` (an Expo ticket) is not yet delivered: the receipt comes later. At send time
+// the sweep writes one `perdiem_push_receipt` marker (subject `noticeSubjectId(h)`, claim `h`, seq 0) whose value is a small JSON text: the push's message id, the device id,
+// the party id, the sha256 of the token it went to (never the token), the amount (minor units, a string), the currency and the template the SMS would carry (no phone). A
+// receipt arrives without a device id, so this record is what a later run needs to know which row the token came from. A failed write of it is swallowed: the push went, the
+// notice is told, and only the receipt follow-up is lost. At the start of each run (flag on, either source) the sweep reads the receipt markers created between
+// RECEIPT_MIN_AGE_MS and RECEIPT_MAX_AGE_MS before `now` that have neither a done nor a failed marker, at most RECEIPT_PAGE oldest first, and asks `getDelivery`:
+// `sent` takes attempt n of the `perdiem_push_receipt_try` marker (primary key (kind, subject, seq): one overlapping run wins each attempt, a run that lost skips) and writes the
+// `perdiem_push_receipt_done` marker (value `sent`, claim `h`: written once); `queued` still, or a lookup that throws, writes nothing and is read again next run; `failed` writes the
+// `perdiem_push_receipt_failed` marker (value: the failure code) and nothing else, and that marker is never read by `getDelivery` again. A receipt still unresolved at
+// RECEIPT_MAX_AGE_MS is no longer read: the done marker is written with the value `expired` (claim `h`, so it is counted once, `receiptExpired`). A receipt with the failed marker is
+// not expired by age.
+// PART A SENDS NOTHING NEW: a failed receipt writes the failed marker, but part B (the same card) is what clears the token and sends the SMS for it, in that order, behind the try
+// marker; until then the failed marker is just a record, and no token is cleared and no SMS goes out.
 import { createHash } from 'node:crypto';
-import { isMemberAccountPort, type MemberAccountPort, type MemberAccountTransaction, type NotifyService } from '@zuz/ports';
+import { isMemberAccountPort, type MemberAccountPort, type MemberAccountTransaction, type Delivery, type NotifyPort, type NotifyService } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
@@ -81,6 +95,19 @@ export const TRY_MARKER_KIND = 'perdiem_notice_try';
 /** The attempts recorded per row: more would only grow the table; a row past it keeps its place at the back. */
 export const TRIES_RECORDED = 20;
 export const ENTRY_PAGE = 500;
+/** T-1647: the receipt record of an accepted (`queued`) push, and the markers of reading it back. */
+export const RECEIPT_MARKER_KIND = 'perdiem_push_receipt';
+export const RECEIPT_TRY_KIND = 'perdiem_push_receipt_try';
+export const RECEIPT_DONE_KIND = 'perdiem_push_receipt_done';
+export const RECEIPT_FAILED_KIND = 'perdiem_push_receipt_failed';
+/** A receipt is read once its push is this old (the push service has tried the delivery by then) and until RECEIPT_MAX_AGE_MS. Builder defaults, not product decisions. */
+export const RECEIPT_MIN_AGE_MS = 15 * 60_000;
+export const RECEIPT_MAX_AGE_MS = 24 * 3_600_000;
+/** The receipts read, and the unresolved ones expired, per run. */
+export const RECEIPT_PAGE = 200;
+
+/** `send` through the gate (opt-out, allow-list, quiet hours) and `getDelivery` of the port behind it, for a push receipt (T-1647). Never `flush`: see the job. */
+export type PerDiemNotify = Pick<NotifyService, 'send'> & Pick<NotifyPort, 'getDelivery'>;
 
 export interface PerDiemNoticesDeps {
   db: Database;
@@ -89,7 +116,7 @@ export interface PerDiemNoticesDeps {
   /** The ops.external_ref provider name of the per-diem binding. */
   provider: string;
   identity: Pick<IdentityRepository, 'findUser' | 'listDevices' | 'clearPushTokenIf'>;
-  notify: Pick<NotifyService, 'send'>;
+  notify: PerDiemNotify;
   lookbackMs?: number;
   /** Entries read per account per run on the projection source (default 500). */
   entryPage?: number;
@@ -110,6 +137,8 @@ export interface PerDiemNoticeSweep {
   failed: number;
   /** Push tokens cleared from their device row this run because the push was answered `INVALID_RECIPIENT` (T-1646). */
   tokensCleared: number;
+  /** Push receipts given up this run because they were still unresolved at RECEIPT_MAX_AGE_MS (T-1647). */
+  receiptExpired: number;
 }
 
 /** The hex SHA-256 of `{provider}:{transactionRef}`: the notice's claim and the base of its notify key. */
@@ -167,9 +196,10 @@ export class PerDiemNotices {
   }
 
   async sweep(now: Date): Promise<PerDiemNoticeSweep> {
-    const out: PerDiemNoticeSweep = { scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0 };
+    const out: PerDiemNoticeSweep = { scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 };
     const port = this.d.port;
     if (!(await this.d.flags.isOn(PER_DIEM_FLAG))) return out;
+    await this.readReceipts(now, out); // T-1647: the receipts of earlier pushes, whichever source this run reads
     if (await this.d.flags.isOn(PROJECTION_NOTICES_FLAG)) return this.sweepProjection(now, out);
     if (!isMemberAccountPort(port)) return out;
     const from = new Date(now.getTime() - (this.d.lookbackMs ?? DEFAULT_LOOKBACK_MS)).toISOString();
@@ -240,7 +270,11 @@ export class PerDiemNotices {
         }
         if (o.action === 'suppressed' && o.reason === 'opted_out') return { delivered: false }; // an answer for every channel: marked, no SMS
         // 'channel_not_allowed': the member's allow-list leaves push out, which is no push to use; the SMS below goes through the same gate (an allow-list without SMS ends suppressed there).
-        if (o.action === 'sent' && o.delivery.status !== 'failed') return { delivered: true }; // accepted: never followed by an SMS
+        if (o.action === 'sent' && o.delivery.status !== 'failed') {
+          // Accepted: never followed by an SMS. A `queued` ticket is accepted, not delivered: its receipt is recorded for a later run (T-1647).
+          if (o.delivery.status === 'queued') await this.recordReceipt(partyId, reach.push, o.delivery.messageId, template, amount, currency, h);
+          return { delivered: true };
+        }
         if (o.action === 'sent') {
           pushFailed = true; // permanent for the push: the SMS below is the fallback
           if (o.delivery.failureCode === 'INVALID_RECIPIENT') await this.clearRefused(out, partyId, reach); // T-1646: the token is refused, so it is not tried again
@@ -284,6 +318,75 @@ export class PerDiemNotices {
     } catch {
       // Never keep the error: it may carry a device or token.
     }
+  }
+
+  /**
+   * T-1647: the record a later run reads the push's receipt by. Written right after the push was accepted and before the notice marker. A write that throws is swallowed, so
+   * the notice is still told and marked: the push went, and only its receipt follow-up is lost. No token, no phone and no error text is kept.
+   */
+  private async recordReceipt(partyId: string, push: { token: string; deviceId: string }, messageId: string, template: string, amount: string, currency: string, h: string): Promise<void> {
+    const value = JSON.stringify({ messageId, deviceId: push.deviceId, partyId, tokenHash: createHash('sha256').update(push.token).digest('hex'), amount, currency, template });
+    try {
+      await putMarker(this.d.db, { kind: RECEIPT_MARKER_KIND, subjectId: noticeSubjectId(h), value, claim: h });
+    } catch {
+      // Never keep the error: it may carry the value.
+    }
+  }
+
+  /**
+   * T-1647 part A, read: see the header. The unresolved receipts at least RECEIPT_MIN_AGE_MS old are asked of `getDelivery`; those at RECEIPT_MAX_AGE_MS are expired.
+   * A receipt with a failed marker is not read here (it is not read by `getDelivery` again, and no age gives it up): part B sends its SMS. This run sends nothing.
+   */
+  private async readReceipts(now: Date, out: PerDiemNoticeSweep): Promise<void> {
+    const youngest = new Date(now.getTime() - RECEIPT_MIN_AGE_MS);
+    const oldest = new Date(now.getTime() - RECEIPT_MAX_AGE_MS);
+    // $1 the receipt kind, $2 the done kind, $3 the failed kind; the age bounds follow as $4 (and $5).
+    const unresolved = `select r.subject_id, r.value, r.claim from ops.workflow_marker r
+         where r.kind = $1 and r.claim is not null
+           and not exists (select 1 from ops.workflow_marker d where d.kind = $2 and d.subject_id = r.subject_id and d.seq = 0)
+           and not exists (select 1 from ops.workflow_marker f where f.kind = $3 and f.subject_id = r.subject_id and f.seq = 0)`;
+    const kinds = [RECEIPT_MARKER_KIND, RECEIPT_DONE_KIND, RECEIPT_FAILED_KIND];
+
+    const due = await this.d.db.query<{ subject_id: string; value: string; claim: string }>(
+      `${unresolved} and r.created_at > $4 and r.created_at <= $5 order by r.created_at, r.subject_id limit ${RECEIPT_PAGE}`,
+      [...kinds, oldest, youngest],
+    );
+    for (const r of due.rows) await this.readReceipt(r.subject_id, r.value, r.claim);
+
+    // Past the maximum age and still unresolved: not read again. The done marker (value `expired`, claim `h`) is what makes it counted once.
+    const stale = await this.d.db.query<{ subject_id: string; value: string; claim: string }>(
+      `${unresolved} and r.created_at <= $4 order by r.created_at, r.subject_id limit ${RECEIPT_PAGE}`,
+      [...kinds, oldest],
+    );
+    for (const r of stale.rows) if (await putMarker(this.d.db, { kind: RECEIPT_DONE_KIND, subjectId: r.subject_id, value: 'expired', claim: r.claim })) out.receiptExpired += 1;
+  }
+
+  private async readReceipt(subjectId: string, value: string, h: string): Promise<void> {
+    let receipt: { messageId: string; partyId: string };
+    try {
+      const v = JSON.parse(value) as { messageId?: unknown; partyId?: unknown };
+      if (typeof v.messageId !== 'string' || typeof v.partyId !== 'string') return;
+      receipt = { messageId: v.messageId, partyId: v.partyId };
+    } catch {
+      return; // not a receipt this code wrote: left alone until its age expires it
+    }
+    let delivery: Delivery;
+    try {
+      delivery = await this.d.notify.getDelivery(receipt.messageId);
+    } catch {
+      return; // the push service did not answer: nothing written, read again next run
+    }
+    if (delivery.status === 'queued') return;
+    // A failed receipt is recorded and nothing else (part A sends nothing new): the SMS owed is part B's.
+    if (delivery.status === 'failed') {
+      await putMarker(this.d.db, { kind: RECEIPT_FAILED_KIND, subjectId, value: delivery.failureCode ?? 'UNKNOWN' });
+      return;
+    }
+    // `sent`: one overlapping run wins this attempt (primary key (kind, subject, seq)); the done marker is written once (claim `h`).
+    const tries = Number((await this.d.db.query<{ n: string | number }>('select count(*) as n from ops.workflow_marker where kind = $1 and subject_id = $2', [RECEIPT_TRY_KIND, subjectId])).rows[0]?.n ?? 0);
+    if (tries >= TRIES_RECORDED) return;
+    if (!(await putMarker(this.d.db, { kind: RECEIPT_TRY_KIND, subjectId, seq: tries, value: receipt.partyId }))) return;
+    await putMarker(this.d.db, { kind: RECEIPT_DONE_KIND, subjectId, value: 'sent', claim: h });
   }
 
   /** The projection source (T-1447): see the header. No port, no vendor call. */
