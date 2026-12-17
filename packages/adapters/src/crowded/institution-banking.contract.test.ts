@@ -295,6 +295,23 @@ describe('transactions read a list row as the sandbox lists it (T-1672; keys obs
     for await (const t of adapter.transactions({ entityRef, from: new Date('2026-01-01T00:00:00Z'), to: new Date('2027-01-01T00:00:00Z') })) out.push(t);
     expect(out.map((t) => t.description)).toEqual(['ZUZ-memo', 'Wire in', 'Check deposit']);
   });
+
+  it('the two rows of one book move share an `id` and stay two transactions with distinct refs; a row listed twice is read once; a row with no counterparty keeps its old ref', async () => {
+    const h = harness();
+    const entityRef = await approvedEntity(h);
+    const at = '2026-11-03T09:00:00.000Z';
+    const cents: WireCents = 25;
+    const row = (over: Record<string, unknown>) => ({ id: '9001', accountId: '3001', type: 'bookTransaction', direction: 'Debit', amount: cents, title: 'Book payment', summary: 'ZUZ-memo', createdAt: at, transactionTags: [], counterparty: { accountId: '4001' }, ...over });
+    const debit = row({});
+    const credit = row({ accountId: '4001', direction: 'Credit', counterparty: { accountId: '3001' } });
+    const { counterparty: _c, ...bare } = row({ id: '9002', summary: 'ACH payment' });
+    const rows = [debit, credit, debit, bare, credit];
+    const adapter = restarted(h, (url, init) => (new URL(url).pathname.endsWith(`/chapters/${entityRef}/transactions`) && (init?.method ?? 'GET') === 'GET' ? json(200, { data: rows, meta: { pagination: { total: rows.length } } }) : undefined));
+    const out: { transactionRef: string; kind: string }[] = [];
+    for await (const t of adapter.transactions({ entityRef, from: new Date('2026-01-01T00:00:00Z'), to: new Date('2027-01-01T00:00:00Z') })) out.push(t);
+    expect(out.map((t) => t.kind)).toEqual(['debit', 'credit', 'debit']);
+    expect(out.map((t) => t.transactionRef)).toEqual([`${entityRef}:9001:3001`, `${entityRef}:9001:4001`, `${entityRef}:9002`]);
+  });
 });
 
 describe('hardening', () => {
