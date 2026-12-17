@@ -95,14 +95,19 @@ export class CrowdedClient {
     return this.request('POST', path, {}, body === undefined ? undefined : { data: body });
   }
 
-  /** Every item of a list, across pages. Stops at `meta.pagination.total`, else at the first short page. */
+  /**
+   * Every item of a list, across pages. Stops at `meta.pagination.total`, else at the first short page, and always at an empty one.
+   * Two answer shapes are read (T-1665): a flat `{ data: [...], meta }` (counterparties, chapters, contacts), and the nested
+   * `{ data: { data: [...], meta } }` the accounts list answers (observed on the sandbox 2026-12-17), whose pagination sits in
+   * `data.meta`, else in the top-level `meta`. Anything else yields nothing.
+   */
   async *list(path: string, query: Record<string, string | number | undefined> = {}, limit = 100): AsyncGenerator<unknown> {
     for (let offset = 0; ; ) {
       const r = await this.get(path, { ...query, 'pagination[limit]': limit, 'pagination[offset]': offset });
-      const items = Array.isArray(r.data) ? r.data : [];
+      const { items, meta } = listPage(r);
       yield* items;
       offset += items.length;
-      const pg = isRecord(r.meta['pagination']) ? r.meta['pagination'] : undefined;
+      const pg = isRecord(meta['pagination']) ? meta['pagination'] : isRecord(r.meta['pagination']) ? r.meta['pagination'] : undefined;
       const total = pg && typeof pg['total'] === 'number' ? pg['total'] : undefined;
       if (items.length === 0 || (total !== undefined ? offset >= total : items.length < limit)) return;
     }
@@ -141,4 +146,11 @@ export class CrowdedClient {
     const env = isRecord(json) ? json : {};
     return { status: res.status, data: 'data' in env ? env['data'] : json, meta: isRecord(env['meta']) ? env['meta'] : {} };
   }
+}
+
+/** The items and the meta of one list answer, flat or nested (see `CrowdedClient.list`). */
+function listPage(r: CrowdedResponse): { items: unknown[]; meta: Record<string, unknown> } {
+  if (Array.isArray(r.data)) return { items: r.data, meta: r.meta };
+  if (isRecord(r.data) && Array.isArray(r.data['data'])) return { items: r.data['data'], meta: isRecord(r.data['meta']) ? r.data['meta'] : r.meta };
+  return { items: [], meta: r.meta };
 }
