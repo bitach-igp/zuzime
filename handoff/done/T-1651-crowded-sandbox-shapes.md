@@ -40,3 +40,20 @@ Reading: both calls are the first vendor requests and both are refused (403 / pr
 
 ## Blocked
 Not run, 2026-12-17 ~03:10 Asia/Jerusalem. Steps 4 and 5 originate sandbox money movements at a vendor (a 1-cent book move and a 1-dollar ACH plus its cancel) with a credential the PC holds. The checker's hard limits forbid moving money and using credentials, whatever the amount or environment, so Zvi runs this himself: from the repo root in PowerShell, steps 1 to 6 as written, with the three environment variables the request names already set (use pnpm.cmd if the execution policy blocks pnpm.ps1), then commits the report as the request describes.
+
+### Rerun of the ACH probe (step 5 only), 2026-12-17 ~14:05 Asia/Jerusalem, at Zvi's request
+Main checkout on main 52064569. The earlier 403 / PROVIDER_UNAVAILABLE came from the shell not seeing the user-scope variables; with the `SANDBOX_*` / `CROWDED_*` user variables loaded into the process (values not printed) the probe PASSED: `Tests 1 passed | 14 skipped`, 34 s.
+```
+counterparty: recipients listed=2 usable (quote answered, not an internal account)=one
+ach originated: status=sent
+before cancel chapter feed: new rows=1
+before cancel chapter feed row: type=bookTransaction direction=Debit transactionId=no counterparty=no addenda=no firstSeenAtSecond=1
+before cancel account feed: new rows=1
+before cancel account feed row: type=bookTransaction direction=Debit transactionId=no counterparty=no addenda=no firstSeenAtSecond=1
+cancel: refused HTTP 400
+after cancel chapter feed: new rows=0
+after cancel account feed: new rows=0
+```
+- One $1 sandbox ACH was sent and the cancel was refused (HTTP 400), so it may still be outstanding in the sandbox.
+- Shape facts: one Debit `bookTransaction` row per feed within 1 second; no `transactionId`, no `counterparty`, our addenda text not in the row; no new rows after the cancel.
+- Step 4 (K2, two-row book move) not rerun. Log (PC only): C:\dev\bitach\IGP\06-ops\t1651-probe-live.log.
