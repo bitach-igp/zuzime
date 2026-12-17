@@ -55,7 +55,7 @@ export class ExpoPushNotifyAdapter implements NotifyPort {
       try {
         res = await this.fetchImpl(`${this.base}/send`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', accept: 'application/json', ...(this.opts.accessToken ? { authorization: `Bearer ${this.opts.accessToken}` } : {}) },
+          headers: this.headers(),
           body: JSON.stringify([{ to: n.to, title: render(t.title[n.locale], n.locale, n.data), body: render(t.body[n.locale], n.locale, n.data), priority: n.category === 'security' || n.category === 'emergency' ? 'high' : 'default', channelId: n.category, data: { template: n.template } }]),
         });
       } catch {
@@ -122,8 +122,13 @@ export class ExpoPushNotifyAdapter implements NotifyPort {
     return d;
   }
 
+  /** T-1670: the headers of every Expo request (send and getReceipts). The access token goes only here, and only when configured. */
+  private headers(): Record<string, string> {
+    return { 'content-type': 'application/json', accept: 'application/json', ...(this.opts.accessToken ? { authorization: `Bearer ${this.opts.accessToken}` } : {}) };
+  }
+
   private fetchReceipts(messageId: string): Promise<Response> {
-    return this.fetchImpl(`${this.base}/getReceipts`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ ids: [messageId] }) });
+    return this.fetchImpl(`${this.base}/getReceipts`, { method: 'POST', headers: this.headers(), body: JSON.stringify({ ids: [messageId] }) });
   }
 }
 
