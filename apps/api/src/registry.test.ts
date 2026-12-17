@@ -501,6 +501,20 @@ describe('Stripe and notification bindings (T-0041)', () => {
     await expect(port.getDelivery('nobody')).rejects.toBeInstanceOf(NotifyError);
   });
 
+  it('a lookup for a message the push route did not send reaches the simulator without a call to Expo (T-1663)', async () => {
+    const urls: string[] = [];
+    const fetch: typeof globalThis.fetch = async (input) => {
+      urls.push(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      return Response.json({ data: [] });
+    };
+    const { registry } = createRegistry('sandbox', systemClock(), overridesFromConfig({ ...sim, ...smsSet, ...emailSet, ...pushSet }, nodb, undefined, fetch));
+    const port = registry.resolve<NotifyPort>('notify', 'IL');
+    const base = { template: 'money.received', locale: 'en' as const, data: { amount: '$5', from: 'Dani' }, category: 'money' as const };
+    const wa = await port.send({ ...base, channel: 'whatsapp', to: '+12025550111' }, 'route-wa-2');
+    expect((await port.getDelivery(wa.messageId)).channel).toBe('whatsapp');
+    expect(urls.filter((u) => u.startsWith('https://exp.host/'))).toEqual([]);
+  });
+
   it('a channel left on sim keeps the simulator while the others are routed', async () => {
     const { registry, simulators } = bind({ ...sim, ...smsSet });
     const port = registry.resolve<NotifyPort>('notify', 'US');
