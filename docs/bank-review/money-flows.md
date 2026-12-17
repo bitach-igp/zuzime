@@ -525,36 +525,47 @@ the API's member payout, which no recording shows.
 | SEQ-09 | REQ-PO-001, REQ-PO-002, REQ-INS-004, REQ-INS-012 | `payouts.nium`, `institutions.money` | [REC-13 institution withdrawal](https://github.com/bitach-igp/zuzime/releases/download/bank-review-recordings-2026-10-30/REC-13-institution-withdrawal.webm) |
 
 - The institution's own finance staff ask in I09, with a passkey step-up
-  (`apps/api/src/payouts/handlers.ts:91-93`). The payee is never in the request: it is the institution's
+  (`apps/api/src/payouts/handlers.ts:97-99`). The payee is never in the request: it is the institution's
   approved own-name account (T-0623, T-0625), and a body that names one is refused
-  (`apps/api/src/payouts/handlers.ts:98-100`; `apps/api/src/institutions/payout-account.ts:118`, `:134`).
-- Only while the institution's KYB decision opens payouts (`apps/api/src/payouts/service.ts:156-157`), and
-  never more than its account holds (`:177-179`).
-- Cooling off: the account's first payout above ₪2,000.00 (200,000 agorot) waits 24 hours with nothing moved
-  (`apps/api/src/payouts/service.ts:30-32`, `:215-224`). The account counts as known once a payout to it settled
-  (`:282`).
+  (`apps/api/src/payouts/handlers.ts:103-104`; `apps/api/src/institutions/payout-account.ts:118`, `:134`).
+- Only while the institution's KYB decision opens payouts (`apps/api/src/payouts/service.ts:211-213`), and
+  never more than its account holds (`:233-235`).
+- Cooling off: the account's first payout above ₪2,000.00 (200,000 agorot) waits 24 hours
+  (`apps/api/src/payouts/service.ts:37-39`, `:287-295`). Nothing leaves the institution: the amount is set aside from
+  its account (`institution_master`) into its own payout reserve (`payout_reserve`, T-0550), so no other payout,
+  allowance run or credit check can spend it meanwhile (`:348-418`). Its account then
+  reads the amount less, its reserve the amount more, and what it owns, the dashboard's `balances` (account plus
+  reserve, T-0555), is unchanged (`apps/api/src/institutions/dashboard.ts`; `apps/api/src/ledger/accounts.ts:181-198`).
+  The account counts as known once a payout to it settled (`:486`).
 - Second approver: above ₪5,000.00 (500,000 agorot) a finance member of the same institution who is not the
-  requester approves, with a passkey (`apps/api/src/payouts/service.ts:230-234`, `:339-342`;
+  requester approves, with a passkey (`apps/api/src/payouts/service.ts:301-303`, `:426-430`;
   `apps/api/src/approvals/service.ts:11-12`). The worker resumes payouts whose cooling-off ended or whose
   approval landed, every minute (`apps/worker/src/payouts/payout-workflow.ts:1-8`).
 - Then the journal posts and the rail is asked, both under the same key
-  (`apps/api/src/payouts/service.ts:236-252`). The rail's signed webhook settles or fails the payout once
-  (`:319-326`); a failure reverses the journal (`:286-291`). A rail outage keeps the money reserved on the journal
-  for a retry with the same key; a payee the rail rejects reverses it at once (`:254-268`).
+  (`apps/api/src/payouts/service.ts:432-482`): it posts from the reserve when the payout waited, from the account
+  when it did not. The rail's signed webhook settles or fails the payout once (`:533-534`); a failure reverses the
+  journal and returns what was reserved (`:490-497`, `:420-423`). A rail outage keeps the money on the journal for a
+  retry with the same key; a payee the rail rejects reverses it and the reserve at once (`:461-472`). A payout whose
+  approval is rejected or lapses fails and returns the reserve (`:321-333`).
 
 | Journal kind | Key | Dr | Cr | Currency |
 |---|---|---|---|---|
 | `deposit` (funding it, T-0614; `apps/api/src/institutions/deposits.ts:1-5`, `:175-179`) | `deposit:{depositId}:settle` | `partner_settlement` | the institution's `institution_master` | ILS |
-| `payout` | `{key}:settle` | the institution's `institution_master` | `partner_settlement` | ILS |
-| `reversal` (on failure) | `{key}:settle:reversal` | `partner_settlement` | the institution's `institution_master` | ILS |
+| `payout` (it waits: cooling off or an approver) | `{key}:reserve` | the institution's `institution_master` | its `payout_reserve` | ILS |
+| `payout` | `{key}:settle` | its `payout_reserve` when the payout waited (the `institution_master` when it did not) | `partner_settlement` | ILS |
+| `reversal` (on failure) | `{key}:settle:reversal` | `partner_settlement` | the account the settle journal debited | ILS |
+| `reversal` (return the reserve: failure, rejection or lapse) | `{key}:unreserve` | its `payout_reserve` | its `institution_master` | ILS |
 
-Source: `apps/api/src/payouts/service.ts:239-252`, `:288`; `apps/api/src/ledger/accounts.ts:69-76`.
+Source: `apps/api/src/payouts/service.ts:348-418` (`reserve`), `:420-423` (`unreserve`), `:432-452` (`submit`),
+`:490-497` (`fail`); `apps/api/src/ledger/accounts.ts:181-198`.
 
 Worked example (REC-13, in agorot): Zuz finance records a ₪20,000.00 Masav deposit and a second finance member
 approves it: +2,000,000. The yeshiva's finance lead withdraws ₪6,000.00 (600,000): it is the account's first payout
-and above 200,000, so it cools off 24 hours with the balance still 2,000,000; it is above 500,000, so a second
-finance member approves it; the `payout` journal posts Dr the yeshiva 600,000, Cr `partner_settlement` 600,000;
-the rail settles it and nothing more posts. The yeshiva holds 1,400,000, ₪14,000.00.
+and above 200,000, so it cools off 24 hours: the 600,000 is set aside, Dr the yeshiva's account 600,000, Cr its
+payout reserve 600,000, leaving 1,400,000 available and 600,000 reserved while the yeshiva still holds 2,000,000;
+it is above 500,000, so a second finance member approves it; the `payout` journal posts Dr the payout reserve
+600,000, Cr `partner_settlement` 600,000; the rail settles it and nothing more posts. The yeshiva holds 1,400,000,
+₪14,000.00, with nothing reserved.
 
 Tests: TST-PO-001 (`apps/api/src/payouts/service.test.ts:75`; `apps/api/src/payouts/iban.test.ts:9-29`),
 TST-PO-002 (`apps/api/src/payouts/service.test.ts:90`, `:129`, `:150`, `:175`;
