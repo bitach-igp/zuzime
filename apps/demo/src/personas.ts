@@ -113,6 +113,13 @@ export const DEMO_PLANS = [
 /** Ben funds Dana's membership on the US demo plan (REC-01, REC-04). */
 export const FUNDING = { funder: 'ben', member: 'dana', planCode: 'demo-club-us' } as const;
 
+/**
+ * The one organization the demo's send wizard offers (T-1666, `SEND_WIZARD_ORGANIZATIONS`). With `phase1.sendWizard` and
+ * `phase1.recipientContext` on, as they are in the demo, a P2P send must name an organization from this list; an empty list
+ * leaves the member app's "Who is this for?" screen with nothing to choose and no send can be made.
+ */
+export const DEMO_SEND_ORGANIZATION = { id: 'demo-camp-zuz', name: 'Camp Zuz Fund (demo)' } as const;
+
 /** Personas the contract cannot make yet. Listed, never created through SQL. */
 export const MISSING: readonly { who: string; recs: readonly string[]; why: string }[] = [];
 

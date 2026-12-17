@@ -3,7 +3,8 @@
 // a seeded passkey, has KYC decided through the panel's `kyc/decide` hook (the decision then reaches the
 // API as the vendor's webhook), and is funded with card loads. Every call that takes an idempotency key
 // gets one derived from the persona, and a persona that already exists is signed in instead of made
-// again, so a second run creates nothing and prints the same table.
+// again, so a second run creates nothing and prints the same table. T-1666: each persona also states its recipient
+// profile (the member app's step after sign-up), so a sign-in lands on Home.
 //
 // With a staff signing key (ADMIN_API_SIGNING_KEY, the console's key from .env.local-staff) it first makes the demo's Zuz staff real
 // staff accounts (staff.ts, T-1489: the two admins through founding codes, the others as development-only seeded accounts, each with a
@@ -258,6 +259,24 @@ async function seedKyb(target: SeedTarget, staff: StaffClients, institutionId: s
   if (approved.status !== 'active') throw new Error(`The yeshiva's own account is ${approved.status} after a second compliance approval`);
 }
 
+/**
+ * T-1666: the category every demo persona states, as a member who already answered the member app's "Your connection to
+ * Israel" step (T-1102) after sign-up. Without it sign-in routes every persona to that step, which has no skip while its
+ * read succeeds, and the recordings stop there. Nothing that moves money reads it, and a review request is a separate act
+ * the member must ask for, so setting it opens nothing in the console.
+ */
+const DEMO_RECIPIENT_CATEGORY = 'other';
+
+/** Sets the persona's recipient profile once: a stored category is left alone, and an API with the flag off (FEATURE_OFF) has no such step to answer. */
+export async function seedRecipientProfile(client: Pick<Client, 'get' | 'patch'>): Promise<void> {
+  try {
+    if ((await client.get('/me/recipient-profile')).category === null) await client.patch('/me/recipient-profile', { body: { category: DEMO_RECIPIENT_CATEGORY } });
+  } catch (e) {
+    if (e instanceof ApiError && e.code === 'FEATURE_OFF') return;
+    throw e;
+  }
+}
+
 async function seedPersona(target: SeedTarget, p: Persona): Promise<SeededPersona> {
   const tokens = (await signIn(target, p)) ?? (await signUp(target, p));
   const partyId = partyOf(tokens.accessToken);
@@ -266,6 +285,8 @@ async function seedPersona(target: SeedTarget, p: Persona): Promise<SeededPerson
   // The name others see when they pay this persona (T-0531): "Avi Example" reads "Avi E.". Set once; a rerun writes nothing.
   const [firstName, ...rest] = p.name.split(' ');
   if (!(await client.get('/me/display-name')).displayName) await client.patch('/me/display-name', { body: { firstName: firstName!, ...(rest.length ? { lastName: rest.join(' ') } : {}) } });
+
+  await seedRecipientProfile(client);
 
   const kyc = await client.get('/kyc/status');
   if (!(kyc.approvedTier === 'T2' || kyc.approvedTier === p.kyc)) {
