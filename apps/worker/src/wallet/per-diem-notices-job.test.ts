@@ -100,7 +100,7 @@ describe('the per-diem notices job in the table (T-1224)', () => {
   it('a market with no per-diem binding runs, sends nothing and resolves nothing until asked, even with the flag on', async () => {
     const m = await market({ flag: true, bound: false });
     expect(m.registry.bindingFor('member-account', 'IL')).toBeUndefined();
-    await expect(m.job!.run()).resolves.toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 });
+    await expect(m.job!.run()).resolves.toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
     expect(m.sms.sent).toHaveLength(0);
   });
 
@@ -125,7 +125,7 @@ describe('the per-diem notices job in the table (T-1224)', () => {
     m.bank.credit(s.accountRef, USD(500n));
     const real = m.registry.bindingFor.bind(m.registry);
     vi.spyOn(m.registry, 'bindingFor').mockImplementation((c, mk) => (c === 'notify' ? undefined : real(c, mk)));
-    await expect(m.job!.run()).resolves.toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 });
+    await expect(m.job!.run()).resolves.toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
     expect(m.sms.sent).toHaveLength(0);
   });
 });
@@ -139,7 +139,7 @@ describe('with the flag on and the simulator bound (T-1224)', () => {
     const base = m.factoryCalls.n;
     const first = await m.job!.run();
     expect(m.factoryCalls.n).toBeGreaterThan(base);
-    expect(first).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 });
+    expect(first).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
     expect(await m.job!.run()).toMatchObject({ scanned: 2, sent: 0 });
     expect(m.sms.sent).toHaveLength(2);
     expect(m.sms.sent.map((n) => n.to)).toEqual([s.phone, s.phone]);
@@ -155,7 +155,7 @@ describe('with `notify.projectionNotices` on (T-1447)', () => {
     m.bank.credit(s.accountRef, USD(900n));
     await m.ingest(s);
     const base = m.factoryCalls.n;
-    expect(await m.job!.run()).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 });
+    expect(await m.job!.run()).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
     expect(await m.job!.run()).toMatchObject({ sent: 0 });
     expect(m.factoryCalls.n).toBe(base);
     expect(m.bank.listCalls).toBe(0);
@@ -198,7 +198,7 @@ describe('the job hands the sweep the device list (T-1613)', () => {
     const s = await m.student();
     await m.device(s.party, TOKEN, '2026-12-07T08:00:00Z');
     m.bank.credit(s.accountRef, USD(700n));
-    expect(await m.job!.run()).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 });
+    expect(await m.job!.run()).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
     expect(await m.job!.run()).toMatchObject({ sent: 0 });
     expect(m.sms.sent.map((n) => [n.channel, n.to, n.data['amount']])).toEqual([['push', TOKEN, '700']]);
   });
@@ -230,7 +230,7 @@ describe('the job hands the sweep the compare-and-clear for a refused token (T-1
     vi.spyOn(m.sms, 'send').mockImplementation(async (n, key) => (n.channel === 'push' && n.to === REFUSED ? { messageId: 'msg-refused', channel: 'push', status: 'failed', failureCode: 'INVALID_RECIPIENT' } : real(n, key)));
     await m.device(s.party, REFUSED, '2026-12-07T08:00:00Z');
     m.bank.credit(s.accountRef, USD(700n));
-    expect(await m.job!.run()).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 1, receiptExpired: 0 });
+    expect(await m.job!.run()).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 1, receiptExpired: 0, receiptLookupFailed: 0 });
     expect((await m.app.services.identity.listDevices(s.party)).map((d) => d.pushToken)).toEqual([undefined]);
     expect(m.sms.sent.map((n) => [n.channel, n.to, n.data['amount']])).toEqual([['sms', s.phone, '700']]);
     m.bank.credit(s.accountRef, USD(900n));
@@ -330,7 +330,7 @@ describe('PerDiemNoticesJob (T-1224)', () => {
 
   it('with no notify binding it returns zeros without throwing', async () => {
     const job = new PerDiemNoticesJob({ ...deps(() => new Bank(fixedClock(T0) as AdvanceableClock) as MemberAccountPort), notify: () => undefined });
-    await expect(job.run()).resolves.toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 });
+    await expect(job.run()).resolves.toEqual({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
   });
 });
 

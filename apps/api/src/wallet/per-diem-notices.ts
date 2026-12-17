@@ -67,7 +67,7 @@
 // notice is told, and only the receipt follow-up is lost. At the start of each run (flag on, either source) the sweep reads the receipt markers created between
 // RECEIPT_MIN_AGE_MS and RECEIPT_MAX_AGE_MS before `now` that have neither a done nor a failed marker, at most RECEIPT_PAGE oldest first, and asks `getDelivery`:
 // `sent` takes attempt n of the `perdiem_push_receipt_try` marker (primary key (kind, subject, seq): one overlapping run wins each attempt, a run that lost skips) and writes the
-// `perdiem_push_receipt_done` marker (value `sent`, claim `h`: written once); `queued` still, or a lookup that throws, writes nothing and is read again next run; `failed` writes the
+// `perdiem_push_receipt_done` marker (value `sent`, claim `h`: written once); `queued` still, or a lookup that throws (counted `receiptLookupFailed`), writes nothing and is read again next run; `failed` writes the
 // `perdiem_push_receipt_failed` marker (value: the failure code) and nothing else, and that marker is never read by `getDelivery` again. A receipt still unresolved at
 // RECEIPT_MAX_AGE_MS is no longer read: the done marker is written with the value `expired` (claim `h`, so it is counted once, `receiptExpired`). A receipt with the failed marker is
 // not expired by age.
@@ -139,6 +139,8 @@ export interface PerDiemNoticeSweep {
   tokensCleared: number;
   /** Push receipts given up this run because they were still unresolved at RECEIPT_MAX_AGE_MS (T-1647). */
   receiptExpired: number;
+  /** `getDelivery` calls that threw this run (T-1647): the receipt stays and is read again, so a lookup that never answers (an adapter that does not know the id) shows here, not only as an expiry at 24 hours. */
+  receiptLookupFailed: number;
 }
 
 /** The hex SHA-256 of `{provider}:{transactionRef}`: the notice's claim and the base of its notify key. */
@@ -196,7 +198,7 @@ export class PerDiemNotices {
   }
 
   async sweep(now: Date): Promise<PerDiemNoticeSweep> {
-    const out: PerDiemNoticeSweep = { scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0 };
+    const out: PerDiemNoticeSweep = { scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 };
     const port = this.d.port;
     if (!(await this.d.flags.isOn(PER_DIEM_FLAG))) return out;
     await this.readReceipts(now, out); // T-1647: the receipts of earlier pushes, whichever source this run reads
@@ -351,7 +353,7 @@ export class PerDiemNotices {
       `${unresolved} and r.created_at > $4 and r.created_at <= $5 order by r.created_at, r.subject_id limit ${RECEIPT_PAGE}`,
       [...kinds, oldest, youngest],
     );
-    for (const r of due.rows) await this.readReceipt(r.subject_id, r.value, r.claim);
+    for (const r of due.rows) await this.readReceipt(r.subject_id, r.value, r.claim, out);
 
     // Past the maximum age and still unresolved: not read again. The done marker (value `expired`, claim `h`) is what makes it counted once.
     const stale = await this.d.db.query<{ subject_id: string; value: string; claim: string }>(
@@ -361,7 +363,7 @@ export class PerDiemNotices {
     for (const r of stale.rows) if (await putMarker(this.d.db, { kind: RECEIPT_DONE_KIND, subjectId: r.subject_id, value: 'expired', claim: r.claim })) out.receiptExpired += 1;
   }
 
-  private async readReceipt(subjectId: string, value: string, h: string): Promise<void> {
+  private async readReceipt(subjectId: string, value: string, h: string, out: PerDiemNoticeSweep): Promise<void> {
     let receipt: { messageId: string; partyId: string };
     try {
       const v = JSON.parse(value) as { messageId?: unknown; partyId?: unknown };
@@ -374,7 +376,8 @@ export class PerDiemNotices {
     try {
       delivery = await this.d.notify.getDelivery(receipt.messageId);
     } catch {
-      return; // the push service did not answer: nothing written, read again next run
+      out.receiptLookupFailed += 1; // the push service did not answer, or the adapter does not hold the id: nothing written, read again next run (the error is not kept)
+      return;
     }
     if (delivery.status === 'queued') return;
     // A failed receipt is recorded and nothing else (part A sends nothing new): the SMS owed is part B's.
