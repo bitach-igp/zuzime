@@ -71,14 +71,35 @@
 // `perdiem_push_receipt_failed` marker (value: the failure code) and nothing else, and that marker is never read by `getDelivery` again. A receipt still unresolved at
 // RECEIPT_MAX_AGE_MS is no longer read: the done marker is written with the value `expired` (claim `h`, so it is counted once, `receiptExpired`). A receipt with the failed marker is
 // not expired by age.
-// PART A SENDS NOTHING NEW: a failed receipt writes the failed marker, but part B (the same card) is what clears the token and sends the SMS for it, in that order, behind the try
-// marker; until then the failed marker is just a record, and no token is cleared and no SMS goes out.
+//
+// T-1647 PART B, the SMS fallback and the token clear. A receipt read as `failed` (any failure code) means the push was not delivered, so the notice goes by SMS (T-1613's rule: push
+// first, SMS when the push delivery fails), once. The failed marker is the record of an SMS OWED: a receipt with that marker and no answer is read EVERY run, whatever its age
+// (RECEIPT_MAX_AGE_MS limits only the receipts not yet read as failed), and `getDelivery` is not asked again. It is answered by the done marker at seq 1 (claim `{h}:fallback`, value
+// `fallback` for an SMS that went, `suppressed`, `unreachable`, `no_phone`, `sms_failed`, `unreadable` or `abandoned` for the other answers) or by a `sent` done marker; one with the value `expired` at seq 0 does
+// NOT answer it (a slow `failed` read can finish after another run's expiry query listed the same receipt and wrote `expired`; seq 0 and claim `h` are then taken, which is why the
+// fallback's own marker is seq 1 under its own claim). An owed receipt is acted on only by the run that wins a `perdiem_push_receipt_try` attempt (seq = the attempts so far; the
+// primary key lets one overlapping run win each). The winner re-reads the done marker (a run that listed the receipt before another run finished it must not send again), then, for
+// `INVALID_RECIPIENT`, reads the device row by id and hashes the token it holds now: only when that hash equals the receipt marker's `tokenHash` is `clearPushTokenIf(partyId,
+// deviceId, token)` called (a registration since the push, or one landing between the read and the clear, is kept; a row with no token is left alone; a read or clear that throws is
+// swallowed, as T-1646's: the SMS must still go). Then the SMS goes through the same gate as every notice (opt-out, allow-list, quiet hours) under the notice's own SMS key
+// `noticeKey(h)` (an accepted push never used it, and the cache of an adapter is one process's memory, so no key is relied on across runs: the markers are what keep the member to
+// one SMS), and only then is the done marker written. A quiet-hours deferral writes no done marker and the receipt stays owed; it does take an attempt (the winner cannot know before
+// sending), so the owed SMS has its own bound, FALLBACK_TRIES_RECORDED. A receipt that has used all its attempts and is still owed is given up in the open: the done marker is written with
+// the value `abandoned` (seq 1, the fallback's claim, only for an SMS not already answered) and counted in `receiptFallbacksAbandoned`, so it is neither read nor scanned again. A send
+// that throws is counted `failed` and left owed. A member the SMS cannot reach (no phone, or an allow-list without SMS) is answered and counted `failed`, as T-1613 counts a failed push
+// with no fallback; an opt-out is an answer and is not. Counters: `tokensCleared` for a clear that changed a row, `receiptFallbacks` for an SMS the channel took (counted by the run that
+// wrote the done marker).
+// TWO DUPLICATE WINDOWS REMAIN, in plain terms. (a) A run that crashes after the SMS went out and before the done marker is written leaves the receipt owed, and the next attempt sends
+// again (another process has no cache of the key). (b) A run that starts while another run is in the middle of the same SMS lists the receipt as owed, takes the next attempt number
+// (the first run holds the previous one) and re-reads the done marker before the first run has written it, so it sends a second SMS. The job's advisory lock keeps two runs from
+// overlapping unless a lock is lost with a dropped connection, a risk the job header already accepts. (a) is the window T-1613 has between its send and its claim marker; closing both
+// needs a claim before the send or a store the adapters share.
 import { createHash } from 'node:crypto';
 import { isMemberAccountPort, type MemberAccountPort, type MemberAccountTransaction, type Delivery, type NotifyPort, type NotifyService } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
-import { findByClaim, putMarker } from '../ops/workflow-marker.ts';
+import { findByClaim, getMarkers, putMarker } from '../ops/workflow-marker.ts';
 import { PROJECTION_ACCOUNT_REF, PROJECTION_ENTRY_REF } from '../ledger/projection.ts';
 import { PER_DIEM_FLAG, PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
 
@@ -105,6 +126,12 @@ export const RECEIPT_MIN_AGE_MS = 15 * 60_000;
 export const RECEIPT_MAX_AGE_MS = 24 * 3_600_000;
 /** The receipts read, and the unresolved ones expired, per run. */
 export const RECEIPT_PAGE = 200;
+/**
+ * The attempts recorded per owed SMS (T-1647 part B). A quiet-hours deferral takes an attempt (the run that wins one cannot know the gate's answer before it sends), and the default
+ * quiet window is eight hours of a 5-minute cycle, about 100 runs; this leaves room for it and for crashed attempts. A receipt that has used them all is given up with an
+ * `abandoned` done marker and counted (`receiptFallbacksAbandoned`), so a poison receipt cannot hold a place in the page for ever and is not dropped without a trace.
+ */
+export const FALLBACK_TRIES_RECORDED = 300;
 
 /** `send` through the gate (opt-out, allow-list, quiet hours) and `getDelivery` of the port behind it, for a push receipt (T-1647). Never `flush`: see the job. */
 export type PerDiemNotify = Pick<NotifyService, 'send'> & Pick<NotifyPort, 'getDelivery'>;
@@ -139,8 +166,12 @@ export interface PerDiemNoticeSweep {
   tokensCleared: number;
   /** Push receipts given up this run because they were still unresolved at RECEIPT_MAX_AGE_MS (T-1647). */
   receiptExpired: number;
-  /** `getDelivery` calls that threw this run (T-1647): the receipt stays and is read again, so a lookup that never answers (an adapter that does not know the id) shows here, not only as an expiry at 24 hours. */
+  /** `getDelivery` calls that threw this run (T-1647): the receipt stays and is read again, so a lookup that never answers (an adapter that does not know the id) shows here, not only as an expiry at 24 hours. It also counts a receipt Expo does not hold yet (the adapter answers `UNKNOWN_MESSAGE` for it), so it cannot tell a receipt not ready from one lost. */
   receiptLookupFailed: number;
+  /** SMS sent this run for a push whose receipt came back failed (T-1647 part B), counted by the run that wrote the done marker. */
+  receiptFallbacks: number;
+  /** Owed SMS given up this run because every attempt was used (FALLBACK_TRIES_RECORDED): the done marker `abandoned` is written and the receipt is not read again (T-1647 part B). */
+  receiptFallbacksAbandoned: number;
 }
 
 /** The hex SHA-256 of `{provider}:{transactionRef}`: the notice's claim and the base of its notify key. */
@@ -185,6 +216,36 @@ interface Reach {
 /** The claim of a projection entry's notice (T-1447): its own namespace, so it never meets a bank-path hash. */
 export const entryNoticeHash = (entryId: string): string => createHash('sha256').update(`projection-entry:${entryId}`).digest('hex');
 
+/** The claim of the done marker an owed SMS is answered with (seq 1): its own, because a receipt expired by a racing run holds seq 0 and claim `h`. */
+const fallbackClaim = (h: string): string => `${h}:fallback`;
+const sha256Hex = (v: string): string => createHash('sha256').update(v).digest('hex');
+
+/** What a receipt marker's value holds (T-1647 part A wrote it): no token and no phone. */
+interface ReceiptRecord {
+  messageId: string;
+  deviceId: string;
+  partyId: string;
+  tokenHash: string;
+  amount: string;
+  currency: string;
+  template: 'wallet.perdiem.debit' | 'wallet.perdiem.credit';
+}
+
+/** The record, or `undefined` for a value this code did not write. */
+function parseReceipt(value: string): ReceiptRecord | undefined {
+  try {
+    const v = JSON.parse(value) as Record<string, unknown> | null;
+    if (!v || typeof v !== 'object') return undefined;
+    const { messageId, deviceId, partyId, tokenHash, amount, currency, template } = v;
+    if (typeof messageId !== 'string' || typeof deviceId !== 'string' || typeof partyId !== 'string' || typeof tokenHash !== 'string' || typeof currency !== 'string') return undefined;
+    if (typeof amount !== 'string' || !/^\d+$/.test(amount)) return undefined;
+    if (template !== DEBIT_TEMPLATE && template !== CREDIT_TEMPLATE) return undefined;
+    return { messageId, deviceId, partyId, tokenHash, amount, currency, template };
+  } catch {
+    return undefined;
+  }
+}
+
 /** A name-based UUID from the hash: its first 32 hex digits, version nibble 8, variant bits 10. */
 export function noticeSubjectId(h: string): string {
   const variant = ((parseInt(h[16]!, 16) & 0x3) | 0x8).toString(16);
@@ -198,7 +259,7 @@ export class PerDiemNotices {
   }
 
   async sweep(now: Date): Promise<PerDiemNoticeSweep> {
-    const out: PerDiemNoticeSweep = { scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 };
+    const out: PerDiemNoticeSweep = { scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0, receiptFallbacksAbandoned: 0 };
     const port = this.d.port;
     if (!(await this.d.flags.isOn(PER_DIEM_FLAG))) return out;
     await this.readReceipts(now, out); // T-1647: the receipts of earlier pushes, whichever source this run reads
@@ -327,7 +388,7 @@ export class PerDiemNotices {
    * the notice is still told and marked: the push went, and only its receipt follow-up is lost. No token, no phone and no error text is kept.
    */
   private async recordReceipt(partyId: string, push: { token: string; deviceId: string }, messageId: string, template: string, amount: string, currency: string, h: string): Promise<void> {
-    const value = JSON.stringify({ messageId, deviceId: push.deviceId, partyId, tokenHash: createHash('sha256').update(push.token).digest('hex'), amount, currency, template });
+    const value = JSON.stringify({ messageId, deviceId: push.deviceId, partyId, tokenHash: sha256Hex(push.token), amount, currency, template });
     try {
       await putMarker(this.d.db, { kind: RECEIPT_MARKER_KIND, subjectId: noticeSubjectId(h), value, claim: h });
     } catch {
@@ -337,9 +398,10 @@ export class PerDiemNotices {
 
   /**
    * T-1647 part A, read: see the header. The unresolved receipts at least RECEIPT_MIN_AGE_MS old are asked of `getDelivery`; those at RECEIPT_MAX_AGE_MS are expired.
-   * A receipt with a failed marker is not read here (it is not read by `getDelivery` again, and no age gives it up): part B sends its SMS. This run sends nothing.
+   * A receipt with a failed marker is not read by `getDelivery` again and no age gives it up: its SMS is owed and goes through `fallback` (part B), first, whatever its age.
    */
   private async readReceipts(now: Date, out: PerDiemNoticeSweep): Promise<void> {
+    await this.owedFallbacks(out);
     const youngest = new Date(now.getTime() - RECEIPT_MIN_AGE_MS);
     const oldest = new Date(now.getTime() - RECEIPT_MAX_AGE_MS);
     // $1 the receipt kind, $2 the done kind, $3 the failed kind; the age bounds follow as $4 (and $5).
@@ -364,25 +426,21 @@ export class PerDiemNotices {
   }
 
   private async readReceipt(subjectId: string, value: string, h: string, out: PerDiemNoticeSweep): Promise<void> {
-    let receipt: { messageId: string; partyId: string };
-    try {
-      const v = JSON.parse(value) as { messageId?: unknown; partyId?: unknown };
-      if (typeof v.messageId !== 'string' || typeof v.partyId !== 'string') return;
-      receipt = { messageId: v.messageId, partyId: v.partyId };
-    } catch {
-      return; // not a receipt this code wrote: left alone until its age expires it
-    }
+    const receipt = parseReceipt(value);
+    if (!receipt) return; // not a receipt this code wrote: left alone until its age expires it
     let delivery: Delivery;
     try {
       delivery = await this.d.notify.getDelivery(receipt.messageId);
     } catch {
-      out.receiptLookupFailed += 1; // the push service did not answer, or the adapter does not hold the id: nothing written, read again next run (the error is not kept)
+      out.receiptLookupFailed += 1; // the push service did not answer, or has no receipt for the id yet, or the adapter does not hold it: nothing written, read again next run (the error is not kept)
       return;
     }
     if (delivery.status === 'queued') return;
-    // A failed receipt is recorded and nothing else (part A sends nothing new): the SMS owed is part B's.
+    // A failed receipt is recorded first (the SMS it owes is read from that marker, whatever happens next), then answered now.
     if (delivery.status === 'failed') {
-      await putMarker(this.d.db, { kind: RECEIPT_FAILED_KIND, subjectId, value: delivery.failureCode ?? 'UNKNOWN' });
+      const code = delivery.failureCode ?? 'UNKNOWN';
+      await putMarker(this.d.db, { kind: RECEIPT_FAILED_KIND, subjectId, value: code });
+      await this.fallback(subjectId, value, h, code, out);
       return;
     }
     // `sent`: one overlapping run wins this attempt (primary key (kind, subject, seq)); the done marker is written once (claim `h`).
@@ -390,6 +448,92 @@ export class PerDiemNotices {
     if (tries >= TRIES_RECORDED) return;
     if (!(await putMarker(this.d.db, { kind: RECEIPT_TRY_KIND, subjectId, seq: tries, value: receipt.partyId }))) return;
     await putMarker(this.d.db, { kind: RECEIPT_DONE_KIND, subjectId, value: 'sent', claim: h });
+  }
+
+  /**
+   * T-1647 part B: the receipts whose push failed and whose SMS is not answered, whatever their age. Owed means a failed marker and neither the fallback's done marker (seq 1) nor a `sent`
+   * done marker; an `expired` one at seq 0 does not answer it. Fewest attempts first, so a receipt that keeps failing cannot hold the page against the ones behind it; one past
+   * FALLBACK_TRIES_RECORDED is last in the page and is given up by `fallback` (the `abandoned` done marker takes it out of the query). `getDelivery` is not asked again: the failed marker's value is the failure code.
+   */
+  private async owedFallbacks(out: PerDiemNoticeSweep): Promise<void> {
+    const owed = await this.d.db.query<{ subject_id: string; value: string; claim: string; code: string }>(
+      `select subject_id, value, claim, code from (
+         select r.subject_id, r.value, r.claim, r.created_at, f.value as code,
+                (select count(*) from ops.workflow_marker t where t.kind = $4 and t.subject_id = r.subject_id) as tries
+           from ops.workflow_marker r
+           join ops.workflow_marker f on f.kind = $2 and f.subject_id = r.subject_id and f.seq = 0
+          where r.kind = $1 and r.claim is not null
+            and not exists (select 1 from ops.workflow_marker d where d.kind = $3 and d.subject_id = r.subject_id and (d.seq = 1 or (d.seq = 0 and d.value = 'sent')))
+       ) owed order by tries, created_at, subject_id limit ${RECEIPT_PAGE}`,
+      [RECEIPT_MARKER_KIND, RECEIPT_FAILED_KIND, RECEIPT_DONE_KIND, RECEIPT_TRY_KIND],
+    );
+    for (const r of owed.rows) await this.fallback(r.subject_id, r.value, r.claim, r.code, out);
+  }
+
+  /** Whether the owed SMS of this receipt is answered: the fallback's done marker, or a `sent` one. */
+  private async fallbackAnswered(subjectId: string): Promise<boolean> {
+    const done = await getMarkers(this.d.db, RECEIPT_DONE_KIND, subjectId, [0, 1]);
+    return done.has(1) || done.get(0) === 'sent';
+  }
+
+  /**
+   * T-1647 part B: one owed SMS, see the header. Only the run that wins an attempt acts; it re-reads the answer first, clears the refused token, sends under `noticeKey(h)` and writes the
+   * done marker AFTER the SMS is answered. A deferral or a throw writes none, so a later run tries again.
+   */
+  private async fallback(subjectId: string, value: string, h: string, code: string, out: PerDiemNoticeSweep): Promise<void> {
+    const receipt = parseReceipt(value);
+    const answer = (v: string) => putMarker(this.d.db, { kind: RECEIPT_DONE_KIND, subjectId, seq: 1, value: v, claim: fallbackClaim(h) });
+    if (!receipt) {
+      await answer('unreadable'); // a value this code did not write: nothing to send, and not read again
+      return;
+    }
+    const tries = Number((await this.d.db.query<{ n: string | number }>('select count(*) as n from ops.workflow_marker where kind = $1 and subject_id = $2', [RECEIPT_TRY_KIND, subjectId])).rows[0]?.n ?? 0);
+    if (tries >= FALLBACK_TRIES_RECORDED) {
+      // Every attempt is used and the SMS is still owed: given up in the open, counted once (the done marker's key lets one run write it), never for an SMS already answered.
+      if (!(await this.fallbackAnswered(subjectId)) && (await answer('abandoned'))) out.receiptFallbacksAbandoned += 1;
+      return;
+    }
+    if (!(await putMarker(this.d.db, { kind: RECEIPT_TRY_KIND, subjectId, seq: tries, value: receipt.partyId }))) return; // another run has this attempt
+    if (await this.fallbackAnswered(subjectId)) return; // another run listed this receipt before it was finished and finished it first
+
+    if (code === 'INVALID_RECIPIENT') await this.clearReceiptToken(out, receipt);
+
+    let outcome: 'fallback' | 'suppressed' | 'unreachable' | 'no_phone' | 'sms_failed';
+    try {
+      const phone = (await this.d.identity.findUser(receipt.partyId))?.phone;
+      if (!phone) {
+        outcome = 'no_phone';
+      } else {
+        const o = await this.d.notify.send(receipt.partyId, { channel: 'sms', to: phone, template: receipt.template, locale: 'en', data: { amount: receipt.amount, currency: receipt.currency }, category: 'money' }, noticeKey(h));
+        if (o.action === 'deferred') {
+          out.deferred += 1; // quiet hours: no done marker, the receipt stays owed and a later run tries again
+          return;
+        }
+        outcome = o.action === 'suppressed' ? (o.reason === 'opted_out' ? 'suppressed' : 'unreachable') : o.delivery.status === 'failed' ? 'sms_failed' : 'fallback';
+      }
+    } catch {
+      out.failed += 1; // nothing went out that we know of: owed, tried again by a later attempt (the error is not kept)
+      return;
+    }
+    // The SMS is answered: the done marker is written now and only now (a crash between the two is the one duplicate window, see the header).
+    const won = await answer(outcome);
+    if (!won) return;
+    if (outcome === 'fallback') out.receiptFallbacks += 1;
+    else if (outcome !== 'suppressed') out.failed += 1; // the notice reached nobody (no phone, an allow-list without SMS, or an SMS the channel failed): counted once, as T-1613 counts a failed push with no fallback
+  }
+
+  /**
+   * T-1647 part B: clears the token a receipt refused, from the device row it came from and only while the row still holds THAT token: the row is read by device id, the token it holds
+   * now is hashed, and only a hash equal to the receipt marker's `tokenHash` is passed to the compare-and-clear. A row with no token, or another token (registered since the push), is left alone.
+   */
+  private async clearReceiptToken(out: PerDiemNoticeSweep, receipt: ReceiptRecord): Promise<void> {
+    try {
+      const token = (await this.d.identity.listDevices(receipt.partyId)).find((dv) => dv.deviceId === receipt.deviceId)?.pushToken;
+      if (!token || sha256Hex(token) !== receipt.tokenHash) return;
+      if (await this.d.identity.clearPushTokenIf(receipt.partyId, receipt.deviceId, token)) out.tokensCleared += 1;
+    } catch {
+      // Never keep the error: it may carry a device or token. The SMS must still go.
+    }
   }
 
   /** The projection source (T-1447): see the header. No port, no vendor call. */

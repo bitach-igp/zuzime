@@ -5,6 +5,7 @@
 // is resolved and no vendor is called. T-1613: the notice goes by push to the member's most recently seen device with a token, by SMS when none or when the
 // push fails; the job only passes the sweep the identity store's `listDevices` and `clearPushTokenIf` (T-1646) beside `findUser`.
 // T-1647 part A: the `notify` it passes also carries `getDelivery`, so the sweep can read the receipt of a push the channel accepted as `queued`.
+// T-1647 part B: a receipt read as failed is an SMS owed, sent through the same `notify.send` (the gate, never `flush`); the identity store's `listDevices` and `clearPushTokenIf` clear the token it names.
 //
 // No overlap (T-1223 review notes): "never two" holds within one process and one notify key store only, so this job must not run twice
 // at once. Three layers: (1) the Scheduler times the next run from the END of the last (scheduler.ts, `runOnce`), so one worker never
@@ -47,7 +48,7 @@ export interface PerDiemNoticesJobDeps {
 
 export type PerDiemNoticesRun = PerDiemNoticeSweep | { skipped: 'running' };
 
-const nothing = (): PerDiemNoticeSweep => ({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0 });
+const nothing = (): PerDiemNoticeSweep => ({ scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0, receiptFallbacksAbandoned: 0 });
 
 export class PerDiemNoticesJob {
   private readonly d: PerDiemNoticesJobDeps;
