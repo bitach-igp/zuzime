@@ -222,8 +222,8 @@ describe('safeFailure: a failed step names the error and its code, never a messa
   it('K28 the cause chain is walked a few levels, once: the first CrowdedApiError found is the one named; a cycle, a non-Error cause, a throwing getter and a chain that never ends are safe', () => {
     // Two levels down.
     expect(safeFailure(caused(new Error('mid', { cause: api(503) })))).toBe('FundingAccountError PROVIDER_UNAVAILABLE HTTP 503');
-    // The nearest CrowdedApiError wins.
-    expect(safeFailure(caused(new CrowdedApiError(500, {}), {}))).toBe('FundingAccountError PROVIDER_UNAVAILABLE HTTP 500');
+    // The nearest CrowdedApiError wins: a 502 that wraps a 503 is named 502 (a walk that kept going to the deepest match would say 503).
+    expect(safeFailure(caused(Object.assign(api(502), { cause: api(503) })))).toBe('FundingAccountError PROVIDER_UNAVAILABLE HTTP 502');
     expect(safeFailure(caused(Object.assign(new Error('mid'), { cause: api(502) }) as Error))).toBe('FundingAccountError PROVIDER_UNAVAILABLE HTTP 502');
     // A cycle ends.
     const a = new Error('a');
@@ -237,6 +237,14 @@ describe('safeFailure: a failed step names the error and its code, never a messa
     expect(safeFailure(hostile)).toBe('Error');
     const hostileCode = Object.defineProperty(new Error('h'), 'code', { get: () => { throw new Error('boom'); } });
     expect(safeFailure(hostileCode)).toBe('Error');
+    // The same for a `name` that throws (the fallback is `Error`, the code and the cause are still read), and for a CrowdedApiError in the chain whose `code` or `status` throws (the name alone prints).
+    const hostileName = Object.defineProperty(withCode('X', 'PROVIDER_UNAVAILABLE'), 'name', { get: () => { throw new Error('boom'); } });
+    expect(safeFailure(hostileName)).toBe('Error PROVIDER_UNAVAILABLE');
+    expect(safeFailure(Object.defineProperty(new Error('h', { cause: api(503) }), 'name', { get: () => { throw new Error('boom'); } }))).toBe('Error HTTP 503');
+    for (const prop of ['code', 'status']) {
+      const hostileCause = Object.defineProperty(api(503), prop, { get: () => { throw new Error('boom'); } });
+      expect(safeFailure(caused(hostileCause))).toBe('FundingAccountError PROVIDER_UNAVAILABLE');
+    }
     // A chain deeper than the limit (5 causes) is not followed to its end.
     const chain = (depth: number): Error => (depth === 0 ? api(503) : new Error(`level ${depth}`, { cause: chain(depth - 1) }));
     expect(safeFailure(chain(5))).toBe('Error HTTP 503');
@@ -584,7 +592,8 @@ describe('runRowLinkProbe against the fake', () => {
     const r = await w.run();
     const out = r.lines.join('\n');
     expect(r.failedSteps).toContain('book move');
-    expect(out).toMatch(/^step "book move" failed: FundingAccountError PROVIDER_UNAVAILABLE(?: HTTP 503(?: UPSTREAM_DOWN)?)?$/m);
+    // The exact line: the wallet adapter keeps no cause (see the card), so no HTTP part. A later port change that keeps the cause must update this on purpose.
+    expect(r.lines).toContain('step "book move" failed: FundingAccountError PROVIDER_UNAVAILABLE');
     for (const secret of ['dovid@example.test', '0197a1b2', 'Upstream failed', 'req-secret-1', TOKEN]) expect(out).not.toContain(secret);
     expect(w.posts(new RegExp(`^/chapters/${w.chapterId}/payments$`)).filter((c) => (c.body as { type: string }).type === 'book')).toHaveLength(0);
   });

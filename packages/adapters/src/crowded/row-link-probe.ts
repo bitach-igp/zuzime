@@ -40,14 +40,14 @@ const apiFailure = (e: CrowdedApiError): string => `HTTP ${e.status}${safeCode(e
 /** How many `cause` links of an error are followed when looking for the vendor's answer. */
 export const MAX_CAUSE_DEPTH = 5;
 
-/** The first CrowdedApiError in `e`'s `cause` chain (`e` itself excluded), or undefined. Bounded by `MAX_CAUSE_DEPTH` (so a cycle ends); a property that throws ends the walk. */
-function causeApiError(e: Error): CrowdedApiError | undefined {
+/** The `HTTP <status>[ <code>]` of the first (nearest) CrowdedApiError in `e`'s `cause` chain (`e` itself excluded), or undefined. Bounded by `MAX_CAUSE_DEPTH` (so a cycle ends); a property that throws, on any link or on the found error, gives undefined. */
+function causeFailure(e: Error): string | undefined {
   let current: unknown = e;
   try {
     for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth++) {
       current = (current as Error).cause;
       if (!(current instanceof Error)) return undefined;
-      if (current instanceof CrowdedApiError) return current;
+      if (current instanceof CrowdedApiError) return apiFailure(current);
     }
   } catch {
     // A hostile getter: no vendor status to add.
@@ -69,8 +69,8 @@ function errorFailure(e: Error): string {
   } catch {
     // A getter that throws: the name alone.
   }
-  const api = causeApiError(e);
-  if (api !== undefined) parts.push(apiFailure(api));
+  const cause = causeFailure(e);
+  if (cause !== undefined) parts.push(cause);
   return parts.join(' ');
 }
 
