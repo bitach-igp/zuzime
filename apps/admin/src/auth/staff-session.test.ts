@@ -32,6 +32,13 @@ describe('resolveStaffSession (TST-AUTH-009 c)', () => {
     await jwtVerify(bearer, jwks, { issuer: 'zuz-admin', audience: 'zuz-api:admin-auth', currentDate: NOW });
   });
 
+  it('T-1688: a clock that answers later (the demo panel\'s) is waited for, and its time is the assertion\'s', async () => {
+    const { api, seen, jwks } = await setup(() => Response.json(SESSION));
+    const LATER = new Date(NOW.getTime() + 86_400_000);
+    await resolveStaffSession({ ...api, now: async () => LATER }, 'the-secret');
+    await jwtVerify((seen[0]?.headers.get('authorization') ?? '').slice(7), jwks, { issuer: 'zuz-admin', audience: 'zuz-api:admin-auth', currentDate: LATER });
+  });
+
   it('a 401 is signed_out; a 5xx, a network error and a body that is not a session all throw', async () => {
     expect(await resolveStaffSession((await setup(() => Response.json({ code: 'UNAUTHENTICATED' }, { status: 401 }))).api, 's')).toBe('signed_out');
     for (const status of [500, 502, 503, 404, 403, 429]) await expect(resolveStaffSession((await setup(() => new Response('x', { status }))).api, 's')).rejects.toThrow(`HTTP ${status}`);

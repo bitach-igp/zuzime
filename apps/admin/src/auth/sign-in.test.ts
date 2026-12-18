@@ -212,6 +212,11 @@ describe('TST-AUTH-009 (d) sign-out', () => {
     expect(seen[0]?.headers.get('x-forwarded-for')).toBe('203.0.113.9');
     expect(seen[2]?.headers.get('x-staff-session')).toBe(SECRET);
     await jwtVerify((seen[2]?.headers.get('authorization') ?? '').slice(7), jwks, { issuer: 'zuz-admin', audience: 'zuz-api:admin-auth', currentDate: NOW });
+    // T-1688: a clock that answers later (the demo panel's) is waited for, and its time is the assertion's.
+    const LATER = new Date(NOW.getTime() + 86_400_000);
+    const shared = staffAuthApi({ baseUrl: 'https://api-il.zuz.example/v1/', signer: await consoleSigner(await exportJWK(privateKey), 'admin-1'), fetch: fetchImpl, now: async () => LATER });
+    await shared.signIn('attempt-0001', undefined, undefined);
+    await jwtVerify((seen[3]?.headers.get('authorization') ?? '').slice(7), jwks, { issuer: 'zuz-admin', audience: 'zuz-api:admin-auth', currentDate: LATER });
     status = 401;
     const err = await api.signIn('attempt-0001', ASSERTION, undefined).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(AuthApiError);

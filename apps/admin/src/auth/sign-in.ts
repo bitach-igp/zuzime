@@ -68,9 +68,9 @@ export interface RelayDeps {
 }
 
 /** The public `/admin/auth/*` calls over HTTP, each carrying the console assertion; the session secret on sign-out goes in `X-Staff-Session`. */
-export function staffAuthApi(o: { baseUrl: string; signer: ConsoleSigner; fetch?: typeof fetch | undefined; now?: (() => Date) | undefined }): StaffAuthApi {
+export function staffAuthApi(o: { baseUrl: string; signer: ConsoleSigner; fetch?: typeof fetch | undefined; now?: (() => Date | Promise<Date>) | undefined }): StaffAuthApi {
   const call = async (method: 'POST' | 'DELETE', path: string, opts: { body?: unknown; secret?: string; clientIp?: string | undefined }): Promise<unknown> => {
-    const headers: Record<string, string> = { accept: 'application/json', authorization: `Bearer ${await consoleAssertion(o.signer, o.now?.())}` };
+    const headers: Record<string, string> = { accept: 'application/json', authorization: `Bearer ${await consoleAssertion(o.signer, await o.now?.())}` };
     if (opts.body !== undefined) headers['content-type'] = 'application/json';
     if (opts.secret) headers[STAFF_SESSION_HEADER] = opts.secret;
     if (opts.clientIp) headers['x-forwarded-for'] = opts.clientIp;

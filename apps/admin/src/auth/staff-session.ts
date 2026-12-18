@@ -1,6 +1,7 @@
 // The staff passkey session, server side (T-1490, ADR-020 section 3): the `__Host-zuz_admin_staff` cookie holds the session secret and the
 // proxy resolves it through `GET /admin/auth/session` on every gated page request. Nothing here logs the secret or the assertion.
 import { ApiError, createClient } from '@zuz/sdk';
+import { panelClock } from '../data/http.ts';
 import { consoleAssertion, type ConsoleSigner } from './console-assertion.ts';
 
 /** The cookie's base name. The name on the wire comes from `cookieName`; a cookie under the bare base name is never read outside a local console (T-1510). */
@@ -24,12 +25,21 @@ export interface StaffSession {
 /** What the proxy asks: the cookie's secret and the browser's address; `'signed_out'` when the API says the session is not live. */
 export type StaffResolver = (secret: string, clientIp: string | undefined) => Promise<StaffSession | 'signed_out'>;
 
+/**
+ * The clock every console assertion is signed at (T-1688): the sign-in relay, sign-out and the proxy's session lookup. The API verifies it at its own clock
+ * with a 60 s maximum age and no tolerance, so a console signing at real time is refused once the demo moves that clock. With `ADMIN_CLOCK_URL` (the config
+ * accepts it for ADMIN_ENVIRONMENT=local only) the shared clock is read from the simulator panel before each signature, as the staff tokens already are;
+ * without it nothing is passed and the signer's default, real time, stands. A panel that does not answer throws: nothing is sent at a time the API would refuse.
+ */
+export const assertionClock = (cfg: { ADMIN_CLOCK_URL?: string | undefined }): { now?: () => Promise<Date> } => (cfg.ADMIN_CLOCK_URL ? { now: panelClock(cfg.ADMIN_CLOCK_URL) } : {});
+
 export interface StaffSessionApi {
   /** The market API's base URL with its `/v1` prefix. */
   readonly baseUrl: string;
   readonly signer: ConsoleSigner;
   readonly fetch?: typeof fetch | undefined;
-  readonly now?: (() => Date) | undefined;
+  /** When the assertion is signed: the real clock unless the console shares the demo's (`panelClock`, local only). */
+  readonly now?: (() => Date | Promise<Date>) | undefined;
 }
 
 const isSession = (v: unknown): v is StaffSession => {
@@ -46,7 +56,7 @@ const isSession = (v: unknown): v is StaffSession => {
  * sign-out of every staff member and never a pass. The browser's address, when known, is the only `x-forwarded-for` entry sent (T-1231).
  */
 export async function resolveStaffSession(api: StaffSessionApi, secret: string, opts: { clientIp?: string | undefined } = {}): Promise<StaffSession | 'signed_out'> {
-  const assertion = await consoleAssertion(api.signer, api.now?.());
+  const assertion = await consoleAssertion(api.signer, await api.now?.());
   const doFetch = api.fetch ?? globalThis.fetch;
   // The SDK sets the method, URL and headers it owns; the hop and the cache mode ride on the fetch it is given. That fetch also reads whether a 401
   // carried a problem body of its own: the SDK types a 401 with no problem (a gateway's page) as UNAUTHENTICATED too, which must not sign anyone out.

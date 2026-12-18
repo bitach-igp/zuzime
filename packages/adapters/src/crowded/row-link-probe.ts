@@ -31,9 +31,56 @@ const SAFE_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,39}$/;
 /** A key name as a schema name, or `other` (a key that is itself data, such as an id used as a map key, is never printed). */
 const safeKey = (k: string): string => (SAFE_KEY.test(k) ? k : 'other');
 
-/** A failure as a step may print it: the HTTP status and the error code only, never the vendor's message. */
+/** An error code a step may print: capitals and underscores only (a vendor's or a port's closed code), else nothing. */
+const safeCode = (v: unknown): string | undefined => (typeof v === 'string' && /^[A-Z_]{1,40}$/.test(v) ? v : undefined);
+
+/** `HTTP <status>` and the code when it is a safe one: the vendor's answer as a step may print it. Never its message, body or request id. */
+const apiFailure = (e: CrowdedApiError): string => `HTTP ${e.status}${safeCode(e.code) !== undefined ? ` ${safeCode(e.code)}` : ''}`;
+
+/** How many `cause` links of an error are followed when looking for the vendor's answer. */
+export const MAX_CAUSE_DEPTH = 5;
+
+/** The `HTTP <status>[ <code>]` of the first (nearest) CrowdedApiError in `e`'s `cause` chain (`e` itself excluded), or undefined. Bounded by `MAX_CAUSE_DEPTH` (so a cycle ends); a property that throws, on any link or on the found error, gives undefined. */
+function causeFailure(e: Error): string | undefined {
+  let current: unknown = e;
+  try {
+    for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth++) {
+      current = (current as Error).cause;
+      if (!(current instanceof Error)) return undefined;
+      if (current instanceof CrowdedApiError) return apiFailure(current);
+    }
+  } catch {
+    // A hostile getter: no vendor status to add.
+  }
+  return undefined;
+}
+
+/** Any other Error: its name (a plain identifier, else `other`), its `code` when that is a safe code, and the HTTP status of a CrowdedApiError in its cause chain. */
+function errorFailure(e: Error): string {
+  const parts: string[] = [];
+  try {
+    parts.push(typeof e.name === 'string' ? safeKey(e.name) : 'Error');
+  } catch {
+    parts.push('Error');
+  }
+  try {
+    const code = safeCode((e as { code?: unknown }).code);
+    if (code !== undefined) parts.push(code);
+  } catch {
+    // A getter that throws: the name alone.
+  }
+  const cause = causeFailure(e);
+  if (cause !== undefined) parts.push(cause);
+  return parts.join(' ');
+}
+
+/**
+ * A failure as a step may print it: the HTTP status and the error code only, never the vendor's message, a body, an id or an email. A CrowdedApiError is `HTTP <status>[ <code>]`; an
+ * InstitutionBankingError is its code (as the T-1651 ACH block always printed it); any other Error is `<name>[ <code>][ HTTP <status>[ <code>]]` (a FundingAccountError says
+ * `FundingAccountError PROVIDER_UNAVAILABLE`, and the HTTP part shows only when a CrowdedApiError is in its `cause` chain). Anything else is `error`.
+ */
 export const safeFailure = (e: unknown): string =>
-  e instanceof ProbeStop ? e.message : e instanceof CrowdedApiError ? `HTTP ${e.status}${e.code !== undefined && /^[A-Z_]{1,40}$/.test(e.code) ? ` ${e.code}` : ''}` : e instanceof InstitutionBankingError ? e.code : e instanceof Error ? e.name : 'error';
+  e instanceof ProbeStop ? e.message : e instanceof CrowdedApiError ? apiFailure(e) : e instanceof InstitutionBankingError ? e.code : e instanceof Error ? errorFailure(e) : 'error';
 
 // ---- pure helpers: what may be printed ------------------------------------------------------------------------------------------------------------------
 
