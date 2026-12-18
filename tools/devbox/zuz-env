@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# zuz-env (T-1684): load the owner-only sandbox env file for ONE shell or ONE command, nothing more.
+#
+#   zuz-env                  starts an interactive bash with the file's variables exported
+#   zuz-env -- <command ...> runs one command with them
+#
+# The file is ${ZUZ_ENV_FILE:-$HOME/.config/zuz/sandbox.env}: lines of NAME=value, comments and blank lines. It is never sourced
+# (no expansion, no command substitution: a value is taken verbatim) and never reaches ~/.bashrc or a login shell. It is refused,
+# with one line naming the check and never a value, when it is a symlink or not a regular file, not owned by you, not mode 600, or
+# in a directory that is group- or world-writable; and when it holds a production-looking name or a CROWDED_BASE_URL that is not
+# the sandbox. An empty value is not exported. Sandbox and staging values only: never production.
+set -euo pipefail
+
+SANDBOX_URL="https://sandbox-api.crowdedfinance.com/api/v1"
+ENV_FILE="${ZUZ_ENV_FILE:-${HOME}/.config/zuz/sandbox.env}"
+PROD_NAMES=" CROWDED_API_TOKEN CROWDED_WEBHOOK_SECRET CROWDED_MEMBER_HMAC_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN "
+
+die() { echo "zuz-env: $*" >&2; exit 1; }
+
+# Arguments: nothing, or `--` and a command. Nothing else is read from argv.
+if [ "$#" -gt 0 ]; then
+  if [ "$1" != "--" ] || [ "$#" -lt 2 ]; then
+    echo "usage: zuz-env [-- <command> [args]]" >&2
+    exit 2
+  fi
+  shift
+fi
+
+# File checks, before anything is read.
+[ -e "$ENV_FILE" ] || die "refused: the env file is missing"
+[ ! -L "$ENV_FILE" ] || die "refused: the env file is a symlink"
+[ -f "$ENV_FILE" ] || die "refused: the env file is not a regular file"
+[ "$(stat -c %u -- "$ENV_FILE")" = "$(id -u)" ] || die "refused: the env file is not owned by you"
+[ "$(stat -c %a -- "$ENV_FILE")" = "600" ] || die "refused: the env file mode is not 600"
+dir_mode="$(stat -c %a -- "$(dirname -- "$ENV_FILE")")"
+[ $(( 8#${dir_mode} & 8#022 )) -eq 0 ] || die "refused: the env file's directory is group- or world-writable"
+
+# Parse. Later lines win; the order of first appearance is kept.
+declare -A vals=()
+order=()
+n=0
+while IFS= read -r ln || [ -n "$ln" ]; do
+  n=$((n + 1))
+  [[ "$ln" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+  if [[ "$ln" =~ ^([A-Z][A-Z0-9_]{0,63})=(.*)$ ]]; then
+    nm="${BASH_REMATCH[1]}"
+    [ -n "${vals[$nm]+x}" ] || order+=("$nm")
+    vals["$nm"]="${BASH_REMATCH[2]}"
+  else
+    die "refused: line ${n} is not NAME=value"
+  fi
+done <"$ENV_FILE"
+
+# Production refusals, then export (values stay in this shell and never reach argv).
+for nm in $PROD_NAMES; do unset "$nm"; done
+unset CROWDED_BASE_URL
+set_count=0
+empty_count=0
+for nm in "${order[@]}"; do
+  if [ -z "${vals[$nm]}" ]; then
+    empty_count=$((empty_count + 1))
+    continue
+  fi
+  case "$PROD_NAMES" in *" ${nm} "*) die "refused: ${nm} is a production name and does not belong on this box" ;; esac
+  if [ "$nm" = "CROWDED_BASE_URL" ] && [ "${vals[$nm]}" != "$SANDBOX_URL" ] && [ "${vals[$nm]}" != "${SANDBOX_URL}/" ]; then
+    die "refused: CROWDED_BASE_URL is set and is not the sandbox"
+  fi
+  set_count=$((set_count + 1))
+  export "${nm}=${vals[$nm]}"
+done
+
+echo "zuz-env: ${set_count} set, ${empty_count} empty" >&2
+if [ "$#" -gt 0 ]; then
+  exec "$@"
+fi
+exec bash

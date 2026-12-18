@@ -35,7 +35,7 @@ refuses the change until it has one.
 | `specs/requirements.md` `specs/tasks/` | Public | Requirements and the public cards. |
 | `tools/` | Public | Everything under it except the deploy tooling in the private rows. `tools/smoke`, `tools/migrate`, `tools/loadtest` and `tools/cards` stay. |
 | `docs/adr/` `docs/vendors/` `docs/constitution.md` `docs/ops/autopilot-log.md` | Public | Decisions, vendor notes, the constitution snapshot and this repository's autopilot log. |
-| `docs/setup/demo.md` `docs/setup/screenshots.md` `docs/setup/sandbox-contracts.md` `docs/setup/store-review-notes.md` `docs/setup/mobile-release.md` `docs/setup/public-repo.md` `docs/setup/repo-split.md` | Public | The setup pages that describe public code or public rules. |
+| `docs/setup/demo.md` `docs/setup/dev-box.md` `docs/setup/screenshots.md` `docs/setup/sandbox-contracts.md` `docs/setup/store-review-notes.md` `docs/setup/mobile-release.md` `docs/setup/public-repo.md` `docs/setup/repo-split.md` | Public | The setup pages that describe public code or public rules. |
 | `.claude/` `.agents/` | Public | Agent skills, commands, reviewers and the skills lock. |
 | `.github/security/` | Public | The image scan gate's ignore list: the public build's scan gate reads it, so it stays with the build. |
 | `.github/workflows/ci.yml` `.github/workflows/release.yml` `.github/workflows/sandbox-contract.yml` `.github/workflows/mobile-build.yml` | Public | `release.yml` builds, scans, pushes and records images and does nothing else (T-1597). `mobile-build.yml`'s production profile keeps the `mobile-prod` environment's reviewers. |
