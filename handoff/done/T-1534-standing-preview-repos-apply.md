@@ -44,3 +44,7 @@ Report back: step 2's output; step 4's output; the last lines of step 6; the run
 ## Blocked
 Owner-only AWS apply, left for Zvi. The desktop checker does not run terraform apply or touch AWS (hard limit), and the request itself says not to run these steps. Nothing was executed. Zvi runs steps 1 to 8 (step 7 straight after step 6) and adds the `## Result`.
 Date: 2026-12-14
+
+## Result
+PASSED, confirmed by a plan on 2026-12-18 (the original step outputs were not kept). The apply and the standing deploy ran on 2026-12-14 to 2026-12-15: on 2026-12-18 the standing repository for the api held five `standing-<sha>` images pushed on 2026-12-15, and a targeted plan of `module.ecr` and `module.oidc` in the shared account (steps 1 to 5 of this request, run from a fresh clone of `main`, with nothing applied) answered "No changes. Your infrastructure matches the configuration." Steps 6 to 8 need no re-run. The plan file and the temporary clone were removed afterwards.
+Date: 2026-12-18
