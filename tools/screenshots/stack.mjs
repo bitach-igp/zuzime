@@ -3,12 +3,13 @@
 // member app's web build (T-0033), the admin console and the institution console. Development only: every key is
 // made here for this run, held in memory and passed through the environment, never written down or printed.
 import { generateKeyPairSync } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ROOT } from './lib.mjs';
+import { spawnSpec, stopPlan } from './spawn-spec.mjs';
 
 export const PORTS = { api: 3000, panel: 4010, member: 8081, console: 3100, institution: 3200, ready: 4099 };
 export const URLS = {
@@ -55,16 +56,23 @@ export async function startStack({ logDir = fs.mkdtempSync(path.join(os.tmpdir()
   const children = [];
   const start = (name, command, args, cwd, env) => {
     const out = fs.openSync(path.join(logDir, `${name}.log`), 'w');
-    const child = spawn(command, args, { cwd, env: { ...process.env, ...env }, stdio: ['ignore', out, out], detached: true });
+    // Per platform (T-1674): Windows runs the pnpm shim through the shell and does not detach; elsewhere each child leads a process group.
+    const spec = spawnSpec(process.platform, command, args);
+    const child = spawn(spec.command, spec.args, { ...spec.options, cwd, env: { ...process.env, ...env }, stdio: ['ignore', out, out] });
     const entry = { name, child, alive: true };
     child.on('exit', () => (entry.alive = false));
     children.push(entry);
     return entry;
   };
+  const end = (pid, signal) => {
+    const plan = stopPlan(process.platform, pid, signal);
+    if (plan.kind === 'taskkill') spawnSync(plan.command, plan.args, { stdio: 'ignore', windowsHide: true });
+    else process.kill(plan.pid, plan.signal);
+  };
   const stop = async () => {
-    for (const { child, alive } of children) if (alive) try { process.kill(-child.pid, 'SIGTERM'); } catch { /* already gone */ }
+    for (const { child, alive } of children) if (alive) try { end(child.pid, 'SIGTERM'); } catch { /* already gone */ }
     await sleep(1500);
-    for (const { child, alive } of children) if (alive) try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    for (const { child, alive } of children) if (alive) try { end(child.pid, 'SIGKILL'); } catch { /* already gone */ }
   };
   try {
     const demo = path.join(ROOT, 'apps/demo');
