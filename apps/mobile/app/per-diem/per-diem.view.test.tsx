@@ -128,6 +128,15 @@ describe('PerDiemView', () => {
     );
   }
 
+  it('a leg the app does not know yet shows no subtitle: not a memo, and not the word undefined', async () => {
+    mount('en', { memo: 'wf-KEY-SECRET:out', leg: 'a_future_leg' as never });
+    await settle();
+    const row = screen.getByTestId('per-diem-row-0').textContent ?? '';
+    expect(row).toContain('3.00');
+    expect(row).not.toContain('undefined');
+    expect(document.body.textContent).not.toContain('wf-KEY-SECRET');
+  });
+
   it('unavailable: no amount on the screen, Retry reads the report again', async () => {
     const { calls } = mount('en', { reportErr: problem('PROVIDER_UNAVAILABLE', 503) });
     await settle();

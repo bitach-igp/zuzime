@@ -36,7 +36,11 @@ const signed = (kind: 'credit' | 'debit', amount: Money, locale: Locale): string
 const when = (iso: string, locale: Locale): string => new Date(iso).toLocaleString(intlLocale(locale), { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 /** T-1686: a row that is one of our legs shows our own copy (existing keys), never the bank's text; any other row shows its memo as written. */
 const LEG_COPY = { p2p_out: 'member.tx.p2p.out', p2p_in: 'member.tx.p2p.in', allowance: 'member.tx.allowance', reversal: 'member.tx.reversal' } as const;
-const rowText = (r: PerDiemRow, locale: Locale): string | undefined => (r.leg !== undefined ? t(LEG_COPY[r.leg], locale) : r.memo);
+const rowText = (r: PerDiemRow, locale: Locale): string | undefined => {
+  if (r.leg === undefined) return r.memo;
+  const key = (LEG_COPY as Record<string, (typeof LEG_COPY)[keyof typeof LEG_COPY] | undefined>)[r.leg]; // a leg this app does not know yet: no subtitle, never the memo
+  return key === undefined ? undefined : t(key, locale);
+};
 const monthText = (month: string, locale: Locale): string => new Date(`${month}-01T00:00:00Z`).toLocaleDateString(intlLocale(locale), { month: 'long', year: 'numeric', timeZone: 'UTC' });
 
 export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: PerDiemModel; viewer?: 'member' | 'funder'; enrolmentId?: string | undefined }) {

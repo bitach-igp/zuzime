@@ -389,4 +389,20 @@ describe('the report never shows the bank text of our own legs (T-1686)', () => 
     expect(r.rows[0]!.memo).toBe('pd-lunch at the pizza place');
     expect(r.rows[0]!.leg).toBeUndefined();
   });
+
+  it('our key handed back padded, cut or in another case is hidden with no leg, and ordinary text stays', async () => {
+    const w = await world();
+    w.sim.fundHome(w.home, usd(100_000));
+    const key = `p2p-${uuidv7(NOW)}:out`;
+    const texts = [`  ${key} `, key.toUpperCase(), key.slice(0, -1), `allowance:${w.member}`.toUpperCase(), 'SuperPharm Tel Aviv'];
+    let day = 2;
+    for (const [i, memo] of texts.entries()) {
+      w.at(`2026-11-${String(day++).padStart(2, '0')}T10:00:00Z`);
+      await w.sim.move({ fromRef: w.home, toRef: w.accountRef, amount: usd(100 + i), memo }, `k-shape-${i}-000`);
+    }
+    const r = await w.service.monthly(w.member, w.enrolmentId, '2026-11');
+    expect(r.rows.map((x) => [x.amount.minor, x.leg, x.memo]).reverse()).toEqual([[100n, undefined, undefined], [101n, undefined, undefined], [102n, undefined, undefined], [103n, undefined, undefined], [104n, undefined, 'SuperPharm Tel Aviv']]);
+    expect(asJson(r)).not.toContain(w.member);
+    expect(asJson(r).toLowerCase()).not.toContain('p2p-');
+  });
 });
