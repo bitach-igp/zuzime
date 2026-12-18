@@ -57,6 +57,8 @@ test('T-1689: a child that sits in a directory with a space starts through the s
   if (spawnSync('pnpm', ['--version'], { shell: process.platform === 'win32' }).status !== 0) return t.skip('pnpm is not on this PATH');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zuz spawn spec-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // pnpm reads the nearest package.json above its cwd, so a stray or empty one in a parent of the temp dir (a user's home on a PC) would fail this test; an own manifest stops the search here.
+  fs.writeFileSync(path.join(dir, 'package.json'), '{}\n');
   const s = spawnSpec('win32', 'pnpm', ['--version']);
   assert.ok(!s.command.includes(dir) && !s.command.includes(' spawn spec'));
   const r = spawnSync(s.command, s.args, { shell: true, cwd: dir, encoding: 'utf8' });
