@@ -4,11 +4,24 @@
 # sandbox key yet is a skip, never a red run. A failing job opens an issue titled "Sandbox contract failing: <port>", or comments on the
 # open one. Never on pull_request and never from a fork: a schedule and a manual run only, and the jobs refuse a forked repository.
 # Names, what each key must be and how to add it: docs/setup/sandbox-contracts.md. tools/release/sandbox-contract-workflow.test.mjs pins this file.
+# A manual run (T-1690) can pick its ports and can opt in to the Crowded row-link probe (T-1682); the schedule always runs every port and never the
+# probe. The inputs are used in `if:` conditions only, never inside a `run:` script (expression injection). The probe's flag is set in its own step.
 name: sandbox-contract
 on:
   schedule:
     - cron: "17 3 * * 1"
   workflow_dispatch:
+    inputs:
+      ports:
+        description: "Which ports to run: all, or a comma list of stripe,twilio,postmark,expo,crowded (no spaces)"
+        type: string
+        required: false
+        default: all
+      crowded_row_link_probe:
+        description: "Also run the owner-run Crowded row-link probe (sandbox only: one 1-cent book move, at most two 1-dollar ACHes); needs the crowded port"
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -18,7 +31,7 @@ concurrency:
 jobs:
   stripe:
     name: Stripe smoke sandbox
-    if: ${{ !github.event.repository.fork }}
+    if: ${{ !github.event.repository.fork && (github.event_name == 'schedule' || inputs.ports == 'all' || contains(format(',{0},', inputs.ports), ',stripe,')) }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 15
     permissions:
@@ -72,7 +85,7 @@ jobs:
 
   twilio:
     name: Twilio SMS sandbox
-    if: ${{ !github.event.repository.fork }}
+    if: ${{ !github.event.repository.fork && (github.event_name == 'schedule' || inputs.ports == 'all' || contains(format(',{0},', inputs.ports), ',twilio,')) }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 15
     permissions:
@@ -130,7 +143,7 @@ jobs:
 
   postmark:
     name: Postmark email sandbox
-    if: ${{ !github.event.repository.fork }}
+    if: ${{ !github.event.repository.fork && (github.event_name == 'schedule' || inputs.ports == 'all' || contains(format(',{0},', inputs.ports), ',postmark,')) }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 15
     permissions:
@@ -188,7 +201,7 @@ jobs:
 
   expo:
     name: Expo push sandbox
-    if: ${{ !github.event.repository.fork }}
+    if: ${{ !github.event.repository.fork && (github.event_name == 'schedule' || inputs.ports == 'all' || contains(format(',{0},', inputs.ports), ',expo,')) }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 15
     permissions:
@@ -241,7 +254,7 @@ jobs:
 
   crowded:
     name: Crowded banking sandbox
-    if: ${{ !github.event.repository.fork }}
+    if: ${{ !github.event.repository.fork && (github.event_name == 'schedule' || inputs.ports == 'all' || contains(format(',{0},', inputs.ports), ',crowded,')) }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 15
     permissions:
@@ -279,6 +292,14 @@ jobs:
       - if: steps.gate.outputs.run == 'true'
         name: Run the crowded sandbox suite
         run: pnpm --filter @zuz/adapters exec vitest run src/crowded/sandbox.test.ts src/sandbox.contract.test.ts -t Crowded
+      # The probe moves sandbox money (one 1-cent book move, at most two 1-dollar ACHes; the caps and the sandbox-host check are in the test).
+      # It runs only on a manual run that asked for it. Its flag is set here and nowhere else, so the suite step above (whose -t pattern also
+      # names the probe block) leaves it skipped. The token stays in the repository secret and is never printed.
+      - if: steps.gate.outputs.run == 'true' && github.event_name == 'workflow_dispatch' && inputs.crowded_row_link_probe
+        name: Run the crowded row link probe
+        env:
+          CROWDED_SANDBOX_ROW_LINK: "1"
+        run: pnpm --filter @zuz/adapters exec vitest run src/sandbox.contract.test.ts -t "Crowded row link sandbox" --reporter=verbose
       - if: failure()
         name: Open or update the issue
         env:
@@ -295,7 +316,7 @@ jobs:
 
   uncovered:
     name: Ports with no sandbox suite
-    if: ${{ !github.event.repository.fork }}
+    if: ${{ !github.event.repository.fork && (github.event_name == 'schedule' || inputs.ports == 'all') }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 5
     steps:
