@@ -18,14 +18,15 @@ import { StripeBillingAdapter } from './stripe/billing.ts';
 import { StripeFundingAdapter } from './stripe/funding.ts';
 import { signStripePayload } from './stripe/signature.ts';
 import { assertBookMoveShape, bookMoveRows, type ListingRow } from './crowded/book-move-shape.ts';
-import { CrowdedApiError, CrowdedClient, SANDBOX_BASE_URL } from './crowded/client.ts';
+import { CrowdedClient, SANDBOX_BASE_URL } from './crowded/client.ts';
 import { CrowdedInstitutionBankingAdapter } from './crowded/institution-banking.ts';
-import { isRecord, toCents } from './crowded/map.ts';
+import { isRecord } from './crowded/map.ts';
 import { CrowdedMemberAccounts } from './crowded/member-accounts.ts';
 import { CrowdedMemberSubAccounts } from './crowded/member-sub-accounts.ts';
 import { CrowdedMirror } from './crowded/mirror.ts';
 import { CrowdedMemberCards } from './crowded/member-cards.ts';
 import { CrowdedPerDiemAccounts } from './crowded/per-diem-accounts.ts';
+import { pickAchCounterparty, plainWord, ProbeStop, runRowLinkProbe, safeFailure } from './crowded/row-link-probe.ts';
 import { money } from '@zuz/domain';
 import { TwilioNotifyAdapter } from './twilio/twilio.ts';
 
@@ -342,10 +343,7 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && bookMoveOn))(
 // addenda text is in its title, elsewhere in it, or not in it, and the second it first appeared; for the cancel, the HTTP status, the response's `status` word and
 // the NAMES of its fields. Never an amount, a fee, a balance, a vendor id or vendor text; a failure says the step and the HTTP status or error code only.
 const achProbeOn = process.env.CROWDED_SANDBOX_ACH_PROBE === '1';
-const plainWord = (v: unknown): string => (typeof v === 'string' && /^[A-Za-z_]{1,40}$/.test(v) ? v : 'other');
-class ProbeStop extends Error {}
-const safeFailure = (e: unknown): string =>
-  e instanceof ProbeStop ? e.message : e instanceof CrowdedApiError ? `HTTP ${e.status}${e.code !== undefined && /^[A-Z_]{1,40}$/.test(e.code) ? ` ${e.code}` : ''}` : e instanceof InstitutionBankingError ? e.code : e instanceof Error ? e.name : 'error';
+// `plainWord`, `ProbeStop`, `safeFailure` and the counterparty choice are shared with the row-link probe below (crowded/row-link-probe.ts, T-1682).
 describe.skipIf(!(enabled && crowded.token && crowded.chapterId && achProbeOn))('Crowded ACH shape sandbox', () => {
   it('originates one ACH, prints the safe fields of the rows both feeds list for it, cancels it if allowed and prints the rows that follow', async () => {
     // This block moves money: the Crowded SANDBOX host only, never a CROWDED_BASE_URL override.
@@ -392,24 +390,10 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && achProbeOn))(
     };
     try {
       step = 'find a counterparty';
-      const listed = await client.get(`/chapters/${chapterId}/counterparties`, { 'filter[type]': 'recipient', 'pagination[limit]': 5, 'pagination[offset]': 0 });
-      const items: unknown[] = Array.isArray(listed.data) ? listed.data : isRecord(listed.data) && Array.isArray(listed.data['counterparties']) ? listed.data['counterparties'] : [];
-      const candidates = items.filter(isRecord).map((x) => x['id']).filter((id): id is string | number => typeof id === 'string' || typeof id === 'number').map(String);
-      if (candidates.length === 0) throw new ProbeStop('the sandbox lists no saved recipient for the chapter');
-      let counterpartyRef: string | undefined;
-      for (const id of candidates) {
-        try {
-          const q = await client.post(`/chapters/${chapterId}/payments/quotes/ach`, { amount: toCents(money(100n, 'USD')), applyFee: true, sameDay: false, counterpartyId: id });
-          if (isRecord(q.data) && q.data['convertsToInstantTransfer'] !== true) {
-            counterpartyRef = id;
-            break;
-          }
-        } catch {
-          // a recipient whose quote errors is skipped
-        }
-      }
-      lines.push(`counterparty: recipients listed=${candidates.length} usable (quote answered, not an internal account)=${counterpartyRef === undefined ? 'none' : 'one'}`);
-      if (counterpartyRef === undefined) throw new ProbeStop('no listed recipient has a quote that answers and says it is not an internal account');
+      const picked = await pickAchCounterparty(client, chapterId);
+      const counterpartyRef = picked.counterpartyRef;
+      lines.push(`counterparty: recipients listed=${picked.listed} usable (quote answered, not an internal account)=${counterpartyRef === undefined ? 'none' : 'one'}`);
+      if (counterpartyRef === undefined) throw new ProbeStop(picked.listed === 0 ? 'the sandbox lists no saved recipient for the chapter' : 'no listed recipient has a quote that answers and says it is not an internal account');
 
       step = 'read the baseline';
       const checkingId = (await bank.account(chapterId)).accountRef.replace(/^a:/, '');
@@ -465,4 +449,25 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && achProbeOn))(
     }
     if (failure !== undefined) throw new Error(failure);
   }, 180_000);
+});
+
+// Crowded row-to-payment probe (T-1682, run by the OWNER on the PC; an agent session never runs it and never contacts the vendor): how does a bank row tie to a
+// payment we sent? (T-1672 found that a book move's two rows share an `id` that is not the payment's id, and that an originated ACH's debit row carries our
+// addenda in no key.) It sends AT MOST ONE 1-cent book move (to the throwaway wallet it opens, as K2 does) and TWO 1-dollar ACHes (to the saved recipient the
+// T-1651 block picks: ACH 1 is read, driven through the sandbox simulate (`sent`, then `returned`) and watched for its fee row for up to 90 seconds; ACH 2 is
+// cancelled at once), reads the payment objects and the chapter and account feeds, and PRINTS NAMES AND BOOLEANS ONLY (field names, counts, seconds, plain
+// words, and the cancel's error message cut to 120 characters with ids and emails masked): never an id, an amount, an email, a name or a token. The logic and its
+// limits are in crowded/row-link-probe.ts (unit-tested there without a network). OPT-IN, impossible to run by accident: on top of SANDBOX_CONTRACTS, the token and
+// the chapter it needs CROWDED_SANDBOX_ROW_LINK=1, read from `process.env` (not the `env` helper) so that tools/release/sandbox-contract-workflow.test.mjs does
+// not ask for a workflow secret; sandbox-contract.yml does not set it. It refuses any host but the sandbox's and refuses a second run in one process. The test
+// asserts that every step completed; a refused cancel or simulate is a printed fact, not a failure. Needs `--reporter=verbose` to show its output.
+const rowLinkOn = process.env.CROWDED_SANDBOX_ROW_LINK === '1';
+describe.skipIf(!(enabled && crowded.token && crowded.chapterId && rowLinkOn))('Crowded row link sandbox', () => {
+  it('sends one 1-cent book move and two $1 ACHes, and prints which payment fields equal the rows ids, when the fee row appears, what the simulate adds and what the cancel answers', async () => {
+    // This block moves money: the Crowded SANDBOX host only, never a CROWDED_BASE_URL override.
+    expect(crowded.baseUrl).toBe(SANDBOX_BASE_URL);
+    const result = await runRowLinkProbe({ baseUrl: crowded.baseUrl, token: crowded.token!, chapterId: crowded.chapterId!, fetch: globalThis.fetch });
+    console.info(result.lines.join('\n'));
+    expect(result.failedSteps).toEqual([]);
+  }, 600_000);
 });
