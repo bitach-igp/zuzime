@@ -451,7 +451,7 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && achProbeOn))(
   }, 180_000);
 });
 
-// Crowded row-to-payment probe (T-1682, run by the OWNER on the PC; an agent session never runs it and never contacts the vendor): how does a bank row tie to a
+// Crowded row-to-payment probe (T-1682; run by the OWNER on a PC, or by a manual dispatch of sandbox-contract.yml, T-1690; an agent session never holds the token): how does a bank row tie to a
 // payment we sent? (T-1672 found that a book move's two rows share an `id` that is not the payment's id, and that an originated ACH's debit row carries our
 // addenda in no key.) It sends AT MOST ONE 1-cent book move (to the throwaway wallet it opens, as K2 does) and TWO 1-dollar ACHes (to the saved recipient the
 // T-1651 block picks: ACH 1 is read, driven through the sandbox simulate (`sent`, then `returned`) and watched for its fee row for up to 90 seconds; ACH 2 is
@@ -459,7 +459,7 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId && achProbeOn))(
 // words, and the cancel's error message cut to 120 characters with ids and emails masked): never an id, an amount, an email, a name or a token. The logic and its
 // limits are in crowded/row-link-probe.ts (unit-tested there without a network). OPT-IN, impossible to run by accident: on top of SANDBOX_CONTRACTS, the token and
 // the chapter it needs CROWDED_SANDBOX_ROW_LINK=1, read from `process.env` (not the `env` helper) so that tools/release/sandbox-contract-workflow.test.mjs does
-// not ask for a workflow secret; sandbox-contract.yml does not set it. It refuses any host but the sandbox's and refuses a second run in one process. The test
+// not ask for a workflow secret. A manual dispatch with `crowded_row_link_probe=true` sets it in that one step of the crowded job (the weekly run and the suite step never do), and the owner can still run it on a PC. It refuses any host but the sandbox's and refuses a second run in one process. The test
 // asserts that every step completed; a refused cancel or simulate is a printed fact, not a failure. Needs `--reporter=verbose` to show its output.
 const rowLinkOn = process.env.CROWDED_SANDBOX_ROW_LINK === '1';
 describe.skipIf(!(enabled && crowded.token && crowded.chapterId && rowLinkOn))('Crowded row link sandbox', () => {
