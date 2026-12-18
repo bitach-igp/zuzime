@@ -256,7 +256,7 @@ jobs:
     name: Crowded banking sandbox
     if: ${{ !github.event.repository.fork && (github.event_name == 'schedule' || inputs.ports == 'all' || contains(format(',{0},', inputs.ports), ',crowded,')) }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: read
       issues: write
@@ -292,11 +292,21 @@ jobs:
       - if: steps.gate.outputs.run == 'true'
         name: Run the crowded sandbox suite
         run: pnpm --filter @zuz/adapters exec vitest run src/crowded/sandbox.test.ts src/sandbox.contract.test.ts -t Crowded
+      # The job limit (30 min) leaves room for install and the suite before the probe; the step has its own limit above the test's 600 s, so a stuck
+      # probe FAILS (and the issue step below runs) instead of the whole job being cancelled by the job limit, which would skip the issue step and ACH 2's cancel.
+      - if: steps.gate.outputs.run == 'true' && github.event_name == 'workflow_dispatch' && inputs.crowded_row_link_probe
+        name: Check the chapter secret for the probe
+        run: |
+          if test -z "$CROWDED_SANDBOX_CHAPTER_ID"; then
+            echo "::error title=crowded probe not run::the repository secret CROWDED_SANDBOX_CHAPTER_ID is not set, so the probe block would skip silently"
+            exit 1
+          fi
       # The probe moves sandbox money (one 1-cent book move, at most two 1-dollar ACHes; the caps and the sandbox-host check are in the test).
       # It runs only on a manual run that asked for it. Its flag is set here and nowhere else, so the suite step above (whose -t pattern also
       # names the probe block) leaves it skipped. The token stays in the repository secret and is never printed.
       - if: steps.gate.outputs.run == 'true' && github.event_name == 'workflow_dispatch' && inputs.crowded_row_link_probe
         name: Run the crowded row link probe
+        timeout-minutes: 12
         env:
           CROWDED_SANDBOX_ROW_LINK: "1"
         run: pnpm --filter @zuz/adapters exec vitest run src/sandbox.contract.test.ts -t "Crowded row link sandbox" --reporter=verbose

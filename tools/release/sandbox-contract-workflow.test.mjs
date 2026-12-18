@@ -177,6 +177,38 @@ test('the Crowded probe is its own step: workflow_dispatch AND the input, the fl
   assert.ok(crowdedSteps.indexOf(probeStep) < crowdedSteps.findIndex((s) => /^if: failure\(\)|^\s*if: failure\(\)/m.test(s)));
 });
 
+test('the crowded job outlives the probe: the job limit is above the probe test and the probe step has its own limit, so a stuck probe fails (and files the issue) instead of being cancelled', () => {
+  const testSource = read('packages/adapters/src/sandbox.contract.test.ts');
+  const testSeconds = Number(/}, (\d[\d_]*)\);\n\}\);\n?$/m.exec(testSource.slice(testSource.indexOf("'Crowded row link sandbox'")))?.[1].replaceAll('_', '')) / 1000;
+  assert.equal(testSeconds, 600, 'the probe test timeout changed: re-check the step limit');
+  const jobLimit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(under('crowded:', 2).join('\n'))[1]);
+  const stepLimit = Number(/^ {8}timeout-minutes: (\d+)$/m.exec(probeStep)?.[1]);
+  assert.ok(stepLimit * 60 > testSeconds, `step limit ${stepLimit} min must exceed the ${testSeconds} s test`);
+  assert.ok(jobLimit > stepLimit + 10, `job limit ${jobLimit} min must leave room for install and the suite before the probe`);
+  for (const job of portJobs.filter((j) => j !== 'crowded')) assert.equal(under(`${job}:`, 2).includes('    timeout-minutes: 15'), true, `${job} keeps its limit`);
+  assert.equal(under('uncovered:', 2).includes('    timeout-minutes: 5'), true);
+});
+
+test('the probe fails loudly, naming the secret only, when the chapter secret is empty; it does not run the probe then', () => {
+  const check = crowdedSteps.find((s) => /Check the chapter secret/.test(s));
+  assert.ok(check, 'no chapter check step');
+  assert.ok(crowdedSteps.indexOf(check) === crowdedSteps.indexOf(probeStep) - 1, 'the check runs right before the probe');
+  assert.equal(/if: (.+)$/m.exec(check)[1], /if: (.+)$/m.exec(probeStep)[1], 'same condition as the probe');
+  assert.match(check, /if test -z "\$CROWDED_SANDBOX_CHAPTER_ID"; then/);
+  assert.match(check, /::error title=[^\n]*CROWDED_SANDBOX_CHAPTER_ID/);
+  assert.match(check, /exit 1/);
+  assert.doesNotMatch(check, /ROW_LINK|echo "?\$CROWDED_SANDBOX_CHAPTER_ID|\$\{\{/);
+  assert.match(under('env:', 4, under('crowded:', 2)).join('\n'), /CROWDED_SANDBOX_CHAPTER_ID: \$\{\{ secrets\.CROWDED_SANDBOX_CHAPTER_ID \}\}/);
+});
+
+test('the probe block comment says a manual dispatch sets the flag in one step, and that the owner can still run it on a PC', () => {
+  const comment = read('packages/adapters/src/sandbox.contract.test.ts').split('const rowLinkOn')[0].split('\n').slice(-12).join(' ');
+  assert.match(comment, /crowded_row_link_probe/);
+  assert.match(comment, /that one step/);
+  assert.match(comment, /owner can still run it on a PC/);
+  assert.doesNotMatch(comment, /does not set it|an agent session never runs it/);
+});
+
 test('the existing Crowded suite step cannot run the probe, and the probe pattern selects only the probe block', () => {
   assert.ok(suiteStep);
   assert.doesNotMatch(suiteStep, /ROW_LINK|row link|inputs\./i);
