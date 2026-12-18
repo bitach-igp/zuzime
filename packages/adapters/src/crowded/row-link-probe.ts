@@ -110,8 +110,11 @@ export function safeMessage(text: unknown, max = 120): string {
 
 /** One list row reduced to what the probe may print and compare. `title`, `summary`, `id` and `accountId` are kept to compare and are never printed. */
 export interface RowView {
-  /** `id|accountId`: the identity of a row (the two rows of a book move share an `id`). */
-  pair: string;
+  /**
+   * The identity of a row: `id`, `accountId`, `direction`, `type`, `amount` and `createdAt` joined (never printed). An `id` alone is not enough: a return
+   * row or a fee row can be posted with the debit's `id` on the same account, and must still be seen as a new row. A row listed twice is one row.
+   */
+  key: string;
   id: string | undefined;
   accountId: string | undefined;
   type: string;
@@ -128,7 +131,9 @@ export function rowView(raw: unknown, second: number): RowView | undefined {
   const text = (v: unknown): string | undefined => (isScalar(v) && String(v) !== '' ? String(v) : undefined);
   const id = text(raw['id']);
   const accountId = text(raw['accountId']);
-  return { pair: `${id ?? ''}|${accountId ?? ''}`, id, accountId, type: plainWord(raw['type']), direction: plainWord(raw['direction']), keys: keyNames(raw), title: typeof raw['title'] === 'string' ? raw['title'] : '', summary: typeof raw['summary'] === 'string' ? raw['summary'] : '', second };
+  const part = (v: unknown): string => (isScalar(v) ? String(v) : '');
+  const key = [id, accountId, raw['direction'], raw['type'], raw['amount'], raw['createdAt']].map(part).join('|');
+  return { key, id, accountId, type: plainWord(raw['type']), direction: plainWord(raw['direction']), keys: keyNames(raw), title: typeof raw['title'] === 'string' ? raw['title'] : '', summary: typeof raw['summary'] === 'string' ? raw['summary'] : '', second };
 }
 
 const hasFee = (text: string): boolean => /fee/i.test(text);
@@ -199,6 +204,8 @@ class FeedWatcher {
   private readonly known = new Map<string, Set<string>>();
   private seen = new Map<string, RowView[]>();
   failures = 0;
+  /** The last second at which `poll` read the feeds (0 before any read). */
+  lastSecond = 0;
   private readonly client: CrowdedClient;
   private readonly feeds: Record<string, string>;
   private readonly sleep: Sleep;
@@ -222,7 +229,7 @@ class FeedWatcher {
       try {
         for (const t of await this.rows(feed)) {
           const v = rowView(t, 0);
-          if (v) this.known.get(feed)!.add(v.pair);
+          if (v) this.known.get(feed)!.add(v.key);
         }
       } catch {
         this.failures++;
@@ -237,12 +244,13 @@ class FeedWatcher {
     for (const second of schedule) {
       await this.sleep(Math.max(0, second - at) * 1000);
       at = second;
+      this.lastSecond = second;
       for (const feed of Object.keys(this.feeds)) {
         try {
           for (const t of await this.rows(feed)) {
             const v = rowView(t, second);
-            if (!v || this.known.get(feed)!.has(v.pair)) continue;
-            this.known.get(feed)!.add(v.pair);
+            if (!v || this.known.get(feed)!.has(v.key)) continue;
+            this.known.get(feed)!.add(v.key);
             this.seen.get(feed)!.push(v);
           }
         } catch {
@@ -297,14 +305,18 @@ export interface RowLinkProbeResult {
   lines: string[];
   /** The steps that could not be completed (names only). A refused cancel or simulate is a FACT, printed, and is not in this list. */
   failedSteps: string[];
+  /** What was SENT and answered as done (a book move booked, an ACH originated). */
   sent: { bookMoves: number; achs: number };
+  /** What was attempted: a send that was refused, or whose outcome is unknown, counts here and not in `sent`. */
+  attempted: { bookMoves: number; achs: number };
 }
 
 export async function runRowLinkProbe(opts: RowLinkProbeOptions): Promise<RowLinkProbeResult> {
   const lines: string[] = ['crowded row link probe:'];
   const failedSteps: string[] = [];
   const budget = createBudget();
-  const done = (): RowLinkProbeResult => ({ lines, failedSteps, sent: budget.used() });
+  const sent = { bookMoves: 0, achs: 0 };
+  const done = (): RowLinkProbeResult => ({ lines, failedSteps, sent: { ...sent }, attempted: budget.used() });
   const guard = opts.guard ?? processGuard;
   if (guard.ran) {
     lines.push('refused: the probe already ran in this process; nothing was sent');
@@ -360,7 +372,16 @@ export async function runRowLinkProbe(opts: RowLinkProbeOptions): Promise<RowLin
     await watcher.baseline();
     const reference = `ZUZ-sandbox-${unique}-rowlink`;
     budget.take('bookMoves');
-    const [booked] = await new CrowdedMirror({ client, chapterId }).bookBatch([{ direction: 'from_checking', accountRef: member.accountRef, amount: money(1n, 'USD'), memo: reference, idempotencyKey: `sandbox-row-link-book-${unique}` }], chapterId);
+    const unknownMove = 'book move: the outcome of the send is unknown and was not retried: one cent may have moved, look in the Crowded app';
+    let booked: Awaited<ReturnType<CrowdedMirror['bookBatch']>>[number] | undefined;
+    try {
+      [booked] = await new CrowdedMirror({ client, chapterId }).bookBatch([{ direction: 'from_checking', accountRef: member.accountRef, amount: money(1n, 'USD'), memo: reference, idempotencyKey: `sandbox-row-link-book-${unique}` }], chapterId);
+    } catch (e) {
+      lines.push(unknownMove);
+      throw e;
+    }
+    if (booked?.status === 'booked') sent.bookMoves++;
+    else if (booked?.status !== 'refused') lines.push(unknownMove);
     lines.push(`book move: status=${plainWord(booked?.status)} paymentIdAnswered=${booked?.paymentRef !== undefined}`);
     const seen = await watcher.poll(pollSchedule(10), (s) => (s.get('chapter') ?? []).filter((r) => r.summary.includes(reference)).length >= 2 && (s.get('checking')?.length ?? 0) >= 1 && (s.get('wallet')?.length ?? 0) >= 1);
     const ours = (feed: string): RowView[] => {
@@ -393,10 +414,11 @@ export async function runRowLinkProbe(opts: RowLinkProbeOptions): Promise<RowLin
       budget.take('achs');
       outstanding = true;
       try {
-        const sent = await bank.sendAch({ entityRef: chapterId, counterpartyRef: counterparty!, amount: money(100n, 'USD'), addenda, idempotencyKey: `sandbox-row-link-ach${n}-${unique}` });
+        const answer = await bank.sendAch({ entityRef: chapterId, counterpartyRef: counterparty!, amount: money(100n, 'USD'), addenda, idempotencyKey: `sandbox-row-link-ach${n}-${unique}` });
         outstanding = false;
-        lines.push(`ach ${n}: originated status=${sent.status}`);
-        return { paymentId: sent.paymentRef.split(':')[1]! };
+        sent.achs++;
+        lines.push(`ach ${n}: originated status=${answer.status}`);
+        return { paymentId: answer.paymentRef.split(':')[1]! };
       } catch (e) {
         // A refusal sent nothing; any other answer (a 409, a timeout, an outage) leaves the outcome unknown, and the send is never retried.
         if (e instanceof InstitutionBankingError && (e.code === 'REJECTED' || e.code === 'VALIDATION_FAILED')) outstanding = false;
@@ -432,7 +454,7 @@ export async function runRowLinkProbe(opts: RowLinkProbeOptions): Promise<RowLin
       if (second) lines.push(`ach 1 payment after the feeds: status=${second.status} keysChanged=${first !== undefined && list(first.keys) !== list(second.keys)}`);
       const payment = second?.payment ?? first?.payment;
       const needles = { addenda: typeof payment?.['addenda'] === 'string' && payment['addenda'] !== '' ? payment['addenda'] : addenda1, description: typeof payment?.['description'] === 'string' ? payment['description'] : '' };
-      lines.push(`ach 1: feed read failures=${watcher.failures}`);
+      lines.push(`ach 1: feeds read until second ${watcher.lastSecond}; feed read failures=${watcher.failures}`);
       for (const [feed, rows] of seen) {
         const { debit, fee } = classifyAchRows(rows);
         lines.push(`ach 1 ${feed} feed: new rows=${rows.length} feeRowAppearedAfterSeconds=${fee === undefined ? 'never' : fee.second}`);
@@ -504,7 +526,7 @@ export async function runRowLinkProbe(opts: RowLinkProbeOptions): Promise<RowLin
     }
   }
 
-  const used = budget.used();
-  lines.push(`sent: bookMoves=${used.bookMoves} (1 cent each) achs=${used.achs} ($1 each)${failedSteps.length > 0 ? `; steps not completed: ${list(failedSteps)}` : ''}`);
+  const tried = budget.used();
+  lines.push(`sent: bookMoves sent=${sent.bookMoves} attempted=${tried.bookMoves} (1 cent each) achs sent=${sent.achs} attempted=${tried.achs} ($1 each)${failedSteps.length > 0 ? `; steps not completed: ${list(failedSteps)}` : ''}`);
   return done();
 }

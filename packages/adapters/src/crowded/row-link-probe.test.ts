@@ -25,7 +25,7 @@ import {
 const TOKEN = 'crowded_test_token_not_a_secret';
 type Fetch = typeof globalThis.fetch;
 
-const row = (over: Partial<RowView> = {}): RowView => ({ pair: 'r1|a1', id: 'r1', accountId: 'a1', type: 'bookTransaction', direction: 'Debit', keys: ['id', 'type'], title: '', summary: '', second: 1, ...over });
+const row = (over: Partial<RowView> = {}): RowView => ({ key: 'r1|a1', id: 'r1', accountId: 'a1', type: 'bookTransaction', direction: 'Debit', keys: ['id', 'type'], title: '', summary: '', second: 1, ...over });
 
 describe('equalFieldNames: the NAMES of the payment fields equal to a row id, never a value', () => {
   const ID = 'row-7788-secret-id';
@@ -115,14 +115,14 @@ describe('safeMessage: the cancel message as it may be printed', () => {
 
 describe('classification, schedule and budget', () => {
   it('classifies the fee row by type or by `fee` in its text, and the debit as the first other Debit', () => {
-    const debit = row({ pair: 'd|a', type: 'bookTransaction' });
-    const byType = row({ pair: 'f|a', type: 'feeTransaction' });
-    const byText = row({ pair: 'g|a', type: 'bookTransaction', summary: 'originatedACH fee' });
+    const debit = row({ key: 'd|a', type: 'bookTransaction' });
+    const byType = row({ key: 'f|a', type: 'feeTransaction' });
+    const byText = row({ key: 'g|a', type: 'bookTransaction', summary: 'originatedACH fee' });
     expect(classifyAchRows([debit, byType])).toEqual({ debit, fee: byType });
     expect(classifyAchRows([byText, debit])).toEqual({ debit, fee: byText });
     expect(classifyAchRows([debit])).toEqual({ debit, fee: undefined });
     expect(classifyAchRows([])).toEqual({ debit: undefined, fee: undefined });
-    const credit = row({ pair: 'c|a', direction: 'Credit' });
+    const credit = row({ key: 'c|a', direction: 'Credit' });
     expect(classifyAchRows([credit, debit]).debit).toBe(debit);
     expect(classifyAchRows([credit]).debit).toBe(credit);
   });
@@ -179,9 +179,10 @@ interface Call {
 }
 type Tap = (call: Call) => Response | undefined;
 
-function world(opts: { tap?: Tap; recipients?: string[]; pageSize?: number; hideFee?: (secondsWaited: number) => boolean } = {}) {
+function world(opts: { tap?: Tap; recipients?: string[]; pageSize?: number; hideFee?: (secondsWaited: number) => boolean; shape?: (ctx: { simulated: string[] }, rows: Record<string, unknown>[]) => Record<string, unknown>[] } = {}) {
   const fake = new FakeCrowded({ token: TOKEN, pageSize: opts.pageSize ?? 3, now: () => new Date() });
   let waited = 0;
+  const simulated: string[] = [];
   const chapterId = fake.seedChapter();
   fake.fund(chapterId, 100_000n);
   const calls: Call[] = [];
@@ -197,12 +198,14 @@ function world(opts: { tap?: Tap; recipients?: string[]; pageSize?: number; hide
     if (early) return early;
     // The two sandbox routes the fake does not have: the saved recipients and the payment simulate (a made-up answer; nothing is driven).
     if (method === 'GET' && path === `/chapters/${chapterId}/counterparties`) return json((opts.recipients ?? ['cp_probe_0001']).map((id) => ({ id, type: 'recipient' })));
+    if (method === 'POST' && /^\/sandbox\/payments\/[^/]+\/simulate$/.test(path)) simulated.push((body as { status: string }).status);
     if (method === 'POST' && /^\/sandbox\/payments\/[^/]+\/simulate$/.test(path)) return json({ id: path.split('/')[3], method: 'ach', status: (body as { status: string }).status });
     const res = await fake.fetch(input, init);
     // A feed that does not list the fee row yet (a test of the watch): the rows of type `feeTransaction` are cut from the answer.
-    if (method === 'GET' && /\/transactions$/.test(path) && opts.hideFee?.(waited)) {
-      const answer = (await res.json()) as { data: { type?: string }[] };
-      return json(answer.data.filter((t) => t.type !== 'feeTransaction'));
+    if (method === 'GET' && /\/transactions$/.test(path) && (opts.hideFee?.(waited) || opts.shape)) {
+      const answer = (await res.json()) as { data: Record<string, unknown>[] };
+      const rows = opts.hideFee?.(waited) ? answer.data.filter((t) => t['type'] !== 'feeTransaction') : answer.data;
+      return json(opts.shape ? opts.shape({ simulated }, rows) : rows);
     }
     return res;
   };
@@ -226,6 +229,7 @@ describe('runRowLinkProbe against the fake', () => {
     const out = r.lines.join('\n');
     expect(r.failedSteps).toEqual([]);
     expect(r.sent).toEqual({ bookMoves: 1, achs: 2 });
+    expect(r.attempted).toEqual({ bookMoves: 1, achs: 2 });
     // The money: exactly three payment creates (1 book, 2 ACH), at most 1 cent and 100 cents each.
     const creates = w.posts(new RegExp(`^/chapters/${w.chapterId}/payments$`));
     expect(creates).toHaveLength(3);
@@ -253,7 +257,8 @@ describe('runRowLinkProbe against the fake', () => {
     expect(out).toMatch(/simulate sent: HTTP 200 keys=\[id,method,status\] status=sent/);
     expect(out).toMatch(/simulate returned: HTTP 200 .* status=returned/);
     expect(out).toMatch(/ach 2 cancel: HTTP 200 status=canceled keys=\[/);
-    expect(out).toContain('sent: bookMoves=1 (1 cent each) achs=2 ($1 each)');
+    expect(out).toContain('sent: bookMoves sent=1 attempted=1 (1 cent each) achs sent=2 attempted=2 ($1 each)');
+    expect(out).toContain('ach 1: feeds read until second 1; feed read failures=0');
   });
 
   it('K9 prints no value: none of the ids, account ids, titles, summaries, the token, the unique part or the recipient id is in the output', async () => {
@@ -286,6 +291,7 @@ describe('runRowLinkProbe against the fake', () => {
     const before = w.calls.length;
     const second = await w.run({ guard: undefined as never });
     expect(second.sent).toEqual({ bookMoves: 0, achs: 0 });
+    expect(second.attempted).toEqual({ bookMoves: 0, achs: 0 });
     expect(second.lines.join('\n')).toContain('refused: the probe already ran in this process; nothing was sent');
     expect(second.failedSteps).toEqual(['second run']);
     expect(w.calls.length).toBe(before);
@@ -309,6 +315,7 @@ describe('runRowLinkProbe against the fake', () => {
     const w = world({ recipients: [] });
     const r = await w.run();
     expect(r.sent).toEqual({ bookMoves: 1, achs: 0 });
+    expect(r.attempted).toEqual({ bookMoves: 1, achs: 0 });
     expect(r.lines.join('\n')).toContain('ach 1 and ach 2: skipped (no counterparty); nothing was sent');
     expect(w.posts(new RegExp(`^/chapters/${w.chapterId}/payments$`))).toHaveLength(1);
     expect(r.failedSteps).toEqual(['find a counterparty']);
@@ -322,7 +329,9 @@ describe('runRowLinkProbe against the fake', () => {
     expect(out).not.toContain('ach 2');
     expect(w.posts(/\/simulate$/)).toHaveLength(0);
     expect(w.posts(/\/cancel$/)).toHaveLength(0);
-    expect(r.sent.achs).toBe(1);
+    expect(r.sent.achs).toBe(0);
+    expect(r.attempted.achs).toBe(1);
+    expect(out).toContain('achs sent=0 attempted=1');
   });
 
   it('K15 an ACH 1 whose send fails with an unknown outcome is not retried and not followed by an ACH 2, and says an ACH may be outstanding', async () => {
@@ -341,6 +350,8 @@ describe('runRowLinkProbe against the fake', () => {
     expect(r.lines.join('\n')).toContain('ach 1: the outcome of the send is unknown and was not retried: an ACH may be outstanding');
     expect(r.lines.join('\n')).not.toContain('ach 2');
     expect(r.failedSteps).toEqual(['send ACH 1']);
+    expect(r.sent.achs).toBe(0);
+    expect(r.attempted.achs).toBe(1);
   });
 
   it('K16 degrades: every feed read failing, and a payment read failing, are named and the run still finishes within its limits', async () => {
@@ -353,7 +364,10 @@ describe('runRowLinkProbe against the fake', () => {
     });
     const r = await w.run();
     const out = r.lines.join('\n');
-    expect(r.sent).toEqual({ bookMoves: 1, achs: 2 });
+    // The mirror reads the booking back through the same failing payment read, so the book move is `unknown` (not counted as sent) and the output says so.
+    expect(r.sent).toEqual({ bookMoves: 0, achs: 2 });
+    expect(r.attempted).toEqual({ bookMoves: 1, achs: 2 });
+    expect(out).toContain('one cent may have moved');
     expect(out).toContain('step "read book move payment" failed: HTTP 500');
     expect(out).toContain('step "read ACH 1 payment" failed: HTTP 500');
     expect(out).toMatch(/ach 1 chapter feed: new rows=0 feeRowAppearedAfterSeconds=never/);
@@ -368,6 +382,7 @@ describe('runRowLinkProbe against the fake', () => {
     const lateOut = lateRun.lines.join('\n');
     expect(lateOut).toMatch(/ach 1 chapter feed: new rows=2 feeRowAppearedAfterSeconds=30\n/);
     expect(lateOut).toMatch(/ach 1 checking feed: new rows=2 feeRowAppearedAfterSeconds=30\n/);
+    expect(lateOut).toContain('ach 1: feeds read until second 30;');
     expect(late.waited()).toBeLessThan(90);
     const never = world({ pageSize: 100, hideFee: () => true });
     const neverRun = await never.run();
@@ -375,6 +390,103 @@ describe('runRowLinkProbe against the fake', () => {
     expect(neverOut).toMatch(/ach 1 chapter feed: new rows=1 feeRowAppearedAfterSeconds=never\n/);
     expect(neverOut).toMatch(/ach 1 checking feed: new rows=1 feeRowAppearedAfterSeconds=never\n/);
     expect(never.waited()).toBeGreaterThanOrEqual(90);
+    // The ACH watch itself ran to the 90th second (the run's other waits are not part of it).
+    expect(neverOut).toContain('ach 1: feeds read until second 90;');
     expect(neverRun.failedSteps).toEqual([]);
+  });
+
+  it('K18 a return row and a fee row posted with the debit\'s own `id` on the same account are each reported as new (a row is told apart by more than `id` and `accountId`), and idEqualsDebitRowId is true for them', async () => {
+    // The shape the sandbox may take: the fee row and the R01 return row carry the debit's `id`. The fee is cut from the fake's own rows and put back with the debit's id.
+    const shape = (ctx: { simulated: string[] }, rows: Record<string, unknown>[]): Record<string, unknown>[] => {
+      const debit = rows.find((r) => r['type'] === 'achTransaction' && r['direction'] === 'Debit');
+      if (!debit) return rows;
+      const out = [...rows, { ...debit, type: 'feeTransaction', summary: 'originatedACH fee' }];
+      if (ctx.simulated.includes('returned')) out.push({ ...debit, direction: 'Credit', summary: 'ACH return R01' });
+      return out;
+    };
+    const w = world({ pageSize: 100, hideFee: () => true, shape });
+    const r = await w.run();
+    const out = r.lines.join('\n');
+    for (const feed of ['chapter', 'checking']) {
+      expect(out).toContain(`ach 1 ${feed} feed: new rows=2 feeRowAppearedAfterSeconds=1\n`);
+      expect(out).toMatch(new RegExp(`ach 1 ${feed} feed fee row: type=feeTransaction direction=Debit .* summaryHasFee=true firstSeenAtSecond=1\\n`));
+      expect(out).toContain(`ach 1 after returned ${feed} feed: new rows=1\n`);
+      expect(out).toMatch(new RegExp(`ach 1 after returned ${feed} feed row: type=achTransaction direction=Credit .* summaryMentionsReturn=true idEqualsDebitRowId=true\\n`));
+    }
+    expect(r.failedSteps).toEqual([]);
+  });
+
+  it('K19 a row that is genuinely listed twice (everything equal) is read once, and a row the baseline already had is never new', async () => {
+    const shape = (ctx: { simulated: string[] }, rows: Record<string, unknown>[]): Record<string, unknown>[] => {
+      const debit = rows.find((r) => r['type'] === 'achTransaction' && r['direction'] === 'Debit');
+      if (!debit || !ctx.simulated.includes('returned')) return rows;
+      const ret = { ...debit, direction: 'Credit', summary: 'ACH return R01' };
+      return [...rows, ret, { ...ret }];
+    };
+    const w = world({ pageSize: 100, shape });
+    const r = await w.run();
+    const out = r.lines.join('\n');
+    for (const feed of ['chapter', 'checking']) {
+      expect(out).toContain(`ach 1 after returned ${feed} feed: new rows=1\n`);
+      // the debit and fee rows of ACH 1 were read once each, and the book move's rows are not new again in the ACH watch
+      expect(out).toContain(`ach 1 ${feed} feed: new rows=2 feeRowAppearedAfterSeconds=1\n`);
+    }
+  });
+
+  it('K20 the returned simulate refused with 400 is tried once more with `returnReason`, exactly once, and the retry sends no payment', async () => {
+    const w = world({
+      tap: (c) => (/\/simulate$/.test(c.path) && (c.body as { returnCode?: string }).returnCode !== undefined ? new Response(JSON.stringify({ message: 'Unknown field returnCode' }), { status: 400 }) : undefined),
+    });
+    const r = await w.run();
+    const sims = w.posts(/\/simulate$/).map((c) => c.body);
+    expect(sims).toEqual([{ status: 'sent' }, { status: 'returned', returnCode: 'R01' }, { status: 'returned', returnReason: 'R01' }]);
+    expect(w.posts(new RegExp(`^/chapters/${w.chapterId}/payments$`))).toHaveLength(3);
+    expect(w.posts(/\/cancel$/)).toHaveLength(1);
+    const out = r.lines.join('\n');
+    expect(out).toContain('simulate returned: refused HTTP 400 errorKeys=[message]');
+    expect(out).toMatch(/simulate returned \(returnReason\): HTTP 200/);
+    expect(r.failedSteps).toEqual([]);
+    expect(r.attempted).toEqual({ bookMoves: 1, achs: 2 });
+  });
+
+  it('K21 when both field names are refused there is no third try; a refusal that is not a 400 is not retried; a refused `sent` stops the simulate', async () => {
+    const both = world({ tap: (c) => (/\/simulate$/.test(c.path) && (c.body as { status: string }).status === 'returned' ? new Response('{}', { status: 400 }) : undefined) });
+    const r1 = await both.run();
+    expect(both.posts(/\/simulate$/)).toHaveLength(3);
+    expect(r1.lines.join('\n')).toContain('simulate returned: refused with both field names');
+    expect(both.posts(new RegExp(`^/chapters/${both.chapterId}/payments$`))).toHaveLength(3);
+    const other = world({ tap: (c) => (/\/simulate$/.test(c.path) && (c.body as { status: string }).status === 'returned' ? new Response('{}', { status: 500 }) : undefined) });
+    await other.run();
+    expect(other.posts(/\/simulate$/)).toHaveLength(2);
+    const noSent = world({ tap: (c) => (/\/simulate$/.test(c.path) ? new Response('{}', { status: 400 }) : undefined) });
+    await noSent.run();
+    expect(noSent.posts(/\/simulate$/)).toHaveLength(1);
+    expect(noSent.posts(/\/cancel$/)).toHaveLength(1);
+  });
+
+  it('K22 a book move whose send ends with an unknown outcome says one cent may have moved and is not retried; the run goes on', async () => {
+    let sends = 0;
+    const w = world({
+      tap: (c) => {
+        if (c.method === 'POST' && /\/payments$/.test(c.path) && (c.body as { type?: string }).type === 'book') {
+          sends++;
+          return new Response(JSON.stringify({ message: 'Unavailable' }), { status: 503 });
+        }
+        return undefined;
+      },
+    });
+    const r = await w.run();
+    expect(sends).toBe(1);
+    expect(r.lines.join('\n')).toContain('book move: the outcome of the send is unknown and was not retried: one cent may have moved');
+    expect(r.sent.bookMoves).toBe(0);
+    expect(r.attempted.bookMoves).toBe(1);
+    expect(r.lines.join('\n')).toContain('bookMoves sent=0 attempted=1');
+  });
+
+  it('K23 a row is told apart by its whole identity: same id and account with another direction or type is another row; equal everything is one', () => {
+    const base = { id: 'r1', accountId: 'a1', type: 'bookTransaction', direction: 'Debit', amount: '100', createdAt: '2026-12-18T10:00:00Z' };
+    const key = (o: Record<string, unknown>): string => rowView({ ...base, ...o }, 1)!.key;
+    expect(key({})).toBe(key({}));
+    for (const other of [{ direction: 'Credit' }, { type: 'feeTransaction' }, { amount: '249' }, { createdAt: '2026-12-18T10:00:01Z' }, { accountId: 'a2' }, { id: 'r2' }]) expect(key(other)).not.toBe(key({}));
   });
 });
