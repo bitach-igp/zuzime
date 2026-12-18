@@ -31,6 +31,32 @@ read. "Required" means the job skips unless all of them are set.
 
 The workflow also uses the built-in `GITHUB_TOKEN` (to file issues); it is not something to add.
 
+## Running one port, or the Crowded probe, on demand
+
+A manual run ("Run workflow", or `gh workflow run sandbox-contract.yml`) takes two inputs. The weekly schedule has none: it always runs every
+port and never the probe.
+
+- `ports`: `all` (the default) or a comma list of port names with no spaces, from `stripe`, `twilio`, `postmark`, `expo`, `crowded`. Whole
+  names are matched, so `crowded,expo` runs those two and `crowdedx` runs none. A value that names no port runs no port job, and the run
+  shows every job as skipped. The "Ports with no sandbox suite" notice runs only for `all`. The Twilio, Postmark and Expo jobs send a test
+  SMS, email and push, so pick the port you mean.
+- `crowded_row_link_probe`: `false` (the default) or `true`. When `true` and the `crowded` port is selected, the Crowded job runs one more
+  step after its suite: the row-link probe of T-1682 (`Crowded row link sandbox` in `packages/adapters/src/sandbox.contract.test.ts`). The
+  step is the only place that sets `CROWDED_SANDBOX_ROW_LINK`, so the suite step and the weekly run leave the probe skipped.
+
+Only the Crowded suite, with the probe:
+
+    gh workflow run sandbox-contract.yml -f ports=crowded -f crowded_row_link_probe=true
+
+What it moves, all in the Crowded SANDBOX (the test refuses any other host): one 1-cent book move to a throwaway wallet, and at most two
+1-dollar ACHes to the saved sandbox recipient (the first is driven through the sandbox simulate, the second is cancelled at once). The
+counts are enforced in code, not by this workflow. Each run sends them again, so run it once per question.
+
+GitHub Actions logs in this public repository are public, so the probe prints names, booleans and counts only (field names, row and
+failure counts, seconds and plain status words; a refused call's message is cut and has ids, emails and digit runs masked).
+The token is never printed: it stays in the repository secret `CROWDED_SANDBOX_TOKEN` (with `CROWDED_SANDBOX_CHAPTER_ID` and `CROWDED_BASE_URL`), which
+the job reads, so the person or agent who starts the run never sees it. A failed probe fails the job and files the usual issue.
+
 ## Ports with no sandbox suite yet
 
 Airalo, Cover Genius, WorkOS and Apple/Google sign-in have contract suites against their fakes only. No test reads a sandbox
