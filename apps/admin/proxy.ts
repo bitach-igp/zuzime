@@ -7,7 +7,7 @@ import { getConfig } from './src/config.ts';
 import { ADMIN_ROLES_HEADER, ADMIN_SESSION_HEADER, ADMIN_SUBJECT_HEADER, adminProxy } from './src/auth/proxy.ts';
 import { consoleSigner, type ConsoleSigner } from './src/auth/console-assertion.ts';
 import { applySecurityHeaders, contentSecurityPolicy, newNonce } from './src/auth/security-headers.ts';
-import { clearedStaffSessionCookie, cookieName, resolveStaffSession, STAFF_SESSION_COOKIE_BASE, type StaffResolver } from './src/auth/staff-session.ts';
+import { assertionClock, clearedStaffSessionCookie, cookieName, resolveStaffSession, STAFF_SESSION_COOKIE_BASE, type StaffResolver } from './src/auth/staff-session.ts';
 
 const cfg = getConfig();
 // The session cookie's name on the wire: `__Host-` prefixed outside a local console. A cookie under the old bare name is not read (T-1510).
@@ -22,7 +22,7 @@ const staff: StaffResolver | undefined =
           signer = undefined; // a failed key import is not cached for the life of the process
           throw e;
         });
-        return resolveStaffSession({ baseUrl: cfg.ADMIN_API_URL_IL, signer: await signer }, secret, { clientIp });
+        return resolveStaffSession({ baseUrl: cfg.ADMIN_API_URL_IL, signer: await signer, ...assertionClock(cfg) }, secret, { clientIp });
       }
     : undefined;
 
