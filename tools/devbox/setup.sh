@@ -132,6 +132,7 @@ rm -f "/etc/sudoers.d/${DEV_USER}"
 # Everything inside the dev user's home is written AS dev (runuser), so a symlink swapped in after the early check gains root nothing.
 as_dev() { runuser -u "$DEV_USER" -- "$@"; }
 # Writes stdin to a dev path through fd 0 (dev cannot re-open root's pipe as /dev/stdin); umask 077 gives a 0600 file.
+# shellcheck disable=SC2016 # the single quotes are deliberate: "$1" is expanded by the inner sh, not here
 as_dev_write() { runuser -u "$DEV_USER" -- sh -c 'umask 077; cat >"$1" && chmod 600 "$1"' sh "$1"; }
 as_dev install -d -m 0700 "${DEV_HOME}/.ssh"
 # Only the accepted key lines are installed; a re-run replaces the file with the given key.
@@ -172,7 +173,8 @@ log "ufw: SSH from ${SSH_FROM} only"
 ufw default deny incoming >/dev/null
 ufw default allow outgoing >/dev/null
 # After a recovery ufw is off and lists no rules: turn it on first so the delete loop can see (and remove) the old address.
-if ufw status | grep -q '^Status: inactive'; then ufw --force enable >/dev/null; fi
+UFW_STATE=$(ufw status || true)
+if grep -q '^Status: inactive' <<<"$UFW_STATE"; then ufw --force enable >/dev/null; fi
 # A new address replaces the old rule: delete every rule this script made before adding the new one.
 while num="$(ufw status numbered | sed -n 's/^\[ *\([0-9][0-9]*\)\].*zuz-devbox-ssh.*$/\1/p' | head -n 1)" && [ -n "$num" ]; do
   ufw --force delete "$num" >/dev/null

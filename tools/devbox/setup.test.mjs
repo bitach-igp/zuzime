@@ -466,7 +466,7 @@ test('setup.sh removes the sshd drop-in when sshd -t fails, and checks the key w
 test('dev-home writes run as dev through runuser, no root-side install or chown touches a dev path, and ufw is always re-enabled', () => {
   assert.doesNotMatch(code, /\/dev\/stdin/, 'dev cannot re-open root\'s pipe');
   assert.match(code, /as_dev_write\(\) \{ runuser -u "\$DEV_USER" -- sh -c 'umask 077; cat >"\$1"/);
-  assert.match(code, /Status: inactive'; then ufw --force enable/, 'an inactive ufw is enabled before the old rule is looked for');
+  assert.match(code, /Status: inactive[^\n]*; then ufw --force enable/, 'an inactive ufw is enabled before the old rule is looked for');
   assert.match(code, /as_dev\(\) \{ runuser -u "\$DEV_USER" -- "\$@"; \}/);
   for (const l of code.split('\n')) {
     if (/DEV_HOME|AUTH_KEYS|ENV_FILE/.test(l) && /\b(install|chown|chmod|mkdir|cat >|tee|ln|cp|mv)\b/.test(l) && !/^\s*#/.test(l)) {
