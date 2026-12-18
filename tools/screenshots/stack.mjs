@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ROOT } from './lib.mjs';
-import { spawnSpec, stopPlan } from './spawn-spec.mjs';
+import { isRunDirectly, spawnSpec, stopPlan, watchChild } from './spawn-spec.mjs';
 
 export const PORTS = { api: 3000, panel: 4010, member: 8081, console: 3100, institution: 3200, ready: 4099 };
 export const URLS = {
@@ -60,7 +60,8 @@ export async function startStack({ logDir = fs.mkdtempSync(path.join(os.tmpdir()
     const spec = spawnSpec(process.platform, command, args);
     const child = spawn(spec.command, spec.args, { ...spec.options, cwd, env: { ...process.env, ...env }, stdio: ['ignore', out, out] });
     const entry = { name, child, alive: true };
-    child.on('exit', () => (entry.alive = false));
+    // T-1689: an `error` event (a failed spawn) is handled: one safe line, and the rest of the stack is stopped.
+    watchChild(entry, child, { log: (line) => process.stderr.write(`${line}\n`), onFail: () => void stop() });
     children.push(entry);
     return entry;
   };
@@ -69,11 +70,14 @@ export async function startStack({ logDir = fs.mkdtempSync(path.join(os.tmpdir()
     if (plan.kind === 'taskkill') spawnSync(plan.command, plan.args, { stdio: 'ignore', windowsHide: true });
     else process.kill(plan.pid, plan.signal);
   };
-  const stop = async () => {
+  let stopping;
+  const stopAll = async () => {
     for (const { child, alive } of children) if (alive) try { end(child.pid, 'SIGTERM'); } catch { /* already gone */ }
     await sleep(1500);
     for (const { child, alive } of children) if (alive) try { end(child.pid, 'SIGKILL'); } catch { /* already gone */ }
   };
+  // One stop however many callers (a child's error, the failed start, the caller): they share the same run.
+  const stop = () => (stopping ??= stopAll());
   try {
     const demo = path.join(ROOT, 'apps/demo');
     const api = start('stack', process.execPath, ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', 'src/record/stack.ts'], demo, {
@@ -105,7 +109,7 @@ export async function startStack({ logDir = fs.mkdtempSync(path.join(os.tmpdir()
 }
 
 // `node tools/screenshots/stack.mjs` starts the stack and leaves it up (for trying a flow by hand); Ctrl-C stops it.
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isRunDirectly(import.meta.url, process.argv[1])) {
   const stack = await startStack();
   // The run's own throwaway staff key, for `record.mjs --attach <logDir>` (mode 600, in the run's temp directory).
   fs.writeFileSync(path.join(stack.logDir, 'staff.json'), JSON.stringify(stack.staff), { mode: 0o600 });
