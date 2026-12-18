@@ -17,6 +17,8 @@ const doc = () => {
 };
 
 // The sections that open the record, in this order (more may follow; these come first).
+const STEPS = 17; // twelve ordered steps and the five items no setup doc prescribes
+
 const OPENING = [
   'What this is',
   'Who runs it, and where',
@@ -40,11 +42,22 @@ function steps(text) {
 }
 
 const plain = (s) => s.replace(/`/g, '').replace(/\s+/g, ' ').trim();
-const headingsOf = (file) =>
-  read(file)
-    .split('\n')
-    .filter((l) => /^#{1,6} /.test(l))
-    .map((l) => plain(l.replace(/^#+\s+/, '')));
+// The headings of a file, as plain text; a `#` line inside a fenced code block is a comment, not a heading.
+function headingsIn(text) {
+  const out = [];
+  let fence = null;
+  for (const l of text.split('\n')) {
+    const f = /^\s*(`{3,}|~{3,})/.exec(l);
+    if (f) {
+      if (fence === null) fence = f[1][0];
+      else if (f[1][0] === fence) fence = null;
+      continue;
+    }
+    if (fence === null && /^#{1,6} /.test(l)) out.push(plain(l.replace(/^#+\s+/, '')));
+  }
+  return out;
+}
+const headingsOf = (file) => headingsIn(read(file));
 
 // The `- **Follow:**` lines of a step: the file each link names (resolved from docs/ops) and the quoted headings after it.
 function follows(step) {
@@ -56,7 +69,8 @@ function follows(step) {
       continue;
     }
     const file = resolve(ROOT, dirname(DOC), link[1]).slice(ROOT.length).replaceAll('\\', '/');
-    const headings = [...line.slice(link.index + link[0].length).matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    // A quoted heading may hold quotes of its own: the closing quote is the one followed by punctuation, a space or the end.
+    const headings = [...line.slice(link.index + link[0].length).matchAll(/"(.+?)"(?=[,.;\s]|$)/g)].map((m) => m[1]);
     refs.push({ line, file, headings });
   }
   return refs;
@@ -95,15 +109,28 @@ test('TST-STG-001 the record opens with what it is, who runs it, that production
 
 test('TST-STG-002 the steps are numbered from 1 without a gap and carry every field', () => {
   const list = steps(doc());
-  assert.ok(list.length >= 12, `expected at least the twelve ordered steps, got ${list.length}`);
+  assert.equal(list.length, STEPS, 'a step was added or lost');
   assert.deepEqual(list.map((s) => s.n), list.map((_, i) => i + 1));
   for (const s of list) {
     for (const label of ['Follow', 'Where', 'Run or check', 'Expected', 'Stop when', 'Evidence']) {
       assert.ok(bullet(s, label).length >= 1, `step ${s.n} has no "${label}" line`);
     }
     assert.match(bullet(s, 'Where').join(' '), /CloudShell|PC/, `step ${s.n} does not say CloudShell or the PC`);
-    assert.match(bullet(s, 'Stop when').join(' '), /stop and report/i, `step ${s.n} has no stop-and-report condition`);
+    assert.match(bullet(s, 'Stop when').join(' '), /stop and report\.$/i, `step ${s.n}: the stop condition does not end in "stop and report"`);
   }
+});
+
+// What a person may write on a Result line once a step is run (the file as delivered holds only NOT RUN).
+const ALLOWED_RESULT = /^- Result: (?:NOT RUN|PASS|FAIL|BLOCKED: \S.*)$/;
+
+test('TST-STG-009 the record names the Result values a person may use, and no others are accepted', () => {
+  const how = doc().split('## How to record a step')[1].split('\n## ')[0];
+  for (const v of ['NOT RUN', 'PASS', 'FAIL', 'BLOCKED: ']) assert.ok(how.includes(`\`${v}`), `"${v}" is not named`);
+  for (const ok of ['- Result: NOT RUN', '- Result: PASS', '- Result: FAIL', '- Result: BLOCKED: flag off (wallet)']) assert.match(ok, ALLOWED_RESULT);
+  for (const bad of ['- Result: BLOCKED', '- Result: BLOCKED:', '- Result: DONE', '- Result: pass', '- Result: PASS, mostly', '- Result:']) {
+    assert.doesNotMatch(bad, ALLOWED_RESULT);
+  }
+  for (const s of steps(doc())) assert.match(s.body.split('\n').find((l) => /^- Result:/.test(l)) ?? '', ALLOWED_RESULT);
 });
 
 test('TST-STG-003 every Result line says NOT RUN and every Date/By line is empty', () => {
@@ -137,7 +164,7 @@ test('TST-STG-004 every Follow line names a file that exists and a heading that 
       const have = headingsOf(r.file);
       for (const h of r.headings) {
         assert.ok(
-          have.some((x) => x.includes(plain(h))),
+          have.includes(plain(h)),
           `step ${s.n}: no heading "${h}" in ${r.file}`,
         );
       }
@@ -178,19 +205,25 @@ test('TST-STG-006 a step that runs Terraform or moves services names delete and 
   }
 });
 
-test('TST-STG-007 the file is public-safe: no ARN, account id, email, key, token or URL with a secret', () => {
+test('TST-STG-007 the file is public-safe: no ARN, account id, email, key, token, address or resource id, and only placeholder hosts', () => {
   const text = doc();
   assert.doesNotMatch(text, /\barn:/i);
   assert.deepEqual([...text.matchAll(/(?<![0-9A-Za-z])\d{12}(?![0-9A-Za-z])/g)].map((m) => m[0]), []);
   assert.deepEqual([...text.matchAll(/[\w.+-]+@[\w-]+\.[\w.-]+/g)].map((m) => m[0]), []);
   assert.doesNotMatch(text, /\b[0-9a-f]{32,}\b/i);
   assert.doesNotMatch(text, /sha256:[0-9a-f]{8}/i);
-  assert.doesNotMatch(text, /\bAKIA[0-9A-Z]{12,}\b/);
+  assert.doesNotMatch(text, /\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{12,}\b/);
+  assert.doesNotMatch(text, /\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}|github_pat_|\bxox[abprs]-|\beyJ[A-Za-z0-9_-]{10,}/);
   assert.doesNotMatch(text, /-----BEGIN/);
+  assert.doesNotMatch(text, /(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])/, 'an IPv4 address');
+  assert.doesNotMatch(text, /\b(?:vpc|sg|subnet|rtb|igw|nat|eni|vol|i|ami|snap)-[0-9a-f]{8,}\b/, 'a resource id');
+  assert.doesNotMatch(text, /\b[a-z0-9-]+\.(?:rds|elb|cache)\.amazonaws\.com|\.[a-z0-9-]+\.rds\./i);
+  // Every URL is a staging host under the `<domain>` placeholder, a repository link or the GitHub documentation.
+  const hostOk = /^https:\/\/(?:(?:[a-z0-9-]+\.)+<domain>|github\.com\/bitach-igp\/zuzime|docs\.github\.com)(?:\/[A-Za-z0-9\/_.-]*)?$/;
   for (const m of text.matchAll(/\bhttps?:\/\/\S+/g)) {
     const url = m[0].replace(/[`),.;]+$/, '');
+    assert.match(url, hostOk, `a URL that is not a placeholder host or a repository link: ${url}`);
     assert.doesNotMatch(url, /[?@=#]|token|secret|password|key/i, `a URL that could carry a secret: ${url}`);
-    assert.match(url, /<[a-z ]+>|docs\.|github\.com\/bitach-igp\//, `a concrete host that is not a placeholder: ${url}`);
   }
 });
 
@@ -199,4 +232,53 @@ test('TST-STG-008 every card the record names exists', () => {
   const named = new Set(doc().match(/\bT-\d{4}\b/g) ?? []);
   assert.ok(named.has('T-0060'), 'the record must name the card it serves');
   for (const id of named) assert.ok(have.has(id), `${id} is not a card`);
+});
+
+// The facts the record states about the release chain are the workflow's own (T-1687 review).
+test('TST-STG-010 step 2 states that a release run also deploys staging, and the one switch the docs give for merges', () => {
+  const step = steps(doc()).find((x) => x.n === 2);
+  assert.ok(step, 'no step 2');
+  for (const word of ['deploy-staging', 'RELEASE_ON_MERGE', 'handoff']) assert.ok(step.body.includes(word), `step 2 does not name ${word}`);
+  const wf = read('.github/workflows/release.yml');
+  assert.match(wf, /deploy-staging:[\s\S]*?needs: \[resolve, summary\]/, 'release.yml no longer runs deploy-staging after summary');
+  assert.match(wf, /handoff:[\s\S]*?needs: \[resolve, deploy-staging\]/, 'the handoff no longer needs staging');
+  assert.ok(wf.includes('RELEASE_ON_MERGE'), 'release.yml no longer reads RELEASE_ON_MERGE');
+  assert.match(read('docs/setup/release.md'), /`RELEASE_ON_MERGE`[^\n]*unset, a push to main skips `release\.yml`/);
+});
+
+test('TST-STG-011 the restore drill says which RUN-08 items it skips and that no flag is flipped', () => {
+  const step = steps(doc()).find((x) => x.n === 12);
+  assert.ok(step, 'no step 12');
+  const text = step.body.replace(/\s+/g, ' ');
+  assert.match(text, /no flag is flipped/i);
+  assert.match(text, /skipped/i);
+  const run08 = read('docs/runbooks/RUN-08-restore-from-backup.md');
+  for (const [phrase, mine] of [
+    ['flip every money flag off', /flip every money flag off/],
+    ['Tell the bank contact', /tell the bank contact/i],
+    ['Rebuild the balance cache', /rebuild the balance cache|rebuildBalanceCache/i],
+    ['Reconcile against every provider', /reconcile/i],
+    ['Every money flag back on', /money flag back on/i],
+  ]) {
+    assert.ok(run08.toLowerCase().includes(phrase.toLowerCase()), `RUN-08 no longer says "${phrase}"`);
+    assert.match(text, mine, `step 12 does not list "${phrase}" as skipped`);
+  }
+});
+
+test('TST-STG-012 a command that no setup doc gives is marked, and T-0060\'s Client VPN item is replaced in the record itself', () => {
+  const text = doc();
+  for (const cmd of ['gh variable list', 'aws rds restore-db-instance-to-point-in-time', 'aws secretsmanager describe-secret', 'aws ecs describe-tasks']) {
+    const holders = steps(text).flatMap((s) => ['Run or check', 'Expected', 'Evidence'].flatMap((l) => bullet(s, l))).filter((b) => b.includes(cmd));
+    assert.ok(holders.length >= 1, `${cmd} is not in the record`);
+    for (const b of holders) assert.match(b, /not in the setup docs/i, `${cmd} is not marked`);
+  }
+  const what = text.split('## Who runs it, and where')[0];
+  assert.match(what, /Client VPN/);
+  assert.match(what, /admin-public-sign-in/);
+  assert.match(what, /step 13/i);
+});
+
+test('TST-STG-013 a comment line inside a fenced block is not a heading', () => {
+  const text = ['# Real', '```sh', '# a comment', '## also a comment', '```', '## Next', '~~~', '# tilde comment', '~~~'].join('\n');
+  assert.deepEqual(headingsIn(text), ['Real', 'Next']);
 });

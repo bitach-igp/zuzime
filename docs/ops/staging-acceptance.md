@@ -12,6 +12,10 @@ The steps follow the setup docs in the order they prescribe: release, the first 
 bootstrap, deploy, the smoke suite, then one sign-in, one add-money, one P2P send and the restore drill of RUN-08. The
 five items after them are the rest of what T-0060 lists; no setup doc prescribes their procedure yet.
 
+T-0060's text also asks for a Client VPN that reaches the admin app and nothing else does. Since T-1500 the admin console
+is on the public host behind its WAF, with no VPN (`infra/terraform/README.md`, "Bootstrap order", item 6). So the
+smoke check `admin-public-sign-in` (step 8) and the staff sign-in of step 13 take that item's place here.
+
 ## Who runs it, and where
 
 A person with AWS administrator access in the club-staging account, who signs in and does any MFA themselves. Steps 1
@@ -32,7 +36,7 @@ and compare it with the account the step names. Do not paste the number.
 
 Nothing here reads, plans or changes club-prod or the older systems that account also runs. No step names a production
 resource. A session that shows any account other than the one a step names: stop and report. The money flags are out of
-scope too: this record never turns a flag on, and a step whose flag is off is recorded `BLOCKED` with the flag's name.
+scope too: this record never turns a flag on, and a step whose flag is off is recorded `BLOCKED: flag off (<flag name>)`.
 
 ## Nothing is recorded yet
 
@@ -51,16 +55,22 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   sandbox credentials that the staging variables select. None of them is written here.
 - If staging already holds resources, "from nothing" means taking them down first. Whether to tear staging down is a
   separate decision for the owner. It is not a step of this record, and an agent never takes it. Until it is made, step 1
-  stays `NOT RUN` with the reason, or the run is recorded as not from nothing.
+  is recorded `BLOCKED: staging is not empty`, or the run is recorded as not from nothing.
+- No release lands on staging while the drill runs, or every one that does is recorded. A merge to `main` that changes more
+  than docs releases and deploys staging only while the repository variable `RELEASE_ON_MERGE` is `true`; step 2 says
+  how that interacts with steps 3 to 8.
 
 ## How to record a step
 
-- Set `Result:` to `PASS`, `FAIL` or `BLOCKED` followed by a reason in words. Leave it `NOT RUN` until the step is run.
+- Set `Result:` to one of `NOT RUN` (the state as delivered), `PASS`, `FAIL` or `BLOCKED: <a reason in words>`. Nothing
+  else is a result.
 - Set `Date/By:` to the UTC date and the initials or role of the person, never a full name or an e-mail address.
 - Attach only the masked lines the step's `Evidence:` names. Replace every account id with `<staging id>` or
   `<shared id>`, every ARN, role, key and resource id with `<id>`, every address, phone number and one-time code with
   `<value>`. Full output stays in the person's terminal and is not committed. If a line holds anything you are unsure
   about, mask it.
+- A command marked "(not in the setup docs: confirm)" is the AWS or GitHub CLI's own and a suggestion: check it does what
+  the step needs before relying on it, and write down the command actually used.
 - A stop condition is not a failure to push through. Stop, write what was seen in words, set `Result:` to `FAIL` or
   `BLOCKED`, and report. The rule for every step: a plan or action that would delete or replace a resource, or any plan
   line outside the one the step expects, stops the run.
@@ -74,39 +84,63 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Follow:** [docs/setup/deploy.md](../setup/deploy.md), "Human steps (once)".
 - **Where:** CloudShell in club-staging for the empty-account lists; the PC for the GitHub checks (GitHub is read from the
   PC, signed in by the person).
-- **Run or check:** in the staging region, list what ZuZ would own and read each list:
+- **Run or check:** in the staging region, list what ZuZ would own and read each list (these list commands are not in the
+  setup docs: confirm each):
   - `aws ecs list-clusters`, `aws rds describe-db-instances --query 'DBInstances[].DBInstanceIdentifier'`,
     `aws ec2 describe-vpcs --query 'Vpcs[?!IsDefault].VpcId'`
   - `aws secretsmanager list-secrets --filters Key=name,Values=zuz/staging/ --query 'SecretList[].Name'`
   - `aws ssm get-parameters-by-path --path /zuz/staging/ --recursive --query 'Parameters[].Name'`
   - on the PC, only the names of what GitHub holds: `gh variable list --repo bitach-igp/zuzime --json name --jq '.[].name'`
-    and the same with `--env staging`; secrets by name only (`gh secret list --env staging`). Never print a value.
+    and the same with `--env staging` (a GitHub CLI command, not in the setup docs: confirm it prints names only), and
+    `gh secret list --env staging` (names only). Never print a value.
 - **Expected:** every AWS list is empty. The repository variable names of "4. Set the repository variables" are present,
   `AWS_WORKLOAD_REGION` among them, and the environment `staging` holds `TERRAFORM_VARS` and `PAGER_ENDPOINT`.
-- **Stop when:** a list is not empty, or a name is missing: stop and report. Do not delete anything to make a list
-  empty, and do not create the missing variable from this record; whether to take staging down is the owner's decision
-  ("What from nothing requires").
+- **Stop when:** a list is not empty, or a name is missing. Do not delete anything to make a list empty, and do not
+  create the missing variable from this record; whether to take staging down is the owner's decision (see "What
+  \"from nothing\" requires"). Stop and report.
 - **Evidence:** the five lists as `empty` or the count of entries; the variable and secret names present, as a list of
   names.
 - Result: NOT RUN
 - Date/By:
 
-### Step 2. Release one commit and read its record
+### Step 2. A release to deploy, and its record
 
-- **Follow:** [docs/setup/release.md](../setup/release.md), "Release a commit" and "The release record (T-0087)".
+- **Follow:** [docs/setup/release.md](../setup/release.md), "Release a commit".
+- **Follow:** [docs/setup/release.md](../setup/release.md), "The release record (T-0087)".
 - **Follow:** [docs/setup/release.md](../setup/release.md), "Check it worked".
-- **Where:** PC for `gh`; CloudShell (club-shared session) for the AWS reads.
-- **Run or check:** use the tag of the newest green release on `main`, or start one for a commit already on `main`:
-  `gh workflow run release.yml --repo bitach-igp/zuzime --ref main -f ref=<commit>`. Then read the record
-  (`aws ssm get-parameter --name /zuz/release/images/<tag> --query Parameter.Value --output text | jq .`) and the push time of each of
-  the five images (the loop of "Check it worked"). Staging runs from the eu-west-1 replica: check each digest of the
-  record exists there (the paragraph 'Before the first eu-west-1 deploy' near the top of `release.md` names the check).
-- **Expected:** the release run is green; the record names exactly `admin`, `api`, `console`, `migrate` and `worker`, each
-  with a digest; each image prints a push time; each digest is found in the replica region. No image failed the scan gate.
-- **Stop when:** the run is red, a digest is missing in the replica, or the scan gate failed: stop and report. Do not
-  deploy that tag, and do not copy or re-push an image to make it appear.
-- **Evidence:** the tag (`sha-` and 12 characters is not secret), the five repository names with `present`, the run's
-  result word. Not the digests, not the registry host.
+- **Follow:** [docs/setup/deploy.md](../setup/deploy.md), "The release chain (T-0079)".
+- **Where:** PC for `gh`; CloudShell (a club-shared read session) for the AWS reads.
+- **Run or check:** take the newest tag whose record already exists (`aws ssm get-parameter --name /zuz/release/images/<tag>
+  --query Parameter.Value --output text | jq .`, "Reading one" in "The release record"); no run is needed then. Only if
+  there is none, start one: `gh workflow run release.yml --repo bitach-igp/zuzime --ref main -f ref=<commit on main>`.
+  Then the push time of each of the five images (the loop of "Check it worked") and, since staging runs from the eu-west-1
+  replica, that each digest of the record exists there (the paragraph 'Before the first eu-west-1 deploy' near the top of
+  `release.md` names the check). What a release run does, from the workflow and "The release chain (T-0079)":
+  - its jobs `resolve`, the five image jobs, `record` and `summary` build, scan and record the images;
+  - the job `deploy-staging` then always calls `deploy.yml` (it needs `summary`), and `handoff` (the prod proposal) and
+    the preview re-migration need `deploy-staging` green;
+  - on an empty staging `deploy-staging` cannot pass: "the first apply of an environment is not a deploy" and the
+    workflow "needs the environment to exist" (`deploy.md`, "Why migrate first, and how the order is enforced"). It fails
+    early, before anything is changed: "AccessDenied assuming `zuz-deploy`: step 3 not applied" or the guarded-set
+    refusal, "nothing is migrated, rolled or marked" (`release.md`, "Roll-out of the staging deploy record (T-0076,
+    T-0089, T-0019, T-0039, T-0090)"). `handoff` is then skipped. That red job is expected here and is not this step's result;
+  - a merge to `main` runs this workflow, and so `deploy-staging`, only while the repository variable `RELEASE_ON_MERGE`
+    is `true` and the merge changes more than docs ("The release chain" and the variables table in `release.md`: unset, "a
+    push to main skips `release.yml`"). While steps 3 to 8 run, such a merge would deploy a newer tag on staging, and
+    `deploy.yml`'s order check refuses an older tag after a newer one. The setup docs give no other switch. Read whether
+    the variable is set (names only, as in step 1) and write the answer in the evidence. The variable is the repository
+    admin's to change; this record does not change it.
+- **Expected:** for the tag used, the record names exactly `admin`, `api`, `console`, `migrate` and `worker`, each with a
+  digest; each image prints a push time; each digest is found in the replica region. If a run was started: `resolve`, the
+  five image jobs, `record` and `summary` are green, `deploy-staging` is red at its first checks with nothing changed, and
+  `handoff` is skipped. No image failed the scan gate. The evidence says whether `RELEASE_ON_MERGE` is set, and, if it is,
+  that its admin paused it for the drill or that every tag deployed meanwhile is written down in step 7.
+- **Stop when:** an image job, `record` or `summary` is red, the scan gate failed, or a digest is missing in the replica;
+  or `deploy-staging` got past its credentials and guarded-set checks (a migrate or apply step ran); or a release started
+  while this step ran and the state of `RELEASE_ON_MERGE` is not written down. Do not deploy a tag that failed the scan
+  gate, and do not copy, re-push, delete or replace an image to make it appear. Stop and report.
+- **Evidence:** the tag (`sha-` and 12 characters is not secret), the five repository names with `present`, the result
+  word of each job of a run if one was started, and `RELEASE_ON_MERGE: set` or `not set`. Not the digests, not the registry host.
 - Result: NOT RUN
 - Date/By:
 
@@ -115,19 +149,21 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Follow:** [infra/terraform/README.md](../../infra/terraform/README.md), "Bootstrap order" (item 4).
 - **Follow:** [docs/setup/deploy.md](../setup/deploy.md), "Why migrate first, and how the order is enforced".
 - **Follow:** [docs/setup/deploy.md](../setup/deploy.md), "Human steps (once)" (item 4: confirm the pager subscription).
+- **Follow:** [docs/setup/release.md](../setup/release.md), "3. Apply `infra/terraform/envs/shared`" (the saved-plan way of applying).
 - **Where:** PC (Terraform 1.9.8, a checkout of the commit of step 2, the staging operator session that assumes
   `OrganizationAccountAccessRole`).
 - **Run or check:** `terraform init -backend-config=backend.hcl`, then `terraform plan -out staging.tfplan` with the
   README's variables plus the tag of step 2 and its record digests (`image_tag`, `image_digests`); read the plan; only
-  then `terraform apply staging.tfplan`. Afterwards `terraform output -json | jq 'keys'` and the pager check
-  (`aws sns list-subscriptions-by-topic` on the `staging-pages` topic).
-- **Expected:** the plan has creates and reads only: "Plan: N to add, 0 to change, 0 to destroy". The apply ends without
-  error; the output keys include `migrate_task` and `ecs_service_names`; the pager subscription is confirmed (not
+  then `terraform apply staging.tfplan`. The README shows a direct `terraform apply`; the saved plan is the way
+  `release.md` applies `envs/shared` ("apply only that saved plan"), so the plan that was read is the plan that is
+  applied. Afterwards `terraform output -json | jq 'keys'` (key names only) and the pager check
+  (`aws sns list-subscriptions-by-topic` on the `staging-pages` topic, as `deploy.md` item 4 says).
+- **Expected:** the plan shows creates only, with nothing to change or destroy (the setup docs state no exact count: write
+  the summary line as Terraform prints it). The apply ends without error; the output keys include `migrate_task` and `ecs_service_names`; the pager subscription is confirmed (not
   `PendingConfirmation`) after the person opens the confirmation request. The services may not be stable yet (secrets and
   the database come next); record what is seen, stability is proved in step 7.
-- **Stop when:** the plan shows any change or destroy, or a replace (`-/+`): stop and report, and do not apply. Any
-  action that would delete or replace a resource, or any plan line outside the creates above, is the same: stop and
-  report. A plan that names an account other than club-staging stops the run.
+- **Stop when:** the plan shows any change, destroy or replace (`-/+`), any action that would delete or replace a
+  resource, any plan line outside the creates above, or an account other than club-staging. Do not apply. Stop and report.
 - **Evidence:** the plan's summary line, the apply's last line, the output key names, `confirmed` or `pending`.
   Never an output value, a plan body or an id.
 - Result: NOT RUN
@@ -145,10 +181,11 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Expected:** the first dry run prints `would-load` for each generated secret and nothing else; the real run prints
   `loaded` for each; the last dry run prints `kept` for each generated secret and no `would-load`. No line says
   `invalid`, `no-container`, `pair-mismatch`, `pair-incomplete` or `failed`. The vendor containers the selected providers
-  need each hold a value (checked by name with `aws secretsmanager describe-secret`, never by reading the value).
+  need each hold a value (checked by name with `aws secretsmanager describe-secret`, which is not in the setup docs: confirm
+  it, and never by reading the value).
 - **Stop when:** any `invalid`, `no-container`, `pair-mismatch`, `pair-incomplete`, `failed` or `rotated` line, or a
-  `kept` on a first run: stop and report. Never use `--rotate`, never name `pii-data-key` or `pii-index-key`, and do not
-  delete or replace a secret to clear a line.
+  `kept` on a first run. Never use `--rotate`, never name `pii-data-key` or `pii-index-key`, and do not delete or replace
+  a secret to clear a line. Stop and report.
 - **Evidence:** the tool's output lines (they hold names and one word each, no value), and the list of vendor container
   names that now hold a value.
 - Result: NOT RUN
@@ -161,13 +198,14 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Where:** CloudShell in club-staging (the task is started through the ECS API; no route into the VPC is needed).
 - **Run or check:** the four `db-*` secrets hold values (step 4). Take the cluster, task definition, subnets and
   security groups from `terraform output migrate_task` (PC) and start the one-off task with `aws ecs run-task` as in "Run it".
-  Read `aws ecs describe-tasks` (stop code and container exit code) and the task's log group `/zuz/zuz-staging-migrate`.
-- **Expected:** the log prints `ok   roles`, `ok   passwords and grants` and `ok   migrate` in that order; the container exits
-  0 and the stop code is `EssentialContainerExited`. No password appears.
-- **Stop when:** a `FAIL <step>` line or a non-zero exit: stop and report; the task is safe to start again once the cause
-  is known, but do not edit a role or a grant by hand. Any action that would delete or replace a resource, or a task
-  definition other than the one `migrate_task` names: stop and report.
-- **Evidence:** the three `ok` lines, the stop code and the exit code. Not the network configuration.
+  Read the container's exit code (`aws ecs describe-tasks`, not in the setup docs: confirm) and the task's log group
+  `/zuz/zuz-staging-migrate`.
+- **Expected:** the log prints `ok   roles`, `ok   passwords and grants` and `ok   migrate` in that order, and the task
+  exits 0 ("it exits non-zero on the first failure"). No password appears.
+- **Stop when:** a `FAIL <step>` line or a non-zero exit, any action that would delete or replace a resource, or a task
+  definition other than the one `migrate_task` names. The task is safe to start again once the cause is known, but do not
+  edit a role or a grant by hand. Stop and report.
+- **Evidence:** the three `ok` lines and the exit code. Not the network configuration.
 - Result: NOT RUN
 - Date/By:
 
@@ -185,9 +223,9 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   logs `done` with `created: 0, existing: 10`. Each run logs a `founding_invite` line per address while fewer than two admins
   are active (the second run issues new codes and revokes the first: hand out the codes from the last run only). The legal
   line says `0 of 7`. With a route into the VPC: ten system accounts, and one `zuz_staff.founding_issued` audit row per code.
-- **Stop when:** a `failed` line, exit 1, or a count other than ten on a first run: stop and report. The founding codes are
-  secret: do not paste a `founding_invite` line or any code. Any action that would delete or replace a resource: stop
-  and report. A query that cannot run for lack of a route is `BLOCKED` for that query, not a pass.
+- **Stop when:** a `failed` line, exit 1, a count other than ten on a first run, or any action that would delete or
+  replace a resource. The founding codes are secret: do not paste a `founding_invite` line or any code. A query that
+  cannot run for lack of a route is `BLOCKED: no route into the VPC` for that query, not a pass. Stop and report.
 - **Evidence:** the two `done` lines and each stop code; the legal line; the query results if run. Not the invite lines,
   not the addresses.
 - Result: NOT RUN
@@ -200,17 +238,19 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Where:** PC for the dispatch (`gh`, or Actions, "Run workflow", from `main`); CloudShell in club-staging for the reads
   afterwards.
 - **Run or check:** `gh workflow run deploy.yml --repo bitach-igp/zuzime --ref main -f environment=staging -f image_tag=<tag of step 2>`
-  (a release run on `main` calls the same workflow). Read the run's job summary. Afterwards
+  (a release run on `main` calls the same workflow; step 2 says when one would start by itself). Read the run's job summary. Afterwards
   `aws ssm get-parameter --name /zuz/staging/deployed-image-tag --query Parameter.Value --output text` and the same
   for `/zuz/staging/deploy-in-progress`.
 - **Expected:** every job is green: verify, the guarded-set check ("The plan changes nothing in the guarded set"), the
   migrate plan and run, the whole-root plan and apply, the stability wait (each service one `COMPLETED` deployment), the
-  smoke jobs and the record. `deployed-image-tag` equals the tag; `deploy-in-progress` does not exist
+  smoke jobs and the record. `deployed-image-tag` equals the tag dispatched, unless a later release deployed in the
+  meantime (step 2): then it is that tag, and the evidence says so. `deploy-in-progress` does not exist
   (`ParameterNotFound`). The first deploy reads the previous tag as `none`.
-- **Stop when:** the run stops at the guarded-set check, at the migrate-plan check, or on any red job: stop and report,
-  and do not run it again past the same refusal. The job summary shows a delete or replace of any resource, or a plan
-  line outside creating and rolling the services: stop and report. Do not cancel a run in the middle of an apply: the
-  workflow's concurrency group never cancels a run, because a cancelled apply would hold the state lock.
+- **Stop when:** the run stops at the guarded-set check, at the migrate-plan check, or on any red job; the job summary
+  shows a delete or replace of any resource, or a plan line outside creating and rolling the services; or the order check
+  refuses the tag because a newer one is deployed. Do not run it again past the same refusal, and do not cancel a run in
+  the middle of an apply (the workflow's concurrency group never cancels a run, because a cancelled apply would hold the
+  state lock). Stop and report.
 - **Evidence:** the run's final result word and the job names with their results; the value of `deployed-image-tag`
   (the tag), `ParameterNotFound` for the mark.
 - Result: NOT RUN
@@ -228,24 +268,24 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Expected:** one line per check, `PASS` for each and no `FAIL`. A `SKIP` is named and explained: `webhook-bad-signature`
   skips while the flag `institutions.usBanking` is off, and `openapi-operations` skips without `--openapi-url`; any other
   `SKIP` is written down with the reason. `api-tag` passes, so the API reports the tag of step 7.
-- **Stop when:** any `FAIL` (the suite stops at the first): stop and report, naming the check. The suite sends no
-  credential and changes no data; if a check seems to need a change to the environment to pass, stop and report, do not change it.
+- **Stop when:** any `FAIL` (the suite stops at the first), naming the check. The suite sends no credential and changes
+  no data; if a check seems to need a change to the environment to pass, do not change it. Stop and report.
 - **Evidence:** the output lines (one word per check, no value) and the summary line.
 - Result: NOT RUN
 - Date/By:
 
 ### Step 9. One sign-in
 
-- **Follow:** [docs/setup/store-review-notes.md](../setup/store-review-notes.md), "Block 2: App Store Connect".
-- **Follow:** [docs/setup/mobile-release.md](../setup/mobile-release.md), "3. Build profiles".
+- **Follow:** [docs/setup/store-review-notes.md](../setup/store-review-notes.md), "Block 2: App Store Connect, "Sign-in required"".
+- **Follow:** [docs/setup/mobile-release.md](../setup/mobile-release.md), "3. Build profiles (`apps/mobile/eas.json`)".
 - **Where:** a phone with the `development` build, which talks to the staging API; the PC only to attach the masked
   screenshot. Not CloudShell.
 - **Run or check:** on the phone: Create account, any phone number, the staging one-time code, then the system "Create a
   passkey" prompt (a screen lock is needed). Then sign out and sign in again with the passkey.
 - **Expected:** the account is created and the home screen loads; the second sign-in succeeds with the passkey, with no
   code. The app talks to the staging API only (the build's profile, in words).
-- **Stop when:** the build points at any API other than staging, or sign-in fails twice for the same reason: stop and
-  report. Do not use a real person's phone number or a real passkey of a staff account.
+- **Stop when:** the build points at any API other than staging, or sign-in fails twice for the same reason. Do not use
+  a real person's phone number or a real passkey of a staff account. Stop and report.
 - **Evidence:** a screenshot of the signed-in home screen with the phone number, name and every id hidden; the build
   profile name; `created` and `signed in again`. Never the one-time code.
 - Result: NOT RUN
@@ -257,11 +297,11 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Where:** a phone with the `development` build (as step 9); CloudShell only to read the status word if needed.
 - **Run or check:** with the account of step 9, add money once against the sandbox vendor (the smallest amount the app
   accepts), and follow the load to its end in the app.
-- **Expected:** the load is accepted, shows a pending state, then settled; the balance changes by that amount. If the
-  wallet flag (`wallet.enabled`) is off in staging, the app shows no add-money button: that is `BLOCKED: flag off` and the
-  step is not run by changing the flag here.
-- **Stop when:** the app shows an amount or a vendor that is not the sandbox's, or the load ends in any state other than
-  settled and the cause is not clear from the app: stop and report. Do not add money twice to get a pass.
+- **Expected:** the load is accepted and reaches its end state, and the balance changes by that amount. The setup docs name
+  no states: copy the app's own status wording, in order. If the wallet flag (`wallet.enabled`) is off in staging, the
+  app shows no add-money button: record `BLOCKED: flag off (wallet.enabled)`; the step is not run by changing the flag here.
+- **Stop when:** the app shows an amount or a vendor that is not the sandbox's, or the load does not reach an end state
+  and the cause is not clear from the app. Do not add money twice to get a pass. Stop and report.
 - **Evidence:** a screenshot of the settled load with amounts, names and ids hidden; the status words in order.
 - Result: NOT RUN
 - Date/By:
@@ -273,10 +313,11 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   only attaches the masked screenshots; not CloudShell.
 - **Run or check:** from the account of step 10, send once to the second test account and follow the send to its end on
   both phones.
-- **Expected:** the send is accepted and settles; the sender's balance falls and the recipient's rises by the same amount.
-  If `p2p.enabled` is off in staging, the app shows no send button: `BLOCKED: flag off`, with no flag changed here.
-- **Stop when:** the two balances disagree after settlement, or the send ends in any other state: stop and report. Do not
-  send again to get a pass.
+- **Expected:** the send is accepted and reaches its end state; the sender's balance falls and the recipient's rises by the
+  same amount. Copy the app's own status wording, in order. If `p2p.enabled` is off in staging, the app shows no send
+  button: record `BLOCKED: flag off (p2p.enabled)`, with no flag changed here.
+- **Stop when:** the two balances disagree at the end state, or the send does not reach one. Do not send again to get a
+  pass. Stop and report.
 - **Evidence:** screenshots of both phones with names, amounts and ids hidden; the status words in order; `balances agree`
   or `balances differ`.
 - Result: NOT RUN
@@ -289,21 +330,28 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Follow:** [docs/runbooks/RUN-08-restore-from-backup.md](../runbooks/RUN-08-restore-from-backup.md), "Verify it is over".
 - **Where:** CloudShell in club-staging for `aws rds`; the migrations and the balance proof run where the restored
   instance can be reached, which RUN-08 does not prescribe: write down how it was reached.
-- **Run or check:** a drill, not a declared DR. Say the restore point (UTC) before restoring. Restore to a NEW instance
-  (`aws rds restore-db-instance-to-point-in-time`, source: staging's instance, a new identifier). Note the start time, the
-  time the new instance is `available`, and the source's `LatestRestorableTime`. On the restored instance run the
-  migrations (`node db/migrate.mjs`), then the balance proof (`BalanceProof`).
+- **Run or check:** a drill, not a declared DR. Say the restore point (UTC) before restoring, as RUN-08 asks. Restore to a
+  NEW instance, never over the live one (RUN-08, item 3): `aws rds restore-db-instance-to-point-in-time`, source staging's
+  instance, a new identifier (the command is not in the setup docs: confirm it and write down the arguments used). Note the
+  start time, the time the new instance is `available`, and the source's `LatestRestorableTime`. On the restored instance
+  run the migrations (`node db/migrate.mjs`), then the balance proof (`BalanceProof`).
+- **RUN-08 items a drill skips**, each written as skipped in the evidence: stop writes ("flip every money flag off through
+  two admins, then the maintenance banner"); "tell the bank contact"; rebuild the balance cache (`rebuildBalanceCache`, which
+  runs with the money flags off); reconcile against every provider; point the app at the restored instance and re-enable
+  flags; "every money flag back on" and "the maintenance banner off"; keep the old instance for 30 days. No flag is flipped
+  either way: the drill neither turns a flag off before nor on after, and if a money flag is on in staging it is recorded
+  and left alone. The post-incident note is a short line in the evidence with the RPO achieved. Done as RUN-08 words them:
+  the restore point said first, the restore to a new instance, the migrations, the balance proof.
 - **Expected:** the new instance reaches `available`; the migrations finish; the balance proof passes; the data-loss window
   (now minus `LatestRestorableTime`) is within the 5-minute RPO that RUN-08 states; the elapsed time from start to proof is
   written next to the target, which is whatever RUN-08 states (write `none stated` if it states none). The live instance is
   untouched.
-- **Stop when:** anything would modify, delete or replace the live instance, or restore over it: stop and report. A
-  step that would delete or replace any resource, including the restored instance afterwards: stop and report; removing
-  the restored instance is a separate decision, not part of this drill. A failed balance proof means the restore point is
-  wrong (RUN-08): stop and report.
+- **Stop when:** anything would modify, delete or replace the live instance or restore over it, any step would delete or
+  replace any resource (the restored instance afterwards included: removing it is a separate decision, not part of this
+  drill), or the balance proof fails (RUN-08: the restore point is wrong). Stop and report.
 - **Evidence:** the instance status word, the elapsed minutes, the data-loss window in minutes, `balance proof: passed` or
-  `failed`, and how the restored instance was reached. After a pass the person also updates the `Last tested` line of
-  RUN-08 (T-0060 allows that line only).
+  `failed`, how the restored instance was reached, and the list of skipped RUN-08 items. After a pass the person also
+  updates the `Last tested` line of RUN-08 (T-0060 allows that line only).
 - Result: NOT RUN
 - Date/By:
 
@@ -320,8 +368,8 @@ writes down the commands used. They are ordered after the restore drill only bec
 - **Run or check:** each of the two first admins opens `https://admin.staging.<domain>/auth/enrol` within 24 hours of
   their code, enters it and creates a passkey; then signs in again. Then run the bootstrap of step 6 once more.
 - **Expected:** both enrol and sign in; with two admins active a further bootstrap run issues nothing ("founding window closed").
-- **Stop when:** a code has expired or an admin cannot enrol: stop and report; re-issuing a code is the bootstrap's
-  own re-run, not a database edit. Any action that would delete or replace a resource: stop and report.
+- **Stop when:** a code has expired or an admin cannot enrol (re-issuing a code is the bootstrap's own re-run, not a
+  database edit), or any action would delete or replace a resource. Stop and report.
 - **Evidence:** `enrolled` and `signed in again` per admin as `admin 1` and `admin 2`; no address, code or screenshot of a code.
 - Result: NOT RUN
 - Date/By:
@@ -329,15 +377,16 @@ writes down the commands used. They are ordered after the restore drill only bec
 ### Step 14. A webhook delivered through the allow-listed listener
 
 - **Follow:** [docs/setup/secrets.md](../setup/secrets.md), "Webhook ingress".
-- **Follow:** [docs/runbooks/RUN-05-webhook-backlog.md](../runbooks/RUN-05-webhook-backlog.md), "Resolution path".
+- **Follow:** [docs/runbooks/RUN-05-webhook-backlog.md](../runbooks/RUN-05-webhook-backlog.md), "Resolution path" (a runbook for a backlog, not a delivery procedure: read it for what to look at when deliveries lag).
 - **Where:** CloudShell in club-staging for the reads; the vendor's own sandbox dashboard for the delivery.
 - **Run or check:** with `webhook_provider_cidrs` set to the provider's published ranges (the source named in the pull
   request that set them), trigger one sandbox delivery and read the API's log for it; send one request from outside the
   ranges to the same listener.
 - **Expected:** the sandbox delivery is accepted and processed once; the request from outside the ranges is refused.
   If the route's flag (`institutions.usBanking`) is off, the listener answers `FEATURE_OFF` and the step is `BLOCKED`.
-- **Stop when:** a delivery is accepted from outside the ranges, or the ranges list is empty (the listener is then closed by
-  design): stop and report. No sandbox call that moves money is made for this step. Any action that would delete or replace a resource: stop and report.
+- **Stop when:** a delivery is accepted from outside the ranges, the ranges list is empty (the listener is then closed by
+  design), or any action would delete or replace a resource. No sandbox call that moves money is made for this step.
+  Stop and report.
 - **Evidence:** `accepted` and `refused` with the HTTP status words; never a body, a secret or a source address.
 - Result: NOT RUN
 - Date/By:
@@ -349,9 +398,9 @@ writes down the commands used. They are ordered after the restore drill only bec
 - **Run or check:** no setup doc prescribes the steps. With the three `airalo-*` containers loaded (step 4) and the flag
   `esim.airalo` on in staging, buy one plan in the app against the sandbox host.
 - **Expected:** the order completes and the eSIM is shown to the member. With the flag off the app shows no eSIM purchase:
-  `BLOCKED: flag off`.
-- **Stop when:** the host is not the vendor's sandbox, or an order is charged for real money: stop and report. Never turn
-  the flag on from this record.
+  `BLOCKED: flag off (esim.airalo)`.
+- **Stop when:** the host is not the vendor's sandbox, or an order is charged for real money. Never turn the flag on
+  from this record. Stop and report.
 - **Evidence:** the order's status word and a screenshot with ids and any QR code hidden.
 - Result: NOT RUN
 - Date/By:
@@ -364,9 +413,9 @@ writes down the commands used. They are ordered after the restore drill only bec
   service, not a change to the service itself) and watch the service replace it.
 - **Expected:** ECS starts a replacement task; the service returns to its desired count; the next sweep cycle runs on the
   replacement (a worker log line after the restart).
-- **Stop when:** the service does not return to its desired count within the time the person allows: stop and report.
-  Do not change a service's definition, desired count or autoscaling to make it recover; that would also drift Terraform.
-  Any action that would delete or replace a resource other than the one task: stop and report.
+- **Stop when:** the service does not return to its desired count within the time the person allows, or any action would
+  delete or replace a resource other than the one task. Do not change a service's definition, desired count or autoscaling
+  to make it recover; that would also drift Terraform. Stop and report.
 - **Evidence:** the task count before and after, and `recovered` with the minutes it took.
 - Result: NOT RUN
 - Date/By:
@@ -380,8 +429,8 @@ writes down the commands used. They are ordered after the restore drill only bec
   how the alarm was made to fire and how it was cleared. Read the alarm's state history and the pager's event log.
 - **Expected:** the alarm goes to `ALARM`, one page reaches the pager through the `staging-pages` topic, and the alarm
   returns to `OK` when the worker is back.
-- **Stop when:** the page does not arrive, or more than one page arrives: stop and report. Any way of firing it that
-  would delete or replace a resource, or change an alarm's definition: stop and report.
+- **Stop when:** the page does not arrive, more than one page arrives, or the way of firing it would delete or replace a
+  resource or change an alarm's definition. Stop and report.
 - **Evidence:** the alarm name, the state words in order and `page received` once; never the pager endpoint.
 - Result: NOT RUN
 - Date/By:
