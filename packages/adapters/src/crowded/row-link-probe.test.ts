@@ -2,7 +2,8 @@
 // value (an id, an amount, an email, listed text); the run is driven against FakeCrowded (not changed by this card) behind two wrappers that stand in for the
 // two sandbox routes the fake does not have (the saved-recipient list and the payment simulate). All people and ids are made up (example.test, fake ids).
 import { describe, expect, it } from 'vitest';
-import { SANDBOX_BASE_URL, CrowdedClient } from './client.ts';
+import { FundingAccountError, InstitutionBankingError } from '@zuz/ports';
+import { SANDBOX_BASE_URL, CrowdedApiError, CrowdedClient, CrowdedTransportError } from './client.ts';
 import type { WireCents } from './book.ts';
 import { FakeCrowded } from './fake-crowded.ts';
 import {
@@ -18,6 +19,7 @@ import {
   recordingFetch,
   rowView,
   runRowLinkProbe,
+  safeFailure,
   safeMessage,
   type RowView,
 } from './row-link-probe.ts';
@@ -167,6 +169,98 @@ describe('recordingFetch keeps the latest failed answer as names and a message, 
     const ok = recordingFetch(answer(200, { data: {} }));
     await ok.fetch('https://x.invalid/a');
     expect(ok.last()).toBeUndefined();
+  });
+});
+
+describe('safeFailure: a failed step names the error and its code, never a message, a body or a value (T-1685)', () => {
+  const EMAIL = 'dovid.levi@example.test';
+  const UUID = '0197a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b';
+  const withCode = (name: string, code: unknown, message = `failed for ${EMAIL} ${UUID}`): Error => Object.assign(new Error(message), { name, code });
+  const api = (status: number, body: Record<string, unknown> = {}): CrowdedApiError => new CrowdedApiError(status, { message: `Crowded says ${EMAIL} ${UUID} token=abc123`, requestId: UUID, ...body });
+  const caused = (cause: unknown, over: Partial<Record<'name' | 'code', unknown>> = {}): Error => Object.assign(new Error(`outer ${EMAIL} ${UUID}`, { cause }), { name: 'FundingAccountError', code: 'PROVIDER_UNAVAILABLE', ...over });
+
+  it('K24 a FundingAccountError prints its name and each of its codes (the incident of 2026-12-18 printed only the name)', () => {
+    for (const code of ['VALIDATION_FAILED', 'DUPLICATE_MOBILE', 'UNKNOWN_ACCOUNT', 'IDEMPOTENCY_CONFLICT', 'PARTY_CONFLICT', 'PROVIDER_UNAVAILABLE'] as const) {
+      expect(safeFailure(new FundingAccountError(code, `the message holds ${EMAIL}`))).toBe(`FundingAccountError ${code}`);
+    }
+  });
+
+  it('K25 a code that is not 1 to 40 capitals and underscores prints the name only: lowercase, mixed, too long, empty, a trailing newline, an email, or not a string', () => {
+    const bad: unknown[] = ['provider_unavailable', 'Provider_Unavailable', 'A'.repeat(41), '', 'PROVIDER_UNAVAILABLE\n', 'PROVIDER UNAVAILABLE', 'E2', EMAIL, UUID, 503, true, null, undefined, { code: 'PROVIDER_UNAVAILABLE' }, ['PROVIDER_UNAVAILABLE']];
+    for (const code of bad) expect(safeFailure(withCode('FundingAccountError', code))).toBe('FundingAccountError');
+    expect(safeFailure(withCode('SomeError', 'A'.repeat(40)))).toBe(`SomeError ${'A'.repeat(40)}`);
+    expect(safeFailure(withCode('SomeError', 'X'))).toBe('SomeError X');
+  });
+
+  it('K26 the message, a body, an id, an email and a token of an error never leak, and a name that is not a plain identifier prints as `other`', () => {
+    const outputs = [
+      safeFailure(withCode('FundingAccountError', 'PROVIDER_UNAVAILABLE')),
+      safeFailure(withCode('FundingAccountError', 'lower', `${EMAIL} ${UUID} Bearer abc.def.ghi`)),
+      safeFailure(new Error(`${EMAIL} ${UUID}`)),
+      safeFailure(caused(api(503))),
+      safeFailure(api(502, { code: 'BAD_GATEWAY' })),
+      safeFailure(new InstitutionBankingError('PROVIDER_UNAVAILABLE', `${EMAIL} ${UUID}`)),
+      safeFailure(withCode(EMAIL, 'PROVIDER_UNAVAILABLE')),
+      safeFailure(withCode(`Error ${UUID}\nBearer abc`, 'PROVIDER_UNAVAILABLE')),
+    ];
+    for (const out of outputs) for (const secret of [EMAIL, UUID, 'example.test', 'abc123', 'abc.def', 'Bearer', 'token', 'Crowded says', 'failed for', 'outer']) expect(out).not.toContain(secret);
+    expect(outputs[6]).toBe('other PROVIDER_UNAVAILABLE');
+    expect(outputs[7]).toBe('other PROVIDER_UNAVAILABLE');
+    expect(outputs.every((o) => /^[A-Za-z0-9_ ]+$/.test(o))).toBe(true);
+  });
+
+  it('K27 a cause chain that holds a CrowdedApiError adds its HTTP status, and its code only when that is a capitals-and-underscores word', () => {
+    expect(safeFailure(caused(api(503)))).toBe('FundingAccountError PROVIDER_UNAVAILABLE HTTP 503');
+    expect(safeFailure(caused(api(429, { code: 'RATE_LIMITED' })))).toBe('FundingAccountError PROVIDER_UNAVAILABLE HTTP 429 RATE_LIMITED');
+    expect(safeFailure(caused(api(500, { code: 'rate limited ' + EMAIL })))).toBe('FundingAccountError PROVIDER_UNAVAILABLE HTTP 500');
+    expect(safeFailure(caused(api(500, { errorCode: 'UPSTREAM_DOWN' })))).toBe('FundingAccountError PROVIDER_UNAVAILABLE HTTP 500 UPSTREAM_DOWN');
+    // The error's own code is not needed: a plain Error with such a cause says so too.
+    expect(safeFailure(new Error('x', { cause: api(503) }))).toBe('Error HTTP 503');
+    expect(safeFailure(caused(api(503), { code: 'bad' }))).toBe('FundingAccountError HTTP 503');
+  });
+
+  it('K28 the cause chain is walked a few levels, once: the first CrowdedApiError found is the one named; a cycle, a non-Error cause, a throwing getter and a chain that never ends are safe', () => {
+    // Two levels down.
+    expect(safeFailure(caused(new Error('mid', { cause: api(503) })))).toBe('FundingAccountError PROVIDER_UNAVAILABLE HTTP 503');
+    // The nearest CrowdedApiError wins.
+    expect(safeFailure(caused(new CrowdedApiError(500, {}), {}))).toBe('FundingAccountError PROVIDER_UNAVAILABLE HTTP 500');
+    expect(safeFailure(caused(Object.assign(new Error('mid'), { cause: api(502) }) as Error))).toBe('FundingAccountError PROVIDER_UNAVAILABLE HTTP 502');
+    // A cycle ends.
+    const a = new Error('a');
+    const b = new Error('b', { cause: a });
+    Object.assign(a, { cause: b });
+    expect(safeFailure(a)).toBe('Error');
+    // A cause that is not an Error (a string, an object that looks like one, null) adds nothing and prints nothing of itself.
+    for (const cause of [`HTTP 503 ${EMAIL}`, { status: 503, name: 'CrowdedApiError' }, null, 503]) expect(safeFailure(caused(cause))).toBe('FundingAccountError PROVIDER_UNAVAILABLE');
+    // A getter that throws cannot break the failure line.
+    const hostile = Object.defineProperty(new Error('h'), 'cause', { get: () => { throw new Error('boom'); } });
+    expect(safeFailure(hostile)).toBe('Error');
+    const hostileCode = Object.defineProperty(new Error('h'), 'code', { get: () => { throw new Error('boom'); } });
+    expect(safeFailure(hostileCode)).toBe('Error');
+    // A chain deeper than the limit (5 causes) is not followed to its end.
+    const chain = (depth: number): Error => (depth === 0 ? api(503) : new Error(`level ${depth}`, { cause: chain(depth - 1) }));
+    expect(safeFailure(chain(5))).toBe('Error HTTP 503');
+    expect(safeFailure(chain(6))).toBe('Error');
+    expect(safeFailure(chain(40))).toBe('Error');
+  });
+
+  it('K29 every output the other users of safeFailure print is unchanged (the T-1651 ACH block, the cancel and the steps)', () => {
+    expect(safeFailure(new ProbeStop('no usable recipient; nothing was sent'))).toBe('no usable recipient; nothing was sent');
+    expect(safeFailure(api(500))).toBe('HTTP 500');
+    expect(safeFailure(api(400, { code: 'CANNOT_CANCEL' }))).toBe('HTTP 400 CANNOT_CANCEL');
+    expect(safeFailure(api(400, { code: 'cannot cancel' }))).toBe('HTTP 400');
+    expect(safeFailure(api(409, { errorCode: 'DUPLICATE_REQUEST' }))).toBe('HTTP 409 DUPLICATE_REQUEST');
+    // An InstitutionBankingError prints its code alone (as before), whatever its cause holds.
+    expect(safeFailure(new InstitutionBankingError('NOT_CANCELLABLE', `m ${EMAIL}`))).toBe('NOT_CANCELLABLE');
+    expect(safeFailure(Object.assign(new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'm'), { cause: api(503) }))).toBe('PROVIDER_UNAVAILABLE');
+    // Errors without a code print their name, as before.
+    expect(safeFailure(new Error('x'))).toBe('Error');
+    expect(safeFailure(new TypeError('x'))).toBe('TypeError');
+    expect(safeFailure(new CrowdedTransportError(`connect failed for ${EMAIL}`))).toBe('CrowdedTransportError');
+    // Not an Error at all.
+    expect(safeFailure('boom')).toBe('error');
+    expect(safeFailure({ code: 'PROVIDER_UNAVAILABLE' })).toBe('error');
+    expect(safeFailure(undefined)).toBe('error');
   });
 });
 
@@ -481,6 +575,18 @@ describe('runRowLinkProbe against the fake', () => {
     expect(r.sent.bookMoves).toBe(0);
     expect(r.attempted.bookMoves).toBe(1);
     expect(r.lines.join('\n')).toContain('bookMoves sent=0 attempted=1');
+  });
+
+  it('K30 the book move step fails with the error NAME and CODE of the wallet adapter (the 2026-12-18 incident), and no vendor text, id or email', async () => {
+    const w = world({
+      tap: (c) => (c.method === 'GET' && /\/contacts$/.test(c.path) ? new Response(JSON.stringify({ message: 'Upstream failed for dovid@example.test 0197a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b', code: 'UPSTREAM_DOWN', requestId: 'req-secret-1' }), { status: 503 }) : undefined),
+    });
+    const r = await w.run();
+    const out = r.lines.join('\n');
+    expect(r.failedSteps).toContain('book move');
+    expect(out).toMatch(/^step "book move" failed: FundingAccountError PROVIDER_UNAVAILABLE(?: HTTP 503(?: UPSTREAM_DOWN)?)?$/m);
+    for (const secret of ['dovid@example.test', '0197a1b2', 'Upstream failed', 'req-secret-1', TOKEN]) expect(out).not.toContain(secret);
+    expect(w.posts(new RegExp(`^/chapters/${w.chapterId}/payments$`)).filter((c) => (c.body as { type: string }).type === 'book')).toHaveLength(0);
   });
 
   it('K23 a row is told apart by its whole identity: same id and account with another direction or type is another row; equal everything is one', () => {
