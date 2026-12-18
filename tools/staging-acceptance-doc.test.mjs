@@ -219,7 +219,7 @@ test('TST-STG-007 the file is public-safe: no ARN, account id, email, key, token
   assert.doesNotMatch(text, /\b(?:vpc|sg|subnet|rtb|igw|nat|eni|vol|i|ami|snap)-[0-9a-f]{8,}\b/, 'a resource id');
   assert.doesNotMatch(text, /\b[a-z0-9-]+\.(?:rds|elb|cache)\.amazonaws\.com|\.[a-z0-9-]+\.rds\./i);
   // Every URL is a staging host under the `<domain>` placeholder, a repository link or the GitHub documentation.
-  const hostOk = /^https:\/\/(?:(?:[a-z0-9-]+\.)+<domain>|github\.com\/bitach-igp\/zuzime|docs\.github\.com)(?:\/[A-Za-z0-9\/_.-]*)?$/;
+  const hostOk = /^https:\/\/(?:(?:[a-z0-9-]+\.)+<domain>|github\.com\/bitach-igp\/zuzime|docs\.github\.com)(?:\/[A-Za-z0-9/_.-]*)?$/;
   for (const m of text.matchAll(/\bhttps?:\/\/\S+/g)) {
     const url = m[0].replace(/[`),.;]+$/, '');
     assert.match(url, hostOk, `a URL that is not a placeholder host or a repository link: ${url}`);
