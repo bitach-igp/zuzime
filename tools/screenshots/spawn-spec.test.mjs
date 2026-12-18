@@ -54,7 +54,7 @@ test('T-1689: the generated spawn call never prints DEP0190 (a child node, depre
 });
 
 test('T-1689: a child that sits in a directory with a space starts through the shell form (the cwd is an option, never part of the command string)', (t) => {
-  if (spawnSync('pnpm', ['--version'], { shell: false }).status !== 0) return t.skip('pnpm is not on this PATH');
+  if (spawnSync('pnpm', ['--version'], { shell: process.platform === 'win32' }).status !== 0) return t.skip('pnpm is not on this PATH');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zuz spawn spec-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const s = spawnSpec('win32', 'pnpm', ['--version']);
@@ -197,6 +197,20 @@ test('T-1689: an error event on a child is handled (no throw), marks it not aliv
   assert.doesNotThrow(() => child.emit('error', err));
   assert.equal(stopped, 1, 'a second error does not stop the rest again');
   assert.equal(lines.length, 1);
+});
+
+test('T-1689: an error on a child that did start (it has a pid: a signal or kill failed) leaves it alive until its exit, so the stop still signals it; the rest are stopped', () => {
+  const child = Object.assign(new EventEmitter(), { pid: 4242 });
+  const entry = { name: 'admin', child, alive: true };
+  const lines = [];
+  let stopped = 0;
+  watchChild(entry, child, { log: (l) => lines.push(l), onFail: () => { stopped += 1; } });
+  child.emit('error', Object.assign(new Error('kill EPERM'), { code: 'EPERM' }));
+  assert.equal(entry.alive, true, 'a running child stays alive until it exits, or the stop would skip its tree');
+  assert.equal(stopped, 1);
+  assert.deepEqual(lines, ['admin could not start or be signalled (EPERM)']);
+  child.emit('exit', 1, null);
+  assert.equal(entry.alive, false);
 });
 
 test('T-1689: without the handler an error event on a child throws (the bug), and an exit still marks the child not alive and stops nothing', () => {

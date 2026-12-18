@@ -78,16 +78,18 @@ export function childErrorLine(name, err) {
 }
 
 /**
- * T-1689: wires the events of a spawned child into its stack entry. `exit` marks it not alive. `error` (a failed spawn: the
- * program is missing or not allowed, or a signal could not be sent) used to be an unhandled event, which throws in the process
- * that owns the child; now it marks the entry not alive, logs `childErrorLine` and calls `onFail(entry)` once so the stack stops
- * the rest. Pure apart from the callbacks it is given.
+ * T-1689: wires the events of a spawned child into its stack entry. `exit` marks it not alive. `error` used to be an
+ * unhandled event, which throws in the process that owns the child. It is emitted when the spawn failed (the program is missing
+ * or not allowed; the child has no pid and never runs) and when a message or kill sent through the child object failed (the
+ * stack signals by pid, so this one is rare). Now it logs `childErrorLine` and calls `onFail(entry)` once so the stack stops the
+ * rest. The entry is marked not alive only when the spawn failed (no pid); a child that did start stays alive until its `exit`,
+ * or the stop would skip it and leave its tree running. Pure apart from the callbacks it is given.
  */
 export function watchChild(entry, child, { log, onFail }) {
   let failed = false;
   child.on('exit', () => { entry.alive = false; });
   child.on('error', (err) => {
-    entry.alive = false;
+    if (child.pid === undefined) entry.alive = false;
     if (failed) return;
     failed = true;
     log(childErrorLine(entry.name, err));
