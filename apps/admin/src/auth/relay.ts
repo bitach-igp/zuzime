@@ -8,6 +8,7 @@ import { currentActor } from '../ui/actor.ts';
 import { panelClock } from '../data/http.ts';
 import { browserIpFrom } from './client-ip.ts';
 import { consoleSigner } from './console-assertion.ts';
+import { assertionClock } from './staff-session.ts';
 import { staffSigner } from './staff-token.ts';
 import { lazySignOutApi, staffAuthApi, type CookieJar, type RelayDeps, type StepUpApi } from './sign-in.ts';
 
@@ -31,7 +32,7 @@ export async function relayDeps(): Promise<RelayDeps> {
   const cfg = apiConfig();
   const clientIp = browserIpFrom(await headers());
   return {
-    api: staffAuthApi({ baseUrl: cfg.ADMIN_API_URL_IL, signer: await consoleSigner(cfg.ADMIN_API_SIGNING_KEY, cfg.ADMIN_API_SIGNING_KID) }),
+    api: staffAuthApi({ baseUrl: cfg.ADMIN_API_URL_IL, signer: await consoleSigner(cfg.ADMIN_API_SIGNING_KEY, cfg.ADMIN_API_SIGNING_KID), ...assertionClock(cfg) }),
     jar: await cookieJar(),
     now: () => new Date(),
     newId: () => crypto.randomUUID(),
@@ -56,7 +57,7 @@ export async function stepUpDeps() {
 export async function signOutDeps(): Promise<Pick<RelayDeps, 'api' | 'jar' | 'where'>> {
   const api = lazySignOutApi(async () => {
     const cfg = apiConfig();
-    return { baseUrl: cfg.ADMIN_API_URL_IL, signer: await consoleSigner(cfg.ADMIN_API_SIGNING_KEY, cfg.ADMIN_API_SIGNING_KID) };
+    return { baseUrl: cfg.ADMIN_API_URL_IL, signer: await consoleSigner(cfg.ADMIN_API_SIGNING_KEY, cfg.ADMIN_API_SIGNING_KID), ...assertionClock(cfg) };
   });
   return { api, jar: await cookieJar(), where: where() };
 }
