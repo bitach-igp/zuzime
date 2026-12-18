@@ -235,15 +235,43 @@ test('TST-STG-008 every card the record names exists', () => {
 });
 
 // The facts the record states about the release chain are the workflow's own (T-1687 review).
+// The block of one job of a workflow: from its key at two spaces of indent to the next job key.
+function jobBlock(workflow, key) {
+  const m = new RegExp(`^  ${key}:\\n([\\s\\S]*?)(?=^  [A-Za-z0-9_-]+:\\n|(?![\\s\\S]))`, 'm').exec(workflow);
+  assert.ok(m, `release.yml has no job ${key}`);
+  return m[1];
+}
+
 test('TST-STG-010 step 2 states that a release run also deploys staging, and the one switch the docs give for merges', () => {
   const step = steps(doc()).find((x) => x.n === 2);
   assert.ok(step, 'no step 2');
-  for (const word of ['deploy-staging', 'RELEASE_ON_MERGE', 'handoff']) assert.ok(step.body.includes(word), `step 2 does not name ${word}`);
+  for (const word of ['deploy-staging', 'RELEASE_ON_MERGE', 'handoff', 'deploy-in-progress']) assert.ok(step.body.includes(word), `step 2 does not name ${word}`);
   const wf = read('.github/workflows/release.yml');
-  assert.match(wf, /deploy-staging:[\s\S]*?needs: \[resolve, summary\]/, 'release.yml no longer runs deploy-staging after summary');
-  assert.match(wf, /handoff:[\s\S]*?needs: \[resolve, deploy-staging\]/, 'the handoff no longer needs staging');
-  assert.ok(wf.includes('RELEASE_ON_MERGE'), 'release.yml no longer reads RELEASE_ON_MERGE');
+  assert.match(jobBlock(wf, 'deploy-staging'), /^ {4}needs: \[resolve, summary\]$/m, 'release.yml no longer runs deploy-staging after summary');
+  assert.match(jobBlock(wf, 'handoff'), /^ {4}needs: \[resolve, deploy-staging\]$/m, 'the handoff no longer needs staging');
+  assert.ok(wf.includes("vars.RELEASE_ON_MERGE == 'true'"), 'release.yml no longer gates a push on RELEASE_ON_MERGE being true');
   assert.match(read('docs/setup/release.md'), /`RELEASE_ON_MERGE`[^\n]*unset, a push to main skips `release\.yml`/);
+  // The mark: the doc the record cites still says a failed deploy leaves it and that the order check reads it.
+  const deploy = read('docs/setup/deploy.md').replace(/\s+/g, ' ');
+  assert.match(deploy, /A deploy that dies after the mark \(step 6\) leaves `\/zuz\/<env>\/deploy-in-progress`/);
+  assert.match(deploy, /older than a deploy that died mid-way/);
+  // The record asks for the value of that one variable, and of no other.
+  assert.match(step.body, /gh variable get RELEASE_ON_MERGE/);
+});
+
+test('TST-STG-014 only the value of RELEASE_ON_MERGE may be read and recorded, as the word true or not set', () => {
+  const text = doc();
+  for (const m of text.matchAll(/gh variable get (\S+)/g)) assert.equal(m[1], 'RELEASE_ON_MERGE', `a variable value is read: ${m[0]}`);
+  assert.doesNotMatch(text, /gh variable list[^\n]*--json[^\n]*value|get-secret-value|--with-decryption|gh secret get/i);
+  // Every `gh variable list` or `gh secret list` prints names only.
+  for (const m of text.matchAll(/gh (?:variable|secret) list[^\n]*/g)) {
+    if (/gh variable list/.test(m[0])) assert.match(m[0], /--json name --jq/, `a list that may print values: ${m[0]}`);
+  }
+  const how = text.split('## How to record a step')[1].split('\n## ')[0].replace(/\s+/g, ' ');
+  assert.match(how, /never a value/i);
+  assert.match(how, /`RELEASE_ON_MERGE`, and only as the word `true` or `not set`/);
+  const step = steps(text).find((x) => x.n === 2);
+  assert.match(bullet(step, 'Evidence').join(' '), /`RELEASE_ON_MERGE: true` or `not set`/);
 });
 
 test('TST-STG-011 the restore drill says which RUN-08 items it skips and that no flag is flipped', () => {
@@ -255,22 +283,35 @@ test('TST-STG-011 the restore drill says which RUN-08 items it skips and that no
   const run08 = read('docs/runbooks/RUN-08-restore-from-backup.md');
   for (const [phrase, mine] of [
     ['flip every money flag off', /flip every money flag off/],
+    ['then the maintenance banner', /maintenance banner/],
     ['Tell the bank contact', /tell the bank contact/i],
     ['Rebuild the balance cache', /rebuild the balance cache|rebuildBalanceCache/i],
-    ['Reconcile against every provider', /reconcile/i],
+    ['Reconcile against every provider', /reconcile against every provider/i],
+    ['Point the app at the restored instance', /point the app at the restored instance/i],
+    ['re-enable flags', /re-enable flags/i],
     ['Every money flag back on', /money flag back on/i],
+    ['the maintenance banner off', /maintenance banner off/i],
+    ['Status page', /status page/i],
+    ['Keep the old instance for 30 days', /keep the old instance for 30 days/i],
   ]) {
     assert.ok(run08.toLowerCase().includes(phrase.toLowerCase()), `RUN-08 no longer says "${phrase}"`);
     assert.match(text, mine, `step 12 does not list "${phrase}" as skipped`);
   }
 });
 
-test('TST-STG-012 a command that no setup doc gives is marked, and T-0060\'s Client VPN item is replaced in the record itself', () => {
+test('TST-STG-012 each command no setup doc gives carries its own "not in the setup docs" mark, and T-0060\'s Client VPN item is replaced in the record itself', () => {
   const text = doc();
-  for (const cmd of ['gh variable list', 'aws rds restore-db-instance-to-point-in-time', 'aws secretsmanager describe-secret', 'aws ecs describe-tasks']) {
-    const holders = steps(text).flatMap((s) => ['Run or check', 'Expected', 'Evidence'].flatMap((l) => bullet(s, l))).filter((b) => b.includes(cmd));
-    assert.ok(holders.length >= 1, `${cmd} is not in the record`);
-    for (const b of holders) assert.match(b, /not in the setup docs/i, `${cmd} is not marked`);
+  for (const cmd of ['gh variable list', 'gh variable get', 'aws rds restore-db-instance-to-point-in-time', 'aws secretsmanager describe-secret', 'aws ecs describe-tasks']) {
+    const holders = steps(text).flatMap((s) => ['Run or check', 'Expected', 'Evidence'].flatMap((l) => bullet(s, l)));
+    let seen = 0;
+    for (const b of holders) {
+      for (let at = b.indexOf(cmd); at >= 0; at = b.indexOf(cmd, at + 1)) {
+        seen += 1;
+        // The mark follows the command within one sentence or a short parenthesis, not somewhere else in the step.
+        assert.match(b.slice(at, at + 260), /not in the setup docs/i, `${cmd} is not marked next to it: ${b.slice(at, at + 80)}`);
+      }
+    }
+    assert.ok(seen >= 1, `${cmd} is not in the record`);
   }
   const what = text.split('## Who runs it, and where')[0];
   assert.match(what, /Client VPN/);

@@ -58,7 +58,7 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   is recorded `BLOCKED: staging is not empty`, or the run is recorded as not from nothing.
 - No release lands on staging while the drill runs, or every one that does is recorded. A merge to `main` that changes more
   than docs releases and deploys staging only while the repository variable `RELEASE_ON_MERGE` is `true`; step 2 says
-  how that interacts with steps 3 to 8.
+  how that interacts with steps 3 to 7: no such merge may land in between.
 
 ## How to record a step
 
@@ -69,6 +69,8 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   `<shared id>`, every ARN, role, key and resource id with `<id>`, every address, phone number and one-time code with
   `<value>`. Full output stays in the person's terminal and is not committed. If a line holds anything you are unsure
   about, mask it.
+- Only names, counts and words are recorded, never a value. The one value that may be written is that of the repository
+  variable `RELEASE_ON_MERGE`, and only as the word `true` or `not set` (step 2).
 - A command marked "(not in the setup docs: confirm)" is the AWS or GitHub CLI's own and a suggestion: check it does what
   the step needs before relying on it, and write down the command actually used.
 - A stop condition is not a failure to push through. Stop, write what was seen in words, set `Result:` to `FAIL` or
@@ -119,28 +121,38 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   - its jobs `resolve`, the five image jobs, `record` and `summary` build, scan and record the images;
   - the job `deploy-staging` then always calls `deploy.yml` (it needs `summary`), and `handoff` (the prod proposal) and
     the preview re-migration need `deploy-staging` green;
-  - on an empty staging `deploy-staging` cannot pass: "the first apply of an environment is not a deploy" and the
-    workflow "needs the environment to exist" (`deploy.md`, "Why migrate first, and how the order is enforced"). It fails
-    early, before anything is changed: "AccessDenied assuming `zuz-deploy`: step 3 not applied" or the guarded-set
-    refusal, "nothing is migrated, rolled or marked" (`release.md`, "Roll-out of the staging deploy record (T-0076,
-    T-0089, T-0019, T-0039, T-0090)"). `handoff` is then skipped. That red job is expected here and is not this step's result;
+  - **Before step 3**, on an empty staging, `deploy-staging` cannot pass: "the first apply of an environment is not a
+    deploy" and the workflow "needs the environment to exist" (`deploy.md`, "Why migrate first, and how the order is
+    enforced"). It fails early, before anything is changed: "AccessDenied assuming `zuz-deploy`: step 3 not applied", or the
+    guarded-set refusal, "nothing is migrated, rolled or marked" (`release.md`, "Roll-out of the staging deploy record
+    (T-0076, T-0089, T-0019, T-0039, T-0090)"). `handoff` is then skipped. That red job is expected here and is not this
+    step's result;
+  - **From step 3 on**, that no longer holds. The roles exist, so a release's `deploy-staging` passes the guarded-set check
+    and sets the in-progress mark `/zuz/staging/deploy-in-progress` (`deploy.md`, "What a run does", row 6: the mark comes
+    after the check), then cannot succeed while the secrets and the database are not ready (steps 4 and 5). A failed deploy
+    leaves the mark set, "the pipeline's soak gate refuses staging while it stands" and the order check refuses a tag
+    older than a deploy that died mid-way, so step 7 can be refused (`deploy.md`, "What a run does", row 6, and "A stuck
+    deploy-in-progress mark"). So no merge that changes more than docs may land on `main` from the start of step 3 until
+    step 7 has finished. Merging only docs, as filling in this record does, releases nothing;
   - a merge to `main` runs this workflow, and so `deploy-staging`, only while the repository variable `RELEASE_ON_MERGE`
     is `true` and the merge changes more than docs ("The release chain" and the variables table in `release.md`: unset, "a
-    push to main skips `release.yml`"). While steps 3 to 8 run, such a merge would deploy a newer tag on staging, and
-    `deploy.yml`'s order check refuses an older tag after a newer one. The setup docs give no other switch. Read whether
-    the variable is set (names only, as in step 1) and write the answer in the evidence. The variable is the repository
-    admin's to change; this record does not change it.
+    push to main skips `release.yml`"). In practice the way to keep merges out is that variable being unset, which is the
+    repository admin's decision: this record does not change it and an agent never does. The setup docs give no other
+    switch. Read its value (a repository variable is not a secret): `gh variable get RELEASE_ON_MERGE --repo bitach-igp/zuzime`
+    (not in the setup docs: confirm) and record the word `true` or `not set`, and when it was read.
 - **Expected:** for the tag used, the record names exactly `admin`, `api`, `console`, `migrate` and `worker`, each with a
   digest; each image prints a push time; each digest is found in the replica region. If a run was started: `resolve`, the
-  five image jobs, `record` and `summary` are green, `deploy-staging` is red at its first checks with nothing changed, and
-  `handoff` is skipped. No image failed the scan gate. The evidence says whether `RELEASE_ON_MERGE` is set, and, if it is,
-  that its admin paused it for the drill or that every tag deployed meanwhile is written down in step 7.
+  five image jobs, `record` and `summary` are green; run before step 3, `deploy-staging` is red at its first checks with
+  nothing changed and `handoff` is skipped. No image failed the scan gate. `RELEASE_ON_MERGE` is `not set` from step 3 until
+  step 7 has finished (its admin's decision); if it is `true`, no merge changing more than docs lands in that window, and
+  that is written down.
 - **Stop when:** an image job, `record` or `summary` is red, the scan gate failed, or a digest is missing in the replica;
-  or `deploy-staging` got past its credentials and guarded-set checks (a migrate or apply step ran); or a release started
-  while this step ran and the state of `RELEASE_ON_MERGE` is not written down. Do not deploy a tag that failed the scan
+  or, in a run started before step 3, `deploy-staging` got past its credentials and guarded-set checks (a migrate or apply
+  step ran); or a release started between the start of step 3 and the end of step 7 (the mark may be stranded: read it as
+  step 7 says). Do not deploy a tag that failed the scan
   gate, and do not copy, re-push, delete or replace an image to make it appear. Stop and report.
 - **Evidence:** the tag (`sha-` and 12 characters is not secret), the five repository names with `present`, the result
-  word of each job of a run if one was started, and `RELEASE_ON_MERGE: set` or `not set`. Not the digests, not the registry host.
+  word of each job of a run if one was started, and `RELEASE_ON_MERGE: true` or `not set`. Not the digests, not the registry host.
 - Result: NOT RUN
 - Date/By:
 
@@ -237,22 +249,26 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Follow:** [docs/setup/deploy.md](../setup/deploy.md), "A stuck deploy-in-progress mark".
 - **Where:** PC for the dispatch (`gh`, or Actions, "Run workflow", from `main`); CloudShell in club-staging for the reads
   afterwards.
-- **Run or check:** `gh workflow run deploy.yml --repo bitach-igp/zuzime --ref main -f environment=staging -f image_tag=<tag of step 2>`
+- **Run or check:** first read the in-progress mark: `aws ssm get-parameter --name /zuz/staging/deploy-in-progress --query Parameter.Value --output text`
+  (the parameter name is in `deploy.md`; a failed read with `ParameterNotFound` is the good answer). Then
+  `gh workflow run deploy.yml --repo bitach-igp/zuzime --ref main -f environment=staging -f image_tag=<tag of step 2>`
   (a release run on `main` calls the same workflow; step 2 says when one would start by itself). Read the run's job summary. Afterwards
   `aws ssm get-parameter --name /zuz/staging/deployed-image-tag --query Parameter.Value --output text` and the same
   for `/zuz/staging/deploy-in-progress`.
-- **Expected:** every job is green: verify, the guarded-set check ("The plan changes nothing in the guarded set"), the
+- **Expected:** before the dispatch there is no mark. Every job is green: verify, the guarded-set check ("The plan changes nothing in the guarded set"), the
   migrate plan and run, the whole-root plan and apply, the stability wait (each service one `COMPLETED` deployment), the
   smoke jobs and the record. `deployed-image-tag` equals the tag dispatched, unless a later release deployed in the
   meantime (step 2): then it is that tag, and the evidence says so. `deploy-in-progress` does not exist
   (`ParameterNotFound`). The first deploy reads the previous tag as `none`.
-- **Stop when:** the run stops at the guarded-set check, at the migrate-plan check, or on any red job; the job summary
+- **Stop when:** a mark stands before the dispatch (it names the tag of a deploy that died: the setup docs clear it by a
+  successful staging deploy or by the audited sequence of "A stuck deploy-in-progress mark", which is an operator's and
+  the owner's call, never an agent's; record the tag it names and do not dispatch an older one); the run stops at the guarded-set check, at the migrate-plan check, or on any red job; the job summary
   shows a delete or replace of any resource, or a plan line outside creating and rolling the services; or the order check
   refuses the tag because a newer one is deployed. Do not run it again past the same refusal, and do not cancel a run in
   the middle of an apply (the workflow's concurrency group never cancels a run, because a cancelled apply would hold the
   state lock). Stop and report.
 - **Evidence:** the run's final result word and the job names with their results; the value of `deployed-image-tag`
-  (the tag), `ParameterNotFound` for the mark.
+  (the tag), `ParameterNotFound` for the mark before and after, or the tag the mark names if one stood.
 - Result: NOT RUN
 - Date/By:
 
@@ -338,7 +354,8 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **RUN-08 items a drill skips**, each written as skipped in the evidence: stop writes ("flip every money flag off through
   two admins, then the maintenance banner"); "tell the bank contact"; rebuild the balance cache (`rebuildBalanceCache`, which
   runs with the money flags off); reconcile against every provider; point the app at the restored instance and re-enable
-  flags; "every money flag back on" and "the maintenance banner off"; keep the old instance for 30 days. No flag is flipped
+  flags; "every money flag back on" and "the maintenance banner off"; the member message on the status page; keep the old
+  instance for 30 days. No flag is flipped
   either way: the drill neither turns a flag off before nor on after, and if a money flag is on in staging it is recorded
   and left alone. The post-incident note is a short line in the evidence with the RPO achieved. Done as RUN-08 words them:
   the restore point said first, the restore to a new instance, the migrations, the balance proof.
