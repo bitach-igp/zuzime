@@ -1,0 +1,380 @@
+// T-1682 (REQ-LED-003): the owner-run row-to-payment probe, without a network. The pure helpers decide what may be PRINTED: names, booleans and counts, never a
+// value (an id, an amount, an email, listed text); the run is driven against FakeCrowded (not changed by this card) behind two wrappers that stand in for the
+// two sandbox routes the fake does not have (the saved-recipient list and the payment simulate). All people and ids are made up (example.test, fake ids).
+import { describe, expect, it } from 'vitest';
+import { SANDBOX_BASE_URL, CrowdedClient } from './client.ts';
+import type { WireCents } from './book.ts';
+import { FakeCrowded } from './fake-crowded.ts';
+import {
+  classifyAchRows,
+  createBudget,
+  describeRow,
+  equalFieldNames,
+  keyNames,
+  list,
+  pairedFieldNames,
+  pollSchedule,
+  ProbeStop,
+  recordingFetch,
+  rowView,
+  runRowLinkProbe,
+  safeMessage,
+  type RowView,
+} from './row-link-probe.ts';
+
+const TOKEN = 'crowded_test_token_not_a_secret';
+type Fetch = typeof globalThis.fetch;
+
+const row = (over: Partial<RowView> = {}): RowView => ({ pair: 'r1|a1', id: 'r1', accountId: 'a1', type: 'bookTransaction', direction: 'Debit', keys: ['id', 'type'], title: '', summary: '', second: 1, ...over });
+
+describe('equalFieldNames: the NAMES of the payment fields equal to a row id, never a value', () => {
+  const ID = 'row-7788-secret-id';
+  it('names a top-level field, an object field, an array element and an array element field; ignores every other value', () => {
+    const payment = { id: ID, status: 'sent', size: 100, accounts: { sourceAccountId: 'acct-1', destinationAccountId: ID }, transactions: [ID, 'other'], items: [{ txId: ID, note: 'x' }], deep: { a: { b: ID } }, flag: true, nothing: null };
+    expect(equalFieldNames(payment, ID).sort()).toEqual(['accounts.destinationAccountId', 'id', 'items[].txId', 'transactions[]']);
+  });
+
+  it('K1 compares a number with the same text, and an id of one kind with nothing of another', () => {
+    expect(equalFieldNames({ id: 25000001, other: '25000002' }, '25000001')).toEqual(['id']);
+    expect(equalFieldNames({ id: '25000001' }, 25000001)).toEqual(['id']);
+    expect(equalFieldNames({ id: 'a' }, 'b')).toEqual([]);
+  });
+
+  it('K2 an empty or missing row id matches nothing, even an empty field', () => {
+    expect(equalFieldNames({ id: '', x: '' }, '')).toEqual([]);
+    expect(equalFieldNames({ id: '' }, undefined)).toEqual([]);
+    expect(equalFieldNames({ id: 'x' }, null)).toEqual([]);
+    expect(equalFieldNames({ id: true }, 'true')).toEqual([]);
+  });
+
+  it('K3 a payment that is not an object has no fields', () => {
+    expect(equalFieldNames('x', 'x')).toEqual([]);
+    expect(equalFieldNames(null, 'x')).toEqual([]);
+    expect(equalFieldNames([ID], ID)).toEqual([]);
+  });
+
+  it('K4 never returns the value (the secret id is in no returned name), and a key that is itself data prints as `other`', () => {
+    const names = equalFieldNames({ [ID]: ID, id: ID, '12345678': ID }, ID);
+    expect(names.join(',')).not.toContain(ID);
+    expect(names.sort()).toEqual(['id', 'other']);
+  });
+
+  it('pairs: the accountId-scoped forms of a row id (`id-account`, `account:id`, `id_account`) are found by name', () => {
+    expect(pairedFieldNames({ ref: 'r1-a1', other: 'r1' }, { id: 'r1', accountId: 'a1' })).toEqual(['ref']);
+    expect(pairedFieldNames({ ref: 'a1:r1' }, { id: 'r1', accountId: 'a1' })).toEqual(['ref']);
+    expect(pairedFieldNames({ x: { ref: 'r1_a1' } }, { id: 'r1', accountId: 'a1' })).toEqual(['x.ref']);
+    expect(pairedFieldNames({ ref: 'r1-a1' }, { id: 'r1' })).toEqual([]);
+    expect(pairedFieldNames({ ref: '-' }, { id: '', accountId: '' })).toEqual([]);
+  });
+});
+
+describe('keyNames and the row printer never emit a value', () => {
+  it('lists the top-level keys and one level down, as names', () => {
+    expect(keyNames({ id: 'SECRET-VALUE-1', accounts: { sourceAccountId: 'SECRET-VALUE-2' }, transactions: [{ txId: 'SECRET-VALUE-3' }], tags: ['SECRET-VALUE-4'], deep: { a: { b: 1 } } })).toEqual([
+      'id', 'accounts', 'accounts.sourceAccountId', 'transactions', 'transactions[].txId', 'tags', 'deep', 'deep.a',
+    ]);
+    expect(keyNames('SECRET')).toEqual([]);
+    expect(keyNames(null)).toEqual([]);
+  });
+
+  it('K5 a printed key, row line and list contain no value of the input', () => {
+    const raw = { id: 'SECRET-ROW-ID', accountId: 'SECRET-ACCOUNT', type: 'feeTransaction', direction: 'Debit', amount: 249n, title: 'SECRET title text', summary: 'originatedACH fee SECRET summary', createdAt: '2026-12-18T00:00:00Z', transactionTags: [] };
+    const view = rowView(raw, 3)!;
+    const printed = `${describeRow(view)} ${list(keyNames(raw))} ${list(equalFieldNames({ id: 'SECRET-ROW-ID' }, view.id))}`;
+    for (const secret of ['SECRET-ROW-ID', 'SECRET-ACCOUNT', 'SECRET title', 'SECRET summary', '2026-12-18', '249']) expect(printed).not.toContain(secret);
+    expect(printed).toContain('type=feeTransaction direction=Debit');
+    expect(printed).toContain('summaryHasFee=true firstSeenAtSecond=3');
+    expect(printed).toContain('keys=[id,accountId,type,direction,amount,title,summary,createdAt,transactionTags]');
+  });
+
+  it('a type or direction that is not a plain word prints as `other`', () => {
+    const v = rowView({ id: '1', type: 'SECRET type!', direction: 'a b' }, 1)!;
+    expect([v.type, v.direction]).toEqual(['other', 'other']);
+    expect(rowView('not a row', 1)).toBeUndefined();
+  });
+});
+
+describe('safeMessage: the cancel message as it may be printed', () => {
+  it('masks emails, uuids, long hex and digit runs, keeps ASCII and cuts to 120', () => {
+    const m = safeMessage('Cannot cancel 123456789 for dovid@example.test (3f2c9d1e-1111-4222-8333-444455556666), ref deadbeefcafe01 now');
+    expect(m).toBe('Cannot cancel <n> for <email> (<id>), ref <id> now');
+    expect(safeMessage('g'.repeat(300))).toHaveLength(120);
+    expect(safeMessage(`line one\nline\ttwo \u00e9`)).toBe('line one line two ?');
+    expect(safeMessage(undefined)).toBe('');
+    expect(safeMessage({ message: 'x' })).toBe('');
+  });
+
+  it('K6 the cut comes after the masking (an id is never half printed), and a short number stays', () => {
+    // 118 characters, then a 10-digit number: cut first, the cut would leave one digit (too short to mask) in the output.
+    const cut = safeMessage(`${'x'.repeat(118)} 1234567890`);
+    expect(cut).toBe(`${'x'.repeat(118)} <`);
+    expect(cut).not.toMatch(/\d/);
+    expect(safeMessage('Only 3 allowed')).toBe('Only 3 allowed');
+  });
+});
+
+describe('classification, schedule and budget', () => {
+  it('classifies the fee row by type or by `fee` in its text, and the debit as the first other Debit', () => {
+    const debit = row({ pair: 'd|a', type: 'bookTransaction' });
+    const byType = row({ pair: 'f|a', type: 'feeTransaction' });
+    const byText = row({ pair: 'g|a', type: 'bookTransaction', summary: 'originatedACH fee' });
+    expect(classifyAchRows([debit, byType])).toEqual({ debit, fee: byType });
+    expect(classifyAchRows([byText, debit])).toEqual({ debit, fee: byText });
+    expect(classifyAchRows([debit])).toEqual({ debit, fee: undefined });
+    expect(classifyAchRows([])).toEqual({ debit: undefined, fee: undefined });
+    const credit = row({ pair: 'c|a', direction: 'Credit' });
+    expect(classifyAchRows([credit, debit]).debit).toBe(debit);
+    expect(classifyAchRows([credit]).debit).toBe(credit);
+  });
+
+  it('polls every second for 10 seconds, then every 5, up to the limit', () => {
+    expect(pollSchedule(90)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90]);
+    expect(pollSchedule(10)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(pollSchedule(3)).toEqual([1, 2, 3]);
+  });
+
+  it('K7 the budget allows one book move and two ACHes, and refuses a third ACH and a second book move before they are sent', () => {
+    const b = createBudget();
+    b.take('bookMoves');
+    expect(() => b.take('bookMoves')).toThrow(ProbeStop);
+    b.take('achs');
+    b.take('achs');
+    expect(() => b.take('achs')).toThrow(/at most 2 ACHes/);
+    expect(b.used()).toEqual({ bookMoves: 1, achs: 2 });
+  });
+});
+
+describe('recordingFetch keeps the latest failed answer as names and a message, and returns the answer untouched', () => {
+  const answer = (status: number, body: unknown): Fetch => async () => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
+  it('records the status, the key names and the message of a failure', async () => {
+    const r = recordingFetch(answer(400, { type: 'BadRequest', message: 'Too late', code: 'CANNOT_CANCEL', requestId: 'SECRET-REQ' }));
+    const res = await r.fetch('https://x.invalid/a', { method: 'POST' });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ code: 'CANNOT_CANCEL' });
+    expect(r.last()).toEqual({ status: 400, keys: ['type', 'message', 'code', 'requestId'], message: 'Too late' });
+    r.clear();
+    expect(r.last()).toBeUndefined();
+  });
+  it('reads a nested error message, and a body that is not JSON records only the status', async () => {
+    const nested = recordingFetch(answer(400, { error: { message: 'Nested text' } }));
+    await nested.fetch('https://x.invalid/a');
+    expect(nested.last()).toEqual({ status: 400, keys: ['error', 'error.message'], message: 'Nested text' });
+    const text = recordingFetch(answer(502, '<html>bad gateway</html>'));
+    await text.fetch('https://x.invalid/a');
+    expect(text.last()).toEqual({ status: 502, keys: [], message: '' });
+  });
+  it('records nothing for a success', async () => {
+    const ok = recordingFetch(answer(200, { data: {} }));
+    await ok.fetch('https://x.invalid/a');
+    expect(ok.last()).toBeUndefined();
+  });
+});
+
+// ---- the whole run against the fake ---------------------------------------------------------------------------------------------------------------
+
+interface Call {
+  method: string;
+  path: string;
+  body?: unknown;
+}
+type Tap = (call: Call) => Response | undefined;
+
+function world(opts: { tap?: Tap; recipients?: string[]; pageSize?: number; hideFee?: (secondsWaited: number) => boolean } = {}) {
+  const fake = new FakeCrowded({ token: TOKEN, pageSize: opts.pageSize ?? 3, now: () => new Date() });
+  let waited = 0;
+  const chapterId = fake.seedChapter();
+  fake.fund(chapterId, 100_000n);
+  const calls: Call[] = [];
+  const json = (data: unknown, status = 200): Response => new Response(JSON.stringify({ data }), { status, headers: { 'content-type': 'application/json' } });
+  const fetch: Fetch = async (input, init) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    const method = init?.method ?? 'GET';
+    const path = url.pathname.replace(/^.*\/api\/v1/, '');
+    const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as { data?: unknown }).data : undefined;
+    const call: Call = { method, path, ...(body !== undefined ? { body } : {}) };
+    calls.push(call);
+    const early = opts.tap?.(call);
+    if (early) return early;
+    // The two sandbox routes the fake does not have: the saved recipients and the payment simulate (a made-up answer; nothing is driven).
+    if (method === 'GET' && path === `/chapters/${chapterId}/counterparties`) return json((opts.recipients ?? ['cp_probe_0001']).map((id) => ({ id, type: 'recipient' })));
+    if (method === 'POST' && /^\/sandbox\/payments\/[^/]+\/simulate$/.test(path)) return json({ id: path.split('/')[3], method: 'ach', status: (body as { status: string }).status });
+    const res = await fake.fetch(input, init);
+    // A feed that does not list the fee row yet (a test of the watch): the rows of type `feeTransaction` are cut from the answer.
+    if (method === 'GET' && /\/transactions$/.test(path) && opts.hideFee?.(waited)) {
+      const answer = (await res.json()) as { data: { type?: string }[] };
+      return json(answer.data.filter((t) => t.type !== 'feeTransaction'));
+    }
+    return res;
+  };
+  const run = (over: Partial<Parameters<typeof runRowLinkProbe>[0]> = {}) =>
+    runRowLinkProbe({ baseUrl: SANDBOX_BASE_URL, token: TOKEN, chapterId, fetch, sleep: async (ms) => void (waited += ms / 1000), unique: '1766000000000042', guard: { ran: false }, ...over });
+  const posts = (re: RegExp): Call[] => calls.filter((c) => c.method === 'POST' && re.test(c.path));
+  /** Every id, account id, title and summary the fake lists, and every payment id: the values the output must never contain. */
+  const values = async (): Promise<string[]> => {
+    const client = new CrowdedClient({ baseUrl: SANDBOX_BASE_URL, token: TOKEN, fetch: fake.fetch });
+    const out = new Set<string>();
+    for await (const t of client.list(`/chapters/${chapterId}/transactions`)) for (const k of ['id', 'accountId', 'title', 'summary']) if (typeof (t as Record<string, unknown>)[k] === 'string' || typeof (t as Record<string, unknown>)[k] === 'number') out.add(String((t as Record<string, unknown>)[k]));
+    return [...out].filter((v) => v.length >= 5);
+  };
+  return { fake, chapterId, calls, run, posts, values, fetch, waited: () => waited };
+}
+
+describe('runRowLinkProbe against the fake', () => {
+  it('K8 sends one 1-cent book move and two $1 ACHes, simulates and reads only ACH 1, cancels only ACH 2, and prints the facts', async () => {
+    const w = world();
+    const r = await w.run();
+    const out = r.lines.join('\n');
+    expect(r.failedSteps).toEqual([]);
+    expect(r.sent).toEqual({ bookMoves: 1, achs: 2 });
+    // The money: exactly three payment creates (1 book, 2 ACH), at most 1 cent and 100 cents each.
+    const creates = w.posts(new RegExp(`^/chapters/${w.chapterId}/payments$`));
+    expect(creates).toHaveLength(3);
+    const amounts = creates.map((c) => ((c.body as { payments: { amount: WireCents }[] }).payments[0]!.amount));
+    expect(amounts).toEqual([1, 100, 100]);
+    expect(creates.map((c) => (c.body as { type: string }).type)).toEqual(['book', 'achCounterparty', 'achCounterparty']);
+    // Simulate: only ACH 1, sent then returned. Cancel: once, on ACH 2.
+    const sims = w.posts(/\/simulate$/);
+    expect(sims.map((c) => (c.body as { status: string }).status)).toEqual(['sent', 'returned']);
+    expect(new Set(sims.map((c) => c.path)).size).toBe(1);
+    const cancels = w.posts(/\/cancel$/);
+    expect(cancels).toHaveLength(1);
+    expect(cancels[0]!.path).not.toBe(sims[0]!.path.replace('/sandbox/payments/', `/chapters/${w.chapterId}/payments/`).replace('/simulate', '/cancel'));
+    // The facts.
+    expect(out).toContain('crowded row link probe:');
+    expect(out).toContain('book move: status=booked paymentIdAnswered=true');
+    expect(out).toMatch(/book move rows: chapter feed rows=2 sharedId=true reference in summary=true checking feed rows=1 wallet feed rows=1 feed read failures=0/);
+    expect(out).toMatch(/book move payment: keys=\[id,method,status,amount,description,accounts,accounts\.sourceAccountId,accounts\.destinationAccountId,/);
+    expect(out).toMatch(/book move chapter feed row 1: rowIdEqualsPaymentField=\[id\] rowIdAccountPairEqualsPaymentField=\[\]/);
+    expect(out).toContain('ach 1: originated status=pending');
+    expect(out).toMatch(/ach 1 chapter feed: new rows=2 feeRowAppearedAfterSeconds=1/);
+    expect(out).toMatch(/ach 1 checking feed: new rows=2 feeRowAppearedAfterSeconds=1/);
+    expect(out).toMatch(/ach 1 chapter feed fee row: type=feeTransaction direction=Debit keys=\[[^\]]+\] summaryHasFee=true firstSeenAtSecond=1/);
+    expect(out).toMatch(/ach 1 chapter feed debit row: type=achTransaction direction=Debit .* titleHasAddenda=false summaryHasAddenda=false titleHasDescription=false summaryHasDescription=false/);
+    expect(out).toMatch(/simulate sent: HTTP 200 keys=\[id,method,status\] status=sent/);
+    expect(out).toMatch(/simulate returned: HTTP 200 .* status=returned/);
+    expect(out).toMatch(/ach 2 cancel: HTTP 200 status=canceled keys=\[/);
+    expect(out).toContain('sent: bookMoves=1 (1 cent each) achs=2 ($1 each)');
+  });
+
+  it('K9 prints no value: none of the ids, account ids, titles, summaries, the token, the unique part or the recipient id is in the output', async () => {
+    const w = world();
+    const r = await w.run();
+    const out = r.lines.join('\n');
+    const forbidden = [...(await w.values()), TOKEN, '1766000000000042', 'cp_probe_0001', 'row-link-', 'example.com'];
+    expect(forbidden.length).toBeGreaterThan(8);
+    for (const v of forbidden) expect(out, `the output holds a value: ${v.length} characters`).not.toContain(v);
+  });
+
+  it('K10 a refused cancel is a printed fact: status, error key names and the message masked and cut to 120; and it is not a failed step', async () => {
+    const w = world({
+      tap: (c) =>
+        /\/cancel$/.test(c.path) ? new Response(JSON.stringify({ message: `Payment 987654321 for dovid@example.test cannot be cancelled ${'because '.repeat(30)}`, code: 'CANNOT_CANCEL', type: 'BadRequestException' }), { status: 400 }) : undefined,
+    });
+    const r = await w.run();
+    const line = r.lines.find((l) => l.startsWith('ach 2 cancel:'))!;
+    expect(line).toMatch(/^ach 2 cancel: refused HTTP 400 CANNOT_CANCEL errorKeys=\[message,code,type\] message="Payment <n> for <email> cannot be cancelled because because/);
+    expect(line.match(/message="(.*)"$/)![1]!.length).toBeLessThanOrEqual(120);
+    expect(line).not.toContain('987654321');
+    expect(line).not.toContain('dovid');
+    expect(r.failedSteps).toEqual([]);
+  });
+
+  it('K11 a second run in the same process sends nothing (the default guard), and so does a run on another host', async () => {
+    const w = world();
+    const first = await w.run({ guard: undefined as never });
+    expect(first.sent).toEqual({ bookMoves: 1, achs: 2 });
+    const before = w.calls.length;
+    const second = await w.run({ guard: undefined as never });
+    expect(second.sent).toEqual({ bookMoves: 0, achs: 0 });
+    expect(second.lines.join('\n')).toContain('refused: the probe already ran in this process; nothing was sent');
+    expect(second.failedSteps).toEqual(['second run']);
+    expect(w.calls.length).toBe(before);
+    const other = world();
+    const wrongHost = await other.run({ baseUrl: 'https://api.example.invalid/api/v1' });
+    expect(wrongHost.lines.join('\n')).toContain('only; nothing was sent');
+    expect(other.calls).toHaveLength(0);
+  });
+
+  it('K12 with the same guard object, a second run sends nothing either', async () => {
+    const w = world();
+    const guard = { ran: false };
+    await w.run({ guard });
+    const before = w.calls.length;
+    const again = await w.run({ guard });
+    expect(again.sent).toEqual({ bookMoves: 0, achs: 0 });
+    expect(w.calls.length).toBe(before);
+  });
+
+  it('K13 no usable recipient: the book move still runs, no ACH is sent, and the output says so', async () => {
+    const w = world({ recipients: [] });
+    const r = await w.run();
+    expect(r.sent).toEqual({ bookMoves: 1, achs: 0 });
+    expect(r.lines.join('\n')).toContain('ach 1 and ach 2: skipped (no counterparty); nothing was sent');
+    expect(w.posts(new RegExp(`^/chapters/${w.chapterId}/payments$`))).toHaveLength(1);
+    expect(r.failedSteps).toEqual(['find a counterparty']);
+  });
+
+  it('K14 a refused ACH 1 sends nothing more: no simulate, no ACH 2', async () => {
+    const w = world({ recipients: ['ach_rejected_201_cp'] });
+    const r = await w.run();
+    const out = r.lines.join('\n');
+    expect(out).toContain('ach 1: nothing was sent');
+    expect(out).not.toContain('ach 2');
+    expect(w.posts(/\/simulate$/)).toHaveLength(0);
+    expect(w.posts(/\/cancel$/)).toHaveLength(0);
+    expect(r.sent.achs).toBe(1);
+  });
+
+  it('K15 an ACH 1 whose send fails with an unknown outcome is not retried and not followed by an ACH 2, and says an ACH may be outstanding', async () => {
+    let sends = 0;
+    const w = world({
+      tap: (c) => {
+        if (c.method === 'POST' && /\/payments$/.test(c.path) && (c.body as { type?: string }).type === 'achCounterparty') {
+          sends++;
+          return new Response(JSON.stringify({ message: 'Unavailable' }), { status: 503 });
+        }
+        return undefined;
+      },
+    });
+    const r = await w.run();
+    expect(sends).toBe(1);
+    expect(r.lines.join('\n')).toContain('ach 1: the outcome of the send is unknown and was not retried: an ACH may be outstanding');
+    expect(r.lines.join('\n')).not.toContain('ach 2');
+    expect(r.failedSteps).toEqual(['send ACH 1']);
+  });
+
+  it('K16 degrades: every feed read failing, and a payment read failing, are named and the run still finishes within its limits', async () => {
+    const w = world({
+      tap: (c) => {
+        if (c.method === 'GET' && /\/transactions$/.test(c.path)) return new Response('{}', { status: 503 });
+        if (c.method === 'GET' && /\/payments\/[^/]+$/.test(c.path)) return new Response('{}', { status: 500 });
+        return undefined;
+      },
+    });
+    const r = await w.run();
+    const out = r.lines.join('\n');
+    expect(r.sent).toEqual({ bookMoves: 1, achs: 2 });
+    expect(out).toContain('step "read book move payment" failed: HTTP 500');
+    expect(out).toContain('step "read ACH 1 payment" failed: HTTP 500');
+    expect(out).toMatch(/ach 1 chapter feed: new rows=0 feeRowAppearedAfterSeconds=never/);
+    expect(out).toMatch(/feed read failures=[1-9]/);
+    expect(w.posts(new RegExp(`^/chapters/${w.chapterId}/payments$`))).toHaveLength(3);
+    expect(r.failedSteps.length).toBeGreaterThan(0);
+  });
+
+  it('K17 the fee row is watched for up to 90 seconds: one that shows late is reported with its second and stops the watch; one that never shows is `never` after the whole 90', async () => {
+    const late = world({ pageSize: 100, hideFee: (waited) => waited < 30 });
+    const lateRun = await late.run();
+    const lateOut = lateRun.lines.join('\n');
+    expect(lateOut).toMatch(/ach 1 chapter feed: new rows=2 feeRowAppearedAfterSeconds=30\n/);
+    expect(lateOut).toMatch(/ach 1 checking feed: new rows=2 feeRowAppearedAfterSeconds=30\n/);
+    expect(late.waited()).toBeLessThan(90);
+    const never = world({ pageSize: 100, hideFee: () => true });
+    const neverRun = await never.run();
+    const neverOut = neverRun.lines.join('\n');
+    expect(neverOut).toMatch(/ach 1 chapter feed: new rows=1 feeRowAppearedAfterSeconds=never\n/);
+    expect(neverOut).toMatch(/ach 1 checking feed: new rows=1 feeRowAppearedAfterSeconds=never\n/);
+    expect(never.waited()).toBeGreaterThanOrEqual(90);
+    expect(neverRun.failedSteps).toEqual([]);
+  });
+});
