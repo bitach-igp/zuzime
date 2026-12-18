@@ -4297,7 +4297,7 @@ export interface paths {
         };
         /**
          * One month of a per-diem account as the bank reports it
-         * @description REQ-WAL-008, REQ-WAL-009. One UTC month (month=YYYY-MM, not after the current month) of the enrolment's per-diem account, newest first, with the bank's own balance and the month's totals. The enrolment's member sees every row with its memo (the bank's text, untrusted data); its funder sees the same without memo. Anyone else, an unknown id and an enrolment with no per-diem account all answer NOT_FOUND. At most 500 rows; truncated is set on a longer month and the totals still cover every row. A missing or malformed month is VALIDATION_FAILED. Read only. Behind wallet.perDiem (FEATURE_OFF while it is off). PROVIDER_UNAVAILABLE while the bank cannot be read.
+         * @description REQ-WAL-008, REQ-WAL-009. One UTC month (month=YYYY-MM, not after the current month) of the enrolment's per-diem account, newest first, with the bank's own balance and the month's totals. The enrolment's member sees every row with its memo (the bank's text, untrusted data), except a row that is one of our own legs (a move between students, an allowance credit or the return of a move that did not complete) has `leg` and no memo, because the bank's text of such a row is our own workflow key. Its funder sees the same without memo and without leg. Anyone else, an unknown id and an enrolment with no per-diem account all answer NOT_FOUND. At most 500 rows; truncated is set on a longer month and the totals still cover every row. A missing or malformed month is VALIDATION_FAILED. Read only. Behind wallet.perDiem (FEATURE_OFF while it is off). PROVIDER_UNAVAILABLE while the bank cannot be read.
          */
         readonly get: operations["getPerDiemReport"];
         readonly put?: never;
@@ -6418,7 +6418,12 @@ export interface components {
                 readonly amount: components["schemas"]["Money"];
                 /** @enum {string} */
                 readonly kind: "credit" | "debit";
-                /** @description The bank's text; untrusted data. Absent for a funder. */
+                /**
+                 * @description What our own booking says this row is, for a row that is one of our legs; the app shows its own text for it. Absent for a funder and for every row that is not one of our legs (a card row has its memo).
+                 * @enum {string}
+                 */
+                readonly leg?: "p2p_out" | "p2p_in" | "allowance" | "reversal";
+                /** @description The bank's text; untrusted data. Absent for a funder, and for a row that carries `leg`. */
                 readonly memo?: string;
                 /** Format: date-time */
                 readonly postedAt: string;

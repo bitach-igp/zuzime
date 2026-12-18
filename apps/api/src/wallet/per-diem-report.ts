@@ -9,14 +9,17 @@
 //      never sees P2P notes or counterparties). Anyone else, an unknown enrolment and an enrolment with no per-diem account answer the same
 //      NOT_FOUND, so existence is never leaked. A funder is held to the same enrolment status as the member (fail closed);
 //   4. `port.account` and `port.transactions` over `[first instant of the month, first instant of the next)`.
-// The memo is the vendor's untrusted text: passed through as data, never interpreted. No transaction, payment or account ref, name, phone
-// or email is ever returned. Errors: UNKNOWN_ACCOUNT is NOT_FOUND, PROVIDER_UNAVAILABLE is 503; no new code. Nothing here logs.
+// The memo is the vendor's untrusted text: passed through as data, never interpreted. EXCEPT for a row that is one of OUR OWN legs (T-1686): the
+// bank's text of such a row is the leg's workflow key (it can end in a party id), so it is never returned; the member gets `leg`, what our booking says
+// (per-diem-row-legs.ts), and the bank text is used only to find that booking. The funder gets neither. No transaction, payment or account ref, name,
+// phone or email is ever returned. Errors: UNKNOWN_ACCOUNT is NOT_FOUND, PROVIDER_UNAVAILABLE is 503; no new code. Nothing here logs.
 import { DomainError, money, type Money } from '@zuz/domain';
 import { isMemberAccountPort, MemberAccountError, type MemberAccountPort, type MemberAccountStatus } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import type { DisplayNameService } from '../me/display-name.ts';
 import { PERDIEM_ACCOUNT_REF, PER_DIEM_FLAG, perDiemAccountOf } from './member-accounts.ts';
+import { legOf, ownMemos, type OwnMemo, type RowLeg } from './per-diem-row-legs.ts';
 
 /** At most this many rows are answered; a longer month sets `truncated` and the totals still cover every row read. */
 export const REPORT_ROW_LIMIT = 500;
@@ -64,8 +67,10 @@ export interface PerDiemReportRow {
   amount: Money;
   /** ISO 8601 UTC. */
   postedAt: string;
-  /** The vendor's untrusted text. Absent for a funder. */
+  /** The vendor's untrusted text. Absent for a funder, and for a row that is one of our own legs (see `leg`). */
   memo?: string;
+  /** T-1686: what our own booking says a leg of ours is (the member only); the bank's text of such a row is never returned. */
+  leg?: RowLeg;
 }
 
 export interface PerDiemReport {
@@ -113,7 +118,7 @@ export class PerDiemReportService {
     if (!accountRef) throw notFound();
 
     try {
-      return await this.read(port, accountRef, month, from, to, isMember);
+      return await this.read(port, accountRef, month, from, to, isMember, partyId);
     } catch (err) {
       throw err instanceof DomainError ? err : mapPortError(err);
     }
@@ -141,7 +146,7 @@ export class PerDiemReportService {
     return { items, ...(rows.length > FUNDED_PAGE_SIZE ? { nextCursor: page[page.length - 1]!.id } : {}) };
   }
 
-  private async read(port: MemberAccountPort, accountRef: string, month: string, from: Date, to: Date, withMemo: boolean): Promise<PerDiemReport> {
+  private async read(port: MemberAccountPort, accountRef: string, month: string, from: Date, to: Date, withMemo: boolean, partyId: string): Promise<PerDiemReport> {
     const view = await port.account(accountRef);
     if (!isUsd(view.balance) || !isUsd(view.available)) throw unusable();
     const lo = from.getTime();
@@ -161,7 +166,17 @@ export class PerDiemReportService {
     }
     // The port lists newest last; newest first here, and rows posted in the same instant keep the reverse of the vendor's order.
     const newest = read.reverse().sort((a, b) => b.t - a.t);
-    const rows = newest.slice(0, REPORT_ROW_LIMIT).map((r): PerDiemReportRow => ({ kind: r.kind, amount: r.amount, postedAt: r.postedAt, ...(withMemo ? { memo: r.memo } : {}) }));
+    const page = newest.slice(0, REPORT_ROW_LIMIT);
+    // T-1686: our own legs (found by the bank's text, which is never returned for them). Only the member asks: the funder's rows carry no text at all.
+    const own = withMemo ? await ownMemos(this.d.db, partyId, page.map((r) => r.memo)) : new Map<string, OwnMemo>();
+    const rows = page.map((r): PerDiemReportRow => {
+      const base = { kind: r.kind, amount: r.amount, postedAt: r.postedAt };
+      if (!withMemo) return base;
+      const mine = own.get(r.memo);
+      if (!mine) return { ...base, memo: r.memo };
+      const leg = legOf(mine, r.kind);
+      return { ...base, ...(leg ? { leg } : {}) };
+    });
     return {
       month,
       account: { status: view.status, balance: view.balance, available: view.available },

@@ -12,17 +12,17 @@ afterEach(cleanup);
 const NOW = new Date('2026-12-09T10:00:00Z');
 const problem = (code: string, status: number) => Object.assign(new Error(code), { code, status });
 
-const report = (currency: 'USD' | 'ILS', memo?: string): PerDiemReport => ({
+const report = (currency: 'USD' | 'ILS', memo?: string, leg?: 'p2p_out' | 'p2p_in' | 'allowance' | 'reversal'): PerDiemReport => ({
   month: '2026-12',
   account: { status: 'open', balance: { minor: '4250', currency }, available: { minor: '4000', currency } },
   totals: { in: { minor: '10000', currency }, out: { minor: '5750', currency }, count: 2 },
   rows: [
-    { kind: 'debit', amount: { minor: '300', currency }, postedAt: '2026-12-08T09:00:00Z', ...(memo ? { memo } : {}) },
+    { kind: 'debit', amount: { minor: '300', currency }, postedAt: '2026-12-08T09:00:00Z', ...(memo ? { memo } : {}), ...(leg ? { leg } : {}) },
     { kind: 'credit', amount: { minor: '10000', currency }, postedAt: '2026-12-02T09:00:00Z' },
   ],
 });
 
-function mount(locale: Locale, opts: { currency?: 'USD' | 'ILS'; memo?: string; reportErr?: Error; items?: 'none'; funder?: { memberName?: string }; fd?: PerDiemFunderView } = {}) {
+function mount(locale: Locale, opts: { currency?: 'USD' | 'ILS'; memo?: string; leg?: 'p2p_out' | 'p2p_in' | 'allowance' | 'reversal'; reportErr?: Error; items?: 'none'; funder?: { memberName?: string }; fd?: PerDiemFunderView } = {}) {
   const calls: string[] = [];
   let card: PerDiemCard['status'] = 'active';
   let fd: PerDiemFunderView = opts.fd ?? { candidates: [] };
@@ -36,7 +36,7 @@ function mount(locale: Locale, opts: { currency?: 'USD' | 'ILS'; memo?: string; 
     async report(_id, month) {
       calls.push(`report:${month}`);
       if (opts.reportErr) throw opts.reportErr;
-      return { ...report(opts.currency ?? 'USD', opts.memo), month };
+      return { ...report(opts.currency ?? 'USD', opts.memo, opts.leg), month };
     },
     async funded() {
       return { items: opts.funder ? [{ enrolmentId: 'e1', institutionName: 'Yeshiva', ...(opts.funder.memberName ? { memberName: opts.funder.memberName } : {}) }] : [] };
@@ -111,6 +111,30 @@ describe('PerDiemView', () => {
     expect(screen.getByText('<b>x</b> https://evil.example')).toBeTruthy();
     expect(document.querySelector('a')).toBeNull();
     expect(document.querySelector('b')).toBeNull();
+  });
+
+  // T-1686: a row that is one of our legs shows our own copy in the member's language; the bank's text is never drawn, even if the server sent both.
+  for (const locale of ['en', 'he'] as const) {
+    it.each([['p2p_out', 'member.tx.p2p.out'], ['p2p_in', 'member.tx.p2p.in'], ['allowance', 'member.tx.allowance'], ['reversal', 'member.tx.reversal']] as const)(
+      `${locale}: a %s row shows its own copy and not the bank text`,
+      async (leg, key) => {
+        mount(locale, { memo: 'wf-KEY-SECRET:out', leg });
+        await settle();
+        expect(screen.getByTestId('per-diem-row-0').textContent).toContain(COPY[locale][key]);
+        expect(screen.getByTestId('per-diem-row-0').textContent).toContain('3.00');
+        expect(document.body.textContent).not.toContain('wf-KEY-SECRET');
+        cleanup();
+      },
+    );
+  }
+
+  it('a leg the app does not know yet shows no subtitle: not a memo, and not the word undefined', async () => {
+    mount('en', { memo: 'wf-KEY-SECRET:out', leg: 'a_future_leg' as never });
+    await settle();
+    const row = screen.getByTestId('per-diem-row-0').textContent ?? '';
+    expect(row).toContain('3.00');
+    expect(row).not.toContain('undefined');
+    expect(document.body.textContent).not.toContain('wf-KEY-SECRET');
   });
 
   it('unavailable: no amount on the screen, Retry reads the report again', async () => {

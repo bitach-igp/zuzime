@@ -2435,7 +2435,7 @@ paths:
     get:
       operationId: getPerDiemReport
       summary: One month of a per-diem account as the bank reports it
-      description: REQ-WAL-008, REQ-WAL-009. One UTC month (month=YYYY-MM, not after the current month) of the enrolment's per-diem account, newest first, with the bank's own balance and the month's totals. The enrolment's member sees every row with its memo (the bank's text, untrusted data); its funder sees the same without memo. Anyone else, an unknown id and an enrolment with no per-diem account all answer NOT_FOUND. At most 500 rows; truncated is set on a longer month and the totals still cover every row. A missing or malformed month is VALIDATION_FAILED. Read only. Behind wallet.perDiem (FEATURE_OFF while it is off). PROVIDER_UNAVAILABLE while the bank cannot be read.
+      description: REQ-WAL-008, REQ-WAL-009. One UTC month (month=YYYY-MM, not after the current month) of the enrolment's per-diem account, newest first, with the bank's own balance and the month's totals. The enrolment's member sees every row with its memo (the bank's text, untrusted data), except a row that is one of our own legs (a move between students, an allowance credit or the return of a move that did not complete) has `leg` and no memo, because the bank's text of such a row is our own workflow key. Its funder sees the same without memo and without leg. Anyone else, an unknown id and an enrolment with no per-diem account all answer NOT_FOUND. At most 500 rows; truncated is set on a longer month and the totals still cover every row. A missing or malformed month is VALIDATION_FAILED. Read only. Behind wallet.perDiem (FEATURE_OFF while it is off). PROVIDER_UNAVAILABLE while the bank cannot be read.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { name: month, in: query, required: true, schema: { type: string, pattern: "^\\d{4}-(0[1-9]|1[0-2])$" } }
@@ -7921,7 +7921,8 @@ components:
               kind: { type: string, enum: [credit, debit] }
               amount: { $ref: "#/components/schemas/Money" }
               postedAt: { type: string, format: date-time }
-              memo: { type: string, description: "The bank's text; untrusted data. Absent for a funder." }
+              memo: { type: string, description: "The bank's text; untrusted data. Absent for a funder, and for a row that carries `leg`." }
+              leg: { type: string, enum: [p2p_out, p2p_in, allowance, reversal], description: "What our own booking says this row is, for a row that is one of our legs; the app shows its own text for it. Absent for a funder and for every row that is not one of our legs (a card row has its memo)." }
         truncated: { type: boolean, enum: [true], description: Set when the month has more than 500 rows; the totals still cover all of them. }
     Card:
       type: object
