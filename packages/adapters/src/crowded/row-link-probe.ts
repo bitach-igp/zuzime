@@ -199,7 +199,7 @@ export function recordingFetch(inner: Fetch): { fetch: Fetch; last: () => { stat
 
 type Sleep = (ms: number) => Promise<void>;
 
-/** Reads named feeds (`GET .../transactions` of the chapter and of accounts), tells rows new since a baseline by (`id`, `accountId`), and notes the second each first showed. */
+/** Reads named feeds (`GET .../transactions` of the chapter and of accounts), tells rows new since a baseline by the whole row (`id`, `accountId`, `direction`, `type`, `amount`, `createdAt`), and notes the second each first showed. */
 class FeedWatcher {
   private readonly known = new Map<string, Set<string>>();
   private seen = new Map<string, RowView[]>();
