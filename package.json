@@ -10,7 +10,7 @@
   "scripts": {
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
-    "test": "turbo run test && node --test tools/*.test.mjs tools/secrets/*.test.mjs tools/loadtest/*.test.mjs tools/smoke/*.test.mjs tools/screenshots/*.test.mjs tools/release/*.test.mjs tools/runner/*.test.mjs",
+    "test": "turbo run test && node --test tools/*.test.mjs tools/secrets/*.test.mjs tools/loadtest/*.test.mjs tools/smoke/*.test.mjs tools/screenshots/*.test.mjs tools/release/*.test.mjs tools/runner/*.test.mjs tools/devbox/*.test.mjs",
     "lint": "eslint .",
     "trace": "node tools/trace-check.mjs && node tools/public-text.mjs",
     "db:lint": "node db/lint.mjs && node --test db/*.test.mjs",
