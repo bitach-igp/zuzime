@@ -225,6 +225,19 @@ describe('PerDiemNotices (T-1223)', () => {
     expect(JSON.stringify(w.sms.sent)).not.toMatch(/Dana|Dinner|Credit|d:chap|Noa/);
   });
 
+  // T-1686: the text of a leg we sent is its workflow key, which can end in a party id; no notice, SMS or push, carries it, from either source.
+  it('a row whose bank text is a workflow key ending in a party id sends the same notice as any row: amount and currency only', async () => {
+    const w = world();
+    const s = await w.student();
+    const key = `allowance-run:${'r'.repeat(44)}:${s.party}`;
+    const memo = `pd-${createHash('sha256').update(key).digest('hex').slice(0, 20)}:${s.party}`; // the shape legMemo gives a key over 80 characters
+    w.bank.credit(s.accountRef, USD(2500n));
+    await w.bank.move({ fromRef: s.accountRef, toRef: w.homeRef, amount: USD(1234n), memo }, 'move-key-1686');
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 2, failed: 0 });
+    expect(w.sms.sent.map((n) => [n.template, n.data]).sort()).toEqual([[CREDIT_TEMPLATE, { amount: '2500', currency: 'USD' }], [DEBIT_TEMPLATE, { amount: '1234', currency: 'USD' }]].sort());
+    for (const secret of [memo, key, s.party, 'allowance-run', 'pd-']) expect(JSON.stringify(w.sms.sent), secret).not.toContain(secret);
+  });
+
   it('a second sweep sends nothing new', async () => {
     const w = world();
     const s = await w.student();
@@ -397,6 +410,18 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     expect(await markers(s.enrolment)).toBe(4); // per entry: its own marker and the bank-path claim (see the switch test)
     expect(await count('select count(*) n from ledger.journal')).toBe(journals);
     expect(await count('select count(*) n from ops.transfer')).toBe(transfers);
+  });
+
+  it('a projected row whose bank text is a workflow key ending in a party id sends amount and currency only (T-1686)', async () => {
+    const w = world({ projection: true });
+    const s = await w.student();
+    const memo = `pd-${createHash('sha256').update(s.party).digest('hex').slice(0, 20)}:${s.party}`;
+    w.bank.credit(s.accountRef, USD(2500n));
+    await w.bank.move({ fromRef: s.accountRef, toRef: w.homeRef, amount: USD(1234n), memo }, 'move-key-16861');
+    await w.ingest(s);
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 2, failed: 0 });
+    expect(w.sms.sent.map((n) => n.data).sort((a, b) => String(a['amount']).localeCompare(String(b['amount'])))).toEqual([{ amount: '1234', currency: 'USD' }, { amount: '2500', currency: 'USD' }]);
+    for (const secret of [memo, s.party, 'pd-']) expect(JSON.stringify(w.sms.sent), secret).not.toContain(secret);
   });
 
   it('the same row re-listed produces none, and a row listed later produces exactly one', async () => {

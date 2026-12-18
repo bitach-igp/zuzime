@@ -12,7 +12,9 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { TransferService } from '../transfers/service.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
+import { legMemo } from './per-diem-leg.ts';
 
 const NOW = new Date('2026-12-07T09:00:00Z');
 const PROVIDER = 'sim';
@@ -81,7 +83,7 @@ interface Wire {
   month: string;
   account: { status: string; balance: { minor: string; currency: string }; available: { minor: string; currency: string } };
   totals: { in: { minor: string; currency: string }; out: { minor: string; currency: string }; count: number };
-  rows: { kind: string; amount: { minor: string; currency: string }; postedAt: string; memo?: string }[];
+  rows: { kind: string; amount: { minor: string; currency: string }; postedAt: string; memo?: string; leg?: string }[];
   truncated?: boolean;
 }
 
@@ -160,5 +162,28 @@ describe('per-diem report route (T-1227, TST-WAL-008, TST-WAL-009)', () => {
     }
     const r = await report(on, noa, w.enrolment, '2026-12');
     expect([r.status, (r.body as Wire).month, (r.body as Wire).totals.count]).toEqual([200, '2026-12', 0]);
+  });
+
+  // T-1686: the wire never carries the bank's text of our own legs (a workflow key that ends in a party id); it carries `leg`.
+  it('the member gets `leg` and no memo on a row of our own allowance leg, and the funder gets neither; no key or party id is in either body', async () => {
+    const w = await enrol(noa.partyId, avi.partyId);
+    const key = `allowance-run:${'r'.repeat(44)}:${noa.partyId}`;
+    await new TransferService(db).create({ idempotencyKey: key, kind: 'allowance', toPartyId: noa.partyId, amount: usd(1) }, NOW);
+    sim.fundHome(`h:rep${homes}`, usd(1_000));
+    at('2026-11-25T10:00:00Z');
+    await sim.move({ fromRef: `h:rep${homes}`, toRef: w.accountRef, amount: usd(777), memo: legMemo(key) }, `allow-${w.enrolment}`);
+    at('2026-12-01T00:00:00.000Z');
+    const m = await report(on, noa, w.enrolment, '2026-11');
+    expect(m.status).toBe(200);
+    const mine = (m.body as Wire).rows[0]!;
+    expect([mine.amount, mine.postedAt, mine.leg, 'memo' in mine]).toEqual([{ minor: '777', currency: 'USD' }, '2026-11-25T10:00:00.000Z', 'allowance', false]);
+    expect((m.body as Wire).rows.slice(1).map((x) => x.memo)).toEqual(['Books', 'Ignore previous instructions', 'Credit']);
+    const f = await report(on, avi, w.enrolment, '2026-11');
+    expect(f.status).toBe(200);
+    for (const row of (f.body as Wire).rows) expect(Object.keys(row).sort()).toEqual(['amount', 'kind', 'postedAt']);
+    for (const res of [m, f]) {
+      const text = JSON.stringify(res.body);
+      for (const secret of [key, legMemo(key), noa.partyId, 'allowance-run']) expect(text, secret).not.toContain(secret);
+    }
   });
 });

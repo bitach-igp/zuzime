@@ -2,12 +2,14 @@
 // reports it, for the member (everything) and the enrolment's funder (no memo), behind `wallet.perDiem`. Over the MemberAccountSimulator
 // and PGlite; the port is spied on to count vendor calls. The service writes nothing.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { DomainError, money, uuidv7 } from '@zuz/domain';
+import { DomainError, money, uuidv7, type Money } from '@zuz/domain';
 import { MemberAccountSimulator, fixedClock, type MemberAccountTransaction, type MemberAccountView } from '@zuz/ports';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { TransferService } from '../transfers/service.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
+import { legMemo } from './per-diem-leg.ts';
 import { PerDiemReportService, type PerDiemReport } from './per-diem-report.ts';
 
 const NOW = new Date('2026-12-07T09:00:00Z');
@@ -289,5 +291,102 @@ describe('PerDiemReportService (T-1226)', () => {
     const badBalance = stub([row('USD')], view('ILS'));
     expect((await code(badBalance.monthly(w.member, w.enrolmentId, '2026-11'))).code).toBe('PROVIDER_UNAVAILABLE');
     expect((await stub([row('USD')], view('USD')).monthly(w.member, w.enrolmentId, '2026-11')).totals.count).toBe(1);
+  });
+});
+
+// T-1686: a row of OUR OWN leg shows what our booking says, never the bank's text (the leg's workflow key, which can end in a party id).
+describe('the report never shows the bank text of our own legs (T-1686)', () => {
+  const asJson = (v: unknown) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? x.toString() : x));
+
+  /** A November with every kind of row: our legs (short keys, a key that ends in a party id, a long key whose bank text is a digest, an undo), a card row and one more text of the bank's. */
+  async function booked(w: World) {
+    const transfers = new TransferService(db);
+    const book = (key: string, kind: 'p2p' | 'allowance', o: { from?: string; to?: string }) =>
+      transfers.create({ idempotencyKey: key, kind, ...(o.from ? { fromPartyId: o.from } : {}), ...(o.to ? { toPartyId: o.to } : {}), amount: usd(1), note: 'pdm1:x' }, NOW);
+    const wf = uuidv7(NOW);
+    const keys = {
+      out: `p2p-${wf}:out`,
+      inn: `p2p-${wf}:in`,
+      undo: `p2p-${wf}:undo`,
+      tail: `allowance:${w.member}`, // a short key that ends in the party id
+      long: `allowance-run:${'r'.repeat(44)}:${w.member}`, // over 80 characters: the bank text is a digest that keeps this tail
+    };
+    expect(keys.long.length).toBeGreaterThan(80);
+    expect(legMemo(keys.long)).toContain(w.member); // the digest memo keeps the key's tail, here the party id: so it is never shown
+    await book(keys.out, 'p2p', { from: w.member });
+    await book(keys.inn, 'p2p', { to: w.member });
+    await book(keys.undo, 'p2p', { to: w.member });
+    await book(keys.tail, 'allowance', { to: w.member });
+    await book(keys.long, 'allowance', { to: w.member });
+    w.sim.fundHome(w.home, usd(100_000));
+    const mv = async (iso: string, from: string, to: string, amount: Money, memo: string, key: string) => {
+      w.at(iso);
+      await w.sim.move({ fromRef: from, toRef: to, amount, memo }, key);
+    };
+    await mv('2026-11-02T10:00:00Z', w.home, w.accountRef, usd(1_100), legMemo(keys.tail), 'k-tail-0001');
+    await mv('2026-11-04T10:00:00Z', w.home, w.accountRef, usd(1_200), legMemo(keys.long), 'k-long-0001');
+    await mv('2026-11-06T10:00:00Z', w.accountRef, w.home, usd(300), legMemo(keys.out), 'k-out-00001');
+    await mv('2026-11-08T10:00:00Z', w.home, w.accountRef, usd(400), legMemo(keys.inn), 'k-in-000001');
+    await mv('2026-11-10T10:00:00Z', w.home, w.accountRef, usd(300), legMemo(keys.undo), 'k-undo-0001');
+    await mv('2026-11-12T10:00:00Z', w.accountRef, w.home, usd(250), 'Books', 'k-books-001'); // not a booking of ours
+    // A text of the shape of a digest that no booking of ours explains: ours all the same, hidden.
+    const stray = legMemo(`allowance-run:${'s'.repeat(44)}:${uuidv7(NOW)}`);
+    await mv('2026-11-14T10:00:00Z', w.home, w.accountRef, usd(125), stray, 'k-stray-001');
+    return { keys, stray, memos: [legMemo(keys.tail), legMemo(keys.long), legMemo(keys.out), legMemo(keys.inn), legMemo(keys.undo), stray] };
+  }
+
+  it('our legs carry the leg of the booking and no memo; the bank text of anything else is as before; amounts, dates, order and totals are unchanged', async () => {
+    const w = await world();
+    const b = await booked(w);
+    const r = await w.service.monthly(w.member, w.enrolmentId, '2026-11');
+    expect(r.rows.map((x) => [x.kind, x.amount.minor, x.postedAt, x.leg, x.memo])).toEqual([
+      ['credit', 125n, '2026-11-14T10:00:00.000Z', undefined, undefined], // digest-shaped, no booking: hidden, no leg
+      ['debit', 250n, '2026-11-12T10:00:00.000Z', undefined, 'Books'],
+      ['credit', 300n, '2026-11-10T10:00:00.000Z', 'reversal', undefined],
+      ['credit', 400n, '2026-11-08T10:00:00.000Z', 'p2p_in', undefined],
+      ['debit', 300n, '2026-11-06T10:00:00.000Z', 'p2p_out', undefined],
+      ['credit', 1_200n, '2026-11-04T10:00:00.000Z', 'allowance', undefined],
+      ['credit', 1_100n, '2026-11-02T10:00:00.000Z', 'allowance', undefined],
+    ]);
+    expect(r.totals).toEqual({ in: usd(1_100 + 1_200 + 400 + 300 + 125), out: usd(550), count: 7 });
+    const text = asJson(r);
+    for (const secret of [...b.memos, ...Object.values(b.keys), w.member, w.funder, 'allowance-run', 'p2p-', ':undo']) expect(text, secret).not.toContain(secret);
+    for (const row of r.rows) expect(Object.keys(row).filter((k) => !['kind', 'amount', 'postedAt', 'memo', 'leg'].includes(k))).toEqual([]);
+  });
+
+  it('the funder sees neither a memo nor a leg on any row, and none of the texts', async () => {
+    const w = await world();
+    const b = await booked(w);
+    const f = await w.service.monthly(w.funder, w.enrolmentId, '2026-11');
+    expect(f.rows).toHaveLength(7);
+    for (const row of f.rows) expect(Object.keys(row).sort()).toEqual(['amount', 'kind', 'postedAt']);
+    for (const secret of [...b.memos, ...Object.values(b.keys), w.member]) expect(asJson(f), secret).not.toContain(secret);
+  });
+
+  it('a row of a transfer that is not the member\'s own is hidden with no leg, and a booking of a load is the same', async () => {
+    const w = await world();
+    const transfers = new TransferService(db);
+    const other = uuidv7(NOW);
+    const a = `p2p-${uuidv7(NOW)}:in`;
+    const l = `load-key-${uuidv7(NOW)}`;
+    await transfers.create({ idempotencyKey: a, kind: 'p2p', toPartyId: other, amount: usd(1) }, NOW);
+    await transfers.create({ idempotencyKey: l, kind: 'load', toPartyId: w.member, amount: usd(1) }, NOW);
+    w.sim.fundHome(w.home, usd(100_000));
+    w.at('2026-11-03T10:00:00Z');
+    await w.sim.move({ fromRef: w.home, toRef: w.accountRef, amount: usd(700), memo: a }, 'k-other-0001');
+    w.at('2026-11-04T10:00:00Z');
+    await w.sim.move({ fromRef: w.home, toRef: w.accountRef, amount: usd(800), memo: l }, 'k-load-00001');
+    const r = await w.service.monthly(w.member, w.enrolmentId, '2026-11');
+    expect(r.rows.map((x) => [x.amount.minor, x.leg, x.memo])).toEqual([[800n, undefined, undefined], [700n, undefined, undefined]]);
+  });
+
+  it('a bank text that happens to start like a digest but is no hex run stays the bank\'s text (only the digest shape is claimed)', async () => {
+    const w = await world();
+    w.sim.fundHome(w.home, usd(100_000));
+    w.at('2026-11-03T10:00:00Z');
+    await w.sim.move({ fromRef: w.home, toRef: w.accountRef, amount: usd(700), memo: 'pd-lunch at the pizza place' }, 'k-pizza-0001');
+    const r = await w.service.monthly(w.member, w.enrolmentId, '2026-11');
+    expect(r.rows[0]!.memo).toBe('pd-lunch at the pizza place');
+    expect(r.rows[0]!.leg).toBeUndefined();
   });
 });

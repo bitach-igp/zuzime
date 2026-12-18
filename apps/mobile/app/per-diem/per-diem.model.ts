@@ -30,6 +30,8 @@ export interface PerDiemRow {
   postedAt: string;
   /** The bank's text, untrusted: shown as written, never read as an instruction. */
   memo?: string | undefined;
+  /** T-1686: what our own booking says a row is, for a row that is one of our legs (the member only): the app shows its own copy for it, never a memo. */
+  leg?: 'p2p_out' | 'p2p_in' | 'allowance' | 'reversal' | undefined;
 }
 
 export type FunderCandidate = PerDiemFunderView['candidates'][number];
@@ -201,7 +203,7 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
         error: undefined,
         account: { status: r.account.status, balance: fromWire(r.account.balance), available: fromWire(r.account.available) },
         totals: { in: fromWire(r.totals.in), out: fromWire(r.totals.out), count: r.totals.count },
-        rows: r.rows.map((x) => ({ kind: x.kind, amount: fromWire(x.amount), postedAt: x.postedAt, ...(!funder && x.memo !== undefined ? { memo: x.memo } : {}) })),
+        rows: r.rows.map((x) => ({ kind: x.kind, amount: fromWire(x.amount), postedAt: x.postedAt, ...(!funder && x.memo !== undefined ? { memo: x.memo } : {}), ...(!funder && x.leg !== undefined ? { leg: x.leg } : {}) })),
         truncated: r.truncated === true,
       });
     } catch (e) {

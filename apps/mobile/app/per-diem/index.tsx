@@ -10,7 +10,7 @@ import { intlLocale, t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
 import { fmt } from '../(tabs)/home.model.ts';
-import { createPerDiemModel, type FunderCandidate, type PerDiemModel } from './per-diem.model.ts';
+import { createPerDiemModel, type FunderCandidate, type PerDiemModel, type PerDiemRow } from './per-diem.model.ts';
 
 /** `?as=funder` is the read-only funder mode (T-1361); anything else reads as the member. */
 export function useViewer(): 'member' | 'funder' {
@@ -34,6 +34,9 @@ export default function PerDiemScreen() {
 
 const signed = (kind: 'credit' | 'debit', amount: Money, locale: Locale): string => `${kind === 'credit' ? '+' : '-'}${fmt(amount, locale)}`;
 const when = (iso: string, locale: Locale): string => new Date(iso).toLocaleString(intlLocale(locale), { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+/** T-1686: a row that is one of our legs shows our own copy (existing keys), never the bank's text; any other row shows its memo as written. */
+const LEG_COPY = { p2p_out: 'member.tx.p2p.out', p2p_in: 'member.tx.p2p.in', allowance: 'member.tx.allowance', reversal: 'member.tx.reversal' } as const;
+const rowText = (r: PerDiemRow, locale: Locale): string | undefined => (r.leg !== undefined ? t(LEG_COPY[r.leg], locale) : r.memo);
 const monthText = (month: string, locale: Locale): string => new Date(`${month}-01T00:00:00Z`).toLocaleDateString(intlLocale(locale), { month: 'long', year: 'numeric', timeZone: 'UTC' });
 
 export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: PerDiemModel; viewer?: 'member' | 'funder'; enrolmentId?: string | undefined }) {
@@ -99,9 +102,10 @@ export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: 
       {rows.length === 0 ? <Txt tone="secondary">{t('perDiem.empty', locale)}</Txt> : null}
       {rows.length > 0 ? (
         <Card>
-          {rows.map((r, i) => (
-            <ListRow key={`${r.postedAt}-${i}`} title={when(r.postedAt, locale)} {...(r.memo !== undefined ? { subtitle: r.memo } : {})} trailing={signed(r.kind, r.amount, locale)} last={i === rows.length - 1} testID={`per-diem-row-${i}`} />
-          ))}
+          {rows.map((r, i) => {
+            const text = rowText(r, locale);
+            return <ListRow key={`${r.postedAt}-${i}`} title={when(r.postedAt, locale)} {...(text !== undefined ? { subtitle: text } : {})} trailing={signed(r.kind, r.amount, locale)} last={i === rows.length - 1} testID={`per-diem-row-${i}`} />;
+          })}
         </Card>
       ) : null}
       {s.truncated ? <Txt tone="secondary">{t('perDiem.truncated', locale)}</Txt> : null}

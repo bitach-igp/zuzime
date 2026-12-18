@@ -419,6 +419,13 @@ describe('TST-WAL-013 per-diem view model (T-1356)', () => {
     expect(model.store.get().mode).toBe('ready');
   });
 
+  it('a leg is kept as the server named it', async () => {
+    const t = setup({ report: { ...REPORT, rows: [{ kind: 'debit', amount: { minor: '300', currency: 'USD' }, postedAt: '2026-12-08T09:00:00Z', leg: 'p2p_out' }, REPORT.rows[1]!] } });
+    const { model } = t.make();
+    await model.load();
+    expect(model.store.get().rows?.map((r) => r.leg)).toEqual(['p2p_out', undefined]);
+  });
+
   it('a memo is kept byte for byte and nothing else changes', async () => {
     const t = setup();
     const { model } = t.make();
@@ -510,6 +517,13 @@ describe('TST-WAL-014 per-diem funder mode (T-1360)', () => {
     await m.load();
     expect(m.store.get().mode).toBe('missing');
     expect(t.calls.filter((c) => c.startsWith('funded'))).toHaveLength(20);
+  });
+
+  it('drops a leg the server sent, with the memo', async () => {
+    const t = funderSetup({ report: { ...REPORT, rows: [{ kind: 'debit', amount: { minor: '300', currency: 'USD' }, postedAt: '2026-12-08T09:00:00Z', leg: 'allowance' }] } });
+    const m = t.make();
+    await m.load();
+    for (const r of m.store.get().rows ?? []) expect('leg' in r).toBe(false);
   });
 
   it('drops a memo the server sent', async () => {
