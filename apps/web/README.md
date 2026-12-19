@@ -54,12 +54,15 @@ content types and cache control, invalidates CloudFront. GitHub environment vari
 `WEB_DISTRIBUTION_ID` (from `terraform output web_bucket_name` / `web_distribution_id`), and optionally `STRIPE_APPLE_PAY_DOMAIN_FILE_CONTENT` (optional in every environment, T-1166; unset, the file is not published).
 `apple-app-site-association` has no extension and is uploaded as `application/json`.
 
+The product origin, the origin of `marketingUrl` in `apps/mobile/store/listing.json`, MUST be served from the bucket this workflow publishes to (`WEB_BUCKET`, behind `WEB_DISTRIBUTION_ID`): every other address in the listing on that origin is a route of this site, and `src/build.test.ts` checks them against the build, not against the host.
+
 ## Known limits
 
 - The legal pages are frozen at build time, but the API serves the version in force *now* (a version may have a future `effectiveAt`). A new
   version therefore shows on the site only after the next deploy. After a version is published, and again on the day a future-dated one
   takes effect, run `deploy-web` for each environment. A scheduled run was not added: the workflow needs the `prod` reviewers' approval, so
   a cron would only queue approval requests. Dates are shown in Israel time (Asia/Jerusalem).
+- The set of pages is frozen at build time too: a legal kind published after the last web deploy has no page, and no entry in the legal index, until the next `deploy-web` run.
 - The apple-app-site-association `applinks` claims exactly the app's deep-link paths (`/r`, `/r/*`, `/invite`, `/join`, `/connect/*`; T-1270), the same as the Android filter; every other path opens in the browser.
 
 - `module.web`'s CSP is `script-src 'self'`; Next's small inline bootstrap scripts are blocked by it. The pages are complete static HTML and
