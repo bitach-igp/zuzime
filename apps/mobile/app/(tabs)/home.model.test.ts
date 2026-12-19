@@ -9,9 +9,9 @@ import { money } from '@zuz/domain';
 import type { Account, CapabilityState, Card, CardsApi, KycApi, KycStatus, ServiceStatus, Transaction, WalletApi } from '../../src/api.ts';
 import { t } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
-import { createIntentGate, createIntentModel, createProfileGate, type IntentSeenStore } from '../intent.model.ts';
+import { createIntentGate, createIntentModel, createProfileGate, intentChoices, type IntentSeenStore } from '../intent.model.ts';
 import { createProfileModel, PROFILE_HREF } from '../(auth)/profile.model.ts';
-import { createHomeModel, declinedCopy, filterTransactions, frozenCard, greeting, groupByDay, heroActions, heroOf, incidentBanner, kycCard, purseRows, quickActions, signedAmount } from './home.model.ts';
+import { createHomeModel, declinedCopy, filterTransactions, frozenCard, greeting, groupByDay, heroActions, heroOf, hasIntentChoices, incidentBanner, kycCard, moneyOn, purseRows, quickActions, showBalanceHero, showRecentActivity, signedAmount, walletOn } from './home.model.ts';
 
 const NOW = new Date('2026-11-10T09:00:00Z');
 const acc = (id: string, currency: 'ILS' | 'USD', available: string, holds = '0'): Account => ({ id, currency, settled: { minor: (BigInt(available) + BigInt(holds)).toString(), currency }, holds: { minor: holds, currency }, available: { minor: available, currency } });
@@ -470,6 +470,139 @@ describe('the first-time choice (T-1113)', () => {
     await createHomeModel({ ...fakes(), router, now: () => NOW, intent: gate }).load();
     expect(router.current()).toBe('/(tabs)/home');
     expect(router.history).toHaveLength(1);
+  });
+});
+
+// T-1696: with every money capability off (the phase 1 posture) the first-time choice has nothing to offer, so Home decides
+// before showing it: the member is marked as having seen it and stays on Home.
+describe('the first-time choice with nothing to choose (T-1696)', () => {
+  const caps = (over: Partial<ServiceStatus['capabilities']> = {}): ServiceStatus => ({ capabilities: { wallet: 'off', p2p: 'off', fx: 'off', card: 'off', payouts: 'off', ...over } }) as ServiceStatus;
+  const statusOf = (s: ServiceStatus) => ({ async get() { return s; } });
+  const seen = () => {
+    const calls: string[] = [];
+    return { calls, shouldShow: () => true, markSeen: () => void calls.push('seen') };
+  };
+
+  it('every capability off: marked seen, no redirect, Home loaded', async () => {
+    const router = memoryRouter('/(tabs)/home');
+    const gate = seen();
+    const m = createHomeModel({ ...fakes(), status: statusOf(caps()), router, now: () => NOW, intent: gate });
+    await m.load();
+    expect(m.store.get().mode).toBe('ready');
+    expect(router.current()).toBe('/(tabs)/home');
+    expect(router.history).toHaveLength(1);
+    expect(gate.calls).toEqual(['seen']);
+  });
+
+  it('with a real gate: seen once, and the next launch does not ask again', async () => {
+    const router = memoryRouter('/(tabs)/home');
+    const gate = createIntentGate({ accountId: 'zero-1' });
+    await createHomeModel({ ...fakes(), status: statusOf(caps()), router, now: () => NOW, intent: gate }).load();
+    expect(router.current()).toBe('/(tabs)/home');
+    expect(gate.shouldShow()).toBe(false);
+  });
+
+  it('a capability that is degraded or only payouts/card on gives no choice: still skipped', async () => {
+    for (const s of [caps({ wallet: 'degraded' as CapabilityState, p2p: 'degraded' as CapabilityState, fx: 'degraded' as CapabilityState }), caps({ card: 'ok' as CapabilityState, payouts: 'ok' as CapabilityState })]) {
+      const router = memoryRouter('/(tabs)/home');
+      const gate = seen();
+      await createHomeModel({ ...fakes(), status: statusOf(s), router, now: () => NOW, intent: gate }).load();
+      expect(router.current()).toBe('/(tabs)/home');
+      expect(gate.calls).toEqual(['seen']);
+    }
+  });
+
+  for (const on of ['wallet', 'p2p', 'fx'] as const) {
+    it(`${on} ok: there is a choice, so the member is sent to it and not marked seen by Home`, async () => {
+      const router = memoryRouter('/(tabs)/home');
+      const gate = seen();
+      await createHomeModel({ ...fakes(), status: statusOf(caps({ [on]: 'ok' as CapabilityState })), router, now: () => NOW, intent: gate }).load();
+      expect(router.current()).toBe('/intent');
+      expect(gate.calls).toEqual([]);
+    });
+  }
+
+  it('a member who has seen it is not marked again; a gate with no markSeen still skips', async () => {
+    const router = memoryRouter('/(tabs)/home');
+    const gate = seen();
+    await createHomeModel({ ...fakes(), status: statusOf(caps()), router, now: () => NOW, intent: { shouldShow: () => false, markSeen: gate.markSeen } }).load();
+    expect(gate.calls).toEqual([]);
+    const bare = memoryRouter('/(tabs)/home');
+    await createHomeModel({ ...fakes(), status: statusOf(caps()), router: bare, now: () => NOW, intent: { shouldShow: () => true } }).load();
+    expect(bare.current()).toBe('/(tabs)/home');
+  });
+
+  it('a status that is unknown (read failed) keeps the old path: the choice screen decides for itself', async () => {
+    const router = memoryRouter('/(tabs)/home');
+    const gate = seen();
+    await createHomeModel({ ...fakes(), status: { get: () => Promise.reject(new Error('down')) }, router, now: () => NOW, intent: gate }).load();
+    expect(router.current()).toBe('/intent');
+  });
+
+  it('the profile step still comes first, then Home skips the choice', async () => {
+    const UNSET = { category: null, program: null, israelConnection: null, updatedAt: null } as never;
+    const router = memoryRouter('/(tabs)/home');
+    const store: IntentSeenStore = { getItem: () => null, setItem: () => undefined };
+    const deps = { ...fakes(), status: statusOf(caps()), recipientProfile: { get: async () => UNSET }, profilePrompt: createProfileGate({ store, accountId: 'zero-2' }), intent: createIntentGate({ store, accountId: 'zero-2' }), router, now: () => NOW };
+    await createHomeModel(deps).load();
+    expect(router.current()).toContain(PROFILE_HREF);
+    router.replace('/(tabs)/home');
+    await createHomeModel(deps).load();
+    expect(router.current()).toBe('/(tabs)/home');
+  });
+
+  it('hasIntentChoices equals "intentChoices is not empty" for every combination of capability states', () => {
+    const states = ['ok', 'degraded', 'off'] as const;
+    for (const wallet of states) for (const p2p of states) for (const fx of states) for (const card of states) {
+      const s = caps({ wallet, p2p, fx, card });
+      expect(hasIntentChoices(s), JSON.stringify(s.capabilities)).toBe(intentChoices(s, false).length > 0);
+      expect(hasIntentChoices(s), JSON.stringify(s.capabilities)).toBe(intentChoices(s, true).length > 0);
+    }
+    expect(hasIntentChoices(undefined)).toBe(false);
+  });
+});
+
+// T-1696: which Home surfaces exist for the capabilities (the phase 1 posture is every money capability off).
+describe('the money surfaces of Home (T-1696)', () => {
+  const caps = (over: Partial<ServiceStatus['capabilities']> = {}): ServiceStatus => ({ capabilities: { wallet: 'off', p2p: 'off', fx: 'off', card: 'off', payouts: 'off', ...over } }) as ServiceStatus;
+  const zero = [acc('a1', 'USD', '0')];
+  const funded = [acc('a1', 'USD', '500')];
+  const held = [acc('a1', 'USD', '0', '300')];
+
+  it('moneyOn: the wallet or the card is ok; off, degraded, unknown are not', () => {
+    expect(moneyOn(caps({ wallet: 'ok' as CapabilityState }))).toBe(true);
+    expect(moneyOn(caps({ card: 'ok' as CapabilityState }))).toBe(true);
+    expect(moneyOn(caps())).toBe(false);
+    expect(moneyOn(caps({ wallet: 'degraded' as CapabilityState, card: 'degraded' as CapabilityState }))).toBe(false);
+    expect(moneyOn(caps({ p2p: 'ok' as CapabilityState, fx: 'ok' as CapabilityState, payouts: 'ok' as CapabilityState }))).toBe(false);
+    expect(moneyOn(undefined)).toBe(false);
+  });
+
+  it('walletOn: the wallet alone', () => {
+    expect(walletOn(caps({ wallet: 'ok' as CapabilityState }))).toBe(true);
+    expect(walletOn(caps({ card: 'ok' as CapabilityState }))).toBe(false);
+    expect(walletOn(undefined)).toBe(false);
+  });
+
+  it('the balance hero: money on, or money the member already holds; never an empty zero with nothing on', () => {
+    expect(showBalanceHero(caps(), zero)).toBe(false);
+    expect(showBalanceHero(undefined, zero)).toBe(false);
+    expect(showBalanceHero(caps(), [])).toBe(false);
+    expect(showBalanceHero(caps({ wallet: 'ok' as CapabilityState }), zero)).toBe(true);
+    expect(showBalanceHero(caps({ card: 'ok' as CapabilityState }), [])).toBe(true);
+    // A purse that holds money still shows while the capability is degraded, off or unknown (an outage must not hide a balance).
+    expect(showBalanceHero(caps({ wallet: 'degraded' as CapabilityState }), funded)).toBe(true);
+    expect(showBalanceHero(undefined, funded)).toBe(true);
+    expect(showBalanceHero(caps(), held)).toBe(true);
+  });
+
+  it('recent activity: some rows, or a wallet that is ok; an empty block never shows without a wallet', () => {
+    expect(showRecentActivity(caps(), 0)).toBe(false);
+    expect(showRecentActivity(undefined, 0)).toBe(false);
+    expect(showRecentActivity(caps({ card: 'ok' as CapabilityState, p2p: 'ok' as CapabilityState }), 0)).toBe(false);
+    expect(showRecentActivity(caps({ wallet: 'ok' as CapabilityState }), 0)).toBe(true);
+    expect(showRecentActivity(caps(), 1)).toBe(true);
+    expect(showRecentActivity(undefined, 3)).toBe(true);
   });
 });
 

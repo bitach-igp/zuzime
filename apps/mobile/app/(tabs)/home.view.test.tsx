@@ -154,3 +154,95 @@ describe('Home funded per-diem rows (T-1361, TST-WAL-014)', () => {
     expect(ids[ids.length - 1]).toBe('home-close');
   });
 });
+
+// T-1696: the phase 1 posture. With every money capability off, Home shows no empty-balance hero, no add-money prompt, no card or
+// payments promise and no empty recent-activity block. With the capability ok they all render.
+describe('Home with every money capability off (T-1696)', () => {
+  type Caps = { wallet: string; p2p: string; fx: string; card: string; payouts: string };
+  const OFF: Caps = { wallet: 'off', p2p: 'off', fx: 'off', card: 'off', payouts: 'off' };
+  const tx = { id: 't1', kind: 'p2p', direction: 'in', amount: { minor: '500', currency: 'USD' }, at: '2026-11-10T08:00:00Z', state: 'settled', counterparty: 'Dana' };
+
+  async function mountPosture(locale: Locale, o: { caps?: Partial<Caps> | 'unknown'; available?: string; activity?: unknown[]; kycNone?: boolean } = {}) {
+    const router = memoryRouter();
+    const account: Account = { ...acc, available: { minor: o.available ?? '0', currency: 'USD' } };
+    const w = { async listAccounts() { return { items: [account] }; }, async listTransactions() { return { items: o.activity ?? [] }; } } as unknown as WalletApi;
+    // No verification record and the default read: the identity banner would show if nothing hid it.
+    const k = (o.kycNone === false ? kyc : { async status() { return { status: 'none' }; }, async start() { throw new Error('not here'); } }) as unknown as KycApi;
+    const status = { get: o.caps === 'unknown' ? () => Promise.reject(new Error('down')) : async () => ({ capabilities: { ...OFF, ...(typeof o.caps === 'object' ? o.caps : {}) } }) } as unknown as StatusApi;
+    const model = createHomeModel({ wallet: w, kyc: k, cards, status, router, now: () => new Date('2026-11-10T09:00:00Z'), locale });
+    render(
+      <RouterProvider value={router}>
+        <LocaleProvider value={locale}>
+          <HomeView model={model} />
+        </LocaleProvider>
+      </RouterProvider>,
+    );
+    await act(async () => undefined);
+    return router;
+  }
+
+  const MONEY_IDS = ['home-hero', 'home-empty', 'home-kyc', 'home-recent', 'home-quick', 'home-quick-row'];
+  const MONEY_COPY = ['home.hero.label', 'home.empty.title', 'home.empty.body', 'home.kyc.title', 'home.kyc.none', 'home.kyc.t1', 'home.kyc.action', 'home.recent', 'home.unavailable', 'home.quick.add', 'home.quick.card', 'home.quick.send', 'home.quick.convert', 'home.quick.requests'] as const;
+
+  for (const locale of ['en', 'he'] as const) {
+    for (const [name, o] of [
+      ['every capability off', { caps: {} }],
+      ['a status that cannot be read', { caps: 'unknown' }],
+    ] as const) {
+      it(`${locale}, ${name}: none of the money surfaces, no add-money or card copy, the settings rows stay`, async () => {
+        await mountPosture(locale, o);
+        for (const id of MONEY_IDS) expect(screen.queryByTestId(id), id).toBeNull();
+        const text = screen.getByTestId('screen-home').textContent ?? '';
+        for (const k of MONEY_COPY) expect(text, k).not.toContain(COPY[locale][k]);
+        if (locale === 'en') expect(text).not.toMatch(/add money|your card|your balance|payments|recent activity/i);
+        // Home itself is still a Home: the greeting and the settings card are there, Close account last.
+        expect(screen.getByTestId('home-greeting')).toBeTruthy();
+        const ids = rows();
+        expect(ids[ids.length - 1]).toBe('home-close');
+        expect(screen.queryByTestId('home-quick-add')).toBeNull();
+      });
+    }
+
+    it(`${locale}: money capabilities off but past activity exists: the activity shows, still no hero or add-money prompt`, async () => {
+      await mountPosture(locale, { caps: {}, activity: [tx] });
+      expect(screen.getByTestId('home-recent')).toBeTruthy();
+      expect(screen.getByTestId('home-tx-t1').textContent).toContain('Dana');
+      for (const id of ['home-hero', 'home-empty', 'home-kyc']) expect(screen.queryByTestId(id), id).toBeNull();
+    });
+
+    it(`${locale}: money off but a purse still holds money: the balance shows, with no add-money prompt`, async () => {
+      await mountPosture(locale, { caps: {}, available: '500' });
+      expect(screen.getByTestId('home-hero')).toBeTruthy();
+      expect(screen.queryByTestId('home-empty')).toBeNull();
+      expect(screen.queryByTestId('home-kyc')).toBeNull();
+    });
+
+    it(`${locale}: wallet ok: the hero, the add-money prompt, the identity banner and the recent block all render`, async () => {
+      await mountPosture(locale, { caps: { wallet: 'ok' } });
+      for (const id of ['home-hero', 'home-empty', 'home-kyc', 'home-recent']) expect(screen.getByTestId(id), id).toBeTruthy();
+      expect(screen.getByTestId('home-empty').textContent).toContain(COPY[locale]['home.empty.title']);
+      expect(screen.getByTestId('home-kyc').textContent).toContain(COPY[locale]['home.kyc.none']);
+      expect(screen.getByTestId('home-hero').textContent).toContain(COPY[locale]['home.hero.label']);
+    });
+  }
+
+  it('card ok alone: the hero and the identity banner render, the add-money prompt and the empty recent block do not (they need the wallet)', async () => {
+    await mountPosture('en', { caps: { card: 'ok' } });
+    expect(screen.getByTestId('home-hero')).toBeTruthy();
+    expect(screen.getByTestId('home-kyc')).toBeTruthy();
+    expect(screen.queryByTestId('home-empty')).toBeNull();
+    expect(screen.queryByTestId('home-recent')).toBeNull();
+  });
+
+  it('wallet ok with activity: the rows render under the recent block', async () => {
+    await mountPosture('en', { caps: { wallet: 'ok', p2p: 'ok' }, activity: [tx], available: '500' });
+    expect(screen.getByTestId('home-recent').textContent).toContain('Dana');
+    expect(screen.queryByTestId('home-empty')).toBeNull();
+  });
+
+  it('wallet degraded with a zero balance: no add-money prompt and no identity banner (only ok shows them)', async () => {
+    await mountPosture('en', { caps: { wallet: 'degraded' } });
+    expect(screen.queryByTestId('home-empty')).toBeNull();
+    expect(screen.queryByTestId('home-kyc')).toBeNull();
+  });
+});

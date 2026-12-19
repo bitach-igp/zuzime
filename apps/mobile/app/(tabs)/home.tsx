@@ -16,7 +16,7 @@ import { createIntentGate, createProfileGate } from '../intent.model.ts';
 import { seenStore } from '../intent.tsx';
 import { partyIdOf } from '../pay/pay.model.ts';
 import { useRouter } from '../../src/navigation.ts';
-import { createHomeModel, declinedCopy, fmt, frozenCard, greeting, heroActions, heroOf, HERO_ACTIONS, incidentBanner, kycCard, purseRows, quickActions, signedAmount, type HomeModel } from './home.model.ts';
+import { createHomeModel, declinedCopy, fmt, frozenCard, greeting, heroActions, heroOf, HERO_ACTIONS, incidentBanner, kycCard, moneyOn, purseRows, quickActions, showBalanceHero, showRecentActivity, signedAmount, walletOn, type HomeModel } from './home.model.ts';
 
 /** A short decorative glyph above each quick action's label (hidden from screen readers). */
 const GLYPH: Record<string, string> = { add: '+', send: '↗', convert: '⇄', card: '▭', requests: '≡' };
@@ -54,7 +54,9 @@ export function HomeView({ model }: { model: HomeModel }) {
       </Screen>
     );
   }
-  const identity = kycCard(s.kyc, s.kycOff);
+  // T-1696: no money surface while the wallet and the card are not ok (the identity banner promises a card and payments).
+  // T-1695: and none while the identity surface is off.
+  const identity = moneyOn(s.service) ? kycCard(s.kyc, s.kycOff) : undefined;
   const frozen = frozenCard(s.cards);
   const recent = model.groups().flatMap((g) => g.items).slice(0, 5);
   const incident = incidentBanner(s.service);
@@ -73,25 +75,27 @@ export function HomeView({ model }: { model: HomeModel }) {
       <Txt variant="title2" testID="home-greeting">
         {t(hi.key, locale, hi.vars)}
       </Txt>
-      <BalanceHero
-        label={t('home.hero.label', locale)}
-        ils={hero.ils}
-        {...(hero.usd ? { usd: hero.usd } : {})}
-        {...(purses.length
-          ? {
-              purses: purses.map((p) => ({
-                currency: p.currency,
-                available: p.available,
-                ...(p.hasHolds ? { holds: p.holds, holdsText: t('home.purse.holds', locale, { amount: fmt(p.holds, locale) }) } : {}),
-                availableLabel: `${t('home.purse.available', locale)} · ${p.currency}`,
-                seeAllLabel: t('home.seeAll', locale),
-                onOpen: () => model.goWallet(p.accountId),
-              })),
-            }
-          : {})}
-        testID="home-hero"
-      />
-      {hero.empty ? (
+      {showBalanceHero(s.service, s.accounts) ? (
+        <BalanceHero
+          label={t('home.hero.label', locale)}
+          ils={hero.ils}
+          {...(hero.usd ? { usd: hero.usd } : {})}
+          {...(purses.length
+            ? {
+                purses: purses.map((p) => ({
+                  currency: p.currency,
+                  available: p.available,
+                  ...(p.hasHolds ? { holds: p.holds, holdsText: t('home.purse.holds', locale, { amount: fmt(p.holds, locale) }) } : {}),
+                  availableLabel: `${t('home.purse.available', locale)} · ${p.currency}`,
+                  seeAllLabel: t('home.seeAll', locale),
+                  onOpen: () => model.goWallet(p.accountId),
+                })),
+              }
+            : {})}
+          testID="home-hero"
+        />
+      ) : null}
+      {hero.empty && walletOn(s.service) ? (
         <Card testID="home-empty">
           <Txt variant="headline">{t('home.empty.title', locale)}</Txt>
           <Txt tone="secondary">{t('home.empty.body', locale)}</Txt>
@@ -144,24 +148,26 @@ export function HomeView({ model }: { model: HomeModel }) {
           ))}
         </Card>
       ) : null}
-      <Card testID="home-recent">
-        <Txt variant="headline">{t('home.recent', locale)}</Txt>
-        {s.activityUnavailable ? <Txt tone="secondary">{t('home.unavailable', locale)}</Txt> : null}
-        {recent.map((tx, i) => {
-          const declined = declinedCopy(tx);
-          return (
-            <ListRow
-              key={tx.id}
-              title={tx.counterparty ?? t(`tx.kind.${tx.kind}`, locale)}
-              subtitle={declined ? t('tx.declined.title', locale) : t(`tx.state.${tx.state}`, locale)}
-              trailing={fmt(signedAmount(tx), locale)}
-              onPress={() => router.push(`/wallet/transaction?id=${encodeURIComponent(tx.id)}&account=${encodeURIComponent(s.selectedAccountId ?? '')}`)}
-              last={i === recent.length - 1}
-              testID={`home-tx-${tx.id}`}
-            />
-          );
-        })}
-      </Card>
+      {showRecentActivity(s.service, recent.length) ? (
+        <Card testID="home-recent">
+          <Txt variant="headline">{t('home.recent', locale)}</Txt>
+          {s.activityUnavailable ? <Txt tone="secondary">{t('home.unavailable', locale)}</Txt> : null}
+          {recent.map((tx, i) => {
+            const declined = declinedCopy(tx);
+            return (
+              <ListRow
+                key={tx.id}
+                title={tx.counterparty ?? t(`tx.kind.${tx.kind}`, locale)}
+                subtitle={declined ? t('tx.declined.title', locale) : t(`tx.state.${tx.state}`, locale)}
+                trailing={fmt(signedAmount(tx), locale)}
+                onPress={() => router.push(`/wallet/transaction?id=${encodeURIComponent(tx.id)}&account=${encodeURIComponent(s.selectedAccountId ?? '')}`)}
+                last={i === recent.length - 1}
+                testID={`home-tx-${tx.id}`}
+              />
+            );
+          })}
+        </Card>
+      ) : null}
     </Screen>
   );
 }

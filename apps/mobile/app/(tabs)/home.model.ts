@@ -107,8 +107,8 @@ export interface HomeDeps {
   referralHref?: string;
   /** T-1358: the per-diem screen; `/per-diem` by default. */
   perDiemHref?: string;
-  /** T-1113: a first-time member goes to the 'What do you want to do today?' choice once, after Home has loaded. Absent: never. */
-  intent?: Pick<IntentGate, 'shouldShow'>;
+  /** T-1113: a first-time member goes to the 'What do you want to do today?' choice once, after Home has loaded. Absent: never. T-1696: with nothing to choose (status read, no choice offered) the member is marked seen (`markSeen`, when given) and stays on Home. */
+  intent?: Pick<IntentGate, 'shouldShow'> & Partial<Pick<IntentGate, 'markSeen'>>;
   /** T-1138: a member whose Israel profile is unset (flag on) is offered the profile step once, after consent and before the intent choice. Absent: never. */
   profilePrompt?: IntentGate;
 }
@@ -162,6 +162,30 @@ export function kycCard(status: KycStatus | undefined, off = false): { body: Cop
       return { body: 'home.kyc.none', action: true, tone: 'info' };
   }
 }
+
+/**
+ * T-1696 (the phase 1 posture, every money capability off): the money surfaces of Home (the balance hero, the identity banner whose
+ * copy promises a card and payments) exist only while the wallet or the card is `ok`. Off, degraded and unknown all hide them.
+ */
+export const moneyOn = (status: ServiceStatus | undefined): boolean => status?.capabilities.wallet === 'ok' || status?.capabilities.card === 'ok';
+
+/** The add-money prompt and the empty recent-activity block need the wallet itself: a card alone has no add-money action. */
+export const walletOn = (status: ServiceStatus | undefined): boolean => status?.capabilities.wallet === 'ok';
+
+/**
+ * The balance hero: while money is on, or while a purse still holds money (an outage or a switched-off capability never hides a
+ * balance the member has). A zero balance with nothing on is not shown: it would promise something that is not there.
+ */
+export const showBalanceHero = (status: ServiceStatus | undefined, accounts: readonly Account[]): boolean => moneyOn(status) || purseRows(accounts).some((r) => r.available.minor !== 0n || r.holds.minor !== 0n);
+
+/** The recent-activity block: when there are rows to show, or the wallet is on (then an empty list is a true statement). */
+export const showRecentActivity = (status: ServiceStatus | undefined, rows: number): boolean => rows > 0 || walletOn(status);
+
+/** The quick actions the first-time choice is built from (`intent.model.ts`); with none ok the choice has nothing to offer. */
+const INTENT_ACTIONS: readonly QuickAction[] = ['send', 'requests', 'add', 'convert'];
+
+/** T-1696: true when the first-time choice would list at least one option for this status; false while the status is unknown. */
+export const hasIntentChoices = (status: ServiceStatus | undefined): boolean => quickActions(status).some((q) => INTENT_ACTIONS.includes(q.action));
 
 export const frozenCard = (cards: readonly Card[]): Card | undefined => cards.find((c) => c.status === 'frozen');
 
@@ -346,7 +370,10 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         } catch {
           intro = false;
         }
-        if (intro) deps.router.replace(INTENT_HREF);
+        // T-1696: decide before showing. A status that was read and offers nothing (the phase 1 posture) marks the member as having
+        // seen it and stays on Home; an unknown status keeps the old path, where the choice screen reads the status for itself.
+        if (intro && service && !hasIntentChoices(service)) deps.intent?.markSeen?.();
+        else if (intro) deps.router.replace(INTENT_HREF);
       } catch (e) {
         store.patch({ mode: 'error', error: errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic' });
       }
