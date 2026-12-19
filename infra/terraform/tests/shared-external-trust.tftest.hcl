@@ -107,6 +107,7 @@ variables {
     staging = { name = "club-staging", email = "aws+club-staging@zuz.test" }
   }
   prod_account_id = "555555555555"
+  pager_endpoint  = "https://pager.example.test/events"
 
   # T-1301: the provider's rendering of data.aws_iam_policy_document.prod_external_trust (minified; ids as overridden here).
   prod_rcp_json = <<-EOT

@@ -214,3 +214,14 @@ variable "interim_site_enabled" {
   default     = false
   nullable    = false
 }
+
+variable "pager_endpoint" {
+  description = "HTTPS endpoint of the pager integration for zuz-shared-pages (T-1380): the same value as prod's pager_endpoint. No default and never written in the repository: pass it with -var or a tfvars file kept outside it."
+  type        = string
+  sensitive   = true
+
+  validation {
+    condition     = startswith(var.pager_endpoint, "https://")
+    error_message = "The pager endpoint must be an https:// URL."
+  }
+}

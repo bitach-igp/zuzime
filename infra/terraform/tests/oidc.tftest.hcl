@@ -2195,6 +2195,7 @@ run "shared_member_accounts_for_the_ecr_wiring" {
       staging = { name = "club-staging", email = "aws+club-staging@zuz.test" }
     }
     prod_account_id = "333333333333"
+    pager_endpoint  = "https://pager.example.test/events"
   }
 
   plan_options {
@@ -2224,6 +2225,7 @@ run "shared_first_apply_keeps_the_prod_trust_closed_and_names_no_pipeline_role" 
       staging = { name = "club-staging", email = "aws+club-staging@zuz.test" }
     }
     prod_account_id = "333333333333"
+    pager_endpoint  = "https://pager.example.test/events"
   }
 
   assert {
@@ -2268,6 +2270,7 @@ run "shared_names_the_release_role_and_the_non_prod_role_as_the_only_pushers" {
       staging = { name = "club-staging", email = "aws+club-staging@zuz.test" }
     }
     prod_account_id = "333333333333"
+    pager_endpoint  = "https://pager.example.test/events"
   }
 
   # The pushers module.ecr admits, composed from club-shared's id and the names module.oidc is given.
