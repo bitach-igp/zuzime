@@ -9,6 +9,7 @@ export function kycHandlers(kyc: KycService): Record<string, Handler> {
   return {
     startKycSession: route(async (req) => {
       const p = requirePrincipal(req);
+      kyc.assertAvailable(); // T-1695
       const key = requireIdempotencyKey(req);
       const b = (req.body ?? {}) as { tier?: unknown };
       if (b.tier !== 'T1' && b.tier !== 'T2') throw new DomainError('VALIDATION_FAILED', 'tier must be T1 or T2');
@@ -16,6 +17,7 @@ export function kycHandlers(kyc: KycService): Record<string, Handler> {
     }),
     getKycStatus: route(async (req) => {
       const p = requirePrincipal(req);
+      kyc.assertAvailable(); // T-1695
       return ok(await kyc.status(p.partyId));
     }),
   };

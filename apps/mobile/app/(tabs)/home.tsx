@@ -54,7 +54,7 @@ export function HomeView({ model }: { model: HomeModel }) {
       </Screen>
     );
   }
-  const identity = kycCard(s.kyc);
+  const identity = kycCard(s.kyc, s.kycOff);
   const frozen = frozenCard(s.cards);
   const recent = model.groups().flatMap((g) => g.items).slice(0, 5);
   const incident = incidentBanner(s.service);
