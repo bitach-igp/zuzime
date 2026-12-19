@@ -16,9 +16,9 @@ Read `AGENTS.md` and `CLAUDE.md` first. This skill is the loop, not the rules.
   `POST /app/installations/{id}/access_tokens`). Never print the key or a token, never write one to a file in the repository.
 - Commit with `git -c user.name="$AUTOPILOT_GIT_NAME" -c user.email="$AUTOPILOT_GIT_EMAIL" commit`, set to the App's bot identity:
   `zuz-autopilot[bot]` and `<app-user-id>+zuz-autopilot[bot]@users.noreply.github.com`.
-- Transition rule: the transition state is only the unset variable or the exact placeholder `PASTE_BASE64_OF_PEM_HERE`. In it, a session
+- Transition rule: the only transition state is the exact placeholder `PASTE_BASE64_OF_PEM_HERE`. In it, a session
   keeps its present attribution and says so in the PR body; `autopilot/review` is posted with the current identity and the gate accepts
-  it from that identity. Any other value must decode and mint an installation token, or the session stops (no fallback). After the
+  it from that identity. An unset variable, or any other value that cannot decode and mint an installation token, stops the session (no fallback attribution). After the
   transition only `zuz-autopilot[bot]` counts as the poster of `autopilot/review`.
 - The token reaches `gh` as `GH_TOKEN` in the process environment only: never written to a file, never echoed.
 - The status is posted by the same App that merges, so it is a record, not an independent control.

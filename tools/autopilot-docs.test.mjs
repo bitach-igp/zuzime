@@ -51,8 +51,8 @@ test('the skill names the GitHub App as the only identity, the key variables and
   assert.match(s, /record, not an independent control/);
   assert.match(s, /installation token/);
   assert.match(s, /<app-user-id>\+zuz-autopilot\[bot\]@users\.noreply\.github\.com/);
-  assert.match(s, /only the unset variable or the exact placeholder `PASTE_BASE64_OF_PEM_HERE`/);
-  assert.match(s, /must decode and mint an installation token, or the session stops \(no fallback\)/);
+  assert.match(s, /the only transition state is the exact placeholder `PASTE_BASE64_OF_PEM_HERE`/);
+  assert.match(s, /An unset variable, or any other value that cannot decode and mint an installation token, stops the session \(no fallback attribution\)/);
   assert.match(s, /gate accepts it from that identity/);
   assert.match(s, /after the transition only `zuz-autopilot\[bot\]` counts/i);
   assert.match(s, /`GH_TOKEN` in the process environment only: never written to a file, never echoed/);
