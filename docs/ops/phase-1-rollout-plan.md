@@ -92,7 +92,7 @@ Legend: **P** = agent pipeline (card, test first, review, merge). **H** = a pers
 
 ### W1. A real staging (P and H)
 
-| # | Item | Who | Done when | Status 2026-12-16 |
+| # | Item | Who | Done when | Status |
 |---|---|---|---|---|
 | 1.1 | **T-0070** per-environment CI roles so prod is reachable only from the prod job | P | The card's check: a `pull_request` run cannot assume a prod role | Merged, T-0070 (#479) |
 | 1.2 | Generate and load secrets with the T-0056 tool (`docs/setup/secrets.md`); WorkOS stays out | H | Secrets exist, none printed | H; no record in the repository |
@@ -101,7 +101,7 @@ Legend: **P** = agent pipeline (card, test first, review, merge). **H** = a pers
 
 ### W2. The mobile build (P; the critical path)
 
-| # | Item | Who | Done when | Status 2026-12-16 |
+| # | Item | Who | Done when | Status |
 |---|---|---|---|---|
 | 2.1 | **T-0058** reverse-DNS ids from D1, associated domains (`webcredentials:`, `applinks:`) matching the files T-0048 serves, `assetlinks` fingerprint input, `eas.json` profiles (development, preview, production), per-environment config, `mobile-build.yml`, `docs/setup/mobile-release.md` | P, after D1 | Card tests pass; `eas build` produces a signed artifact for each platform (H runs it once with the store credentials) | Card merged, T-0058 (#480); the first signed build is H and not recorded |
 | 2.2 | **T-0059** native passkeys with the RP domain, secure token store, device facts, push registration and removal on sign-out, deep links. **Highest technical risk on the page:** passkeys need a development build, a real device and the associated-domain files live on the domain | P, after 2.1 | Card tests pass; sign-in with a passkey works on one real iPhone and one real Android phone (H) | Sliced into T-1250 to T-1259; T-1250 to T-1258 merged (section 3); T-1259, the real-device run, is open |
@@ -110,7 +110,7 @@ Legend: **P** = agent pipeline (card, test first, review, merge). **H** = a pers
 
 ### W3. Store readiness (H with P drafting)
 
-| # | Item | Who | Notes | Status 2026-12-16 |
+| # | Item | Who | Notes | Status |
 |---|---|---|---|---|
 | 3.1 | Privacy policy and terms live on the domain (T-0048 pages) with the real entity and contact | H, P drafts | Counsel reads them. The URL goes in both listings | Pages merged, T-0048 (becf522f); counsel's reading and the live entity details are H, open |
 | 3.2 | **Account deletion in the app.** The close-account flow exists (T-0526, `app/settings/close.tsx`); confirm it also deletes or anonymises the account and say so in the listing. **Verify** the store rule on in-app deletion | P checks, H confirms | A reviewer can find it in two taps | Entry point T-1260 (#614) and erasure T-1261 (#626) merged, behind `phase1.accountErasure` (default false); the site's `/delete-account` page, which the listing links, is built (T-1697); the first submission's preconditions are T-1656 (NEEDS OWNER, PRV-203) |
