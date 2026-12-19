@@ -21,7 +21,7 @@ const problem = (code: string, status: number) => Object.assign(new Error(code),
 const controls = (): Card['controls'] => ({ blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' } });
 const card = (status: Card['status']): Card => ({ id: 'c1', type: 'virtual', status, last4: '0001', controls: controls(), lockedByFunder: [], tokens: [] });
 
-function fakes(opts: { accounts?: Account[]; kyc?: KycStatus | 'fail'; cards?: Card[]; pages?: Record<string, Transaction[][]>; activityFails?: unknown } = {}) {
+function fakes(opts: { accounts?: Account[]; kyc?: KycStatus | 'fail' | 'off' | 'missing'; cards?: Card[]; pages?: Record<string, Transaction[][]>; activityFails?: unknown } = {}) {
   const calls: string[] = [];
   const pages = opts.pages ?? {};
   const wallet: WalletApi = {
@@ -40,6 +40,8 @@ function fakes(opts: { accounts?: Account[]; kyc?: KycStatus | 'fail'; cards?: C
   const kyc: KycApi = {
     async status() {
       if (opts.kyc === 'fail') throw problem('PROVIDER_UNAVAILABLE', 503);
+      if (opts.kyc === 'off') throw problem('FEATURE_OFF', 404);
+      if (opts.kyc === 'missing') throw problem('NOT_FOUND', 404);
       return opts.kyc ?? { status: 'approved', approvedTier: 'T2' };
     },
     async start() {
@@ -71,6 +73,11 @@ describe('pure views', () => {
     // A T1 member whose T2 is under review sees that, not a request to start again.
     expect(kycCard({ status: 'pending', approvedTier: 'T1' })).toEqual({ body: 'home.kyc.pending', action: false, tone: 'info' });
     expect(kycCard({ status: 'approved', approvedTier: 'T2' })).toBeUndefined();
+    // T-1695: while the identity surface is off there is no banner, whatever the last status was.
+    expect(kycCard(undefined, true)).toBeUndefined();
+    expect(kycCard({ status: 'none' }, true)).toBeUndefined();
+    expect(kycCard({ status: 'rejected' }, true)).toBeUndefined();
+    expect(kycCard(undefined, false)).toEqual({ body: 'home.kyc.none', action: true, tone: 'info' });
     expect(frozenCard([card('active')])).toBeUndefined();
     expect(frozenCard([card('active'), { ...card('frozen'), id: 'c2' }])?.id).toBe('c2');
   });
@@ -170,6 +177,32 @@ describe('the model', () => {
     expect(await m.locate('nope', 'a-ils')).toBeUndefined();
     expect(m.store.get()).toMatchObject({ busy: false, error: undefined });
     expect(await m.locate('nope')).toBeUndefined(); // falls back to the selected purse
+  });
+
+  it('K1 (T-1695) a status read that answers FEATURE_OFF hides the identity banner; an outage does not, and the next load follows the read', async () => {
+    const off = fakes({ kyc: 'off' });
+    const m = createHomeModel({ ...off, router: memoryRouter(), now: () => NOW });
+    await m.load();
+    expect(m.store.get()).toMatchObject({ mode: 'ready', kyc: undefined, kycOff: true });
+    expect(kycCard(m.store.get().kyc, m.store.get().kycOff)).toBeUndefined();
+    // Only the problem code FEATURE_OFF is "off": a 404 that carries another code is not.
+    const missing = createHomeModel({ ...fakes({ kyc: 'missing' }), router: memoryRouter(), now: () => NOW });
+    await missing.load();
+    expect(missing.store.get()).toMatchObject({ kyc: undefined, kycOff: false });
+    // A transient outage is not "off": the card keeps its existing fallback.
+    const down = createHomeModel({ ...fakes({ kyc: 'fail' }), router: memoryRouter(), now: () => NOW });
+    await down.load();
+    expect(down.store.get()).toMatchObject({ kyc: undefined, kycOff: false });
+    expect(kycCard(down.store.get().kyc, down.store.get().kycOff)).toEqual({ body: 'home.kyc.none', action: true, tone: 'info' });
+    // The same model, once the surface answers again, shows the card for the status it reads.
+    const f = fakes({ kyc: 'off' });
+    const again = createHomeModel({ ...f, router: memoryRouter(), now: () => NOW });
+    await again.load();
+    expect(again.store.get().kycOff).toBe(true);
+    f.kyc.status = async () => ({ status: 'pending' });
+    await again.load();
+    expect(again.store.get()).toMatchObject({ kyc: { status: 'pending' }, kycOff: false });
+    expect(kycCard(again.store.get().kyc, again.store.get().kycOff)).toEqual({ body: 'home.kyc.pending', action: false, tone: 'info' });
   });
 
   it('activity behind a flag or down leaves balances current and says so; an identity outage leaves the card out; an accounts outage is the error', async () => {
