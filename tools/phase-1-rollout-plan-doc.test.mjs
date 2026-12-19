@@ -145,7 +145,7 @@ test('(j) the rule that an agent session does not contact Crowded stays', () => 
 // Form: PRV- and exactly three digits, on a word boundary, and an id is written once per line.
 const prvIdProblems = (text) => {
   const problems = [];
-  for (const m of text.matchAll(/PRV-\w*/g)) {
+  for (const m of text.matchAll(/PRV-\w*/gi)) {
     if (!/^PRV-\d{3}$/.test(m[0])) problems.push(`malformed id ${m[0]}`);
   }
   text.split('\n').forEach((line, i) => {
@@ -156,19 +156,38 @@ const prvIdProblems = (text) => {
 };
 
 // Prose: a sentence that states an owner decision (made or pending) or an open owner or vendor question. The plan
-// points at one with a PRV id instead. The headings and the "owner decides" legend of the plan are not such sentences.
+// points at one with a PRV id instead.
 const DECISION_PROSE = [
   /\b(open|unanswered|unresolved|pending) (owner|vendor) (question|decision|answer)/i,
   /\b(owner|vendor)['\u2019]s (answer|decision|reply) (is|was|remains) (pending|open|awaited|missing)/i,
   /\bthe (owner|vendor) (has|have) (not )?(yet )?(decided|answered|confirmed|chosen|replied)/i,
   /\bthe owner (decided|chose|accepted|approved|declined|agreed)/i,
-  /\b(wait|waits|waiting|await|awaits|awaiting) (on |for )?the (owner|vendor)/i,
-  /\b(not yet decided|undecided)\b/i,
+  /\b(wait|waits|waiting|await|awaits|awaiting) (on |for )?(the |an? )?(owner|vendor)/i,
+  /\bowner to (decide|confirm|answer)/i,
+  /\bneeds? an (owner|vendor) (decision|answer)/i,
+  /\b(not yet decided|undecided|to be decided)\b/i,
 ];
-const decisionProse = (text) =>
-  text
-    .split(/(?<=[.!?])\s+|\n/)
-    .filter((sentence) => DECISION_PROSE.some((re) => re.test(sentence)));
+
+// The plan is hard-wrapped, so a sentence can run over two lines. Units are joined first: a paragraph is the lines up
+// to a blank line, except that a table row, a heading and a list item each start a unit of their own (a bullet does
+// not run into the next one); every other line continues the unit before it. Then each unit is cut into sentences.
+const UNIT_START = /^(\||#|\s*[-*]\s|\s*\d+\.\s)/;
+const sentences = (text) => {
+  const units = [];
+  let open = false;
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') {
+      open = false;
+    } else if (open && !UNIT_START.test(line)) {
+      units[units.length - 1] += ` ${line.trim()}`;
+    } else {
+      units.push(line.trim());
+      open = true;
+    }
+  }
+  return units.flatMap((unit) => unit.replace(/\s+/g, ' ').split(/(?<=[.!?])\s+/));
+};
+const decisionProse = (text) => sentences(text).filter((sentence) => DECISION_PROSE.some((re) => re.test(sentence)));
 
 test('(k) every PRV id in the plan is well formed and no sentence states an owner decision or an open owner question', () => {
   const text = plan();
@@ -180,6 +199,7 @@ test('(k) every PRV id in the plan is well formed and no sentence states an owne
 test('(k2) the form check reads a bad id and a decision sentence as wrong (the test bites)', () => {
   assert.deepEqual(prvIdProblems('see PRV-203 and PRV-250'), []);
   assert.deepEqual(prvIdProblems('see PRV-12'), ['malformed id PRV-12']);
+  assert.deepEqual(prvIdProblems('see prv-12'), ['malformed id prv-12']);
   assert.deepEqual(prvIdProblems('see PRV-2031'), ['malformed id PRV-2031']);
   assert.deepEqual(prvIdProblems('see PRV-x'), ['malformed id PRV-x']);
   assert.deepEqual(prvIdProblems('PRV-203 and PRV-203'), ['line 1 repeats an id']);
@@ -188,12 +208,26 @@ test('(k2) the form check reads a bad id and a decision sentence as wrong (the t
     'This is an open owner question about the launch date.',
     'The vendor has not answered the per-diem question.',
     'The row is waiting for the owner.',
+    'The row is awaiting owner input.',
     'The vendor\u2019s answer is pending.',
     'The owner decided to ship USD only.',
+    'The sender name is for the owner to decide.',
+    'This needs an owner decision before launch.',
+    'The launch date is to be decided.',
+    // The same sentences wrapped over two lines, the way the plan is written.
+    'The owner has not\nyet decided the sender.',
+    'This is an open\nowner question about the launch date.',
+    'The row is waiting\nfor the owner.',
+    'The sender name is for the owner\nto decide.',
   ]) {
     assert.equal(decisionProse(`Fine sentence. ${sentence} Another fine one.`).length, 1, sentence);
   }
-  assert.deepEqual(decisionProse('The first submission waits on T-1656 (NEEDS OWNER, PRV-203). Owner decides, D3.'), []);
+  // Wrapped sentences that state no decision, a bullet that does not run into the next one, and a table row.
+  assert.deepEqual(decisionProse('The first submission waits on T-1656 (NEEDS OWNER, PRV-203).'), []);
+  assert.deepEqual(decisionProse('The first row is done by the\nowner of the store account.\n\nThe vendor sends\nthe file.'), []);
+  assert.deepEqual(decisionProse('- The vendor\n  has not\n- the owner decided nothing here'), ['- the owner decided nothing here']);
+  assert.deepEqual(decisionProse('- The owner has\n- not yet decided'), ['- not yet decided']);
+  assert.deepEqual(decisionProse('| 1 | The owner has not\n| yet decided |'), []);
 });
 
 test('(m) no table header in section 5 carries a date: the date of a column lives in the note at the top', () => {
