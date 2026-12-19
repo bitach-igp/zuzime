@@ -11,6 +11,10 @@ import { randomBytes } from 'node:crypto';
 import { DomainError, Secret } from '@zuz/domain';
 import type { IdentityRepository } from './repository.ts';
 
+// T-1705: building a real-schema database (PGlite plus every migration) takes seconds, more on a slow runner, so the tests and the hook that build
+// one carry this explicit timeout instead of vitest's 5 s test default. It is one constant so the value is the same everywhere in this file.
+const PG_BUILD_TIMEOUT_MS = 60_000;
+
 function setup() {
   const clock = fixedClock() as AdvanceableClock;
   const repo = new InMemoryIdentityRepository();
@@ -150,7 +154,7 @@ describe('OtpService start reservation (T-1692)', () => {
       expect(results.filter((r) => r.status === 'fulfilled').length).toBeLessThanOrEqual(3);
       expect(asked).toBeLessThanOrEqual(3);
       for (const r of results) if (r.status === 'rejected') expect(r.reason).toMatchObject({ code: 'RATE_LIMITED' });
-    });
+    }, PG_BUILD_TIMEOUT_MS);
 
     it(`${name}: sequential starts of one phone give exactly three, then the window reopens`, async () => {
       const clock = fixedClock() as AdvanceableClock;
@@ -159,7 +163,7 @@ describe('OtpService start reservation (T-1692)', () => {
       await expect(svc.start({ phone: PHONE, locale: 'en' })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
       clock.advance(10 * 60_000 + 1);
       await svc.start({ phone: PHONE, locale: 'en' });
-    });
+    }, PG_BUILD_TIMEOUT_MS);
   }
 });
 
@@ -171,7 +175,7 @@ describe('OtpService refused starts are not counted (T-1700)', () => {
   let shared: IdentityRepository | undefined;
   beforeAll(async () => {
     shared = new PostgresIdentityRepository(await createTestDatabase(), createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) }));
-  });
+  }, PG_BUILD_TIMEOUT_MS);
   const repos: [string, () => Promise<IdentityRepository>][] = [
     ['in memory', async () => new InMemoryIdentityRepository()],
     ['Postgres', async () => shared!],
