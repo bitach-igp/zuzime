@@ -20,3 +20,12 @@ Steps (from repo root, PowerShell on Windows unless stated):
 17. docker rm -f kesher-pg
 Expected: step 5 ends with `accepting connections`. Step 7 prints `ok` for every schema, identity included; step 8 reports no pending migrations. Step 9 lists exactly `DELETE`, `INSERT` and `SELECT` (three rows). Steps 10 and 11 each print one id and `INSERT 0 1`. Step 12 prints 2. Step 13 prints `DELETE 1`. Step 14 prints 1. Steps 15 and 16 fail with `permission denied for table otp_start`.
 Report back: the console output of steps 5 and 7 to 16.
+
+## Result
+PASS on main a71b3d56, fresh postgres:16 (Docker 29.10.1), 2026-12-19 (Asia/Jerusalem, ~22:20), run by the desktop checker.
+- Step 5: `accepting connections`.
+- Step 7: 58 migrations applied, `ok` for ledger, identity, org, billing, legal, addons, notify, audit, agent. Step 8: `No migration files to execute`, same ok list.
+- Step 9: DELETE, INSERT, SELECT (3 rows).
+- Steps 10 and 11: ids 1 and 2, `INSERT 0 1` each. Step 12: before_delete 2. Step 13: `DELETE 1`. Step 14: after_delete 1.
+- Steps 15 and 16: `ERROR:  permission denied for table otp_start` (re-checked on a second fresh container with stderr captured).
+- Step 17: container removed.
