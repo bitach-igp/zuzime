@@ -50,3 +50,48 @@ export function auditCss(css: string, file: string): string[] {
   }
   return out;
 }
+
+// Links that must resolve (T-1697). A static export writes `/x` as `x.html`; these helpers say whether an address a page, the store listing
+// or the app gives is a file of the build, so a link never points at a page that was left out.
+
+/** The file the static export writes for a path: `/` is `index.html`, `/legal/terms` is `legal/terms.html`. */
+export function builtFileFor(urlPath: string): string {
+  const trimmed = urlPath.replace(/^\/+/, '').replace(/\/+$/, '');
+  return trimmed === '' ? 'index.html' : `${trimmed}.html`;
+}
+
+/** The paths (in the order given, without a repeat) that have no file in `files`; a path that is a file as written (`/lang.js`) resolves too. */
+export function unresolvedPaths(paths: readonly string[], files: readonly string[]): string[] {
+  const have = new Set(files);
+  return [...new Set(paths)].filter((p) => !have.has(builtFileFor(p)) && !have.has(p.replace(/^\/+/, '')));
+}
+
+/** The same-origin paths of the `<a href>` links of a page (`/x`), without the query or the hash; `?lang=`, `#id`, other schemes and other sites are not paths of this site. */
+export function internalPaths(html: string): string[] {
+  const out = new Set<string>();
+  for (const m of html.matchAll(/<a\b([^>]*)>/gi)) {
+    const href = attr(`<a${m[1] ?? ''}>`, 'href')?.trim();
+    if (href === undefined || !href.startsWith('/') || href.startsWith('//')) continue;
+    out.add(href.replace(/[?#].*$/, ''));
+  }
+  return [...out];
+}
+
+/** The path of every string value in `value` that is, as a whole, an https URL on `origin` (the store listing's addresses); prose that mentions a URL is not one. */
+export function webOriginPaths(value: unknown, origin: string): string[] {
+  const out = new Set<string>();
+  const walkValue = (v: unknown): void => {
+    if (typeof v === 'string') {
+      if (/\s/.test(v)) return;
+      try {
+        const url = new URL(v);
+        if (url.protocol === 'https:' && url.origin === origin) out.add(url.pathname);
+      } catch {
+        // not a URL
+      }
+    } else if (Array.isArray(v)) v.forEach(walkValue);
+    else if (typeof v === 'object' && v !== null) Object.values(v).forEach(walkValue);
+  };
+  walkValue(value);
+  return [...out];
+}

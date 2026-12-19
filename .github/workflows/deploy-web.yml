@@ -123,8 +123,9 @@ jobs:
         working-directory: apps/web/out
         run: |
           set -euo pipefail
-          required=(index.html support.html legal.html .well-known/apple-app-site-association .well-known/assetlinks.json)
-          for kind in terms privacy cardholder esim insurance p2p funder; do
+          required=(index.html support.html delete-account.html legal.html .well-known/apple-app-site-association .well-known/assetlinks.json)
+          # Only terms and privacy are required (T-1697): the other legal kinds have a page only when published.
+          for kind in terms privacy; do
             required+=("legal/${kind}.html")
           done
           # The Stripe file is checked only when one was given (T-1166): Stripe is unbound, so prod may have none.

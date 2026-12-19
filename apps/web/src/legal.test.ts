@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { fixtureItems } from './build-fixture.ts';
-import { DOC_KEYS, fetchLegalDocuments, israelDate, LegalBuildError, parseLegalDocuments } from './legal.ts';
+import { DOC_KEYS, fetchLegalDocuments, israelDate, LegalBuildError, OPTIONAL_DOC_KEYS, parseLegalDocuments, publishedDocKeys, REQUIRED_DOC_KEYS } from './legal.ts';
 
 const answer = (items: unknown[], status = 200) => async () => ({ ok: status >= 200 && status < 300, status, json: async () => ({ items }) });
 
 describe('legal documents at build time (T-0048)', () => {
-  it('reads all seven kinds, both languages', async () => {
+  it('reads every published kind, both languages', async () => {
     const docs = await fetchLegalDocuments('https://api.example.test/v1', answer(fixtureItems()));
     expect(Object.keys(docs)).toEqual([...DOC_KEYS]);
     expect(docs.terms.title.he).toBe('terms כותרת');
@@ -21,12 +21,38 @@ describe('legal documents at build time (T-0048)', () => {
     expect(seen).toEqual({ url: 'https://api.example.test/v1/legal/documents', redirect: 'error' });
   });
 
-  it.each(DOC_KEYS)('fails the build when %s has no published version', async (kind) => {
+  it('requires only terms and privacy; the other five kinds are optional (T-1697)', () => {
+    expect([...REQUIRED_DOC_KEYS]).toEqual(['terms', 'privacy']);
+    expect([...OPTIONAL_DOC_KEYS]).toEqual(['cardholder', 'esim', 'insurance', 'p2p', 'funder']);
+    expect([...REQUIRED_DOC_KEYS, ...OPTIONAL_DOC_KEYS].sort()).toEqual([...DOC_KEYS].sort());
+  });
+
+  it.each(REQUIRED_DOC_KEYS)('fails the build when %s has no published version', async (kind) => {
     await expect(fetchLegalDocuments('https://x.test/v1', answer(fixtureItems({ omit: [kind] })))).rejects.toThrow(new LegalBuildError(`no published version for: ${kind}`));
   });
 
-  it('names every missing kind at once', () => {
-    expect(() => parseLegalDocuments({ items: fixtureItems({ omit: ['esim', 'funder'] }) })).toThrow(/esim, funder/);
+  it.each(OPTIONAL_DOC_KEYS)('builds without %s: the kind is simply absent, and the others are kept', async (kind) => {
+    const docs = await fetchLegalDocuments('https://x.test/v1', answer(fixtureItems({ omit: [kind] })));
+    expect(kind in docs).toBe(false);
+    expect(publishedDocKeys(docs)).toEqual(DOC_KEYS.filter((k) => k !== kind));
+    expect(docs.terms.title.en).toBe('terms title');
+  });
+
+  it('builds from terms and privacy alone', () => {
+    const docs = parseLegalDocuments({ items: fixtureItems({ omit: OPTIONAL_DOC_KEYS }) });
+    expect(Object.keys(docs)).toEqual(['terms', 'privacy']);
+    expect(publishedDocKeys(docs)).toEqual(['terms', 'privacy']);
+  });
+
+  it('a kind that is listed but malformed or doubled still fails the build, optional or not', () => {
+    const bad = (key: string, patch: Record<string, unknown>) => fixtureItems().map((d) => ((d as { docKey: string }).docKey === key ? { ...(d as object), ...patch } : d));
+    expect(() => parseLegalDocuments({ items: bad('esim', { body: { en: 'x', he: '' } }) })).toThrow(/esim body must carry non-empty text in both languages/);
+    expect(() => parseLegalDocuments({ items: bad('funder', { version: 0 }) })).toThrow(/funder has no valid version/);
+    expect(() => parseLegalDocuments({ items: [...fixtureItems(), fixtureItems()[3]] })).toThrow(/twice/);
+  });
+
+  it('names every missing required kind at once, and no optional one', () => {
+    expect(() => parseLegalDocuments({ items: fixtureItems({ omit: ['terms', 'privacy', 'esim'] }) })).toThrow(new LegalBuildError('no published version for: terms, privacy'));
   });
 
   it('fails closed on an error status, an unreachable API, a non-JSON answer and a malformed document', async () => {
