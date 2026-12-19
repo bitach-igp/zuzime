@@ -2,7 +2,8 @@
 // the dashboard, and picks where to start. Deterministic: the choices come from the status capabilities Home already reads
 // (the same gating helper, `quickActions`), nothing is ranked or guessed, and there is no network call of its own. A choice
 // whose capability is not ok is hidden, as on Home (a capability is an operational state, not an unreleased feature, so no
-// "coming soon" card). Never blocks: any failure here leaves the member one tap from Home.
+// "coming soon" card); with none left the member never sees the screen (Home decides before showing, and the screen itself
+// goes Home as a second guard, T-1696). Never blocks: any failure here leaves the member one tap from Home.
 import type { ServiceStatus, StatusApi } from '../src/api.ts';
 import type { CopyKey } from '../src/i18n.ts';
 import { createStore, type Store } from '../src/model.ts';
@@ -107,7 +108,10 @@ export function createIntentModel(deps: { status: StatusApi; gate: Pick<IntentGa
       deps.gate.markSeen();
       store.patch({ mode: 'loading' });
       try {
-        store.patch({ mode: 'ready', choices: intentChoices(await deps.status.get(), deps.requestLink) });
+        const choices = intentChoices(await deps.status.get(), deps.requestLink);
+        store.patch({ mode: 'ready', choices });
+        // T-1696: never shown with zero choices (the phase 1 posture, every money capability off): already marked seen, go Home.
+        if (choices.length === 0) deps.router.replace(TABS[0]!.href);
       } catch {
         store.patch({ mode: 'error', choices: [] });
       }

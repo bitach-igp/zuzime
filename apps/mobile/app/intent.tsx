@@ -41,9 +41,8 @@ export function IntentView({ model }: { model: IntentModel }) {
   const skip = <Button label={t('intent.skip', locale)} variant="tertiary" onPress={model.skip} testID="intent-skip" />;
   return (
     <Screen title={t('intent.title', locale)} subtitle={t('intent.subtitle', locale)} testID="screen-intent" footer={skip}>
-      {s.mode === 'loading' ? <Skeleton /> : null}
+      {s.mode === 'loading' || (s.mode === 'ready' && s.choices.length === 0) ? <Skeleton /> : null}
       {s.mode === 'error' ? <Banner tone="warning" body={t('intent.error', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="intent-error" /> : null}
-      {s.mode === 'ready' && s.choices.length === 0 ? <Banner tone="info" body={t('intent.none', locale)} testID="intent-none" /> : null}
       {s.choices.length > 0 ? (
         <Card testID="intent-choices">
           {s.choices.map((c, i) => (

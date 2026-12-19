@@ -85,6 +85,28 @@ describe('the model', () => {
     expect(router.current()).toBe('/(tabs)/home');
   });
 
+  // T-1696: the screen is never shown with zero choices (the phase 1 posture, every money capability off): it marks itself seen and goes Home.
+  it('zero choices: marked seen and the screen is replaced by Home, never an empty list', async () => {
+    const router = memoryRouter(INTENT_HREF);
+    const gate = createIntentGate({ store: store(), accountId: 'z1' });
+    const off = status({ wallet: 'off' as CapabilityState, p2p: 'off' as CapabilityState, fx: 'off' as CapabilityState, card: 'off' as CapabilityState });
+    const m = createIntentModel({ status: api(off), gate, router, requestLink: false });
+    await m.load();
+    expect(router.current()).toBe('/(tabs)/home');
+    expect(router.history).toHaveLength(1);
+    expect(m.store.get().choices).toEqual([]);
+    expect(gate.shouldShow()).toBe(false);
+  });
+
+  it('with a choice the screen stays; only a status that read and offered nothing leaves', async () => {
+    const stay = memoryRouter(INTENT_HREF);
+    await createIntentModel({ status: api(status({ p2p: 'off' as CapabilityState, fx: 'off' as CapabilityState, card: 'off' as CapabilityState })), gate: createIntentGate({ store: store(), accountId: 'z2' }), router: stay, requestLink: false }).load();
+    expect(stay.current()).toBe(INTENT_HREF);
+    const failed = memoryRouter(INTENT_HREF);
+    await createIntentModel({ status: api(new Error('offline')), gate: createIntentGate({ store: store(), accountId: 'z3' }), router: failed, requestLink: false }).load();
+    expect(failed.current()).toBe(INTENT_HREF);
+  });
+
   it('showing the screen marks it seen, so the dashboard never redirects to it twice', async () => {
     const s = store();
     const gate = createIntentGate({ store: s, accountId: 'a2' });

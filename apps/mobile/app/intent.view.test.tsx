@@ -44,6 +44,20 @@ describe('IntentView', () => {
     expect(router.current()).toBe('/(tabs)/home');
   });
 
+  // T-1696: with nothing to choose the screen is left at once for Home and shows no "nothing here" notice, in either language.
+  for (const locale of ['en', 'he'] as const) {
+    it(`${locale}: zero choices goes Home, with no choices, no empty notice and no unavailable copy`, async () => {
+      const { router } = mount(locale, { get: async () => ({ capabilities: { wallet: 'off', p2p: 'off', fx: 'off', card: 'off' } }) as ServiceStatus });
+      await act(async () => undefined);
+      expect(router.current()).toBe('/(tabs)/home');
+      expect(screen.queryByTestId('intent-none')).toBeNull();
+      expect(screen.queryByTestId('intent-choices')).toBeNull();
+      expect(document.body.textContent).not.toContain('Nothing here is available');
+      expect(document.body.textContent).not.toContain('אין כאן אפשרויות');
+      for (const k of ['intent.add', 'intent.send', 'intent.receive', 'intent.convert'] as const) expect(document.body.textContent).not.toContain(COPY[locale][k]);
+    });
+  }
+
   it('renders Hebrew copy', async () => {
     mount('he', { get: async () => ok });
     await act(async () => undefined);
