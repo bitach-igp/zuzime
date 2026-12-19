@@ -16,4 +16,5 @@ export * from './workos/index.ts';
 export * from './crowded/index.ts';
 export { FederatedIdPRouter } from './federated-idp.oidc.ts';
 export * from './webauthn/index.ts';
+export * from './auth-otp/index.ts';
 export * from './aws-sns/index.ts';

@@ -10,6 +10,7 @@
 // PROVIDER_WEBHOOK_SECRETS as an ECS secret that no code reads yet, and refusing it would stop the boot.
 // `loadConfig` throws ConfigError naming every missing or invalid key; secrets never print.
 import { ConfigError, defineConfig, loadConfig, secret, Secret, type Config } from '@zuz/domain';
+import { AUTH_OTP_TEMPLATE } from '@zuz/ports';
 import { FX_SECOND_PROVIDERS } from '@zuz/simulators';
 import { createPrivateKey } from 'node:crypto';
 import type { JWK } from 'jose';
@@ -593,6 +594,12 @@ const shared = {
   AUTH_ORIGINS: z.string().optional(),
   /** T-1506: the staff console's own passkey binding, beside the member one: `sim` by default; `webauthn` needs both keys, and under `sim` neither may be set. Rules in `processRules`. */
   STAFF_AUTH_PASSKEY: z.enum(['sim', 'webauthn']).default('sim'),
+  /**
+   * T-1692: the one-time-code leg of the auth port. `sim` (the default everywhere, and what staging keeps for the store reviewer) is the
+   * simulator's fixed code; `eum-sms` sends a real code through End User Messaging SMS and needs that binding (`processRules`). Production
+   * boots only with `eum-sms`: the guard on the auth port's mode (T-1176) refuses a simulated leg.
+   */
+  PROVIDER_AUTH_OTP: z.enum(['sim', 'eum-sms']).default('sim'),
   STAFF_AUTH_RP_ID: z.string().refine(isRpIdHost, 'must be a lower-case DNS host such as admin.zuzime.com, with no scheme, port, path, wildcard or trailing dot').optional(),
   /** Exactly `https://<STAFF_AUTH_RP_ID>`: one origin. */
   STAFF_AUTH_ORIGIN: z.string().optional(),
@@ -713,6 +720,13 @@ const processRules = (cfg: unknown, ctx: z.RefinementCtx) => {
     if (c[arn] === undefined) continue;
     if (c[env] !== provider) ctx.addIssue({ code: 'custom', path: [arn], message: `requires ${env}=${provider}` });
     else if (c[set] === undefined) ctx.addIssue({ code: 'custom', path: [arn], message: `requires ${set} (an ARN with no configuration set receives nothing)` });
+  }
+  // T-1692: a real one-time-code leg sends through the End User Messaging SMS adapter, with the `auth.otp` copy (`{{code}}` its only variable).
+  if (c['PROVIDER_AUTH_OTP'] === 'eum-sms') {
+    if (c['PROVIDER_NOTIFY_SMS'] !== 'eum-sms') ctx.addIssue({ code: 'custom', path: ['PROVIDER_AUTH_OTP'], message: 'requires PROVIDER_NOTIFY_SMS=eum-sms' });
+    else if (c['EUM_SMS_TEMPLATES'] !== undefined && !Object.hasOwn(c['EUM_SMS_TEMPLATES'] as object, AUTH_OTP_TEMPLATE)) {
+      ctx.addIssue({ code: 'custom', path: ['EUM_SMS_TEMPLATES'], message: `required while PROVIDER_AUTH_OTP=eum-sms: missing the ${AUTH_OTP_TEMPLATE} template` });
+    }
   }
   // T-1627: the three zuz_staff.* mails go to STAFF_ALERT_EMAIL, and a send whose template is missing from the bound vendor's map fails at send time, when no one is
   // looking. So a configured mailbox needs the copy at boot. Names only in the message, never a value; a mailbox with no vendor template map (sim) asks for nothing.

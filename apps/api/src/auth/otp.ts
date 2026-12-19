@@ -36,7 +36,7 @@ export class OtpService {
     }
     let started;
     try {
-      started = await this.port.startOtp(input.phone);
+      started = await this.port.startOtp(input.phone, input.locale);
     } catch (e) {
       throw mapAuthError(e);
     }

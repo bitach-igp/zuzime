@@ -134,6 +134,36 @@ describe('auth handlers', () => {
 });
 
 // T-1229 (TST-AUTH-001, TST-AUTH-002, TST-AUTH-006): the per-address limit through the whole app, on PGlite.
+describe('startOtp per-address limit (T-1692)', () => {
+  const START_LIMIT = 10;
+  const phone = (i: number) => `+97250${String(1000000 + i)}`;
+  const from = (ip: string) => ({ 'x-forwarded-for': ip });
+
+  it('refuses the start past ten a minute from one address with RATE_LIMITED and a retry time, before any code is issued', async () => {
+    const { call } = await app();
+    for (let i = 0; i < START_LIMIT; i++) expect((await call('startOtp', { phone: phone(i) }, from('203.0.113.50'))).status).toBe(201);
+    const refused = await call('startOtp', { phone: phone(99) }, from('203.0.113.50'));
+    expect(refused.status).toBe(429);
+    expect(refused.body).toMatchObject({ code: 'RATE_LIMITED', retryAfterSeconds: expect.any(Number) });
+  });
+
+  it('counts per address: another address, and a request with no public address, are untouched', async () => {
+    const { call } = await app();
+    for (let i = 0; i < START_LIMIT + 1; i++) await call('startOtp', { phone: phone(i) }, from('203.0.113.51'));
+    expect((await call('startOtp', { phone: phone(50) }, from('203.0.113.52'))).status).toBe(201);
+    for (let i = 0; i < START_LIMIT + 2; i++) expect((await call('startOtp', { phone: phone(60 + i) })).status).toBe(201);
+  });
+
+  it('the count is its own bucket: an address over the start limit can still sign in with a passkey, and the window reopens a minute later', async () => {
+    const { call, clock } = await app();
+    for (let i = 0; i < START_LIMIT + 1; i++) await call('startOtp', { phone: phone(i) }, from('203.0.113.53'));
+    // 25 ceremony calls on top of the starts: inside the ceremony limit of 30 on their own, over it if the two shared one count.
+    for (let i = 0; i < 25; i++) expect((await call('authenticatePasskey', { deviceId: 'd-none' }, from('203.0.113.53'))).status).toBe(200);
+    clock.advance(61_000);
+    expect((await call('startOtp', { phone: phone(77) }, from('203.0.113.53'))).status).toBe(201);
+  });
+});
+
 describe('passkey ceremony rate limit (T-1229)', () => {
   const NOW = new Date('2026-12-07T10:00:10.000Z');
   const ISSUER = 'https://api.zuz.example';

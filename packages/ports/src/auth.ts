@@ -150,7 +150,8 @@ export function passkeyCredentialId(r: unknown): string | undefined {
 }
 
 export interface AuthPort {
-  startOtp(phoneE164: string): Promise<OtpStart>;
+  /** `locale` picks the language of the SMS a real leg sends; the simulator ignores it. */
+  startOtp(phoneE164: string, locale?: 'en' | 'he'): Promise<OtpStart>;
   verifyOtp(otpId: string, code: string): Promise<OtpVerify>;
   registrationOptions(user: { id: string; name: string }): Promise<PasskeyRegistrationOptions>;
   verifyRegistration(options: PasskeyRegistrationOptions, response: PasskeyRegistrationResponse): Promise<PasskeyCredential>;

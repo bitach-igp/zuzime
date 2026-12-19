@@ -20,6 +20,16 @@ describe('OtpService (REQ-AUTH-001)', () => {
     expect(JSON.stringify(start)).not.toContain(SIM_OTP_CODE);
   });
 
+  it('T-1692: hands the member\'s locale to the port, which picks the language of the SMS', async () => {
+    const { port, svc } = setup();
+    const seen: unknown[] = [];
+    const real = port.startOtp.bind(port);
+    port.startOtp = async (phone: string, locale?: 'en' | 'he') => (seen.push(locale), real(phone));
+    await svc.start({ phone: '+972501234567', locale: 'he' });
+    await svc.start({ phone: '+972501234568', locale: 'en' });
+    expect(seen).toEqual(['he', 'en']);
+  });
+
   it('rejects a malformed phone with VALIDATION_FAILED before touching the provider', async () => {
     const { svc } = setup();
     await expect(svc.start({ phone: '0501234567', locale: 'en' })).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
