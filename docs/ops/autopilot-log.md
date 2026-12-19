@@ -1,5 +1,7 @@
 # Autopilot log
 
+Frozen: new entries go in `docs/ops/autopilot-log/T-NNNN.md`, one file per card, written in the card's PR (format: `docs/ops/autopilot-log/README.md`). The rows below stay as the history.
+
 One line per merge: date, card, PR, reviewer verdict, CI. Newest last. See `.claude/skills/club-autopilot`.
 
 Snapshot as of 2026-11-04 (will go stale; the table below is the record): main at fe33632, Crowded cards T-0647..T-0655 merged.

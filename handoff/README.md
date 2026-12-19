@@ -1,14 +1,15 @@
 # Desktop handoff
 
-Cloud sessions can't reach Zvi's Windows PC: Docker Desktop, Expo on a real phone, browser sign-ins,
-local secrets, files under `C:\dev\bitach\IGP`. When a step needs the PC, don't block on it.
+Cloud sessions can't reach Zvi's Windows PC: Expo on a real phone, browser sign-ins, local secrets, files
+under `C:\dev\bitach\IGP`. When a step needs the PC, don't block on it. This is the whole scope: real Postgres
+and Docker builds are CI jobs, not requests.
 
 ## Asking (cloud session)
 Commit `handoff/desktop/<T-NNNN>-<slug>.md` on your branch, push, mention it in the PR description,
 and carry on with the rest of the card.
 
 ```
-Task: T-NNNN · Branch: <branch> · Needs: docker | device | browser | secrets | other
+Task: T-NNNN · Branch: <branch> · Needs: device | browser | secrets | other
 Why: one line on why the cloud can't do it
 Steps (from repo root, PowerShell on Windows unless stated):
 1. pnpm install --frozen-lockfile
@@ -43,13 +44,13 @@ production deploy or deleting anything outside the repo.
 The scheduled "Kesher desktop checker" runs the steps on the PC in a separate worktree
 (`C:\dev\bitach\IGP\05-code\_runner\kesher-club`), then on the same branch moves the request to
 `handoff/done/` with a `## Result` section (outcome, trimmed output, date) and pushes. If it can't do a
-step safely it writes `## Blocked` with the reason instead, and tells Zvi.
+step safely it writes `## Blocked` with the reason instead, and tells Zvi. The checker does not merge anything.
 
 When the request's branch has already merged into `main` (or no longer exists), the result still goes
 into the repo, never only into the checker's state file: the checker branches `handoff/<T-NNNN>-result`
 from the current `main`, makes the same move to `handoff/done/` with the `## Result` (or `## Blocked`)
 section, pushes that branch and opens a pull request to `main` titled
-`chore(handoff): result for T-NNNN`. It never pushes to `main` itself; the autopilot merges the PR.
+`chore(handoff): result for T-NNNN`. It never pushes to `main` itself; the PR is merged by the autopilot through its gate.
 
 A test or tool that reads its own request file reads `handoff/done/` first and falls back to
 `handoff/desktop/`, so the move never breaks it.

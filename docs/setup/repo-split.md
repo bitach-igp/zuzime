@@ -34,7 +34,7 @@ refuses the change until it has one.
 | `apps/` `packages/` `contracts/` `db/` `config/` | Public | Product code, the API contract, migrations and the flag registry (`config/flags.json`). |
 | `specs/requirements.md` `specs/tasks/` | Public | Requirements and the public cards. |
 | `tools/` | Public | Everything under it except the deploy tooling in the private rows. `tools/smoke`, `tools/migrate`, `tools/loadtest` and `tools/cards` stay. |
-| `docs/adr/` `docs/vendors/` `docs/constitution.md` `docs/ops/autopilot-log.md` | Public | Decisions, vendor notes, the constitution snapshot and this repository's autopilot log. |
+| `docs/adr/` `docs/vendors/` `docs/constitution.md` `docs/ops/autopilot-log.md` `docs/ops/autopilot-log/` | Public | Decisions, vendor notes, the constitution snapshot and this repository's autopilot log (frozen file and one file per card). |
 | `docs/setup/demo.md` `docs/setup/dev-box.md` `docs/setup/screenshots.md` `docs/setup/sandbox-contracts.md` `docs/setup/store-review-notes.md` `docs/setup/mobile-release.md` `docs/setup/public-repo.md` `docs/setup/repo-split.md` | Public | The setup pages that describe public code or public rules. |
 | `.claude/` `.agents/` | Public | Agent skills, commands, reviewers and the skills lock. |
 | `.github/security/` | Public | The image scan gate's ignore list: the public build's scan gate reads it, so it stays with the build. |
@@ -43,13 +43,13 @@ refuses the change until it has one.
 | `infra/` | Private | All Terraform, with the node tests that read only it. |
 | `.github/workflows/deploy.yml` `.github/workflows/deploy-web.yml` `.github/workflows/terraform-plan.yml` `.github/workflows/preview.yml` `.github/workflows/preview-app.yml` `.github/workflows/loadtest.yml` | Private | The deploy, site, plan, preview and load-test workflows. The new `stage.yml` is private from the start. |
 | `tools/release/deploy/` `tools/release/prod/` `tools/runner/` | Private | Deploy and prod pipeline scripts and the runner setup, with the node tests that read only these files. |
-| `docs/ops/` `docs/runbooks/` `docs/security/` `docs/bank-review/` `review/` | Private | Operating docs, runbooks, security docs, bank review material and review records. `docs/ops/autopilot-log.md` is the one public page under `docs/ops/`. |
+| `docs/ops/` `docs/runbooks/` `docs/security/` `docs/bank-review/` `review/` | Private | Operating docs, runbooks, security docs, bank review material and review records. `docs/ops/autopilot-log.md` and `docs/ops/autopilot-log/` are the only public pages under `docs/ops/`. |
 | `docs/setup/bootstrap.md` `docs/setup/database.md` `docs/setup/deploy.md` `docs/setup/domain.md` `docs/setup/notify-aws.md` `docs/setup/prod-access.md` `docs/setup/prod-legacy.md` `docs/setup/prod-pipeline.md` `docs/setup/release.md` `docs/setup/secrets.md` `docs/setup/self-hosted-runner.md` | Private | The setup pages for infrastructure, deploys and operations. |
 | New desktop handoff requests, private cards | Private | From T-1601 (requests) and once the private repository exists (cards): created in `<private-repo>` (sections "Desktop handoff" and "Cards across two repositories"); no path in this repository. |
 | `handoff/` | Archive | Public and read-only from the cutover, as it stands when T-1600 merges. |
 
 Where two rows cover a path, the most specific row wins: the longest path prefix. `tools/` is Public except the three
-paths the private rows name, and `docs/ops/` is Private except `docs/ops/autopilot-log.md`. The test lists these
+paths the private rows name, and `docs/ops/` is Private except `docs/ops/autopilot-log.md` and `docs/ops/autopilot-log/`. The test lists these
 overlaps and fails a new one.
 
 Moved paths are copied by T-1586 and removed from this repository by T-1598, T-1599 and T-1600. Until then both copies
@@ -103,7 +103,7 @@ The rules below apply once the private repository exists (T-1585); until then ev
   folders never collide.
 - A private card may be `after` a public card. A public card is never `after` a private card and never names one.
 - `tools/cards/graph.mjs` in the private repository reads both card folders (T-1601). `pnpm trace` stays public.
-- Each repository has its own `docs/ops/autopilot-log.md`.
+- Each repository has its own `docs/ops/autopilot-log/` directory.
 - The same autopilot GitHub App works both repositories.
 - The private-side work of a split card is done in the private repository, with the card id in the commit message.
 

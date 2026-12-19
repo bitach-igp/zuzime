@@ -26,14 +26,16 @@ Project skills live in `.claude/skills/` (Claude Code loads them, including in c
 - Cards and docs state what the code does and the test that proves it; open risks, security findings and owner decisions go to the private ZuZ Project docs and are referenced by id (`PRV-NNN`), never restated. `pnpm trace` runs `node tools/public-text.mjs` and fails a new hit; see "Lint" in `docs/setup/public-repo.md`.
 - The repository is being split: what lives here and what lives in the private repository is `docs/setup/repo-split.md`. Write the private repository's name only as `<private-repo>`, now and always. From T-1587 on (the freeze) do not add a path the private repository owns;
   and until the owner reports T-1605 step 6 done, merge no pull request that changes any file under `infra/` (in either repository) before the owner writes "plan read" on it.
-  From this merge until the owner reports T-1604 step 2 done, leave any pull request that changes a file under `infra/` as a draft and do not mark its card done; the owner reads its diff and writes "plan read" first (the hourly desktop checker merges branches whose card is marked done).
+  From this merge until the owner reports T-1604 step 2 done, leave any pull request that changes a file under `infra/` as a draft and do not mark its card done; the owner reads its diff and writes "plan read" first (the autopilot merges only after the owner's reading).
 
 ## Steps that need the desktop
-If a step needs Zvi's PC (Docker, a real phone, a browser sign-in, local secrets), commit a request in `handoff/desktop/` per `handoff/README.md` and keep going. An hourly checker runs it on the PC and commits the result to `handoff/done/` on your branch. It also merges branches whose card is done and whose checks pass, so keep each PR to one card.
+If a step needs Zvi's PC (a real phone, a browser sign-in, local secrets), commit a request in `handoff/desktop/` per `handoff/README.md` and keep going. An hourly checker runs it on the PC and commits the result to `handoff/done/` on your branch. It does not merge.
+Real Postgres and Docker run in CI jobs, not on the PC.
 
 ## Done means
 - The task's tests pass, `pnpm typecheck` and `pnpm test` are green, and `pnpm trace` passes.
 - Conventional Commit message with the task ID: `feat(ledger): post() invariant [T-0201]`.
+- The merge is the autopilot's procedural gate (`club-autopilot` skill): green CI on the head and an `autopilot/review` record. A refused merge is reported to the user and the PR stays open.
 
 ## Commands
 ```
