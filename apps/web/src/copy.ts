@@ -25,6 +25,13 @@ export const COPY = {
     reqNext: 'Join the app, then open this link in the app. Nothing is paid from this page.',
     reqGone: 'This link is no longer valid.',
     reqJoin: 'Join the app',
+    deleteTitle: 'Close your account',
+    deleteIntro: 'You close your Zuz account in the app.',
+    deleteStepsTitle: 'How to close your account',
+    deleteStep1: 'Open the Zuz app and sign in. On the Home tab, tap Close account, the last row of the settings.',
+    deleteStep2: 'On the Close account screen, tap Close account, and confirm with your passkey when the app asks.',
+    deleteEnds: 'Closing the account ends your access to it.',
+    deleteHelp: 'Questions about closing your account?',
   },
   he: {
     brand: 'Zuz',
@@ -47,7 +54,21 @@ export const COPY = {
     reqNext: 'מצטרפים לאפליקציה ואז פותחים את הקישור באפליקציה. שום תשלום לא מתבצע מהעמוד הזה.',
     reqGone: 'הקישור הזה כבר לא תקף.',
     reqJoin: 'הצטרפות לאפליקציה',
+    deleteTitle: 'סגירת החשבון',
+    deleteIntro: 'סוגרים את חשבון Zuz מתוך האפליקציה.',
+    deleteStepsTitle: 'איך סוגרים את החשבון',
+    deleteStep1: 'פותחים את אפליקציית Zuz ונכנסים. בלשונית בית, לוחצים על סגירת החשבון, השורה האחרונה בהגדרות.',
+    deleteStep2: 'במסך סגירת החשבון, לוחצים על סגירת החשבון, ומאשרים עם מפתח הגישה כשהאפליקציה מבקשת.',
+    deleteEnds: 'סגירת החשבון מסיימת את הגישה אליו.',
+    deleteHelp: 'שאלות על סגירת החשבון?',
   },
 } as const satisfies Record<Lang, Record<string, string>>;
+
+/**
+ * COPY SLOT, EMPTY ON PURPOSE (T-1697). What closing an account does to a member's data (what is erased, what is kept, for how long) is
+ * not written here: that wording belongs to a later, owner-reviewed card (PRV-203). The delete-account page renders a slot only when it
+ * has text, so filling it is one edit here, with that card's test. Until then the page states nothing about data.
+ */
+export const DELETE_ACCOUNT_DATA_SLOT: Record<Lang, string> = { en: '', he: '' };
 
 export const DIR: Record<Lang, 'ltr' | 'rtl'> = { en: 'ltr', he: 'rtl' };

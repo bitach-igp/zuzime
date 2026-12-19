@@ -1,8 +1,15 @@
 // The legal documents, fetched from the API at BUILD time (T-0048, T-0061) and rendered as plain text. The build fails closed: a failed
-// fetch, a malformed answer, or any document kind without a published version stops the build, so the site never ships with a gap that
-// the app, Stripe or a store would link to.
-export const DOC_KEYS = ['terms', 'privacy', 'cardholder', 'esim', 'insurance', 'p2p', 'funder'] as const;
-export type DocKey = (typeof DOC_KEYS)[number];
+// fetch, a malformed answer, a malformed document, or a REQUIRED kind (terms, privacy: the two every build links) without a published
+// version stops the build. The other five kinds belong to features a build may not ship (T-1697): their pages are written only for the
+// kinds that have a published version, so nothing on the site links to a page that was left out.
+export const REQUIRED_DOC_KEYS = ['terms', 'privacy'] as const;
+export const OPTIONAL_DOC_KEYS = ['cardholder', 'esim', 'insurance', 'p2p', 'funder'] as const;
+export const DOC_KEYS = [...REQUIRED_DOC_KEYS, ...OPTIONAL_DOC_KEYS] as const;
+export type RequiredDocKey = (typeof REQUIRED_DOC_KEYS)[number];
+export type OptionalDocKey = (typeof OPTIONAL_DOC_KEYS)[number];
+export type DocKey = RequiredDocKey | OptionalDocKey;
+/** The documents of a build: both required kinds, and the optional kinds that have a published version. */
+export type LegalDocs = Record<RequiredDocKey, LegalDoc> & Partial<Record<OptionalDocKey, LegalDoc>>;
 export type Lang = 'en' | 'he';
 export const LANGS: readonly Lang[] = ['en', 'he'];
 
@@ -38,8 +45,11 @@ function localised(v: unknown, what: string): Record<Lang, string> {
   return { en: v.en, he: v.he };
 }
 
-/** Validates the answer of GET /legal/documents. Every DOC_KEYS entry must be present exactly once; unknown kinds are ignored. */
-export function parseLegalDocuments(payload: unknown): Record<DocKey, LegalDoc> {
+/** The kinds that have a page in this build, in DOC_KEYS order. */
+export const publishedDocKeys = (docs: LegalDocs): DocKey[] => DOC_KEYS.filter((k) => docs[k] !== undefined);
+
+/** Validates the answer of GET /legal/documents. Every REQUIRED_DOC_KEYS entry must be present; a kind is present at most once; unknown kinds are ignored. */
+export function parseLegalDocuments(payload: unknown): LegalDocs {
   if (!isRecord(payload) || !Array.isArray(payload.items)) throw new LegalBuildError('the legal API answer has no items list');
   const found = new Map<DocKey, LegalDoc>();
   for (const raw of payload.items as unknown[]) {
@@ -60,15 +70,15 @@ export function parseLegalDocuments(payload: unknown): Record<DocKey, LegalDoc> 
       effectiveDate: israelDate(effective),
     });
   }
-  const missing = DOC_KEYS.filter((k) => !found.has(k));
+  const missing = REQUIRED_DOC_KEYS.filter((k) => !found.has(k));
   if (missing.length > 0) throw new LegalBuildError(`no published version for: ${missing.join(', ')}`);
-  return Object.fromEntries(DOC_KEYS.map((k) => [k, found.get(k) as LegalDoc])) as Record<DocKey, LegalDoc>;
+  return Object.fromEntries(DOC_KEYS.flatMap((k) => (found.has(k) ? [[k, found.get(k) as LegalDoc]] : []))) as LegalDocs;
 }
 
 type FetchLike = (url: string, init?: { signal?: AbortSignal; redirect?: 'error' }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 
 /** `${base}/legal/documents`, public and unauthenticated. Never follows a redirect; never echoes the response into the error. */
-export async function fetchLegalDocuments(base: string, fetchFn: FetchLike = fetch): Promise<Record<DocKey, LegalDoc>> {
+export async function fetchLegalDocuments(base: string, fetchFn: FetchLike = fetch): Promise<LegalDocs> {
   const url = `${base.replace(/\/+$/, '')}/legal/documents`;
   let res;
   try {
@@ -86,9 +96,9 @@ export async function fetchLegalDocuments(base: string, fetchFn: FetchLike = fet
   return parseLegalDocuments(json);
 }
 
-let cached: Promise<Record<DocKey, LegalDoc>> | undefined;
+let cached: Promise<LegalDocs> | undefined;
 /** One fetch per build process; the pages share it. */
-export function legalDocuments(base: string): Promise<Record<DocKey, LegalDoc>> {
+export function legalDocuments(base: string): Promise<LegalDocs> {
   cached ??= fetchLegalDocuments(base);
   return cached;
 }

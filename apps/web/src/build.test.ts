@@ -1,9 +1,19 @@
 // Builds the real static site against a fixture legal API (T-0048) and checks what it wrote. Each `next build` takes a few seconds.
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { APP_IDS } from './app-ids.ts';
 import { buildFixture, fixtureItems, type FixtureBuild } from './build-fixture.ts';
-import { DOC_KEYS } from './legal.ts';
-import { auditCss, auditHtml } from './static-audit.ts';
+import { DOC_KEYS, OPTIONAL_DOC_KEYS } from './legal.ts';
+import { auditCss, auditHtml, internalPaths, unresolvedPaths, webOriginPaths } from './static-audit.ts';
+
+// The store listing's text and URLs (T-1262): every address it gives on the product's own origin must be a page of this site.
+const LISTING: Record<string, unknown> = JSON.parse(readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../mobile/store/listing.json'), 'utf8'));
+const PRODUCT_ORIGIN = new URL(String(LISTING.marketingUrl)).origin;
+
+/** The pages of a build: the html files, as the paths a browser asks for. */
+const pagesOf = (site: FixtureBuild) => site.files.filter((f) => f.endsWith('.html') && !f.startsWith('server/') && !f.startsWith('cache/'));
 
 const HOSTILE = 'Intro\n<script>alert(1)</script> <img src=x onerror=alert(2)> **bold** [link](https://evil.test) &amp; "quoted"';
 const builds: FixtureBuild[] = [];
@@ -16,9 +26,9 @@ describe('the static site, built from a fixture legal API', () => {
     site = track(await buildFixture({ items: fixtureItems({ termsBody: HOSTILE }) }));
   }, 240_000);
 
-  it('builds, with one page per legal kind plus the landing, support and legal index pages', () => {
+  it('builds, with one page per legal kind plus the landing, support, delete-account and legal index pages', () => {
     expect(site.code, site.output).toBe(0);
-    for (const f of ['index.html', 'support.html', 'r.html', 'legal.html', ...DOC_KEYS.map((k) => `legal/${k}.html`)]) expect(site.files, f).toContain(f);
+    for (const f of ['index.html', 'support.html', 'r.html', 'legal.html', 'delete-account.html', ...DOC_KEYS.map((k) => `legal/${k}.html`)]) expect(site.files, f).toContain(f);
   });
 
   it('renders a document body as escaped plain text: nothing in it becomes markup', () => {
@@ -88,8 +98,24 @@ describe('the static site, built from a fixture legal API', () => {
     expect(site.read('request-link.js')).toContain("'/p2p/request-links/'");
   });
 
+  it('the delete-account page the store listing links is built, bilingual, and tells how to close the account in the app', () => {
+    const html = site.read('delete-account.html');
+    expect(html).toContain('<section lang="en" dir="ltr"');
+    expect(html).toContain('<section lang="he" dir="rtl"');
+    expect(html).toContain('Close account');
+    expect(html).toContain('href="/support"');
+    expect(html).toMatch(/href="mailto:support@PLACEHOLDER[^"]*"/); // the same address constant as the support page
+  });
+
+  it('every address in the store listing on the product origin is a built route, and no link on any page is dangling', () => {
+    const paths = webOriginPaths(LISTING, PRODUCT_ORIGIN);
+    expect(paths).toEqual(expect.arrayContaining(['/', '/support', '/legal/privacy', '/delete-account']));
+    expect(unresolvedPaths(paths, site.files)).toEqual([]);
+    for (const f of pagesOf(site)) expect(unresolvedPaths(internalPaths(site.read(f)), site.files), f).toEqual([]);
+  });
+
   it('loads nothing from a third party: no external script, style, font, frame or image, and no inline event handler', () => {
-    const pages = site.files.filter((f) => f.endsWith('.html') && !f.startsWith('server/') && !f.startsWith('cache/'));
+    const pages = pagesOf(site);
     expect(pages.length).toBeGreaterThanOrEqual(10);
     const offences = pages.flatMap((f) => auditHtml(site.read(f), f));
     const sheets = site.files.filter((f) => f.startsWith('_next/static/') && f.endsWith('.css'));
@@ -99,11 +125,41 @@ describe('the static site, built from a fixture legal API', () => {
   });
 });
 
+describe('the phase 1 site: only terms and privacy are published (T-1697)', () => {
+  let site: FixtureBuild;
+  beforeAll(async () => {
+    site = track(await buildFixture({ items: fixtureItems({ omit: OPTIONAL_DOC_KEYS }) }));
+  }, 240_000);
+
+  it('builds, with a page for terms and privacy and none for the five optional kinds', () => {
+    expect(site.code, site.output).toBe(0);
+    for (const f of ['index.html', 'support.html', 'r.html', 'legal.html', 'delete-account.html', 'legal/terms.html', 'legal/privacy.html']) expect(site.files, f).toContain(f);
+    for (const k of OPTIONAL_DOC_KEYS) expect(site.files.filter((f) => f.startsWith(`legal/${k}`)), k).toEqual([]); // no page, and no leftover of one
+    expect(site.files.filter((f) => f.startsWith('legal/') && f.endsWith('.html')).sort()).toEqual(['legal/privacy.html', 'legal/terms.html']);
+  });
+
+  it('the legal index lists the two published documents and nothing else', () => {
+    const index = site.read('legal.html');
+    const hrefs = [...index.matchAll(/href="(\/legal\/[^"?]+)/g)].map((m) => m[1]);
+    expect([...new Set(hrefs)].sort()).toEqual(['/legal/privacy', '/legal/terms']);
+    for (const k of OPTIONAL_DOC_KEYS) expect(index).not.toContain(`/legal/${k}`);
+  });
+
+  it('no page links to an omitted page, and every address the store listing gives on the product origin is a built route', () => {
+    for (const f of pagesOf(site)) {
+      const html = site.read(f);
+      expect(unresolvedPaths(internalPaths(html), site.files), f).toEqual([]);
+      for (const k of OPTIONAL_DOC_KEYS) expect(html, `${f} links /legal/${k}`).not.toContain(`/legal/${k}`);
+    }
+    expect(unresolvedPaths(webOriginPaths(LISTING, PRODUCT_ORIGIN), site.files)).toEqual([]);
+  });
+});
+
 describe('builds that must fail', () => {
-  it('fails closed when a legal kind has no published version, and writes no site', async () => {
-    const b = track(await buildFixture({ items: fixtureItems({ omit: ['insurance'] }) }));
+  it.each(['terms', 'privacy'])('fails closed when the required kind %s has no published version, and writes no site', async (kind) => {
+    const b = track(await buildFixture({ items: fixtureItems({ omit: [kind] }) }));
     expect(b.code).not.toBe(0);
-    expect(b.output).toContain('no published version for: insurance');
+    expect(b.output).toContain(`no published version for: ${kind}`);
     expect(b.files.filter((f) => f.endsWith('.html') && !f.includes('/'))).toEqual([]);
   }, 240_000);
 
