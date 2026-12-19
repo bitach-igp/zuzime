@@ -314,7 +314,7 @@ describe('app.json and the web site agree (T-0058, owner decision 2026-12-03)', 
     expect(Object.keys(app.ios?.infoPlist ?? {}).filter((k) => /Contacts/i.test(k))).toEqual([]);
     expect(Object.keys(json<{ dependencies: Record<string, string> }>('../package.json').dependencies).filter((d) => /contacts/i.test(d))).toEqual([]);
     for (const file of sourceFiles(path.resolve(here, '..', 'app')).concat(sourceFiles(here))) {
-      expect(readFileSync(file, 'utf8'), path.relative(here, file)).not.toMatch(/from ['"][^'"]*contacts[^'"]*['"]|require\(['"][^'"]*contacts/i);
+      expect(readFileSync(file, 'utf8'), path.relative(here, file)).not.toMatch(/from\s*['"][^'"]*contacts[^'"]*['"]|import\s*\(\s*['"`][^'"`]*contacts|require\s*\(\s*['"`][^'"`]*contacts|import\s*['"][^'"]*contacts/i);
     }
   });
 
@@ -550,7 +550,9 @@ describe('the privacy label table (mobile-release.md section 7) describes what t
     const consent = row('Consent record');
     expect(consent?.data).toMatch(/device id/i);
     expect(consent?.data).not.toMatch(/\bIP\b/);
-    expect(read('../../../apps/api/src/legal/routes.ts')).not.toMatch(/\bip\s*:/);
+    // The route reads no address: no `ip` key, no shorthand `{ ip }` or `ip,`, and no call of `clientIp` (comments left out).
+    const routes = read('../../../apps/api/src/legal/routes.ts').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    expect(routes).not.toMatch(/\bip\b|clientIp|payerIp/i);
   });
 
   it('the recipient profile row is conditional on phase1.recipientProfile, which is a flag in the registry and defaults off', () => {
@@ -603,5 +605,61 @@ describe('the privacy label table (mobile-release.md section 7) describes what t
   it('says that a permission string or manifest change reaches members with a native build, not an over-the-air update', () => {
     expect(section).toMatch(/native build/i);
     expect(section).toMatch(/over-the-air/i);
+  });
+
+  it('the phone row names the funder invitation screens, which also take a number while their flags are on', () => {
+    const r = row('Phone number');
+    expect(r?.status).toBe('phase1');
+    expect(r?.when).toMatch(/funder/i);
+    expect(r?.when).toMatch(/`billing\.stripe`/);
+    expect(r?.when).toMatch(/`wallet\.funderLink`/);
+    expect(r?.source).toContain('apps/mobile/app/funder/invite.tsx');
+    expect(r?.source).toContain('apps/mobile/app/funder/link-invite.tsx');
+    for (const f of ['invite.tsx', 'link-invite.tsx']) expect(read(`../app/funder/${f}`), f).toMatch(/phone/i);
+  });
+
+  it('the device row names each thing the app sends or stores from the phone: install id, model, language and push token', () => {
+    const r = row('Device and install id');
+    expect(r?.status).toBe('phase1');
+    for (const word of [/install id/i, /device model/i, /language/i, /push token/i]) expect(r?.data, String(word)).toMatch(word);
+    for (const f of ['apps/mobile/app/(auth)/sign-in.tsx', 'apps/mobile/src/native-push.ts', 'apps/mobile/src/session.ts', 'apps/mobile/src/api.ts']) expect(r?.source, f).toContain(f);
+    // The model is the passkey's device label, sent with the registration; the push token goes to the push route; the language rides with the code request.
+    expect(read('../app/(auth)/sign-in.tsx')).toMatch(/info\.model/);
+    expect(read('../src/api.ts')).toMatch(/registerPasskey:[\s\S]{0,200}deviceName/);
+    expect(read('../src/api.ts')).toMatch(/startOtp: \(\{ phone, locale \}\)/);
+  });
+
+  it('the OS version and platform leave the phone only as the wallet provisioning label, while `card.pushProvisioning` is on', () => {
+    const r = row('OS version and platform');
+    expect(r?.status).toBe('flag');
+    expect(r?.when).toMatch(/^When `card\.pushProvisioning` is on/);
+    expect(r?.source).toContain('apps/mobile/app/card/index.tsx');
+    expect(read('../app/card/index.tsx')).toMatch(/platform\}:\$\{device\.info\.osVersion/);
+  });
+
+  it('the raw network address the API stores or forwards has one row per place, each conditional on a money flag that defaults off and each citing the code that reads it', () => {
+    const expected: { prefix: string; flag: string }[] = [
+      { prefix: 'Network address, stored', flag: 'billing.monthlyFee' },
+      { prefix: 'Network address, sent for a hosted load', flag: 'wallet.enabled' },
+      { prefix: 'Network address, sent for a US bank application', flag: 'institutions.usBanking' },
+    ];
+    const registry = json<{ key: string; defaultProd: boolean }[]>('../../../config/flags.json');
+    for (const { prefix, flag } of expected) {
+      const r = row(prefix);
+      expect(r?.status, prefix).toBe('flag');
+      expect(r?.when, prefix).toMatch(new RegExp(`^When \`${flag.replace('.', '\\.')}\` is on`));
+      expect(registry.find((f) => f.key === flag)?.defaultProd, flag).toBe(false);
+      const files = [...(r?.source ?? '').matchAll(/`([^`]+)`/g)].map((m) => m[1] ?? '');
+      expect(files.some((f) => /\bclientIp\b/.test(readFileSync(path.resolve(repoRoot, f), 'utf8'))), `${prefix}: no cited file reads the client address`).toBe(true);
+      // A conditional row's type stays out of the manifest.
+      expect(manifestTypes(expo).some((t) => (r?.manifest ?? '').includes(t)), prefix).toBe(false);
+    }
+    expect(row('Network address, stored')?.source).toContain('apps/api/src/billing/fee-authorization.ts');
+    expect(section).toContain('apps/api/src/auth/rate-limit.ts');
+  });
+
+  it('a flag named in a not-collected row is not turned on before the manifest change, a native build and the store forms', () => {
+    expect(section).toMatch(/MUST NOT be turned on before the manifest change, a native build and the updated store forms/);
+    for (const prefix of ['E-mail', 'Financial info']) expect(row(prefix)?.status, prefix).toBe('none');
   });
 });
