@@ -186,7 +186,8 @@ Review times and enrolment lead times are **verify** items; the plan assumes the
 ## 8. Definition of done for phase 1
 
 All of:
-1. Apple and Google both approved the same build version; release is under our control.
+1. The `review` build is approved by Apple and by Google first; the `production` build is then submitted and approved by both on
+   its own review; release is under our control.
 2. Staging acceptance recorded green (T-0060) and a production deploy done once with the smoke suite green.
 3. The closed cohort signs in with a passkey on iPhone and Android, completes the profile, and can use every phase 1
    screen that is on; nothing a user can tap is dead.
