@@ -4,19 +4,21 @@
 import { notFound } from 'next/navigation';
 import { Bilingual } from '../../bilingual.tsx';
 import { COPY } from '../../../src/copy.ts';
-import { DOC_KEYS, isDocKey, legalDocuments } from '../../../src/legal.ts';
+import { isDocKey, legalDocuments, publishedDocKeys } from '../../../src/legal.ts';
 import { loadBuildConfig } from '../../../src/site-config.ts';
 
 export const dynamicParams = false;
 
-export function generateStaticParams() {
-  return DOC_KEYS.map((docKey) => ({ docKey }));
+// One page for each kind with a published version (T-1697); `dynamicParams = false` makes every other kind a 404, never a page.
+export async function generateStaticParams() {
+  return publishedDocKeys(await legalDocuments(loadBuildConfig(process.env).legalApiUrl)).map((docKey) => ({ docKey }));
 }
 
 export async function generateMetadata({ params }: { params: Promise<{ docKey: string }> }) {
   const { docKey } = await params;
   if (!isDocKey(docKey)) return {};
   const doc = (await legalDocuments(loadBuildConfig(process.env).legalApiUrl))[docKey];
+  if (!doc) return {};
   return { title: `${doc.title.en} · ${doc.title.he}` };
 }
 
@@ -24,6 +26,7 @@ export default async function LegalDocument({ params }: { params: Promise<{ docK
   const { docKey } = await params;
   if (!isDocKey(docKey)) notFound();
   const doc = (await legalDocuments(loadBuildConfig(process.env).legalApiUrl))[docKey];
+  if (!doc) notFound();
   return (
     <Bilingual
       as="section"

@@ -10,8 +10,9 @@ no cookies, no analytics, no third-party scripts, no web fonts. (The parent port
 |---|---|
 | `/` | Landing, English and Hebrew, links to support and the legal index |
 | `/support` | `mailto:` link; the address is the constant `SUPPORT_EMAIL` in `src/site-config.ts` |
-| `/legal` | Index of the documents in force |
-| `/legal/<docKey>` | One page per kind: `terms`, `privacy`, `cardholder`, `esim`, `insurance`, `p2p`, `funder` |
+| `/delete-account` | How to close the account in the app (the store listing links it); the support contact; no statement about data (the slot in `src/copy.ts`) |
+| `/legal` | Index of the documents published in this build |
+| `/legal/<docKey>` | One page per published kind: `terms` and `privacy` always; `cardholder`, `esim`, `insurance`, `p2p`, `funder` only when published (T-1697) |
 | `/.well-known/apple-app-site-association`, `/.well-known/assetlinks.json` | Rendered from `src/app-ids.ts` |
 | `/.well-known/apple-developer-merchantid-domain-association` | Stripe's Apple Pay file, from `STRIPE_APPLE_PAY_DOMAIN_FILE` |
 
@@ -31,7 +32,7 @@ the other. The query is a display hint only. Because CloudFront has no rewrite, 
 | `LEGAL_API_URL` | API base with `/v1`; the build fetches `${LEGAL_API_URL}/legal/documents`. https outside `local`. |
 | `STRIPE_APPLE_PAY_DOMAIN_FILE` | Path of the file Stripe issued for the domain. Optional in every environment (T-1166); unset, the file is not published. A set value must be a readable, non-empty file. |
 
-The build FAILS (fail closed) if the fetch fails, the answer is malformed, or any of the seven kinds has no published version.
+The build FAILS (fail closed) if the fetch fails, the answer is malformed or a listed document is malformed, or `terms` or `privacy` has no published version. The other five kinds are optional (T-1697): a kind with no published version gets no page and no link in the legal index, and `src/build.test.ts` checks that no page links to a page that was left out and that every address of `apps/mobile/store/listing.json` on the product origin is a built route.
 
 ```sh
 pnpm --filter @zuz/tokens build

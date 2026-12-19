@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { auditCss, auditHtml } from './static-audit.ts';
+import { auditCss, auditHtml, builtFileFor, internalPaths, unresolvedPaths, webOriginPaths } from './static-audit.ts';
 
 describe('static output audit (T-0048)', () => {
   it('accepts same-origin scripts, styles and links, and plain links to other sites', () => {
@@ -24,5 +24,43 @@ describe('static output audit (T-0048)', () => {
     expect(auditCss('a{background:url(https://t.test/p.png)}@import "https://t.test/a.css";@import url(//t.test/b.css);', 'a.css')).toHaveLength(3);
     expect(auditCss('a{background:url(/img/p.png)}@font-face{src:url("/f.woff2")}', 'a.css')).toEqual([]);
     expect(auditHtml('<style>@import url(https://t.test/a.css)</style>', 'p.html')).toHaveLength(1);
+  });
+});
+
+describe('links that must resolve to a built route (T-1697)', () => {
+  const listing = {
+    en: { description: 'See https://elsewhere.test/page and https://zuzime.com/not-a-field-we-read-as-prose?x=1 too.' },
+    supportUrl: 'https://zuzime.com/support',
+    privacyUrl: 'https://zuzime.com/legal/privacy?lang=en#top',
+    marketingUrl: 'https://zuzime.com',
+    category: 'Finance',
+    accountDeletion: { en: 'In the app.', webUrl: 'https://zuzime.com/delete-account' },
+    other: ['https://other.test/x', 'http://zuzime.com/insecure', 'https://app.zuzime.com/sub'],
+  };
+
+  it('collects the path of every string value that is a URL on the product origin, and only those', () => {
+    expect(webOriginPaths(listing, 'https://zuzime.com').sort()).toEqual(['/', '/delete-account', '/legal/privacy', '/support']);
+    expect(webOriginPaths({}, 'https://zuzime.com')).toEqual([]);
+  });
+
+  it('maps a path to the file the static export writes', () => {
+    expect(builtFileFor('/')).toBe('index.html');
+    expect(builtFileFor('/support')).toBe('support.html');
+    expect(builtFileFor('/legal/terms')).toBe('legal/terms.html');
+    expect(builtFileFor('/delete-account/')).toBe('delete-account.html');
+  });
+
+  it('reports a path whose file is not in the output', () => {
+    const files = ['index.html', 'support.html', 'legal.html', 'legal/terms.html', 'legal/privacy.html', 'lang.js'];
+    expect(unresolvedPaths(['/', '/support', '/legal', '/legal/privacy'], files)).toEqual([]);
+    expect(unresolvedPaths(['/delete-account', '/legal/esim', '/support'], files)).toEqual(['/delete-account', '/legal/esim']);
+    expect(unresolvedPaths(['/lang.js'], files)).toEqual([]); // a path that is a file as written resolves too
+  });
+
+  it('reads the same-origin anchors of a page and ignores the query, the hash, other schemes and other sites', () => {
+    const html =
+      '<a href="/">a</a><a href="/legal/terms?lang=he">b</a><a href="?lang=en">c</a><a href="#content">d</a><a href="mailto:a@b.test">e</a>' +
+      '<a href="https://x.test/legal/esim">f</a><a href="//cdn.test/z">g</a><a class="x" href=\'/support#top\'>h</a><link rel="stylesheet" href="/_next/a.css"/>';
+    expect(internalPaths(html).sort()).toEqual(['/', '/legal/terms', '/support']);
   });
 });
