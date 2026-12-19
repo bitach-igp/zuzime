@@ -56,7 +56,7 @@ import { payoutHandlers } from './payouts/handlers.ts';
 import { PAYOUT_PROVIDER, PayoutService } from './payouts/service.ts';
 import { PaymentRequestService } from './p2p/requests.ts';
 import { P2pSendService } from './p2p/send.ts';
-import { KycService } from './kyc/service.ts';
+import { KycService, kycAvailable } from './kyc/service.ts';
 import { CustomerReadModel } from './admin/customers.ts';
 import { ComplaintService } from './admin/complaints.ts';
 import { AlertService } from './admin/alerts.ts';
@@ -327,7 +327,9 @@ function buildServices(o: AppOptions) {
   const roster = new RosterService(o.db);
   const inbound = new InboundEventStore(o.db, o.market);
   const webhooks = new WebhookRouter(inbound);
-  const kyc = new KycService(o.db, o.registry.resolve<KycPort>('kyc', o.market), o.market, o.registry.bindingFor('kyc', o.market)?.provider ?? 'issuer-kyc');
+  // T-1695: in prod a simulated (or unbound) KYC port closes the member routes and the decision webhook; see `kycAvailable`.
+  const kycBinding = o.registry.bindingFor('kyc', o.market);
+  const kyc = new KycService(o.db, o.registry.resolve<KycPort>('kyc', o.market), o.market, kycBinding?.provider ?? 'issuer-kyc', kycAvailable(o.appEnv ?? 'test', kycBinding?.mode));
   const cardIssuing = o.registry.resolve<CardIssuingPort>('card-issuing', o.market);
   const cards = new CardService(o.db, cardIssuing, kyc, flags, o.registry.bindingFor('card-issuing', o.market)?.provider ?? 'simulator');
   // Club rates (REQ-FX-003) price every conversion: a card purchase the other purse pays (T-0409), a load into

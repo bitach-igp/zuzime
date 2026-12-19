@@ -55,7 +55,8 @@ export function HomeView({ model }: { model: HomeModel }) {
     );
   }
   // T-1696: no money surface while the wallet and the card are not ok (the identity banner promises a card and payments).
-  const identity = moneyOn(s.service) ? kycCard(s.kyc) : undefined;
+  // T-1695: and none while the identity surface is off.
+  const identity = moneyOn(s.service) ? kycCard(s.kyc, s.kycOff) : undefined;
   const frozen = frozenCard(s.cards);
   const recent = model.groups().flatMap((g) => g.items).slice(0, 5);
   const incident = incidentBanner(s.service);

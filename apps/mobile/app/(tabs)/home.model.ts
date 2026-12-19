@@ -46,6 +46,8 @@ export interface HomeState {
   mode: HomeMode;
   accounts: Account[];
   kyc?: KycStatus | undefined;
+  /** T-1695: true when the status read answered FEATURE_OFF (identity verification is not offered); the identity banner stays hidden. An outage is not this. */
+  kycOff: boolean;
   cards: Card[];
   /** Transactions per account id, newest first, as far as loaded. */
   transactions: Record<string, Transaction[]>;
@@ -143,8 +145,9 @@ export const heroActions = (status: ServiceStatus | undefined): typeof QUICK_ACT
 /** The greeting copy: by the name others see (member text, shown as written), or a plain hello. */
 export const greeting = (displayName: string | undefined): { key: CopyKey; vars: Record<string, string> } => (displayName ? { key: 'home.greeting', vars: { name: displayName } } : { key: 'home.greeting.anon', vars: {} });
 
-/** The identity card: which message, if any, while T2 is not approved. */
-export function kycCard(status: KycStatus | undefined): { body: CopyKey; action: boolean; tone: 'info' | 'warning' | 'danger' } | undefined {
+/** The identity card: which message, if any, while T2 is not approved. None while the surface is off (`off`, T-1695). */
+export function kycCard(status: KycStatus | undefined, off = false): { body: CopyKey; action: boolean; tone: 'info' | 'warning' | 'danger' } | undefined {
+  if (off) return undefined;
   if (!status || status.approvedTier === 'T2') return status ? undefined : { body: 'home.kyc.none', action: true, tone: 'info' };
   // T1 already pays and receives; only the card waits for T2.
   if (status.approvedTier === 'T1' && (status.status === 'approved' || status.status === 'none')) return { body: 'home.kyc.t1', action: true, tone: 'info' };
@@ -302,7 +305,7 @@ export interface HomeModel {
 
 export function createHomeModel(deps: HomeDeps): HomeModel {
   const locale = deps.locale ?? 'en';
-  const store = createStore<HomeState>({ mode: 'loading', accounts: [], cards: [], transactions: {}, cursors: {}, activityUnavailable: false, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, referralAvailable: false, perDiems: [], fundedPerDiems: [], funderAvailable: false });
+  const store = createStore<HomeState>({ mode: 'loading', accounts: [], kycOff: false, cards: [], transactions: {}, cursors: {}, activityUnavailable: false, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, referralAvailable: false, perDiems: [], fundedPerDiems: [], funderAvailable: false });
   const page = async (accountId: string, cursor?: string): Promise<void> => {
     try {
       const p = await deps.wallet.listTransactions(accountId, cursor);
@@ -317,9 +320,14 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
     async load() {
       store.patch({ mode: 'loading', error: undefined });
       try {
+        let kycOff = false;
         const [accounts, kyc, cards] = await Promise.all([
           deps.wallet.listAccounts(),
-          deps.kyc.status().catch(() => undefined),
+          deps.kyc.status().catch((e: unknown) => {
+            // T-1695: FEATURE_OFF means identity verification is not offered, so no banner; any other failure keeps the old fallback.
+            kycOff = errorIs(e, { code: 'FEATURE_OFF' });
+            return undefined;
+          }),
           deps.cards.listCards().catch(() => ({ items: [] as readonly Card[] })),
         ]);
         const service = deps.status ? await deps.status.get().catch(() => undefined) : undefined;
@@ -340,7 +348,7 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         const funderAvailable = deps.capabilities ? await deps.capabilities().then((c) => c.features['billing.stripe'] === true, () => false) : false;
         const rows = purseRows(accounts.items);
         const selected = store.get().selectedAccountId ?? rows[0]?.accountId;
-        store.patch({ mode: 'ready', accounts: [...accounts.items], kyc, cards: [...cards.items], selectedAccountId: selected, service, proposalsWaiting: waiting, displayName, profileAvailable, referralAvailable, perDiems, fundedPerDiems, funderAvailable });
+        store.patch({ mode: 'ready', accounts: [...accounts.items], kyc, kycOff, cards: [...cards.items], selectedAccountId: selected, service, proposalsWaiting: waiting, displayName, profileAvailable, referralAvailable, perDiems, fundedPerDiems, funderAvailable });
         if (selected) await page(selected);
         // T-1138: the profile step comes before the intent choice (consent, profile, intent, dashboard). Offered once: the flag is set
         // before the replace, and the profile screen sets it too. A store that fails answers no; nothing here ever blocks Home.
