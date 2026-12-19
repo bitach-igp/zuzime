@@ -3,6 +3,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inflateSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConfigError } from '@zuz/domain';
 import appConfig, { PREVIEW_WEBCREDENTIALS, STAGING_WEBCREDENTIALS } from '../app.config.ts';
@@ -356,6 +357,113 @@ describe('the app icon and the splash screen are set and their files are the rig
     const files = readdirSync(dir).filter((f) => f !== 'README.md');
     expect(files.sort()).toEqual([...referenced].sort());
     for (const f of files) expect(statSync(path.join(dir, f)).size, f).toBeLessThan(1_000_000);
+  });
+});
+
+describe('the app art is clean: a pure white background, no off-white halo, a transparent adaptive foreground inside the safe zone (T-1701)', () => {
+  const expo = json<{ expo: { icon?: string; splash?: { image?: string }; android?: { adaptiveIcon?: { foregroundImage?: string } } } }>('../app.json').expo;
+  interface Pixels {
+    width: number;
+    height: number;
+    channels: number;
+    data: Uint8Array;
+  }
+  // A minimal PNG reader (node:zlib only, no dependency): 8-bit, not interlaced, RGB or RGBA, all five scanline filters.
+  const decode = (rel: string): Pixels => {
+    const bytes = readFileSync(path.resolve(here, '..', rel));
+    let width = 0;
+    let height = 0;
+    let channels = 0;
+    const idat: Buffer[] = [];
+    for (let at = 8; at < bytes.length; ) {
+      const len = bytes.readUInt32BE(at);
+      const type = bytes.subarray(at + 4, at + 8).toString('latin1');
+      const body = bytes.subarray(at + 8, at + 8 + len);
+      if (type === 'IHDR') {
+        width = body.readUInt32BE(0);
+        height = body.readUInt32BE(4);
+        expect([body[8], body[10], body[11], body[12]], `${rel}: 8-bit, not interlaced`).toEqual([8, 0, 0, 0]);
+        expect([2, 6], `${rel}: RGB or RGBA`).toContain(body[9]);
+        channels = body[9] === 6 ? 4 : 3;
+      } else if (type === 'IDAT') idat.push(body);
+      at += 12 + len;
+    }
+    const raw = inflateSync(Buffer.concat(idat));
+    const stride = width * channels;
+    const data = new Uint8Array(stride * height);
+    for (let y = 0; y < height; y++) {
+      const filter = raw[y * (stride + 1)];
+      for (let i = 0; i < stride; i++) {
+        const x = raw[y * (stride + 1) + 1 + i] ?? 0;
+        const left = i >= channels ? (data[y * stride + i - channels] ?? 0) : 0;
+        const up = y > 0 ? (data[(y - 1) * stride + i] ?? 0) : 0;
+        const upLeft = y > 0 && i >= channels ? (data[(y - 1) * stride + i - channels] ?? 0) : 0;
+        const p = left + up - upLeft;
+        const paeth = Math.abs(p - left) <= Math.abs(p - up) && Math.abs(p - left) <= Math.abs(p - upLeft) ? left : Math.abs(p - up) <= Math.abs(p - upLeft) ? up : upLeft;
+        const predictor = [0, left, up, (left + up) >> 1, paeth][filter ?? 0] ?? 0;
+        data[y * stride + i] = (x + predictor) & 255;
+      }
+    }
+    return { width, height, channels, data };
+  };
+  const at = (img: Pixels, x: number, y: number) => Array.from(img.data.subarray((y * img.width + x) * img.channels, (y * img.width + x) * img.channels + img.channels));
+  const art = { icon: expo.icon ?? 'missing', splash: expo.splash?.image ?? 'missing', adaptive: expo.android?.adaptiveIcon?.foregroundImage ?? 'missing' };
+
+  it('the decoder reads a file the way its header says', () => {
+    const icon = decode(art.icon);
+    expect([icon.width, icon.height, icon.channels]).toEqual([1024, 1024, 3]);
+    const adaptive = decode(art.adaptive);
+    expect([adaptive.width, adaptive.height, adaptive.channels]).toEqual([1024, 1024, 4]);
+    expect(decode(art.splash).data.length).toBe(1600 * 1600 * 3);
+  });
+
+  it('the icon and the splash are pure white at the four corners and along a frame 100 pixels wide', () => {
+    for (const rel of [art.icon, art.splash]) {
+      const img = decode(rel);
+      for (const [x, y] of [[0, 0], [img.width - 1, 0], [0, img.height - 1], [img.width - 1, img.height - 1]] as const) expect(at(img, x, y), `${rel} corner ${x},${y}`).toEqual([255, 255, 255]);
+      let off = 0;
+      for (let y = 0; y < img.height; y++) {
+        for (let x = 0; x < img.width; x++) {
+          if (x >= 100 && x < img.width - 100 && y >= 100 && y < img.height - 100) continue;
+          const [r, g, b] = at(img, x, y);
+          if (r !== 255 || g !== 255 || b !== 255) off++;
+        }
+      }
+      expect(off, `${rel}: pixels in the frame that are not pure white`).toBe(0);
+    }
+  });
+
+  it('the icon and the splash have no near-white fringe: a pixel that is almost white is exactly white (under 0.5 percent are not)', () => {
+    for (const rel of [art.icon, art.splash]) {
+      const img = decode(rel);
+      let fringe = 0;
+      for (let i = 0; i < img.data.length; i += img.channels) {
+        const r = img.data[i] ?? 0;
+        const g = img.data[i + 1] ?? 0;
+        const b = img.data[i + 2] ?? 0;
+        const lo = Math.min(r, g, b);
+        if (lo >= 236 && lo < 255 && Math.max(r, g, b) - lo <= 12) fringe++;
+      }
+      expect(fringe / (img.width * img.height), `${rel}: share of off-white pixels`).toBeLessThan(0.005);
+    }
+  });
+
+  it('the adaptive foreground is transparent at the corners and every visible pixel lies inside the 66 dp safe circle of the 108 dp canvas', () => {
+    const img = decode(art.adaptive);
+    for (const [x, y] of [[0, 0], [img.width - 1, 0], [0, img.height - 1], [img.width - 1, img.height - 1]] as const) expect(at(img, x, y)[3], `corner ${x},${y}`).toBe(0);
+    const safe = (img.width * 66) / 108 / 2;
+    const centre = (img.width - 1) / 2;
+    let far = 0;
+    let visible = 0;
+    for (let y = 0; y < img.height; y++) {
+      for (let x = 0; x < img.width; x++) {
+        if ((at(img, x, y)[3] ?? 0) === 0) continue;
+        visible++;
+        far = Math.max(far, Math.hypot(x - centre, y - centre));
+      }
+    }
+    expect(visible, 'the mark is there').toBeGreaterThan(50_000);
+    expect(far, 'distance of the farthest visible pixel from the centre').toBeLessThanOrEqual(safe);
   });
 });
 
