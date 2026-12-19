@@ -216,13 +216,16 @@ const B = 'bat.sheva@example.org';
 const C = 'carmel.levi@example.org';
 
 interface Line { service: string; event: string; email?: string; code?: string; expiresAt?: string; note?: string }
+// T-1708: the hook below builds a real-schema database (PGlite plus every migration) before each test, which takes seconds, more on a slow runner,
+// so it carries this explicit timeout instead of the package default. One constant so the value is stated in one place in this file.
+const PG_BUILD_TIMEOUT_MS = 60_000;
 describe('founding window (T-1486)', () => {
   let fdb: TestDatabase;
   let repo: StaffRepository;
   beforeEach(async () => {
     fdb = await createTestDatabase();
     repo = new StaffRepository(fdb, cipher);
-  });
+  }, PG_BUILD_TIMEOUT_MS);
   afterEach(async () => fdb.close());
 
   const cnt = async (sql: string): Promise<number> => Number((await fdb.query<{ n: string }>(`select count(*)::text as n from (${sql}) t`)).rows[0]!.n);

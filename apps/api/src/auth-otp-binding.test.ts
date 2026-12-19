@@ -13,6 +13,10 @@ const PHONE = '+972501234567';
 const passkey = { provider: 'webauthn' as const, rpId: 'staging.zuzime.com', origins: ['https://staging.zuzime.com'] };
 const templates = { [AUTH_OTP_TEMPLATE]: { en: 'Your Zuz code is {{code}}', he: 'הקוד שלך: {{code}}' } };
 
+// T-1708: building a real-schema database (PGlite plus every migration) takes seconds, more on a slow runner, so the tests that build one
+// in their own body carry this explicit timeout instead of vitest's 5 s test default. One constant so the value is the same everywhere in this file.
+const PG_BUILD_TIMEOUT_MS = 60_000;
+
 let db: TestDatabase;
 beforeAll(async () => {
   db = await createTestDatabase();
@@ -115,7 +119,7 @@ describe('the auth port with the SMS one-time-code leg (T-1692)', () => {
     await expect(auth.startOtp('+972501117779')).rejects.toMatchObject({ code: 'OTP_SATURATED' });
     expect(eum.bodies).toHaveLength(3);
     await own.close();
-  });
+  }, PG_BUILD_TIMEOUT_MS);
 
   it('T-1700: a start the hourly ceiling refuses is counted once on auth.otp_ceiling_refused through the registry metrics, and nothing else is', async () => {
     const eum = fakeEum();
@@ -133,7 +137,7 @@ describe('the auth port with the SMS one-time-code leg (T-1692)', () => {
     expect(JSON.stringify(emitted)).not.toContain('97250');
     expect(eum.bodies).toHaveLength(2);
     await own.close();
-  });
+  }, PG_BUILD_TIMEOUT_MS);
 
   it('the hash is 32 bytes, repeatable, and differs for another challenge id, another code, and another PII index key', () => {
     const hashOf = (o: RegistryOverrides) => o.authOtp!.hash;
