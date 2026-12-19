@@ -678,3 +678,49 @@ test('T-1389: the terraform test step, run as GitHub runs it (bash -eo pipefail)
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// T-1201: tfsec reads one directory as one root module, so `tfsec infra/terraform` read only versions.tf ("files read 1") and
+// never the modules or envs. The scan step must cover every directory that holds a .tf file, read from the tree.
+function tfDirsUnder(rel) {
+  const out = [];
+  const walk = (dir) => {
+    const entries = fs.readdirSync(path.join(root, dir), { withFileTypes: true });
+    if (entries.some((e) => e.isFile() && e.name.endsWith('.tf'))) out.push(dir);
+    for (const e of entries) if (e.isDirectory() && e.name !== '.terraform' && e.name !== 'node_modules') walk(`${dir}/${e.name}`);
+  };
+  if (fs.existsSync(path.join(root, rel))) walk(rel);
+  return out;
+}
+
+test('T-1201: the tfsec scan step covers every modules/, envs/ and bootstrap/ directory that holds a .tf file, and can fail the job', () => {
+  const steps = stepsOf(ciJobs.tfsec);
+  const scan = steps.find((s) => /\btfsec\b/.test(s.run) && !/Install/i.test(s.name) && !/TFSEC_VERSION/.test(s.text));
+  assert.ok(scan, 'the tfsec job has a scan step');
+  const cmd = scan.run.split('\n').filter((l) => l.trim() !== '' && !l.trimStart().startsWith('#')).join('\n');
+  const dirs = ['modules', 'envs', 'bootstrap'].flatMap((d) => tfDirsUnder(`infra/terraform/${d}`));
+  assert.ok(dirs.length >= 20, `the tree holds many Terraform directories (found ${dirs.length})`);
+  for (const must of ['infra/terraform/modules/alb', 'infra/terraform/envs/prod', 'infra/terraform/envs/prod-access', 'infra/terraform/bootstrap']) assert.ok(dirs.includes(must), `${must} is in the tree`);
+  const forceAll = /--force-all-dirs\b/.test(cmd) && /(^|\s)infra\/terraform\/?(\s|$)/.test(cmd);
+  const loop = /infra\/terraform\/modules\/\*/.test(cmd) && /infra\/terraform\/envs\/\*/.test(cmd) && /infra\/terraform\/bootstrap/.test(cmd) && /\bfor\b/.test(cmd);
+  assert.ok(forceAll || loop, 'the scan is `--force-all-dirs infra/terraform`, or a loop over modules/*, envs/* and bootstrap');
+  if (forceAll) for (const d of dirs) assert.ok(d === 'infra/terraform' || d.startsWith('infra/terraform/'), `${d} is under the scanned target`);
+  assert.doesNotMatch(cmd, /--soft-fail|--exit-zero|\|\|\s*true/, 'a finding fails the step');
+  const code = ciJobs.tfsec.filter((l) => !l.trimStart().startsWith('#')).join('\n');
+  assert.doesNotMatch(code, /continue-on-error/, 'no continue-on-error on the job or any step');
+  assert.doesNotMatch(code, /--soft-fail/);
+  assert.match(scan.text, /^ {8}shell: bash$|^ {8}run: tfsec /m, 'run under bash (pipefail) or a single tfsec command');
+});
+
+test('T-1201: the scan step makes the files-read count visible, and the install step still pins and verifies', () => {
+  const steps = stepsOf(ciJobs.tfsec);
+  const scan = steps.find((s) => /\btfsec\b/.test(s.run) && !/TFSEC_VERSION/.test(s.text));
+  // tfsec's own stats block prints "files read N"; a step that hides its output would hide a regression to 1.
+  assert.doesNotMatch(scan.run, />\s*\/dev\/null|--concise-output|--no-colour\s*>|-q\b|--quiet/, 'the stats block is not suppressed');
+  assert.match(scan.run, /files read|--print-rule-summary|--format\s+default|^tfsec\b|\btfsec\s+--/m, 'tfsec output (with its files-read stats) reaches the log');
+  const install = steps.find((s) => /TFSEC_VERSION/.test(s.text));
+  assert.ok(install, 'an install step pins TFSEC_VERSION');
+  assert.match(install.text, /TFSEC_VERSION: v1\.28\.14/);
+  assert.match(install.run, /tfsec_checksums\.txt/);
+  assert.match(install.run, /sha256sum -c -/);
+  assert.ok(steps.indexOf(install) < steps.indexOf(scan), 'install runs before the scan');
+});

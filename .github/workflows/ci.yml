@@ -314,7 +314,13 @@ jobs:
           install -D -m 0755 tfsec-linux-amd64 "$RUNNER_TEMP/bin/tfsec"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           rm tfsec-linux-amd64 tfsec_checksums.txt
-      - run: tfsec infra/terraform
+      # T-1201: `tfsec infra/terraform` treated the directory as one root module and read only versions.tf ("files read 1"),
+      # so no module or env was ever scanned. --force-all-dirs makes tfsec scan every directory that holds a .tf file
+      # (modules/*, envs/*, bootstrap) as its own root, in one line; a per-directory loop would name the failing module,
+      # but tfsec's findings already name the file and the rule. No --soft-fail: a finding fails the job. tfsec prints its
+      # stats block, so the log shows "files read" (a fall back to 1 is visible).
+      - name: Scan every Terraform directory
+        run: tfsec --force-all-dirs infra/terraform
 
   audit:
     name: pnpm audit
