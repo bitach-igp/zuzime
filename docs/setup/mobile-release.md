@@ -105,6 +105,8 @@ go by update; a native change (a new module, a permission, an entitlement, an id
 has not been run, so no update can reach a build yet. Decide with T-0059 whether phase 1 ships updates at all; the store rules on
 downloaded code (**verify**) allow JavaScript updates that do not change the app's purpose.
 
+What to do about a serious problem in a build members already have (no update can reach it; halt the rollout, switch the surface off by flag, ship a fixed build) is `docs/runbooks/RUN-15-mobile-release-halt.md`.
+
 ## 4. Apple: H items
 
 1. Enrol the organization (ZuZ LLC) in the Apple Developer Program: legal entity name, a D-U-N-S number that matches, a website on
