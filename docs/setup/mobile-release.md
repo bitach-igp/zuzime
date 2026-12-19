@@ -75,7 +75,7 @@ and `staging` and `preview` take an https host under `zuzime.com`.
 | `development` | Dev client for the team (T-0059 passkeys need one) | internal | `development` | staging | `development` |
 | `preview` | Internal testers, ad hoc iOS and APK | internal | `preview` | the standing preview API, `https://preview.staging.zuzime.com` (T-1482) | `preview` |
 | `review` | **The build App Review and Play review get (D4, section 8)** | store | `staging` | staging | `review` |
-| `production` | The release to the closed cohort and after | store | `prod` | `api.zuzime.com` | `production` |
+| `production` | The release to the closed cohort and after; submitted for its own store review after the `review` build is approved (section 8) | store | `prod` | `api.zuzime.com` | `production` |
 
 `review` is a fourth profile beyond the card's three: an internal-distribution build cannot be submitted to App Review, and the
 `production` profile is (by the config rule) bound to the production API. The staging API URL `https://api-il.staging.zuzime.com`
@@ -226,6 +226,8 @@ review question.
 **Approach:** submit the **`review`** build, which is a store-distribution build **pointed at staging, with the simulators on**,
 together with plain review notes. The app has no knowledge of simulators; staging runs them. (Production refuses to boot with the simulated `auth` port, which has no flag of its own and accepts one fixed code for every phone number: T-1176, in `assertProdSimulatorsSafe`. Other simulator ports may still run in production while their live flags are off. Production therefore cannot start until a real `auth` adapter exists.) On staging a reviewer could use every screen that is on, without real money,
 real KYC or a real bank, **once they can sign in, which still waits on the items listed under "Sign-in" below**.
+
+The `production` build is submitted for its own store review after the `review` build is approved on both stores (rollout plan section 8 item 1, decision H1); release is under our control.
 
 What the reviewer sees:
 

@@ -64,6 +64,10 @@ The owner answered these in chat on 2026-12-10. Each is recorded in the card nam
 - **G1** (the T-1472 and T-1473 money reviews, reviewer-money): **the `funding` binding must not move off `crowded`** while T-1476 is unbuilt. In practice `PROVIDER_FUNDING` (Terraform `provider_funding`, staging and prod) must not change from `crowded` in any environment that has set it, and `createRegistry`'s funding binding must not change. Why: `hostedReconCovers` checks the provider on a load's link, not the live binding, so after such a change `us-banking-recon` would still skip `payment_without_page` for Crowded-linked loads in the 30-day window while the hosted-load recon answers `not_crowded` and reads nothing: those payments would be reconciled nowhere. Not a go-live gate (on `crowded` the cover is right). Lifted when T-1476 merges. Recorded in T-1476.
   - **G1 lifts when T-1476 merges** (`hostedReconCovers` now takes the markets whose `funding` is bound to `crowded`, read once per `us-banking-recon` run). After that the binding may change, but only with both workers (the IL worker and the US worker) redeployed together: they run in separate processes, so during a rolling deploy that changes `PROVIDER_FUNDING` the cover and the hosted recon can disagree for one night.
 
+## H. Decided 2026-12-19
+
+- **H1** (the build the store reviewers get, rollout plan section 8 item 1, `docs/setup/mobile-release.md` sections 3 and 8): the `review` build (staging API, no bypass) is submitted to Apple and Google first. The `production` build is submitted for its own review after the `review` build is approved, so each store reviews two builds, not one build version. Release is under our control for both. Section 8 item 1 of the rollout plan reads this way.
+
 ## A. Only you, counsel or a partner can decide (not assumable)
 
 | # | Decision | Why it cannot be assumed | What it blocks | What I do meanwhile |
