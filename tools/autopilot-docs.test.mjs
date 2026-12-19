@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const read = (p) => readFileSync(ROOT + p, 'utf8');
 const skill = () => read('.claude/skills/club-autopilot/SKILL.md');
-const DOCS = ['.claude/skills/club-autopilot/SKILL.md', 'AGENTS.md', 'CLAUDE.md', 'handoff/README.md'];
+const DOCS = ['.claude/skills/club-autopilot/SKILL.md', 'AGENTS.md', 'CLAUDE.md', 'handoff/README.md', 'docs/setup/repo-split.md'];
 const agentFiles = () => readdirSync(ROOT + '.claude/agents').filter((f) => f.endsWith('.md'));
 const flat = (t) => t.replace(/\s+/g, ' ');
 
@@ -51,13 +51,18 @@ test('the skill names the GitHub App as the only identity, the key variables and
   assert.match(s, /record, not an independent control/);
   assert.match(s, /installation token/);
   assert.match(s, /<app-user-id>\+zuz-autopilot\[bot\]@users\.noreply\.github\.com/);
-  assert.match(s, /a missing or failing key stops the session/i);
+  assert.match(s, /only the unset variable or the exact placeholder `PASTE_BASE64_OF_PEM_HERE`/);
+  assert.match(s, /must decode and mint an installation token, or the session stops \(no fallback\)/);
+  assert.match(s, /gate accepts it from that identity/);
+  assert.match(s, /after the transition only `zuz-autopilot\[bot\]` counts/i);
+  assert.match(s, /`GH_TOKEN` in the process environment only: never written to a file, never echoed/);
   assert.match(s, /says so in the PR body/i);
 });
 
 test('the skill states what GitHub does not stop, where the job list comes from, and the added revert triggers', () => {
   const s = flat(skill());
-  assert.match(s, /GitHub does not stop a direct push to `main`/);
+  assert.match(s, /never pushes to `main` directly and merges only when the gate below holds/);
+  assert.doesNotMatch(s, /does not stop|no branch protection/i, 'the skill states a missing control');
   assert.match(s, /job list comes from the base branch's `ci\.yml`/);
   assert.match(s, /red staging smoke/i);
   assert.match(s, /open `main-audit` issue[^.]*when that audit exists/i);

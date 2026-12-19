@@ -16,8 +16,11 @@ Read `AGENTS.md` and `CLAUDE.md` first. This skill is the loop, not the rules.
   `POST /app/installations/{id}/access_tokens`). Never print the key or a token, never write one to a file in the repository.
 - Commit with `git -c user.name="$AUTOPILOT_GIT_NAME" -c user.email="$AUTOPILOT_GIT_EMAIL" commit`, set to the App's bot identity:
   `zuz-autopilot[bot]` and `<app-user-id>+zuz-autopilot[bot]@users.noreply.github.com`.
-- Transition rule: until `AUTOPILOT_APP_KEY_B64` holds a real key (it starts as the placeholder `PASTE_BASE64_OF_PEM_HERE`), a session
-  keeps its present attribution and says so in the PR body. Once the key works, a missing or failing key stops the session.
+- Transition rule: the transition state is only the unset variable or the exact placeholder `PASTE_BASE64_OF_PEM_HERE`. In it, a session
+  keeps its present attribution and says so in the PR body; `autopilot/review` is posted with the current identity and the gate accepts
+  it from that identity. Any other value must decode and mint an installation token, or the session stops (no fallback). After the
+  transition only `zuz-autopilot[bot]` counts as the poster of `autopilot/review`.
+- The token reaches `gh` as `GH_TOKEN` in the process environment only: never written to a file, never echoed.
 - The status is posted by the same App that merges, so it is a record, not an independent control.
 - Message: `feat(scope): what [T-NNNN]`. One card per commit and per PR.
 - PRs and merges use the GitHub REST API through `gh api` (never GraphQL). Squash merge:
@@ -25,8 +28,7 @@ Read `AGENTS.md` and `CLAUDE.md` first. This skill is the loop, not the rules.
   Bring a PR up to date: `gh api -X PUT repos/{o}/{r}/pulls/N/update-branch`.
 - Check runs: `gh api repos/{o}/{r}/commits/<sha>/check-runs`.
 - Never force-push to main, bypass protection, or merge a stacked PR before its base.
-- GitHub does not stop a direct push to `main` or a merge whose CI is red. The gate below is
-  procedural: the orchestrator checks, and never pushes to `main` directly.
+- The orchestrator never pushes to `main` directly and merges only when the gate below holds.
 
 ## Per card
 1. **Scout** (the `scout` subagent, Haiku, read-only): card, review finding, cited code. Report files to change, prior art,
@@ -82,7 +84,7 @@ The gate tests the merge result, not an older tree (T-1643). Read the facts from
 - Serial merges: one PR at a time. Immediately before `PUT .../pulls/N/merge` (with `sha` = the tested head, T-0098) read `baseTip` again;
   if the base moved, go back to the first rule. Two merges are never in flight together.
 - The desktop checker is outside this repository and does not merge: it serves devices, browser sign-ins and local secrets only.
-- Reviewer said APPROVE on the final diff (re-review after any fix commit), and `autopilot/review` is `success` on the head, posted by `zuz-autopilot[bot]`.
+- Reviewer said APPROVE on the final diff (re-review after any fix commit), and `autopilot/review` is `success` on the head, posted by `zuz-autopilot[bot]` (during the transition, by the current identity).
 - Any desktop handoff the card needs (a device, a browser sign-in, a local secret) has a `## Result` with a passing outcome in `handoff/done/` on the branch (a `## Blocked` section is not a pass).
 - No open owner decision on the card.
 If a merge is refused, do not work around it: report the refusal and its reason to the user and leave the PR open. Do not label it, do
