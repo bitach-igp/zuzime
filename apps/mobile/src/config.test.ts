@@ -1,6 +1,6 @@
 // Build-time configuration and the release files it must agree with (T-0058). The first block drives `parseMobileConfig`; the rest
 // reads app.json, eas.json and the web site's app-ids.ts as files, so a profile or an id that drifts fails here and not on a store.
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -308,6 +308,54 @@ describe('app.json and the web site agree (T-0058, owner decision 2026-12-03)', 
   it('holds no secret', () => {
     const text = read('../app.json');
     expect(text).not.toMatch(/token|secret|password|api[_-]?key/i);
+  });
+});
+
+describe('the app icon and the splash screen are set and their files are the right size (T-1691)', () => {
+  interface Art {
+    icon?: string;
+    splash?: { image?: string; resizeMode?: string; backgroundColor?: string };
+    android?: { adaptiveIcon?: { foregroundImage?: string; backgroundColor?: string } };
+  }
+  const expo = json<{ expo: Art }>('../app.json').expo;
+  // A PNG starts with its 8-byte signature, then the IHDR chunk: width and height as big-endian 32-bit numbers at bytes 16 and 20,
+  // then the bit depth (24) and the colour type (25). Colour types 4 (grey and alpha) and 6 (RGBA) carry an alpha channel.
+  const header = (rel: string) => {
+    const file = path.resolve(here, '..', rel);
+    expect(existsSync(file), rel).toBe(true);
+    const bytes = readFileSync(file);
+    expect(bytes.subarray(0, 8).toString('hex'), `${rel} is a PNG`).toBe('89504e470d0a1a0a');
+    return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20), colorType: bytes.readUInt8(25), size: bytes.length };
+  };
+
+  it('sets icon, splash and the Android adaptive icon, each to a file under assets', () => {
+    expect(expo.icon).toBe('./assets/icon.png');
+    expect(expo.splash).toEqual({ image: './assets/splash.png', resizeMode: 'contain', backgroundColor: '#FFFFFF' });
+    expect(expo.android?.adaptiveIcon).toEqual({ foregroundImage: './assets/adaptive-icon-foreground.png', backgroundColor: '#FFFFFF' });
+  });
+
+  it('the icon is 1024 by 1024 and has no alpha channel (the App Store refuses a transparent icon)', () => {
+    const h = header(expo.icon ?? 'missing');
+    expect([h.width, h.height]).toEqual([1024, 1024]);
+    expect([4, 6]).not.toContain(h.colorType);
+  });
+
+  it('the adaptive icon foreground is 1024 by 1024', () => {
+    const h = header(expo.android?.adaptiveIcon?.foregroundImage ?? 'missing');
+    expect([h.width, h.height]).toEqual([1024, 1024]);
+  });
+
+  it('the splash image is 1600 by 1600', () => {
+    const h = header(expo.splash?.image ?? 'missing');
+    expect([h.width, h.height]).toEqual([1600, 1600]);
+  });
+
+  it('every file under assets is a referenced one, and each is under 1 MB', () => {
+    const referenced = [expo.icon, expo.splash?.image, expo.android?.adaptiveIcon?.foregroundImage].map((r) => path.basename(r ?? ''));
+    const dir = path.resolve(here, '../assets');
+    const files = readdirSync(dir).filter((f) => f !== 'README.md');
+    expect(files.sort()).toEqual([...referenced].sort());
+    for (const f of files) expect(statSync(path.join(dir, f)).size, f).toBeLessThan(1_000_000);
   });
 });
 
