@@ -43,7 +43,8 @@ test('an --out that is the same directory as --assets is refused, however it is 
   withDir((dir) => {
     mkdirSync(join(dir, 'art'));
     symlinkSync(join(dir, 'art'), join(dir, 'link'));
-    const same = [join(dir, 'art'), join(dir, 'art') + '/', join(dir, 'art', '..', 'art'), join(dir, 'link')];
+    // The `..` spelling is a template string: `join` would normalise it away before the script sees it.
+    const same = [join(dir, 'art'), join(dir, 'art') + '/', `${dir}/art/../art`, join(dir, 'link')];
     for (const out of same) {
       const r = run(['--assets', join(dir, 'art'), '--out', out]);
       assert.notEqual(r.status, 0, `exit code for ${out.slice(dir.length)}`);
