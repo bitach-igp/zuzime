@@ -194,7 +194,7 @@ role directly. No access key exists anywhere.
 
 ## Security gates
 
-- `tfsec` runs on this directory in `ci.yml`. The tree is clean; every `#tfsec:ignore` carries a
+- `tfsec --force-all-dirs infra/terraform` runs in `ci.yml` (T-1201) and scans every directory with a `.tf` file under `modules/`, `envs/` and `bootstrap/` (the log shows the files-read count; one file means the scan has regressed). The tree is clean; every `#tfsec:ignore` carries a
   one-line reason next to it (public ALB 443, log stream wildcards, SSE-S3 log delivery buckets,
   `ecr:GetAuthorizationToken`, state object prefix).
 - Encryption at rest with CMKs everywhere (RDS, Secrets, S3, CloudWatch, ECR, backups, state);
