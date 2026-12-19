@@ -140,9 +140,72 @@ test('(j) the rule that an agent session does not contact Crowded stays', () => 
   assert.match(plan(), /An agent session does not contact Crowded, Apple, Google or counsel/);
 });
 
-test('(k) the plan adds no open owner question and no PRV id beyond the one it already had', () => {
-  const ids = [...plan().matchAll(/PRV-\d+/g)].map((m) => m[0]);
-  assert.deepEqual([...new Set(ids)], ['PRV-203']);
+// The repository holds no machine-readable list of PRV ids (the items live in the private ZuZ Project docs), so the
+// check is on form and on prose, not on a hard-coded set of ids: a new id is allowed the day it is numbered.
+// Form: PRV- and exactly three digits, on a word boundary, and an id is written once per line.
+const prvIdProblems = (text) => {
+  const problems = [];
+  for (const m of text.matchAll(/PRV-\w*/g)) {
+    if (!/^PRV-\d{3}$/.test(m[0])) problems.push(`malformed id ${m[0]}`);
+  }
+  text.split('\n').forEach((line, i) => {
+    const ids = [...line.matchAll(/PRV-\d{3}\b/g)].map((m) => m[0]);
+    if (new Set(ids).size !== ids.length) problems.push(`line ${i + 1} repeats an id`);
+  });
+  return problems;
+};
+
+// Prose: a sentence that states an owner decision (made or pending) or an open owner or vendor question. The plan
+// points at one with a PRV id instead. The headings and the "owner decides" legend of the plan are not such sentences.
+const DECISION_PROSE = [
+  /\b(open|unanswered|unresolved|pending) (owner|vendor) (question|decision|answer)/i,
+  /\b(owner|vendor)['\u2019]s (answer|decision|reply) (is|was|remains) (pending|open|awaited|missing)/i,
+  /\bthe (owner|vendor) (has|have) (not )?(yet )?(decided|answered|confirmed|chosen|replied)/i,
+  /\bthe owner (decided|chose|accepted|approved|declined|agreed)/i,
+  /\b(wait|waits|waiting|await|awaits|awaiting) (on |for )?the (owner|vendor)/i,
+  /\b(not yet decided|undecided)\b/i,
+];
+const decisionProse = (text) =>
+  text
+    .split(/(?<=[.!?])\s+|\n/)
+    .filter((sentence) => DECISION_PROSE.some((re) => re.test(sentence)));
+
+test('(k) every PRV id in the plan is well formed and no sentence states an owner decision or an open owner question', () => {
+  const text = plan();
+  assert.ok(/PRV-\d{3}/.test(text), 'the plan points at a private item by id at least once');
+  assert.deepEqual(prvIdProblems(text), []);
+  assert.deepEqual(decisionProse(text), []);
+});
+
+test('(k2) the form check reads a bad id and a decision sentence as wrong (the test bites)', () => {
+  assert.deepEqual(prvIdProblems('see PRV-203 and PRV-250'), []);
+  assert.deepEqual(prvIdProblems('see PRV-12'), ['malformed id PRV-12']);
+  assert.deepEqual(prvIdProblems('see PRV-2031'), ['malformed id PRV-2031']);
+  assert.deepEqual(prvIdProblems('see PRV-x'), ['malformed id PRV-x']);
+  assert.deepEqual(prvIdProblems('PRV-203 and PRV-203'), ['line 1 repeats an id']);
+  for (const sentence of [
+    'The owner has not yet decided whether to hold the reserve.',
+    'This is an open owner question about the launch date.',
+    'The vendor has not answered the per-diem question.',
+    'The row is waiting for the owner.',
+    'The vendor\u2019s answer is pending.',
+    'The owner decided to ship USD only.',
+  ]) {
+    assert.equal(decisionProse(`Fine sentence. ${sentence} Another fine one.`).length, 1, sentence);
+  }
+  assert.deepEqual(decisionProse('The first submission waits on T-1656 (NEEDS OWNER, PRV-203). Owner decides, D3.'), []);
+});
+
+test('(m) no table header in section 5 carries a date: the date of a column lives in the note at the top', () => {
+  const headers = section(plan(), 5)
+    .split('\n')
+    .filter((l) => /^\| #\s/.test(l));
+  assert.ok(headers.length >= 5, 'the workstream tables each have a "| # |" header row');
+  for (const h of headers) assert.doesNotMatch(h, /\b20\d\d-\d\d-\d\d\b/, h);
+  // The three tables that carry a status column name it plainly.
+  const withStatus = headers.filter((h) => /Status/.test(h));
+  assert.ok(withStatus.length >= 3);
+  for (const h of withStatus) assert.match(h, /\| Status \|$/, h);
 });
 
 test('(l) the checker reads a wrong row as wrong (the test bites)', () => {
