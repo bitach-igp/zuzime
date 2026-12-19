@@ -1,9 +1,11 @@
 # Deploy the static web site (T-0048): builds apps/web (`next export`, no server) and publishes `out/` to the web bucket behind
 # CloudFront at app.<domain> (module.web in infra/terraform/envs/<env>/main.tf). Run by hand from the Actions tab, from main, and nothing
 # else starts it. Staging only (T-0079): prod's site publish is paused until it moves into the AWS prod pipeline (docs/setup/deploy.md).
-# The build fetches the legal documents from the environment's API (T-0061) and FAILS if any kind has no published
-# version, or if a staging build still holds a placeholder (app ids, support address, join link); see apps/web/README.md. The
-# Stripe Apple Pay file is OPTIONAL (T-1166: Stripe is unbound and billing is off, ADR-019; a static build has no flags to condition on):
+# The build fetches the legal documents from the environment's API (T-0061) and FAILS if `terms` or `privacy` has no published
+# version (T-1697: `cardholder`, `esim`, `insurance`, `p2p` and `funder` get a page only when published, and a listed document that is
+# malformed or doubled still fails the build), or if a staging build still holds a placeholder (app ids, support address, join link);
+# see apps/web/README.md. The Stripe Apple Pay file is OPTIONAL (T-1166: Stripe is unbound and billing is off, ADR-019; a static build
+# has no flags to condition on):
 # with the variable unset the file is simply not published. Credentials come from GitHub OIDC (the CI role), then the environment's
 # deploy role, as in deploy.yml: no static keys.
 #
@@ -115,7 +117,7 @@ jobs:
             echo "STRIPE_APPLE_PAY_DOMAIN_FILE=$RUNNER_TEMP/stripe-apple-pay-domain-file" >> "$GITHUB_ENV"
           fi
 
-      # Fails here, naming the keys, when the legal API has a kind with no published version or a placeholder is still in place.
+      # Fails here, naming the keys, when the legal API has no published `terms` or `privacy`, a listed document is malformed or doubled, or a placeholder is still in place.
       - name: Build the static site
         run: pnpm --filter @zuz/web build
 
