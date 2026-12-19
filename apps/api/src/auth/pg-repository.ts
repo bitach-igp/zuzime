@@ -85,9 +85,15 @@ export class PostgresIdentityRepository implements IdentityRepository {
 
   // ---- OTP ----
 
-  async recordOtpStart(record: OtpRecord): Promise<void> {
-    // The provider's otp id is not kept: counting starts per phone is all this table is for.
-    await this.db.query(`insert into identity.otp_start (phone_index, started_at) values ($1, $2)`, [this.pii.index(record.phone, COL.otpStartPhone), record.startedAt]);
+  async recordOtpStart(record: OtpRecord): Promise<string> {
+    // The provider's otp id is not kept: counting starts per phone is all this table is for. The row id comes back so a refused start can take its own row back.
+    const r = await this.db.query<{ id: string | number | bigint }>(`insert into identity.otp_start (phone_index, started_at) values ($1, $2) returning id`, [this.pii.index(record.phone, COL.otpStartPhone), record.startedAt]);
+    return String(r.rows[0]!.id);
+  }
+
+  async removeOtpStart(startId: string): Promise<void> {
+    if (!/^\d{1,18}$/.test(startId)) return;
+    await this.db.query(`delete from identity.otp_start where id = $1`, [startId]);
   }
 
   async countOtpStarts(phone: string, since: string): Promise<number> {

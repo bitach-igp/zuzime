@@ -1,6 +1,7 @@
 // TST-AUTH-001 (REQ-AUTH-001): phone + 6-digit OTP (5 attempts, 5-minute expiry) then immediate passkey enrolment.
 // TST-AUTH-002 (REQ-AUTH-002): passkey is the default sign-in; OTP appears only behind "Can't use passkey?".
 import { describe, expect, it } from 'vitest';
+import { ApiError, type ApiProblem as SdkProblem } from '@zuz/sdk';
 import type { AuthApi, MyConsents, OtpPurpose } from '../../src/api.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { fakeAuthenticator } from '../../src/passkeys.ts';
@@ -18,7 +19,7 @@ class ApiProblem extends Error {
   }
 }
 
-function fakeAuthApi(opts: { otpCode?: string; attempts?: number; fail?: 'locked' | 'rate_limited'; restricted?: boolean } = {}) {
+function fakeAuthApi(opts: { otpCode?: string; attempts?: number; fail?: 'locked' | 'rate_limited' | 'phone_unsupported' | 'validation'; restricted?: boolean } = {}) {
   const calls: string[] = [];
   /** Every registerPasskey input exactly as the model sent it, so a test can see which keys were present. */
   const inputs: Parameters<AuthApi['registerPasskey']>[0][] = [];
@@ -35,6 +36,8 @@ function fakeAuthApi(opts: { otpCode?: string; attempts?: number; fail?: 'locked
     async startOtp({ phone }) {
       calls.push(`startOtp:${phone}`);
       if (opts.fail === 'rate_limited') throw new ApiProblem('RATE_LIMITED', 429);
+      if (opts.fail === 'phone_unsupported') throw new ApiError(422, { type: 'about:blank', title: 'Validation failed', status: 422, code: 'VALIDATION_FAILED', detail: 'Phone number not supported', field: 'phone', reason: 'phone_unsupported' } as SdkProblem);
+      if (opts.fail === 'validation') throw new ApiError(422, { type: 'about:blank', title: 'Validation failed', status: 422, code: 'VALIDATION_FAILED', detail: 'Phone must be E.164' } as SdkProblem);
       return { otpId: 'otp-1', expiresAt: '2026-11-01T09:05:00Z', attemptsAllowed: 5 };
     },
     async verifyOtp({ otpId, code, purpose }) {
@@ -223,6 +226,43 @@ describe('M03 sign-up: phone + OTP + passkey (TST-AUTH-001)', () => {
     model.setPhone('+972501234567');
     await model.sendCode();
     expect(model.store.get()).toMatchObject({ mode: 'signup', error: 'signin.error.rateLimited' });
+  });
+});
+
+describe('a phone number the service does not send to (T-1700)', () => {
+  it('shows its own copy, stays on the phone step and sends no code', async () => {
+    const { model, calls } = setup({ fail: 'phone_unsupported' });
+    model.startSignUp();
+    model.setPhone('+447911123456');
+    await model.sendCode();
+    expect(model.store.get()).toMatchObject({ mode: 'signup', busy: false, error: 'signin.error.phoneUnsupported' });
+    expect(model.store.get().otpId).toBeUndefined();
+    expect(calls.filter((c) => c.startsWith('startOtp'))).toHaveLength(1);
+  });
+
+  it('the same on the recovery path, and a plain validation error keeps the generic copy', async () => {
+    const r = setup({ fail: 'phone_unsupported' });
+    r.model.cantUsePasskey();
+    r.model.setPhone('+447911123456');
+    await r.model.sendCode();
+    expect(r.model.store.get()).toMatchObject({ mode: 'recovery', error: 'signin.error.phoneUnsupported' });
+    const g = setup({ fail: 'validation' });
+    g.model.startSignUp();
+    g.model.setPhone('+972501234567');
+    await g.model.sendCode();
+    expect(g.model.store.get()).toMatchObject({ mode: 'signup', error: 'common.error.generic' });
+  });
+
+  it('the copy exists in English and Hebrew, names no country and no number, and differs from the generic and rate-limit lines', async () => {
+    const { COPY } = await import('../../src/i18n.ts');
+    for (const lang of ['en', 'he'] as const) {
+      const text = COPY[lang]['signin.error.phoneUnsupported'];
+      expect(text, lang).toBeTruthy();
+      expect(text).not.toBe(COPY[lang]['common.error.generic']);
+      expect(text).not.toBe(COPY[lang]['signin.error.rateLimited']);
+      expect(text).not.toMatch(/\+|\d|Israel|ישראל|U\.?S|ארה/);
+    }
+    expect(/[\u0590-\u05FF]/.test(COPY.he['signin.error.phoneUnsupported'])).toBe(true);
   });
 });
 

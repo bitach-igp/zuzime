@@ -37,6 +37,7 @@ const en = {
   'signin.error.noPasskey': 'No passkey was found on this phone.',
   'signin.error.locked': 'This account is locked for now. Try again later or contact support.',
   'signin.error.rateLimited': 'Too many attempts. Wait a minute and try again.',
+  'signin.error.phoneUnsupported': "We can't send a code to this phone number. Try a different number.",
 
   'verify.title': 'Enter the code',
   'verify.subtitle': 'We sent a 6-digit code to {phone}.',
@@ -1084,6 +1085,7 @@ const he: Record<CopyKey, string> = {
   'signin.error.noPasskey': 'לא נמצא מפתח גישה בטלפון הזה.',
   'signin.error.locked': 'החשבון נעול כרגע. נסו מאוחר יותר או פנו לתמיכה.',
   'signin.error.rateLimited': 'יותר מדי ניסיונות. המתינו דקה ונסו שוב.',
+  'signin.error.phoneUnsupported': 'לא ניתן לשלוח קוד למספר הטלפון הזה. נסו מספר אחר.',
 
   'verify.title': 'הזינו את הקוד',
   'verify.subtitle': 'שלחנו קוד בן 6 ספרות אל {phone}.',

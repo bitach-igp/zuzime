@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Secret, createLogger } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
-import { AuthSimulator, NotifySimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock, type PasskeyRegistrationOptions, type PasskeyAuthenticationOptions } from '@zuz/ports';
+import { AuthError, AuthSimulator, NotifySimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock, type PasskeyRegistrationOptions, type PasskeyAuthenticationOptions } from '@zuz/ports';
 import { createApp, type App } from '../app.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import { type HttpRequest, type HttpResponse } from '../http.ts';
@@ -22,10 +22,11 @@ import { CeremonyRateLimiter } from './rate-limit.ts';
 import { StepUpService } from './step-up.ts';
 import { TokenService, generateSigningKey } from './tokens.ts';
 
-async function app() {
+async function app(shape: (port: AuthSimulator) => void = () => undefined) {
   const clock = fixedClock() as AdvanceableClock;
   const repo = new InMemoryIdentityRepository();
   const port = new AuthSimulator(clock);
+  shape(port);
   const otp = new OtpService(port, repo, clock);
   const tokens = new TokenService(repo, await generateSigningKey(), { issuer: 'https://api.zuz.example', audience: 'https://api.zuz.example', clock });
   const passkeys = new PasskeyService(port, repo, tokens, clock, otp);
@@ -134,6 +135,32 @@ describe('auth handlers', () => {
 });
 
 // T-1229 (TST-AUTH-001, TST-AUTH-002, TST-AUTH-006): the per-address limit through the whole app, on PGlite.
+describe('startOtp destination answers (T-1700)', () => {
+  const problem = async (call: Awaited<ReturnType<typeof app>>['call'], phone: string) => {
+    const r = await call('startOtp', { phone });
+    return { status: r.status, body: r.body as Record<string, unknown> };
+  };
+
+  it('a number of an unlisted country answers 422 VALIDATION_FAILED with field phone and reason phone_unsupported, and the body names no prefix, list or number', async () => {
+    const { call } = await app((p) => {
+      p.startOtp = async () => Promise.reject(new AuthError('OTP_DESTINATION_UNSUPPORTED', 'The phone number is not supported'));
+    });
+    const { status, body } = await problem(call, '+447911123456');
+    expect(status).toBe(422);
+    expect(body).toMatchObject({ status: 422, code: 'VALIDATION_FAILED', detail: 'Phone number not supported', field: 'phone', reason: 'phone_unsupported' });
+    for (const leak of ['+44', '447911', '+972', 'prefix', 'allow']) expect(JSON.stringify(body)).not.toContain(leak);
+  });
+
+  it('a malformed number keeps the generic 422 VALIDATION_FAILED: no reason, no field', async () => {
+    const { call } = await app();
+    const { status, body } = await problem(call, '0501234567');
+    expect(status).toBe(422);
+    expect(body).toMatchObject({ status: 422, code: 'VALIDATION_FAILED', detail: 'Phone must be E.164' });
+    expect(Object.keys(body)).not.toContain('reason');
+    expect(Object.keys(body)).not.toContain('field');
+  });
+});
+
 describe('startOtp per-address limit (T-1692)', () => {
   const START_LIMIT = 10;
   const phone = (i: number) => `+97250${String(1000000 + i)}`;

@@ -52,6 +52,7 @@ describe('the EMF line', () => {
     metrics.put({ 'auth.alert_undelivered': 1 });
     metrics.put({ 'zuz_staff.sign_in_failures': 1 });
     metrics.deliveryEventsCertUnavailable('ses');
+    metrics.authOtpCeilingRefused();
     const emitted = lines.flatMap((l) => (JSON.parse(l) as { _aws: { CloudWatchMetrics: { Metrics: { Name: string }[] }[] } })._aws.CloudWatchMetrics[0]!.Metrics.map((m) => m.Name));
     expect(emitted.sort()).toEqual(Object.keys(METRIC_DEFS).sort());
     expect(JSON.parse(lines[6]!)).toMatchObject({ state: 'pending', market: 'US', 'transfer.stuck': 600 });
@@ -174,5 +175,26 @@ describe('notify.delivery_events.cert_unavailable (T-1427, from the T-1426 revie
     metrics.put({ 'notify.delivery_events.cert_unavailable': 1 }, { provider: '0191a7c2-6b1e-7c3a-9d0e-2f4b5a6c7d8e' });
     metrics.put({ 'notify.delivery_events.cert_unavailable': 1 }, { provider: 'Some Free Text' });
     expect(lines).toEqual([]);
+  });
+});
+
+describe('auth.otp_ceiling_refused (T-1700)', () => {
+  it('counts one per start the sign-in code leg refused because its hourly ceiling was reached: a Count with no dimension', () => {
+    const { metrics, lines } = capture();
+    metrics.authOtpCeilingRefused();
+    metrics.authOtpCeilingRefused();
+    expect(lines.map((l) => JSON.parse(l))).toMatchObject([
+      { 'auth.otp_ceiling_refused': 1, _aws: { CloudWatchMetrics: [{ Namespace: 'Zuz', Dimensions: [[]], Metrics: [{ Name: 'auth.otp_ceiling_refused', Unit: 'Count' }] }] } },
+      { 'auth.otp_ceiling_refused': 1 },
+    ]);
+    expect(METRIC_DEFS['auth.otp_ceiling_refused']).toEqual({ unit: 'Count', dimensions: [] });
+  });
+
+  it('carries no phone, no id and no dimension: a dimension on the line drops it, and a throwing emitter is swallowed by guarded', () => {
+    const { metrics, lines } = capture();
+    metrics.put({ 'auth.otp_ceiling_refused': 1 }, { reason: 'ceiling' });
+    expect(lines).toEqual([]);
+    const broken = guarded({ ...metrics, authOtpCeilingRefused: () => { throw new Error('sink'); } });
+    expect(() => broken.authOtpCeilingRefused()).not.toThrow();
   });
 });

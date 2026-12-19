@@ -2,7 +2,7 @@
 // the challenge store is Postgres on a real schema. The binding is `sandbox` only when BOTH legs are real, and the production guard reads it.
 import { randomBytes } from 'node:crypto';
 import { type EumSmsClientLike } from '@zuz/adapters';
-import { Secret } from '@zuz/domain';
+import { Secret, createMetrics } from '@zuz/domain';
 import { AUTH_OTP_TEMPLATE, CompositeAuthPort, type AuthPort } from '@zuz/ports';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { assertAuthNotSimulated } from './config.ts';
@@ -107,13 +107,31 @@ describe('the auth port with the SMS one-time-code leg (T-1692)', () => {
     const own = await createTestDatabase(); // its own schema: the ceiling counts the leg's whole last hour
     const { registry } = createRegistry('sandbox', systemClock(), { ...overridesFor(eum.client, {}, { prefixes: ['+972'], daily: 2, hourly: 3 }, own), authPasskey: passkey });
     const auth = registry.resolve<AuthPort>('auth', 'IL');
-    await expect(auth.startOtp('+14155550123')).rejects.toMatchObject({ code: 'OTP_REFUSED' });
+    await expect(auth.startOtp('+14155550123')).rejects.toMatchObject({ code: 'OTP_DESTINATION_UNSUPPORTED' });
     expect(eum.bodies).toHaveLength(0);
     for (let i = 0; i < 2; i++) await auth.startOtp('+972501117777');
     await expect(auth.startOtp('+972501117777')).rejects.toMatchObject({ code: 'OTP_REFUSED' });
     await auth.startOtp('+972501117778'); // the third of the hour in this run
-    await expect(auth.startOtp('+972501117779')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(auth.startOtp('+972501117779')).rejects.toMatchObject({ code: 'OTP_SATURATED' });
     expect(eum.bodies).toHaveLength(3);
+    await own.close();
+  });
+
+  it('T-1700: a start the hourly ceiling refuses is counted once on auth.otp_ceiling_refused through the registry metrics, and nothing else is', async () => {
+    const eum = fakeEum();
+    const own = await createTestDatabase();
+    const lines: string[] = [];
+    const metrics = createMetrics({ write: (l) => lines.push(l) });
+    const { registry } = createRegistry('sandbox', systemClock(), { ...overridesFor(eum.client, {}, { prefixes: ['+972'], daily: 5, hourly: 2 }, own), authPasskey: passkey }, metrics);
+    const auth = registry.resolve<AuthPort>('auth', 'IL');
+    await expect(auth.startOtp('+14155550123')).rejects.toMatchObject({ code: 'OTP_DESTINATION_UNSUPPORTED' }); // a destination refusal
+    for (let i = 0; i < 2; i++) await auth.startOtp('+972501118888');
+    expect(lines.filter((l) => l.includes('auth.otp_ceiling_refused'))).toHaveLength(0);
+    for (let i = 0; i < 3; i++) await expect(auth.startOtp(`+97250111999${i}`)).rejects.toMatchObject({ code: 'OTP_SATURATED' });
+    const emitted = lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((l) => l['auth.otp_ceiling_refused'] === 1);
+    expect(emitted).toHaveLength(3);
+    expect(JSON.stringify(emitted)).not.toContain('97250');
+    expect(eum.bodies).toHaveLength(2);
     await own.close();
   });
 

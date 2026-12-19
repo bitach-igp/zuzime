@@ -1611,7 +1611,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Start phone verification with a 6-digit OTP
-         * @description REQ-AUTH-001. 5-minute expiry, 5 attempts. Public.
+         * @description REQ-AUTH-001. 5-minute expiry, 5 attempts. Public. A start the service will not send for answers 429 RATE_LIMITED (one text whichever limit applied: the phone's own, its daily cap, a source address's) or 503 PROVIDER_UNAVAILABLE (the code could not be sent, or the service is at its hourly ceiling). A refused start is not counted against the phone's three in ten minutes; a start that was sent, or whose send failed, is. A well-formed number of a country the service does not send codes to answers 422 VALIDATION_FAILED with `field: phone` and `reason: phone_unsupported`, in one fixed text that names no country, prefix or list; a malformed number answers 422 VALIDATION_FAILED with no `reason`.
          */
         readonly post: operations["startOtp"];
         readonly delete?: never;
