@@ -70,4 +70,19 @@ describe('PostgresIdentityRepository at rest (T-0119)', () => {
       expect(isPgError(err, PG.INSUFFICIENT_PRIVILEGE)).toBe(true);
     });
   });
+
+  it('T-1700: club_app records and removes an OTP start by id (the grant migration 0020 gives), and may still not update or truncate the table', async () => {
+    await db.asRole('club_app', async (asApp) => {
+      const repo = new PostgresIdentityRepository({ ...db, query: asApp.query, transaction: (fn) => fn(asApp) }, pii);
+      const phone = '+972540000003';
+      const a = await repo.recordOtpStart({ otpId: 'x', phone, startedAt: '2026-10-19T08:00:00.000Z' });
+      await repo.recordOtpStart({ otpId: 'x', phone, startedAt: '2026-10-19T08:00:00.000Z' });
+      await repo.removeOtpStart(a);
+      expect(await repo.countOtpStarts(phone, '2026-10-19T07:00:00.000Z')).toBe(1);
+      for (const sql of [`update identity.otp_start set started_at = now()`, `truncate identity.otp_start`]) {
+        const err = await asApp.query(sql).catch((e: unknown) => e);
+        expect(isPgError(err, PG.INSUFFICIENT_PRIVILEGE), sql).toBe(true);
+      }
+    });
+  });
 });

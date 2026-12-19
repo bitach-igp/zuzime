@@ -118,7 +118,10 @@ export interface IdentityRepository {
   /** Replaces the account's roles; sessions keep the roles they were issued with until the next sign-in (T-0924). */
   setUserRoles(partyId: string, roles: readonly string[]): Promise<void>;
 
-  recordOtpStart(record: OtpRecord): Promise<void>;
+  /** Records a start and returns its id (opaque), so a refused start can take its own row back (`removeOtpStart`, T-1700). */
+  recordOtpStart(record: OtpRecord): Promise<string>;
+  /** Removes the one start `recordOtpStart` returned the id of; an unknown or already removed id is a no-op. Never touches another start. */
+  removeOtpStart(startId: string): Promise<void>;
   countOtpStarts(phone: string, since: string): Promise<number>;
   saveOtpSession(session: OtpSession): Promise<void>;
   takeOtpSession(token: string): Promise<OtpSession | undefined>;
@@ -202,7 +205,9 @@ export interface IdentityRepository {
 
 export class InMemoryIdentityRepository implements IdentityRepository {
   private readonly users = new Map<string, UserAccount>();
-  private readonly otpStarts: OtpRecord[] = [];
+  private readonly otpStarts: (OtpRecord & { startId: string })[] = [];
+  /** A shared box, not a field: a transaction's repository inherits from this one and must not fork the counter. */
+  private readonly otpStartSeq = { n: 0 };
   private readonly otpSessions = new Map<string, OtpSession>();
   private readonly passkeys = new Map<string, StoredPasskey>();
   private readonly devices = new Map<string, Device>();
@@ -281,8 +286,14 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   }
 
   async recordOtpStart(record: OtpRecord) {
-    this.otpStarts.push(record);
-    this.journal?.push(() => void this.otpStarts.splice(this.otpStarts.indexOf(record), 1));
+    const entry = { ...record, startId: String(++this.otpStartSeq.n) };
+    this.otpStarts.push(entry);
+    this.journal?.push(() => void this.otpStarts.splice(this.otpStarts.indexOf(entry), 1));
+    return entry.startId;
+  }
+  async removeOtpStart(startId: string) {
+    const at = this.otpStarts.findIndex((r) => r.startId === startId);
+    if (at >= 0) this.otpStarts.splice(at, 1);
   }
   async countOtpStarts(phone: string, since: string) {
     return this.otpStarts.filter((r) => r.phone === phone && r.startedAt >= since).length;

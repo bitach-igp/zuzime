@@ -1,6 +1,6 @@
 // M03 sign in / sign up view model (T-0113). Passkey is the default credential (REQ-AUTH-002); the
 // OTP path exists for sign-up and recovery only (REQ-AUTH-001, REQ-AUTH-003). Pure over injected deps.
-import { errorIs, type AuthApi, type LegalApi, type OtpPurpose, type RecipientProfileApi } from '../../src/api.ts';
+import { errorIs, problemOf, type AuthApi, type LegalApi, type OtpPurpose, type RecipientProfileApi } from '../../src/api.ts';
 import { routeIfPending, type ConsentGate } from '../../src/consent.ts';
 import type { CopyKey, Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
@@ -86,6 +86,8 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
     if (errorIs(e, { code: 'RATE_LIMITED' }) || errorIs(e, { status: 429 })) return 'signin.error.rateLimited';
     if (errorIs(e, { code: 'FORBIDDEN' }) || errorIs(e, { status: 403 }) || errorIs(e, { status: 423 })) return 'signin.error.locked';
     if (errorIs(e, { code: 'PROVIDER_UNAVAILABLE' }) || errorIs(e, { code: 'FEATURE_OFF' })) return 'common.error.unavailable';
+    // T-1700: a number the service does not send codes to (a well-formed number, so not the format hint above): its own line, asking for another number.
+    if (errorIs(e, { code: 'VALIDATION_FAILED' }) && problemOf(e)?.['reason'] === 'phone_unsupported') return 'signin.error.phoneUnsupported';
     return 'common.error.generic';
   };
 

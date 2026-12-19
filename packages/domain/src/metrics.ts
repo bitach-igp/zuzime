@@ -67,6 +67,9 @@ export const METRIC_DEFS = {
   // A delivery event (T-1426) answered 503 because the SNS signing certificate could not be fetched (T-1427, from the T-1426 review). Nothing is stored for it, so without
   // this an attack that burns the certificate budget is invisible. provider: ses | eum-sms (the notify vendor, never an id). The alarm is T-1428's.
   'notify.delivery_events.cert_unavailable': { unit: 'Count', dimensions: ['provider'] },
+  // A sign-in code start refused because the leg's hourly ceiling was reached (T-1700). No dimension and no phone; a rising count is saturation (or a
+  // bulk send), read on the dashboard (no alarm, as for webhook.rejected).
+  'auth.otp_ceiling_refused': { unit: 'Count', dimensions: [] },
   // Five failed passkey sign-ins in a row on one Zuz staff account (T-1627, RUN-14): one count at the fifth, no dimension (a staff id is never a dimension). Pages.
   'zuz_staff.sign_in_failures': { unit: 'Count', dimensions: [] },
 } as const satisfies Record<string, MetricDef>;
@@ -135,6 +138,8 @@ export interface Metrics {
   webhookRejected(provider: string, reason: WebhookRejectReason): void;
   /** One delivery-event request answered 503 for want of the signing certificate (T-1427). `provider` is the notify vendor: `ses` or `eum-sms`. */
   deliveryEventsCertUnavailable(provider: 'ses' | 'eum-sms'): void;
+  /** One sign-in code start refused by the SMS leg's hourly ceiling (T-1700). */
+  authOtpCeilingRefused(): void;
 }
 
 function build(put: Metrics['put']): Metrics {
@@ -150,6 +155,7 @@ function build(put: Metrics['put']): Metrics {
     providerError: (port, provider) => put({ 'provider.error': 1 }, { port, ...(provider ? { provider } : {}) }),
     webhookRejected: (provider, reason) => put({ 'webhook.rejected': 1 }, { provider, reason }),
     deliveryEventsCertUnavailable: (provider) => put({ 'notify.delivery_events.cert_unavailable': 1 }, { provider }),
+    authOtpCeilingRefused: () => put({ 'auth.otp_ceiling_refused': 1 }),
   };
 }
 

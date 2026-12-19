@@ -1,6 +1,6 @@
 // TST-AUTH-001 (OTP half): register with a phone number verified by a 6-digit OTP, 5-minute expiry,
 // 5 attempts, then enrol a passkey (see passkeys.test.ts for the second half).
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { AuthError, AuthSimulator, SIM_OTP_CODE, SIM_OTP_OUTAGE_PHONE, fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { InMemoryIdentityRepository } from './repository.ts';
 import { OtpService } from './otp.ts';
@@ -8,7 +8,7 @@ import { PostgresIdentityRepository } from './pg-repository.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import { createTestDatabase } from '../test-db.ts';
 import { randomBytes } from 'node:crypto';
-import { Secret } from '@zuz/domain';
+import { DomainError, Secret } from '@zuz/domain';
 import type { IdentityRepository } from './repository.ts';
 
 function setup() {
@@ -161,4 +161,172 @@ describe('OtpService start reservation (T-1692)', () => {
       await svc.start({ phone: PHONE, locale: 'en' });
     });
   }
+});
+
+// T-1700: a start that was refused is not counted. Only a start that went out, or whose send failed, counts toward the three in ten
+// minutes, so a member who taps "resend" while they are throttled cannot push the end of the throttle further away.
+describe('OtpService refused starts are not counted (T-1700)', () => {
+  const MIN = 60_000;
+  // One database for the Postgres runs (creating one is the slow part); each test uses a phone of its own, and the count is per phone.
+  let shared: IdentityRepository | undefined;
+  beforeAll(async () => {
+    shared = new PostgresIdentityRepository(await createTestDatabase(), createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) }));
+  });
+  const repos: [string, () => Promise<IdentityRepository>][] = [
+    ['in memory', async () => new InMemoryIdentityRepository()],
+    ['Postgres', async () => shared!],
+  ];
+  let n = 0;
+  /** A phone no other test of this file uses. */
+  const fresh = (): string => `+97250${String(7_000_000 + ++n)}`;
+  const countNow = (repo: IdentityRepository, clock: AdvanceableClock, phone: string) => repo.countOtpStarts(phone, new Date(clock.now().getTime() - 10 * MIN).toISOString());
+  const refusal = (code: ConstructorParameters<typeof AuthError>[0]) => async (): Promise<never> => Promise.reject(new AuthError(code, 'x'));
+
+  for (const [name, make] of repos) {
+    it(`${name}: a start refused at the per-phone check leaves the count at three, so the window reopens ten minutes after the first start`, async () => {
+      const PHONE = fresh();
+      const clock = fixedClock() as AdvanceableClock;
+      const repo = await make();
+      const svc = new OtpService(new AuthSimulator(clock), repo, clock);
+      for (let i = 0; i < 3; i++) await svc.start({ phone: PHONE, locale: 'en' });
+      for (let i = 0; i < 6; i++) await expect(svc.start({ phone: PHONE, locale: 'en' })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+      expect(await countNow(repo, clock, PHONE)).toBe(3);
+    });
+
+    it(`${name}: a member who taps resend every minute while throttled is let in ten minutes after their first start, not later`, async () => {
+      const PHONE = fresh();
+      const clock = fixedClock() as AdvanceableClock;
+      const svc = new OtpService(new AuthSimulator(clock), await make(), clock);
+      for (let i = 0; i < 3; i++) await svc.start({ phone: PHONE, locale: 'en' });
+      for (let m = 1; m <= 9; m++) {
+        clock.advance(MIN);
+        await expect(svc.start({ phone: PHONE, locale: 'en' }), `minute ${m}`).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+        await expect(svc.start({ phone: PHONE, locale: 'en' }), `minute ${m} again`).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+      }
+      clock.advance(MIN + 1); // ten minutes and a moment after the three real starts
+      await svc.start({ phone: PHONE, locale: 'en' });
+    });
+
+    it(`${name}: real sends and failed sends still count, so three of either (or a mix) throttle the phone`, async () => {
+      const PHONE = fresh();
+      const clock = fixedClock() as AdvanceableClock;
+      const repo = await make();
+      const port = new AuthSimulator(clock);
+      const real = port.startOtp.bind(port);
+      let fail = false;
+      port.startOtp = async (phone: string, _locale?: 'en' | 'he') => (fail ? Promise.reject(new AuthError('PROVIDER_UNAVAILABLE', 'x')) : real(phone));
+      const svc = new OtpService(port, repo, clock);
+      await svc.start({ phone: PHONE, locale: 'en' });
+      fail = true;
+      await expect(svc.start({ phone: PHONE, locale: 'en' })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      await expect(svc.start({ phone: PHONE, locale: 'en' })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      expect(await countNow(repo, clock, PHONE)).toBe(3);
+      await expect(svc.start({ phone: PHONE, locale: 'en' })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+      expect(await countNow(repo, clock, PHONE)).toBe(3);
+    });
+
+    it(`${name}: a start the leg refuses (unlisted country, malformed, daily cap, hourly ceiling) is not counted, and one the leg could not send is`, async () => {
+      const PHONE = fresh();
+      for (const code of ['OTP_DESTINATION_UNSUPPORTED', 'OTP_DESTINATION_INVALID', 'OTP_REFUSED', 'OTP_SATURATED'] as const) {
+        const own = fresh();
+        const clock = fixedClock() as AdvanceableClock;
+        const repo = await make();
+        const port = new AuthSimulator(clock);
+        port.startOtp = refusal(code);
+        const svc = new OtpService(port, repo, clock);
+        for (let i = 0; i < 5; i++) await expect(svc.start({ phone: own, locale: 'en' }), code).rejects.toBeInstanceOf(Error);
+        expect(await countNow(repo, clock, own), code).toBe(0);
+        // five refusals did not throttle the phone: a working leg answers the next start
+        port.startOtp = new AuthSimulator(clock).startOtp.bind(new AuthSimulator(clock));
+        await svc.start({ phone: own, locale: 'en' });
+      }
+      const clock = fixedClock() as AdvanceableClock;
+      const repo = await make();
+      const port = new AuthSimulator(clock);
+      port.startOtp = refusal('PROVIDER_UNAVAILABLE');
+      const svc = new OtpService(port, repo, clock);
+      for (let i = 0; i < 3; i++) await expect(svc.start({ phone: PHONE, locale: 'en' })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      expect(await countNow(repo, clock, PHONE)).toBe(3);
+    });
+
+    it(`${name}: parallel starts of one phone still never pass the cap of three, and refused ones leave no rows behind`, async () => {
+      const PHONE = fresh();
+      const clock = fixedClock() as AdvanceableClock;
+      const repo = await make();
+      const port = new AuthSimulator(clock);
+      let asked = 0;
+      const real = port.startOtp.bind(port);
+      port.startOtp = async (phone: string) => (asked++, real(phone));
+      const svc = new OtpService(port, repo, clock);
+      const results = await Promise.allSettled(Array.from({ length: 16 }, () => svc.start({ phone: PHONE, locale: 'en' })));
+      const sent = results.filter((r) => r.status === 'fulfilled').length;
+      expect(sent).toBeLessThanOrEqual(3);
+      expect(asked).toBe(sent);
+      expect(await countNow(repo, clock, PHONE)).toBe(sent); // every refused start took its own row back
+      for (const r of results) if (r.status === 'rejected') expect(r.reason).toMatchObject({ code: 'RATE_LIMITED' });
+    });
+
+    it(`${name}: when taking a refused start's row back fails, the refusal is still the answer and the row still counts`, async () => {
+      const PHONE = fresh();
+      const clock = fixedClock() as AdvanceableClock;
+      const repo = await make();
+      const svc = new OtpService(new AuthSimulator(clock), repo, clock);
+      for (let i = 0; i < 3; i++) await svc.start({ phone: PHONE, locale: 'en' });
+      const real = repo.removeOtpStart.bind(repo);
+      repo.removeOtpStart = async () => Promise.reject(new Error('db down'));
+      try {
+        await expect(svc.start({ phone: PHONE, locale: 'en' })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+      } finally {
+        repo.removeOtpStart = real;
+      }
+      expect(await countNow(repo, clock, PHONE)).toBe(4);
+    });
+  }
+});
+
+// T-1700: a number whose country the leg does not serve answers its own error, and a malformed number keeps the generic one. Neither says
+// what the list holds.
+describe('OtpService destination answers (T-1700)', () => {
+  const UNSUPPORTED = new AuthError('OTP_DESTINATION_UNSUPPORTED', 'The phone number is not supported');
+  const INVALID = new AuthError('OTP_DESTINATION_INVALID', 'The phone number is not valid');
+
+  it('an unsupported country is VALIDATION_FAILED with field phone and reason phone_unsupported, in one fixed text with no number, list or prefix', async () => {
+    const { port, svc } = setup();
+    port.startOtp = async () => Promise.reject(UNSUPPORTED);
+    const e = (await svc.start({ phone: '+447911123456', locale: 'en' }).catch((x: unknown) => x)) as DomainError;
+    expect(e).toBeInstanceOf(DomainError);
+    expect(e).toMatchObject({ code: 'VALIDATION_FAILED', message: 'Phone number not supported', extra: { field: 'phone', reason: 'phone_unsupported' } });
+    const body = JSON.stringify(e.toProblem('trace-1'));
+    for (const leak of ['+44', '4479', '+972', '+1', 'allow', 'prefix', 'countr']) expect(body.toLowerCase(), leak).not.toContain(leak.toLowerCase());
+    expect(Object.keys(e.extra).sort()).toEqual(['field', 'reason']);
+  });
+
+  it('a malformed number keeps the generic validation error: the service check and the leg check read the same, with no reason', async () => {
+    const { port, svc } = setup();
+    const own = (await svc.start({ phone: '0501234567', locale: 'en' }).catch((x: unknown) => x)) as DomainError;
+    port.startOtp = async () => Promise.reject(INVALID);
+    const leg = (await svc.start({ phone: '+972501234567', locale: 'en' }).catch((x: unknown) => x)) as DomainError;
+    for (const e of [own, leg]) {
+      expect(e).toMatchObject({ code: 'VALIDATION_FAILED', message: 'Phone must be E.164' });
+      expect(e.extra).toEqual({});
+    }
+    expect(own.toProblem('t')).toEqual(leg.toProblem('t'));
+  });
+
+  it('the unsupported answer differs from the malformed one, and neither is the rate-limit text a throttled or capped phone reads', async () => {
+    const { port, svc } = setup();
+    port.startOtp = async () => Promise.reject(UNSUPPORTED);
+    const unsupported = (await svc.start({ phone: '+447911123456', locale: 'en' }).catch((x: unknown) => x)) as DomainError;
+    port.startOtp = async () => Promise.reject(new AuthError('OTP_REFUSED', 'x'));
+    const capped = (await svc.start({ phone: '+447911123456', locale: 'en' }).catch((x: unknown) => x)) as DomainError;
+    expect(unsupported.code).toBe('VALIDATION_FAILED');
+    expect(capped.code).toBe('RATE_LIMITED');
+    expect(unsupported.message).not.toBe(capped.message);
+  });
+
+  it('a saturated leg is PROVIDER_UNAVAILABLE with the provider text, like a failed send', async () => {
+    const { port, svc } = setup();
+    port.startOtp = async () => Promise.reject(new AuthError('OTP_SATURATED', 'x'));
+    await expect(svc.start({ phone: '+972501234567', locale: 'en' })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', message: 'SMS provider unavailable' });
+  });
 });

@@ -705,7 +705,8 @@ export function createRegistry(
   if (authPasskey || authOtp) {
     if (authOtp && (sms?.provider !== 'eum-sms' || !routes.sms)) throw new Error('PROVIDER_AUTH_OTP=eum-sms needs PROVIDER_NOTIFY_SMS=eum-sms');
     const passkeyLeg = authPasskey ? new WebAuthnPasskeyAdapter({ rpId: authPasskey.rpId, rpName: AUTH_RP_NAME, origins: authPasskey.origins, clock }) : simulators.simulators.auth;
-    const otpLeg = authOtp && routes.sms ? new SmsOtpLeg({ sms: routes.sms, store: authOtp.store, clock, hash: (id, code) => authOtp.hash(id, code), allowedPrefixes: authOtp.allowedPrefixes, phoneDailyCap: authOtp.phoneDailyCap, hourlyCeiling: authOtp.hourlyCeiling }) : simulators.simulators.auth;
+    const otpSink = metrics ? guarded(metrics) : undefined;
+    const otpLeg = authOtp && routes.sms ? new SmsOtpLeg({ sms: routes.sms, store: authOtp.store, clock, hash: (id, code) => authOtp.hash(id, code), allowedPrefixes: authOtp.allowedPrefixes, phoneDailyCap: authOtp.phoneDailyCap, hourlyCeiling: authOtp.hourlyCeiling, ...(otpSink ? { onCeilingRefused: () => otpSink.authOtpCeilingRefused() } : {}) }) : simulators.simulators.auth;
     const composite: AuthPort = new CompositeAuthPort({ otp: otpLeg, passkey: passkeyLeg });
     const provider = authOtp ? (authPasskey ? 'eum-sms+webauthn' : 'eum-sms+sim') : AUTH_COMPOSITE_PROVIDER;
     simulators.registry.register('auth', provider, () => composite);

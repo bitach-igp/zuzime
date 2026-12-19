@@ -114,6 +114,26 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       expect(await repo.countOtpStarts(phone(), at(0))).toBe(0);
     });
 
+    it('T-1700: removes one recorded OTP start by the id its record returned, and nothing else; an unknown or repeated removal is a no-op', async () => {
+      const repo = await make();
+      const [a, b] = [phone(), phone()];
+      const first = await repo.recordOtpStart({ otpId: randomUUID(), phone: a, startedAt: at(1) });
+      const second = await repo.recordOtpStart({ otpId: randomUUID(), phone: a, startedAt: at(1) }); // same phone, same instant
+      await repo.recordOtpStart({ otpId: randomUUID(), phone: b, startedAt: at(1) });
+      expect(typeof first).toBe('string');
+      expect(second).not.toBe(first);
+      expect(await repo.countOtpStarts(a, at(0))).toBe(2);
+      await repo.removeOtpStart(second);
+      expect(await repo.countOtpStarts(a, at(0))).toBe(1);
+      expect(await repo.countOtpStarts(b, at(0))).toBe(1);
+      await repo.removeOtpStart(second);
+      await repo.removeOtpStart('999999999');
+      expect(await repo.countOtpStarts(a, at(0))).toBe(1);
+      await repo.removeOtpStart(first);
+      expect(await repo.countOtpStarts(a, at(0))).toBe(0);
+      expect(await repo.countOtpStarts(b, at(0))).toBe(1);
+    });
+
     it('gives an OTP session out once and only once', async () => {
       const repo = await make();
       const p = phone();

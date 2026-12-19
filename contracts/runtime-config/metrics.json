@@ -6,6 +6,10 @@
     },
     {
       "dimensions": [],
+      "name": "auth.otp_ceiling_refused"
+    },
+    {
+      "dimensions": [],
       "name": "jit.decision_ms"
     },
     {

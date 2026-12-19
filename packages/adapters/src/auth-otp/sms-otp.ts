@@ -10,8 +10,9 @@
 //
 // Cost guards, checked before anything is sent (an SMS to a premium or far-away number is paid fraud): the destination must be E.164 and
 // start with one of `allowedPrefixes`; one phone gets at most `phoneDailyCap` codes in 24 hours; the leg as a whole at most `hourlyCeiling`
-// in an hour. A refused destination or phone answers `OTP_REFUSED` (the API shows it as a rate limit, never saying which rule fired); the
-// ceiling answers `PROVIDER_UNAVAILABLE`. The cap is reserved first: the challenge is inserted, THEN the rows are counted (own row included)
+// in an hour. A malformed destination answers `OTP_DESTINATION_INVALID` and a well-formed one outside the list `OTP_DESTINATION_UNSUPPORTED`
+// (T-1700; each one fixed text that names no prefix and no list); a phone over its daily cap answers `OTP_REFUSED` (the API shows it as a
+// rate limit, never saying which rule fired); the ceiling answers `OTP_SATURATED` and calls `onCeilingRefused` once, so saturation is seen. The cap is reserved first: the challenge is inserted, THEN the rows are counted (own row included)
 // and a start over a cap removes its row and sends nothing, so parallel starts can never admit more than the cap (they may all be
 // refused at the boundary). A send that fails keeps its row, so failed sends count. The per-phone 10-minute and per-address limits are
 // the API's (`OtpService`, the auth handlers).
@@ -24,6 +25,7 @@ const E164 = /^\+[1-9]\d{6,14}$/;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const REFUSED = 'The code could not be issued';
+const NOT_SENT = 'The code could not be sent';
 
 export interface SmsOtpLegOptions {
   sms: NotifyPort;
@@ -37,6 +39,8 @@ export interface SmsOtpLegOptions {
   phoneDailyCap: number;
   /** Codes the leg may issue in an hour, for everyone. */
   hourlyCeiling: number;
+  /** Called once for every start the hourly ceiling refuses (a counter in the API). It carries nothing, and whatever it does or throws cannot change the answer. */
+  onCeilingRefused?: () => void;
 }
 
 export class SmsOtpLeg {
@@ -46,8 +50,9 @@ export class SmsOtpLeg {
   }
 
   async startOtp(phoneE164: string, locale: 'en' | 'he' = 'en'): Promise<OtpStart> {
-    // One answer for a malformed number and an unlisted country: neither says which rule was broken.
-    if (!E164.test(phoneE164) || !this.o.allowedPrefixes.some((p) => phoneE164.startsWith(p))) throw new AuthError('OTP_REFUSED', REFUSED);
+    // A malformed number and a number of a country the leg does not serve are different answers (T-1700); neither text names a prefix or the list.
+    if (!E164.test(phoneE164)) throw new AuthError('OTP_DESTINATION_INVALID', 'The phone number is not valid');
+    if (!this.o.allowedPrefixes.some((p) => phoneE164.startsWith(p))) throw new AuthError('OTP_DESTINATION_UNSUPPORTED', 'The phone number is not supported');
     const now = this.o.clock.now();
     const otpId = `otp_${randomBytes(18).toString('base64url')}`;
     const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
@@ -58,14 +63,21 @@ export class SmsOtpLeg {
       throw error;
     };
     if ((await this.o.store.countSince(new Date(now.getTime() - DAY_MS), phoneE164)) > this.o.phoneDailyCap) await refuse(new AuthError('OTP_REFUSED', REFUSED));
-    if ((await this.o.store.countSince(new Date(now.getTime() - HOUR_MS))) > this.o.hourlyCeiling) await refuse(new AuthError('PROVIDER_UNAVAILABLE', 'The code could not be sent'));
+    if ((await this.o.store.countSince(new Date(now.getTime() - HOUR_MS))) > this.o.hourlyCeiling) {
+      try {
+        this.o.onCeilingRefused?.();
+      } catch {
+        // A signal that cannot be raised never changes the answer.
+      }
+      await refuse(new AuthError('OTP_SATURATED', NOT_SENT));
+    }
     try {
       const d = await this.o.sms.send({ channel: 'sms', to: phoneE164, template: AUTH_OTP_TEMPLATE, locale, data: { code }, category: 'security' }, `auth-otp:${otpId}`);
       if (d.status === 'failed') throw new Error('delivery failed');
     } catch {
       // Whatever the outcome was (even a send whose answer was lost), no code of this challenge may be used: the member asks again.
       await this.o.store.close(otpId).catch(() => undefined);
-      throw new AuthError('PROVIDER_UNAVAILABLE', 'The code could not be sent');
+      throw new AuthError('PROVIDER_UNAVAILABLE', NOT_SENT);
     }
     return { otpId, expiresAt: expiresAt.toISOString(), attemptsAllowed: OTP_ATTEMPTS };
   }
