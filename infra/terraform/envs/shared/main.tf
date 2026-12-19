@@ -1015,6 +1015,153 @@ resource "aws_cloudtrail" "org" {
   depends_on = [aws_s3_bucket_policy.cloudtrail, aws_organizations_organization.this]
 }
 
+# ---- T-1380: pages for AssumeRole of prod's break-glass and access roles, from any region ------------------------------------
+# The two EventBridge rules in envs/prod see only STS calls logged in the prod region. This trail is multi-region and includes global
+# service events, so its log group carries sts:AssumeRole from every region and the global endpoint. A metric filter and an alarm per role
+# page through a topic of club-shared's own (the prod pages topic's policy admits only the prod account). A call in the prod region may
+# page twice (the rule and this alarm): accepted, the rules stay as the fast path. The alarm is slower than the rule (log delivery takes
+# minutes). The trail covers the organization's accounts: a call made from outside them is not seen.
+#
+# The topic has a key of its own, scoped to CloudWatch in this account and to these two alarms' name prefix, so module.kms_audit is not widened.
+data "aws_iam_policy_document" "shared_pages_key" {
+  statement {
+    sid       = "AccountAdministration"
+    actions   = ["kms:*"]
+    resources = ["*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:${data.aws_partition.current.partition}:iam::${var.shared_account_id}:root"]
+    }
+  }
+
+  statement {
+    sid       = "CloudWatchAlarmsUseKey"
+    actions   = ["kms:GenerateDataKey*", "kms:Decrypt"]
+    resources = ["*"]
+    principals {
+      type        = "Service"
+      identifiers = ["cloudwatch.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.shared_account_id]
+    }
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = ["arn:${data.aws_partition.current.partition}:cloudwatch:${var.region}:${var.shared_account_id}:alarm:zuz-prod-assume-*"]
+    }
+  }
+}
+
+resource "aws_kms_key" "shared_pages" {
+  description             = "SNS topic that pages on audit alarms"
+  deletion_window_in_days = 30
+  enable_key_rotation     = true
+  policy                  = data.aws_iam_policy_document.shared_pages_key.json
+}
+
+resource "aws_kms_alias" "shared_pages" {
+  name          = "alias/zuz-shared-pages"
+  target_key_id = aws_kms_key.shared_pages.key_id
+}
+
+locals {
+  org_trail_alarmed_roles = {
+    break_glass_assumed = "zuz-break-glass"
+    access_role_assumed = "OrganizationAccountAccessRole"
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "break_glass_assumed" {
+  name           = "zuz-prod-break-glass-assumed"
+  log_group_name = aws_cloudwatch_log_group.cloudtrail.name
+  pattern        = "{ ($.eventSource = \"sts.amazonaws.com\") && ($.eventName = \"AssumeRole\") && ($.requestParameters.roleArn = \"arn:${data.aws_partition.current.partition}:iam::${var.prod_account_id}:role/${local.org_trail_alarmed_roles.break_glass_assumed}\") }"
+
+  metric_transformation {
+    name      = "ProdBreakGlassAssumed"
+    namespace = "ZuzAudit"
+    value     = "1"
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "access_role_assumed" {
+  name           = "zuz-prod-access-role-assumed"
+  log_group_name = aws_cloudwatch_log_group.cloudtrail.name
+  pattern        = "{ ($.eventSource = \"sts.amazonaws.com\") && ($.eventName = \"AssumeRole\") && ($.requestParameters.roleArn = \"arn:${data.aws_partition.current.partition}:iam::${var.prod_account_id}:role/${local.org_trail_alarmed_roles.access_role_assumed}\") }"
+
+  metric_transformation {
+    name      = "ProdAccessRoleAssumed"
+    namespace = "ZuzAudit"
+    value     = "1"
+  }
+}
+
+resource "aws_sns_topic" "shared_pages" {
+  name              = "zuz-shared-pages"
+  kms_master_key_id = aws_kms_key.shared_pages.arn
+}
+
+data "aws_iam_policy_document" "shared_pages" {
+  statement {
+    sid       = "CloudWatchPublish"
+    actions   = ["sns:Publish"]
+    resources = [aws_sns_topic.shared_pages.arn]
+    principals {
+      type        = "Service"
+      identifiers = ["cloudwatch.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.shared_account_id]
+    }
+  }
+}
+
+resource "aws_sns_topic_policy" "shared_pages" {
+  arn    = aws_sns_topic.shared_pages.arn
+  policy = data.aws_iam_policy_document.shared_pages.json
+}
+
+# Same pager endpoint as prod's pages topic, supplied at apply. endpoint_auto_confirms false for the reason given in modules/alarms: the
+# subscription stays pending until the pager integration confirms it (docs/setup/deploy.md, "Confirm the pager subscription").
+resource "aws_sns_topic_subscription" "shared_pager" {
+  topic_arn              = aws_sns_topic.shared_pages.arn
+  protocol               = "https"
+  endpoint               = var.pager_endpoint
+  endpoint_auto_confirms = false
+}
+
+resource "aws_cloudwatch_metric_alarm" "break_glass_assumed" {
+  alarm_name          = "zuz-prod-assume-break-glass"
+  alarm_description   = "zuz-break-glass in prod was assumed (any region or the global endpoint; organization trail). Runbook: docs/setup/prod-access.md."
+  namespace           = "ZuzAudit"
+  metric_name         = aws_cloudwatch_log_metric_filter.break_glass_assumed.metric_transformation[0].name
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.shared_pages.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "access_role_assumed" {
+  alarm_name          = "zuz-prod-assume-access-role"
+  alarm_description   = "OrganizationAccountAccessRole in prod was assumed (any region or the global endpoint; organization trail). Runbook: docs/setup/prod-access.md."
+  namespace           = "ZuzAudit"
+  metric_name         = aws_cloudwatch_log_metric_filter.access_role_assumed.metric_transformation[0].name
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.shared_pages.arn]
+}
+
 # ---- Security Hub ------------------------------------------------------------------------------
 
 resource "aws_securityhub_account" "this" {

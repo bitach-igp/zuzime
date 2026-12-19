@@ -227,14 +227,12 @@ region = eu-west-1
 sts_regional_endpoints = regional
 ```
 
-The last two lines matter for the alarm: it sees only `AssumeRole` calls that AWS logs in **eu-west-1**, and without a regional endpoint
-the AWS tools may send the call to the global STS endpoint, which logs in us-east-1 (and no alert is raised). Use this profile for the
-manual path. After the first `envs/prod` apply (which creates the alarm), **check it pages**: run one assume through this profile
-(`aws sts get-caller-identity --profile zuz-prod-access`, after `aws sso login`) and confirm the page arrives (the pager receives an
-alert naming `OrganizationAccountAccessRole`, within a few minutes). If nothing arrives: confirm the profile has both lines above and
-`aws configure get region --profile zuz-prod-access` prints `eu-west-1`; look in the console (CloudTrail -> Event history, region
-eu-west-1, event name `AssumeRole`) for the call; if it is logged elsewhere, the alarm cannot see it (T-1380). Treat a silent alarm as
-broken: tell the engineer on call before relying on it.
+The last two lines keep the call on the regional STS endpoint (the same region as the fast-path rule). They are no longer needed for the alarm to see
+the call: the organization trail's alarms in club-shared (T-1380) see `AssumeRole` of `OrganizationAccountAccessRole` from any region and the global
+endpoint, up to about 15 minutes later (while the alarm stays in ALARM, a second assume in the same period gives no new page). A call in eu-west-1 may page twice (the EventBridge rule and the shared alarm): expected. After the first `envs/prod` and
+`envs/shared` applies, **check it pages**: run one assume through this profile (`aws sts get-caller-identity --profile zuz-prod-access`, after
+`aws sso login`) and confirm the page arrives (an alert naming `OrganizationAccountAccessRole`, within about 15 minutes). If nothing arrives: confirm that the `zuz-shared-pages` subscription is confirmed, and look in the console (CloudTrail -> Event history,
+event name `AssumeRole`) for the call. Treat a silent alarm as broken: tell the engineer on call before relying on it.
 
 Then `export AWS_PROFILE=zuz-prod-access` (after `aws sso login`) and run the plan/apply of step 5 again. Sessions last at most one hour.
 Keep `terraform.tfstate` in the folder you ran it from (copy it back from the password manager first, and save it again afterwards).
@@ -251,7 +249,7 @@ Keep `terraform.tfstate` in the folder you ran it from (copy it back from the pa
 - No MFA condition in the trust: Identity Center sessions never carry the `aws:MultiFactorAuthPresent` flag. Identity Center
   must itself require MFA (its settings; the same precondition as for break-glass, `docs/setup/prod-pipeline.md`).
 - Nothing in prod itself can assume it: a role ARN inside prod in `admin_role_arns` is refused at plan time.
-- It pages, in one region: an EventBridge rule in `envs/prod` (applied with `envs/prod`; `zuz-deploy` may not change it) sends an alert to the alarms module's pages topic when this role is assumed, **but only for `AssumeRole` calls AWS logs in eu-west-1**. An assume sent to another region's or the global STS endpoint is not seen (the other-regions alarm is T-1380). Until `envs/prod` is applied there is no alert. Applying this root as the role pages too: expected. Confirm it with the check in "Later changes".
+- It pages: an EventBridge rule in `envs/prod` (applied with `envs/prod`; `zuz-deploy` may not change it) sends an alert to the alarms module's pages topic when this role is assumed in the prod region; an alarm in `envs/shared` on the organization trail covers every other region and the global endpoint (T-1380), so a call in the prod region may page twice. Until `envs/prod` is applied there is no alert. Applying this root as the role pages too: expected. Confirm it with the check in "Later changes".
 
 ## The alternative: create the same role by hand
 

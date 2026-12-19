@@ -56,6 +56,7 @@ variables {
   dmarc_report_address      = "dmarc@zuz.test"
   root_domain               = "zuz.test"
   prod_account_id           = "555555555555"
+  pager_endpoint            = "https://pager.example.test/events"
   member_accounts = {
     staging = { name = "club-staging", email = "aws+club-staging@zuz.test" }
   }
