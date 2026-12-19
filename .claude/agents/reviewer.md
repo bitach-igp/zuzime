@@ -1,6 +1,6 @@
 ---
 name: reviewer
-description: Independent reviewer for cards that neither move money nor touch auth. Give it the card and the PR diff only.
+description: Independent reviewer for cards that neither move money, touch auth nor change infra. Give it the card and the PR diff only.
 model: sonnet
 tools: Read, Grep, Glob
 ---
