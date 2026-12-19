@@ -8,7 +8,7 @@ Store console control names below are written from the stores' published help an
 What can and cannot be done to an installed build:
 - Over-the-air updates are not installed (`expo-updates` is absent; `docs/setup/mobile-release.md` section 3), so nothing reaches a build already on a phone except a store update. An installed build cannot be called back.
 - Three levers exist: stop more members getting the build (the two store consoles), switch off on the server the surfaces the build reaches (flags), and ship a fixed build (resolution path).
-- Flags act on every installed build alike: nothing in the API answers by app version.
+- Flags apply to every installed build alike.
 - A fault in a screen no flag gates (launch, sign-in, a crash on start) has no flag. Step 3 and the resolution path are then the only levers.
 - Members run the `production` build. A version waiting for manual release (rollout plan 4.2) is simply not released: leave it held and go to the resolution path.
 
@@ -20,7 +20,7 @@ What can and cannot be done to an installed build:
    - 3b. Apple, App Store Connect: if the version uses phased release for automatic updates, pause it on the version ("Pause" under Phased Release; members who update by hand can still get the version). When the build must not be installed at all (a member's money or data is at risk), remove the app from sale (Pricing and Availability, "Remove from Sale"); a pause alone is enough for a defect that only spoils a screen. For a TestFlight build, expire it.
    - A testing track on Play: use the track's own pause or replace its release; confirm the control name in the console.
 4. Switch off, on the server, the surfaces the build reaches. A flag flip is two admins and a step-up each (REQ-ADM-002): one admin proposes through `proposeFlagFlip` (`POST /admin/flags/{key}/flips`, body `to: false`, a `reason`, and an `incident` with a `title` of 1 to 80 and a `body` of 1 to 280 characters, plain text, header `X-Step-Up`); a second admin, not the proposer, approves through `approveFlagFlip` (`POST /admin/flag-flips/{id}/approve`). The flag turns off on that second approval. The admin console's Providers and flags page (`/providers/<key>`, Kill switch) proposes the same flip but sends no incident copy, so use the API when members need the banner.
-   Pick the flags by surface (the `gates` column in `config/flags.json` names each):
+   Pick the flags by surface (the `gates` field in `config/flags.json` names each):
 
    | Surface in the app | Flag | Shows the incident in `GET /status` |
    |---|---|---|
@@ -44,7 +44,7 @@ What can and cannot be done to an installed build:
 - Fix it as a card on `main` (one card, one PR, the usual gates). No laptop builds: store builds come from the `mobile-build` workflow run from `main` (`docs/setup/mobile-release.md` section 6, step 4). Raise `expo.version` in `apps/mobile/app.json`; the `production` profile raises the build number by itself (`apps/mobile/eas.json`, `autoIncrement`).
 - Order of the new submission (decision H1): queue the `review` profile for both platforms (environment `mobile-staging`) and submit it to Apple and to Google. When both approve it, queue the `production` profile (environment `mobile-prod`, which needs its required reviewers) and submit that for its own review on each store. The workflow never submits; a person does, from the consoles or `eas submit`. Ask each store for an expedited review of a build that fixes a serious problem (the way is in each console; verify). Log each store message in `docs/ops/store-review-log.md`.
 - Release the approved `production` build by hand. Where the console offers it, release to a small share first (Play staged rollout, App Store Connect phased release): that gives step 3 something to halt if the fix is wrong too.
-- Flags back on: only when the surface works in the fixed build. The API cannot tell builds apart, so a flag turned on again reaches every copy of the bad build still installed. Keep it off while the bad build is still in use and the member message below has not been sent. Re-enable money flags in the order Tab 1 of the live spec lists (README, "Rules that hold in every runbook"), two admins each.
+- Flags back on: only when the surface works in the fixed build. A flag is global, so turning it on again also reaches any copy of the earlier build still installed. Keep it off while the bad build is still in use and the member message below has not been sent. Re-enable money flags in the order Tab 1 of the live spec lists (README, "Rules that hold in every runbook"), two admins each.
 - Money and data: wrong balances or transfers are corrected with reversing journals and two-person approval (RUN-03), never by editing `ledger.*` rows; exposed data goes to RUN-07; a card problem to RUN-04.
 - Post-incident note within 2 business days, linked from the `#incidents` thread. Set `Last tested` here to the date of the dry run or the incident.
 
