@@ -28,3 +28,15 @@ Steps (from repo root, PowerShell on Windows unless stated):
 25. docker rm -f kesher-pg
 Expected: step 5 ends with `accepting connections`. Step 7 prints `ok` for every schema, identity included; step 8 reports no pending migrations. Step 9 lists otp_id, phone_sealed, phone_index, code_hash, expires_at, attempts_left, created_at, closed_at (closed_at is the only nullable one). Step 10 lists exactly two rows, attempts_left and closed_at. Step 11 prints `INSERT 0 1`. Step 12 prints attempts_left 4 and `UPDATE 1`. Step 13 prints `UPDATE 1`; step 14 prints `UPDATE 0` (a closed challenge closes once). Steps 15, 16 and 17 fail with `permission denied for table otp_challenge`. Step 18 fails with `violates check constraint "otp_challenge_code_hash_check"`, step 19 with `violates check constraint "otp_challenge_phone_index_check"`, step 20 with `violates check constraint "otp_challenge_attempts_left_check"`. Step 21 prints 1. Step 22 fails with `permission denied for table otp_challenge`. Step 23 prints `DELETE 1`. Step 24 prints 0.
 Report back: the console output of steps 5 and 7 to 24.
+
+## Result
+PASS on main 00fd65fa, 2026-12-19 (Asia/Jerusalem, hourly desktop checker), fresh postgres:16 in Docker on the PC (Docker Desktop had to be started first).
+- Steps 1-2 ok (install, tokens build). Step 5: `accepting connections`. Step 6: roles.sql applied (ALTER ROLE x5).
+- Step 7: all 58 migrations applied, `ok` for ledger, identity, org, billing, legal, addons, notify, audit, agent. Step 8: `No migration files to execute` for every schema, identity included.
+- Step 9: otp_id, phone_sealed, phone_index, code_hash, expires_at, attempts_left, created_at (NOT NULL); closed_at (nullable, the only one).
+- Step 10: exactly two rows, club_app UPDATE on attempts_left and closed_at.
+- Step 11 `INSERT 0 1`. Step 12 attempts_left 4, `UPDATE 1`. Step 13 `UPDATE 1`; step 14 `UPDATE 0`.
+- Steps 15, 16, 17: `ERROR: permission denied for table otp_challenge`.
+- Step 18: `violates check constraint "otp_challenge_code_hash_check"`; step 19: `"otp_challenge_phone_index_check"`; step 20: `"otp_challenge_attempts_left_check"`.
+- Step 21: since_an_hour = 1. Step 22 (truncate): `permission denied for table otp_challenge`. Step 23: `DELETE 1`. Step 24: left_over = 0. Step 25: container removed.
+Every expected line matched. Full log on the PC: 06-ops\t1692.

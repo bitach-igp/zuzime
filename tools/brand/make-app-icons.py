@@ -11,12 +11,15 @@ flag disc keeps its own pixels; only its ring and the outside of the disc are re
 
 It needs Pillow and numpy only. The input is the cut that T-1691 committed (recover it with `git show <commit>:path`);
 the same input gives the same bytes. It is not meant to be run again on its own output: the ring is measured from the
-input, and a second pass would measure its own redrawn ring. `--check` prints what was measured and writes nothing.
+input, and a second pass would measure its own redrawn ring. So `--out` is required and must be a different directory
+from `--assets` (T-1702): the script exits with a message otherwise, and never writes over its input.
+`--check` prints what was measured and writes nothing (it needs no `--out`).
 The artwork itself awaits the owner's confirmation (PRV-204): this is a cleanup of the current cut, not a new logo.
 """
 import argparse
 import math
 import pathlib
+import sys
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -281,7 +284,9 @@ def to_rgba(mark):
 
 
 def centre_in_safe_zone(mark):
-    """Moves the mark (whole pixels, no resampling) so that its smallest enclosing circle sits at the canvas centre."""
+    """Moves the mark (whole pixels, no resampling) so that the centre of its enclosing circle sits at the canvas centre.
+    The circle is an approximation (an iterative minimum-enclosing-circle estimate), not the exact smallest circle; the
+    radius measured afterwards from the moved mark is what is checked against the safe zone."""
     ys, xs = np.nonzero(mark.a > 0)
     pts = np.column_stack([xs, ys]).astype(float)
     # Welzl would be exact; iterating towards the farthest point is enough for a convex-ish mark at pixel precision.
@@ -303,12 +308,19 @@ def centre_in_safe_zone(mark):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--assets', default='apps/mobile/assets')
-    ap.add_argument('--out', default=None)
+    ap.add_argument('--out', default=None, help='required (unless --check): a directory other than --assets')
     ap.add_argument('--check', action='store_true', help='print the measurements and write nothing')
     args = ap.parse_args()
     src = pathlib.Path(args.assets)
+    if not args.check:
+        # The input is the original cut: never write over it (the pass is not repeatable on its own output).
+        if not args.out:
+            sys.exit('make-app-icons: --out is required (a directory other than --assets); the script does not overwrite its input')
+        if pathlib.Path(args.out).resolve() == src.resolve():
+            sys.exit('make-app-icons: --out is the same directory as --assets; give a different --out so the input is not overwritten')
     dst = pathlib.Path(args.out) if args.out else src
-    dst.mkdir(parents=True, exist_ok=True)
+    if not args.check:
+        dst.mkdir(parents=True, exist_ok=True)
 
     jobs = [
         # file, kind, (Israel disc box, US disc box) as (x0, x1, y0, y1) around the rings, extra ink colours
