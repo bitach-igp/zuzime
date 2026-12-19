@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ConfigError } from '@zuz/domain';
 import appConfig, { PREVIEW_WEBCREDENTIALS, STAGING_WEBCREDENTIALS } from '../app.config.ts';
 import { APP_LINK_PATHS, LINK_HOST } from './deep-links.ts';
@@ -425,18 +425,25 @@ describe('the app art is clean: a pure white background, no off-white halo, a tr
   };
   const at = (img: Pixels, x: number, y: number) => Array.from(img.data.subarray((y * img.width + x) * img.channels, (y * img.width + x) * img.channels + img.channels));
   const art = { icon: expo.icon ?? 'missing', splash: expo.splash?.image ?? 'missing', adaptive: expo.android?.adaptiveIcon?.foregroundImage ?? 'missing' };
+  // Each file is decoded once (the 1600 x 1600 splash is about 7.7 million bytes) and shared by the tests below; the hook has its own generous timeout
+  // so the default 5 s of a test does not decide whether the art can be read.
+  const decoded = {} as Record<'icon' | 'splash' | 'adaptive', Pixels>;
+  beforeAll(() => {
+    decoded.icon = decode(art.icon);
+    decoded.splash = decode(art.splash);
+    decoded.adaptive = decode(art.adaptive);
+  }, 60_000);
 
   it('the decoder reads a file the way its header says', () => {
-    const icon = decode(art.icon);
+    const icon = decoded.icon;
     expect([icon.width, icon.height, icon.channels]).toEqual([1024, 1024, 3]);
-    const adaptive = decode(art.adaptive);
+    const adaptive = decoded.adaptive;
     expect([adaptive.width, adaptive.height, adaptive.channels]).toEqual([1024, 1024, 4]);
-    expect(decode(art.splash).data.length).toBe(1600 * 1600 * 3);
+    expect(decoded.splash.data.length).toBe(1600 * 1600 * 3);
   });
 
   it('the icon and the splash are pure white at the four corners and along a frame 100 pixels wide', () => {
-    for (const rel of [art.icon, art.splash]) {
-      const img = decode(rel);
+    for (const [rel, img] of [[art.icon, decoded.icon], [art.splash, decoded.splash]] as const) {
       for (const [x, y] of [[0, 0], [img.width - 1, 0], [0, img.height - 1], [img.width - 1, img.height - 1]] as const) expect(at(img, x, y), `${rel} corner ${x},${y}`).toEqual([255, 255, 255]);
       let off = 0;
       for (let y = 0; y < img.height; y++) {
@@ -451,8 +458,7 @@ describe('the app art is clean: a pure white background, no off-white halo, a tr
   });
 
   it('the icon and the splash have no near-white fringe: a pixel that is almost white is exactly white (under 0.5 percent are not)', () => {
-    for (const rel of [art.icon, art.splash]) {
-      const img = decode(rel);
+    for (const [rel, img] of [[art.icon, decoded.icon], [art.splash, decoded.splash]] as const) {
       let fringe = 0;
       for (let i = 0; i < img.data.length; i += img.channels) {
         const r = img.data[i] ?? 0;
@@ -466,7 +472,7 @@ describe('the app art is clean: a pure white background, no off-white halo, a tr
   });
 
   it('the adaptive foreground is transparent at the corners and every visible pixel lies inside the 66 dp safe circle of the 108 dp canvas', () => {
-    const img = decode(art.adaptive);
+    const img = decoded.adaptive;
     for (const [x, y] of [[0, 0], [img.width - 1, 0], [0, img.height - 1], [img.width - 1, img.height - 1]] as const) expect(at(img, x, y)[3], `corner ${x},${y}`).toBe(0);
     const safe = (img.width * 66) / 108 / 2;
     const centre = (img.width - 1) / 2;
