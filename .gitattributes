@@ -1,3 +1,2 @@
-# The autopilot log is append-only, one row per card: keep both sides of a local `git merge`. (T-1582)
-# Applies to local merges and tools that run git; GitHub's merge button and squash ignore it.
-docs/ops/autopilot-log.md merge=union
+# No merge driver is set here. The autopilot log is one file per card (docs/ops/autopilot-log/), so two cards never edit the same
+# log file, and the older docs/ops/autopilot-log.md is frozen. (T-1709; the union line of T-1582 served the shared append-only log.)

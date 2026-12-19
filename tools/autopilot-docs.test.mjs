@@ -96,3 +96,10 @@ test('each agent file has a model line; the reviewer description, coder and tria
   assert.match(fm('triage.md'), /^tools: Read, Grep, Glob$/m);
   assert.match(flat(read('.claude/agents/triage.md')), /the card, the diff and both review reports/i);
 });
+
+// T-1709: the command a person types to start the loop does not send a session to the frozen log.
+test('the /autopilot command reads the per-card log directory, not the frozen log', () => {
+  const cmd = read('.claude/commands/autopilot.md');
+  assert.match(cmd, /docs\/ops\/autopilot-log\//);
+  assert.doesNotMatch(cmd.replace(/the older `docs\/ops\/autopilot-log\.md` is frozen/, ''), /docs\/ops\/autopilot-log\.md/);
+});

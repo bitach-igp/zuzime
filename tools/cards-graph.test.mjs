@@ -187,8 +187,8 @@ test('lanes: greedy in id order, at most max, no shared file, glob or shared plu
     'T-0002': card('T-0002', { files: 'packages/x/src/a.ts' }),
     'T-0003': card('T-0003', { files: 'db/migrations/ledger/0001_a.sql, specs/tasks/README.md' }),
     'T-0004': card('T-0004', { files: 'db/migrations/ops/0002_b.sql' }),
-    'T-0005': card('T-0005', { files: 'apps/web/a.ts, docs/ops/autopilot-log.md' }),
-    'T-0006': card('T-0006', { files: 'apps/mobile/a.ts, docs/ops/autopilot-log.md' }),
+    'T-0005': card('T-0005', { files: 'apps/web/a.ts, contracts/openapi.yaml' }),
+    'T-0006': card('T-0006', { files: 'apps/mobile/a.ts, contracts/openapi.yaml' }),
     'T-0007': card('T-0007', { files: 'apps/admin/a.ts' }),
     'T-0008': card('T-0008', { files: 'apps/other/a.ts' }),
     'T-0009': card('T-0009', { files: null }),
@@ -197,7 +197,7 @@ test('lanes: greedy in id order, at most max, no shared file, glob or shared plu
     const cards = loadCards(dir);
     const r = analyse(cards, { log: '', max: 3 });
     assert.equal(r.ready.length, 9, 'a card without Files is ready, only never laned');
-    // T-0001 (x), T-0002 clashes with T-0001, T-0003 (migration), T-0004 clashes with T-0003, T-0005 (log).
+    // T-0001 (x), T-0002 clashes with T-0001, T-0003 (migration), T-0004 clashes with T-0003, T-0005 (openapi).
     assert.deepEqual(r.lanes.map((c) => c.id), ['T-0001', 'T-0003', 'T-0005']);
     assert.deepEqual(analyse(cards, { log: '', max: 2 }).lanes.map((c) => c.id), ['T-0001', 'T-0003']);
     assert.deepEqual(analyse(cards, { log: '', max: 5 }).lanes.map((c) => c.id), ['T-0001', 'T-0003', 'T-0005', 'T-0007', 'T-0008']);

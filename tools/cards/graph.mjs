@@ -86,7 +86,7 @@ const DELIVERED_LINE = /\bDelivered with the (?:\S+ ){0,3}(?:planning|plan|spec|
 const BUILT_STATUS = /^(built|PR open|PR pending)\b/i;
 
 const SHARED_PREFIXES = ['db/migrations/'];
-const SHARED_FILES = ['contracts/openapi.yaml', 'apps/api/src/routes.ts', 'apps/api/src/app.ts', 'packages/sdk/src/client.ts', 'docs/ops/autopilot-log.md'];
+const SHARED_FILES = ['contracts/openapi.yaml', 'apps/api/src/routes.ts', 'apps/api/src/app.ts', 'packages/sdk/src/client.ts'];
 
 function num(id) {
   return Number(id.slice(2));
