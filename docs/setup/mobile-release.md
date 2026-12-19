@@ -13,7 +13,7 @@ Nothing here was run: no build has been made, no store was contacted, no device 
 | The apex `zuzime.com` serves the site and the `.well-known` files since T-1178, but only after the owner's apply of `envs/staging` and `envs/prod`, a deploy of the web site with the real Apple Team ID and Android fingerprint in `apps/web/src/app-ids.ts` (placeholders today), and no other CloudFront distribution holding the alias | **Blocks T-0059**: passkeys and universal links cannot be verified on a device until then | owner apply + `app-ids.ts` (T-1178 built) |
 | The staging apex `staging.zuzime.com` needs the same apply and the same `app-ids.ts` values for the `review` build | The review build's passkeys and links | owner apply (T-1178 built) |
 | The reviewer's sign-in needs a real passkey ceremony on staging: the API side is built (staging runs the WebAuthn leg on `staging.zuzime.com`), but the app cannot create a passkey until native passkeys exist, and staging needs its first apply and the real ids (section 8) | **Blocks the store submission** | T-1175 (design), T-1210 to T-1214 (built), T-0059, T-0060, T-0058 ids |
-| Production now refuses to boot on the simulated `auth` port (T-1176); it cannot start at all until a real `auth` adapter is bound | Any prod build | a real `auth` adapter (vendor decision) |
+| Before any process binds a non-simulated sign-in code leg, the End User Messaging protect configuration's country rule set and the account's monthly text message spend limit must be set, and the sender registered for every country a member's number is in where that country requires it (setting names: `docs/setup/notify-aws.md`, "Sign-in codes"). The `production` build binds `PROVIDER_AUTH_OTP=eum-sms` with the real passkey leg (the T-1176 guard accepts no simulated `auth` port there); staging keeps `PROVIDER_AUTH_OTP=sim` for the store reviewer (R2). Migrations `identity/0019` and `identity/0020` are applied and verified on a fresh Postgres | Any process that binds `eum-sms`, so any `production` build | T-1176, T-1692 (#1194), T-1700 (#1200) |
 | The AASA file and the Android filter must claim the same paths (settled by T-1270: both cover `/r`, `/invite`, `/join`, `/connect/*` only; served after the next web deploy) | Consistency; before T-0059 tests links | T-1270 (supersedes T-1177) |
 
 Plan context: `docs/ops/phase-1-rollout-plan.md` workstreams W2 and W3. Native bindings (passkeys, secure store, push) are T-0059 and
@@ -245,7 +245,7 @@ its store submission, not with an over-the-air update.
 ## 8. How an Apple or Google reviewer sees the app (decision D4, taken 2026-12-03)
 
 **Approach:** submit the **`review`** build, which is a store-distribution build **pointed at staging, with the simulators on**,
-together with plain review notes. The app has no knowledge of simulators; staging runs them. (Production refuses to boot with the simulated `auth` port, which has no flag of its own and accepts one fixed code for every phone number: T-1176, in `assertProdSimulatorsSafe`. Other simulator ports may still run in production while their live flags are off. Production therefore cannot start until a real `auth` adapter exists.) On staging a reviewer could use every screen that is on, without real money,
+together with plain review notes. The app has no knowledge of simulators; staging runs them. (Production binds `PROVIDER_AUTH_OTP=eum-sms` and the real passkey leg: the simulated `auth` port has no flag of its own and accepts one fixed code for every phone number, so T-1176, in `assertProdSimulatorsSafe`, accepts only a bound code leg there. Other simulator ports may still run in production while their live flags are off. Section 0 lists what is set in the AWS account before `eum-sms` is bound.) On staging a reviewer could use every screen that is on, without real money,
 real KYC or a real bank, **once they can sign in, which still waits on the items listed under "Sign-in" below**.
 
 The `production` build is submitted for its own store review after the `review` build is approved on both stores (rollout plan section 8 item 1, decision H1); release is under our control.
@@ -268,7 +268,7 @@ What the reviewer sees:
   `webcredentials:staging.zuzime.com` to its associated domains through `apps/mobile/app.config.ts`, and no other profile claims staging; the `preview` build adds only `webcredentials:app.zuzime.com`, its own relying party, T-1253). The
   flow a reviewer follows, on any phone: choose Create account, enter any phone number, enter the staging code from the review
   notes, then accept the system "Create a passkey" sheet. Later launches use "Sign in with passkey". "Can't use passkey?" runs
-  one-time-code recovery with the same code. Production is untouched: it still refuses to boot on a simulated `auth` port.
+  one-time-code recovery with the same code. Production is untouched: it binds `eum-sms` for the code leg and never the simulated one.
   **What still blocks it** (none of these is code in this card):
   - **T-0059**, native passkeys in the app: until they exist the app cannot show the system sheet.
   - **T-0060**, staging's first deploy, with `var.domain` = `staging.zuzime.com` (any other domain fails the API's rpId rule at boot,
