@@ -37,8 +37,7 @@ export interface StartedSession extends KycSessionView {
 
 /**
  * T-1695: whether a member may complete identity verification in this deployment. In `prod` only a KYC port bound to a
- * non-simulated adapter qualifies (an unbound or simulated port does not: the simulator approves by default); every other
- * deployment is open, as before. The mode is the binding's, read where the app is composed.
+ * non-simulated adapter qualifies (an unbound or simulated port does not qualify); every other deployment is open, as before. The mode is the binding's, read where the app is composed.
  */
 export function kycAvailable(appEnv: string, mode: string | undefined): boolean {
   return appEnv !== 'prod' || (mode !== undefined && mode !== 'sim');
@@ -166,6 +165,9 @@ export class KycService {
    * activation, T-0626) still runs when a replay retries an event whose decision was already applied.
    */
   async applyDecision(event: InboundEvent): Promise<{ partyId: string; tier: KycTier; status: Exclude<KycState, 'none'> }> {
+    // T-1695: every path that applies a stored event (the delivery itself, the replay tool, the worker sweep) stops here while the
+    // surface is closed. The event stays unprocessed with its error and is applied by a later run once the surface is open.
+    this.assertAvailable();
     const d = event.payload as KycDecision & { eventId: string };
     if (!d || typeof d.sessionId !== 'string' || typeof d.status !== 'string') throw new DomainError('VALIDATION_FAILED', 'Decision payload incomplete');
     await this.db.query(

@@ -21,7 +21,7 @@ const problem = (code: string, status: number) => Object.assign(new Error(code),
 const controls = (): Card['controls'] => ({ blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' } });
 const card = (status: Card['status']): Card => ({ id: 'c1', type: 'virtual', status, last4: '0001', controls: controls(), lockedByFunder: [], tokens: [] });
 
-function fakes(opts: { accounts?: Account[]; kyc?: KycStatus | 'fail' | 'off'; cards?: Card[]; pages?: Record<string, Transaction[][]>; activityFails?: unknown } = {}) {
+function fakes(opts: { accounts?: Account[]; kyc?: KycStatus | 'fail' | 'off' | 'missing'; cards?: Card[]; pages?: Record<string, Transaction[][]>; activityFails?: unknown } = {}) {
   const calls: string[] = [];
   const pages = opts.pages ?? {};
   const wallet: WalletApi = {
@@ -41,6 +41,7 @@ function fakes(opts: { accounts?: Account[]; kyc?: KycStatus | 'fail' | 'off'; c
     async status() {
       if (opts.kyc === 'fail') throw problem('PROVIDER_UNAVAILABLE', 503);
       if (opts.kyc === 'off') throw problem('FEATURE_OFF', 404);
+      if (opts.kyc === 'missing') throw problem('NOT_FOUND', 404);
       return opts.kyc ?? { status: 'approved', approvedTier: 'T2' };
     },
     async start() {
@@ -184,6 +185,10 @@ describe('the model', () => {
     await m.load();
     expect(m.store.get()).toMatchObject({ mode: 'ready', kyc: undefined, kycOff: true });
     expect(kycCard(m.store.get().kyc, m.store.get().kycOff)).toBeUndefined();
+    // Only the problem code FEATURE_OFF is "off": a 404 that carries another code is not.
+    const missing = createHomeModel({ ...fakes({ kyc: 'missing' }), router: memoryRouter(), now: () => NOW });
+    await missing.load();
+    expect(missing.store.get()).toMatchObject({ kyc: undefined, kycOff: false });
     // A transient outage is not "off": the card keeps its existing fallback.
     const down = createHomeModel({ ...fakes({ kyc: 'fail' }), router: memoryRouter(), now: () => NOW });
     await down.load();

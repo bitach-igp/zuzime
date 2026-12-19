@@ -1,7 +1,7 @@
 // T-1695: in production no member can complete identity verification through a simulated KYC adapter. The KYC routes and the
 // provider's decision webhook answer FEATURE_OFF (404, problem+json) unless the kyc port is bound to a non-simulated adapter.
 // Outside production nothing changes.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { SIM_PROVIDER, SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -46,6 +46,12 @@ beforeAll(async () => {
   db = await createTestDatabase();
   base = { db, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW };
 }, 60_000);
+// Every simulator host numbers its sessions from the start, so rows of an earlier test would collide with a new host's ids.
+beforeEach(async () => {
+  await db.query(`delete from identity.kyc_session`);
+  await db.query(`delete from ops.inbound_event where provider = 'kyc'`);
+  await db.query(`delete from ops.inbound_rejected where provider = 'kyc'`);
+});
 afterAll(async () => db.close());
 
 describe('kycAvailable (T-1695)', () => {
@@ -93,9 +99,69 @@ describe('the KYC routes in production on a simulated adapter (T-1695)', () => {
     expect(await closed.services.kyc.isApproved(party, 'T1')).toBe(false);
     expect((await db.query(`select 1 from identity.kyc_session where session_id = $1 and status = 'approved'`, [s.sessionId])).rowCount).toBe(0);
     expect((await db.query(`select 1 from ops.inbound_event where provider = 'kyc' and event_id = 'evt-guard-1'`)).rowCount).toBe(0);
+    // The refused delivery is kept for forensics, as any unverified delivery is.
+    expect((await db.query(`select 1 from ops.inbound_rejected where provider = 'kyc' and event_id = 'evt-guard-1'`)).rowCount).toBe(1);
     // The same delivery to an app that is not production approves: the closure above is what refused it.
     expect((await hook(open)).status).toBe(200);
     expect(await open.services.kyc.isApproved(party, 'T1')).toBe(true);
+  });
+});
+
+// A verified decision stored while the surface was open and still waiting: the replay tool (`replay` with a provider) and the
+// worker's sweep (`replay` with none) both apply stored events without running the verifier, so the closure holds in `applyDecision`.
+async function pendingDecision(host: SimulatorHost, party: string, tag: string): Promise<{ sessionId: string; eventId: string }> {
+  const opener = build({ host, party });
+  const started = (await start(opener, `kyc-guard-${tag}`)).body as { sessionId: string };
+  const eventId = `evt-${tag}`;
+  await opener.services.inbound.record({ provider: 'kyc', eventId, signatureOk: true, payload: { eventId, sessionId: started.sessionId, status: 'approved', tier: 'T2', reasons: [] }, receivedAt: NOW });
+  return { sessionId: started.sessionId, eventId };
+}
+const eventRow = async (eventId: string) => (await db.query<{ processed_at: unknown; error: string | null }>(`select processed_at, error from ops.inbound_event where provider = 'kyc' and event_id = $1`, [eventId])).rows[0]!;
+const sessionStatus = async (sessionId: string) => (await db.query<{ status: string }>(`select status from identity.kyc_session where session_id = $1`, [sessionId])).rows[0]!.status;
+
+describe('stored decisions are not applied while the surface is closed (T-1695)', () => {
+  const replays: [string, (app: App) => Promise<{ attempted: number; succeeded: number }>][] = [
+    ['G9 the replay tool (with a provider)', (app) => app.services.webhooks.replay({ provider: 'kyc', now: NOW })],
+    ['G10 the worker sweep (no provider)', (app) => app.services.webhooks.replay({ now: NOW })],
+  ];
+  for (const [name, replay] of replays) {
+    it(`${name}: in a prod app on the simulator the session and the member stay as they were, and the event waits with its error`, async () => {
+      const host = hostWithKycMode('sim');
+      const party = uuidv7(NOW);
+      const tag = name.slice(0, 3).toLowerCase();
+      const { sessionId, eventId } = await pendingDecision(host, party, `${tag}-closed`);
+      const closed = build({ ...prod, host, party });
+      const r = await replay(closed);
+      expect(r.succeeded).toBe(0);
+      expect(r.attempted).toBeGreaterThanOrEqual(1);
+      expect(await sessionStatus(sessionId)).toBe('pending');
+      expect(await closed.services.kyc.isApproved(party, 'T1')).toBe(false);
+      expect(await eventRow(eventId)).toMatchObject({ processed_at: null, error: expect.stringContaining('not available') });
+      // Once the surface is open the same stored event is applied by the next run: nothing was lost.
+      const open = build({ host, party });
+      expect((await replay(open)).succeeded).toBeGreaterThanOrEqual(1);
+      expect(await sessionStatus(sessionId)).toBe('approved');
+      expect(await open.services.kyc.isApproved(party, 'T1')).toBe(true);
+    });
+
+    it(`${name}: a prod app with a non-simulated binding applies the stored event`, async () => {
+      const host = hostWithKycMode('sandbox');
+      const party = uuidv7(NOW);
+      const { sessionId } = await pendingDecision(host, party, `${name.slice(0, 3).toLowerCase()}-sandbox`);
+      const app = build({ ...prod, host, party });
+      expect((await replay(app)).succeeded).toBeGreaterThanOrEqual(1);
+      expect(await sessionStatus(sessionId)).toBe('approved');
+    });
+  }
+
+  it('G11 the service refuses a decision directly while closed, and changes nothing', async () => {
+    const host = hostWithKycMode('sim');
+    const party = uuidv7(NOW);
+    const { sessionId, eventId } = await pendingDecision(host, party, 'g11');
+    const closed = build({ ...prod, host, party });
+    const ev = { provider: 'kyc', eventId, receivedAt: NOW.toISOString(), signatureOk: true, payload: { eventId, sessionId, status: 'approved', reasons: [] } };
+    await expect(closed.services.kyc.applyDecision(ev)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+    expect(await sessionStatus(sessionId)).toBe('pending');
   });
 });
 

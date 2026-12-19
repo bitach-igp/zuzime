@@ -3,7 +3,7 @@
 // leaves no banner (and no "Verify now" action) in English and Hebrew; an answered status keeps its banner.
 import { afterEach, describe, expect, it } from 'vitest';
 import { act, cleanup, render, screen } from '@testing-library/react';
-import type { Account, CardsApi, KycApi, WalletApi } from '../../src/api.ts';
+import type { Account, CardsApi, KycApi, StatusApi, WalletApi } from '../../src/api.ts';
 import { LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { createHomeModel } from './home.model.ts';
@@ -19,7 +19,9 @@ const featureOff = () => Promise.reject(Object.assign(new Error('FEATURE_OFF'), 
 
 async function mount(locale: Locale, kyc: KycApi) {
   const router = memoryRouter();
-  const model = createHomeModel({ wallet, kyc, cards, router, now: () => new Date('2026-12-19T09:00:00Z'), locale });
+  // The wallet is on, so the identity banner is not hidden by the money posture (T-1696): only the identity read decides here.
+  const status = { get: async () => ({ capabilities: { wallet: 'ok', p2p: 'off', fx: 'off', card: 'off', payouts: 'off' } }) } as unknown as StatusApi;
+  const model = createHomeModel({ wallet, kyc, cards, status, router, now: () => new Date('2026-12-19T09:00:00Z'), locale });
   render(
     <RouterProvider value={router}>
       <LocaleProvider value={locale}>

@@ -325,7 +325,7 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
           deps.wallet.listAccounts(),
           deps.kyc.status().catch((e: unknown) => {
             // T-1695: FEATURE_OFF means identity verification is not offered, so no banner; any other failure keeps the old fallback.
-            kycOff = errorIs(e, { code: 'FEATURE_OFF' }) || errorIs(e, { status: 404 });
+            kycOff = errorIs(e, { code: 'FEATURE_OFF' });
             return undefined;
           }),
           deps.cards.listCards().catch(() => ({ items: [] as readonly Card[] })),
