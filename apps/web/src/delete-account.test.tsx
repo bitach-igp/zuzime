@@ -15,9 +15,11 @@ const textOf = (lang: 'en' | 'he') => {
   const block = new RegExp(`<section lang="${lang}"[\\s\\S]*?</section>`).exec(html)?.[0] ?? '';
   return block.replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
 };
+/** Escape every regular-expression metacharacter, the backslash included, so a key is matched literally. */
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** The value of a copy key in the app's i18n file, English first, Hebrew second (the file mirrors them). */
 const appCopy = (key: string): { en: string; he: string } => {
-  const found = [...readFileSync(path.join(mobile, 'src/i18n.ts'), 'utf8').matchAll(new RegExp(`^\\s*'${key.replace(/\./g, '\\.')}': (?:'((?:[^'\\\\]|\\\\.)*)'|"((?:[^"\\\\]|\\\\.)*)"),`, 'gm'))].map((m) => m[1] ?? m[2] ?? '');
+  const found = [...readFileSync(path.join(mobile, 'src/i18n.ts'), 'utf8').matchAll(new RegExp(`^\\s*'${escapeRegExp(key)}': (?:'((?:[^'\\\\]|\\\\.)*)'|"((?:[^"\\\\]|\\\\.)*)"),`, 'gm'))].map((m) => m[1] ?? m[2] ?? '');
   expect(found, key).toHaveLength(2);
   return { en: found[0] as string, he: found[1] as string };
 };
