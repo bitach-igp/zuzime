@@ -164,7 +164,7 @@ export interface AuthPort {
   ): Promise<{ verified: true; newCounter: number } | { verified: false; reason: string }>;
 }
 
-export type AuthErrorCode = 'OTP_EXPIRED' | 'OTP_ATTEMPTS_EXHAUSTED' | 'OTP_UNKNOWN' | 'CHALLENGE_MISMATCH' | 'BAD_SIGNATURE' | 'UNSUPPORTED_ALGORITHM' | 'PROVIDER_UNAVAILABLE';
+export type AuthErrorCode = 'OTP_EXPIRED' | 'OTP_ATTEMPTS_EXHAUSTED' | 'OTP_UNKNOWN' | 'CHALLENGE_MISMATCH' | 'BAD_SIGNATURE' | 'UNSUPPORTED_ALGORITHM' | 'PROVIDER_UNAVAILABLE' | 'OTP_REFUSED';
 
 export class AuthError extends Error {
   readonly code: AuthErrorCode;

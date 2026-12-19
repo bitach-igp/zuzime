@@ -22,6 +22,10 @@ export interface OtpChallengeStore {
   attempt(otpId: string): Promise<Pick<OtpChallenge, 'phone' | 'codeHash' | 'expiresAt' | 'attemptsLeft'> | undefined>;
   /** Closes the challenge for good (verified, exhausted, expired or its SMS failed): true for the one caller that closed it. */
   close(otpId: string): Promise<boolean>;
+  /** How many challenges were created at or after `since` (closed ones too: a failed send counts), all of them or one phone's. */
+  countSince(since: Date, phone?: string): Promise<number>;
+  /** Drops a challenge that was refused by a cap, so a refusal does not use up the window it was refused in. */
+  remove(otpId: string): Promise<void>;
 }
 
 export class InMemoryOtpChallengeStore implements OtpChallengeStore {
@@ -49,6 +53,14 @@ export class InMemoryOtpChallengeStore implements OtpChallengeStore {
   isOpen(otpId: string): boolean {
     const r = this.rows.get(otpId);
     return r !== undefined && !r.closed && r.attemptsLeft > 0;
+  }
+
+  async countSince(since: Date, phone?: string): Promise<number> {
+    return [...this.rows.values()].filter((r) => r.createdAt >= since && (phone === undefined || r.phone === phone)).length;
+  }
+
+  async remove(otpId: string): Promise<void> {
+    this.rows.delete(otpId);
   }
 
   /** Test hooks: every challenge id, and how many can still be read. */

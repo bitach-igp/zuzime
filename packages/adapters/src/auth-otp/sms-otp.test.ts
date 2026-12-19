@@ -13,11 +13,11 @@ const OUTAGE = '+15550000001';
 const key = Buffer.from('k'.repeat(32));
 const hash = (otpId: string, code: string): Uint8Array => createHmac('sha256', key).update(`${otpId}:${code}`).digest();
 
-function build(over: { sms?: NotifyPort } = {}) {
+function build(over: { sms?: NotifyPort; allowedPrefixes?: readonly string[]; phoneDailyCap?: number; hourlyCeiling?: number } = {}) {
   const clock = fixedClock() as AdvanceableClock;
   const sim = new NotifySimulator();
   const store = new InMemoryOtpChallengeStore();
-  const leg = new SmsOtpLeg({ sms: over.sms ?? sim, store, clock, hash });
+  const leg = new SmsOtpLeg({ sms: over.sms ?? sim, store, clock, hash, allowedPrefixes: over.allowedPrefixes ?? ['+972', '+1'], phoneDailyCap: over.phoneDailyCap ?? 100_000, hourlyCeiling: over.hourlyCeiling ?? 100_000 });
   const lastCode = (): string => sim.sent.at(-1)!.data['code']!;
   return { leg, sim, store, clock, lastCode };
 }
@@ -141,11 +141,80 @@ describe('SmsOtpLeg', () => {
     expect(b.store.openCount()).toBe(0);
   });
 
-  it('refuses a number that is not E.164 before anything is stored or sent', async () => {
+  it('refuses a number that is not E.164 before anything is stored or sent: no spaces, no 00 prefix, no missing plus', async () => {
     const { leg, sim, store } = build();
-    await expect(leg.startOtp('0501234567')).rejects.toBeInstanceOf(AuthError);
+    for (const bad of ['0501234567', '+972 50 123 4567', '+972-501234567', '00972501234567', '972501234567', '+0501234567', '+9725012345678901', '']) {
+      await expect(leg.startOtp(bad), bad).rejects.toMatchObject({ code: 'OTP_REFUSED' });
+    }
     expect(sim.sent).toHaveLength(0);
     expect(store.ids()).toHaveLength(0);
+  });
+
+  it('the destination allow-list: a number under a listed prefix is sent to, any other is refused with the same answer as a malformed one, and nothing is stored or sent', async () => {
+    const { leg, sim, store } = build({ allowedPrefixes: ['+972', '+1'] });
+    for (const ok of ['+972501234567', '+14155550123']) await leg.startOtp(ok);
+    expect(sim.sent.map((n) => n.to)).toEqual(['+972501234567', '+14155550123']);
+    const unlisted = await leg.startOtp('+447911123456').catch((e: AuthError) => e);
+    const malformed = await leg.startOtp('0501234567').catch((e: AuthError) => e);
+    expect(unlisted).toBeInstanceOf(AuthError);
+    expect(unlisted).toMatchObject({ code: 'OTP_REFUSED', message: (malformed as AuthError).message });
+    for (const other of ['+97150123', '+49301234567', '+8613800138000', '+37255512345']) await expect(leg.startOtp(other), other).rejects.toMatchObject({ code: 'OTP_REFUSED' });
+    expect(sim.sent).toHaveLength(2);
+    expect(store.ids()).toHaveLength(2);
+    expect(JSON.stringify(unlisted) + String((unlisted as Error).message)).not.toContain('+44');
+  });
+
+  it('a prefix is matched at the start of the number: an allowed prefix elsewhere in it does not admit it', async () => {
+    const { leg, sim } = build({ allowedPrefixes: ['+972'] });
+    await expect(leg.startOtp('+449725550123')).rejects.toMatchObject({ code: 'OTP_REFUSED' });
+    expect(sim.sent).toHaveLength(0);
+  });
+
+  it('a daily cap per phone: the next start is refused as OTP_REFUSED, sends nothing and leaves no row; another phone and the next day are untouched', async () => {
+    const { leg, sim, store, clock } = build({ phoneDailyCap: 3 });
+    for (let i = 0; i < 3; i++) await leg.startOtp(PHONE);
+    const capped = await leg.startOtp(PHONE).catch((e: AuthError) => e);
+    const unlisted = await leg.startOtp('+447911123456').catch((e: AuthError) => e);
+    expect(capped).toMatchObject({ code: 'OTP_REFUSED', message: (unlisted as AuthError).message }); // no rule names itself
+    expect(sim.sent).toHaveLength(3);
+    expect(store.ids()).toHaveLength(3);
+    await leg.startOtp('+972501234568');
+    clock.advance(2 * 3_600_000); // still inside the day
+    await expect(leg.startOtp(PHONE)).rejects.toMatchObject({ code: 'OTP_REFUSED' });
+    clock.advance(22 * 3_600_000 + 1);
+    await leg.startOtp(PHONE);
+    expect(sim.sent).toHaveLength(5);
+  });
+
+  it('a send that failed counts against the daily cap of its phone', async () => {
+    let down = true;
+    const sms: NotifyPort = { send: async () => (down ? Promise.reject(new Error('x')) : { messageId: 'm', channel: 'sms', status: 'sent' }), getDelivery: async () => Promise.reject(new Error('none')) };
+    const { leg } = build({ sms, phoneDailyCap: 2 });
+    for (let i = 0; i < 2; i++) await expect(leg.startOtp(PHONE)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    down = false;
+    await expect(leg.startOtp(PHONE)).rejects.toMatchObject({ code: 'OTP_REFUSED' });
+  });
+
+  it('a global ceiling per hour: past it a start answers PROVIDER_UNAVAILABLE and sends nothing, whoever asks; an hour later it reopens', async () => {
+    const { leg, sim, store, clock } = build({ hourlyCeiling: 4 });
+    for (let i = 0; i < 4; i++) await leg.startOtp(`+97250123456${i}`);
+    await expect(leg.startOtp('+972501234569')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(sim.sent).toHaveLength(4);
+    expect(store.ids()).toHaveLength(4);
+    clock.advance(3_600_000 + 1);
+    await leg.startOtp('+972501234569');
+    expect(sim.sent).toHaveLength(5);
+  });
+
+  it('under parallel starts no more than the cap is ever sent: one phone against its daily cap, many phones against the ceiling', async () => {
+    const onePhone = build({ phoneDailyCap: 3 });
+    const a = await Promise.allSettled(Array.from({ length: 20 }, () => onePhone.leg.startOtp(PHONE)));
+    expect(a.filter((r) => r.status === 'fulfilled').length).toBeLessThanOrEqual(3);
+    expect(onePhone.sim.sent.length).toBeLessThanOrEqual(3);
+    const many = build({ hourlyCeiling: 5 });
+    const b = await Promise.allSettled(Array.from({ length: 20 }, (_, i) => many.leg.startOtp(`+9725012345${String(10 + i)}`)));
+    expect(b.filter((r) => r.status === 'fulfilled').length).toBeLessThanOrEqual(5);
+    expect(many.sim.sent.length).toBeLessThanOrEqual(5);
   });
 
   it('writes nothing to the console and no error carries the phone or the code', async () => {
@@ -173,7 +242,7 @@ describe('SmsOtpLeg over the End User Messaging adapter (a fake client, no AWS)'
   const make = (client: ConstructorParameters<typeof EumSmsNotifyAdapter>[0]['client']) => {
     const store = new InMemoryOtpChallengeStore();
     const sms = new EumSmsNotifyAdapter({ client, originationIdentity: 'pool-0123', templates });
-    return { store, leg: new SmsOtpLeg({ sms, store, clock: fixedClock(), hash }) };
+    return { store, leg: new SmsOtpLeg({ sms, store, clock: fixedClock(), hash, allowedPrefixes: ['+972'], phoneDailyCap: 100, hourlyCeiling: 100 }) };
   };
 
   it('renders the template with the code and sends exactly one message, as transactional; the code the member reads verifies', async () => {

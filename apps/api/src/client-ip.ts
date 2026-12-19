@@ -32,3 +32,23 @@ export function clientIp(req: HttpRequest): string | undefined {
   if (last !== undefined && IP.test(last) && isPrivateIp(last)) last = hops.pop();
   return last && IP.test(last) && !isPrivateIp(last) ? last : undefined;
 }
+
+/**
+ * T-1692: the key a per-address rate limit counts under. IPv4: the address. IPv6: its /64 (`v6:` and the first four 16-bit groups, written in
+ * full), because one subscriber is routed a whole /64 and can use any address in it, so counting single IPv6 addresses is no limit at all. An
+ * IPv4-mapped IPv6 address is the IPv4 address. Anything that does not parse is returned as it came (`clientIp` already admits only address-shaped text).
+ */
+export function rateBucketOf(ip: string): string {
+  const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(ip);
+  if (mapped) return mapped[1]!;
+  if (!ip.includes(':')) return ip;
+  const halves = ip.toLowerCase().split('::');
+  if (halves.length > 2) return ip;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return ip;
+  const groups = [...head, ...Array<string>(halves.length === 2 ? missing : 0).fill('0'), ...tail];
+  if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return ip;
+  return `v6:${groups.slice(0, 4).map((g) => g.padStart(4, '0')).join(':')}`;
+}

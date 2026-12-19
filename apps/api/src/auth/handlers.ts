@@ -3,7 +3,7 @@
 // other module uses. Handlers are pure functions over HttpRequest; see ../http.ts.
 import { DomainError } from '@zuz/domain';
 import type { PasskeyAuthenticationResponse, PasskeyRegistrationResponse } from '@zuz/ports';
-import { clientIp } from '../client-ip.ts';
+import { clientIp, rateBucketOf } from '../client-ip.ts';
 import { created, ok, requirePrincipal, route, type Handler, type HttpRequest, type Principal } from '../http.ts';
 import type { CeremonyRateLimiter } from './rate-limit.ts';
 import type { OtpService } from './otp.ts';
@@ -63,7 +63,7 @@ export function authHandlers(deps: AuthDeps): Record<string, Handler> {
   const startOtp: Handler<{ phone: string; locale?: 'en' | 'he' }> = async (req) => {
     // T-1692: each start can send a paid SMS, so one address gets OTP_STARTS_PER_MINUTE of them, in a bucket of its own (per phone, `OtpService` caps it too).
     const address = clientIp(req);
-    if (address !== undefined) await deps.ceremonyRate.checkKey(address, OTP_START_BUCKET, req.now, 'Too many codes requested from this network; try again in a minute', undefined, OTP_STARTS_PER_MINUTE);
+    if (address !== undefined) await deps.ceremonyRate.checkKey(rateBucketOf(address), OTP_START_BUCKET, req.now, 'Too many codes requested from this network; try again in a minute', undefined, OTP_STARTS_PER_MINUTE);
     return created(await deps.otp.start({ phone: req.body.phone, locale: req.body.locale ?? 'en' }));
   };
 

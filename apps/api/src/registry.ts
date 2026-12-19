@@ -307,6 +307,10 @@ export interface AuthOtpOverride {
   provider: 'eum-sms';
   store: OtpChallengeStore;
   hash(otpId: string, code: string): Uint8Array;
+  /** The cost guards (`AUTH_OTP_*` in the config): destination prefixes, codes per phone per day, codes per hour for the leg. */
+  allowedPrefixes: readonly string[];
+  phoneDailyCap: number;
+  hourlyCeiling: number;
 }
 
 /** T-1506: the staff console's passkey binding: a WebAuthn adapter of its own, relying party the admin host. */
@@ -701,7 +705,7 @@ export function createRegistry(
   if (authPasskey || authOtp) {
     if (authOtp && (sms?.provider !== 'eum-sms' || !routes.sms)) throw new Error('PROVIDER_AUTH_OTP=eum-sms needs PROVIDER_NOTIFY_SMS=eum-sms');
     const passkeyLeg = authPasskey ? new WebAuthnPasskeyAdapter({ rpId: authPasskey.rpId, rpName: AUTH_RP_NAME, origins: authPasskey.origins, clock }) : simulators.simulators.auth;
-    const otpLeg = authOtp && routes.sms ? new SmsOtpLeg({ sms: routes.sms, store: authOtp.store, clock, hash: (id, code) => authOtp.hash(id, code) }) : simulators.simulators.auth;
+    const otpLeg = authOtp && routes.sms ? new SmsOtpLeg({ sms: routes.sms, store: authOtp.store, clock, hash: (id, code) => authOtp.hash(id, code), allowedPrefixes: authOtp.allowedPrefixes, phoneDailyCap: authOtp.phoneDailyCap, hourlyCeiling: authOtp.hourlyCeiling }) : simulators.simulators.auth;
     const composite: AuthPort = new CompositeAuthPort({ otp: otpLeg, passkey: passkeyLeg });
     const provider = authOtp ? (authPasskey ? 'eum-sms+webauthn' : 'eum-sms+sim') : AUTH_COMPOSITE_PROVIDER;
     simulators.registry.register('auth', provider, () => composite);
@@ -885,6 +889,9 @@ export interface ProviderConfig {
   AUTH_ORIGINS?: string | undefined;
   /** T-1692: the one-time-code leg of `auth`; `eum-sms` needs the End User Messaging SMS keys (the config has refused it without them). */
   PROVIDER_AUTH_OTP?: 'sim' | 'eum-sms' | undefined;
+  AUTH_OTP_ALLOWED_PREFIXES?: readonly string[] | undefined;
+  AUTH_OTP_PHONE_DAILY_CAP?: number | undefined;
+  AUTH_OTP_HOURLY_CEILING?: number | undefined;
   /** The keys the code hash and the sealed phone use; both processes have them. */
   PII_DATA_KEY?: Secret | undefined;
   PII_INDEX_KEY?: Secret | undefined;
@@ -1015,10 +1022,12 @@ function marketplaceOverrides(config: ProviderConfig, db: SqlClient, fetch?: typ
  */
 function authOtpOverride(config: ProviderConfig, db: SqlClient): AuthOtpOverride | undefined {
   if (config.PROVIDER_AUTH_OTP !== 'eum-sms') return undefined;
-  const { PII_DATA_KEY: dataKey, PII_INDEX_KEY: indexKey } = config;
-  if (!dataKey || !indexKey) throw new Error(needs('PROVIDER_AUTH_OTP=eum-sms', { PII_DATA_KEY: dataKey, PII_INDEX_KEY: indexKey }));
+  const { PII_DATA_KEY: dataKey, PII_INDEX_KEY: indexKey, AUTH_OTP_ALLOWED_PREFIXES: allowedPrefixes, AUTH_OTP_PHONE_DAILY_CAP: phoneDailyCap, AUTH_OTP_HOURLY_CEILING: hourlyCeiling } = config;
+  if (!dataKey || !indexKey || !allowedPrefixes || !phoneDailyCap || !hourlyCeiling) {
+    throw new Error(needs('PROVIDER_AUTH_OTP=eum-sms', { PII_DATA_KEY: dataKey, PII_INDEX_KEY: indexKey, AUTH_OTP_ALLOWED_PREFIXES: allowedPrefixes, AUTH_OTP_PHONE_DAILY_CAP: phoneDailyCap, AUTH_OTP_HOURLY_CEILING: hourlyCeiling }));
+  }
   const pii = createPiiCipher({ dataKey, indexKey });
-  return { provider: 'eum-sms', store: new PostgresOtpChallengeStore(db, pii), hash: (otpId, code) => pii.index(code, `identity.otp_challenge.code:${otpId}`) };
+  return { provider: 'eum-sms', allowedPrefixes, phoneDailyCap, hourlyCeiling, store: new PostgresOtpChallengeStore(db, pii), hash: (otpId, code) => pii.index(code, `identity.otp_challenge.code:${otpId}`) };
 }
 
 /**

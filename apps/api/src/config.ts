@@ -600,6 +600,20 @@ const shared = {
    * boots only with `eum-sms`: the guard on the auth port's mode (T-1176) refuses a simulated leg.
    */
   PROVIDER_AUTH_OTP: z.enum(['sim', 'eum-sms']).default('sim'),
+  /** T-1692: the cost guards of the real one-time-code leg (an SMS to a far-away or premium number is paid fraud). Country calling codes with their plus, comma-separated: a destination must start with one. */
+  AUTH_OTP_ALLOWED_PREFIXES: z
+    .string()
+    .transform((raw, ctx): readonly string[] => {
+      const prefixes = raw.split(',').map((p) => p.trim());
+      if (prefixes.every((p) => /^\+[1-9]\d{0,3}$/.test(p))) return prefixes;
+      ctx.addIssue({ code: 'custom', message: 'must be a comma list of country calling codes with their plus, such as +972,+1 (one to four digits each, no wildcard, no empty entry)' });
+      return z.NEVER;
+    })
+    .default(['+972', '+1']),
+  /** Codes one phone may be issued in 24 hours, failed sends included: 1 to 50. */
+  AUTH_OTP_PHONE_DAILY_CAP: z.coerce.number({ message: 'must be a whole number from 1 to 50' }).int('must be a whole number from 1 to 50').min(1, 'must be a whole number from 1 to 50').max(50, 'must be a whole number from 1 to 50').default(10),
+  /** Codes the leg may issue in an hour, for everyone: 1 to 100000. Past it a start answers PROVIDER_UNAVAILABLE and sends nothing. */
+  AUTH_OTP_HOURLY_CEILING: z.coerce.number({ message: 'must be a whole number from 1 to 100000' }).int('must be a whole number from 1 to 100000').min(1, 'must be a whole number from 1 to 100000').max(100000, 'must be a whole number from 1 to 100000').default(200),
   STAFF_AUTH_RP_ID: z.string().refine(isRpIdHost, 'must be a lower-case DNS host such as admin.zuzime.com, with no scheme, port, path, wildcard or trailing dot').optional(),
   /** Exactly `https://<STAFF_AUTH_RP_ID>`: one origin. */
   STAFF_AUTH_ORIGIN: z.string().optional(),

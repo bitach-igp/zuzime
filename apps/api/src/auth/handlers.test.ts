@@ -154,6 +154,14 @@ describe('startOtp per-address limit (T-1692)', () => {
     for (let i = 0; i < START_LIMIT + 2; i++) expect((await call('startOtp', { phone: phone(60 + i) })).status).toBe(201);
   });
 
+  it('an IPv6 client counts as its /64: rotating through the addresses of one network does not reset the count, another /64 is untouched', async () => {
+    const { call } = await app();
+    for (let i = 0; i < START_LIMIT; i++) expect((await call('startOtp', { phone: phone(i) }, from(`2001:db8:aa:bb::${(i + 1).toString(16)}`))).status).toBe(201);
+    expect((await call('startOtp', { phone: phone(40) }, from('2001:db8:aa:bb:ffff:1234:5678:9abc'))).status).toBe(429);
+    expect((await call('startOtp', { phone: phone(41) }, from('2001:db8:aa:cc::1'))).status).toBe(201);
+    expect((await call('startOtp', { phone: phone(42) }, from('203.0.113.77'))).status).toBe(201);
+  });
+
   it('the count is its own bucket: an address over the start limit can still sign in with a passkey, and the window reopens a minute later', async () => {
     const { call, clock } = await app();
     for (let i = 0; i < START_LIMIT + 1; i++) await call('startOtp', { phone: phone(i) }, from('203.0.113.53'));

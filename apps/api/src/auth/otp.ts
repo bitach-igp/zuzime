@@ -10,6 +10,8 @@ const E164 = /^\+[1-9]\d{6,14}$/;
 const OTP_SESSION_TTL_MS = 10 * 60_000;
 const STARTS_PER_WINDOW = 3;
 const START_WINDOW_MS = 10 * 60_000;
+/** The one answer for every refusal of a start (the phone's own limit, and the leg's destination and daily caps): it never says which rule fired. */
+const REFUSED_DETAIL = 'Too many codes requested; try again in a few minutes';
 
 export type OtpPurpose = 'register' | 'recovery';
 
@@ -31,16 +33,16 @@ export class OtpService {
     if (!E164.test(input.phone)) throw new DomainError('VALIDATION_FAILED', 'Phone must be E.164');
     const now = this.clock.now();
     const since = new Date(now.getTime() - START_WINDOW_MS).toISOString();
-    if ((await this.repo.countOtpStarts(input.phone, since)) >= STARTS_PER_WINDOW) {
-      throw new DomainError('RATE_LIMITED', 'Too many codes requested; try again in a few minutes');
-    }
+    // Reserved before anything is sent (T-1692): record the start, then count with it included, so parallel starts cannot all pass a count taken
+    // before any was recorded, and a start whose send fails (or is refused below) stays counted. A refused start stays in the count too.
+    await this.repo.recordOtpStart({ otpId: 'reserved', phone: input.phone, startedAt: now.toISOString() });
+    if ((await this.repo.countOtpStarts(input.phone, since)) > STARTS_PER_WINDOW) throw new DomainError('RATE_LIMITED', REFUSED_DETAIL);
     let started;
     try {
       started = await this.port.startOtp(input.phone, input.locale);
     } catch (e) {
       throw mapAuthError(e);
     }
-    await this.repo.recordOtpStart({ otpId: started.otpId, phone: input.phone, startedAt: now.toISOString() });
     return started;
   }
 
@@ -84,6 +86,8 @@ function mapAuthError(e: unknown): Error {
     switch (e.code) {
       case 'PROVIDER_UNAVAILABLE':
         return new DomainError('PROVIDER_UNAVAILABLE', 'SMS provider unavailable');
+      case 'OTP_REFUSED':
+        return new DomainError('RATE_LIMITED', REFUSED_DETAIL);
       case 'OTP_ATTEMPTS_EXHAUSTED':
         return new DomainError('RATE_LIMITED', 'Too many wrong codes; request a new one');
       case 'OTP_EXPIRED':

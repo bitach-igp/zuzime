@@ -30,6 +30,7 @@ describe('PostgresOtpChallengeStore at rest (T-1692)', () => {
     const dump = JSON.stringify((await db.query(`select * from identity.otp_challenge where otp_id = 'otp_rest'`)).rows, (_k, v: unknown) => (v instanceof Uint8Array ? Buffer.from(v).toString('latin1') : v));
     expect(dump).not.toContain('972541112233');
     expect((await db.query<{ n: number }>(`select octet_length(code_hash) as n from identity.otp_challenge where otp_id = 'otp_rest'`)).rows[0]!.n).toBe(32);
+    expect((await db.query<{ n: number }>(`select octet_length(phone_index) as n from identity.otp_challenge where otp_id = 'otp_rest'`)).rows[0]!.n).toBe(32);
     expect((await store.attempt('otp_rest'))?.phone).toBe('+972541112233');
   });
 
@@ -38,7 +39,18 @@ describe('PostgresOtpChallengeStore at rest (T-1692)', () => {
     await expect(store.create({ ...row('otp_short'), codeHash: new Uint8Array(6) })).rejects.toThrow();
   });
 
-  it('a new challenge sweeps the ones that expired more than a day before it', async () => {
+  it('the service role may update the attempts and the closing time and nothing else, and may not truncate', async () => {
+    const store = new PostgresOtpChallengeStore(db, pii);
+    await store.create(row('otp_grant'));
+    await db.asRole('club_app', async (c) => {
+      await c.query(`update identity.otp_challenge set attempts_left = 1, closed_at = now() where otp_id = 'otp_grant'`);
+      for (const sql of [`update identity.otp_challenge set code_hash = decode(repeat('00', 32), 'hex') where otp_id = 'otp_grant'`, `update identity.otp_challenge set expires_at = now() where otp_id = 'otp_grant'`, `update identity.otp_challenge set phone_index = phone_index where otp_id = 'otp_grant'`, `truncate identity.otp_challenge`]) {
+        await expect(c.query(sql), sql).rejects.toThrow(/permission denied/);
+      }
+    });
+  });
+
+  it('a new challenge sweeps the ones created more than a day before it', async () => {
     const store = new PostgresOtpChallengeStore(db, pii);
     await store.create(row('otp_old', new Date(T0.getTime() - 3 * 86_400_000)));
     await store.create(row('otp_recent', new Date(T0.getTime() - 3_600_000)));

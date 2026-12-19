@@ -28,12 +28,13 @@ function fakeEum(fail = false) {
 }
 
 /** Overrides as `overridesFromConfig` builds them for PROVIDER_AUTH_OTP=eum-sms, with the vendor client swapped for the fake. */
-function overridesFor(client: EumSmsClientLike, extra: Partial<RegistryOverrides> = {}): RegistryOverrides {
+function overridesFor(client: EumSmsClientLike, extra: Partial<RegistryOverrides> = {}, guards: { prefixes?: readonly string[]; daily?: number; hourly?: number } = {}, database: TestDatabase = db): RegistryOverrides {
   const config = {
+    AUTH_OTP_ALLOWED_PREFIXES: guards.prefixes ?? ['+972', '+1'], AUTH_OTP_PHONE_DAILY_CAP: guards.daily ?? 10, AUTH_OTP_HOURLY_CEILING: guards.hourly ?? 200,
     PROVIDER_INSTITUTION_BANKING: 'sim' as const, PROVIDER_MODE_DEFAULT: 'sandbox', PROVIDER_NOTIFY_SMS: 'eum-sms' as const, EUM_REGION: 'us-east-1', EUM_ORIGINATION_IDENTITY: 'pool-0123456789abcdef', EUM_SMS_TEMPLATES: templates,
     PROVIDER_AUTH_OTP: 'eum-sms' as const, PII_DATA_KEY: new Secret(randomBytes(32).toString('base64')), PII_INDEX_KEY: new Secret(randomBytes(32).toString('base64')),
   };
-  const o = overridesFromConfig(config, db);
+  const o = overridesFromConfig(config, database);
   expect(o.authOtp).toBeDefined();
   return { ...o, notifySms: { ...o.notifySms!, client } as NonNullable<RegistryOverrides['notifySms']>, ...extra };
 }
@@ -99,6 +100,21 @@ describe('the auth port with the SMS one-time-code leg (T-1692)', () => {
     const plain = [eum.code(), `${otpId}:${eum.code()}`, `${eum.code()}${otpId}`].map((v) => createHash('sha256').update(v).digest('hex'));
     expect(plain).not.toContain(Buffer.from(stored).toString('hex'));
     expect(Buffer.from(stored).toString('utf8')).not.toContain(eum.code());
+  });
+
+  it('the configured cost guards reach the leg: an unlisted country, the daily cap and the hourly ceiling each refuse without a vendor call', async () => {
+    const eum = fakeEum();
+    const own = await createTestDatabase(); // its own schema: the ceiling counts the leg's whole last hour
+    const { registry } = createRegistry('sandbox', systemClock(), { ...overridesFor(eum.client, {}, { prefixes: ['+972'], daily: 2, hourly: 3 }, own), authPasskey: passkey });
+    const auth = registry.resolve<AuthPort>('auth', 'IL');
+    await expect(auth.startOtp('+14155550123')).rejects.toMatchObject({ code: 'OTP_REFUSED' });
+    expect(eum.bodies).toHaveLength(0);
+    for (let i = 0; i < 2; i++) await auth.startOtp('+972501117777');
+    await expect(auth.startOtp('+972501117777')).rejects.toMatchObject({ code: 'OTP_REFUSED' });
+    await auth.startOtp('+972501117778'); // the third of the hour in this run
+    await expect(auth.startOtp('+972501117779')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(eum.bodies).toHaveLength(3);
+    await own.close();
   });
 
   it('the hash is 32 bytes, repeatable, and differs for another challenge id, another code, and another PII index key', () => {

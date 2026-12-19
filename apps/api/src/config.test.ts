@@ -1404,6 +1404,26 @@ describe('PROVIDER_AUTH_OTP, the one-time-code leg (T-1692)', () => {
     expect(() => loadApiConfig({ ...env, ...noCode })).not.toThrow(); // a sim leg asks nothing of the copy
   });
 
+  it('the cost guards: destination prefixes default to +972 and +1, and the daily and hourly caps have bounded defaults', () => {
+    for (const load of [loadApiConfig, loadWorkerConfig]) {
+      const c = load(env);
+      expect([c.AUTH_OTP_ALLOWED_PREFIXES, c.AUTH_OTP_PHONE_DAILY_CAP, c.AUTH_OTP_HOURLY_CEILING]).toEqual([['+972', '+1'], 10, 200]);
+    }
+    expect(loadApiConfig({ ...env, AUTH_OTP_ALLOWED_PREFIXES: '+972, +44 ,+1242' }).AUTH_OTP_ALLOWED_PREFIXES).toEqual(['+972', '+44', '+1242']);
+    expect(loadApiConfig({ ...env, AUTH_OTP_PHONE_DAILY_CAP: '3', AUTH_OTP_HOURLY_CEILING: '50' })).toMatchObject({ AUTH_OTP_PHONE_DAILY_CAP: 3, AUTH_OTP_HOURLY_CEILING: 50 });
+  });
+
+  it('refuses a prefix list that is not country calling codes with their plus, and caps outside their bounds, never quoting the value', () => {
+    for (const bad of ['972', '+972,', ',+972', '+', '+0', '+972*', '*', '+12345', '00972', '+972;+1', '+9 72']) {
+      const err = thrown(() => loadApiConfig({ ...env, AUTH_OTP_ALLOWED_PREFIXES: bad }));
+      expect(keyIssues(err, 'AUTH_OTP_ALLOWED_PREFIXES'), bad).not.toBe('');
+      expect(JSON.stringify(err.invalid)).not.toContain(bad === '' ? 'never' : `"${bad}"`);
+    }
+    for (const [key, bad] of [['AUTH_OTP_PHONE_DAILY_CAP', '0'], ['AUTH_OTP_PHONE_DAILY_CAP', '51'], ['AUTH_OTP_PHONE_DAILY_CAP', '2.5'], ['AUTH_OTP_PHONE_DAILY_CAP', 'many'], ['AUTH_OTP_HOURLY_CEILING', '0'], ['AUTH_OTP_HOURLY_CEILING', '100001'], ['AUTH_OTP_HOURLY_CEILING', '-1']] as const) {
+      expect(keyIssues(thrown(() => loadApiConfig({ ...env, [key]: bad })), key), `${key}=${bad}`).not.toBe('');
+    }
+  });
+
   it('NEW-18: staging keeps the simulated one-time-code leg, and production does not boot on it', () => {
     const staging = { ...env, APP_ENV: 'staging', ...passkey('staging.zuzime.com') };
     const prod = { ...env, APP_ENV: 'prod', ...passkey('zuzime.com') };
