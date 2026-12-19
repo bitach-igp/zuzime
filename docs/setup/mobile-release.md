@@ -182,23 +182,39 @@ Version numbers: `appVersionSource` is `remote` and `production` auto-increments
 ## 7. Privacy: the one source table for the store labels (rollout plan 3.3)
 
 This table is the single source for Apple's App Privacy answers and Google's Data safety form, and for `expo.ios.privacyManifests` in
-`app.json` (a test checks that every manifest type appears below). It is a **draft by the agent pipeline from the code and the
+`app.json` (a test checks the manifest against the rows that are collected in phase 1). It is a **draft by the agent pipeline from the code and the
 plan**, not from a review of the deployed API's stored fields or of the T-0059 bindings: **H must confirm each row against what is
 really collected before filling either form.** Nothing is used for tracking or advertising, and no data is sold or shared with
 third parties for their own use. Where a service provider processes data for us (the bank partner, SMS and e-mail delivery) Apple
 and Google treat that as collection by us, not as sharing (**verify** the current definitions).
 
-| Data | Why collected | Apple manifest type | Apple label | Google Data safety type | Linked to the person | When |
-|---|---|---|---|---|---|---|
-| Name | Account, sending and receiving, receipts | `NSPrivacyCollectedDataTypeName` | Contact Info, Name | Personal info, Name | Yes | Sign-up and profile |
-| E-mail address | Account, receipts, notices | `NSPrivacyCollectedDataTypeEmailAddress` | Contact Info, Email Address | Personal info, Email address | Yes | Sign-up, profile |
-| Phone number | Sign-in code, recipient lookup, notices | `NSPrivacyCollectedDataTypePhoneNumber` | Contact Info, Phone Number | Personal info, Phone number | Yes | Sign-up; a recipient's number when the member picks or types one |
-| Device and install id, push token | Passkey and session binding, fraud limits, push delivery | `NSPrivacyCollectedDataTypeDeviceID` | Identifiers, Device ID | Device or other IDs | Yes | After sign-in; push token registered after sign-in and removed on sign-out through `POST` and `DELETE /me/push-token` (T-1255 and T-1258; the APNs key and FCM credentials are a person's, in Expo, H) |
-| Financial info (balances, transfers, payment methods as the API stores them; never card numbers in the app) | The product's money features, when switched on | `NSPrivacyCollectedDataTypeOtherFinancialInfo` | Financial Info, Other Financial Info (and Payment Info if the bank partner's flow collects it in the app: **verify**) | Financial info, Other financial info | Yes | Only for members whose money features are on |
-| Precise location, once | Emergency help: shares one fix when the member turns it on | `NSPrivacyCollectedDataTypePreciseLocation` | Location, Precise Location | Location, Precise location | Yes | Only on the emergency screen, only when the member opts in |
-| A picked contact (name, number) | Choose a recipient | none beyond Name and Phone Number above | Contact Info (as above); Contacts is **not** collected, since the app reads one contact the member chooses, not the list | Contacts: not collected (**verify**) | Yes | Only when the member picks one |
-| Identity documents, selfie | KYC for money features | not in the app: **verify** whether the provider's flow runs in the app (T-1112) and add the type if so | (Sensitive Info, Other) | (Personal info, Other) | Yes | Not in phase 1 |
-| Diagnostics, crash logs | none collected in the app today | none | none | none | | |
+| Data | Why collected | Apple manifest type | Apple label | Google Data safety type | Linked to the person | When | Source in code |
+|---|---|---|---|---|---|---|---|
+| Name | Account, sending and receiving, receipts | `NSPrivacyCollectedDataTypeName` | Contact Info, Name | Personal info, Name | Yes | Sign-up and profile | `apps/mobile/app/settings/name.tsx` |
+| E-mail address | Account, receipts, notices | `NSPrivacyCollectedDataTypeEmailAddress` | Contact Info, Email Address | Personal info, Email address | Yes | Not collected in phase 1: the app has no field for the member's own address; a funder's invitation by e-mail reads the invitee's address only while `billing.stripe` or `wallet.funderLink` is on | `apps/mobile/app/funder/invite.tsx`, `apps/mobile/app/funder/link-invite.tsx` |
+| Phone number | Sign-in code, recipient lookup, notices | `NSPrivacyCollectedDataTypePhoneNumber` | Contact Info, Phone Number | Personal info, Phone number | Yes | Sign-up; a recipient's number is typed only in the send and invite screens, which need `p2p.enabled` or `phase1.recipientInvite`, and a funder's invitation screens also take a number, while `billing.stripe` or `wallet.funderLink` is on | `apps/mobile/app/(auth)/signin.model.ts`, `apps/mobile/app/funder/invite.tsx`, `apps/mobile/app/funder/link-invite.tsx` |
+| User ID and passkey (the account's party id, session tokens, the passkey's credential id and public key) | Account, sign-in, session | `NSPrivacyCollectedDataTypeUserID` | Identifiers, User ID | Personal info, User IDs | Yes | Sign-up and every sign-in | `apps/mobile/src/session.ts`, `apps/mobile/src/secure-session.ts`, `apps/mobile/src/native-passkeys.ts` |
+| Device and install id, device model, language, push token | Passkey and session binding, fraud limits, a label for the passkey in the device list, the language of the sign-in code, push delivery | `NSPrivacyCollectedDataTypeDeviceID` | Identifiers, Device ID | Device or other IDs | Yes | After sign-in: the install id rides with every passkey step; the device model (the hardware name, never the owner's name for the phone) is sent with the passkey registration and shown in the device list; the language (`en` or `he`) goes with the sign-in code request and the consent; the push token is registered after sign-in and removed on sign-out through `POST` and `DELETE /me/push-token` (T-1255 and T-1258; the APNs key and FCM credentials are a person's, in Expo, H) | `apps/mobile/src/session.ts`, `apps/mobile/src/device.ts`, `apps/mobile/src/native-device.ts`, `apps/mobile/app/(auth)/sign-in.tsx`, `apps/mobile/src/api.ts`, `apps/mobile/src/native-push.ts` |
+| Referral code | Link a new account to the member whose code it carries | `NSPrivacyCollectedDataTypeOtherUserContent` | User Content, Other User Content (**verify**) | App activity, Other user-generated content (**verify**) | Yes | Sign-up, when the member types a code or opens a link that carries one; the API records the attribution only while `growth.referral` is on | `apps/mobile/app/(auth)/signin.model.ts`, `apps/api/src/referral/referral.ts` |
+| Consent record (the document versions accepted, the device id and the locale, en or he) | Evidence that the member accepted the legal text in force | `NSPrivacyCollectedDataTypeDeviceID` (the device id, as in the row above) | Identifiers, Device ID (as above) | Device or other IDs (as above) | Yes | At sign-up and when a new version of a document is in force; the record holds no IP address | `apps/mobile/src/consent.ts`, `apps/api/src/legal/routes.ts`, `apps/api/src/legal/service.ts` |
+| OS version and platform (sent as the wallet provisioning device label) | Add a card to the phone's wallet | `NSPrivacyCollectedDataTypeDeviceID` | Identifiers, Device ID (as above) | Device or other IDs (as above) | Yes | When `card.pushProvisioning` is on: when the member adds a card to the phone's wallet | `apps/mobile/app/card/index.tsx`, `apps/mobile/app/card/card.model.ts` |
+| Recipient profile (category, program, and a free-text "Israel connection") | Say who the member is to Israel, for the send and qualification features | `NSPrivacyCollectedDataTypeSensitiveInfo` | Sensitive Info | Personal info, Other info (and Political or religious beliefs when a category names a religious role: **verify**) | Yes | When `phase1.recipientProfile` is on: the sign-up step and "Your Israel profile" in Settings | `apps/mobile/app/(auth)/profile.model.ts`, `apps/mobile/src/api.ts` |
+| Financial info (balances, transfers, payment methods as the API stores them; never card numbers in the app) | The product's money features, when switched on | `NSPrivacyCollectedDataTypeOtherFinancialInfo` | Financial Info, Other Financial Info (and Payment Info if the bank partner's flow collects it in the app: **verify**) | Financial info, Other financial info | Yes | Not collected in phase 1: the money screens appear only while the wallet or card capability is on (`wallet.enabled`, `card.virtual`, `p2p.enabled`) | `apps/mobile/app/(tabs)/home.model.ts` |
+| Network address, stored (the caller's address, with a fee authorization and with its revocation) | Evidence of the member's authorization of the monthly fee | `NSPrivacyCollectedDataTypeOtherDataTypes` (**verify** the Apple type) | Other Data, Other Data Types (**verify**) | Device or other IDs (**verify**) | Yes | When `billing.monthlyFee` is on: at grant and at revoke | `apps/api/src/billing/fee-authorization-handlers.ts`, `apps/api/src/billing/fee-authorization.ts` |
+| Network address, sent for a hosted load (read from the connection and passed to the bank partner; not stored on the transfer) | The bank partner's consent record for a hosted load | `NSPrivacyCollectedDataTypeOtherDataTypes` (**verify** the Apple type) | Other Data, Other Data Types (**verify**) | Device or other IDs (**verify**) | Yes | When `wallet.enabled` is on: when the member starts a hosted load | `apps/api/src/wallet/handlers.ts`, `apps/api/src/wallet/loads.ts` |
+| Network address, sent for a US bank application (the requester's address, passed to the bank partner) | An institution's application form | `NSPrivacyCollectedDataTypeOtherDataTypes` (**verify** the Apple type) | Other Data, Other Data Types (**verify**) | Device or other IDs (**verify**) | Yes | When `institutions.usBanking` is on: when staff link an institution's US bank | `apps/api/src/institutions/us-banking.ts` |
+| Precise location, once | Emergency help: shares one fix when the member turns it on | `NSPrivacyCollectedDataTypePreciseLocation` | Location, Precise Location | Location, Precise location | Yes | Only on the emergency screen, only when the member opts in | `apps/mobile/app/help/emergency.tsx`, `apps/mobile/src/native-device.ts` |
+| A picked contact (name, number) | Would choose a recipient | none | Contacts: not collected | Contacts: not collected (**verify**) | | Not collected in phase 1: the app binds no contact picker and declares no contacts permission | `apps/mobile/src/native-device.ts` |
+| Identity documents, selfie | KYC for money features | not in the app: **verify** whether the provider's flow runs in the app (T-1112) and add the type if so | (Sensitive Info, Other) | (Personal info, Other) | Yes | Not collected in phase 1 | |
+| Diagnostics, crash logs | No analytics or crash SDK is bound | none | none | none | | Not collected in phase 1 | `apps/mobile/package.json` |
+
+How to read the **When** column: a row that starts "When `flag` is on" is added to the manifest and to both store forms before that flag is
+turned on; a row that starts "Not collected in phase 1" is listed so the forms answer it, and its type stays out of the manifest. A flag named in
+a "Not collected in phase 1" row (e-mail address, financial info), and a contact picker, MUST NOT be turned on before the manifest change, a native build and the updated store forms. The
+manifest in `app.json` names exactly the types of the rows that are collected in phase 1, and every row that collects data cites a source
+file (a test in `apps/mobile/src/config.test.ts` checks both). The API also counts passkey sign-in requests per source address for a rate
+limit: only a keyed hash of the address is kept, in a counter with no account id, which is swept after its window
+(`apps/api/src/auth/rate-limit.ts`); confirm the form answer for it with the rows above (**verify**).
 
 Security practices answers (Google): data encrypted in transit (yes); a way to request deletion (yes: close account, `app/settings/close.tsx`;
 closing erases the member's contact data, T-1261, behind `phase1.accountErasure`, off until counsel confirms). What closing erases: the phone
@@ -216,12 +232,15 @@ writes a string; `expo-location` reads one foreground fix. Any category the gene
 is a review item before submission, not a guess made here.
 
 Permission strings in `app.json` (English only for now; localized strings are a follow-up):
-contacts (one contact), location when in use (emergency). **No camera, photo library, microphone, Bluetooth, Face ID or tracking
+location when in use (emergency). **No contacts, camera, photo library, microphone, Bluetooth, Face ID or tracking
 string is declared**, because no code uses them (step-up is a passkey, and system passkey prompts need no Face ID string); adding
 one, or `USE_BIOMETRIC` on Android, is a decision for T-0059 only if it binds `LocalAuthentication`. Android declares
 `POST_NOTIFICATIONS`, and, since T-1254, `ACCESS_FINE_LOCATION` and `ACCESS_COARSE_LOCATION` (foreground only: no background location,
 no foreground service). T-0059 must remove any of these its bindings turn out not to use: an unused permission string is a
 review question.
+
+A permission string and the privacy manifest are part of the native build: a change to either reaches members with a new native build and
+its store submission, not with an over-the-air update.
 
 ## 8. How an Apple or Google reviewer sees the app (decision D4, taken 2026-12-03)
 

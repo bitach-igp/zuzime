@@ -236,6 +236,15 @@ interface AppJson {
   };
 }
 
+/** Every non-test .ts and .tsx file under a directory, recursively. */
+function sourceFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) return e.name === 'node_modules' ? [] : sourceFiles(full);
+    return /\.tsx?$/.test(e.name) && !/\.test\.tsx?$/.test(e.name) ? [full] : [];
+  });
+}
+
 describe('app.json and the web site agree (T-0058, owner decision 2026-12-03)', () => {
   const app = json<AppJson>('../app.json').expo;
   const ids = read('../../web/src/app-ids.ts');
@@ -279,7 +288,7 @@ describe('app.json and the web site agree (T-0058, owner decision 2026-12-03)', 
 
   it('declares the permission strings it needs and none for the camera, photos or Face ID, which no code uses (T-0059 adds Face ID only if it binds LocalAuthentication); Android has notifications and foreground location only (T-1254)', () => {
     const plist = app.ios?.infoPlist ?? {};
-    for (const key of ['NSContactsUsageDescription', 'NSLocationWhenInUseUsageDescription']) expect(String(plist[key] ?? ''), key).not.toBe('');
+    expect(String(plist['NSLocationWhenInUseUsageDescription'] ?? ''), 'NSLocationWhenInUseUsageDescription').not.toBe('');
     expect(Object.keys(plist).filter((k) => /FaceID|Camera|PhotoLibrary|Microphone|Tracking|Bluetooth|Always/.test(k))).toEqual([]);
     expect(app.android?.permissions).toEqual(['android.permission.POST_NOTIFICATIONS', 'android.permission.ACCESS_FINE_LOCATION', 'android.permission.ACCESS_COARSE_LOCATION']);
   });
@@ -300,6 +309,14 @@ describe('app.json and the web site agree (T-0058, owner decision 2026-12-03)', 
   it('every type in the manifest appears in the data-use table of the runbook, the one source for the store labels', () => {
     const doc = read('../../../docs/setup/mobile-release.md');
     for (const t of app.ios?.privacyManifests?.NSPrivacyCollectedDataTypes ?? []) expect(doc, t.NSPrivacyCollectedDataType).toContain(t.NSPrivacyCollectedDataType);
+  });
+
+  it('declares no contacts usage string: no module in the app reads the address book (T-1698)', () => {
+    expect(Object.keys(app.ios?.infoPlist ?? {}).filter((k) => /Contacts/i.test(k))).toEqual([]);
+    expect(Object.keys(json<{ dependencies: Record<string, string> }>('../package.json').dependencies).filter((d) => /contacts/i.test(d))).toEqual([]);
+    for (const file of sourceFiles(path.resolve(here, '..', 'app')).concat(sourceFiles(here))) {
+      expect(readFileSync(file, 'utf8'), path.relative(here, file)).not.toMatch(/from\s*['"][^'"]*contacts[^'"]*['"]|import\s*\(\s*['"`][^'"`]*contacts|require\s*\(\s*['"`][^'"`]*contacts|import\s*['"][^'"]*contacts/i);
+    }
   });
 
   it('ties the runtime version to the app version, so an OTA update can only carry JavaScript for the same native build', () => {
@@ -571,5 +588,186 @@ describe('Android backup never carries a token or the install id (T-1250)', () =
 
   it('expo-secure-store is pinned exactly, with no range', () => {
     expect(json<{ dependencies: Record<string, string> }>('../package.json').dependencies['expo-secure-store']).toBe('58.0.3');
+  });
+});
+
+describe('the privacy label table (mobile-release.md section 7) describes what the build collects (T-1698)', () => {
+  interface Row {
+    data: string;
+    manifest: string;
+    when: string;
+    source: string;
+    /** `phase1`: collected by the phase 1 build; `flag`: collected only while a named flag is on; `none`: not collected in phase 1. */
+    status: 'phase1' | 'flag' | 'none';
+  }
+  const repoRoot = path.resolve(here, '../../..');
+  const doc = read('../../../docs/setup/mobile-release.md');
+  const section = doc.slice(doc.indexOf('## 7. Privacy'), doc.indexOf('## 8. '));
+  const cells = (line: string) => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+  const tableLines = section.split('\n').filter((l) => l.startsWith('|'));
+  const header = cells(tableLines[0] ?? '');
+  const col = (name: string) => header.indexOf(name);
+  const rows: Row[] = tableLines.slice(2).map((l) => {
+    const c = cells(l);
+    const when = c[col('When')] ?? '';
+    return {
+      data: c[col('Data')] ?? '',
+      manifest: c[col('Apple manifest type')] ?? '',
+      when,
+      source: c[col('Source in code')] ?? '',
+      status: when.startsWith('Not collected in phase 1') ? 'none' : /^When `[^`]+` is on/.test(when) ? 'flag' : 'phase1',
+    };
+  });
+  const row = (prefix: string) => rows.find((r) => r.data.startsWith(prefix));
+  const flagKeys = new Set(json<{ key: string }[]>('../../../config/flags.json').map((f) => f.key));
+  const manifestTypes = (app: AppJson['expo']) => (app.ios?.privacyManifests?.NSPrivacyCollectedDataTypes ?? []).map((t) => t.NSPrivacyCollectedDataType);
+  const expo = json<AppJson>('../app.json').expo;
+  const typesIn = (text: string) => [...text.matchAll(/`(NSPrivacyCollectedDataType\w+)`/g)].map((m) => m[1] ?? '');
+
+  it('has the columns the forms and the tests read, and one row per kind of data', () => {
+    expect(header).toEqual(['Data', 'Why collected', 'Apple manifest type', 'Apple label', 'Google Data safety type', 'Linked to the person', 'When', 'Source in code']);
+    expect(rows.length).toBeGreaterThanOrEqual(10);
+    for (const r of rows) {
+      expect(r.data, 'a row with no data name').not.toBe('');
+      expect(r.when, `${r.data}: no When cell`).not.toBe('');
+    }
+  });
+
+  it('every row that collects data cites a source file, and each file exists', () => {
+    const collecting = rows.filter((r) => r.status !== 'none');
+    expect(collecting.length).toBeGreaterThanOrEqual(8);
+    for (const r of collecting) {
+      const files = [...r.source.matchAll(/`([^`]+)`/g)].map((m) => m[1] ?? '');
+      expect(files.length, `${r.data} cites no source file`).toBeGreaterThan(0);
+      for (const f of files) expect(existsSync(path.resolve(repoRoot, f)), `${r.data}: ${f}`).toBe(true);
+    }
+  });
+
+  it('names what the app sends at sign-up and sign-in: user id and passkey, referral code, and the consent record with its locale', () => {
+    expect(row('User ID')?.status).toBe('phase1');
+    expect(row('User ID')?.manifest).toContain('NSPrivacyCollectedDataTypeUserID');
+    expect(row('Referral code')?.status).toBe('phase1');
+    expect(row('Referral code')?.manifest).toContain('NSPrivacyCollectedDataTypeOtherUserContent');
+    const consent = row('Consent record');
+    expect(consent?.status).toBe('phase1');
+    expect(consent?.data).toMatch(/locale/i);
+    expect(consent?.source).toContain('apps/api/src/legal/routes.ts');
+  });
+
+  it('the consent record says what it holds, and the API route stores no address with it', () => {
+    const consent = row('Consent record');
+    expect(consent?.data).toMatch(/device id/i);
+    expect(consent?.data).not.toMatch(/\bIP\b/);
+    // The route reads no address: no `ip` key, no shorthand `{ ip }` or `ip,`, and no call of `clientIp` (comments left out).
+    const routes = read('../../../apps/api/src/legal/routes.ts').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    expect(routes).not.toMatch(/\bip\b|clientIp|payerIp/i);
+  });
+
+  it('the recipient profile row is conditional on phase1.recipientProfile, which is a flag in the registry and defaults off', () => {
+    const r = row('Recipient profile');
+    expect(r?.status).toBe('flag');
+    expect(r?.when).toMatch(/^When `phase1\.recipientProfile` is on/);
+    expect(r?.manifest).toContain('NSPrivacyCollectedDataTypeSensitiveInfo');
+    expect(r?.source).toContain('apps/mobile/app/(auth)/profile.model.ts');
+    const flag = json<{ key: string; defaultProd: boolean }[]>('../../../config/flags.json').find((f) => f.key === 'phase1.recipientProfile');
+    expect(flag?.defaultProd).toBe(false);
+  });
+
+  it('every flag a row names exists in the flag registry', () => {
+    for (const r of rows) {
+      for (const m of r.when.matchAll(/`([a-z0-9]+\.[A-Za-z0-9.]+)`/g)) expect(flagKeys.has(m[1] ?? ''), `${r.data}: ${m[1]}`).toBe(true);
+    }
+  });
+
+  it('e-mail address and financial info are marked not collected in phase 1, and nothing in the app collects them there', () => {
+    expect(row('E-mail')?.status).toBe('none');
+    expect(row('Financial info')?.status).toBe('none');
+    const declared = manifestTypes(expo);
+    expect(declared).not.toContain('NSPrivacyCollectedDataTypeEmailAddress');
+    expect(declared).not.toContain('NSPrivacyCollectedDataTypeOtherFinancialInfo');
+    // The only e-mail field in the app is a funder's invitation of another person; no sign-up, profile or settings screen has one.
+    const appDir = path.resolve(here, '..', 'app');
+    for (const file of sourceFiles(appDir)) {
+      const rel = path.relative(appDir, file).split(path.sep).join('/');
+      if (/email-address|textContentType=.emailAddress.|autoComplete=.email./.test(readFileSync(file, 'utf8'))) expect(rel.startsWith('funder/'), rel).toBe(true);
+    }
+  });
+
+  it('the manifest declares exactly the types the phase 1 rows name: a subset of the table, and no collected type missing from it', () => {
+    const fromRows = new Set(rows.filter((r) => r.status === 'phase1').flatMap((r) => typesIn(r.manifest)));
+    const declared = manifestTypes(expo);
+    expect(new Set(declared).size).toBe(declared.length);
+    expect([...declared].sort()).toEqual([...fromRows].sort());
+    // A type named only by a row that is conditional or not collected stays out of the manifest.
+    for (const r of rows.filter((x) => x.status !== 'phase1')) {
+      for (const t of typesIn(r.manifest)) if (!fromRows.has(t)) expect(declared, `${r.data}: ${t}`).not.toContain(t);
+    }
+  });
+
+  it('a picked contact is not collected: the table says so and the app binds no contact picker', () => {
+    expect(row('A picked contact')?.status).toBe('none');
+    expect(Object.keys(expo.ios?.infoPlist ?? {})).not.toContain('NSContactsUsageDescription');
+    expect(section).not.toMatch(/NSContactsUsageDescription|contacts \(one contact\)/);
+  });
+
+  it('says that a permission string or manifest change reaches members with a native build, not an over-the-air update', () => {
+    expect(section).toMatch(/native build/i);
+    expect(section).toMatch(/over-the-air/i);
+  });
+
+  it('the phone row names the funder invitation screens, which also take a number while their flags are on', () => {
+    const r = row('Phone number');
+    expect(r?.status).toBe('phase1');
+    expect(r?.when).toMatch(/funder/i);
+    expect(r?.when).toMatch(/`billing\.stripe`/);
+    expect(r?.when).toMatch(/`wallet\.funderLink`/);
+    expect(r?.source).toContain('apps/mobile/app/funder/invite.tsx');
+    expect(r?.source).toContain('apps/mobile/app/funder/link-invite.tsx');
+    for (const f of ['invite.tsx', 'link-invite.tsx']) expect(read(`../app/funder/${f}`), f).toMatch(/phone/i);
+  });
+
+  it('the device row names each thing the app sends or stores from the phone: install id, model, language and push token', () => {
+    const r = row('Device and install id');
+    expect(r?.status).toBe('phase1');
+    for (const word of [/install id/i, /device model/i, /language/i, /push token/i]) expect(r?.data, String(word)).toMatch(word);
+    for (const f of ['apps/mobile/app/(auth)/sign-in.tsx', 'apps/mobile/src/native-push.ts', 'apps/mobile/src/session.ts', 'apps/mobile/src/api.ts']) expect(r?.source, f).toContain(f);
+    // The model is the passkey's device label, sent with the registration; the push token goes to the push route; the language rides with the code request.
+    expect(read('../app/(auth)/sign-in.tsx')).toMatch(/info\.model/);
+    expect(read('../src/api.ts')).toMatch(/registerPasskey:[\s\S]{0,200}deviceName/);
+    expect(read('../src/api.ts')).toMatch(/startOtp: \(\{ phone, locale \}\)/);
+  });
+
+  it('the OS version and platform leave the phone only as the wallet provisioning label, while `card.pushProvisioning` is on', () => {
+    const r = row('OS version and platform');
+    expect(r?.status).toBe('flag');
+    expect(r?.when).toMatch(/^When `card\.pushProvisioning` is on/);
+    expect(r?.source).toContain('apps/mobile/app/card/index.tsx');
+    expect(read('../app/card/index.tsx')).toMatch(/platform\}:\$\{device\.info\.osVersion/);
+  });
+
+  it('the raw network address the API stores or forwards has one row per place, each conditional on a money flag that defaults off and each citing the code that reads it', () => {
+    const expected: { prefix: string; flag: string }[] = [
+      { prefix: 'Network address, stored', flag: 'billing.monthlyFee' },
+      { prefix: 'Network address, sent for a hosted load', flag: 'wallet.enabled' },
+      { prefix: 'Network address, sent for a US bank application', flag: 'institutions.usBanking' },
+    ];
+    const registry = json<{ key: string; defaultProd: boolean }[]>('../../../config/flags.json');
+    for (const { prefix, flag } of expected) {
+      const r = row(prefix);
+      expect(r?.status, prefix).toBe('flag');
+      expect(r?.when, prefix).toMatch(new RegExp(`^When \`${flag.replace('.', '\\.')}\` is on`));
+      expect(registry.find((f) => f.key === flag)?.defaultProd, flag).toBe(false);
+      const files = [...(r?.source ?? '').matchAll(/`([^`]+)`/g)].map((m) => m[1] ?? '');
+      expect(files.some((f) => /\bclientIp\b/.test(readFileSync(path.resolve(repoRoot, f), 'utf8'))), `${prefix}: no cited file reads the client address`).toBe(true);
+      // A conditional row's type stays out of the manifest.
+      expect(manifestTypes(expo).some((t) => (r?.manifest ?? '').includes(t)), prefix).toBe(false);
+    }
+    expect(row('Network address, stored')?.source).toContain('apps/api/src/billing/fee-authorization.ts');
+    expect(section).toContain('apps/api/src/auth/rate-limit.ts');
+  });
+
+  it('a flag named in a not-collected row is not turned on before the manifest change, a native build and the store forms', () => {
+    expect(section).toMatch(/MUST NOT be turned on before the manifest change, a native build and the updated store forms/);
+    for (const prefix of ['E-mail', 'Financial info']) expect(row(prefix)?.status, prefix).toBe('none');
   });
 });
