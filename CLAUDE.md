@@ -14,7 +14,7 @@ adds what a session needs to work here without rediscovering it.
   green, plus `pnpm db:lint` when a migration changed.
 
 ## Autopilot
-The card pipeline (scout, code, review, merge gate, revert rule) is the `club-autopilot` skill; run it with `/autopilot`. Model routing is pinned by the subagents in `.claude/agents/`: `scout` (Haiku), `reviewer` (Sonnet), `reviewer-money` (Opus, every money, auth or infra card), `slicer` (Opus). Progress log: `docs/ops/autopilot-log.md` (a fourth permitted shared file alongside the three below: one line appended per card in its PR).
+The card pipeline (scout, code, review, merge gate, revert rule) is the `club-autopilot` skill; run it with `/autopilot`. Model routing is pinned by the subagents in `.claude/agents/`: `scout` (Haiku), `coder` (Sonnet), `reviewer` (Sonnet), `reviewer-money` (Opus, every money, auth or infra card), `slicer` (Opus), `triage` (Opus, after two failed fix rounds). The merge gate is procedural: the orchestrator checks CI and the `autopilot/review` record on the head itself. Up to three lanes (git worktrees, chosen by `node tools/cards/graph.mjs lanes --max 3`; a card on shared plumbing runs alone). Commits and PRs come from the `zuz-autopilot` GitHub App. Progress log: one file per card, `docs/ops/autopilot-log/T-NNNN.md`, written in the card's PR (not a shared file); `docs/ops/autopilot-log.md` is frozen.
 
 ## Where things live
 - Deterministic workflow bodies (`runLoad`, `runSend`, `runPayout`) live in `apps/api`; `apps/worker`
@@ -48,9 +48,9 @@ The card pipeline (scout, code, review, merge gate, revert rule) is the `club-au
 - Forward-only, numbered, under `db/migrations/<schema>/` (see the `club-ddl` skill). After adding one:
   `atlas migrate hash --dir file://db/migrations/ledger` to refresh `atlas.sum`, then `pnpm db:lint`.
 - A new constraint goes on `NOT VALID` when every existing row already satisfies it (Squawk, and no scan).
-- The real Postgres apply happens on the desktop: commit a request in `handoff/desktop/` per
-  `handoff/README.md`. Put each statement whose success another one depends on in its own `psql -c`;
-  one `-c` is one transaction, so a deliberately failing insert rolls back its predecessors.
+- The real Postgres apply is proven by the `postgres` CI job on the pull request (roles, `db/migrate.mjs` twice, the real-Postgres
+  suites); no desktop request. In a `*.pg.test.ts` or a db/it test, one `psql -c` or statement batch is one transaction, so a
+  deliberately failing insert rolls back its predecessors: keep each dependent statement separate.
 
 ## TypeScript house style
 - `exactOptionalPropertyTypes` is on: spread optional fields conditionally (`...(x ? { x } : {})`) and

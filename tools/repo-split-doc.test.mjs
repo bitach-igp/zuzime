@@ -115,13 +115,14 @@ test('TST-SPL-002: every top-level directory and every workflow is in exactly on
   for (const [a, sa] of side) for (const [b, sb] of side) if (a !== b && a.endsWith('/') && b.startsWith(a) && sa !== sb) overlaps.push(`${a} > ${b}`);
   assert.deepEqual(overlaps.sort(), [
     'docs/ops/ > docs/ops/autopilot-log.md',
+    'docs/ops/ > docs/ops/autopilot-log/',
     'tools/ > tools/release/deploy/',
     'tools/ > tools/release/prod/',
     'tools/ > tools/runner/',
   ]);
   assert.match(doc(), /most specific row wins/, 'the doc must state the most-specific-row rule');
   for (const [path, want] of [['tools/smoke/index.mjs', 'Public'], ['tools/runner/setup.sh', 'Private'], ['tools/release/deploy/deploy.sh', 'Private'], ['tools/release/release.test.mjs', 'Public'],
-    ['docs/ops/autopilot-log.md', 'Public'], ['docs/ops/store-review-log.md', 'Private'], ['infra/terraform/main.tf', 'Private'], ['handoff/README.md', 'Archive']]) {
+    ['docs/ops/autopilot-log.md', 'Public'], ['docs/ops/autopilot-log/T-0001.md', 'Public'], ['docs/ops/store-review-log.md', 'Private'], ['infra/terraform/main.tf', 'Private'], ['handoff/README.md', 'Archive']]) {
     assert.equal(classOf(path), want, `${path} resolves to ${classOf(path)}, expected ${want}`);
   }
 
