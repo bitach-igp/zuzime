@@ -28,6 +28,8 @@ describe('CompositeAuthPort (T-1213)', () => {
     expect(await port.verifyOtp('o1', '246810')).toMatchObject({ verified: true, otpSessionToken: 't' });
     expect(otp.startOtp).toHaveBeenCalledTimes(1);
     expect(otp.startOtp).toHaveBeenCalledWith('+972501234567');
+    await port.startOtp('+972501234567', 'he'); // T-1692: the locale travels to the leg
+    expect(otp.startOtp).toHaveBeenLastCalledWith('+972501234567', 'he');
     expect(otp.verifyOtp).toHaveBeenCalledTimes(1);
     expect(otp.verifyOtp).toHaveBeenCalledWith('o1', '246810');
     untouched(passkey);

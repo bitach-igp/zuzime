@@ -3,6 +3,7 @@
 // other module uses. Handlers are pure functions over HttpRequest; see ../http.ts.
 import { DomainError } from '@zuz/domain';
 import type { PasskeyAuthenticationResponse, PasskeyRegistrationResponse } from '@zuz/ports';
+import { clientIp, rateBucketOf } from '../client-ip.ts';
 import { created, ok, requirePrincipal, route, type Handler, type HttpRequest, type Principal } from '../http.ts';
 import type { CeremonyRateLimiter } from './rate-limit.ts';
 import type { OtpService } from './otp.ts';
@@ -11,13 +12,17 @@ import type { RecoveryService } from './recovery.ts';
 import type { StepUpService } from './step-up.ts';
 import type { TokenService } from './tokens.ts';
 
+/** The per-address bucket and limit of `startOtp` (T-1692). */
+const OTP_START_BUCKET = 'identity.auth_rate_bucket.otp_start';
+const OTP_STARTS_PER_MINUTE = 10;
+
 export interface AuthDeps {
   otp: OtpService;
   passkeys: PasskeyService;
   recovery: RecoveryService;
   tokens: TokenService;
   stepUp: StepUpService;
-  /** The per-address limit shared by registerPasskey, authenticatePasskey and stepUp (T-1229). */
+  /** The per-address limit shared by registerPasskey, authenticatePasskey and stepUp (T-1229); `startOtp` counts in its own bucket through `checkKey`. */
   ceremonyRate: CeremonyRateLimiter;
 }
 
@@ -55,7 +60,12 @@ const deviceIdOf = (body: { deviceId?: unknown } | undefined): string => {
 };
 
 export function authHandlers(deps: AuthDeps): Record<string, Handler> {
-  const startOtp: Handler<{ phone: string; locale?: 'en' | 'he' }> = async (req) => created(await deps.otp.start({ phone: req.body.phone, locale: req.body.locale ?? 'en' }));
+  const startOtp: Handler<{ phone: string; locale?: 'en' | 'he' }> = async (req) => {
+    // T-1692: each start can send a paid SMS, so one address gets OTP_STARTS_PER_MINUTE of them, in a bucket of its own (per phone, `OtpService` caps it too).
+    const address = clientIp(req);
+    if (address !== undefined) await deps.ceremonyRate.checkKey(rateBucketOf(address), OTP_START_BUCKET, req.now, 'Too many codes requested from this network; try again in a minute', undefined, OTP_STARTS_PER_MINUTE);
+    return created(await deps.otp.start({ phone: req.body.phone, locale: req.body.locale ?? 'en' }));
+  };
 
   const verifyOtp: Handler<{ otpId: string; code: string; purpose?: 'register' | 'recovery' }> = async (req) =>
     ok(await deps.otp.verify({ otpId: req.body.otpId, code: req.body.code, purpose: req.body.purpose ?? 'register' }));

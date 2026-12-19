@@ -6,7 +6,8 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { SimulatorHost } from '@zuz/simulators';
 import { assertAuthNotSimulated, assertDocumentKek, assertNoLiveFlagOnSimulator, assertOrgSsoAgreement, authPasskeyConfig, buildOrgSso, loadApiConfig, loadWorkerConfig, parseFxProviders, PORT_FLAGS, staffAuthPasskeyConfig, simulatorFlagViolations, wireOrgSso } from './config.ts';
-import { overridesFromConfig } from './registry.ts';
+import type { SqlClient } from './db.ts';
+import { createRegistry, overridesFromConfig } from './registry.ts';
 
 const SIGNING_JWK = '{"kty":"EC","crv":"P-256","x":"x","y":"y","d":"super-secret-d"}';
 const DATA_KEY = randomBytes(32).toString('base64');
@@ -1361,5 +1362,87 @@ describe('staff mail templates at boot (T-1627)', () => {
   });
   it('the other vendor\'s map is not consulted: a postmark binding ignores a stale SES map', () => {
     expect(loadApiConfig({ ...withPm(NAMES, MAILBOX), SES_REGION: 'il-central-1', SES_FROM: 'club@zuz.example', SES_TEMPLATES: sesMap([]) }).PROVIDER_NOTIFY_EMAIL).toBe('postmark');
+  });
+});
+
+// T-1692 (NEW-17, NEW-18; REQ-AUTH-001): the SMS one-time-code leg of the auth port is chosen by PROVIDER_AUTH_OTP. `sim` is the default
+// everywhere; `eum-sms` needs the End User Messaging SMS binding and its code template. Staging keeps the simulated leg (the store reviewer's
+// path, R2); production only boots with the real one, through the existing guard on the auth port's mode.
+describe('PROVIDER_AUTH_OTP, the one-time-code leg (T-1692)', () => {
+  const sms = { ...SETS['eum-sms']!.choose, ...SETS['eum-sms']!.keys };
+  const otp = { PROVIDER_AUTH_OTP: 'eum-sms', ...sms };
+  const keyIssues = (e: ConfigError, key: string) => e.invalid.filter((m) => m.startsWith(`${key}:`)).join('\n');
+  const db: SqlClient = { async query<R>() { return { rows: [] as R[], rowCount: 0 }; } };
+  const passkey = (host: string) => ({ PROVIDER_AUTH_PASSKEY: 'webauthn', AUTH_RP_ID: host, AUTH_ORIGINS: `https://${host}` });
+  /** The auth port's mode as the registry binds it for a process's config. */
+  const authMode = (raw: Record<string, string | undefined>) => {
+    const config = loadApiConfig(raw);
+    const { registry, providers } = createRegistry(config.PROVIDER_MODE_DEFAULT, undefined, overridesFromConfig(config, db));
+    return { mode: registry.bindingFor('auth', 'IL')?.mode, provider: registry.bindingFor('auth', 'IL')?.provider, providers, modeOf: (p: string) => registry.bindingFor(p, 'IL')?.mode };
+  };
+
+  it('defaults to sim, takes eum-sms, refuses any other name, for the API and the worker', () => {
+    expect(loadApiConfig(env).PROVIDER_AUTH_OTP).toBe('sim');
+    expect(loadWorkerConfig(env).PROVIDER_AUTH_OTP).toBe('sim');
+    expect(loadApiConfig({ ...env, ...otp }).PROVIDER_AUTH_OTP).toBe('eum-sms');
+    expect(loadWorkerConfig({ ...env, ...otp }).PROVIDER_AUTH_OTP).toBe('eum-sms');
+    for (const bad of ['twilio', 'notify', 'live']) expect(thrown(() => loadApiConfig({ ...env, PROVIDER_AUTH_OTP: bad })).invalid.join(), bad).toMatch(/PROVIDER_AUTH_OTP/);
+  });
+
+  it('eum-sms is refused unless the SMS channel is End User Messaging, naming PROVIDER_AUTH_OTP and never a value', () => {
+    for (const rest of [{}, { PROVIDER_NOTIFY_SMS: 'sim' }, { ...SETS['twilio']!.choose, ...SETS['twilio']!.keys }]) {
+      const err = thrown(() => loadApiConfig({ ...env, PROVIDER_AUTH_OTP: 'eum-sms', ...rest }));
+      expect(keyIssues(err, 'PROVIDER_AUTH_OTP')).toContain('PROVIDER_NOTIFY_SMS=eum-sms');
+      expect(JSON.stringify(err.invalid)).not.toContain('twilio-token-do-not-print');
+    }
+  });
+
+  it('eum-sms is refused when the SMS copy has no auth.otp template, which would fail at the first send', () => {
+    const noCode = { ...sms, EUM_SMS_TEMPLATES: '{"money.received":{"en":"a {{amount}}","he":"b {{amount}}"}}' };
+    expect(keyIssues(thrown(() => loadApiConfig({ ...env, PROVIDER_AUTH_OTP: 'eum-sms', ...noCode })), 'EUM_SMS_TEMPLATES')).toContain('auth.otp');
+    expect(() => loadApiConfig({ ...env, PROVIDER_AUTH_OTP: 'eum-sms', ...sms })).not.toThrow();
+    expect(() => loadApiConfig({ ...env, ...noCode })).not.toThrow(); // a sim leg asks nothing of the copy
+  });
+
+  it('the cost guards: destination prefixes default to +972 and +1, and the daily and hourly caps have bounded defaults', () => {
+    for (const load of [loadApiConfig, loadWorkerConfig]) {
+      const c = load(env);
+      expect([c.AUTH_OTP_ALLOWED_PREFIXES, c.AUTH_OTP_PHONE_DAILY_CAP, c.AUTH_OTP_HOURLY_CEILING]).toEqual([['+972', '+1'], 10, 200]);
+    }
+    expect(loadApiConfig({ ...env, AUTH_OTP_ALLOWED_PREFIXES: '+972, +44 ,+1242' }).AUTH_OTP_ALLOWED_PREFIXES).toEqual(['+972', '+44', '+1242']);
+    expect(loadApiConfig({ ...env, AUTH_OTP_PHONE_DAILY_CAP: '3', AUTH_OTP_HOURLY_CEILING: '50' })).toMatchObject({ AUTH_OTP_PHONE_DAILY_CAP: 3, AUTH_OTP_HOURLY_CEILING: 50 });
+  });
+
+  it('refuses a prefix list that is not country calling codes with their plus, and caps outside their bounds, never quoting the value', () => {
+    for (const bad of ['972', '+972,', ',+972', '+', '+0', '+972*', '*', '+12345', '00972', '+972;+1', '+9 72']) {
+      const err = thrown(() => loadApiConfig({ ...env, AUTH_OTP_ALLOWED_PREFIXES: bad }));
+      expect(keyIssues(err, 'AUTH_OTP_ALLOWED_PREFIXES'), bad).not.toBe('');
+      expect(JSON.stringify(err.invalid)).not.toContain(bad === '' ? 'never' : `"${bad}"`);
+    }
+    for (const [key, bad] of [['AUTH_OTP_PHONE_DAILY_CAP', '0'], ['AUTH_OTP_PHONE_DAILY_CAP', '51'], ['AUTH_OTP_PHONE_DAILY_CAP', '2.5'], ['AUTH_OTP_PHONE_DAILY_CAP', 'many'], ['AUTH_OTP_HOURLY_CEILING', '0'], ['AUTH_OTP_HOURLY_CEILING', '100001'], ['AUTH_OTP_HOURLY_CEILING', '-1']] as const) {
+      expect(keyIssues(thrown(() => loadApiConfig({ ...env, [key]: bad })), key), `${key}=${bad}`).not.toBe('');
+    }
+  });
+
+  it('NEW-18: staging keeps the simulated one-time-code leg, and production does not boot on it', () => {
+    const staging = { ...env, APP_ENV: 'staging', ...passkey('staging.zuzime.com') };
+    const prod = { ...env, APP_ENV: 'prod', ...passkey('zuzime.com') };
+    // Staging: no PROVIDER_AUTH_OTP is the simulated leg beside the real passkey leg; the binding says sim and the summary has no OTP vendor.
+    const s = authMode(staging);
+    expect(loadApiConfig(staging).PROVIDER_AUTH_OTP).toBe('sim');
+    expect(s).toMatchObject({ mode: 'sim', provider: 'sim+webauthn' });
+    expect('auth-otp' in s.providers).toBe(false);
+    expect(authMode({ ...staging, ...sms }).mode).toBe('sim'); // the SMS channel being real does not make the OTP leg real
+    // Production with the same keys is refused by the guard that reads the port's mode ...
+    const p = authMode(prod);
+    expect(p.mode).toBe('sim');
+    expect(() => assertAuthNotSimulated(p.modeOf, 'IL')).toThrow(/Production refuses to start: port auth \(IL\) is a simulator/);
+    // ... and passes once the real leg is chosen.
+    const real = authMode({ ...prod, ...otp });
+    expect(real).toMatchObject({ mode: 'sandbox', provider: 'eum-sms+webauthn' });
+    expect(real.providers['auth-otp']).toBe('eum-sms');
+    expect(() => assertAuthNotSimulated(real.modeOf, 'IL')).not.toThrow();
+    // A real OTP leg beside a simulated passkey leg is still a simulator.
+    expect(() => assertAuthNotSimulated(authMode({ ...prod, ...otp, PROVIDER_AUTH_PASSKEY: undefined, AUTH_RP_ID: undefined, AUTH_ORIGINS: undefined }).modeOf, 'IL')).toThrow(/port auth \(IL\)/);
   });
 });

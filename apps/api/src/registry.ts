@@ -35,6 +35,7 @@ import {
   StripeBillingAdapter,
   StripeFundingAdapter,
   TwilioNotifyAdapter,
+  SmsOtpLeg,
   WebAuthnPasskeyAdapter,
   verifyStripeSignature,
   type EumSmsClientLike,
@@ -47,6 +48,7 @@ import { guarded, type Metrics, type Secret } from '@zuz/domain';
 import {
   type AdvanceableClock,
   type AuthPort,
+  type OtpChallengeStore,
   type BillingPort,
   type Channel,
   type Clock,
@@ -71,6 +73,8 @@ import {
 } from '@zuz/ports';
 import { SimulatorHost, type FxSecondProvider } from '@zuz/simulators';
 import { authPasskeyConfig, parseFxProviders, staffAuthPasskeyConfig, type FxProviderChoice } from './config.ts';
+import { PostgresOtpChallengeStore } from './auth/otp-challenge-store.ts';
+import { createPiiCipher } from './crypto/pii.ts';
 import type { Database, SqlClient } from './db.ts';
 import { PostgresVendorKeyLedger } from './institutions/crowded-keys.ts';
 import { DeliveryStatusStore } from './notify/delivery-status.ts';
@@ -295,6 +299,20 @@ export interface AuthPasskeyOverride {
   origins: readonly string[];
 }
 
+/**
+ * The one-time-code leg of the `auth` port (T-1692): End User Messaging SMS sends the code. `store` keeps the challenges (Postgres in a
+ * process) and `hash` is the keyed one-way hash of a code under its challenge id. Needs the `notifySms` override to be `eum-sms`.
+ */
+export interface AuthOtpOverride {
+  provider: 'eum-sms';
+  store: OtpChallengeStore;
+  hash(otpId: string, code: string): Uint8Array;
+  /** The cost guards (`AUTH_OTP_*` in the config): destination prefixes, codes per phone per day, codes per hour for the leg. */
+  allowedPrefixes: readonly string[];
+  phoneDailyCap: number;
+  hourlyCeiling: number;
+}
+
 /** T-1506: the staff console's passkey binding: a WebAuthn adapter of its own, relying party the admin host. */
 export interface StaffAuthPasskeyOverride {
   provider: 'webauthn';
@@ -325,6 +343,8 @@ export interface RegistryOverrides {
   orgIdp?: WorkOsOrgIdpOverride;
   federatedIdp?: OidcFederatedIdpOverride;
   authPasskey?: AuthPasskeyOverride;
+  /** T-1692: the one-time-code leg; absent, it is the simulator's. */
+  authOtp?: AuthOtpOverride;
   /** T-1506: the staff passkey; absent, `staffAuthPort` is the auth simulator. Never shares the member adapter or its state. */
   staffAuthPasskey?: StaffAuthPasskeyOverride;
   /** T-1195: the FX providers `FX_PROVIDERS` and `FX_PROVIDER_MODE` chose; used only while `fxSecondProvider` is true. */
@@ -350,6 +370,8 @@ export type ProviderSummary = {
   /** Present (as `webauthn`) only when the passkey leg of `auth` is the WebAuthn adapter (T-1213); absent while it is the simulator. */
   'auth-passkey'?: 'webauthn';
   'staff-auth-passkey'?: 'webauthn';
+  /** Present (as `eum-sms`) only when the one-time-code leg of `auth` is the SMS leg (T-1692). */
+  'auth-otp'?: 'eum-sms';
   /**
    * T-1195: present only when the process was given an FX list or booted with the flag on (absent: flag off and no list, today's single provider). `fx` is the provider names joined by `_` (or `simulator`
    * while the flag is off or there is no list), `fx-mode` only with a router, `fx-second-provider` the flag as booted. Names, never a secret.
@@ -679,15 +701,21 @@ export function createRegistry(
   }
   if (Object.keys(routes).length > 0) bindBoth('notify', 'notify-router', new NotifyChannelRouter(routes, simulators.simulators.notify));
   const authPasskey = overrides.authPasskey;
-  if (authPasskey) {
-    const adapter = new WebAuthnPasskeyAdapter({ rpId: authPasskey.rpId, rpName: AUTH_RP_NAME, origins: authPasskey.origins, clock });
-    const composite: AuthPort = new CompositeAuthPort({ otp: simulators.simulators.auth, passkey: adapter });
-    simulators.registry.register('auth', AUTH_COMPOSITE_PROVIDER, () => composite);
-    // Mode `sim`, never `sandbox` and never through `bindBoth` (which writes `sandbox`): the OTP leg is still the simulator, whose one fixed
-    // code is accepted for every phone number, so production must keep refusing to boot on this port (T-1176, `assertAuthNotSimulated`).
-    // The mode is read from the whole port, not from the passkey leg: a real passkey leg does not make the port real.
-    for (const market of ['US', 'IL'] as const) simulators.registry.bind({ capability: 'auth', market, provider: AUTH_COMPOSITE_PROVIDER, mode: 'sim' });
-    providers['auth-passkey'] = 'webauthn';
+  const authOtp = overrides.authOtp;
+  if (authPasskey || authOtp) {
+    if (authOtp && (sms?.provider !== 'eum-sms' || !routes.sms)) throw new Error('PROVIDER_AUTH_OTP=eum-sms needs PROVIDER_NOTIFY_SMS=eum-sms');
+    const passkeyLeg = authPasskey ? new WebAuthnPasskeyAdapter({ rpId: authPasskey.rpId, rpName: AUTH_RP_NAME, origins: authPasskey.origins, clock }) : simulators.simulators.auth;
+    const otpLeg = authOtp && routes.sms ? new SmsOtpLeg({ sms: routes.sms, store: authOtp.store, clock, hash: (id, code) => authOtp.hash(id, code), allowedPrefixes: authOtp.allowedPrefixes, phoneDailyCap: authOtp.phoneDailyCap, hourlyCeiling: authOtp.hourlyCeiling }) : simulators.simulators.auth;
+    const composite: AuthPort = new CompositeAuthPort({ otp: otpLeg, passkey: passkeyLeg });
+    const provider = authOtp ? (authPasskey ? 'eum-sms+webauthn' : 'eum-sms+sim') : AUTH_COMPOSITE_PROVIDER;
+    simulators.registry.register('auth', provider, () => composite);
+    // Never through `bindBoth` for the sim case, and `sandbox` (as every vendor binding) only when BOTH legs are real: a simulated leg accepts one
+    // fixed code for every phone number (OTP) or any credential it is shown (passkey), so production must keep refusing to boot on the port
+    // (T-1176, `assertAuthNotSimulated`). The mode is read from the whole port, never from a leg: a real leg does not make the port real.
+    const mode = authOtp && authPasskey ? 'sandbox' : 'sim';
+    for (const market of ['US', 'IL'] as const) simulators.registry.bind({ capability: 'auth', market, provider, mode });
+    if (authPasskey) providers['auth-passkey'] = 'webauthn';
+    if (authOtp) providers['auth-otp'] = 'eum-sms';
   }
   // T-1506: the staff binding is its own adapter instance (its own consumed-challenge memory), never the member one.
   const staffPasskey = overrides.staffAuthPasskey;
@@ -859,6 +887,14 @@ export interface ProviderConfig {
   PROVIDER_AUTH_PASSKEY?: 'sim' | 'webauthn' | undefined;
   AUTH_RP_ID?: string | undefined;
   AUTH_ORIGINS?: string | undefined;
+  /** T-1692: the one-time-code leg of `auth`; `eum-sms` needs the End User Messaging SMS keys (the config has refused it without them). */
+  PROVIDER_AUTH_OTP?: 'sim' | 'eum-sms' | undefined;
+  AUTH_OTP_ALLOWED_PREFIXES?: readonly string[] | undefined;
+  AUTH_OTP_PHONE_DAILY_CAP?: number | undefined;
+  AUTH_OTP_HOURLY_CEILING?: number | undefined;
+  /** The keys the code hash and the sealed phone use; both processes have them. */
+  PII_DATA_KEY?: Secret | undefined;
+  PII_INDEX_KEY?: Secret | undefined;
   /** T-1506: the staff passkey, the same shape. */
   STAFF_AUTH_PASSKEY?: 'sim' | 'webauthn' | undefined;
   STAFF_AUTH_RP_ID?: string | undefined;
@@ -981,6 +1017,20 @@ function marketplaceOverrides(config: ProviderConfig, db: SqlClient, fetch?: typ
 }
 
 /**
+ * T-1692: the one-time-code leg for `PROVIDER_AUTH_OTP=eum-sms`. Challenges live in Postgres; a code is hashed with the PII index key (HMAC-SHA256)
+ * under the context `identity.otp_challenge.code:<otpId>`, so no new secret exists and a hash is good for its own challenge only.
+ */
+function authOtpOverride(config: ProviderConfig, db: SqlClient): AuthOtpOverride | undefined {
+  if (config.PROVIDER_AUTH_OTP !== 'eum-sms') return undefined;
+  const { PII_DATA_KEY: dataKey, PII_INDEX_KEY: indexKey, AUTH_OTP_ALLOWED_PREFIXES: allowedPrefixes, AUTH_OTP_PHONE_DAILY_CAP: phoneDailyCap, AUTH_OTP_HOURLY_CEILING: hourlyCeiling } = config;
+  if (!dataKey || !indexKey || !allowedPrefixes || !phoneDailyCap || !hourlyCeiling) {
+    throw new Error(needs('PROVIDER_AUTH_OTP=eum-sms', { PII_DATA_KEY: dataKey, PII_INDEX_KEY: indexKey, AUTH_OTP_ALLOWED_PREFIXES: allowedPrefixes, AUTH_OTP_PHONE_DAILY_CAP: phoneDailyCap, AUTH_OTP_HOURLY_CEILING: hourlyCeiling }));
+  }
+  const pii = createPiiCipher({ dataKey, indexKey });
+  return { provider: 'eum-sms', allowedPrefixes, phoneDailyCap, hourlyCeiling, store: new PostgresOtpChallengeStore(db, pii), hash: (otpId, code) => pii.index(code, `identity.otp_challenge.code:${otpId}`) };
+}
+
+/**
  * The registry's overrides for a process's config, with the Crowded key ledger in Postgres so a restart loses no key. The config
  * has already refused a `crowded` choice without all three Crowded keys; the check here only narrows the types and fails closed.
  */
@@ -988,8 +1038,10 @@ export function overridesFromConfig(config: ProviderConfig, db: SqlClient, warn?
   // `fetch` is the transport for the marketplace and identity adapters (T-0042); tests inject a fake vendor, a process passes none.
   const passkey = authPasskeyConfig(config);
   const staffPasskey = staffAuthPasskeyConfig(config);
+  const authOtp = authOtpOverride(config, db);
   const marketplace: RegistryOverrides = {
     ...marketplaceOverrides(config, db, fetch),
+    ...(authOtp ? { authOtp } : {}),
     ...(passkey ? { authPasskey: { provider: 'webauthn', rpId: passkey.rpId, origins: passkey.origins } } : {}),
     ...(staffPasskey ? { staffAuthPasskey: { provider: 'webauthn', rpId: staffPasskey.rpId, origins: staffPasskey.origins } } : {}),
   };

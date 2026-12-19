@@ -16,7 +16,7 @@
 // lock out every in-network test and job. It is NOT proof the caller is internal: a server that relays a member's ceremony through the
 // internal ALB (the staff console) must forward the browser's address, or its callers go uncounted (T-1231).
 import { DomainError } from '@zuz/domain';
-import { clientIp } from '../client-ip.ts';
+import { clientIp, rateBucketOf } from '../client-ip.ts';
 import type { SqlClient } from '../db.ts';
 import type { HttpRequest } from '../http.ts';
 import type { IdentityRepository } from './repository.ts';
@@ -43,7 +43,7 @@ export class CeremonyRateLimiter {
   async check(req: HttpRequest): Promise<void> {
     const address = clientIp(req);
     if (address === undefined) return;
-    await this.checkKey(address, this.o.bucketContext ?? INDEX_CONTEXT, req.now, 'Too many sign-in attempts from this network; try again in a minute');
+    await this.checkKey(rateBucketOf(address), this.o.bucketContext ?? INDEX_CONTEXT, req.now, 'Too many sign-in attempts from this network; try again in a minute');
   }
 
   /** Counts `subject` under `context` in the same one-minute window (a party id and an address never share a bucket); throws RATE_LIMITED with `detail` past the limit. With `via` the hit runs on that transaction client; `limit` overrides the limiter's own (T-1509: invite codes, 5). `detail` is fixed copy: never the subject or other PII. */

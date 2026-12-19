@@ -28,6 +28,16 @@ function build(limitPerMinute = 5) {
   return { limiter: new CeremonyRateLimiter({ repo: spy, index: (v, c) => pii.index(v, c), limitPerMinute }), seen };
 }
 
+describe('CeremonyRateLimiter counts an IPv6 client by its /64 (T-1692)', () => {
+  it('addresses of one /64 share the minute\'s count; another /64 and an IPv4 address do not', async () => {
+    const { limiter } = build(3);
+    for (const host of ['1', '2', '3']) await limiter.check(from(`2001:db8:5:6::${host}`));
+    await expect(limiter.check(from('2001:db8:5:6:aaaa::9'))).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+    await limiter.check(from('2001:db8:5:7::1'));
+    await limiter.check(from('203.0.113.9'));
+  });
+});
+
 describe('CeremonyRateLimiter bucket context and limit override (T-1509)', () => {
   it('two limiters over one repository with different bucket contexts keep separate counts for one address', async () => {
     const repo = new InMemoryIdentityRepository();

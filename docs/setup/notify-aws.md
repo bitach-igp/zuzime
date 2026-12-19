@@ -156,6 +156,18 @@ names in `POSTMARK_TEMPLATES`, mapped to your own template aliases).
 }
 ```
 
+## Sign-in codes (T-1692)
+
+- `PROVIDER_AUTH_OTP` picks the one-time-code leg of the `auth` port: `sim` (the default, the simulator's fixed code; staging keeps it for the store reviewer, R2) or `eum-sms`. Production boots only with `eum-sms` and a real passkey leg (`PROVIDER_AUTH_PASSKEY=webauthn`): the auth port is bound `sandbox` only then, and the T-1176 guard refuses `sim`.
+- `eum-sms` sends through the End User Messaging adapter above, so it needs `PROVIDER_NOTIFY_SMS=eum-sms` with `EUM_REGION`, `EUM_ORIGINATION_IDENTITY` and `EUM_SMS_TEMPLATES`; `EUM_CONFIGURATION_SET` and `EUM_EVENTS_TOPIC_ARN` are optional, as under "Delivery events". The sender must be registered for every country a member's number is in, where that country requires it.
+- `EUM_SMS_TEMPLATES` must hold the template `auth.otp` in `en` and `he`, with `{{code}}` as its only variable; the config refuses a map without it. The message carries the code and nothing else.
+- No new secret and no new IAM: the code hash and the sealed phone use `PII_INDEX_KEY` and `PII_DATA_KEY`, and the send uses the task role's `sms-voice:SendTextMessage` above.
+- Apply migration `identity/0019_otp_challenge.sql` before any process starts with `eum-sms`: it holds the hashed codes, so every API instance and a restart see the same challenge.
+- Set both of these in the AWS account before `PROVIDER_AUTH_OTP=eum-sms` is bound (a code to a premium or far-away number is paid fraud): a protect configuration whose country rule set allows only the destination countries of `AUTH_OTP_ALLOWED_PREFIXES`, associated with the configuration set named by `EUM_CONFIGURATION_SET` (so that key is set too); and the account's monthly text message spend limit (`MonthlySpendLimit`) at the most the sign-in codes may cost in a month.
+- The leg refuses before it sends, in this order: a destination that is not E.164 or not under a prefix in `AUTH_OTP_ALLOWED_PREFIXES` (default `+972,+1`), more than `AUTH_OTP_PHONE_DAILY_CAP` codes (default 10) to one phone in 24 hours, more than `AUTH_OTP_HOURLY_CEILING` codes (default 200) in an hour for the leg. The first two answer as a rate limit (`RATE_LIMITED`, one text for every refusal, never naming the rule); the ceiling answers `PROVIDER_UNAVAILABLE`. Failed sends count against both caps.
+- A code is six digits, valid 5 minutes, 5 attempts per code; at most 3 starts per phone in 10 minutes (a start is recorded before it is sent, and a refused start stays counted) and 10 per source address per minute (an IPv6 address counts as its /64). A send that fails answers `PROVIDER_UNAVAILABLE` and the code is closed.
+- Check: a start on a test number sends one SMS, the code verifies once, and the API log has no phone number and no code.
+
 ## Not here
 
 The SMS origination identity and sender ID registration, SES production

@@ -1,6 +1,6 @@
 // CompositeAuthPort (T-1213, REQ-AUTH-001/002/006): the auth port as two legs. The OTP leg answers `startOtp` and `verifyOtp`; the
 // passkey leg answers the four passkey methods. Nothing crosses and the composite holds no state of its own, so every challenge, code
-// and counter lives in the leg that issued it. Used while one leg is real and the other is still a simulator (a real OTP adapter is its own card).
+// and counter lives in the leg that issued it. Used while one leg is real and the other is still a simulator (the SMS one-time-code leg is `SmsOtpLeg` in `@zuz/adapters`, T-1692).
 import type { AuthPort } from './auth.ts';
 
 /** The two OTP methods of `AuthPort`. */
@@ -18,8 +18,8 @@ export class CompositeAuthPort implements AuthPort {
     this.passkey = legs.passkey;
   }
 
-  startOtp(phoneE164: string): ReturnType<AuthPort['startOtp']> {
-    return this.otp.startOtp(phoneE164);
+  startOtp(...args: Parameters<AuthPort['startOtp']>): ReturnType<AuthPort['startOtp']> {
+    return this.otp.startOtp(...args);
   }
 
   verifyOtp(otpId: string, code: string): ReturnType<AuthPort['verifyOtp']> {
