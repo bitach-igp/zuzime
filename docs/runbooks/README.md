@@ -24,6 +24,7 @@ to search for one at 03:00.
 | [RUN-13 Security alert undelivered](RUN-13-security-alert-undelivered.md) | `auth.alert_undelivered`: a new-device or passkey-added alert given up after 8 tries or left the 7-day window unsent (a ticket) | List the stopped events by party id; `gave_up` means the push provider, `expired` means the worker (check job-stale); do NOT degrade the notify binding | Check each sign-in against the member's sessions; reach the member by email or SMS when it is not clearly theirs; revoke sessions and go to RUN-07 if they do not recognise it | "A new device signed in to your Zuz account… If it was not you, tell us now." |
 | [RUN-14 Zuz staff access](RUN-14-zuz-staff-access.md) | A page (alarm "Zuz staff sign-in failures") and a mail to `STAFF_ALERT_EMAIL` for five failed Zuz staff sign-ins (`zuz_staff.sign_in_failures`); a new staff member, a lost passkey or an offboarding; fewer than two active admins | Ask the person; check the WAF rule `admin-auth-rate-limit`; suspend on `/team` when the person is not the one trying; for a missing second admin, the bootstrap's founding window | Two-person changes on `/team` (invite 72 h, re-enrolment 24 h, removal after suspension); break-glass by whoever has deploy access | In person only, never the code by e-mail |
 | [RUN-15 Mobile release halt](RUN-15-mobile-release-halt.md) | A serious problem in a released mobile build, declared in `#incidents` by a person (no alarm pages it) | Halt the staged rollout in the Play Console; pause the phased release or remove from sale in App Store Connect; switch the affected surface off with `proposeFlagFlip` and incident copy (two admins) | Fix on `main`; submit the `review` build first, then the `production` build for its own review; release by hand; flags back on only when the fixed build works | "We paused part of Zuz. We are fixing a problem in the latest update." (banner), email to members who must update |
+| [RUN-16 Sign-in code ceiling refused](RUN-16-otp-ceiling-refused.md) | `auth.otp_ceiling_refused` rises: starts the one-time-code leg's hourly ceiling refuses (read, not paged; a burst may page through the ALB 5xx alarm, RUN-05) | Read the metric for 24 hours; look for a spike that may be SMS pumping; check `AUTH_OTP_ALLOWED_PREFIXES`, the country rule set and the spend limit; check the sign-in error rate | Real demand: a card that sets a higher `AUTH_OTP_HOURLY_CEILING`; a bulk send: keep the ceiling, the account's country rule set and spend limit are the controls | "This is unavailable right now. Our team is on it." (the app's own line) |
 
 ## Alerts that page
 
@@ -51,6 +52,16 @@ Each row is an alarm in `infra/terraform/modules/alarms` whose description names
 (`apps/api/src/alarms-contract.test.ts` and `infra/terraform/tests/alarms.tftest.hcl` fail when a row has
 none). Pages go to the SNS topic `<env>-pages`, whose one subscription is the pager endpoint variable (it pages only once confirmed: `docs/setup/deploy.md`, "Confirm the pager subscription");
 a failed backup job also pages; budget notices and non-money job failures go to `<env>-tickets`.
+
+## Read, not paged
+
+These metrics are read when someone looks; no alarm of their own pages them, so they are not in the table above. An alarm for one of them is a separate infra card.
+
+| Metric | When to look | RUN |
+|---|---|---|
+| `auth.otp_ceiling_refused` | A rise in sign-up or recovery errors, a count of sign-in code starts the hourly ceiling refused, or a spike of starts that may be SMS pumping | RUN-16 |
+
+No alarm pages `auth.otp_ceiling_refused` by itself; a burst of refusals answers 503 and can trip the ALB 5xx alarm, which pages under RUN-05.
 
 ## Mailed alerts (no alarm)
 
