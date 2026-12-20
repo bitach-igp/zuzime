@@ -63,6 +63,8 @@
       ]
     },
     "web": { "bundler": "metro", "output": "single" },
-    "experiments": { "typedRoutes": false }
+    "experiments": { "typedRoutes": false },
+    "owner": "zuzime",
+    "extra": { "eas": { "projectId": "dd0154c3-1831-416f-8a4d-6b3c13681bb7" } }
   }
 }
