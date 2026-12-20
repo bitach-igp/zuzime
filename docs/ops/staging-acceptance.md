@@ -185,8 +185,9 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 
 - **Follow:** [docs/setup/secrets.md](../setup/secrets.md), "Generate and load".
 - **Follow:** [docs/setup/secrets.md](../setup/secrets.md), "Every container".
-- **Where:** PC (the tool is `node tools/secrets/index.mjs` from the checkout, Node 22); the vendor values are typed or
-  piped by the person into `aws secretsmanager put-secret-value` from CloudShell or the PC.
+- **Where:** CloudShell, WSL or another Linux or macOS shell (the tool is `node tools/secrets/index.mjs` from the checkout,
+  Node 22; it does not run from a Windows PowerShell, T-1722); the vendor values are typed or piped by the person into
+  `aws secretsmanager put-secret-value` from CloudShell.
 - **Run or check:** `node tools/secrets/index.mjs --env staging --region <staging region> --dry-run`, read it, then the
   same without `--dry-run`. Load, by hand and by name, every vendor container that the providers selected in staging's
   variables need, from "Every container". Run the dry run once more.
