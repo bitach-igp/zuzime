@@ -2,9 +2,12 @@
 // section 0 row names `PROVIDER_AUTH_OTP` and `eum-sms`, the account settings that come first (the protect configuration's
 // country rule set and the monthly spend limit) and the sender registration; the old "cannot start until a real
 // `auth` adapter is bound" wording is gone from the docs that repeated it; the section numbering is unchanged.
+// T-1710: the deep-link paths the runbook lists (section 0 row on the AASA file and the Android filter, the section 1
+// Android row, the section 2 paragraph) are the paths of `APP_LINK_PATHS` in `apps/mobile/src/deep-links.ts`, and the
+// `/link` path names the route file that answers it.
 // Node only: `node --test tools/mobile-release-doc.test.mjs`. It reads files and nothing else.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -85,4 +88,74 @@ test('(f) the readers throw on a wrong shape (the test bites)', () => {
   assert.throws(() => authRow('## 0. Named blockers\n\n| a | b |\n|---|---|\n| x | y |\n\n## 1. Next\n'), /found 0/);
   const two = '## 0. Named blockers\n\n| `auth` a |\n| `auth` b |\n\n## 1. Next\n';
   assert.throws(() => authRow(two), /found 2/);
+});
+
+// T-1710: the deep-link paths named in the runbook equal the paths the app claims.
+const LINK_ROUTE = 'apps/mobile/app/(auth)/link.tsx';
+
+// The paths of `APP_LINK_PATHS`, written the way the runbook writes them (a prefix path ends in `*`).
+const appLinkPaths = (source) => {
+  const block = source.match(/export const APP_LINK_PATHS[^=]*=\s*Object\.freeze\(\s*\[([\s\S]*?)\]\.map/);
+  assert.ok(block, 'no APP_LINK_PATHS list');
+  const paths = [...block[1].matchAll(/\{\s*kind:\s*'(exact|prefix)',\s*path:\s*'([^']+)'\s*\}/g)].map((m) =>
+    m[1] === 'prefix' ? `${m[2]}*` : m[2],
+  );
+  assert.ok(paths.length > 0, 'APP_LINK_PATHS has no entries');
+  return paths;
+};
+
+// The three places that list the claimed paths; each throws unless it finds exactly one.
+const only = (lines, what) => {
+  assert.equal(lines.length, 1, `expected one ${what}, found ${lines.length}`);
+  return lines[0];
+};
+const aasaRow = (text) =>
+  only(
+    section(text, 0)
+      .split('\n')
+      .filter((l) => l.startsWith('|') && /AASA file/.test(l)),
+    'section 0 row on the AASA file',
+  );
+const androidRow = (text) =>
+  only(
+    section(text, 1)
+      .split('\n')
+      .filter((l) => l.startsWith('| Android app link')),
+    'section 1 Android app link row',
+  );
+const pathsParagraph = (text) =>
+  only(
+    section(text, 2)
+      .split(/\n\n/)
+      .filter((p) => p.includes('APP_LINK_PATHS')),
+    'section 2 paragraph on APP_LINK_PATHS',
+  );
+
+// The backticked `/…` paths a text names, in order.
+const namedPaths = (text) => [...text.matchAll(/`(\/[^`\s#?]*)`/g)].map((m) => m[1]);
+
+test('(g) the runbook lists every path of APP_LINK_PATHS, and only those, where it names the claimed paths', () => {
+  const claimed = appLinkPaths(read('apps/mobile/src/deep-links.ts'));
+  const doc = read(MOBILE);
+  const places = { 'section 0 row': aasaRow(doc), 'section 1 row': androidRow(doc), 'section 2 paragraph': pathsParagraph(doc) };
+  for (const [where, text] of Object.entries(places)) {
+    const named = namedPaths(text).filter((p) => p === '/r' || /^\/(r|invite|join|link|connect)(\/|$)/.test(p));
+    assert.deepEqual([...new Set(named)].sort(), [...claimed].sort(), where);
+  }
+});
+
+test('(h) the section 0 row names the route file of /link, and that file exists', () => {
+  const row = aasaRow(read(MOBILE));
+  assert.ok(row.includes(`\`${LINK_ROUTE}\``), `the row does not name ${LINK_ROUTE}`);
+  assert.ok(existsSync(ROOT + LINK_ROUTE), `${LINK_ROUTE} does not exist`);
+  assert.doesNotMatch(row, /\b(today|currently|at present|as of now)\b/i);
+});
+
+test('(i) the path readers throw on a wrong shape (the test bites)', () => {
+  assert.throws(() => appLinkPaths('export const X = 1;'), /no APP_LINK_PATHS list/);
+  const two = '## 0. Named blockers\n\n| the AASA file a |\n| the AASA file b |\n\n## 1. Next\n';
+  assert.throws(() => aasaRow(two), /found 2/);
+  assert.throws(() => androidRow('## 1. Ids\n\n| What |\n\n## 2. Next\n'), /found 0/);
+  const src = "export const APP_LINK_PATHS: readonly P[] = Object.freeze(\n  [\n    { kind: 'exact', path: '/a' },\n    { kind: 'prefix', path: '/b/' },\n  ].map((e) => e),\n);";
+  assert.deepEqual(appLinkPaths(src), ['/a', '/b/*']);
 });
