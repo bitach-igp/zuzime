@@ -186,8 +186,8 @@ test('a push that changes main-audit.yml or main-audit.mjs opens one issue sayin
     const changed = client.posts.filter((p) => p.body.body.includes(pushMarkerFor(A, 'audit-changed')));
     assert.equal(changed.length, 1, file);
     assert.equal(client.posts.length, 1, 'only the audit-changed issue');
-    const text = changed[0].body.body.replace(/<!--.*?-->/g, '');
-    assert.ok(text.includes(`\`${file}\``), `the issue body names ${file}`);
+    // The hidden marker holds only a sha and a kind, never a path, so a backticked path can come only from the issue text.
+    assert.ok(changed[0].body.body.includes(`\`${file}\``), `the issue body names ${file}`);
   }
 });
 
