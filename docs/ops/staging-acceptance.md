@@ -3,7 +3,7 @@
 ## What this is
 
 The record that T-0060 asks for: one ordered list of the steps that bring `club-staging` up from nothing and show it
-works, filled in by a person as each step is run. It holds the first run, 2026-12-20 to 2026-12-21: steps 1 to 8, 12, 16
+works, filled in by a person as each step is run. It holds the first run, on 2026-12-20 (UTC dates): steps 1 to 8, 12, 16
 and 17 were run, steps 10, 11 and 14 are `BLOCKED` (the flag is off), and steps 9, 13 and 15 are `NOT RUN`, each with its
 reason. Each step says which section of the setup docs to follow, the command or check that proves it, what a good result
 looks like in words, a `Recorded:` line, a `Result:` line, a `Date/By:` line and when to stop. T-1687 created the file;
@@ -193,7 +193,7 @@ proof of step 12 checked 0 accounts and 0 postings.
 - **Follow:** [docs/setup/secrets.md](../setup/secrets.md), "Generate and load".
 - **Follow:** [docs/setup/secrets.md](../setup/secrets.md), "Every container".
 - **Where:** CloudShell, not the PC (the tool is `node tools/secrets/index.mjs` from a checkout, Node 22); the vendor values are typed or
-  piped by the person into `aws secretsmanager put-secret-value` from CloudShell or the PC.
+  piped by the person into `aws secretsmanager put-secret-value` from CloudShell.
 - **Run or check:** `node tools/secrets/index.mjs --env staging --region <staging region> --dry-run`, read it, then the
   same without `--dry-run`. Load, by hand and by name, every vendor container that the providers selected in staging's
   variables need, from "Every container". Run the dry run once more.
@@ -387,7 +387,7 @@ proof of step 12 checked 0 accounts and 0 postings.
   updates the `Last tested` line of RUN-08 (T-0060 allows that line only).
 - **Recorded:** pass on the mechanics only; the balance proof checked 0 accounts and 0 postings, so it does not show that balances survive a restore. Restore point: the latest restorable time, by point-in-time restore of the staging database to a NEW instance (same class, subnet group, parameter group and security group; not public; single AZ). Instance status `available` after 21.6 minutes. Migrate task against it (host overridden, nothing else): exit 0, `ok` for roles, passwords and grants, every schema and `migrate`, each schema saying "No migration files to execute". Balance proof (the three queries of `apps/worker/src/ledger/balance-proof.ts`, run read-only from a one-off task in the VPC): `balance proof: passed`, drift breaks 0, unbalanced journals 0, accounts checked 0, postings 0, because the staging ledger is empty while the money flags are off.
 - Elapsed: about 33 minutes from the start of the restore to the proof (RUN-08 states no target). Data-loss window: about 7.7 minutes (latest restorable time against the start), against RUN-08's stated 5-minute RPO. How the restored instance was reached: one-off ECS tasks in the private subnets (no route from outside).
-- Skipped, as a drill: stopping writes and flags, telling the bank contact, rebuilding the balance cache, reconciling providers, pointing the app at the restored instance, flags back on, the status page message, keeping the old instance for 30 days. No flag was flipped. The restored instance was left running; removing it is a separate decision.
+- Skipped, as a drill: stopping writes and flags, telling the bank contact, rebuilding the balance cache, reconciling providers, pointing the app at the restored instance, flags back on, the status page message, keeping the old instance for 30 days. No flag was flipped. The restored instance was left running.
 - Findings for cards: the balance proof has no entry point outside the worker (an ad-hoc script ran the same queries); repeat the drill once the ledger holds postings; the RPO window.
 - Result: PASS
 - Date/By: 2026-12-20, owner with an agent session
@@ -459,7 +459,7 @@ writes down the commands used. They are ordered after the restore drill only bec
 - **Evidence:** the task count before and after, and `recovered` with the minutes it took.
 - **Recorded:** service `worker-il`, desired 2, running 2 before. Command: `aws ecs stop-task --cluster <cluster> --task <one task id> --reason 'acceptance step 16'` (no service, desired count or alarm change). After the stop: running 1 at +1 s; running 1 and pending 1 at +34 s; running 2 and pending 0 at +56 s: `recovered` in 56 seconds. The replacement task logged `job_ran` and `job_skipped` events about a minute after the stop (the next sweep ran on it). The task-count alarm stayed `OK`, as designed (it needs 5 consecutive minutes of desired minus running above 0).
 - Result: PASS
-- Date/By: 2026-12-20 to 2026-12-21, owner with an agent session
+- Date/By: 2026-12-20, owner with an agent session
 
 ### Step 17. An alarm fired once on purpose
 
@@ -474,9 +474,9 @@ writes down the commands used. They are ordered after the restore drill only bec
   resource or change an alarm's definition. Stop and report.
 - **Evidence:** the alarm name, the state words in order and `page received` once; never the pager endpoint.
 - **Recorded:** blocker first: the pager topic showed 0 confirmed and 1 pending subscription, because a deploy's apply had replaced the confirmed subscription: the `PAGER_ENDPOINT` environment secret differed from the address typed for the first apply. The secret's value was replaced, the same tag was re-deployed (green), and the new confirmation reached the pager and was confirmed (an older pending subscription for the other address lingers up to 48 hours and receives nothing). Card: T-1724 (the address must be the same everywhere, and the topic must show a confirmed subscription right before the alarm is fired).
-- How the alarm was made to fire: a script stopped one task of the `worker-il` service with `aws ecs stop-task` whenever the service showed 2 running tasks (19 calls over about 15 minutes), changing no service, desired count or alarm definition. Alarm `<env>-ecs-tasks-worker-il`: states `OK`, `ALARM`, `OK`. `ALARM` came about 16 minutes after the stops began (the one-minute task-count datapoints showed the gap from minute 11 on; Container Insights counts lag; allow 20 minutes); `OK` came two minutes after the hold ended. Exactly two messages reached the pager from the pages topic, one for `ALARM` and one for the return to `OK` (the alarm sends both to the same topic), nothing else. `page received` once for `ALARM`.
+- How the alarm was made to fire: a script stopped one task of the `worker-il` service with `aws ecs stop-task` whenever the service showed 2 running tasks (19 calls over about 15 minutes), changing no service, desired count or alarm definition. Alarm `<env>-ecs-tasks-worker-il`: states `OK`, `ALARM`, `OK`. `ALARM` came about 16 minutes after the stops began (the one-minute task-count datapoints showed the gap from minute 11 on; Container Insights counts lag; allow 20 minutes); `OK` came two minutes after the hold ended. Exactly two messages reached the pager from the pages topic, one for `ALARM` and one for the return to `OK` (the alarm sends both to the same topic), nothing else. `page received` once for `ALARM`. The second message is the alarm's return notice, not a second page, so the stop condition was not met.
 - Result: PASS
-- Date/By: 2026-12-21, owner with an agent session
+- Date/By: 2026-12-20, owner with an agent session
 
 ## Failures become cards
 

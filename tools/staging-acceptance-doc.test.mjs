@@ -137,7 +137,7 @@ test('TST-STG-009 the record names the Result values a person may use, and no ot
 });
 
 // A step that was not run has no date; a step that was run has a UTC date (or a range of two) and a role, never a name.
-const DATE_BY = /^- Date\/By: \d{4}-\d{2}-\d{2}(?: to \d{4}-\d{2}-\d{2})?, owner with an agent session$/;
+const DATE_BY = /^- Date\/By: \d{4}-\d{2}-\d{2}, owner with an agent session$/;
 
 test('TST-STG-003 a Result line is one of the allowed values, and Date/By is empty only for a step that was not run', () => {
   const text = doc();
