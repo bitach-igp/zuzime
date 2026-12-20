@@ -42,6 +42,7 @@ export const violations = (text) => {
 };
 const BANNED = [
   [/coming soon/i, 'coming soon'], [/\bsoon\b/i, 'soon'], [/בקרוב/, 'בקרוב'],
+  [/will arrive/i, 'will arrive'], [/later update/i, 'later update'], [/יגיעו/, 'יגיעו'], [/בעדכון מאוחר/, 'בעדכון מאוחר'],
   [/e-?sim/i, 'eSIM'], [/insurance/i, 'insurance'], [/ביטוח/, 'ביטוח'],
   [/concierge/i, 'concierge'], [/קונסיירז/, 'קונסיירז'],
   [/\bcards?\b/i, 'card'], [/כרטיס/, 'כרטיס'],
@@ -123,6 +124,13 @@ test('the copy says plainly that money features are not in this release', () => 
   }
 });
 
+test('the copy says what this release does, in the present tense, in both languages', () => {
+  for (const k of ['description', 'fullDescription']) {
+    assert.match(listing.en[k], /This release is for your account: signing in, your profile, help and settings\./, `en.${k}`);
+    assert.match(listing.he[k], /הגרסה הזו מיועדת לחשבון שלכם: כניסה, פרופיל, עזרה והגדרות\./, `he.${k}`);
+  }
+});
+
 test('the deletion sentence names the in-app path T-1260 builds, and both descriptions carry it', () => {
   assert.match(listing.accountDeletion.en, /Home, Close account/);
   assert.match(listing.accountDeletion.he, /בית, סגירת החשבון/);
@@ -133,7 +141,7 @@ test('the deletion sentence names the in-app path T-1260 builds, and both descri
 });
 
 test('the ban list catches pasted copy and lets the disclaimer through', () => {
-  for (const bad of ['Invite friends', 'Open your wallet', 'Share your referral code', 'Create a request link', 'Make a payment', 'Pay a friend', 'Transfer funds', 'Send money', 'הזמינו חברים', 'ארנק דיגיטלי', 'קוד הפניה', 'תשלום מהיר', 'העברה בנקאית', 'שלחו כסף', 'העוזר שלכם'])
+  for (const bad of ['Invite friends', 'Open your wallet', 'Share your referral code', 'Create a request link', 'Make a payment', 'Pay a friend', 'Transfer funds', 'Send money', 'הזמינו חברים', 'ארנק דיגיטלי', 'קוד הפניה', 'תשלום מהיר', 'העברה בנקאית', 'שלחו כסף', 'העוזר שלכם', 'They will arrive in a later update.', 'It will Arrive next month', 'Coming in a Later Update', 'הן יגיעו בעדכון מאוחר יותר.'])
     assert.notDeepEqual(violations(bad), [], `"${bad}" must fail`);
   for (const good of ['Features that move money are not in this release.', 'יכולות שמעבירות כסף אינן כלולות בגרסה הזו.'])
     assert.deepEqual(violations(good), [], `"${good}" must pass`);
