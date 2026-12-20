@@ -572,11 +572,33 @@ function flowFilters(line) {
   if (!flow) return [];
   return [...flow.groups.body.matchAll(new RegExp(`(?:^|[{,])\\s*["']?(${FILTER_KEYS})["']?\\s*:`, 'g'))].map((m) => m[1]);
 }
+// The `on:` value written on the key's own line (comment dropped): `on: { pull_request: {...} }`, `on: [push, pull_request]`
+// or `on: pull_request`; null when the key stands alone (the block form) or there is none.
+function inlineOn(lines) {
+  const m = lines.map((l) => /^on:[ \t]+(?<value>[^#\s][^#]*)/.exec(l)).find(Boolean);
+  return m ? m.groups.value.trim() : null;
+}
+// The event names an `on:` value names, in block, flow-mapping, list and single-name style.
+function triggersOf(lines) {
+  const inline = inlineOn(lines);
+  if (inline === null) return (sectionOf(lines, 'on') ?? []).filter((l) => indentOf(l) === 2 && /^\s+[A-Za-z_]+:/.test(l)).map((l) => /^\s+([A-Za-z_]+):/.exec(l)[1]);
+  const names = [];
+  let depth = 0;
+  for (const part of inline.split(/([{[\]},:])/)) {
+    if (part === '{' || part === '[') depth += 1;
+    else if (part === '}' || part === ']') depth -= 1;
+    else if (/^[A-Za-z_]+$/.test(part.trim()) && depth <= 1) names.push(part.trim());
+  }
+  // In a mapping a name is a key only when a colon follows it; in a list or alone every name is an event.
+  return inline.startsWith('{') ? names.filter((n) => new RegExp(`(?:^|[{,])\\s*["']?${n}["']?\\s*:`).test(inline)) : names;
+}
 function traceProblems(ci) {
   const problems = [];
   const lines = ci.split('\n');
-  const on = sectionOf(lines, 'on');
+  const inline = inlineOn(lines);
+  const on = inline === null ? sectionOf(lines, 'on') : [`  on: ${inline}`];
   if (!on) return ['no on: block'];
+  if (!triggersOf(lines).includes('pull_request')) problems.push('the on: block has no pull_request event');
   for (const l of on) {
     const m = new RegExp(`^\\s+(${FILTER_KEYS}):`).exec(l);
     if (m) problems.push(`the on: block filters events (${m[1]})`);
@@ -613,6 +635,36 @@ function traceProblems(ci) {
   if (keyText(flat, 8, 'continue-on-error')) problems.push('the pnpm trace step has continue-on-error');
   return problems;
 }
+
+test('T-1719: the on: scan sees the pull_request trigger, and its filters, in block, flow and list style', () => {
+  const jobs = "jobs:\n  changes:\n    runs-on: x\n    if: ${{ !startsWith(github.head_ref, 'claude/') && github.event.pull_request.draft != true }}\n  checks:\n    needs: changes\n    steps:\n      - run: pnpm trace\n";
+  const doc = (on) => `name: x\n${on}${jobs}`;
+  const triggers = (on) => triggersOf(doc(on).split('\n'));
+  const problems = (on) => traceProblems(doc(on));
+  // Block style.
+  assert.deepEqual(triggers('on:\n  pull_request:\n    types: [opened]\n  workflow_dispatch:\n'), ['pull_request', 'workflow_dispatch']);
+  assert.deepEqual(problems('on:\n  pull_request:\n    types: [opened]\n'), []);
+  assert.deepEqual(problems('on:\n  pull_request:\n    branches: [main]\n'), ['the on: block filters events (branches)']);
+  // Flow style: the whole `on:` value on one line, and a one-line event mapping under a block `on:`.
+  assert.deepEqual(triggers('on: { pull_request: { branches: [main] }, workflow_dispatch: {} }\n'), ['pull_request', 'workflow_dispatch']);
+  assert.deepEqual(problems('on: { pull_request: { branches: [main] } }\n'), ['the on: block filters events (branches)']);
+  assert.deepEqual(problems("on: {pull_request: {types: [opened], paths-ignore: ['**.md']}}  # note\n"), ['the on: block filters events (paths-ignore)']);
+  assert.deepEqual(problems('on: { pull_request: { types: [opened] } }\n'), []);
+  assert.deepEqual(triggers('on: { push: main, pull_request: null }\n'), ['push', 'pull_request']);
+  assert.deepEqual(triggers('on:\n  pull_request: {branches: [main]}\n'), ['pull_request']);
+  assert.deepEqual(problems('on:\n  pull_request: {branches: [main]}\n'), ['the on: block filters events (branches)']);
+  // List style and the single name.
+  assert.deepEqual(triggers('on: [push, pull_request]\n'), ['push', 'pull_request']);
+  assert.deepEqual(problems('on: [push, pull_request]\n'), []);
+  assert.deepEqual(triggers('on: pull_request\n'), ['pull_request']);
+  assert.deepEqual(problems('on: pull_request\n'), []);
+  // A workflow that does not trigger on pull_request is reported, in each style.
+  const NONE = ['the on: block has no pull_request event'];
+  assert.deepEqual(problems('on:\n  push:\n    branches: [main]\n').filter((x) => x === NONE[0]), NONE);
+  assert.deepEqual(problems('on: { push: { tags: [v1] } }\n'), [...NONE, 'the on: block filters events (tags)']);
+  assert.deepEqual(problems('on: [push]\n'), NONE);
+  assert.deepEqual(problems('on: pull_request_target\n'), NONE);
+});
 
 test('TST-PUB-058: CI runs the lint through `pnpm trace`, which runs for every pull request CI runs on; the doc says so', async () => {
   // `pnpm trace` is the one check that runs for every such change, Markdown-only included.
