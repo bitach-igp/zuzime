@@ -190,6 +190,8 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Run or check:** `node tools/secrets/index.mjs --env staging --region <staging region> --dry-run`, read it, then the
   same without `--dry-run`. Load, by hand and by name, every vendor container that the providers selected in staging's
   variables need, from "Every container". Run the dry run once more.
+  The generated list includes `provider-webhook-secrets`, which the tool loads as the placeholder `{}`: the api tasks cannot start
+  while it has no value.
 - **Expected:** the first dry run prints `would-load` for each generated secret and nothing else; the real run prints
   `loaded` for each; the last dry run prints `kept` for each generated secret and no `would-load`. No line says
   `invalid`, `no-container`, `pair-mismatch`, `pair-incomplete` or `failed`. The vendor containers the selected providers

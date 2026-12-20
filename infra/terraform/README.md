@@ -171,7 +171,7 @@ through the same DNS records (T-1307).
    the policy's structure and judges its rendering, and broken versions of it, with a test-only model (`tests/rcp-evaluator`).
 
 5. Set secret values. Terraform creates only the containers under `zuz/<env>/…`. Generate and load the
-   key material with `node tools/secrets/index.mjs --env <env> --region <region>` and load each vendor secret
+   key material (and the placeholder `{}` for `provider-webhook-secrets`, without which the api tasks cannot start) with `node tools/secrets/index.mjs --env <env> --region <region>` and load each vendor secret
    from its dashboard; `docs/setup/secrets.md` lists every container, its source and its rotation. `tfvars` never
    hold secrets and the RDS master password is generated and rotated by RDS itself.
 6. The admin console needs no VPN (T-1500, owner answer 8): it is at `https://admin.<domain>` on the public ALB,
