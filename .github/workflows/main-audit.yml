@@ -1,0 +1,31 @@
+# Push-to-main audit (T-0080): on every push to main, and daily over the last 26 hours, checks that each commit is the merge commit of a
+# merged pull request whose head carries a success `autopilot/review` record from the App, and opens one `main-audit` issue per finding.
+# It flags; it reverts nothing. The script is tools/main-audit.mjs; what an issue means and how to close one: docs/ops/main-audit.md.
+# The only credential is GITHUB_TOKEN. The review login is read from the repository variable AUTOPILOT_REVIEW_LOGIN; unset, the run fails.
+name: main-audit
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: read
+  issues: write
+concurrency:
+  group: main-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Audit main
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: node tools/main-audit.mjs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUTOPILOT_REVIEW_LOGIN: ${{ vars.AUTOPILOT_REVIEW_LOGIN }}
