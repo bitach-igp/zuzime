@@ -25,11 +25,11 @@ test('the section exists and no question is left to fill in', () => {
 const KEY_WORDS = {
   'a: no payment field equals a row id': ['rowIdEqualsPaymentField', 'rowIdAccountPairEqualsPaymentField'],
   'b: the book move rows share one id': ['sharedId', 'idEqualsChapterRowId', 'reference in summary'],
-  'c: the ACH debit row carries the description, not the addenda': ['summaryHasDescription', 'summaryHasAddenda', 'titleHasAddenda', 'fee.status'],
+  'c: the ACH debit row carries the description, not the addenda': ['summaryHasDescription', 'summaryHasAddenda', 'titleHasAddenda', 'fee.status', 'compare against the addenda text the probe sent', 'transactionTags'],
   'c: what sendAch sends': ["'ZUZ'", '`addenda`', 'sendAch'],
   'd: no fee row in 90 seconds': ['feeRowAppearedAfterSeconds=never', 'second 90'],
   'e: the simulate': ['simulate', 'returned', 'keysAdded'],
-  'f: the cancel is refused': ['CANNOT_CANCEL', 'HTTP 400', 'not in a cancellable state', 'requestId'],
+  'f: the cancel is refused': ['CANNOT_CANCEL:', 'HTTP 400', 'not in a cancellable state', 'requestId'],
   'g: the timing': ['firstSeenAtSecond'],
   'what the probe did not show': ['not shown by the probe'],
 };
@@ -40,15 +40,15 @@ for (const [fact, words] of Object.entries(KEY_WORDS)) {
   });
 }
 
-test('the section holds no email, uuid or digit run of nine or more', () => {
+test('the section holds no email, uuid or digit run of six or more', () => {
   assert.equal(section.match(/[\w.+-]+@[\w-]+\.[\w.-]+/g), null);
   assert.equal(section.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi), null);
-  assert.equal(section.match(/\d{9,}/g), null);
+  assert.equal(section.match(/\d{6,}/g), null);
 });
 
 test('the safety patterns bite', () => {
   assert.ok(/[\w.+-]+@[\w-]+\.[\w.-]+/.test('a@b.co'));
   assert.ok(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test('8a3743e5-ec04-4fbd-b9c5-fca85ff5acb5'));
-  assert.ok(/\d{9,}/.test('123456789'));
+  assert.ok(/\d{6,}/.test('123456'));
   assert.equal(sectionOf('# x'), '');
 });

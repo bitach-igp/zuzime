@@ -25,6 +25,8 @@ export interface SignInState {
   recoveryHold: boolean;
   /** An optional referral code (T-1110), typed or carried by a link. Sent once, with the sign-up's passkey step; never shown back as known or unknown. */
   referralCode: string;
+  /** Whether the sign-up form shows the referral field (T-1712): only when the link that opened the app carried a non-blank code. It never clears `referralCode`. */
+  referralFieldShown: boolean;
 }
 
 export interface SignInDeps {
@@ -55,7 +57,7 @@ export const normalisePhone = (raw: string): string => {
   return digits.startsWith('+') ? `+${digits.slice(1).replace(/\+/g, '')}` : digits.replace(/\+/g, '');
 };
 
-const initial: SignInState = { mode: 'passkey', purpose: 'register', phone: '', code: '', attemptsLeft: 0, busy: false, recoveryHold: false, referralCode: '' };
+const initial: SignInState = { mode: 'passkey', purpose: 'register', phone: '', code: '', attemptsLeft: 0, busy: false, recoveryHold: false, referralCode: '', referralFieldShown: false };
 
 /** What is kept of a typed or linked code: no spaces, upper case, at most 12 characters (8 plus room for a hyphen). The server decides whether it is a code. */
 export const cleanReferralCode = (raw: string | undefined): string => (raw ?? '').replace(/\s/g, '').toUpperCase().slice(0, 12);
@@ -76,7 +78,8 @@ export interface SignInModel {
 }
 
 export function createSignInModel(deps: SignInDeps): SignInModel {
-  const start: SignInState = { ...initial, referralCode: cleanReferralCode(deps.referralCode) };
+  const linkedCode = cleanReferralCode(deps.referralCode);
+  const start: SignInState = { ...initial, referralCode: linkedCode, referralFieldShown: linkedCode !== '' };
   const store = createStore<SignInState>(start);
   const home = deps.homeHref ?? '/';
 
