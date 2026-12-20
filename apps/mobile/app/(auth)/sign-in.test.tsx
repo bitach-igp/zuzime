@@ -47,6 +47,14 @@ describe('M03 screen', () => {
     expect(screen.queryByTestId('signin-referral')).toBeNull();
   });
 
+  it('shows the referral field on sign-up with no link code once the flag answer is on (T-1716)', async () => {
+    const model = createSignInModel({ api, authenticator: fakeAuthenticator(), session: memorySession('test-install'), router: memoryRouter(), now: () => new Date(), locale: 'en', referralFlag: async () => true });
+    const view = render(<SignInView model={model} />);
+    await act(async () => model.startSignUp());
+    await act(async () => undefined);
+    expect((within(view.container).getByTestId('signin-referral') as HTMLInputElement).value).toBe('');
+  });
+
   it('hides the referral field on sign-up when the link carried no code, and shows it prefilled when it did (T-1712)', async () => {
     const deps = { api, authenticator: fakeAuthenticator(), session: memorySession('test-install'), router: memoryRouter(), now: () => new Date(), locale: 'en' as const };
     const none = createSignInModel(deps);
@@ -62,12 +70,12 @@ describe('M03 screen', () => {
 });
 
 describe('the device name on the sign-in model (T-1254)', () => {
-  function mount(device: ReturnType<typeof fakeDevice>) {
+  function mount(device: ReturnType<typeof fakeDevice>, status: { get: () => Promise<unknown> } = { get: async () => ({}) }) {
     vi.mocked(createSignInModel).mockClear();
     const Probe = () => (useSignInModel(), null);
     render(
       <DeviceProvider value={device}>
-        <ApiProvider value={{ auth: api, legal: {}, recipientProfile: {} } as unknown as Api}>
+        <ApiProvider value={{ auth: api, legal: {}, recipientProfile: {}, status } as unknown as Api}>
           <AuthenticatorProvider value={fakeAuthenticator()}>
             <SessionProvider value={memorySession('test-install')}>
               <RouterProvider value={memoryRouter()}>
@@ -87,9 +95,14 @@ describe('the device name on the sign-in model (T-1254)', () => {
     expect(mount(fakeDevice({ platform: 'android', model: 'Pixel 8' })).deviceName).toBe('Pixel 8');
   });
 
-  it('the model receives the link code and no probe for the sign-up field (T-1712)', () => {
-    const deps = mount(fakeDevice({ platform: 'android', model: 'Pixel 8' }));
-    expect('referral' in deps).toBe(false);
+  it('the model receives a probe that reads the public growth.referral answer from GET /status (T-1716)', async () => {
+    const get = vi.fn(async () => ({ capabilities: {}, features: { 'growth.referral': true } }));
+    const deps = mount(fakeDevice({ platform: 'android', model: 'Pixel 8' }), { get });
+    expect(typeof deps.referralFlag).toBe('function');
+    expect(await deps.referralFlag!()).toBe(true);
+    expect(get).toHaveBeenCalledTimes(2); // the model's own read at creation, then this call
+    get.mockResolvedValueOnce({ capabilities: {}, features: { 'growth.referral': false } });
+    expect(await deps.referralFlag!()).toBe(false);
   });
 
   it('on web there is no model name, so the model gets no deviceName key at all', () => {

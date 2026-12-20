@@ -1,6 +1,6 @@
 // TST-AUTH-001 (REQ-AUTH-001): phone + 6-digit OTP (5 attempts, 5-minute expiry) then immediate passkey enrolment.
 // TST-AUTH-002 (REQ-AUTH-002): passkey is the default sign-in; OTP appears only behind "Can't use passkey?".
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, type ApiProblem as SdkProblem } from '@zuz/sdk';
 import type { AuthApi, MyConsents, OtpPurpose } from '../../src/api.ts';
 import { memoryRouter } from '../../src/navigation.ts';
@@ -478,5 +478,112 @@ describe('M03 sign-up: the referral field follows the link code (T-1712)', () =>
     await m.model.submitCode();
     await m.model.createPasskey();
     expect(m.registered.at(-1)).toEqual({ purpose: 'register', response: true, referralCode: 'ZZZZ9999' });
+  });
+});
+
+describe('M03 sign-up: the referral field also follows the public growth.referral answer (T-1716)', () => {
+  const flush = async () => {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  };
+  const build = (probe: (() => Promise<boolean>) | undefined, referralCode?: string) => {
+    const { api, registered } = fakeAuthApi();
+    const model = createSignInModel({ api, authenticator: fakeAuthenticator(), session: memorySession('test-install'), router: memoryRouter('/sign-in'), now, locale: 'en', ...(probe ? { referralFlag: probe } : {}), ...(referralCode !== undefined ? { referralCode } : {}) });
+    return { model, registered };
+  };
+  const shown = (m: ReturnType<typeof build>) => m.model.store.get().referralFieldShown;
+  afterEach(() => vi.useRealTimers());
+
+  it('flag on, no link code: the field is shown once the answer arrives, empty', async () => {
+    const probe = vi.fn(async () => true);
+    const m = build(probe);
+    expect(shown(m)).toBe(false);
+    await flush();
+    expect(shown(m)).toBe(true);
+    expect(m.model.store.get().referralCode).toBe('');
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  it('flag on, link code present: shown at once and prefilled, and the answer changes nothing else', async () => {
+    const m = build(async () => true, 'abcd2345');
+    expect(shown(m)).toBe(true);
+    await flush();
+    expect(shown(m)).toBe(true);
+    expect(m.model.store.get().referralCode).toBe('ABCD2345');
+  });
+
+  it('flag off, link code present: shown (the link wins)', async () => {
+    const m = build(async () => false, 'abcd2345');
+    await flush();
+    expect(shown(m)).toBe(true);
+  });
+
+  it('flag off, no link code: hidden', async () => {
+    const m = build(async () => false);
+    await flush();
+    expect(shown(m)).toBe(false);
+  });
+
+  it('a failed read falls back to the link code alone: hidden without a code, shown with one, and no error reaches the screen', async () => {
+    const none = build(async () => Promise.reject(new Error('offline')));
+    await flush();
+    expect(shown(none)).toBe(false);
+    expect(none.model.store.get().error).toBeUndefined();
+    const linked = build(async () => Promise.reject(new Error('offline')), 'abcd2345');
+    await flush();
+    expect(shown(linked)).toBe(true);
+  });
+
+  it('a probe that throws at once is the same as a failed read', async () => {
+    const m = build(() => {
+      throw new Error('no status api');
+    });
+    await flush();
+    expect(shown(m)).toBe(false);
+  });
+
+  it('a slow read never blocks the model, and an answer that comes after the wait is ignored', async () => {
+    vi.useFakeTimers();
+    let answer: (v: boolean) => void = () => undefined;
+    const m = build(() => new Promise<boolean>((r) => (answer = r)));
+    m.model.startSignUp();
+    expect(m.model.store.get().mode).toBe('signup');
+    await vi.advanceTimersByTimeAsync(3001);
+    answer(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shown(m)).toBe(false);
+  });
+
+  it('the answer is kept when the member steps back to the passkey prompt, and nothing is read twice', async () => {
+    const probe = vi.fn(async () => true);
+    const m = build(probe);
+    await flush();
+    m.model.startSignUp();
+    m.model.backToPasskey();
+    expect(shown(m)).toBe(true);
+    m.model.cantUsePasskey();
+    expect(shown(m)).toBe(true);
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  it('what is sent at sign-up is unchanged: an empty field sends no code, a typed code is sent', async () => {
+    const m = build(async () => true);
+    await flush();
+    m.model.startSignUp();
+    m.model.setPhone('+972501234567');
+    await m.model.sendCode();
+    m.model.setCode('123456');
+    await m.model.submitCode();
+    await m.model.createPasskey();
+    expect(m.registered.at(-1)).toEqual({ purpose: 'register', response: true, referralCode: undefined });
+    const typed = build(async () => true);
+    await flush();
+    typed.model.startSignUp();
+    typed.model.setReferralCode('wxyz 2345');
+    typed.model.setPhone('+972501234567');
+    await typed.model.sendCode();
+    typed.model.setCode('123456');
+    await typed.model.submitCode();
+    await typed.model.createPasskey();
+    expect(typed.registered.at(-1)).toEqual({ purpose: 'register', response: true, referralCode: 'WXYZ2345' });
   });
 });

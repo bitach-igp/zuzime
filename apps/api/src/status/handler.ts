@@ -19,10 +19,19 @@ export const STATUS_CAPABILITIES = [
   { name: 'payouts', flag: 'payouts.nium', port: 'payout' },
 ] as const;
 
+/**
+ * The flags a signed-out client may read (T-1716), by explicit key: one entry is one boolean in `features`, and a key
+ * that is not here is never answered, whatever its prefix. The value is the flag alone: nothing about who asks.
+ */
+export const PUBLIC_FEATURES = ['growth.referral'] as const;
+
+export type PublicFeature = (typeof PUBLIC_FEATURES)[number];
+
 export type CapabilityName = (typeof STATUS_CAPABILITIES)[number]['name'];
 
 export interface ServiceStatus {
   capabilities: Record<CapabilityName, CapabilityState>;
+  features: Record<PublicFeature, boolean>;
   incident?: { title: string; body: string; since: string };
 }
 
@@ -48,7 +57,9 @@ export async function serviceStatus(d: Deps): Promise<ServiceStatus> {
       capabilities[c.name] = 'off';
     }
   }
-  return { capabilities, ...(latest ? { incident: { title: latest.title, body: latest.body, since: latest.since } } : {}) };
+  const features = {} as Record<PublicFeature, boolean>;
+  for (const key of PUBLIC_FEATURES) features[key] = await d.flags.isOn(key);
+  return { capabilities, features, ...(latest ? { incident: { title: latest.title, body: latest.body, since: latest.since } } : {}) };
 }
 
 /** The response header naming the image tag the API runs (T-0095); the deploy smoke check reads it (tools/smoke/checks.mjs). */

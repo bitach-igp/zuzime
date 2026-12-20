@@ -25,7 +25,7 @@ export interface SignInState {
   recoveryHold: boolean;
   /** An optional referral code (T-1110), typed or carried by a link. Sent once, with the sign-up's passkey step; never shown back as known or unknown. */
   referralCode: string;
-  /** Whether the sign-up form shows the referral field (T-1712): only when the link that opened the app carried a non-blank code. It never clears `referralCode`. */
+  /** Whether the sign-up form shows the referral field (T-1712, T-1716): when the link that opened the app carried a non-blank code, or the public `growth.referral` answer is on. It never clears `referralCode`. */
   referralFieldShown: boolean;
 }
 
@@ -46,7 +46,16 @@ export interface SignInDeps {
   profile?: Pick<RecipientProfileApi, 'get'> | undefined;
   /** A referral code a link carried (`sign-in?ref=`): it pre-fills the sign-up field. */
   referralCode?: string | undefined;
+  /**
+   * The public answer for `growth.referral` (T-1716), read once when the model is created and never awaited by the screen.
+   * `true` shows the sign-up referral field even without a link code; a rejection, a throw, a `false` or an answer later than
+   * `REFERRAL_FLAG_WAIT_MS` leaves the field to the link code alone (fail closed).
+   */
+  referralFlag?: (() => Promise<boolean>) | undefined;
 }
+
+/** How long the model waits for the flag answer before it is ignored. */
+export const REFERRAL_FLAG_WAIT_MS = 3000;
 
 const E164 = /^\+[1-9]\d{6,14}$/;
 export const isE164 = (phone: string): boolean => E164.test(phone);
@@ -81,6 +90,24 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
   const linkedCode = cleanReferralCode(deps.referralCode);
   const start: SignInState = { ...initial, referralCode: linkedCode, referralFieldShown: linkedCode !== '' };
   const store = createStore<SignInState>(start);
+  let flagOn = false;
+  const fieldShown = (): boolean => linkedCode !== '' || flagOn;
+  if (deps.referralFlag) {
+    // One read, not awaited: the screen never waits on it, and a late, failed or false answer changes nothing.
+    let open = true;
+    const timer = setTimeout(() => {
+      open = false;
+    }, REFERRAL_FLAG_WAIT_MS);
+    void (async () => deps.referralFlag!())().then(
+      (on) => {
+        clearTimeout(timer);
+        if (!open || on !== true) return;
+        flagOn = true;
+        store.patch({ referralFieldShown: true });
+      },
+      () => clearTimeout(timer),
+    );
+  }
   const home = deps.homeHref ?? '/';
 
   const fail = (error: CopyKey, extra: Partial<SignInState> = {}) => store.patch({ busy: false, error, ...extra });
@@ -134,7 +161,7 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
     },
 
     backToPasskey() {
-      store.set({ ...start });
+      store.set({ ...start, referralFieldShown: fieldShown() });
     },
 
     setPhone(phone) {

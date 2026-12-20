@@ -1,6 +1,6 @@
 // M03 sign in / sign up. One screen, four states: passkey prompt (default), recovery phone,
 // sign-up phone, OTP verify, then passkey enrolment. Tab 2: "Locked out, OTP expired" edge states.
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { View } from 'react-native';
 import { useApi } from '../../src/api.ts';
 import { useDevice } from '../../src/device.ts';
@@ -26,9 +26,11 @@ export function useSignInModel(): SignInModel {
   const referralCode = useParams()['ref'];
   // The model name labels the passkey in the member's device list (T-1254); web has none.
   const deviceName = useDevice().info.model;
+  // The public flag answer for the sign-up referral field (T-1716): GET /status needs no bearer; the model reads it once.
+  const referralFlag = useCallback(async () => (await api.status.get()).features['growth.referral'] === true, [api]);
   return useMemo(
-    () => createSignInModel({ api: api.auth, legal: api.legal, profile: api.recipientProfile, gate, authenticator, session, router, now, locale, referralCode, ...(deviceName ? { deviceName } : {}) }),
-    [api, gate, authenticator, session, router, now, locale, referralCode, deviceName],
+    () => createSignInModel({ api: api.auth, legal: api.legal, profile: api.recipientProfile, gate, authenticator, session, router, now, locale, referralCode, referralFlag, ...(deviceName ? { deviceName } : {}) }),
+    [api, gate, authenticator, session, router, now, locale, referralCode, referralFlag, deviceName],
   );
 }
 
