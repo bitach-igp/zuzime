@@ -221,6 +221,8 @@ interface AppJson {
   expo: {
     name: string;
     scheme: string;
+    owner?: string;
+    extra?: Record<string, unknown> & { eas?: Record<string, unknown> };
     runtimeVersion?: { policy: string };
     ios?: {
       bundleIdentifier?: string;
@@ -326,6 +328,23 @@ describe('app.json and the web site agree (T-0058, owner decision 2026-12-03)', 
   it('holds no secret', () => {
     const text = read('../app.json');
     expect(text).not.toMatch(/token|secret|password|api[_-]?key/i);
+  });
+});
+
+describe('app.json records the EAS project (T-1720, mobile-release.md section 6)', () => {
+  const expo = json<AppJson>('../app.json').expo;
+
+  it('is owned by the zuzime Expo organization', () => {
+    expect(expo.owner).toBe('zuzime');
+  });
+
+  it('extra.eas.projectId is a lowercase UUID, and eas has no other key', () => {
+    expect(expo.extra?.eas?.['projectId']).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(Object.keys(expo.extra?.eas ?? {})).toEqual(['projectId']);
+  });
+
+  it('extra holds only eas: no router block or other key came in with `eas init`', () => {
+    expect(Object.keys(expo.extra ?? {})).toEqual(['eas']);
   });
 });
 
