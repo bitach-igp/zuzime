@@ -93,7 +93,7 @@ const proposeRequest = (fields: Record<string, string>) => new Request('https://
 beforeEach(() => {
   current = memoryAdminData();
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe('the propose route (TST-ADM-001 e)', () => {
   const big = { docKey: 'privacy', titleEn: 'Privacy', titleHe: HE.repeat(200), bodyEn: HE.repeat(200_000), bodyHe: HE.repeat(200_000), summaryEn: 'More', summaryHe: HE.repeat(2_000), material: 'yes', effectiveDate: '2027-03-01', effectiveTime: '10:00' };
@@ -136,6 +136,9 @@ describe('the propose route (TST-ADM-001 e)', () => {
 
 describe('the approve route', () => {
   it('a second admin approves and the text is in force; the proposer is refused with a code', async () => {
+    // The route reads the real clock; the seeded proposal expires on 2026-12-20, so the clock is pinned an hour after it.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(NOW.getTime() + 3_600_000));
     const { POST } = await import('../../app/legal/documents/[requestId]/approve/route.ts');
     const ctx = { params: Promise.resolve({ requestId: L.eliTerms }) };
     as(M.eliAdmin);
