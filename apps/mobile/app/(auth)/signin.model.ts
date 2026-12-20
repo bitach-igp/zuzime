@@ -1,6 +1,6 @@
 // M03 sign in / sign up view model (T-0113). Passkey is the default credential (REQ-AUTH-002); the
 // OTP path exists for sign-up and recovery only (REQ-AUTH-001, REQ-AUTH-003). Pure over injected deps.
-import { errorIs, problemOf, type AuthApi, type LegalApi, type OtpPurpose, type RecipientProfileApi, type ReferralApi } from '../../src/api.ts';
+import { errorIs, problemOf, type AuthApi, type LegalApi, type OtpPurpose, type RecipientProfileApi } from '../../src/api.ts';
 import { routeIfPending, type ConsentGate } from '../../src/consent.ts';
 import type { CopyKey, Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
@@ -25,10 +25,7 @@ export interface SignInState {
   recoveryHold: boolean;
   /** An optional referral code (T-1110), typed or carried by a link. Sent once, with the sign-up's passkey step; never shown back as known or unknown. */
   referralCode: string;
-  /**
-   * Whether the sign-up form shows the referral field (T-1712): a link carried a code, or the referral read answered (`growth.referral` on).
-   * It only ever turns on, so a late answer never takes the field away from a member who is typing; it never clears `referralCode`.
-   */
+  /** Whether the sign-up form shows the referral field (T-1712): only when the link that opened the app carried a non-blank code. It never clears `referralCode`. */
   referralFieldShown: boolean;
 }
 
@@ -49,8 +46,6 @@ export interface SignInDeps {
   profile?: Pick<RecipientProfileApi, 'get'> | undefined;
   /** A referral code a link carried (`sign-in?ref=`): it pre-fills the sign-up field. */
   referralCode?: string | undefined;
-  /** The probe for the referral field (T-1712, as Home's referral row): `mine` makes nothing and answers only while `growth.referral` is on. Absent, failed, or FEATURE_OFF leaves the field hidden. */
-  referral?: Pick<ReferralApi, 'mine'> | undefined;
 }
 
 const E164 = /^\+[1-9]\d{6,14}$/;
@@ -86,22 +81,6 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
   const linkedCode = cleanReferralCode(deps.referralCode);
   const start: SignInState = { ...initial, referralCode: linkedCode, referralFieldShown: linkedCode !== '' };
   const store = createStore<SignInState>(start);
-  let probing = false;
-  /** One read at a time, none once it answered on; any failure (FEATURE_OFF, offline, a bad answer) changes nothing, so the field stays hidden. */
-  const probeReferral = (): void => {
-    const referral = deps.referral;
-    if (!referral || probing || store.get().referralFieldShown) return;
-    probing = true;
-    void referral.mine().then(
-      () => {
-        probing = false;
-        store.patch({ referralFieldShown: true });
-      },
-      () => {
-        probing = false;
-      },
-    );
-  };
   const home = deps.homeHref ?? '/';
 
   const fail = (error: CopyKey, extra: Partial<SignInState> = {}) => store.patch({ busy: false, error, ...extra });
@@ -152,11 +131,10 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
 
     startSignUp() {
       store.patch({ mode: 'signup', purpose: 'register', error: undefined, code: '' });
-      probeReferral();
     },
 
     backToPasskey() {
-      store.set({ ...start, referralFieldShown: store.get().referralFieldShown });
+      store.set({ ...start });
     },
 
     setPhone(phone) {

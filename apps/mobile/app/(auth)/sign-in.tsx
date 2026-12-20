@@ -27,7 +27,7 @@ export function useSignInModel(): SignInModel {
   // The model name labels the passkey in the member's device list (T-1254); web has none.
   const deviceName = useDevice().info.model;
   return useMemo(
-    () => createSignInModel({ api: api.auth, legal: api.legal, profile: api.recipientProfile, gate, authenticator, session, router, now, locale, referralCode, referral: api.referral, ...(deviceName ? { deviceName } : {}) }),
+    () => createSignInModel({ api: api.auth, legal: api.legal, profile: api.recipientProfile, gate, authenticator, session, router, now, locale, referralCode, ...(deviceName ? { deviceName } : {}) }),
     [api, gate, authenticator, session, router, now, locale, referralCode, deviceName],
   );
 }

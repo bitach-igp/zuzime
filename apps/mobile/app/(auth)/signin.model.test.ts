@@ -2,7 +2,7 @@
 // TST-AUTH-002 (REQ-AUTH-002): passkey is the default sign-in; OTP appears only behind "Can't use passkey?".
 import { describe, expect, it } from 'vitest';
 import { ApiError, type ApiProblem as SdkProblem } from '@zuz/sdk';
-import type { AuthApi, MyConsents, MyReferral, OtpPurpose, ReferralApi } from '../../src/api.ts';
+import type { AuthApi, MyConsents, OtpPurpose } from '../../src/api.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { fakeAuthenticator } from '../../src/passkeys.ts';
 import { memorySession } from '../../src/session.ts';
@@ -426,152 +426,57 @@ describe('M03 sign-up: an optional referral code (T-1110)', () => {
   });
 });
 
-describe('M03 sign-up: the referral field follows the flag (T-1712)', () => {
-  /** A probe whose answer the test releases: `on`, `off` or `broken` settles the one pending `mine` read. */
-  const probe = () => {
-    let settle: { ok: (v: MyReferral) => void; fail: (e: unknown) => void } | undefined;
-    let reads = 0;
-    const mine: Pick<ReferralApi, 'mine'> = {
-      mine: () => {
-        reads += 1;
-        return new Promise<MyReferral>((ok, fail) => {
-          settle = { ok, fail };
-        });
-      },
-    };
-    return { mine, reads: () => reads, on: () => settle?.ok({} as MyReferral), off: () => settle?.fail(new ApiProblem('FEATURE_OFF', 404)), broken: () => settle?.fail(new Error('network')) };
-  };
-  const build = (opts: { referral?: Pick<ReferralApi, 'mine'>; referralCode?: string } = {}) => {
+describe('M03 sign-up: the referral field follows the link code (T-1712)', () => {
+  const build = (referralCode?: string) => {
     const { api, registered } = fakeAuthApi();
-    const model = createSignInModel({ api, authenticator: fakeAuthenticator(), session: memorySession('test-install'), router: memoryRouter('/sign-in'), now, locale: 'en', ...(opts.referral ? { referral: opts.referral } : {}), ...(opts.referralCode !== undefined ? { referralCode: opts.referralCode } : {}) });
+    const model = createSignInModel({ api, authenticator: fakeAuthenticator(), session: memorySession('test-install'), router: memoryRouter('/sign-in'), now, locale: 'en', ...(referralCode !== undefined ? { referralCode } : {}) });
     return { model, registered };
   };
   const shown = (m: ReturnType<typeof build>) => m.model.store.get().referralFieldShown;
-  const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 
-  it('is hidden with no link code and no probe', () => {
+  it('is hidden when the link carried no code', () => {
     const m = build();
+    expect(shown(m)).toBe(false);
     m.model.startSignUp();
     expect(shown(m)).toBe(false);
   });
 
-  it('is hidden while the flag is off: the read answers FEATURE_OFF and nothing else shows it', async () => {
-    const p = probe();
-    const m = build({ referral: p.mine });
-    m.model.startSignUp();
-    p.off();
-    await flush();
-    expect(shown(m)).toBe(false);
-  });
-
-  it('is shown when the referral read answers', async () => {
-    const p = probe();
-    const m = build({ referral: p.mine });
-    m.model.startSignUp();
-    expect(shown(m)).toBe(false);
-    p.on();
-    await flush();
-    expect(shown(m)).toBe(true);
-  });
-
-  it('fails closed: a failed or unreachable read, or a read that never answers, leaves it hidden', async () => {
-    const broken = probe();
-    const a = build({ referral: broken.mine });
-    a.model.startSignUp();
-    broken.broken();
-    await flush();
-    expect(shown(a)).toBe(false);
-    const pending = probe();
-    const b = build({ referral: pending.mine });
-    b.model.startSignUp();
-    await flush();
-    expect(shown(b)).toBe(false);
-  });
-
-  it('is shown, prefilled and kept, when the link carried a code, whatever the read says', async () => {
-    const p = probe();
-    const m = build({ referral: p.mine, referralCode: 'wxyz-2345' });
+  it('is shown and prefilled when the link carried a code', () => {
+    const m = build('wxyz-2345');
     expect(shown(m)).toBe(true);
     expect(m.model.store.get().referralCode).toBe('WXYZ-2345');
     m.model.startSignUp();
-    p.off();
-    await flush();
     expect(shown(m)).toBe(true);
-    expect(m.model.store.get().referralCode).toBe('WXYZ-2345');
   });
 
   it('a link with a blank code carries nothing: the field stays hidden', () => {
-    const m = build({ referralCode: '   ' });
+    const m = build('   ');
     expect(shown(m)).toBe(false);
+    expect(m.model.store.get().referralCode).toBe('');
   });
 
-  it('a typed value is never lost when the answer arrives late, whichever way it answers', async () => {
-    for (const answer of ['on', 'off'] as const) {
-      const p = probe();
-      const m = build({ referral: p.mine, referralCode: 'ABCD2345' });
-      m.model.startSignUp();
-      m.model.setReferralCode('zzzz 9999');
-      p[answer]();
-      await flush();
-      expect(m.model.store.get().referralCode).toBe('ZZZZ9999');
-      expect(shown(m)).toBe(true);
-    }
-    const late = probe();
-    const m = build({ referral: late.mine });
+  it('keeps the field for a linked code when the member steps back or takes the recovery path', () => {
+    const m = build('ABCD2345');
     m.model.startSignUp();
-    m.model.setPhone('+972501234567');
-    m.model.setReferralCode('abcd2345');
-    late.on();
-    await flush();
-    expect(m.model.store.get().phone).toBe('+972501234567');
-    expect(m.model.store.get().referralCode).toBe('ABCD2345');
-    expect(shown(m)).toBe(true);
-  });
-
-  it('asks once while the first read is pending, and not again after it answered on', async () => {
-    const p = probe();
-    const m = build({ referral: p.mine });
-    m.model.startSignUp();
-    m.model.startSignUp();
-    expect(p.reads()).toBe(1);
-    p.on();
-    await flush();
     m.model.backToPasskey();
     expect(shown(m)).toBe(true);
-    m.model.startSignUp();
-    expect(p.reads()).toBe(1);
-  });
-
-  it('a failed read is asked again on the next sign-up start', async () => {
-    const p = probe();
-    const m = build({ referral: p.mine });
-    m.model.startSignUp();
-    p.off();
-    await flush();
-    m.model.backToPasskey();
-    m.model.startSignUp();
-    expect(p.reads()).toBe(2);
-  });
-
-  it('the recovery path never asks', () => {
-    const p = probe();
-    const m = build({ referral: p.mine });
     m.model.cantUsePasskey();
-    expect(p.reads()).toBe(0);
+    expect(shown(m)).toBe(true);
+    const none = build();
+    none.model.startSignUp();
+    none.model.backToPasskey();
+    expect(shown(none)).toBe(false);
   });
 
-  it('a code typed while the read has shown the field is sent on the step that creates the account', async () => {
-    const p = probe();
-    const m = build({ referral: p.mine });
+  it('a linked code the member edits is sent on the step that creates the account', async () => {
+    const m = build('ABCD2345');
     m.model.startSignUp();
-    p.on();
-    await flush();
-    m.model.setReferralCode('abcd2345');
+    m.model.setReferralCode('zzzz 9999');
     m.model.setPhone('+972501234567');
     await m.model.sendCode();
     m.model.setCode('123456');
     await m.model.submitCode();
     await m.model.createPasskey();
-    expect(m.registered.at(-1)).toEqual({ purpose: 'register', response: true, referralCode: 'ABCD2345' });
+    expect(m.registered.at(-1)).toEqual({ purpose: 'register', response: true, referralCode: 'ZZZZ9999' });
   });
 });
