@@ -89,7 +89,7 @@ export function SignInView({ model }: { model: SignInModel }) {
           autoComplete="tel"
           testID="signin-phone"
         />
-        {signup ? (
+        {signup && s.referralFieldShown ? (
           <TextField
             label={t('signin.referral.label', locale)}
             helper={t('signin.referral.helper', locale)}
