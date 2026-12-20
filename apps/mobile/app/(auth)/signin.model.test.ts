@@ -425,3 +425,58 @@ describe('M03 sign-up: an optional referral code (T-1110)', () => {
     expect(JSON.stringify(m.model.store.get().error)).not.toContain('ZZZZ');
   });
 });
+
+describe('M03 sign-up: the referral field follows the link code (T-1712)', () => {
+  const build = (referralCode?: string) => {
+    const { api, registered } = fakeAuthApi();
+    const model = createSignInModel({ api, authenticator: fakeAuthenticator(), session: memorySession('test-install'), router: memoryRouter('/sign-in'), now, locale: 'en', ...(referralCode !== undefined ? { referralCode } : {}) });
+    return { model, registered };
+  };
+  const shown = (m: ReturnType<typeof build>) => m.model.store.get().referralFieldShown;
+
+  it('is hidden when the link carried no code', () => {
+    const m = build();
+    expect(shown(m)).toBe(false);
+    m.model.startSignUp();
+    expect(shown(m)).toBe(false);
+  });
+
+  it('is shown and prefilled when the link carried a code', () => {
+    const m = build('wxyz-2345');
+    expect(shown(m)).toBe(true);
+    expect(m.model.store.get().referralCode).toBe('WXYZ-2345');
+    m.model.startSignUp();
+    expect(shown(m)).toBe(true);
+  });
+
+  it('a link with a blank code carries nothing: the field stays hidden', () => {
+    const m = build('   ');
+    expect(shown(m)).toBe(false);
+    expect(m.model.store.get().referralCode).toBe('');
+  });
+
+  it('keeps the field for a linked code when the member steps back or takes the recovery path', () => {
+    const m = build('ABCD2345');
+    m.model.startSignUp();
+    m.model.backToPasskey();
+    expect(shown(m)).toBe(true);
+    m.model.cantUsePasskey();
+    expect(shown(m)).toBe(true);
+    const none = build();
+    none.model.startSignUp();
+    none.model.backToPasskey();
+    expect(shown(none)).toBe(false);
+  });
+
+  it('a linked code the member edits is sent on the step that creates the account', async () => {
+    const m = build('ABCD2345');
+    m.model.startSignUp();
+    m.model.setReferralCode('zzzz 9999');
+    m.model.setPhone('+972501234567');
+    await m.model.sendCode();
+    m.model.setCode('123456');
+    await m.model.submitCode();
+    await m.model.createPasskey();
+    expect(m.registered.at(-1)).toEqual({ purpose: 'register', response: true, referralCode: 'ZZZZ9999' });
+  });
+});
