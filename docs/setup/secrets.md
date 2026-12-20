@@ -3,7 +3,7 @@
 Terraform creates one empty container per secret under `zuz/<env>/` in Secrets Manager (CMK-encrypted). It never holds a
 value: `tfvars` carry no secrets, and the RDS master password is generated and rotated by RDS. Two ways to fill a container:
 
-- **Generated here**: `tools/secrets` creates the key material, checks it against the shape the processes accept, and loads it.
+- **Generated here**: `tools/secrets` creates the key material (and the one placeholder, `provider-webhook-secrets`), checks it against the shape the processes accept, and loads it.
 - **From a vendor dashboard**: a person pastes it with `aws secretsmanager put-secret-value --secret-id zuz/<env>/<name> --secret-string file:///dev/stdin`
   (type or pipe the value; never put it on the command line, in a file in the repo or in a chat).
 
