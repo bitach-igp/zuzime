@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { visibleTabs } from './navigation.ts';
 import type { CapabilityState, ServiceStatus } from './api.ts';
 
-const status = (o: Partial<Record<'card' | 'fx' | 'p2p' | 'payouts' | 'wallet', CapabilityState>> = {}): ServiceStatus => ({ capabilities: { card: 'off', fx: 'off', p2p: 'off', payouts: 'off', wallet: 'off', ...o } });
+const status = (o: Partial<Record<'card' | 'fx' | 'p2p' | 'payouts' | 'wallet', CapabilityState>> = {}): ServiceStatus => ({ capabilities: { card: 'off', fx: 'off', p2p: 'off', payouts: 'off', wallet: 'off', ...o }, features: { 'growth.referral': false } });
 const keys = (i: Parameters<typeof visibleTabs>[0]) => visibleTabs(i).map((t) => t.key);
 const off = { status: status(), features: {}, requestLinkOn: false, inviteOn: false };
 

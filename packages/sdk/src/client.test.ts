@@ -344,3 +344,21 @@ describe('problem extension members (T-1418, TST-INS-030)', () => {
     expect(err.problem['reason']).toBe('start_new_send');
   });
 });
+
+describe('GET /status carries the public growth.referral answer (T-1716)', () => {
+  it('reads /status with no bearer asked for, and types features as exactly one boolean', async () => {
+    const body = { capabilities: { wallet: 'off', card: 'off', p2p: 'off', fx: 'off', payouts: 'off' }, features: { 'growth.referral': true } };
+    const { fetch, calls } = fakeFetch(() => ({ status: 200, body }));
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, newIdempotencyKey: () => 'generated-key' });
+    const status = await api.get('/status');
+    expect(status.features['growth.referral']).toBe(true);
+    expect(new Headers(calls[0]!.init.headers).get('authorization')).toBeNull();
+    expectTypeOf(status.features).toEqualTypeOf<{ readonly 'growth.referral': boolean }>();
+  });
+
+  it('the generated schema lists `features` as required with the one key', () => {
+    const generated = fs.readFileSync(new URL('./schema.generated.ts', import.meta.url), 'utf8');
+    const block = /readonly ServiceStatus: \{([\s\S]*?)\n {8}\};/.exec(generated)?.[1] ?? '';
+    expect(block).toMatch(/readonly features: \{\s+readonly "growth\.referral": boolean;\s+\};/);
+  });
+});
