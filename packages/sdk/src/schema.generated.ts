@@ -4501,7 +4501,7 @@ export interface paths {
         };
         /**
          * The public state of each money capability, and the incident while one is switched off
-         * @description T-0911 (CLUB-39). Public. A capability is off when its flag is off, degraded when an admin switched it off with an incident through the two-person flag flip, and ok when its flag is on and its provider is bound. No secrets and no provider names. The incident is plain text for the in-app banner.
+         * @description T-0911 (CLUB-39). Public. A capability is off when its flag is off, degraded when an admin switched it off with an incident through the two-person flag flip, and ok when its flag is on and its provider is bound. No secrets and no provider names. The incident is plain text for the in-app banner. T-1716, `features` carries the one flag a signed-out client reads, `growth.referral` (the sign-up referral field), as the flag value only, the same for every caller with or without a bearer.
          */
         readonly get: operations["getStatus"];
         readonly put?: never;
@@ -6822,6 +6822,10 @@ export interface components {
                 readonly p2p: components["schemas"]["CapabilityState"];
                 readonly payouts: components["schemas"]["CapabilityState"];
                 readonly wallet: components["schemas"]["CapabilityState"];
+            };
+            /** @description T-1716. The public value of each flag a client reads before sign-in, by an explicit list of one (`growth.referral`). The flag value only, the same for every caller. */
+            readonly features: {
+                readonly "growth.referral": boolean;
             };
             readonly incident?: {
                 /** @description Plain text */

@@ -52,7 +52,7 @@ describe('GET /status (T-0911)', () => {
   it('needs no bearer and answers each money capability off while its flag is off, ok once a flip turns it on', async () => {
     const first = await status();
     expect(first.status).toBe(200);
-    expect(first.body).toEqual({ capabilities: { wallet: 'off', card: 'off', p2p: 'off', fx: 'off', payouts: 'off' } });
+    expect(first.body).toEqual({ capabilities: { wallet: 'off', card: 'off', p2p: 'off', fx: 'off', payouts: 'off' }, features: { 'growth.referral': false } });
     expect((await flip('p2p.enabled', true)).status).toBe(200);
     expect((await status()).body).toMatchObject({ capabilities: { p2p: 'ok', wallet: 'off' } });
   });
@@ -64,7 +64,7 @@ describe('GET /status (T-0911)', () => {
     const incident = { title: 'Card top-ups are delayed', body: 'Your money is safe. Top-ups will land as soon as our partner is back. https://not-a-link.example stays text.' };
     expect((await flip('wallet.enabled', false, incident)).status).toBe(200);
     const r = await status();
-    expect(r.body).toEqual({ capabilities: { wallet: 'degraded', card: 'off', p2p: 'ok', fx: 'off', payouts: 'off' }, incident: { ...incident, since: now.toISOString() } });
+    expect(r.body).toEqual({ capabilities: { wallet: 'degraded', card: 'off', p2p: 'ok', fx: 'off', payouts: 'off' }, features: { 'growth.referral': false }, incident: { ...incident, since: now.toISOString() } });
 
     // No provider, binding mode or vendor name reaches the public body.
     const text = JSON.stringify(r.body).toLowerCase();
@@ -78,7 +78,7 @@ describe('GET /status (T-0911)', () => {
     expect(proposed.body).toMatchObject({ status: 'awaiting_second_approval' });
     expect((await status()).body).toMatchObject({ capabilities: { wallet: 'degraded' } });
     expect((await call('POST', `/v1/admin/flag-flips/${(proposed.body as { id: string }).id}/approve`, undefined, await staffToken('admin-2'))).status).toBe(200);
-    expect(await status().then((x) => x.body)).toEqual({ capabilities: { wallet: 'ok', card: 'off', p2p: 'ok', fx: 'off', payouts: 'off' } });
+    expect(await status().then((x) => x.body)).toEqual({ capabilities: { wallet: 'ok', card: 'off', p2p: 'ok', fx: 'off', payouts: 'off' }, features: { 'growth.referral': false } });
   });
 
   it('an incident goes only with switching off, short and plain', async () => {
@@ -92,7 +92,7 @@ describe('GET /status (T-0911)', () => {
   it('a capability whose flag is on but whose provider is not bound for the market is off; flags with no incident store have no incident', async () => {
     const flags = new StaticFlags(undefined, { 'fx.enabled': true, 'p2p.enabled': true });
     const registry = { bindingFor: (capability: string) => (capability === 'fx' ? undefined : host.registry.bindingFor(capability, 'IL')) };
-    expect(await serviceStatus({ flags, registry, market: 'IL' })).toEqual({ capabilities: { wallet: 'off', card: 'off', p2p: 'ok', fx: 'off', payouts: 'off' } });
+    expect(await serviceStatus({ flags, registry, market: 'IL' })).toEqual({ capabilities: { wallet: 'off', card: 'off', p2p: 'ok', fx: 'off', payouts: 'off' }, features: { 'growth.referral': false } });
   });
 });
 
@@ -110,5 +110,40 @@ describe('GET /status reports the image tag it runs (T-0095)', () => {
     const r = await status();
     expect(r.status).toBe(200);
     expect(Object.keys(r.headers ?? {}).map((h) => h.toLowerCase())).not.toContain(VERSION_HEADER);
+  });
+});
+
+describe('GET /status answers growth.referral before sign-in (T-1716)', () => {
+  const features = async (token?: string) => ((await call('GET', '/v1/status', undefined, token)).body as { features?: unknown }).features;
+
+  it('answers the flag value alone under `features`: false while the flag is off, true after a flip, with no other key', async () => {
+    expect(await features()).toEqual({ 'growth.referral': false });
+    expect((await flip('growth.referral', true)).status).toBe(200);
+    expect(await features()).toEqual({ 'growth.referral': true });
+    expect(Object.keys((await status()).body as object).sort()).toEqual(['capabilities', 'features']);
+    expect((await flip('growth.referral', false)).status).toBe(200);
+    expect(await features()).toEqual({ 'growth.referral': false });
+  });
+
+  it('needs no bearer, and a bearer changes nothing in the answer', async () => {
+    const anonymous = await status();
+    expect(anonymous.status).toBe(200);
+    const withBearer = await call('GET', '/v1/status', undefined, await staffToken('admin-1'));
+    expect(withBearer.body).toEqual(anonymous.body);
+    expect(await features('not-a-valid-token')).toEqual({ 'growth.referral': false });
+  });
+
+  it('lists exactly one flag, by an explicit allowlist: any other flag that is on never appears', async () => {
+    const flags = new StaticFlags(undefined, { 'growth.referral': true, 'card.virtual': true, 'p2p.enabled': true });
+    const body = await serviceStatus({ flags, registry: host.registry, market: 'IL' });
+    expect(body.features).toEqual({ 'growth.referral': true });
+    expect(Object.keys(body.features)).toEqual(['growth.referral']);
+  });
+
+  it('the contract names `features` with the one boolean as required, and nothing else', () => {
+    const yaml = readFileSync(new URL('../../../../contracts/openapi.yaml', import.meta.url), 'utf8');
+    const block = /\n {4}ServiceStatus:\n([\s\S]*?)\n {4}AgentTokenResponse:/.exec(yaml)?.[1] ?? '';
+    expect(block).toMatch(/required: \[capabilities, features\]/);
+    expect(block).toMatch(/features:\n\s+type: object\n(?:\s+description: [^\n]*\n)?\s+required: \["growth\.referral"\]\n\s+additionalProperties: false\n\s+properties:\n\s+"growth\.referral": \{ type: boolean \}/);
   });
 });

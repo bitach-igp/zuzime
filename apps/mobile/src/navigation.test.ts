@@ -3,10 +3,11 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { APP_LINK_PATHS, LINK_HOST, systemPathFor } from './deep-links.ts';
 import { visibleTabs } from './navigation.ts';
 import type { CapabilityState, ServiceStatus } from './api.ts';
 
-const status = (o: Partial<Record<'card' | 'fx' | 'p2p' | 'payouts' | 'wallet', CapabilityState>> = {}): ServiceStatus => ({ capabilities: { card: 'off', fx: 'off', p2p: 'off', payouts: 'off', wallet: 'off', ...o } });
+const status = (o: Partial<Record<'card' | 'fx' | 'p2p' | 'payouts' | 'wallet', CapabilityState>> = {}): ServiceStatus => ({ capabilities: { card: 'off', fx: 'off', p2p: 'off', payouts: 'off', wallet: 'off', ...o }, features: { 'growth.referral': false } });
 const keys = (i: Parameters<typeof visibleTabs>[0]) => visibleTabs(i).map((t) => t.key);
 const off = { status: status(), features: {}, requestLinkOn: false, inviteOn: false };
 
@@ -96,7 +97,11 @@ function maskSource(src: string): Masked {
         blank(code, i, to);
         blank(bare, i, to);
         i = to;
-      } else if (c === '/' && (prev === '' || '(,=:[!&|?{};'.includes(prev) || /\breturn$/.test(src.slice(Math.max(0, i - 7), i).trimEnd()))) {
+      } else if (
+        c === '/' &&
+        !(prev === '}' && n === '>') && // `prop={x} />` closes a JSX tag
+        (prev === '' || '(,=:[!&|?{};'.includes(prev) || /\breturn$|=>$/.test(src.slice(Math.max(0, i - 8), i).trimEnd()))
+      ) {
         let j = i + 1;
         let inClass = false;
         while (j < src.length && src[j] !== '\n' && (inClass || src[j] !== '/')) {
@@ -160,12 +165,17 @@ interface NavLiteral {
 
 const QUOTE = '[\'"`]';
 // Each anchor is found in the string-blanked text and must be followed by a quote; the literal is read from the code text.
-const ANCHORS: readonly { name: string; re: RegExp }[] = [
+// `pathOnly` anchors (a ternary branch, a return value) are everywhere in code, so only a literal that starts with `/` counts.
+const ANCHORS: readonly { name: string; re: RegExp; pathOnly?: true }[] = [
   { name: 'router call', re: new RegExp(`\\brouter\\s*\\.\\s*(?:push|replace|navigate|dismissTo)\\s*\\(\\s*(?=${QUOTE})`, 'g') },
   { name: 'href()', re: new RegExp(`\\bhref\\s*\\(\\s*(?=${QUOTE})`, 'g') },
   { name: 'href prop', re: new RegExp(`\\b\\w*[hH]ref\\s*[=:]\\s*\\{?\\s*(?=${QUOTE})`, 'g') },
   { name: 'href fallback', re: new RegExp(`\\b\\w*[hH]ref\\s*\\?\\?\\s*(?=${QUOTE})`, 'g') },
   { name: '_HREF constant', re: new RegExp(`\\b[A-Z][A-Z0-9_]*_HREF\\b(?:\\s*:[^=\\n]+)?\\s*=\\s*(?=${QUOTE})`, 'g') },
+  // `cond ? '/a' : '/b'`: the branch after `?` and the branch after the `:` that pairs with it (`?.`, `??` and `?:` do not start one).
+  { name: 'ternary', re: new RegExp(`(?<!\\?)\\?(?![.?:])\\s*(?=${QUOTE})`, 'g'), pathOnly: true },
+  { name: 'ternary', re: new RegExp(`(?<!\\?)\\?(?![.?:])[^?:;\\n]*[^?:;\\s]\\s*:\\s*(?=${QUOTE})`, 'g'), pathOnly: true },
+  { name: 'return value', re: new RegExp(`(?:\\breturn\\b|=>)\\s*(?=${QUOTE})`, 'g'), pathOnly: true },
 ];
 // `X_ROUTES = { kind: '/path' }`: every string value of the object.
 const ROUTE_TABLE = /\b[A-Z][A-Z0-9_]*_ROUTES\b(?:\s*:[^=\n]+)?\s*=\s*(?=\{)/g;
@@ -196,8 +206,9 @@ function scanNavLiterals(src: string): { literals: NavLiteral[]; skipped: number
   const lineOf = (at: number): number => src.slice(0, at).split('\n').length;
   const literals: NavLiteral[] = [];
   let skipped = 0;
-  const take = (at: number, anchor: string): void => {
+  const take = (at: number, anchor: string, pathOnly = false): void => {
     const lit = readLiteral(code, at);
+    if (pathOnly && !lit.text.startsWith('/')) return;
     if (EXTERNAL.test(lit.text)) {
       skipped++;
       return;
@@ -211,8 +222,8 @@ function scanNavLiterals(src: string): { literals: NavLiteral[]; skipped: number
     }
     literals.push({ path, dynamic: lit.dynamic && cut < 0, anchor, line: lineOf(at) });
   };
-  for (const { name, re } of ANCHORS) {
-    for (const m of bare.matchAll(re)) take(m.index + m[0].length, name);
+  for (const { name, re, pathOnly } of ANCHORS) {
+    for (const m of bare.matchAll(re)) take(m.index + m[0].length, name, pathOnly === true);
   }
   for (const m of bare.matchAll(ROUTE_TABLE)) {
     const open = m.index + m[0].length;
@@ -232,12 +243,21 @@ function routeSegments(relFiles: readonly string[]): string[][] {
   const out: string[][] = [];
   for (const rel of relFiles) {
     const parts = rel.replace(/\\/g, '/').split('/');
-    const file = parts.pop()!.replace(/\.(?:tsx?|jsx?)$/, '');
+    // `foo.web.tsx` and `foo.native.tsx` are the platform variants of the route `foo`: one route, not a `foo.web` segment.
+    const file = parts.pop()!.replace(/\.(?:[jt]sx?)$/, '').replace(/\.(?:web|native|ios|android)$/, '');
     if (file.startsWith('_layout') || file.startsWith('+')) continue; // layouts and +native-intent, +not-found, +html are not targets
-    out.push(file === 'index' ? parts : [...parts, file]);
+    const seg = file === 'index' ? parts : [...parts, file];
+    if (!out.some((o) => o.join('/') === seg.join('/'))) out.push(seg);
   }
   return out;
 }
+
+/** A source file of the scan: a script that is not a test file. */
+const isScanned = (f: string): boolean => /\.[jt]sx?$/.test(f) && !/\.test\.[jt]sx?$/.test(f);
+
+/** A route file has a default export: `export default`, `export { default } from`, `export { x as default }` (comments and strings already blanked). */
+const hasDefaultExport = (bare: string): boolean =>
+  /^\s*export\s+default\b/m.test(bare) || /^\s*export\s*\{[^}]*(?:\{|,|\bas)?\s*\bdefault\b[^}]*\}/m.test(bare);
 
 const isGroup = (s: string): boolean => /^\(.+\)$/.test(s);
 
@@ -312,20 +332,81 @@ describe('route targets (T-1713): scanner and resolver on inline samples', () =>
   });
 });
 
+describe('route targets (T-1718): scanner hardening on inline samples', () => {
+  const scan = (s: string) => scanNavLiterals(s).literals.map((l) => l.path);
+
+  it('a `/` after `}` that closes a JSX tag is not a regex start, and does not hide a literal on the same line', () => {
+    const out = scanNavLiterals("const a = <X prop={x} />;\nrouter.push('/after-tag');\nconst half = 1 / 2;");
+    expect(out.literals.map((l) => l.path)).toEqual(['/after-tag']);
+    expect(out.recovered).toBe(0);
+    expect(scan("const b = <X prop={x} /> ; router.push('/same-line'); const c = {a: 1}.a / 2; router.push('/same-line-2');")).toEqual(['/same-line', '/same-line-2']);
+  });
+
+  it('a regex literal right after `=>` is blanked, a division after `)` is not', () => {
+    expect(scan("const f = (s) => /href: '\\/x'/.test(s);\nrouter.push('/real');")).toEqual(['/real']);
+    expect(scan("const g = (a) => a / 2;\nrouter.push('/after-division');")).toEqual(['/after-division']);
+    expect(scan("const h = () => (a) / 2 + b / 3;\nrouter.push('/two-divisions');")).toEqual(['/two-divisions']);
+  });
+
+  it('finds a literal in either branch of a ternary, and a return value, when it is a path', () => {
+    const src = [
+      "router.replace(iccid ? href('/club/esim/usage', { iccid }) : '/club');",
+      "router.push(ok ? '/pay/who' : '/pay/amount');",
+      "function a() { return '/help'; }",
+      "const b = () => '/card';",
+      "const c = flag ? 'not a path' : 'x';",
+      "type T = { a?: '/typed' | '/also' };",
+      "function d() { return 'text'; }",
+    ].join('\n');
+    expect(scan(src).sort()).toEqual(['/card', '/club', '/club/esim/usage', '/help', '/pay/amount', '/pay/who']);
+    expect(scanNavLiterals(src).literals.filter((l) => l.anchor === 'ternary').map((l) => l.path).sort()).toEqual(['/club', '/pay/amount', '/pay/who']);
+    expect(scan("a ? b?.c : d;\nconst e = x ?? '/nullish';")).toEqual([]);
+  });
+
+  it('a ternary or return literal inside a comment or a string is not read', () => {
+    expect(scan("// router.push(a ? '/c1' : '/c2');\nconst s = \"return '/in-string'\";")).toEqual([]);
+  });
+
+  it('route files: a platform suffix is dropped, `.js` and `.jsx` count, re-exports of default count', () => {
+    expect(routeSegments(['foo.web.tsx', 'bar.native.ts', 'baz.ios.tsx', 'qux.android.jsx', 'legacy.js', 'dir/leaf.web.js', 'plain.tsx'])).toEqual([['foo'], ['bar'], ['baz'], ['qux'], ['legacy'], ['dir', 'leaf'], ['plain']]);
+    expect(routeSegments(['foo.web.tsx', 'foo.tsx']).filter((s) => s.join('/') === 'foo')).toHaveLength(1);
+    const isRoute = (src: string) => hasDefaultExport(maskSource(src).bare);
+    expect(isRoute('export default function A() {}')).toBe(true);
+    expect(isRoute("export { default } from './impl';")).toBe(true);
+    expect(isRoute("export { default, x } from './impl';")).toBe(true);
+    expect(isRoute("export { Screen as default } from './impl';")).toBe(true);
+    expect(isRoute('const A = 1;\nexport { A as default };')).toBe(true);
+    expect(isRoute("export { other } from './impl';")).toBe(false);
+    expect(isRoute("// export { default } from './impl';\nexport const x = 1;")).toBe(false);
+    expect(isRoute("const s = 'export default';")).toBe(false);
+  });
+
+  it('a script is a source file for the tree: `.js` and `.jsx` as well as `.ts` and `.tsx`, never a test file', () => {
+    const src = ['a.ts', 'b.tsx', 'c.js', 'd.jsx', 'e.test.ts', 'f.test.js', 'g.md', 'h.json'].filter(isScanned);
+    expect(src).toEqual(['a.ts', 'b.tsx', 'c.js', 'd.jsx']);
+  });
+});
+
 // Targets that are known not to resolve today. A listed target must STILL be unresolvable: fixing the gap (adding the route, or
 // pointing the literal at one that exists) fails the test below until the entry is removed, so the list can only shrink.
-// Today's tree holds 87 literals in 132 sources and 59 screens; the floors leave room to delete some, not for a scan that reads nothing.
+// The tree holds 97 literals in 132 sources and 59 screens; the floors leave room to delete some, not for a scan that reads nothing.
 const NAV_LITERALS_MIN = 70;
-const KNOWN_GAPS: readonly string[] = ['/club/insurance'];
+// Each entry names the file that holds the literal and why it does not resolve. A new entry is a code change in this list AND in PINNED_GAPS below.
+const KNOWN_GAP_ENTRIES: readonly { path: string; file: string; reason: string }[] = [
+  { path: '/club/insurance', file: 'app/club/hub.model.ts', reason: 'the Club hub insurance tile has no screen yet; it sits behind insurance.coverGenius' },
+];
+const KNOWN_GAPS: readonly string[] = KNOWN_GAP_ENTRIES.map((g) => g.path);
+// The gap list only shrinks (T-1718): its exact content is pinned here, so adding an entry fails this pin until the pin is edited too, which review sees.
+const PINNED_GAPS: readonly string[] = ['/club/insurance'];
 
 describe('route targets (T-1713): every navigation literal in apps/mobile resolves to a route file', () => {
   const root = fileURLToPath(new URL('..', import.meta.url));
   const walk = (dir: string): string[] =>
     readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)]));
   const sources = ['app', 'src'].flatMap((d) => walk(join(root, d)).map((f) => relative(root, f).replace(/\\/g, '/')));
-  const read = new Map(sources.filter((f) => /\.tsx?$/.test(f) && !/\.test\.tsx?$/.test(f)).map((f) => [f, readFileSync(join(root, f), 'utf8')] as const));
+  const read = new Map(sources.filter(isScanned).map((f) => [f, readFileSync(join(root, f), 'utf8')] as const));
   // A route file is a script under app/ with a default export (the `*.model.ts` and `*.test.*` files beside the screens are not routes).
-  const routeFiles = [...read].filter(([f, text]) => f.startsWith('app/') && /^\s*export\s+default\b/m.test(maskSource(text).bare)).map(([f]) => f.slice('app/'.length));
+  const routeFiles = [...read].filter(([f, text]) => f.startsWith('app/') && hasDefaultExport(maskSource(text).bare)).map(([f]) => f.slice('app/'.length));
   const routes = routeSegments(routeFiles);
   const found = [...read].flatMap(([file, text]) => {
     const out = scanNavLiterals(text);
@@ -343,6 +424,40 @@ describe('route targets (T-1713): every navigation literal in apps/mobile resolv
     expect(routeFiles).toContain('(auth)/sign-in.tsx');
     expect(routeFiles).toContain('connect/[id].tsx');
     expect(routeFiles.some((f) => /\.model\.|\.test\./.test(f))).toBe(false);
+  });
+
+  it('the gap list only shrinks: its entries are exactly the pinned list, each with a file and a reason', () => {
+    expect(KNOWN_GAPS).toEqual(PINNED_GAPS);
+    expect(new Set(KNOWN_GAPS).size).toBe(KNOWN_GAPS.length);
+    expect(KNOWN_GAP_ENTRIES.filter((g) => !g.file.startsWith('app/') || g.reason.trim() === '')).toEqual([]);
+    // the named file holds the literal
+    expect(KNOWN_GAP_ENTRIES.filter((g) => !found.some((l) => l.file === g.file && l.path === g.path))).toEqual([]);
+  });
+
+  it('the ternary and return-value scans read real sources', () => {
+    const at = (anchor: string) => found.filter((l) => l.anchor === anchor).map((l) => `${l.file} ${l.path}`);
+    expect(at('ternary')).toContain('app/club/esim.model.ts /club');
+    expect(at('ternary')).toContain('app/pay/pay.model.ts /pay/who');
+    expect(at('ternary')).toContain('app/pay/pay.model.ts /pay/amount');
+    expect(at('return value').length).toBeGreaterThan(0);
+  });
+
+  it('deep links: every path systemPathFor can answer resolves, and +native-intent is the hook that answers it', () => {
+    const answers = new Set<string>();
+    for (const e of APP_LINK_PATHS) {
+      const tail = e.kind === 'prefix' ? 'abc' : '';
+      answers.add(systemPathFor(`https://${LINK_HOST}${e.path}${tail}?token=t`, { linkHost: LINK_HOST }));
+    }
+    for (const name of ['invite', 'join', 'link']) answers.add(systemPathFor(`zuz://${name}?token=t`, { linkHost: LINK_HOST }));
+    answers.add(systemPathFor('zuz://connect/abc', { linkHost: LINK_HOST }));
+    answers.add(systemPathFor('https://other.invalid/x', { linkHost: LINK_HOST }));
+    const paths = [...answers].map((a) => a.split(/[?#]/)[0]!);
+    expect(paths.length).toBeGreaterThanOrEqual(5);
+    expect(paths).toEqual(expect.arrayContaining(['/', '/invite', '/join', '/link', '/connect/abc']));
+    expect(paths.filter((p) => !resolves(routes, { path: p, dynamic: false }))).toEqual([]);
+    expect(read.get('app/+native-intent.tsx')).toContain('systemPathFor');
+    expect(routeFiles).toContain('+native-intent.tsx');
+    expect(resolves(routes, { path: '/+native-intent', dynamic: false })).toBe(false);
   });
 
   it('the masker stayed in step with every source file (no string was cut at a line end)', () => {

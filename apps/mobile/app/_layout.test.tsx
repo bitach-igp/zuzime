@@ -731,7 +731,7 @@ describe('the tab bar (T-0673)', () => {
       const { RootLayoutView, createRootDeps } = await layoutFor('preview');
       const { deps } = withTabReads(withStoredAppearance(createRootDeps(config)), { card: 'ok' });
       let release: () => void = () => undefined;
-      const status = { capabilities: { card: 'ok', fx: 'off', p2p: 'off', payouts: 'off', wallet: 'off' } } as const;
+      const status = { capabilities: { card: 'ok', fx: 'off', p2p: 'off', payouts: 'off', wallet: 'off' }, features: { 'growth.referral': false } } as const;
       deps.api = { ...deps.api, status: { get: () => new Promise((res) => (release = () => res(status))) } } as typeof deps.api;
       signedIn(deps);
       const router = memoryRouter('/card');
