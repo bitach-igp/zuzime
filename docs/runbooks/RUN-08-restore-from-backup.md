@@ -10,7 +10,15 @@ Related: REQ-LED-001, REQ-LED-004; every money flag; `ops.account_balance`; `inf
 4. Tell the bank contact: money features are paused for a restore.
 
 ## Resolution path
-- Ledger first: on the restored instance, run the migrations to the current version (`node db/migrate.mjs`), then the balance proof (`BalanceProof`). The proof must pass before anything else; if it does not, the restore point is wrong.
+- Ledger first: on the restored instance, run the migrations to the current version (`node db/migrate.mjs`), then the balance proof, read only, with the command `apps/worker/src/ledger/balance-proof-cli.ts` (T-1727). It runs the same three queries as the nightly `BalanceProof` (`readBalanceProof`), inside a read only transaction that it refuses to run without, never opens an ops case and prints names, booleans and counts only. The proof must pass before anything else; if it does not, the restore point is wrong. From a one-off task of the worker's task definition, which supplies the image, `DATABASE_URL` and `PGPASSWORD`, with the host in `DATABASE_URL` replaced by the restored instance's address and nothing else changed (the network configuration is the one of `docs/setup/bootstrap.md`, "Run it"; the container is named like the task family):
+
+  ```sh
+  aws ecs run-task --cluster zuz-<env> --launch-type FARGATE --task-definition zuz-<env>-worker-il \
+    --network-configuration '{"awsvpcConfiguration":{"subnets":[<private subnets>],"securityGroups":[<worker security group>],"assignPublicIp":"DISABLED"}}' \
+    --overrides '{"containerOverrides":[{"name":"zuz-<env>-worker-il","command":["node","--experimental-strip-types","--disable-warning=ExperimentalWarning","src/ledger/balance-proof-cli.ts"],"environment":[{"name":"DATABASE_URL","value":"<the task definition value with the restored instance as host>"}]}]}'
+  ```
+
+  From a checkout that can reach the restored instance: `DATABASE_URL=<url> node --experimental-strip-types --disable-warning=ExperimentalWarning apps/worker/src/ledger/balance-proof-cli.ts`. Read the task's log: `balance proof: passed` or `balance proof: FAILED`, then `accounts checked`, `postings`, `currencies`, `drift breaks`, `unbalanced journals` and `system total breaks` as counts (no account id is printed; to find a break, query the restored copy by hand). The exit code is 0 only for a pass. `vacuous: ledger has no postings` means the pass checked nothing: it does not show that balances survived the restore.
 - Rebuild the balance cache only here: `rebuildBalanceCache` runs under `club_migrator` with the money flags off and rewrites `ops.account_balance` from the postings. It is the one time the cache is written outside the app.
 - Reconcile against every provider for the window since the restore point (`ReconJob` per provider); every transfer the providers settled that the restored ledger lacks becomes a case, and a journal with two-person approval.
 - Point the app at the restored instance; re-enable flags in the order Tab 1 lists, each with two admins, checking reconciliation after each.
