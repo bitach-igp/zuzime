@@ -18,6 +18,8 @@ Related: REQ-LED-001, REQ-LED-004; every money flag; `ops.account_balance`; `inf
     --overrides '{"containerOverrides":[{"name":"zuz-<env>-worker-il","command":["node","--experimental-strip-types","--disable-warning=ExperimentalWarning","src/ledger/balance-proof-cli.ts"],"environment":[{"name":"DATABASE_URL","value":"<the task definition value with the restored instance as host>"}]}]}'
   ```
 
+  Before running it, check that the host in `DATABASE_URL` is the restored instance's: without the override the task proves the LIVE database, and the output does not say which database it read.
+
   From a checkout that can reach the restored instance: `DATABASE_URL=<url> node --experimental-strip-types --disable-warning=ExperimentalWarning apps/worker/src/ledger/balance-proof-cli.ts`. Read the task's log: `balance proof: passed` or `balance proof: FAILED`, then `accounts checked`, `postings`, `currencies`, `drift breaks`, `unbalanced journals` and `system total breaks` as counts (no account id is printed; to find a break, query the restored copy by hand). The exit code is 0 only for a pass. `vacuous: ledger has no postings` means the pass checked nothing: it does not show that balances survived the restore.
 - Rebuild the balance cache only here: `rebuildBalanceCache` runs under `club_migrator` with the money flags off and rewrites `ops.account_balance` from the postings. It is the one time the cache is written outside the app.
 - Reconcile against every provider for the window since the restore point (`ReconJob` per provider); every transfer the providers settled that the restored ledger lacks becomes a case, and a journal with two-person approval.

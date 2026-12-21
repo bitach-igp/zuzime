@@ -66,9 +66,11 @@ export async function main(env: Record<string, string | undefined>, deps: MainDe
     out('balance proof: error: DATABASE_URL is not set');
     return 1;
   }
-  // 5 minutes: a restored ledger can be larger than the 30 s the services allow a query.
-  const db = (deps.connect ?? ((u: string) => createPgDatabase(u, { max: 1, statementTimeoutMs: 300_000 })))(url);
+  let db: (Database & { close(): Promise<void> }) | undefined;
   try {
+    // Inside the try: opening the pool can throw at once (a malformed URL), and its text can quote the URL.
+    // 5 minutes: a restored ledger can be larger than the 30 s the services allow a query.
+    db = (deps.connect ?? ((u: string) => createPgDatabase(u, { max: 1, statementTimeoutMs: 300_000 })))(url);
     const facts = await inReadOnlyTransaction(db, readBalanceProof);
     for (const line of formatProof(facts)) out(line);
     return facts.ok ? 0 : 1;
@@ -76,7 +78,7 @@ export async function main(env: Record<string, string | undefined>, deps: MainDe
     out(`balance proof: error: ${describeFailure(e)}`);
     return 1;
   } finally {
-    await db.close().catch(() => undefined);
+    await db?.close().catch(() => undefined);
   }
 }
 

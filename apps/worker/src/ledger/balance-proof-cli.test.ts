@@ -157,6 +157,19 @@ describe('balance proof command (T-1727)', () => {
     expect(lines).toEqual(['balance proof: error: Error ECONNREFUSED']);
   });
 
+  it('a connect that throws at once (a malformed URL) is reported by class only, never the text that quotes the URL', async () => {
+    const lines: string[] = [];
+    const code = await main({ DATABASE_URL: 'postgres://user:hunter2@secret-host.invalid/db' }, {
+      out: (l) => lines.push(l),
+      connect: () => {
+        throw new Error('Invalid URL: postgres://user:hunter2@secret-host.invalid/db');
+      },
+    });
+    expect(code).toBe(1);
+    expect(lines).toEqual(['balance proof: error: Error']);
+    for (const l of lines) expect(l).not.toMatch(/hunter2|secret-host/);
+  });
+
   it('the command file never opens a case and does not use the nightly class', () => {
     const src = readFileSync(new URL('./balance-proof-cli.ts', import.meta.url), 'utf8');
     expect(src).not.toMatch(/openCase|ops\/cases|new BalanceProof|ops\.case/);
