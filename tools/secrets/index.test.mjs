@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { generateAll, GENERATED, kids } from './generate.mjs';
-import { awsCalls, defaultExec, main, PAIR, run, VALIDATORS } from './index.mjs';
+import { awsCalls, defaultExec, HAND_FILLED, main, PAIR, run, VALIDATORS } from './index.mjs';
 
 const NO_VALUE = { status: 254, stderr: "An error occurred (ResourceNotFoundException) when calling the GetSecretValue operation: Secrets Manager can't find the specified secret value for VersionStage: AWSCURRENT" };
 const NO_CONTAINER = { status: 254, stderr: "An error occurred (ResourceNotFoundException) when calling the GetSecretValue operation: Secrets Manager can't find the specified secret." };
@@ -37,10 +37,10 @@ test('every generated value passes its own validator, and the admin key pair mat
   assert.equal(JSON.parse(v['jwt-signing-key']).kid, kids('staging').jwt);
 });
 
-test('two runs generate different values', () => {
+test('two runs generate different values, except the placeholder that holds no key material', () => {
   const a = generateAll('prod');
   const b = generateAll('prod');
-  for (const name of GENERATED) assert.notEqual(a[name], b[name], name);
+  for (const name of GENERATED.filter((n) => n !== 'provider-webhook-secrets')) assert.notEqual(a[name], b[name], name);
 });
 
 test('loads a secret with no value, on stdin, and never in an argument', () => {
@@ -125,7 +125,7 @@ test('--rotate never replaces the PII keys: an explicit request is refused, a ge
   const state = Object.fromEntries(GENERATED.map((n) => [`zuz/prod/${n}`, HAS_VALUE]));
   const all = fakeAws(state);
   const results = run({ env: 'prod', region: 'r', rotate: true }, all.exec);
-  assert.deepEqual(results.filter((r) => r.outcome === 'protected').map((r) => r.name), ['pii-data-key', 'pii-index-key']);
+  assert.deepEqual(results.filter((r) => r.outcome === 'protected').map((r) => r.name), ['pii-data-key', 'pii-index-key', 'provider-webhook-secrets']);
   const written = all.calls.filter((c) => c.args[1] === 'put-secret-value').map((c) => c.args[c.args.indexOf('--secret-id') + 1]);
   assert.ok(!written.some((id) => id.includes('pii-')), 'a PII key was written');
   assert.ok(written.includes('zuz/prod/jwt-signing-key'));
@@ -281,4 +281,82 @@ test('main: on Linux and macOS it runs the plan and prints one line per secret; 
   const bad = [];
   assert.equal(main(['--bogus'], { platform: 'linux', run: failed, log: () => {}, error: (l) => bad.push(l) }), 2);
   assert.match(bad[0], /Unknown argument --bogus/);
+});
+
+// T-1723: Terraform maps `provider-webhook-secrets` into the api task as PROVIDER_WEBHOOK_SECRETS and ECS refuses to start a task whose
+// mapped secret has no value, so a first build needs the placeholder `{}` stored. A real vendor webhook secret may replace it later,
+// put there by a person, so the tool loads it once and never replaces it.
+const WEBHOOK = 'zuz/staging/provider-webhook-secrets';
+
+test('provider-webhook-secrets is generated as the JSON text {} and passes its own validator', () => {
+  assert.ok(GENERATED.includes('provider-webhook-secrets'));
+  assert.equal(generateAll('staging')['provider-webhook-secrets'], '{}');
+  assert.equal(generateAll('prod')['provider-webhook-secrets'], '{}');
+  assert.equal(typeof VALIDATORS['provider-webhook-secrets'], 'function');
+});
+
+test('the provider-webhook-secrets validator accepts a JSON object and nothing else', () => {
+  const ok = VALIDATORS['provider-webhook-secrets'];
+  assert.equal(ok('{}'), true);
+  assert.equal(ok('{"crowded":"a-secret"}'), true);
+  for (const bad of ['', '[]', '[{}]', 'null', '1', '"{}"', 'true', 'whsec_abc', '{', '{} x']) assert.equal(ok(bad), false, JSON.stringify(bad));
+});
+
+test('provider-webhook-secrets is not part of any pair and is its own group in a run', () => {
+  assert.ok(!PAIR.includes('provider-webhook-secrets'));
+  const { exec, calls } = fakeAws({});
+  assert.deepEqual(run({ env: 'staging', region: 'r', only: ['provider-webhook-secrets'] }, exec), [{ name: 'provider-webhook-secrets', outcome: 'loaded' }]);
+  const writes = calls.filter((c) => c.args[1] === 'put-secret-value');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].input, '{}');
+  assert.equal(writes[0].args.at(-1), 'file:///dev/stdin');
+  assert.ok(writes[0].args.includes(WEBHOOK));
+});
+
+test('a run with no --only loads provider-webhook-secrets when its container is empty', () => {
+  const { exec, calls } = fakeAws({});
+  const results = run({ env: 'staging', region: 'r' }, exec);
+  assert.deepEqual(results.find((r) => r.name === 'provider-webhook-secrets'), { name: 'provider-webhook-secrets', outcome: 'loaded' });
+  const w = calls.find((c) => c.args[1] === 'put-secret-value' && c.args.includes(WEBHOOK));
+  assert.equal(w.input, '{}');
+});
+
+test('a provider-webhook-secrets that already holds a value is kept, never overwritten', () => {
+  const { exec, calls } = fakeAws({ [WEBHOOK]: HAS_VALUE });
+  assert.deepEqual(run({ env: 'staging', region: 'r', only: ['provider-webhook-secrets'] }, exec), [{ name: 'provider-webhook-secrets', outcome: 'kept' }]);
+  assert.ok(!calls.some((c) => c.args[1] === 'put-secret-value'));
+});
+
+test('--rotate never replaces provider-webhook-secrets: an explicit request is refused and says why, a general one leaves a held value alone', () => {
+  assert.deepEqual(HAND_FILLED, ['provider-webhook-secrets']);
+  const refused = fakeAws({ [WEBHOOK]: HAS_VALUE });
+  assert.throws(
+    () => run({ env: 'staging', region: 'r', only: ['provider-webhook-secrets'], rotate: true }, refused.exec),
+    /provider-webhook-secrets cannot be rotated with this tool: .*vendor webhook secret.*by hand/s,
+  );
+  assert.throws(() => run({ env: 'staging', region: 'r', only: ['provider-webhook-secrets'], rotate: true }, fakeAws({}).exec), /cannot be rotated with this tool/);
+  assert.equal(refused.calls.length, 0, 'the refusal comes before any AWS call');
+  const state = Object.fromEntries(GENERATED.map((n) => [`zuz/staging/${n}`, HAS_VALUE]));
+  const all = fakeAws(state);
+  const results = run({ env: 'staging', region: 'r', rotate: true }, all.exec);
+  assert.equal(results.find((r) => r.name === 'provider-webhook-secrets').outcome, 'protected');
+  const written = all.calls.filter((c) => c.args[1] === 'put-secret-value').map((c) => c.args[c.args.indexOf('--secret-id') + 1]);
+  assert.ok(!written.includes(WEBHOOK), 'provider-webhook-secrets was written under --rotate');
+  assert.ok(written.includes('zuz/staging/jwt-signing-key'));
+});
+
+test('a general --rotate still loads an empty provider-webhook-secrets, and --dry-run says would-load', () => {
+  const first = fakeAws({});
+  const r = run({ env: 'staging', region: 'r', rotate: true }, first.exec);
+  assert.equal(r.find((x) => x.name === 'provider-webhook-secrets').outcome, 'loaded');
+  const dry = run({ env: 'staging', region: 'r', only: ['provider-webhook-secrets'], dryRun: true }, fakeAws({}).exec);
+  assert.deepEqual(dry, [{ name: 'provider-webhook-secrets', outcome: 'would-load' }]);
+});
+
+test('an invalid provider-webhook-secrets value stops the run before any write', () => {
+  const values = generateAll('staging');
+  values['provider-webhook-secrets'] = '[]';
+  const { exec, calls } = fakeAws({});
+  assert.deepEqual(run({ env: 'staging', region: 'r', only: ['jwt-signing-key', 'provider-webhook-secrets'] }, exec, () => values), [{ name: 'provider-webhook-secrets', outcome: 'invalid' }]);
+  assert.equal(calls.length, 0);
 });

@@ -41,7 +41,9 @@ export function generateAll(env) {
     'db-jit-password': password(),
     'db-readonly-password': password(),
     'db-migrator-password': password(),
+    // Not key material: the placeholder that lets the api task start (ECS refuses a mapped secret with no value). T-1723.
+    'provider-webhook-secrets': '{}',
   };
 }
 
-export const GENERATED = ['jwt-signing-key', 'pii-data-key', 'pii-index-key', 'admin-api-signing-key', 'staff-jwks', 'db-app-password', 'db-jit-password', 'db-readonly-password', 'db-migrator-password'];
+export const GENERATED = ['jwt-signing-key', 'pii-data-key', 'pii-index-key', 'admin-api-signing-key', 'staff-jwks', 'db-app-password', 'db-jit-password', 'db-readonly-password', 'db-migrator-password', 'provider-webhook-secrets'];

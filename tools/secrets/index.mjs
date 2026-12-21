@@ -4,7 +4,7 @@
 // It runs from AWS CloudShell, WSL or another Linux or macOS shell, not from a Windows shell.
 // For each secret under zuz/<env>/ it generates a value, checks it, and loads it with `aws secretsmanager put-secret-value`.
 // It refuses to replace a secret that already has a value unless --rotate is given, and never replaces the PII keys (that needs a
-// re-seal job first; docs/setup/secrets.md). The admin key pair is loaded, kept or rotated as one unit. A value is never an argument, never printed and never logged: the AWS CLI reads it from its standard input, a pipe
+// re-seal job first; docs/setup/secrets.md) or `provider-webhook-secrets` (a person may keep a vendor secret there). The admin key pair is loaded, kept or rotated as one unit. A value is never an argument, never printed and never logged: the AWS CLI reads it from its standard input, a pipe
 // that a shell feeds (`defaultExec`). Output names the secrets and what happened, nothing else.
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
@@ -32,7 +32,16 @@ export const VALIDATORS = {
   'db-jit-password': (v) => isPassword(v),
   'db-readonly-password': (v) => isPassword(v),
   'db-migrator-password': (v) => isPassword(v),
+  'provider-webhook-secrets': (v) => isJsonObject(v),
 };
+function isJsonObject(v) {
+  try {
+    const j = JSON.parse(v);
+    return typeof j === 'object' && j !== null && !Array.isArray(j);
+  } catch {
+    return false;
+  }
+}
 function isPrivateEs256(v) {
   try {
     const j = JSON.parse(v);
@@ -60,6 +69,11 @@ export function awsCalls(env, name, region) {
 
 /** Secrets that were sealed or indexed with the old key: replacing one orphans live data until a re-seal job exists. */
 export const PROTECTED = ['pii-data-key', 'pii-index-key'];
+/**
+ * Secrets a person may fill with a real vendor value later (T-1723): `provider-webhook-secrets` holds `{}` so the api task can
+ * start, and a vendor webhook secret may be added to it by hand. The tool loads it when empty and never replaces a value.
+ */
+export const HAND_FILLED = ['provider-webhook-secrets'];
 /** One key pair: the console signs with the private half, the API verifies with the public half. Never one without the other. */
 export const PAIR = ['admin-api-signing-key', 'staff-jwks'];
 
@@ -74,7 +88,7 @@ function probe(exec, env, name, region) {
 
 /**
  * Runs the plan. `exec(args, input)` is injectable and returns { status, stderr }. A secret that already has a value is kept
- * (or replaced under --rotate, except the PII keys, which this tool never replaces); a container that does not exist (Terraform
+ * (or replaced under --rotate, except the PII keys and the hand-filled secret, which this tool never replaces); a container that does not exist (Terraform
  * not applied) is an error naming it. The admin key pair is decided as one unit so its halves can never disagree.
  */
 export function run({ env, region, only, rotate = false, dryRun = false }, exec = defaultExec, generate = generateAll) {
@@ -85,6 +99,9 @@ export function run({ env, region, only, rotate = false, dryRun = false }, exec 
   for (const n of names) if (!GENERATED.includes(n)) throw new Error(`Unknown secret ${n}; this tool generates: ${GENERATED.join(', ')}`);
   if (rotate && only && only.some((n) => PROTECTED.includes(n))) {
     throw new Error(`${only.filter((n) => PROTECTED.includes(n)).join(', ')} cannot be rotated with this tool: sealed fields and blind indexes need a re-seal job first (docs/setup/secrets.md)`);
+  }
+  if (rotate && only && only.some((n) => HAND_FILLED.includes(n))) {
+    throw new Error(`${only.filter((n) => HAND_FILLED.includes(n)).join(', ')} cannot be rotated with this tool: it may hold a vendor webhook secret that a person added, and replacing it with the placeholder would stop that vendor's deliveries verifying; change it by hand (docs/setup/secrets.md)`);
   }
   if (PAIR.some((n) => names.includes(n)) && !PAIR.every((n) => names.includes(n))) {
     throw new Error(`${PAIR.join(' and ')} are one key pair: name both, or neither`);
@@ -118,7 +135,7 @@ export function run({ env, region, only, rotate = false, dryRun = false }, exec 
       for (const n of group) results.push({ name: n, outcome: 'kept' });
       continue;
     }
-    if (rotate && PROTECTED.includes(name) && withValue > 0) {
+    if (rotate && (PROTECTED.includes(name) || HAND_FILLED.includes(name)) && withValue > 0) {
       results.push({ name, outcome: 'protected' });
       continue;
     }
