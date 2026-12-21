@@ -2,6 +2,7 @@
 // transaction, the triggers and the ops.case table are the real ones.
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { PGlite } from '@electric-sql/pglite';
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
@@ -212,9 +213,9 @@ describe('the command as a process (T-1727)', () => {
 
   const exec = promisify(execFile);
   const spawnProof = async (env: Record<string, string>) => {
-    const file = new URL('./balance-proof-cli.ts', import.meta.url).pathname;
+    const file = fileURLToPath(new URL('./balance-proof-cli.ts', import.meta.url));
     try {
-      const r = await exec(process.execPath, ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', file], { env: { PATH: process.env['PATH'] ?? '', ...env }, encoding: 'utf8' });
+      const r = await exec(process.execPath, ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', file], { env, encoding: 'utf8' });
       return { code: 0, stdout: r.stdout, stderr: r.stderr };
     } catch (e) {
       const x = e as { code?: number; stdout?: string; stderr?: string };
