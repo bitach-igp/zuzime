@@ -3,10 +3,11 @@
 ## What this is
 
 The record that T-0060 asks for: one ordered list of the steps that bring `club-staging` up from nothing and show it
-works, to be filled in by a person as each step is run. It is the empty form only. Each step says which section of the
-setup docs to follow, the command or check that proves it, what a good result looks like in words, a `Result:` line, a
-`Date/By:` line and when to stop. T-1687 created this file so that the run on AWS is a fill-in and nothing more; T-0060
-stays open until the lines below are filled in and every failed step has its own card.
+works, filled in by a person as each step is run. It holds the first run, on 2026-12-20 (UTC dates): steps 1 to 8, 12, 16
+and 17 were run, steps 10, 11 and 14 are `BLOCKED` (the flag is off), and steps 9, 13 and 15 are `NOT RUN`, each with its
+reason. Each step says which section of the setup docs to follow, the command or check that proves it, what a good result
+looks like in words, a `Recorded:` line, a `Result:` line, a `Date/By:` line and when to stop. T-1687 created the file;
+T-0060 stays open until every failed step has its own card.
 
 The steps follow the setup docs in the order they prescribe: release, the first apply of staging, secrets, database,
 bootstrap, deploy, the smoke suite, then one sign-in, one add-money, one P2P send and the restore drill of RUN-08. The
@@ -38,10 +39,13 @@ Nothing here reads, plans or changes club-prod or the older systems that account
 resource. A session that shows any account other than the one a step names: stop and report. The money flags are out of
 scope too: this record never turns a flag on, and a step whose flag is off is recorded `BLOCKED: flag off (<flag name>)`.
 
-## Nothing is recorded yet
+## What is recorded so far
 
-No result, date or pass is filled in anywhere below. Every `Result:` line reads `NOT RUN` and every `Date/By:` line is
-empty. Nothing in this file shows that a step has been run, that staging works, or that it does not.
+One run: staging was torn down and rebuilt from nothing on 2026-12-20, from release commit `f577693166c6` (tag
+`sha-f577693166c6`). The owner ran the Terraform and PC commands on their own computer; an agent ran the CloudShell
+commands in the owner's browser, with the owner's approval for each stage. Times are UTC. A step with `NOT RUN` has not
+been run. All staging providers are `sim` and the money flags are off, so this run shows no money movement: the balance
+proof of step 12 checked 0 accounts and 0 postings.
 
 ## What "from nothing" requires
 
@@ -102,8 +106,9 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   \"from nothing\" requires"). Stop and report.
 - **Evidence:** the five lists as `empty` or the count of entries; the variable and secret names present, as a list of
   names.
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** the five lists were `empty`, except two parameters under `/zuz/staging/`: `deployed-at` and `deployed-image-tag`. The organization policy of `docs/setup/deploy.md` lets only the deploy-record role write or delete them, and that role went with the teardown, so they could not be deleted; the first successful deploy overwrites them (a known exception). The environment `staging` held one variable (`TERRAFORM_VARS`) and one secret (`PAGER_ENDPOINT`). `RELEASE_ON_MERGE`: `not set`.
+- Result: PASS
+- Date/By: 2026-12-20, owner with an agent session
 
 ### Step 2. A release to deploy, and its record
 
@@ -153,8 +158,9 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   gate, and do not copy, re-push, delete or replace an image to make it appear. Stop and report.
 - **Evidence:** the tag (`sha-` and 12 characters is not secret), the five repository names with `present`, the result
   word of each job of a run if one was started, and `RELEASE_ON_MERGE: true` or `not set`. Not the digests, not the registry host.
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** the newest existing record (tag `sha-6f62472c0f36`) differed from `main` in 38 files, network and load balancer modules among them, so a fresh release was cut from the head of `main`: tag `sha-f577693166c6`. `resolve`, the five image jobs, `record` and the tag job were green; the prod proposal and the preview re-migration were skipped. All five images were present in the workload region replica. The run's own `deploy-staging` job failed at its account check (the deploy role did not exist yet) with nothing changed: the expected early failure. `RELEASE_ON_MERGE`: `not set` (step 1).
+- Result: PASS
+- Date/By: 2026-12-20, owner with an agent session
 
 ### Step 3. First apply of `envs/staging`
 
@@ -179,8 +185,9 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   resource, any plan line outside the creates above, or an account other than club-staging. Do not apply. Stop and report.
 - **Evidence:** the plan's summary line, the apply's last line, the output key names, `confirmed` or `pending`.
   Never an output value, a plan body or an id.
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** the plan said 442 to add, 0 to change, 0 to destroy (plus 15 reads). The first apply created everything except the pager subscription, which failed with "Unreachable Endpoint": the address in the tfvars was a stand-in from the destroy plan. A fresh plan showed 1 to add, and the apply with the real address succeeded; 442 added in total. The output keys include `migrate_task` and `ecs_service_names`. Pager subscription: `pending` after the apply, `confirmed` after the confirmation message was opened. Later finding, in step 17: a deploy replaced the subscription because the `PAGER_ENDPOINT` environment secret differed from the address typed on the computer.
+- Result: PASS
+- Date/By: 2026-12-20, owner with an agent session
 
 ### Step 4. Secrets
 
@@ -204,8 +211,10 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   a secret to clear a line. Stop and report.
 - **Evidence:** the tool's output lines (they hold names and one word each, no value), and the list of vendor container
   names that now hold a value.
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** the tool failed. `node tools/secrets/index.mjs` printed `failed jwt-signing-key` on the person's Windows computer and again in CloudShell, and nothing was written. Cause, shown with a harmless test: the tool hands the value to the AWS CLI as `file:///dev/stdin`; a child started by Node with piped stdin has a socket there, which cannot be opened (no such device); a shell pipe works; Windows has no `/dev/stdin`. The tool's tests replace the AWS call with a stub, so they never saw it.
+- **Deviation, disclosed:** in a throwaway CloudShell checkout only, `defaultExec` was patched to run `printf %s "$ZUZ_V" | aws ...` through `sh` (the value in the child's environment, never an argument or a file). Result of the patched run: nine `loaded` (`jwt-signing-key`, `pii-data-key`, `pii-index-key`, `admin-api-signing-key`, `staff-jwks` and the four database passwords), then a second dry run with nine `kept`. All staging providers are `sim`, so no vendor container needed a value. Cards: T-1722 (the real pipe, for a Linux or macOS shell, with a test of the real spawn path) and T-1723 (the provider secrets container, see step 6).
+- Result: FAIL
+- Date/By: 2026-12-20, owner with an agent session
 
 ### Step 5. Database
 
@@ -222,8 +231,9 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   definition other than the one `migrate_task` names. The task is safe to start again once the cause is known, but do not
   edit a role or a grant by hand. Stop and report.
 - **Evidence:** the three `ok` lines and the exit code. Not the network configuration.
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** the migrate task was started from CloudShell and logged `ok   roles`, `ok   passwords and grants`, each schema (ledger, identity, org, billing, legal, addons, notify, audit, agent) and `ok   migrate`. Exit code 0, about 7 minutes.
+- Result: PASS
+- Date/By: 2026-12-20, owner with an agent session
 
 ### Step 6. Bootstrap
 
@@ -244,8 +254,9 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   cannot run for lack of a route is `BLOCKED: no route into the VPC` for that query, not a pass. Stop and report.
 - **Evidence:** the two `done` lines and each stop code; the legal line; the query results if run. Not the invite lines,
   not the addresses.
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** first attempt: `TaskFailedToStart`. The api task definition always maps a provider secrets container; Terraform creates it empty and no tool fills it, so ECS could not start the task. With approval the placeholder `{}` was stored (staging only). Card: T-1723. Run 1: `done` with 10 system accounts `created`, exit 0 (stop code `EssentialContainerExited`); two founding-invite lines, not read or recorded. Run 2: `existing: 10`, created 0, exit 0, two new founding codes (the first run's are revoked). Legal line: `0 of 7 document kinds have a version`. The `psql` checks as `club_readonly`: `BLOCKED: no route into the VPC` from CloudShell.
+- Result: PASS
+- Date/By: 2026-12-20, owner with an agent session
 
 ### Step 7. Deploy
 
@@ -273,8 +284,9 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   state lock). Stop and report.
 - **Evidence:** the run's final result word and the job names with their results; the value of `deployed-image-tag`
   (the tag), `ParameterNotFound` for the mark before and after, or the tag the mark names if one stood.
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** passed on the third dispatch of tag `sha-f577693166c6`. Dispatch 1 sat queued for 24 minutes with no jobs (no cause found) and was cancelled. Dispatch 2 went through role assumption, the order check, the guarded-set check, the mark, migrate plan, apply and run, and the whole-root plan and apply, then failed at the stability wait: four of the five services (`admin`, `jit-il`, `api-il`, `worker-il`) were `FAILED`, because their first tasks had failed on empty secrets and tripped the ECS circuit breaker. The apply changed nothing in the services, so no new rollout started. With approval a new deployment was forced on those four (`aws ecs update-service --force-new-deployment`); all reached `COMPLETED` with every task running. Dispatch 3 of the same tag (a re-deploy is allowed by the order check): every job green, the smoke job green, the record written. Final read: `deployed-image-tag` = `sha-f577693166c6`, `deploy-in-progress` = `ParameterNotFound`, five services `COMPLETED`, desired equal to running.
+- Result: PASS
+- Date/By: 2026-12-20, owner with an agent session
 
 ### Step 8. Smoke suite
 
@@ -291,8 +303,9 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Stop when:** any `FAIL` (the suite stops at the first), naming the check. The suite sends no credential and changes
   no data; if a check seems to need a change to the environment to pass, do not change it. Stop and report.
 - **Evidence:** the output lines (one word per check, no value) and the summary line.
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** 8 passed, 2 skipped, no `FAIL`. Run from the person's computer at commit `f577693166c6`, Node 24, all five hosts, `--expected-tag sha-f577693166c6`, no `--strict`. PASS: `api-status` (all five money capabilities `off`), `api-tag`, `api-tls-modern`, `jit-health`, `admin-public-sign-in`, `console-healthz`, `web-security-headers`, `money-route-needs-auth`. SKIP: `openapi-operations` (no `--openapi-url`; the API serves none) and the bad-signature check of the vendor route (it answers 404 while `institutions.usBanking` is off).
+- Result: PASS
+- Date/By: 2026-12-20, owner with an agent session
 
 ### Step 9. One sign-in
 
@@ -308,6 +321,7 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   a real person's phone number or a real passkey of a staff account. Stop and report.
 - **Evidence:** a screenshot of the signed-in home screen with the phone number, name and every id hidden; the build
   profile name; `created` and `signed in again`. Never the one-time code.
+- **Recorded:** not run: it needs a development build (the EAS project is recorded in T-1720).
 - Result: NOT RUN
 - Date/By:
 
@@ -323,8 +337,9 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Stop when:** the app shows an amount or a vendor that is not the sandbox's, or the load does not reach an end state
   and the cause is not clear from the app. Do not add money twice to get a pass. Stop and report.
 - **Evidence:** a screenshot of the settled load with amounts, names and ids hidden; the status words in order.
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** blocked, the flag is off in staging (`wallet.enabled`); no flag was changed.
+- Result: BLOCKED: flag off (wallet.enabled)
+- Date/By: 2026-12-20, owner with an agent session
 
 ### Step 11. One P2P send
 
@@ -340,8 +355,9 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
   pass. Stop and report.
 - **Evidence:** screenshots of both phones with names, amounts and ids hidden; the status words in order; `balances agree`
   or `balances differ`.
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** blocked, the flag is off in staging (`p2p.enabled`); no flag was changed.
+- Result: BLOCKED: flag off (p2p.enabled)
+- Date/By: 2026-12-20, owner with an agent session
 
 ### Step 12. Restore drill from RUN-08
 
@@ -373,8 +389,12 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Evidence:** the instance status word, the elapsed minutes, the data-loss window in minutes, `balance proof: passed` or
   `failed`, how the restored instance was reached, and the list of skipped RUN-08 items. After a pass the person also
   updates the `Last tested` line of RUN-08 (T-0060 allows that line only).
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** pass on the mechanics only; the balance proof checked 0 accounts and 0 postings, so it does not show that balances survive a restore. Restore point: the latest restorable time, by point-in-time restore of the staging database to a NEW instance (same class, subnet group, parameter group and security group; not public; single AZ). Instance status `available` after 21.6 minutes. Migrate task against it (host overridden, nothing else): exit 0, `ok` for roles, passwords and grants, every schema and `migrate`, each schema saying "No migration files to execute". Balance proof (the three queries of `apps/worker/src/ledger/balance-proof.ts`, run read-only from a one-off task in the VPC): `balance proof: passed`, drift breaks 0, unbalanced journals 0, accounts checked 0, postings 0, because the staging ledger is empty while the money flags are off.
+- Elapsed: about 33 minutes from the start of the restore to the proof (RUN-08 states no target). Data-loss window: about 7.7 minutes (latest restorable time against the start), against RUN-08's stated 5-minute RPO. How the restored instance was reached: one-off ECS tasks in the private subnets (no route from outside).
+- Skipped, as a drill: stopping writes and flags, telling the bank contact, rebuilding the balance cache, reconciling providers, pointing the app at the restored instance, flags back on, the status page message, keeping the old instance for 30 days. No flag was flipped. The restored instance was left running.
+- Findings for cards: the balance proof has no entry point outside the worker (an ad-hoc script ran the same queries); repeat the drill once the ledger holds postings; the RPO window.
+- Result: PASS
+- Date/By: 2026-12-20, owner with an agent session
 
 ## Further items T-0060 requires
 
@@ -392,6 +412,7 @@ writes down the commands used. They are ordered after the restore drill only bec
 - **Stop when:** a code has expired or an admin cannot enrol (re-issuing a code is the bootstrap's own re-run, not a
   database edit), or any action would delete or replace a resource. Stop and report.
 - **Evidence:** `enrolled` and `signed in again` per admin as `admin 1` and `admin 2`; no address, code or screenshot of a code.
+- **Recorded:** not run: it is done in person by the first admins, and the founding codes issued in step 6 run 2 expire 24 hours after that run.
 - Result: NOT RUN
 - Date/By:
 
@@ -409,8 +430,9 @@ writes down the commands used. They are ordered after the restore drill only bec
   design), or any action would delete or replace a resource. No sandbox call that moves money is made for this step.
   Stop and report.
 - **Evidence:** `accepted` and `refused` with the HTTP status words; never a body, a secret or a source address.
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** blocked, the flag is off in staging (`institutions.usBanking`); no flag was changed.
+- Result: BLOCKED: flag off (institutions.usBanking)
+- Date/By: 2026-12-20, owner with an agent session
 
 ### Step 15. One eSIM purchase against the sandbox vendor
 
@@ -423,6 +445,7 @@ writes down the commands used. They are ordered after the restore drill only bec
 - **Stop when:** the host is not the vendor's sandbox, or an order is charged for real money. Never turn the flag on
   from this record. Stop and report.
 - **Evidence:** the order's status word and a screenshot with ids and any QR code hidden.
+- **Recorded:** not run: it needs the sandbox vendor and a phone.
 - Result: NOT RUN
 - Date/By:
 
@@ -438,8 +461,9 @@ writes down the commands used. They are ordered after the restore drill only bec
   delete or replace a resource other than the one task. Do not change a service's definition, desired count or autoscaling
   to make it recover; that would also drift Terraform. Stop and report.
 - **Evidence:** the task count before and after, and `recovered` with the minutes it took.
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** service `worker-il`, desired 2, running 2 before. Command: `aws ecs stop-task --cluster <cluster> --task <one task id> --reason 'acceptance step 16'` (no service, desired count or alarm change). After the stop: running 1 at +1 s; running 1 and pending 1 at +34 s; running 2 and pending 0 at +56 s: `recovered` in 56 seconds. The replacement task logged `job_ran` and `job_skipped` events about a minute after the stop (the next sweep ran on it). The task-count alarm stayed `OK`, as designed (it needs 5 consecutive minutes of desired minus running above 0).
+- Result: PASS
+- Date/By: 2026-12-20, owner with an agent session
 
 ### Step 17. An alarm fired once on purpose
 
@@ -454,8 +478,10 @@ writes down the commands used. They are ordered after the restore drill only bec
 - **Stop when:** the page does not arrive, more than one page arrives, or the way of firing it would delete or replace a
   resource or change an alarm's definition. Stop and report.
 - **Evidence:** the alarm name, the state words in order and `page received` once; never the pager endpoint.
-- Result: NOT RUN
-- Date/By:
+- **Recorded:** blocker first: the pager topic showed 0 confirmed and 1 pending subscription, because a deploy's apply had replaced the confirmed subscription: the `PAGER_ENDPOINT` environment secret differed from the address typed for the first apply. The secret's value was replaced, the same tag was re-deployed (green), and the new confirmation reached the pager and was confirmed (an older pending subscription for the other address lingers up to 48 hours and receives nothing). Card: T-1724 (the address must be the same everywhere, and the topic must show a confirmed subscription right before the alarm is fired).
+- How the alarm was made to fire: a script stopped one task of the `worker-il` service with `aws ecs stop-task` whenever the service showed 2 running tasks (19 calls over about 15 minutes), changing no service, desired count or alarm definition. Alarm `<env>-ecs-tasks-worker-il`: states `OK`, `ALARM`, `OK`. `ALARM` came about 16 minutes after the stops began (the one-minute task-count datapoints showed the gap from minute 11 on; Container Insights counts lag; allow 20 minutes); `OK` came two minutes after the hold ended. Exactly two messages reached the pager from the pages topic, one for `ALARM` and one for the return to `OK` (the alarm sends both to the same topic), nothing else. `page received` once for `ALARM`. The second message is the alarm's return notice, not a second page, so the stop condition was not met.
+- Result: PASS
+- Date/By: 2026-12-20, owner with an agent session
 
 ## Failures become cards
 
@@ -464,4 +490,8 @@ step number and a card id; leave blank until then).
 
 | Step | Card |
 |---|---|
-| | |
+| 4 | T-1722 (the real pipe), T-1723 (the provider secrets container) |
+| 12 | findings, no card yet |
+| 17 | T-1724 (the pager address) |
+
+Step 17 passed and has a card for what the run found; step 12 passed on the mechanics and its findings have no card yet.

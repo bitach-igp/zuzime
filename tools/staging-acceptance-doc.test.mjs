@@ -1,6 +1,8 @@
-// T-1687: docs/ops/staging-acceptance.md is the empty, ordered record for T-0060 (staging acceptance). A person with AWS
-// access fills it in; this test keeps it a fill-in: every step names the doc section to follow (the file and the heading
-// exist), has its Result line at `NOT RUN` and an empty Date/By line, a stop condition, and the file leaks nothing.
+// T-1687: docs/ops/staging-acceptance.md is the ordered record for T-0060 (staging acceptance). A person with AWS access
+// fills it in; this test keeps it a record: every step names the doc section to follow (the file and the heading exist),
+// has a Result line from the allowed set, a Date/By line that is a UTC date and a role (empty only for `NOT RUN`), a
+// stop condition, and the file leaks nothing. T-1725 recorded the first run (2026-12-20) and relaxed the two checks that
+// held the file empty.
 // Node only: `node --test tools/staging-acceptance-doc.test.mjs`. It reads files and nothing else.
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -23,7 +25,7 @@ const OPENING = [
   'What this is',
   'Who runs it, and where',
   'Production is out of scope',
-  'Nothing is recorded yet',
+  'What is recorded so far',
   'What "from nothing" requires',
   'How to record a step',
 ];
@@ -99,8 +101,9 @@ test('TST-STG-001 the record opens with what it is, who runs it, that production
   const who = text.slice(text.indexOf('## Who runs it, and where'), text.indexOf('## Production is out of scope'));
   assert.match(who, /AWS administrator/i);
   assert.match(who, /CloudShell/);
-  const nothing = text.slice(text.indexOf('## Nothing is recorded yet'), text.indexOf('## What "from nothing" requires'));
-  assert.match(nothing, /no result, date or pass/i);
+  const recorded = text.slice(text.indexOf('## What is recorded so far'), text.indexOf('## What "from nothing" requires'));
+  assert.match(recorded, /One run/);
+  assert.match(recorded, /NOT RUN/);
   const fromNothing = text.slice(text.indexOf('## What "from nothing" requires'), text.indexOf('## How to record a step'));
   assert.match(fromNothing, /tear/i);
   assert.match(fromNothing, /owner/i);
@@ -133,20 +136,35 @@ test('TST-STG-009 the record names the Result values a person may use, and no ot
   for (const s of steps(doc())) assert.match(s.body.split('\n').find((l) => /^- Result:/.test(l)) ?? '', ALLOWED_RESULT);
 });
 
-test('TST-STG-003 every Result line says NOT RUN and every Date/By line is empty', () => {
+// A step that was not run has no date; a step that was run has a UTC date (or a range of two) and a role, never a name.
+const DATE_BY = /^- Date\/By: \d{4}-\d{2}-\d{2}, owner with an agent session$/;
+
+test('TST-STG-003 a Result line is one of the allowed values, and Date/By is empty only for a step that was not run', () => {
   const text = doc();
   const list = steps(text);
   for (const s of list) {
     const results = s.body.split('\n').filter((l) => /^- Result:/.test(l));
-    assert.deepEqual(results, ['- Result: NOT RUN'], `step ${s.n} Result line`);
+    assert.equal(results.length, 1, `step ${s.n} Result line`);
+    assert.match(results[0], ALLOWED_RESULT, `step ${s.n} Result line`);
     const dates = s.body.split('\n').filter((l) => /^- Date\/By:/.test(l));
-    assert.deepEqual(dates, ['- Date/By:'], `step ${s.n} Date/By line`);
+    assert.equal(dates.length, 1, `step ${s.n} Date/By line`);
+    if (results[0] === '- Result: NOT RUN') assert.equal(dates[0], '- Date/By:', `step ${s.n} was not run and has a date`);
+    else assert.match(dates[0], DATE_BY, `step ${s.n} Date/By line`);
+    assert.ok(bullet(s, 'Recorded').length >= 1, `step ${s.n} has no Recorded line`);
   }
   const all = text.split('\n').filter((l) => /^- Result:/.test(l));
   assert.equal(all.length, list.length, 'a Result line outside a step');
   assert.equal(text.split('\n').filter((l) => /^- Date\/By:/.test(l)).length, list.length);
-  assert.doesNotMatch(text, /\b20\d\d-\d\d-\d\d\b/, 'a date is filled in');
-  assert.doesNotMatch(text, /Result:\s*(PASS|FAIL|BLOCKED|DONE|OK)\b/);
+  // The run of 2026-12-20 (T-1725): which steps ran and how they ended.
+  const at = (n) => (list.find((s) => s.n === n)?.body.split('\n').find((l) => /^- Result:/.test(l)) ?? '').slice('- Result: '.length);
+  for (const n of [1, 2, 3, 5, 6, 7, 8, 12, 16, 17]) assert.equal(at(n), 'PASS', `step ${n}`);
+  assert.equal(at(4), 'FAIL');
+  for (const n of [9, 13, 15]) assert.equal(at(n), 'NOT RUN', `step ${n}`);
+  for (const n of [10, 11, 14]) assert.match(at(n), /^BLOCKED: flag off \(/, `step ${n}`);
+  // The restore drill passed on the mechanics only: its record says the proof checked nothing.
+  assert.match(bullet(list.find((s) => s.n === 12), 'Recorded').join(' '), /0 accounts and 0 postings/);
+  assert.match(text, /\| 4 \| T-1722[^\n]*T-1723/);
+  assert.match(text, /\| 17 \| T-1724/);
 });
 
 test('TST-STG-004 every Follow line names a file that exists and a heading that exists in it', () => {
