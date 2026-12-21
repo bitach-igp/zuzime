@@ -464,12 +464,19 @@ describe('the app art is clean: a pure white background, no off-white halo, a tr
   it('the icon and the splash are pure white at the four corners and along a frame 100 pixels wide', () => {
     for (const [rel, img] of [[art.icon, decoded.icon], [art.splash, decoded.splash]] as const) {
       for (const [x, y] of [[0, 0], [img.width - 1, 0], [0, img.height - 1], [img.width - 1, img.height - 1]] as const) expect(at(img, x, y), `${rel} corner ${x},${y}`).toEqual([255, 255, 255]);
+      // The scan reads the typed array by index (no array per pixel): a row inside the frame is read whole, a row in the middle only at its two
+      // 100-pixel edges. `data[i] !== 255` is also true for an index past the end, which counts as off.
+      const { data, width, height, channels } = img;
       let off = 0;
-      for (let y = 0; y < img.height; y++) {
-        for (let x = 0; x < img.width; x++) {
-          if (x >= 100 && x < img.width - 100 && y >= 100 && y < img.height - 100) continue;
-          const [r, g, b] = at(img, x, y);
-          if (r !== 255 || g !== 255 || b !== 255) off++;
+      for (let y = 0; y < height; y++) {
+        const rowWhole = y < 100 || y >= height - 100;
+        for (let x = 0; x < width; x++) {
+          if (!rowWhole && x >= 100 && x < width - 100) {
+            x = width - 101;
+            continue;
+          }
+          const i = (y * width + x) * channels;
+          if (data[i] !== 255 || data[i + 1] !== 255 || data[i + 2] !== 255) off++;
         }
       }
       expect(off, `${rel}: pixels in the frame that are not pure white`).toBe(0);
@@ -495,15 +502,28 @@ describe('the app art is clean: a pure white background, no off-white halo, a tr
     for (const [x, y] of [[0, 0], [img.width - 1, 0], [0, img.height - 1], [img.width - 1, img.height - 1]] as const) expect(at(img, x, y)[3], `corner ${x},${y}`).toBe(0);
     const safe = (img.width * 66) / 108 / 2;
     const centre = (img.width - 1) / 2;
-    let far = 0;
+    // Index math over the typed array, no array per pixel. The farthest pixel is found by squared distance (exact: the centre is a multiple of 0.5)
+    // and only that one pixel goes through Math.hypot, so `far` is the same number the per-pixel hypot gave.
+    const { data, width, height, channels } = img;
+    let farSq = 0;
+    let farX = 0;
+    let farY = 0;
     let visible = 0;
-    for (let y = 0; y < img.height; y++) {
-      for (let x = 0; x < img.width; x++) {
-        if ((at(img, x, y)[3] ?? 0) === 0) continue;
+    for (let y = 0; y < height; y++) {
+      const dy = y - centre;
+      for (let x = 0; x < width; x++) {
+        if ((data[(y * width + x) * channels + 3] ?? 0) === 0) continue;
         visible++;
-        far = Math.max(far, Math.hypot(x - centre, y - centre));
+        const dx = x - centre;
+        const sq = dx * dx + dy * dy;
+        if (sq > farSq) {
+          farSq = sq;
+          farX = x;
+          farY = y;
+        }
       }
     }
+    const far = Math.hypot(farX - centre, farY - centre);
     expect(visible, 'the mark is there').toBeGreaterThan(50_000);
     expect(far, 'distance of the farthest visible pixel from the centre').toBeLessThanOrEqual(safe);
   });

@@ -249,9 +249,7 @@ test('TST-STG-008 every card the record names exists', () => {
   const have = new Set(readdirSync(ROOT + 'specs/tasks').filter((f) => /^T-\d{4}\.md$/.test(f)).map((f) => f.replace('.md', '')));
   const named = new Set(doc().match(/\bT-\d{4}\b/g) ?? []);
   assert.ok(named.has('T-0060'), 'the record must name the card it serves');
-  // T-1722, T-1723 and T-1724 were cut by cards in flight when the run was recorded (T-1725); drop this set once they merge.
-  const inFlight = new Set(['T-1722', 'T-1723', 'T-1724']);
-  for (const id of named) assert.ok(have.has(id) || inFlight.has(id), `${id} is not a card`);
+  for (const id of named) assert.ok(have.has(id), `${id} is not a card`);
 });
 
 // The facts the record states about the release chain are the workflow's own (T-1687 review).
