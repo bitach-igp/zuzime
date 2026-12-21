@@ -161,6 +161,7 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 - **Follow:** [infra/terraform/README.md](../../infra/terraform/README.md), "Bootstrap order" (item 4).
 - **Follow:** [docs/setup/deploy.md](../setup/deploy.md), "Why migrate first, and how the order is enforced".
 - **Follow:** [docs/setup/deploy.md](../setup/deploy.md), "Human steps (once)" (item 4: confirm the pager subscription).
+- **Follow:** [docs/setup/deploy.md](../setup/deploy.md), "Human steps (once)" (item 4, the rule "One pager address everywhere Terraform reads it": the address typed here must equal the `PAGER_ENDPOINT` environment secret).
 - **Follow:** [docs/setup/release.md](../setup/release.md), "3. Apply `infra/terraform/envs/shared`" (the saved-plan way of applying).
 - **Where:** PC (Terraform 1.9.8, a checkout of the commit of step 2, the staging operator session that assumes
   `OrganizationAccountAccessRole`).
@@ -185,8 +186,9 @@ empty. Nothing in this file shows that a step has been run, that staging works, 
 
 - **Follow:** [docs/setup/secrets.md](../setup/secrets.md), "Generate and load".
 - **Follow:** [docs/setup/secrets.md](../setup/secrets.md), "Every container".
-- **Where:** PC (the tool is `node tools/secrets/index.mjs` from the checkout, Node 22); the vendor values are typed or
-  piped by the person into `aws secretsmanager put-secret-value` from CloudShell or the PC.
+- **Where:** CloudShell, WSL or another Linux or macOS shell (the tool is `node tools/secrets/index.mjs` from the checkout,
+  Node 22; it does not run from a Windows PowerShell, T-1722); the vendor values are typed or piped by the person into
+  `aws secretsmanager put-secret-value` from CloudShell.
 - **Run or check:** `node tools/secrets/index.mjs --env staging --region <staging region> --dry-run`, read it, then the
   same without `--dry-run`. Load, by hand and by name, every vendor container that the providers selected in staging's
   variables need, from "Every container". Run the dry run once more.
@@ -443,6 +445,7 @@ writes down the commands used. They are ordered after the restore drill only bec
 
 - **Follow:** [docs/runbooks/README.md](../runbooks/README.md), "Alerts that page".
 - **Follow:** [docs/setup/deploy.md](../setup/deploy.md), "Human steps (once)" (item 4: the pager subscription must be confirmed first).
+- **Follow:** [docs/setup/deploy.md](../setup/deploy.md), "Human steps (once)" (item 4, the rule "One pager address everywhere Terraform reads it": right before the alarm is fired, the topic has a confirmed subscription; a deploy in between can replace it).
 - **Where:** CloudShell in club-staging.
 - **Run or check:** no setup doc prescribes the way. T-0060 asks that a stopped worker pages the test topic: write down
   how the alarm was made to fire and how it was cleared. Read the alarm's state history and the pager's event log.

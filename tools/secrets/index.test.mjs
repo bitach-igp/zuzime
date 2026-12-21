@@ -1,8 +1,11 @@
 // Tests for tools/secrets (T-0056). Run with `node --test tools/*.test.mjs tools/secrets/*.test.mjs`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { generateAll, GENERATED, kids } from './generate.mjs';
-import { awsCalls, HAND_FILLED, PAIR, run, VALIDATORS } from './index.mjs';
+import { awsCalls, defaultExec, HAND_FILLED, main, PAIR, run, VALIDATORS } from './index.mjs';
 
 const NO_VALUE = { status: 254, stderr: "An error occurred (ResourceNotFoundException) when calling the GetSecretValue operation: Secrets Manager can't find the specified secret value for VersionStage: AWSCURRENT" };
 const NO_CONTAINER = { status: 254, stderr: "An error occurred (ResourceNotFoundException) when calling the GetSecretValue operation: Secrets Manager can't find the specified secret." };
@@ -147,6 +150,137 @@ test('the output of a run carries names and outcomes only', () => {
   const results = run({ env: 'staging', region: 'r' }, exec, () => values);
   const printed = results.map((r) => `${r.outcome} ${r.name}`).join('\n');
   for (const name of GENERATED) assert.ok(!printed.includes(values[name]));
+});
+
+/**
+ * A fake `aws` first on PATH. Like the real CLI it reads the file named by a `file://` argument; for `file:///dev/stdin`
+ * that is `cat /dev/stdin`, which fails on a socket (Node's pipe for a child's stdin) and works on a real pipe.
+ * It records its argv and whether the private variable reached it, and writes what it read to `read`.
+ */
+function withFakeAws(fn) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'zuz-fake-aws-'));
+  const bin = path.join(dir, 'bin');
+  mkdirSync(bin);
+  writeFileSync(
+    path.join(bin, 'aws'),
+    [
+      '#!/bin/sh',
+      'for a in "$@"; do printf "%s\\n" "$a" >> "$FAKE_AWS_DIR/argv"; done',
+      'if [ -n "${ZUZ_SECRET_VALUE+x}" ]; then echo seen > "$FAKE_AWS_DIR/var-seen"; fi',
+      'for a in "$@"; do case "$a" in file://*) f="${a#file://}";; esac; done',
+      'if [ -n "$f" ]; then cat "$f" > "$FAKE_AWS_DIR/read" || exit 1; fi',
+      'exit 0',
+      '',
+    ].join('\n'),
+  );
+  chmodSync(path.join(bin, 'aws'), 0o755);
+  const saved = { PATH: process.env.PATH, FAKE_AWS_DIR: process.env.FAKE_AWS_DIR };
+  process.env.PATH = `${bin}${path.delimiter}${saved.PATH}`;
+  process.env.FAKE_AWS_DIR = dir;
+  try {
+    return fn(dir);
+  } finally {
+    process.env.PATH = saved.PATH;
+    if (saved.FAKE_AWS_DIR === undefined) delete process.env.FAKE_AWS_DIR;
+    else process.env.FAKE_AWS_DIR = saved.FAKE_AWS_DIR;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const SPAWN_SKIP = process.platform === 'win32' ? 'the tool runs from a Linux or macOS shell (T-1722)' : false;
+
+test('defaultExec: the value reaches the CLI on a real stdin pipe, in no argument, and is not returned', { skip: SPAWN_SKIP }, () => {
+  // Awkward on purpose: a newline, quotes, a dollar, a backslash, a percent and a leading dash.
+  const value = '-n {"k":"a\\b $HOME \'q\' %s"}\nsecond-line-ZZ9';
+  withFakeAws((dir) => {
+    const { args } = awsCalls('staging', 'jwt-signing-key', 'us-east-1').write;
+    const r = defaultExec(args, value);
+    assert.equal(r.status, 0, `status ${r.status}: ${r.stderr}`);
+    assert.equal(readFileSync(path.join(dir, 'read'), 'utf8'), value, 'the CLI read exactly the value from its stdin');
+    const argv = readFileSync(path.join(dir, 'argv'), 'utf8');
+    assert.ok(!argv.includes('second-line-ZZ9') && !argv.includes('$HOME'), 'the value is in an argument');
+    assert.deepEqual(argv.trimEnd().split('\n'), args, 'the CLI got exactly the planned arguments');
+    assert.ok(!JSON.stringify(r).includes('second-line-ZZ9'), 'the value is in what defaultExec returns');
+    assert.equal(r.stdout, undefined, 'stdout is not handed back');
+  });
+});
+
+test('defaultExec: the private variable is in the child shell only, not in the CLI, not in this process', { skip: SPAWN_SKIP }, () => {
+  assert.equal(process.env.ZUZ_SECRET_VALUE, undefined);
+  withFakeAws((dir) => {
+    const r = defaultExec(awsCalls('staging', 'pii-data-key', 'r').write.args, 'v-1234567890');
+    assert.equal(r.status, 0);
+    assert.equal(process.env.ZUZ_SECRET_VALUE, undefined, 'the variable was left in this process');
+    assert.throws(() => readFileSync(path.join(dir, 'var-seen')), /ENOENT/, 'the CLI inherited the variable');
+  });
+});
+
+test('defaultExec: a CLI that fails to read its stdin is a failed status, and the value is not in stderr', { skip: SPAWN_SKIP }, () => {
+  withFakeAws((dir) => {
+    const r = defaultExec(['secretsmanager', 'put-secret-value', '--secret-string', 'file:///no/such/file'], 'v-ABCDEF-0987');
+    assert.notEqual(r.status, 0);
+    assert.ok(!r.stderr.includes('v-ABCDEF-0987'));
+    assert.ok(!readFileSync(path.join(dir, 'argv'), 'utf8').includes('v-ABCDEF-0987'));
+  });
+});
+
+test('defaultExec: a call with no input (the read probe) is a plain spawn, status and stderr come back', { skip: SPAWN_SKIP }, () => {
+  withFakeAws((dir) => {
+    const r = defaultExec(awsCalls('staging', 'jwt-signing-key', 'r').read.args, undefined);
+    assert.equal(r.status, 0);
+    assert.equal(r.stderr, '');
+    assert.ok(readFileSync(path.join(dir, 'argv'), 'utf8').includes('get-secret-value'));
+  });
+  // A missing CLI is a failed status, not a throw.
+  const saved = process.env.PATH;
+  process.env.PATH = path.join(tmpdir(), 'zuz-no-such-bin');
+  try {
+    assert.notEqual(defaultExec(['x'], undefined).status, 0);
+    assert.notEqual(defaultExec(['x'], 'v').status, 0);
+  } finally {
+    process.env.PATH = saved;
+  }
+});
+
+test('main: on Windows it stops with one clear line before generating or loading anything', () => {
+  let touched = 0;
+  const out = [];
+  const err = [];
+  const spy = () => {
+    touched += 1;
+    return [];
+  };
+  const code = main(['--env', 'staging', '--region', 'eu-west-1'], { platform: 'win32', run: spy, log: (l) => out.push(l), error: (l) => err.push(l) });
+  assert.notEqual(code, 0);
+  assert.equal(touched, 0, 'it generated or loaded on Windows');
+  assert.deepEqual(out, []);
+  assert.equal(err.length, 1, 'one line');
+  assert.match(err[0], /CloudShell/);
+  assert.match(err[0], /WSL/);
+  assert.ok(!err[0].includes('\n'));
+  // Before the arguments are read, too: a bad argument does not hide the reason.
+  const bad = [];
+  assert.notEqual(main(['--nonsense'], { platform: 'win32', run: spy, log: () => {}, error: (l) => bad.push(l) }), 0);
+  assert.match(bad[0], /CloudShell/);
+});
+
+test('main: on Linux and macOS it runs the plan and prints one line per secret; a failed outcome is a non-zero exit', () => {
+  for (const platform of ['linux', 'darwin']) {
+    const out = [];
+    const seen = [];
+    const run1 = (o) => {
+      seen.push(o);
+      return [{ name: 'pii-data-key', outcome: 'loaded' }];
+    };
+    assert.equal(main(['--env', 'staging', '--region', 'r', '--only', 'pii-data-key', '--dry-run'], { platform, run: run1, log: (l) => out.push(l), error: () => {} }), 0);
+    assert.deepEqual(seen, [{ env: 'staging', region: 'r', only: ['pii-data-key'], rotate: false, dryRun: true }]);
+    assert.deepEqual(out, ['loaded       pii-data-key']);
+  }
+  const failed = () => [{ name: 'jwt-signing-key', outcome: 'failed' }];
+  assert.equal(main(['--env', 'staging', '--region', 'r'], { platform: 'linux', run: failed, log: () => {}, error: () => {} }), 1);
+  const bad = [];
+  assert.equal(main(['--bogus'], { platform: 'linux', run: failed, log: () => {}, error: (l) => bad.push(l) }), 2);
+  assert.match(bad[0], /Unknown argument --bogus/);
 });
 
 // T-1723: Terraform maps `provider-webhook-secrets` into the api task as PROVIDER_WEBHOOK_SECRETS and ECS refuses to start a task whose

@@ -4,12 +4,16 @@ Terraform creates one empty container per secret under `zuz/<env>/` in Secrets M
 value: `tfvars` carry no secrets, and the RDS master password is generated and rotated by RDS. Two ways to fill a container:
 
 - **Generated here**: `tools/secrets` creates the key material (and the one placeholder, `provider-webhook-secrets`), checks it against the shape the processes accept, and loads it.
+  It runs from AWS CloudShell, WSL or another Linux or macOS shell, not from a Windows PowerShell (T-1722).
 - **From a vendor dashboard**: a person pastes it with `aws secretsmanager put-secret-value --secret-id zuz/<env>/<name> --secret-string file:///dev/stdin`
   (type or pipe the value; never put it on the command line, in a file in the repo or in a chat).
 
 ## Generate and load
 
 Prerequisite: `envs/<env>` applied, and an AWS session whose role may read and write `zuz/<env>/*` (the deploy role).
+Run it from AWS CloudShell, WSL or another Linux or macOS shell (Node 22 and the AWS CLI), not from a Windows PowerShell: the
+tool hands the value to the AWS CLI on a pipe through `sh`, and on Windows it stops at once with a one-line message, before it
+generates or loads anything.
 
 ```sh
 node tools/secrets/index.mjs --env staging --region eu-west-1 --dry-run     # what it would load, nothing written
@@ -18,7 +22,8 @@ node tools/secrets/index.mjs --env staging --region eu-west-1 --only staff-jwks,
 ```
 
 It prints one line per secret and nothing else: `loaded`, `kept`, `rotated`, `protected` (a PII key or `provider-webhook-secrets` left alone), `would-load`, `would-rotate`, `invalid`, `no-container`, `pair-mismatch`, `pair-incomplete` or `failed`. A value
-is never printed, never an argument and never logged; the AWS CLI reads it from standard input. A secret that already has a value
+is never printed, never an argument and never logged; the AWS CLI reads it from its standard input, a pipe fed by a shell (the value
+reaches that shell through a private environment variable of the one child process, which the CLI does not inherit). A secret that already has a value
 is kept unless `--rotate` is given. The tool never replaces `pii-data-key` or `pii-index-key` (it refuses an explicit
 request and skips them under a general `--rotate`), nor `provider-webhook-secrets` (same rule, see its row below), and it treats `admin-api-signing-key` and `staff-jwks` as one key pair: it
 loads, keeps or rotates both together, refuses to name only one, and stops with `pair-mismatch` when exactly one already has a
