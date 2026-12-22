@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { uuidv7 } from '@zuz/domain';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { insertSend, lockSend, mintSendIds, moveSend, publicSend, sendById, sendByKey, type NewPerDiemSend, type SendState } from './per-diem-send-store.ts';
+import { hasSettledSend, insertSend, lockSend, mintSendIds, moveSend, publicSend, sendById, sendByKey, type NewPerDiemSend, type SendState } from './per-diem-send-store.ts';
 
 let db: TestDatabase;
 beforeAll(async () => {
@@ -311,5 +311,27 @@ describe('PublicSend (TST-PAY-005)', () => {
     const id = await sendIn('held');
     await move(id, 'held', 'cancelled', { now: LATER, failureCode: 'RECOVERY_HOLD' });
     expect(publicSend((await sendById(db, id))!)).toMatchObject({ state: 'cancelled', failureCode: 'RECOVERY_HOLD', endedAt: LATER });
+  });
+});
+
+describe('whether a member was ever paid (T-1734)', () => {
+  it('a settled send on either rail, in that direction only', async () => {
+    const [from, to] = [randomUUID(), randomUUID()];
+    const i = input({ fromPartyId: from, toPartyId: to });
+    const s = await insert(i);
+    await insert(heldInput({ fromPartyId: from, toPartyId: to }));
+    expect(await hasSettledSend(db, from, to)).toBe(false);
+    await move(s.id, 'started', 'settled');
+    expect(await hasSettledSend(db, from, to)).toBe(true);
+    expect(await hasSettledSend(db, to, from)).toBe(false);
+
+    const [a, b] = [randomUUID(), randomUUID()];
+    const ledger = (state: string) =>
+      db.query(`insert into ops.transfer (id, idempotency_key, kind, from_party_id, to_party_id, amount_minor, currency, state, market, created_at, updated_at) values ($1, $2, 'p2p', $3, $4, 100, 'ILS', $5, 'IL', $6, $6)`, [uuidv7(NOW), `key-${randomUUID()}`, a, b, state, NOW]);
+    await ledger('submitted');
+    expect(await hasSettledSend(db, a, b)).toBe(false);
+    await ledger('settled');
+    expect(await hasSettledSend(db, a, b)).toBe(true);
+    expect(await hasSettledSend(db, b, a)).toBe(false);
   });
 });

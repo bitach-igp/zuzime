@@ -7,7 +7,6 @@
 // LOCK ORDER of an end: the send's row, then the plan's usage row (and no other send's row, limit lock or wallet).
 import { DomainError } from '@zuz/domain';
 import type { Database, SqlClient } from '../db.ts';
-import { putMarker } from '../ops/workflow-marker.ts';
 import type { P2pLimitService } from '../p2p/limits.ts';
 import { usageKey } from '../p2p/send.ts';
 import type { TransferState } from '../transfers/state-machine.ts';
@@ -30,7 +29,7 @@ export interface SendOutcomeDeps {
   limits: Pick<P2pLimitService, 'giveBack'>;
 }
 
-/** `ops.workflow_marker` kind of a send whose end the sender was already told (T-1901 sends no notice for it); subject: the send's id. */
+/** `ops.workflow_marker` kind of a send whose sender has been told of its end; subject: the send's id. T-1901 writes it once the channel accepted the notice. */
 export const SEND_NOTICE_MARKER = 'perdiem_send_notice';
 
 /** The first leg's stored code, or a row's, as the closed set a member reads. */
@@ -138,9 +137,9 @@ export async function readSend(db: SqlClient, send: Pick<PerDiemSend, 'id'>): Pr
 
 /**
  * Records the end of a `started` send whose legs ended, once: the row moves and, for `failed` and `returned`, the plan usage goes back, in one
- * transaction. Answers what this call recorded, and nothing when it recorded nothing. `answered`: the caller is telling the sender now.
+ * transaction. Answers what this call recorded, and nothing when it recorded nothing.
  */
-export async function finishSend(deps: SendOutcomeDeps, sendId: string, now: Date, opts: { answered?: boolean } = {}): Promise<SendStanding | undefined> {
+export async function finishSend(deps: SendOutcomeDeps, sendId: string, now: Date): Promise<SendStanding | undefined> {
   return deps.db.transaction(async (tx) => {
     const send = await lockSend(tx, sendId);
     if (!send || send.state !== 'started') return undefined;
@@ -148,7 +147,6 @@ export async function finishSend(deps: SendOutcomeDeps, sendId: string, now: Dat
     if (!end || (end.state !== 'settled' && end.state !== 'returned' && end.state !== 'failed')) return undefined;
     await moveSend(tx, send.id, 'started', end.state, { now, ...(end.failureCode ? { failureCode: end.failureCode } : {}) });
     if (end.state !== 'settled') await deps.limits.giveBack(usageKey(send.workflowId), tx);
-    if (opts.answered) await putMarker(tx, { kind: SEND_NOTICE_MARKER, subjectId: send.id, value: 'answered' });
     return end;
   });
 }
