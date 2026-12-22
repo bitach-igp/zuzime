@@ -13,6 +13,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { detailsTokenProvisioning, parseTokenEvent, ProvisioningService } from './provisioning.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -62,7 +63,7 @@ describe('POST /cards/{id}/provisioning/{wallet} (TST-CRD-006)', () => {
     expect((await provision('apple', { deviceId: 'iphone-1', clientData: {} }, headers())).status).toBe(401);
     expect(((await provision('apple', { deviceId: 'iphone-1', clientData: {} }, headers())).body as { code: string }).code).toBe('STEP_UP_REQUIRED');
     expect((await provision('apple', { deviceId: 'iphone-1', clientData: {} }, { authorization: `Bearer ${access}`, 'x-step-up': stepUpToken })).status).toBe(422);
-    const other = (await app.services.tokens.issue({ partyId: uuidv7(NOW), roles: ['member'], deviceId: 'd9' })).accessToken;
+    const other = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, uuidv7(NOW)), roles: ['member'], deviceId: 'd9' })).accessToken;
     const su = await dispatch(app, { method: 'POST', url: `/v1/cards/${cardId}/provisioning/apple`, headers: { authorization: `Bearer ${other}`, 'idempotency-key': 'provision-other-1', 'x-step-up': 'su_nope' }, rawBody: JSON.stringify({ deviceId: 'x', clientData: {} }), now: NOW });
     expect(su.status).toBe(401); // no step-up for that session
     const off = new ProvisioningService(db, app.services.cards, detailsTokenProvisioning(host.registry.resolve<CardIssuingPort>('card-issuing', 'IL')), new StaticFlags());
@@ -105,7 +106,7 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers adding a card to a wall
   beforeAll(async () => {
     const s = app.services;
     await s.identity.setRestriction(member, until.toISOString(), 'otp_recovery');
-    const token = (await s.tokens.issue({ partyId: member, deviceId: 'iphone-1', roles: ['member'] })).accessToken;
+    const token = (await s.tokens.issue({ partyId: await signedUp(s.identity, member), deviceId: 'iphone-1', roles: ['member'] })).accessToken;
     const principal = await s.tokens.verifyAccess(token);
     const su = await s.stepUp.start(principal);
     const stepUp = (await s.stepUp.complete(principal, await passkey.authenticate(su.options))).stepUpToken;

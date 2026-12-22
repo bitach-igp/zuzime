@@ -7,8 +7,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { POST } from '../../app/institutions/[id]/kyb/actions/route.ts';
 import KybPage from '../../app/institutions/[id]/kyb/page.tsx';
 import { memoryAdminData } from '../data/memory.ts';
-import { AdminDataError, type AdminActor, type AdminData, type KybView } from '../data/types.ts';
-import { blockingWords, canAddPerson, canApprove, canDispose, capabilities, kybErrorWords, parseDecisionForm, parsePersonForm, personProblemWords } from './kyb.ts';
+import { gatesFor } from '../providers/release-gates.ts';
+import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, type AdminActor, type AdminData, type KybView } from '../data/types.ts';
+import { blockingWords, canAddPerson, canApprove, canDispose, capabilities, checkProblemWords, hitsInTheWay, kybErrorWords, parseCheckForm, parseDecisionForm, parsePersonForm, parseRunForm, personProblemWords, runProblemWords } from './kyb.ts';
 
 const session = vi.hoisted(() => ({ actor: undefined as unknown, data: undefined as unknown }));
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => session.data }));
@@ -148,5 +149,203 @@ describe('add a person (T-1796)', () => {
     await expect(data.addKybPerson('other', input, 'form-key-2', CLEO, NOW)).rejects.toMatchObject({ code: 'NOT_FOUND' });
     await expect(data.addKybPerson(YESHIVA, input, 'short', CLEO, NOW)).rejects.toMatchObject({ code: 'INVALID' });
     expect((await data.getKyb(YESHIVA, CLEO))!.people).toHaveLength(3);
+  });
+});
+
+const YESHIVA_ID = '01932e5a-0000-7000-8000-0000000000f1';
+const send = async (action: string, fields: [string, string][]) => {
+  const body = new URLSearchParams([['action', action], ...fields]);
+  const res = await POST(new Request('https://admin.example/actions', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body }), { params: Promise.resolve({ id: YESHIVA_ID }) });
+  return { status: res.status, location: res.headers.get('location') };
+};
+const render = async (query: Record<string, string> = {}) => renderToStaticMarkup(await KybPage({ params: Promise.resolve({ id: YESHIVA_ID }), searchParams: Promise.resolve(query) }));
+const back = (query: string) => ({ status: 303, location: `/institutions/${YESHIVA_ID}/kyb?${query}` });
+
+describe('record a check (T-1797)', () => {
+  let data: AdminData;
+  beforeEach(() => {
+    data = memoryAdminData();
+    session.data = data;
+    session.actor = CLEO;
+  });
+  const good = { kind: 'exempt_status', about: 'institution', result: 'clear', evidenceRef: ' drive:letter-1 ' };
+
+  it('the longest Hebrew form the page takes fits the body limit of the public WAF', async () => {
+    const f = { kind: 'exempt_status', about: '01890a5d-ac96-774b-bcce-b302099a8057', result: 'excepted', evidenceRef: 'א'.repeat(500), reason: 'א'.repeat(1000) };
+    let longest = 1000;
+    while (parseCheckForm({ ...f, about: 'institution', reason: f.reason.slice(0, longest) }, record()).ok === false) longest -= 1;
+    expect(longest).toBe(750);
+    const body = new URLSearchParams({ ...f, reason: f.reason.slice(0, longest), action: 'record-check', key: crypto.randomUUID() }).toString();
+    expect(body.length).toBeLessThan(8192);
+    expect(await render()).toMatch(/<textarea name="reason"[^>]*maxLength="750"/);
+  });
+
+  it('refuses each bad form with its code', () => {
+    const problems = (over: Record<string, string | undefined>) => parseCheckForm({ ...good, ...over }, record());
+    expect(problems({ result: 'excepted' })).toEqual({ ok: false, problems: ['reason'] });
+    expect(problems({ result: 'excepted', reason: '  ' })).toEqual({ ok: false, problems: ['reason'] });
+    expect(problems({ evidenceRef: undefined })).toEqual({ ok: false, problems: ['evidence'] });
+    expect(problems({ evidenceRef: 'a'.repeat(501) })).toEqual({ ok: false, problems: ['evidence_long'] });
+    expect(problems({ reason: 'a'.repeat(751) })).toEqual({ ok: false, problems: ['reason_long'] });
+    expect(problems({ kind: 'credit_score' })).toEqual({ ok: false, problems: ['kind'] });
+    expect(problems({ about: 'p-nobody' })).toEqual({ ok: false, problems: ['about'] });
+    expect(problems({ about: undefined })).toEqual({ ok: false, problems: ['about'] });
+    expect(problems({ result: 'maybe' })).toEqual({ ok: false, problems: ['result'] });
+    expect(problems({ kind: 'sanctions', about: 'p-rivka' })).toEqual({ ok: false, problems: ['hit'] });
+    expect((['kind', 'about', 'result', 'hit', 'evidence', 'evidence_long', 'reason', 'reason_long'] as const).every((p) => checkProblemWords(p).length > 0)).toBe(true);
+  });
+
+  it('parses valid forms to the bodies', () => {
+    expect(parseCheckForm(good, record())).toEqual({ ok: true, input: { kind: 'exempt_status', result: 'clear', evidenceRef: 'drive:letter-1' } });
+    expect(parseCheckForm({ kind: 'pep', about: 'p-rivka', result: 'excepted', evidenceRef: 'a'.repeat(500), reason: `${'a'.repeat(249)}\r\n${'b'.repeat(500)}` }, record())).toEqual({ ok: true, input: { kind: 'pep', personId: 'p-rivka', result: 'excepted', evidenceRef: 'a'.repeat(500), reason: `${'a'.repeat(249)}\n${'b'.repeat(500)}` } });
+  });
+
+  it('a subject whose latest sanctions or PEP check is a hit has no new-result option for that kind and has the disposition link', async () => {
+    const html = await render();
+    const form = html.slice(html.indexOf('aria-label="Record a check"'), html.indexOf('aria-label="Run the provider checks"'));
+    expect(form).not.toContain('value="sanctions:kyb-p-2"');
+    for (const value of ['pep:kyb-p-2', 'sanctions:kyb-p-1', 'sanctions:institution', 'registry:kyb-p-2']) expect(form).toContain(`value="${value}"`);
+    expect(form).toContain('href="#check-kyb-c-sanctions-kyb-p-2"');
+    expect(html).toContain('id="check-kyb-c-sanctions-kyb-p-2"');
+    expect(form).toContain('excepted screening still does not open an approval');
+    // Only the first check of a kind and subject is the latest: an older counting hit behind a clear one blocks no new result.
+    const hit = record().checks[0]!;
+    expect(hitsInTheWay({ checks: [{ ...hit, id: 'c-new', result: 'clear' }, hit] })).toEqual([]);
+    expect(hitsInTheWay({ checks: [hit, { ...hit, id: 'c-old', result: 'clear' }] })).toEqual([hit]);
+    expect(hitsInTheWay({ checks: [{ ...hit, kind: 'registry' }] })).toEqual([]);
+  });
+
+  it('records from the form, redirects with a code only, and the page shows the new check', async () => {
+    const res = await send('record-check', [['check', 'exempt_status:institution'], ['result', 'excepted'], ['evidenceRef', 'drive:letter-77'], ['reason', 'Registrar letter']]);
+    expect(res).toEqual(back('done=check_recorded'));
+    const html = await render({ done: 'check_recorded' });
+    expect(html).toContain('compliance · drive:letter-77');
+    expect(await send('record-check', [['check', 'pep:kyb-p-9'], ['result', 'clear']])).toEqual(back('check=about,evidence'));
+    expect(await render({ check: 'about,evidence' })).toContain(checkProblemWords('evidence'));
+    session.data = { ...data, recordKybCheck: async () => Promise.reject(new AdminDataError('INVALID', 'drive:letter-77')) };
+    expect(await send('record-check', [['check', 'pep:kyb-p-1'], ['result', 'clear'], ['evidenceRef', 'drive:letter-77']])).toEqual(back('error=CHECK_INVALID'));
+    session.data = { ...data, recordKybCheck: async () => Promise.reject(new AdminDataError('CONFLICT', 'x')) };
+    expect(await send('record-check', [['check', 'pep:kyb-p-1'], ['result', 'clear'], ['evidenceRef', 'e']])).toEqual(back('error=CHECK_FAILED'));
+    expect(kybErrorWords('CHECK_INVALID')).toContain('not recorded');
+  });
+
+  it('shows neither form to support', async () => {
+    session.actor = SAM;
+    const html = await render();
+    expect(html).not.toContain('Record a check');
+    expect(html).not.toContain('Run the provider checks');
+  });
+
+  it('the memory binding: compliance only, a listed subject, an excepted screening still blocks, a counting hit stays', async () => {
+    const input = { kind: 'sanctions' as const, result: 'excepted' as const, evidenceRef: 'e', reason: 'why' };
+    await expect(data.recordKybCheck(YESHIVA_ID, input, SAM, new Date())).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(data.recordKybCheck('other', input, CLEO, new Date())).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(data.recordKybCheck(YESHIVA_ID, { ...input, personId: 'p-nobody' }, CLEO, new Date())).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(data.recordKybCheck(YESHIVA_ID, { ...input, reason: undefined }, CLEO, new Date())).rejects.toMatchObject({ code: 'INVALID' });
+    await data.recordKybCheck(YESHIVA_ID, input, CLEO, new Date());
+    await data.recordKybCheck(YESHIVA_ID, { kind: 'sanctions', personId: 'kyb-p-2', result: 'clear', evidenceRef: 'e2' }, CLEO, new Date());
+    const k = (await data.getKyb(YESHIVA_ID, CLEO))!;
+    expect(k.blocking).toContain('sanctions_not_screened:institution');
+    expect(k.blocking).toContain('sanctions_hit_undisposed:kyb-c-sanctions-kyb-p-2');
+    expect(k.checks.find((c) => c.kind === 'sanctions' && c.personId === 'kyb-p-2')!.result).toBe('clear');
+    expect(k.checks.filter((c) => c.kind === 'sanctions' && !c.personId).map((c) => c.result)).toEqual(['excepted']);
+  });
+});
+
+describe('run the checks (T-1797)', () => {
+  let data: AdminData;
+  beforeEach(() => {
+    data = memoryAdminData();
+    session.data = data;
+    session.actor = CLEO;
+  });
+
+  it('refuses a blank or over-long registry number and name, and parses a valid form', () => {
+    expect(parseRunForm({ identifier: '  ', legalName: undefined })).toEqual({ ok: false, problems: ['identifier', 'name'] });
+    expect(parseRunForm({ identifier: '1'.repeat(21), legalName: 'a'.repeat(201) })).toEqual({ ok: false, problems: ['identifier_long', 'name_long'] });
+    expect(parseRunForm({ identifier: ` ${'1'.repeat(20)} `, legalName: ` ${'a'.repeat(200)} ` })).toEqual({ ok: true, input: { identifier: '1'.repeat(20), legalName: 'a'.repeat(200) } });
+    expect((['identifier', 'identifier_long', 'name', 'name_long'] as const).every((p) => runProblemWords(p).length > 0)).toBe(true);
+  });
+
+  it('answers codes only; off and outage are told apart in words', async () => {
+    const fields: [string, string][] = [['identifier', '580000000'], ['legalName', 'Secret Legal Name']];
+    expect(await send('run-checks', fields)).toEqual(back('error=RUN_OFF'));
+    expect(await render({ error: 'RUN_OFF' })).toContain('provider checks are off');
+    expect(await send('run-checks', [['identifier', '580000000']])).toEqual(back('run=name'));
+    expect(await render({ run: 'name' })).toContain(runProblemWords('name'));
+    const failing = async (e: Error) => {
+      session.data = { ...data, runKybChecks: async () => Promise.reject(e) };
+      return send('run-checks', fields);
+    };
+    expect(await failing(new KybChecksOffError('off'))).toEqual(back('error=RUN_OFF'));
+    expect(await failing(new AdminDataError('UNAVAILABLE', 'down'))).toEqual(back('error=RUN_UNAVAILABLE'));
+    expect(await failing(new AdminDataError('INVALID', '580000000'))).toEqual(back('error=RUN_INVALID'));
+    expect(await failing(new AdminDataError('CONFLICT', 'x'))).toEqual(back('error=RUN_FAILED'));
+    expect(kybErrorWords('RUN_UNAVAILABLE')).toContain('Nothing was recorded; try again');
+    session.data = { ...data, runKybChecks: async () => undefined };
+    expect(await send('run-checks', fields)).toEqual(back('done=checks_run'));
+  });
+
+  it('the memory binding: off by default; on, the simulator records every check and keeps a counting hit', async () => {
+    const input = { identifier: '580000000', legalName: 'Yeshivat Example' };
+    await expect(data.runKybChecks(YESHIVA_ID, input, CLEO, new Date())).rejects.toBeInstanceOf(KybChecksOffError);
+    await expect(data.runKybChecks(YESHIVA_ID, input, SAM, new Date())).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(data.runKybChecks('other', input, CLEO, new Date())).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    for (const g of gatesFor('institutions.kyb.checks')) await data.tickGate('institutions.kyb.checks', g.id, true, CLEO, new Date());
+    await data.proposeFlip('institutions.kyb.checks', true, CLEO, new Date());
+    await data.approveFlip('institutions.kyb.checks', { subject: 'second', roles: ['compliance'] }, new Date());
+    await data.runKybChecks(YESHIVA_ID, input, CLEO, new Date('2026-12-22T09:00:00Z'));
+    const k = (await data.getKyb(YESHIVA_ID, CLEO))!;
+    const latest = k.checks.filter((c) => c.checkedAt === '2026-12-22T09:00:00.000Z');
+    expect(latest).toHaveLength(9);
+    expect(k.checks.map((c) => c.id)).toContain('kyb-c-sanctions-kyb-p-2');
+  });
+});
+
+describe('an unanswered write and the non-screening kinds (T-1797)', () => {
+  let data: AdminData;
+  beforeEach(() => {
+    data = memoryAdminData();
+    session.data = data;
+    session.actor = CLEO;
+  });
+
+  it('an unknown outcome points at the record, on both forms, and claims neither way', async () => {
+    const lost = async () => Promise.reject(new KybOutcomeUnknownError('no answer'));
+    session.data = { ...data, recordKybCheck: lost, runKybChecks: lost };
+    expect(await send('record-check', [['check', 'pep:kyb-p-1'], ['result', 'clear'], ['evidenceRef', 'e']])).toEqual(back('error=OUTCOME_UNKNOWN'));
+    expect(await send('run-checks', [['identifier', '580000000'], ['legalName', 'Example']])).toEqual(back('error=OUTCOME_UNKNOWN'));
+    const words = kybErrorWords('OUTCOME_UNKNOWN')!;
+    expect(words).toContain('do not know whether it was recorded');
+    expect(words).toContain('record below before trying again');
+    expect(words).not.toMatch(/nothing was recorded/i);
+  });
+
+  it('the memory binding blocks on the registry, identifier and exempt-status checks as the API does', async () => {
+    const put = (kind: 'registry' | 'identifier' | 'exempt_status', result: 'clear' | 'hit' | 'missing' | 'excepted') => data.recordKybCheck(YESHIVA_ID, { kind, result, evidenceRef: 'e', reason: 'why' }, CLEO, new Date());
+    const codes = async () => (await data.getKyb(YESHIVA_ID, CLEO))!.blocking.filter((c) => /^(registry|identifier|exempt)/.test(c));
+    for (const result of ['missing', 'hit', 'excepted'] as const) {
+      await put('registry', result);
+      await put('identifier', result);
+      await put('exempt_status', result);
+      expect(await codes()).toEqual(['registry_not_clear', 'identifier_not_clear', ...(result === 'excepted' ? [] : ['exempt_status_not_shown'])]);
+    }
+    for (const kind of ['registry', 'identifier', 'exempt_status'] as const) await put(kind, 'clear');
+    expect(await codes()).toEqual([]);
+    await put('registry', 'hit');
+    const hit = (await data.getKyb(YESHIVA_ID, CLEO))!.checks.find((c) => c.kind === 'registry')!;
+    await expect(data.disposeKybCheck(hit.id, 'false_positive', 'n', CLEO, new Date())).rejects.toMatchObject({ code: 'INVALID' });
+  });
+
+  it('a register or exempt-status hit says what clears it, never that it is disposed of', async () => {
+    for (const kind of ['registry', 'identifier', 'exempt_status'] as const) await data.recordKybCheck(YESHIVA_ID, { kind, result: 'hit', evidenceRef: 'e' }, CLEO, new Date());
+    for (const actor of [CLEO, SAM]) {
+      session.actor = actor;
+      const rows = (await render()).split('<tr').filter((r) => /register standing|registry number and name|exempt status/.test(r) && r.includes('>hit<'));
+      expect(rows).toHaveLength(3);
+      for (const row of rows) expect(row).not.toContain('disposes of it');
+      expect(rows.filter((r) => r.includes('No disposition: an approval needs a later clear result'))).toHaveLength(2);
+      expect(rows.filter((r) => r.includes('No disposition: an approval needs a later clear or excepted result'))).toHaveLength(1);
+    }
   });
 });

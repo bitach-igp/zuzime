@@ -9,6 +9,7 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -49,8 +50,8 @@ beforeAll(async () => {
   db = await createTestDatabase();
   const host = new SimulatorHost();
   app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'card.virtual': true }) });
-  noaToken = (await app.services.tokens.issue({ partyId: noa, roles: ['member'], deviceId: 'd1' })).accessToken;
-  danaToken = (await app.services.tokens.issue({ partyId: dana, roles: ['member'], deviceId: 'd2' })).accessToken;
+  noaToken = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, noa), roles: ['member'], deviceId: 'd1' })).accessToken;
+  danaToken = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, dana), roles: ['member'], deviceId: 'd2' })).accessToken;
   const s = await app.services.kyc.start(noa, 'T2', 'kyc-noa', NOW);
   await dispatch(app, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: 'evt-noa', sessionId: s.sessionId, status: 'approved' }), now: NOW });
   cardId = (await app.services.cards.forParty(noa))[0]!.id;

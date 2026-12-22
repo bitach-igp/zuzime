@@ -11,6 +11,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { LOOKUPS_PER_MINUTE } from './recipients.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -37,7 +38,7 @@ beforeAll(async () => {
   await member(NONAME, 'active', false);
   await member(GONE, 'closed');
   await app.services.displayNames.set(AVI.id, { firstName: 'Avi', lastName: 'Example' }, NOW);
-  for (const who of ['dana', 'probe']) tokens[who] = (await app.services.tokens.issue({ partyId: uuidv7(NOW), deviceId: `phone-${who}`, roles: ['member'] })).accessToken;
+  for (const who of ['dana', 'probe']) tokens[who] = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, uuidv7(NOW)), deviceId: `phone-${who}`, roles: ['member'] })).accessToken;
 }, 60_000);
 afterAll(async () => db.close());
 

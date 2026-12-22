@@ -11,6 +11,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { RosterRow } from './roster-list.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -55,7 +56,7 @@ beforeAll(async () => {
   for (const [who, inst] of [['coordinator', OHR], ['stranger', OTHER]] as const) {
     const partyId = uuidv7(NOW);
     await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'staff')`, [partyId, inst]);
-    tokens[who] = (await app.services.tokens.issue({ partyId, deviceId: 'web', roles: ['member', 'org_staff'] })).accessToken;
+    tokens[who] = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId, ['member', 'org_staff']), deviceId: 'web', roles: ['member', 'org_staff'] })).accessToken;
   }
 }, 60_000);
 afterAll(async () => db.close());

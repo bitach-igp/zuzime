@@ -18,11 +18,13 @@ let now = NOW;
 let intents: IntentService;
 let transfers: TransferService;
 const unused = () => Promise.reject(new Error('the sweep moves no money'));
+// A frozen card for the unfreeze proposals the sweep expires.
+const forParty = async () => [{ id: uuidv7(NOW), type: 'virtual' as const, status: 'frozen' as const, last4: '0001', controls: { blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' as const } }, lockedByFunder: [], tokens: [] }];
 
 beforeAll(async () => {
   db = await createTestDatabase();
   transfers = new TransferService(db);
-  intents = new IntentService(db, transfers, new StepUpService(new AuthSimulator(), new InMemoryIdentityRepository(), { now: () => now }), { p2p: { send: unused }, loads: { request: unused } }, new StaticFlags());
+  intents = new IntentService(db, transfers, new StepUpService(new AuthSimulator(), new InMemoryIdentityRepository(), { now: () => now }), { p2p: { send: unused }, loads: { request: unused }, cards: { forParty, setStatus: unused, updateControls: unused } }, new StaticFlags());
 }, 60_000);
 afterAll(async () => db.close());
 
