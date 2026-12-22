@@ -8,7 +8,7 @@ vi.mock('next/headers', () => ({
   cookies: async () => ({ get: () => undefined }),
 }));
 
-import { sendFunderLink } from '../app/roster/[memberId]/actions.ts';
+import { cancelFunderLink, sendFunderLink } from '../app/roster/[memberId]/actions.ts';
 import { encodeLanding } from './session.ts';
 
 interface Seen { url: string; method: string; headers: Record<string, string>; body: unknown }
@@ -72,6 +72,41 @@ describe('sendFunderLink (T-1376, TST-INS-030)', () => {
     expect(await sendFunderLink('m1', 'key-abcdef-1')).toEqual({ ok: false, code: 'FORBIDDEN' });
     state.landing = '';
     expect(await sendFunderLink('m1', 'key-abcdef-1')).toEqual({ ok: false, code: 'UNAUTHENTICATED' });
+    expect(seen).toHaveLength(0);
+  });
+});
+
+describe('cancelFunderLink (T-1807, TST-INS-030)', () => {
+  const refuse = async (status: number, body: object) => {
+    reply = { status, body: { type: 'about:blank', title: 't', status, ...body } };
+    return cancelFunderLink('m1');
+  };
+
+  it.each(['finance', 'admin'] as const)('%s: one POST to the cancel path of the roster row, no key, step-up or body', async (role) => {
+    state.landing = landingFor(role);
+    reply = { status: 200, body: { status: 'cancelled' } };
+    expect(await cancelFunderLink('m1')).toEqual({ ok: true, value: { kind: 'cancelled' } });
+    expect(seen).toHaveLength(1);
+    const s = seen[0]!;
+    expect(s.method).toBe('POST');
+    expect(s.url).toBe(`${URL_}/cancel`);
+    expect(s.headers['authorization']).toBe('Bearer access-tok');
+    expect(s.headers['idempotency-key']).toBeUndefined();
+    expect(s.headers['x-step-up']).toBeUndefined();
+    expect(s.body ?? undefined).toBeUndefined();
+  });
+
+  it('a 409 reason no_open_link, a 404 and a 500 come back as data', async () => {
+    expect(await refuse(409, { code: 'IDEMPOTENCY_CONFLICT', reason: 'no_open_link' })).toEqual({ ok: true, value: { kind: 'no_open_link' } });
+    expect(await refuse(404, { code: 'FEATURE_OFF' })).toEqual({ ok: true, value: { kind: 'hidden' } });
+    expect(await refuse(500, { code: 'INTERNAL' })).toEqual({ ok: true, value: { kind: 'error' } });
+  });
+
+  it('role staff is FORBIDDEN and signed out is UNAUTHENTICATED, both without a request', async () => {
+    state.landing = landingFor('staff');
+    expect(await cancelFunderLink('m1')).toEqual({ ok: false, code: 'FORBIDDEN' });
+    state.landing = '';
+    expect(await cancelFunderLink('m1')).toEqual({ ok: false, code: 'UNAUTHENTICATED' });
     expect(seen).toHaveLength(0);
   });
 });

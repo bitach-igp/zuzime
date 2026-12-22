@@ -58,7 +58,7 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     baseUrl,
     ...(forwarding ? { fetch: forwarding } : {}),
     getAccessToken: () => accessToken,
-    // A preview sends an empty header and the API ignores it; a run without a fresh token answers STEP_UP_REQUIRED.
+    // A preview sends an empty header and the API ignores it; a money action without a fresh token answers STEP_UP_REQUIRED.
     getStepUpToken: () => stepUpToken ?? '',
     newIdempotencyKey: () => {
       throw new Error('Every console call that takes an idempotency key names it');
@@ -103,6 +103,8 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
       c.patch('/institutions/{id}/team/{partyId}', { path: { id, partyId }, body, idempotencyKey }),
     /** T-1376: no body and no address; the API reads the roster's parent email itself. */
     sendMemberFunderLink: (id: string, memberId: string, idempotencyKey: string) => c.post('/institutions/{id}/members/{memberId}/funder-link', { path: { id, memberId }, idempotencyKey }),
+    /** T-1807: no key and no step-up; a second cancel answers 409 `no_open_link`. */
+    cancelMemberFunderLink: (id: string, memberId: string) => c.post('/institutions/{id}/members/{memberId}/funder-link/cancel', { path: { id, memberId } }),
     approveStaffGrant: (id: string, grantId: string) => c.post('/institutions/{id}/staff-grants/{grantId}/approve', { path: { id, grantId } }),
   };
 }
