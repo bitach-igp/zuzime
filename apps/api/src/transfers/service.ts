@@ -134,7 +134,7 @@ export class TransferService {
         [id, to, extra.journalId ?? null, extra.reversalJournalId ?? null, to === 'pending_hold' ? (extra.holdReleasesAt ?? null) : null, extra.failureCode ?? null, now],
       );
       await tx.query('insert into ops.transfer_event (transfer_id, from_state, to_state, reason, at) values ($1, $2, $3, $4, $5)', [id, t.state, to, extra.reason ?? null, now]);
-      await enqueue(tx, 'transfer', id, `transfer.${to}`, { from: t.state, kind: t.kind, amount: { minor: t.amount_minor, currency: t.currency }, ...(extra.failureCode ? { failureCode: extra.failureCode } : {}), ...(extra.holdReleasesAt ? { holdReleasesAt: extra.holdReleasesAt.toISOString() } : {}) });
+      await enqueue(tx, 'transfer', id, `transfer.${to}`, { from: t.state, kind: t.kind, amount: { minor: t.amount_minor, currency: t.currency }, ...(extra.journalId ? { journalId: extra.journalId } : {}), ...(extra.reversalJournalId ? { reversalJournalId: extra.reversalJournalId } : {}), ...(extra.failureCode ? { failureCode: extra.failureCode } : {}), ...(extra.holdReleasesAt ? { holdReleasesAt: extra.holdReleasesAt.toISOString() } : {}) });
       return (await this.get(id, tx))!;
     });
   }
