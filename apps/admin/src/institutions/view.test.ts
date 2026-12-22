@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { money } from '@zuz/domain';
 import { memoryAdminData } from '../data/memory.ts';
 import type { Deposit } from '../data/types.ts';
-import { canDecide, errorWords, isFinance, majorToMinor, parseDepositForm } from './view.ts';
+import { canDecide, errorWords, isFinance, parseDepositForm, problemWords } from './view.ts';
 
 const NOW = new Date('2026-11-10T09:00:00Z');
 const FINN = { subject: 'staff-finance-1', roles: ['admin', 'finance'] };
@@ -16,9 +16,19 @@ const form = { amount: '20,000.00', currency: 'ILS', rail: 'masav', bankReferenc
 
 describe('console institutions (T-0615)', () => {
   it('an amount in major units leaves as minor units, in bigint, past 2^53', () => {
-    expect(majorToMinor('20,000.50')).toBe(2_000_050n);
-    expect(majorToMinor('90071992547409.93')).toBe(9_007_199_254_740_993n);
-    expect([majorToMinor('0'), majorToMinor('1.234'), majorToMinor('abc')]).toEqual([undefined, undefined, undefined]);
+    const read = (amount: string, currency = 'ILS') => {
+      const r = parseDepositForm({ ...form, rail: 'wire', currency, amount }, NOW);
+      return r.ok ? r.input.amount.minor : r.problems;
+    };
+    expect(read('20,000.50')).toBe(2_000_050n);
+    expect(read('90071992547409.93')).toBe(9_007_199_254_740_993n);
+    expect(read('₪250')).toBe(25_000n);
+    expect(read('$250', 'USD')).toBe(25_000n);
+    // TST-INS-008: a text that is not one amount of the chosen currency is refused, in the field's words.
+    for (const bad of ['1,50', '1 50', '0,500', '0', '', '1.234', 'abc', '1,000 000', '$250', '2,0,000']) expect(read(bad), bad).toEqual(['amount']);
+    expect(read('₪250', 'USD')).toEqual(['amount']);
+    expect(parseDepositForm({ ...form, amount: '0', bankReference: '' }, NOW)).toEqual({ ok: false, problems: ['amount', 'reference'] });
+    expect(problemWords('amount')).toBe('Enter the amount from the statement, above zero, like 20,000.00.');
     expect(parseDepositForm(form, NOW)).toEqual({ ok: true, input: { amount: money(2_000_000n, 'ILS'), rail: 'masav', bankReference: 'FT2611-ABC', valueDate: '2026-11-09', key: 'k-1' } });
   });
 

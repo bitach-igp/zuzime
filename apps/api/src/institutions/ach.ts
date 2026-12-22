@@ -9,12 +9,15 @@ import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
-import { created, ok, requireIdempotencyKey, requireRole, route, type Handler, type HttpRequest } from '../http.ts';
+import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
+import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
 import type { AccountService } from '../ledger/accounts.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import { ACH_FLAG, loadState, runLoad, type LoadService, type LoadState } from '../wallet/loads.ts';
 import { DEPOSITS_FLAG } from './deposits.ts';
 import type { KybGate } from './kyb-gate.ts';
+
+export type { StaffOf };
 
 /** The workflow id, and the vendor pull's key: one per institution and Idempotency-Key. */
 export const pullKey = (institutionId: string, key: string): string => `ach-pull:${institutionId}:${key}`;
@@ -104,15 +107,11 @@ function parse(body: unknown): { amount: Money; paymentMethodId?: string } {
   return { amount, ...(typeof b.paymentMethodId === 'string' ? { paymentMethodId: b.paymentMethodId } : {}) };
 }
 
-/** A party's active staff row, as the payout handlers read it. */
-export type StaffOf = (partyId: string) => Promise<{ institutionId: string; role: 'staff' | 'finance' | 'admin' } | undefined>;
-
 /** Org finance of this institution, by its active staff row; any other institution answers 404. */
 async function financeOf(req: HttpRequest, staffOf: StaffOf): Promise<{ partyId: string; institutionId: string }> {
-  const p = requireRole(req, 'org_finance');
-  const staff = await staffOf(p.partyId);
+  const { principal: p, staff } = await institutionStaff(req, staffOf, ['finance']);
   const institutionId = req.params['id'] ?? '';
-  if (!staff || staff.role !== 'finance' || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
+  if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
   return { partyId: p.partyId, institutionId };
 }
 
@@ -128,6 +127,8 @@ export function achPullHandlers(ach: InstitutionAch, stepUp: StepUpService, staf
       await ach.gate(); // a feature that is off asks for no passkey
       await requireStepUp(stepUp, req);
       const key = requireIdempotencyKey(req);
+      // The row again, directly before the write: the pull is not one transaction.
+      await staffStill(staffOf, by.partyId, by.institutionId, ['finance'], () => new DomainError('NOT_FOUND', 'Institution not found'));
       return created(await ach.pull(by.institutionId, by, req.body, key, req.now));
     }),
   };

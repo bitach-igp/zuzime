@@ -69,6 +69,12 @@ describe('billing members (T-0629)', () => {
     expect(checkBill(draft({ dueDate: '2027-11-12' }), 'IL', '2026-11-10')).toEqual({ ok: false, problems: ['due'] });
   });
 
+  it('refuses a text that is not one amount of the institution\'s currency (TST-PO-001)', () => {
+    for (const amountText of ['1,50', '1 50', '0,500', '$120']) expect(checkBill(draft({ amountText }), 'IL', '2026-11-10'), amountText).toEqual({ ok: false, problems: ['amount'] });
+    expect(checkBill(draft({ amountText: '₪120' }), 'US', '2026-11-10')).toEqual({ ok: false, problems: ['amount'] });
+    expect(checkBill(draft({ amountText: '$120' }), 'US', '2026-11-10')).toMatchObject({ ok: true, body: { amount: { minor: '12000', currency: 'USD' } } });
+  });
+
   it('bills once per attempt with a fresh key; an invalid draft never calls; FEATURE_OFF is the off state', async () => {
     const keys: string[] = [];
     const batch = { id: 'b1', description: 'Tuition, term 2', amount: { minor: '12000', currency: 'ILS' as const }, dueDate: '2026-12-01', memberCount: 3, total: { minor: '36000', currency: 'ILS' as const } };
