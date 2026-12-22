@@ -12,6 +12,7 @@
 // in org.allowance_schedule_request with the body's fingerprint, so a retry answers the schedule it made.
 import { DomainError, isUuidShape, toWire, uuidv7, type Currency } from '@zuz/domain';
 import type { IdentityRepository } from '../auth/repository.ts';
+import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import { staffNames } from './staff-names.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -183,6 +184,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
       const institutionId = req.params['id'] ?? '';
       if ((await d.staffInstitution(p.partyId)) !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
       if (!(await d.flags.isOn(INSTITUTIONS_MONEY_FLAG))) throw new DomainError('FEATURE_OFF', 'Institution money is not enabled');
+      assertNotRestricted(p, 'payout', req.now);
       const market = (await d.db.query<{ market: string }>('select market from org.institution where id = $1', [institutionId])).rows[0]?.market ?? '';
       const body = parseSchedule(req.body, MARKET_CURRENCY[market] ?? 'ILS');
       const hash = fingerprint(body);
@@ -276,7 +278,10 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
       const schedule = await d.activities.loadSchedule(b.scheduleId);
       if (schedule.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Schedule not found');
 
-      if (!b.dryRun) await requireStepUp(d.stepUp, req);
+      if (!b.dryRun) {
+        await requireStepUp(d.stepUp, req);
+        assertNotRestricted(p, 'payout', req.now);
+      }
 
       const planned = await preview(d.activities, b.scheduleId, b.date);
       const rail = await d.activities.railFor?.(planned);

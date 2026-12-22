@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { InstitutionBankingError, SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -31,6 +32,7 @@ const FRESH = uuidv7(NOW);
 const IP = '198.51.100.4';
 type Who = { app: App; partyId: string; access: string; stepUp: string };
 const people: Record<string, Who> = {};
+const devices = new Map<string, SimPasskeyDevice>();
 const sim = (h: SimulatorHost) => h.simulators['institution-banking'];
 const usd = (minor: bigint) => ({ minor: minor.toString(), currency: 'USD' });
 
@@ -64,6 +66,7 @@ async function person(app: App, name: string, phone: string, roles: string[]): P
   const partyId = (await s.tokens.verifyAccess(r2.tokens!.accessToken)).partyId;
   const access = (await s.tokens.issue({ partyId, deviceId: `web-${phone}`, roles })).accessToken;
   const principal = await s.tokens.verifyAccess(access);
+  devices.set(name, device);
   const su = await s.stepUp.start(principal);
   people[name] = { app, partyId, access, stepUp: (await s.stepUp.complete(principal, await device.authenticate(su.options))).stepUpToken };
 }
@@ -400,3 +403,58 @@ describe('US funding is judged again before every send (T-0658, REQ-INS-024, REQ
   });
 });
 
+
+describe('TST-AUTH-003: the 24-hour recovery hold covers requesting and approving US funding (T-1883)', () => {
+  // The last minute of a hold: it started RECOVERY_HOLD_MS before `until`.
+  const started = NOW.getTime() + 60_000 - RECOVERY_HOLD_MS;
+  const until = new Date(started + RECOVERY_HOLD_MS);
+  const before = new Date(until.getTime() - 1);
+  const refusal = { status: 403, body: { code: 'RECOVERY_HOLD', restrictedUntil: until.toISOString() } };
+  beforeAll(async () => {
+    const s = main.services;
+    await person(main, 'heldFin', '+972501250021', ['member', 'org_finance']);
+    const who = people['heldFin']!;
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [who.partyId, OWN]);
+    await s.identity.setRestriction(who.partyId, until.toISOString(), 'otp_recovery');
+    const access = (await s.tokens.issue({ partyId: who.partyId, deviceId: 'web-+972501250021', roles: ['member', 'org_finance'] })).accessToken;
+    const principal = await s.tokens.verifyAccess(access);
+    const su = await s.stepUp.start(principal);
+    people['heldFin'] = { ...who, access, stepUp: (await s.stepUp.complete(principal, await devices.get('heldFin')!.authenticate(su.options))).stepUpToken };
+  });
+  const act = (verb: 'approve' | 'cancel', id: string, at: Date) => call('heldFin', 'POST', `/institutions/${OWN}/us-funding/${id}/${verb}`, undefined, { at });
+  const written = async () => ({
+    requests: (await db.query('select * from org.us_funding_request order by id')).rows,
+    events: (await db.query('select count(*)::int as n from org.us_funding_event')).rows[0],
+    refs: (await db.query('select count(*)::int as n from ops.external_ref')).rows[0],
+    audit: (await db.query('select count(*)::int as n from audit.entry')).rows[0],
+  });
+
+  it('approve is refused to the last millisecond, writes nothing and calls no provider, works when the hold ends, and its replay is refused', async () => {
+    const r = await asked('ownFin1', OWN, 310_000n, 'fund-key-held-1');
+    const send = vi.spyOn(sim(host), 'sendAch');
+    const untouched = await written();
+    for (const at of [NOW, before]) expect(await act('approve', r.id, at)).toMatchObject(refusal);
+    expect(send).not.toHaveBeenCalled();
+    expect(await written()).toEqual(untouched);
+    expect(await act('approve', r.id, until)).toMatchObject({ status: 200, body: { status: 'in_transit' } });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await act('approve', r.id, before)).toMatchObject(refusal);
+    send.mockRestore();
+  });
+
+  it('a request is refused to the last millisecond, writes no request or event, is made when the hold ends, and its replay is refused', async () => {
+    const { quoteId } = (await quote('heldFin', OWN, 330_000n)).body as { quoteId: string };
+    const ask = (at: Date) => request('heldFin', OWN, quoteId, 'fund-key-held-3', at);
+    const untouched = await written();
+    for (const at of [NOW, before]) expect(await ask(at)).toMatchObject(refusal);
+    expect(await written()).toEqual(untouched);
+    expect(await ask(until)).toMatchObject({ status: 201, body: { status: 'awaiting_approval' } });
+    expect(await ask(before)).toMatchObject(refusal);
+  });
+
+  it('cancelling and listing stay open in the hold', async () => {
+    const r = await asked('ownFin1', OWN, 320_000n, 'fund-key-held-2');
+    expect((await call('heldFin', 'GET', `/institutions/${OWN}/us-funding`)).status).toBe(200);
+    expect(await act('cancel', r.id, NOW)).toMatchObject({ status: 200, body: { status: 'cancelled' } });
+  });
+});

@@ -7,6 +7,7 @@
 // The receipt number is derived from the journal, so the same payment always has the same receipt.
 // Staff list a month's collections for their institution. Descriptions and roster names are data.
 import { DomainError, money, toWire, type Currency } from '@zuz/domain';
+import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import { ok, requireIdempotencyKey, requirePrincipal, requireRole, route, type Handler } from '../http.ts';
@@ -226,6 +227,7 @@ export function collectionsHandlers(collections: CollectionsService, stepUp: Ste
     payFeeItem: route(async (req) => {
       const p = requirePrincipal(req);
       await requireStepUp(stepUp, req);
+      assertNotRestricted(p, 'p2p_send', req.now);
       requireIdempotencyKey(req);
       return ok(await collections.pay(p.partyId, req.params['id'] ?? '', req.now));
     }),
