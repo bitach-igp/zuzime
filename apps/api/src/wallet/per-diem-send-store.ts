@@ -211,6 +211,29 @@ export async function hasSettledSend(db: SqlClient, fromPartyId: string, toParty
 
 export const sendById = (db: SqlClient, id: string): Promise<PerDiemSend | undefined> => one(db, 'id = $1', [id]);
 
+/** Where the next page starts: the last row's `(createdAt, id)`. */
+export interface SendCursor {
+  createdAt: Date;
+  id: string;
+}
+
+export interface SendPage {
+  sends: PerDiemSend[];
+  /** The last row's cursor when the page was full, else `undefined` (the next call starts again from the oldest). */
+  next: SendCursor | undefined;
+}
+
+/** This market's `held` sends whose hold has ended by `now`, oldest first, after `after` when given. */
+export async function dueHeldSends(db: SqlClient, market: Market, now: Date, { limit, after }: { limit: number; after?: SendCursor | undefined }): Promise<SendPage> {
+  const r = await db.query<Row>(
+    `select ${COLUMNS} from ops.per_diem_send where market = $1 and state = 'held' and hold_releases_at <= $2 and (created_at, id) > ($3, $4) order by created_at, id limit $5`,
+    [market, now, after ? after.createdAt : '-infinity', after ? after.id : '00000000-0000-0000-0000-000000000000', limit],
+  );
+  const sends = r.rows.map(toSend);
+  const last = sends[sends.length - 1];
+  return { sends, next: sends.length >= limit && last ? { createdAt: last.createdAt, id: last.id } : undefined };
+}
+
 /** The row, locked until the caller's transaction ends. */
 export const lockSend = (tx: SqlClient, id: string): Promise<PerDiemSend | undefined> => one(tx, 'id = $1 for update', [id]);
 

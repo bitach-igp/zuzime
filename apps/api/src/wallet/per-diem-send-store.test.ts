@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { uuidv7 } from '@zuz/domain';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { hasSettledSend, insertSend, lockSend, mintSendIds, moveSend, publicSend, sendById, sendByKey, type NewPerDiemSend, type SendState } from './per-diem-send-store.ts';
+import { dueHeldSends, hasSettledSend, insertSend, lockSend, mintSendIds, moveSend, publicSend, sendById, sendByKey, type NewPerDiemSend, type SendState } from './per-diem-send-store.ts';
 
 let db: TestDatabase;
 beforeAll(async () => {
@@ -333,5 +333,22 @@ describe('whether a member was ever paid (T-1734)', () => {
     await ledger('settled');
     expect(await hasSettledSend(db, a, b)).toBe(true);
     expect(await hasSettledSend(db, b, a)).toBe(false);
+  });
+});
+
+describe('`dueHeldSends` (T-1736)', () => {
+  it('held rows of the market whose hold has ended, oldest first, a page at a time by (createdAt, id)', async () => {
+    const at = (ms: number) => new Date(NOW.getTime() + ms);
+    // A market of its own, so the rows of the other cases stay out.
+    const held = (created: number, releases: number, over: Partial<NewPerDiemSend> = {}) => insert(heldInput({ market: 'US', now: at(created), holdReleasesAt: at(releases), ...over }));
+    const [second, first, third] = [await held(2, 100), await held(1, 100), await held(2, 100)];
+    await held(3, 101);
+    await held(0, 100, { market: 'IL' });
+    await insert(input({ market: 'US', now: at(0) }));
+    const tie = [second, third].sort((x, y) => (x.id < y.id ? -1 : 1));
+    const one = await dueHeldSends(db, 'US', at(100), { limit: 2 });
+    expect([one.sends.map((s) => s.id), one.next]).toEqual([[first.id, tie[0]!.id], { createdAt: at(2), id: tie[0]!.id }]);
+    const two = await dueHeldSends(db, 'US', at(100), { limit: 2, after: one.next });
+    expect([two.sends.map((s) => s.id), two.next]).toEqual([[tie[1]!.id], undefined]);
   });
 });
