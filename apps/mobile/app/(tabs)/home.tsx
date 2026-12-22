@@ -127,6 +127,7 @@ export function HomeView({ model }: { model: HomeModel }) {
       <Card testID="home-settings">
         <ListRow title={t('home.receiveIn', locale)} onPress={model.goReceiveIn} testID="home-receive-in" />
         <ListRow title={t('home.appearance', locale)} onPress={model.goAppearance} testID="home-appearance" />
+        <ListRow title={t('notifications.title', locale)} onPress={model.goNotifications} testID="home-notifications" />
         {/* Member text, shown as written. */}
         <ListRow title={t('home.yourName', locale)} subtitle={s.displayName ?? t('home.yourName.notSet', locale)} onPress={model.goName} testID="home-your-name" />
         {s.profileAvailable ? <ListRow title={t('profile.entry', locale)} subtitle={t('profile.entry.hint', locale)} onPress={model.goProfile} testID="home-profile" /> : null}
