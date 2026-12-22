@@ -13,6 +13,7 @@ import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
+import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
@@ -417,5 +418,46 @@ describe('T-1104 review round 1', () => {
     await app.services.identity.setRestriction(HELD.id, new Date(now.getTime() + 24 * 3_600_000).toISOString(), 'otp_recovery');
     const refused = [await invite(HELD, { phone: '+972501110064' }), await list0(HELD), await claim(HELD, uuidv7(T0))];
     for (const r of refused) expect(r).toMatchObject({ status: 403, body: { code: 'RECOVERY_HOLD' } });
+  });
+});
+
+describe('T-1845: invite texts are in the language of the person they go to (REQ-NOT-001)', () => {
+  const chose = (partyId: string, language: 'en' | 'he') => new PostgresPreferenceStore(db).set(partyId, { language }, new Date());
+  async function consented(partyId: string, locale: 'en' | 'he') {
+    await db.query(`insert into legal.document_version (doc_key, version, title_en, title_he, body_en, body_he, hash, material, published_by, effective_at, published_at) values ('terms', 1, 'T', 'T', 'b', 'b', 'h', true, $1, $2, $2) on conflict do nothing`, [uuidv7(), new Date('2026-10-01T00:00:00Z')]);
+    await db.query(`insert into legal.consent (id, party_id, doc_key, version, hash, device_id, ip, locale, accepted_at) values ($1, $2, 'terms', 1, 'h', 'd1', null, $3, $4)`, [uuidv7(), partyId, locale, new Date('2026-10-02T00:00:00Z')]);
+  }
+  let seq = 0;
+  /** A new member invites a new phone, who joins; answers the text the sender is then sent. */
+  async function claimable(prepare: (senderId: string) => Promise<unknown>) {
+    const sender = mk(`+1555555${String(7000 + seq)}`);
+    const invitee = mk(`+97250188${String(2000 + seq++)}`);
+    await member(sender);
+    await prepare(sender.id);
+    expect((await invite(sender, { phone: invitee.phone })).status).toBe(201);
+    await join(invitee);
+    return texts(sender.phone, 'p2p.invite_claimable').map((n) => n.locale);
+  }
+
+  it('a member who chose Hebrew gets Hebrew', async () => {
+    expect(await claimable((id) => chose(id, 'he'))).toEqual(['he']);
+  });
+
+  it('a member with a Hebrew consent and no choice gets Hebrew', async () => {
+    expect(await claimable((id) => consented(id, 'he'))).toEqual(['he']);
+  });
+
+  it('a member with neither gets English', async () => {
+    expect(await claimable(async () => undefined)).toEqual(['en']);
+  });
+
+  it('the first text to an invited phone follows the phone, not the sender', async () => {
+    const sender = mk('+15555557900');
+    await member(sender);
+    await chose(sender.id, 'he');
+    expect((await invite(sender, { phone: '+972501883001' })).status).toBe(201);
+    expect((await invite(sender, { phone: '+15555557901' })).status).toBe(201);
+    expect(texts('+972501883001', 'p2p.invite').map((n) => n.locale)).toEqual(['he']);
+    expect(texts('+15555557901', 'p2p.invite').map((n) => n.locale)).toEqual(['en']);
   });
 });
