@@ -898,16 +898,23 @@ describe('T-1845: a payout notice is in the payer\'s language (REQ-NOT-001)', ()
     await db.query(`insert into legal.consent (id, party_id, doc_key, version, hash, device_id, ip, locale, accepted_at) values ($1, $2, 'terms', 1, 'h', 'd1', null, $3, $4)`, [uuidv7(), partyId, locale, new Date('2026-10-02T00:00:00Z')]);
   }
   let seq = 0;
+  /** A member's own payout that the rail fails: the service ends it and pushes to them. */
   async function told(prepare: (partyId: string) => Promise<unknown>) {
     const n = seq++;
-    const partyId = uuidv7();
+    const partyId = uuidv7(now);
     const token = `ExponentPushToken[lang-${n}]`;
-    await app.services.identity.createUser({ partyId, phone: `+97250188${String(4000 + n)}`, status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
-    await app.services.identity.upsertDevice({ partyId, deviceId: `lang-${n}`, firstSeenAt: NOW.toISOString(), lastSeenAt: NOW.toISOString(), pushToken: token });
+    await app.services.identity.createUser({ partyId, phone: `+97250188${String(4000 + n)}`, status: 'active', roles: ['member'], createdAt: now.toISOString() });
+    await app.services.identity.upsertDevice({ partyId, deviceId: `lang-${n}`, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: token });
+    await app.services.accounts.provisionMember(partyId);
+    await runLoad(app.services.loads, { payerPartyId: partyId, memberPartyId: partyId, method: 'card', amount: money(100_000n, 'ILS'), paymentMethodId: 'pm_ok' }, `lang-fund-${n}`, now);
     await prepare(partyId);
-    const service = app.services.payouts as unknown as { tellPayer: (t: unknown, template: string, key: string) => Promise<void> };
-    await service.tellPayer({ id: uuidv7(), fromPartyId: partyId, idempotencyKey: `lang-po-${n}`, amount: money(100n, 'ILS') }, 'money.payout_failed', `lang-po-${n}:failed`);
-    return notifySim().sent.filter((m) => m.to === token).map((m) => m.locale);
+    const key = `lang-po-${n}`;
+    await app.services.payouts.request(partyId, { payee: { iban: IL2, name: 'FAIL' }, amount: { minor: '50000', currency: 'ILS' }, reference: 'tuition' }, key, now);
+    const t = (await app.services.transfers.byKey(key))!;
+    expect((await hook(sim().nextWebhook((await vendorPayoutOf(t.id))!))).status).toBe(200);
+    expect((await hook(sim().nextWebhook((await vendorPayoutOf(t.id))!))).status).toBe(200);
+    expect((await app.services.transfers.get(t.id))!.state).toBe('failed');
+    return notifySim().sent.filter((m) => m.to === token && m.template === 'money.payout_failed').map((m) => m.locale);
   }
 
   it('a member who chose Hebrew gets Hebrew', async () => {

@@ -1,19 +1,16 @@
 // T-1845 (REQ-NOT-001): a notice takes its language from the person it goes to. This reads the sources of the API and the worker and
 // fails on a `locale` property written as the literal 'en', in a `notify.send` call or in a message built before one.
 // What it cannot see: a value held in a variable, returned by a function or chosen by a condition; a shorthand or computed `locale`;
-// a sender outside the two `src` trees. A file on the allow-list is let through whole, so a new sender in it is not named either.
+// a sender outside the two `src` trees. A file on the allow-list is held to the number of literals written beside it, so one swapped for
+// another in the same file is not named.
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
-interface Allowed {
-  /** A template of the staff mailbox, or a file whose card has not landed; one of the two. */
-  template?: string;
-  file?: string;
-  card: string;
-}
+/** A template of the staff mailbox, or a file whose card has not landed, with the number of literals that file holds. */
+type Allowed = { card: string } & ({ template: string; file?: never } | { file: string; count: number; template?: never });
 
 const ALLOWED: readonly Allowed[] = [
   // The staff mailbox: these mails stay in English.
@@ -22,16 +19,16 @@ const ALLOWED: readonly Allowed[] = [
   { template: 'zuz_staff.founding_issued', card: 'T-1845' },
   { template: 'institution.admin_none', card: 'T-1845' },
   // Security and per-diem senders.
-  { file: 'apps/api/src/wallet/per-diem-notices.ts', card: 'T-1846' },
-  { file: 'apps/api/src/cards/per-diem-card.ts', card: 'T-1846' },
-  { file: 'apps/api/src/auth/auth-events.ts', card: 'T-1846' },
-  { file: 'apps/api/src/auth/recovery.ts', card: 'T-1846' },
+  { file: 'apps/api/src/wallet/per-diem-notices.ts', count: 3, card: 'T-1846' },
+  { file: 'apps/api/src/cards/per-diem-card.ts', count: 1, card: 'T-1846' },
+  { file: 'apps/api/src/auth/auth-events.ts', count: 1, card: 'T-1846' },
+  { file: 'apps/api/src/auth/recovery.ts', count: 1, card: 'T-1846' },
   // Invites to people without an account.
-  { file: 'apps/api/src/institutions/invites.ts', card: 'T-1847' },
-  { file: 'apps/api/src/institutions/team.ts', card: 'T-1847' },
-  { file: 'apps/api/src/institutions/funder-link.ts', card: 'T-1847' },
-  { file: 'apps/api/src/billing/funding-link-invites.ts', card: 'T-1847' },
-  { file: 'apps/api/src/billing/funder-invites.ts', card: 'T-1847' },
+  { file: 'apps/api/src/institutions/invites.ts', count: 1, card: 'T-1847' },
+  { file: 'apps/api/src/institutions/team.ts', count: 1, card: 'T-1847' },
+  { file: 'apps/api/src/institutions/funder-link.ts', count: 1, card: 'T-1847' },
+  { file: 'apps/api/src/billing/funding-link-invites.ts', count: 1, card: 'T-1847' },
+  { file: 'apps/api/src/billing/funder-invites.ts', count: 1, card: 'T-1847' },
 ];
 
 interface Literal {
@@ -45,6 +42,8 @@ const nameOf = (p: ts.ObjectLiteralElementLike): string | undefined => (p.name &
 
 /** Every `locale: 'en'` of an object literal in one source, with the template named beside it. */
 function literals(file: string, source: string): Literal[] {
+  // Parsing is the slow part, and only a source that names the property can hold one.
+  if (!source.includes('locale')) return [];
   const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
   const constants = new Map<string, string>();
   const found: Literal[] = [];
@@ -72,13 +71,23 @@ function literals(file: string, source: string): Literal[] {
   return found;
 }
 
-/** The literals no entry allows, and the entries that allow nothing. */
+const FIX = 'use memberLanguage, or change the count with the card that owns the file';
+
+/** The literals no entry allows, and the entries that allow more than is there. */
 function judge(sources: ReadonlyMap<string, string>, allowed: readonly Allowed[]) {
   const all = [...sources].flatMap(([file, source]) => literals(file, source));
   const covers = (a: Allowed, l: Literal) => (a.file !== undefined ? a.file === l.file : a.template === l.template);
+  const held = (a: Allowed) => all.filter((l) => covers(a, l)).length;
+  const at = (l: Literal) => `${l.file}:${l.line} ${l.template ?? '(template not read)'}`;
   return {
-    refused: all.filter((l) => !allowed.some((a) => covers(a, l))).map((l) => `${l.file}:${l.line} ${l.template ?? '(template not read)'}`),
-    stale: allowed.filter((a) => !all.some((l) => covers(a, l))).map((a) => `${a.file ?? a.template} (${a.card})`),
+    refused: [
+      ...all.filter((l) => !allowed.some((a) => covers(a, l))).map((l) => `${at(l)}: use memberLanguage`),
+      ...allowed.flatMap((a) => (a.file !== undefined && held(a) > a.count ? [`${a.file} holds ${held(a)}, listed for ${a.count} (${a.card}): ${FIX}. ${all.filter((l) => covers(a, l)).map(at).join(', ')}`] : [])),
+    ],
+    stale: allowed.flatMap((a) => {
+      if (a.file === undefined) return held(a) === 0 ? [`${a.template} (${a.card})`] : [];
+      return held(a) < a.count ? [`${a.file} holds ${held(a)}, listed for ${a.count} (${a.card}): ${FIX}`] : [];
+    }),
   };
 }
 
@@ -96,7 +105,7 @@ describe('REQ-NOT-001: no sender writes its own language', () => {
     const read = sources();
     expect(read.has('apps/api/src/p2p/send.ts') && read.has('apps/worker/src/billing/dunning.ts')).toBe(true);
     expect(judge(read, ALLOWED)).toEqual({ refused: [], stale: [] });
-  });
+  }, 30_000);
 
   it('a planted literal fails, however it is laid out', () => {
     const planted = [
@@ -109,9 +118,17 @@ describe('REQ-NOT-001: no sender writes its own language', () => {
     expect(judge(new Map([['x.ts', fine]]), []).refused).toEqual([]);
   });
 
+  it('a listed file is held to its number of literals', () => {
+    const source = new Map([['x.ts', "send({ template: 'a.b', locale: 'en' });\nsend({ template: 'c.d', locale: 'en' });"]]);
+    const listed = (count: number) => judge(source, [{ file: 'x.ts', count, card: 'T-1' }]);
+    expect(listed(2)).toEqual({ refused: [], stale: [] });
+    expect(listed(1).refused).toEqual([`x.ts holds 2, listed for 1 (T-1): ${FIX}. x.ts:1 a.b, x.ts:2 c.d`]);
+    expect(listed(3).stale).toEqual([`x.ts holds 2, listed for 3 (T-1): ${FIX}`]);
+  });
+
   it('a stale allow-list entry fails', () => {
     const source = new Map([['x.ts', "send({ template: 'a.b', locale: 'en' })"]]);
-    expect(judge(source, [{ file: 'x.ts', card: 'T-1' }, { template: 'a.b', card: 'T-1' }]).stale).toEqual([]);
-    expect(judge(source, [{ file: 'x.ts', card: 'T-1' }, { file: 'gone.ts', card: 'T-2' }, { template: 'no.such', card: 'T-3' }]).stale).toEqual(['gone.ts (T-2)', 'no.such (T-3)']);
+    expect(judge(source, [{ file: 'x.ts', count: 1, card: 'T-1' }, { template: 'a.b', card: 'T-1' }]).stale).toEqual([]);
+    expect(judge(source, [{ file: 'x.ts', count: 1, card: 'T-1' }, { file: 'gone.ts', count: 1, card: 'T-2' }, { template: 'no.such', card: 'T-3' }]).stale).toEqual([`gone.ts holds 0, listed for 1 (T-2): ${FIX}`, 'no.such (T-3)']);
   });
 });

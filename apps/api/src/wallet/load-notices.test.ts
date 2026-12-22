@@ -518,4 +518,28 @@ describe('T-1845: a load notice is in the language of the person it goes to (REQ
   it('a member with neither gets English', async () => {
     expect(await told(async () => undefined)).toEqual(['en']);
   });
+
+  /** A funder pays for another member and the two read different languages: each load's notice, by its event, and who it went to. */
+  async function between(funderReads: 'en' | 'he', memberReads: 'en' | 'he') {
+    const { funder, member } = await funded();
+    await chose(funder.id, funderReads);
+    await chose(member.id, memberReads);
+    const paid = await load(funder, member);
+    await release(paid);
+    const back = await load(funder, member);
+    await returned(back);
+    const declined = await load(funder, member, { pm: 'pm_declined' });
+    await sweep();
+    const notice = (t: Transfer) => port.sent.filter((n) => n.data['transferId'] === t.id).map((n) => ({ to: n.to, template: n.template, locale: n.locale }));
+    return { funder, member, released: notice(paid), returned: notice(back), failed: notice(declined) };
+  }
+
+  it('a funder pays for a member: each notice is in the language of the party it goes to', async () => {
+    for (const [funderReads, memberReads] of [['he', 'en'], ['en', 'he']] as const) {
+      const r = await between(funderReads, memberReads);
+      expect(r.released).toEqual([{ to: r.member.phone, template: 'wallet.load.released', locale: memberReads }]);
+      expect(r.returned).toEqual([{ to: r.funder.phone, template: 'wallet.load.returned', locale: funderReads }]);
+      expect(r.failed).toEqual([{ to: r.funder.phone, template: 'wallet.load.failed', locale: funderReads }]);
+    }
+  });
 });
