@@ -30,6 +30,8 @@ const MONEY_FLAGS: readonly string[] = [
   'card.agentic',
   'card.paymentPasskey',
   'p2p.enabled',
+  'p2p.scanCode',
+  'p2p.contactPick',
   'fx.enabled',
   'fx.secondProvider',
   'payouts.nium',
