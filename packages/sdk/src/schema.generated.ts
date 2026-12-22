@@ -1411,7 +1411,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Second compliance approval of a risk level proposal; the level and the limit change then
-         * @description REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5 minutes (REQ-AUTH-006); audited. A raise that cannot be made now is 409 IDEMPOTENCY_CONFLICT with `blockedBy`. A repeated decision (the proposal is already decided or past its time) is 409 IDEMPOTENCY_CONFLICT without `blockedBy`: nothing changes; read the level again. Behind `compliance.riskTierChange` (FEATURE_OFF).
+         * @description REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5 minutes (REQ-AUTH-006); audited. A raise that cannot be made now is 409 IDEMPOTENCY_CONFLICT with `blockedBy`. A repeated decision (the proposal is already decided or past its time) is 409 IDEMPOTENCY_CONFLICT without `blockedBy`: nothing changes; read the level again. The same answer is given when the level has moved since the proposal, or its proposer no longer holds the compliance role: the proposal then stays open until it is turned down or its time ends. Behind `compliance.riskTierChange` (FEATURE_OFF).
          */
         readonly post: operations["approveAdminRiskTier"];
         readonly delete?: never;
@@ -4825,7 +4825,7 @@ export interface components {
                 readonly actorRole: string;
                 /** Format: date-time */
                 readonly at: string;
-                /** @description Empty on a risk level change for staff whose role does not read the risk level (finance, compliance and admin do) */
+                /** @description Empty on a risk level change for staff whose role does not read the reasons of those changes (finance, compliance and admin do) */
                 readonly reason: string;
             }[];
             readonly cards: readonly {
