@@ -16,7 +16,7 @@ import { linkRef } from '../ops/external-ref.ts';
 import { getMarker } from '../ops/workflow-marker.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { CLOSED_AUDIT_MARKER, CLOSED_ERASE_MARKER, CLOSED_MARKER, CLOSED_REVOKE_MARKER, recordClosedOnce } from './closure-audit.ts';
+import { CLOSED_AUDIT_MARKER, CLOSED_ERASE_MARKER, CLOSED_GRANTS_MARKER, CLOSED_MARKER, CLOSED_REVOKE_MARKER, recordClosedOnce } from './closure-audit.ts';
 import { runLoad } from './loads.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
 import { Bank, Recorder } from './test-closure-recorder.ts';
@@ -24,7 +24,7 @@ import { Bank, Recorder } from './test-closure-recorder.ts';
 const NOW = new Date('2026-12-09T09:00:00Z');
 const PROVIDER = 'simulator';
 const HOME = 'h:chap1';
-const KINDS = [CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_REVOKE_MARKER, CLOSED_ERASE_MARKER] as const;
+const KINDS = [CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_GRANTS_MARKER, CLOSED_REVOKE_MARKER, CLOSED_ERASE_MARKER] as const;
 
 let db: TestDatabase;
 let host: SimulatorHost;
@@ -98,7 +98,7 @@ afterEach(() => {
 });
 
 describe('TST-WAL-005, TST-ADM-001: every closure step is recorded once', () => {
-  it('a normal closure (erasure on) writes one account.closed row and the four markers; a second close() on the service writes nothing more', async () => {
+  it('a normal closure (erasure on) writes one account.closed row and the five markers; a second close() on the service writes nothing more', async () => {
     const m = await member();
     const revoke = vi.spyOn(SocialTokenRevoker.prototype, 'revokeForClosure');
     expect((await closeReq(app, m)).body).toMatchObject({ state: 'closed' });
@@ -111,10 +111,10 @@ describe('TST-WAL-005, TST-ADM-001: every closure step is recorded once', () => 
     expect(await app.services.audit.verify()).toMatchObject({ ok: true });
   });
 
-  it('with the erasure flag off: three markers and no account_closed_erased; once the flag is on, close() erases and writes it', async () => {
+  it('with the erasure flag off: four markers and no account_closed_erased; once the flag is on, close() erases and writes it', async () => {
     const m = await member(appOff);
     expect((await closeReq(appOff, m)).body).toMatchObject({ state: 'closed' });
-    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_REVOKE_MARKER]);
+    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_GRANTS_MARKER, CLOSED_REVOKE_MARKER]);
     await app.services.closure.close(m.partyId, NOW);
     expect(await markers(m.partyId)).toEqual([...KINDS]);
     expect(await rows(m.partyId)).toBe(1);
@@ -148,10 +148,31 @@ describe('TST-WAL-005, TST-ADM-001: every closure step is recorded once', () => 
     const m = await member();
     vi.spyOn(SocialTokenRevoker.prototype, 'revokeForClosure').mockRejectedValueOnce(new Error('connection lost'));
     expect((await closeReq(app, m)).status).toBeGreaterThanOrEqual(500);
-    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER]);
+    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_GRANTS_MARKER]);
     await app.services.closure.close(m.partyId, NOW);
     expect(await markers(m.partyId)).toEqual([...KINDS]);
     expect(await rows(m.partyId)).toBe(1);
+  });
+
+  it('the grants step fails once after the commit: the audit marker and no grants marker, no revoke; the next call writes the rest (T-1865)', async () => {
+    const m = await member();
+    const revoke = vi.spyOn(SocialTokenRevoker.prototype, 'revokeForClosure');
+    const original = db.query.bind(db);
+    let failed = false;
+    vi.spyOn(db, 'query').mockImplementation((async (text: string, params?: readonly unknown[]) => {
+      if (/update agent\.grant/.test(text) && !failed) {
+        failed = true;
+        throw new Error('connection lost');
+      }
+      return original(text, params);
+    }) as typeof db.query);
+    expect((await closeReq(app, m)).status).toBeGreaterThanOrEqual(500);
+    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER]);
+    expect(revoke).toHaveBeenCalledTimes(0);
+    await app.services.closure.close(m.partyId, NOW);
+    expect(await markers(m.partyId)).toEqual([...KINDS]);
+    expect(await rows(m.partyId)).toBe(1);
+    expect(revoke).toHaveBeenCalledTimes(1);
   });
 
   it('recordClosedOnce twice for one member: one row, the second returns false', async () => {
@@ -180,12 +201,16 @@ describe('TST-WAL-005, TST-ADM-001: every closure step is recorded once', () => 
     expect(await recordClosedOnce(db, app.services.audit, { partyId: m.partyId, refunds: [], recovered: false }, NOW)).toBe(true);
   });
 
-  it('an old closure with an account.closed row and NO account_closed marker: close() writes no row and no marker, and still runs the revoke', async () => {
+  it('an old closure with an account.closed row and NO account_closed marker: close() writes no row and no marker, and still ends the grants and runs the revoke', async () => {
     const m = await member();
     await app.services.audit.record({ actorId: m.partyId, actorRole: 'member', action: 'account.closed', subject: m.partyId, reason: 'member closed the account (REQ-WAL-005)', payload: { refunds: [] } }, NOW);
     await db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [m.partyId]);
+    const client = 'https://assistant.example/oauth/client.json';
+    await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', now()) on conflict do nothing`, [client]);
+    await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', $5)`, [uuidv7(), client, m.partyId, ['balances:read'], NOW]);
     const revoke = vi.spyOn(SocialTokenRevoker.prototype, 'revokeForClosure');
     await expect(app.services.closure.close(m.partyId, NOW)).resolves.toMatchObject({ state: 'closed' });
+    expect((await db.query('select status from agent.grant where party_id = $1', [m.partyId])).rows).toEqual([{ status: 'revoked' }]);
     expect(await rows(m.partyId)).toBe(1);
     expect(await markers(m.partyId)).toEqual([]);
     expect(revoke).toHaveBeenCalledTimes(1);
