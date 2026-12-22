@@ -8,7 +8,6 @@ export interface StoredEndpoint {
   url: string;
   eventTypes: readonly OutboundEventType[];
   active: boolean;
-  previousSecretValidUntil?: string;
 }
 
 export interface StoredMessage {
@@ -20,19 +19,28 @@ export interface StoredMessage {
   createdAt: string;
 }
 
-/** A delivery held under a lease. `claim` numbers the claims of this delivery, so only the latest may write its outcome. */
+/** A delivery held under a lease. Each claim is one attempt of the retry ladder. */
 export interface ClaimedDelivery {
   messageId: string;
   endpointId: string;
-  claim: number;
-  /** Attempts of the retry ladder already recorded; replays are not counted. */
-  attemptsMade: number;
-  /** Set by the first recorded attempt: an attempt that would fall after it is not scheduled. */
-  giveUpAt?: string;
+  /** The number of the attempt about to be made, written by this claim; only the latest claim may write an outcome. */
+  attempt: number;
+  /** Set by the first claim: no attempt is scheduled at or after it. */
+  giveUpAt: string;
   body: string;
 }
 
-/** The store numbers attempts in the order it records them, per message and endpoint. */
+export interface Ladder {
+  leaseMs: number;
+  /** The wait after attempt n is `retryAfterMs[n - 1]`; an attempt with none is the last. */
+  retryAfterMs: readonly number[];
+  giveUpAfterMs: number;
+}
+
+/**
+ * The store numbers attempts per message and endpoint: a delivery's is its claim's `attempt`, a replay's follows the last
+ * one claimed or recorded, and neither repeats an earlier number.
+ */
 export type NewAttempt = Omit<DeliveryAttempt, 'attemptNumber'>;
 
 export interface WebhookStore {
@@ -41,21 +49,23 @@ export interface WebhookStore {
   endpoint(endpointId: string): Promise<StoredEndpoint | undefined>;
   /** False when there is no such endpoint. An inactive endpoint's deliveries are never claimed. */
   deactivateEndpoint(endpointId: string): Promise<boolean>;
-  setPreviousSecretValidUntil(endpointId: string, until: string): Promise<void>;
   /**
    * Put-if-absent by key: the message, and one delivery due at `createdAt` for each active endpoint of its institution
    * subscribed to its type. With `tx` every write goes through it.
    */
   addMessage(message: StoredMessage, tx?: EventsTx): Promise<void>;
   message(messageId: string): Promise<StoredMessage | undefined>;
-  /** Due deliveries of active endpoints with no live lease, leased until `now + leaseMs`. Atomic between callers. */
-  claimDue(limit: number, now: Date, leaseMs: number): Promise<ClaimedDelivery[]>;
   /**
-   * In one step, only while `claim` is still the delivery's latest: stores the attempt, ends the lease and moves the
-   * delivery on (`failed` is due again at `nextRetryAt`; any other status ends it). Otherwise writes nothing and
-   * answers undefined.
+   * Takes due deliveries of active endpoints, atomically between callers, and in the same write counts the attempt and
+   * sets what holds if no outcome is ever recorded: the attempt failed when the lease ended, so the delivery is due again
+   * one rung after `now + leaseMs`, or never when that attempt is the last or the time would reach `giveUpAt`.
    */
-  recordDelivery(claim: Pick<ClaimedDelivery, 'messageId' | 'endpointId' | 'claim'>, attempt: NewAttempt, giveUpAt: string): Promise<DeliveryAttempt | undefined>;
+  claimDue(limit: number, now: Date, ladder: Ladder): Promise<ClaimedDelivery[]>;
+  /**
+   * In one step, only while `claim.attempt` is still the delivery's latest: stores the attempt and moves the delivery on
+   * (`failed` is due again at `nextRetryAt`; any other status ends it). Otherwise writes nothing and answers undefined.
+   */
+  recordDelivery(claim: Pick<ClaimedDelivery, 'messageId' | 'endpointId' | 'attempt'>, attempt: NewAttempt): Promise<DeliveryAttempt | undefined>;
   replayed(key: string): Promise<DeliveryAttempt | undefined>;
   /** Put-if-absent by key; leaves the delivery's schedule as it is. */
   recordReplay(key: string, attempt: NewAttempt): Promise<DeliveryAttempt>;
@@ -67,7 +77,11 @@ export interface WebhookSecret {
   previous?: string;
   /** When `previous` stops verifying. */
   previousUntil?: string;
+  /** When `current` was made by a rotation; absent before the first. */
+  rotatedAt?: string;
 }
+
+export type RotatedSecret = WebhookSecret & { rotatedAt: string; previousUntil: string };
 
 /** A rotation key is remembered this long, and at most this many of them for one endpoint (the oldest goes first). */
 export const ROTATION_KEY_MEMORY_MS = 24 * 3_600_000;
@@ -82,7 +96,7 @@ export interface WebhookSecretStore {
    * (ROTATION_KEY_MEMORY_MS before `rotatedAt`, ROTATION_KEYS_KEPT) changes nothing and answers the secrets as they are.
    * Undefined when there is no secret: a rotation never creates one.
    */
-  rotate(endpointId: string, next: { secret: string; rotationKeyHash: string; rotatedAt: string; previousUntil: string }): Promise<WebhookSecret | undefined>;
+  rotate(endpointId: string, next: { secret: string; rotationKeyHash: string; rotatedAt: string; previousUntil: string }): Promise<RotatedSecret | undefined>;
   /** Success when already gone. */
   remove(endpointId: string): Promise<void>;
 }

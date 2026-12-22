@@ -1,16 +1,14 @@
 // In-memory WebhookStore and WebhookSecretStore, for tests. Each method runs without yielding, which is what makes the
 // claim and the conditional writes atomic here.
 import type { DeliveryAttempt, EventsTx } from '@zuz/ports';
-import { ROTATION_KEY_MEMORY_MS, ROTATION_KEYS_KEPT, type ClaimedDelivery, type NewAttempt, type StoredEndpoint, type StoredMessage, type WebhookSecret, type WebhookSecretStore, type WebhookStore } from './types.ts';
+import { ROTATION_KEY_MEMORY_MS, ROTATION_KEYS_KEPT, type ClaimedDelivery, type Ladder, type NewAttempt, type RotatedSecret, type StoredEndpoint, type StoredMessage, type WebhookSecret, type WebhookSecretStore, type WebhookStore } from './types.ts';
 
 interface Delivery {
   messageId: string;
   endpointId: string;
   /** Absent once the delivery has ended. */
   dueAt?: number;
-  leaseUntil: number;
-  claim: number;
-  attemptsMade: number;
+  attempt: number;
   giveUpAt?: string;
 }
 
@@ -37,17 +35,12 @@ export class MemoryWebhookStore implements WebhookStore {
     return found !== undefined;
   }
 
-  async setPreviousSecretValidUntil(endpointId: string, until: string): Promise<void> {
-    const found = this.endpoints.get(endpointId);
-    if (found) found.previousSecretValidUntil = until;
-  }
-
   async addMessage(message: StoredMessage, _tx?: EventsTx): Promise<void> {
     if (this.messages.has(message.messageId)) return;
     this.messages.set(message.messageId, { ...message });
     for (const e of this.endpoints.values()) {
       if (e.active && e.institutionId === message.institutionId && e.eventTypes.includes(message.type)) {
-        this.deliveries.push({ messageId: message.messageId, endpointId: e.endpointId, dueAt: Date.parse(message.createdAt), leaseUntil: 0, claim: 0, attemptsMade: 0 });
+        this.deliveries.push({ messageId: message.messageId, endpointId: e.endpointId, dueAt: Date.parse(message.createdAt), attempt: 0 });
       }
     }
   }
@@ -56,28 +49,28 @@ export class MemoryWebhookStore implements WebhookStore {
     return this.messages.get(messageId);
   }
 
-  async claimDue(limit: number, now: Date, leaseMs: number): Promise<ClaimedDelivery[]> {
+  async claimDue(limit: number, now: Date, ladder: Ladder): Promise<ClaimedDelivery[]> {
     const at = now.getTime();
-    const due = this.deliveries.filter((d) => d.dueAt !== undefined && d.dueAt <= at && d.leaseUntil <= at && this.endpoints.get(d.endpointId)?.active);
+    const due = this.deliveries.filter((d) => d.dueAt !== undefined && d.dueAt <= at && this.endpoints.get(d.endpointId)?.active);
     return due
       .sort((a, b) => a.dueAt! - b.dueAt!)
       .slice(0, limit)
       .map((d) => {
-        d.leaseUntil = at + leaseMs;
-        d.claim += 1;
-        return { messageId: d.messageId, endpointId: d.endpointId, claim: d.claim, attemptsMade: d.attemptsMade, ...(d.giveUpAt ? { giveUpAt: d.giveUpAt } : {}), body: this.messages.get(d.messageId)!.body };
+        d.attempt += 1;
+        const giveUpAt = (d.giveUpAt ??= new Date(at + ladder.giveUpAfterMs).toISOString());
+        const wait = ladder.retryAfterMs[d.attempt - 1];
+        if (wait !== undefined && at + ladder.leaseMs + wait < Date.parse(giveUpAt)) d.dueAt = at + ladder.leaseMs + wait;
+        else delete d.dueAt;
+        return { messageId: d.messageId, endpointId: d.endpointId, attempt: d.attempt, giveUpAt, body: this.messages.get(d.messageId)!.body };
       });
   }
 
-  async recordDelivery(claim: Pick<ClaimedDelivery, 'messageId' | 'endpointId' | 'claim'>, attempt: NewAttempt, giveUpAt: string): Promise<DeliveryAttempt | undefined> {
-    const d = this.deliveries.find((x) => x.messageId === claim.messageId && x.endpointId === claim.endpointId);
-    if (!d || d.claim !== claim.claim || d.dueAt === undefined) return undefined;
-    d.attemptsMade += 1;
-    d.giveUpAt = giveUpAt;
-    d.leaseUntil = 0;
+  async recordDelivery(claim: Pick<ClaimedDelivery, 'messageId' | 'endpointId' | 'attempt'>, attempt: NewAttempt): Promise<DeliveryAttempt | undefined> {
+    const d = this.delivery(claim);
+    if (!d || d.attempt !== claim.attempt) return undefined;
     if (attempt.status === 'failed' && attempt.nextRetryAt) d.dueAt = Date.parse(attempt.nextRetryAt);
     else delete d.dueAt;
-    return this.append(attempt);
+    return this.append(attempt, claim.attempt);
   }
 
   async replayed(key: string): Promise<DeliveryAttempt | undefined> {
@@ -86,7 +79,7 @@ export class MemoryWebhookStore implements WebhookStore {
   }
 
   async recordReplay(key: string, attempt: NewAttempt): Promise<DeliveryAttempt> {
-    if (!this.replays.has(key)) this.replays.set(key, this.append(attempt));
+    if (!this.replays.has(key)) this.replays.set(key, this.append(attempt, (this.delivery(attempt)?.attempt ?? 0) + 1));
     return { ...this.replays.get(key)! };
   }
 
@@ -94,9 +87,14 @@ export class MemoryWebhookStore implements WebhookStore {
     return this.log.filter((a) => a.messageId === messageId).map((a) => ({ ...a }));
   }
 
-  private append(attempt: NewAttempt): DeliveryAttempt {
-    const before = this.log.filter((a) => a.messageId === attempt.messageId && a.endpointId === attempt.endpointId).length;
-    const stored = { ...attempt, attemptNumber: before + 1 };
+  private delivery(of: { messageId: string; endpointId: string }): Delivery | undefined {
+    return this.deliveries.find((d) => d.messageId === of.messageId && d.endpointId === of.endpointId);
+  }
+
+  /** `atLeast` is the claim's number for a delivery, and one past the last claimed for a replay. */
+  private append(attempt: NewAttempt, atLeast: number): DeliveryAttempt {
+    const last = Math.max(0, ...this.log.filter((a) => a.messageId === attempt.messageId && a.endpointId === attempt.endpointId).map((a) => a.attemptNumber));
+    const stored = { ...attempt, attemptNumber: Math.max(atLeast, last + 1) };
     this.log.push(stored);
     return { ...stored };
   }
@@ -115,16 +113,17 @@ export class MemoryWebhookSecrets implements WebhookSecretStore {
     return (await this.get(endpointId))!;
   }
 
-  async rotate(endpointId: string, next: { secret: string; rotationKeyHash: string; rotatedAt: string; previousUntil: string }): Promise<WebhookSecret | undefined> {
+  async rotate(endpointId: string, next: { secret: string; rotationKeyHash: string; rotatedAt: string; previousUntil: string }): Promise<RotatedSecret | undefined> {
     const found = this.secrets.get(endpointId);
     if (!found) return undefined;
     const at = Date.parse(next.rotatedAt);
     const remembered = found.keys.filter((k) => at - k.at < ROTATION_KEY_MEMORY_MS);
     if (!remembered.some((k) => k.hash === next.rotationKeyHash)) {
-      found.secret = { current: next.secret, previous: found.secret.current, previousUntil: next.previousUntil };
+      found.secret = { current: next.secret, previous: found.secret.current, previousUntil: next.previousUntil, rotatedAt: next.rotatedAt };
       found.keys = [...remembered, { hash: next.rotationKeyHash, at }].slice(-ROTATION_KEYS_KEPT);
     }
-    return this.get(endpointId);
+    // A remembered key was remembered by a rotation, which wrote both times.
+    return (await this.get(endpointId)) as RotatedSecret;
   }
 
   async remove(endpointId: string): Promise<void> {

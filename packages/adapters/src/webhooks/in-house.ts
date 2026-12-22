@@ -13,8 +13,19 @@ const MAX_RESPONSE_BYTES = 1_024;
 const ROTATION_OVERLAP_MS = 24 * 3_600_000;
 const GIVE_UP_AFTER_MS = 72 * 3_600_000;
 const AT_A_TIME = 10;
-/** Longer than a batch of claims takes to post. */
 export const LEASE_MS = 60_000;
+/** The most one call claims: posted ten at a time within the request deadline, well inside the lease. */
+export const MAX_BATCH = 50;
+
+export interface DeliveryCounts {
+  succeeded: number;
+  /** Not delivered, to be sent again. */
+  failed: number;
+  /** Not delivered, and not sent again. */
+  exhausted: number;
+  /** Claimed, with no outcome written: the claim's own place on the ladder stands. */
+  unrecorded: number;
+}
 
 const hash = (text: string): string => createHash('sha256').update(text).digest('hex');
 const newSecret = (): string => `whsec_${randomBytes(32).toString('base64')}`;
@@ -29,6 +40,7 @@ export interface InHouseEventsDeps {
 
 export class InHouseEvents implements EventsPort {
   private readonly d: InHouseEventsDeps;
+  private readonly replaying = new Map<string, Promise<DeliveryAttempt>>();
   constructor(deps: InHouseEventsDeps) {
     this.d = deps;
   }
@@ -39,19 +51,20 @@ export class InHouseEvents implements EventsPort {
     if ((await this.d.store.endpoint(endpointId))?.active === false) throw unknownEndpoint();
     const secret = await this.d.secrets.create(endpointId, newSecret());
     const stored = await this.d.store.addEndpoint({ endpointId, institutionId: input.institutionId, url: input.url, eventTypes: input.eventTypes, active: true });
+    // A delete may have finished while the secret was being written.
+    if (!stored.active) {
+      await this.d.secrets.remove(endpointId);
+      throw unknownEndpoint();
+    }
     return { ...stored, secret: secret.current };
   }
 
   async rotateSecret(endpointId: string, key: string): Promise<RotatedEndpoint> {
     const endpoint = await this.activeEndpoint(endpointId);
-    const candidate = newSecret();
     const now = this.d.clock.now();
-    const until = new Date(now.getTime() + ROTATION_OVERLAP_MS).toISOString();
-    const secret = await this.d.secrets.rotate(endpointId, { secret: candidate, rotationKeyHash: hash(key), rotatedAt: now.toISOString(), previousUntil: until });
+    const secret = await this.d.secrets.rotate(endpointId, { secret: newSecret(), rotationKeyHash: hash(key), rotatedAt: now.toISOString(), previousUntil: new Date(now.getTime() + ROTATION_OVERLAP_MS).toISOString() });
     if (!secret) throw unknownEndpoint();
-    const previousSecretValidUntil = secret.previousUntil ?? until;
-    await this.d.store.setPreviousSecretValidUntil(endpointId, previousSecretValidUntil);
-    return { ...endpoint, secret: secret.current, previousSecretValidUntil, ...(secret.current === candidate ? {} : { repeated: true }) };
+    return { ...endpoint, secret: secret.current, previousSecretValidUntil: secret.previousUntil, rotatedAt: secret.rotatedAt };
   }
 
   /** The endpoint goes inactive first, so no claim or request starts for it; then its secret is removed. */
@@ -68,8 +81,20 @@ export class InHouseEvents implements EventsPort {
     return { messageId, attempts: [] };
   }
 
-  /** One request now, outside the retry ladder. */
-  async replay(messageId: string, endpointId: string, key: string): Promise<DeliveryAttempt> {
+  /**
+   * One request now, outside the retry ladder. Calls with one key that overlap in this process share the request; in two
+   * processes each may post, with the one `webhook-id`, and the first recorded attempt is the answer to the key.
+   */
+  replay(messageId: string, endpointId: string, key: string): Promise<DeliveryAttempt> {
+    let running = this.replaying.get(key);
+    if (!running) {
+      running = this.replayOnce(messageId, endpointId, key).finally(() => this.replaying.delete(key));
+      this.replaying.set(key, running);
+    }
+    return running;
+  }
+
+  private async replayOnce(messageId: string, endpointId: string, key: string): Promise<DeliveryAttempt> {
     const prior = await this.d.store.replayed(key);
     if (prior) return prior;
     const message = await this.d.store.message(messageId);
@@ -86,34 +111,36 @@ export class InHouseEvents implements EventsPort {
   }
 
   /**
-   * Claims up to `limit` due deliveries, posts them ten at a time and answers the attempts it recorded. A delivery whose
-   * outcome could not be written keeps its lease and is claimed again when the lease ends.
+   * Claims up to `limit` due deliveries (MAX_BATCH at most), posts them ten at a time and counts them. A claim is an
+   * attempt: with no outcome written, the delivery comes back on the ladder and is posted seven times at most.
    */
-  async deliverDue(limit: number, now: Date): Promise<DeliveryAttempt[]> {
-    const queue = await this.d.store.claimDue(limit, now, LEASE_MS);
-    const recorded: DeliveryAttempt[] = [];
+  async deliverDue(limit: number, now: Date): Promise<DeliveryCounts> {
+    const queue = await this.d.store.claimDue(Math.min(limit, MAX_BATCH), now, { leaseMs: LEASE_MS, retryAfterMs: RETRY_SCHEDULE_MS, giveUpAfterMs: GIVE_UP_AFTER_MS });
+    const counts: DeliveryCounts = { succeeded: 0, failed: 0, exhausted: 0, unrecorded: 0 };
     const work = async () => {
       for (let next = queue.shift(); next; next = queue.shift()) {
-        const attempt = await this.deliver(next).catch(() => undefined);
-        if (attempt) recorded.push(attempt);
+        const outcome = await this.deliver(next).catch(() => 'unrecorded' as const);
+        if (outcome) counts[outcome] += 1;
       }
     };
     await Promise.all(Array.from({ length: Math.min(AT_A_TIME, queue.length) }, work));
-    return recorded;
+    return counts;
   }
 
-  private async deliver(claim: ClaimedDelivery): Promise<DeliveryAttempt | undefined> {
+  /** Undefined when nothing was to be sent. */
+  private async deliver(claim: ClaimedDelivery): Promise<keyof DeliveryCounts | undefined> {
     const answer = await this.post(claim.endpointId, claim.messageId, claim.body);
     if (!answer) return undefined;
     const at = this.d.clock.now().getTime();
-    const giveUpAt = claim.giveUpAt ?? new Date(at + GIVE_UP_AFTER_MS).toISOString();
-    const wait = RETRY_SCHEDULE_MS[claim.attemptsMade];
-    const retry = !answer.ok && wait !== undefined && at + wait < Date.parse(giveUpAt);
-    return this.d.store.recordDelivery(
-      claim,
-      { ...this.newAttempt(claim.messageId, claim.endpointId, answer), status: answer.ok ? 'succeeded' : retry ? 'failed' : 'exhausted', ...(retry ? { nextRetryAt: new Date(at + wait).toISOString() } : {}) },
-      giveUpAt,
-    );
+    const wait = RETRY_SCHEDULE_MS[claim.attempt - 1];
+    const retry = !answer.ok && wait !== undefined && at + wait < Date.parse(claim.giveUpAt);
+    const status = answer.ok ? 'succeeded' : retry ? 'failed' : 'exhausted';
+    const kept = await this.d.store.recordDelivery(claim, {
+      ...this.newAttempt(claim.messageId, claim.endpointId, answer),
+      status,
+      ...(retry ? { nextRetryAt: new Date(at + wait).toISOString() } : {}),
+    });
+    return kept ? status : 'unrecorded';
   }
 
   /** Undefined when the endpoint was deleted: nothing is sent. A request that got no answer has no status. */

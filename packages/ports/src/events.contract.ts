@@ -76,12 +76,12 @@ export function eventsContract(name: string, make: () => EventsPort, opts: Event
       const rotated = await port.rotateSecret(ep.endpointId, 'rot-1');
       expect(rotated.secret).not.toBe(ep.secret);
       expect(rotated.previousSecretValidUntil).toBeTruthy();
-      expect(rotated.repeated).toBeUndefined();
-      expect(await port.rotateSecret(ep.endpointId, 'rot-1')).toMatchObject({ secret: rotated.secret, previousSecretValidUntil: rotated.previousSecretValidUntil, repeated: true });
+      expect(Date.parse(rotated.previousSecretValidUntil!) - Date.parse(rotated.rotatedAt)).toBe(24 * 3_600_000);
+      expect(await port.rotateSecret(ep.endpointId, 'rot-1')).toEqual(rotated);
       const again = await port.rotateSecret(ep.endpointId, 'rot-2');
       expect(again.secret).not.toBe(rotated.secret);
-      expect(again.repeated).toBeUndefined();
-      expect((await port.rotateSecret(ep.endpointId, 'rot-1')).repeated).toBe(true);
+      // The first key again: nothing rotates, and the answer is the current secret with the time it was made.
+      expect(await port.rotateSecret(ep.endpointId, 'rot-1')).toEqual(again);
     });
 
     it('a deleted endpoint is no longer sent to, replayed or rotated, and delete is idempotent', async () => {
@@ -90,6 +90,7 @@ export function eventsContract(name: string, make: () => EventsPort, opts: Event
       const kept = await port.createEndpoint({ institutionId: 'org_1', url: `${opts.goodUrl}?kept=1`, eventTypes: ['collection.paid'] }, 'ep-7');
       const before = await port.send(event, 'send-6');
       await opts.settle(port);
+      await port.rotateSecret(gone.endpointId, 'rot-before');
       await port.deleteEndpoint(gone.endpointId, 'del-1');
       await port.deleteEndpoint(gone.endpointId, 'del-1');
       const after = await port.send(event, 'send-7');
@@ -97,6 +98,7 @@ export function eventsContract(name: string, make: () => EventsPort, opts: Event
       expect((await port.listAttempts(after.messageId)).map((a) => a.endpointId)).toEqual([kept.endpointId]);
       await expect(port.replay(before.messageId, gone.endpointId, 'replay-6')).rejects.toMatchObject({ code: 'UNKNOWN_ENDPOINT' });
       await expect(port.rotateSecret(gone.endpointId, 'rot-6')).rejects.toMatchObject({ code: 'UNKNOWN_ENDPOINT' });
+      await expect(port.rotateSecret(gone.endpointId, 'rot-before')).rejects.toMatchObject({ code: 'UNKNOWN_ENDPOINT' });
       await port.createEndpoint({ institutionId: 'org_1', url: `${opts.goodUrl}?new=1`, eventTypes: ['collection.paid'] }, 'ep-8');
       const last = await port.send(event, 'send-8');
       await opts.settle(port);

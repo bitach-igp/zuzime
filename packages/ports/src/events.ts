@@ -48,15 +48,16 @@ export interface EventsTx {
 }
 
 export interface RotatedEndpoint extends Endpoint {
-  /** The key had already rotated: this answers that rotation and nothing changed. */
-  repeated?: boolean;
+  /** When the rotation that made `secret` happened: the latest one, also when an earlier key is repeated. */
+  rotatedAt: string;
 }
 
 export interface EventsPort {
   createEndpoint(input: { institutionId: string; url: string; eventTypes: readonly OutboundEventType[] }, idempotencyKey: string): Promise<Endpoint>;
   /**
    * The replaced secret stays valid for 24 h. A rotation with another key inside that time keeps only the secret it replaces:
-   * the older one stops at once. A repeat of a key used in the last 24 h does not rotate: it is marked `repeated`.
+   * the older one stops at once. A repeat of a key used in the last 24 h rotates nothing: it answers the current secret and the
+   * time of the rotation that made it.
    */
   rotateSecret(endpointId: string, idempotencyKey: string): Promise<RotatedEndpoint>;
   /** Deactivates the endpoint at the provider: no later `send` targets it, and `replay` and `rotateSecret` answer UNKNOWN_ENDPOINT. Idempotent. */

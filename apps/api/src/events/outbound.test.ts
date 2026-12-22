@@ -88,26 +88,32 @@ describe('outbound webhooks (REQ-NOT-002)', () => {
     expect((await db.query<{ rotated_at: string | null }>('select rotated_at from notify.outbound_endpoint where endpoint_id = $1', [ep.endpointId])).rows[0]!.rotated_at).toBeTruthy();
   });
 
-  it('a repeated rotation leaves rotatedAt as the first call set it; a new key moves it', async () => {
+  it('rotatedAt is the time of the latest rotation, whichever key is repeated', async () => {
     const ep = await svc.createEndpoint({ institutionId, url: 'https://console.yeshiva.example/hooks/v3', eventTypes: ['collection.paid'], createdBy: staff }, clock.now());
     const rotatedAt = async () => (await svc.endpoints(institutionId)).find((e) => e.endpointId === ep.endpointId)!.rotatedAt;
-    const first = new Date('2026-11-05T10:00:00Z');
-    const one = await svc.rotateSecret(ep.endpointId, first, 'key-rotate-a');
-    const two = await svc.rotateSecret(ep.endpointId, new Date('2026-11-05T11:00:00Z'), 'key-rotate-a');
+    const first = clock.now().toISOString();
+    const one = await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-a');
+    clock.advance(3_600_000);
+    const two = await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-a');
     expect(two.secret).toBe(one.secret);
-    expect(await rotatedAt()).toBe(first.toISOString());
-    await svc.rotateSecret(ep.endpointId, new Date('2026-11-05T12:00:00Z'), 'key-rotate-b');
-    expect(await rotatedAt()).toBe('2026-11-05T12:00:00.000Z');
-    await svc.rotateSecret(ep.endpointId, new Date('2026-11-05T13:00:00Z'), 'key-rotate-a');
-    expect(await rotatedAt()).toBe('2026-11-05T12:00:00.000Z');
+    expect(await rotatedAt()).toBe(first);
+    const second = clock.now().toISOString();
+    await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-b');
+    expect(await rotatedAt()).toBe(second);
+    clock.advance(3_600_000);
+    await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-a');
+    expect(await rotatedAt()).toBe(second);
   });
 
-  it('a repeat of a rotation that was never recorded here records it', async () => {
+  it('a repeat records a rotation whose time was not written here, also over an earlier one', async () => {
     const ep = await svc.createEndpoint({ institutionId, url: 'https://console.yeshiva.example/hooks/v4', eventTypes: ['collection.paid'], createdBy: staff }, clock.now());
-    await sim.rotateSecret(ep.endpointId, `rotate:${ep.endpointId}:key-rotate-c`);
-    const at = new Date('2026-11-06T10:00:00Z');
-    await svc.rotateSecret(ep.endpointId, at, 'key-rotate-c');
-    expect((await svc.endpoints(institutionId)).find((e) => e.endpointId === ep.endpointId)!.rotatedAt).toBe(at.toISOString());
+    await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-c');
+    clock.advance(3_600_000);
+    const at = clock.now().toISOString();
+    await sim.rotateSecret(ep.endpointId, `rotate:${ep.endpointId}:key-rotate-d`);
+    clock.advance(3_600_000);
+    await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-d');
+    expect((await svc.endpoints(institutionId)).find((e) => e.endpointId === ep.endpointId)!.rotatedAt).toBe(at);
   });
 
   it('publish hands the drain transaction to the port', async () => {

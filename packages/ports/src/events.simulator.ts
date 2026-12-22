@@ -18,7 +18,7 @@ export function signStandardWebhook(secret: string, id: string, timestampSec: nu
 }
 
 export class EventsSimulator implements EventsPort {
-  private readonly endpoints = new Map<string, Endpoint & { previousSecret?: string }>();
+  private readonly endpoints = new Map<string, Endpoint & { previousSecret?: string; rotatedAt?: string }>();
   private readonly messages = new Map<string, { event: OutboundEvent; body: string }>();
   private readonly attempts = new Map<string, DeliveryAttempt[]>();
   private readonly idem = new IdempotencyStore<unknown>();
@@ -43,15 +43,15 @@ export class EventsSimulator implements EventsPort {
   }
 
   async rotateSecret(endpointId: string, key: string): Promise<RotatedEndpoint> {
-    const repeated = this.idem.has(key);
-    const rotated = (await this.idem.run(key, async () => {
+    await this.idem.run(key, async () => {
       const ep = this.mustEndpoint(endpointId);
-      const next = { ...ep, previousSecret: ep.secret, secret: newSecret(), previousSecretValidUntil: addMs(this.clock.now(), 24 * 3_600_000).toISOString() };
-      this.endpoints.set(endpointId, next);
-      const { previousSecret: _p, ...out } = next;
-      return out;
-    })) as Endpoint;
-    return repeated ? { ...rotated, repeated } : rotated;
+      const now = this.clock.now();
+      this.endpoints.set(endpointId, { ...ep, previousSecret: ep.secret, secret: newSecret(), rotatedAt: now.toISOString(), previousSecretValidUntil: addMs(now, 24 * 3_600_000).toISOString() });
+      return true;
+    });
+    // A repeated key answers the endpoint as it is now.
+    const { previousSecret: _p, ...current } = this.mustEndpoint(endpointId);
+    return current as RotatedEndpoint;
   }
 
   async deleteEndpoint(endpointId: string, key: string): Promise<void> {
