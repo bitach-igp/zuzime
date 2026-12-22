@@ -2,6 +2,7 @@
 // REQ-WAL-005). The flag answers first (FEATURE_OFF, never 500), then the fresh
 // step-up (REQ-AUTH-006), then the Idempotency-Key that names the LoadWorkflow. A load stays open
 // during a recovery hold: money coming in is never restricted (REQ-AUTH-008).
+import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import { clientIp } from '../client-ip.ts';
@@ -32,11 +33,13 @@ export function walletHandlers(loads: LoadService, stepUp: StepUpService, flags:
       requireIdempotencyKey(req);
       return ok(await autoReload.set(p.partyId, req.params['id'] ?? '', req.body, req.now));
     }),
-    // Closing is always open to the member: no wallet flag, since a purse may hold money from before a flag was turned off.
+    // Closing needs no wallet flag, since a purse may hold money from before a flag was turned off. It sends the balance back,
+    // so it waits for the end of a recovery hold; GET /me/closure still finishes a closure already started.
     getClosure: route(async (req) => ok(await closure.status(requirePrincipal(req).partyId, req.now))),
     closeAccount: route(async (req) => {
       const p = requirePrincipal(req);
       await requireStepUp(stepUp, req);
+      assertNotRestricted(p, 'payout', req.now);
       requireIdempotencyKey(req);
       return ok(await closure.close(p.partyId, req.now));
     }),

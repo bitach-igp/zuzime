@@ -167,6 +167,8 @@ export interface PayApi {
   createSplit(input: { total: MoneyWire; participants: string[]; note?: string }, idempotencyKey: string): Promise<Split>;
   payRequest(id: string, idempotencyKey: string): Promise<PaidPaymentRequest>;
   declineRequest(id: string, idempotencyKey: string): Promise<PaymentRequest>;
+  /** T-1750: the requester withdraws their own open request. */
+  cancelRequest(id: string, idempotencyKey: string): Promise<PaymentRequest>;
 }
 
 /** The public status of each money capability and the incident while one is switched off (T-0911). */
@@ -493,6 +495,7 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
       createSplit: (input, idempotencyKey) => client.post('/splits', { body: input, idempotencyKey }),
       payRequest: (id, idempotencyKey) => client.post('/requests/{id}/pay', { path: { id }, idempotencyKey }),
       declineRequest: (id, idempotencyKey) => client.post('/requests/{id}/decline', { path: { id }, idempotencyKey }),
+      cancelRequest: (id, idempotencyKey) => client.post('/requests/{id}/cancel', { path: { id }, idempotencyKey }),
     },
     status: {
       get: () => client.get('/status'),

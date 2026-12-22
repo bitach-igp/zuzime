@@ -18,3 +18,4 @@ export { FederatedIdPRouter } from './federated-idp.oidc.ts';
 export * from './webauthn/index.ts';
 export * from './auth-otp/index.ts';
 export * from './aws-sns/index.ts';
+export { pinnedHttps, PinnedHttpsError, type PinnedDeps, type PinnedRequest, type PinnedResponse, type PinnedTarget } from './https/pinned.ts';
