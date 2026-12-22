@@ -11,6 +11,7 @@ import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
+import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
@@ -675,5 +676,84 @@ describe('one outcome per request: the posting transaction (T-1885, REQ-PAY-004,
     await expect(app.services.p2p.post(submitted, key, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect(await journalsOf(key)).toBe(0);
     expect(await rowOf(req.id)).toMatchObject({ status: 'open' });
+  });
+});
+
+describe('T-1845: the money received text is in the recipient\'s language (REQ-NOT-001)', () => {
+  const chose = (partyId: string, language: 'en' | 'he') => new PostgresPreferenceStore(db).set(partyId, { language }, new Date());
+  async function consented(partyId: string, locale: 'en' | 'he') {
+    await db.query(`insert into legal.document_version (doc_key, version, title_en, title_he, body_en, body_he, hash, material, published_by, effective_at, published_at) values ('terms', 1, 'T', 'T', 'b', 'b', 'h', true, $1, $2, $2) on conflict do nothing`, [uuidv7(), new Date('2026-10-01T00:00:00Z')]);
+    await db.query(`insert into legal.consent (id, party_id, doc_key, version, hash, device_id, ip, locale, accepted_at) values ($1, $2, 'terms', 1, 'h', 'd1', null, $3, $4)`, [uuidv7(), partyId, locale, new Date('2026-10-02T00:00:00Z')]);
+  }
+  let seq = 0;
+  async function pair() {
+    const a = await register(`+97250188${String(1000 + seq++)}`);
+    const b = await register(`+97250188${String(1000 + seq++)}`);
+    await fund(a, 10_000n);
+    return { a, b };
+  }
+  const toldTo = (m: Member) => notifySim().sent.filter((n) => n.to === m.phone && n.template === RECEIVED_TEMPLATE);
+  const sendTo = async (a: Member, b: Member) => expect((await send(a, { toPartyId: b.partyId, amount: ils('1000') }, `lang-send-${seq++}`)).status).toBe(201);
+
+  it('a member who chose Hebrew gets Hebrew', async () => {
+    const { a, b } = await pair();
+    await chose(b.partyId, 'he');
+    await sendTo(a, b);
+    expect(toldTo(b).map((n) => n.locale)).toEqual(['he']);
+  });
+
+  it('a member with a Hebrew consent and no choice gets Hebrew', async () => {
+    const { a, b } = await pair();
+    await consented(b.partyId, 'he');
+    await sendTo(a, b);
+    expect(toldTo(b).map((n) => n.locale)).toEqual(['he']);
+  });
+
+  it('a member with neither gets English', async () => {
+    const { a, b } = await pair();
+    await sendTo(a, b);
+    expect(toldTo(b).map((n) => n.locale)).toEqual(['en']);
+  });
+
+  it('the recipient\'s language is used, not the sender\'s', async () => {
+    const first = await pair();
+    await chose(first.a.partyId, 'he');
+    await sendTo(first.a, first.b);
+    expect(toldTo(first.b).map((n) => n.locale)).toEqual(['en']);
+    const second = await pair();
+    await chose(second.a.partyId, 'en');
+    await chose(second.b.partyId, 'he');
+    await sendTo(second.a, second.b);
+    expect(toldTo(second.b).map((n) => n.locale)).toEqual(['he']);
+  });
+
+  it('a failed language read still sends, in English', async () => {
+    const { a, b } = await pair();
+    await chose(b.partyId, 'he');
+    const query = db.query.bind(db);
+    let failed = 0;
+    const spy = vi.spyOn(db, 'query').mockImplementation(((...args: Parameters<typeof query>) => {
+      if (!String(args[0]).includes('join notify.preference')) return query(...args);
+      failed += 1;
+      return Promise.reject(new Error('read failed'));
+    }) as typeof db.query);
+    try {
+      await sendTo(a, b);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(failed).toBe(1);
+    expect(toldTo(b).map((n) => n.locale)).toEqual(['en']);
+  });
+
+  it('a replay after a language change sends nothing', async () => {
+    const { a, b } = await pair();
+    const key = `lang-replay-${seq++}`;
+    const body = { toPartyId: b.partyId, amount: ils('1000') };
+    expect((await send(a, body, key)).status).toBe(201);
+    await chose(b.partyId, 'he');
+    expect((await send(a, body, key)).status).toBeLessThan(300);
+    await app.services.p2p.notify((await app.services.transfers.byKey(key))!, key, NOW);
+    expect(toldTo(b).map((n) => n.locale)).toEqual(['en']);
   });
 });

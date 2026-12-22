@@ -228,9 +228,18 @@ export interface FundMember {
 }
 
 /** P07 add money (T-0524): a one-time load into a member's purse. */
+/** The body of `POST /loads`; also what is kept while a payment is pending (T-1769). */
+export interface LoadRequest {
+  memberPartyId: string;
+  amount: MoneyWire;
+  method: 'card' | 'apple_pay' | 'google_pay' | 'ach' | 'hosted';
+  purseCurrency: 'USD' | 'ILS';
+  consent?: boolean;
+}
+
 export interface FundApi {
   members(): Promise<readonly FundMember[]>;
-  createLoad(input: { memberPartyId: string; amount: MoneyWire; method: 'card' | 'apple_pay' | 'google_pay' | 'ach' | 'hosted'; purseCurrency: 'USD' | 'ILS'; consent?: boolean }, idempotencyKey: string): Promise<Load>;
+  createLoad(input: LoadRequest, idempotencyKey: string): Promise<Load>;
 }
 
 /** M35 (T-1012): what an assistant proposed, read, approved under a passkey, or declined (T-1011's API). */

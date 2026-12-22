@@ -7,6 +7,7 @@ import { money, uuidv7 } from '@zuz/domain';
 import { BillingSimulator, NotifySimulator } from '@zuz/ports';
 import { MembershipService } from '@zuz/api/billing/memberships';
 import { PlanService } from '@zuz/api/billing/plans';
+import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { InboundEventStore } from '@zuz/api/webhooks/store';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { DUNNING_SCHEDULE_DAYS, DunningService, termEnd } from './dunning.ts';
@@ -152,5 +153,37 @@ describe('dunning', () => {
     }
     expect(pause).toHaveBeenCalledWith(sub, `dunning-pause:${m.id}:3`);
     pause.mockRestore();
+  });
+});
+
+describe('T-1845: billing notices are in the funder\'s language (REQ-NOT-001)', () => {
+  const chose = (partyId: string, language: 'en' | 'he') => new PostgresPreferenceStore(db).set(partyId, { language }, new Date());
+  async function consented(partyId: string, locale: 'en' | 'he') {
+    await db.query(`insert into legal.document_version (doc_key, version, title_en, title_he, body_en, body_he, hash, material, published_by, effective_at, published_at) values ('terms', 1, 'T', 'T', 'b', 'b', 'h', true, $1, $2, $2) on conflict do nothing`, [uuidv7(), new Date('2026-10-01T00:00:00Z')]);
+    await db.query(`insert into legal.consent (id, party_id, doc_key, version, hash, device_id, ip, locale, accepted_at) values ($1, $2, 'terms', 1, 'h', 'd1', null, $3, $4)`, [uuidv7(), partyId, locale, new Date('2026-10-02T00:00:00Z')]);
+  }
+  async function told(prepare: (m: { funderPartyId: string; memberPartyId: string }) => Promise<unknown>) {
+    const { m, sub } = await activeMembership();
+    await prepare(m);
+    const hook = failed(sub, 1);
+    await dunning.onBillingEvent(await billing.parseWebhook(hook.headers, hook.rawBody), t0);
+    return notify.sent.filter((n) => n.to === `${m.funderPartyId}@funders.test`).map((n) => n.locale);
+  }
+
+  it('a member who chose Hebrew gets Hebrew', async () => {
+    expect(await told((m) => chose(m.funderPartyId, 'he'))).toEqual(['he']);
+  });
+
+  it('a member with a Hebrew consent and no choice gets Hebrew', async () => {
+    expect(await told((m) => consented(m.funderPartyId, 'he'))).toEqual(['he']);
+  });
+
+  it('a member with neither gets English', async () => {
+    expect(await told(async () => undefined)).toEqual(['en']);
+  });
+
+  it('the funder\'s language is used, not the member\'s', async () => {
+    expect(await told((m) => chose(m.memberPartyId, 'he'))).toEqual(['en']);
+    expect(await told(async (m) => { await chose(m.memberPartyId, 'en'); await chose(m.funderPartyId, 'he'); })).toEqual(['he']);
   });
 });
