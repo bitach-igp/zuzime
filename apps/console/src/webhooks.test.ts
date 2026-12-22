@@ -19,7 +19,7 @@ import WebhooksPage from '../app/webhooks/page.tsx';
 import { Endpoints } from '../app/webhooks/Webhooks.tsx';
 import { COPY, t } from './i18n.ts';
 import { encodeLanding } from './session.ts';
-import { attemptLines, checkEndpoint, keyFor, noteOf, submitCreate, submitDelete, submitRotate, type Delivery, type Endpoint, type WebhookDeps } from './webhooks.ts';
+import { attemptLines, checkEndpoint, isRepeat, keyFor, noteOf, submitCreate, submitDelete, submitRotate, type Delivery, type Endpoint, type Kept, type WebhookDeps } from './webhooks.ts';
 
 type Reply = { status: number; body?: unknown; raw?: string } | 'timeout';
 const seen: { url: string; method: string; headers: Headers; body: string }[] = [];
@@ -70,7 +70,7 @@ describe('the webhook model and actions (T-1827)', () => {
   });
 
   it('a retried press uses the same Idempotency-Key until it is answered; another request has its own', async () => {
-    const kept = new Map<string, string>();
+    const kept = new Map() as Kept;
     reply = () => 'timeout';
     expect((await submitCreate(deps(), draft, kept)).kind).toBe('unknown');
     reply = () => problem(401, 'UNAUTHENTICATED');
@@ -79,11 +79,11 @@ describe('the webhook model and actions (T-1827)', () => {
     expect(await submitCreate(deps(), draft, kept)).toEqual({ kind: 'done', value: { secret: SECRET, url: URL_ } });
     await submitCreate(deps(), draft, kept);
     expect(seen.map((s) => s.headers.get('idempotency-key'))).toEqual(['key-0000001', 'key-0000001', 'key-0000001', 'key-0000002']);
-    expect(keyFor(new Map([['a', 'k-a']]), 'b', () => 'k-b')).toBe('k-b');
+    expect(keyFor(new Map([['a', { key: 'k-a', unclear: false }]]), 'b', () => 'k-b')).toBe('k-b');
   });
 
   it('a key the API holds for something else is dropped: the next press is a new request', async () => {
-    const kept = new Map<string, string>();
+    const kept = new Map() as Kept;
     reply = () => problem(409, 'IDEMPOTENCY_CONFLICT');
     await submitCreate(deps(), draft, kept);
     await submitCreate(deps(), draft, kept);
@@ -91,7 +91,7 @@ describe('the webhook model and actions (T-1827)', () => {
   });
 
   it('a changed form is a new request with its own key', async () => {
-    const kept = new Map<string, string>();
+    const kept = new Map() as Kept;
     reply = () => 'timeout';
     await submitCreate(deps(), draft, kept);
     await submitCreate(deps(), { url: URL_, eventTypes: ['member.onboarded'] }, kept);
@@ -99,37 +99,47 @@ describe('the webhook model and actions (T-1827)', () => {
     expect(new Set(seen.map((s) => s.headers.get('idempotency-key'))).size).toBe(3);
   });
 
-  it('after a delete a kept create key is dropped, so the same address is a new endpoint; a rotate key stays', async () => {
-    const kept = new Map<string, string>();
-    reply = (_u, m) => (m === 'GET' ? { status: 200, body: { items: [endpoint] } } : m === 'DELETE' ? { status: 204 } : 'timeout');
-    await submitCreate(deps(), draft, kept);
-    await submitRotate(deps(), 'ep_2', kept);
-    await submitDelete(deps(), 'ep_1', kept);
-    await submitCreate(deps(), draft, kept);
-    await submitRotate(deps(), 'ep_2', kept);
-    expect(seen.filter((s) => s.method !== 'GET' && s.method !== 'DELETE').map((s) => s.headers.get('idempotency-key'))).toEqual(['key-0000001', 'key-0000002', 'key-0000003', 'key-0000002']);
-  });
-
   it.each([
-    ['later than the answer\'s rotation', '2026-12-22T09:00:30Z', 'refused'],
-    ['the answer\'s own, within the clocks\' margin', '2026-12-22T09:00:05Z', 'done'],
-    ['earlier', '2026-12-02T09:00:00Z', 'done'],
-  ])('a rotate whose endpoint shows a last rotation: %s', async (_n, rotatedAt, kind) => {
-    reply = (_u, m) => (m === 'GET' ? { status: 200, body: { items: [{ ...endpoint, rotatedAt }] } } : { status: 200, body: { ...created, previousSecretValidUntil: '2026-12-23T09:00:00Z' } });
-    const got = await rotateWebhook('ep_1', 'key-abcdef-1');
-    expect(got.kind).toBe(kind);
-    expect(JSON.stringify(got).includes(SECRET)).toBe(kind === 'done');
-    // The list is read before the call: the call itself moves the last rotation.
-    expect(seen.map((s) => s.method)).toEqual(['GET', 'PATCH']);
+    ['a delete that succeeded', { status: 204 }, URL_, true],
+    ['a delete with no answer', 'timeout', URL_, true],
+    ['a delete answered 503', problem(503, 'PROVIDER_UNAVAILABLE'), URL_, true],
+    ['a delete that was refused', problem(403, 'FORBIDDEN'), URL_, false],
+    ['a delete of another address', { status: 204 }, 'https://other.example.com/zuz', false],
+    ['a delete of the address as the API writes it', { status: 204 }, 'https://hooks.example.com/', true],
+  ] as const)('%s: the kept add key is dropped only for the deleted address', async (_n, answered, listed, dropped) => {
+    const kept: Kept = new Map();
+    const typed = { url: listed === 'https://hooks.example.com/' ? 'https://HOOKS.example.com' : URL_, eventTypes: draft.eventTypes };
+    reply = (_u, m) => (m === 'DELETE' ? (answered as Reply) : 'timeout');
+    await submitCreate(deps(), typed, kept);
+    await submitDelete(deps(), { endpointId: 'ep_1', url: listed }, kept);
+    await submitCreate(deps(), typed, kept);
+    const keys = seen.filter((s) => s.method === 'POST').map((s) => s.headers.get('idempotency-key'));
+    expect(keys[0] === keys[1]).toBe(!dropped);
   });
 
-  it('a superseded rotate says to rotate again, and the next press is a new request', async () => {
-    const kept = new Map<string, string>();
-    reply = (_u, m) => (m === 'GET' ? { status: 200, body: { items: [{ ...endpoint, rotatedAt: '2026-12-22T10:00:00Z' }] } } : { status: 200, body: { ...created, previousSecretValidUntil: '2026-12-23T09:00:00Z' } });
-    const got = await submitRotate(deps(), 'ep_1', kept);
-    expect(noteOf('rotate', got as { kind: 'refused'; code: string }).key).toBe('webhooks.superseded');
+  it('a delete leaves a kept rotate key', async () => {
+    const kept: Kept = new Map();
+    reply = (_u, m) => (m === 'DELETE' ? { status: 204 } : 'timeout');
     await submitRotate(deps(), 'ep_1', kept);
-    expect(patches().map((s) => s.headers.get('idempotency-key'))).toEqual(['key-0000001', 'key-0000002']);
+    await submitDelete(deps(), endpoint, kept);
+    expect(isRepeat(kept, 'ep_1')).toBe(true);
+  });
+
+  it('only a press that follows an unconfirmed one is a repeat, and its answer says it is from an earlier request', async () => {
+    const kept: Kept = new Map();
+    reply = () => problem(401, 'UNAUTHENTICATED');
+    await submitRotate(deps(), 'ep_1', kept);
+    expect(isRepeat(kept, 'ep_1')).toBe(false);
+    reply = () => ({ status: 200, body: created });
+    expect(await submitRotate(deps(), 'ep_1', kept)).toEqual({ kind: 'done', value: { secret: SECRET, url: URL_ } });
+    reply = () => 'timeout';
+    await submitRotate(deps(), 'ep_1', kept);
+    reply = () => problem(401, 'UNAUTHENTICATED');
+    await submitRotate(deps(), 'ep_1', kept);
+    expect(isRepeat(kept, 'ep_1')).toBe(true);
+    reply = () => ({ status: 200, body: created });
+    expect(await submitRotate(deps(), 'ep_1', kept)).toEqual({ kind: 'done', value: { secret: SECRET, url: URL_, earlier: true } });
+    expect(isRepeat(kept, 'ep_1')).toBe(false);
   });
 
   it('a delivery to an endpoint no longer listed does not promise a retry', () => {
@@ -144,8 +154,8 @@ describe('the webhook model and actions (T-1827)', () => {
   });
 
   it('an unconfirmed rotate keeps its key while another endpoint is rotated', async () => {
-    const kept = new Map<string, string>();
-    reply = (url, m) => (m === 'GET' ? { status: 200, body: { items: [endpoint] } } : url.endsWith('ep_1') ? 'timeout' : { status: 200, body: created });
+    const kept = new Map() as Kept;
+    reply = (url) => (url.endsWith('ep_1') ? 'timeout' : { status: 200, body: created });
     await submitRotate(deps(), 'ep_1', kept);
     await submitRotate(deps(), 'ep_2', kept);
     await submitRotate(deps(), 'ep_1', kept);
@@ -179,11 +189,11 @@ describe('the webhook model and actions (T-1827)', () => {
     const d = deps({ create: lost, rotate: lost, remove: lost });
     expect((await submitCreate(d, draft, new Map())).kind).toBe('unknown');
     expect((await submitRotate(d, 'ep_1', new Map())).kind).toBe('unknown');
-    expect((await submitDelete(d, 'ep_1', new Map())).kind).toBe('unknown');
+    expect((await submitDelete(d, endpoint, new Map())).kind).toBe('unknown');
   });
 
   it('rotate answers the secret and how long the previous one verifies; delete answers without one', async () => {
-    reply = (_u, m) => (m === 'DELETE' ? { status: 204 } : m === 'GET' ? { status: 200, body: { items: [endpoint] } } : { status: 200, body: { ...created, previousSecretValidUntil: '2026-12-23T09:00:00Z' } });
+    reply = (_u, m) => (m === 'DELETE' ? { status: 204 } : { status: 200, body: { ...created, previousSecretValidUntil: '2026-12-23T09:00:00Z' } });
     expect(await rotateWebhook('ep_1', 'key-abcdef-1')).toEqual({ kind: 'done', value: { secret: SECRET, url: URL_, previousUntil: '2026-12-23T09:00:00Z' } });
     expect(await deleteWebhook('ep_1')).toEqual({ kind: 'done', value: true });
     expect(seen.at(-1)!.url).toBe('http://api.example/v1/institutions/i1/webhook-endpoints/ep_1');
@@ -277,7 +287,7 @@ describe('the webhook page (T-1827)', () => {
     expect(state.refresh).toHaveBeenCalledTimes(1);
 
     r.rerender(view());
-    reply = (_u, m) => (m === 'GET' ? { status: 200, body: { items: [endpoint] } } : { status: 200, body: { ...created, previousSecretValidUntil: '2026-12-23T09:00:00Z' } });
+    reply = () => ({ status: 200, body: { ...created, previousSecretValidUntil: '2026-12-23T09:00:00Z' } });
     await click('webhook-rotate-ep_1');
     await click('webhook-rotate-yes-ep_1');
     expect(screen.getByTestId('webhook-secret').textContent).toBe(SECRET);
@@ -307,21 +317,52 @@ describe('the webhook page (T-1827)', () => {
     expect(state.refresh).toHaveBeenCalledTimes(1);
   });
 
-  it('rotate calls nothing before it is confirmed, and says how long the current secret verifies', async () => {
-    reply = (_u, m) => (m === 'GET' ? { status: 200, body: { items: [endpoint] } } : { status: 200, body: created });
+  const rotate = async () => {
+    await click('webhook-rotate-ep_1');
+    await click('webhook-rotate-yes-ep_1');
+  };
+  const asked = () => screen.getByTestId('webhook-rotate-ask-ep_1').textContent;
+
+  it('rotate calls nothing before it is confirmed; a first press states the 24 hours and its answer has no note', async () => {
+    reply = () => ({ status: 200, body: created });
     vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-22T09:00:00Z'));
     render(view());
     await click('webhook-rotate-ep_1');
-    const asked = screen.getByTestId('webhook-rotate-ask-ep_1').textContent!;
-    expect(asked).toContain('Dec 23, 2026');
-    expect(asked).toBe(t('webhooks.rotate.confirm', 'en', { time: new Date('2026-12-23T09:00:00Z').toLocaleString('en-US', { timeZone: 'Asia/Jerusalem', dateStyle: 'medium', timeStyle: 'short' }) }));
+    const until = new Date('2026-12-23T09:00:00Z').toLocaleString('en-US', { timeZone: 'Asia/Jerusalem', dateStyle: 'medium', timeStyle: 'short' });
+    expect(asked()).toBe(t('webhooks.rotate.confirm', 'en', { time: until }));
+    expect(asked()).toContain('Dec 23, 2026');
     await click('webhook-rotate-no-ep_1');
     expect(screen.queryByTestId('webhook-rotate-ask-ep_1')).toBeNull();
     expect(seen).toEqual([]);
-    await click('webhook-rotate-ep_1');
-    await click('webhook-rotate-yes-ep_1');
-    expect(patches()).toHaveLength(1);
+    await rotate();
+    expect(seen.map((s) => s.method)).toEqual(['PATCH']);
+    expect(screen.getByTestId('webhook-secret').textContent).toBe(SECRET);
+    expect(screen.queryByTestId('webhook-earlier')).toBeNull();
     vi.restoreAllMocks();
+  });
+
+  it('two unconfirmed presses and then an answer: the secret is shown with the note, under one key', async () => {
+    // As the API: a repeated request answers the first one's secret, and each call moves the last rotation shown in the list.
+    let lost = 2;
+    let calls = 0;
+    reply = (_u, m) => {
+      if (m === 'GET') return { status: 200, body: { items: [{ ...endpoint, rotatedAt: new Date(Date.parse('2026-12-22T09:00:00Z') + calls * 600_000).toISOString() }] } };
+      calls += 1;
+      return lost-- > 0 ? 'timeout' : { status: 200, body: { ...created, previousSecretValidUntil: '2026-12-23T09:00:00Z' } };
+    };
+    render(view());
+    await rotate();
+    await click('webhook-rotate-ep_1');
+    expect(asked()).toBe(COPY.en['webhooks.rotate.again']);
+    await click('webhook-rotate-yes-ep_1');
+    await rotate();
+    expect(screen.getByTestId('webhook-secret').textContent).toBe(SECRET);
+    expect(screen.getByTestId('webhook-earlier').textContent).toBe(COPY.en['webhooks.secret.earlier']);
+    expect(new Set(patches().map((s) => s.headers.get('idempotency-key'))).size).toBe(1);
+    expect(patches()).toHaveLength(3);
+    await click('webhook-secret-done');
+    await click('webhook-rotate-ep_1');
+    expect(asked()).toContain('24 hours');
   });
 
   it('a copy that fails says so', async () => {

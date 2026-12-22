@@ -34,8 +34,8 @@ export function checkEndpoint(d: Draft): { ok: true; body: Body } | { ok: false;
   return problems.length ? { ok: false, problems } : { ok: true, body: { url, eventTypes: [...d.eventTypes].sort() } };
 }
 
-/** What an add or a rotate hands back to the screen. */
-export type Issued = { secret: string; url: string; previousUntil?: string };
+/** What an add or a rotate hands back to the screen. `earlier`: it answers a rotate whose outcome was not confirmed before. */
+export type Issued = { secret: string; url: string; previousUntil?: string; earlier?: true };
 export type Refused = { kind: 'refused'; code: string; reason?: string };
 export type Answer<T> = { kind: 'done'; value: T } | Refused | { kind: 'unknown' };
 
@@ -47,19 +47,11 @@ export function answerOfError(e: unknown): Refused | { kind: 'unknown' } {
   return { kind: 'refused', code, ...(reason ? { reason } : {}) };
 }
 
-/** The previous secret verifies for this long after a rotation (the contract of the rotate operation). */
-export const PREVIOUS_SECRET_MS = 24 * 3_600_000;
-/** How far the API's and the delivery provider's stamps of one rotation may sit apart. */
-const SAME_ROTATION_MS = 10_000;
-
 /**
- * A repeated rotate is answered with the secret of the rotation it first made. `previousUntil` dates that rotation; a last rotation read
- * before the call that is later than it was made by someone else since, and the answer is no longer the current secret.
+ * For the rotate confirmation's text only: contracts/openapi.yaml, updateWebhookEndpoint, says "the previous one stays valid for 24
+ * hours". Neither it nor EventsPort says anything about a secret older than the previous one, so the text does not either.
  */
-export function superseded(lastRotatedAt: string | undefined, previousUntil: string | undefined): boolean {
-  if (!lastRotatedAt || !previousUntil) return false;
-  return Date.parse(lastRotatedAt) - (Date.parse(previousUntil) - PREVIOUS_SECRET_MS) > SAME_ROTATION_MS;
-}
+export const PREVIOUS_SECRET_MS = 24 * 3_600_000;
 
 export interface WebhookDeps {
   create(body: Body, idempotencyKey: string): Promise<Answer<Issued>>;
@@ -69,23 +61,25 @@ export interface WebhookDeps {
 }
 
 /** The key each unanswered request goes with, by what it asks for: asking for something else in between does not lose it. */
-export type Kept = Map<string, string>;
+export type Kept = Map<string, { key: string; unclear: boolean }>;
 export function keyFor(kept: Kept, what: string, newKey: () => string): string {
-  const key = kept.get(what) ?? newKey();
-  kept.set(what, key);
-  return key;
+  const entry = kept.get(what) ?? { key: newKey(), unclear: false };
+  kept.set(what, entry);
+  return entry.key;
 }
 
 async function keyed(d: WebhookDeps, kept: Kept, what: string, call: (key: string) => Promise<Answer<Issued>>): Promise<Answer<Issued>> {
   const key = keyFor(kept, what, d.newKey);
+  let a: Answer<Issued>;
   try {
-    const a = await call(key);
-    // Done, a key the API holds for something else, or one whose secret has been replaced since: the next press is a new request.
-    if (a.kind === 'done' || (a.kind === 'refused' && (a.code === 'IDEMPOTENCY_CONFLICT' || a.code === 'SUPERSEDED'))) kept.delete(what);
-    return a;
+    a = await call(key);
   } catch {
-    return { kind: 'unknown' };
+    a = { kind: 'unknown' };
   }
+  // Done, or a key the API holds for something else: the next press is a new request. A later refusal does not settle an unclear press.
+  if (a.kind === 'done' || (a.kind === 'refused' && a.code === 'IDEMPOTENCY_CONFLICT')) kept.delete(what);
+  else if (a.kind === 'unknown') kept.set(what, { key, unclear: true });
+  return a;
 }
 
 export async function submitCreate(d: WebhookDeps, draft: Draft, kept: Kept): Promise<Answer<Issued> | { kind: 'invalid'; problems: DraftProblem[] }> {
@@ -94,17 +88,43 @@ export async function submitCreate(d: WebhookDeps, draft: Draft, kept: Kept): Pr
   return keyed(d, kept, JSON.stringify(checked.body), (key) => d.create(checked.body, key));
 }
 
-const ROTATE = 'rotate:';
-export const submitRotate = (d: WebhookDeps, endpointId: string, kept: Kept): Promise<Answer<Issued>> => keyed(d, kept, `${ROTATE}${endpointId}`, (key) => d.rotate(endpointId, key));
+const rotation = (endpointId: string): string => `rotate:${endpointId}`;
 
-/** A kept add could be answered with the endpoint being deleted, so every delete drops them: adding again is a new request. */
-export async function submitDelete(d: WebhookDeps, endpointId: string, kept: Kept): Promise<Answer<true>> {
-  for (const what of kept.keys()) if (!what.startsWith(ROTATE)) kept.delete(what);
+/** True when the next rotate of this endpoint repeats a press that was not confirmed. */
+export const isRepeat = (kept: Kept, endpointId: string): boolean => kept.get(rotation(endpointId))?.unclear === true;
+
+export async function submitRotate(d: WebhookDeps, endpointId: string, kept: Kept): Promise<Answer<Issued>> {
+  const repeat = isRepeat(kept, endpointId);
+  const a = await keyed(d, kept, rotation(endpointId), (key) => d.rotate(endpointId, key));
+  return repeat && a.kind === 'done' ? { kind: 'done', value: { ...a.value, earlier: true } } : a;
+}
+
+/** The address as the API writes it (it stores the parsed URL's `href`). */
+const written = (url: string): string => {
   try {
-    return await d.remove(endpointId);
+    return new URL(url).href;
   } catch {
-    return { kind: 'unknown' };
+    return url;
   }
+};
+
+/**
+ * A kept add for the deleted address could be answered with the deleted endpoint, so it is dropped once the delete succeeded or may have.
+ * A refused delete changed nothing.
+ */
+export async function submitDelete(d: WebhookDeps, endpoint: Pick<Endpoint, 'endpointId' | 'url'>, kept: Kept): Promise<Answer<true>> {
+  let a: Answer<true>;
+  try {
+    a = await d.remove(endpoint.endpointId);
+  } catch {
+    a = { kind: 'unknown' };
+  }
+  if (a.kind !== 'refused') {
+    for (const what of kept.keys()) {
+      if (what.startsWith('{') && written((JSON.parse(what) as Body).url) === written(endpoint.url)) kept.delete(what);
+    }
+  }
+  return a;
 }
 
 export type Act = 'create' | 'rotate' | 'delete';
@@ -118,8 +138,6 @@ export function noteOf(act: Act, a: Refused | { kind: 'unknown' }): Note {
       return { key: 'webhooks.invalid', ...(a.reason ? { reason: a.reason } : {}) };
     case 'IDEMPOTENCY_CONFLICT':
       return { key: 'webhooks.conflict' };
-    case 'SUPERSEDED':
-      return { key: 'webhooks.superseded' };
     case 'FORBIDDEN':
       return { key: 'webhooks.forbidden' };
     case 'NOT_FOUND':

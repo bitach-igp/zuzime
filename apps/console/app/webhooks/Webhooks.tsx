@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { intlLocale, t, type Locale } from '../../src/i18n.ts';
 import { removeFlow } from '../../src/team.ts';
-import { EVENT_TYPES, noteOf, PREVIOUS_SECRET_MS, submitCreate, submitDelete, submitRotate, type Act, type Answer, type DraftProblem, type Endpoint, type EventType, type Issued, type Kept, type Note, type WebhookDeps } from '../../src/webhooks.ts';
+import { EVENT_TYPES, isRepeat, noteOf, PREVIOUS_SECRET_MS, submitCreate, submitDelete, submitRotate, type Act, type Answer, type DraftProblem, type Endpoint, type EventType, type Issued, type Kept, type Note, type WebhookDeps } from '../../src/webhooks.ts';
 import * as actions from './actions.ts';
 
 const deps: WebhookDeps = { create: actions.createWebhook, rotate: actions.rotateWebhook, remove: actions.deleteWebhook, newKey: () => crypto.randomUUID() };
@@ -23,8 +23,9 @@ export function Endpoints({ locale, admin, endpoints }: { locale: Locale; admin:
   const [copied, setCopied] = useState<boolean | undefined>();
   const [problems, setProblems] = useState<DraftProblem[]>([]);
   const [said, setSaid] = useState<(Note & { at: string }) | undefined>();
-  // What waits for its confirmation; `until` is when the current secret would stop verifying if rotated now.
-  const [armed, setArmed] = useState<{ id: string; act: 'rotate' | 'delete'; until: string } | undefined>();
+  // What waits for its confirmation. `repeat`: the rotate repeats an unconfirmed one; `until`: when the current secret would stop
+  // verifying if rotated now.
+  const [armed, setArmed] = useState<{ id: string; act: 'rotate' | 'delete'; repeat: boolean; until: string } | undefined>();
   const kept = useRef<Kept>(new Map());
   useEffect(() => {
     // A page kept for the back button must not come back with the secret on it.
@@ -39,7 +40,7 @@ export function Endpoints({ locale, admin, endpoints }: { locale: Locale; admin:
     else {
       setSaid({ ...noteOf(act, a), at });
       // The change may have been made, or the endpoint is gone: show what the list holds now.
-      if (a.kind === 'unknown' || a.code === 'NOT_FOUND' || a.code === 'SUPERSEDED') router.refresh();
+      if (a.kind === 'unknown' || a.code === 'NOT_FOUND') router.refresh();
     }
   };
   const run = async <T,>(act: Act, at: string, call: () => Promise<Answer<T>>, done: (value: T) => void) => {
@@ -67,15 +68,16 @@ export function Endpoints({ locale, admin, endpoints }: { locale: Locale; admin:
         show(value);
       });
   };
-  const confirm = (act: 'rotate' | 'delete', id: string, click: 'remove' | 'confirm' | 'cancel') => {
+  const confirm = (act: 'rotate' | 'delete', endpoint: Endpoint, click: 'remove' | 'confirm' | 'cancel') => {
+    const id = endpoint.endpointId;
     const next = removeFlow(armed?.id === id && armed.act === act ? 'armed' : 'idle', click);
     if (next !== 'go') {
-      setArmed(next === 'armed' ? { id, act, until: new Date(Date.now() + PREVIOUS_SECRET_MS).toISOString() } : undefined);
+      setArmed(next === 'armed' ? { id, act, repeat: isRepeat(kept.current, id), until: new Date(Date.now() + PREVIOUS_SECRET_MS).toISOString() } : undefined);
       return;
     }
     setArmed(undefined);
     if (act === 'rotate') void run('rotate', id, () => submitRotate(deps, id, kept.current), show);
-    else void run('delete', id, () => submitDelete(deps, id, kept.current), () => router.refresh());
+    else void run('delete', id, () => submitDelete(deps, endpoint, kept.current), () => router.refresh());
   };
   const copy = async (secret: string) => {
     try {
@@ -97,6 +99,7 @@ export function Endpoints({ locale, admin, endpoints }: { locale: Locale; admin:
           <div><bdi dir="ltr" style={{ overflowWrap: 'anywhere' }}>{issued.url}</bdi></div>
           <p><code dir="ltr" style={{ overflowWrap: 'anywhere' }} data-testid="webhook-secret">{issued.secret}</code></p>
           <p>{t('webhooks.secret.once', locale)}</p>
+          {issued.earlier ? <p data-testid="webhook-earlier">{t('webhooks.secret.earlier', locale)}</p> : null}
           {issued.previousUntil ? <p data-testid="webhook-previous">{t('webhooks.secret.previous', locale, { time: when(issued.previousUntil) })}</p> : null}
           <div className="row">
             <button type="button" onClick={() => void copy(issued.secret)} data-testid="webhook-copy">{t('webhooks.secret.copy', locale)}</button>
@@ -149,21 +152,21 @@ export function Endpoints({ locale, admin, endpoints }: { locale: Locale; admin:
             <div className="row">
               {armed?.id === e.endpointId && armed.act === 'rotate' ? (
                 <>
-                  <span role="status" className="muted" data-testid={`webhook-rotate-ask-${e.endpointId}`}>{t('webhooks.rotate.confirm', locale, { time: when(armed.until) })}</span>
-                  <button className="primary" type="button" disabled={locked} onClick={() => confirm('rotate', e.endpointId, 'confirm')} data-testid={`webhook-rotate-yes-${e.endpointId}`}>{t('webhooks.rotate.yes', locale)}</button>
-                  <button type="button" disabled={locked} onClick={() => confirm('rotate', e.endpointId, 'cancel')} data-testid={`webhook-rotate-no-${e.endpointId}`}>{t('webhooks.rotate.no', locale)}</button>
+                  <span role="status" className="muted" data-testid={`webhook-rotate-ask-${e.endpointId}`}>{armed.repeat ? t('webhooks.rotate.again', locale) : t('webhooks.rotate.confirm', locale, { time: when(armed.until) })}</span>
+                  <button className="primary" type="button" disabled={locked} onClick={() => confirm('rotate', e, 'confirm')} data-testid={`webhook-rotate-yes-${e.endpointId}`}>{t(armed.repeat ? 'webhooks.rotate.again.yes' : 'webhooks.rotate.yes', locale)}</button>
+                  <button type="button" disabled={locked} onClick={() => confirm('rotate', e, 'cancel')} data-testid={`webhook-rotate-no-${e.endpointId}`}>{t(armed.repeat ? 'webhooks.rotate.again.no' : 'webhooks.rotate.no', locale)}</button>
                 </>
               ) : (
-                <button type="button" disabled={locked} onClick={() => confirm('rotate', e.endpointId, 'remove')} data-testid={`webhook-rotate-${e.endpointId}`}>{t('webhooks.rotate', locale)}</button>
+                <button type="button" disabled={locked} onClick={() => confirm('rotate', e, 'remove')} data-testid={`webhook-rotate-${e.endpointId}`}>{t('webhooks.rotate', locale)}</button>
               )}
               {armed?.id === e.endpointId && armed.act === 'delete' ? (
                 <>
                   <span role="status" className="muted">{t('webhooks.delete.confirm', locale)}</span>
-                  <button className="primary" type="button" disabled={locked} onClick={() => confirm('delete', e.endpointId, 'confirm')} data-testid={`webhook-confirm-${e.endpointId}`}>{t('webhooks.delete.yes', locale)}</button>
-                  <button type="button" disabled={locked} onClick={() => confirm('delete', e.endpointId, 'cancel')} data-testid={`webhook-keep-${e.endpointId}`}>{t('webhooks.delete.no', locale)}</button>
+                  <button className="primary" type="button" disabled={locked} onClick={() => confirm('delete', e, 'confirm')} data-testid={`webhook-confirm-${e.endpointId}`}>{t('webhooks.delete.yes', locale)}</button>
+                  <button type="button" disabled={locked} onClick={() => confirm('delete', e, 'cancel')} data-testid={`webhook-keep-${e.endpointId}`}>{t('webhooks.delete.no', locale)}</button>
                 </>
               ) : (
-                <button type="button" disabled={locked} onClick={() => confirm('delete', e.endpointId, 'remove')} data-testid={`webhook-delete-${e.endpointId}`}>{t('webhooks.delete', locale)}</button>
+                <button type="button" disabled={locked} onClick={() => confirm('delete', e, 'remove')} data-testid={`webhook-delete-${e.endpointId}`}>{t('webhooks.delete', locale)}</button>
               )}
             </div>
           ) : null}
