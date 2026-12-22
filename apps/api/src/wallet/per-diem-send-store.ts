@@ -199,6 +199,15 @@ export async function insertSend(tx: SqlClient, ids: SendIds, input: NewPerDiemS
 export const sendByKey = (db: SqlClient, partyId: string, key: string): Promise<PerDiemSend | undefined> =>
   one(db, 'from_party_id = $1 and idempotency_key = $2', [partyId, key]);
 
+/** The member's own sends through one of their enrolments, newest first; two made at the same instant are ordered by id. */
+export async function sendsOf(db: SqlClient, partyId: string, enrolmentId: string, limit: number): Promise<PerDiemSend[]> {
+  const r = await db.query<Row>(
+    `select ${COLUMNS} from ops.per_diem_send where from_party_id = $1 and sender_enrolment_id = $2 order by created_at desc, id desc limit $3`,
+    [partyId, enrolmentId, limit],
+  );
+  return r.rows.map(toSend);
+}
+
 /** Whether `from` has ever paid `to`: a settled ledger send or a settled per-diem send, in that direction (a move's legs have one party). */
 export async function hasSettledSend(db: SqlClient, fromPartyId: string, toPartyId: string): Promise<boolean> {
   const r = await db.query(
