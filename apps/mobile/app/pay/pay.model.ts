@@ -735,7 +735,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         const parsed = parseQr(r.payload);
         if (!parsed) return store.patch({ error: { key: 'pay.recipient.badCode' } });
         if (parsed.to === deps.me) return store.patch({ error: { key: 'pay.recipient.self' } });
-        const mine = ++lookup;
+        const mine = lookup;
         // The amount is this code's or none: the screens that scan have no amount field, so one already here was not typed for this member.
         store.patch({ recipient: parsed.to, amountText: parsed.amount ? toDecimal(parsed.amount.minor) : '', ...(parsed.amount ? { currency: parsed.amount.currency } : {}) });
         amountFromCode = parsed.amount !== undefined;
@@ -743,6 +743,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         if (mine === lookup) deps.router.push(href(next, flowParams()));
       }),
     async goAmount() {
+      // The scanner or the picker has not answered: its choice comes first, so Continue waits.
+      if (opened) return;
       clear();
       const mine = ++lookup;
       const typed = store.get().recipient.trim();

@@ -745,18 +745,38 @@ describe('a lookup the member has moved on from (T-1921, TST-PAY-014)', () => {
     expect(x.router.history).toEqual(['/pay', `/pay/amount?to=${CAL}&amount=&currency=ILS`]);
   });
 
-  it('Continue while the scanner is open: the code that is then read wins', async () => {
-    const read = later<{ status: 'granted'; payload: string }>();
-    const x = slow({ camera: { scanOnce: () => read.promise } });
+  const ENDS = [
+    ['is cancelled', 'cancelled'],
+    ['fails', 'fails'],
+    ['fills the field', 'fills'],
+  ] as const;
+  it.each((['scan', 'pickContact'] as const).flatMap((press) => ENDS.map(([name, end]) => [press, name, end] as const)))('Continue does nothing while %s is open, and works again after it %s', async (press, _name, end) => {
+    const sheet = later<'closed'>();
+    const answer = async <T>(filled: T) => {
+      await sheet.promise;
+      if (end === 'fails') throw new Error('sheet');
+      return end === 'fills' ? filled : { status: 'cancelled' as const };
+    };
+    const x = slow({
+      camera: { scanOnce: () => answer({ status: 'granted' as const, payload: buildQr(CAL) }) },
+      contacts: { pickOne: () => answer({ status: 'granted' as const, contact: { name: 'n', phone: Y } }) },
+    });
     x.m.setRecipient(X);
-    const open = x.m.scan();
-    const pending = x.m.goAmount();
-    read.resolve({ status: 'granted', payload: buildQr(CAL) });
+    const open = x.m[press]();
+    await x.m.goAmount();
+    expect(x.answers).toHaveLength(0);
+    expect(x.m.store.get()).toMatchObject({ recipient: X, error: undefined });
+    expect(x.router.history).toEqual(['/pay']);
+    sheet.resolve('closed');
     await open;
-    x.answers[0]!.resolve(person(BOB));
+    const field = x.m.store.get().recipient;
+    const opened = x.router.history.length;
+    const pending = x.m.goAmount();
+    // A scanned code leaves a member id, which needs no lookup; a number in the field is looked up.
+    expect(x.answers).toHaveLength(field.startsWith('+') ? 1 : 0);
+    x.answers[0]?.resolve(person(BOB));
     await pending;
-    expect(x.m.store.get().recipient).toBe(CAL);
-    expect(x.router.history).toEqual(['/pay', `/pay/amount?to=${CAL}&amount=&currency=ILS`]);
+    expect(x.router.history).toHaveLength(opened + 1);
   });
 
   it.each([
