@@ -38,6 +38,7 @@ const identity = new InMemoryIdentityRepository();
 let on: App;
 let off: App;
 let wired: App;
+let signing: Awaited<ReturnType<typeof generateSigningKey>>;
 
 interface Staff {
   partyId: string;
@@ -58,7 +59,7 @@ const owners: OwnerDetailsReader = { read: async (partyId) => details.get(partyI
 
 const sessions: Record<string, SimPasskeyDevice> = {};
 
-async function build(flag: boolean, signingKey: Awaited<ReturnType<typeof generateSigningKey>>, eligible: boolean): Promise<App> {
+async function build(flag: boolean, signingKey: Awaited<ReturnType<typeof generateSigningKey>>, eligible: boolean, extra: Partial<Parameters<typeof createApp>[0]> = {}): Promise<App> {
   host.registry.register('member-account', PROVIDER, () => sim);
   host.registry.bind({ capability: 'member-account', market: 'IL', provider: PROVIDER, mode: 'sandbox' });
   return createApp({
@@ -73,6 +74,7 @@ async function build(flag: boolean, signingKey: Awaited<ReturnType<typeof genera
     usBankingPlatformEntityRef: platformEntityRef,
     memberAccountOwners: owners,
     ...(eligible ? { memberAccountEligible: async () => true } : {}),
+    ...extra,
   });
 }
 
@@ -112,11 +114,11 @@ async function institution(kind: 'own' | 'platform'): Promise<string> {
 }
 
 /** An active enrolment whose student has stored owner details (a name, an email; the mobile is the account's). */
-async function enrolment(institutionId: string, o: { details?: boolean; email?: string } = {}): Promise<{ id: string; party: string }> {
+async function enrolment(institutionId: string, o: { details?: boolean; email?: string; dateOfBirth?: string } = {}): Promise<{ id: string; party: string }> {
   n += 1;
   const student = { partyId: uuidv7(NOW) };
   await identity.createUser({ partyId: student.partyId, phone: `+97250124${String(1000 + n)}`, status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
-  if (o.details !== false) await on.services.fundingDetails.set(student.partyId, { firstName: 'Noa', lastName: 'Example', email: o.email ?? `student${n}@example.test` }, NOW);
+  if (o.details !== false) await on.services.fundingDetails.set(student.partyId, { firstName: 'Noa', lastName: 'Example', email: o.email ?? `student${n}@example.test`, ...(o.dateOfBirth ? { dateOfBirth: o.dateOfBirth } : {}) }, NOW);
   details.set(student.partyId, await on.services.fundingDetails.read(student.partyId));
   const id = uuidv7(NOW);
   await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, 'active')`, [id, institutionId, student.partyId]);
@@ -141,6 +143,7 @@ beforeAll(async () => {
   host.simulators['institution-banking'].decide(platform.entityRef);
   platformEntityRef = platform.entityRef;
   const signingKey = await generateSigningKey();
+  signing = signingKey;
   on = await build(true, signingKey, true);
   off = await build(false, signingKey, true);
   wired = await build(true, signingKey, false);
@@ -401,5 +404,73 @@ describe('POST /institutions/{id}/members/{memberId}/per-diem (T-1290, TST-WAL-0
     const r = await open(on, finance, INST, e.id);
     expect(sim.calls[0]!.owner.email).toBe('private.owner@example.test');
     expect(JSON.stringify(r.body)).not.toMatch(/private\.owner|Noa|mobile|email/);
+  });
+});
+
+// T-1902: enrolments named in configuration. `appEnv` and the bank binding are what the deployment states; the rule is wired by createApp.
+describe('per-diem for enrolments named in configuration (T-1902, TST-WAL-002)', () => {
+  const ADULT = '1990-05-05';
+  const named = (ids: string[], o: { appEnv?: 'staging' | 'prod'; crowdedBinding?: 'sandbox' | 'live' } = {}) =>
+    build(true, signing, false, { appEnv: o.appEnv ?? 'staging', perDiemTest: { enrolments: ids, crowdedBinding: o.crowdedBinding ?? 'sandbox' } });
+  /** Refused with the answer the app gives with no rule wired, the trace id apart. */
+  const refused = async (app: App, id: string) => {
+    sim.calls = [];
+    const answer = async (a: App) => {
+      const r = await open(a, finance, INST, id);
+      const { traceId: _traceId, ...body } = r.body as Record<string, unknown>;
+      return { status: r.status, body };
+    };
+    const got = await answer(app);
+    expect(got).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', eligibilityRequired: true } });
+    expect(got).toEqual(await answer(wired));
+    expect(sim.calls).toHaveLength(0);
+    expect((await refs(id)).rows).toHaveLength(0);
+  };
+
+  it('a named adult opens; an unnamed one is refused exactly as with no rule', async () => {
+    const e = await enrolment(INST, { dateOfBirth: ADULT });
+    const other = await enrolment(INST, { dateOfBirth: ADULT });
+    const app = await named([e.id]);
+    await refused(app, other.id);
+    sim.calls = [];
+    expect((await open(app, finance, INST, e.id)).body).toEqual({ enrolmentId: e.id, status: 'open', created: true });
+    expect(sim.calls).toHaveLength(1);
+  });
+
+  it('a named enrolment whose owner is under 18, or has no date of birth on file, is refused', async () => {
+    const minor = await enrolment(INST, { dateOfBirth: '2015-05-05' });
+    const unknown = await enrolment(INST);
+    const app = await named([minor.id, unknown.id]);
+    await refused(app, minor.id);
+    await refused(app, unknown.id);
+  });
+
+  it('a named enrolment with no owner details still answers detailsRequired', async () => {
+    const e = await enrolment(INST, { details: false });
+    const r = await open(await named([e.id]), finance, INST, e.id);
+    expect([r.status, problem(r).detailsRequired]).toEqual([422, true]);
+  });
+
+  it('a production app, or a live bank binding, refuses a named enrolment even when the list is wired', async () => {
+    const e = await enrolment(INST, { dateOfBirth: ADULT });
+    await refused(await named([e.id], { appEnv: 'prod' }), e.id);
+    await refused(await named([e.id], { crowdedBinding: 'live' }), e.id);
+  });
+
+  it('naming an enrolment weakens no other check: a member who is not verified is still 404', async () => {
+    const e = await enrolment(INST, { dateOfBirth: ADULT });
+    await db.query(`update org.member set status = 'invited' where id = $1`, [e.id]);
+    sim.calls = [];
+    expect((await open(await named([e.id]), finance, INST, e.id)).status).toBe(404);
+    expect(sim.calls).toHaveLength(0);
+  });
+
+  it('an account already opened still replays once the enrolment is no longer named', async () => {
+    const e = await enrolment(INST, { dateOfBirth: ADULT });
+    expect((await open(await named([e.id]), finance, INST, e.id)).body).toMatchObject({ created: true });
+    sim.calls = [];
+    const r = await open(wired, finance, INST, e.id);
+    expect(r.body).toEqual({ enrolmentId: e.id, status: 'open', created: false });
+    expect(sim.calls).toHaveLength(0);
   });
 });
