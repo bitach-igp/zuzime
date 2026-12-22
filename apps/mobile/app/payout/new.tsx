@@ -1,7 +1,7 @@
-// The payout form (T-1775, REQ-PO-001, REQ-AUTH-006): the form, the review of what will be sent, then the receipt.
+// The payout form (T-1775, REQ-PO-001, REQ-AUTH-006): the form, the review of what will be sent, then the payout's own screen (T-1776).
 import { useEffect, useMemo } from 'react';
 import { View } from 'react-native';
-import { format, fromWire, uuidv7, type Money } from '@zuz/domain';
+import { format, uuidv7, type Money } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
 import { intlLocale, t, useLocale, type CopyKey } from '../../src/i18n.ts';
@@ -41,6 +41,10 @@ export function NewPayoutView({ model }: { model: PayoutModel }) {
     </View>
   );
   const { review, receipt } = s;
+  // Replaced, so Back does not return to a form that was already sent.
+  useEffect(() => {
+    if (receipt) router.replace(`/payout/${encodeURIComponent(receipt.id)}`);
+  }, [receipt, router]);
 
   const footer =
     s.mode !== 'ready' || receipt ? undefined : review ? (
@@ -70,13 +74,7 @@ export function NewPayoutView({ model }: { model: PayoutModel }) {
           <Button label={say('common.retry')} onPress={() => void model.load()} />
         </>
       ) : null}
-      {receipt ? (
-        <Card testID="payout-receipt">
-          <Txt variant="title2">{say(`payout.state.${receipt.state}`)}</Txt>
-          {row('payout.amount', amount(fromWire(receipt.amount)))}
-          {receipt.scheduledFor ? row('payout.receipt.due', new Date(receipt.scheduledFor).toLocaleString(intlLocale(locale))) : null}
-        </Card>
-      ) : s.mode !== 'ready' ? null : review ? (
+      {s.mode !== 'ready' || receipt ? null : review ? (
         <Card testID="payout-review">
           {row('payout.name', review.name)}
           <View>
@@ -110,6 +108,7 @@ export function NewPayoutView({ model }: { model: PayoutModel }) {
           ))}
         </>
       )}
+      {s.mode === 'ready' && !receipt ? <Button label={say('payout.list.title')} variant="tertiary" onPress={() => router.push('/payout')} testID="payout-list" /> : null}
     </Screen>
   );
 }

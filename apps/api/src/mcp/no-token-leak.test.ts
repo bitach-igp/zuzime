@@ -158,7 +158,7 @@ beforeAll(async () => {
   const ctx = (at: Date): ToolContext => ({
     now: at,
     accounts: async (m) => (await accounts.purses(m)).map((p) => ({ id: p.id, currency: p.currency, settled: p.settled, holds: p.holds, available: p.available })),
-    transactions: async () => [{ id: 't1', kind: 'card', amount: money(1_800n, 'ILS'), at: '2026-10-30T12:00:00Z', state: 'settled', merchantName: 'Super-Pharm', mcc: '5912' }],
+    transactions: async () => ({ more: false, rows: [{ id: 't1', kind: 'card', direction: 'out', amount: money(1_800n, 'ILS'), at: '2026-10-30T12:00:00Z', state: 'settled', merchantName: 'Super-Pharm', mcc: '5912' }] }),
     card: async () => ({ id: card.cardId, status: (await cards.getCard(card.cardId)).status, controls: {}, last4: card.last4 }),
     esimUsage: async () => {
       const u = await esim.getUsage(esimOrder.iccid);

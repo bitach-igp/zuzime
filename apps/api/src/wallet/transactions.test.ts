@@ -66,6 +66,20 @@ describe("a purse's transactions (TST-WAL-008, T-0536)", () => {
     expect(r.body).not.toHaveProperty('nextCursor');
   });
 
+  it('since drops an older row and keeps one exactly on the bound; the cursor works with it; without it the page is as before (TST-WAL-008, T-1869)', async () => {
+    const { transactions } = app.services;
+    const dana = people['dana']!.partyId;
+    const times = async (since?: Date, cursor?: string, limit = 50) => transactions.page(wallet, dana, cursor, limit, since);
+    expect((await times(at(3))).items.map((t) => t.at)).toEqual([at(5).toISOString(), at(3).toISOString()]);
+    const first = await times(at(3), undefined, 1);
+    expect(first.items.map((t) => t.at)).toEqual([at(5).toISOString()]);
+    const second = await times(at(3), first.nextCursor, 1);
+    expect(second.items.map((t) => t.at)).toEqual([at(3).toISOString()]);
+    expect(second).not.toHaveProperty('nextCursor');
+    expect((await transactions.forAccount(wallet, undefined, 50, at(3))).items).toHaveLength(2);
+    expect((await times()).items).toHaveLength(4);
+  });
+
   it('pages by the cursor without repeats, even when rows share a millisecond', async () => {
     const partner = await app.services.accounts.systemAccount('partner_settlement', 'USD');
     for (let i = 0; i < 60; i++) await post('load', `tx-many-${i}`, [[partner, 100n], [wallet, -100n]], at(10));
