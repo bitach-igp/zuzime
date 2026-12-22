@@ -61,6 +61,7 @@ export function PayHomeView({ model, me }: { model: PayModel; me: string }) {
   useEffect(() => {
     void model.load();
     void model.loadOffers();
+    return () => model.leave();
   }, [model]);
   const owed = inboxView(s.requests, me).owed.length;
   if (s.mode === 'loading') {

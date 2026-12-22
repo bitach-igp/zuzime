@@ -373,6 +373,8 @@ export interface PayModel {
   loadOffers(): Promise<void>;
   /** M13 (T-1921): a number from the phone's picker into the recipient field. Looks nothing up: Continue does. */
   pickContact(): Promise<void>;
+  /** T-1921: the screen is gone: a lookup, a scan or a pick still waiting is dropped when it answers. */
+  leave(): void;
   /** M19 (scanner side): a code with the recipient and maybe an amount. */
   scan(): Promise<void>;
   /** M13 → M14 → M15: validates the step and moves on with the flow in the URL. */
@@ -549,6 +551,14 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   /** An open request the member asked for: the only kind they can cancel. */
   const cancellable = (id: string) => store.get().requests.some((r) => r.id === id && r.requesterPartyId === deps.me && r.status === 'open');
 
+  // T-1921: what was asked for before the member moved on is dropped when it answers. A lookup is superseded by
+  // another Continue, a scan or pick press, an edit of the recipient, or leaving the screen; an open scanner or
+  // picker only by leaving.
+  let lookup = 0;
+  let visit = 0;
+  /** The amount in the state came from a pay code, so it belongs to that code's member. */
+  let amountFromCode = false;
+
   /** One scan or pick at a time: a press while either is open starts nothing. */
   let opened = false;
   const oneAtATime = async (run: () => Promise<void>): Promise<void> => {
@@ -586,9 +596,16 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       store.patch({ currency: c, error: undefined, preview: undefined });
     },
     setRecipient(v) {
-      store.patch({ recipient: v, error: undefined, canInvite: false });
+      lookup++;
+      store.patch({ recipient: v, error: undefined, canInvite: false, ...(amountFromCode ? { amountText: '' } : {}) });
+      amountFromCode = false;
+    },
+    leave() {
+      lookup++;
+      visit++;
     },
     setAmount(v) {
+      amountFromCode = false;
       store.patch({ amountText: v, error: undefined });
     },
     setNote(v) {
@@ -689,9 +706,12 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     pickContact: () =>
       oneAtATime(async () => {
         clear();
+        lookup++;
+        const here = visit;
         const picker = deps.contacts;
         const unavailable = { status: 'unavailable' as const };
         const r = picker ? await picker.pickOne().catch(() => unavailable) : unavailable;
+        if (here !== visit) return;
         if (r.status === 'denied') return store.patch({ error: { key: 'pay.recipient.contactsDenied' } });
         if (r.status === 'unavailable') return store.patch({ error: { key: 'pay.recipient.contactsUnavailable' } });
         if (r.status === 'cancelled') return;
@@ -703,34 +723,47 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     scan: () =>
       oneAtATime(async () => {
         clear();
+        lookup++;
+        const here = visit;
         const camera = deps.camera;
         const unavailable = { status: 'unavailable' as const };
         const r = camera ? await camera.scanOnce().catch(() => unavailable) : unavailable;
+        if (here !== visit) return;
         if (r.status === 'denied') return store.patch({ error: { key: 'pay.recipient.cameraDenied' } });
         if (r.status === 'unavailable') return store.patch({ error: { key: 'pay.recipient.cameraUnavailable' } });
         if (r.status === 'cancelled') return;
         const parsed = parseQr(r.payload);
         if (!parsed) return store.patch({ error: { key: 'pay.recipient.badCode' } });
         if (parsed.to === deps.me) return store.patch({ error: { key: 'pay.recipient.self' } });
-        store.patch({ recipient: parsed.to, ...(parsed.amount ? { amountText: toDecimal(parsed.amount.minor), currency: parsed.amount.currency } : {}) });
-        deps.router.push(href(await afterRecipient(), flowParams()));
+        const mine = ++lookup;
+        // The amount is this code's or none: the screens that scan have no amount field, so one already here was not typed for this member.
+        store.patch({ recipient: parsed.to, amountText: parsed.amount ? toDecimal(parsed.amount.minor) : '', ...(parsed.amount ? { currency: parsed.amount.currency } : {}) });
+        amountFromCode = parsed.amount !== undefined;
+        const next = await afterRecipient();
+        if (mine === lookup) deps.router.push(href(next, flowParams()));
       }),
     async goAmount() {
       clear();
+      const mine = ++lookup;
       const typed = store.get().recipient.trim();
       if (isPhone(typed)) {
         try {
           const r = await deps.pay.resolveRecipient({ phone: typed.replace(/[\s()-]/g, '') });
+          if (mine !== lookup) return;
           store.patch({ recipient: r.partyId, recipientName: r.displayName });
         } catch (e) {
+          if (mine !== lookup) return;
           if (errorIs(e, { code: 'NOT_FOUND' })) {
             const canInvite = deps.inviteRecipient !== undefined && (deps.inviteAvailable ? await deps.inviteAvailable().catch(() => false) : true);
+            if (mine !== lookup) return;
             return store.patch({ error: { key: 'pay.recipient.notMember' }, canInvite });
           }
           return store.patch({ error: errorIs(e, { code: 'RATE_LIMITED' }) ? { key: 'pay.recipient.tooMany' } : { key: 'common.error.generic' } });
         }
       }
-      if (recipientOk()) deps.router.push(href(await afterRecipient(), flowParams()));
+      if (!recipientOk()) return;
+      const next = await afterRecipient();
+      if (mine === lookup) deps.router.push(href(next, flowParams()));
     },
     async inviteRecipient() {
       const s = store.get();

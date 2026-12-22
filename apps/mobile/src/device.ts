@@ -43,7 +43,7 @@ export interface Contact {
 }
 export type ContactsResult = { status: 'granted'; contact: Contact } | { status: 'denied' } | { status: 'cancelled' } | { status: 'unavailable' };
 export interface Contacts {
-  /** Asks for contacts permission if needed and lets the member pick one (M13). */
+  /** Opens the phone's own contact picker and answers the one number the member chose (M13). Asks for no access to the address book (REQ-PAY-014). */
   pickOne(): Promise<ContactsResult>;
 }
 

@@ -25,7 +25,13 @@ const KEPT: [string, string][] = [
   ['1-800-555-1234', '+18005551234'],
   ['+1 212 555 0123', '+12125550123'],
   ['001 212 555 0123', '+12125550123'],
-  ['+123456789012345', '+123456789012345'],
+  ['+441234567890123', '+441234567890123'],
+  ['+972 3 123 4567', '+97231234567'],
+  ['+972 77 123 4567', '+972771234567'],
+  // National forms of other countries that share a shape with the two known ones: they follow those
+  // rules. The member sees the full number, with its country code, in the field before Continue.
+  ['050 987 6543', '+972509876543'],
+  ['98765 43210', '+19876543210'],
 ];
 
 const REFUSED: [string, string][] = [
@@ -60,6 +66,14 @@ const REFUSED: [string, string][] = [
   ['sixteen digits', '+1234567890123456'],
   ['sixteen bare digits', '1234567890123456'],
   ['too few digits after a plus', '+1234567'],
+  ['an extension behind a complete +1 number', '+1 212 555 0123 12'],
+  ['a +1 number that is one digit short', '+1 212 555 012'],
+  ['an extension behind a complete Israeli mobile', '+972 50 123 4567 12'],
+  ['an Israeli mobile one digit short', '+972 50 123 456'],
+  ['an extension behind a complete Israeli landline', '00972 3 123 4567 12'],
+  ['an Israeli number of seven digits', '+972 3 123 456'],
+  ['a national number that begins with 011', '0113 234 5678'],
+  ['nine digits after 011', '011 44 1234567'],
 ];
 
 describe('a number from a contact (T-1921, TST-PAY-014)', () => {

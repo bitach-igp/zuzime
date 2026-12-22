@@ -643,6 +643,231 @@ describe('pick and scan (T-1921, TST-PAY-013, TST-PAY-014)', () => {
   });
 });
 
+describe('a lookup the member has moved on from (T-1921, TST-PAY-014)', () => {
+  const X = '+972500000002';
+  const Y = '+972500000003';
+  const person = (partyId: string) => ({ partyId, displayName: 'N.', canReceive: true });
+  const later = <T>() => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((a, b) => ((resolve = a), (reject = b)));
+    return { promise, resolve, reject };
+  };
+  /** A model whose lookups wait to be answered by hand, one per press of Continue. */
+  function slow(over: Partial<PayDeps> = {}, initial: Parameters<typeof createPayModel>[1] = {}) {
+    const answers: ReturnType<typeof later<ReturnType<typeof person>>>[] = [];
+    const api: PayApi = {
+      ...fakePay().api,
+      resolveRecipient: () => {
+        const a = later<ReturnType<typeof person>>();
+        answers.push(a);
+        return a.promise;
+      },
+    };
+    return { ...model(api, over, initial), answers };
+  }
+  const picks = (phone: string) => ({ pickOne: async () => ({ status: 'granted' as const, contact: { name: 'n', phone } }) });
+  const scans = (payload: string) => ({ scanOnce: async () => ({ status: 'granted' as const, payload }) });
+
+  it('then a pick: the picked number stays and nothing opens', async () => {
+    const x = slow({ contacts: picks(Y) });
+    x.m.setRecipient(X);
+    const pending = x.m.goAmount();
+    await x.m.pickContact();
+    x.answers[0]!.resolve(person(BOB));
+    await pending;
+    expect(x.m.store.get()).toMatchObject({ recipient: Y, error: undefined, busy: false });
+    expect(x.m.store.get().recipientName).toBeUndefined();
+    expect(x.router.history).toEqual(['/pay']);
+  });
+
+  it('then a scan: only the scanned member opens, with the amount of their code', async () => {
+    const x = slow({ camera: scans(buildQr(CAL, money(700n, 'ILS'))) });
+    x.m.setRecipient(X);
+    const pending = x.m.goAmount();
+    await x.m.scan();
+    x.answers[0]!.resolve(person(BOB));
+    await pending;
+    expect(x.m.store.get()).toMatchObject({ recipient: CAL, amountText: '7.00' });
+    expect(x.m.store.get().recipientName).toBeUndefined();
+    expect(x.router.history).toEqual(['/pay', `/pay/amount?to=${CAL}&amount=7.00&currency=ILS`]);
+  });
+
+  it('then a scan or a pick that the member closes: the lookup stays dropped', async () => {
+    for (const press of ['scan', 'pickContact'] as const) {
+      const x = slow({ camera: { scanOnce: async () => ({ status: 'cancelled' }) }, contacts: { pickOne: async () => ({ status: 'cancelled' }) } });
+      x.m.setRecipient(X);
+      const pending = x.m.goAmount();
+      await x.m[press]();
+      x.answers[0]!.resolve(person(BOB));
+      await pending;
+      expect(x.m.store.get()).toMatchObject({ recipient: X, error: undefined });
+      expect(x.router.history).toEqual(['/pay']);
+    }
+  });
+
+  it('then an edit of the field: the typed text stays and nothing opens', async () => {
+    const x = slow();
+    x.m.setRecipient(X);
+    const pending = x.m.goAmount();
+    x.m.setRecipient('+97250000');
+    x.answers[0]!.resolve(person(BOB));
+    await pending;
+    expect(x.m.store.get()).toMatchObject({ recipient: '+97250000', error: undefined });
+    expect(x.m.store.get().recipientName).toBeUndefined();
+    expect(x.router.history).toEqual(['/pay']);
+  });
+
+  it('two lookups answered in the reverse order: only the second counts', async () => {
+    const x = slow();
+    x.m.setRecipient(X);
+    const first = x.m.goAmount();
+    x.m.setRecipient(Y);
+    const second = x.m.goAmount();
+    x.answers[1]!.resolve(person(CAL));
+    await second;
+    x.answers[0]!.resolve(person(BOB));
+    await first;
+    expect(x.m.store.get().recipient).toBe(CAL);
+    expect(x.router.history).toEqual(['/pay', `/pay/amount?to=${CAL}&amount=&currency=ILS`]);
+  });
+
+  it('Continue twice with no edit between: only the second answer counts', async () => {
+    const x = slow();
+    x.m.setRecipient(X);
+    const first = x.m.goAmount();
+    const second = x.m.goAmount();
+    x.answers[1]!.resolve(person(CAL));
+    await second;
+    x.answers[0]!.resolve(person(BOB));
+    await first;
+    expect(x.m.store.get().recipient).toBe(CAL);
+    expect(x.router.history).toEqual(['/pay', `/pay/amount?to=${CAL}&amount=&currency=ILS`]);
+  });
+
+  it('Continue while the scanner is open: the code that is then read wins', async () => {
+    const read = later<{ status: 'granted'; payload: string }>();
+    const x = slow({ camera: { scanOnce: () => read.promise } });
+    x.m.setRecipient(X);
+    const open = x.m.scan();
+    const pending = x.m.goAmount();
+    read.resolve({ status: 'granted', payload: buildQr(CAL) });
+    await open;
+    x.answers[0]!.resolve(person(BOB));
+    await pending;
+    expect(x.m.store.get().recipient).toBe(CAL);
+    expect(x.router.history).toEqual(['/pay', `/pay/amount?to=${CAL}&amount=&currency=ILS`]);
+  });
+
+  it.each([
+    ['NOT_FOUND', 404],
+    ['RATE_LIMITED', 429],
+    ['PROVIDER_UNAVAILABLE', 503],
+  ])('a late %s says nothing', async (code, status) => {
+    let asked = 0;
+    const x = slow({ inviteRecipient: async () => undefined, inviteAvailable: async () => (asked++, true) });
+    x.m.setRecipient(X);
+    const pending = x.m.goAmount();
+    x.m.setRecipient(Y);
+    x.answers[0]!.reject(problem(code, status));
+    await pending;
+    expect(x.m.store.get()).toMatchObject({ recipient: Y, error: undefined, canInvite: false });
+    expect(asked).toBe(0);
+  });
+
+  it('an edit while the invite offer is still being read drops the refusal too', async () => {
+    const offer = later<boolean>();
+    const x = slow({ inviteRecipient: async () => undefined, inviteAvailable: () => offer.promise });
+    x.m.setRecipient(X);
+    const pending = x.m.goAmount();
+    x.answers[0]!.reject(problem('NOT_FOUND', 404));
+    await Promise.resolve();
+    x.m.setRecipient(Y);
+    offer.resolve(true);
+    await pending;
+    expect(x.m.store.get()).toMatchObject({ error: undefined, canInvite: false });
+  });
+
+  it('after the member left the screen: a lookup, a scan and a pick change nothing', async () => {
+    const looked = slow();
+    looked.m.setRecipient(X);
+    const pending = looked.m.goAmount();
+    looked.m.leave();
+    looked.answers[0]!.resolve(person(BOB));
+    await pending;
+    expect(looked.m.store.get().recipient).toBe(X);
+    expect(looked.router.history).toEqual(['/pay']);
+
+    const scanned = later<{ status: 'granted'; payload: string }>();
+    const picked = later<{ status: 'granted'; contact: { name: string; phone: string } }>();
+    for (const press of ['scan', 'pickContact'] as const) {
+      const x = slow({ camera: { scanOnce: () => scanned.promise }, contacts: { pickOne: () => picked.promise } });
+      const open = x.m[press]();
+      x.m.leave();
+      scanned.resolve({ status: 'granted', payload: buildQr(BOB) });
+      picked.resolve({ status: 'granted', contact: { name: 'n', phone: Y } });
+      await open;
+      expect(x.m.store.get().recipient).toBe('');
+      expect(x.router.history).toEqual(['/pay']);
+    }
+  });
+
+  it.each(['a typed member id', 'a scanned code'])('%s opens nothing when the member moves on while the capabilities are read', async (how) => {
+    const caps = later<{ features: Record<string, boolean> }>();
+    const x = slow({ capabilities: () => caps.promise, camera: scans(buildQr(BOB)) });
+    let pending: Promise<void>;
+    if (how === 'a scanned code') pending = x.m.scan();
+    else {
+      x.m.setRecipient(BOB);
+      pending = x.m.goAmount();
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    x.m.setRecipient(Y);
+    caps.resolve({ features: {} });
+    await pending;
+    expect(x.router.history).toEqual(['/pay']);
+  });
+});
+
+describe('the amount a code filled in (T-1921, TST-PAY-013)', () => {
+  const codes = (...payloads: string[]) => ({ scanOnce: async () => ({ status: 'granted' as const, payload: payloads.shift()! }) });
+  const withAmount = buildQr(BOB, money(4_990n, 'ILS'));
+
+  it('goes when the next code has none', async () => {
+    const { m, router } = model(fakePay().api, { camera: codes(withAmount, buildQr(CAL)) });
+    await m.scan();
+    await m.scan();
+    expect(m.store.get()).toMatchObject({ recipient: CAL, amountText: '' });
+    expect(router.current()).toBe(`/pay/amount?to=${CAL}&amount=&currency=ILS`);
+  });
+
+  it('a code with no amount also clears one the screen was opened with', async () => {
+    const { m } = model(fakePay().api, { camera: codes(buildQr(CAL)) }, { amountText: '49.90' });
+    await m.scan();
+    expect(m.store.get().amountText).toBe('');
+  });
+
+  it('goes when the member puts another person in the field, by typing or by a pick', async () => {
+    const typed = model(fakePay().api, { camera: codes(withAmount) });
+    await typed.m.scan();
+    typed.m.setRecipient('+972500000003');
+    expect(typed.m.store.get().amountText).toBe('');
+    const picked = model(fakePay().api, { camera: codes(withAmount), contacts: { pickOne: async () => ({ status: 'granted', contact: { name: 'n', phone: '0500000003' } }) } });
+    await picked.m.scan();
+    await picked.m.pickContact();
+    expect(picked.m.store.get().amountText).toBe('');
+  });
+
+  it('an amount the member typed stays when the field is edited', async () => {
+    const { m } = model(fakePay().api, { camera: codes(withAmount) });
+    await m.scan();
+    m.setAmount('12');
+    m.setRecipient('+972500000003');
+    expect(m.store.get().amountText).toBe('12');
+  });
+});
+
 describe('requests, splits and the inbox (M16–M18)', () => {
   it('a request needs a recipient and an amount; the note goes as written', async () => {
     const { api, created, requests } = fakePay();

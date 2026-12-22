@@ -15,7 +15,10 @@ export default function RecipientScreen() {
 export function RecipientView({ model }: { model: PayModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
-  useEffect(() => void model.loadOffers(), [model]);
+  useEffect(() => {
+    void model.loadOffers();
+    return () => model.leave();
+  }, [model]);
   return (
     <Screen title={t('pay.recipient.title', locale)} testID="screen-pay-recipient" footer={<Button label={t('common.continue', locale)} onPress={model.goAmount} disabled={!s.recipient.trim()} testID="recipient-continue" />}>
       {s.error ? <PayErrorBanner error={s.error} testID="recipient-error" /> : null}

@@ -155,4 +155,17 @@ describe.each(['en', 'he'] as const)('scan and contacts follow the device (T-175
     await tap('recipient-continue');
     expect(router.current()).toBe(`/pay/amount?to=${BOB}&amount=&currency=ILS`);
   });
+
+  it.each([
+    ['home', 'pay-scan'],
+    ['recipient', 'recipient-scan'],
+  ] as const)('a code read after the member left the %s screen opens nothing', async (view, button) => {
+    let answer!: (r: ScanResult) => void;
+    const router = mount(locale, view, { camera: { scanOnce: () => new Promise<ScanResult>((r) => (answer = r)) } });
+    await act(async () => undefined);
+    await tap(button);
+    cleanup();
+    await act(async () => answer({ status: 'granted', payload: `zuz://pay?to=${BOB}` }));
+    expect(router.current()).toBe('/pay');
+  });
 });
