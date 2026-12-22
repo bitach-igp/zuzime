@@ -94,12 +94,13 @@ export function checkBill(d: BillDraft, market: 'IL' | 'US', today: string): { o
   const problems: BillProblem[] = [];
   const description = d.description.trim();
   if (!description || description.length > DESCRIPTION_MAX) problems.push('description');
-  const minor = parseShekels(d.amountText);
+  const currency = market === 'US' ? 'USD' : 'ILS';
+  const minor = parseShekels(d.amountText, currency);
   if (minor === undefined) problems.push('amount');
   else if (minor > MAX_FEE_MINOR) problems.push('over_max');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d.dueDate) || d.dueDate < today || d.dueDate > addDays(today, 366)) problems.push('due');
   if (problems.length || minor === undefined) return { ok: false, problems };
-  return { ok: true, body: { description, amount: { minor: minor.toString(), currency: market === 'US' ? 'USD' : 'ILS' }, dueDate: d.dueDate, members: { kind: 'all' } } };
+  return { ok: true, body: { description, amount: { minor: minor.toString(), currency }, dueDate: d.dueDate, members: { kind: 'all' } } };
 }
 
 export type BillOutcome = { kind: 'done'; batch: FeeBatch } | { kind: 'invalid'; problems: BillProblem[] } | { kind: 'off' } | { kind: 'error'; code: string };

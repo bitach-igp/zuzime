@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { money } from '@zuz/domain';
 import { memoryAdminData } from '../data/memory.ts';
 import type { PlanVersionRow } from '../data/types.ts';
-import { byPlan, canDecide, monthlyPrice, parsePlanForm, parseVersionKey, priceMinor, versionKey, workedMonthly } from './view.ts';
+import { byPlan, canDecide, monthlyPrice, parsePlanForm, parseVersionKey, priceMinor, problemWords, versionKey, workedMonthly } from './view.ts';
 
 const FIN_A = { subject: 'fin-a', roles: ['finance'] };
 const FIN_B = { subject: 'fin-b', roles: ['finance'] };
@@ -24,6 +24,11 @@ describe('T-0933 plans model', () => {
     expect(parsePlanForm({ ...form, price: '0', termMonths: '13', market: 'EU', planCode: 'Club IL', dataGb: 'five', fxMarkup: '150', effectiveFrom: '2027-02-30', reason: ' ' })).toEqual({ ok: false, problems: ['code', 'market', 'price', 'term', 'data', 'fx', 'date', 'reason'] });
     for (const bad of ['-5', '1.234', '100000.01', 'ten']) expect(priceMinor(bad), bad).toBeUndefined();
     expect(priceMinor('100000')).toBe(10_000_000n);
+    expect(priceMinor('20,000.50')).toBe(2_000_050n);
+    for (const bad of ['1,50', '1 50', '0,500', '1,8,00', '$180']) expect(parsePlanForm({ ...form, price: bad }), bad).toEqual({ ok: false, problems: ['price'] });
+    expect(parsePlanForm({ ...form, market: 'US', price: '$180' })).toMatchObject({ ok: true, input: { price: money(18_000n, 'USD') } });
+    expect(parsePlanForm({ ...form, market: 'US', price: '₪180' })).toEqual({ ok: false, problems: ['price'] });
+    expect(problemWords('price')).toBe('Enter the price for the whole term, above zero and at most 100,000.00, like 180.00.');
     expect(parsePlanForm({ ...form, termMonths: '2.5' })).toEqual({ ok: false, problems: ['term'] });
   });
 
