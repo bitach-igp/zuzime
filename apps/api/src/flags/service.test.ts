@@ -169,3 +169,47 @@ describe('R8b: institutions.usBankingRecon on a simulator port (T-1520)', () => 
     expect(await requests()).toBe(0);
   });
 });
+
+// T-1820: webhooks.outbound goes on in production only once the events port is bound to something other than its simulator.
+describe('webhooks.outbound on the events port (T-1820)', () => {
+  const FLAG = 'webhooks.outbound';
+  const REFUSED = { code: 'VALIDATION_FAILED', message: 'Flag webhooks.outbound cannot go on: port events is still a simulator' };
+  const { registry } = createRegistry('sim');
+  // The same registry with the events port answering another mode.
+  const bound = Object.create(registry, {
+    bindingFor: { value: (cap: string, m: 'US' | 'IL') => (cap === 'events' ? { ...registry.bindingFor(cap, m)!, mode: 'sandbox' } : registry.bindingFor(cap, m)) },
+  }) as typeof registry;
+  /** The flag service a production app builds, with the app's own flip guard. */
+  const prodFlags = async (r: typeof registry) =>
+    createApp({ db, registry: r, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, refuseFlagsOnSimulators: true, appEnv: 'prod' }).services.flags as FlagService;
+
+  it('refuses the flip at the proposal and again at the approval while the port is a simulator, then completes the two-person flow with another mode bound', async () => {
+    expect(registry.bindingFor('events', 'IL')?.mode).toBe('sim');
+    const onSim = await prodFlags(registry);
+    const onBound = await prodFlags(bound);
+    await expect(onSim.propose(FLAG, true, admin1, 'go', now)).rejects.toMatchObject(REFUSED);
+    expect((await db.query(`select 1 from ops.approval_request where kind = 'flag_flip' and subject like 'webhooks.outbound:%'`)).rows).toHaveLength(0);
+
+    const req = await onBound.propose(FLAG, true, admin1, 'go', now);
+    expect(req.status).toBe('awaiting_second_approval');
+    await expect(onSim.approve(req.id, admin2, now)).rejects.toMatchObject(REFUSED);
+    expect(await onSim.isOn(FLAG)).toBe(false);
+
+    // The next day's proposal is a fresh request.
+    const later = new Date('2026-11-02T10:00:00Z');
+    const again = await onBound.propose(FLAG, true, admin1, 'go', later);
+    expect(again.status).toBe('awaiting_second_approval');
+    expect(await onBound.isOn(FLAG)).toBe(false);
+    expect((await onBound.approve(again.id, admin2, later)).status).toBe('approved');
+    expect(await onBound.isOn(FLAG)).toBe(true);
+  });
+
+  it('refuses a production boot with the flag on in the store or in the registry default, naming the events port and the flag', async () => {
+    const message = /^Production refuses to start: .*port events is a simulator but flag webhooks\.outbound is on/;
+    // The flag store holds the flip made above.
+    await expect(assertProdSimulatorsSafe('prod', registry, 'IL', flags)).rejects.toThrow(message);
+    const defaultOn = { isOn: async (key: string) => key === FLAG, keys: () => [FLAG] };
+    for (const market of ['IL', 'US'] as const) await expect(assertProdSimulatorsSafe('prod', registry, market, defaultOn)).rejects.toThrow(message);
+    for (const appEnv of ['staging', 'development', 'test']) await expect(assertProdSimulatorsSafe(appEnv, registry, 'IL', defaultOn)).resolves.toBeUndefined();
+  });
+});
