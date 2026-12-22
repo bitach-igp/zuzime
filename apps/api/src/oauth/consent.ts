@@ -12,6 +12,7 @@ import { sha256Buf } from '../crypto/hash.ts';
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import { SCOPES, type ScopeTier } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
+import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
@@ -113,7 +114,7 @@ export class ConsentService {
   }
 }
 
-/** The member app's three calls, under the member's bearer and `mcp.enabled`; approving needs a fresh step-up. */
+/** The member app's three calls, under the member's bearer and `mcp.enabled`; approving needs a fresh step-up and is held for 24 h after a recovery (REQ-AUTH-003). */
 export function consentHandlers(d: { consent: ConsentService; stepUp: StepUpService; flags: FeatureFlags }): Record<'getAgentConsent' | 'approveAgentConsent' | 'denyAgentConsent', Handler> {
   const gate = async () => {
     if (!(await d.flags.isOn(MCP_FLAG))) throw new DomainError('FEATURE_OFF', 'Assistant access is not enabled');
@@ -128,6 +129,7 @@ export function consentHandlers(d: { consent: ConsentService; stepUp: StepUpServ
       const p = requirePrincipal(req);
       await gate();
       await requireStepUp(d.stepUp, req);
+      assertNotRestricted(p, 'agent_grant', req.now);
       const b = (req.body ?? {}) as { scopes?: unknown };
       return ok(await d.consent.approve(req.params['id'] ?? '', p.partyId, b.scopes, req.now));
     }),
