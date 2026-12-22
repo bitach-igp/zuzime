@@ -891,3 +891,27 @@ describe('only staging can name per-diem test enrolments (T-1902)', () => {
     }
   });
 });
+
+// T-1825: the keys the config asks for with PROVIDER_EVENTS=in-house.
+describe('an environment that can run the in-house events adapter passes its keys (T-1825)', () => {
+  /** The keys missing from a Terraform text that gives PROVIDER_EVENTS any value but the literal "sim". */
+  const missing = (hcl: string): string[] => {
+    const code = hcl.replace(/^\s*#.*$/gm, '');
+    const chosen = [...code.matchAll(/\bPROVIDER_EVENTS\s*=\s*([^,}\n]+)/g)].some((m) => m[1]!.trim() !== '"sim"');
+    return chosen ? ['EVENTS_SECRET_PREFIX', 'AWS_REGION'].filter((k) => !new RegExp(`\\b${k}\\s*=`).test(code)) : [];
+  };
+
+  it.each(['infra/terraform/envs/staging/main.tf', 'infra/terraform/envs/prod/main.tf', 'infra/preview/main.tf'])('%s', (file) => {
+    expect(missing(read(file))).toEqual([]);
+  });
+
+  it('the rule names what is missing, for a literal or a variable', () => {
+    for (const value of ['"in-house"', 'var.provider_events']) {
+      expect(missing(`  PROVIDER_EVENTS = ${value}\n`)).toEqual(['EVENTS_SECRET_PREFIX', 'AWS_REGION']);
+      expect(missing(`env = { PROVIDER_EVENTS = ${value}, AWS_REGION = var.region }`)).toEqual(['EVENTS_SECRET_PREFIX']);
+      expect(missing(`  PROVIDER_EVENTS = ${value}\n  EVENTS_SECRET_PREFIX = var.prefix\n  AWS_REGION = var.region\n`)).toEqual([]);
+    }
+    expect(missing('  PROVIDER_EVENTS = "sim"\n')).toEqual([]);
+    expect(missing('  # PROVIDER_EVENTS = "in-house"\n')).toEqual([]);
+  });
+});

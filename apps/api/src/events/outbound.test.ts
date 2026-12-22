@@ -1,7 +1,7 @@
 // TST-NOT-002: outbound webhooks use Standard Webhooks signing with retries (exponential backoff,
 // 72 h) and a replay UI. Given a 500 from the receiver, retries at 5 s, 5 m, 30 m, 2 h, 8 h, 24 h.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { money, uuidv7 } from '@zuz/domain';
+import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { EventsError, EventsSimulator, RETRY_SCHEDULE_MS, fixedClock, type AdvanceableClock, type DeliveryAttempt, type EventsPort } from '@zuz/ports';
 import { exportJWK, generateKeyPair } from 'jose';
 import { SimulatorHost } from '@zuz/simulators';
@@ -664,15 +664,35 @@ describe('publish while webhooks.outbound is off (T-1825, REQ-NOT-002)', () => {
     }
   });
 
+  it('a flag that cannot be read keeps the row for the next run', async () => {
+    const read = flags.isOn;
+    const before = await written();
+    const ci = await event();
+    try {
+      flags.isOn = () => {
+        throw new Error('flag store unavailable');
+      };
+      expect(await drain()).toEqual({ published: 0, failed: 1 });
+      expect(await row(ci)).toEqual({ published: false, attempts: 1 });
+    } finally {
+      flags.isOn = read;
+    }
+    enabled = true;
+    expect(await drain()).toEqual({ published: 1, failed: 0 });
+    expect((await written()).messages).toBe(before.messages + 1);
+    enabled = false;
+  });
+
   it('flag on: one message for a new event, and none for those from the time it was off', async () => {
     await event();
     await drain();
+    const before = await written();
     enabled = true;
     const ci = await event();
     expect(await drain()).toEqual({ published: 1, failed: 0 });
     expect(await drain()).toEqual({ published: 0, failed: 0 });
     expect((await row(ci)).published).toBe(true);
-    expect(await written()).toEqual({ listed: 1, messages: 1, deliveries: 1 });
+    expect(await written()).toEqual({ listed: before.listed + 1, messages: before.messages + 1, deliveries: before.deliveries + 1 });
     enabled = false;
   });
 
@@ -690,4 +710,80 @@ describe('publish while webhooks.outbound is off (T-1825, REQ-NOT-002)', () => {
     expect(await drain(stored)).toEqual({ published: 1, failed: 0 });
     expect(await written()).toEqual({ listed: before.listed + 1, messages: before.messages + 1, deliveries: before.deliveries + 1 });
   }, 20_000);
+});
+
+// T-1825: what the events port refuses or cannot do reaches a caller as one of the API's codes, in a fixed text.
+describe('the events port\'s errors at the service (T-1825, REQ-NOT-002)', () => {
+  const PORT_TEXT = 'port-text-not-for-callers';
+  const fails = (code: ConstructorParameters<typeof EventsError>[0]) => async () => {
+    throw new EventsError(code, PORT_TEXT);
+  };
+  const failing = (code: ConstructorParameters<typeof EventsError>[0]) =>
+    new OutboundEventsService(db, { createEndpoint: fails(code), rotateSecret: fails(code), deleteEndpoint: fails(code), replay: fails(code), listAttempts: fails(code), send: fails(code) } as unknown as EventsPort, ON);
+  const seeded = async () => {
+    const inst = uuidv7();
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Errors', 'IL')`, [inst]);
+    const ep = await svc.createEndpoint({ institutionId: inst, url: `https://hooks.${inst}.example/e`, eventTypes: ['collection.paid'], createdBy: staff }, clock.now());
+    const messageId = `msg_err_${inst}`;
+    await db.query('insert into notify.outbound_message (message_id, outbox_id, institution_id, event_type, sent_at) values ($1, $2, $3, $4, $5)', [messageId, Number.parseInt(inst.slice(-10), 16), inst, 'collection.paid', clock.now()]);
+    return { inst, endpointId: ep.endpointId, messageId };
+  };
+  type Seeded = Awaited<ReturnType<typeof seeded>>;
+  const calls: Record<string, (s: OutboundEventsService, x: Seeded) => Promise<unknown>> = {
+    create: (s, x) => s.createEndpoint({ institutionId: x.inst, url: 'https://hooks.example/new', eventTypes: ['collection.paid'], createdBy: staff }, clock.now()),
+    rotate: (s, x) => s.rotateSecret(x.endpointId, clock.now()),
+    delete: (s, x) => s.deleteEndpoint(x.inst, x.endpointId),
+    replay: (s, x) => s.replay(x.messageId, x.endpointId, staff, clock.now()),
+    list: (s, x) => s.messages(x.inst),
+  };
+  const refusal = async (p: Promise<unknown>) => {
+    const e = await p.then(() => undefined, (err: unknown) => err);
+    expect(e).toBeInstanceOf(DomainError);
+    expect((e as DomainError).message).not.toContain(PORT_TEXT);
+    return (e as DomainError).code;
+  };
+
+  it.each(['create', 'rotate', 'delete', 'replay', 'list'])('%s: an unavailable port is PROVIDER_UNAVAILABLE', async (op) => {
+    expect(await refusal(calls[op]!(failing('PROVIDER_UNAVAILABLE'), await seeded()))).toBe('PROVIDER_UNAVAILABLE');
+  });
+
+  it.each(['create', 'rotate', 'delete', 'replay'])('%s: a request the port does not accept is VALIDATION_FAILED', async (op) => {
+    expect(await refusal(calls[op]!(failing('VALIDATION_FAILED'), await seeded()))).toBe('VALIDATION_FAILED');
+  });
+
+  it.each([['create', 'IDEMPOTENCY_CONFLICT'], ['rotate', 'NOT_FOUND'], ['replay', 'NOT_FOUND']])('%s: an endpoint the port does not have is %s', async (op, code) => {
+    expect(await refusal(calls[op]!(failing('UNKNOWN_ENDPOINT'), await seeded()))).toBe(code);
+  });
+
+  it('replay: a message the port does not have is NOT_FOUND', async () => {
+    expect(await refusal(calls['replay']!(failing('UNKNOWN_MESSAGE'), await seeded()))).toBe('NOT_FOUND');
+  });
+
+  it('delete: an endpoint the port does not have leaves our list and the call succeeds', async () => {
+    const x = await seeded();
+    const s = failing('UNKNOWN_ENDPOINT');
+    expect(await s.deleteEndpoint(x.inst, x.endpointId)).toBe(true);
+    expect(await s.endpoints(x.inst)).toEqual([]);
+  });
+
+  it('delete: while the port is unavailable the endpoint stays in our list', async () => {
+    const x = await seeded();
+    await expect(failing('PROVIDER_UNAVAILABLE').deleteEndpoint(x.inst, x.endpointId)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect((await svc.endpoints(x.inst)).map((e) => e.endpointId)).toEqual([x.endpointId]);
+  });
+
+  it('list: a message the port does not know has no attempts, and the others keep theirs', async () => {
+    const x = await seeded();
+    const other = `msg_known_${x.inst}`;
+    await db.query('insert into notify.outbound_message (message_id, outbox_id, institution_id, event_type, sent_at) values ($1, $2, $3, $4, $5)', [other, Number.parseInt(x.inst.slice(-10), 16) + 1, x.inst, 'collection.paid', new Date(clock.now().getTime() - 1000)]);
+    const attempt = { attemptId: 'att_1', messageId: other, endpointId: x.endpointId, attemptNumber: 1, status: 'succeeded', at: clock.now().toISOString() } as const;
+    const port = { listAttempts: async (id: string) => (id === other ? [attempt] : fails('UNKNOWN_MESSAGE')()) } as unknown as EventsPort;
+    const listed = await new OutboundEventsService(db, port, ON).messages(x.inst);
+    expect(listed.map((m) => [m.messageId, m.attempts])).toEqual([[x.messageId, []], [other, [attempt]]]);
+  });
+
+  it('publish passes the port\'s own error to the publisher', async () => {
+    const m: OutboxMessage = { id: '920001', aggregate: 'collection', aggregateId: uuidv7(), type: 'collection.paid', payload: { institutionId }, createdAt: clock.now().toISOString() };
+    await expect(failing('PROVIDER_UNAVAILABLE').publish(m)).rejects.toBeInstanceOf(EventsError);
+  });
 });

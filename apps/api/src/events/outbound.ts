@@ -2,7 +2,7 @@
 // Webhooks deliveries through the EventsPort (Svix or in-house), with the port's retry ladder
 // (5 s … 24 h, 72 h) and a replay tool for ops. Payloads are thin: ids and a type.
 import { DomainError, uuidv7 } from '@zuz/domain';
-import { EventsError, type DeliveryAttempt, type Endpoint, type EventsPort, type OutboundEventType } from '@zuz/ports';
+import { EventsError, type DeliveryAttempt, type Endpoint, type EventsErrorCode, type EventsPort, type OutboundEventType } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -89,6 +89,28 @@ function institutionEvent(m: OutboxMessage): { type: OutboundEventType; institut
   return { type, institutionId, payload: thin };
 }
 
+/** True for the port's answer of this kind. */
+const isEvents = (e: unknown, code: EventsErrorCode): boolean => e instanceof EventsError && e.code === code;
+
+/**
+ * The port's errors as the API's codes, in fixed texts: the port's own message goes no further. `unknownEndpoint` is what a call
+ * answers when the port does not have the endpoint; anything that is not the port's error passes unchanged. `publish` does not use
+ * this: the publisher records what the port threw.
+ */
+function toDomain(e: unknown, unknownEndpoint: () => DomainError = () => new DomainError('NOT_FOUND', 'Webhook endpoint not found')): unknown {
+  if (!(e instanceof EventsError)) return e;
+  switch (e.code) {
+    case 'PROVIDER_UNAVAILABLE':
+      return new DomainError('PROVIDER_UNAVAILABLE', 'Webhooks are unavailable right now. Please try again.');
+    case 'UNKNOWN_ENDPOINT':
+      return unknownEndpoint();
+    case 'UNKNOWN_MESSAGE':
+      return new DomainError('NOT_FOUND', 'Webhook message not found');
+    case 'VALIDATION_FAILED':
+      return new DomainError('VALIDATION_FAILED', 'The webhook request was not accepted');
+  }
+}
+
 export class OutboundEventsService implements OutboxSink {
   private readonly db: Database;
   private readonly port: EventsPort;
@@ -109,8 +131,7 @@ export class OutboundEventsService implements OutboxSink {
     const unknown = input.eventTypes.filter((t) => !Object.values(INSTITUTION_EVENTS).includes(t));
     if (unknown.length) throw new DomainError('VALIDATION_FAILED', `Unknown event types: ${unknown.join(', ')}`);
     const ep = await this.port.createEndpoint({ institutionId: input.institutionId, url, eventTypes: input.eventTypes }, `ep:${input.institutionId}:${input.idempotencyKey ?? url}`).catch((e: unknown) => {
-      if (e instanceof EventsError && e.code === 'UNKNOWN_ENDPOINT') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key created an endpoint that was deleted');
-      throw e;
+      throw toDomain(e, () => new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key created an endpoint that was deleted'));
     });
     // A reused key answers its first endpoint only for the same request.
     if (ep.url !== url || [...ep.eventTypes].sort().join() !== [...input.eventTypes].sort().join()) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key created a different endpoint');
@@ -119,7 +140,9 @@ export class OutboundEventsService implements OutboxSink {
   }
 
   async rotateSecret(endpointId: string, now: Date, idempotencyKey?: string): Promise<Endpoint> {
-    const ep = await this.port.rotateSecret(endpointId, `rotate:${endpointId}:${idempotencyKey ?? now.getTime()}`);
+    const ep = await this.port.rotateSecret(endpointId, `rotate:${endpointId}:${idempotencyKey ?? now.getTime()}`).catch((e: unknown) => {
+      throw toDomain(e);
+    });
     // The port's time of its latest rotation, written on every call so a repeat also repairs a write that did not happen.
     // It only moves forward: of two rotations at once, the later time stays whichever is written last.
     await this.db.query('update notify.outbound_endpoint set rotated_at = greatest(rotated_at, $2::timestamptz) where endpoint_id = $1', [endpointId, ep.rotatedAt]);
@@ -158,8 +181,9 @@ export class OutboundEventsService implements OutboxSink {
     const reads = await Promise.allSettled(r.rows.map(async (m) => this.port.listAttempts(m.message_id)));
     return r.rows.map((m, i) => {
       const read = reads[i]!;
-      if (read.status === 'rejected') throw read.reason;
-      return { messageId: m.message_id, eventType: m.event_type, sentAt: new Date(m.sent_at).toISOString(), attempts: read.value };
+      // A message the bound port does not know (listed while another adapter was bound) has no attempts to show.
+      if (read.status === 'rejected' && !isEvents(read.reason, 'UNKNOWN_MESSAGE')) throw toDomain(read.reason);
+      return { messageId: m.message_id, eventType: m.event_type, sentAt: new Date(m.sent_at).toISOString(), attempts: read.status === 'fulfilled' ? read.value : [] };
     });
   }
 
@@ -167,7 +191,9 @@ export class OutboundEventsService implements OutboxSink {
   async replay(messageId: string, endpointId: string, by: string, now: Date, idempotencyKey?: string): Promise<DeliveryAttempt> {
     const owned = await this.db.query('select 1 from notify.outbound_message m join notify.outbound_endpoint e on e.institution_id = m.institution_id where m.message_id = $1 and e.endpoint_id = $2 and e.active', [messageId, endpointId]);
     if (owned.rowCount === 0) throw new DomainError('NOT_FOUND', 'Message or endpoint not found for this institution');
-    return this.port.replay(messageId, endpointId, `replay:${messageId}:${endpointId}:${by}:${idempotencyKey ?? uuidv7(now)}`);
+    return this.port.replay(messageId, endpointId, `replay:${messageId}:${endpointId}:${by}:${idempotencyKey ?? uuidv7(now)}`).catch((e: unknown) => {
+      throw toDomain(e);
+    });
   }
 
   /** Console: the institution's live endpoints. The secret is not kept, so it cannot be listed. */
@@ -184,7 +210,10 @@ export class OutboundEventsService implements OutboxSink {
   /** Deactivates at the provider, then here (the table grants no delete, so `active` goes false). */
   async deleteEndpoint(institutionId: string, endpointId: string): Promise<boolean> {
     if (!(await this.owns(institutionId, endpointId))) return false;
-    await this.port.deleteEndpoint(endpointId, `delete:${endpointId}`); // the provider first: a failure leaves the endpoint live and the call retriable
+    // The provider first: a failure leaves the endpoint live and the call retriable. An endpoint it does not have is already gone there.
+    await this.port.deleteEndpoint(endpointId, `delete:${endpointId}`).catch((e: unknown) => {
+      if (!isEvents(e, 'UNKNOWN_ENDPOINT')) throw toDomain(e);
+    });
     const r = await this.db.query('update notify.outbound_endpoint set active = false where endpoint_id = $1 and institution_id = $2 and active', [endpointId, institutionId]);
     return (r.rowCount ?? 0) > 0;
   }

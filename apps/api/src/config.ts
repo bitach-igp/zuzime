@@ -543,7 +543,8 @@ const shared = {
     .max(400, 'must be at most 400 characters')
     .regex(/^[A-Za-z0-9_+=.@-]+(\/[A-Za-z0-9_+=.@-]+)*$/, 'must be a Secrets Manager name with no leading, trailing or double slash')
     .optional(),
-  AWS_REGION: awsRegion().optional(),
+  /** Read by the in-house events adapter only, and checked in `processRules` only then: the runtime sets it for every process. */
+  AWS_REGION: z.string().optional(),
   PROVIDER_FEDERATED_IDP: z.enum(['sim', 'oidc']).default('sim'),
   APPLE_CLIENT_ID: secret().optional(),
   APPLE_TEAM_ID: secret().optional(),
@@ -762,6 +763,8 @@ const processRules = (cfg: unknown, ctx: z.RefinementCtx) => {
   }
   if (c['PROVIDER_EVENTS'] === 'in-house') {
     for (const k of EVENTS_IN_HOUSE_KEYS) if (c[k] === undefined) ctx.addIssue({ code: 'custom', path: [k], message: 'required when PROVIDER_EVENTS=in-house' });
+    const region = awsRegion().optional().safeParse(c['AWS_REGION']);
+    if (!region.success) ctx.addIssue({ code: 'custom', path: ['AWS_REGION'], message: region.error.issues[0]!.message });
   }
   // T-1426: an events topic without its provider receives nothing useful, and a configuration set on another provider describes messages this process never sent.
   for (const [arn, env, provider, set] of [['SES_EVENTS_TOPIC_ARN', 'PROVIDER_NOTIFY_EMAIL', 'ses', 'SES_CONFIGURATION_SET'], ['EUM_EVENTS_TOPIC_ARN', 'PROVIDER_NOTIFY_SMS', 'eum-sms', 'EUM_CONFIGURATION_SET']] as const) {

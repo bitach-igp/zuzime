@@ -1541,6 +1541,13 @@ describe('PROVIDER_EVENTS (T-1825, REQ-NOT-002)', () => {
     }
   });
 
+  it.each(loaders)('%s: AWS_REGION is checked only where the in-house adapter uses it', (_name, load) => {
+    expect(() => load({ ...env, AWS_REGION: 'Not-A-Region-do-not-print' })).not.toThrow();
+    const err = thrown(() => load({ ...inHouse, AWS_REGION: 'Not-A-Region-do-not-print' }));
+    expect(err.invalid.join(' ')).toContain('AWS_REGION');
+    expect(err.message).not.toContain('Not-A-Region');
+  });
+
   it('an unknown value is refused', () => {
     expect(thrown(() => loadApiConfig({ ...env, PROVIDER_EVENTS: 'svix' })).invalid.join(' ')).toContain('PROVIDER_EVENTS');
   });
