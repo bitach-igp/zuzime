@@ -39,6 +39,14 @@ describe('Customer 360 (T-0901)', () => {
     expect(v.audit[0]?.action).toBe('card.unfrozen');
   });
 
+  it('carries the risk level only when the record has one (T-1913)', async () => {
+    const data = memoryAdminData();
+    const [noa] = await data.searchCustomers('noa');
+    const c = (await data.getCustomer(noa!.partyId))!;
+    expect(customer360(c, now)).not.toHaveProperty('riskTier');
+    expect(customer360({ ...c, riskTier: 'trusted' }, now).riskTier).toBe('trusted');
+  });
+
   it('search matches name, phone, email or id and returns summaries only', async () => {
     const data = memoryAdminData();
     expect((await data.searchCustomers('dana@example.com')).map((c) => c.displayName)).toEqual(['Dana Example']);

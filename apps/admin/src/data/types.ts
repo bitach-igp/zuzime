@@ -16,6 +16,8 @@ export interface CustomerSummary {
 }
 
 export interface CustomerRecord extends CustomerSummary {
+  /** Sent only while risk level changes are on (T-1913). */
+  riskTier?: RiskTierName | undefined;
   kyc: { status: 'none' | 'pending' | 'verified' | 'rejected'; tier?: 'T1' | 'T2' | undefined; provider?: string | undefined; checkedAt?: string | undefined };
   memberships: { id: string; planCode: string; status: 'incomplete' | 'active' | 'past_due' | 'paused' | 'cancelled'; funderName?: string | undefined; institutionName?: string | undefined; currentPeriodEnd?: string | undefined }[];
   /** `available` is what the member can spend now, as their Home shows it; `holds` are not in it (ACH, P2P holds). */
@@ -417,7 +419,49 @@ export interface AdminActor {
   sessionId?: string | undefined;
 }
 
+export type RiskTierName = 'new' | 'standard' | 'trusted';
+export type RaiseBlock = 'account_closed' | 'recovery_hold' | 'open_alert' | 'kyc_level';
+export interface RiskTierProposalRow {
+  id: string;
+  /** The member. */
+  partyId: string;
+  from: RiskTierName;
+  to: RiskTierName;
+  /** Staff text. */
+  reason: string;
+  proposedBy: string;
+  status: 'pending' | 'awaiting_second_approval' | 'approved' | 'rejected' | 'expired';
+  expiresAt: string;
+}
+export interface RiskTierRecord {
+  tier: RiskTierName;
+  /** A staff id or `system`; absent while no level was ever set. */
+  setBy?: string | undefined;
+  /** Staff text. */
+  reason?: string | undefined;
+  setAt?: string | undefined;
+  /** The monthly send limit of each level. */
+  limits: Record<RiskTierName, { ILS: Money; USD: Money }>;
+  raiseBlockedBy: RaiseBlock[];
+  open?: RiskTierProposalRow | undefined;
+}
+export interface RiskTierInput {
+  tier: RiskTierName;
+  reason: string;
+  key: string;
+}
+
 export interface AdminData {
+  /** A member's risk level (T-1913, REQ-ADM-007); undefined while the changes are off or there is no such member. */
+  getRiskTier(partyId: string, by: AdminActor): Promise<RiskTierRecord | undefined>;
+  /** The open proposals, oldest first; undefined while the changes are off. */
+  listRiskTierProposals(by: AdminActor): Promise<RiskTierProposalRow[] | undefined>;
+  /** One compliance person proposes; a retry with the same key answers the first proposal, whatever became of it. */
+  proposeRiskTier(partyId: string, input: RiskTierInput, by: AdminActor, now: Date): Promise<RiskTierProposalRow>;
+  /** A different compliance person approves (the level and the limit change) or turns it down with a reason. */
+  approveRiskTier(id: string, by: AdminActor, now: Date): Promise<RiskTierProposalRow>;
+  rejectRiskTier(id: string, reason: string, by: AdminActor, now: Date): Promise<RiskTierProposalRow>;
+
   searchCustomers(query: string): Promise<CustomerSummary[]>;
   getCustomer(partyId: string): Promise<CustomerRecord | undefined>;
 
@@ -730,5 +774,19 @@ export class InstitutionOutcomeUnknownError extends AdminDataError {
 export class StaffOutcomeUnknownError extends AdminDataError {
   constructor(message: string) {
     super('UNAVAILABLE', message);
+  }
+}
+/** A risk level write the API gave no clear answer to (T-1913): it may or may not have been recorded. */
+export class RiskTierOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+/** The API refused a risk level change and named what stops it. */
+export class RiskTierBlockedError extends AdminDataError {
+  readonly blockedBy: readonly RaiseBlock[];
+  constructor(blockedBy: readonly RaiseBlock[], message: string) {
+    super('CONFLICT', message);
+    this.blockedBy = blockedBy;
   }
 }

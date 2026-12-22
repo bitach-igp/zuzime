@@ -4,7 +4,7 @@
 import { validateOrgIdpConfig } from './institutions/org-idp-config.ts';
 import type { Database } from './db.ts';
 import type { StaffAuthPort } from './registry.ts';
-import type { AuthPort, BankPort, BillingPort, CardIssuingPort, EventsPort, FederatedIdPPort, FundingPort, FxPort, InstitutionBankingPort, PayoutPort, KycPort, KybPort, NotifyPort, OrgIdPPort, ProviderRegistry, Market, DocumentStorePort, MemberAccountPort } from '@zuz/ports';
+import type { AuthPort, BankPort, BillingPort, CardIssuingPort, EventsPort, FederatedIdPPort, FundingPort, FxPort, InstitutionBankingPort, PayoutPort, KycPort, KybPort, NotifyPort, OrgIdPPort, ProviderRegistry, Market, DocumentStorePort, MemberAccountPort, ConciergePort } from '@zuz/ports';
 import { isMemberCardPort } from '@zuz/ports';
 import { ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from './http.ts';
 import { authHandlers, bearerMiddleware } from './auth/handlers.ts';
@@ -33,6 +33,8 @@ import { McpHttp, toolContext } from './mcp/http.ts';
 import { lookup } from 'node:dns/promises';
 import { PreferenceService, preferenceHandlers } from './me/preferences.ts';
 import { notificationPreferenceHandlers } from './notify/preference-handlers.ts';
+import { HelpCases } from './help/cases.ts';
+import { helpCaseHandlers } from './help/handlers.ts';
 import { PostgresPreferenceStore } from './notify/preferences.ts';
 import { RecipientProfileService, recipientProfileHandlers } from './identity/recipient-profile.ts';
 import { ReferralService, referralHandlers } from './referral/referral.ts';
@@ -130,6 +132,7 @@ import { perDiemTestRule, type PerDiemTestRuleOptions } from './wallet/per-diem-
 import type { OwnerDetailsReader } from './wallet/sub-accounts.ts';
 import { perDiemPayer } from './wallet/load-payer.ts';
 import { perDiemHome } from './wallet/per-diem-home.ts';
+import { PerDiemSendService } from './wallet/per-diem-send.ts';
 import { perDiemReportHandlers } from './wallet/per-diem-report-handlers.ts';
 import { perDiemRecipientHandlers } from './wallet/per-diem-recipient-handlers.ts';
 import { PerDiemRecipients } from './wallet/per-diem-recipient.ts';
@@ -455,6 +458,7 @@ function buildServices(o: AppOptions) {
   const p2pLimits = new P2pLimitService(o.db, memberships, entitlements, plans);
   const p2pHolds = new P2pHoldService(o.db, ledger, accounts, transfers);
   const preferences = new PreferenceService(o.db);
+  const helpCases = new HelpCases({ db: o.db, port: o.registry.resolve<ConciergePort>('concierge', o.market), provider: o.registry.bindingFor('concierge', o.market)?.provider ?? 'simulator', market: o.market, flags, clock: clock.now, pii });
   const fundingDetails = new FundingDetailsService({ db: o.db, pii, identity, audit });
   const recipientProfile = new RecipientProfileService({ db: o.db, pii, flags });
   const qualification = new QualificationService({ db: o.db, pii, flags, audit, profiles: recipientProfile, ...(o.qualificationBases ? { bases: o.qualificationBases } : {}) });
@@ -474,6 +478,9 @@ function buildServices(o: AppOptions) {
   const tokenEndpoint = new TokenEndpoint(o.db, o.signingKey, oauthConfig);
   // A send to a member who receives in the other currency prices at the club rate with their plan's markup (REQ-PAY-006).
   const p2p = new P2pSendService({ db: o.db, ledger, accounts, transfers, limits: p2pLimits, holds: p2pHolds, kyc, identity, notify: notifyPort, preferences, rates, markups: fx, flags, pii, ...(o.recipientContextThresholds ? { contextThresholds: o.recipientContextThresholds } : {}), ...(o.sendWizardOrganizations ? { wizardOrganizations: o.sendWizardOrganizations } : {}) });
+  // The one per-diem send service (T-1926): the worker's sweep asks it `mayStart`. With no `member-account` binding it has no port and starts nothing.
+  const perDiemSendHome = perDiemHome({ banking: usBanking, kyb: kybGate, provider: accountBinding?.provider ?? 'none' });
+  const perDiemSends = new PerDiemSendService({ db: o.db, flags, market: o.market, transfers, port: accountBinding ? o.registry.resolve<MemberAccountPort>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemSendHome, recipients: new PerDiemRecipients({ db: o.db, provider: accountBinding?.provider ?? 'none', homeOf: perDiemSendHome, identity, kyc }), limits: p2pLimits, identity, kyc, preferences, displayNames, pii, ...(o.recipientContextThresholds ? { contextThresholds: o.recipientContextThresholds } : {}), ...(o.sendWizardOrganizations ? { wizardOrganizations: o.sendWizardOrganizations } : {}) });
   // T-1391: the sender's last wizard values for one recipient (send again); reads the organizations configured now.
   const lastRecipientContext = new LastRecipientContextReader({ db: o.db, pii, organizations: o.sendWizardOrganizations ?? [] });
   // An approved agent intent runs the member's own send or load (T-1008, T-1009), so the intents come after them, and the JIT after the intents.
@@ -507,7 +514,7 @@ function buildServices(o: AppOptions) {
   // webhook-replay job never marks an event the job applied as failed.
   const billingMode = o.registry.bindingFor('billing', o.market)?.mode;
   if (billingMode && billingMode !== 'sim') webhooks.bind(BILLING_WEBHOOK_PROVIDER, { verifier: billingWebhookVerifier(billingPort, flags), process: stripeEventProcessor(inbound) });
-  return { staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
+  return { staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, helpCases, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
 }
 
 /** T-0043: in prod, the reason a flag cannot be turned on (its port is a simulator), else undefined. */
@@ -654,6 +661,7 @@ export function createApp(o: AppOptions): App {
     ...caseHandlers(new OpsCases(o.db, s.audit, o.registry.bindingFor('funding', o.market)?.provider ?? 'simulator')),
     ...preferenceHandlers(s.preferences),
     ...notificationPreferenceHandlers({ store: new PostgresPreferenceStore(o.db), db: o.db }),
+    ...helpCaseHandlers({ cases: s.helpCases, flags: s.flags }),
     ...displayNameHandlers(s.displayNames),
     ...pushTokenHandlers(s.identity),
     ...fundingDetailsHandlers(s.fundingDetails),
