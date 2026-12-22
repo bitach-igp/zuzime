@@ -320,4 +320,24 @@ describe('first physical card (T-1772, TST-CRD-009)', () => {
     expect(shown()).toContain(t(said, 'en'));
     expect(shown()).not.toContain(t(unsaid, 'en'));
   });
+
+  it('after a conflict with cards that cannot be read the screen offers to try again', async () => {
+    let fail = false;
+    const list: CardsApi['listCards'] = async () => (fail ? Promise.reject(new Error('down')) : { items: [virtual] });
+    mount(PhysicalCardScreen, {}, list, {
+      orderPhysical: async () => {
+        fail = true;
+        throw Object.assign(new Error('conflict'), { code: 'IDEMPOTENCY_CONFLICT', status: 409 });
+      },
+    });
+    await settle();
+    await fill();
+    await order();
+    expect(shown()).toContain(t('card.physical.unread', 'en'));
+    expect(shown()).not.toContain(t('card.physical.settling', 'en'));
+    fail = false;
+    await press(t('common.retry', 'en'));
+    expect(shown()).toContain(t('card.physical.settling', 'en'));
+    expect(screen.queryByRole('button', { name: t('common.retry', 'en') })).toBeNull();
+  });
 });

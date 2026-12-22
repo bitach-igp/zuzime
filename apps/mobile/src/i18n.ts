@@ -299,6 +299,8 @@ const en = {
   'card.physical.unconfirmed': 'We could not confirm your order yet. Press Order card to send the same order again. The address stays as you sent it until we know.',
   'card.physical.earlier': 'An earlier order was not confirmed. If it went through, the card goes to the address you gave then.',
   'card.physical.settling': 'An earlier order is still being settled. Try again in a little while.',
+  'card.physical.unread': 'We could not read your cards. Try again.',
+  'card.physical.closed': 'That card is closed. You can order a new one.',
   'card.lost.body.noReplacement': 'We will close this card immediately and remove it from every wallet.',
   'card.physical.exists': 'A physical card is already on its way or in use. Report it lost to order a replacement.',
   'card.activate.title': 'Activate your card',
@@ -1457,10 +1459,12 @@ const he: Record<CopyKey, string> = {
   'card.physical.required': 'נא למלא {field}.',
   // DRAFT, unreviewed (T-1772): joins the open Hebrew copy review.
   'card.physical.unavailable': 'כרטיס פיזי לא זמין כרגע.',
-  'card.physical.unconfirmed': 'עדיין לא הצלחנו לאשר את ההזמנה. לחצו על ״הזמנת כרטיס״ כדי לשלוח את אותה הזמנה שוב. הכתובת נשארת כפי ששלחתם עד שנדע.',
+  'card.physical.unconfirmed': 'עדיין לא קיבלנו תשובה על ההזמנה. לחצו על ״הזמנת כרטיס״ כדי לשלוח את אותה הזמנה שוב. הכתובת נשארת כפי ששלחתם עד שנדע.',
   // DRAFT, unreviewed (T-1772): joins the open Hebrew copy review.
-  'card.physical.earlier': 'הזמנה קודמת לא אושרה. אם היא עברה, הכרטיס יישלח לכתובת שמסרתם אז.',
+  'card.physical.earlier': 'לא קיבלנו תשובה על הזמנה קודמת. אם היא עברה, הכרטיס יישלח לכתובת שמסרתם אז.',
   'card.physical.settling': 'הזמנה קודמת עדיין בטיפול. נסו שוב בעוד זמן קצר.',
+  'card.physical.unread': 'לא הצלחנו לקרוא את הכרטיסים שלכם. נסו שוב.',
+  'card.physical.closed': 'הכרטיס הזה סגור. אפשר להזמין כרטיס חדש.',
   'card.lost.body.noReplacement': 'נסגור את הכרטיס מיד ונסיר אותו מכל הארנקים.',
   'card.physical.exists': 'כרטיס פיזי כבר בדרך או בשימוש. דווחו עליו כאבוד כדי להזמין חלופה.',
   'card.activate.title': 'הפעלת הכרטיס',

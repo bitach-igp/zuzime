@@ -716,7 +716,7 @@ describe('an order left unconfirmed (T-1772, TST-CRD-009)', () => {
     await (await open()).orderPhysical();
     const model = await open();
     await model.orderPhysical();
-    expect(model.store.get()).toMatchObject({ error: 'card.banner.closed', notice: undefined, orderKey: undefined, earlier: false, busy: false });
+    expect(model.store.get()).toMatchObject({ error: 'card.physical.closed', notice: undefined, orderKey: undefined, earlier: false, busy: false });
     await model.orderPhysical();
     expect(sent[2]!.key).not.toBe(sent[0]!.key);
   });
@@ -747,5 +747,85 @@ describe('an order left unconfirmed (T-1772, TST-CRD-009)', () => {
     finish();
     await pending;
     expect(unsettledOrder.get().key).toBeUndefined();
+  });
+
+  it.each([
+    ['no answer', lose],
+    ['a consent refusal', refuse('CONSENT_REQUIRED', 422)],
+  ] as [string, Answer][])('a late refusal of the first request while a repeat is in flight: after %s for the repeat the key is still kept', async (_name, repeat) => {
+    const finish: (() => void)[] = [];
+    const later = (answer: Answer): Answer => (land) => new Promise((resolve, reject) => finish.push(() => void answer(land).then(resolve, reject)));
+    const { open, sent } = visits(later(refuse('FORBIDDEN', 403)), later(repeat));
+    const first = await open();
+    const one = first.orderPhysical();
+    first.close();
+    const second = await open();
+    const two = second.orderPhysical();
+    finish[0]!();
+    await one;
+    finish[1]!();
+    await two;
+    expect(unsettledOrder.get().key).toBe(sent[0]!.key);
+  });
+
+  it('a late answer for one member leaves the next member\'s key alone', async () => {
+    let finish!: () => void;
+    const { open, sent } = visits((land) => new Promise((resolve) => (finish = () => resolve(land()))), lose);
+    const first = await open();
+    const pending = first.orderPhysical();
+    first.close();
+    forgetUnsettledOrder();
+    await (await open()).orderPhysical();
+    expect(sent[1]!.key).not.toBe(sent[0]!.key);
+    finish();
+    await pending;
+    expect(unsettledOrder.get().key).toBe(sent[1]!.key);
+  });
+
+  it('reading the cards again after a lost answer, and finding the card, clears the key', async () => {
+    const { open } = visits(async (land) => {
+      land();
+      throw lostAnswer();
+    });
+    await (await open()).orderPhysical();
+    expect(unsettledOrder.get().key).toBeUndefined();
+  });
+
+  it.each([
+    ['a first', [refuse('IDEMPOTENCY_CONFLICT', 409)], false],
+    ['a repeated', [lose, refuse('IDEMPOTENCY_CONFLICT', 409)], true],
+  ] as [string, Answer[], boolean][])('%s conflict with cards that cannot be read says so, and trying again reads them', async (_name, answers, repeated) => {
+    const { open, api, sent, land } = visits(...answers);
+    if (repeated) await (await open()).orderPhysical();
+    const model = await open();
+    const read = api.listCards;
+    api.listCards = async () => Promise.reject(lostAnswer());
+    await model.orderPhysical();
+    expect(model.store.get()).toMatchObject({ error: 'card.physical.unread', busy: false });
+    expect(unsettledOrder.get().key).toBe(repeated ? sent[0]!.key : undefined);
+    await model.checkCards();
+    expect(model.store.get()).toMatchObject({ error: 'card.physical.unread', busy: false });
+    api.listCards = read;
+    await model.checkCards();
+    expect(model.store.get()).toMatchObject({ error: 'card.physical.settling', busy: false });
+    land();
+    await model.checkCards();
+    expect(orderRowShown(model.store.get())).toBe(false);
+    expect(model.store.get().error).toBe('card.physical.exists');
+    expect(unsettledOrder.get().key).toBeUndefined();
+    expect(sent).toHaveLength(answers.length);
+  });
+
+  it('a read tried again that arrives after the screen closed writes nothing', async () => {
+    const { open, api } = visits();
+    const model = await open();
+    let arrive!: (v: { items: Card[] }) => void;
+    api.listCards = () => new Promise((resolve) => (arrive = resolve));
+    const pending = model.checkCards();
+    model.close();
+    const closed = model.store.get();
+    arrive({ items: [physical()] });
+    await pending;
+    expect(model.store.get()).toBe(closed);
   });
 });

@@ -63,8 +63,17 @@ describe('branding guard (T-1191)', () => {
 
 describe('physical card order copy (T-1772, REQ-CRD-011)', () => {
   it('has the new lines in both languages, naming no provider or issuer', () => {
-    for (const key of ['card.physical.unavailable', 'card.physical.unconfirmed', 'card.physical.earlier', 'card.physical.settling', 'card.lost.body.noReplacement'] as const) {
+    for (const key of ['card.physical.unavailable', 'card.physical.unconfirmed', 'card.physical.earlier', 'card.physical.settling', 'card.physical.unread', 'card.physical.closed', 'card.lost.body.noReplacement'] as const) {
       for (const locale of ['en', 'he'] as const) expect(COPY[locale][key], `${locale} ${key}`).not.toMatch(/crowded|issuer|provider|processor|bank/i);
     }
+  });
+
+  it('tells an order with no answer without the Hebrew words for approval', () => {
+    for (const key of ['card.physical.unconfirmed', 'card.physical.earlier'] as const) expect(COPY.he[key], key).not.toMatch(/אושר|לאשר/);
+  });
+
+  it('after a closed card says that another can be ordered', () => {
+    expect(COPY.en['card.physical.closed']).toMatch(/order/i);
+    expect(COPY.he['card.physical.closed']).toMatch(/להזמין/);
   });
 });

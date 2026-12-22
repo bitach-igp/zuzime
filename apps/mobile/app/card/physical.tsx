@@ -55,6 +55,7 @@ export function PhysicalCardView({ model }: { model: CardModel }) {
     <Screen title={t('card.physical.title', locale)} subtitle={t('card.physical.subtitle', locale)} testID="screen-card-physical" footer={<Button label={t('card.physical.order', locale)} onPress={() => void model.orderPhysical()} loading={s.busy} testID="physical-order" />}>
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="physical-error" /> : null}
       {s.error === 'payout.error.consent' ? <Button label={t('payout.consent.review', locale)} variant="secondary" onPress={() => router.push(href(CONSENT_HREF, { returnTo: '/card/physical' }))} testID="physical-consent" /> : null}
+      {s.error === 'card.physical.unread' ? <Button label={t('common.retry', locale)} variant="secondary" onPress={() => void model.checkCards()} loading={s.busy} testID="physical-reread" /> : null}
       {earlier}
       <Toggle label={t('card.physical.country.US', locale)} hint={t('card.physical.country', locale)} value={a.country === 'US'} onChange={(v) => model.setAddress({ country: v ? 'US' : 'IL' })} disabled={Boolean(s.orderKey)} testID="physical-country" />
       {FIELDS.filter((f) => f.key !== 'region' || a.country === 'US').map((f) => (
