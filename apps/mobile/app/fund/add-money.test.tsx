@@ -261,9 +261,44 @@ describe('TST-WAL-002 return and expiry on the screen (T-1770)', () => {
     return m;
   }
 
-  it.each(['en', 'he'] as const)('the screen that made the payment says not to pay again while it is open (%s)', async (locale) => {
-    await paying(locale);
+  it.each(['en', 'he'] as const)('the screen making its first payment shows the page without the continuing words, and shows them once a check has no answer (%s)', async (locale) => {
+    let answer: Load | Error = page;
+    const m = mount(() => { if (answer instanceof Error) throw answer; return answer; }, { ach: true, locale });
+    await screen.findByTestId('fund-method-hosted');
+    await act(async () => m.setMethod('hosted'));
+    await act(async () => m.setAmount('100'));
+    await act(async () => m.setConsent(true));
+    await act(async () => m.confirm());
+    expect(screen.getByTestId('fund-hosted-pending')).toBeTruthy();
+    expect(screen.queryByTestId('fund-continuing')).toBeNull();
+    answer = new TypeError('Failed to fetch');
+    await act(async () => m.checkPending());
     expect(screen.getByTestId('fund-continuing').textContent).toContain(COPY[locale]['fund.continuing'].split('{amount}')[1]);
+  });
+
+  it('a payment taken up from an earlier visit shows the continuing words above its page', async () => {
+    const pending = createPendingLoadStore();
+    pending.write('p1', { partyId: 'p1', key: 'key-0001', body: { memberPartyId: 'p1', amount: page.amount, method: 'hosted', purseCurrency: 'USD', consent: true } });
+    mount(page, { ach: true, pending });
+    await screen.findByTestId('fund-hosted-pending');
+    expect(screen.getByTestId('fund-continuing')).toBeTruthy();
+  });
+
+  it('a failed answer after a processing receipt shows no receipt', async () => {
+    let state: Load['state'] = 'requires_action';
+    const m = mount(() => ({ ...page, state }), { ach: true });
+    await screen.findByTestId('fund-method-hosted');
+    await act(async () => m.setMethod('hosted'));
+    await act(async () => m.setAmount('100'));
+    await act(async () => m.setConsent(true));
+    await act(async () => m.confirm());
+    state = 'processing';
+    await act(async () => m.checkPending());
+    expect(screen.getByTestId('fund-receipt')).toBeTruthy();
+    state = 'failed';
+    await act(async () => m.checkPending());
+    expect(screen.queryByTestId('fund-receipt')).toBeNull();
+    expect(screen.getByTestId('fund-error').textContent).toBe(COPY.en['fund.hosted.failed']);
   });
 
   it.each(['en', 'he'] as const)('an expired page shows Check and not Reopen (%s)', async (locale) => {

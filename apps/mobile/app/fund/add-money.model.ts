@@ -74,7 +74,7 @@ export interface AddMoneyState {
   /** The Idempotency-Key of the attempt in flight or being retried; a changed input starts a new attempt. */
   attemptKey?: string | undefined;
   /** A payment not yet finished (T-1769), shown instead of the form; `restored` when this screen found it rather than made it. */
-  held?: { amount: Money; restored: boolean } | undefined;
+  held?: { amount: Money; restored: boolean; unknown?: boolean } | undefined;
   busy: boolean;
   needsStepUp: boolean;
   receipt?: Receipt | undefined;
@@ -279,7 +279,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
   const settle = async (load: Load, paid: Money, method: Method, checking: boolean, byMember: boolean): Promise<void> => {
     const credited = load.credited ? fromWire(load.credited) : paid;
     const receipt: Receipt = { state: load.state, method, paid, credited, rateVersion: load.rateVersion, holdUntil: load.holdUntil };
-    if (load.state === 'failed') return store.patch({ busy: false, attemptKey: undefined, pending: undefined, error: { key: method === 'hosted' ? 'fund.hosted.failed' : 'fund.declined' } });
+    if (load.state === 'failed') return store.patch({ busy: false, attemptKey: undefined, pending: undefined, receipt: undefined, error: { key: method === 'hosted' ? 'fund.hosted.failed' : 'fund.declined' } });
     if (load.state === 'requires_action') {
       if (load.action) return showPage(load.action.url, load.action.expiresAt, checking);
       if (!load.clientSecret || !deps.paymentSheet) return store.patch({ busy: false, error: { key: 'common.error.generic' } });
@@ -291,7 +291,8 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     store.patch({ busy: false, attemptKey: undefined, pending: undefined, receipt });
   };
 
-  const heldFrom = (record: PendingLoad, restored: boolean) => ({ amount: fromWire(record.body.amount), restored });
+  /** `unknown`: the last request for it brought no answer this screen can read its outcome from. */
+  const heldFrom = (record: PendingLoad, restored: boolean, unknown = false) => ({ amount: fromWire(record.body.amount), restored, ...(unknown ? { unknown } : {}) });
   const release = () => {
     kept = undefined;
     store.patch({ held: undefined });
@@ -303,6 +304,13 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     // The form, should it return, is on the account the payment was for, while that account is still offered.
     if (store.get().members.some((m) => m.partyId === memberPartyId)) store.patch({ memberPartyId });
     store.patch({ held: heldFrom(record, true), attemptKey: record.key, pending: undefined, receipt: undefined, error: undefined, notice: undefined, needsStepUp: false });
+  };
+
+  /** A first post refused after its bound, in a way that shows nothing was sent, lets the record go unless its key has been posted again. */
+  const unsent = (record: PendingLoad, e: unknown) => {
+    if (pending.posts(record.key) !== 1 || !lets(e, true, record.body.method === 'hosted')) return;
+    pending.done(record.key);
+    if (kept?.key === record.key) release();
   };
 
   /** Sends `record`, the first time or again. `checking` leaves the payment page closed; `byMember` is false for the repeat on opening. */
@@ -344,8 +352,8 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       await settle(load, fromWire(record.body.amount), method, checking, byMember);
     } catch (e) {
       const p = problemFor(e, method);
-      // An answer past the bound is not shown, but a load it proves is still recorded (T-1769).
-      if (e instanceof NoAnswer) void request?.then(() => theirs() && keep(record), () => undefined);
+      // An answer past the bound is not shown: a load it proves is still recorded (T-1769), and a refusal of the first post still counts.
+      if (e instanceof NoAnswer) void request?.then(() => theirs() && keep(record), (late: unknown) => first && theirs() && unsent(record, late));
       if (!theirs()) return store.patch({ busy: false });
       const stored = pending.peek();
       const answered = record.answered || (stored?.key === record.key && stored.answered);
@@ -354,12 +362,13 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
         pending.done(record.key);
         release();
         if (!first) store.patch({ attemptKey: undefined });
-      } else store.patch({ held: heldFrom(record, store.get().held?.restored ?? false) });
+      } else store.patch({ held: heldFrom(record, store.get().held?.restored ?? false, true) });
       if (p === 'stepUp') return store.patch({ busy: false, needsStepUp: true });
       if (p === 'expired') {
-        store.patch({ busy: false, notice: { key: 'fund.quote.expired' } });
-        // A payment still held shows no form, so there is nothing to price.
-        if (!store.get().held && !closed) await requote();
+        // A payment still held shows no form and a closed screen none either, so no fresh quote is made or spoken of.
+        const again = !store.get().held && !closed;
+        store.patch({ busy: false, ...(again ? { notice: { key: 'fund.quote.expired' } } : {}) });
+        if (again) await requote();
         return;
       }
       // The key stays: retrying this attempt after a network error replays it rather than paying twice.

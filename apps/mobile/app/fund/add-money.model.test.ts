@@ -988,6 +988,7 @@ describe('TST-WAL-002 return and expiry (T-1770)', () => {
     await t.model.confirm();
     await back(t);
     expect([t.loads.map((l) => l.key), t.quotes.length]).toEqual([['key-2', 'key-2'], 1]);
+    expect(t.model.store.get().notice).toBeUndefined();
   });
 
   it('with nothing pending a return sends nothing', async () => {
@@ -1227,6 +1228,109 @@ describe('TST-WAL-002 return and expiry (T-1770)', () => {
     expect(next.model.store.get()).toMatchObject({ attemptKey: 'key-1', held: { restored: true } });
     clock.ms += RETURN_GAP_MS;
     await back(next);
+    expect(restarted.read(SELF)?.key).toBe('key-1');
+  });
+
+  it('a failed answer takes away the receipt an earlier check showed', async () => {
+    const processing: Load = { id: 'l1', amount: AMOUNT, state: 'processing' };
+    const t = await pay(fresh(), [pageLoad(), processing, failed]);
+    await t.model.checkPending();
+    expect(t.model.store.get().receipt).toMatchObject({ state: 'processing' });
+    clock.ms += RETURN_GAP_MS;
+    await back(t);
+    expect(t.model.store.get()).toMatchObject({ receipt: undefined, error: { key: 'fund.hosted.failed' } });
+  });
+
+  it('a payment is marked as of unknown outcome after a check with no answer, until the next answer', async () => {
+    const t = await pay(fresh(), [pageLoad(), lost(), pageLoad()]);
+    expect(t.model.store.get().held).toEqual({ amount: { minor: 10000n, currency: 'USD' }, restored: false });
+    await t.model.checkPending();
+    expect(t.model.store.get().held).toMatchObject({ unknown: true });
+    await t.model.checkPending();
+    expect(t.model.store.get().held).toEqual({ amount: { minor: 10000n, currency: 'USD' }, restored: false });
+  });
+
+  it('a screen closed when its quote is refused as expired says nothing of a fresh one', async () => {
+    const g = gate();
+    const t = await screenOver(fresh(), { loads: [refuse(409, 'QUOTE_EXPIRED')], onPost: () => g.shut });
+    t.model.setMethod('card');
+    t.model.setAmount('100');
+    await t.model.setPurse('ILS');
+    const paying = t.model.confirm();
+    t.close();
+    g.open();
+    await paying;
+    expect([t.model.store.get().notice, t.quotes.length]).toEqual([undefined, 1]);
+  });
+
+  /** A first post past its bound; `refuseLate(error)` then lets it end in that refusal. */
+  async function pastBound(pending: PendingLoadStore, opts: Parameters<typeof setup>[0] = {}) {
+    vi.useFakeTimers();
+    let refuseLate!: (e: Error) => Promise<unknown>;
+    const out = new Promise<never>((_ok, no) => (refuseLate = (e) => (no(e), vi.advanceTimersByTimeAsync(0))));
+    let posts = 0;
+    const t = await screenOver(pending, { onPost: () => (++posts === 1 ? out : undefined), ...opts });
+    t.model.setMethod('card');
+    t.model.setAmount('100');
+    void t.model.confirm();
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    return { ...t, refuseLate };
+  }
+
+  it.each([
+    ['a cancelled passkey', new PasskeyCancelled()],
+    ['no passkey on the device', new NoPasskey()],
+    ['a refusal', refuse(422, 'LIMIT_EXCEEDED')],
+  ])('%s that ends a first post past its bound lets the record go as in time', async (_name, error) => {
+    const pending = fresh();
+    const t = await pastBound(pending);
+    await t.refuseLate(error);
+    expect([pending.read(SELF), t.model.store.get().held]).toEqual([undefined, undefined]);
+  });
+
+  it.each([
+    ['a lost answer', lost()],
+    ['a server error', refuse(500, 'INTERNAL')],
+    ['a conflict', refuse(409, 'IDEMPOTENCY_CONFLICT')],
+  ])('%s past the bound keeps the record', async (_name, error) => {
+    const pending = fresh();
+    const t = await pastBound(pending);
+    await t.refuseLate(error);
+    expect(pending.read(SELF)?.key).toBe('key-1');
+    expect(t.model.store.get().held).toBeDefined();
+  });
+
+  it('a late refusal keeps the record once the same key has been posted again', async () => {
+    const pending = fresh();
+    const t = await pastBound(pending, { loads: [lost()] });
+    await t.model.checkPending();
+    await t.refuseLate(new PasskeyCancelled());
+    expect(pending.read(SELF)?.key).toBe('key-1');
+    expect(t.model.store.get().held).toBeDefined();
+  });
+
+  it('a late refusal keeps the record after the member changed', async () => {
+    const pending = fresh();
+    const t = await pastBound(pending);
+    me.id = OTHER;
+    await t.refuseLate(new PasskeyCancelled());
+    expect(pending.peek()?.key).toBe('key-1');
+  });
+
+  it('a late refusal of a repeat after a restart keeps the record', async () => {
+    const secure = phone();
+    const first = fresh();
+    first.bind(secure);
+    await pay(first, [lost()]);
+    const restarted = createPendingLoadStore();
+    restarted.bind(secure);
+    vi.useFakeTimers();
+    let refuseLate!: (e: Error) => void;
+    const out = new Promise<never>((_ok, no) => (refuseLate = no));
+    void screenOver(restarted, { onPost: () => out });
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    refuseLate(new PasskeyCancelled());
+    await vi.advanceTimersByTimeAsync(0);
     expect(restarted.read(SELF)?.key).toBe('key-1');
   });
 });

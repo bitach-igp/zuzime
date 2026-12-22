@@ -102,7 +102,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fund-error" /> : null}
       {s.notice ? <Banner tone="warning" body={t(s.notice.key, locale, s.notice.vars)} testID="fund-notice" /> : null}
 
-      {s.held && !s.receipt ? <Banner tone="info" body={t('fund.continuing', locale, { amount: fmt(s.held.amount, locale) })} testID="fund-continuing" /> : null}
+      {s.held && !s.receipt && (s.held.restored || s.held.unknown || !s.pending) ? <Banner tone="info" body={t('fund.continuing', locale, { amount: fmt(s.held.amount, locale) })} testID="fund-continuing" /> : null}
 
       {s.pending?.expired ? (
         <Card testID="fund-hosted-pending">
