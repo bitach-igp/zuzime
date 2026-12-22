@@ -1,29 +1,41 @@
-// The release of held per-diem sends (T-1736, REQ-PAY-003, REQ-AUTH-003): a send whose hold has ended moves to `started` and its one move runs.
+// The per-diem sends nobody is waiting on (T-1736, T-1926, REQ-PAY-003, REQ-PAY-012, REQ-AUTH-003): a held send is released once its hold ends, a
+// `started` send whose caller went away is run again under its own workflow id, and an end the legs show is recorded.
 //
-// Directly before each release and again directly before the move, `mayStart` is read, and nothing goes to the bank on any answer but `ok`. A send
-// due more than `SEND_LATE_MS` ago is ended unsent whatever it would answer. With a flag off or no binding nothing is released, and late sends are
-// still ended. No lock and no transaction is held over `mayStart` or a bank call: the release is one conditional update, so two passes, or a pass
-// and the member's cancel, have one winner.
+// Directly before each release and each start, `mayStart` is read, and nothing goes to the bank on any answer but `ok`. A send due more than
+// `SEND_LATE_MS` ago is ended unsent whatever it would answer. With a flag off or no binding nothing is released or started; ends are still
+// recorded and late sends still ended, with their usage given back. This file takes no lock and opens no transaction around `mayStart` or a move:
+// the release is one conditional update, so two passes, or a pass and the member's cancel, have one winner. The move itself holds its leg claim,
+// a transaction, over each bank call (per-diem-leg.ts), so two runs of one move make one bank call for a leg.
 //
-// A row that throws is counted and the pass goes on; a database that does not answer ends nothing. Counts only in the result. A `started` send
-// whose move did not finish here is not read again by this pass (T-1926), and nothing hosts it yet.
+// A send with no first leg, or one still `created`, is this pass's to start; `resumePerDiemMoves` selects only a first leg past that.
+//
+// A row that throws is counted and the pass goes on; a database that does not answer ends nothing. Counts only in the result.
 import { DomainError } from '@zuz/domain';
 import { isMemberAccountPort } from '@zuz/ports';
 import type { P2pLimitService } from '../p2p/limits.ts';
 import { PER_DIEM_FLAG } from './member-accounts.ts';
-import { MOVE_FLAG, refuseUnsentMove, runPerDiemMove, type PerDiemMoveDeps } from './per-diem-move.ts';
+import { reopenableCase } from './load-cases.ts';
+import { RESUME_BLOCKED_CASE, resumeBlockedKey } from './per-diem-move-resume.ts';
+import { legKey, MOVE_FLAG, refuseUnsentMove, runPerDiemMove, type PerDiemMoveDeps } from './per-diem-move.ts';
 import { endHeldSend, finishSend } from './per-diem-send-outcome.ts';
-import { dueHeldSends, moveSend, type PerDiemSend, type SendCursor, type SendPage } from './per-diem-send-store.ts';
+import { dueHeldSends, moveSend, startedSends, type PerDiemSend, type SendCursor, type SendPage, type SendPageOptions } from './per-diem-send-store.ts';
 import type { PerDiemSendService } from './per-diem-send.ts';
 
-/** How many held sends one pass reads. ASSUMED. */
+/** How many rows one pass reads of the held sends, and of the started ones. ASSUMED. */
 export const SEND_SWEEP_LIMIT = 20;
 /** A send due longer ago than this is never started. ASSUMED. */
 export const SEND_LATE_MS = 24 * 60 * 60 * 1000;
+/** A `started` send that changed this recently is left to whoever changed it. */
+export const SEND_RESTART_AFTER_MS = 60 * 1000;
 
 export interface PerDiemSendSweepDeps extends PerDiemMoveDeps {
   limits: Pick<P2pLimitService, 'giveBack'>;
   sends: Pick<PerDiemSendService, 'mayStart'>;
+}
+
+export interface SendSweepCursors {
+  held?: SendCursor | undefined;
+  started?: SendCursor | undefined;
 }
 
 export interface SendSweepResult {
@@ -33,12 +45,14 @@ export interface SendSweepResult {
   started: number;
   /** Sends this pass ended without running a move. */
   ended: number;
-  /** Ends recorded from the legs after a move. */
+  /** Ends recorded from the legs after a move, or for a move that ran earlier. */
   finished: number;
+  /** Resume-blocked cases this pass opened or reopened. */
+  blocked: number;
   errors: number;
-  /** The cursor for the next pass, kept by the caller. */
-  next: SendCursor | undefined;
-  /** The first error of a row, for the caller to raise after it has kept `next`. */
+  /** The cursors for the next pass, kept by the caller. */
+  next: SendSweepCursors;
+  /** The first error, for the caller to raise after it has kept `next`. */
   fault?: unknown;
 }
 
@@ -84,20 +98,60 @@ async function held(deps: PerDiemSendSweepDeps, send: PerDiemSend, now: Date, re
   await start(deps, send, now, result);
 }
 
-/**
- * One pass over a page of this market's due held sends, oldest first. A row that throws is `fault`, next to the cursor; a throw of the read
- * itself is thrown, and the caller keeps the cursor it had.
- */
-export async function sweepPerDiemSends(deps: PerDiemSendSweepDeps, now: Date, opts: { limit?: number; after?: SendCursor | undefined } = {}): Promise<SendSweepResult> {
-  const found: SendPage = await dueHeldSends(deps.db, deps.transfers.market, now, { limit: opts.limit ?? SEND_SWEEP_LIMIT, after: opts.after });
-  const result: SendSweepResult = { released: 0, started: 0, ended: 0, finished: 0, errors: 0, next: found.next };
-  for (const send of found.sends) {
-    try {
-      await held(deps, send, now, result);
-    } catch (e) {
-      result.errors += 1;
-      if (!('fault' in result)) result.fault = e;
-    }
+async function started(deps: PerDiemSendSweepDeps, send: PerDiemSend, now: Date, result: SendSweepResult): Promise<void> {
+  const out = await deps.transfers.byKey(legKey(send.workflowId, 'out'));
+  if (!out || out.state === 'created') {
+    if (now.getTime() - send.updatedAt.getTime() <= SEND_RESTART_AFTER_MS) return;
+    if (isLate(send, now)) return closeUnsent(deps, send, now, result);
+    if (await mayMove(deps)) await start(deps, send, now, result);
+    return;
   }
+  // A first leg staff cancelled or reversed: no pass can end the send, so a person is asked.
+  if (out.state === 'cancelled' || out.state === 'reversed') {
+    const opened = await reopenableCase(deps.db, {
+      kind: RESUME_BLOCKED_CASE,
+      dedupeKey: resumeBlockedKey(send.workflowId, out.id),
+      severity: 'high',
+      payload: { workflowId: send.workflowId, reason: `out_${out.state}` },
+      now,
+    });
+    if (opened) result.blocked += 1;
+    return;
+  }
+  if (await finishSend(deps, send.id, now)) result.finished += 1;
+}
+
+/**
+ * One pass over this market's due held sends and its started ones, a page of each, oldest first. It never throws for a row or for a read: the
+ * first error is `fault`, next to the cursors.
+ */
+export async function sweepPerDiemSends(deps: PerDiemSendSweepDeps, now: Date, opts: { limit?: number; after?: SendSweepCursors } = {}): Promise<SendSweepResult> {
+  const market = deps.transfers.market;
+  const limit = opts.limit ?? SEND_SWEEP_LIMIT;
+  const result: SendSweepResult = { released: 0, started: 0, ended: 0, finished: 0, blocked: 0, errors: 0, next: {} };
+  const fail = (e: unknown): void => {
+    result.errors += 1;
+    if (!('fault' in result)) result.fault = e;
+  };
+  const pass = async (key: keyof SendSweepCursors, read: (o: SendPageOptions) => Promise<SendPage>, each: typeof held): Promise<void> => {
+    const after = opts.after?.[key];
+    let found: SendPage;
+    try {
+      found = await read({ limit, after });
+    } catch (e) {
+      result.next[key] = after;
+      return fail(e);
+    }
+    result.next[key] = found.next;
+    for (const send of found.sends) {
+      try {
+        await each(deps, send, now, result);
+      } catch (e) {
+        fail(e);
+      }
+    }
+  };
+  await pass('held', (o) => dueHeldSends(deps.db, market, now, o), held);
+  await pass('started', (o) => startedSends(deps.db, market, o), started);
   return result;
 }
