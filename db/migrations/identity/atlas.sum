@@ -1,4 +1,4 @@
-h1:6Z2cCjX+PL82+/D7iWGV2Kl6jxF4YZTEMLRpAO/QC8Q=
+h1:fzDYwY6/ZqmrIBD+GQb7p0vlKeQCQXsXyUHLpXE9moA=
 0001_kyc.sql h1:FpvIGeWI6qULwIcRVQsX2b0iWZH2NQNoChGmS/7+b74=
 0002_member_preference.sql h1:YIyQ9EcJSY/sXcRG+pkWoTZghqAK8VU9PIuD8PqRjM8=
 0003_accounts_and_sessions.sql h1:KOfIoCFz2Rlp+SauWFZJbEn8yNpaJ4EPtwTZJQPw5Tg=
@@ -20,3 +20,4 @@ h1:6Z2cCjX+PL82+/D7iWGV2Kl6jxF4YZTEMLRpAO/QC8Q=
 0019_otp_challenge.sql h1:fqIBRoI0WTma8jGf9vgG29121HPH/0rMKqSE1F/tJO0=
 0020_otp_start_release.sql h1:3UGeydOZVBn+/cbDHirZWIX0OMdEVgZG6ro4gfbLKYc=
 0021_social_flow.sql h1:SUd9BUTZEmxAAgoXrnxJf7S5bLKbanBh1lXHbAJMXgs=
+0022_erase_social_flow.sql h1:Z41TXHTicHT6m2SE5oySDS+CIYxxwdgg92GOPKgAsdU=

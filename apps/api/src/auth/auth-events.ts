@@ -6,27 +6,43 @@
 // records an ops.auth_event_attempt row with exponential backoff (1 minute doubling to 1 hour); the batch takes only due events, ordered by
 // when they are due, so events that keep failing never hold back a newer one. After AUTH_EVENT_MAX_ATTEMPTS tries, or when an undelivered
 // event leaves the 7-day window, a terminal attempt row stops it and `auth.alert_undelivered` is emitted (a ticket alarm).
-// The event body holds no IdP claim: type, party, device id and time only (and, for an added passkey, its credential id in the key).
+// The event body holds no IdP claim: type, party, device id and time only (and, in the key, an added passkey's credential id, or a changed
+// sign-in method's provider and the id of the change, T-1917).
 // The alert's copy and channel are a messaging card; this slice pushes the security template to the devices that have a push token.
 import { uuidv7, type Metrics } from '@zuz/domain';
 import { NotifyError, type NotifyPort } from '@zuz/ports';
 import { sha256Url } from '../crypto/hash.ts';
 import type { Database, SqlClient } from '../db.ts';
-import type { IdentityRepository } from './repository.ts';
+import type { FederatedLinkProvider, IdentityRepository } from './repository.ts';
 
-export type AuthEvent = { type: 'new_device_sign_in'; partyId: string; deviceId: string; at: string } | { type: 'passkey_added'; partyId: string; deviceId: string; at: string; credentialId: string };
+/** `changeId` is the id of the flow that added the link, or of the removal; `deviceId` the device that made the change. */
+export type SignInMethodEvent = { type: 'sign_in_method_added' | 'sign_in_method_removed'; partyId: string; deviceId: string; at: string; provider: FederatedLinkProvider; changeId: string };
+
+export type AuthEvent = { type: 'new_device_sign_in'; partyId: string; deviceId: string; at: string } | { type: 'passkey_added'; partyId: string; deviceId: string; at: string; credentialId: string } | SignInMethodEvent;
 
 /** Where a sign-in puts its event. `emit` resolves only once the event is durable; a replay of the same event is a no-op. */
 export interface AuthEventSink {
   emit(event: AuthEvent): Promise<void>;
 }
 
-/** A new device alerts once per party and device; an added passkey once per credential (a retried emit is one row). */
+/** A new device alerts once per party and device; an added passkey once per credential; a changed sign-in method once per change. */
 export function authEventKey(e: AuthEvent): string {
-  return e.type === 'new_device_sign_in' ? `new_device_sign_in:${e.partyId}:${e.deviceId}` : `passkey_added:${e.partyId}:${e.credentialId}`;
+  switch (e.type) {
+    case 'new_device_sign_in':
+      return `${e.type}:${e.partyId}:${e.deviceId}`;
+    case 'passkey_added':
+      return `${e.type}:${e.partyId}:${e.credentialId}`;
+    default:
+      return `${e.type}:${e.partyId}:${e.provider}:${e.changeId}`;
+  }
 }
 
-export const AUTH_EVENT_TEMPLATES: Readonly<Record<AuthEvent['type'], string>> = { new_device_sign_in: 'security.new_device_sign_in', passkey_added: 'security.passkey_added' };
+export const AUTH_EVENT_TEMPLATES: Readonly<Record<AuthEvent['type'], string>> = {
+  new_device_sign_in: 'security.new_device_sign_in',
+  passkey_added: 'security.passkey_added',
+  sign_in_method_added: 'security.sign_in_method_added',
+  sign_in_method_removed: 'security.sign_in_method_removed',
+};
 /** The consumer's cycle; a security alert goes out within a minute. */
 export const AUTH_EVENT_CYCLE_MS = 30_000;
 /** An event older than this is not sent any more: a week-old "new device" alert tells the member nothing they can still act on. */
@@ -48,8 +64,11 @@ interface EventRow {
 }
 const toEvent = (r: EventRow): AuthEvent => {
   const base = { partyId: r.party_id, deviceId: r.device_id, at: new Date(r.occurred_at).toISOString() };
-  // The credential id is kept in the key only (passkey_added:{party uuid}:{credential id}); a uuid has no colon.
-  return r.type === 'passkey_added' ? { type: 'passkey_added', ...base, credentialId: r.key.split(':').slice(2).join(':') } : { type: 'new_device_sign_in', ...base };
+  // What the row has no column for is kept in the key only (see authEventKey); a uuid and a provider have no colon.
+  if (r.type === 'new_device_sign_in') return { type: r.type, ...base };
+  const rest = r.key.split(':').slice(2);
+  if (r.type === 'passkey_added') return { type: r.type, ...base, credentialId: rest.join(':') };
+  return { type: r.type, ...base, provider: rest[0] as FederatedLinkProvider, changeId: rest.slice(1).join(':') };
 };
 
 /** The production sink: one insert per event, `on conflict (key) do nothing`. */
@@ -188,7 +207,8 @@ export class AuthEventDelivery {
   }
 
   /**
-   * Sends the alert to every other device of the member with a push token; the device that signed in is never told about itself.
+   * Sends the alert to every other device of the member with a push token; the device that signed in is never told about itself. A changed
+   * sign-in method (T-1917) goes to every device with a push token, and its key also names the token (a hash).
    * Returns the number of devices the provider accepted.
    * - A thrown error (the provider unreachable) fails the whole event, which is retried with backoff.
    * - A `failed` result with RATE_LIMITED or PROVIDER_UNAVAILABLE is transient: the other devices are still tried, then the event fails
@@ -201,12 +221,14 @@ export class AuthEventDelivery {
    */
   private async deliver(eventId: string, e: AuthEvent, priorAttempts: number): Promise<number> {
     const port = this.d.notify();
-    const targets = (await this.d.identity.listDevices(e.partyId)).filter((d) => d.deviceId !== e.deviceId && d.pushToken);
+    const method = e.type === 'sign_in_method_added' || e.type === 'sign_in_method_removed';
+    const targets = (await this.d.identity.listDevices(e.partyId)).filter((d) => (method || d.deviceId !== e.deviceId) && d.pushToken);
     let sent = 0;
     let transient = false;
     for (const t of targets) {
-      const base = `auth-event:${eventId}:${sha256Url(t.deviceId).slice(0, 22)}`;
-      const message = { channel: 'push' as const, to: t.pushToken!, template: AUTH_EVENT_TEMPLATES[e.type], locale: 'en' as const, data: { at: e.at }, category: 'security' as const };
+      // The adapter answers a repeated key from its store, and that answer belongs to one token.
+      const base = `auth-event:${eventId}:${sha256Url(t.deviceId).slice(0, 22)}${method ? `:${sha256Url(t.pushToken!).slice(0, 16)}` : ''}`;
+      const message = { channel: 'push' as const, to: t.pushToken!, template: AUTH_EVENT_TEMPLATES[e.type], locale: 'en' as const, data: method ? { provider: e.provider, at: e.at } : { at: e.at }, category: 'security' as const };
       try {
         let outcome: 'sent' | 'final' | 'transient' = 'transient';
         for (let suffix = 0; suffix <= priorAttempts && outcome === 'transient'; suffix += 1) {

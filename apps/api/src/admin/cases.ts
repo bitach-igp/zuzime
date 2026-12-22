@@ -12,6 +12,7 @@ import { requireStaff } from './staff-token.ts';
 import { ok, route, type Handler } from '../http.ts';
 import { iso } from '../dates.ts';
 import { clearMarker, getMarker, putMarker } from '../ops/workflow-marker.ts';
+import { HELD_CASE, UNMATCHED_CASE } from '../payouts/service.ts';
 import { OWNER_FAILED_CASE, ownerKind } from '../wallet/sub-accounts.ts';
 import { STUCK_CASE as MOVE_STUCK_CASE } from '../wallet/per-diem-move.ts';
 import { RESUME_BLOCKED_CASE as MOVE_RESUME_BLOCKED_CASE } from '../wallet/per-diem-move-resume.ts';
@@ -27,6 +28,8 @@ const inTx = (tx: SqlClient): Database => ({ query: tx.query, transaction: async
 
 export const OPS_CASE_KINDS = [
   'suspense', 'deposit_not_on_statement', 'payout_account_mismatch', 'balance_break', 'system_total_break', 'unbalanced_journal', 'kyb_application', 'subaccount_owner_failed', 'card_dispute', 'fx_conversion_unclear',
+  // T-1907: a payout held for a person, and a rail message no payout answers.
+  HELD_CASE, UNMATCHED_CASE,
   // T-1340: the per-diem and allowance money paths' cases, each constant imported from the module that writes it.
   MOVE_STUCK_CASE, MOVE_RESUME_BLOCKED_CASE, CREDIT_STUCK_CASE, RAIL_CASE, ALLOWANCE_RESUME_BLOCKED_CASE, PAYMENT_CONFLICT_CASE, LATE_LEG_CASE, OWNER_REJECTED_CASE,
   // T-1338: the per-diem closure cases.
