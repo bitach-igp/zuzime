@@ -10,7 +10,16 @@ describe.skipIf(!on)('Crowded per-diem move sandbox', () => {
   it('moves one cent between two per-diem accounts, proves both legs and the replay, and returns it', async () => {
     // Each line is written at once, not held for the end of the test, so Ctrl+C or the time limit does not lose it. Value-free by
     // construction: fixed words, states, booleans, counts, milliseconds, error class and code.
-    const result = await perDiemMoveCheckFromEnv(process.env, { fetch: globalThis.fetch, print: (line) => writeSync(1, `${line}\n`) });
+    let written = 0;
+    const result = await perDiemMoveCheckFromEnv(process.env, {
+      fetch: globalThis.fetch,
+      print: (line) => {
+        writeSync(1, `${line}\n`);
+        written += 1;
+      },
+    });
+    // A write that failed did not stop the run: give the whole record again.
+    if (result && written < result.lines.length) console.info(result.lines.join('\n'));
     expect(result?.ok).toBe(true);
   }, 900_000);
 });

@@ -82,7 +82,11 @@ export async function perDiemMoveCheckFromEnv(env: Env, deps: CheckDeps): Promis
   const lines: string[] = [];
   const say = (line: string): void => {
     lines.push(line);
-    deps.print?.(line);
+    try {
+      deps.print?.(line);
+    } catch {
+      // Output only (a full pipe answers EAGAIN): a move under way must not stop for it. The line is still in `lines`.
+    }
   };
   const config = readConfig(env);
   if (typeof config === 'string') {

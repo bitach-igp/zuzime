@@ -269,6 +269,18 @@ describe('the per-diem move sandbox check (T-1729)', () => {
     expect(printed).toEqual(['refused: CI set', 'result: FAIL']);
   }, 60_000);
 
+  it('a line that cannot be written does not stop a run mid-move', async () => {
+    const w = await world();
+    w.deps.print = () => {
+      throw Object.assign(new Error('resource temporarily unavailable'), { code: 'EAGAIN' });
+    };
+    const r = await w.run();
+    expect(r.ok).toBe(true);
+    expect(r.lines.at(-1)).toBe('result: PASS');
+    expect(w.payments()).toHaveLength(4);
+    expect(w.balances()).toEqual(START);
+  }, 60_000);
+
   it('is refused under CI, with no request', async () => {
     const w = await world();
     for (const CI of ['true', '1', 'false']) expect(await w.run({ CI })).toEqual({ ok: false, lines: ['refused: CI set', 'result: FAIL'] });
