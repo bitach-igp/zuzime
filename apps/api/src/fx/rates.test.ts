@@ -376,4 +376,14 @@ describe('the approval and its effect are one (T-1894)', () => {
     spy.mockRestore();
     expect(await state(rate.id)).toEqual({ rate: 'superseded', request: 'awaiting_second_approval', decisions: 1, active, audit: 0 });
   });
+
+  it('a first approval of a request that holds no decision does not complete it, and activates nothing', async () => {
+    const skip = vi.spyOn(a.services.approvals, 'decide').mockImplementationOnce(async (id) => (await a.services.approvals.get(id))!);
+    const rate = await propose();
+    skip.mockRestore();
+    const before = await state(rate.id);
+    expect(before).toMatchObject({ decisions: 0 });
+    expect(await r.approve(rate.id, finance(), T0)).toMatchObject({ rate: { status: 'proposed' }, approval: { status: 'awaiting_second_approval' } });
+    expect(await state(rate.id)).toEqual({ ...before, request: 'awaiting_second_approval', decisions: 1 });
+  });
 });

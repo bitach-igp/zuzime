@@ -3,7 +3,7 @@
 // what the account holds, the limit and what the run needs, and pays a ₪6,000 one, leaving −₪5,000; without a
 // limit a run larger than the balance is refused; two runs started together on the last headroom pay once;
 // payouts never use the credit line.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
@@ -265,5 +265,30 @@ describe('the approval and its effect are one (T-1894)', () => {
     await approve(first.id, admin(), new Date(NOW.getTime() + 60_000));
     await approve(second.id);
     expect((await app.services.institutionCredit.limit(inst, 'ILS')).minor).toBe(700_000n);
+  });
+
+  it('a first approval of a request that holds no decision does not complete it, and sets nothing', async () => {
+    const inst = await institution(0n);
+    const skip = vi.spyOn(app.services.approvals, 'decide').mockImplementationOnce(async (id) => (await app.services.approvals.get(id))!);
+    const req = await propose(inst);
+    skip.mockRestore();
+    const r = await approve(req.id);
+    expect(r).toMatchObject({ request: { status: 'awaiting_second_approval' } });
+    expect(r.limit).toBeUndefined();
+    expect(await state(inst, req.id)).toEqual(open);
+  });
+
+  it('the KYB decision is the one that stands once the request is held, not an earlier reading', async () => {
+    const inst = await institution(0n);
+    const req = await propose(inst);
+    const decide = app.services.approvals.decide.bind(app.services.approvals);
+    const change = vi.spyOn(app.services.approvals, 'decide').mockImplementationOnce(async (id, by, decision, now, opts) => {
+      const out = await decide(id, by, decision, now, opts);
+      await decideKyb(opts.tx!, inst, 'approved_with_limits');
+      return out;
+    });
+    await expect(approve(req.id)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+    change.mockRestore();
+    expect(await state(inst, req.id)).toEqual(open);
   });
 });

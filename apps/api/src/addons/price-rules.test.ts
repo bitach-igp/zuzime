@@ -150,4 +150,13 @@ describe('the approval and its effect are one (T-1894)', () => {
     spy.mockRestore();
     expect(await state(id)).toEqual({ ...open, rule: 'rejected' });
   });
+
+  it('a first approval of a request that holds no decision does not complete it, and activates nothing', async () => {
+    const skip = vi.spyOn(app.services.approvals, 'decide').mockImplementationOnce(async (id) => (await app.services.approvals.get(id))!);
+    const id = await propose();
+    skip.mockRestore();
+    expect(await state(id)).toEqual({ ...open, decisions: 0 });
+    expect(await rules().approve(id, finance(), NOW)).toMatchObject({ rule: { state: 'proposed' }, approval: { status: 'awaiting_second_approval' } });
+    expect(await state(id)).toEqual(open);
+  });
 });
