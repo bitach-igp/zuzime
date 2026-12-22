@@ -674,3 +674,27 @@ describe('T-1634 legal errors: the API field is carried and a failed read is "un
     await expect((await dataWith(route(() => Response.json({ items: [] }), () => problemOf(403, 'FORBIDDEN', 'no')))).listLegalProposals(WHO)).rejects.toMatchObject({ code: 'FORBIDDEN' });
   });
 });
+
+describe('adding a person to a KYB record (T-1796)', () => {
+  const WHO = { subject: '01932e5a-0000-7000-8000-00000000d0a1', roles: ['compliance'] };
+  const NOW = new Date('2026-12-22T09:00:00Z');
+  const INST = '01932e5a-0000-7000-8000-0000000000f1';
+
+  it('sends the path, the body and the form key; FORBIDDEN, a 409 and a 422 become AdminDataError codes', async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const answers = [Response.json({ id: 'p-1', fullName: 'Dov Example', roles: ['board'] }, { status: 201 }), problemOf(403, 'FORBIDDEN', 'no'), problemOf(409, 'IDEMPOTENCY_CONFLICT', 'another'), problemOf(422, 'VALIDATION_FAILED', 'bad')];
+    const seen: unknown[] = [];
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      seen.push({ method: init?.method, path: new URL(String(input)).pathname, key: new Headers(init?.headers).get('idempotency-key'), body: JSON.parse(String(init?.body)) });
+      return answers.shift()!;
+    };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl });
+    const add = () => data.addKybPerson(INST, { fullName: 'Dov Example', roles: ['board'] }, 'form-key-1', WHO, NOW);
+    await add();
+    expect(seen).toEqual([{ method: 'POST', path: `/v1/admin/institutions/${INST}/kyb/people`, key: 'form-key-1', body: { fullName: 'Dov Example', roles: ['board'] } }]);
+    await expect(add()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(add()).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(add()).rejects.toMatchObject({ code: 'INVALID' });
+  });
+});
