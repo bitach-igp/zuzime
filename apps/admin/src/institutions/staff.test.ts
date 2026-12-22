@@ -52,11 +52,11 @@ describe('the staff forms (T-1801)', () => {
     expect([canManageStaff(ADA), canManageStaff(FERN)]).toEqual([true, false]);
   });
 
-  it('says who asked: you, the institution’s own admin, or Zuz staff', () => {
+  it('says who asked: you, the institution’s own admin, or only that the person is not on the list', () => {
     const staff = [{ partyId: OTHER, role: 'admin' as const, active: true, phoneMasked: '•••• 4444' }];
     expect(askedBy(grant(), staff, ADA)).toBe('you');
     expect(askedBy(grant({ requestedBy: OTHER }), staff, ADA)).toBe('the institution’s admin •••• 4444');
-    expect(askedBy(grant(), staff, BEN)).toBe(`Zuz staff ${ADA.subject}`);
+    expect(askedBy(grant(), staff, BEN)).toBe(`${ADA.subject}, who is not on this staff list`);
   });
 
   it('knows the only active admin', () => {
@@ -183,6 +183,58 @@ describe('the staff page and its actions (T-1801)', () => {
     html = await page();
     expect(html).toContain('only active admin');
     expect(html).not.toContain('not active staff now');
+  });
+
+  it('says on the add form and on a lower grant that the only admin’s role would change, and leaves the institution with none', async () => {
+    const words = 'leaves the institution with no admin';
+    await send({ ...add, role: 'staff' });
+    expect(await page()).not.toContain(words);
+    await send({ ...add, role: 'admin', key: 'attempt-key-0002' });
+    actor = BEN;
+    await send({ action: 'approve', grantId: (await read()).pendingGrants[0]!.id });
+    const [only] = (await read()).staff;
+    let html = await page();
+    expect(html).toContain(`${only!.phoneMasked} is the only active admin: adding them here as staff or finance replaces that role and ${words}.`);
+    // A grant of the same role changes nothing for them.
+    await send({ ...add, role: 'admin', key: 'attempt-key-0005' });
+    expect(await page()).not.toContain('approving replaces that role');
+    await send({ ...add, key: 'attempt-key-0003' });
+    html = await page();
+    expect(html).toContain(`This is the only active admin: approving replaces that role and ${words}.`);
+    // With a second active admin neither is said.
+    await send({ ...add, partyId: OTHER, role: 'admin', key: 'attempt-key-0004' });
+    actor = ADA;
+    await send({ action: 'approve', grantId: (await read()).pendingGrants.find((g) => g.partyId === OTHER)!.id });
+    expect(await page()).not.toContain(words);
+  });
+
+  it('never tells a repeat that answers a closed grant as asked', async () => {
+    for (const over of [{ status: 'expired' }, { status: 'rejected' }, { expiresAt: NOW.toISOString() }] as Partial<StaffGrantRow>[]) {
+      data.assignInstitutionStaff = async () => ({ grant: grant(over) });
+      expect(to(await send(add)), JSON.stringify(over)).toBe(`${back}?error=GRANT_CLOSED`);
+    }
+    expect(await page({ error: 'GRANT_CLOSED' })).toContain('closed without the role being given');
+  });
+
+  it('says an approval that does not yet apply the role is recorded', async () => {
+    data.approveStaffGrant = async () => ({ applied: false });
+    expect(to(await send({ action: 'approve', grantId: grant().id }))).toBe(`${back}?done=approval_recorded`);
+    expect(await page({ done: 'approval_recorded' })).toContain('still needs another admin');
+  });
+
+  it('answers too many tries as 429 on add, in place, and with its code on remove and approve', async () => {
+    const limited = async () => {
+      throw new errors.AdminDataError('CONFLICT', 'Slow down', 'rate');
+    };
+    data.assignInstitutionStaff = data.removeInstitutionStaff = data.approveStaffGrant = limited;
+    const res = await send(add);
+    expect(res.status).toBe(429);
+    expect(await res.text()).toContain('name="key" value="attempt-key-0001"');
+    const prompted = await send(add, true);
+    expect(prompted.status).toBe(429);
+    expect(await prompted.json()).toMatchObject({ detail: staffErrorWords('RATE') });
+    expect(to(await send({ action: 'remove', partyId: NOA, reason: 'Left' }))).toBe(`${back}?error=RATE`);
+    expect(to(await send({ action: 'approve', grantId: grant().id }))).toBe(`${back}?error=RATE`);
   });
 
   it('keeps the key and the typed text in the body after a refused or unclear add, and nothing in an address', async () => {

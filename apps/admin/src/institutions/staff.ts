@@ -13,11 +13,11 @@ const sameId = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerC
 export const canApprove = (g: StaffGrantRow, actor: AdminActor, now: Date): boolean =>
   canManageStaff(actor) && !sameId(g.requestedBy, actor.subject) && g.status === 'awaiting_second_approval' && Date.parse(g.expiresAt) > now.getTime();
 
-/** Who asked: the institution's own admin is on its staff list; anyone else is Zuz staff. */
+/** Who asked: you, the institution's own admin on its staff list, or an id this list does not have. */
 export function askedBy(g: StaffGrantRow, staff: readonly InstitutionStaffRow[], actor: AdminActor): string {
   if (sameId(g.requestedBy, actor.subject)) return 'you';
   const own = staff.find((s) => sameId(s.partyId, g.requestedBy));
-  return own ? `the institution’s admin ${own.phoneMasked ?? own.partyId}` : `Zuz staff ${g.requestedBy}`;
+  return own ? `the institution’s admin ${own.phoneMasked ?? own.partyId}` : `${g.requestedBy}, who is not on this staff list`;
 }
 
 export const isOnlyActiveAdmin = (m: InstitutionStaffRow, staff: readonly InstitutionStaffRow[]): boolean =>

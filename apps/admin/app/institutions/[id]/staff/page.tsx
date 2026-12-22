@@ -21,6 +21,7 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
   const action = `${base}/staff/actions`;
   const manages = canManageStaff(actor);
   const now = new Date();
+  const onlyAdmin = inst.staff.find((s) => isOnlyActiveAdmin(s, inst.staff));
   const who = (partyId: string) => inst.staff.find((s) => s.partyId === partyId)?.phoneMasked ?? partyId;
   return (
     <>
@@ -72,6 +73,7 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
             <dd>{g.expiresAt.slice(0, 16).replace('T', ' ')} UTC</dd>
           </dl>
           {inst.staff.some((s) => s.partyId === g.partyId && s.active) ? null : <p className="tag amber">This person is not active staff now: approving makes them active staff with this role.</p>}
+          {g.partyId === onlyAdmin?.partyId && g.role !== 'admin' ? <p className="tag amber">This is the only active admin: approving replaces that role and leaves the institution with no admin.</p> : null}
           {canApprove(g, actor, now) ? (
             <form method="post" action={action} aria-label="Approve this grant">
               <input type="hidden" name="action" value="approve" />
@@ -132,6 +134,9 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
           <p className="muted">
             The staff role applies at once. Finance and admin apply when a different admin approves. A role for someone already on the list replaces the one they hold.
           </p>
+          {onlyAdmin ? (
+            <p className="tag amber">{`${onlyAdmin.phoneMasked ?? onlyAdmin.partyId} is the only active admin: adding them here as staff or finance replaces that role and leaves the institution with no admin.`}</p>
+          ) : null}
           <input type="hidden" name="action" value="add" />
           <input type="hidden" name="key" value={randomUUID()} />
           <div className="grid">
