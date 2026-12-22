@@ -370,7 +370,8 @@ proof of step 12 checked 0 accounts and 0 postings.
   NEW instance, never over the live one (RUN-08, item 3): `aws rds restore-db-instance-to-point-in-time`, source staging's
   instance, a new identifier (the command is not in the setup docs: confirm it and write down the arguments used). Note the
   start time, the time the new instance is `available`, and the source's `LatestRestorableTime`. On the restored instance
-  run the migrations (`node db/migrate.mjs`), then the balance proof (`BalanceProof`).
+  run the migrations (`node db/migrate.mjs`), then the balance proof with the read only command of RUN-08, "Ledger first"
+  (`apps/worker/src/ledger/balance-proof-cli.ts`, T-1727); it prints `vacuous: ledger has no postings` when the ledger is empty.
 - **RUN-08 items a drill skips**, each written as skipped in the evidence: stop writes ("flip every money flag off through
   two admins, then the maintenance banner"); "tell the bank contact"; rebuild the balance cache (`rebuildBalanceCache`, which
   runs with the money flags off); reconcile against every provider; point the app at the restored instance and re-enable
@@ -491,7 +492,7 @@ step number and a card id; leave blank until then).
 | Step | Card |
 |---|---|
 | 4 | T-1722 (the real pipe), T-1723 (the provider secrets container) |
-| 12 | findings, no card yet |
+| 12 | T-1727 (the balance proof entry point); the other findings, a repeat of the drill once the ledger holds postings and the RPO window, have no card |
 | 17 | T-1724 (the pager address) |
 
-Step 17 passed and has a card for what the run found; step 12 passed on the mechanics and its findings have no card yet.
+Step 17 passed and has a card for what the run found; step 12 passed on the mechanics; its finding that the balance proof had no entry point has a card, and its other findings (repeat the drill once the ledger holds postings; the RPO window) have none yet.
