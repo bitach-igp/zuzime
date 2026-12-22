@@ -91,6 +91,10 @@ const thresholdMinor = () => z.string().regex(/^[1-9]\d{0,14}$/, 'must be a posi
 /** An https URL with a host. The message never quotes the value. */
 const httpsUrl = () => z.string().refine((v) => /^https:\/\/[^/\s?#]+/.test(v) && URL.canParse(v), 'must be an https URL');
 
+/** Exactly `https://<host>/auth/social/callback`: no query, fragment or credentials. The message never quotes the value. */
+const socialCallbackUrl = () =>
+  z.string().refine((v) => URL.canParse(v) && v.startsWith('https://') && v === `${new URL(v).origin}/auth/social/callback`, 'must be an https URL with the path /auth/social/callback and no query');
+
 /**
  * One or two comma-separated secrets (the current endpoint secret and, during a rotation, the previous one). The parser reports
  * only the rule that failed, never a value; a repeated secret is a rotation that rotated nothing.
@@ -197,10 +201,12 @@ export const PROVIDER_PORTS = {
     },
   },
   'org-idp': { env: 'PROVIDER_ORG_IDP', adapters: { workos: ['WORKOS_CLIENT_ID', 'WORKOS_API_KEY', 'WORKOS_WEBHOOK_SECRET'] } },
-  // Sign in with Apple and Google are offered together or not at all (auth.social.enabled, REQ-AUTH-004): one set holds both.
+  // Sign in with Apple and Google are offered together or not at all (auth.social.enabled, REQ-AUTH-004): one set holds both, and
+  // the one redirect address registered at each. The address is a plain value (`plain`, below), built by Terraform from the domain.
   'federated-idp': {
     env: 'PROVIDER_FEDERATED_IDP',
-    adapters: { oidc: ['APPLE_CLIENT_ID', 'APPLE_TEAM_ID', 'APPLE_KEY_ID', 'APPLE_PRIVATE_KEY', 'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'] },
+    adapters: { oidc: ['APPLE_CLIENT_ID', 'APPLE_TEAM_ID', 'APPLE_KEY_ID', 'APPLE_PRIVATE_KEY', 'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'SOCIAL_CALLBACK_URL'] },
+    plain: { oidc: ['SOCIAL_CALLBACK_URL'] },
   },
   // T-0041: Stripe backs funding and billing together (one key, one credential set); each notification channel is chosen on its own,
   // and a channel left on `sim` stays on the notify simulator (WhatsApp has no choice yet: notify.whatsapp is off).
@@ -552,6 +558,8 @@ const shared = {
   APPLE_PRIVATE_KEY: applePrivateKey().optional(),
   GOOGLE_CLIENT_ID: secret().optional(),
   GOOGLE_CLIENT_SECRET: secret().optional(),
+  /** The one redirect address of Apple and Google (T-1915): `https://<host>/auth/social/callback`, registered at each. Not a secret. */
+  SOCIAL_CALLBACK_URL: socialCallbackUrl().optional(),
   /**
    * Which provider backs funding and billing (T-0041): `sim` by default; `stripe` binds both ports to the Stripe adapters and needs
    * the whole set. Only a test-mode key is accepted: going live is a provider_binding approval (T-0043), not an env switch.
@@ -889,6 +897,15 @@ export const QUALIFICATION_EVIDENCE_FLAG = 'phase1.qualificationEvidence';
  */
 export function assertDocumentKek(config: { DOCUMENT_KEK?: Secret | undefined }, evidenceFlagOn: boolean): void {
   if (evidenceFlagOn && config.DOCUMENT_KEK === undefined) throw new Error(`Refusing to start: ${QUALIFICATION_EVIDENCE_FLAG} is on but DOCUMENT_KEK is not set`);
+}
+
+/**
+ * Whether Sign in with Apple or Google can be used at all (T-1915): every value of the `oidc` set, or the simulator in `development`
+ * and `test`. Everything a person can reach asks this beside `auth.social.enabled`.
+ */
+export function socialConfigured(config: Pick<ApiConfig, 'APP_ENV' | 'PROVIDER_FEDERATED_IDP' | (typeof PROVIDER_PORTS)['federated-idp']['adapters']['oidc'][number]>): boolean {
+  if (config.PROVIDER_FEDERATED_IDP === 'oidc') return PROVIDER_PORTS['federated-idp'].adapters.oidc.every((k) => config[k] !== undefined);
+  return config.APP_ENV === 'development' || config.APP_ENV === 'test';
 }
 
 export const apiConfigSchema = defineConfig({

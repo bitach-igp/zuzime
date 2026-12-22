@@ -74,6 +74,7 @@
     "SES_FROM",
     "SES_REGION",
     "SES_TEMPLATES",
+    "SOCIAL_CALLBACK_URL",
     "STAFF_ALERT_EMAIL",
     "STAFF_AUTH_ORIGIN",
     "STAFF_AUTH_PASSKEY",
@@ -129,10 +130,16 @@
           "APPLE_PRIVATE_KEY",
           "APPLE_TEAM_ID",
           "GOOGLE_CLIENT_ID",
-          "GOOGLE_CLIENT_SECRET"
+          "GOOGLE_CLIENT_SECRET",
+          "SOCIAL_CALLBACK_URL"
         ]
       },
       "env": "PROVIDER_FEDERATED_IDP",
+      "plain": {
+        "oidc": [
+          "SOCIAL_CALLBACK_URL"
+        ]
+      },
       "port": "federated-idp"
     },
     {

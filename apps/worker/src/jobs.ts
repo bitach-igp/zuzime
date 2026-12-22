@@ -15,6 +15,7 @@ import { PostgresAllowanceActivities } from '@zuz/api/institutions/allowance/act
 import { US_BANKING_FLAG } from '@zuz/api/institutions/us-banking';
 import { SocialTokenRevoker } from '@zuz/api/auth/social';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
+import { NOTIFY_INTENTS_CYCLE_MS, NotifyIntentsJob } from '@zuz/api/intents/notices';
 import { perDiemHome } from '@zuz/api/wallet/per-diem-home';
 import { HostedLoadRecon } from '@zuz/api/wallet/load-recon';
 import { RefundRecon } from '@zuz/api/wallet/refund-recon';
@@ -222,6 +223,9 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const inviteExpiry = new ExpireInvitesJob(s.recipientInvites, s.requestLinks, clock);
   const autoReload = new AutoReloadJob(s.autoReload, clock);
   const intents = new ExpireIntentsJob(s.intents, clock);
+  // Proposal notices (T-1872): one notice per member for the assistant proposals waiting on them, inside per-member limits.
+  // In quiet hours a push goes at once; an SMS waits for the end of them, and so does a member whose attempt failed.
+  const intentNotices = new NotifyIntentsJob({ db, flags: s.flags, identity: s.identity, port: () => (registry.bindingFor('notify', market) ? registry.resolve<NotifyPort>('notify', market) : undefined), clock });
   // Founding-code alert (T-1503): one mail to STAFF_ALERT_EMAIL per founding invite the bootstrap issued, then `announced_at`.
   const foundingAlert = new FoundingAlertJob({ db, notify: registry.resolve<NotifyPort>('notify', market), alertTo: () => staffAlertEmail?.trim() || undefined, clock });
   const monitoring = new MonitoringJob(db, s.flags, clock);
@@ -386,6 +390,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'p2p-expire-invites', scope: 'club', everyMs: EXPIRE_INVITES_CYCLE_MS, run: () => inviteExpiry.run() },
     { name: 'auto-reload', scope: 'market', everyMs: AUTO_RELOAD_CYCLE_MS, run: () => autoReload.run() },
     { name: 'agent-expire-intents', scope: 'club', everyMs: EXPIRE_INTENTS_CYCLE_MS, run: () => intents.run() },
+    { name: 'agent-notify-intents', scope: 'club', everyMs: NOTIFY_INTENTS_CYCLE_MS, run: () => intentNotices.run() },
     { name: 'monitoring', scope: 'club', everyMs: MONITORING_CYCLE_MS, run: () => monitoring.run() },
     { name: 'card-release-holds', scope: 'club', everyMs: CARD_HOLD_RELEASE_CYCLE_MS, run: () => cardHolds.run() },
     { name: 'directory-drift', scope: 'market', everyMs: DRIFT_CYCLE_MS, run: () => drift.run() },

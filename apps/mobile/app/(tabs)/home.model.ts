@@ -17,6 +17,8 @@ import { safeReturnTo } from '../../src/consent.ts';
 export const REFERRAL_SETTINGS_HREF = '/settings/referral';
 /** Where 'Your qualification' lives (T-1756). */
 export const QUALIFICATION_SETTINGS_HREF = '/settings/qualification';
+/** Where 'Notifications' lives (T-1844). */
+export const NOTIFICATIONS_SETTINGS_HREF = '/settings/notifications';
 import type { IntentGate } from '../intent.model.ts';
 import { FUNDER_LINK_FLAG, FUNDING_LINKS_HREF } from '../settings/funding-links.model.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
@@ -307,6 +309,8 @@ export interface HomeModel {
   goReceiveIn(): void;
   /** REQ-UX-003: System, Light or Dark. */
   goAppearance(): void;
+  /** T-1844: language of messages, quiet hours and what to receive; never gated. */
+  goNotifications(): void;
   /** "Your name": the name others see when they pay the member. */
   goName(): void;
   /** T-1260: Close account, the last row of the settings card; never gated. */
@@ -461,6 +465,9 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
     },
     goAppearance() {
       deps.router.push(deps.appearanceHref ?? '/settings/appearance');
+    },
+    goNotifications() {
+      deps.router.push(NOTIFICATIONS_SETTINGS_HREF);
     },
     goName() {
       deps.router.push(deps.nameHref ?? '/settings/name');

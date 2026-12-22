@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { PORTS } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
-import { assertAuthNotSimulated, assertDocumentKek, assertNoLiveFlagOnSimulator, assertOrgSsoAgreement, authPasskeyConfig, buildOrgSso, loadApiConfig, loadWorkerConfig, parseFxProviders, PORT_FLAGS, staffAuthPasskeyConfig, simulatorFlagViolations, wireOrgSso } from './config.ts';
+import { assertAuthNotSimulated, assertDocumentKek, assertNoLiveFlagOnSimulator, assertOrgSsoAgreement, authPasskeyConfig, buildOrgSso, loadApiConfig, loadWorkerConfig, parseFxProviders, PORT_FLAGS, staffAuthPasskeyConfig, simulatorFlagViolations, wireOrgSso, socialConfigured } from './config.ts';
 import type { SqlClient } from './db.ts';
 import { createRegistry, overridesFromConfig } from './registry.ts';
 
@@ -420,6 +420,7 @@ const SETS: Record<string, { choose: Record<string, string>; keys: Record<string
       APPLE_PRIVATE_KEY: APPLE_KEY,
       GOOGLE_CLIENT_ID: 'google-id.apps.googleusercontent.com',
       GOOGLE_CLIENT_SECRET: GOOGLE_SECRET,
+      SOCIAL_CALLBACK_URL: 'https://api.zuz.example/auth/social/callback',
     },
   },
   // T-0041
@@ -510,7 +511,7 @@ describe('marketplace and identity provider choices (T-0042)', () => {
       for (const choose of [{}, { PROVIDER_FEDERATED_IDP: 'oidc' }]) {
         const e = thrown(() => loadApiConfig({ ...env, ...choose, ...only }));
         expect(e.missing.length).toBeGreaterThan(0);
-        expect(e.missing.every((k) => k.startsWith(absent))).toBe(true);
+        expect(e.missing.every((k) => k.startsWith(absent) || k === 'SOCIAL_CALLBACK_URL')).toBe(true);
       }
     }
     // The rule itself is reported, on a key that is present (a missing key is reported by name only).
@@ -544,6 +545,49 @@ describe('marketplace and identity provider choices (T-0042)', () => {
     const { choose, keys } = SETS['cover-genius']!;
     const c = loadApiConfig({ ...env, ...choose, ...keys });
     expect(c.COVER_GENIUS_PRODUCTS).toEqual({ gadget: { policyType: 'gadget_protection', commissionBps: 2000n } });
+  });
+
+  it('takes the callback address only as https with the one path and no query (T-1915)', () => {
+    const { choose, keys } = SETS['oidc']!;
+    for (const bad of [
+      'http://api.zuz.example/auth/social/callback',
+      'https://api.zuz.example/auth/social/callback?next=do-not-print',
+      'https://api.zuz.example/auth/social/callback?',
+      'https://api.zuz.example/auth/social/callback#do-not-print',
+      'https://api.zuz.example/auth/social/callback/',
+      'https://api.zuz.example/v1/auth/social/callback',
+      'https://api.zuz.example/auth/callback',
+      'https://user:do-not-print@api.zuz.example/auth/social/callback',
+      'api.zuz.example/auth/social/callback',
+    ]) {
+      const e = thrown(() => loadApiConfig({ ...env, ...choose, ...keys, SOCIAL_CALLBACK_URL: bad }));
+      expect(e.invalid.join(), bad).toMatch(/SOCIAL_CALLBACK_URL/);
+      expect(`${e.message} ${e.invalid.join()}`).not.toContain('do-not-print');
+    }
+  });
+
+  it('socialConfigured: the full set with oidc, or the simulator in development and test only (T-1915)', () => {
+    const { choose, keys } = SETS['oidc']!;
+    const full = loadApiConfig({ ...env, ...choose, ...keys });
+    const table: [string, 'sim' | 'oidc', boolean, boolean][] = [
+      ['development', 'sim', false, true],
+      ['test', 'sim', false, true],
+      ['preview', 'sim', false, false],
+      ['staging', 'sim', false, false],
+      ['prod', 'sim', false, false],
+      ['staging', 'sim', true, false],
+      ['development', 'oidc', false, false],
+      ['test', 'oidc', false, false],
+      ['staging', 'oidc', true, true],
+      ['prod', 'oidc', true, true],
+      ['prod', 'oidc', false, false],
+    ];
+    const none = Object.fromEntries(Object.keys(keys).map((k) => [k, undefined]));
+    for (const [APP_ENV, PROVIDER_FEDERATED_IDP, set, want] of table) {
+      const config = { ...full, ...(set ? {} : none), APP_ENV, PROVIDER_FEDERATED_IDP } as Parameters<typeof socialConfigured>[0];
+      expect(socialConfigured(config), `${APP_ENV} ${PROVIDER_FEDERATED_IDP} ${set}`).toBe(want);
+    }
+    for (const k of Object.keys(keys)) expect(socialConfigured({ ...full, APP_ENV: 'prod', [k]: undefined }), k).toBe(false);
   });
 
   it('accepts a real P-256 key, and rejects a PEM pasted with literal backslash-n sequences with a clear message', () => {
