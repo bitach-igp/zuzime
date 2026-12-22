@@ -169,15 +169,38 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers an assistant grant (T-1
   });
 });
 
-describe('a closed account approves nothing (T-1889, REQ-AGT-010)', () => {
-  it('answers 401 and writes no grant, code or audit row', async () => {
-    const who = await person('+972501250004');
+describe('an approval is decided against the account and the session as they are (T-1889, REQ-AGT-010, REQ-AUTH-003)', () => {
+  /** A member as the handler saw them, and a request of theirs: what follows happens between the handler's checks and the write. */
+  async function passedTheHandler(phone: string) {
+    const who = await person(phone);
+    const { sessionId } = await app.services.tokens.verifyAccess(who.access);
     const id = await requested();
-    await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, roles, created_at) values ($1, $2, $3, 'closed', '{member}', $4)`, [who.partyId, randomBytes(32), randomBytes(32), NOW]);
     expect((await call(who, 'GET', `/oauth/requests/${id}`)).status).toBe(200);
-    const untouched = await written(id);
-    const r = await call(who, 'POST', `/oauth/requests/${id}/approve`, { scopes: ['balances:read'] });
-    expect([r.status, (r.body as { code: string }).code]).toEqual([401, 'UNAUTHENTICATED']);
-    expect(await written(id)).toEqual(untouched);
+    const approve = () => app.services.consent.approve(id, { partyId: who.partyId, sessionId }, ['balances:read'], NOW);
+    return { who, sessionId, id, approve, untouched: await written(id) };
+  }
+
+  it('a closed account: 401, and no grant, code or audit row', async () => {
+    const s = await passedTheHandler('+972501250004');
+    await app.services.identity.setUserStatus(s.who.partyId, 'closed');
+    await expect(s.approve()).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    expect(await written(s.id)).toEqual(s.untouched);
+  });
+
+  it('a session revoked since: 401, and no grant, code or audit row', async () => {
+    const s = await passedTheHandler('+972501250005');
+    await app.services.identity.revokeSession(s.sessionId, 'otp_recovery', NOW.toISOString());
+    await expect(s.approve()).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    expect(await written(s.id)).toEqual(s.untouched);
+  });
+
+  it('a recovery hold set since: RECOVERY_HOLD with its end, no grant or code; the approval works when the hold ends', async () => {
+    const s = await passedTheHandler('+972501250006');
+    const until = new Date(NOW.getTime() + 1).toISOString();
+    await app.services.identity.setRestriction(s.who.partyId, until, 'otp_recovery');
+    await expect(s.approve()).rejects.toMatchObject({ code: 'RECOVERY_HOLD', extra: { restrictedUntil: until } });
+    expect(await written(s.id)).toEqual(s.untouched);
+    await app.services.identity.setRestriction(s.who.partyId, NOW.toISOString(), 'otp_recovery');
+    await expect(s.approve()).resolves.toHaveProperty('redirect');
   });
 });

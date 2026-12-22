@@ -141,6 +141,29 @@ describe('TokenService writes a session against the account as it is (T-1889, RE
         expect(await sessions(s.repo, s.partyId)).toEqual(['live']);
       });
 
+      const rolesOf = async (svc: TokenService, accessToken: string) => (await svc.verifyAccess(accessToken)).roles;
+
+      it('a session has the roles the account holds when it is written, not the ones the caller read earlier', async () => {
+        const s = await stack();
+        await s.repo.setUserRoles(s.partyId, ['member', 'org_admin']);
+        const read = (await s.repo.findUser(s.partyId))!.roles;
+        expect(await rolesOf(s.svc, (await s.svc.issue({ partyId: s.partyId, deviceId: 'dev-a' })).accessToken)).toEqual(['member', 'org_admin']);
+        await s.repo.setUserRoles(s.partyId, ['member']);
+        for (const input of [{ partyId: s.partyId, deviceId: 'dev-a', roles: read }, { partyId: s.partyId, deviceId: 'dev-a' }]) {
+          const pair = await s.svc.issue(input);
+          expect(await rolesOf(s.svc, pair.accessToken)).toEqual(['member']);
+          expect(await rolesOf(s.svc, (await s.svc.refresh(pair.refreshToken, 'dev-a')).accessToken)).toEqual(['member']);
+        }
+        // One creation instant for all three, so the list order says nothing: compare them as a set with counts.
+        expect((await s.repo.listSessions(s.partyId)).map((x) => x.roles.join()).sort()).toEqual(['member', 'member', 'member,org_admin']);
+      });
+
+      it('a caller that names fewer roles than the account holds gets those alone', async () => {
+        const s = await stack();
+        await s.repo.setUserRoles(s.partyId, ['member', 'org_admin']);
+        expect(await rolesOf(s.svc, (await s.svc.issue({ partyId: s.partyId, deviceId: 'dev-a', roles: ['member'] })).accessToken)).toEqual(['member']);
+      });
+
       it('refresh on a closed account revokes the session and answers 401', async () => {
         const s = await stack();
         const pair = await s.svc.issue(s.input);

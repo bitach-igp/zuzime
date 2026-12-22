@@ -300,8 +300,9 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
         `insert into agent.authorization_request (id, client_id, redirect_uri, scopes, state, code_challenge, resource, status, created_at, expires_at) values ($1, $2, 'https://assistant.example/cb', '{balances:read}', 's', repeat('c', 43), 'r', 'pending', $3, $4)`,
         [id, clientId, clock.now(), new Date(clock.now().getTime() + 600_000)],
       );
-      const consent = new ConsentService(write.db, new AuditService(app), { issuer: 'https://api.zuz.example' });
-      return () => consent.approve(id, partyId, ['balances:read'], clock.now());
+      const consent = new ConsentService(write.db, new AuditService(app), { issuer: 'https://api.zuz.example' }, write.repo);
+      const { sessionId } = await write.tokens.verifyAccess(first.accessToken);
+      return () => consent.approve(id, { partyId, sessionId }, ['balances:read'], clock.now());
     };
 
     /** What is live: session devices, passkey devices and the count of active grants. */
@@ -328,7 +329,11 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
       return Promise.allSettled([a, b!]);
     }
 
-    return { recovery, closing, signIn, refresh, addDevice, approve, live, race, repo: waiter.repo, partyId };
+    /** A staff removal: the account's roles replaced, in a transaction of the side that is not writing the session. */
+    const removeRole = () => () => change.repo.withTransaction((tx) => tx.setUserRoles(partyId, ['member']));
+    const sessionRoles = async () => (await waiter.repo.listSessions(partyId)).filter((x) => x.deviceId === 'iphone-s').map((x) => x.roles);
+
+    return { recovery, closing, signIn, refresh, addDevice, approve, removeRole, sessionRoles, live, race, repo: waiter.repo, partyId };
   }
 
   const closureOn = (db: Database, clock: ReturnType<typeof fixedClock>, key: Awaited<ReturnType<typeof generateSigningKey>>) => {
@@ -362,6 +367,118 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
       expect(await w.live()).toEqual(RECOVERED);
     });
   }
+
+  it('a recovery first, then an approval: it waits for the recovery and answers 401; no grant and no code', async () => {
+    const w = await world(HOLD_SET, 'recovery');
+    const [change, other] = [await w.recovery(), await w.approve()];
+    const out = await w.race(change, other, USER_SHARE);
+    expect(out[0]).toMatchObject(done);
+    expect(out[1]).toMatchObject(refused);
+    expect(await w.live()).toEqual(RECOVERED);
+    expect((await admin.query(`select 1 from agent.authorization_request where party_id = $1 and code_hash is not null`, [w.partyId])).rows).toEqual([]);
+  });
+
+  it('an approval first, then a recovery: the recovery waits for the grant to be written', async () => {
+    const w = await world(GRANTED, 'other');
+    const [other, change] = [await w.approve(), await w.recovery()];
+    const out = await w.race(other, change, USER_LOCK);
+    expect(out.map((o) => o.status)).toEqual(['fulfilled', 'fulfilled']);
+    expect(await w.live()).toEqual({ ...RECOVERED, grants: 1 });
+  });
+
+  /** The statement a removal waits in: its update of the account row. */
+  const ROLES_SET = 'update identity.user_account set roles';
+
+  it('a role removal first, then a sign-in: the sign-in waits for it and the session has no such role', async () => {
+    const w = await world(ROLES_SET, 'recovery');
+    await w.repo.setUserRoles(w.partyId, ['member', 'org_admin']);
+    const [change, other] = [w.removeRole(), await w.signIn()];
+    const out = await w.race(change, other, USER_SHARE);
+    expect(out.map((o) => o.status)).toEqual(['fulfilled', 'fulfilled']);
+    expect(await w.sessionRoles()).toEqual([['member']]);
+  });
+
+  it('a sign-in first, then a role removal: the removal waits for the session, which was written while the role stood', async () => {
+    const w = await world(SESSION_WRITTEN, 'other');
+    await w.repo.setUserRoles(w.partyId, ['member', 'org_admin']);
+    const [other, change] = [await w.signIn(), w.removeRole()];
+    const out = await w.race(other, change, ROLES_SET);
+    expect(out.map((o) => o.status)).toEqual(['fulfilled', 'fulfilled']);
+    expect(await w.sessionRoles()).toEqual([['member', 'org_admin']]);
+    expect((await w.repo.findUser(w.partyId))?.roles).toEqual(['member']);
+  });
+
+  /** A sign-up stopped between its commit and its first session, and a recovery of the account it made. */
+  async function signUpAndRecovery(recoveryFirst: boolean) {
+    const barrier = holdAfter(recoveryFirst ? HOLD_SET : SESSION_WRITTEN);
+    const clock = fixedClock();
+    const port = new AuthSimulator(clock);
+    const key = await generateSigningKey();
+    const names = roundNames('t1889', 'holder', 'waiter');
+    const instance = (db: Database) => {
+      const repo = new PostgresIdentityRepository(db, pii);
+      const otp = new OtpService(port, repo, clock);
+      const tokens = new TokenService(repo, key, { issuer: 'https://api.zuz.example', audience: 'https://api.zuz.example', clock });
+      const passkeys = new PasskeyService(port, repo, tokens, clock, otp);
+      return { repo, otp, tokens, passkeys, recovery: new RecoveryService(repo, otp, passkeys, tokens, { send: async () => ({}) } as unknown as NotifyPort, clock) };
+    };
+    const holder = instance(side(names.holder, barrier.after));
+    const waiter = instance(side(names.waiter));
+    const [joining, recovering] = recoveryFirst ? [waiter, holder] : [holder, waiter];
+    const phone = `+97250${randomInt(1_000_000, 9_999_999)}`;
+    const session = async (purpose: 'register' | 'recovery'): Promise<string> => {
+      const { otpId } = await waiter.otp.start({ phone, locale: 'en' });
+      return (await waiter.otp.verify({ otpId, code: SIM_OTP_CODE, purpose })).otpSessionToken!;
+    };
+    const input = { otpSessionToken: await session('register'), deviceId: 'iphone-1', deviceName: 'old' };
+    const step = await joining.passkeys.register(input);
+    const response = await new SimPasskeyDevice().register(step.options!);
+    const committed = deferred();
+    const resume = deferred();
+    const issue = joining.tokens.issue.bind(joining.tokens);
+    joining.tokens.issue = async (i, confirm) => {
+      committed.release();
+      await resume.p;
+      return issue(i, confirm);
+    };
+    const signingUp = joining.passkeys.register({ ...input, response });
+    signingUp.catch(() => undefined);
+    await committed.p;
+    const rinput = { otpSessionToken: await session('recovery'), deviceId: 'phone-r', deviceName: 'new' };
+    const rstep = await recovering.recovery.recover(rinput);
+    const rresponse = await new SimPasskeyDevice().register(rstep.options!);
+    const recover = () => recovering.recovery.recover({ ...rinput, response: rresponse });
+    const first = () => (resume.release(), signingUp);
+    barrier.arm();
+    const a = recoveryFirst ? recover() : first();
+    a.catch(() => undefined);
+    let b: Promise<unknown> | undefined;
+    try {
+      await Promise.race([barrier.entered, a]);
+      b = recoveryFirst ? first() : recover();
+      b.catch(() => undefined);
+      await waitForLockWait(admin, { like: `%${recoveryFirst ? USER_SHARE : USER_LOCK}%`, waiter: names.waiter, holder: names.holder, event: 'transactionid' });
+    } finally {
+      barrier.release();
+      resume.release();
+    }
+    const out = await Promise.allSettled([a, b!]);
+    const partyId = (await waiter.repo.findUserByPhone(phone))!.partyId;
+    return { out, sessions: (await waiter.repo.listSessions(partyId)).filter((x) => !x.revokedAt).map((x) => x.deviceId) };
+  }
+
+  it('a recovery first, then the first session of a sign-up: it waits and answers 401; the recovery\'s session alone', async () => {
+    const { out, sessions } = await signUpAndRecovery(true);
+    expect(out[0]).toMatchObject(done);
+    expect(out[1]).toMatchObject(refused);
+    expect(sessions).toEqual(['phone-r']);
+  });
+
+  it('the first session of a sign-up first, then a recovery: the recovery waits for it and ends it', async () => {
+    const { out, sessions } = await signUpAndRecovery(false);
+    expect(out.map((o) => o.status)).toEqual(['fulfilled', 'fulfilled']);
+    expect(sessions).toEqual(['phone-r']);
+  });
 
   it('a closure first, then a sign-in: it waits for the closure and answers 401; no session for it', async () => {
     const w = await world(CLOSED, 'closure');

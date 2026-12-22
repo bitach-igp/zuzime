@@ -193,7 +193,7 @@ export class PasskeyService {
       if (isPgError(e, PG.UNIQUE_VIOLATION) && (e.constraint === PHONE_UNIQUE || e.detail?.includes('(phone_index)') === true)) throw phoneTaken();
       throw e;
     }
-    const tokens = await this.tokens.issue({ partyId, deviceId: input.deviceId, roles });
+    const tokens = await this.tokens.issue({ partyId, deviceId: input.deviceId }, (tx) => requirePasskey(tx, cred.credentialId));
     return { credentialId: cred.credentialId, tokens };
   }
 
@@ -225,7 +225,7 @@ export class PasskeyService {
     if (!(await this.repo.updatePasskeyCounter(stored.credentialId, result.newCounter, now.toISOString()))) throw new DomainError('UNAUTHENTICATED', 'Passkey assertion rejected');
 
     await recordSignIn(this.repo, this.events, user.partyId, input.deviceId, now.toISOString());
-    const tokens = await this.tokens.issue({ partyId: user.partyId, deviceId: input.deviceId, roles: user.roles }, (tx) => requirePasskey(tx, stored.credentialId));
+    const tokens = await this.tokens.issue({ partyId: user.partyId, deviceId: input.deviceId }, (tx) => requirePasskey(tx, stored.credentialId));
     return { tokens, recovery };
   }
 }

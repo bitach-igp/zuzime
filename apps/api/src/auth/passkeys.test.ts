@@ -657,6 +657,34 @@ describe('PasskeyService writes against the account as it is (T-1889, REQ-AUTH-0
         expect(s.events.items.map((e) => [e.type, e.deviceId])).toEqual([['new_device_sign_in', 'iphone-2']]);
       });
 
+      it('the first session after a sign-up needs the new passkey still stored (401, no session)', async () => {
+        const s = await stack();
+        const phone = `+97250${String(8_000_000 + ++seq)}`;
+        const issue = s.tokens.issue.bind(s.tokens);
+        // Between the sign-up's commit and its session.
+        s.tokens.issue = async (input, confirm) => {
+          await s.repo.removePasskeys(input.partyId);
+          return issue(input, confirm);
+        };
+        await expect(registerUser(s, phone)).rejects.toMatchObject(refused);
+        expect(await s.repo.listSessions((await s.repo.findUserByPhone(phone))!.partyId)).toEqual([]);
+      });
+
+      it('a role removed after the sign-in read the account is not on the session', async () => {
+        const s = await stack();
+        await s.repo.setUserRoles(s.partyId, ['member', 'org_admin']);
+        const step = await s.passkeys.authenticate({ deviceId: 'iphone-1' });
+        const response = await s.device.authenticate(step.options!);
+        const count = s.repo.updatePasskeyCounter.bind(s.repo);
+        s.repo.updatePasskeyCounter = async (...args) => {
+          const ok = await count(...args);
+          await s.repo.setUserRoles(s.partyId, ['member']);
+          return ok;
+        };
+        const { tokens } = await s.passkeys.authenticate({ deviceId: 'iphone-1', response });
+        expect((await s.tokens.verifyAccess(tokens!.accessToken)).roles).toEqual(['member']);
+      });
+
       async function adding(s: Awaited<ReturnType<typeof stack>>) {
         const principal = await s.tokens.verifyAccess(s.tokens_.accessToken);
         const input = { principal, deviceId: 'pixel-1', deviceName: 'Pixel' };

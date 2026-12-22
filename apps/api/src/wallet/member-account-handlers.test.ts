@@ -90,6 +90,7 @@ async function signUp(app: App, phone: string): Promise<{ partyId: string; token
 async function staffMember(phone: string, institution: string, role: 'finance' | 'admin' | 'staff', roleClaim: string): Promise<Staff> {
   const p = await signUp(on, phone);
   await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, $3)`, [p.partyId, institution, role]);
+  await on.services.identity.setUserRoles(p.partyId, ['member', roleClaim]);
   const token = (await on.services.tokens.issue({ partyId: p.partyId, deviceId: 'web', roles: [roleClaim] })).accessToken;
   const principal = await on.services.tokens.verifyAccess(token);
   const su = await on.services.stepUp.start(principal);

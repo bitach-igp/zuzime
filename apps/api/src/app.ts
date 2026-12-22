@@ -462,7 +462,7 @@ function buildServices(o: AppOptions) {
   const resolveHost: Resolver = o.cimd?.resolve ?? (async (host) => (await lookup(host, { all: true })).map((a) => a.address));
   const cimd = new CimdRegistry(o.db, resolveHost, o.cimd?.fetch ?? cimdFetcher(resolveHost), clock.now);
   const authorize = new AuthorizeService(o.db, cimd, oauthConfig);
-  const consent = new ConsentService(o.db, audit, oauthConfig);
+  const consent = new ConsentService(o.db, audit, oauthConfig, identity);
   const tokenEndpoint = new TokenEndpoint(o.db, o.signingKey, oauthConfig);
   // A send to a member who receives in the other currency prices at the club rate with their plan's markup (REQ-PAY-006).
   const p2p = new P2pSendService({ db: o.db, ledger, accounts, transfers, limits: p2pLimits, holds: p2pHolds, kyc, identity, notify: notifyPort, preferences, rates, markups: fx, flags, pii, ...(o.recipientContextThresholds ? { contextThresholds: o.recipientContextThresholds } : {}), ...(o.sendWizardOrganizations ? { wizardOrganizations: o.sendWizardOrganizations } : {}) });

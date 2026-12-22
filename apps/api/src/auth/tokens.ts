@@ -70,27 +70,28 @@ export class TokenService {
    * Writes the session in one transaction (T-1889): the account row shared first, so a recovery or a closure commits either before it or
    * after the session; then `confirm`, the caller's own check on the same transaction (it throws to refuse); then the hold read and the
    * session written. The token is signed after the commit, with the hold that was read.
+   * The session's roles are the ones on the row read here. `roles` can only narrow them: a role the account no longer holds is left out.
    */
-  async issue(input: { partyId: string; deviceId: string; roles: readonly string[] }, confirm?: (tx: IdentityRepository) => Promise<void>): Promise<TokenPair> {
+  async issue(input: { partyId: string; deviceId: string; roles?: readonly string[] }, confirm?: (tx: IdentityRepository) => Promise<void>): Promise<TokenPair> {
     const now = this.clock.now();
     const refresh = newRefreshToken();
-    const session: SessionFamily = {
-      sessionId: randomUUID(),
-      partyId: input.partyId,
-      deviceId: input.deviceId,
-      roles: input.roles,
-      currentRefreshHash: sha256Url(refresh),
-      rotatedHashes: [],
-      createdAt: now.toISOString(),
-      refreshExpiresAt: new Date(now.getTime() + REFRESH_TTL_MS).toISOString(),
-    };
-    const restriction = await this.repo.withTransaction(async (tx) => {
+    const { session, restriction } = await this.repo.withTransaction(async (tx) => {
       const user = await tx.shareUser(input.partyId);
       if (!user || user.status === 'closed') throw new DomainError('UNAUTHENTICATED', 'Account unavailable');
       await confirm?.(tx);
-      const hold = await tx.getRestriction(input.partyId);
+      const restriction = await tx.getRestriction(input.partyId);
+      const session: SessionFamily = {
+        sessionId: randomUUID(),
+        partyId: input.partyId,
+        deviceId: input.deviceId,
+        roles: input.roles ? input.roles.filter((r) => user.roles.includes(r)) : user.roles,
+        currentRefreshHash: sha256Url(refresh),
+        rotatedHashes: [],
+        createdAt: now.toISOString(),
+        refreshExpiresAt: new Date(now.getTime() + REFRESH_TTL_MS).toISOString(),
+      };
       await tx.createSession(session);
-      return hold;
+      return { session, restriction };
     });
     return this.pair(session, refresh, restriction);
   }

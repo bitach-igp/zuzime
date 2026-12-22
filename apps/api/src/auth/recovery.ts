@@ -17,7 +17,7 @@ export type OpenAction = 'load' | 'card_freeze' | 'view' | 'addon_purchase';
 
 const RESTRICTED = new Set<string>(['p2p_send', 'payout', 'fx_convert', 'new_payee', 'agent_grant', 'card_push_provisioning', 'addon_purchase_over_limit']);
 
-export function assertNotRestricted(principal: Principal, action: RestrictedAction | OpenAction, now: Date): void {
+export function assertNotRestricted(principal: Pick<Principal, 'restrictedUntil'>, action: RestrictedAction | OpenAction, now: Date): void {
   if (!RESTRICTED.has(action)) return;
   if (principal.restrictedUntil && Date.parse(principal.restrictedUntil) > now.getTime()) {
     throw new DomainError('RECOVERY_HOLD', 'Your account was recently recovered; this action is available after the 24-hour hold', { restrictedUntil: principal.restrictedUntil });
@@ -74,7 +74,7 @@ export class RecoveryService {
     const { cred, partyId } = await this.passkeys.verifyRecovery({ otpSessionToken, deviceId, response });
 
     const at = now.toISOString();
-    const { roles, devices } = await this.repo.withTransaction(async (tx) => {
+    const { devices } = await this.repo.withTransaction(async (tx) => {
       // Taking the session first settles concurrent completions: exactly one gets it.
       const { phone } = await this.otp.consumeSession(otpSessionToken, 'recovery', tx);
       const account = await tx.lockUserByPhone(phone);
@@ -90,7 +90,7 @@ export class RecoveryService {
 
       await tx.addPasskey({ credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId, deviceName, createdAt: at });
       await tx.upsertDevice({ partyId, deviceId, firstSeenAt: at, lastSeenAt: at });
-      return { roles: account.roles, devices };
+      return { devices };
     });
     for (const d of devices) {
       if (d.deviceId === deviceId || !d.pushToken) continue;
@@ -100,7 +100,7 @@ export class RecoveryService {
       ).catch(() => undefined); // best effort: a dead push token never blocks recovery
     }
     // After the commit, so they carry the hold; after the notices, so a failure here does not lose them.
-    const tokens = await this.tokens.issue({ partyId, deviceId, roles }, (tx) => requirePasskey(tx, cred.credentialId));
+    const tokens = await this.tokens.issue({ partyId, deviceId }, (tx) => requirePasskey(tx, cred.credentialId));
     return { tokens };
   }
 }

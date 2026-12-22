@@ -61,6 +61,7 @@ async function person(name: string, roles: string[]): Promise<void> {
   const r1 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: `web-${p}`, deviceName: 'Console' });
   const r2 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: `web-${p}`, deviceName: 'Console', response: await device.register(r1.options!) });
   const partyId = (await s.tokens.verifyAccess(r2.tokens!.accessToken)).partyId;
+  await s.identity.setUserRoles(partyId, roles);
   const access = (await s.tokens.issue({ partyId, deviceId: `web-${p}`, roles })).accessToken;
   const principal = await s.tokens.verifyAccess(access);
   const su = await s.stepUp.start(principal);
@@ -69,7 +70,6 @@ async function person(name: string, roles: string[]): Promise<void> {
 async function staffer(name: string, inst: string, role: 'admin' | 'staff' = 'staff', linkedAs?: string): Promise<string> {
   await person(name, ['member', `org_${role}`]);
   await db.query('insert into org.staff (party_id, institution_id, role, active) values ($1, $2, $3, true)', [people[name]!.partyId, inst, role]);
-  await app.services.identity.setUserRoles(people[name]!.partyId, ['member', `org_${role}`]);
   if (linkedAs) await links.link(inst, linkedAs, people[name]!.partyId, SYSTEM, NOW);
   return people[name]!.partyId;
 }
