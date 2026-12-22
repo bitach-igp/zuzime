@@ -13,7 +13,7 @@ import { t, useLocale } from '../../../src/i18n.ts';
 import { useStore } from '../../../src/model.ts';
 import { useParams } from '../../../src/navigation.ts';
 import { useTheme } from '../../../src/theme.ts';
-import { actionable, canApprove, createProposalModel, fmt, limitNow, namedChange, recipientText, sentence, stateLine, timeLeft, type ProposalModel } from './proposal.model.ts';
+import { actionable, canApprove, createProposalModel, fmt, limitNow, nameable, namedChange, recipientText, sentence, stateLine, timeLeft, type ProposalModel } from './proposal.model.ts';
 
 export function useProposalModel(): ProposalModel {
   const api = useApi();
@@ -99,7 +99,7 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
           {actionable(p, now) && left ? <Txt variant="caption" tone="secondary" testID="proposal-time-left">{left.h > 0 ? t('proposal.timeLeft', locale, left) : t('proposal.minutesLeft', locale, { m: left.m })}</Txt> : null}
           {canApprove(p, now) && !s.approved && p.kind === 'card_purchase' && p.approvalValidMinutes !== undefined ? <Txt testID="proposal-minutes">{t('proposal.minutesToBuy', locale, { m: p.approvalValidMinutes })}</Txt> : null}
           {canAct && p.change?.lockedByFunder ? <Banner tone="warning" body={t('proposal.funderLocked', locale)} testID="proposal-funder-locked" /> : null}
-          {canAct && p.kind === 'limit_change' && !namedChange(p) ? <Banner tone="warning" body={t('proposal.unnamed', locale)} testID="proposal-unnamed" /> : null}
+          {canAct && !nameable(p) ? <Banner tone="warning" body={t('proposal.unnamed', locale)} testID="proposal-unnamed" /> : null}
           {state ? <Banner tone={p.status === 'approved' || p.status === 'rejected' ? 'info' : 'warning'} body={t(state.key, locale, state.vars)} testID="proposal-state" /> : null}
         </Card>
       ) : null}

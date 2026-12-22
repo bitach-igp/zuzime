@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ApprovedIntent, MemberIntent, ProposalsApi } from '../../../src/api.ts';
 import { t } from '../../../src/i18n.ts';
+import { NoPasskey, PasskeyCancelled } from '../../../src/passkeys.ts';
 import { actionable, canApprove, createProposalModel, limitNow, recipientText, sentence, stateLine, timeLeft } from './proposal.model.ts';
 
 const NOW = new Date('2026-11-01T09:00:00Z');
@@ -425,15 +426,129 @@ describe('M35 the state of an opened proposal (T-1868, TST-AGT-006)', () => {
     expect(t1.model.store.get().error).toBeUndefined();
   });
 
-  it.each(['approve', 'decline'] as const)('a conflict on %s with a failed read says it was already decided; still pending does not', async (act) => {
+  it.each(['approve', 'decline'] as const)('a conflict on %s with a failed read says it could not confirm; still pending does not', async (act) => {
     const t1 = scripted(send(), { approve: [conflict(), conflict()], decline: conflict() });
     await t1.model.open('i-send');
     t1.reads.push(failedRead);
     await t1.model[act]();
-    expect(t1.model.store.get().error).toEqual({ key: 'proposal.decided' });
+    expect(t1.model.store.get().error).toEqual({ key: 'proposal.unconfirmed' });
     t1.reads.push(async () => send());
     await t1.model[act]();
     expect(t1.model.store.get().error).toEqual({ key: 'common.error.generic' });
     expect(t1.model.store.get().current?.status).toBe('pending');
+  });
+});
+
+/** A model whose approval and decline answers the test releases by hand. */
+function inFlight(proposals: MemberIntent[]) {
+  const byId = new Map(proposals.map((p) => [p.id, p]));
+  const out: { resolve: () => void; reject: (e: Error) => void }[] = [];
+  const later = <T,>(value: T) => new Promise<T>((resolve, reject) => out.push({ resolve: () => resolve(value), reject }));
+  const reads: string[] = [];
+  const api: ProposalsApi = {
+    list: async () => ({ items: proposals }),
+    get: async (id) => {
+      reads.push(id);
+      return byId.get(id)!;
+    },
+    approve: (id) => later({ id, kind: 'p2p', status: 'approved', expiresAt: byId.get(id)!.expiresAt, summary: '' } as ApprovedIntent),
+    decline: (id) => later({ ...byId.get(id)!, status: 'rejected' as const }),
+  };
+  let n = 0;
+  return { model: createProposalModel({ proposals: api, newKey: () => `key-${++n}`, now: () => NOW }), byId, out, reads };
+}
+
+describe('M35 what an answer may say (T-1868, TST-AGT-006)', () => {
+  it.each([
+    ['a dismissed passkey prompt', new PasskeyCancelled()],
+    ['a device with no passkey', new NoPasskey()],
+  ])('%s is not an unanswered approval: it asks for the passkey and reads nothing', async (_name, failure) => {
+    const t1 = scripted(send(), { approve: [failure] });
+    await t1.model.open('i-send');
+    await t1.model.approve();
+    expect(t1.model.store.get()).toMatchObject({ needsStepUp: true, busy: false, attemptKey: 'key-1' });
+    expect(t1.model.store.get().error).toBeUndefined();
+    expect(t1.gets()).toBe(1);
+  });
+
+  it.each([
+    ['a dismissed passkey prompt', new PasskeyCancelled()],
+    ['a device with no passkey', new NoPasskey()],
+    ['a step-up refusal', new Problem('STEP_UP_REQUIRED', 401)],
+  ])('after an unanswered attempt, %s keeps the unknown words', async (_name, failure) => {
+    const t1 = scripted(send(), { approve: [noAnswer(), failure] });
+    await t1.model.open('i-send');
+    await t1.model.approve();
+    await t1.model.approve();
+    expect(t1.model.store.get()).toMatchObject({ needsStepUp: true, error: { key: 'proposal.unknown' }, attemptKey: 'key-1' });
+    expect(t1.gets()).toBe(2);
+  });
+
+  it('the decline words claim nothing about the money', () => {
+    expect(t('proposal.declined', 'en')).toBe('Declined.');
+    expect(t('proposal.declined', 'he')).toBe('נדחה.');
+  });
+
+  const other = () => send({ id: 'i-two' });
+  it.each([
+    ['approval succeeds', 'approve', undefined],
+    ['approval goes unanswered', 'approve', noAnswer()],
+    ['approval is refused', 'approve', new Problem('LIMIT_EXCEEDED', 422)],
+    ['approval conflicts', 'approve', new Problem('IDEMPOTENCY_CONFLICT', 409)],
+    ['approval asks for a passkey', 'approve', new Problem('STEP_UP_REQUIRED', 401)],
+    ['approval finds nothing', 'approve', new Problem('NOT_FOUND', 404)],
+    ['decline succeeds', 'decline', undefined],
+    ['decline is refused', 'decline', new Problem('INTERNAL', 500)],
+    ['decline conflicts', 'decline', new Problem('IDEMPOTENCY_CONFLICT', 409)],
+  ] as const)('an answer for one proposal never shows on another: %s', async (_name, act, failure) => {
+    const t1 = inFlight([send(), other()]);
+    await t1.model.load();
+    await t1.model.open('i-send');
+    const deciding = t1.model[act]();
+    await t1.model.open('i-two');
+    const before = t1.model.store.get();
+    if (failure) t1.out[0]!.reject(failure);
+    else t1.out[0]!.resolve();
+    await deciding;
+    const after = t1.model.store.get();
+    expect(after).toEqual({ ...before, busy: false, items: failure ? before.items : [other()] });
+    expect(t1.reads).toEqual(['i-send', 'i-two']);
+  });
+
+  it('an answer that arrives while another proposal is still being read does not drop that read', async () => {
+    const t1 = inFlight([send(), other()]);
+    await t1.model.open('i-send');
+    const deciding = t1.model.approve();
+    const opening = t1.model.open('i-two');
+    t1.out[0]!.resolve();
+    await deciding;
+    await opening;
+    expect(t1.model.store.get().current?.id).toBe('i-two');
+  });
+
+  it('FORBIDDEN locks the proposal as last read, not as it was when the approval left', async () => {
+    const t1 = inFlight([cardChange({ currentDailyLimit: usd('5000') })]);
+    await t1.model.open('i-card');
+    const deciding = t1.model.approve();
+    t1.byId.set('i-card', cardChange({ currentDailyLimit: usd('7000') }));
+    await t1.model.refresh();
+    t1.out[0]!.reject(new Problem('FORBIDDEN', 403));
+    await deciding;
+    expect(t1.model.store.get().current?.change).toMatchObject({ currentDailyLimit: usd('7000'), lockedByFunder: true });
+  });
+
+  it.each([
+    ['no recipient', noRecipient(send({ untrusted: {} }))],
+    ['no name and no phone', send({ recipient: { partyId: 'p-x' }, untrusted: {} })],
+    ['a blank name and no phone', send({ recipient: { partyId: 'p-x' }, untrusted: { recipientName: '  ' } })],
+  ])('a send with %s is Decline only', async (_name, p) => {
+    const { model, approvals, declines } = setup([p]);
+    await model.open('i-send');
+    expect(canApprove(model.store.get().current, NOW)).toBe(false);
+    expect(words(sentence(p, 'en'), 'en')).toBe('Send $50.00');
+    await model.approve();
+    expect(approvals).toEqual([]);
+    await model.decline();
+    expect(declines).toEqual(['i-send']);
   });
 });

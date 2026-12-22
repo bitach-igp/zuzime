@@ -102,7 +102,7 @@ describe('proposal screen (T-1868, TST-AGT-006)', () => {
 
   it.each([
     ['a funder\'s lock', limit({ lockedByFunder: true }), 'proposal-funder-locked', 'Your funder set this limit. Ask them to change it.'],
-    ['no change', base, 'proposal-unnamed', 'We cannot show what this would change, so it cannot be approved here.'],
+    ['no change', base, 'proposal-unnamed', 'We cannot show exactly what this would do, so it cannot be approved here.'],
   ])('with %s there is Decline only', async (_name, p, id, words) => {
     const { declines, approvals } = await mount(p);
     expect(text(id)).toBe(words);
@@ -277,5 +277,24 @@ describe('the state of an opened proposal on the screen (T-1868, TST-AGT-006)', 
     expect(screen.queryByTestId('proposal-approve')).toBeNull();
     expect(screen.queryByTestId('proposal-decline')).toBeNull();
     expect(screen.queryByTestId('proposal-done')).toBeNull();
+  });
+});
+
+describe('what an answer may say on the screen (T-1868, TST-AGT-006)', () => {
+  it('a send with nobody to name is Decline only', async () => {
+    await mount({ ...base, kind: 'send', amount: usd('5000'), recipient: { partyId: 'p-x' }, untrusted: {} });
+    expect(text('proposal-sentence')).toBe('Send $50.00');
+    expect(text('proposal-unnamed')).toBe(t('proposal.unnamed', 'en'));
+    expect(screen.queryByTestId('proposal-approve')).toBeNull();
+    expect(screen.getByTestId('proposal-decline')).toBeTruthy();
+  });
+
+  it('a decline after an unanswered approval says nothing about the money', async () => {
+    await mount(limit(), { fail: new TypeError('Network request failed') });
+    await press('proposal-approve');
+    expect(text('proposal-error')).toBe(t('proposal.unknown', 'en'));
+    await press('proposal-decline');
+    expect(text('proposal-notice')).toBe('Declined.');
+    expect(shown()).not.toContain('Nothing was sent');
   });
 });
