@@ -3,10 +3,12 @@
 // (`src/site-config.ts`).
 //
 // The bundle id and the Android package are the owner's, confirmed 2026-12-03 (D1) and set by T-0058; they equal apps/mobile/app.json
-// (a test in apps/mobile/src/config.test.ts reads this file and checks it). The Apple Team ID and the SHA-256 fingerprint(s) of the
-// Android signing certificate(s) are STILL PLACEHOLDERS: only a person with the Apple Developer account and the Play Console can read
-// them (docs/setup/mobile-release.md), and an invented one would make passkeys and universal links fail silently on a real device.
-// A staging or production site build refuses them until they are real.
+// (a test in apps/mobile/src/config.test.ts reads this file and checks it). The Android fingerprint (T-1903) is the UPLOAD key
+// certificate of the EAS default keystore, a public value: it covers builds signed with that key. The Play App Signing key's certificate
+// is a second entry, to be added when Google issues it (apps installed from Play are signed with that key). The Apple Team ID is STILL A
+// PLACEHOLDER: only a person with the Apple Developer account can read it (docs/setup/mobile-release.md), and an invented one would make
+// passkeys and universal links fail silently on a real device. A staging or production site build refuses it until it is real; only
+// assetlinks.json can be published to staging before then (deploy-web, `associations_only`).
 export const PLACEHOLDER = 'PLACEHOLDER';
 
 export interface AppIds {
@@ -24,7 +26,7 @@ export const APP_IDS: AppIds = {
   iosBundleId: 'com.zuzime.app',
   appleTeamId: 'PLACEHOLDER_T0058_APPLE_TEAM_ID',
   androidPackage: 'com.zuzime.app',
-  androidCertSha256: ['PLACEHOLDER_T0058_ANDROID_CERT_SHA256'],
+  androidCertSha256: ['E9:59:74:26:D4:0C:E3:98:66:6C:63:63:00:9D:95:61:A2:4C:9A:01:8D:8C:9F:15:D2:7B:C6:27:EC:3D:77:D8'],
 };
 
 const REVERSE_DNS = /^[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z][A-Za-z0-9-]*)+$/;
