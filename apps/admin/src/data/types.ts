@@ -648,3 +648,37 @@ export class CreditLimitOutcomeUnknownError extends AdminDataError {
     super('UNAVAILABLE', message);
   }
 }
+
+// A15 Club FX rates (T-1804): a manual USD/ILS rate is proposed by one finance member and approved by another. `mid` is the
+// decimal string the API wrote; it is never turned into a floating-point number.
+export interface FxRateRow {
+  id: string;
+  pair: 'USD/ILS';
+  version: number;
+  mid: string;
+  source: 'port' | 'manual';
+  status: 'proposed' | 'active' | 'superseded' | 'rejected';
+  validFrom?: string | undefined;
+  validUntil?: string | undefined;
+  proposedBy: string;
+  reason?: string | undefined;
+  createdAt: string;
+}
+export interface FxRates {
+  /** Absent while no rate is inside its validity. */
+  current?: FxRateRow | undefined;
+  /** Newest first. */
+  items: FxRateRow[];
+}
+export interface AdminData {
+  listFxRates(): Promise<FxRates>;
+  proposeFxRate(input: { mid: string; reason: string }, by: AdminActor, now: Date): Promise<FxRateRow>;
+  approveFxRate(id: string, by: AdminActor, now: Date): Promise<FxRateRow>;
+  rejectFxRate(id: string, reason: string, by: AdminActor, now: Date): Promise<FxRateRow>;
+}
+/** A rate write the API gave no clear answer to: it may or may not have been recorded. */
+export class FxOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}

@@ -27,6 +27,7 @@ const problemOf = (status: number, code: string) => Response.json({ type: 'about
 const dep = { id: '01932e5a-0000-7000-8000-00000000d001', institutionId: YESHIVA, amount: { minor: '10000', currency: 'ILS' }, rail: 'masav', bankReference: 'FT-1', valueDate: '2026-11-09', status: 'pending', approvals: 1, recordedByMe: true, createdAt: '2026-11-10T09:00:00Z' };
 const payout = { id: '01932e5a-0000-7000-8000-00000000e001', institutionId: YESHIVA, holderName: 'Yeshivat Example', ibanMasked: '****9999', currency: 'ILS', status: 'pending', evidenceRef: 'e', recordedBy: 'carl', recordedAt: '2026-11-10T09:00:00Z' };
 const proposal = { id: '01932e5a-0000-7000-8000-00000000cc01', kind: 'credit_limit', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'carl', expiresAt: '2099-01-01T00:00:00Z', payload: { limitMinor: '100', currency: 'ILS', reason: 'r' } };
+const fxId = '01932e5a-0000-7000-8000-00000000f501';
 const flag = { key: 'billing.stripe', value: true, default: true, owner: 'E', gates: 'S', money: false, pendingFlip: { id: 'req-1', kind: 'flag_flip', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'p', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } } };
 
 const fakeFetch: typeof fetch = async (input, init) => {
@@ -44,6 +45,7 @@ const fakeFetch: typeof fetch = async (input, init) => {
   if (p === `/admin/payout-accounts/${payout.id}/approve`) return Response.json({ ...payout, status: 'active', approvedBy: 'zvi', approvedAt: '2026-11-10T10:00:00Z' });
   if (p === `/admin/institutions/${YESHIVA}/credit-limits`) return Response.json({ request: proposal }, { status: 201 });
   if (p === `/admin/credit-limits/${proposal.id}/approve`) return Response.json({ request: { ...proposal, status: 'approved' }, limit: { currency: 'ILS', limit: { minor: '100', currency: 'ILS' } } });
+  if (p.startsWith('/admin/fx/rates')) return Response.json({ id: fxId, pair: 'USD/ILS', version: 2, mid: '3.710000', source: 'manual', status: p.endsWith('/approve') ? 'active' : p.endsWith('/reject') ? 'rejected' : 'proposed', proposedBy: 'p', createdAt: '2026-11-10T09:00:00Z' }, { status: p === '/admin/fx/rates' ? 201 : 200 });
   if (p.endsWith('/deposits')) return Response.json(dep, { status: 201 });
   if (p.endsWith('/decisions')) return Response.json({ partyId: 'x', status: 'verified', revision: 2 });
   return Response.json({ id: 'req-1', kind: 'flag_flip', subject: 's', status: 'approved', approvals: 2, requestedBy: 'p', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } });
@@ -151,6 +153,21 @@ describe('a route handler that calls a guarded operation', () => {
     }
   });
 
+  it('the club rates route (T-1804) asks for the step-up on all three actions', async () => {
+    const POST = await load('rates/actions/route.ts');
+    for (const [fields, done] of [
+      [{ action: 'propose', mid: '3.71', reason: 'r' }, 'proposed'],
+      [{ action: 'approve', rateId: fxId }, 'approved'],
+      [{ action: 'reject', rateId: fxId, reason: 'r' }, 'rejected'],
+    ] as [Record<string, string>, string][]) {
+      cookie = undefined;
+      expect(location(await POST(form(fields), params({})))).toBe('/rates?error=STEP_UP_REQUIRED');
+      expect((await POST(form(fields, { [STEP_UP_PROMPT_HEADER]: '1' }), params({}))).status).toBe(401);
+      cookie = FRESH;
+      expect(location(await POST(form(fields), params({})))).toBe(`/rates?done=${done}`);
+    }
+  });
+
   it('every other API refusal maps exactly as before (a conflict is still error=CONFLICT)', async () => {
     const POST = await load('institutions/[id]/deposits/route.ts');
     cookie = FRESH;
@@ -220,14 +237,14 @@ describe('every route handler that reaches a guarded operation goes through with
 
   it('derives the guarded data methods from the SDK header table (positive control)', () => {
     expect(stepUpRows.size).toBeGreaterThanOrEqual(39);
-    expect([...guarded].sort()).toEqual(['approveCreditLimit', 'approveFlip', 'approveKybDecision', 'approveLegalDocument', 'approvePayoutAccount', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeCreditLimit', 'proposeFlip', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeTeamChange', 'recordDeposit', 'recordPayoutAccount', 'suspendStaff']);
+    expect([...guarded].sort()).toEqual(['approveCreditLimit', 'approveFlip', 'approveFxRate', 'approveKybDecision', 'approveLegalDocument', 'approvePayoutAccount', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeCreditLimit', 'proposeFlip', 'proposeFxRate', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeTeamChange', 'recordDeposit', 'recordPayoutAccount', 'rejectFxRate', 'suspendStaff']);
   });
 
-  it('no route handler under app/ calls one without the wrapper, and the walk finds the seventeen that do', () => {
+  it('no route handler under app/ calls one without the wrapper, and the walk finds the eighteen that do', () => {
     const problems = routes.map((f) => [path.relative(ADMIN, f), stepUpRouteProblems(fs.readFileSync(f, 'utf8'), guarded)] as const).filter(([, p]) => p.length > 0);
     expect(problems).toEqual([]);
     const wrapped = routes.filter((f) => /withStepUpRoute\(/.test(fs.readFileSync(f, 'utf8')));
-    expect(wrapped.length).toBe(17); // the credit limits route (T-1799), the payout accounts route (T-1798), the eleven data-layer writes, the team route (T-1496), the passkey removal (T-1501, which calls the passkey API, not AdminData) and the two legal routes (T-1622)
+    expect(wrapped.length).toBe(18); // the club rates route (T-1804), the credit limits route (T-1799), the payout accounts route (T-1798), the eleven data-layer writes, the team route (T-1496), the passkey removal (T-1501, which calls the passkey API, not AdminData) and the two legal routes (T-1622)
   });
 
   it('negative controls: a planted handler without the wrapper, or with a non-exported one, is caught; an unrelated handler is not', () => {
