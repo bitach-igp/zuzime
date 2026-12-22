@@ -92,15 +92,21 @@ export class TransactionService {
   }
 
   /** The member's own purse, by its account id; anyone else's, or a purse that is not a wallet, answers 404. */
-  async page(accountId: string, ownerPartyId: string, cursor: string | undefined, limit = PAGE): Promise<{ items: Transaction[]; nextCursor?: string }> {
+  async page(accountId: string, ownerPartyId: string, cursor: string | undefined, limit = PAGE, since?: Date): Promise<{ items: Transaction[]; nextCursor?: string }> {
     await requireWalletOn(this.flags, { partyId: ownerPartyId });
     const owned = isUuidShape(accountId) ? await this.db.query('select 1 from ledger.account where id = $1 and owner_party_id = $2 and type = $3', [accountId, ownerPartyId, 'wallet']) : { rowCount: 0 };
     if (!owned.rowCount) throw new DomainError('NOT_FOUND', 'Purse not found');
-    return this.forAccount(accountId, cursor, limit);
+    return this.forAccount(accountId, cursor, limit, since);
+  }
+
+  /** Which of these journals another journal reverses. The ids come from a page its reader was already allowed. */
+  async reversedAmong(ids: string[]): Promise<Set<string>> {
+    const r = await this.db.query<{ reverses_id: string }>('select reverses_id from ledger.journal where reverses_id = any($1::uuid[])', [ids]);
+    return new Set(r.rows.map((x) => x.reverses_id));
   }
 
   /** One wallet account's rows, for the member or for their funder (T-0537), who has already been checked. */
-  async forAccount(accountId: string, cursor: string | undefined, limit = PAGE): Promise<{ items: Transaction[]; nextCursor?: string }> {
+  async forAccount(accountId: string, cursor: string | undefined, limit = PAGE, since?: Date): Promise<{ items: Transaction[]; nextCursor?: string }> {
     const after = decodeCursor(cursor);
     const r = await this.db.query<Row>(
       `select j.id, j.kind, j.reverses_id, j.effective_at, j.metadata, p.amount_minor::text as amount_minor, p.currency,
@@ -109,9 +115,10 @@ export class TransactionService {
          from ledger.journal j join ledger.posting p on p.journal_id = j.id
         where p.account_id = $1 and j.kind <> all($2::text[])
           and ($3::timestamptz is null or (j.effective_at, j.id) < ($3::timestamptz, $4::uuid))
+          and ($6::timestamptz is null or j.effective_at >= $6::timestamptz)
         order by j.effective_at desc, j.id desc
         limit $5`,
-      [accountId, FOLDED, after?.at ?? null, after?.id ?? null, limit + 1],
+      [accountId, FOLDED, after?.at ?? null, after?.id ?? null, limit + 1, since ?? null],
     );
     const rows = r.rows.slice(0, limit);
     const last = rows.at(-1);
