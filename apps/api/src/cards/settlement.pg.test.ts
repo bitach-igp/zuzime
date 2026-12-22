@@ -1,7 +1,9 @@
 // T-1899 (TST-CRD-003; REQ-CRD-003, REQ-LED-001, REQ-LED-003): a card hold is ended by exactly one of its clearing, its release or the
-// correction that reverses it, whichever commits first, on two real Postgres connections as `club_app`. In each round the first writer is
+// correction that reverses it, whichever commits first, on two real Postgres connections as `club_app`. A clearing that was corrected
+// can be put back in force only while its hold is not corrected. In each round the first writer is
 // held right after it takes the hold's lock, and the second is started and seen waiting on that lock in `pg_stat_activity` before the first
-// goes on. Both orders run for correction and release and for correction and clearing; a clearing delivered twice at once and a correction
+// goes on. Both orders run for correction and release, for correction and clearing, and for the correction of the hold and the correction
+// that puts its clearing back in force; a clearing delivered twice at once and a correction
 // completed twice at once answer one journal each. Afterwards the pending account holds nothing for the spend, and the purse is charged what
 // was claimed or nothing. Holds are dated in 2020 and the release sweep is run as of that time, so it takes no hold of another test file on
 // the same database.
@@ -188,6 +190,38 @@ run('T-1899 one end per card hold on real Postgres (two connections as club_app)
     const f = await fixture();
     const [k, c] = await race(clearing(f, 1_300n), correct(f));
     expect(value(k)).toMatchObject({ late: false });
+    refused(c);
+    await expectEnd(f, 1_300n, 0);
+  }, 30_000);
+
+  /** A fixture whose clearing has been posted and corrected, with the correction that would put it back lacking only its second approval. */
+  async function clearedThenCorrected(claim: bigint): Promise<{ f: Fixture; putBack: Side }> {
+    const f = await fixture();
+    await clearing(f, claim)(app);
+    const corrections = correctionsOn(app);
+    const approved = async (journalId: string, key: string): Promise<string> => {
+      const c = await corrections.propose({ journalId, reason: 'posted in error', idempotencyKey: key }, finance(0), HELD_AT);
+      await corrections.approve(c.id, finance(1), HELD_AT);
+      return c.id;
+    };
+    const end = await admin.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [`${holdKey(f.authId)}:end`]);
+    const out = await corrections.approve(await approved(end.rows[0]!.id, `out-${f.authId}`), finance(2), HELD_AT);
+    const id = await approved(out.reversal!.journalId, `back-${f.authId}`);
+    return { f, putBack: (db) => correctionsOn(db).approve(id, finance(2), HELD_AT) };
+  }
+
+  it('correction of the hold first, then the one that puts its clearing back: the hold stays corrected and the purse is charged nothing', async () => {
+    const { f, putBack } = await clearedThenCorrected(1_300n);
+    const [c, p] = await race(correct(f), putBack);
+    value(c);
+    refused(p);
+    await expectEnd(f, 0n, 1);
+  }, 30_000);
+
+  it('the clearing put back first, then the correction of the hold: the clearing is in force and the correction is refused', async () => {
+    const { f, putBack } = await clearedThenCorrected(1_300n);
+    const [p, c] = await race(putBack, correct(f));
+    value(p);
     refused(c);
     await expectEnd(f, 1_300n, 0);
   }, 30_000);

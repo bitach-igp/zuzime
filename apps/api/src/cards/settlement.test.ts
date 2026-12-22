@@ -358,6 +358,15 @@ describe('a corrected hold is over (TST-CRD-003, T-1899)', () => {
       (authId) => settlementOn(recording).applyClearing(clearingEvent(authId, '100', 'ILS'), now),
       () => settlementOn(recording).releaseExpired(later(now)),
       async (authId) => corrections(recording).approve(await proposeCorrection(authId), finance(2), now),
+      // The correction that puts a corrected release back in force.
+      async (authId) => {
+        await app.services.settlement.releaseExpired(later(now));
+        const out = (await correctJournal((await endJournal(authId))!)).reversal!.journalId;
+        const c = await corrections().propose({ journalId: out, reason: 'posted in error', idempotencyKey: `back-${authId}` }, finance(0), now);
+        await corrections().approve(c.id, finance(1), now);
+        transactions.length = 0;
+        await corrections(recording).approve(c.id, finance(2), now);
+      },
     ];
     for (const write of writers) {
       now = fresh();
@@ -403,4 +412,109 @@ describe('a corrected hold is over (TST-CRD-003, T-1899)', () => {
       expect(wallet - (await held(c.m.wallet.ILS, 'ILS')), order.join(',')).toBe(c.cost);
     }
   }, 120_000);
+
+  const endJournal = async (authId: string) => (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [endKey(authId)])).rows[0]?.id;
+  /** The last journal of the line of corrections that starts at `id`: the one a further correction names. */
+  const tip = async (id: string): Promise<string> => {
+    const r = await db.query<{ id: string }>('select id from ledger.journal where reverses_id = $1', [id]);
+    return r.rows[0] ? tip(r.rows[0].id) : id;
+  };
+  let attempts = 0;
+  const correctJournal = async (journalId: string) => {
+    const c = await corrections().propose({ journalId, reason: 'posted in error', idempotencyKey: `corr-any-${++attempts}` }, finance(0), now);
+    await corrections().approve(c.id, finance(1), now);
+    return corrections().approve(c.id, finance(2), now);
+  };
+  const purse = async () => ({ wallet: await held(noa.wallet.ILS, 'ILS'), pending: await held(noa.pending.ILS, 'ILS') });
+  const nothingOpen = { released: 0, errors: [], oldestOpenMs: 0 };
+
+  it('a release corrected and then its hold: the hold stays over, and a clearing is late and charged in full', async () => {
+    now = fresh();
+    await app.services.settlement.releaseExpired(later(now));
+    const { wallet } = await purse();
+    const authId = await authorize(noa, 1_000n, 'ILS');
+    await app.services.settlement.releaseExpired(later(now));
+    await correctJournal((await endJournal(authId))!);
+    expect(await purse()).toEqual({ wallet: wallet - 1_000n, pending: 1_000n });
+    expect(await app.services.settlement.releaseExpired(later(now))).toEqual(nothingOpen);
+    expect(await purse()).toEqual({ wallet: wallet - 1_000n, pending: 1_000n });
+
+    await correctJournal(await holdJournal(authId));
+    expect(await purse()).toEqual({ wallet, pending: 0n });
+    expect(await app.services.settlement.releaseExpired(later(now))).toEqual(nothingOpen);
+
+    await clear(authId, 1_300n, 'ILS');
+    await clear(authId, 1_300n, 'ILS', `clr_${authId}_again`);
+    expect(await purse()).toEqual({ wallet: wallet - 1_300n, pending: 0n });
+    expect((await journals(authId)).map((j) => j.idempotency_key)).toEqual([holdKey(authId), endKey(authId), lateKey(authId)]);
+  });
+
+  it('a clearing after a corrected release, with the hold in force, is late; correcting the hold then leaves the claim charged', async () => {
+    now = fresh();
+    const { wallet } = await purse();
+    const authId = await authorize(noa, 1_000n, 'ILS');
+    await app.services.settlement.releaseExpired(later(now));
+    await correctJournal((await endJournal(authId))!);
+
+    await clear(authId, 1_300n, 'ILS');
+    expect(await purse()).toEqual({ wallet: wallet - 2_300n, pending: 1_000n });
+    expect(await app.services.settlement.releaseExpired(later(now))).toEqual(nothingOpen);
+
+    await correctJournal(await holdJournal(authId));
+    expect(await purse()).toEqual({ wallet: wallet - 1_300n, pending: 0n });
+  });
+
+  it('property: with corrections of the hold, of its clearing or release and of their reversals in any order, pending is never below zero and the purse pays what the journals in force say', async () => {
+    type Op = 'hold' | 'end' | 'clear' | 'release';
+    const orders = (ops: Op[]): Op[][] => (ops.length === 0 ? [[]] : [...new Set(ops)].flatMap((o) => orders(ops.toSpliced(ops.indexOf(o), 1)).map((rest) => [o, ...rest])));
+    const all = orders(['hold', 'end', 'end', 'clear', 'clear', 'release']);
+    expect(all).toHaveLength(180);
+    for (const [i, order] of all.entries()) {
+      now = fresh();
+      await app.services.rates.publishFromPort('USD/ILS', 3_700_000n, now);
+      // `holdCost` and `claimCost` are what the amounts cost in the paying purse's currency.
+      const c = i % 2 === 0 ? { m: noa, ccy: 'ILS' as const, hold: 1_000n, claim: 1_300n, holdCost: 1_000n, claimCost: 1_300n } : { m: ari, ccy: 'USD' as const, hold: 8_000n, claim: 4_000n, holdCost: 29_822n, claimCost: 14_911n };
+      const wallet = await held(c.m.wallet.ILS, 'ILS');
+      const pending = await held(c.m.pending[c.ccy], c.ccy);
+      expect(pending, order.join(',')).toBe(0n);
+      const authId = await authorize(c.m, c.hold, c.ccy);
+      let holdCorrected = false;
+      let end: 'clearing' | 'release' | undefined;
+      let endCorrections = 0;
+      let late = false;
+      const endInForce = () => end !== undefined && endCorrections % 2 === 0;
+      const check = async (step: string) => {
+        const expected = (holdCorrected ? 0n : c.holdCost) + (endInForce() ? (end === 'release' ? -c.holdCost : c.claimCost - c.holdCost) : 0n) + (late ? c.claimCost : 0n);
+        expect(await held(c.m.pending[c.ccy], c.ccy), `pending: ${order.join(',')} at ${step}`).toBe(holdCorrected || endInForce() ? 0n : c.hold);
+        expect(wallet - (await held(c.m.wallet.ILS, 'ILS')), `purse: ${order.join(',')} at ${step}`).toBe(expected);
+      };
+      const attempt = async (journalId: string, allowed: boolean, step: string) => {
+        if (allowed) await correctJournal(journalId);
+        else await expect(correctJournal(journalId), `${order.join(',')} at ${step}`).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+        return allowed;
+      };
+      for (const [n, op] of order.entries()) {
+        const step = `${n}:${op}`;
+        if (op === 'hold') holdCorrected = (await attempt(await holdJournal(authId), !holdCorrected && !endInForce(), step)) || holdCorrected;
+        else if (op === 'end') {
+          if (end && (await attempt(await tip((await endJournal(authId))!), !(holdCorrected && endCorrections % 2 === 1), step))) endCorrections += 1;
+        } else {
+          if (op === 'release') await app.services.settlement.releaseExpired(later(now));
+          else await clear(authId, c.claim, c.ccy, `clr_${authId}_${n}`);
+          if (!end && !holdCorrected) end = op === 'release' ? 'release' : 'clearing';
+          else if (op === 'clear' && end !== 'clearing') late = true;
+        }
+        // The correction of a hold is final at every point.
+        if (holdCorrected) await attempt(await tip(await holdJournal(authId)), false, step);
+        await check(step);
+      }
+      // A refused correction of the hold is accepted once its clearing or release is out of force.
+      if (!holdCorrected && !endInForce()) {
+        await correctJournal(await holdJournal(authId));
+        holdCorrected = true;
+        await check('the hold, last');
+      }
+      expect(await held(c.m.pending[c.ccy], c.ccy), order.join(',')).toBe(0n);
+    }
+  }, 400_000);
 });

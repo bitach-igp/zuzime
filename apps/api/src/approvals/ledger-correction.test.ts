@@ -14,7 +14,7 @@ let db: TestDatabase;
 let app: App;
 let privateKey: CryptoKey;
 const NOW = new Date('2026-11-01T09:00:00Z');
-const acct = { usd: uuidv7(), usd2: uuidv7(), ils: uuidv7(), ils2: uuidv7() };
+const acct = { usd: uuidv7(), usd2: uuidv7(), ils: uuidv7(), ils2: uuidv7(), ils3: uuidv7() };
 
 const token = (sub: string, roles: string[]) =>
   staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
@@ -44,7 +44,7 @@ beforeAll(async () => {
   privateKey = pair.privateKey;
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
   app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => NOW });
-  for (const [id, cur] of [[acct.usd, 'USD'], [acct.usd2, 'USD'], [acct.ils, 'ILS'], [acct.ils2, 'ILS']] as const) {
+  for (const [id, cur] of [[acct.usd, 'USD'], [acct.usd2, 'USD'], [acct.ils, 'ILS'], [acct.ils2, 'ILS'], [acct.ils3, 'ILS']] as const) {
     await db.query(`insert into ledger.account (id, owner_party_id, type, currency, normal_side) values ($1, null, 'partner_settlement', $2, 'D')`, [id, cur]);
   }
 }, 60_000);
@@ -146,12 +146,29 @@ describe('POST /v1/admin/ledger-corrections (T-0685)', () => {
   });
 });
 
-/** A card hold as JIT posts it (`jit:{authId}`), and the journal that ends it, when one is asked for. */
+/** A card hold as JIT posts it (`jit:{authId}`), from the purse `ils` to the pending account `ils2`, and the journal that ends it, when one is asked for: a release gives the purse back, a clearing pays `ils3`. */
 async function hold(authId: string): Promise<{ id: string; end: (kind: 'card_clearing' | 'auth_release') => Promise<string> }> {
-  const legs = [{ accountId: acct.ils, currency: 'ILS' as const, amountMinor: 1_800n }, { accountId: acct.ils2, currency: 'ILS' as const, amountMinor: -1_800n }];
-  const j = await app.services.ledger.post({ idempotencyKey: `jit:${authId}`, kind: 'auth_hold', postings: legs, metadata: { authId } });
-  return { id: j.id, end: async (kind) => (await app.services.ledger.post({ idempotencyKey: `jit:${authId}:end`, kind, postings: legs.map((l) => ({ ...l, amountMinor: -l.amountMinor })), metadata: { authId } })).id };
+  const leg = (accountId: string, amountMinor: bigint) => ({ accountId, currency: 'ILS' as const, amountMinor });
+  const j = await app.services.ledger.post({ idempotencyKey: `jit:${authId}`, kind: 'auth_hold', postings: [leg(acct.ils, 1_800n), leg(acct.ils2, -1_800n)], metadata: { authId } });
+  return { id: j.id, end: async (kind) => (await app.services.ledger.post({ idempotencyKey: `jit:${authId}:end`, kind, postings: [leg(acct.ils2, 1_800n), leg(kind === 'auth_release' ? acct.ils : acct.ils3, -1_800n)], metadata: { authId } })).id };
 }
+/** What the purse has paid and what the pending account holds, in agorot. */
+const balances = async () => ({ paid: await app.services.ledger.balance(acct.ils, 'ILS'), pending: -(await app.services.ledger.balance(acct.ils2, 'ILS')) });
+let keys = 0;
+const proposeAny = (journalId: string) => propose(journalId, `key-chain-${++keys}`);
+/** Proposes and approves the correction of `journalId`; answers the reversing journal's id. */
+const correctIt = async (journalId: string): Promise<string> => {
+  const p = await proposeAny(journalId);
+  expect(p.status, JSON.stringify(body(p))).toBe(201);
+  const done = await approveTwice(body(p)['id'] as string);
+  expect(done.status).toBe(200);
+  return (body(done)['reversal'] as { journalId: string }).journalId;
+};
+const expectRefused = (r: { status: number; body?: unknown }, words: string) => {
+  expect(r.status).toBe(409);
+  expect(body(r)).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+  expect(JSON.stringify(body(r))).toContain(words);
+};
 const reversalsOf = async (id: string) => (await db.query('select 1 from ledger.journal where reverses_id = $1', [id])).rows.length;
 const approveTwice = async (id: string) => {
   await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-2');
@@ -165,7 +182,7 @@ describe('a correction of a card hold (T-1899)', () => {
     const r = await propose(h.id, `key-hold-p-${kind}`);
     expect(r.status).toBe(409);
     expect(body(r)).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
-    expect(JSON.stringify(body(r))).toContain('correct the journal that ended it');
+    expect(JSON.stringify(body(r))).toContain('correct that journal first');
     expect(await reversalsOf(h.id)).toBe(0);
     const c = body(await propose(endId, `key-hold-e-${kind}`))['id'] as string;
     expect((await approveTwice(c)).status).toBe(200);
@@ -179,7 +196,7 @@ describe('a correction of a card hold (T-1899)', () => {
     const second = await approveTwice(id);
     expect(second.status).toBe(409);
     expect(body(second)).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
-    expect(JSON.stringify(body(second))).toContain('correct the journal that ended it');
+    expect(JSON.stringify(body(second))).toContain('correct that journal first');
     const retry = await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-4');
     expect(retry.status).toBe(409);
     expect(body(retry)).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
@@ -201,5 +218,67 @@ describe('a correction of a card hold (T-1899)', () => {
     expect(replay.status).toBe(200);
     expect(body(replay)['reversal']).toEqual(body(done)['reversal']);
     expect(await reversalsOf(h.id)).toBe(1);
+  });
+
+  it.each(['card_clearing', 'auth_release'] as const)('is accepted once the %s is corrected: pending ends at zero and the purse whole', async (kind) => {
+    const before = await balances();
+    const h = await hold(`chain-${kind}`);
+    const endId = await h.end(kind);
+    await correctIt(endId);
+    expect(await balances()).toEqual({ paid: before.paid + 1_800n, pending: before.pending + 1_800n });
+    await correctIt(h.id);
+    expect(await balances()).toEqual(before);
+  });
+
+  it('is refused again once the corrected clearing is put back in force, and accepted once it is out again, however long the line', async () => {
+    const before = await balances();
+    const h = await hold('chain-back');
+    const out = await correctIt(await h.end('card_clearing'));
+    const back = await correctIt(out);
+    expect(await balances()).toEqual({ paid: before.paid + 1_800n, pending: before.pending });
+    expectRefused(await proposeAny(h.id), 'correct that journal first');
+    const outAgain = await correctIt(back);
+    await correctIt(h.id);
+    expect(await balances()).toEqual(before);
+    expectRefused(await proposeAny(outAgain), 'stays corrected');
+  });
+
+  it('proposed while the clearing is out of force and approved after it is back is refused at the execution', async () => {
+    const h = await hold('chain-back-late');
+    const out = await correctIt(await h.end('card_clearing'));
+    const id = body(await proposeAny(h.id))['id'] as string;
+    await correctIt(out);
+    expectRefused(await approveTwice(id), 'correct that journal first');
+    expect(await reversalsOf(h.id)).toBe(0);
+  });
+
+  it('the correction of a hold is final: its reversal is not correctable', async () => {
+    const h = await hold('chain-final');
+    const reversal = await correctIt(h.id);
+    const before = await balances();
+    expectRefused(await proposeAny(reversal), 'is final');
+    expect(await reversalsOf(reversal)).toBe(0);
+    expect(await balances()).toEqual(before);
+  });
+
+  it.each(['card_clearing', 'auth_release'] as const)('a corrected %s is not put back in force once the hold is corrected, at the proposal and at the execution', async (kind) => {
+    const h = await hold(`chain-put-back-${kind}`);
+    const out = await correctIt(await h.end(kind));
+    const early = body(await proposeAny(out))['id'] as string;
+    await correctIt(h.id);
+    const before = await balances();
+    expectRefused(await proposeAny(out), 'stays corrected');
+    expectRefused(await approveTwice(early), 'stays corrected');
+    expect(await reversalsOf(out)).toBe(0);
+    expect(await balances()).toEqual(before);
+  });
+
+  it('a correction of any other journal, a reversal included, is as before', async () => {
+    const first = await correctIt(await journal('orig-chain'));
+    const second = await correctIt(first);
+    await correctIt(second);
+    // A key that ends like a hold's end, with no hold under it.
+    const other = await app.services.ledger.post({ idempotencyKey: 'other:end', kind: 'adjustment', postings: [{ accountId: acct.ils, currency: 'ILS', amountMinor: 5n }, { accountId: acct.ils3, currency: 'ILS', amountMinor: -5n }] });
+    await correctIt(await correctIt(other.id));
   });
 });
