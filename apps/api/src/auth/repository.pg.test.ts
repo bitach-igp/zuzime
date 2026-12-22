@@ -11,6 +11,7 @@ import type { Database, QueryResult, SqlClient } from '../db.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
+import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { OtpService } from './otp.ts';
 import { PasskeyService } from './passkeys.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
@@ -122,8 +123,11 @@ run('T-1884 recovery completions under concurrency on real Postgres', () => {
   }
 
   /** The account's closure as the app runs it (`POST /me/closure`), for a member with nothing left to return. */
-  const closure = (db: Database, clock: ReturnType<typeof fixedClock>, key: Awaited<ReturnType<typeof generateSigningKey>>) =>
-    createApp({ db, registry: new SimulatorHost(clock as AdvanceableClock).registry, market: 'US', signingKey: key, issuer: 'https://api.zuz.example', clock: () => clock.now(), flags: new StaticFlags(undefined, {}), pii, identity: new PostgresIdentityRepository(db, pii) }).services.closure;
+  const closure = (db: Database, clock: ReturnType<typeof fixedClock>, key: Awaited<ReturnType<typeof generateSigningKey>>) => {
+    const host = new SimulatorHost(clock as AdvanceableClock);
+    freshSimulatorIds([host]);
+    return createApp({ db, registry: host.registry, market: 'US', signingKey: key, issuer: 'https://api.zuz.example', clock: () => clock.now(), flags: new StaticFlags(undefined, {}), pii, identity: new PostgresIdentityRepository(db, pii) }).services.closure;
+  };
 
   /** Two completions of one account: the first is held after `marker`. */
   async function twoCompletions(marker: string, sameSession: boolean, like: string) {
