@@ -87,6 +87,9 @@ const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when
   'post /per-diem/{id}/fee-authorization': { idempotency: true, stepUp: true },
   'post /per-diem/{id}/fee-authorization/revoke': { idempotency: true, stepUp: false },
   'post /per-diem/{id}/card/status': { idempotency: true, stepUp: 'when-asked' },
+  'post /per-diem/{id}/sends': { idempotency: true, stepUp: true },
+  'post /per-diem/{id}/sends/{sendId}/cancel': { idempotency: true, stepUp: false },
+  'post /per-diem-sends/close': { idempotency: true, stepUp: false },
   'post /institutions/{id}/members/{memberId}/per-diem': { idempotency: true, stepUp: true },
   'post /institutions/{id}/members/{memberId}/funder-link': { idempotency: true, stepUp: false },
   'post /help/cases': { idempotency: true, stepUp: false },
@@ -193,6 +196,12 @@ const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when
   'post /intents/{id}/decline': { idempotency: true, stepUp: false },
 };
 
+/**
+ * Operations where the Idempotency-Key is the caller's record of a payment, so none is generated here (T-1735, REQ-PAY-005): the start of a
+ * per-diem send, whose key the caller keeps until an answer arrives, and the close, which settles the key it is given.
+ */
+const CALLER_KEY_OPS: ReadonlySet<string> = new Set(['post /per-diem/{id}/sends', 'post /per-diem-sends/close']);
+
 export function createClient(options: ClientOptions) {
   const doFetch = options.fetch ?? globalThis.fetch;
   const newKey = options.newIdempotencyKey ?? (() => globalThis.crypto.randomUUID());
@@ -213,6 +222,7 @@ export function createClient(options: ClientOptions) {
       if (!opts.staffSession) throw new Error(`${op} needs a staff session secret (X-Staff-Session)`);
       headers['x-staff-session'] = opts.staffSession;
     } else if (opts.staffSession !== undefined) throw new Error(`${op} does not take a staff session secret (no X-Staff-Session in the contract)`);
+    if (CALLER_KEY_OPS.has(op) && !opts.idempotencyKey) throw new Error(`${op} needs the caller's Idempotency-Key`);
     if (needs?.idempotency) headers['idempotency-key'] = opts.idempotencyKey ?? newKey();
     if (needs?.stepUp === true || (needs?.stepUp === 'when-asked' && opts.stepUp)) {
       if (!options.getStepUpToken) throw new Error(`${String(method)} ${path} needs a step-up token (REQ-AUTH-006)`);
