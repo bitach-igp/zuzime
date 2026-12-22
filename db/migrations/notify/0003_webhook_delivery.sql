@@ -10,7 +10,7 @@ create table notify.webhook_endpoint (
   active          boolean not null default true
 );
 create index on notify.webhook_endpoint (institution_id) where active;
-comment on column notify.webhook_endpoint.endpoint_id is 'Signing secrets are never stored in notify.webhook_* tables: the secret store keeps them under this id.';
+comment on column notify.webhook_endpoint.endpoint_id is 'Signing secrets are never stored in notify.webhook_* tables.';
 
 create table notify.webhook_message (
   message_id      text primary key,

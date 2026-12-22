@@ -42,10 +42,23 @@ const attemptOf = (r: AttemptRow): DeliveryAttempt => ({
 /** Held to the end of the transaction by whoever takes the next number of a message and endpoint; read it in a later statement. */
 const lockNumbers = (tx: SqlClient, messageId: string, endpointId: string) => tx.query(`select pg_advisory_xact_lock(hashtextextended('webhook-attempt:' || $1::text, 0))`, [JSON.stringify([messageId, endpointId])]);
 
+export interface PostgresWebhookStoreOptions {
+  /** Called once for each delivery a claim sets aside, after the batch commits, with the SQLSTATE or else the error's class. */
+  onClaimFailed?: (errorClass: string) => void;
+}
+
+const errorClassOf = (e: unknown): string => {
+  const code = (e as { code?: unknown } | null)?.code;
+  if (typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code)) return code;
+  return e instanceof Error ? e.name : typeof e;
+};
+
 export class PostgresWebhookStore implements WebhookStore {
   private readonly db: Database;
-  constructor(db: Database) {
+  private readonly options: PostgresWebhookStoreOptions;
+  constructor(db: Database, options: PostgresWebhookStoreOptions = {}) {
     this.db = db;
+    this.options = options;
   }
 
   async addEndpoint(e: StoredEndpoint): Promise<StoredEndpoint> {
@@ -84,7 +97,8 @@ export class PostgresWebhookStore implements WebhookStore {
 
   /** One transaction for the batch, with a savepoint for each delivery. */
   async claimDue(limit: number, now: Date, ladder: Ladder): Promise<ClaimedDelivery[]> {
-    return this.db.transaction(async (tx) => {
+    const failed: string[] = [];
+    const taken = await this.db.transaction(async (tx) => {
       const due = await tx.query<DueRow>(
         `select d.message_id, d.endpoint_id, d.position, d.give_up_at, m.body
            from notify.webhook_delivery d
@@ -102,7 +116,8 @@ export class PostgresWebhookStore implements WebhookStore {
         try {
           claimed.push(await this.claim(tx, row, now, ladder));
           await tx.query('release savepoint webhook_claim');
-        } catch {
+        } catch (e) {
+          failed.push(errorClassOf(e));
           await tx.query('rollback to savepoint webhook_claim');
           // Set aside for one lease at the same place on the ladder, so it takes no slot from the next batches until then.
           await tx.query('update notify.webhook_delivery set next_attempt_at = $3 where message_id = $1 and endpoint_id = $2', [row.message_id, row.endpoint_id, new Date(now.getTime() + ladder.leaseMs).toISOString()]);
@@ -110,6 +125,14 @@ export class PostgresWebhookStore implements WebhookStore {
       }
       return claimed;
     });
+    for (const errorClass of failed) {
+      try {
+        this.options.onClaimFailed?.(errorClass);
+      } catch {
+        // The batch is committed: its caller gets it whatever the listener does.
+      }
+    }
+    return taken;
   }
 
   private async claim(tx: SqlClient, row: DueRow, now: Date, ladder: Ladder): Promise<ClaimedDelivery> {

@@ -71,14 +71,14 @@ run('T-1823 PostgresWebhookStore on real Postgres as club_app', () => {
     return messageId;
   };
   const outcome = (messageId: string) => ({ attemptId: `att_${randomUUID()}`, messageId, endpointId, status: 'succeeded' as const, at: NOW.toISOString() });
-  /** Waits until a backend is queued on an advisory lock. */
-  const queued = async (): Promise<void> => {
+  /** Waits until a backend is queued on a lock of this type: a number lock, or the transaction that holds a row. */
+  const queued = async (locktype: 'advisory' | 'transactionid' = 'advisory'): Promise<void> => {
     for (let i = 0; i < 200; i += 1) {
-      const r = await admin.query<{ n: number }>(`select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted`);
+      const r = await admin.query<{ n: number }>('select count(*)::int as n from pg_locks where locktype = $1 and not granted', [locktype]);
       if (r.rows[0]!.n > 0) return;
       await new Promise((done) => setTimeout(done, 25));
     }
-    throw new Error('nothing queued on the number lock');
+    throw new Error(`nothing queued on a ${locktype} lock`);
   };
 
   it('two claimers at once get disjoint deliveries, and the second does not wait', async () => {
@@ -136,6 +136,41 @@ run('T-1823 PostgresWebhookStore on real Postgres as club_app', () => {
     const id = (await store.attempts(messageId))[0]!.attemptId;
     expect(await store.recordDelivery(claim!, outcome(messageId))).toMatchObject({ attemptId: id, attemptNumber: 1 });
     expect((await store.attempts(messageId)).map((a) => [a.attemptNumber, a.status])).toEqual([[1, 'succeeded'], [2, 'succeeded']]);
+  }, 20_000);
+
+  it('an outcome that meets an uncommitted re-claim of its delivery waits for it and writes nothing', async () => {
+    const messageId = await send();
+    const [claim] = await store.claimDue(1, NOW, ladder);
+    const first = held(app, /update notify\.webhook_delivery/);
+    const claiming = new PostgresWebhookStore(first.db).claimDue(1, later(LEASE + RETRY_SCHEDULE_MS[0]!), ladder);
+    let recording: Promise<unknown> | undefined;
+    try {
+      await first.reached;
+      recording = store.recordDelivery(claim!, outcome(messageId));
+      await queued('transactionid');
+    } finally {
+      first.release();
+    }
+    expect(await claiming).toMatchObject([{ position: 2 }]);
+    expect(await recording).toBeUndefined();
+    expect((await store.attempts(messageId)).map((a) => [a.attemptNumber, a.status])).toEqual([[1, 'pending'], [2, 'pending']]);
+  }, 20_000);
+
+  it('one replay key used twice at the same moment makes one attempt, and both calls answer it', async () => {
+    const messageId = await send();
+    const first = held(app, /insert into notify\.webhook_attempt/);
+    const one = new PostgresWebhookStore(first.db).recordReplay('replay-pg-same', outcome(messageId));
+    let two: ReturnType<PostgresWebhookStore['recordReplay']> | undefined;
+    try {
+      await first.reached;
+      two = store.recordReplay('replay-pg-same', outcome(messageId));
+      await queued();
+    } finally {
+      first.release();
+    }
+    const kept = await one;
+    expect(await two).toEqual(kept);
+    expect(await store.attempts(messageId)).toEqual([kept]);
   }, 20_000);
 
   it('a claim made while a replay is uncommitted takes the next number', async () => {

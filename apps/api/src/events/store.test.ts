@@ -158,6 +158,40 @@ describe('PostgresWebhookStore (T-1823)', () => {
     }
   });
 
+  it('a repeated message key answers the first message and keeps its content', async () => {
+    const h = harness();
+    const first = { messageId: 'msg_a', key: 'key-a', institutionId: 'org_1', type: 'collection.paid' as const, body: '{"n":1}', createdAt: '2026-11-01T10:00:00.000Z' };
+    await h.store.addMessage(first);
+    await h.store.addMessage({ ...first, body: '{"n":2}', createdAt: '2026-11-02T10:00:00.000Z' });
+    expect(await h.store.message('msg_a')).toEqual(first);
+  });
+
+  it('each delivery set aside is reported once, by its error code alone, also when every claim of a batch fails', async () => {
+    const h = harness();
+    await h.endpoint('ok');
+    await h.endpoint('two');
+    await h.send('send-all-fail');
+    const reported: unknown[][] = [];
+    const store = new PostgresWebhookStore(db, {
+      onClaimFailed: (...args) => {
+        reported.push(args);
+        throw new Error('the listener failed');
+      },
+    });
+    await db.query(`create function notify.refuse_all() returns trigger language plpgsql as $$ begin raise exception 'refused %', new.message_id; end $$`);
+    await db.query('create trigger refuse_all before insert on notify.webhook_attempt for each row execute function notify.refuse_all()');
+    try {
+      expect(await store.claimDue(10, h.clock.now(), ladder)).toEqual([]);
+      expect(reported).toEqual([['P0001'], ['P0001']]);
+      // Both are set aside, so the next batch has nothing to claim or to report.
+      expect(await store.claimDue(10, h.clock.now(), ladder)).toEqual([]);
+      expect(reported).toHaveLength(2);
+    } finally {
+      await db.query('drop trigger refuse_all on notify.webhook_attempt');
+      await db.query('drop function notify.refuse_all');
+    }
+  });
+
   it('a batch of the outbox drains through the port, and a failing message leaves the others published', async () => {
     const h = harness();
     await h.endpoint();
