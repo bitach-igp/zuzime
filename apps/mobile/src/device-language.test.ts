@@ -25,6 +25,7 @@ vi.mock('expo-location', () => ({}));
 vi.mock('expo-notifications', () => ({}));
 vi.mock('expo-secure-store', () => ({}));
 vi.mock('react-native-passkey', () => ({ Passkey: {} }));
+vi.mock('../modules/contact-picker/index.ts', () => ({ default: {} }));
 vi.mock('./components/ScannerSheet.tsx', () => ({ ScannerSheet: () => null }));
 
 const modules = (locale: unknown, languages?: unknown): LanguageModules => ({
