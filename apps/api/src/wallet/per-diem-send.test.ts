@@ -356,14 +356,14 @@ describe('TST-PAY-005: one key, one send', () => {
 
 describe('TST-PAY-005: close answers the recorded send in every state and changes nothing', () => {
   /** Held sends first: a settled one would end "new" for this pair. */
-  const states: readonly (readonly [string, bigint, (key: string) => Promise<void> | void, string?])[] = [
-    ['held', 20_000n, () => undefined],
+  const states: readonly (readonly [string, bigint, (key: string) => Promise<void> | void, string | undefined])[] = [
+    ['held', 20_000n, () => undefined, undefined],
     ['cancelled', 20_000n, async (key) => void (await endHeldSend(deps, (await row(key)).id, 'cancelled', 'RECOVERY_HOLD', NOW)), 'RECOVERY_HOLD'],
-    ['pending', 2_500n, () => void (sim.onMove = () => new MemberAccountError('PROVIDER_UNAVAILABLE', 'down'))],
+    ['pending', 2_500n, () => void (sim.onMove = () => new MemberAccountError('PROVIDER_UNAVAILABLE', 'down')), undefined],
     ['failed', 2_500n, () => void (sim.onMove = () => ({ status: 'rejected', reason: 'INSUFFICIENT_FUNDS' }) as MoveResult), 'INSUFFICIENT_FUNDS'],
-    ['returned', 2_500n, () => void (sim.onMove = (k) => (k.endsWith(':in') ? ({ status: 'rejected', reason: 'ACCOUNT_FROZEN' } as MoveResult) : undefined))],
-    ['in_review', 2_500n, () => void (sim.onMove = (k) => (k.endsWith(':out') ? undefined : ({ status: 'rejected', reason: 'ACCOUNT_FROZEN' } as MoveResult)))],
-    ['settled', 2_500n, () => undefined],
+    ['returned', 2_500n, () => void (sim.onMove = (k) => (k.endsWith(':in') ? ({ status: 'rejected', reason: 'ACCOUNT_FROZEN' } as MoveResult) : undefined)), undefined],
+    ['in_review', 2_500n, () => void (sim.onMove = (k) => (k.endsWith(':out') ? undefined : ({ status: 'rejected', reason: 'ACCOUNT_FROZEN' } as MoveResult))), undefined],
+    ['settled', 2_500n, () => undefined, undefined],
   ];
   it.each(states)('%s', async (state, amount, arrange, failureCode) => {
     const key = newKey();
@@ -502,16 +502,16 @@ describe('after the insert: the answer comes from the legs (TST-PAY-012)', () =>
   const rejects = (...legs: string[]) => {
     sim.onMove = (key) => (legs.some((l) => key.endsWith(`:${l}`)) ? ({ status: 'rejected', reason: 'ACCOUNT_FROZEN' } as MoveResult) : undefined);
   };
-  const outcomes: readonly (readonly [string, () => void, string, number, string?])[] = [
+  const outcomes: readonly (readonly [string, () => void, string, number, string | undefined])[] = [
     ['the bank answers pending', () => {
       sim.onMove = () => ({ status: 'pending', paymentRef: 'p:chap:1' }) as MoveResult;
-    }, 'pending', 0],
+    }, 'pending', 0, undefined],
     ['the answer is lost after the move', () => {
       sim.lose = true;
-    }, 'pending', 0],
+    }, 'pending', 0, undefined],
     ['`out` is rejected', () => rejects('out'), 'failed', 1, NOT_SENT],
-    ['`in` is rejected', () => rejects('in'), 'returned', 1],
-    ['`in` and `undo` are rejected', () => rejects('in', 'undo'), 'in_review', 0],
+    ['`in` is rejected', () => rejects('in'), 'returned', 1, undefined],
+    ['`in` and `undo` are rejected', () => rejects('in', 'undo'), 'in_review', 0, undefined],
   ];
   it.each(outcomes)('%s', async (_name, arrange, state, givenBack, failureCode) => {
     await member();
