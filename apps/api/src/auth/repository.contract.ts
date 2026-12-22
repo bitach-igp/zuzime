@@ -134,6 +134,26 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       expect(await repo.countOtpStarts(b, at(0))).toBe(1);
     });
 
+    it('T-1884: the locked read by phone answers what the plain read does, inside a transaction', async () => {
+      const repo = await make();
+      const user = { partyId: randomUUID(), phone: phone(), status: 'active' as const, roles: ['member'], createdAt: at(0) };
+      await repo.createUser(user);
+      expect(await repo.withTransaction((tx) => tx.lockUserByPhone(user.phone))).toEqual(user);
+      expect(await repo.withTransaction((tx) => tx.lockUserByPhone(phone()))).toBeUndefined();
+    });
+
+    it('T-1884: reads an unspent OTP session without taking it, and nothing for a taken or unknown token', async () => {
+      const repo = await make();
+      const p = phone();
+      const session = { token: `otp-read-${p}`, phone: p, purpose: 'recovery' as const, expiresAt: at(10) };
+      await repo.saveOtpSession(session);
+      expect(await repo.findOtpSession(`otp-read-${p}`)).toEqual(session);
+      expect(await repo.findOtpSession(`otp-read-${p}`)).toEqual(session);
+      expect(await repo.takeOtpSession(`otp-read-${p}`)).toEqual(session);
+      expect(await repo.findOtpSession(`otp-read-${p}`)).toBeUndefined();
+      expect(await repo.findOtpSession('never-issued')).toBeUndefined();
+    });
+
     it('gives an OTP session out once and only once', async () => {
       const repo = await make();
       const p = phone();

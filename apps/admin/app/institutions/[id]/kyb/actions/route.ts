@@ -1,10 +1,10 @@
-// The KYB page's actions (T-0926): dispose of a hit, decide, or give a high-risk approval its second approval.
+// The KYB page's actions (T-0926): add a person (T-1796), dispose of a hit, decide, or give a high-risk approval its second approval.
 // Compliance only; the API holds every rule, and a refusal comes back on the redirect as a code the page puts
 // in words. The decide form is checked here first, and its key makes a double submit decide once. It lives
 // under /actions because Next.js serves a page or a route handler at one path, not both.
 import { getAdminData } from '../../../../../src/data/index.ts';
 import { AdminDataError } from '../../../../../src/data/types.ts';
-import { parseDecisionForm } from '../../../../../src/institutions/kyb.ts';
+import { parseDecisionForm, parsePersonForm } from '../../../../../src/institutions/kyb.ts';
 import { currentActor } from '../../../../../src/ui/actor.ts';
 import { field } from '../../../../../src/ui/handler.ts';
 import { withStepUpRoute } from '../../../../../src/ui/step-up-route.ts';
@@ -17,8 +17,16 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
   const form = await request.formData();
   const now = new Date();
   const data = await getAdminData();
+  const action = field(form, 'action');
   try {
-    switch (field(form, 'action')) {
+    switch (action) {
+      // The typed name stays in the body: a redirect carries codes only.
+      case 'add-person': {
+        const parsed = parsePersonForm({ fullName: field(form, 'fullName'), roles: form.getAll('roles').map(String) });
+        if (!parsed.ok) return to(`person=${parsed.problems.join(',')}`);
+        await data.addKybPerson(id, parsed.input, field(form, 'key') ?? '', by, now);
+        return to('done=person_added');
+      }
       case 'dispose': {
         const outcome = field(form, 'outcome');
         const note = field(form, 'note') ?? '';
@@ -38,7 +46,7 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
         return to('error=NOT_FOUND');
     }
   } catch (e) {
-    if (e instanceof AdminDataError) return to(`error=${e.code}`);
+    if (e instanceof AdminDataError) return to(`error=${action === 'add-person' && (e.code === 'CONFLICT' || e.code === 'INVALID') ? `PERSON_${e.code}` : e.code}`);
     throw e;
   }
 }
