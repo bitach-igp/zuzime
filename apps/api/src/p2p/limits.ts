@@ -32,8 +32,9 @@ const monthStart = (now: Date): Date => new Date(Date.UTC(now.getUTCFullYear(), 
 /**
  * Held to the end of the caller's transaction: a member's two rails are judged one after the other, so each sees what the other recorded. Taken
  * after the wallet lock on the ledger and after the key lock on the per-diem rail, always before the plan's usage row (the order: per-diem-send-store.ts).
+ * The approval of a risk tier change takes it too, after the member's account row and the proposal (risk-tier-change.ts).
  */
-const lockMemberLimit = async (tx: SqlClient, partyId: string): Promise<void> => {
+export const lockMemberLimit = async (tx: SqlClient, partyId: string): Promise<void> => {
   await tx.query(`select pg_advisory_xact_lock(hashtextextended('member-send-limit:' || $1::text, 0))`, [partyId]);
 };
 
@@ -78,10 +79,13 @@ export class P2pLimitService {
     return r.rows[0]?.tier ?? DEFAULT_TIER;
   }
 
-  /** Staff move a member between tiers with a reason; the audit chain is the caller's job. */
-  async setTier(partyId: string, tier: RiskTier, setBy: string, reason: string, now: Date): Promise<void> {
+  /**
+   * Staff move a member between tiers with a reason; the audit chain is the caller's job. In the product only an approved change calls it
+   * (risk-tier-change.ts), with its transaction.
+   */
+  async setTier(partyId: string, tier: RiskTier, setBy: string, reason: string, now: Date, tx: SqlClient = this.db): Promise<void> {
     if (!reason.trim()) throw new DomainError('VALIDATION_FAILED', 'A reason is required');
-    await this.db.query(
+    await tx.query(
       `insert into ops.risk_tier (party_id, tier, set_by, reason, updated_at) values ($1, $2, $3, $4, $5)
        on conflict (party_id) do update set tier = excluded.tier, set_by = excluded.set_by, reason = excluded.reason, updated_at = excluded.updated_at`,
       [partyId, tier, setBy, reason, now],
