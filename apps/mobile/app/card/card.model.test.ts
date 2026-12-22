@@ -166,6 +166,77 @@ describe('activation and wallet after a dismissed prompt (T-1771)', () => {
   });
 });
 
+describe('after a card is closed on the lost screen (T-1771)', () => {
+  const two = () => [virtual(), physical({ status: 'frozen' })];
+  const statusCalls = (calls: string[]) => calls.filter((c) => c.startsWith('status'));
+
+  it.each([
+    ['nothing more', undefined],
+    ['a failed reload', async () => Promise.reject(new Error('down'))],
+    ['a reload without the closed card', async () => ({ items: [physical({ status: 'frozen' })] })],
+  ] as [string, CardsApi['listCards'] | undefined][])('after %s the closed card stays the one shown and no other card is acted on', async (_name, reload) => {
+    const { model, api, calls } = make(two());
+    await model.load();
+    await model.reportLost('lost');
+    if (reload) {
+      api.listCards = reload;
+      await model.load();
+    }
+    expect(model.selected()).toMatchObject({ id: 'v1', status: 'closed' });
+    await model.reportLost('lost');
+    expect(statusCalls(calls)).toEqual(['status:v1:closed:lost']);
+  });
+
+  it('picking the closed card again keeps the success line; picking another card moves to it', async () => {
+    const { model, calls } = make(two());
+    await model.load();
+    await model.reportLost('lost');
+    model.select('v1');
+    expect(model.store.get().notice).toBe('card.lost.done');
+    model.select('p1');
+    expect(model.selected()?.id).toBe('p1');
+    await model.reportLost('stolen');
+    expect(statusCalls(calls)).toEqual(['status:v1:closed:lost', 'status:p1:closed:stolen']);
+  });
+
+  it('a second press while the close is in flight sends nothing', async () => {
+    const { model, calls } = make(two());
+    await model.load();
+    await Promise.all([model.reportLost('lost'), model.reportLost('lost')]);
+    expect(statusCalls(calls)).toEqual(['status:v1:closed:lost']);
+  });
+
+  it('a cancelled step-up on close leaves the card open, shows the step-up line and retries nothing', async () => {
+    const { model, api } = make(two());
+    await model.load();
+    let tries = 0;
+    api.setStatus = async () => {
+      tries += 1;
+      throw new PasskeyCancelled();
+    };
+    await model.reportLost('lost');
+    expect(model.store.get()).toMatchObject({ needsStepUp: true, busy: false, error: undefined, notice: undefined });
+    expect(model.selected()).toMatchObject({ id: 'v1', status: 'active' });
+    expect(tries).toBe(1);
+  });
+});
+
+describe('details token after a dismissed prompt (T-1771)', () => {
+  it('the step-up line goes away on the retry that succeeds', async () => {
+    const { model, api } = make([virtual()]);
+    await model.load();
+    const real = api.detailsToken;
+    api.detailsToken = async () => {
+      throw new PasskeyCancelled();
+    };
+    await model.showDetails();
+    expect(model.store.get().needsStepUp).toBe(true);
+    api.detailsToken = real;
+    expect(await model.showDetails()).toBeDefined();
+    expect(model.store.get().needsStepUp).toBe(false);
+  });
+});
+
 describe('controls (M21)', () => {
   it('lists every control with the funder lock and a reason; a member change on a locked key is refused with the reason, others save', async () => {
     const card = virtual({ controls: controls({ dailyLimit: { minor: '50000', currency: 'ILS' }, blockedMccs: ['7995'] }), lockedByFunder: ['dailyLimit', 'blockedMccs'] });

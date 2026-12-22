@@ -25,7 +25,12 @@ function mount(Screen: ComponentType, params: Record<string, string> = {}, listC
     activated.push(id);
     return id === physical.id ? physical : virtual;
   };
-  const cards = { listCards, activate } as unknown as CardsApi;
+  const statuses: string[] = [];
+  const setStatus = async (id: string, status: Card['status']) => {
+    statuses.push(`${id}:${status}`);
+    return { ...(id === physical.id ? physical : virtual), status };
+  };
+  const cards = { listCards, activate, setStatus } as unknown as CardsApi;
   const view = render(
     <LocaleProvider value="en">
       <ApiProvider value={{ cards } as unknown as Api}>
@@ -39,7 +44,7 @@ function mount(Screen: ComponentType, params: Record<string, string> = {}, listC
       </ApiProvider>
     </LocaleProvider>,
   );
-  return { router, view, activated };
+  return { router, view, activated, statuses };
 }
 const settle = () => act(async () => undefined);
 const press = (name: string | RegExp) => act(async () => void fireEvent.click(screen.getByRole('button', { name })));
@@ -107,5 +112,41 @@ describe('card home rows (T-1771)', () => {
     });
     await settle();
     expect(shown()).toContain(t('common.error.generic', 'en'));
+  });
+
+  it('after closing a virtual card the lost screen keeps showing it and offers nothing for the other card', async () => {
+    const { statuses, router } = mount(LostCardScreen, { card: virtual.id });
+    await settle();
+    await act(async () => void fireEvent.click(screen.getByTestId('lost-lost')));
+    expect(statuses).toEqual([`${virtual.id}:closed`]);
+    expect(shown()).toContain(t('card.lost.done', 'en'));
+    expect(shown()).toContain(virtual.last4);
+    expect(document.body.innerHTML).not.toContain(physical.last4);
+    for (const reason of ['lost', 'stolen', 'damaged']) expect(screen.queryByTestId(`lost-${reason}`)).toBeNull();
+    expect(screen.queryByTestId('lost-freeze')).toBeNull();
+    expect(screen.queryAllByRole('button')).toEqual([]);
+    expect(router.current()).toBe('/card');
+  });
+
+  it('after closing a physical card the member goes on to the replacement order', async () => {
+    const { router } = mount(LostCardScreen, { card: physical.id });
+    await settle();
+    await act(async () => void fireEvent.click(screen.getByTestId('lost-stolen')));
+    expect(router.current()).toBe('/card/physical');
+    expect(shown()).toContain(physical.last4);
+    expect(screen.queryByTestId('lost-stolen')).toBeNull();
+  });
+
+  it.each(ROWS)('$path shows and offers nothing for another card while the list is on its way, then the chosen card', async ({ path, Target }) => {
+    let arrive!: (v: { items: Card[] }) => void;
+    const opened = mount(Target, { card: physical.id }, () => new Promise((resolve) => (arrive = resolve)));
+    await settle();
+    expect(document.body.innerHTML).not.toContain(virtual.last4);
+    expect(document.body.innerHTML).not.toContain(physical.last4);
+    for (const button of screen.queryAllByRole('button')) await act(async () => void fireEvent.click(button));
+    expect(opened.statuses).toEqual([]);
+    expect(opened.activated).toEqual([]);
+    await act(async () => arrive({ items: [virtual, physical] }));
+    await expectCard(path, physical.id, opened.activated);
   });
 });
