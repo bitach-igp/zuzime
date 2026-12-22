@@ -168,3 +168,16 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers an assistant grant (T-1
     expect((await grant()).status).toBe('revoked');
   });
 });
+
+describe('a closed account approves nothing (T-1889, REQ-AGT-010)', () => {
+  it('answers 401 and writes no grant, code or audit row', async () => {
+    const who = await person('+972501250004');
+    const id = await requested();
+    await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, roles, created_at) values ($1, $2, $3, 'closed', '{member}', $4)`, [who.partyId, randomBytes(32), randomBytes(32), NOW]);
+    expect((await call(who, 'GET', `/oauth/requests/${id}`)).status).toBe(200);
+    const untouched = await written(id);
+    const r = await call(who, 'POST', `/oauth/requests/${id}/approve`, { scopes: ['balances:read'] });
+    expect([r.status, (r.body as { code: string }).code]).toEqual([401, 'UNAUTHENTICATED']);
+    expect(await written(id)).toEqual(untouched);
+  });
+});

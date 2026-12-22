@@ -7,7 +7,7 @@ import { DomainError } from '@zuz/domain';
 import { fixedClock, type Clock } from '@zuz/ports';
 import { SignJWT, exportJWK, generateKeyPair, importJWK, jwtVerify, type CryptoKey, type JWK } from 'jose';
 import type { Principal } from '../http.ts';
-import type { IdentityRepository, SessionFamily } from './repository.ts';
+import type { IdentityRepository, Restriction, SessionFamily } from './repository.ts';
 
 export const ACCESS_TTL_MS = 10 * 60_000;
 export const REFRESH_TTL_MS = 30 * 24 * 3_600_000;
@@ -66,7 +66,12 @@ export class TokenService {
     return { keys: [{ ...jwk, kid: this.key.kid, use: 'sig', alg: 'ES256' }] };
   }
 
-  async issue(input: { partyId: string; deviceId: string; roles: readonly string[] }): Promise<TokenPair> {
+  /**
+   * Writes the session in one transaction (T-1889): the account row shared first, so a recovery or a closure commits either before it or
+   * after the session; then `confirm`, the caller's own check on the same transaction (it throws to refuse); then the hold read and the
+   * session written. The token is signed after the commit, with the hold that was read.
+   */
+  async issue(input: { partyId: string; deviceId: string; roles: readonly string[] }, confirm?: (tx: IdentityRepository) => Promise<void>): Promise<TokenPair> {
     const now = this.clock.now();
     const refresh = newRefreshToken();
     const session: SessionFamily = {
@@ -79,8 +84,15 @@ export class TokenService {
       createdAt: now.toISOString(),
       refreshExpiresAt: new Date(now.getTime() + REFRESH_TTL_MS).toISOString(),
     };
-    await this.repo.createSession(session);
-    return this.pair(session, refresh);
+    const restriction = await this.repo.withTransaction(async (tx) => {
+      const user = await tx.shareUser(input.partyId);
+      if (!user || user.status === 'closed') throw new DomainError('UNAUTHENTICATED', 'Account unavailable');
+      await confirm?.(tx);
+      const hold = await tx.getRestriction(input.partyId);
+      await tx.createSession(session);
+      return hold;
+    });
+    return this.pair(session, refresh, restriction);
   }
 
   async refresh(refreshToken: string, deviceId: string): Promise<TokenPair> {
@@ -102,8 +114,18 @@ export class TokenService {
       throw new DomainError('UNAUTHENTICATED', 'Refresh token expired');
     }
     const next = newRefreshToken();
-    await this.repo.rotateSession(session.sessionId, sha256Url(next), session.currentRefreshHash);
-    return this.pair({ ...session, currentRefreshHash: sha256Url(next) }, next);
+    // One transaction, the account row shared first (T-1889). A refusal is returned, not thrown, so that the revocation commits.
+    const out = await this.repo.withTransaction(async (tx) => {
+      const user = await tx.shareUser(session.partyId);
+      if (!user || user.status === 'closed') {
+        await tx.revokeSession(session.sessionId, 'account_closed', now.toISOString());
+        return undefined;
+      }
+      if (!(await tx.rotateSession(session.sessionId, sha256Url(next), session.currentRefreshHash))) return undefined;
+      return { restriction: await tx.getRestriction(session.partyId) };
+    });
+    if (!out) throw new DomainError('UNAUTHENTICATED', 'Session ended');
+    return this.pair({ ...session, currentRefreshHash: sha256Url(next) }, next, out.restriction);
   }
 
   async verifyAccess(token: string): Promise<Principal> {
@@ -153,10 +175,9 @@ export class TokenService {
     return n;
   }
 
-  private async pair(session: SessionFamily, refreshToken: string): Promise<TokenPair> {
+  private async pair(session: SessionFamily, refreshToken: string, restriction: Restriction | undefined): Promise<TokenPair> {
     const now = this.clock.now();
     const exp = new Date(now.getTime() + ACCESS_TTL_MS);
-    const restriction = await this.repo.getRestriction(session.partyId);
     const restrictedUntil = restriction && Date.parse(restriction.until) > now.getTime() ? restriction.until : undefined;
     const jwt = new SignJWT({ sid: session.sessionId, did: session.deviceId, roles: [...session.roles], ...(restrictedUntil ? { restricted_until: restrictedUntil } : {}) })
       .setProtectedHeader({ alg: 'ES256', kid: this.key.kid, typ: 'at+jwt' })

@@ -113,14 +113,21 @@ export class PasskeyService {
 
     if (!input.principal) return this.signUp(input, cred, now);
 
-    // Add-device (a signed-in member): no transaction, no OTP here.
+    // Add-device (a signed-in member): no OTP here.
     const stored: StoredPasskey = { credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId: input.deviceId, deviceName: input.deviceName, createdAt: now.toISOString() };
     // The event before the writes (T-1127), keyed on the credential id: a failure after it can only repeat the insert, which the key makes a
-    // no-op. Emitting after the passkey row would lose the alert when the emit fails (the ceremony is spent, nothing retries it), and a single
-    // transaction needs the identity store; the residual cost is an alert for a verified passkey whose row then failed to write.
+    // no-op. Emitting after the passkey row would lose the alert when the emit fails (the ceremony is spent, nothing retries it), and the
+    // sink is outside the identity transaction; the residual cost is an alert for a verified passkey whose rows were then not written.
     await this.events.emit({ type: 'passkey_added', partyId, deviceId: input.deviceId, at: now.toISOString(), credentialId: cred.credentialId });
-    await this.repo.addPasskey(stored);
-    await this.repo.upsertDevice({ partyId, deviceId: input.deviceId, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString() });
+    const sessionId = input.principal.sessionId;
+    // One transaction, the account row shared first (T-1889): a recovery or a closure commits either before these reads or after both rows.
+    await this.repo.withTransaction(async (tx) => {
+      const user = await tx.shareUser(partyId);
+      const session = await tx.findSession(sessionId);
+      if (!user || user.status === 'closed' || !session || session.revokedAt) throw new DomainError('UNAUTHENTICATED', 'Session ended');
+      await tx.addPasskey(stored);
+      await tx.upsertDevice({ partyId, deviceId: input.deviceId, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString() });
+    });
     return { credentialId: cred.credentialId };
   }
 
@@ -218,9 +225,14 @@ export class PasskeyService {
     if (!(await this.repo.updatePasskeyCounter(stored.credentialId, result.newCounter, now.toISOString()))) throw new DomainError('UNAUTHENTICATED', 'Passkey assertion rejected');
 
     await recordSignIn(this.repo, this.events, user.partyId, input.deviceId, now.toISOString());
-    const tokens = await this.tokens.issue({ partyId: user.partyId, deviceId: input.deviceId, roles: user.roles });
+    const tokens = await this.tokens.issue({ partyId: user.partyId, deviceId: input.deviceId, roles: user.roles }, (tx) => requirePasskey(tx, stored.credentialId));
     return { tokens, recovery };
   }
+}
+
+/** `TokenService.issue`'s confirm for a passkey (T-1889): the credential the session rests on is still stored, else no session. */
+export async function requirePasskey(tx: Pick<IdentityRepository, 'findPasskey'>, credentialId: string): Promise<void> {
+  if (!(await tx.findPasskey(credentialId))) throw new DomainError('UNAUTHENTICATED', 'Unknown passkey');
 }
 
 /**

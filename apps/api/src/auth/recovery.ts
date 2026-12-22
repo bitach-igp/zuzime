@@ -5,7 +5,7 @@ import { DomainError } from '@zuz/domain';
 import type { Clock, NotifyPort, PasskeyRegistrationOptions, PasskeyRegistrationResponse } from '@zuz/ports';
 import type { Principal } from '../http.ts';
 import type { OtpService } from './otp.ts';
-import type { PasskeyService } from './passkeys.ts';
+import { requirePasskey, type PasskeyService } from './passkeys.ts';
 import type { IdentityRepository } from './repository.ts';
 import type { TokenPair, TokenService } from './tokens.ts';
 
@@ -100,7 +100,7 @@ export class RecoveryService {
       ).catch(() => undefined); // best effort: a dead push token never blocks recovery
     }
     // After the commit, so they carry the hold; after the notices, so a failure here does not lose them.
-    const tokens = await this.tokens.issue({ partyId, deviceId, roles });
+    const tokens = await this.tokens.issue({ partyId, deviceId, roles }, (tx) => requirePasskey(tx, cred.credentialId));
     return { tokens };
   }
 }

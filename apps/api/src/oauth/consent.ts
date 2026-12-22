@@ -17,6 +17,7 @@ import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import { ok, requirePrincipal, route, type Handler } from '../http.ts';
+import { noneClosed } from '../wallet/member-closed.ts';
 import { MCP_FLAG, type OAuthConfig } from './authorize.ts';
 
 export const CODE_TTL_MS = 60_000;
@@ -65,6 +66,8 @@ export class ConsentService {
     if (!scopes.length || !scopes.every((s) => r.scopes.includes(s))) throw new DomainError('VALIDATION_FAILED', 'Keep one or more of the scopes the assistant asked for', { asked: r.scopes });
     const code = randomBytes(32).toString('base64url');
     const grantId = await this.db.transaction(async (tx) => {
+      // The user row first, shared until the commit (T-1889): a closure commits either before this read or after the grant, which it then ends.
+      if (!(await noneClosed(tx, [partyId]))) throw new DomainError('UNAUTHENTICATED', 'Account unavailable');
       const existing = await tx.query<{ id: string }>(`select id from agent.grant where party_id = $1 and client_id = $2 and status = 'active' order by created_at desc limit 1 for update`, [partyId, r.client_id]);
       const gid = existing.rows[0]?.id ?? uuidv7(now);
       if (existing.rows[0]) await tx.query('update agent.grant set scopes = $2 where id = $1', [gid, scopes]);

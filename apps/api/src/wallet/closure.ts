@@ -326,6 +326,11 @@ export class ClosureService {
    * process dies in between, the member's next try blocks again and writes it. The audit row, the end of the assistants' grants, the Apple revoke and the erasure also follow the commit.
    *
    * Lock order (every path takes its locks left to right):
+   *  - account recovery (`auth/recovery.ts`): its `identity.otp_session` row, then `identity.user_account` `for update`, then that member's
+   *    session, passkey and device rows.
+   *  - a session issue, a session refresh, adding a device (`auth/tokens.ts`, `auth/passkeys.ts`) and an assistant approval
+   *    (`oauth/consent.ts`): `identity.user_account` `for share` first, then the session, passkey and device rows, or the `agent.grant` row and
+   *    then the authorization request. None of them takes the user row again in a stronger mode.
    *  - `decide` (ops queue): the `ops.case` row, then `org.member` `for update`.
    *  - `MemberAccountService.open`: `org.member` `for update`, then `identity.user_account` `for share`.
    *  - the per-diem leg claim: the advisory lock on the leg key, then `identity.user_account` `for share`.
