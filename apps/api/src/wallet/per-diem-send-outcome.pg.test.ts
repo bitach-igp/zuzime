@@ -437,7 +437,7 @@ run('T-1733 ending a per-diem send on real Postgres (two connections as club_app
     it('the send row: two records of one end, and a cancel against a release', async () => {
       const a = await world();
       expect(await move(one, a)).toBe('settled');
-      const record = (db: Database) => finishSend(outcomeDeps(db), a.send.id, NOW, { answered: true });
+      const record = (db: Database) => finishSend(outcomeDeps(db), a.send.id, NOW);
       expect(await forced('for update', { like: '%from ops.per_diem_send where id = $1 for update%' }, record, record)).toEqual([{ state: 'settled' }, undefined]);
 
       const cancel = (db: Database, w: World) => endHeldSend(outcomeDeps(db), w.send.id, 'cancelled', undefined, NOW);
