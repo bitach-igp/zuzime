@@ -544,6 +544,7 @@ const en = {
   'webhooks.attempt.retrying': 'failed, next retry {time}',
   'webhooks.attempt.givenUp': 'given up',
   'webhooks.attempt.pending': 'waiting to be sent',
+  'webhooks.attempt.unknown': 'outcome not known',
   'webhooks.attempt.response': 'response {status}',
 } as const;
 
@@ -1094,6 +1095,7 @@ const he: Record<CopyKey, string> = {
   'webhooks.attempt.retrying': 'נכשל, ניסיון הבא ב־{time}',
   'webhooks.attempt.givenUp': 'הופסקו הניסיונות',
   'webhooks.attempt.pending': 'ממתין לשליחה',
+  'webhooks.attempt.unknown': 'התוצאה לא ידועה',
   'webhooks.attempt.response': 'תשובה {status}',
 };
 
