@@ -127,6 +127,7 @@ export interface CardChangeView {
 interface ProposedCard {
   id: string;
   last4: string;
+  status: string;
   controls: { dailyLimit?: { minor: string; currency: string } };
   locked_by_funder: string[];
 }
@@ -364,7 +365,7 @@ export class IntentService {
   private async proposedCards(partyId: string, rows: Row[]): Promise<Map<string, ProposedCard>> {
     const ids = rows.flatMap((r) => (r.kind === 'limit_change' ? (storedChange(r.payload)?.cardId ?? []) : []));
     if (!ids.length) return new Map();
-    const r = await this.db.query<ProposedCard>('select id, last4, controls, locked_by_funder from cards.card where party_id = $1 and id = any($2::uuid[])', [partyId, ids]);
+    const r = await this.db.query<ProposedCard>('select id, last4, status, controls, locked_by_funder from cards.card where party_id = $1 and id = any($2::uuid[])', [partyId, ids]);
     return new Map(r.rows.map((c) => [c.id, c]));
   }
 
@@ -477,7 +478,8 @@ function storedChange(p: Record<string, unknown>): { action: CardChangeView['act
 function changeView(p: Record<string, unknown>, status: IntentStatus, cards: Map<string, ProposedCard>): CardChangeView | undefined {
   const asked = storedChange(p);
   const card = asked && cards.get(asked.cardId);
-  if (!asked || !card) return undefined;
+  // A closed card takes no change, so a proposal still waiting on it has nothing an approval would do.
+  if (!asked || !card || (status === 'pending' && card.status === 'closed')) return undefined;
   const { action, dailyLimit } = asked;
   const current = status === 'pending' && dailyLimit ? card.controls.dailyLimit : undefined;
   return {

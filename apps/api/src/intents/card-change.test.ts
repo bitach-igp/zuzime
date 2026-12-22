@@ -372,6 +372,24 @@ describe('the member\'s view says what a card proposal would change (TST-AGT-006
     expect(answer.change).toEqual({ ...proposed, dailyLimit: ils('100') });
   });
 
+  it('a waiting proposal on a card closed since answers no change, for it can no longer be approved; a decided one still names it', async () => {
+    const m = await register();
+    const c = await card(m);
+    const declined = await proposeLimit(m, '100');
+    expect((await post(m, `/v1/intents/${declined}/decline`, {}, {})).status).toBe(200);
+    const waiting = await proposeLimit(m);
+    await db.query(`update cards.card set status = 'closed' where id = $1`, [c.id]);
+    expect(await one(m, waiting)).not.toHaveProperty('change');
+    expect((await one(m, declined)).change).toEqual({ action: 'set_daily_limit', cardLast4: c.last4, dailyLimit: ils('100'), lockedByFunder: false });
+  });
+
+  it('the last four characters answer as the card holds them, letters included', async () => {
+    const m = await register();
+    const c = await card(m);
+    await db.query(`update cards.card set last4 = 'a_9Z' where id = $1`, [c.id]);
+    expect((await one(m, await proposeLimit(m))).change).toMatchObject({ cardLast4: 'a_9Z' });
+  });
+
   it('a proposal past its 24 h answers no current limit, swept or not', async () => {
     const m = await register();
     const c = await card(m);

@@ -6164,11 +6164,11 @@ export interface components {
                 /** Format: uuid */
                 readonly grantId: string;
             };
-            /** @description limit_change only: what approving would do, as structured fields from the stored proposal and the member's own card. Everything the assistant wrote stays in `untrusted`. Absent when the stored proposal names no known change or no card of this member. */
+            /** @description limit_change only: what approving would do, as structured fields from the stored proposal and the member's own card. Everything the assistant wrote stays in `untrusted`. Absent when the stored proposal names no known change or no card of this member, and while it waits on a card that is closed: it cannot be approved then. */
             readonly change?: {
                 /** @enum {string} */
                 readonly action: "unfreeze" | "set_daily_limit";
-                /** @description The last four digits of the card the proposal names */
+                /** @description The last four characters of the card the proposal names, digits on a real card */
                 readonly cardLast4: string;
                 /** @description set_daily_limit while pending: the card's daily limit as of now; absent when the card has none */
                 readonly currentDailyLimit?: components["schemas"]["Money"];
