@@ -471,3 +471,131 @@ describe('after a change that could not be confirmed (T-1844)', () => {
     expect(m.reads.count).toBe(4);
   });
 });
+
+describe('a sign-out ends what the member began (T-1844)', () => {
+  const OTHER: NotificationPreferences = { ...STORED, language: 'en', effectiveLanguage: 'en', timeZone: 'Asia/Tokyo' };
+  type Held<T> = { answer: (value: T) => void; fail: (e: unknown) => void };
+
+  /** One api for the whole app, as on a phone: every call is held until the test answers it. */
+  function app() {
+    const gets: Held<NotificationPreferences>[] = [];
+    const sets: (Held<NotificationPreferences> & { patch: NotificationPreferencesPatch })[] = [];
+    const api: NotificationPreferencesApi = {
+      get: () => new Promise((answer, fail) => void gets.push({ answer, fail })),
+      set: (patch) => new Promise((answer, fail) => void sets.push({ patch, answer, fail })),
+    };
+    const model = () => createNotificationsModel({ notificationPreferences: api });
+    const open = async () => {
+      const m = model();
+      const load = m.load();
+      await settled();
+      gets.at(-1)!.answer(STORED);
+      await load;
+      return m;
+    };
+    /** Sign-out, then another person opens the screen. */
+    const nextPerson = async () => {
+      forgetNotificationSaves();
+      const m = model();
+      void m.load();
+      await settled();
+      gets.at(-1)!.answer(OTHER);
+      await settled();
+      return m;
+    };
+    return { gets, sets, model, open, nextPerson };
+  }
+
+  const lost = new TypeError('offline');
+
+  it('during the read before a waiting change is sent: it is not sent', async () => {
+    const a = app();
+    const old = await a.open();
+    void old.setReceive('money', false);
+    await settled();
+    a.sets[0]!.fail(lost);
+    await settled();
+    a.gets[1]!.fail(lost);
+    await settled();
+    void old.setReceive('service', false);
+    await settled();
+    const next = await a.nextPerson();
+    const before = old.store.get();
+    a.gets[2]!.answer(STORED);
+    await settled();
+    expect(a.sets).toHaveLength(1);
+    expect(old.store.get()).toBe(before);
+    expect(next.store.get().prefs).toEqual(OTHER);
+  });
+
+  it.each([
+    ['answered', (h: Held<NotificationPreferences>) => h.answer(STORED)],
+    ['lost', (h: Held<NotificationPreferences>) => h.fail(lost)],
+  ])('during the read after a lost save, %s: the waiting change is not sent', async (_name, end) => {
+    const a = app();
+    const old = await a.open();
+    void old.setReceive('money', false);
+    void old.setReceive('service', false);
+    await settled();
+    a.sets[0]!.fail(lost);
+    await settled();
+    await a.nextPerson();
+    const before = old.store.get();
+    end(a.gets[1]!);
+    await settled();
+    expect(a.sets).toHaveLength(1);
+    expect(old.store.get()).toBe(before);
+  });
+
+  it.each([
+    ['answered', (h: Held<NotificationPreferences>) => h.answer({ ...STORED, optOut: ['money'] })],
+    ['refused', (h: Held<NotificationPreferences>) => h.fail(Object.assign(new Error('no'), { status: 401 }))],
+    ['lost', (h: Held<NotificationPreferences>) => h.fail(lost)],
+  ])('during a save with another waiting, %s: nothing more is sent, read or shown', async (_name, end) => {
+    const a = app();
+    const old = await a.open();
+    void old.setReceive('money', false);
+    void old.setReceive('service', false);
+    await settled();
+    const next = await a.nextPerson();
+    const before = old.store.get();
+    end(a.sets[0]!);
+    await settled();
+    expect([a.sets.length, a.gets.length]).toEqual([1, 2]);
+    expect(old.store.get()).toBe(before);
+    expect(next.store.get().prefs).toEqual(OTHER);
+  });
+
+  it.each([
+    ['answered', (h: Held<NotificationPreferences>) => h.answer(STORED)],
+    ['lost', (h: Held<NotificationPreferences>) => h.fail(lost)],
+  ])('during a load, %s: nothing of it is shown', async (_name, end) => {
+    const a = app();
+    const old = a.model();
+    void old.load();
+    await settled();
+    const next = await a.nextPerson();
+    end(a.gets[0]!);
+    await settled();
+    expect(old.store.get().status).toBe('loading');
+    expect(old.store.get().prefs).toBeUndefined();
+    expect(next.store.get().prefs).toEqual(OTHER);
+  });
+
+  it('right after a press: nothing is sent for it', async () => {
+    const a = app();
+    const old = await a.open();
+    void old.setReceive('money', false);
+    forgetNotificationSaves();
+    await settled();
+    expect(a.sets).toEqual([]);
+  });
+
+  it('right after a load began: nothing is read for it', async () => {
+    const a = app();
+    void a.model().load();
+    forgetNotificationSaves();
+    await settled();
+    expect(a.gets).toEqual([]);
+  });
+});

@@ -787,7 +787,7 @@ const en = {
   'notifications.title': 'Notifications',
   'notifications.saving': 'Saving',
   'notifications.saveFailed': 'That did not save. Your previous choice still applies.',
-  'notifications.unconfirmed': 'We could not confirm that change.',
+  'notifications.unconfirmed': 'We could not confirm your choice. Check it and try again.',
   'notifications.language.title': 'Language of messages',
   'notifications.language.hint': 'For messages about money and our service. Some are still sent in English. The app itself follows your phone’s language.',
   'notifications.language.same': 'Same as my agreements',
@@ -1991,7 +1991,7 @@ const he: Record<CopyKey, string> = {
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
   'notifications.saveFailed': 'השמירה לא הצליחה. הבחירה הקודמת עדיין בתוקף.',
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
-  'notifications.unconfirmed': 'לא הצלחנו לוודא שהשינוי נשמר.',
+  'notifications.unconfirmed': 'לא הצלחנו לוודא את הבחירה שלכם. בדקו אותה ונסו שוב.',
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
   'notifications.language.title': 'שפת ההודעות',
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.

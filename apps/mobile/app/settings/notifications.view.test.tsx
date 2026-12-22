@@ -120,6 +120,11 @@ describe('NotificationsView (T-1844)', () => {
     for (const id of rows) expect(idle(id), id).toEqual(['true', 'true']);
   });
 
+  it('words the unconfirmed choice so that it holds for one that was not sent', () => {
+    expect(COPY.en['notifications.unconfirmed']).toBe('We could not confirm your choice. Check it and try again.');
+    expect(COPY.he['notifications.unconfirmed']).toBe('לא הצלחנו לוודא את הבחירה שלכם. בדקו אותה ונסו שוב.');
+  });
+
   it('offers a retry when a change could not be confirmed', async () => {
     const m = await mount('en', {}, { lost: true });
     await press('notifications-receive-money');
