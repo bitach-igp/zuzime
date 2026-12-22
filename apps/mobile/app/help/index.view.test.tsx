@@ -12,7 +12,6 @@ import type { SupportContacts } from '../../src/support.ts';
 import { createEmergencyModel } from './emergency.model.ts';
 import { EmergencyView } from './emergency.tsx';
 import HelpHubScreen from './index.tsx';
-import { fakeDevice } from '../../src/device.ts';
 
 vi.mock('react-native', async (orig) => ({ ...(await orig<typeof ReactNative>()), useColorScheme: () => 'light' }));
 vi.mock('expo-router', () => ({ Slot: () => null, useRouter: () => ({}), useSegments: () => [], useGlobalSearchParams: () => ({}), useRootNavigationState: () => ({ key: 'root' }) }));
@@ -69,11 +68,26 @@ describe('Help hub (T-1267)', () => {
       expect(Object.keys(COPY[locale]).filter((k) => k.startsWith('help.chat'))).toEqual([]);
     }
   });
+
+  it('the Help row names the call only (T-1856)', () => {
+    mount(all);
+    expect(screen.getByRole('button', { name: COPY.en['help.emergency'] })).toBeTruthy();
+    expect(COPY.en['help.emergency.sub']).toBe('Call our emergency line');
+    expect(COPY.he['help.emergency.sub']).toBe('שיחה לקו החירום');
+  });
+
+  it('no emergency copy names a case, a location, a funder or a number of minutes, in either language (T-1856)', () => {
+    for (const locale of ['en', 'he'] as const) {
+      const keys = Object.keys(COPY[locale]).filter((k) => k.startsWith('emergency.') || k.startsWith('help.emergency')) as (keyof (typeof COPY)['en'])[];
+      expect(keys).toContain('emergency.subtitle');
+      for (const k of keys) expect(COPY[locale][k], `${locale} ${k}`).not.toMatch(/\bcase\b|location|funder|family|minute|call you back|\{sla\}|\{caseId\}|פנייה|מיקום|מממן|משפחה|דקה|דקות|נחזור/i);
+    }
+  });
 });
 
 describe('Emergency without a number (T-1267)', () => {
   it('shows a calm not-available state, with no call button', () => {
-    const model = createEmergencyModel({ concierge: { openEmergencyCase: () => Promise.reject(new Error('no')) }, device: fakeDevice(), opener: recordingOpener(), support: { email: 'support@zuzime.com' }, locale: 'en', newKey: () => 'k' });
+    const model = createEmergencyModel({ opener: recordingOpener(), support: { email: 'support@zuzime.com' } });
     const deps = createRootDeps({ apiUrl: 'http://localhost:3000', appEnv: 'development' });
     render(
       <RootLayoutView deps={deps} router={memoryRouter('/')} segments={['help', 'emergency']} ready={false}>

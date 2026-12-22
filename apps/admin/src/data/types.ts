@@ -200,6 +200,30 @@ export interface KybView {
   pendingApproval?: { id: string; status: string; outcome: KybStatus; risk?: Risk | undefined; proposedByMe: boolean } | undefined;
 }
 
+export type KybRole = 'board' | 'control' | 'signatory';
+
+/** A person compliance adds to an institution's KYB record (T-1796). The name is staff text. */
+export interface KybPersonInput {
+  fullName: string;
+  roles: KybRole[];
+}
+
+/** A check compliance records by hand (T-1797). The evidence reference says where the evidence is kept. */
+export interface KybCheckInput {
+  kind: KybCheckView['kind'];
+  /** Absent for a check on the institution itself. */
+  personId?: string | undefined;
+  result: KybCheckView['result'];
+  evidenceRef: string;
+  reason?: string | undefined;
+}
+
+/** What the provider checks are run under (T-1797): the registry number and the registered name. */
+export interface KybRunInput {
+  identifier: string;
+  legalName: string;
+}
+
 export interface KybDecisionInput {
   status: KybStatus;
   risk?: Risk | undefined;
@@ -414,6 +438,12 @@ export interface AdminData {
 
   /** An institution's KYB record (T-0926); `by` decides whether they proposed the pending high-risk approval. */
   getKyb(institutionId: string, by: AdminActor): Promise<KybView | undefined>;
+  /** Compliance adds a person (T-1796); a retry with the same key and name adds no second one. */
+  addKybPerson(institutionId: string, input: KybPersonInput, key: string, by: AdminActor, now: Date): Promise<void>;
+  /** Compliance records a check by hand (T-1797): a new row each time. */
+  recordKybCheck(institutionId: string, input: KybCheckInput, by: AdminActor, now: Date): Promise<void>;
+  /** Compliance starts the provider checks (T-1797); throws `KybChecksOffError` while they are off. */
+  runKybChecks(institutionId: string, input: KybRunInput, by: AdminActor, now: Date): Promise<void>;
   /** Compliance disposes of a screening hit once, as a false positive or a true match, with a note. */
   disposeKybCheck(checkId: string, outcome: 'false_positive' | 'true_match', note: string, by: AdminActor, now: Date): Promise<void>;
   /** Compliance decides; a high-risk approval waits for a second compliance member instead. */
@@ -532,4 +562,18 @@ export interface LegalProposalInput {
   material: boolean;
   /** An instant, RFC 3339 with Z. */
   effectiveAt: string;
+}
+
+/** The provider KYB checks are switched off (T-1797): unavailable, and told apart from an outage. */
+export class KybChecksOffError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+
+/** A KYB write the API never answered for (T-1797): it may or may not have been recorded. */
+export class KybOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
 }

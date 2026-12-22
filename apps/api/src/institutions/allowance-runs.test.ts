@@ -17,6 +17,7 @@ import { linkRef } from '../ops/external-ref.ts';
 import { PERDIEM_ACCOUNT_REF } from '../wallet/member-accounts.ts';
 import { workflowId } from './allowance/workflow.ts';
 import { nextRunDate } from './allowance-runs.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -25,8 +26,10 @@ const NOW = new Date('2026-11-10T09:00:00Z');
 const INST = uuidv7(NOW);
 const OTHER = uuidv7(NOW);
 const tokens: Record<'finance1' | 'finance2' | 'otherFinance' | 'orgStaff', string> = { finance1: '', finance2: '', otherFinance: '', orgStaff: '' };
-/** A fresh step-up token per access token: a run that moves money needs one (REQ-AUTH-006). */
+/** A fresh step-up token per access token: a run that moves money and a new schedule need one (REQ-AUTH-006). */
 const stepUps = new Map<string, string>();
+/** Takes a new step-up for finance1's session. */
+let freshStepUp: () => Promise<string>;
 let F1 = '';
 let F2 = '';
 const [OF, ST] = [uuidv7(NOW), uuidv7(NOW)];
@@ -73,7 +76,7 @@ beforeAll(async () => {
   [F1, F2] = [one.partyId, two.partyId];
   const [f1, f2, of, st] = [F1, F2, OF, ST];
   await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $5, 'finance'), ($2, $5, 'finance'), ($3, $6, 'finance'), ($4, $5, 'staff')`, [f1, f2, of, st, INST, OTHER]);
-  const issue = async (partyId: string, role: string) => (await app.services.tokens.issue({ partyId, deviceId: 'web', roles: [role] })).accessToken;
+  const issue = async (partyId: string, role: string) => (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId, [role]), deviceId: 'web', roles: [role] })).accessToken;
   tokens.finance1 = await issue(f1, 'org_finance');
   tokens.finance2 = await issue(f2, 'org_finance');
   for (const [token, device] of [[tokens.finance1, one.device], [tokens.finance2, two.device]] as const) {
@@ -81,6 +84,13 @@ beforeAll(async () => {
     const su = await app.services.stepUp.start(principal);
     stepUps.set(token, (await app.services.stepUp.complete(principal, await device.authenticate(su.options))).stepUpToken);
   }
+  freshStepUp = async () => {
+    const principal = await app.services.tokens.verifyAccess(tokens.finance1);
+    const su = await app.services.stepUp.start(principal);
+    const token = (await app.services.stepUp.complete(principal, await one.device.authenticate(su.options))).stepUpToken;
+    stepUps.set(tokens.finance1, token);
+    return token;
+  };
   tokens.otherFinance = await issue(of, 'org_finance');
   tokens.orgStaff = await issue(st, 'org_staff');
   // ₪100,000 paid in, as an approved deposit posts it (T-0614): runs stop at the balance and credit limit (T-0616).
@@ -195,7 +205,7 @@ describe('GET allowance schedules and runs (T-0609, TST-INS-003, TST-INS-004)', 
       expect((await read(app, tokens.otherFinance, `/institutions/${INST}/${path}`)).status).toBe(404);
       expect((await read(off, tokens.finance1, `/institutions/${INST}/${path}`)).body).toMatchObject({ code: 'FEATURE_OFF' });
     }
-    const member = (await app.services.tokens.issue({ partyId: uuidv7(), deviceId: 'web', roles: ['member'] })).accessToken;
+    const member = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, uuidv7()), deviceId: 'web', roles: ['member'] })).accessToken;
     expect((await read(app, member, `/institutions/${INST}/allowance-runs`)).status).toBe(403);
   });
 
@@ -208,10 +218,11 @@ describe('GET allowance schedules and runs (T-0609, TST-INS-003, TST-INS-004)', 
   });
 });
 
+const weekly = (minor: string, cohort: unknown = { kind: 'all' }) => ({ name: 'Shiur Alef weekly', amount: { minor, currency: 'ILS' }, cadence: 'weekly', cohort });
+
 describe('POST /institutions/{id}/allowance-schedules (TST-INS-003 schedule rows, T-0627)', () => {
   const create = (token: string, body: unknown, key = `sched-${uuidv7()}`, institution = INST) =>
-    dispatch(app, { method: 'POST', url: `/v1/institutions/${institution}/allowance-schedules`, headers: { authorization: `Bearer ${token}`, 'idempotency-key': key }, rawBody: JSON.stringify(body), now: NOW });
-  const weekly = (minor: string, cohort: unknown = { kind: 'all' }) => ({ name: 'Shiur Alef weekly', amount: { minor, currency: 'ILS' }, cadence: 'weekly', cohort });
+    dispatch(app, { method: 'POST', url: `/v1/institutions/${institution}/allowance-schedules`, headers: { authorization: `Bearer ${token}`, 'idempotency-key': key, 'x-step-up': stepUps.get(token) ?? '' }, rawBody: JSON.stringify(body), now: NOW });
   /** A roster member of `institution` in `status`, with a party once they joined. */
   const member = async (status: 'active' | 'verified' | 'invited', institution = INST): Promise<string> => {
     const id = uuidv7();
@@ -220,7 +231,7 @@ describe('POST /institutions/{id}/allowance-schedules (TST-INS-003 schedule rows
   };
 
   it('staff who are not finance get 403; another institution\'s finance gets 404; with institutions.money off FEATURE_OFF', async () => {
-    tokens.orgStaff ||= (await app.services.tokens.issue({ partyId: ST, deviceId: 'web', roles: ['org_staff'] })).accessToken;
+    tokens.orgStaff ||= (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, ST, ['org_staff']), deviceId: 'web', roles: ['org_staff'] })).accessToken;
     expect((await create(tokens.orgStaff, weekly('10000'))).status).toBe(403);
     expect((await create(tokens.otherFinance, weekly('10000'))).status).toBe(404);
     const offRes = await dispatch(off, { method: 'POST', url: `/v1/institutions/${INST}/allowance-schedules`, headers: { authorization: `Bearer ${tokens.finance1}`, 'idempotency-key': 'sched-off-1' }, rawBody: JSON.stringify(weekly('10000')), now: NOW });
@@ -271,6 +282,44 @@ describe('POST /institutions/{id}/allowance-schedules (TST-INS-003 schedule rows
     expect((listed.body as { items: unknown[] }).items).toContainEqual({ ...made, cohort: { kind: 'all', memberCount: made.cohort.memberCount }, nextDate: '2026-11-10' });
     const active = (await db.query<{ n: number }>(`select count(*)::int as n from org.member where institution_id = $1 and status = 'active' and member_party_id is not null`, [INST])).rows[0]!.n;
     expect(made.cohort.memberCount).toBe(active);
+  });
+});
+
+describe('a schedule carries a step-up (T-1886, REQ-AUTH-006)', () => {
+  const create = (o: { token?: string; stepUp?: string; key?: string; now?: Date; on?: App; institution?: string } = {}) => {
+    const token = o.token ?? tokens.finance1;
+    return dispatch(o.on ?? app, { method: 'POST', url: `/v1/institutions/${o.institution ?? INST}/allowance-schedules`, headers: { authorization: `Bearer ${token}`, 'idempotency-key': o.key ?? `sched-${uuidv7()}`, ...(o.stepUp === undefined ? {} : { 'x-step-up': o.stepUp }) }, rawBody: JSON.stringify(weekly('10000')), now: o.now ?? NOW });
+  };
+  const rows = async () => ({
+    schedules: (await db.query('select * from org.allowance_schedule order by id')).rows,
+    requests: (await db.query('select * from org.allowance_schedule_request order by idempotency_key')).rows,
+  });
+  const refused = { status: 401, body: { code: 'STEP_UP_REQUIRED' } };
+
+  it('none, a stale one and another session\'s are 401 with no schedule and no request row; a fresh one creates it, and its replay answers the same schedule', async () => {
+    const own = stepUps.get(tokens.finance1)!;
+    const untouched = await rows();
+    expect(await create({ key: 'sched-su-1' })).toMatchObject(refused);
+    expect(await create({ key: 'sched-su-1', stepUp: stepUps.get(tokens.finance2)! })).toMatchObject(refused);
+    expect(await create({ key: 'sched-su-1', stepUp: own, now: new Date(NOW.getTime() + 5 * 60_000 + 1) })).toMatchObject(refused);
+    expect(await rows()).toEqual(untouched);
+
+    // The stale attempt drops the session's step-up, so a new one is taken.
+    const fresh = await freshStepUp();
+    const made = await create({ key: 'sched-su-1', stepUp: fresh });
+    expect(made.status).toBe(201);
+    const after = await rows();
+    expect(after.schedules).toHaveLength(untouched.schedules.length + 1);
+    expect(await create({ key: 'sched-su-1' })).toMatchObject(refused);
+    expect((await create({ key: 'sched-su-1', stepUp: fresh })).body).toEqual(made.body);
+    expect(await rows()).toEqual(after);
+  });
+
+  it('the role, institution and flag answers come before the step-up answer', async () => {
+    tokens.orgStaff ||= (await app.services.tokens.issue({ partyId: ST, deviceId: 'web', roles: ['org_staff'] })).accessToken;
+    expect((await create({ token: tokens.orgStaff })).status).toBe(403);
+    expect((await create({ institution: OTHER })).status).toBe(404);
+    expect((await create({ on: off })).body).toMatchObject({ code: 'FEATURE_OFF' });
   });
 });
 
@@ -437,14 +486,15 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers running an allowance (T
   });
 
   it('a new schedule is refused to the last millisecond and writes nothing, is made when the hold ends, and its replay is refused', async () => {
-    const create = (now: Date) =>
-      dispatch(app, { method: 'POST', url: `/v1/institutions/${INST}/allowance-schedules`, headers: { authorization: `Bearer ${held}`, 'idempotency-key': 'sched-held-1' }, rawBody: JSON.stringify({ name: 'Held weekly', amount: { minor: '10000', currency: 'ILS' }, cadence: 'weekly', cohort: { kind: 'all' } }), now });
+    const create = (now: Date, stepUp = stepUps.get(held)!) =>
+      dispatch(app, { method: 'POST', url: `/v1/institutions/${INST}/allowance-schedules`, headers: { authorization: `Bearer ${held}`, 'idempotency-key': 'sched-held-1', 'x-step-up': stepUp }, rawBody: JSON.stringify({ name: 'Held weekly', amount: { minor: '10000', currency: 'ILS' }, cadence: 'weekly', cohort: { kind: 'all' } }), now });
     const rows = async () => ({
       schedules: (await db.query('select * from org.allowance_schedule order by id')).rows,
       requests: (await db.query('select * from org.allowance_schedule_request order by idempotency_key')).rows,
     });
     const untouched = await rows();
     for (const now of [NOW, before]) expect(await create(now)).toMatchObject(refusal);
+    expect(await create(NOW, '')).toMatchObject({ status: 401, body: { code: 'STEP_UP_REQUIRED' } });
     expect(await rows()).toEqual(untouched);
     expect(await create(until)).toMatchObject({ status: 201, body: { name: 'Held weekly' } });
     expect(await create(before)).toMatchObject(refusal);

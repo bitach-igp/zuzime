@@ -236,6 +236,13 @@ describe('a consent that is owed keeps the member on the consent screen (T-0062)
   });
 });
 
+describe('the app binds no emergency case operation (T-1856)', () => {
+  it('the built API has no concierge entry', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    expect(createRootDeps(config).api).not.toHaveProperty('concierge');
+  });
+});
+
 describe('the device reaches every screen (T-0528)', () => {
   it('a screen that reads the device renders under the root layout instead of throwing "DeviceProvider is missing"', async () => {
     const { RootLayoutView, createRootDeps } = await layoutFor('preview');
@@ -360,6 +367,38 @@ describe('the native bindings choose the session store (T-1250, TST-AUTH-002)', 
   it('the web and test build of the seam answers no native bindings', async () => {
     const { nativeBindings } = await import('../src/native-bindings.ts');
     expect(nativeBindings()).toBeUndefined();
+  });
+});
+
+describe('the layout provides the seen store (T-1758)', () => {
+  async function provided(platform: Parameters<Awaited<ReturnType<typeof layoutFor>>['createRootDeps']>[1]) {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { useSeenStore } = await import('../src/seen-store.ts');
+    let seen: ReturnType<typeof useSeenStore>;
+    function Probe() {
+      seen = useSeenStore();
+      return null;
+    }
+    render(
+      <RootLayoutView deps={createRootDeps(config, platform)} router={memoryRouter('/')} segments={[]}>
+        <Probe />
+      </RootLayoutView>,
+    );
+    return seen;
+  }
+
+  it('on a phone it is the native secure store', async () => {
+    const native = { ...fakeNativeStore(), passkey: fakePasskey().passkey };
+    const storage = new MemoryStorage();
+    const store = await provided({ native, storage: storage as unknown as Storage });
+    store!.setItem('intent.seen.m1', '1');
+    expect(native.secureStore.getItem('intent.seen.m1')).toBe('1');
+    expect(storage.getItem('intent.seen.m1')).toBeNull();
+  });
+
+  it('on the web it is localStorage', async () => {
+    const storage = new MemoryStorage();
+    expect(await provided({ storage: storage as unknown as Storage })).toBe(storage);
   });
 });
 

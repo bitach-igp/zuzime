@@ -23,7 +23,7 @@ import { RecipientInviteService, recipientInviteHandlers } from './p2p/recipient
 import { PhoneOptOutService, phoneOptOutHandlers } from './p2p/opt-out.ts';
 import { RequestLinkService, requestLinkHandlers } from './p2p/request-link.ts';
 import { RecipientLookup } from './p2p/recipients.ts';
-import { CimdRegistry, type Fetcher, type Resolver } from './mcp/cimd.ts';
+import { CimdRegistry, cimdFetcher, type Fetcher, type Resolver } from './mcp/cimd.ts';
 import { AuthorizeService, oauthHandlers, type OAuthConfig } from './oauth/authorize.ts';
 import { ConsentService, consentHandlers } from './oauth/consent.ts';
 import { TokenEndpoint, tokenHandler } from './oauth/token.ts';
@@ -459,7 +459,8 @@ function buildServices(o: AppOptions) {
   });
   const recipients = new RecipientLookup({ identity, kyc, names: displayNames });
   const oauthConfig: OAuthConfig = { issuer: o.issuer, resource: o.oauth?.resource ?? `${o.issuer.replace(/\/$/, '')}/mcp`, consentUrl: o.oauth?.consentUrl ?? 'zuz://connect' };
-  const cimd = new CimdRegistry(o.db, o.cimd?.resolve ?? (async (host) => (await lookup(host, { all: true })).map((a) => a.address)), o.cimd?.fetch ?? ((url, init) => fetch(url, init)), clock.now);
+  const resolveHost: Resolver = o.cimd?.resolve ?? (async (host) => (await lookup(host, { all: true })).map((a) => a.address));
+  const cimd = new CimdRegistry(o.db, resolveHost, o.cimd?.fetch ?? cimdFetcher(resolveHost), clock.now);
   const authorize = new AuthorizeService(o.db, cimd, oauthConfig);
   const consent = new ConsentService(o.db, audit, oauthConfig);
   const tokenEndpoint = new TokenEndpoint(o.db, o.signingKey, oauthConfig);
@@ -468,7 +469,7 @@ function buildServices(o: AppOptions) {
   // T-1391: the sender's last wizard values for one recipient (send again); reads the organizations configured now.
   const lastRecipientContext = new LastRecipientContextReader({ db: o.db, pii, organizations: o.sendWizardOrganizations ?? [] });
   // An approved agent intent runs the member's own send or load (T-1008, T-1009), so the intents come after them, and the JIT after the intents.
-  const intents = new IntentService(o.db, transfers, stepUp, { p2p, loads }, flags, undefined, identity);
+  const intents = new IntentService(o.db, transfers, stepUp, { p2p, loads, cards }, flags, undefined, identity);
   const jit = new JitService({ db: o.db, port: cardIssuing, ledger, accounts, memberships, entitlements, plans, flags, intents, fx: { rates, markups: fx } });
   const requests = new PaymentRequestService(o.db, p2p, identity);
   // A request link (T-1109) asks for money before the payer has joined; claiming it makes an ordinary request.

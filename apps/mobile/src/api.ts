@@ -70,6 +70,7 @@ export interface LastRecipientAnswer {
   context?: LastRecipientContext | undefined;
 }
 export type MyReferral = Schemas['MyReferral'];
+export type MyQualification = Schemas['MyQualification'];
 export type OtpPurpose = 'register' | 'recovery';
 
 /** The legal documents and the member's consents (T-0061, read by T-0062). `documents` is public; the other two need a signed-in member. */
@@ -97,6 +98,12 @@ export interface ReferralApi {
   mine(): Promise<MyReferral>;
   create(): Promise<MyReferral>;
   rotate(): Promise<MyReferral>;
+}
+
+/** The member's own qualification standing (T-1756, `phase1.qualification`): off answers FEATURE_OFF (404) to both. Asking takes no Idempotency-Key: repeating it changes nothing. */
+export interface QualificationApi {
+  mine(): Promise<MyQualification>;
+  request(): Promise<MyQualification>;
 }
 
 export interface AuthApi {
@@ -167,6 +174,8 @@ export interface PayApi {
   createSplit(input: { total: MoneyWire; participants: string[]; note?: string }, idempotencyKey: string): Promise<Split>;
   payRequest(id: string, idempotencyKey: string): Promise<PaidPaymentRequest>;
   declineRequest(id: string, idempotencyKey: string): Promise<PaymentRequest>;
+  /** T-1750: the requester withdraws their own open request. */
+  cancelRequest(id: string, idempotencyKey: string): Promise<PaymentRequest>;
 }
 
 /** The public status of each money capability and the incident while one is switched off (T-0911). */
@@ -241,19 +250,6 @@ export interface AutoReloadApi {
 export interface ClosureApi {
   get(): Promise<Closure>;
   close(idempotencyKey: string): Promise<Closure>;
-}
-
-export interface EmergencyCase {
-  caseId: string;
-  callbackSlaMinutes: number;
-}
-
-/** Bridge to the concierge case system (T-0730 adapter, wired by the API). The mobile app only sees this. */
-export interface ConciergeApi {
-  openEmergencyCase(
-    input: { locale: Locale; note?: string; location?: { lat: number; lng: number; accuracyM: number }; notifyFunder: boolean },
-    idempotencyKey: string,
-  ): Promise<EmergencyCase>;
 }
 
 export type InvitePreview = Schemas['InvitePreview'];
@@ -423,12 +419,12 @@ export interface Api {
   closure: ClosureApi;
   esim: EsimUsageApi;
   grants: GrantsApi;
-  concierge: ConciergeApi;
   invites: InvitesApi;
   funder: FunderApi;
   legal: LegalApi;
   recipientProfile: RecipientProfileApi;
   referral: ReferralApi;
+  qualification: QualificationApi;
   requestLinks: RequestLinkApi;
   recipientInvites: RecipientInvitesApi;
   perDiem: PerDiemApi;
@@ -462,7 +458,7 @@ export function subjectOf(accessToken: string | undefined): string | undefined {
  * Binds the generated SDK client. `extras` cover operations the contract does not expose yet, and `clientFor`, a client that sends the
  * given access token and no other (the push removal runs after sign-out, when the session has none to give).
  */
-export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsageApi; concierge: ConciergeApi; clientFor: (accessToken: string) => Client; paymentMethods?: () => Promise<readonly SavedPaymentMethod[]> }): Api {
+export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsageApi; clientFor: (accessToken: string) => Client; paymentMethods?: () => Promise<readonly SavedPaymentMethod[]> }): Api {
   return {
     auth: {
       startOtp: ({ phone, locale }) => client.post('/auth/otp', { body: { phone, locale } }),
@@ -484,7 +480,7 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
     cards: {
       listCards: () => client.get('/cards'),
       getCard: (id) => client.get('/cards/{id}', { path: { id } }),
-      setStatus: (id, status, idempotencyKey, reason) => client.post('/cards/{id}/status', { path: { id }, body: { status, ...(reason ? { reason } : {}) }, idempotencyKey }),
+      setStatus: (id, status, idempotencyKey, reason) => client.post('/cards/{id}/status', { path: { id }, body: { status, ...(reason ? { reason } : {}) }, idempotencyKey, ...(status === 'frozen' ? {} : { stepUp: true as const }) }),
       updateControls: (id, patch, idempotencyKey) => client.patch('/cards/{id}/controls', { path: { id }, body: patch, idempotencyKey }),
       orderPhysical: (shipTo, idempotencyKey) => client.post('/cards/physical', { body: { shipTo }, idempotencyKey }),
       activate: (id, last4, idempotencyKey) => client.post('/cards/{id}/activate', { path: { id }, body: { last4 }, idempotencyKey }),
@@ -507,6 +503,7 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
       createSplit: (input, idempotencyKey) => client.post('/splits', { body: input, idempotencyKey }),
       payRequest: (id, idempotencyKey) => client.post('/requests/{id}/pay', { path: { id }, idempotencyKey }),
       declineRequest: (id, idempotencyKey) => client.post('/requests/{id}/decline', { path: { id }, idempotencyKey }),
+      cancelRequest: (id, idempotencyKey) => client.post('/requests/{id}/cancel', { path: { id }, idempotencyKey }),
     },
     status: {
       get: () => client.get('/status'),
@@ -567,7 +564,6 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
       listAgentGrants: () => client.get('/agent-grants'),
       revokeAgentGrant: (id) => client.delete('/agent-grants/{id}', { path: { id } }),
     },
-    concierge: extras.concierge,
     funder: {
       plans: (market) => client.get('/plans', { query: { market } }),
       setupSheet: () => client.post('/me/billing/setup-sheet'),
@@ -598,6 +594,10 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
     recipientProfile: {
       get: () => client.get('/me/recipient-profile'),
       set: (patch) => client.patch('/me/recipient-profile', { body: patch }),
+    },
+    qualification: {
+      mine: () => client.get('/me/qualification'),
+      request: () => client.post('/me/qualification/request'),
     },
     referral: {
       mine: () => client.get('/me/referral'),

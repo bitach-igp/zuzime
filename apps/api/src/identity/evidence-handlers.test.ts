@@ -15,6 +15,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { EVIDENCE_FLAG } from './evidence.ts';
 import { MAX_EVIDENCE_BASE64 } from './evidence-handlers.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -48,8 +49,8 @@ async function member(status: 'pending' | 'verified' | null = 'pending'): Promis
       [uuidv7(T0), id, status, status === 'verified' ? 'test_basis_a' : null, status === 'verified' ? 'ref_a1b2c3d4' : null, status === 'verified' ? uuidv7(T0) : null, T0],
     );
   }
-  const token = (await app.services.tokens.issue({ partyId: id, deviceId: 'phone-1', roles: ['member'] })).accessToken;
-  const offToken = (await appOff.services.tokens.issue({ partyId: id, deviceId: 'phone-1', roles: ['member'] })).accessToken;
+  const token = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, id), deviceId: 'phone-1', roles: ['member'] })).accessToken;
+  const offToken = (await appOff.services.tokens.issue({ partyId: await signedUp(appOff.services.identity, id), deviceId: 'phone-1', roles: ['member'] })).accessToken;
   return { id, token, offToken };
 }
 

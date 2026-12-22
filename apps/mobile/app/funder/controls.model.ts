@@ -6,6 +6,7 @@
 import { errorIs, type Card, type CardControlsPatch, type CardsApi } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
+import { needsPasskey } from '../card/card.model.ts';
 
 /** The controls P09 sets. Limits and agent purchases have screens of their own. */
 export type FunderKey = 'online' | 'atm' | 'allowedCountries' | 'blockedMccs';
@@ -96,14 +97,14 @@ export function createControlsModel(deps: ControlsDeps, cardId: string): Control
     if (store.get().busy) return;
     if (last !== change) pending.clear();
     last = change;
-    store.patch({ busy: true, error: undefined, notice: undefined });
+    store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined });
     try {
       const card = await call(keyFor(change));
       // Any success settles the card: a key that timed out but landed must not be replayed after a later change.
       pending.clear();
       store.patch({ card, busy: false, notice });
     } catch (e) {
-      if (errorIs(e, { code: 'STEP_UP_REQUIRED' })) return store.patch({ busy: false, needsStepUp: true });
+      if (needsPasskey(e)) return store.patch({ busy: false, needsStepUp: true });
       // A definite refusal is final for that change: its key is spent, a retry is a new request.
       if (errorIs(e, { code: 'NOT_FOUND' }) || errorIs(e, { code: 'VALIDATION_FAILED' }) || errorIs(e, { code: 'FORBIDDEN' })) pending.delete(change);
       store.patch({ busy: false, error: refusal(e) });

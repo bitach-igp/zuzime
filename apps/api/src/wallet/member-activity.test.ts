@@ -13,6 +13,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { categoryOf, type MemberActivity } from './household.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -27,7 +28,7 @@ beforeAll(async () => {
   app = createApp({ db, registry: new SimulatorHost().registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true }) });
   for (const who of ['ben', 'tal', 'dana', 'avi']) {
     const partyId = uuidv7(NOW);
-    people[who] = { partyId, token: (await app.services.tokens.issue({ partyId, deviceId: 'phone', roles: ['member'] })).accessToken };
+    people[who] = { partyId, token: (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken };
   }
   await app.services.displayNames.set(party('dana'), { firstName: 'Dana', lastName: 'Example' }, NOW);
   await app.services.plans.ensurePlan('demo-club-us', 'Demo Club US');

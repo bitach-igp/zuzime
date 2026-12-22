@@ -1,5 +1,7 @@
 // Builds the real static site against a fixture legal API (T-0048) and checks what it wrote. Each `next build` takes a few seconds.
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -77,6 +79,17 @@ describe('the static site, built from a fixture legal API', () => {
     const links = JSON.parse(site.read('.well-known/assetlinks.json')) as { target: { package_name: string; sha256_cert_fingerprints: string[] } }[];
     expect(links[0]?.target.package_name).toBe(APP_IDS.androidPackage);
     expect(links[0]?.target.sha256_cert_fingerprints).toEqual([...APP_IDS.androidCertSha256]);
+  });
+
+  it('the association-only publish (T-1903) renders assetlinks.json byte for byte as the full build does', () => {
+    const out = mkdtempSync(path.join(tmpdir(), 'zuz-assoc-'));
+    try {
+      const script = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../tools/release/render-associations.mjs');
+      execFileSync(process.execPath, [script, out], { env: { ...process.env, ENVIRONMENT: 'staging' } });
+      expect(readFileSync(path.join(out, 'assetlinks.json')).equals(Buffer.from(site.read('.well-known/assetlinks.json')))).toBe(true);
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
   });
 
   it('a local build without STRIPE_APPLE_PAY_DOMAIN_FILE writes no Stripe file', () => {

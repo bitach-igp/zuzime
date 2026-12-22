@@ -10,6 +10,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { LegalService } from './service.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -30,7 +31,7 @@ beforeAll(async () => {
   db = await createTestDatabase();
   app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => t0 });
   legal = new LegalService(db);
-  for (const [k, id] of [['dana', dana], ['noa', noa]] as const) tokens[k] = (await app.services.tokens.issue({ partyId: id, deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
+  for (const [k, id] of [['dana', dana], ['noa', noa]] as const) tokens[k] = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, id), deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
 }, 60_000);
 afterAll(async () => db.close());
 

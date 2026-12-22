@@ -3,7 +3,7 @@
 // the deploy job sets the content types (apple-app-site-association must be application/json): .github/workflows/deploy-web.yml.
 import { APP_IDS } from '../../../src/app-ids.ts';
 import { loadBuildConfig } from '../../../src/site-config.ts';
-import { renderAppleAppSiteAssociation, renderAssetLinks } from '../../../src/well-known.ts';
+import { associationFileBody, renderAppleAppSiteAssociation, renderAssetLinks } from '../../../src/well-known.ts';
 
 export const dynamic = 'force-static';
 export const dynamicParams = false;
@@ -19,7 +19,7 @@ export function generateStaticParams() {
 
 export async function GET(_req: Request, ctx: { params: Promise<{ file: string }> }) {
   const { file } = await ctx.params;
-  const json = (v: unknown) => new Response(`${JSON.stringify(v, null, 2)}\n`, { headers: { 'content-type': 'application/json' } });
+  const json = (v: unknown) => new Response(associationFileBody(v), { headers: { 'content-type': 'application/json' } });
   if (file === AASA) return json(renderAppleAppSiteAssociation(APP_IDS));
   if (file === ASSETLINKS) return json(renderAssetLinks(APP_IDS));
   const stripe = loadBuildConfig(process.env).stripeApplePayFile;

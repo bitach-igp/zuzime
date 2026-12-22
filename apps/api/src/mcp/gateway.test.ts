@@ -4,9 +4,11 @@
 // TST-AGT-009 (60/min). The port's agentGatewayContract runs first against this gateway.
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { connect as tcpConnect, type AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SignJWT, exportJWK, generateKeyPair, type CryptoKey } from 'jose';
-import { money, uuidv7 } from '@zuz/domain';
+import { isPublicAddress, money, uuidv7 } from '@zuz/domain';
 import { AuthSimulator } from '@zuz/ports';
 import { agentGatewayContract } from '@zuz/ports/contracts';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
@@ -16,7 +18,7 @@ import { IntentService } from '../intents/service.ts';
 import { TransferService } from '../transfers/service.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { McpTokenValidator } from './auth.ts';
-import { allowedRedirectUri, CimdRegistry, isPublicAddress } from './cimd.ts';
+import { allowedRedirectUri, cimdFetcher, CimdRegistry } from './cimd.ts';
 import { McpGateway } from './gateway.ts';
 import { metadataUrl, protectedResourceMetadata } from './metadata.ts';
 import type { ToolContext } from './tools/registry.ts';
@@ -70,7 +72,7 @@ beforeAll(async () => {
   const jwk = await exportJWK(key.publicKey);
   const validator = new McpTokenValidator(db, { jwks: { keys: [{ ...jwk, kid: 'k1', alg: 'ES256', use: 'sig' }] }, issuer: AS }, RESOURCE);
   const repo = new InMemoryIdentityRepository();
-  intents = new IntentService(db, new TransferService(db), new StepUpService(new AuthSimulator(), repo, { now: () => now }), { p2p: { send: () => Promise.reject(new Error('approval is not exercised here')) }, loads: { request: () => Promise.reject(new Error('approval is not exercised here')) } }, new StaticFlags());
+  intents = new IntentService(db, new TransferService(db), new StepUpService(new AuthSimulator(), repo, { now: () => now }), { p2p: { send: () => Promise.reject(new Error('approval is not exercised here')) }, loads: { request: () => Promise.reject(new Error('approval is not exercised here')) }, cards: { forParty: async () => [{ id: uuidv7(), type: 'virtual', status: 'frozen', last4: '0001', controls: { blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' } }, lockedByFunder: [], tokens: [] }], setStatus: () => Promise.reject(new Error('approval is not exercised here')), updateControls: () => Promise.reject(new Error('approval is not exercised here')) } }, new StaticFlags());
   gateway = new McpGateway({ resource: RESOURCE, authorizationServers: [AS] }, db, validator, toolContext);
   await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', now())`, [CLIENT]);
   await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', now())`, [grantId, CLIENT, member, ['balances:read', 'transactions:read', 'card:status:read', 'esim:read', 'card:freeze', 'limits:propose', 'p2p:propose', 'load:propose']]);
@@ -215,6 +217,49 @@ describe('CIMD registration with SSRF guard (TST-AGT-003)', () => {
     const slow = async (_u: string, init: { signal: AbortSignal }) => new Promise<never>((_r, reject) => init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
     await expect(new CimdRegistry(db, async () => ['93.184.216.34'], slow as never).register(url)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED', message: expect.stringContaining('timed out') });
   }, 5000);
+
+  it('the default transport resolves the host once and connects to the checked address', async () => {
+    const url = 'https://pinned.example/client';
+    const asked: unknown[] = [];
+    const server = createServer((req, res) => {
+      asked.push(req.headers);
+      res.end('\uFEFF' + doc(url)); // a byte-order mark is not part of the document
+    });
+    await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+    const resolved: string[] = [];
+    const connected: string[] = [];
+    const transport = cimdFetcher(
+      async (host) => (resolved.push(host), ['93.184.216.34']),
+      (target) => (connected.push(target.address), tcpConnect((server.address() as AddressInfo).port, '127.0.0.1')),
+    );
+    try {
+      expect((await new CimdRegistry(db, async () => ['93.184.216.34'], transport).register(url)).client_name).toBe('Assistant');
+      expect([resolved, connected]).toEqual([['pinned.example'], ['93.184.216.34']]);
+      expect(asked).toMatchObject([{ accept: 'application/json', 'user-agent': 'zuzime-client-metadata' }]);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('the default transport keeps the 5 KB limit, and refuses an address the guard refuses', async () => {
+    const url = 'https://large.example/client';
+    const server = createServer((_req, res) => {
+      res.write(doc(url) + ' '.repeat(6000)); // chunked: no declared length
+      res.end();
+    });
+    await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+    let connections = 0;
+    const connect = () => (connections++, tcpConnect((server.address() as AddressInfo).port, '127.0.0.1'));
+    try {
+      const ok = async () => ['93.184.216.34'];
+      await expect(new CimdRegistry(db, ok, cimdFetcher(ok, connect)).register(url)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED', message: 'Client metadata over 5 KB' });
+      await expect(new CimdRegistry(db, ok, cimdFetcher(async () => ['192.0.2.1'], connect)).register(url)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+      await expect(new CimdRegistry(db, async () => ['192.0.2.1'], cimdFetcher(ok, connect)).register(url)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+      expect(connections).toBe(1); // only the over-long document was fetched
+    } finally {
+      server.close();
+    }
+  });
 
   it('classifies addresses', () => {
     for (const ip of ['93.184.216.34', '2606:2800:220:1:248:1893:25c8:1946', '::ffff:93.184.216.34']) expect([ip, isPublicAddress(ip)]).toEqual([ip, true]);

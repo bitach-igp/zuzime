@@ -4,11 +4,14 @@ import { useEffect } from 'react';
 import { Banner, Card, ListRow, Screen, Skeleton, Toggle, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { useParams } from '../../src/navigation.ts';
 import { controlRows, type CardModel } from './card.model.ts';
-import { useCardModel } from './index.tsx';
+import { useChosenCard, useCardModel } from './index.tsx';
 
 export default function CardControlsScreen() {
-  return <CardControlsView model={useCardModel()} />;
+  const model = useCardModel();
+  useChosenCard(model, useParams()['card']);
+  return <CardControlsView model={model} />;
 }
 
 export function CardControlsView({ model }: { model: CardModel }) {
@@ -25,7 +28,7 @@ export function CardControlsView({ model }: { model: CardModel }) {
   }
   const rows = controlRows(card, locale);
   return (
-    <Screen title={t('card.controls.title', locale)} testID="screen-card-controls">
+    <Screen title={t('card.controls.title', locale)} subtitle={`${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}`} testID="screen-card-controls">
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="controls-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} /> : null}
       <Card>
