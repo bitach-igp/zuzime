@@ -6931,6 +6931,13 @@ components:
         On the ledger rail an event is normally sent once per `workflowId`. Once an event has been sent for a `workflowId`, a later rerun sends nothing, even if the first event said `failed` and the rerun completes. Overlapping runs can each send one, with different `webhook-id`s.
 
         Consumers therefore de-duplicate on `workflowId` (ledger rail) or on `workflowId` plus `attempt` (per-diem rail), as well as on `webhook-id`.
+
+        `payout.status_changed` is sent when a payout from the institution's own account changes state (REQ-PO-002). Its payload:
+        - `institutionId` (uuid): the institution whose money pays out.
+        - `payoutId` and `aggregateId` (uuid): the `id` of the `InstitutionPayout`.
+        - `status`: a value of `InstitutionPayout.state`: `awaiting_second_approval` (sent when the payout is created), `cooling_off`, `processing`, `settled`, `rejected`, `reversed` or `failed`.
+
+        The status is the one at the time of the change, which may be earlier than the current state; read the payout for that. Deliveries can be retried out of order. A payout that moves to `processing` after a cooling-off without a new transition sends no `processing` event, and one that returns to `awaiting_second_approval` after it sends no second event; the read shows both.
       enum: [member.onboarded, membership.status_changed, allowance.run.completed, collection.paid, payout.status_changed, roster.import.completed]
     WebhookEndpoint:
       type: object

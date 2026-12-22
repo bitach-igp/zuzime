@@ -29,7 +29,7 @@ export function useHomeModel(): HomeModel {
   const session = useSession();
   const account = partyIdOf(session.accessToken());
   const seen = useSeenStore();
-  return useMemo(() => createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, referral: api.referral, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale }), [api, router, now, locale, account, seen]);
+  return useMemo(() => createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, referral: api.referral, qualification: api.qualification, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale }), [api, router, now, locale, account, seen]);
 }
 
 export default function HomeScreen() {
@@ -130,6 +130,7 @@ export function HomeView({ model }: { model: HomeModel }) {
         {/* Member text, shown as written. */}
         <ListRow title={t('home.yourName', locale)} subtitle={s.displayName ?? t('home.yourName.notSet', locale)} onPress={model.goName} testID="home-your-name" />
         {s.profileAvailable ? <ListRow title={t('profile.entry', locale)} subtitle={t('profile.entry.hint', locale)} onPress={model.goProfile} testID="home-profile" /> : null}
+        {s.qualificationAvailable ? <ListRow title={t('qualification.entry', locale)} subtitle={t('qualification.entry.hint', locale)} onPress={model.goQualification} testID="home-qualification" /> : null}
         {s.fundingLinksAvailable ? <ListRow title={t('fundingLinks.title', locale)} onPress={model.goFundingLinks} testID="home-funding-links" /> : null}
         {s.referralAvailable ? <ListRow title={t('referral.entry', locale)} subtitle={t('referral.entry.hint', locale)} onPress={model.goReferral} testID="home-referral" /> : null}
         <ListRow title={t('legal.entry', locale)} subtitle={t('legal.entry.hint', locale)} onPress={() => router.push(LEGAL_SETTINGS_HREF)} testID="home-legal" />
