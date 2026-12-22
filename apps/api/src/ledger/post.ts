@@ -49,8 +49,9 @@ export class PostgresLedger {
    * Posts one journal. The optional `guard` (T-1232) runs inside the posting transaction, after the idempotency replay check
    * (a replayed key answers its first journal and the guard is not run) and before anything is written: a throw writes nothing
    * and reaches the caller unchanged. It gets the posting transaction, so it may lock a row (an `ops.transfer` row `for update`)
-   * and read what was committed before that lock was granted. It takes no advisory lock, so a guarded post adds no club-wide
-   * lock. Lock order: a guard's row lock is taken before the balance-row upserts, which run in account-id order after it. A
+   * and read what was committed before that lock was granted. A guard takes no club-wide lock: where the role
+   * cannot lock the row (a journal), it may take an advisory lock named by that one row, as a card hold does (T-1899). Lock order:
+   * a guard's lock is taken before the balance-row upserts, which run in account-id order after it. A
    * guard must not call a vendor: the transaction is only the check and the writes. The replay check (`findByKey`) runs before
    * the guard's row lock, so under READ COMMITTED a concurrent first writer of the same key may not be visible to it yet: a guard
    * that the winner's own commit would make refuse hands the loser the guard's error, not the winner's journal. Guards that read

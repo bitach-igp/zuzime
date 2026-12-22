@@ -226,3 +226,15 @@ describe('admitPerDiem and giveBack (TST-PAY-002, T-1731)', () => {
     await admit(p, 8_000n, plan);
   });
 });
+
+describe('setTier on a caller\'s transaction (T-1911)', () => {
+  it('commits with the transaction and leaves no row when it rolls back', async () => {
+    const p = uuidv7(NOW);
+    await expect(db.transaction(async (tx) => {
+      await limits.setTier(p, 'trusted', 'staff:ops-1', 'test', NOW, tx);
+      expect(await limits.tierOf(p, tx)).toBe('trusted');
+      throw new Error('rolled back');
+    })).rejects.toThrow('rolled back');
+    expect((await db.query('select 1 from ops.risk_tier where party_id = $1', [p])).rows).toEqual([]);
+  });
+});
