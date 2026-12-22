@@ -144,7 +144,7 @@ describe('ApprovalService (REQ-ADM-002)', () => {
 
 // T-1502 (ADR-020 section 5): decide() decides only the kind its caller expects, on the caller's transaction, with a check after the row lock.
 describe('ApprovalService.decide expects a kind (T-1502, TST-ADM-002 a to e)', () => {
-  const KINDS: ApprovalKind[] = ['allowance_run', 'payout', 'flag_flip', 'provider_binding', 'ledger_correction', 'fx_rate', 'staff_grant', 'institution_deposit', 'credit_limit', 'kyb_decision', 'price_rule', 'plan_version', 'legal_publish', 'zuz_staff_change'];
+  const KINDS: ApprovalKind[] = ['allowance_run', 'payout', 'flag_flip', 'provider_binding', 'ledger_correction', 'fx_rate', 'staff_grant', 'institution_deposit', 'credit_limit', 'kyb_decision', 'price_rule', 'plan_version', 'legal_publish', 'zuz_staff_change', 'risk_tier_change'];
   const decisions = async (id: string) => Number((await db.query<{ n: string }>('select count(*)::text as n from ops.approval_decision where request_id = $1', [id])).rows[0]!.n);
   const open = (kind: ApprovalKind, subject: string, requestedBy = admin1) => approvals.request({ kind, subject, scope: 'platform', requestedBy, payload: {} }, now);
   const refusal = async (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => e as DomainError);
@@ -348,5 +348,29 @@ describe('a route for one kind given a request of another is refused with nothin
         expect((await approvals.get(r.id))!.status).toBe(r.status);
       }
     }
+  });
+});
+
+describe('a risk level change takes two compliance people, neither of them the member (T-1911, TST-ADM-007)', () => {
+  const member = uuidv7();
+  const c1 = { partyId: uuidv7(), role: 'compliance' };
+  const c2 = { partyId: uuidv7(), role: 'compliance' };
+  const open = (subject: string) => approvals.request({ kind: 'risk_tier_change', subject, scope: 'platform', requestedBy: c1, payload: { partyId: member } }, now);
+  const decide = (id: string, by: { partyId: string; role: string }, decision: 'approve' | 'reject') => approvals.decide(id, by, decision, now, { expectedKind: 'risk_tier_change' });
+
+  it('needs two; the request alone decides nothing', async () => {
+    expect(approversRequired('risk_tier_change')).toBe(2);
+    expect(await open('risk-tier:1')).toMatchObject({ required: 2, approvals: 0, status: 'awaiting_second_approval' });
+  });
+
+  it('the proposer\'s decision is the first of the two, and the second comes from another compliance person', async () => {
+    const r = await open('risk-tier:2');
+    for (const by of [staff, admin1, finance1, { partyId: member, role: 'compliance' }]) {
+      await expect(decide(r.id, by, 'approve')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    }
+    await expect(decide(r.id, c1, 'reject')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(await decide(r.id, c1, 'approve')).toMatchObject({ approvals: 1, status: 'awaiting_second_approval' });
+    for (const decision of ['approve', 'reject'] as const) await expect(decide(r.id, c1, decision)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(await decide(r.id, c2, 'approve')).toMatchObject({ approvals: 2, status: 'approved' });
   });
 });
