@@ -5,7 +5,8 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import type { SqlClient } from '../db.ts';
-import type { IdentityRepository, SessionFamily, UserAccount } from './repository.ts';
+import type { IdentityRepository, SessionFamily, SocialCodeClaim, SocialFlowInput, UserAccount } from './repository.ts';
+import { sha256Url } from '../crypto/hash.ts';
 
 const T0 = '2026-10-19T08:00:00.000Z';
 const at = (minutes: number): string => new Date(Date.parse(T0) + minutes * 60_000).toISOString();
@@ -140,6 +141,35 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       await repo.createUser(user);
       expect(await repo.withTransaction((tx) => tx.lockUserByPhone(user.phone))).toEqual(user);
       expect(await repo.withTransaction((tx) => tx.lockUserByPhone(phone()))).toBeUndefined();
+    });
+
+    it('T-1889: shareUser answers what findUser does, inside a transaction, and nothing for an unknown party', async () => {
+      const repo = await make();
+      const user = { partyId: randomUUID(), phone: phone(), status: 'active' as const, roles: ['member'], createdAt: at(0) };
+      await repo.createUser(user);
+      expect(await repo.withTransaction((tx) => tx.shareUser(user.partyId))).toEqual(user);
+      await repo.setUserStatus(user.partyId, 'closed');
+      expect((await repo.withTransaction((tx) => tx.shareUser(user.partyId)))?.status).toBe('closed');
+      expect(await repo.withTransaction((tx) => tx.shareUser(randomUUID()))).toBeUndefined();
+    });
+
+    it('T-1889: rotateSession changes a live session on its current hash only, and says whether it did', async () => {
+      const repo = await make();
+      const partyId = randomUUID();
+      const s: SessionFamily = { sessionId: randomUUID(), partyId, deviceId: 'd1', roles: ['member'], currentRefreshHash: `r0-${partyId}`, rotatedHashes: [], createdAt: at(0), refreshExpiresAt: at(60) };
+      await repo.createSession(s);
+      expect(await repo.rotateSession(s.sessionId, `r1-${partyId}`, `r0-${partyId}`)).toBe(true);
+      const rotated = { ...s, currentRefreshHash: `r1-${partyId}`, rotatedHashes: [`r0-${partyId}`] };
+      expect(await repo.findSession(s.sessionId)).toEqual(rotated);
+      // The hash already rotated out, and a hash the session never had.
+      expect(await repo.rotateSession(s.sessionId, `r2-${partyId}`, `r0-${partyId}`)).toBe(false);
+      expect(await repo.rotateSession(s.sessionId, `r2-${partyId}`, `never-${partyId}`)).toBe(false);
+      expect(await repo.rotateSession(randomUUID(), `r2-${partyId}`, `r1-${partyId}`)).toBe(false);
+      expect(await repo.findSession(s.sessionId)).toEqual(rotated);
+      expect(await repo.findSessionByRefreshHash(`r2-${partyId}`)).toBeUndefined();
+      await repo.revokeSession(s.sessionId, 'revoked', at(5));
+      expect(await repo.rotateSession(s.sessionId, `r2-${partyId}`, `r1-${partyId}`)).toBe(false);
+      expect(await repo.findSession(s.sessionId)).toEqual({ ...rotated, revokedAt: at(5), revokedReason: 'revoked' });
     });
 
     it('T-1884: reads an unspent OTP session without taking it, and nothing for a taken or unknown token', async () => {
@@ -484,6 +514,214 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
           throw new Error('outer fails');
         })).rejects.toThrow('outer fails');
         expect((await repo.listSessions(partyId)).map((x) => x.sessionId)).toEqual([kept]);
+      });
+    });
+
+    // T-1914: the one-time flow row of an Apple or Google sign-in.
+    describe('social flow rows (T-1914, TST-AUTH-004)', () => {
+      const sec = (s: number): string => new Date(Date.parse(T0) + s * 1000).toISOString();
+      const VERIFIER = 'v'.repeat(43);
+      const flow = (over: Partial<SocialFlowInput> = {}): SocialFlowInput => ({ flowId: randomUUID(), state: `state-${randomUUID()}`, mode: 'sign_in', provider: 'google', deviceId: 'd1', challenge: sha256Url(VERIFIER), nonce: `nonce-${randomUUID()}`, ...over });
+      const linkFlow = () => flow({ mode: 'link', provider: 'apple', partyId: randomUUID(), sessionId: randomUUID() });
+      const claim = (f: SocialFlowInput, code: string, over: Partial<SocialCodeClaim> = {}): SocialCodeClaim => ({ code, verifier: VERIFIER, deviceId: f.deviceId, mode: f.mode, ...(f.partyId ? { partyId: f.partyId } : {}), ...(f.sessionId ? { sessionId: f.sessionId } : {}), ...over });
+      /** A flow whose state is taken and whose code was stored at second 5. */
+      const coded = async (repo: IdentityRepository, f: SocialFlowInput = flow()) => {
+        const code = `code-${randomUUID()}`;
+        await repo.saveSocialFlow(f, sec(0));
+        expect(await repo.takeSocialState(f.state, sec(1))).toBeDefined();
+        expect(await repo.saveSocialCode(f.flowId, { code, subject: `sub-${f.flowId}` }, sec(5))).toBe(true);
+        return { f, code };
+      };
+
+      it('gives a state out once, with what the callback needs, and it lasts 10 minutes', async () => {
+        const repo = await make();
+        const f = linkFlow();
+        expect(await repo.saveSocialFlow(f, sec(0))).toBe(sec(600));
+        const { state, ...stored } = f;
+        expect(await repo.takeSocialState(state, sec(599))).toEqual({ ...stored, expiresAt: sec(600) });
+        expect(await repo.takeSocialState(state, sec(599))).toBeUndefined();
+        expect(await repo.takeSocialState('never-issued', sec(1))).toBeUndefined();
+        const late = flow();
+        await repo.saveSocialFlow(late, sec(0));
+        expect(await repo.takeSocialState(late.state, sec(600))).toBeUndefined();
+        // The refused try changed nothing: inside its time the state is still there.
+        expect(await repo.takeSocialState(late.state, sec(599))).toMatchObject({ flowId: late.flowId });
+      });
+
+      it('takes one code per flow, and only after its state was taken', async () => {
+        const repo = await make();
+        const f = flow();
+        await repo.saveSocialFlow(f, sec(0));
+        const code = `code-${randomUUID()}`;
+        expect(await repo.saveSocialCode(f.flowId, { code, subject: 's' }, sec(1))).toBe(false);
+        expect(await repo.saveSocialCode(randomUUID(), { code, subject: 's' }, sec(1))).toBe(false);
+        await repo.takeSocialState(f.state, sec(1));
+        expect(await repo.saveSocialCode(f.flowId, { code, subject: 'first' }, sec(2))).toBe(true);
+        expect(await repo.saveSocialCode(f.flowId, { code: `second-${code}`, subject: 'second' }, sec(2))).toBe(false);
+        expect(await repo.takeSocialCode(claim(f, `second-${code}`), sec(3))).toBeUndefined();
+        expect(await repo.takeSocialCode(claim(f, code), sec(3))).toEqual({ flowId: f.flowId, provider: 'google', subject: 'first' });
+        expect(await repo.takeSocialCode(claim(f, code), sec(3))).toBeUndefined();
+        expect(await repo.takeSocialState(f.state, sec(3))).toBeUndefined();
+      });
+
+      it('keeps a code for 60 seconds; an expired, unknown or wrong-mode one answers nothing and changes nothing', async () => {
+        const repo = await make();
+        const { f, code } = await coded(repo);
+        expect(await repo.takeSocialCode(claim(f, code), sec(65))).toBeUndefined();
+        expect(await repo.takeSocialCode(claim(f, 'never-issued'), sec(6))).toBeUndefined();
+        for (let i = 0; i < 6; i++) expect(await repo.takeSocialCode(claim(f, code, { mode: 'link', partyId: randomUUID(), sessionId: randomUUID() }), sec(6))).toBeUndefined();
+        for (let i = 0; i < 6; i++) expect(await repo.takeSocialCode(claim(f, code, { verifier: 'w'.repeat(43) }), sec(65))).toBeUndefined();
+        expect(await repo.takeSocialCode(claim(f, code), sec(64))).toMatchObject({ flowId: f.flowId });
+      });
+
+      it('gives a code only to the device, and for a link the party and session, that started the flow', async () => {
+        const repo = await make();
+        const { f, code } = await coded(repo, linkFlow());
+        for (const over of [{ deviceId: 'd2' }, { partyId: randomUUID() }, { sessionId: randomUUID() }, { mode: 'sign_in' as const }]) {
+          for (let i = 0; i < 6; i++) expect(await repo.takeSocialCode(claim(f, code, over), sec(6))).toBeUndefined();
+        }
+        const { partyId: _p, sessionId: _s, ...bare } = claim(f, code);
+        expect(await repo.takeSocialCode(bare, sec(6))).toBeUndefined();
+        expect(await repo.takeSocialCode(claim(f, code), sec(6))).toMatchObject({ flowId: f.flowId });
+        const signIn = await coded(repo);
+        expect(await repo.takeSocialCode(claim(signIn.f, signIn.code, { partyId: randomUUID(), sessionId: randomUUID() }), sec(6))).toBeUndefined();
+      });
+
+      it('allows four wrong verifiers, and after five the code is dead', async () => {
+        const repo = await make();
+        const [four, five] = [await coded(repo), await coded(repo)];
+        for (const [x, n] of [[four, 4], [five, 5]] as const) {
+          for (let i = 0; i < n; i++) expect(await repo.takeSocialCode(claim(x.f, x.code, { verifier: 'w'.repeat(43) }), sec(6))).toBeUndefined();
+        }
+        expect(await repo.takeSocialCode(claim(four.f, four.code), sec(7))).toMatchObject({ flowId: four.f.flowId });
+        expect(await repo.takeSocialCode(claim(five.f, five.code), sec(7))).toBeUndefined();
+      });
+
+      it('counts wrong verifiers that arrive together, and one of two right ones wins', async () => {
+        const repo = await make();
+        const x = await coded(repo);
+        await Promise.all(Array.from({ length: 5 }, () => repo.takeSocialCode(claim(x.f, x.code, { verifier: 'w'.repeat(43) }), sec(6))));
+        expect(await repo.takeSocialCode(claim(x.f, x.code), sec(6))).toBeUndefined();
+        const y = await coded(repo);
+        const got = await Promise.all([repo.takeSocialCode(claim(y.f, y.code), sec(6)), repo.takeSocialCode(claim(y.f, y.code), sec(6))]);
+        expect(got.filter(Boolean)).toHaveLength(1);
+      });
+
+      it('keeps the sealed token of an Apple link only', async () => {
+        const repo = await make();
+        for (const [f, kept] of [[linkFlow(), true], [flow({ provider: 'apple' }), false], [{ ...linkFlow(), provider: 'google' as const }, false]] as const) {
+          await repo.saveSocialFlow(f, sec(0));
+          await repo.takeSocialState(f.state, sec(1));
+          await repo.saveSocialCode(f.flowId, { code: `c-${f.flowId}`, subject: 's', refreshTokenSealed: Uint8Array.from([7, 8]) }, sec(5));
+          const got = await repo.takeSocialCode(claim(f, `c-${f.flowId}`), sec(6));
+          expect(got?.refreshTokenSealed && Array.from(got.refreshTokenSealed)).toEqual(kept ? [7, 8] : undefined);
+        }
+      });
+
+      it('removes a flow that is dropped, and a new flow removes those more than an hour past their expiry', async () => {
+        const repo = await make();
+        const dropped = flow();
+        await repo.saveSocialFlow(dropped, sec(0));
+        await repo.dropSocialFlow(dropped.flowId);
+        expect(await repo.takeSocialState(dropped.state, sec(1))).toBeUndefined();
+
+        const [older, newer] = [flow(), flow()];
+        await repo.saveSocialFlow(older, sec(0));
+        await repo.saveSocialFlow(newer, sec(2));
+        // Exactly an hour past the first one's expiry: it stays. A second later it goes, and the newer one stays.
+        await repo.saveSocialFlow(flow(), sec(600 + 3600));
+        expect(await repo.takeSocialState(older.state, sec(10))).toBeDefined();
+        const [gone, kept] = [flow(), flow()];
+        await repo.saveSocialFlow(gone, sec(10_000));
+        await repo.saveSocialFlow(kept, sec(10_002));
+        await repo.saveSocialFlow(flow(), sec(10_000 + 600 + 3601));
+        // Asked at a time inside their life, so only the removal can explain an empty answer.
+        expect(await repo.takeSocialState(gone.state, sec(10_003))).toBeUndefined();
+        expect(await repo.takeSocialState(kept.state, sec(10_003))).toBeDefined();
+      });
+    });
+
+    // T-1914: reading and ending a member's Apple and Google links.
+    describe('the end of a link (TST-AUTH-013)', () => {
+      const linked = async (repo: IdentityRepository, provider: 'apple' | 'google', token?: number[]) => {
+        const partyId = randomUUID();
+        const subject = `sub-${randomUUID()}`;
+        expect(await repo.linkFederated({ partyId, provider, subject, ...(token ? { refreshTokenSealed: Uint8Array.from(token) } : {}), createdAt: T0 })).toBe('linked');
+        return { partyId, subject };
+      };
+
+      it('reads the member of a subject and the providers of a member', async () => {
+        const repo = await make();
+        const a = await linked(repo, 'google');
+        expect(await repo.findSocialLink('google', a.subject)).toBe(a.partyId);
+        expect(await repo.findSocialLink('apple', a.subject)).toBeUndefined();
+        expect(await repo.findSocialLink('google', 'nobody')).toBeUndefined();
+        await repo.linkFederated({ partyId: a.partyId, provider: 'apple', subject: a.subject, createdAt: T0 });
+        expect(await repo.listSocialLinks(a.partyId)).toEqual(['apple', 'google']);
+        expect(await repo.listSocialLinks(randomUUID())).toEqual([]);
+      });
+
+      it("ends a link and its token together, and leaves the other provider's and every other member's", async () => {
+        const repo = await make();
+        const a = await linked(repo, 'apple', [1]);
+        await repo.linkFederated({ partyId: a.partyId, provider: 'google', subject: a.subject, createdAt: T0 });
+        const other = await linked(repo, 'apple', [2]);
+        expect(await repo.endSocialLink(a.partyId, 'apple')).toBe(true);
+        expect(await repo.endSocialLink(a.partyId, 'apple')).toBe(false);
+        expect(await repo.findFederatedToken(a.partyId, 'apple')).toBeUndefined();
+        expect(await repo.findSocialLink('apple', a.subject)).toBeUndefined();
+        expect(await repo.listSocialLinks(a.partyId)).toEqual(['google']);
+        expect(await repo.findSocialLink('apple', other.subject)).toBe(other.partyId);
+        expect(Array.from((await repo.findFederatedToken(other.partyId, 'apple'))!)).toEqual([2]);
+        // The subject is free for another member.
+        const next = randomUUID();
+        expect(await repo.linkFederated({ partyId: next, provider: 'apple', subject: a.subject, createdAt: T0 })).toBe('linked');
+        expect(await repo.findSocialLink('apple', a.subject)).toBe(next);
+      });
+
+      it('with the token the caller read, ends that link and no other', async () => {
+        const repo = await make();
+        const a = await linked(repo, 'apple', [1, 2]);
+        const read = (await repo.findFederatedToken(a.partyId, 'apple'))!;
+        expect(await repo.endSocialLink(a.partyId, 'apple', Uint8Array.from([1, 3]))).toBe(false);
+        expect(await repo.endSocialLink(a.partyId, 'apple', null)).toBe(false);
+        expect(await repo.listSocialLinks(a.partyId)).toEqual(['apple']);
+        expect(await repo.findFederatedToken(a.partyId, 'apple')).toBeDefined();
+        expect(await repo.endSocialLink(a.partyId, 'apple', read)).toBe(true);
+        const bare = await linked(repo, 'google');
+        expect(await repo.endSocialLink(bare.partyId, 'google', read)).toBe(false);
+        expect(await repo.endSocialLink(bare.partyId, 'google', null)).toBe(true);
+        expect(await repo.endSocialLink(bare.partyId, 'google', null)).toBe(false);
+      });
+
+      it('a link, its read and its end inside a transaction that rolls back leave everything as it was', async () => {
+        const repo = await make();
+        const kept = await linked(repo, 'apple', [5]);
+        const [partyId, subject] = [randomUUID(), `sub-${randomUUID()}`];
+        await expect(repo.withTransaction(async (tx) => {
+          expect(await tx.linkFederated({ partyId, provider: 'apple', subject, refreshTokenSealed: Uint8Array.from([9]), createdAt: T0 })).toBe('linked');
+          expect(await tx.findSocialLink('apple', subject)).toBe(partyId);
+          expect(await tx.endSocialLink(kept.partyId, 'apple')).toBe(true);
+          expect(await tx.listSocialLinks(kept.partyId)).toEqual([]);
+          throw new Error('roll back');
+        })).rejects.toThrow('roll back');
+        expect(await repo.findSocialLink('apple', subject)).toBeUndefined();
+        expect(await repo.findFederatedToken(partyId, 'apple')).toBeUndefined();
+        expect(await repo.findSocialLink('apple', kept.subject)).toBe(kept.partyId);
+        expect(Array.from((await repo.findFederatedToken(kept.partyId, 'apple'))!)).toEqual([5]);
+      });
+
+      it('a conflict of linkFederated inside a transaction lets the caller go on', async () => {
+        const repo = await make();
+        const a = await linked(repo, 'apple', [5]);
+        const b = randomUUID();
+        await repo.withTransaction(async (tx) => {
+          expect(await tx.linkFederated({ partyId: a.partyId, provider: 'apple', subject: 'x', createdAt: T0 })).toBe('member_already_linked');
+          expect(await tx.linkFederated({ partyId: b, provider: 'apple', subject: a.subject, createdAt: T0 })).toBe('subject_taken');
+          expect(Array.from((await tx.findFederatedToken(a.partyId, 'apple'))!)).toEqual([5]);
+          expect(await tx.linkFederated({ partyId: b, provider: 'google', subject: a.subject, createdAt: T0 })).toBe('linked');
+        });
+        expect(await repo.listSocialLinks(b)).toEqual(['google']);
       });
     });
 

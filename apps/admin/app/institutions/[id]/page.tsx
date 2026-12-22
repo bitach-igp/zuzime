@@ -26,7 +26,7 @@ export default async function InstitutionPage({ params, searchParams }: { params
   return (
     <>
       <h1>
-        {inst.name} <span className="tag">{inst.market}</span>
+        <bdi>{inst.name}</bdi> <span className="tag">{inst.market}</span>
       </h1>
       {error ? (
         <p className="tag red" role="alert">
@@ -35,7 +35,7 @@ export default async function InstitutionPage({ params, searchParams }: { params
       ) : null}
       {one('done') ? (
         <p className="tag green" role="status">
-          {one('done') === 'recorded' ? 'Recorded. A different finance member approves it before it posts.' : one('done') === 'approve' ? 'Approved and posted.' : 'Rejected. Nothing posted.'}
+          {one('done') === 'created' ? 'Created. No money moves until its KYB is approved.' : one('done') === 'recorded' ? 'Recorded. A different finance member approves it before it posts.' : one('done') === 'approve' ? 'Approved and posted.' : 'Rejected. Nothing posted.'}
         </p>
       ) : null}
       <div className="grid">
@@ -53,6 +53,9 @@ export default async function InstitutionPage({ params, searchParams }: { params
           </dl>
           <p>
             <Link href={`${base}/payout-accounts`}>Payout accounts →</Link>
+          </p>
+          <p>
+            <Link href={`${base}/credit-limits`}>Credit limits →</Link>
           </p>
         </div>
         {kyb ? (
@@ -73,7 +76,7 @@ export default async function InstitutionPage({ params, searchParams }: { params
         ) : null}
         <div className="card">
           <h2>Staff · {inst.activeStaff} active</h2>
-          {inst.pendingGrants ? <p className="tag amber">{inst.pendingGrants} grant(s) waiting for a second admin</p> : null}
+          {inst.pendingGrants.length ? <p className="tag amber">{inst.pendingGrants.length} grant(s) waiting for a second admin</p> : null}
           <ul>
             {inst.staff.map((s) => (
               <li key={s.partyId}>
@@ -81,6 +84,9 @@ export default async function InstitutionPage({ params, searchParams }: { params
               </li>
             ))}
           </ul>
+          <p>
+            <Link href={`${base}/staff`}>Manage staff →</Link>
+          </p>
         </div>
       </div>
 

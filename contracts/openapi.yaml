@@ -553,6 +553,60 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Preferences" }
         default: { $ref: "#/components/responses/Problem" }
+  /me/notification-preferences:
+    get:
+      operationId: getNotificationPreferences
+      summary: The member's notification preferences
+      description: >-
+        REQ-NOT-001. The stored choices, or the defaults for a member who has stored none. A security alert, an emergency
+        message and a sign-in code are sent whatever is chosen here. `quietHours` is the member's local time in
+        `timeZone`: quiet hours hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at
+        any hour. null means no quiet hours. `effectiveLanguage` is the member's notice language: `language`, else the language of
+        their latest agreement, else `en`. Today only the per diem notices and the notices of money added to the wallet
+        read `optOut`, `timeZone` and `quietHours`; other messages are sent without reading them. A notice
+        that follows the member's language is sent in `effectiveLanguage`, and any other notice in English; a help case is
+        opened in `effectiveLanguage`.
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: Notification preferences
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NotificationPreferences" }
+        default: { $ref: "#/components/responses/Problem" }
+    patch:
+      operationId: updateNotificationPreferences
+      summary: Change the member's notification preferences
+      description: >-
+        REQ-NOT-001. Send any of the fields; a field left out keeps its stored value. `language` null clears the choice.
+        `optOut` replaces the list; it takes `money`, `service` and `marketing` only, since security alerts, emergency
+        messages and sign-in codes always arrive. `timeZone` is a time zone name such as `Europe/London`, not an offset.
+        `quietHours` hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at any hour.
+        Equal `start` and `end` turn quiet hours off. Which messages read these choices today is stated on getNotificationPreferences. An
+        empty body, an unknown field or a bad value answers VALIDATION_FAILED and changes nothing.
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              additionalProperties: false
+              properties:
+                language: { type: [string, "null"], enum: [en, he, null] }
+                optOut:
+                  type: array
+                  items: { type: string, enum: [money, service, marketing] }
+                timeZone: { type: string }
+                quietHours: { $ref: "#/components/schemas/QuietHours" }
+      responses:
+        "200":
+          description: Notification preferences after the change
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NotificationPreferences" }
+        default: { $ref: "#/components/responses/Problem" }
   /.well-known/oauth-authorization-server:
     servers: [{ url: "https://api.zuz.example" }]
     get:
@@ -3823,7 +3877,8 @@ paths:
       operationId: crowdedWebhook
       summary: Crowded webhook batch; signature over the raw body, events stored and deduped by event id
       description: |
-        REQ-INS-025, behind the flag institutions.usBanking (404 FEATURE_OFF when off). Authenticated by
+        REQ-INS-025, behind the flags institutions.usBanking and wallet.enabled. While both are off the answer is 429
+        RATE_LIMITED with Retry-After, whatever is sent, and nothing is stored (T-1928). Authenticated by
         `X-Webhook-Signature: sha256=<hex>`, the HMAC-SHA256 of the raw request bytes; no bearer. A bad or missing signature is
         401 and claims no event id. A valid delivery stores every event as (crowded, eventId), repeats are no-ops, and the answer
         is 200 at once: the provider's current state is re-read later by the worker, never taken from the event body.
@@ -3864,7 +3919,15 @@ paths:
                   stored: { type: integer }
                   duplicates: { type: integer }
         "401": { $ref: "#/components/responses/Problem" }
-        "404": { $ref: "#/components/responses/Problem" }
+        "429":
+          description: Not taking deliveries now (both flags off); send it again later
+          headers:
+            Retry-After:
+              description: Seconds to wait
+              schema: { type: integer }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
         default: { $ref: "#/components/responses/Problem" }
   /hooks/{provider}:
     post:
@@ -5721,6 +5784,125 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/AdminCustomer" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/customers/{id}/risk-tier:
+    get:
+      operationId: getAdminRiskTier
+      tags: [admin]
+      summary: A member's risk level, the monthly send limit of each level, what stops a raise and the open proposal
+      description: >-
+        REQ-ADM-007 (T-1912). Staff token with the finance, compliance or admin role, the roles that read the compliance
+        alerts (any other staff role is 403). Behind `compliance.riskTierChange` (FEATURE_OFF).
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: The risk level
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminRiskTier" }
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      operationId: proposeAdminRiskTier
+      tags: [admin]
+      summary: Propose another risk level for a member
+      description: >-
+        REQ-ADM-007 (T-1912). Compliance, with a step-up token younger than 5 minutes (REQ-AUTH-006); audited. Nothing
+        changes until a different compliance person approves; one proposal is open per member and it lives 7 days. The
+        same Idempotency-Key with the same body answers the same proposal, `expired` once past its time. A raise that
+        cannot be made now is 409 IDEMPOTENCY_CONFLICT with `blockedBy`. Behind `compliance.riskTierChange` (FEATURE_OFF).
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/StepUp" }
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tier, reason]
+              properties:
+                tier: { $ref: "#/components/schemas/RiskTierName" }
+                reason: { type: string, minLength: 1, maxLength: 500, description: Staff-entered plain text }
+      responses:
+        "201":
+          description: The proposal, waiting for a second compliance person
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RiskTierProposal" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/risk-tiers:
+    get:
+      operationId: listAdminRiskTierProposals
+      tags: [admin]
+      summary: The open risk level proposals, oldest first
+      description: >-
+        REQ-ADM-007 (T-1912). Staff token with the finance, compliance or admin role. Expired and decided proposals are
+        not listed. Behind `compliance.riskTierChange` (FEATURE_OFF).
+      security: [{ staff: [] }]
+      responses:
+        "200":
+          description: Open proposals
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/RiskTierProposal" } }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/risk-tiers/{id}/approve:
+    post:
+      operationId: approveAdminRiskTier
+      tags: [admin]
+      summary: Second compliance approval of a risk level proposal; the level and the limit change then
+      description: >-
+        REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5
+        minutes (REQ-AUTH-006); audited. A raise that cannot be made now is 409 IDEMPOTENCY_CONFLICT with `blockedBy`.
+        A repeated decision (the proposal is already decided or past its time) is 409 IDEMPOTENCY_CONFLICT without
+        `blockedBy`: nothing changes; read the level again. The same answer is given when the level has moved since the
+        proposal, or its proposer no longer holds the compliance role: the proposal then stays open until it is turned
+        down or its time ends. Behind `compliance.riskTierChange` (FEATURE_OFF).
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }]
+      responses:
+        "200":
+          description: The approved proposal
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RiskTierProposal" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/risk-tiers/{id}/reject:
+    post:
+      operationId: rejectAdminRiskTier
+      tags: [admin]
+      summary: Turn a risk level proposal down
+      description: >-
+        REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5
+        minutes (REQ-AUTH-006) and a reason; audited. The level stays. A repeated decision (the proposal is already decided
+        or past its time) is 409 IDEMPOTENCY_CONFLICT without `blockedBy`: nothing changes; read the level again. Behind `compliance.riskTierChange` (FEATURE_OFF).
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500, description: Staff-entered plain text }
+      responses:
+        "200":
+          description: The rejected proposal
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RiskTierProposal" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/complaints:
     get:
       operationId: listAdminComplaints
@@ -6335,6 +6517,51 @@ components:
         market: { type: string, enum: [US, IL] }
         provider: { type: string }
         mode: { type: string, enum: [sim, sandbox, live] }
+    RiskTierName:
+      type: string
+      enum: [new, standard, trusted]
+    RiskTierRaiseBlock:
+      type: string
+      enum: [account_closed, recovery_hold, open_alert, kyc_level]
+    RiskTierLimit:
+      type: object
+      required: [ILS, USD]
+      properties:
+        ILS: { $ref: "#/components/schemas/Money" }
+        USD: { $ref: "#/components/schemas/Money" }
+    RiskTierProposal:
+      type: object
+      required: [id, partyId, from, to, reason, proposedBy, status, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        partyId: { type: string, format: uuid, description: The member }
+        from: { $ref: "#/components/schemas/RiskTierName" }
+        to: { $ref: "#/components/schemas/RiskTierName" }
+        reason: { type: string, description: Staff-entered text }
+        proposedBy: { type: string, format: uuid, description: The staff account that proposed it }
+        status: { type: string, enum: [pending, awaiting_second_approval, approved, rejected, expired] }
+        expiresAt: { type: string, format: date-time }
+    AdminRiskTier:
+      type: object
+      required: [tier, limits, raiseBlockedBy]
+      properties:
+        tier: { $ref: "#/components/schemas/RiskTierName" }
+        setBy: { type: string, description: "The staff account that approved it, or `system`; absent while no level was ever set" }
+        reason: { type: string, description: Staff-entered text }
+        setAt: { type: string, format: date-time }
+        limits:
+          type: object
+          description: The monthly send limit of each level
+          required: [new, standard, trusted]
+          properties:
+            new: { $ref: "#/components/schemas/RiskTierLimit" }
+            standard: { $ref: "#/components/schemas/RiskTierLimit" }
+            trusted: { $ref: "#/components/schemas/RiskTierLimit" }
+        raiseBlockedBy:
+          type: array
+          description: What stops a raise to the next level now; empty for `trusted`
+          items: { $ref: "#/components/schemas/RiskTierRaiseBlock" }
+        open: { $ref: "#/components/schemas/RiskTierProposal" }
     AdminCustomerSummary:
       type: object
       required: [partyId, displayName, phoneMasked, status, locale, mode, createdAt]
@@ -6353,6 +6580,7 @@ components:
           required: [kyc, memberships, purses, cards, openCases, consents, grants, feeAuthorizations, audit]
           properties:
             restrictedUntil: { type: string, format: date-time, description: Recovery hold (REQ-AUTH-009) still in force }
+            riskTier: { $ref: "#/components/schemas/RiskTierName", description: "The member's risk level; present only while `compliance.riskTierChange` is on" }
             kyc:
               type: object
               required: [status]
@@ -6463,7 +6691,7 @@ components:
                   actorId: { type: string }
                   actorRole: { type: string }
                   action: { type: string }
-                  reason: { type: string }
+                  reason: { type: string, description: "Empty on a risk level change for staff whose role does not read the reasons of those changes (finance, compliance and admin do)" }
     AdminComplaint:
       type: object
       required: [id, partyId, channel, category, summary, status, openedAt, loggedBy, escalatedToBank]
@@ -6484,7 +6712,7 @@ components:
         escalatedToBank: { type: boolean }
     OpsCaseKind:
       type: string
-      enum: [suspense, deposit_not_on_statement, payout_account_mismatch, balance_break, system_total_break, unbalanced_journal, kyb_application, subaccount_owner_failed, card_dispute, fx_conversion_unclear, per_diem_move_stuck, per_diem_move_resume_blocked, per_diem_credit_stuck, allowance_rail_conflict, allowance_resume_blocked, allowance_payment_conflict, allowance_late_leg, perdiem_owner_rejected, per_diem_open_unconfirmed, per_diem_closure_blocked, projection_break, projection_stale, projection_row_changed, projection_authorization_rejected, projection_authorization_unavailable, projection_authorization_failing]
+      enum: [suspense, deposit_not_on_statement, payout_account_mismatch, balance_break, system_total_break, unbalanced_journal, kyb_application, subaccount_owner_failed, card_dispute, fx_conversion_unclear, per_diem_move_stuck, per_diem_move_resume_blocked, per_diem_credit_stuck, allowance_rail_conflict, allowance_resume_blocked, allowance_payment_conflict, allowance_late_leg, perdiem_owner_rejected, per_diem_open_unconfirmed, per_diem_closure_blocked, projection_break, projection_stale, projection_row_changed, projection_authorization_rejected, projection_authorization_unavailable, projection_authorization_failing, payout_outcome_unknown, payout_webhook_unmatched]
     OpsCase:
       type: object
       required: [id, kind, severity, status, summary, payload, openedAt]
@@ -6615,6 +6843,7 @@ components:
         reserved: { $ref: "#/components/schemas/Money", description: "INSUFFICIENT_FUNDS on an allowance run: what runs already started still owe" }
         needed: { $ref: "#/components/schemas/Money", description: "INSUFFICIENT_FUNDS on an allowance run: what this run needs" }
         countries: { type: array, items: { type: string, enum: [US, IL] }, description: "VALIDATION_FAILED on a physical card order: the countries the card issuer mails to (REQ-CRD-010)" }
+        blockedBy: { type: array, items: { $ref: "#/components/schemas/RiskTierRaiseBlock" }, description: "IDEMPOTENCY_CONFLICT on a risk level change: what stops it" }
         documents:
           type: array
           description: "CONSENT_REQUIRED: the legal documents the member must accept first (title and reason only, never the document text)"
@@ -7921,6 +8150,30 @@ components:
       properties:
         id: { type: string, format: uuid }
         recordedAt: { type: string, format: date-time }
+    QuietHours:
+      type: object
+      required: [start, end]
+      additionalProperties: false
+      properties:
+        start: { type: string, pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$" }
+        end: { type: string, pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$" }
+    NotificationPreferences:
+      type: object
+      required: [language, effectiveLanguage, optOut, timeZone, quietHours, alwaysOn]
+      properties:
+        language: { type: [string, "null"], enum: [en, he, null] }
+        effectiveLanguage: { type: string, enum: [en, he] }
+        optOut:
+          type: array
+          items: { type: string, enum: [money, service, marketing] }
+        timeZone: { type: string }
+        quietHours:
+          oneOf:
+            - { $ref: "#/components/schemas/QuietHours" }
+            - { type: "null" }
+        alwaysOn:
+          type: array
+          items: { type: string, enum: [security, emergency] }
     Preferences:
       type: object
       required: [receiveCurrency, theme]
@@ -8390,6 +8643,7 @@ components:
         state: { type: string, enum: [cooling_off, awaiting_second_approval, submitted, processing, settled, failed, reversed, cancelled] }
         amount: { $ref: "#/components/schemas/Money" }
         scheduledFor: { type: string, format: date-time }
+        beingChecked: { type: boolean, description: "Present and true while the payout is held for a person because the bank's answer is not known" }
     MemberPayout:
       type: object
       description: A member's own payout as they read it (T-1774). The full IBAN is never returned.
@@ -8409,6 +8663,7 @@ components:
         scheduledFor: { type: string, format: date-time, description: "Set while a new payee over ₪2,000 cools off" }
         failureCode: { type: string, description: "Why it failed, on a failed or reversed payout" }
         cancellable: { type: boolean, description: Present and true while cancelPayout would cancel it }
+        beingChecked: { type: boolean, description: "Present and true while the payout is held for a person because the bank's answer is not known" }
     InstitutionPayout:
       type: object
       required: [id, state, amount, payee, reference, createdAt, approvedBy, requiredApprovals, requestedByMe]

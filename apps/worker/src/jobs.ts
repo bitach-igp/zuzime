@@ -56,6 +56,7 @@ import { AUTO_RELOAD_CYCLE_MS, AutoReloadJob } from './wallet/auto-reload-job.ts
 import { CLOSURE_MEND_CYCLE_MS, ClosureMendJob } from './wallet/closure-mend-job.ts';
 import { PER_DIEM_MOVES_CYCLE_MS, PerDiemMovesJob } from './wallet/per-diem-moves-job.ts';
 import { PER_DIEM_NOTICES_CYCLE_MS, PerDiemNoticesJob } from './wallet/per-diem-notices-job.ts';
+import { LoadNoticesStep, type NoticeTime } from './wallet/load-notices.ts';
 import { SWEEP_CYCLE_MS as LOAD_SWEEP_CYCLE_MS, LoadWorkflow } from './wallet/load-workflow.ts';
 import { RELEASE_CYCLE_MS as ACH_RELEASE_CYCLE_MS, ReleaseHoldsJob } from './wallet/release-holds.ts';
 
@@ -138,6 +139,8 @@ export interface JobDeps {
   metrics?: Metrics;
   /** STAFF_ALERT_EMAIL (T-1503), from the worker's config. Left out or blank, the founding alert takes its unset path (marks announced, logs, mails nothing). */
   staffAlertEmail?: string | undefined;
+  /** The elapsed time and timer of the load notices' limit (T-1783); the process's own by default. */
+  loadNoticeTime?: NoticeTime;
 }
 
 /** The gauges that need a look at the database (T-0053) are read once a minute. */
@@ -182,7 +185,7 @@ export async function reportReconBreaks(db: Database, metrics: Metrics, now: Dat
 /** US funding (T-0653): approved requests not yet sent are sent, and sent ones the bank has not finished are asked about. */
 const US_FUNDING_SWEEP_CYCLE_MS = 5 * 60_000;
 
-export function buildJobs({ app, db, registry, market, clock, runs, catalogue, metrics: injected, staffAlertEmail }: JobDeps): Job[] {
+export function buildJobs({ app, db, registry, market, clock, runs, catalogue, metrics: injected, staffAlertEmail, loadNoticeTime }: JobDeps): Job[] {
   const s = app.services;
   const metrics = guarded(injected ?? stdoutMetrics);
   const tokenEvents = new TokenEventsJob(s.inbound, cardIssuingProcessor({ provisioning: s.provisioning, settlement: s.settlement }), clock);
@@ -199,6 +202,17 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   }, clock);
   const cardHolds = new CardHoldReleaseJob(s.settlement, clock);
   const loads = new LoadWorkflow(s.loads, registry.resolve<FundingPort>('funding', market), clock);
+  // Load notices (T-1783): run by `load-sweep` after its money sweep. The `notify` binding is read, and a NEW NotifyService built (as for the per-diem notices:
+  // its deferred list is dropped with the run), only when a sweep runs with `wallet.enabled` on.
+  const loadNotices = new LoadNoticesStep({
+    db,
+    flags: s.flags,
+    market,
+    identity: s.identity,
+    notify: () => (registry.bindingFor('notify', market) ? new NotifyService(registry.resolve<NotifyPort>('notify', market), new PostgresPreferenceStore(db), clock) : undefined),
+    metrics,
+    ...(loadNoticeTime ? { time: loadNoticeTime } : {}),
+  });
   const sends = new SendWorkflow(s.p2p, clock);
   const payouts = new PayoutWorkflow(s.payouts, clock);
   const p2pHolds = new P2pReleaseHoldsJob(s.p2p, s.transfers, clock);
@@ -226,7 +240,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     port: () => (registry.bindingFor('member-account', market) ? registry.resolve<MemberAccountPort>('member-account', market) : undefined),
     provider: () => registry.bindingFor('member-account', market)?.provider ?? '',
     identity: s.identity,
-    // A NEW NotifyService per run, built only after the flag check: its deferred list (quiet-hours rows, phone included, never flushed)
+    // A NEW NotifyService per run, built only after the flag check: its deferred list (SMS held for quiet hours, phone included, never flushed)
     // is dropped with the run instead of growing for the life of the process. No `notify` binding means no notice and no throw.
     // T-1647: it also carries the port's `getDelivery`, for the receipt of a push the channel accepted as `queued`.
     notify: () => {
@@ -350,7 +364,16 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'outbox-publish', scope: 'club', everyMs: OUTBOX_PUBLISH_CYCLE_MS, run: () => outbox.publishBatch() },
     // New-device and passkey-added alerts from the durable auth-event outbox (T-1127); counts and error classes only.
     { name: 'auth-event-deliver', scope: 'club', everyMs: AUTH_EVENT_CYCLE_MS, run: () => s.authEventDelivery.run() },
-    { name: 'load-sweep', scope: 'market', everyMs: LOAD_SWEEP_CYCLE_MS, run: () => loads.sweep() },
+    // The money sweep first: the notice step starts only after it answered, never throws and answers within its own limit (T-1783).
+    {
+      name: 'load-sweep',
+      scope: 'market',
+      everyMs: LOAD_SWEEP_CYCLE_MS,
+      run: async () => {
+        const report = await loads.sweep();
+        return { ...report, notices: await loadNotices.run(clock()) };
+      },
+    },
     { name: 'send-sweep', scope: 'club', everyMs: SEND_SWEEP_CYCLE_MS, run: () => sends.sweep() },
     { name: 'payout-sweep', scope: 'market', everyMs: PAYOUT_SWEEP_CYCLE_MS, run: () => payouts.sweep() },
     { name: 'p2p-release-holds', scope: 'market', everyMs: P2P_RELEASE_CYCLE_MS, run: () => p2pHolds.run() },

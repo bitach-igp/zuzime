@@ -74,9 +74,14 @@ export type MyQualification = Schemas['MyQualification'];
 export type OtpPurpose = 'register' | 'recovery';
 export type PayoutRequest = Schemas['PayoutRequest'];
 export type Payout = Schemas['Payout'];
+export type MemberPayout = Schemas['MemberPayout'];
 /** T-1775 (REQ-PO-001): send shekels to an Israeli bank account; a key and a passkey step-up. */
 export interface PayoutsApi {
   create(input: PayoutRequest, idempotencyKey: string): Promise<Payout>;
+  /** T-1776: the member's own payouts, newest first. */
+  list(cursor?: string): Promise<{ items: readonly MemberPayout[]; nextCursor?: string }>;
+  get(id: string): Promise<MemberPayout>;
+  cancel(id: string, idempotencyKey: string): Promise<Payout>;
 }
 
 /** The legal documents and the member's consents (T-0061, read by T-0062). `documents` is public; the other two need a signed-in member. */
@@ -223,9 +228,18 @@ export interface FundMember {
 }
 
 /** P07 add money (T-0524): a one-time load into a member's purse. */
+/** The body of `POST /loads`; also what is kept while a payment is pending (T-1769). */
+export interface LoadRequest {
+  memberPartyId: string;
+  amount: MoneyWire;
+  method: 'card' | 'apple_pay' | 'google_pay' | 'ach' | 'hosted';
+  purseCurrency: 'USD' | 'ILS';
+  consent?: boolean;
+}
+
 export interface FundApi {
   members(): Promise<readonly FundMember[]>;
-  createLoad(input: { memberPartyId: string; amount: MoneyWire; method: 'card' | 'apple_pay' | 'google_pay' | 'ach' | 'hosted'; purseCurrency: 'USD' | 'ILS'; consent?: boolean }, idempotencyKey: string): Promise<Load>;
+  createLoad(input: LoadRequest, idempotencyKey: string): Promise<Load>;
 }
 
 /** M35 (T-1012): what an assistant proposed, read, approved under a passkey, or declined (T-1011's API). */
@@ -533,6 +547,9 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
     },
     payouts: {
       create: (input, idempotencyKey) => client.post('/payouts', { body: input, idempotencyKey, stepUp: true as const }),
+      list: (cursor) => client.get('/payouts', cursor ? { query: { cursor } } : {}),
+      get: (id) => client.get('/payouts/{id}', { path: { id } }),
+      cancel: (id, idempotencyKey) => client.post('/payouts/{id}/cancel', { path: { id }, idempotencyKey }),
     },
     fund: {
       // The signed-in member's own purses, then each member they fund (T-0535); while the household is not

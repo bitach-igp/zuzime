@@ -3,6 +3,7 @@
 // fills the payee. A new account over ₪2,000 cools off for 24 hours and says until when; over ₪5,000 a second
 // finance member approves; the requester is never offered Approve; a reject needs a reason; a payout the
 // bank returned shows as reversed, with the money back in the account.
+import { parseMajor, type Currency } from '@zuz/domain';
 import type { Schemas } from '@zuz/sdk';
 import type { Result } from './api.ts';
 import { withStepUp } from './step-up.ts';
@@ -22,13 +23,9 @@ export type DraftProblem = 'amount' | 'reference' | 'over_balance';
 
 const REFERENCE_MAX = 64;
 
-/** "1,250.50" → 125050 agorot; undefined when it is not an amount above zero. */
-export function parseShekels(text: string): bigint | undefined {
-  const cleaned = text.replace(/[,\s₪]/g, '');
-  if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) return undefined;
-  const [whole, frac = ''] = cleaned.split('.');
-  const minor = BigInt(whole!) * 100n + BigInt(frac.padEnd(2, '0'));
-  return minor > 0n ? minor : undefined;
+/** "1,250.50" → 125050 minor units; undefined when it is not one amount of that currency above zero. */
+export function parseShekels(text: string, currency: Currency = 'ILS'): bigint | undefined {
+  return parseMajor(text, currency) || undefined;
 }
 
 /** Everything the console can know before the call: an amount the account holds, a reference. */

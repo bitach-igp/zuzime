@@ -96,6 +96,11 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     requestUsFunding: (id: string, quoteId: string, idempotencyKey: string) => c.post('/institutions/{id}/us-funding', { path: { id }, body: { quoteId }, idempotencyKey }),
     approveUsFunding: (id: string, requestId: string) => c.post('/institutions/{id}/us-funding/{requestId}/approve', { path: { id, requestId } }),
     cancelUsFunding: (id: string, requestId: string) => c.post('/institutions/{id}/us-funding/{requestId}/cancel', { path: { id, requestId } }),
+    webhookEndpoints: (id: string) => c.get('/institutions/{id}/webhook-endpoints', { path: { id } }),
+    webhookDeliveries: (id: string) => c.get('/institutions/{id}/webhook-deliveries', { path: { id } }),
+    createWebhookEndpoint: (id: string, body: { url: string; eventTypes: Schemas['WebhookEventType'][] }, idempotencyKey: string) => c.post('/institutions/{id}/webhook-endpoints', { path: { id }, body, idempotencyKey }),
+    rotateWebhookSecret: (id: string, endpointId: string, idempotencyKey: string) => c.patch('/institutions/{id}/webhook-endpoints/{endpointId}', { path: { id, endpointId }, body: { rotateSecret: true }, idempotencyKey }),
+    deleteWebhookEndpoint: (id: string, endpointId: string) => c.delete('/institutions/{id}/webhook-endpoints/{endpointId}', { path: { id, endpointId } }),
     team: (id: string) => c.get('/institutions/{id}/team', { path: { id } }),
     inviteStaff: (id: string, body: { role: 'staff' | 'finance' | 'admin'; email?: string; phone?: string }, idempotencyKey: string) =>
       c.post('/institutions/{id}/staff-invites', { path: { id }, body, idempotencyKey }),
@@ -130,6 +135,8 @@ export function memberApi(baseUrl: string, accessToken: string, opts: { fetch?: 
     preferences: (signal?: AbortSignal) => c.get('/me/preferences', signal ? { signal } : {}),
     setTheme: (theme: Schemas['Preferences']['theme']) => c.patch('/me/preferences', { body: { theme } }),
     myApplication: () => c.get('/me/institution-application'),
+    /** T-1802: the person joins an institution's staff with their own token. */
+    acceptStaffInvite: (token: string, signal?: AbortSignal) => c.post('/staff-invites/{token}/accept', { path: { token }, ...(signal ? { signal } : {}) }),
     createApplication: (body: Schemas['InstitutionApplicationRequest'], idempotencyKey: string) => c.post('/institution-applications', { body, idempotencyKey }),
     addSignatory: (id: string, body: { fullName: string; roles: ('board' | 'control' | 'signatory')[]; self?: boolean }, idempotencyKey: string) => c.post('/institution-applications/{id}/signatories', { path: { id }, body, idempotencyKey }),
     proposeAccount: (id: string, body: { holderName: string; iban?: string; routingNumber?: string; accountNumber?: string }) => c.post('/institution-applications/{id}/account', { path: { id }, body }),

@@ -146,6 +146,11 @@ describe('buildJobs (T-0022)', () => {
     expect((await db.query(`select 1 from ops.case where kind = 'balance_break'`)).rowCount).toBe(0);
   });
 
+  it('the load sweep answers its own report with the notice counts beside it, and no job was added for the notices (T-1783)', () => {
+    expect(results.get('load-sweep')).toMatchObject({ attempted: 0, errors: [], notices: { scanned: 0, sent: 0 } });
+    expect(jobs.filter((j) => j.name.includes('notice')).map((j) => j.name)).toEqual(['per-diem-notices']);
+  });
+
   it('asks the market\'s vendors for what config/catalogue.json lists', () => {
     // A fresh schema has no price rules, so the sync sees every package and prices none (REQ-MKT-002).
     expect(results.get('catalogue-sync')).toMatchObject({

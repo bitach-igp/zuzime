@@ -156,6 +156,51 @@ describe('routing on the session', () => {
     expect(unanswered.get().items).toEqual([]);
   });
 
+  it('signing out drops the pending payment, so the next member finds none; a launch still restoring keeps it (T-1769)', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { pendingLoad } = await import('../src/pending-load.ts');
+    const native = fakeNativeStore();
+    const body = { memberPartyId: 'p1', amount: { minor: '100', currency: 'USD' }, method: 'card', purseCurrency: 'USD' } as const;
+    createRootDeps(config, { native: { ...native, passkey: fakePasskey().passkey } });
+    pendingLoad.write('p1', { partyId: 'p1', key: 'key-0001', body });
+    // The next launch, before anyone is signed in.
+    const deps = createRootDeps(config, { native: { ...native, passkey: fakePasskey().passkey } });
+    const router = memoryRouter('/');
+    const view = (segments: string[]) => <RootLayoutView deps={deps} router={router} segments={segments} restoring />;
+    const { rerender } = render(view(['(tabs)', 'home']));
+    expect(pendingLoad.read('p1')?.key).toBe('key-0001');
+    deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+    rerender(view(['(tabs)', 'home']));
+    deps.session.signOut();
+    rerender(view(['(auth)', 'sign-in']));
+    expect([pendingLoad.read('p1'), pendingLoad.read('p2')]).toEqual([undefined, undefined]);
+  });
+
+  it('a pending-payment store that fails is reported with fixed words and no value (T-1769)', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const { pendingLoad } = await import('../src/pending-load.ts');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const native = fakeNativeStore();
+    const failing = () => { throw new Error('key-0001 100'); };
+    createRootDeps(config, { native: { ...native, secureStore: { ...native.secureStore, setItem: (k, v) => (k === 'zuz.pendingLoad' ? failing() : native.secureStore.setItem(k, v)) }, passkey: fakePasskey().passkey } });
+    pendingLoad.write('p1', { partyId: 'p1', key: 'key-0001', body: { memberPartyId: 'p1', amount: { minor: '100', currency: 'USD' }, method: 'hosted', purseCurrency: 'USD', consent: true } });
+    expect(warn.mock.calls).toEqual([['Secure store write failed']]);
+    warn.mockRestore();
+  });
+
+  it('signing out forgets an unconfirmed card order (T-1772)', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { unsettledOrder } = await import('./card/card.model.ts');
+    const deps = createRootDeps(config);
+    const router = memoryRouter('/');
+    deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+    const { rerender } = render(<RootLayoutView deps={deps} router={router} segments={['(tabs)', 'home']} />);
+    unsettledOrder.set({ key: 'key-00000001' });
+    deps.session.signOut();
+    rerender(<RootLayoutView deps={deps} router={router} segments={['(auth)', 'sign-in']} />);
+    expect(unsettledOrder.get().key).toBeUndefined();
+  });
+
   it('an assistant\'s consent request survives sign-in; nothing else does (T-1017)', async () => {
     const { RootLayoutView, createRootDeps, resumable } = await layoutFor('preview');
     expect([resumable(['connect', '[id]'], { id: 'req 1' }), resumable(['pay'], { id: 'x' }), resumable(['connect', '[id]'], {})]).toEqual(['/connect/req%201', undefined, undefined]);
@@ -381,6 +426,33 @@ describe('the native bindings choose the session store (T-1250, TST-AUTH-002)', 
   it('the web and test build of the seam answers no native bindings', async () => {
     const { nativeBindings } = await import('../src/native-bindings.ts');
     expect(nativeBindings()).toBeUndefined();
+  });
+});
+
+describe('the scanner sheet is the phone\'s alone (T-1922)', () => {
+  const Sheet = () => <div data-testid="scan-sheet-host" />;
+  const phone = () => ({ ...fakeNativeStore(), passkey: fakePasskey().passkey, scanSheet: Sheet }) satisfies NativeBindings;
+
+  it('the web build has none: no sheet and no camera', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const { nativeBindings } = await import('../src/native-bindings.ts');
+    const native = nativeBindings();
+    const web = createRootDeps(config, native ? { native } : {});
+    expect(web.scanSheet).toBeUndefined();
+    expect(web.device.camera).toBeUndefined();
+  });
+
+  it('a signed-in member has the sheet mounted; signed out it is not in the tree', async () => {
+    const { createRootDeps, RootLayoutView } = await layoutFor('preview');
+    const deps = withStoredAppearance(createRootDeps(config, { native: phone() }));
+    expect(deps.scanSheet).toBe(Sheet);
+    deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2099-01-01T00:00:00Z' });
+    const view = render(<RootLayoutView deps={deps} router={memoryRouter()} segments={['pay']} />);
+    await act(async () => {});
+    expect(screen.getByTestId('scan-sheet-host')).toBeTruthy();
+    await act(async () => void deps.session.signOut());
+    view.rerender(<RootLayoutView deps={deps} router={memoryRouter()} segments={['pay']} />);
+    expect(screen.queryByTestId('scan-sheet-host')).toBeNull();
   });
 });
 

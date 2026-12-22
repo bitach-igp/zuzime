@@ -540,6 +540,30 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/customers/{id}/risk-tier": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * A member's risk level, the monthly send limit of each level, what stops a raise and the open proposal
+         * @description REQ-ADM-007 (T-1912). Staff token with the finance, compliance or admin role, the roles that read the compliance alerts (any other staff role is 403). Behind `compliance.riskTierChange` (FEATURE_OFF).
+         */
+        readonly get: operations["getAdminRiskTier"];
+        readonly put?: never;
+        /**
+         * Propose another risk level for a member
+         * @description REQ-ADM-007 (T-1912). Compliance, with a step-up token younger than 5 minutes (REQ-AUTH-006); audited. Nothing changes until a different compliance person approves; one proposal is open per member and it lives 7 days. The same Idempotency-Key with the same body answers the same proposal, `expired` once past its time. A raise that cannot be made now is 409 IDEMPOTENCY_CONFLICT with `blockedBy`. Behind `compliance.riskTierChange` (FEATURE_OFF).
+         */
+        readonly post: operations["proposeAdminRiskTier"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/deposits/{id}/approve": {
         readonly parameters: {
             readonly query?: never;
@@ -1350,6 +1374,66 @@ export interface paths {
         readonly get: operations["listAdminReferrals"];
         readonly put?: never;
         readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/risk-tiers": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The open risk level proposals, oldest first
+         * @description REQ-ADM-007 (T-1912). Staff token with the finance, compliance or admin role. Expired and decided proposals are not listed. Behind `compliance.riskTierChange` (FEATURE_OFF).
+         */
+        readonly get: operations["listAdminRiskTierProposals"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/risk-tiers/{id}/approve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Second compliance approval of a risk level proposal; the level and the limit change then
+         * @description REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5 minutes (REQ-AUTH-006); audited. A raise that cannot be made now is 409 IDEMPOTENCY_CONFLICT with `blockedBy`. A repeated decision (the proposal is already decided or past its time) is 409 IDEMPOTENCY_CONFLICT without `blockedBy`: nothing changes; read the level again. The same answer is given when the level has moved since the proposal, or its proposer no longer holds the compliance role: the proposal then stays open until it is turned down or its time ends. Behind `compliance.riskTierChange` (FEATURE_OFF).
+         */
+        readonly post: operations["approveAdminRiskTier"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/risk-tiers/{id}/reject": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Turn a risk level proposal down
+         * @description REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5 minutes (REQ-AUTH-006) and a reason; audited. The level stays. A repeated decision (the proposal is already decided or past its time) is 409 IDEMPOTENCY_CONFLICT without `blockedBy`: nothing changes; read the level again. Behind `compliance.riskTierChange` (FEATURE_OFF).
+         */
+        readonly post: operations["rejectAdminRiskTier"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3532,6 +3616,30 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/me/notification-preferences": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The member's notification preferences
+         * @description REQ-NOT-001. The stored choices, or the defaults for a member who has stored none. A security alert, an emergency message and a sign-in code are sent whatever is chosen here. `quietHours` is the member's local time in `timeZone`: quiet hours hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at any hour. null means no quiet hours. `effectiveLanguage` is the member's notice language: `language`, else the language of their latest agreement, else `en`. Today only the per diem notices and the notices of money added to the wallet read `optOut`, `timeZone` and `quietHours`; other messages are sent without reading them. A notice that follows the member's language is sent in `effectiveLanguage`, and any other notice in English; a help case is opened in `effectiveLanguage`.
+         */
+        readonly get: operations["getNotificationPreferences"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        /**
+         * Change the member's notification preferences
+         * @description REQ-NOT-001. Send any of the fields; a field left out keeps its stored value. `language` null clears the choice. `optOut` replaces the list; it takes `money`, `service` and `marketing` only, since security alerts, emergency messages and sign-in codes always arrive. `timeZone` is a time zone name such as `Europe/London`, not an offset. `quietHours` hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at any hour. Equal `start` and `end` turn quiet hours off. Which messages read these choices today is stated on getNotificationPreferences. An empty body, an unknown field or a bad value answers VALIDATION_FAILED and changes nothing.
+         */
+        readonly patch: operations["updateNotificationPreferences"];
+        readonly trace?: never;
+    };
     readonly "/me/preferences": {
         readonly parameters: {
             readonly query?: never;
@@ -4627,7 +4735,8 @@ export interface paths {
         readonly put?: never;
         /**
          * Crowded webhook batch; signature over the raw body, events stored and deduped by event id
-         * @description REQ-INS-025, behind the flag institutions.usBanking (404 FEATURE_OFF when off). Authenticated by
+         * @description REQ-INS-025, behind the flags institutions.usBanking and wallet.enabled. While both are off the answer is 429
+         *     RATE_LIMITED with Retry-After, whatever is sent, and nothing is stored (T-1928). Authenticated by
          *     `X-Webhook-Signature: sha256=<hex>`, the HMAC-SHA256 of the raw request bytes; no bearer. A bad or missing signature is
          *     401 and claims no event id. A valid delivery stores every event as (crowded, eventId), repeats are no-ops, and the answer
          *     is 200 at once: the provider's current state is re-read later by the worker, never taken from the event body.
@@ -4741,6 +4850,7 @@ export interface components {
                 readonly actorRole: string;
                 /** Format: date-time */
                 readonly at: string;
+                /** @description Empty on a risk level change for staff whose role does not read the reasons of those changes (finance, compliance and admin do) */
                 readonly reason: string;
             }[];
             readonly cards: readonly {
@@ -4864,6 +4974,8 @@ export interface components {
              * @description Recovery hold (REQ-AUTH-009) still in force
              */
             readonly restrictedUntil?: string;
+            /** @description The member's risk level; present only while `compliance.riskTierChange` is on */
+            readonly riskTier?: components["schemas"]["RiskTierName"];
         };
         readonly AdminCustomerSummary: {
             /** Format: date-time */
@@ -4931,6 +5043,24 @@ export interface components {
              * @enum {string}
              */
             readonly status: "active" | "revoked";
+        };
+        readonly AdminRiskTier: {
+            /** @description The monthly send limit of each level */
+            readonly limits: {
+                readonly new: components["schemas"]["RiskTierLimit"];
+                readonly standard: components["schemas"]["RiskTierLimit"];
+                readonly trusted: components["schemas"]["RiskTierLimit"];
+            };
+            readonly open?: components["schemas"]["RiskTierProposal"];
+            /** @description What stops a raise to the next level now; empty for `trusted` */
+            readonly raiseBlockedBy: readonly components["schemas"]["RiskTierRaiseBlock"][];
+            /** @description Staff-entered text */
+            readonly reason?: string;
+            /** Format: date-time */
+            readonly setAt?: string;
+            /** @description The staff account that approved it, or `system`; absent while no level was ever set */
+            readonly setBy?: string;
+            readonly tier: components["schemas"]["RiskTierName"];
         };
         readonly AgentConsent: {
             /** @description From the client's own metadata document; shown as text, never followed without the member's tap. */
@@ -6220,6 +6350,8 @@ export interface components {
         /** @description A member's own payout as they read it (T-1774). The full IBAN is never returned. */
         readonly MemberPayout: {
             readonly amount: components["schemas"]["Money"];
+            /** @description Present and true while the payout is held for a person because the bank's answer is not known */
+            readonly beingChecked?: boolean;
             /** @description Present and true while cancelPayout would cancel it */
             readonly cancellable?: boolean;
             /** Format: date-time */
@@ -6305,6 +6437,16 @@ export interface components {
             /** @description 8 characters, upper case; null until the member makes one */
             readonly code: string | null;
         };
+        readonly NotificationPreferences: {
+            readonly alwaysOn: readonly ("security" | "emergency")[];
+            /** @enum {string} */
+            readonly effectiveLanguage: "en" | "he";
+            /** @enum {string|null} */
+            readonly language: "en" | "he" | null;
+            readonly optOut: readonly ("money" | "service" | "marketing")[];
+            readonly quietHours: components["schemas"]["QuietHours"] | null;
+            readonly timeZone: string;
+        };
         readonly OAuthError: {
             /** @enum {string} */
             readonly error: "invalid_request" | "invalid_grant" | "unsupported_grant_type" | "invalid_target";
@@ -6348,7 +6490,7 @@ export interface components {
             readonly summary: string;
         };
         /** @enum {string} */
-        readonly OpsCaseKind: "suspense" | "deposit_not_on_statement" | "payout_account_mismatch" | "balance_break" | "system_total_break" | "unbalanced_journal" | "kyb_application" | "subaccount_owner_failed" | "card_dispute" | "fx_conversion_unclear" | "per_diem_move_stuck" | "per_diem_move_resume_blocked" | "per_diem_credit_stuck" | "allowance_rail_conflict" | "allowance_resume_blocked" | "allowance_payment_conflict" | "allowance_late_leg" | "perdiem_owner_rejected" | "per_diem_open_unconfirmed" | "per_diem_closure_blocked" | "projection_break" | "projection_stale" | "projection_row_changed" | "projection_authorization_rejected" | "projection_authorization_unavailable" | "projection_authorization_failing";
+        readonly OpsCaseKind: "suspense" | "deposit_not_on_statement" | "payout_account_mismatch" | "balance_break" | "system_total_break" | "unbalanced_journal" | "kyb_application" | "subaccount_owner_failed" | "card_dispute" | "fx_conversion_unclear" | "per_diem_move_stuck" | "per_diem_move_resume_blocked" | "per_diem_credit_stuck" | "allowance_rail_conflict" | "allowance_resume_blocked" | "allowance_payment_conflict" | "allowance_late_leg" | "perdiem_owner_rejected" | "per_diem_open_unconfirmed" | "per_diem_closure_blocked" | "projection_break" | "projection_stale" | "projection_row_changed" | "projection_authorization_rejected" | "projection_authorization_unavailable" | "projection_authorization_failing" | "payout_outcome_unknown" | "payout_webhook_unmatched";
         readonly OtpStart: {
             readonly attemptsAllowed: number;
             /** Format: date-time */
@@ -6440,6 +6582,8 @@ export interface components {
         };
         readonly Payout: {
             readonly amount: components["schemas"]["Money"];
+            /** @description Present and true while the payout is held for a person because the bank's answer is not known */
+            readonly beingChecked?: boolean;
             /** Format: uuid */
             readonly id: string;
             /** Format: date-time */
@@ -6641,6 +6785,8 @@ export interface components {
         readonly Problem: {
             /** @description INSUFFICIENT_FUNDS on an allowance run: what the institution holds */
             readonly balance?: components["schemas"]["Money"];
+            /** @description IDEMPOTENCY_CONFLICT on a risk level change: what stops it */
+            readonly blockedBy?: readonly components["schemas"]["RiskTierRaiseBlock"][];
             /** @enum {string} */
             readonly code: "UNAUTHENTICATED" | "STEP_UP_REQUIRED" | "RECOVERY_HOLD" | "FORBIDDEN" | "NOT_FOUND" | "VALIDATION_FAILED" | "INSUFFICIENT_FUNDS" | "LIMIT_EXCEEDED" | "QUOTE_EXPIRED" | "CARD_FROZEN" | "FEATURE_OFF" | "PROVIDER_UNAVAILABLE" | "IDEMPOTENCY_CONFLICT" | "RATE_LIMITED" | "AGENT_NOT_ALLOWED" | "CONSENT_REQUIRED" | "CONSOLE_ASSERTION_INVALID";
             /** @description VALIDATION_FAILED on a physical card order: the countries the card issuer mails to (REQ-CRD-010) */
@@ -6714,6 +6860,10 @@ export interface components {
          * @enum {string}
          */
         readonly QualificationReason: "evidence_missing" | "evidence_unclear" | "evidence_expired" | "details_mismatch" | "not_eligible" | "other";
+        readonly QuietHours: {
+            readonly end: string;
+            readonly start: string;
+        };
         readonly Receipt: {
             readonly amount: components["schemas"]["Money"];
             /** @description Untrusted text from the institution */
@@ -6862,6 +7012,36 @@ export interface components {
             /** Format: uuid */
             readonly partyId: string;
         };
+        readonly RiskTierLimit: {
+            readonly ILS: components["schemas"]["Money"];
+            readonly USD: components["schemas"]["Money"];
+        };
+        /** @enum {string} */
+        readonly RiskTierName: "new" | "standard" | "trusted";
+        readonly RiskTierProposal: {
+            /** Format: date-time */
+            readonly expiresAt: string;
+            readonly from: components["schemas"]["RiskTierName"];
+            /** Format: uuid */
+            readonly id: string;
+            /**
+             * Format: uuid
+             * @description The member
+             */
+            readonly partyId: string;
+            /**
+             * Format: uuid
+             * @description The staff account that proposed it
+             */
+            readonly proposedBy: string;
+            /** @description Staff-entered text */
+            readonly reason: string;
+            /** @enum {string} */
+            readonly status: "pending" | "awaiting_second_approval" | "approved" | "rejected" | "expired";
+            readonly to: components["schemas"]["RiskTierName"];
+        };
+        /** @enum {string} */
+        readonly RiskTierRaiseBlock: "account_closed" | "recovery_hold" | "open_alert" | "kyc_level";
         readonly RosterImportRequest: {
             /** @description false = validate only */
             readonly commit: boolean;
@@ -8151,6 +8331,66 @@ export interface operations {
                     readonly "application/json": components["schemas"]["AdminCustomer"];
                 };
             };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getAdminRiskTier: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The risk level */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminRiskTier"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly proposeAdminRiskTier: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @description Staff-entered plain text */
+                    readonly reason: string;
+                    readonly tier: components["schemas"]["RiskTierName"];
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal, waiting for a second compliance person */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["RiskTierProposal"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -9682,6 +9922,90 @@ export interface operations {
                     };
                 };
             };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminRiskTierProposals: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Open proposals */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["RiskTierProposal"][];
+                    };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly approveAdminRiskTier: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The approved proposal */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["RiskTierProposal"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly rejectAdminRiskTier: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @description Staff-entered plain text */
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The rejected proposal */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["RiskTierProposal"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -13064,6 +13388,58 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly getNotificationPreferences: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Notification preferences */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["NotificationPreferences"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly updateNotificationPreferences: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @enum {string|null} */
+                    readonly language?: "en" | "he" | null;
+                    readonly optOut?: readonly ("money" | "service" | "marketing")[];
+                    readonly quietHours?: components["schemas"]["QuietHours"];
+                    readonly timeZone?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Notification preferences after the change */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["NotificationPreferences"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly getPreferences: {
         readonly parameters: {
             readonly query?: never;
@@ -14872,7 +15248,17 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
-            readonly 404: components["responses"]["Problem"];
+            /** @description Not taking deliveries now (both flags off); send it again later */
+            readonly 429: {
+                headers: {
+                    /** @description Seconds to wait */
+                    readonly "Retry-After"?: number;
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             readonly default: components["responses"]["Problem"];
         };
     };

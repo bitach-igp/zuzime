@@ -1,10 +1,10 @@
 // T-1775 (TST-PO-001): the payout form sends exactly what the member reviewed, once, under one key per content.
 import { beforeEach, describe, expect, it } from 'vitest';
 import { ApiError } from '@zuz/sdk';
-import type { Account, Payout, PayoutRequest } from '../../src/api.ts';
+import type { Account, MemberPayout, Payout, PayoutRequest, PayoutsApi } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
 import { PasskeyCancelled } from '../../src/passkeys.ts';
-import { createPayoutModel, forgetUnanswered, unanswered, type Field, type PayoutForm } from './payout.model.ts';
+import { createPayoutDetailModel, createPayoutListModel, createPayoutModel, failureKey, outcomeKeys, forgetUnanswered, stateKey, unanswered, type Field, type PayoutForm } from './payout.model.ts';
 
 const IBAN = 'IL620108000000099999999';
 const FORM: PayoutForm = { name: 'Dana  Levi ', iban: 'il62 0108 0000 0009 9999 999', amount: '1,250.50', reference: ' Rent ' };
@@ -75,6 +75,7 @@ describe('payout form (T-1775)', () => {
     ['amount', '8000.01', 'payout.amount.over'],
     ['amount', '1.005', 'payout.amount.invalid'],
     ['amount', '1,50', 'payout.amount.invalid'],
+    ['amount', '92233720368547758.08', 'payout.amount.invalid'],
     ['amount', '-5', 'payout.amount.invalid'],
     ['name', '  ', 'payout.name.required'],
     ['reference', ' ', 'payout.reference.required'],
@@ -329,5 +330,206 @@ describe('payout form (T-1775)', () => {
     const h = await confirmed({ answers: [problem(404, 'FEATURE_OFF')] });
     expect(h.state()).toMatchObject({ mode: 'off', form: { iban: '', name: '' } });
     expect(h.state().review).toBeUndefined();
+  });
+});
+
+const row = (over: Partial<MemberPayout> = {}): MemberPayout => ({ id: 'p1', state: 'cooling_off', amount: ils('125050'), payee: { name: 'Dana Levi', ibanLast4: '9999' }, reference: 'Rent', createdAt: '2026-12-22T10:00:00Z', scheduledFor: '2026-12-23T10:00:00Z', cancellable: true, ...over });
+const off = () => problem(404, 'FEATURE_OFF');
+
+/** Each call takes the next answer; an Error is thrown. */
+function api(answers: { list?: unknown[]; get?: unknown[]; cancel?: unknown[] }) {
+  const calls: string[] = [];
+  const next = async (name: keyof typeof answers, call: string) => {
+    calls.push(call);
+    const a = await answers[name]?.shift();
+    if (a === undefined) throw new Error(`unexpected ${call}`);
+    if (a instanceof Error) throw a;
+    return a as never;
+  };
+  const payouts: Pick<PayoutsApi, 'list' | 'get' | 'cancel'> = {
+    list: (cursor) => next('list', `list:${cursor ?? ''}`),
+    get: (id) => next('get', `get:${id}`),
+    cancel: (id, key) => next('cancel', `cancel:${id}:${key}`),
+  };
+  return { payouts, calls };
+}
+async function detail(answers: Parameters<typeof api>[0]) {
+  const h = api(answers);
+  const model = createPayoutDetailModel({ payouts: h.payouts, id: 'p1', newKey: () => `key-${++minted}-000000` });
+  await model.load();
+  return { ...h, model, state: () => model.store.get() };
+}
+const cancelNow = async (model: ReturnType<typeof createPayoutDetailModel>) => {
+  model.ask();
+  await model.cancel();
+};
+
+describe('payout list and detail (T-1776)', () => {
+  it('pages with the cursor until there is no next page', async () => {
+    const h = api({ list: [{ items: [row()], nextCursor: 'c1' }, { items: [row({ id: 'p2' })] }] });
+    const model = createPayoutListModel({ payouts: h.payouts });
+    await model.load();
+    expect(model.store.get().next).toBe('c1');
+    await Promise.all([model.more(), model.more()]);
+    await model.more();
+    expect(h.calls).toEqual(['list:', 'list:c1']);
+    expect(model.store.get().items.map((p) => p.id)).toEqual(['p1', 'p2']);
+    expect(model.store.get().next).toBeUndefined();
+  });
+
+  it('an empty list is ready and empty; a failed read is an error that Retry clears; off says off', async () => {
+    const h = api({ list: [new TypeError('network'), { items: [] }, off()] });
+    const model = createPayoutListModel({ payouts: h.payouts });
+    await model.load();
+    expect(model.store.get().mode).toBe('error');
+    await model.load();
+    expect(model.store.get()).toMatchObject({ mode: 'ready', items: [] });
+    await model.load();
+    expect(model.store.get().mode).toBe('off');
+  });
+
+  it('a failed next page keeps what is shown and can be asked again', async () => {
+    const h = api({ list: [{ items: [row()], nextCursor: 'c1' }, new TypeError('network'), { items: [] }] });
+    const model = createPayoutListModel({ payouts: h.payouts });
+    await model.load();
+    await model.more();
+    expect(model.store.get()).toMatchObject({ mode: 'ready', next: 'c1', moreFailed: true });
+    await model.more();
+    expect(model.store.get()).toMatchObject({ moreFailed: false });
+  });
+
+  it('the detail tells a missing payout, an error and off apart', async () => {
+    expect((await detail({ get: [problem(404, 'NOT_FOUND')] })).state().mode).toBe('missing');
+    expect((await detail({ get: [new TypeError('network')] })).state().mode).toBe('error');
+    expect((await detail({ get: [off()] })).state().mode).toBe('off');
+  });
+
+  it('every state and each known failure code has its own words, in both languages', () => {
+    const states = ['cooling_off', 'awaiting_second_approval', 'submitted', 'processing', 'settled', 'failed', 'reversed', 'cancelled'] as const;
+    const codes = ['INVALID_PAYEE', 'ACCOUNT_CLOSED', 'INSUFFICIENT_FUNDS', 'PROVIDER_UNAVAILABLE', 'APPROVAL_EXPIRED', 'REJECTED'];
+    const keys = [...states.map(stateKey), ...codes.map(failureKey), failureKey('PAYOUT_FAILED')];
+    for (const locale of ['en', 'he'] as const) {
+      const words = keys.map((k) => COPY[locale][k]);
+      expect(words.every(Boolean)).toBe(true);
+      expect(new Set(words).size).toBe(keys.length);
+    }
+    expect(stateKey('rejected')).toBe('payout.state.failed');
+  });
+
+  it('a state the app does not know gets the general words, in both languages', () => {
+    for (const state of ['on_review_at_bank', 'toString', '']) expect(stateKey(state)).toBe('payout.state.other');
+    for (const locale of ['en', 'he'] as const) expect(COPY[locale]['payout.state.other']).toBeTruthy();
+  });
+
+  it('an unknown or absent failure code gets the general line', () => {
+    for (const code of ['SOME_NEW_CODE', 'toString', '', undefined]) expect(failureKey(code)).toBe('payout.failure.other');
+  });
+
+  it('does not cancel what is not cancellable, or before the member is asked', async () => {
+    const no = await detail({ get: [row({ state: 'processing', cancellable: false })] });
+    await cancelNow(no.model);
+    const yes = await detail({ get: [row()] });
+    await yes.model.cancel();
+    expect([...no.calls, ...yes.calls]).toEqual(['get:p1', 'get:p1']);
+    expect(no.state().asking).toBe(false);
+  });
+
+  it('a double press sends one cancel and shows the state the server answers', async () => {
+    const h = await detail({ get: [row()], cancel: [{ id: 'p1', state: 'cancelled', amount: ils('125050') }] });
+    h.model.ask();
+    await Promise.all([h.model.cancel(), h.model.cancel()]);
+    await cancelNow(h.model);
+    expect(h.calls).toEqual(['get:p1', 'cancel:p1:key-1-000000']);
+    expect(h.state().payout).toMatchObject({ state: 'cancelled', payee: { ibanLast4: '9999' } });
+    expect(h.state().payout?.cancellable).toBeUndefined();
+    expect(h.state().problem).toBeUndefined();
+  });
+
+  it('a state conflict reads the payout again and shows the new state', async () => {
+    const h = await detail({ get: [row(), row({ state: 'processing', cancellable: false })], cancel: [problem(409, 'IDEMPOTENCY_CONFLICT')] });
+    await cancelNow(h.model);
+    expect(h.calls).toEqual(['get:p1', 'cancel:p1:key-1-000000', 'get:p1']);
+    expect(h.state()).toMatchObject({ payout: { state: 'processing' }, problem: 'payout.cancel.moved', stale: false, busy: false });
+  });
+
+  it.each([['no answer', new TypeError('network')], ['a server error', problem(500, 'INTERNAL')], ['a 503', problem(503, 'PROVIDER_UNAVAILABLE')]])('%s reads as unknown, keeps the key and reads the payout again', async (_, failure) => {
+    const h = await detail({ get: [row(), row(), row()], cancel: [failure, failure] });
+    await cancelNow(h.model);
+    expect(h.state()).toMatchObject({ payout: { state: 'cooling_off' }, problem: 'payout.cancel.unknown', stale: false });
+    await cancelNow(h.model);
+    expect(h.calls.filter((c) => c.startsWith('cancel'))).toEqual(['cancel:p1:key-1-000000', 'cancel:p1:key-1-000000']);
+    expect(h.calls.at(-1)).toBe('get:p1');
+  });
+
+  it('after no answer, a payout the server calls cancelled is shown so and nothing is unknown', async () => {
+    const h = await detail({ get: [row(), row({ state: 'cancelled', cancellable: false })], cancel: [new TypeError('network')] });
+    await cancelNow(h.model);
+    expect(h.state().payout?.state).toBe('cancelled');
+    expect(h.state().problem).toBeUndefined();
+  });
+
+  it('when the read fails too, the state is not claimed and Retry reads it', async () => {
+    const h = await detail({ get: [row(), new TypeError('network'), row({ state: 'cancelled', cancellable: false })], cancel: [new TypeError('network')] });
+    await cancelNow(h.model);
+    expect(h.state()).toMatchObject({ mode: 'ready', payout: { state: 'cooling_off' }, problem: 'payout.cancel.unknown', stale: true, busy: false });
+    await h.model.load();
+    expect(h.state()).toMatchObject({ payout: { state: 'cancelled' }, stale: false });
+    expect(h.state().problem).toBeUndefined();
+  });
+});
+
+describe('payout detail, further (T-1776)', () => {
+  it('a payout waiting to reach the bank is not said to await an approval', () => {
+    expect(COPY.en['payout.state.awaiting_second_approval']).toBe('Waiting to be sent');
+    expect(COPY.he['payout.state.awaiting_second_approval']).toBe('ממתינה לשליחה');
+  });
+
+  it('the state decides before the reason: a reversed payout says the money is back and never that it was spent', () => {
+    expect(outcomeKeys(row({ state: 'reversed', failureCode: 'INSUFFICIENT_FUNDS' }))).toEqual(['payout.failure.other', 'payout.detail.returned']);
+    expect(outcomeKeys(row({ state: 'reversed', failureCode: 'ACCOUNT_CLOSED' }))).toEqual(['payout.failure.ACCOUNT_CLOSED', 'payout.detail.returned']);
+    expect(outcomeKeys(row({ state: 'failed', failureCode: 'INSUFFICIENT_FUNDS' }))).toEqual(['payout.failure.INSUFFICIENT_FUNDS']);
+    expect(outcomeKeys(row({ state: 'failed', failureCode: 'INVALID_PAYEE' }))).toEqual(['payout.failure.INVALID_PAYEE', 'payout.detail.returned']);
+    expect(outcomeKeys(row({ state: 'settled', failureCode: 'INVALID_PAYEE' }))).toEqual([]);
+  });
+
+  it.each(['awaiting_second_approval', 'processing', 'settled', 'failed', 'reversed'] as const)('after no answer, a payout read as %s has moved on', async (state) => {
+    const h = await detail({ get: [row(), row({ state, cancellable: false })], cancel: [new TypeError('network')] });
+    await cancelNow(h.model);
+    expect(h.state()).toMatchObject({ payout: { state }, problem: 'payout.cancel.moved' });
+  });
+
+  it('nothing is read while a cancel is in flight', async () => {
+    const wait = pending();
+    const h = await detail({ get: [row()], cancel: [wait.promise.then(() => ({ id: 'p1', state: 'cancelled', amount: ils('125050') }))] });
+    h.model.ask();
+    const cancelling = h.model.cancel();
+    await h.model.load();
+    wait.answer();
+    await cancelling;
+    expect(h.calls.filter((c) => c.startsWith('get'))).toHaveLength(1);
+    expect(h.state().payout?.state).toBe('cancelled');
+  });
+
+  it.each([['an older answer', row()], ['an older failure', new TypeError('network')]])('%s does not replace a newer read', async (_, older) => {
+    const wait = pending();
+    const h = api({ get: [wait.promise.then(() => (older instanceof Error ? Promise.reject(older) : older)), row({ state: 'settled', cancellable: false })] });
+    const model = createPayoutDetailModel({ payouts: h.payouts, id: 'p1', newKey: () => 'key-00000000' });
+    const first = model.load();
+    await model.load();
+    wait.answer();
+    await first;
+    expect(model.store.get()).toMatchObject({ mode: 'ready', payout: { state: 'settled' } });
+  });
+
+  it('no cancel is sent while the payout is being read', async () => {
+    const wait = pending();
+    const h = await detail({ get: [row(), wait.promise.then(() => row())] });
+    h.model.ask();
+    const reading = h.model.load();
+    h.model.ask();
+    await h.model.cancel();
+    wait.answer();
+    await reading;
+    expect(h.calls).toEqual(['get:p1', 'get:p1']);
   });
 });

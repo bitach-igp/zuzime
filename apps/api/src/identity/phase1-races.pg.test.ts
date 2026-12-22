@@ -371,6 +371,7 @@ describe('T-1204 static probes (source, everywhere)', () => {
     expect(byPrefix).toEqual({
       'agent-notice': ['intents/notices.ts'], // one member lock around a claim, never nested (T-1872)
       'allowance-run': ['institutions/allowance/activities.ts'], // nested: always second, after institution-credit (T-1287)
+      'card-hold': ['cards/settlement.ts'], // one per hold: first in the posting transaction of its clearing, release or correction, before the balance rows (T-1899)
       'fx-claim': ['fx/service.ts'],
       'funding-link-invite': ['billing/funding-link-invites.ts'], // one per sender, never nested: the only lock a free invite's send takes (T-1368)
       'help-case': ['help/cases.ts'], // one per member, never nested: the only lock its transactions take (T-1857)
@@ -379,12 +380,13 @@ describe('T-1204 static probes (source, everywhere)', () => {
       legal: ['legal/service.ts'],
       'legal-propose': ['legal/admin.ts'],
       'member-send-key': ['wallet/per-diem-send-store.ts'], // one per key: before member-send-limit; never with a wallet lock (T-1731)
-      'member-send-limit': ['p2p/limits.ts'], // nested: after member-send-key or a wallet lock, always before the plan's usage row (T-1731)
+      'member-send-limit': ['p2p/limits.ts'], // nested: after member-send-key, a wallet lock or a risk level proposal's row, always before the plan's usage row (T-1731, T-1911)
       qualification: ['admin/qualification.ts', 'identity/evidence.ts'], // one member lock shared by request, decide and evidence upload
       'recipient-invite': ['p2p/recipient-invite.ts'],
       'recipient-profile': ['identity/recipient-profile.ts'],
       'referral-code': ['referral/referral.ts'],
       'request-link': ['p2p/request-link.ts'],
+      'webhook-attempt': ['events/store.ts'], // per message and endpoint: a claim takes one for each delivery after its row lock; a replay takes only this one (T-1823)
     });
   });
 

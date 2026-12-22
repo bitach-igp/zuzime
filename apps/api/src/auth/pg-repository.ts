@@ -8,8 +8,9 @@
 import { sha256Url } from '../crypto/hash.ts';
 import type { PiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
-import { linkRef, refOf } from '../ops/external-ref.ts';
-import type { Ceremony, CeremonyKind, Device, FederatedLinkInput, FederatedLinkProvider, FederatedLinkResult, IdentityRepository, OtpRecord, OtpSession, Restriction, SessionFamily, StepUpRecord, StoredPasskey, UserAccount, UserStatus } from './repository.ts';
+import { entityOf, linkRef, refOf } from '../ops/external-ref.ts';
+import { SOCIAL_CODE_TTL_MS, SOCIAL_FLOW_KEEP_MS, SOCIAL_MAX_WRONG_VERIFIERS, SOCIAL_STATE_TTL_MS } from './repository.ts';
+import type { Ceremony, CeremonyKind, Device, FederatedLinkInput, FederatedLinkProvider, FederatedLinkResult, IdentityRepository, OtpRecord, OtpSession, Restriction, SessionFamily, SocialCodeClaim, SocialCodeInput, SocialCodeTaken, SocialFlow, SocialFlowInput, SocialFlowMode, StepUpRecord, StoredPasskey, UserAccount, UserStatus } from './repository.ts';
 
 /** Column names double as the cipher's context, so a sealed value only opens where it was written. */
 const COL = {
@@ -53,6 +54,11 @@ export class PostgresIdentityRepository implements IdentityRepository {
 
   async findUser(partyId: string): Promise<UserAccount | undefined> {
     const r = await this.db.query<UserRow>(`select party_id, phone_sealed, status, roles, created_at from identity.user_account where party_id = $1`, [partyId]);
+    return r.rows[0] && this.user(r.rows[0]);
+  }
+
+  async shareUser(partyId: string): Promise<UserAccount | undefined> {
+    const r = await this.db.query<UserRow>(`select party_id, phone_sealed, status, roles, created_at from identity.user_account where party_id = $1 for share`, [partyId]);
     return r.rows[0] && this.user(r.rows[0]);
   }
 
@@ -239,13 +245,16 @@ export class PostgresIdentityRepository implements IdentityRepository {
     return row && { session: session(row), isCurrent: row.is_current };
   }
 
-  async rotateSession(sessionId: string, newHash: string, previousHash: string): Promise<void> {
-    // One statement: the old hash moves to the rotated table as the new one becomes current.
-    await this.db.query(
-      `with s as (update identity.session set current_refresh_hash = $2 where session_id = $1 returning session_id)
-       insert into identity.session_rotated_hash (refresh_hash, session_id) select $3, session_id from s on conflict (refresh_hash) do nothing`,
+  async rotateSession(sessionId: string, newHash: string, previousHash: string): Promise<boolean> {
+    // One statement: the old hash moves to the rotated table as the new one becomes current. The update's own predicate decides, so a
+    // concurrent rotation or revocation that commits first leaves no row to change.
+    const r = await this.db.query(
+      `with s as (update identity.session set current_refresh_hash = $2 where session_id = $1 and current_refresh_hash = $3 and revoked_at is null returning session_id),
+       h as (insert into identity.session_rotated_hash (refresh_hash, session_id) select $3, session_id from s on conflict (refresh_hash) do nothing)
+       select session_id from s`,
       [sessionId, newHash, previousHash],
     );
+    return r.rows.length === 1;
   }
 
   async revokeSession(sessionId: string, reason: string, at: string): Promise<void> {
@@ -356,6 +365,89 @@ export class PostgresIdentityRepository implements IdentityRepository {
 
   async deleteFederatedToken(partyId: string, provider: FederatedLinkProvider): Promise<boolean> {
     return (await this.db.query(`delete from identity.federated_token where party_id = $1 and provider = $2`, [partyId, provider])).rowCount > 0;
+  }
+
+  // ---- Apple and Google flows and the end of a link (T-1914) ----
+
+  async saveSocialFlow(flow: SocialFlowInput, now: string): Promise<string> {
+    const at = Date.parse(now);
+    const expiresAt = new Date(at + SOCIAL_STATE_TTL_MS).toISOString();
+    await this.db.query(`delete from identity.social_flow where expires_at < $1`, [new Date(at - SOCIAL_FLOW_KEEP_MS).toISOString()]);
+    await this.db.query(
+      `insert into identity.social_flow (id, state_hash, mode, provider, device_id, challenge, nonce, party_id, session_id, expires_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [flow.flowId, sha256Url(flow.state), flow.mode, flow.provider, flow.deviceId, flow.challenge, flow.nonce, flow.partyId ?? null, flow.sessionId ?? null, expiresAt],
+    );
+    return expiresAt;
+  }
+
+  async takeSocialState(state: string, now: string): Promise<SocialFlow | undefined> {
+    // One statement: of two callbacks with one state, exactly one gets the flow.
+    const r = await this.db.query<{ id: string; mode: SocialFlowMode; provider: FederatedLinkProvider; device_id: string; challenge: string; nonce: string; party_id: string | null; session_id: string | null; expires_at: Date }>(
+      `update identity.social_flow set state_taken_at = $2 where state_hash = $1 and state_taken_at is null and expires_at > $2
+       returning id, mode, provider, device_id, challenge, nonce, party_id, session_id, expires_at`,
+      [sha256Url(state), now],
+    );
+    const row = r.rows[0];
+    return (
+      row && {
+        flowId: row.id,
+        mode: row.mode,
+        provider: row.provider,
+        deviceId: row.device_id,
+        challenge: row.challenge,
+        nonce: row.nonce,
+        ...(row.party_id ? { partyId: row.party_id } : {}),
+        ...(row.session_id ? { sessionId: row.session_id } : {}),
+        expiresAt: iso(row.expires_at),
+      }
+    );
+  }
+
+  async saveSocialCode(flowId: string, code: SocialCodeInput, now: string): Promise<boolean> {
+    const r = await this.db.query(
+      `update identity.social_flow set code_hash = $2, code_expires_at = $3, subject = $4,
+         refresh_token_sealed = case when mode = 'link' and provider = 'apple' then $5::bytea end
+       where id = $1 and state_taken_at is not null and code_hash is null`,
+      [flowId, sha256Url(code.code), new Date(Date.parse(now) + SOCIAL_CODE_TTL_MS).toISOString(), code.subject, code.refreshTokenSealed ? Buffer.from(code.refreshTokenSealed) : null],
+    );
+    return r.rowCount === 1;
+  }
+
+  async takeSocialCode(claim: SocialCodeClaim, now: string): Promise<SocialCodeTaken | undefined> {
+    const params = [sha256Url(claim.code), now, claim.deviceId, claim.mode, claim.partyId ?? null, claim.sessionId ?? null, sha256Url(claim.verifier), SOCIAL_MAX_WRONG_VERIFIERS];
+    const live = `code_hash = $1 and code_expires_at > $2 and device_id = $3 and mode = $4 and party_id is not distinct from $5 and session_id is not distinct from $6 and wrong_verifiers < $8`;
+    // One statement takes and removes the row: of two exchanges of one code, exactly one gets it.
+    const r = await this.db.query<{ id: string; provider: FederatedLinkProvider; subject: string; refresh_token_sealed: Uint8Array | null }>(
+      `delete from identity.social_flow where ${live} and challenge = $7 returning id, provider, subject, refresh_token_sealed`,
+      params,
+    );
+    const row = r.rows[0];
+    if (row) return { flowId: row.id, provider: row.provider, subject: row.subject, ...(row.refresh_token_sealed ? { refreshTokenSealed: row.refresh_token_sealed } : {}) };
+    // One statement counts: tries that arrive together queue on the row and each reads the count the one before left.
+    await this.db.query(`update identity.social_flow set wrong_verifiers = wrong_verifiers + 1 where ${live} and challenge <> $7`, params);
+    return undefined;
+  }
+
+  async dropSocialFlow(flowId: string): Promise<void> {
+    await this.db.query(`delete from identity.social_flow where id = $1`, [flowId]);
+  }
+
+  async dropSocialFlows(partyId: string): Promise<void> {
+    await this.db.query(`delete from identity.social_flow where party_id = $1`, [partyId]);
+  }
+
+  async findSocialLink(provider: FederatedLinkProvider, subject: string): Promise<string | undefined> {
+    return entityOf(this.db, 'member', provider, subject);
+  }
+
+  async listSocialLinks(partyId: string): Promise<readonly FederatedLinkProvider[]> {
+    const r = await this.db.query<{ provider: FederatedLinkProvider }>(`select provider from ops.external_ref where entity_type = 'member' and entity_id = $1 and provider in ('apple', 'google') order by provider`, [partyId]);
+    return r.rows.map((row) => row.provider);
+  }
+
+  async endSocialLink(partyId: string, provider: FederatedLinkProvider, expectedToken?: Uint8Array | null): Promise<boolean> {
+    const r = await this.db.query<{ ended: boolean }>(`select identity.end_social_link($1, $2, $3, $4) as ended`, [partyId, provider, expectedToken ? Buffer.from(expectedToken) : null, expectedToken !== undefined]);
+    return r.rows[0]?.ended === true;
   }
 
   // ---- one transaction (T-1238) ----

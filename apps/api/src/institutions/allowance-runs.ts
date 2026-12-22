@@ -19,7 +19,8 @@ import { staffNames } from './staff-names.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import { isPgError, PG, type Database } from '../db.ts';
 import { sha256Url } from '../crypto/hash.ts';
-import { ok, requireIdempotencyKey, requireRole, route, type Handler, type HttpRequest } from '../http.ts';
+import { ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
+import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
 import type { AllowanceRail } from './allowance/activities.ts';
 import { preview, run, type AllowanceActivities, type Preview } from './allowance/workflow.ts';
 import { perDiemAccountOf } from '../wallet/member-accounts.ts';
@@ -54,8 +55,8 @@ export interface AllowanceRunDeps {
   /** The early answer for a run the institution cannot cover; the authoritative check runs when the run starts. */
   credit: Pick<InstitutionCredit, 'requireHeadroom'>;
   flags: FeatureFlags;
-  /** The institution a staff member belongs to, if any. */
-  staffInstitution(partyId: string): Promise<string | undefined>;
+  /** The caller's active staff row. */
+  staffOf: StaffOf;
   db: Database;
   identity: Pick<IdentityRepository, 'findUsers'>;
   /** A run that moves money and a new schedule take a passkey step-up younger than 5 minutes (REQ-AUTH-006); a preview does not. */
@@ -122,9 +123,9 @@ export function nextRunDate(cadence: Cadence, lastRun: string | undefined, today
 
 /** The staff member's own institution, else 404: another institution's existence is not ours to confirm. */
 async function ownInstitution(d: AllowanceRunDeps, req: HttpRequest): Promise<{ institutionId: string; partyId: string }> {
-  const p = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
+  const { principal: p, staff } = await institutionStaff(req, d.staffOf);
   const institutionId = req.params['id'] ?? '';
-  if ((await d.staffInstitution(p.partyId)) !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
+  if (staff?.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
   if (!(await d.flags.isOn(INSTITUTIONS_MONEY_FLAG))) throw new DomainError('FEATURE_OFF', 'Institution money is not enabled');
   return { institutionId, partyId: p.partyId };
 }
@@ -180,10 +181,11 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
     }),
 
     createAllowanceSchedule: route(async (req) => {
-      const p = requireRole(req, 'org_finance');
+      const { principal: p, staff } = await institutionStaff(req, d.staffOf, ['finance']);
       const key = requireIdempotencyKey(req);
       const institutionId = req.params['id'] ?? '';
-      if ((await d.staffInstitution(p.partyId)) !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
+      const gone = () => new DomainError('NOT_FOUND', 'Institution not found');
+      if (staff?.institutionId !== institutionId) throw gone();
       if (!(await d.flags.isOn(INSTITUTIONS_MONEY_FLAG))) throw new DomainError('FEATURE_OFF', 'Institution money is not enabled');
       // A schedule is a standing order to pay: making one, or replaying the request, takes a fresh passkey.
       await requireStepUp(d.stepUp, req);
@@ -214,6 +216,8 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
       const id = uuidv7(req.now);
       try {
         await d.db.transaction(async (tx) => {
+          // The row again, in the transaction that writes the schedule.
+          await staffStill(d.staffOf, p.partyId, institutionId, ['finance'], gone, tx);
           await tx.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by, created_at) values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)`, [id, institutionId, body.name, body.amountMinor.toString(), body.currency, body.cadence, JSON.stringify(parties), p.partyId, req.now]);
           await tx.query(`insert into org.allowance_schedule_request (idempotency_key, institution_id, schedule_id, request_hash, created_by, created_at) values ($1, $2, $3, $4, $5, $6)`, [key, institutionId, id, hash, p.partyId, req.now]);
         });
@@ -271,11 +275,12 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
     }),
 
     runAllowance: route(async (req) => {
-      const p = requireRole(req, 'org_finance');
+      const { principal: p, staff } = await institutionStaff(req, d.staffOf, ['finance']);
       requireIdempotencyKey(req);
       if (!(await d.flags.isOn(INSTITUTIONS_MONEY_FLAG))) throw new DomainError('FEATURE_OFF', 'Institution money is not enabled');
       const institutionId = req.params['id'] ?? '';
-      if ((await d.staffInstitution(p.partyId)) !== institutionId) throw new DomainError('FORBIDDEN', 'Not finance staff of this institution');
+      const gone = () => new DomainError('FORBIDDEN', 'Not finance staff of this institution');
+      if (staff?.institutionId !== institutionId) throw gone();
       const b = parse(req.body);
       // Another institution's schedule is not found, not forbidden: its existence is not ours to confirm.
       const schedule = await d.activities.loadSchedule(b.scheduleId);
@@ -305,6 +310,8 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
         const has = rail === 'per_diem' ? await perDiemRows(d, institutionId, planned.members.map((m) => m.memberPartyId)) : undefined;
         return ok({ ...view, status: 'preview', rows: planned.members.map((m) => ({ memberName: byParty.get(m.memberPartyId) ?? '', amount: toWire(schedule.amount), ...(has ? { hasPerDiem: has.get(m.memberPartyId) === true } : {}) })) });
       }
+      // The row again, directly before the run (its approval or second approval, then its payments): the run is not one transaction.
+      await staffStill(d.staffOf, p.partyId, institutionId, ['finance'], gone);
       try {
         const done = await run(d.activities, b.scheduleId, b.date, p.partyId);
         return ok({ ...view, status: done.status, total: toWire(done.total), failures: done.failures, ...(done.status === 'running' ? { pending: done.pending } : {}) });

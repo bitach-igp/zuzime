@@ -7,9 +7,9 @@
 // institution's existence is not confirmed to strangers; a token with no institution role gets 403.
 import { DomainError, money, toWire, type Currency } from '@zuz/domain';
 import type { Database } from '../db.ts';
-import { ok, requireRole, route, type Handler } from '../http.ts';
+import { ok, route, type Handler, type HttpRequest } from '../http.ts';
+import { institutionStaff, type StaffOf } from './staff-role.ts';
 import type { AccountService } from '../ledger/accounts.ts';
-import type { StaffOf } from './ach.ts';
 import { nextRunDate } from './allowance-runs.ts';
 
 const CURRENCIES: readonly Currency[] = ['ILS', 'USD'];
@@ -77,18 +77,18 @@ export class InstitutionDashboard {
   }
 
   /** Any active staff role of this institution; another institution's staff read 404. */
-  async forStaff(partyId: string, institutionId: string, now: Date): Promise<Dashboard> {
-    const staff = await this.d.staffOf(partyId);
+  async forStaff(req: HttpRequest): Promise<Dashboard> {
+    const { staff } = await institutionStaff(req, this.d.staffOf);
+    const institutionId = req.params['id'] ?? '';
     if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
-    return this.read(institutionId, now);
+    return this.read(institutionId, req.now);
   }
 }
 
 export function dashboardHandlers(dashboard: InstitutionDashboard): Record<string, Handler> {
   return {
     getInstitutionDashboard: route(async (req) => {
-      const p = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
-      return ok(await dashboard.forStaff(p.partyId, req.params['id'] ?? '', req.now));
+      return ok(await dashboard.forStaff(req));
     }),
   };
 }

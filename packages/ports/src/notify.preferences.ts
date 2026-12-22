@@ -1,6 +1,7 @@
 // NotifyService (T-0801, REQ-NOT-001): per-user channel preferences and quiet hours
 // (23:00–07:00 Asia/Jerusalem) applied before any adapter sends. Security and emergency messages
-// bypass both. A deferred message is queued with its release time and sent by `flush()`.
+// bypass both. Quiet hours hold back texts and e-mail (`sms`, `email`, `whatsapp`) only: a push is
+// sent at any hour. A deferred message is queued with its release time and sent by `flush()`.
 import type { Category, Channel, Delivery, Notification, NotifyPort } from './notify.ts';
 
 export type NoticeLanguage = Notification['locale'];
@@ -58,6 +59,15 @@ export function quietWindow(at: Date, prefs: Preferences): { quiet: boolean; rel
   return { quiet: true, releaseAt: new Date(at.getTime() + minutesUntilEnd * 60_000) };
 }
 
+/**
+ * Whether a message has to wait for the end of the member's quiet hours: the instant it may go, or `undefined` when it goes now. A push never waits, and neither
+ * does a security or emergency message on any channel. Opt-outs and allowed channels are not decided here.
+ */
+export function waitsForQuietHours(channel: Channel, category: Category, at: Date, prefs: Preferences): Date | undefined {
+  if (channel === 'push' || BYPASS_QUIET.has(category)) return undefined;
+  return quietWindow(at, prefs).releaseAt;
+}
+
 export class NotifyService {
   private readonly deferred: Deferred[] = [];
 
@@ -80,12 +90,10 @@ export class NotifyService {
     if (!bypass && prefs.optOut.includes(n.category as Exclude<Category, 'security' | 'emergency'>)) return { action: 'suppressed', reason: 'opted_out' };
     const allowed = prefs.channels[n.category];
     if (!bypass && allowed && !allowed.includes(n.channel)) return { action: 'suppressed', reason: 'channel_not_allowed' };
-    if (!bypass) {
-      const q = quietWindow(this.clock(), prefs);
-      if (q.quiet && q.releaseAt) {
-        this.deferred.push({ partyId, notification: n, idempotencyKey, releaseAt: q.releaseAt.getTime() });
-        return { action: 'deferred', releaseAt: q.releaseAt.toISOString() };
-      }
+    const releaseAt = waitsForQuietHours(n.channel, n.category, this.clock(), prefs);
+    if (releaseAt) {
+      this.deferred.push({ partyId, notification: n, idempotencyKey, releaseAt: releaseAt.getTime() });
+      return { action: 'deferred', releaseAt: releaseAt.toISOString() };
     }
     return { action: 'sent', delivery: await this.port.send(n, idempotencyKey) };
   }

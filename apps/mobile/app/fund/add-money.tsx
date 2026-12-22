@@ -3,7 +3,9 @@
 import { useEffect, useMemo } from 'react';
 import { View } from 'react-native';
 import { uuidv7, type Currency } from '@zuz/domain';
-import { useApi } from '../../src/api.ts';
+import { subjectOf, useApi } from '../../src/api.ts';
+import { pendingLoad } from '../../src/pending-load.ts';
+import { useSession } from '../../src/session.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
 import { useNow } from '../../src/clock.ts';
 import { Banner, Button, Card, Screen, Skeleton, TextField, Toggle, Txt } from '../../src/components/index.ts';
@@ -19,7 +21,8 @@ export function useAddMoneyModel(): AddMoneyModel {
   const api = useApi();
   const now = useNow();
   const opener = useOpener();
-  return useMemo(() => createAddMoneyModel({ fund: api.fund, fx: api.fx, capabilities: () => api.club.getCapabilities(), opener, newKey: uuidv7, now }), [api, now, opener]);
+  const session = useSession();
+  return useMemo(() => createAddMoneyModel({ fund: api.fund, fx: api.fx, capabilities: () => api.club.getCapabilities(), opener, newKey: uuidv7, now, pending: pendingLoad, partyId: () => subjectOf(session.accessToken()) }), [api, now, opener, session]);
 }
 
 export default function AddMoneyScreen() {
@@ -74,12 +77,16 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
 
   const parsed = parseAmount(s.amountText, s.currency);
   const amount = 'amount' in parsed ? fmt(parsed.amount, locale) : '';
+  // Confirm is greyed out without an amount, so the field says why.
+  const amountProblem = s.amountText.trim() && 'problem' in parsed ? parsed.problem : undefined;
   const needsQuote = crossCurrency(s) && !s.quote;
   const offered = offeredMethods(s);
   const footer = s.pending ? (
     <Button label={t('fund.hosted.check', locale)} onPress={() => void model.checkPending()} loading={s.busy} testID="fund-hosted-check" />
   ) : s.receipt ? (
     <Button label={t('fund.again', locale)} variant="secondary" onPress={model.startOver} testID="fund-again" />
+  ) : s.held ? (
+    <Button label={t('fund.hosted.check', locale)} onPress={() => void model.checkPending()} loading={s.busy} testID="fund-hosted-check" />
   ) : !s.method ? undefined : needsQuote ? (
     <Button label={t('fund.quote.get', locale)} onPress={() => void model.requote()} loading={s.busy} disabled={!s.amountText.trim()} testID="fund-quote" />
   ) : (
@@ -91,6 +98,8 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
       {s.needsStepUp ? <Banner tone="info" body={t('fund.stepUp', locale)} testID="fund-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fund-error" /> : null}
       {s.notice ? <Banner tone="warning" body={t(s.notice.key, locale, s.notice.vars)} testID="fund-notice" /> : null}
+
+      {s.held && !s.receipt && (s.held.restored || !s.pending) ? <Banner tone="info" body={t('fund.continuing', locale, { amount: fmt(s.held.amount, locale) })} testID="fund-continuing" /> : null}
 
       {s.pending ? (
         <Card testID="fund-hosted-pending">
@@ -107,7 +116,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
           {s.receipt.state === 'on_hold' && s.receipt.holdUntil ? <Banner tone="warning" body={t('fund.receipt.held', locale, { date: dateText(s.receipt.holdUntil, locale) })} testID="fund-receipt-hold" /> : null}
           {s.receipt.state === 'processing' ? <Banner tone="info" body={t('fund.receipt.processing', locale)} testID="fund-receipt-processing" /> : null}
         </Card>
-      ) : (
+      ) : s.held ? null : (
         <>
           {s.members.length > 1 ? (
             <Card>
@@ -122,7 +131,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
           ) : (
             <>
               <Card>
-                <TextField label={t('fund.amount.label', locale)} value={s.amountText} onChangeText={model.setAmount} keyboardType="decimal-pad" testID="fund-amount" />
+                <TextField label={t('fund.amount.label', locale)} value={s.amountText} onChangeText={model.setAmount} keyboardType="decimal-pad" testID="fund-amount" {...(amountProblem ? { error: t(amountProblem, locale) } : {})} />
                 <Txt variant="caption" tone="secondary">{t('fund.currency.label', locale)}</Txt>
                 <Choice options={CURRENCIES} value={s.currency} label={(c) => c} onChoose={(c) => void model.setCurrency(c)} testID="fund-currency" />
                 <Txt variant="caption" tone="secondary">{t('fund.purse.label', locale)}</Txt>

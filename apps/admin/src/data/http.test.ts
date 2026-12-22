@@ -10,7 +10,8 @@ import { withStepUp } from '../auth/sign-in.ts';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { memoryAdminData } from './memory.ts';
-import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError } from './types.ts';
+import { gatesFor } from '../providers/release-gates.ts';
+import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -333,7 +334,7 @@ describe('httpAdminData', () => {
     const { data, calls, depositsOff } = await setup();
     const zvi = { subject: 'zvi', roles: ['finance'] };
     const detail = (await data.getInstitution(YESHIVA, zvi))!;
-    expect(detail).toMatchObject({ name: 'Yeshivat Example', paymentReference: 'ZUZ-7M4QX2HD', balances: [money(2_000_000n, 'ILS')], depositsOff: false, staff: [{ partyId: NOA, role: 'finance', active: true }], pendingGrants: 0 });
+    expect(detail).toMatchObject({ name: 'Yeshivat Example', paymentReference: 'ZUZ-7M4QX2HD', balances: [money(2_000_000n, 'ILS')], depositsOff: false, staff: [{ partyId: NOA, role: 'finance', active: true }], pendingGrants: [] });
     expect(detail.deposits[0]).toMatchObject({ amount: money(9_007_199_254_740_993n, 'ILS'), status: 'pending', recordedByMe: true });
     expect(await data.getInstitution('nope', zvi)).toBeUndefined();
 
@@ -826,5 +827,448 @@ describe('the payout account calls (T-1798)', () => {
       await expect(data.recordPayoutAccount(INST, input, WHO, NOW)).rejects.toBeInstanceOf(PayoutOutcomeUnknownError);
       await expect(data.approvePayoutAccount(ID, WHO, NOW)).rejects.toBeInstanceOf(PayoutOutcomeUnknownError);
     }
+  });
+});
+
+describe('the credit limit calls (T-1799)', () => {
+  const INST = '01932e5a-0000-7000-8000-0000000000f1';
+  const APPROVED = '01932e5a-0000-7000-8000-0000000000f2';
+  const ID = '01932e5a-0000-7000-8000-00000000cc01';
+  const WHO = { subject: 'adm-1', roles: ['admin' as const] };
+  const NOW = new Date('2026-12-22T09:00:00Z');
+  const request = { id: ID, kind: 'credit_limit', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'adm-1', expiresAt: '2026-12-29T09:00:00.000Z', payload: { institutionId: INST, limitMinor: '9007199254740993', currency: 'ILS', reason: 'Term opens' } };
+  const proposal = { id: ID, status: 'awaiting_second_approval', limit: money(9_007_199_254_740_993n, 'ILS'), reason: 'Term opens', proposedBy: 'adm-1', expiresAt: '2026-12-29T09:00:00.000Z' };
+  const input = { limit: money(9_007_199_254_740_993n, 'ILS'), reason: 'Term opens', key: 'form-key-1' };
+  const calls: { method: string; path: string; body: unknown; idem: string | null; stepUp: string | null }[] = [];
+  let answer: () => Promise<Response> = async () => Response.json({ request });
+
+  const make = async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const h = new Headers(init?.headers);
+      calls.push({ method: init?.method ?? 'GET', path: new URL(String(url)).pathname.replace(/^\/v1/, ''), body: init?.body ? JSON.parse(String(init.body)) : undefined, idem: h.get('idempotency-key'), stepUp: h.get('x-step-up') });
+      return answer();
+    };
+    return httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl, stepUpToken: async () => 'su' });
+  };
+  const refusal = (status: number, code: string) => async () => Response.json({ type: 'about:blank', title: code, status, code, detail: code }, { status, headers: { 'content-type': 'application/problem+json' } });
+
+  it('lists limits and open proposals, proposes with the body, key and step-up, and approves with the step-up', async () => {
+    const data = await make();
+    calls.length = 0;
+    answer = async () => Response.json({ items: [{ currency: 'ILS', limit: { minor: '500', currency: 'ILS' }, setAt: '2026-12-01T09:00:00.000Z' }, { currency: 'USD', limit: { minor: '0', currency: 'USD' } }], pending: [request] });
+    expect(await data.listCreditLimits(INST, WHO)).toEqual({ limits: [{ currency: 'ILS', limit: money(500n, 'ILS'), setAt: '2026-12-01T09:00:00.000Z' }, { currency: 'USD', limit: money(0n, 'USD') }], pending: [proposal] });
+    answer = async () => Response.json({ request }, { status: 201 });
+    expect(await data.proposeCreditLimit(INST, input, WHO, NOW)).toEqual(proposal);
+    answer = async () => Response.json({ request: { ...request, status: 'approved', approvals: 2 }, limit: { currency: 'ILS', limit: { minor: '9007199254740993', currency: 'ILS' }, setAt: '2026-12-22T09:00:00.000Z' } });
+    expect(await data.approveCreditLimit(ID, WHO, NOW)).toEqual({ status: 'approved', limit: { currency: 'ILS', limit: input.limit, setAt: '2026-12-22T09:00:00.000Z' } });
+    answer = async () => Response.json({ request });
+    expect(await data.approveCreditLimit(ID, WHO, NOW)).toEqual({ status: 'awaiting_second_approval' });
+    expect(calls.map((c) => [c.method, c.path])).toEqual([['GET', `/admin/institutions/${INST}/credit-limits`], ['POST', `/admin/institutions/${INST}/credit-limits`], ['POST', `/admin/credit-limits/${ID}/approve`], ['POST', `/admin/credit-limits/${ID}/approve`]]);
+    expect(calls[1]).toMatchObject({ body: { limit: { minor: '9007199254740993', currency: 'ILS' }, reason: 'Term opens' }, idem: 'form-key-1', stepUp: 'su' });
+    expect(calls[2]).toMatchObject({ stepUp: 'su' });
+  });
+
+  it('maps a refusal of either write: a 409 as for deposits, a closed KYB and a rate limit told apart', async () => {
+    const data = await make();
+    for (const write of [() => data.proposeCreditLimit(INST, input, WHO, NOW), () => data.approveCreditLimit(ID, WHO, NOW)]) {
+      for (const [status, code, mapped] of [
+        [409, 'IDEMPOTENCY_CONFLICT', { code: 'CONFLICT', field: undefined }],
+        [404, 'FEATURE_OFF', { code: 'CONFLICT', field: 'kyb' }],
+        [429, 'RATE_LIMITED', { code: 'CONFLICT', field: 'rate' }],
+        [403, 'FORBIDDEN', { code: 'FORBIDDEN' }],
+        [404, 'NOT_FOUND', { code: 'NOT_FOUND' }],
+        [422, 'VALIDATION_FAILED', { code: 'INVALID' }],
+        [401, 'STEP_UP_REQUIRED', { code: 'STEP_UP_REQUIRED', stepUpRequired: true }],
+      ] as const) {
+        answer = refusal(status, code);
+        const e = await write().then(() => undefined, (x: unknown) => x);
+        expect(e, code).toMatchObject(mapped);
+        expect(e, code).not.toBeInstanceOf(CreditLimitOutcomeUnknownError);
+      }
+    }
+  });
+
+  it('a write with no answer, or a 5xx, has an unknown outcome', async () => {
+    const data = await make();
+    for (const a of [async () => Promise.reject(new TypeError('fetch failed')), refusal(500, 'INTERNAL'), refusal(503, 'PROVIDER_UNAVAILABLE'), async () => new Response('<html></html>', { status: 504 })]) {
+      answer = a;
+      await expect(data.proposeCreditLimit(INST, input, WHO, NOW)).rejects.toBeInstanceOf(CreditLimitOutcomeUnknownError);
+      await expect(data.approveCreditLimit(ID, WHO, NOW)).rejects.toBeInstanceOf(CreditLimitOutcomeUnknownError);
+    }
+  });
+
+  it('the memory binding holds the KYB gate', async () => {
+    const data = memoryAdminData();
+    await expect(data.proposeCreditLimit(INST, input, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: 'kyb' });
+    expect((await data.listCreditLimits(INST, WHO)).pending).toEqual([]);
+  });
+
+  it('the memory binding scopes a key by currency and institution', async () => {
+    const data = memoryAdminData();
+    const ils = await data.proposeCreditLimit(APPROVED, input, WHO, NOW);
+    const usd = await data.proposeCreditLimit(APPROVED, { ...input, limit: money(1n, 'USD') }, WHO, NOW);
+    expect(usd.id).not.toBe(ils.id);
+    expect((await data.proposeCreditLimit(APPROVED, { ...input, limit: money(1n, 'USD') }, WHO, NOW)).id).toBe(usd.id);
+  });
+
+  it('the memory binding holds the two-person rule', async () => {
+    const data = memoryAdminData();
+    const other = { subject: 'adm-2', roles: ['admin' as const] };
+    const p = await data.proposeCreditLimit(APPROVED, input, WHO, NOW);
+    expect((await data.proposeCreditLimit(APPROVED, input, WHO, NOW)).id).toBe(p.id);
+    await expect(data.proposeCreditLimit(APPROVED, { ...input, limit: money(1n, 'ILS') }, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(data.approveCreditLimit(p.id, WHO, NOW)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    await expect(data.approveCreditLimit(p.id, { subject: 'fin-1', roles: ['finance'] }, NOW)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(data.approveCreditLimit(p.id, other, new Date('2027-01-01T00:00:00Z'))).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect((await data.approveCreditLimit(p.id, other, NOW)).status).toBe('approved');
+    await expect(data.approveCreditLimit(p.id, other, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
+  });
+});
+
+describe('the club FX rate calls (T-1804)', () => {
+  const ID = '01932e5a-0000-7000-8000-00000000f501';
+  const WHO = { subject: 'zvi', roles: ['finance'] };
+  const NOW = new Date();
+  const wire = { id: ID, pair: 'USD/ILS', version: 2, mid: '3.712345', source: 'manual', status: 'proposed', proposedBy: 'dana', reason: 'Fixing', createdAt: '2026-11-10T09:00:00Z', approval: { id: 'a', status: 'awaiting_second_approval' } };
+  const { approval: _approval, ...shown } = wire;
+
+  async function fx(answer: (path: string, method: string) => Response) {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const calls: { url: string; method: string; body?: unknown; stepUp: string | null }[] = [];
+    const data = httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => WHO,
+      stepUpToken: async () => 'su_token',
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        const path = url.pathname.replace(/^\/v1/, '') + url.search;
+        calls.push({ url: path, method: init?.method ?? 'GET', stepUp: new Headers(init?.headers).get('x-step-up'), ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) });
+        return answer(path, init?.method ?? 'GET');
+      },
+    });
+    return { data, calls };
+  }
+
+  it('lists the rates for USD/ILS with and without a rate in force, the mid as the API wrote it', async () => {
+    let current = true;
+    const { data, calls } = await fx(() => Response.json({ pair: 'USD/ILS', ...(current ? { current: { ...wire, status: 'active', validFrom: '2026-11-10T09:00:00Z', validUntil: '2026-11-11T09:00:00Z' } } : {}), items: [wire] }));
+    expect(await data.listFxRates()).toEqual({ current: { ...shown, status: 'active', validFrom: '2026-11-10T09:00:00Z', validUntil: '2026-11-11T09:00:00Z' }, items: [shown] });
+    current = false;
+    expect(await data.listFxRates()).toEqual({ items: [shown] });
+    expect(calls[0]).toMatchObject({ method: 'GET', url: '/admin/fx/rates?pair=USD%2FILS' });
+  });
+
+  it('proposes, approves and rejects with the step-up, the mid a string', async () => {
+    const { data, calls } = await fx((path) => Response.json(wire, { status: path === '/admin/fx/rates' ? 201 : 200 }));
+    await data.proposeFxRate({ mid: '3.712345', reason: 'Fixing' }, WHO, NOW);
+    await data.approveFxRate(ID, WHO, NOW);
+    await data.rejectFxRate(ID, 'Typo', WHO, NOW);
+    expect(calls).toEqual([
+      { method: 'POST', url: '/admin/fx/rates', stepUp: 'su_token', body: { pair: 'USD/ILS', mid: '3.712345', reason: 'Fixing' } },
+      { method: 'POST', url: `/admin/fx/rates/${ID}/approve`, stepUp: 'su_token' },
+      { method: 'POST', url: `/admin/fx/rates/${ID}/reject`, stepUp: 'su_token', body: { reason: 'Typo' } },
+    ]);
+  });
+
+  it('answers a 429 as too many tries on every write, and an unreachable list as unavailable', async () => {
+    let next = () => problemOf(429, 'RATE_LIMITED', 'Too many requests');
+    const { data } = await fx(() => next());
+    const limited = { code: 'CONFLICT', field: 'rate' };
+    await expect(data.proposeFxRate({ mid: '3.7', reason: 'r' }, WHO, NOW)).rejects.toMatchObject(limited);
+    await expect(data.approveFxRate(ID, WHO, NOW)).rejects.toMatchObject(limited);
+    await expect(data.rejectFxRate(ID, 'r', WHO, NOW)).rejects.toMatchObject(limited);
+    next = () => new Response('slow down', { status: 429 });
+    await expect(data.approveFxRate(ID, WHO, NOW)).rejects.toMatchObject(limited);
+    next = () => {
+      throw new TypeError('fetch failed');
+    };
+    await expect(data.listFxRates()).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  });
+
+  it("maps a person's second decision to SAME_APPROVER, other conflicts to CONFLICT, and no clear answer to an unknown outcome", async () => {
+    let next = () => problemOf(409, 'IDEMPOTENCY_CONFLICT', 'This person already decided');
+    const { data } = await fx(() => next());
+    await expect(data.approveFxRate(ID, WHO, NOW)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    await expect(data.rejectFxRate(ID, 'r', WHO, NOW)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    next = () => problemOf(409, 'IDEMPOTENCY_CONFLICT', 'This rate is already active');
+    await expect(data.approveFxRate(ID, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
+    next = () => problemOf(403, 'FORBIDDEN', 'Only finance');
+    await expect(data.proposeFxRate({ mid: '3.7', reason: 'r' }, WHO, NOW)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    next = () => problemOf(500, 'INTERNAL', 'boom');
+    await expect(data.approveFxRate(ID, WHO, NOW)).rejects.toBeInstanceOf(FxOutcomeUnknownError);
+    next = () => {
+      throw new TypeError('fetch failed');
+    };
+    await expect(data.proposeFxRate({ mid: '3.7', reason: 'r' }, WHO, NOW)).rejects.toBeInstanceOf(FxOutcomeUnknownError);
+    next = () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
+    await expect(data.rejectFxRate(ID, 'r', WHO, NOW)).rejects.toBeInstanceOf(StepUpRequiredError);
+  });
+});
+
+describe('creating an institution (T-1800)', () => {
+  const WHO = { subject: 'zvi', roles: ['admin'] };
+  const input = { name: 'Yeshivat Or', market: 'US' as const, reason: 'Pilot' };
+  const made = { id: '01932e5a-0000-7000-8000-00000000f901', name: 'Yeshivat Or', market: 'US', activeStaff: 0, createdAt: '2026-11-10T09:00:00Z' };
+
+  async function creating(answer: () => Response) {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const calls: { path: string; method: string; key: string | null; body: unknown; timed: boolean }[] = [];
+    const data = httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => WHO,
+      fetch: async (url, init) => {
+        calls.push({ path: new URL(String(url)).pathname, method: init?.method ?? 'GET', key: new Headers(init?.headers).get('idempotency-key'), body: JSON.parse(String(init?.body)), timed: init?.signal instanceof AbortSignal });
+        return answer();
+      },
+    });
+    return { create: () => data.createInstitution(input, 'attempt-key-0001', WHO, new Date()), calls };
+  }
+
+  it('posts the body with the attempt key and a time limit, and answers the new row', async () => {
+    const { create, calls } = await creating(() => Response.json(made, { status: 201 }));
+    expect(await create()).toEqual(made);
+    expect(calls).toEqual([{ path: '/v1/admin/institutions', method: 'POST', key: 'attempt-key-0001', body: input, timed: true }]);
+  });
+
+  it('maps the refusals the API states', async () => {
+    let next = () => problemOf(403, 'FORBIDDEN', 'Admin only');
+    const { create } = await creating(() => next());
+    await expect(create()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    next = () => problemOf(409, 'IDEMPOTENCY_CONFLICT', 'This key created a different institution');
+    await expect(create()).rejects.toMatchObject({ code: 'CONFLICT', field: undefined });
+    next = () => problemOf(422, 'VALIDATION_FAILED', 'name');
+    await expect(create()).rejects.toMatchObject({ code: 'INVALID' });
+    next = () => problemOf(429, 'RATE_LIMITED', 'Slow down');
+    await expect(create()).rejects.toMatchObject({ code: 'CONFLICT', field: 'rate' });
+  });
+
+  it('reads a timeout, a 5xx, an unreadable answer and a gateway page as an unknown outcome', async () => {
+    let next: () => Response = () => {
+      throw new DOMException('The operation timed out', 'TimeoutError');
+    };
+    const { create } = await creating(() => next());
+    const unknown = async () => expect(create()).rejects.toBeInstanceOf(InstitutionOutcomeUnknownError);
+    await unknown();
+    next = () => problemOf(500, 'INTERNAL', 'boom');
+    await unknown();
+    next = () => problemOf(503, 'PROVIDER_UNAVAILABLE', 'later');
+    await unknown();
+    next = () => new Response('<html>Request timeout</html>', { status: 408 });
+    await unknown();
+    next = () => new Response('<html>', { status: 201 });
+    await unknown();
+    next = () => Response.json({}, { status: 201 });
+    await unknown();
+  });
+});
+
+describe('an institution’s staff (T-1801)', () => {
+  const WHO = { subject: 'zvi', roles: ['admin'] };
+  const NOW = new Date('2026-11-10T09:00:00Z');
+  const PARTY = '01932e5a-0000-7000-8000-000000000001';
+  const GRANT = '01932e5a-0000-7000-8000-00000000b001';
+  const member = { partyId: PARTY, institutionId: YESHIVA, role: 'staff', active: true, createdAt: '2026-11-01T09:00:00Z', phoneMasked: '•••• 4567' };
+  const wire = { id: GRANT, kind: 'staff_grant', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'ada', expiresAt: '2026-11-17T09:00:00Z', payload: { institutionId: YESHIVA, partyId: PARTY, role: 'admin', reason: 'Runs the office' } };
+  const row = { id: GRANT, partyId: PARTY, role: 'admin', reason: 'Runs the office', requestedBy: 'ada', status: 'awaiting_second_approval', expiresAt: '2026-11-17T09:00:00Z' };
+
+  async function staff(answer: (path: string) => Response) {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const calls: { path: string; method: string; key: string | null; stepUp: string | null; body: unknown; timed: boolean }[] = [];
+    const data = httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => WHO,
+      stepUpToken: async () => 'su',
+      fetch: async (url, init) => {
+        const path = new URL(String(url)).pathname.replace('/v1', '');
+        const h = new Headers(init?.headers);
+        calls.push({ path, method: init?.method ?? 'GET', key: h.get('idempotency-key'), stepUp: h.get('x-step-up'), body: init?.body ? JSON.parse(String(init.body)) : undefined, timed: init?.signal instanceof AbortSignal });
+        return answer(path);
+      },
+    });
+    return { data, calls };
+  }
+  const assign = (d: ReturnType<typeof httpAdminData>) => d.assignInstitutionStaff(YESHIVA, { partyId: PARTY, role: 'admin', reason: 'r' }, 'attempt-key-0001', WHO, NOW);
+  const remove = (d: ReturnType<typeof httpAdminData>) => d.removeInstitutionStaff(YESHIVA, PARTY, 'Left', WHO, NOW);
+  const approve = (d: ReturnType<typeof httpAdminData>) => d.approveStaffGrant(GRANT, WHO, NOW);
+
+  it('reads the open grants with what their payload holds', async () => {
+    const { data } = await staff((path) => {
+      if (path === '/admin/institutions') return Response.json({ items: [{ id: YESHIVA, name: 'Y', market: 'IL', activeStaff: 1, createdAt: '2026-11-01T09:00:00Z' }] });
+      if (path.endsWith('/staff')) return Response.json({ items: [member], pendingGrants: [wire] });
+      return problemOf(404, 'FEATURE_OFF', 'off');
+    });
+    expect((await data.getInstitution(YESHIVA, WHO))!.pendingGrants).toEqual([row]);
+  });
+
+  it('sends path, body, the attempt key on assign only, and the step-up', async () => {
+    const { data, calls } = await staff((path) => (path.endsWith('/remove') ? Response.json({ ...member, active: false }) : path.endsWith('/approve') ? Response.json({ grant: { ...wire, status: 'approved' }, staff: member }) : Response.json({ grant: wire }, { status: 201 })));
+    expect(await assign(data)).toEqual({ grant: row });
+    await remove(data);
+    expect(await approve(data)).toEqual({ applied: true });
+    expect(calls).toEqual([
+      { path: `/admin/institutions/${YESHIVA}/staff`, method: 'POST', key: 'attempt-key-0001', stepUp: 'su', body: { partyId: PARTY, role: 'admin', reason: 'r' }, timed: true },
+      { path: `/admin/institutions/${YESHIVA}/staff/${PARTY}/remove`, method: 'POST', key: null, stepUp: 'su', body: { reason: 'Left' }, timed: true },
+      { path: `/admin/staff-grants/${GRANT}/approve`, method: 'POST', key: null, stepUp: 'su', body: undefined, timed: true },
+    ]);
+    const applied = await staff(() => Response.json({ staff: member }, { status: 201 }));
+    expect(await assign(applied.data)).toEqual({ staff: { partyId: PARTY, role: 'staff', active: true, phoneMasked: '•••• 4567' } });
+    const waiting = await staff(() => Response.json({ grant: wire }));
+    expect(await approve(waiting.data)).toEqual({ applied: false });
+  });
+
+  it('maps the refusals the API states, SAME_APPROVER and the closed reasons among them', async () => {
+    let next = () => problemOf(409, 'IDEMPOTENCY_CONFLICT', 'This person already decided');
+    const { data } = await staff(() => next());
+    await expect(approve(data)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    for (const [detail, field] of [['Request already approved', 'decided'], ['Request already rejected', 'decided'], ['Request expired', 'expired'], ['Already staff of another institution', 'elsewhere'], ['The member\u0027s account is closed', 'account'], ['something else', undefined]]) {
+      next = () => problemOf(409, 'IDEMPOTENCY_CONFLICT', detail!);
+      await expect(approve(data), detail).rejects.toMatchObject({ code: 'CONFLICT', field });
+    }
+    next = () => problemOf(403, 'FORBIDDEN', 'Admin only');
+    await expect(remove(data)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    next = () => problemOf(404, 'NOT_FOUND', 'No member');
+    await expect(assign(data)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    next = () => problemOf(422, 'VALIDATION_FAILED', 'role');
+    await expect(assign(data)).rejects.toMatchObject({ code: 'INVALID' });
+    next = () => problemOf(429, 'RATE_LIMITED', 'Slow down');
+    await expect(remove(data)).rejects.toMatchObject({ code: 'CONFLICT', field: 'rate' });
+    next = () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
+    for (const write of [assign, remove, approve]) await expect(write(data)).rejects.toBeInstanceOf(StepUpRequiredError);
+  });
+
+  it('reads no answer, a 5xx, a gateway page and an unreadable answer as an unknown outcome on all three writes', async () => {
+    const answers: (() => Response)[] = [
+      () => {
+        throw new DOMException('The operation timed out', 'TimeoutError');
+      },
+      () => problemOf(500, 'INTERNAL', 'boom'),
+      () => new Response('<html>Request timeout</html>', { status: 408 }),
+      () => new Response('<html>', { status: 200 }),
+      () => Response.json({}),
+    ];
+    for (const answer of answers) {
+      const { data } = await staff(answer);
+      for (const write of [assign, remove, approve]) await expect(write(data)).rejects.toBeInstanceOf(StaffOutcomeUnknownError);
+    }
+  });
+});
+
+describe('the risk level calls (T-1913)', () => {
+  const MEMBER = '01932e5a-0000-7000-8000-000000000001';
+  const ID = '01932e5a-0000-7000-8000-00000000ab01';
+  const WHO = { subject: 'cmp-1', roles: ['compliance' as const] };
+  const NOW = new Date('2026-12-22T09:00:00Z');
+  const proposal = { id: ID, partyId: MEMBER, from: 'standard', to: 'trusted', reason: 'Clean terms', proposedBy: 'cmp-1', status: 'awaiting_second_approval', expiresAt: '2026-12-29T09:00:00.000Z' };
+  const wire = { minor: '9007199254740993', currency: 'ILS' };
+  const limits = { ILS: wire, USD: { minor: '100', currency: 'USD' } };
+  const input = { tier: 'trusted' as const, reason: 'Clean terms', key: 'form-key-1' };
+  const calls: { method: string; path: string; body: unknown; idem: string | null; stepUp: string | null }[] = [];
+  let answer: () => Promise<Response> = async () => Response.json(proposal);
+
+  const make = async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const h = new Headers(init?.headers);
+      calls.push({ method: init?.method ?? 'GET', path: new URL(String(url)).pathname.replace(/^\/v1/, ''), body: init?.body ? JSON.parse(String(init.body)) : undefined, idem: h.get('idempotency-key'), stepUp: h.get('x-step-up') });
+      return answer();
+    };
+    return httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl, stepUpToken: async () => 'su' });
+  };
+  const refusal = (status: number, code: string, extra: object = {}, detail: string = code) => async () => Response.json({ type: 'about:blank', title: code, status, code, detail, ...extra }, { status, headers: { 'content-type': 'application/problem+json' } });
+  const writes = (data: Awaited<ReturnType<typeof make>>) => [() => data.proposeRiskTier(MEMBER, input, WHO, NOW), () => data.approveRiskTier(ID, WHO, NOW), () => data.rejectRiskTier(ID, 'No', WHO, NOW)];
+
+  it('reads, lists, proposes, approves and rejects with the path, body, key and step-up', async () => {
+    const data = await make();
+    calls.length = 0;
+    answer = async () => Response.json({ tier: 'standard', setBy: 'system', setAt: '2026-12-01T09:00:00.000Z', reason: 'r', limits: { new: limits, standard: limits, trusted: limits }, raiseBlockedBy: ['kyc_level'], open: proposal });
+    const l = { ILS: money(9_007_199_254_740_993n, 'ILS'), USD: money(100n, 'USD') };
+    expect(await data.getRiskTier(MEMBER, WHO)).toEqual({ tier: 'standard', setBy: 'system', setAt: '2026-12-01T09:00:00.000Z', reason: 'r', limits: { new: l, standard: l, trusted: l }, raiseBlockedBy: ['kyc_level'], open: proposal });
+    answer = async () => Response.json({ items: [proposal] });
+    expect(await data.listRiskTierProposals(WHO)).toEqual([proposal]);
+    answer = async () => Response.json(proposal, { status: 201 });
+    expect(await data.proposeRiskTier(MEMBER, input, WHO, NOW)).toEqual(proposal);
+    answer = async () => Response.json({ ...proposal, status: 'approved' });
+    expect((await data.approveRiskTier(ID, WHO, NOW)).status).toBe('approved');
+    answer = async () => Response.json({ ...proposal, status: 'rejected' });
+    expect((await data.rejectRiskTier(ID, 'Not yet', WHO, NOW)).status).toBe('rejected');
+    expect(calls.map((c) => [c.method, c.path, c.body, c.idem, c.stepUp])).toEqual([
+      ['GET', `/admin/customers/${MEMBER}/risk-tier`, undefined, null, null],
+      ['GET', '/admin/risk-tiers', undefined, null, null],
+      ['POST', `/admin/customers/${MEMBER}/risk-tier`, { tier: 'trusted', reason: 'Clean terms' }, 'form-key-1', 'su'],
+      ['POST', `/admin/risk-tiers/${ID}/approve`, undefined, null, 'su'],
+      ['POST', `/admin/risk-tiers/${ID}/reject`, { reason: 'Not yet' }, null, 'su'],
+    ]);
+  });
+
+  it('a 409 with blockedBy names what stops it, and a refusal of the same person is told as that', async () => {
+    const data = await make();
+    for (const write of writes(data)) {
+      answer = refusal(409, 'IDEMPOTENCY_CONFLICT', { blockedBy: ['recovery_hold', 'open_alert', 'something_else'] });
+      const blocked = await write().catch((x: unknown) => x);
+      expect(blocked).toBeInstanceOf(RiskTierBlockedError);
+      expect(blocked).toMatchObject({ code: 'CONFLICT', blockedBy: ['recovery_hold', 'open_alert'] });
+      for (const [status, code, detail, mapped] of [
+        [403, 'FORBIDDEN', 'A different compliance person decides a risk level change', { code: 'SAME_APPROVER' }],
+        [409, 'IDEMPOTENCY_CONFLICT', 'This person already decided', { code: 'SAME_APPROVER' }],
+        [403, 'FORBIDDEN', 'Not permitted', { code: 'FORBIDDEN' }],
+        [409, 'IDEMPOTENCY_CONFLICT', 'Request already approved', { code: 'CONFLICT', field: undefined }],
+        [404, 'FEATURE_OFF', 'off', { code: 'CONFLICT', field: 'off' }],
+        [429, 'RATE_LIMITED', 'slow', { code: 'CONFLICT', field: 'rate' }],
+        [422, 'VALIDATION_FAILED', 'bad', { code: 'INVALID' }],
+      ] as const) {
+        answer = refusal(status, code, {}, detail);
+        const e = await write().catch((x: unknown) => x);
+        expect(e, detail).toMatchObject(mapped);
+        expect(e, detail).not.toBeInstanceOf(RiskTierOutcomeUnknownError);
+        expect(e, detail).not.toBeInstanceOf(RiskTierBlockedError);
+      }
+      answer = refusal(401, 'STEP_UP_REQUIRED');
+      await expect(write()).rejects.toBeInstanceOf(StepUpRequiredError);
+    }
+  });
+
+  it('a write with no clear answer has an unknown outcome', async () => {
+    const data = await make();
+    for (const a of [async () => Promise.reject(new TypeError('fetch failed')), refusal(500, 'INTERNAL'), async () => new Response('<html></html>', { status: 504 }), async () => new Response('<html></html>', { status: 403 }), async () => Response.json({})]) {
+      answer = a;
+      for (const write of writes(data)) await expect(write()).rejects.toBeInstanceOf(RiskTierOutcomeUnknownError);
+    }
+  });
+
+  it('with the flag off the customer carries no level, the page reads nothing and the list is absent', async () => {
+    const data = await make();
+    answer = refusal(404, 'FEATURE_OFF');
+    expect(await data.getRiskTier(MEMBER, WHO)).toBeUndefined();
+    expect(await data.listRiskTierProposals(WHO)).toBeUndefined();
+    const mem = memoryAdminData();
+    expect((await mem.getCustomer(MEMBER))!.riskTier).toBeUndefined();
+    expect(await mem.getRiskTier(MEMBER, WHO)).toBeUndefined();
+    expect(await mem.listRiskTierProposals(WHO)).toBeUndefined();
+    await expect(mem.proposeRiskTier(MEMBER, input, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: 'off' });
+  });
+
+  it('the memory binding holds the two-person rule once the flag is on', async () => {
+    const mem = memoryAdminData();
+    const key = 'compliance.riskTierChange';
+    const [a, b] = [{ subject: 'adm-1', roles: ['admin'] }, { subject: 'adm-2', roles: ['admin'] }];
+    for (const g of gatesFor(key)) await mem.tickGate(key, g.id, true, a, NOW);
+    await mem.proposeFlip(key, true, a, NOW);
+    await mem.approveFlip(key, b, NOW);
+    expect((await mem.getCustomer(MEMBER))!.riskTier).toBe('new');
+    const later = new Date('2099-01-01T00:00:00Z');
+    const p = await mem.proposeRiskTier(MEMBER, { ...input, tier: 'standard' }, WHO, later);
+    expect((await mem.proposeRiskTier(MEMBER, { ...input, tier: 'standard' }, WHO, later)).id).toBe(p.id);
+    await expect(mem.proposeRiskTier(MEMBER, { ...input, key: 'form-key-2' }, WHO, later)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(mem.approveRiskTier(p.id, WHO, later)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    const other = { subject: 'cmp-2', roles: ['compliance'] };
+    expect((await mem.approveRiskTier(p.id, other, later)).status).toBe('approved');
+    await expect(mem.approveRiskTier(p.id, other, later)).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect((await mem.getRiskTier(MEMBER, WHO))!.tier).toBe('standard');
   });
 });

@@ -6,7 +6,7 @@ import type { Database } from './db.ts';
 import type { StaffAuthPort } from './registry.ts';
 import type { AuthPort, BankPort, BillingPort, CardIssuingPort, EventsPort, FederatedIdPPort, FundingPort, FxPort, InstitutionBankingPort, PayoutPort, KycPort, KybPort, NotifyPort, OrgIdPPort, ProviderRegistry, Market, DocumentStorePort, MemberAccountPort } from '@zuz/ports';
 import { isMemberCardPort } from '@zuz/ports';
-import { ok, requireIdempotencyKey, requirePrincipal, requireRole, route, type Handler, type HttpRequest } from './http.ts';
+import { ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from './http.ts';
 import { authHandlers, bearerMiddleware } from './auth/handlers.ts';
 import { CeremonyRateLimiter } from './auth/rate-limit.ts';
 import { adminHandlers } from './admin/handlers.ts';
@@ -32,9 +32,13 @@ import { McpGateway } from './mcp/gateway.ts';
 import { McpHttp, toolContext } from './mcp/http.ts';
 import { lookup } from 'node:dns/promises';
 import { PreferenceService, preferenceHandlers } from './me/preferences.ts';
+import { notificationPreferenceHandlers } from './notify/preference-handlers.ts';
+import { PostgresPreferenceStore } from './notify/preferences.ts';
 import { RecipientProfileService, recipientProfileHandlers } from './identity/recipient-profile.ts';
 import { ReferralService, referralHandlers } from './referral/referral.ts';
 import { QualificationService, qualificationHandlers } from './admin/qualification.ts';
+import { riskTierHandlers } from './admin/risk-tier-handlers.ts';
+import { RiskTierChange } from './p2p/risk-tier-change.ts';
 import { RateService } from './fx/rates.ts';
 import { cardHandlers } from './cards/handlers.ts';
 import { perDiemCardHandlers } from './cards/per-diem-card-handlers.ts';
@@ -122,6 +126,7 @@ import { walletHandlers } from './wallet/handlers.ts';
 import { memberAccountHandlers } from './wallet/member-account-handlers.ts';
 import { funderLinkHandlers, InstitutionFunderLink } from './institutions/funder-link.ts';
 import { MemberAccountService } from './wallet/member-accounts.ts';
+import { perDiemTestRule, type PerDiemTestRuleOptions } from './wallet/per-diem-test-enrolments.ts';
 import type { OwnerDetailsReader } from './wallet/sub-accounts.ts';
 import { perDiemPayer } from './wallet/load-payer.ts';
 import { perDiemHome } from './wallet/per-diem-home.ts';
@@ -135,7 +140,8 @@ import { AddonOrderService } from './addons/orders.ts';
 import { CreditService } from './addons/credit.ts';
 import { CollectionsService, collectionsHandlers } from './institutions/collections.ts';
 import { FeeBilling, feeBillingHandlers } from './institutions/fee-billing.ts';
-import { achPullHandlers, InstitutionAch, type StaffOf } from './institutions/ach.ts';
+import { achPullHandlers, InstitutionAch } from './institutions/ach.ts';
+import { institutionStaff, type StaffOf } from './institutions/staff-role.ts';
 import { allowanceRunHandlers } from './institutions/allowance-runs.ts';
 import { PostgresAllowanceActivities } from './institutions/allowance/activities.ts';
 import { creditHandlers, InstitutionCredit } from './institutions/credit.ts';
@@ -187,7 +193,9 @@ export interface AppOptions {
   issuer: string;
   identity?: IdentityRepository;
   clock?: () => Date;
-  /** Test seam (T-1290): the per-diem eligibility rule. Never set in production, where the service keeps its default refusal (open question I4). */
+  /** T-1902: enrolments named in configuration for per-diem testing, with the bank binding mode. The rule answers no in production and with a live binding. */
+  perDiemTest?: Pick<PerDiemTestRuleOptions, 'enrolments' | 'crowdedBinding'>;
+  /** Test seam (T-1290): the per-diem eligibility rule, in place of `perDiemTest`. Never set in production, where the service keeps its default refusal. */
   memberAccountEligible?: (enrolmentId: string) => Promise<boolean>;
   /** Test seam (T-1290): the owner-details reader. The real one reads through its own connection, which a single-connection PGlite cannot serve inside the service's locked transaction. */
   memberAccountOwners?: OwnerDetailsReader;
@@ -291,7 +299,7 @@ function buildServices(o: AppOptions) {
   const authEventDelivery = new AuthEventDelivery({ db: o.db, identity, notify: () => notifyPort, clock, metrics: stdoutMetrics });
   const passkeys = new PasskeyService(authPort, identity, tokens, clock, otp, { attributable: (partyId, code) => referral.attributable(partyId, code), attributeOn: (tx, partyId, code, now) => referral.attributeOn(tx, partyId, code, now) }, authEvents);
   const stepUp = new StepUpService(authPort, identity, clock);
-  const recovery = new RecoveryService(identity, otp, passkeys, tokens, notifyPort, clock);
+  const recovery = new RecoveryService(identity, otp, passkeys, tokens, notifyPort, clock, () => revoker);
   const ledger = new PostgresLedger(o.db);
   const accounts = new AccountService(o.db, ledger);
   const plans = new PlanService(o.db);
@@ -462,7 +470,7 @@ function buildServices(o: AppOptions) {
   const resolveHost: Resolver = o.cimd?.resolve ?? (async (host) => (await lookup(host, { all: true })).map((a) => a.address));
   const cimd = new CimdRegistry(o.db, resolveHost, o.cimd?.fetch ?? cimdFetcher(resolveHost), clock.now);
   const authorize = new AuthorizeService(o.db, cimd, oauthConfig);
-  const consent = new ConsentService(o.db, audit, oauthConfig);
+  const consent = new ConsentService(o.db, audit, oauthConfig, identity);
   const tokenEndpoint = new TokenEndpoint(o.db, o.signingKey, oauthConfig);
   // A send to a member who receives in the other currency prices at the club rate with their plan's markup (REQ-PAY-006).
   const p2p = new P2pSendService({ db: o.db, ledger, accounts, transfers, limits: p2pLimits, holds: p2pHolds, kyc, identity, notify: notifyPort, preferences, rates, markups: fx, flags, pii, ...(o.recipientContextThresholds ? { contextThresholds: o.recipientContextThresholds } : {}), ...(o.sendWizardOrganizations ? { wizardOrganizations: o.sendWizardOrganizations } : {}) });
@@ -518,8 +526,8 @@ export function createApp(o: AppOptions): App {
   // The console lists and flips the stored flags (two-person approved) even when a test or the demo
   // process injects in-memory evaluation flags; those decide what members see, not what the console shows.
   const flagStore = s.flags instanceof FlagService ? s.flags : new FlagService(o.db, s.approvals, s.audit, simulatorFlipGuard(o));
-  const staffInstitution = async (partyId: string) => (await o.db.query<{ institution_id: string }>('select institution_id from org.staff where party_id = $1 and active', [partyId])).rows[0]?.institution_id;
-  const staffOf: StaffOf = async (partyId) => (await o.db.query<{ institution_id: string; role: 'staff' | 'finance' | 'admin' }>('select institution_id, role from org.staff where party_id = $1 and active', [partyId])).rows.map((x) => ({ institutionId: x.institution_id, role: x.role }))[0];
+  // The caller's active staff row. In a writing transaction it is locked for share, so a role change waits for that write.
+  const staffOf: StaffOf = async (partyId, tx) => (await (tx ?? o.db).query<{ institution_id: string; role: 'staff' | 'finance' | 'admin' }>(`select institution_id, role from org.staff where party_id = $1 and active${tx ? ' for share' : ''}`, [partyId])).rows.map((x) => ({ institutionId: x.institution_id, role: x.role }))[0];
   const legalService = new LegalService(o.db);
   // T-1222: the per-diem card binding T-1192 resolves; with none bound the service gets no port and every call is FEATURE_OFF.
   const cardBinding = o.registry.bindingFor('member-card', o.market);
@@ -529,10 +537,10 @@ export function createApp(o: AppOptions): App {
   // T-1227: the per-diem account binding; with none bound the service gets no port and every call is FEATURE_OFF.
   const accountBinding = o.registry.bindingFor('member-account', o.market);
   const perDiemReport = new PerDiemReportService({ db: o.db, flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', displayNames: s.displayNames, ...(o.clock ? { now: o.clock } : {}) });
-  // T-1290: opens a student's per-diem. The home is built once here (T-1287 reuses it). No `eligible` rule is wired: the default refusal stands
-  // until open question I4 (minors) is answered, so the live app answers 422 eligibilityRequired. Tests inject a rule through `memberAccountEligible`.
+  // T-1290: opens a student's per-diem. The home is built once here (T-1287 reuses it). The only `eligible` rule wired is T-1902's, for
+  // enrolments named in configuration outside production; otherwise the default refusal stands (422 eligibilityRequired). Tests inject a rule through `memberAccountEligible`.
   const perDiemHomeOf = perDiemHome({ banking: s.usBanking, kyb: s.kybGate, provider: accountBinding?.provider ?? 'none' });
-  const memberAccounts = new MemberAccountService({ db: o.db, flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, owners: o.memberAccountOwners ?? s.fundingDetails, ...(o.memberAccountEligible ? { eligible: o.memberAccountEligible } : {}), clock: s.clock });
+  const memberAccounts = new MemberAccountService({ db: o.db, flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, owners: o.memberAccountOwners ?? s.fundingDetails, ...(o.memberAccountEligible ? { eligible: o.memberAccountEligible } : perDiemTestRule({ ...o.perDiemTest, appEnv: o.appEnv })), clock: s.clock });
   const handlers: HandlerTable = {
     ...authHandlers({ otp: s.otp, passkeys: s.passkeys, recovery: s.recovery, tokens: s.tokens, stepUp: s.stepUp, ceremonyRate: s.ceremonyRate }),
     ...socialHandlers(s.social),
@@ -566,11 +574,10 @@ export function createApp(o: AppOptions): App {
     listAccounts: route(async (req) => ok(await s.accounts.listAccountsBody(requirePrincipal(req).partyId))),
     // The institution console's landing (T-0608): the same active staff row every institution handler checks.
     getMyInstitution: route(async (req) => {
-      const p = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
-      const r = await o.db.query<{ id: string; name: string; market: 'US' | 'IL'; role: 'staff' | 'finance' | 'admin' }>('select i.id, i.name, i.market, s.role from org.staff s join org.institution i on i.id = s.institution_id where s.party_id = $1 and s.active', [p.partyId]);
-      const x = r.rows[0];
-      if (!x) throw new DomainError('FORBIDDEN', 'Not staff of an institution');
-      return ok({ institution: { id: x.id, name: x.name, market: x.market }, role: x.role, paymentReference: paymentReference(x.id) });
+      const { staff } = await institutionStaff(req, staffOf);
+      const x = staff && (await o.db.query<{ id: string; name: string; market: 'US' | 'IL' }>('select id, name, market from org.institution where id = $1', [staff.institutionId])).rows[0];
+      if (!staff || !x) throw new DomainError('FORBIDDEN', 'Not staff of an institution');
+      return ok({ institution: { id: x.id, name: x.name, market: x.market }, role: staff.role, paymentReference: paymentReference(x.id) });
     }),
     createMembership: route(async (req) => {
       const p = requirePrincipal(req);
@@ -611,13 +618,14 @@ export function createApp(o: AppOptions): App {
       const order = await s.orders.create({ idempotencyKey: requireIdempotencyKey(req), memberPartyId: p.partyId, membership, sku: b.sku, ...(b.quantity !== undefined ? { quantity: b.quantity } : {}), ...(b.disclosuresAcknowledged !== undefined ? { disclosuresAcknowledged: b.disclosuresAcknowledged } : {}) }, req.now);
       return { status: 201, body: { id: order.id, sku: order.sku, state: order.state, price: toWire(order.price), creditApplied: toWire(order.credit), ...(order.fulfilment ? { fulfilment: order.fulfilment } : {}) } };
     }),
-    importRoster: importRosterHandler({ roster: s.roster, staffInstitution, onCommitted: (importId, now) => s.invites.fanOut(importId, now) }),
+    importRoster: importRosterHandler({ roster: s.roster, staffOf, onCommitted: (importId, now) => s.invites.fanOut(importId, now) }),
     ...inviteHandlers(s.invites),
-    ...collectionsHandlers(s.collections, s.stepUp, staffInstitution),
+    ...collectionsHandlers(s.collections, s.stepUp, staffOf),
     ...achPullHandlers(new InstitutionAch({ db: o.db, loads: s.loads, transfers: s.transfers, accounts: s.accounts, flags: s.flags, kyb: s.kybGate, audit: s.audit }), s.stepUp, staffOf),
-    ...feeBillingHandlers({ billing: new FeeBilling(o.db), flags: s.flags, staffInstitution }),
-    ...allowanceRunHandlers({ activities: new PostgresAllowanceActivities(o.db, s.ledger, s.accounts, s.approvals, s.transfers, s.institutionCredit, s.clock.now, { flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, kyb: s.kybGate }), perDiemProvider: accountBinding?.provider ?? 'none', credit: s.institutionCredit, flags: s.flags, staffInstitution, db: o.db, identity: s.identity, stepUp: s.stepUp }),
+    ...feeBillingHandlers({ billing: new FeeBilling(o.db), flags: s.flags, staffOf }),
+    ...allowanceRunHandlers({ activities: new PostgresAllowanceActivities(o.db, s.ledger, s.accounts, s.approvals, s.transfers, s.institutionCredit, s.clock.now, { flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, kyb: s.kybGate }), perDiemProvider: accountBinding?.provider ?? 'none', credit: s.institutionCredit, flags: s.flags, staffOf, db: o.db, identity: s.identity, stepUp: s.stepUp }),
     ...creditHandlers(s.institutionCredit),
+    ...riskTierHandlers(new RiskTierChange({ db: o.db, approvals: s.approvals, audit: s.audit, limits: s.p2pLimits, flags: s.flags })),
     ...payoutAccountHandlers(s.payoutAccounts),
     ...kybHandlers(s.institutionKyb, new KybChecks({ db: o.db, kyb: s.institutionKyb, flags: s.flags, port: (m) => o.registry.resolve<KybPort>('kyb', m), provider: (m) => o.registry.bindingFor('kyb', m)?.provider ?? 'simulator' })),
     ...fxAdminHandlers(s.rates),
@@ -645,6 +653,7 @@ export function createApp(o: AppOptions): App {
     ...depositHandlers(s.deposits),
     ...caseHandlers(new OpsCases(o.db, s.audit, o.registry.bindingFor('funding', o.market)?.provider ?? 'simulator')),
     ...preferenceHandlers(s.preferences),
+    ...notificationPreferenceHandlers({ store: new PostgresPreferenceStore(o.db), db: o.db }),
     ...displayNameHandlers(s.displayNames),
     ...pushTokenHandlers(s.identity),
     ...fundingDetailsHandlers(s.fundingDetails),
@@ -657,7 +666,7 @@ export function createApp(o: AppOptions): App {
     ...oauthHandlers({ authorize: s.authorize, cfg: s.oauthConfig, jwks: () => s.tokens.jwks(), flags: s.flags }),
     ...consentHandlers({ consent: s.consent, stepUp: s.stepUp, flags: s.flags }),
     ...tokenHandler({ endpoint: s.tokenEndpoint, flags: s.flags }),
-    exportCollections: exportHandler(o.db, staffInstitution),
+    exportCollections: exportHandler(o.db, staffOf),
     // The member's own view of what their assistants proposed (T-1011): member tokens only; never an MCP tool.
     listIntents: route(async (req) => {
       const p = requirePrincipal(req);
@@ -693,7 +702,7 @@ export function createApp(o: AppOptions): App {
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffAuthHandlers({ auth: s.staffAuthServices.auth, stepUp: s.staffAuthServices.stepUp, jwks: o.staffJwks, clock: s.clock }) : {}),
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffPasskeyHandlers(s.staffAuthServices.passkeys) : {}),
     ...(o.staffJwks && o.staffJwks.length ? staffTeamHandlers(s.staffTeam) : {}),
-    ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit }), complaints: new ComplaintService(o.db, s.audit), alerts: new AlertService(o.db, s.audit) }),
+    ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit, flags: s.flags, limits: s.p2pLimits }), complaints: new ComplaintService(o.db, s.audit), alerts: new AlertService(o.db, s.audit) }),
   };
   // T-0066: money routes refuse a member with an unaccepted required document, behind legal.consentRequired.
   withConsentGate(handlers, CONSENT_GATED_OPERATIONS, { flags: s.flags, pending: (partyId, at) => legalService.pending(partyId, at) });

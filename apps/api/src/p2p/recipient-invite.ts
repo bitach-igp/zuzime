@@ -40,6 +40,7 @@ import type { KycService } from '../kyc/service.ts';
 import type { DisplayNameService } from '../me/display-name.ts';
 import type { PhoneOptOutService } from './opt-out.ts';
 import { normalisePhone } from './recipients.ts';
+import { contactLanguage, memberLanguage } from '../notify/language.ts';
 
 export const INVITE_FLAG = 'phase1.recipientInvite';
 export const INVITE_TTL_MS = 14 * 24 * 60 * 60_000;
@@ -294,7 +295,7 @@ export class RecipientInviteService {
   /** The one text to the invitee. No sender name, note, category or amount: member text is not for an SMS. */
   private async text(inviteId: string, phone: string): Promise<void> {
     try {
-      await this.d.notify.send({ channel: 'sms', to: phone, template: INVITE_TEMPLATE, locale: phone.startsWith('+972') ? 'he' : 'en', data: {}, category: 'service' }, `invite:${inviteId}:sms`);
+      await this.d.notify.send({ channel: 'sms', to: phone, template: INVITE_TEMPLATE, locale: contactLanguage(phone), data: {}, category: 'service' }, `invite:${inviteId}:sms`);
     } catch (e) {
       // The invite stays; the sender asking again finds it and the text goes out under the same key.
       if (e instanceof NotifyError && e.code === 'PROVIDER_UNAVAILABLE') throw new DomainError('PROVIDER_UNAVAILABLE', 'We could not send the text right now; try again');
@@ -306,7 +307,8 @@ export class RecipientInviteService {
   private async tellSender(inviteId: string, senderPartyId: string, now: Date): Promise<void> {
     const sender = await this.d.identity.findUser(senderPartyId);
     if (!sender) return;
-    await this.d.notify.send({ channel: 'sms', to: sender.phone, template: CLAIMABLE_TEMPLATE, locale: 'en', data: { inviteId }, category: 'service' }, `invite:${inviteId}:claimable`);
+    const locale = await memberLanguage(this.d.db, senderPartyId);
+    await this.d.notify.send({ channel: 'sms', to: sender.phone, template: CLAIMABLE_TEMPLATE, locale, data: { inviteId }, category: 'service' }, `invite:${inviteId}:claimable`);
     await this.d.db.query('update ops.recipient_invite set sender_told_at = $2 where id = $1 and sender_told_at is null', [inviteId, now]);
   }
 }
