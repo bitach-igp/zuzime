@@ -4,11 +4,14 @@ import { useEffect } from 'react';
 import { Banner, Button, Card, ListRow, Screen, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { useParams } from '../../src/navigation.ts';
 import type { CardModel, LostReason } from './card.model.ts';
-import { useCardModel } from './index.tsx';
+import { useChosenCard, useCardModel } from './index.tsx';
 
 export default function LostCardScreen() {
-  return <LostCardView model={useCardModel()} />;
+  const model = useCardModel();
+  useChosenCard(model, useParams()['card']);
+  return <LostCardView model={model} />;
 }
 
 const REASONS: LostReason[] = ['lost', 'stolen', 'damaged'];

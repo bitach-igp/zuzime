@@ -168,11 +168,12 @@ export function createCardModel(deps: CardDeps): CardModel {
     return s.cards.find((c) => c.id === s.selectedId) ?? primaryCard(s.cards);
   };
   const fail = (e: unknown, fallback: CopyKey = 'common.error.generic') => {
-    if (errorIs(e, { code: 'STEP_UP_REQUIRED' })) return store.patch({ busy: false, needsStepUp: true });
+    // A dismissed passkey prompt, or no passkey here, reads the same as a step-up still to be given.
+    if (['STEP_UP_REQUIRED', 'PASSKEY_CANCELLED', 'NO_PASSKEY'].some((code) => errorIs(e, { code }))) return store.patch({ busy: false, needsStepUp: true });
     store.patch({ busy: false, error: errorIs(e, { code: 'FEATURE_OFF' }) || errorIs(e, { status: 503 }) ? 'common.error.unavailable' : fallback });
   };
   const act = async (fn: () => Promise<Card>, notice?: CopyKey) => {
-    store.patch({ busy: true, error: undefined, notice: undefined });
+    store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined });
     try {
       replace(await fn());
       store.patch({ busy: false, ...(notice ? { notice } : {}) });
@@ -263,7 +264,7 @@ export function createCardModel(deps: CardDeps): CardModel {
       const card = selected();
       const last4 = store.get().last4;
       if (!card || last4.length !== 4) return store.patch({ error: 'card.activate.wrong' });
-      store.patch({ busy: true, error: undefined, notice: undefined });
+      store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined });
       try {
         replace(await deps.cards.activate(card.id, last4, deps.newKey()));
         store.patch({ busy: false, notice: 'card.activate.done', last4: '' });
@@ -275,7 +276,7 @@ export function createCardModel(deps: CardDeps): CardModel {
     async addToWallet(wallet) {
       const card = selected();
       if (!card) return;
-      store.patch({ busy: true, error: undefined, notice: undefined, payload: undefined });
+      store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined, payload: undefined });
       try {
         const payload = await deps.cards.startProvisioning(card.id, wallet, deps.deviceId(), {}, deps.newKey());
         store.patch({ busy: false, payload, notice: 'card.wallet.added' });
