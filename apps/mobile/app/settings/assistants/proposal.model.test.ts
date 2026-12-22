@@ -484,6 +484,27 @@ describe('M35 what an answer may say (T-1868, TST-AGT-006)', () => {
     expect(t1.gets()).toBe(2);
   });
 
+  it.each([
+    ['approved', undefined],
+    ['approved', noAnswer()],
+    ['expired', undefined],
+  ] as const)('a proposal read as %s while the passkey prompt is open keeps that state when the prompt is dismissed', async (status, earlier) => {
+    const t1 = inFlight([send()]);
+    await t1.model.open('i-send');
+    if (earlier) {
+      const first = t1.model.approve();
+      t1.out.shift()!.reject(earlier);
+      await first;
+    }
+    const deciding = t1.model.approve();
+    t1.byId.set('i-send', decided(status));
+    await t1.model.refresh();
+    t1.out[0]!.reject(new PasskeyCancelled());
+    await deciding;
+    expect(t1.model.store.get()).toMatchObject({ current: { status }, needsStepUp: false, busy: false });
+    expect(t1.model.store.get().error).toBeUndefined();
+  });
+
   it('the decline words claim nothing about the money', () => {
     expect(t('proposal.declined', 'en')).toBe('Declined.');
     expect(t('proposal.declined', 'he')).toBe('נדחה.');

@@ -223,11 +223,12 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
       } catch (e) {
         store.patch({ busy: false });
         if (!opened(id)) return;
+        const current = store.get().current!;
         // The passkey comes before the approval is sent; an earlier attempt that got no answer is still unanswered.
+        if (needsPasskey(e) && current.status !== 'pending') return;
         if (needsPasskey(e)) return store.patch({ needsStepUp: true, ...(unanswered === key ? { error: { key: 'proposal.unknown' } } : {}) });
         const p = problemFor(e) as Exclude<ReturnType<typeof problemFor>, 'stepUp'>;
         if (p === 'gone') return store.patch({ error: { key: 'proposal.gone' } });
-        const current = store.get().current!;
         if (errorIs(e, { code: 'FORBIDDEN' }) && current.change?.action === 'set_daily_limit') return store.patch({ needsStepUp: false, current: { ...current, change: { ...current.change, lockedByFunder: true } } });
         const unknown = outcomeUnknown(e);
         if (unknown) unanswered = key;
