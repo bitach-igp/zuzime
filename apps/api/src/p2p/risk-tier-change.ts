@@ -126,7 +126,10 @@ export class RiskTierChange {
       if (made) {
         const p = proposal(made);
         if (p.to !== tier || p.reason !== why || p.proposedBy !== by.partyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key proposed a different change');
-        return p;
+        // A late decision is refused and its `expired` rolls back with this service's transaction, so the row stays open:
+        // a read judges it by its time.
+        const open = p.status === 'pending' || p.status === 'awaiting_second_approval';
+        return open && Date.parse(p.expiresAt) <= now.getTime() ? { ...p, status: 'expired' } : p;
       }
       const from = await this.d.limits.tierOf(id, tx);
       if (from === tier) throw new DomainError('VALIDATION_FAILED', `The member is already ${tier}`);
@@ -182,7 +185,8 @@ export class RiskTierChange {
     });
   }
 
-  private async requireOn(): Promise<void> {
+  /** FEATURE_OFF while the flag is off; a caller with input of its own asks before it reads that input. */
+  async requireOn(): Promise<void> {
     if (!(await this.d.flags.isOn(RISK_TIER_FLAG))) throw new DomainError('FEATURE_OFF', 'Risk level changes are not enabled');
   }
 
