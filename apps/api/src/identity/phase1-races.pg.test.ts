@@ -379,12 +379,13 @@ describe('T-1204 static probes (source, everywhere)', () => {
       legal: ['legal/service.ts'],
       'legal-propose': ['legal/admin.ts'],
       'member-send-key': ['wallet/per-diem-send-store.ts'], // one per key: before member-send-limit; never with a wallet lock (T-1731)
-      'member-send-limit': ['p2p/limits.ts'], // nested: after member-send-key or a wallet lock, always before the plan's usage row (T-1731)
+      'member-send-limit': ['p2p/limits.ts'], // nested: after member-send-key, a wallet lock or a risk level proposal's row, always before the plan's usage row (T-1731, T-1911)
       qualification: ['admin/qualification.ts', 'identity/evidence.ts'], // one member lock shared by request, decide and evidence upload
       'recipient-invite': ['p2p/recipient-invite.ts'],
       'recipient-profile': ['identity/recipient-profile.ts'],
       'referral-code': ['referral/referral.ts'],
       'request-link': ['p2p/request-link.ts'],
+      'webhook-attempt': ['events/store.ts'], // per message and endpoint: a claim takes one for each delivery after its row lock; a replay takes only this one (T-1823)
     });
   });
 

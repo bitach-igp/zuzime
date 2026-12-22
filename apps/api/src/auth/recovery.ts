@@ -1,12 +1,14 @@
 // Recovery (T-0114, REQ-AUTH-003): OTP recovery re-keys the account with a new passkey, signs out
 // every bound device, notifies them, and holds the account for 24 h: no money out, no new payees,
 // no agent grants. THR-01 (SIM swap) is the threat this answers.
+// T-1917 (REQ-AUTH-013): it also ends the Apple and Google links, so the new passkey is the only way in.
 import { DomainError } from '@zuz/domain';
 import type { Clock, NotifyPort, PasskeyRegistrationOptions, PasskeyRegistrationResponse } from '@zuz/ports';
 import type { Principal } from '../http.ts';
 import type { OtpService } from './otp.ts';
 import { requirePasskey, type PasskeyService } from './passkeys.ts';
 import type { IdentityRepository } from './repository.ts';
+import type { SocialTokenRevoker } from './social.ts';
 import type { TokenPair, TokenService } from './tokens.ts';
 
 export const RECOVERY_HOLD_MS = 24 * 3_600_000;
@@ -23,6 +25,8 @@ export function assertNotRestricted(principal: Pick<Principal, 'restrictedUntil'
     throw new DomainError('RECOVERY_HOLD', 'Your account was recently recovered; this action is available after the 24-hour hold', { restrictedUntil: principal.restrictedUntil });
   }
 }
+
+export type RecoveryRevoker = Pick<SocialTokenRevoker, 'openEndedCase' | 'revokeEnded'>;
 
 export interface RecoverInput {
   otpSessionToken: string;
@@ -41,6 +45,7 @@ export class RecoveryService {
   private readonly tokens: TokenService;
   private readonly notify: NotifyPort;
   private readonly clock: Clock;
+  private readonly revoker: (() => RecoveryRevoker) | undefined;
   constructor(
     repo: IdentityRepository,
     otp: OtpService,
@@ -48,7 +53,10 @@ export class RecoveryService {
     tokens: TokenService,
     notify: NotifyPort,
     clock: Clock,
+    /** Read at the time of use: the app builds the revoker after this service. The links end with or without it. */
+    revoker?: () => RecoveryRevoker,
   ) {
+    this.revoker = revoker;
     this.repo = repo;
     this.otp = otp;
     this.passkeys = passkeys;
@@ -60,8 +68,12 @@ export class RecoveryService {
   /**
    * Two-step like registration, and the two steps may reach two instances (T-1884): the first reads the otp-session without taking it, the
    * second takes it. The new credential is verified first; then everything that changes the account is ONE transaction, so any failure before
-   * its commit leaves the account as it was and the otp-session unspent. Notices, then tokens, come after the commit; a member whose tokens
-   * could not be issued signs in with the new passkey.
+   * its commit leaves the account as it was and the otp-session unspent. Notices, the Apple revoke, then tokens, come after the commit; a
+   * member whose tokens could not be issued signs in with the new passkey.
+   *
+   * Lock order (closure.ts holds the whole list): the `identity.otp_session` row, the `identity.user_account` row `for update`, then that
+   * member's session and passkey rows, the Apple and Google link rows of `ops.external_ref` with their `identity.federated_token` rows,
+   * their `identity.social_flow` rows, the new `ops.case` row of the revoke (a key of this link only), and the device row.
    */
   async recover(input: RecoverInput): Promise<{ options?: PasskeyRegistrationOptions; tokens?: TokenPair }> {
     const now = this.clock.now();
@@ -74,7 +86,7 @@ export class RecoveryService {
     const { cred, partyId } = await this.passkeys.verifyRecovery({ otpSessionToken, deviceId, response });
 
     const at = now.toISOString();
-    const { devices } = await this.repo.withTransaction(async (tx) => {
+    const { devices, appleToken } = await this.repo.withTransaction(async (tx, sql) => {
       // Taking the session first settles concurrent completions: exactly one gets it.
       const { phone } = await this.otp.consumeSession(otpSessionToken, 'recovery', tx);
       const account = await tx.lockUserByPhone(phone);
@@ -88,9 +100,17 @@ export class RecoveryService {
       await tx.removePasskeys(partyId);
       await this.tokens.revokeAll(partyId, 'otp_recovery', tx);
 
+      // T-1917: ending a link deletes its token, so the token is read first and its case written with the end.
+      const sealed = await tx.findFederatedToken(partyId, 'apple');
+      const appleToken = (await tx.endSocialLink(partyId, 'apple')) ? sealed : undefined;
+      await tx.endSocialLink(partyId, 'google');
+      await tx.dropSocialFlows(partyId);
+      // In memory there is no SQL to join: `revokeEnded` opens the case after the commit.
+      if (appleToken && sql) await this.revoker?.().openEndedCase(sql, partyId, appleToken, now);
+
       await tx.addPasskey({ credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId, deviceName, createdAt: at });
       await tx.upsertDevice({ partyId, deviceId, firstSeenAt: at, lastSeenAt: at });
-      return { devices };
+      return { devices, appleToken };
     });
     for (const d of devices) {
       if (d.deviceId === deviceId || !d.pushToken) continue;
@@ -99,6 +119,8 @@ export class RecoveryService {
         `recovery:${partyId}:${d.deviceId}:${now.getTime()}`,
       ).catch(() => undefined); // best effort: a dead push token never blocks recovery
     }
+    // A vendor call: after the commit, holding no lock. A failure leaves the case open and never undoes the recovery.
+    if (appleToken) await this.revoker?.().revokeEnded(partyId, appleToken, now);
     // After the commit, so they carry the hold; after the notices, so a failure here does not lose them.
     const tokens = await this.tokens.issue({ partyId, deviceId }, (tx) => requirePasskey(tx, cred.credentialId));
     return { tokens };

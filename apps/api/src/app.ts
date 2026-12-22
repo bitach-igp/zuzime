@@ -32,9 +32,13 @@ import { McpGateway } from './mcp/gateway.ts';
 import { McpHttp, toolContext } from './mcp/http.ts';
 import { lookup } from 'node:dns/promises';
 import { PreferenceService, preferenceHandlers } from './me/preferences.ts';
+import { notificationPreferenceHandlers } from './notify/preference-handlers.ts';
+import { PostgresPreferenceStore } from './notify/preferences.ts';
 import { RecipientProfileService, recipientProfileHandlers } from './identity/recipient-profile.ts';
 import { ReferralService, referralHandlers } from './referral/referral.ts';
 import { QualificationService, qualificationHandlers } from './admin/qualification.ts';
+import { riskTierHandlers } from './admin/risk-tier-handlers.ts';
+import { RiskTierChange } from './p2p/risk-tier-change.ts';
 import { RateService } from './fx/rates.ts';
 import { cardHandlers } from './cards/handlers.ts';
 import { perDiemCardHandlers } from './cards/per-diem-card-handlers.ts';
@@ -295,7 +299,7 @@ function buildServices(o: AppOptions) {
   const authEventDelivery = new AuthEventDelivery({ db: o.db, identity, notify: () => notifyPort, clock, metrics: stdoutMetrics });
   const passkeys = new PasskeyService(authPort, identity, tokens, clock, otp, { attributable: (partyId, code) => referral.attributable(partyId, code), attributeOn: (tx, partyId, code, now) => referral.attributeOn(tx, partyId, code, now) }, authEvents);
   const stepUp = new StepUpService(authPort, identity, clock);
-  const recovery = new RecoveryService(identity, otp, passkeys, tokens, notifyPort, clock);
+  const recovery = new RecoveryService(identity, otp, passkeys, tokens, notifyPort, clock, () => revoker);
   const ledger = new PostgresLedger(o.db);
   const accounts = new AccountService(o.db, ledger);
   const plans = new PlanService(o.db);
@@ -621,6 +625,7 @@ export function createApp(o: AppOptions): App {
     ...feeBillingHandlers({ billing: new FeeBilling(o.db), flags: s.flags, staffOf }),
     ...allowanceRunHandlers({ activities: new PostgresAllowanceActivities(o.db, s.ledger, s.accounts, s.approvals, s.transfers, s.institutionCredit, s.clock.now, { flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, kyb: s.kybGate }), perDiemProvider: accountBinding?.provider ?? 'none', credit: s.institutionCredit, flags: s.flags, staffOf, db: o.db, identity: s.identity, stepUp: s.stepUp }),
     ...creditHandlers(s.institutionCredit),
+    ...riskTierHandlers(new RiskTierChange({ db: o.db, approvals: s.approvals, audit: s.audit, limits: s.p2pLimits, flags: s.flags })),
     ...payoutAccountHandlers(s.payoutAccounts),
     ...kybHandlers(s.institutionKyb, new KybChecks({ db: o.db, kyb: s.institutionKyb, flags: s.flags, port: (m) => o.registry.resolve<KybPort>('kyb', m), provider: (m) => o.registry.bindingFor('kyb', m)?.provider ?? 'simulator' })),
     ...fxAdminHandlers(s.rates),
@@ -648,6 +653,7 @@ export function createApp(o: AppOptions): App {
     ...depositHandlers(s.deposits),
     ...caseHandlers(new OpsCases(o.db, s.audit, o.registry.bindingFor('funding', o.market)?.provider ?? 'simulator')),
     ...preferenceHandlers(s.preferences),
+    ...notificationPreferenceHandlers({ store: new PostgresPreferenceStore(o.db), db: o.db }),
     ...displayNameHandlers(s.displayNames),
     ...pushTokenHandlers(s.identity),
     ...fundingDetailsHandlers(s.fundingDetails),
@@ -696,7 +702,7 @@ export function createApp(o: AppOptions): App {
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffAuthHandlers({ auth: s.staffAuthServices.auth, stepUp: s.staffAuthServices.stepUp, jwks: o.staffJwks, clock: s.clock }) : {}),
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffPasskeyHandlers(s.staffAuthServices.passkeys) : {}),
     ...(o.staffJwks && o.staffJwks.length ? staffTeamHandlers(s.staffTeam) : {}),
-    ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit }), complaints: new ComplaintService(o.db, s.audit), alerts: new AlertService(o.db, s.audit) }),
+    ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit, flags: s.flags, limits: s.p2pLimits }), complaints: new ComplaintService(o.db, s.audit), alerts: new AlertService(o.db, s.audit) }),
   };
   // T-0066: money routes refuse a member with an unaccepted required document, behind legal.consentRequired.
   withConsentGate(handlers, CONSENT_GATED_OPERATIONS, { flags: s.flags, pending: (partyId, at) => legalService.pending(partyId, at) });

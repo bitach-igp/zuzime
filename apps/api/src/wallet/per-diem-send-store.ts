@@ -199,7 +199,49 @@ export async function insertSend(tx: SqlClient, ids: SendIds, input: NewPerDiemS
 export const sendByKey = (db: SqlClient, partyId: string, key: string): Promise<PerDiemSend | undefined> =>
   one(db, 'from_party_id = $1 and idempotency_key = $2', [partyId, key]);
 
+/** The member's own sends through one of their enrolments, newest first; two made at the same instant are ordered by id. */
+export async function sendsOf(db: SqlClient, partyId: string, enrolmentId: string, limit: number): Promise<PerDiemSend[]> {
+  const r = await db.query<Row>(
+    `select ${COLUMNS} from ops.per_diem_send where from_party_id = $1 and sender_enrolment_id = $2 order by created_at desc, id desc limit $3`,
+    [partyId, enrolmentId, limit],
+  );
+  return r.rows.map(toSend);
+}
+
+/** Whether `from` has ever paid `to`: a settled ledger send or a settled per-diem send, in that direction (a move's legs have one party). */
+export async function hasSettledSend(db: SqlClient, fromPartyId: string, toPartyId: string): Promise<boolean> {
+  const r = await db.query(
+    `select 1 from ops.per_diem_send where from_party_id = $1 and to_party_id = $2 and state = 'settled'
+     union all select 1 from ops.transfer where kind = 'p2p' and from_party_id = $1 and to_party_id = $2 and state = 'settled' limit 1`,
+    [fromPartyId, toPartyId],
+  );
+  return r.rows.length > 0;
+}
+
 export const sendById = (db: SqlClient, id: string): Promise<PerDiemSend | undefined> => one(db, 'id = $1', [id]);
+
+/** Where the next page starts: the last row's `(createdAt, id)`. */
+export interface SendCursor {
+  createdAt: Date;
+  id: string;
+}
+
+export interface SendPage {
+  sends: PerDiemSend[];
+  /** The last row's cursor when the page was full, else `undefined` (the next call starts again from the oldest). */
+  next: SendCursor | undefined;
+}
+
+/** This market's `held` sends whose hold has ended by `now`, oldest first, after `after` when given. */
+export async function dueHeldSends(db: SqlClient, market: Market, now: Date, { limit, after }: { limit: number; after?: SendCursor | undefined }): Promise<SendPage> {
+  const r = await db.query<Row>(
+    `select ${COLUMNS} from ops.per_diem_send where market = $1 and state = 'held' and hold_releases_at <= $2 and (created_at, id) > ($3, $4) order by created_at, id limit $5`,
+    [market, now, after ? after.createdAt : '-infinity', after ? after.id : '00000000-0000-0000-0000-000000000000', limit],
+  );
+  const sends = r.rows.map(toSend);
+  const last = sends[sends.length - 1];
+  return { sends, next: sends.length >= limit && last ? { createdAt: last.createdAt, id: last.id } : undefined };
+}
 
 /** The row, locked until the caller's transaction ends. */
 export const lockSend = (tx: SqlClient, id: string): Promise<PerDiemSend | undefined> => one(tx, 'id = $1 for update', [id]);

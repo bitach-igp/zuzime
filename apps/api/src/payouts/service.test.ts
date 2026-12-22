@@ -12,6 +12,7 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { DatabaseUnavailableError } from '../db.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
+import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { monthlyExport } from '../institutions/export.ts';
@@ -203,35 +204,27 @@ describe('TST-PO-002: cooling off, approval, settlement and reversal', () => {
     await expect(off.services.payouts.request(member, {}, 'po-off-1', now)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
   });
 
-  it('a replay of a payout the rail never took asks the rail again (503, no second journal); thirty minutes on it fails and reverses once and the member is told (T-0541)', async () => {
+  it('a replay of a payout with no rail answer asks the rail again (503, no second journal); thirty minutes on it is held, not reversed (T-0541, T-1907)', async () => {
     // Its own outage payout, so the test does not lean on an earlier one.
     expect((await payout({ payee: { iban: IL3, name: 'OUTAGE' }, amount: { minor: '50000', currency: 'ILS' } }, 'po-outage-2')).body).toMatchObject({ status: 503 });
     const t = (await app.services.transfers.byKey('po-outage-2'))!;
     expect(t.state).toBe('submitted');
     const before = await available();
-    const pushes = notifySim().sent.length;
     // Replayed with the same key while the rail is still down: the vendor is asked again, the answer is the outage, nothing doubles.
     expect((await payout({ payee: { iban: IL3, name: 'OUTAGE' }, amount: { minor: '50000', currency: 'ILS' } }, 'po-outage-2')).body).toMatchObject({ status: 503, code: 'PROVIDER_UNAVAILABLE' });
     expect(await journals(settleKey('po-outage-2'))).toBe(1);
     expect(await available()).toBe(before);
     expect((await app.services.transfers.get(t.id))!.state).toBe('submitted');
-    // Past thirty minutes with no vendor payout: failed, reversed once, the payer told.
     advance(31 * 60_000);
     await signInAgain();
     const r = await payout({ payee: { iban: IL3, name: 'OUTAGE' }, amount: { minor: '50000', currency: 'ILS' } }, 'po-outage-2');
-    expect(r.body).toMatchObject({ id: t.id, state: 'reversed' });
-    expect(await available()).toBe(before + 50_000n);
-    expect(await journals(`${settleKey('po-outage-2')}:reversal`)).toBe(1);
-    expect(await app.services.transfers.get(t.id)).toMatchObject({ state: 'failed', failureCode: 'PROVIDER_UNAVAILABLE' });
-    expect(notifySim().sent.slice(pushes).filter((n) => n.template === 'money.payout_failed')).toHaveLength(1);
-    // Again: nothing more happens.
-    await payout({ payee: { iban: IL3, name: 'OUTAGE' }, amount: { minor: '50000', currency: 'ILS' } }, 'po-outage-2');
-    expect(await available()).toBe(before + 50_000n);
-    expect(await journals(`${settleKey('po-outage-2')}:reversal`)).toBe(1);
-    expect((await db.query<{ n: number }>(`select count(*)::int as n from ops.case where kind = 'payout_stranded' and payload->>'transferId' = $1`, [t.id])).rows[0]!.n).toBe(1);
+    expect(r.body).toMatchObject({ id: t.id, state: 'processing', beingChecked: true });
+    expect(await available()).toBe(before);
+    expect(await journals(`${settleKey('po-outage-2')}:reversal`)).toBe(0);
+    expect((await db.query<{ n: number }>(`select count(*)::int as n from ops.case where kind = 'payout_outcome_unknown' and payload->>'transferId' = $1`, [t.id])).rows[0]!.n).toBe(1);
   });
 
-  it('the 30 minutes are counted from the first attempt to the second: at 29:59 the payout is still retried, at 30:00 it is failed and reversed (T-0541)', async () => {
+  it('the 30 minutes are counted from the first attempt: at 29:59 the payout is still retried, at 30:00 it is held (T-0541, T-1907)', async () => {
     expect((await payout({ payee: { iban: IL3, name: 'OUTAGE' }, amount: { minor: '50000', currency: 'ILS' } }, 'po-outage-3')).body).toMatchObject({ status: 503 });
     const t = (await app.services.transfers.byKey('po-outage-3'))!;
     const payouts = app.services.payouts;
@@ -240,9 +233,8 @@ describe('TST-PO-002: cooling off, approval, settlement and reversal', () => {
     expect((await app.services.transfers.get(t.id))!.state).toBe('submitted');
     advance(1_000);
     const out = await runPayout(payouts, await payouts.inputFor(t), 'po-outage-3', now);
-    expect(out.transfer.state).toBe('failed');
-    expect(await app.services.transfers.get(t.id)).toMatchObject({ state: 'failed', failureCode: 'PROVIDER_UNAVAILABLE' });
-    expect(await journals(`${settleKey('po-outage-3')}:reversal`)).toBe(1);
+    expect(out).toMatchObject({ waiting: 'review', transfer: { state: 'submitted' } });
+    expect(await journals(`${settleKey('po-outage-3')}:reversal`)).toBe(0);
   });
 
   it('a database failure after the rail accepted is not the rail being down: thirty minutes on, nothing is failed or reversed (T-1905)', async () => {
@@ -271,7 +263,7 @@ describe('TST-PO-002: cooling off, approval, settlement and reversal', () => {
     expect((await app.services.transfers.get(t.id))!.state).toBe('submitted');
     expect(await available()).toBe(before);
     expect(await journals(`${settleKey('po-db-fail')}:reversal`)).toBe(0);
-    expect((await db.query<{ n: number }>(`select count(*)::int as n from ops.case where kind = 'payout_stranded' and payload->>'transferId' = $1`, [t.id])).rows[0]!.n).toBe(0);
+    expect((await db.query<{ n: number }>(`select count(*)::int as n from ops.case where kind = 'payout_outcome_unknown' and payload->>'transferId' = $1`, [t.id])).rows[0]!.n).toBe(0);
   });
 
   it('a payout the old rail took is at a rail whatever the current provider: it is not sent again, and the sweep does not list it', async () => {
@@ -896,5 +888,44 @@ describe('T-0554: an institution payout whose approval is rejected or runs out e
         for (const x of got) expect(x.payee).toEqual(expected.get(x.id));
       }
     }, 120_000);
+  });
+});
+
+describe('T-1845: a payout notice is in the payer\'s language (REQ-NOT-001)', () => {
+  const chose = (partyId: string, language: 'en' | 'he') => new PostgresPreferenceStore(db).set(partyId, { language }, new Date());
+  async function consented(partyId: string, locale: 'en' | 'he') {
+    await db.query(`insert into legal.document_version (doc_key, version, title_en, title_he, body_en, body_he, hash, material, published_by, effective_at, published_at) values ('terms', 1, 'T', 'T', 'b', 'b', 'h', true, $1, $2, $2) on conflict do nothing`, [uuidv7(), new Date('2026-10-01T00:00:00Z')]);
+    await db.query(`insert into legal.consent (id, party_id, doc_key, version, hash, device_id, ip, locale, accepted_at) values ($1, $2, 'terms', 1, 'h', 'd1', null, $3, $4)`, [uuidv7(), partyId, locale, new Date('2026-10-02T00:00:00Z')]);
+  }
+  let seq = 0;
+  /** A member's own payout that the rail fails: the service ends it and pushes to them. */
+  async function told(prepare: (partyId: string) => Promise<unknown>) {
+    const n = seq++;
+    const partyId = uuidv7(now);
+    const token = `ExponentPushToken[lang-${n}]`;
+    await app.services.identity.createUser({ partyId, phone: `+97250188${String(4000 + n)}`, status: 'active', roles: ['member'], createdAt: now.toISOString() });
+    await app.services.identity.upsertDevice({ partyId, deviceId: `lang-${n}`, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: token });
+    await app.services.accounts.provisionMember(partyId);
+    await runLoad(app.services.loads, { payerPartyId: partyId, memberPartyId: partyId, method: 'card', amount: money(100_000n, 'ILS'), paymentMethodId: 'pm_ok' }, `lang-fund-${n}`, now);
+    await prepare(partyId);
+    const key = `lang-po-${n}`;
+    await app.services.payouts.request(partyId, { payee: { iban: IL2, name: 'FAIL' }, amount: { minor: '50000', currency: 'ILS' }, reference: 'tuition' }, key, now);
+    const t = (await app.services.transfers.byKey(key))!;
+    expect((await hook(sim().nextWebhook((await vendorPayoutOf(t.id))!))).status).toBe(200);
+    expect((await hook(sim().nextWebhook((await vendorPayoutOf(t.id))!))).status).toBe(200);
+    expect((await app.services.transfers.get(t.id))!.state).toBe('failed');
+    return notifySim().sent.filter((m) => m.to === token && m.template === 'money.payout_failed').map((m) => m.locale);
+  }
+
+  it('a member who chose Hebrew gets Hebrew', async () => {
+    expect(await told((id) => chose(id, 'he'))).toEqual(['he']);
+  });
+
+  it('a member with a Hebrew consent and no choice gets Hebrew', async () => {
+    expect(await told((id) => consented(id, 'he'))).toEqual(['he']);
+  });
+
+  it('a member with neither gets English', async () => {
+    expect(await told(async () => undefined)).toEqual(['en']);
   });
 });

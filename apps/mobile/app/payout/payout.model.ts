@@ -253,6 +253,9 @@ export const stateKey = (state: string): CopyKey => {
 };
 
 const FAILURES = ['INVALID_PAYEE', 'ACCOUNT_CLOSED', 'INSUFFICIENT_FUNDS', 'PROVIDER_UNAVAILABLE', 'APPROVAL_EXPIRED', 'REJECTED'] as const;
+/** The state line of one payout: one held for a person says it is being checked (T-1907). */
+export const headingKey = ({ state, beingChecked }: Pick<MemberPayout, 'state' | 'beingChecked'>): CopyKey => (beingChecked ? 'payout.state.beingChecked' : stateKey(state));
+
 /** The server's code only picks one of our lines: it is never shown. */
 export const failureKey = (code: string | undefined): CopyKey => {
   const known = FAILURES.find((f) => f === code);
@@ -263,7 +266,9 @@ export const failureKey = (code: string | undefined): CopyKey => {
 export const whenText = (iso: string, locale: Locale): string => new Date(iso).toLocaleString(intlLocale(locale));
 
 /** The lines under the state, for a payout that did not go through. The state decides first, then the reason. */
-export function outcomeKeys({ state, failureCode }: Pick<MemberPayout, 'state' | 'failureCode'>): CopyKey[] {
+export function outcomeKeys({ state, failureCode, beingChecked }: Pick<MemberPayout, 'state' | 'failureCode' | 'beingChecked'>): CopyKey[] {
+  // Held for a person (T-1907): neither sent nor returned is claimed.
+  if (beingChecked) return ['payout.detail.beingChecked'];
   const reason = failureKey(failureCode);
   // Returned money did leave the purse, so the line about it being spent first does not apply.
   if (state === 'reversed') return [failureCode === 'INSUFFICIENT_FUNDS' ? 'payout.failure.other' : reason, 'payout.detail.returned'];

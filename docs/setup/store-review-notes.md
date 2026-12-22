@@ -83,6 +83,13 @@ Also off, and named in the notes only as "off": invitations, request links and r
 `apps/mobile/store/listing.json` claims none of them. Flags are global: there is no per-account setting, so the notes say every
 account sees the same features, and a request to see money movement is answered with a demo video from staging (section 8).
 
+## The camera (T-1922)
+
+The scanner is behind `p2p.scanCode`. While the flag is on: Pay, then "Scan to pay", or Send and then "Scan a code". The camera is asked
+for only on that press; it reads a Zuz pay code on the phone and takes no photo. A build with the camera permission goes to the stores only
+for the release that switches the flag on, so H adds this location to Block 1 in that submission, and the row in the table below
+turns to "on" when the flag does.
+
 ## Claims against flags
 
 The notes claim only the "on" rows; the "off" rows are listed as off. The test reads `config/flags.json` for each row.
@@ -100,6 +107,7 @@ The notes claim only the "on" rows; the "off" rows are listed as off. The test r
 | Referral codes | `growth.referral` | off |
 | Wallet | `wallet.enabled` | off |
 | Sending to a person | `p2p.enabled` | off |
+| Scanning a pay code | `p2p.scanCode` | off |
 | Cards | `card.virtual` | off |
 | Erasure of contact data on closing | `phase1.accountErasure` | off |
 

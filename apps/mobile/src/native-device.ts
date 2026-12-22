@@ -7,7 +7,7 @@
 import type * as ExpoClipboard from 'expo-clipboard';
 import type * as ExpoDevice from 'expo-device';
 import type * as ExpoLocation from 'expo-location';
-import type { Clipboard, Device, DeviceInfo, Location, LocationResult } from './device.ts';
+import type { Camera, Clipboard, Device, DeviceInfo, Location, LocationResult } from './device.ts';
 
 /** What this app reads of `expo-device`. */
 export type DeviceFactsModule = Pick<typeof ExpoDevice, 'osVersion' | 'modelName' | 'deviceType' | 'DeviceType'>;
@@ -59,7 +59,7 @@ export function nativeClipboard(module: ClipboardModule): Clipboard {
   return { copy: async (text) => void (await module.setStringAsync(text)) };
 }
 
-/** The phone's `Device`. No camera and no contacts: those stay absent until their own cards bind them (M19, M13), so no new prompt appears. */
-export function nativeDevice(modules: { device: DeviceFactsModule; location: LocationModule; clipboard: ClipboardModule }, os: NativeOs): Device {
-  return { info: nativeDeviceInfo(modules.device, os), location: nativeLocation(modules.location), clipboard: nativeClipboard(modules.clipboard) };
+/** The phone's `Device`. The camera is the code scanner (T-1922), which asks only when pressed. No contacts: absent until its card binds them (M13). */
+export function nativeDevice(modules: { device: DeviceFactsModule; location: LocationModule; clipboard: ClipboardModule; camera: Camera }, os: NativeOs): Device {
+  return { info: nativeDeviceInfo(modules.device, os), location: nativeLocation(modules.location), clipboard: nativeClipboard(modules.clipboard), camera: modules.camera };
 }

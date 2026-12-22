@@ -38,6 +38,7 @@ import { claimSendKey } from '../wallet/per-diem-send-store.ts';
 import { RELEASE_JOURNAL_KIND, releaseKey, type P2pHoldService } from './holds.ts';
 import type { P2pLimitService } from './limits.ts';
 import { claimRequest } from './requests.ts';
+import { memberLanguage } from '../notify/language.ts';
 
 export const P2P_JOURNAL_KIND = 'p2p';
 export const RECEIVED_TEMPLATE = 'money.p2p_received';
@@ -565,14 +566,15 @@ export class P2pSendService implements SendActivities {
     if (!recipient) return;
     // The amount received and the transfer id only: the sender's name and the note are not for an SMS.
     const received = transfer.conversion?.received ?? transfer.amount;
+    const locale = await memberLanguage(this.d.db, transfer.toPartyId!);
     await this.d.notify.send(
-      { channel: 'sms', to: recipient.phone, template: RECEIVED_TEMPLATE, locale: 'en', data: { amount: received.minor.toString(), currency: received.currency, transferId: transfer.id }, category: 'money' },
+      { channel: 'sms', to: recipient.phone, template: RECEIVED_TEMPLATE, locale, data: { amount: received.minor.toString(), currency: received.currency, transferId: transfer.id }, category: 'money' },
       `${workflowId}:notify`,
     );
   }
 }
 
-function parse(fromPartyId: string, body: unknown): SendInput {
+export function parse(fromPartyId: string, body: unknown): SendInput {
   const b = (body ?? {}) as { toPartyId?: unknown; amount?: unknown; note?: unknown };
   if (typeof b.toPartyId !== 'string' || !isUuidShape(b.toPartyId)) throw new DomainError('VALIDATION_FAILED', 'toPartyId must be a member id');
   let amount: Money;
@@ -587,7 +589,7 @@ function parse(fromPartyId: string, body: unknown): SendInput {
 }
 
 /** What a send body's `recipientContext` carried, after validation; every field is present only when the sender gave it. */
-interface ParsedContext {
+export interface ParsedContext {
   recipientName?: string;
   category?: RecipientCategory;
   israelConnection?: string;
@@ -604,7 +606,7 @@ const missingField = (f: WizardField): DomainError => refuse(`recipientContext.$
  * member's app may hold a stale capabilities answer). With `wizard` (T-1183) every field is read in the order WIZARD_ORDER and checked; a field
  * missing is refused as `recipientContext.<field>` when `strict`, and left out (for the caller to merge with what is stored) when not.
  */
-function parseContext(body: unknown, wizard?: { organizations: readonly SendWizardOrganization[]; strict: boolean }): ParsedContext | undefined {
+export function parseContext(body: unknown, wizard?: { organizations: readonly SendWizardOrganization[]; strict: boolean }): ParsedContext | undefined {
   const raw = (body as { recipientContext?: unknown } | null)?.recipientContext;
   if (raw === undefined || raw === null) {
     if (wizard?.strict) throw missingField('recipientName');

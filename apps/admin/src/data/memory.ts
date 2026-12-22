@@ -3,7 +3,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
+import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -90,6 +90,8 @@ export function memoryAdminData(): AdminData {
   const complaints = seedComplaints(customers);
   const bindings = seedBindings();
   const flags = seedFlags();
+  const riskTiers = new Map<string, { tier: RiskTierName; setBy: string; reason: string; setAt: string }>();
+  const tierOf = (partyId: string): RiskTierName => riskTiers.get(partyId)?.tier ?? 'new';
   const audit: AuditRow[] = [];
   const log = (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void audit.push({ at: now.toISOString(), actor: actor.subject, action, subject, ...(detail ? { detail } : {}) });
   const flag = (key: string) => {
@@ -108,11 +110,39 @@ export function memoryAdminData(): AdminData {
     const live = planVersions.filter((v) => v.planCode === planCode && v.state === 'active' && v.effectiveFrom <= now.toISOString()).sort((a, b) => b.version - a.version)[0];
     for (const v of planVersions.filter((x) => x.planCode === planCode)) v.offered = v === live;
   };
-  const yeshiva: InstitutionDetail = { id: '01932e5a-0000-7000-8000-0000000000f1', name: 'Yeshivat Example', market: 'IL', activeStaff: 2, createdAt: T0, paymentReference: 'ZUZ-7M4QX2HD', balances: [money(0n, 'ILS'), money(0n, 'USD')], deposits: [], depositsOff: false, staff: [], pendingGrants: 0 };
+  const yeshiva: InstitutionDetail = { id: '01932e5a-0000-7000-8000-0000000000f1', name: 'Yeshivat Example', market: 'IL', activeStaff: 2, createdAt: T0, paymentReference: 'ZUZ-7M4QX2HD', balances: [money(0n, 'ILS'), money(0n, 'USD')], deposits: [], depositsOff: false, staff: [], pendingGrants: [] };
   // A second institution (T-1799) whose KYB is approved, so the demo and the tests have one with credit open.
-  const kollel: InstitutionDetail = { id: '01932e5a-0000-7000-8000-0000000000f2', name: 'Kollel Example', market: 'IL', activeStaff: 1, createdAt: T0, paymentReference: 'ZUZ-3K9PW5RT', balances: [money(0n, 'ILS'), money(0n, 'USD')], deposits: [], depositsOff: false, staff: [], pendingGrants: 0 };
+  const kollel: InstitutionDetail = { id: '01932e5a-0000-7000-8000-0000000000f2', name: 'Kollel Example', market: 'IL', activeStaff: 1, createdAt: T0, paymentReference: 'ZUZ-3K9PW5RT', balances: [money(0n, 'ILS'), money(0n, 'USD')], deposits: [], depositsOff: false, staff: [], pendingGrants: [] };
   const kollelKyb: Omit<KybView, 'blocking' | 'pendingApproval'> = { decision: { status: 'approved', risk: 'low', reasons: [], decidedAt: T0 }, people: [], checks: [] };
   const recorders = new Map<string, string>();
+  // Institutions created in the console (T-1800), and the attempt key that made each.
+  const created: InstitutionDetail[] = [];
+  const createdByKey = new Map<string, InstitutionDetail>();
+  const institutionRow = ({ id, name, market, activeStaff, createdAt }: InstitutionDetail) => ({ id, name, market, activeStaff, createdAt });
+  // Institution staff (T-1801), as the API does it: `staff` applies at once, finance and admin wait for a second admin, and nobody is staff of two institutions.
+  const grants: { key: string; institutionId: string; row: StaffGrantRow }[] = [];
+  const institutions = () => [yeshiva, kollel, ...created];
+  const institutionOf = (id: string): InstitutionDetail => {
+    const i = institutions().find((x) => x.id === id);
+    if (!i) throw new AdminDataError('NOT_FOUND', 'Institution not found');
+    return i;
+  };
+  const requireAdmin = (by: AdminActor) => {
+    if (!by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Only admins manage institution staff');
+  };
+  const requireAssignable = (institutionId: string, partyId: string) => {
+    if (!customers.some((c) => c.partyId === partyId)) throw new AdminDataError('NOT_FOUND', 'No member with that party id');
+    if (institutions().some((i) => i.id !== institutionId && i.staff.some((s) => s.partyId === partyId && s.active))) throw new AdminDataError('CONFLICT', 'Already staff of another institution', 'elsewhere');
+  };
+  const applyRole = (i: InstitutionDetail, partyId: string, role: StaffGrantRow['role']) => {
+    const member = { partyId, role, active: true, phoneMasked: `•••• ${customers.find((c) => c.partyId === partyId)!.phone.slice(-4)}` };
+    const at = i.staff.findIndex((s) => s.partyId === partyId);
+    if (!i.staff[at]?.active) i.activeStaff += 1;
+    if (at < 0) i.staff.push(member);
+    else i.staff[at] = member;
+    return structuredClone(member);
+  };
+  const openGrants = (institutionId: string) => grants.filter((g) => g.institutionId === institutionId && g.row.status === 'awaiting_second_approval' && g.row.expiresAt > new Date().toISOString()).map((g) => ({ ...g.row }));
   // The ops queue (T-0931): a shekel credit the bank feed could not place, and a balance break. A suspense case
   // recorded as a deposit notes it and resolves when the deposit posts, as the API does (T-0631).
   const opsCases: OpsCase[] = [
@@ -208,8 +238,9 @@ export function memoryAdminData(): AdminData {
     },
     async getCustomer(partyId) {
       const c = customers.find((x) => x.partyId === partyId);
-      return c ? structuredClone(c) : undefined;
+      return c ? { ...structuredClone(c), ...(flag(RISK_FLAG).on ? { riskTier: tierOf(partyId) } : {}) } : undefined;
     },
+    ...memoryRiskTiers(() => flag(RISK_FLAG).on, (id) => customers.some((c) => c.partyId === id), riskTiers, log),
     async listAlerts() {
       return structuredClone(alerts);
     },
@@ -306,12 +337,70 @@ export function memoryAdminData(): AdminData {
       return structuredClone(f);
     },
     async listInstitutions() {
-      const { id, name, market, activeStaff, createdAt } = yeshiva;
-      return [{ id, name, market, activeStaff, createdAt }, { id: kollel.id, name: kollel.name, market: kollel.market, activeStaff: kollel.activeStaff, createdAt: kollel.createdAt }];
+      return [yeshiva, kollel, ...created].map(institutionRow);
+    },
+    async createInstitution(input, key, by, now) {
+      if (!by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Only admins create institutions');
+      const again = createdByKey.get(key);
+      if (again) {
+        if (again.name !== input.name || again.market !== input.market) throw new AdminDataError('CONFLICT', 'This key created a different institution');
+        return institutionRow(again);
+      }
+      const id = `01932e5a-0000-7000-8000-${(0xa00000 + created.length).toString(16).padStart(12, '0')}`;
+      const made: InstitutionDetail = { id, name: input.name, market: input.market, activeStaff: 0, createdAt: now.toISOString(), balances: [money(0n, 'ILS'), money(0n, 'USD')], deposits: [], depositsOff: false, staff: [], pendingGrants: [] };
+      created.push(made);
+      createdByKey.set(key, made);
+      log(by, 'institution.create', id, now, input.reason);
+      return institutionRow(made);
     },
     async getInstitution(id, by) {
-      if (id === kollel.id) return structuredClone(kollel);
-      return id === yeshiva.id ? { ...yeshiva, deposits: yeshiva.deposits.map((d) => depositView(d, by)) } : undefined;
+      const other = [kollel, ...created].find((i) => i.id === id);
+      if (other) return { ...structuredClone(other), pendingGrants: openGrants(id) };
+      return id === yeshiva.id ? { ...yeshiva, staff: structuredClone(yeshiva.staff), pendingGrants: openGrants(id), deposits: yeshiva.deposits.map((d) => depositView(d, by)) } : undefined;
+    },
+    async assignInstitutionStaff(institutionId, input, key, by, now) {
+      requireAdmin(by);
+      const i = institutionOf(institutionId);
+      requireAssignable(institutionId, input.partyId);
+      if (input.role === 'staff') {
+        const same = i.staff.find((s) => s.partyId === input.partyId && s.active && s.role === 'staff');
+        if (same) return { staff: { ...same } };
+        const staff = applyRole(i, input.partyId, 'staff');
+        log(by, 'institution.staff.grant', input.partyId, now, input.reason);
+        return { staff };
+      }
+      const scoped = `${institutionId}:${input.partyId}:${input.role}:${key}`;
+      let g = grants.find((x) => x.key === scoped);
+      if (!g) {
+        const id = `01932e5a-0000-7000-8000-${(0xb00000 + grants.length).toString(16).padStart(12, '0')}`;
+        g = { key: scoped, institutionId, row: { id, ...input, requestedBy: by.subject, status: 'awaiting_second_approval', expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString() } };
+        grants.push(g);
+        log(by, 'institution.staff.propose', input.partyId, now, input.reason);
+      }
+      return { grant: { ...g.row } };
+    },
+    async removeInstitutionStaff(institutionId, partyId, reason, by, now) {
+      requireAdmin(by);
+      const i = institutionOf(institutionId);
+      const member = i.staff.find((s) => s.partyId === partyId);
+      if (!member) throw new AdminDataError('NOT_FOUND', 'Not staff of this institution');
+      if (!member.active) return;
+      member.active = false;
+      i.activeStaff -= 1;
+      log(by, 'institution.staff.remove', partyId, now, reason);
+    },
+    async approveStaffGrant(grantId, by, now) {
+      requireAdmin(by);
+      const g = grants.find((x) => x.row.id === grantId);
+      if (!g) throw new AdminDataError('NOT_FOUND', 'Staff grant not found');
+      if (g.row.status !== 'awaiting_second_approval') throw new AdminDataError('CONFLICT', `Request already ${g.row.status}`, 'decided');
+      if (g.row.expiresAt <= now.toISOString()) throw new AdminDataError('CONFLICT', 'Request expired', 'expired');
+      requireAssignable(g.institutionId, g.row.partyId);
+      if (g.row.requestedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
+      g.row.status = 'approved';
+      applyRole(institutionOf(g.institutionId), g.row.partyId, g.row.role);
+      log(by, 'institution.staff.grant', g.row.partyId, now, g.row.reason);
+      return { applied: true };
     },
     async recordDeposit(institutionId, input, by, now) {
       if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
@@ -350,6 +439,7 @@ export function memoryAdminData(): AdminData {
       return depositView(d, by);
     },
 
+    ...memoryFx(log),
     async listPlanVersions() {
       return structuredClone(planVersions);
     },
@@ -577,6 +667,78 @@ export function memoryAdminData(): AdminData {
   };
 }
 
+// Risk levels (T-1913): off with its flag, one open proposal per member, decided by a compliance person who did not propose it.
+const RISK_FLAG = 'compliance.riskTierChange';
+const riskLimit = (ils: bigint, usd: bigint) => ({ ILS: money(ils, 'ILS'), USD: money(usd, 'USD') });
+const RISK_LIMITS: RiskTierRecord['limits'] = { new: riskLimit(100_000n, 30_000n), standard: riskLimit(500_000n, 150_000n), trusted: riskLimit(2_000_000n, 600_000n) };
+
+function memoryRiskTiers(
+  on: () => boolean,
+  isMember: (partyId: string) => boolean,
+  tiers: Map<string, { tier: RiskTierName; setBy: string; reason: string; setAt: string }>,
+  log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void,
+): Pick<AdminData, 'getRiskTier' | 'listRiskTierProposals' | 'proposeRiskTier' | 'approveRiskTier' | 'rejectRiskTier'> {
+  const proposals: (RiskTierProposalRow & { key: string })[] = [];
+  const row = (p: RiskTierProposalRow & { key: string }): RiskTierProposalRow => {
+    const out: RiskTierProposalRow & { key?: string } = { ...p };
+    delete out.key;
+    return out;
+  };
+  const isOpen = (p: RiskTierProposalRow, at: string) => p.status === 'awaiting_second_approval' && p.expiresAt > at;
+  const guard = (by: AdminActor) => {
+    if (!on()) throw new AdminDataError('CONFLICT', 'Risk level changes are not enabled', 'off');
+    if (!by.roles.includes('compliance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz compliance changes a risk level');
+  };
+  const decide = (id: string, by: AdminActor, now: Date): RiskTierProposalRow & { key: string } => {
+    guard(by);
+    const p = proposals.find((x) => x.id === id);
+    if (!p) throw new AdminDataError('NOT_FOUND', 'Risk level proposal not found');
+    if (!isOpen(p, now.toISOString())) throw new AdminDataError('CONFLICT', 'This proposal is no longer open');
+    if (p.proposedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'A different compliance person decides a risk level change');
+    return p;
+  };
+  return {
+    async getRiskTier(partyId) {
+      if (!on() || !isMember(partyId)) return undefined;
+      const set = tiers.get(partyId);
+      const open = proposals.find((p) => p.partyId === partyId && isOpen(p, new Date().toISOString()));
+      return { ...(set ?? { tier: 'new' }), limits: structuredClone(RISK_LIMITS), raiseBlockedBy: [], ...(open ? { open: row(open) } : {}) };
+    },
+    async listRiskTierProposals() {
+      return on() ? proposals.filter((p) => isOpen(p, new Date().toISOString())).map(row) : undefined;
+    },
+    async proposeRiskTier(partyId, input, by, now) {
+      guard(by);
+      if (!isMember(partyId)) throw new AdminDataError('NOT_FOUND', 'Member not found');
+      const again = proposals.find((p) => p.partyId === partyId && p.key === input.key);
+      if (again) {
+        if (again.to !== input.tier || again.reason !== input.reason || again.proposedBy !== by.subject) throw new AdminDataError('CONFLICT', 'This Idempotency-Key proposed a different change');
+        return row(again);
+      }
+      const from = tiers.get(partyId)?.tier ?? 'new';
+      if (from === input.tier) throw new AdminDataError('INVALID', 'The member is already at that level');
+      if (proposals.some((p) => p.partyId === partyId && isOpen(p, now.toISOString()))) throw new AdminDataError('CONFLICT', 'A change is already open');
+      const p = { id: `risk-${proposals.length + 1}`, key: input.key, partyId, from, to: input.tier, reason: input.reason, proposedBy: by.subject, status: 'awaiting_second_approval' as const, expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString() };
+      proposals.push(p);
+      log(by, 'risk_tier.proposed', partyId, now, input.reason);
+      return row(p);
+    },
+    async approveRiskTier(id, by, now) {
+      const p = decide(id, by, now);
+      p.status = 'approved';
+      tiers.set(p.partyId, { tier: p.to, setBy: by.subject, reason: p.reason, setAt: now.toISOString() });
+      log(by, 'risk_tier.approved', p.partyId, now, p.reason);
+      return row(p);
+    },
+    async rejectRiskTier(id, reason, by, now) {
+      const p = decide(id, by, now);
+      p.status = 'rejected';
+      log(by, 'risk_tier.rejected', p.partyId, now, reason);
+      return row(p);
+    },
+  };
+}
+
 // A14 Team (T-1496): the seeded staff list and the API's rules for it (T-1487, T-1488): two people for an invite, a role change, a removal, a re-enrolment
 // and a reinstatement (neither the proposer nor the subject approves); at least two active admins stay; suspension is one admin at once; an invite or
 // re-enrolment code is answered once, in the approve, and a replay says it was shown. The code is made here, never kept: only the approver's decision is.
@@ -777,6 +939,55 @@ function memoryLegal(log: (actor: AdminActor, action: string, subject: string, n
       else inForce.push(next);
       log(by, 'legal_document.publish', `${p.docKey}:${version}`, now);
       return structuredClone(p);
+    },
+  };
+}
+
+// A15 Club FX rates (T-1804): the API's two-person rule. The proposal counts as the proposer's decision, so the proposer can
+// neither approve nor reject it; an approval puts the rate in force for 24 hours and supersedes the one before.
+function memoryFx(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listFxRates' | 'proposeFxRate' | 'approveFxRate' | 'rejectFxRate'> {
+  const day = 24 * 60 * 60_000;
+  const seeded = new Date();
+  const rates: FxRateRow[] = [
+    { id: '01932e5a-0000-7000-8000-00000000f501', pair: 'USD/ILS', version: 1, mid: '3.700000', source: 'manual', status: 'active', validFrom: seeded.toISOString(), validUntil: new Date(seeded.getTime() + day).toISOString(), proposedBy: 'staff-finance-1', reason: 'Demo seed', createdAt: seeded.toISOString() },
+  ];
+  const requireFinance = (by: AdminActor) => {
+    if (!by.roles.includes('finance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz finance changes rates');
+  };
+  const decidable = (id: string, by: AdminActor): FxRateRow => {
+    requireFinance(by);
+    const r = rates.find((x) => x.id === id);
+    if (!r) throw new AdminDataError('NOT_FOUND', 'Rate proposal not found');
+    if (r.status !== 'proposed') throw new AdminDataError('CONFLICT', `This rate is already ${r.status}`);
+    if (r.proposedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
+    return r;
+  };
+  return {
+    async listFxRates() {
+      const at = new Date().toISOString();
+      const current = rates.find((r) => r.status === 'active' && (r.validUntil ?? '') > at);
+      return structuredClone({ ...(current ? { current } : {}), items: rates });
+    },
+    async proposeFxRate(input, by, now) {
+      requireFinance(by);
+      const [whole, frac = ''] = input.mid.split('.');
+      const r: FxRateRow = { id: crypto.randomUUID(), pair: 'USD/ILS', version: rates.length + 1, mid: `${BigInt(whole!)}.${frac.padEnd(6, '0')}`, source: 'manual', status: 'proposed', proposedBy: by.subject, reason: input.reason, createdAt: now.toISOString() };
+      rates.unshift(r);
+      log(by, 'fx_rate.propose', r.pair, now, input.reason);
+      return structuredClone(r);
+    },
+    async approveFxRate(id, by, now) {
+      const r = decidable(id, by);
+      for (const x of rates) if (x.status === 'active') x.status = 'superseded';
+      Object.assign(r, { status: 'active', validFrom: now.toISOString(), validUntil: new Date(now.getTime() + day).toISOString() });
+      log(by, 'fx_rate.activate', r.pair, now);
+      return structuredClone(r);
+    },
+    async rejectFxRate(id, reason, by, now) {
+      const r = decidable(id, by);
+      r.status = 'rejected';
+      log(by, 'fx_rate.reject', r.pair, now, reason);
+      return structuredClone(r);
     },
   };
 }

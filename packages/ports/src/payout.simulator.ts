@@ -8,7 +8,9 @@ import { ibanChecksumOk, isIsraeliIban, PayoutError, type Payee, type PayeeValid
 export class PayoutSimulator implements PayoutPort {
   private readonly payouts = new Map<string, Payout>();
   private readonly idem = new IdempotencyStore<Payout>();
-  private readonly events = new Map<string, { eventId: string; payout: Payout }>();
+  private readonly events = new Map<string, { eventId: string; payout: Payout; idempotencyKey?: string }>();
+  /** The creation key of each payout, which its status webhooks carry. */
+  private readonly keys = new Map<string, string>();
   private readonly ids = new Sequence('po');
   private readonly evIds = new Sequence('evt');
 
@@ -34,6 +36,7 @@ export class PayoutSimulator implements PayoutPort {
     return this.idem.run(key, async () => {
       const p: Payout = { payoutId: this.ids.next(), payee: input.payee, amount: input.amount, status: 'submitted' };
       this.payouts.set(p.payoutId, p);
+      this.keys.set(p.payoutId, key);
       return { ...p };
     });
   }
@@ -42,15 +45,15 @@ export class PayoutSimulator implements PayoutPort {
     return { ...this.must(payoutId) };
   }
 
-  async parseWebhook(headers: Record<string, string>, rawBody: string): Promise<{ eventId: string; payout: Payout }> {
+  async parseWebhook(headers: Record<string, string>, rawBody: string): Promise<{ eventId: string; payout: Payout; idempotencyKey?: string }> {
     if (headers['x-sim-signature'] !== 'sim') throw new PayoutError('BAD_SIGNATURE', 'Webhook signature invalid');
-    const b = JSON.parse(rawBody) as { eventId: string; payoutId: string; status: PayoutStatus; failureReason?: string };
+    const b = JSON.parse(rawBody) as { eventId: string; payoutId: string; status: PayoutStatus; failureReason?: string; idempotencyKey?: string };
     const prior = this.events.get(b.eventId);
     if (prior) return prior;
     const p = this.must(b.payoutId);
     const next: Payout = { ...p, status: b.status, ...(b.failureReason ? { failureReason: b.failureReason } : {}) };
     this.payouts.set(p.payoutId, next);
-    const out = { eventId: b.eventId, payout: { ...next } };
+    const out = { eventId: b.eventId, payout: { ...next }, ...(b.idempotencyKey ? { idempotencyKey: b.idempotencyKey } : {}) };
     this.events.set(b.eventId, out);
     return out;
   }
@@ -59,7 +62,8 @@ export class PayoutSimulator implements PayoutPort {
   nextWebhook(payoutId: string): { headers: Record<string, string>; rawBody: string } {
     const p = this.must(payoutId);
     const fail = p.payee.name === 'FAIL';
-    const body = { eventId: this.evIds.next(), payoutId, status: fail ? 'failed' : 'settled', ...(fail ? { failureReason: 'ACCOUNT_CLOSED' } : {}), amount: toWire(p.amount) };
+    const key = this.keys.get(payoutId);
+    const body = { eventId: this.evIds.next(), payoutId, ...(key ? { idempotencyKey: key } : {}), status: fail ? 'failed' : 'settled', ...(fail ? { failureReason: 'ACCOUNT_CLOSED' } : {}), amount: toWire(p.amount) };
     return { headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify(body) };
   }
 

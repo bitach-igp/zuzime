@@ -283,6 +283,8 @@ export interface IdentityRepository {
   takeSocialCode(claim: SocialCodeClaim, now: string): Promise<SocialCodeTaken | undefined>;
   /** Removes a flow that is finished with without an exchange (a refused or cancelled callback). */
   dropSocialFlow(flowId: string): Promise<void>;
+  /** Removes every flow of the member (their link flows; a sign-in flow names no member), so none can finish afterwards (T-1917). */
+  dropSocialFlows(partyId: string): Promise<void>;
 
   /** The member linked to this IdP subject, if any. */
   findSocialLink(provider: FederatedLinkProvider, subject: string): Promise<string | undefined>;
@@ -594,6 +596,9 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   }
   async dropSocialFlow(flowId: string) {
     this.del(this.socialFlows, flowId);
+  }
+  async dropSocialFlows(partyId: string) {
+    for (const [id, row] of this.socialFlows) if (row.flow.partyId === partyId) this.del(this.socialFlows, id);
   }
 
   async findSocialLink(provider: FederatedLinkProvider, subject: string) {

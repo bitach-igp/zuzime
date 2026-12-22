@@ -370,11 +370,16 @@ test('the web header check names every missing header, and the webhook check fai
   await web({ 'strict-transport-security': 'max-age=31536000', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'self'; frame-ancestors 'none'" });
 });
 
-test('the webhook check wants a real 401 invalid_signature, skips a 404 and fails anything else', async () => {
+test('the webhook check wants a real 401 invalid_signature, skips a 404 or the closed route and fails anything else', async () => {
   const hook = (res, webhookPath = '/v1/webhooks/crowded') => buildChecks().find((x) => x.name === 'webhook-bad-signature').run({ client: makeClient({ fetchImpl: async () => res() }), urls: { api: parseTarget('https://api.example', 'api') }, webhookPath });
   const problem = (status, code) => () => new globalThis.Response(JSON.stringify({ status, code }), { status });
   assert.match(await hook(problem(401, 'invalid_signature')), /401 invalid_signature/);
-  await assert.rejects(() => hook(problem(404, 'FEATURE_OFF')), (e) => e.constructor.name === 'Skip' && /404/.test(e.message));
+  await assert.rejects(() => hook(problem(404, 'NOT_FOUND')), (e) => e.constructor.name === 'Skip' && /404/.test(e.message));
+  const closed = () => new globalThis.Response(JSON.stringify({ status: 429, code: 'RATE_LIMITED', title: 'US banking is not available' }), { status: 429 });
+  await assert.rejects(() => hook(closed), (e) => e.constructor.name === 'Skip' && /429/.test(e.message));
+  // Any other 429, a rate limit's among them, is not the closed route; a 503 is a failure.
+  await assert.rejects(() => hook(problem(429, 'RATE_LIMITED')), (e) => e.constructor.name !== 'Skip' && /wanted 401/.test(e.message));
+  await assert.rejects(() => hook(problem(503, 'PROVIDER_UNAVAILABLE')), (e) => e.constructor.name !== 'Skip' && /wanted 401/.test(e.message));
   await assert.rejects(() => hook(problem(401, 'UNAUTHENTICATED')), /invalid_signature/);
   await assert.rejects(() => hook(problem(422, 'VALIDATION_FAILED')), /wanted 401/);
   await assert.rejects(() => hook(problem(200, 'x')), /accepted with 200/);

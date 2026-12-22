@@ -2,7 +2,7 @@
 // 72 h) and a replay UI. Given a 500 from the receiver, retries at 5 s, 5 m, 30 m, 2 h, 8 h, 24 h.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
-import { EventsSimulator, RETRY_SCHEDULE_MS, fixedClock, type AdvanceableClock, type DeliveryAttempt, type EventsPort } from '@zuz/ports';
+import { EventsError, EventsSimulator, RETRY_SCHEDULE_MS, fixedClock, type AdvanceableClock, type DeliveryAttempt, type EventsPort } from '@zuz/ports';
 import { exportJWK, generateKeyPair } from 'jose';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
@@ -86,6 +86,56 @@ describe('outbound webhooks (REQ-NOT-002)', () => {
     expect(rotated.secret).not.toBe(ep.secret);
     expect(rotated.previousSecretValidUntil).toBe(new Date(clock.now().getTime() + 24 * 3_600_000).toISOString());
     expect((await db.query<{ rotated_at: string | null }>('select rotated_at from notify.outbound_endpoint where endpoint_id = $1', [ep.endpointId])).rows[0]!.rotated_at).toBeTruthy();
+  });
+
+  it('rotatedAt is the time of the latest rotation, whichever key is repeated', async () => {
+    const ep = await svc.createEndpoint({ institutionId, url: 'https://console.yeshiva.example/hooks/v3', eventTypes: ['collection.paid'], createdBy: staff }, clock.now());
+    const rotatedAt = async () => (await svc.endpoints(institutionId)).find((e) => e.endpointId === ep.endpointId)!.rotatedAt;
+    const first = clock.now().toISOString();
+    const one = await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-a');
+    clock.advance(3_600_000);
+    const two = await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-a');
+    expect(two.secret).toBe(one.secret);
+    expect(await rotatedAt()).toBe(first);
+    const second = clock.now().toISOString();
+    await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-b');
+    expect(await rotatedAt()).toBe(second);
+    clock.advance(3_600_000);
+    await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-a');
+    expect(await rotatedAt()).toBe(second);
+  });
+
+  it('a repeat records a rotation whose time was not written here, also over an earlier one', async () => {
+    const ep = await svc.createEndpoint({ institutionId, url: 'https://console.yeshiva.example/hooks/v4', eventTypes: ['collection.paid'], createdBy: staff }, clock.now());
+    await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-c');
+    clock.advance(3_600_000);
+    const at = clock.now().toISOString();
+    await sim.rotateSecret(ep.endpointId, `rotate:${ep.endpointId}:key-rotate-d`);
+    clock.advance(3_600_000);
+    await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-d');
+    expect((await svc.endpoints(institutionId)).find((e) => e.endpointId === ep.endpointId)!.rotatedAt).toBe(at);
+  });
+
+  it('rotatedAt only moves forward when an earlier rotation is written last', async () => {
+    const ep = await svc.createEndpoint({ institutionId, url: 'https://console.yeshiva.example/hooks/v6', eventTypes: ['collection.paid'], createdBy: staff }, clock.now());
+    const port = { rotateSecret: async (_id: string, key: string) => ({ ...ep, rotatedAt: key.endsWith(':earlier') ? '2026-11-07T10:00:00.000Z' : '2026-11-07T11:00:00.000Z' }) } as unknown as EventsPort;
+    const both = new OutboundEventsService(db, port);
+    await both.rotateSecret(ep.endpointId, clock.now(), 'later');
+    await both.rotateSecret(ep.endpointId, clock.now(), 'earlier');
+    expect((await both.endpoints(institutionId)).find((e) => e.endpointId === ep.endpointId)!.rotatedAt).toBe('2026-11-07T11:00:00.000Z');
+  });
+
+  it('publish hands the drain transaction to the port', async () => {
+    const seen: unknown[] = [];
+    const port = { send: async (_e: unknown, _k: string, tx?: unknown) => (seen.push(tx), { messageId: `msg_tx_${seen.length}`, attempts: [] }) } as unknown as EventsPort;
+    const tx = { query: db.query.bind(db) };
+    await new OutboundEventsService(db, port).publish({ id: '910001', aggregate: 'collection', aggregateId: uuidv7(), type: 'collection.paid', payload: { institutionId }, createdAt: clock.now().toISOString() }, tx);
+    expect(seen).toEqual([tx]);
+  });
+
+  it('a create whose endpoint the port no longer has is a 409', async () => {
+    const port = { createEndpoint: async () => Promise.reject(new EventsError('UNKNOWN_ENDPOINT', 'gone')) } as unknown as EventsPort;
+    await expect(new OutboundEventsService(db, port).createEndpoint({ institutionId, url: 'https://console.yeshiva.example/hooks/v5', eventTypes: ['collection.paid'], createdBy: staff }, clock.now())).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
   });
 });
 

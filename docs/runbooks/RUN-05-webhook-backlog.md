@@ -4,7 +4,7 @@ Alert: `webhook_lag` (newest unprocessed `ops.inbound_event` older than 5 minute
 Related: REQ-LED-003, REQ-NOT-002; every port that sends webhooks (`/hooks/{provider}`)
 
 ## First five minutes
-1. Is ingress healthy? Check 5xx on `/hooks/*` in the API panel. A 5xx means the provider is retrying and we are not storing; a 2xx with lag means we store but do not process.
+1. Is ingress healthy? Check 5xx on `/hooks/*` and `/webhooks/*` in the API panel. A 5xx means the provider is retrying and we are not storing; a 2xx with lag means we store but do not process.
 2. Check worker health: the consumer that drains `ops.inbound_event` is in `apps/worker`; a crashed worker is the usual cause. Restart it; scale the worker service's desired count if the queue is large.
 3. Nothing to flip: a backlog is safe. Events are stored first and processed by `(provider, event id)`, so a late event is still an exact event (REQ-LED-003).
 4. Tell `#incidents` with the lag and the provider.
@@ -14,6 +14,34 @@ Related: REQ-LED-003, REQ-NOT-002; every port that sends webhooks (`/hooks/{prov
 - Verify dedupe after a replay: one journal per event id (`ledger.journal.idempotency_key`), one transfer transition per event.
 - If a provider's signature verification is what failed (a rotated secret), rotate ours in the secrets manager and replay; the stored body is intact for forensics.
 - A lag that grows without a worker crash can mean a workflow body is looping: find the looping transfer by its idempotency key and read its row in `ops.transfer`; the sweep picks it up by its key.
+
+## Crowded: events we missed
+The facts about the sender here are stated by the vendor 2026-12-22, not yet observed.
+
+The sender retries timeouts, 429 and most 5xx answers for about two days, and does not retry 403 or 404. It expects a 2xx within 30 seconds.
+The receiver's path is exactly `/webhooks/crowded` or `/v1/webhooks/crowded`.
+
+A person runs this on the desktop, in bash, with `CROWDED_BASE_URL` set (it ends in `/api/v1`). The token is read without echo and goes to
+curl on stdin, never on the command line:
+
+    read -rsp "Crowded token: " CROWDED_API_TOKEN; echo; export CROWDED_API_TOKEN
+
+1. Turn on the flag the missed events need, before any replay:
+   - institution events (bank application, ACH, and the collections and payments of an institution's chapter): `institutions.usBanking`;
+   - wallet events (payments of a member chapter and hosted loads): `wallet.enabled`;
+   - transaction events also need `ledger.projection`, and card authorization events `ledger.projection` and `ledger.projection.cardAuthorizations`:
+     with these off the event is stored and not applied.
+2. List the registrations: `node tools/crowded-webhooks.mjs list`. Several endpoints may be registered; do steps 3 to 5 for each of ours.
+3. List what was missed (the list is paged: read every page):
+
+       printf 'header = "Authorization: Bearer %s"\n' "$CROWDED_API_TOKEN" | curl -sS -g -K - "$CROWDED_BASE_URL/webhooks/<webhookId>/events?filter[status]=dlq"
+
+4. Replay each row with the row's `id`, **not** its `eventId`:
+
+       printf 'header = "Authorization: Bearer %s"\n' "$CROWDED_API_TOKEN" | curl -sS -K - -X POST "$CROWDED_BASE_URL/webhooks/<webhookId>/events/<id>/retry"
+
+5. List again until no `dlq` row is left, then check "Verify it is over". A repeat of an event we already hold is a no-op (`eventId`).
+   Afterwards: `unset CROWDED_API_TOKEN`.
 
 ## Member message
 — (none; delays under an hour are inside the product's promises) · Channel: none
