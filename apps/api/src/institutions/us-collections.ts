@@ -13,9 +13,9 @@ import { DomainError, isUuidShape, money, toWire, uuidv7, type Money } from '@zu
 import { InstitutionBankingError, type InstitutionBankingPort, type ProviderRegistry } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
-import type { Database } from '../db.ts';
+import type { SqlClient, Database } from '../db.ts';
 import { created, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
-import { institutionStaff, type StaffOf } from './staff-role.ts';
+import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
 import { openCase } from '../ops/cases.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import type { KybGate } from './kyb-gate.ts';
@@ -87,7 +87,7 @@ export class UsCollections {
   }
 
   /** Marks a batch's items for collection in the US and answers each funder's payment page. Safe to repeat: the provider's keys are the item and the batch. */
-  async collect(institutionId: string, batchId: string, body: unknown, actorId: string, now: Date): Promise<UsCollectionView> {
+  async collect(institutionId: string, batchId: string, body: unknown, actorId: string, now: Date, check?: (tx: SqlClient) => Promise<void>): Promise<UsCollectionView> {
     await this.requireOn();
     const funders = parseFunders(body);
     const acct = await this.d.usBanking.account(institutionId);
@@ -100,7 +100,9 @@ export class UsCollections {
     if (items.length !== funders.length) throw new DomainError('VALIDATION_FAILED', 'Every fee item must belong to this batch');
     // Under a lock on the items: the fee is still due (or already collected here), no purse journal exists, and the marker is written BEFORE the provider is
     // called, so the purse cannot pay a fee whose page is about to go out. A failed provider call leaves the marker; repeating the call finishes the job.
+    // `check` runs first in this transaction, ahead of the item locks: what it throws leaves no marker and reaches no provider.
     await this.d.db.transaction(async (tx) => {
+      await check?.(tx);
       const locked = (await tx.query<ItemRow>('select id, institution_id, batch_id, amount_minor::text, currency, status from org.fee_item where id = any($1::uuid[]) order by id for update', [funders.map((f) => f.feeItemId)])).rows;
       const marked = new Set((await tx.query<{ fee_item_id: string }>('select fee_item_id from org.fee_us_collect where fee_item_id = any($1::uuid[])', [funders.map((f) => f.feeItemId)])).rows.map((r) => r.fee_item_id));
       for (const it of locked) {
@@ -218,8 +220,9 @@ export function usCollectionsHandlers(svc: UsCollections, staffOf: StaffOf): Rec
       requireIdempotencyKey(req);
       const institutionId = req.params['id'] ?? '';
       if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
-      // The row was read directly before this write: nothing is awaited between the two.
-      return created(await svc.collect(institutionId, req.params['batchId'] ?? '', req.body, p.partyId, req.now));
+      // The row again, in the transaction that marks the items for collection.
+      const still = (tx: SqlClient) => staffStill(staffOf, p.partyId, institutionId, ['finance', 'admin'], () => new DomainError('NOT_FOUND', 'Institution not found'), tx);
+      return created(await svc.collect(institutionId, req.params['batchId'] ?? '', req.body, p.partyId, req.now, still));
     }),
   };
 }

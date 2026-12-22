@@ -207,8 +207,11 @@ export class InstitutionUsFunding {
     return { quoteId: id, amount: toWire(amount), fee: toWire(fee), ...(arrivesOn ? { arrivesOn } : {}), expiresAt: expiresAt.toISOString(), holder: acct.holder };
   }
 
-  /** Asks for the funding the quote priced. The same key and quote answer the same request. */
-  async request(institutionId: string, actorId: string, body: unknown, key: string, now: Date): Promise<UsFundingView> {
+  /**
+   * Asks for the funding the quote priced. The same key and quote answer the same request. Here, in `approve` and in `cancel`, `check` runs
+   * first inside the writing transaction, ahead of its locks; what it throws rolls the write back.
+   */
+  async request(institutionId: string, actorId: string, body: unknown, key: string, now: Date, check?: (tx: SqlClient) => Promise<void>): Promise<UsFundingView> {
     await this.requireOn();
     const quoteId = (body as { quoteId?: unknown } | null)?.quoteId;
     if (typeof quoteId !== 'string' || !isUuidShape(quoteId)) throw new DomainError('VALIDATION_FAILED', 'quoteId is required');
@@ -218,6 +221,7 @@ export class InstitutionUsFunding {
     if (acct.holder === 'platform' && !(await this.d.flags.isOn(DEPOSITS_FLAG))) throw new DomainError('FEATURE_OFF', 'Deposits are not available');
     if (acct.holder === 'platform' && !acct.sharesPlatformAccount && !this.d.collectionAccountRef()) throw new DomainError('VALIDATION_FAILED', 'Zuz\'s US collection account is not set up yet');
     const id = await this.d.db.transaction(async (tx) => {
+      await check?.(tx);
       await tx.query('select 1 from org.institution where id = $1 for update', [institutionId]);
       const prior = (await tx.query<RequestRow>('select * from org.us_funding_request where institution_id = $1 and idempotency_key = $2', [institutionId, key])).rows[0];
       if (prior) {
@@ -238,12 +242,13 @@ export class InstitutionUsFunding {
   }
 
   /** The second approver: never the person who asked. Sends the money, or leaves it approved for the sweep to send. */
-  async approve(institutionId: string, requestId: string, actorId: string, now: Date): Promise<UsFundingView> {
+  async approve(institutionId: string, requestId: string, actorId: string, now: Date, check?: (tx: SqlClient) => Promise<void>): Promise<UsFundingView> {
     await this.requireOn();
     const req = await this.requireRequest(institutionId, requestId);
     if (req.requested_by === actorId) throw new DomainError('FORBIDDEN', 'The person who asked for the funding cannot approve it');
     await this.open(institutionId);
     const moved = await this.d.db.transaction(async (tx) => {
+      await check?.(tx);
       await tx.query('select 1 from org.us_funding_request where id = $1 for update', [requestId]);
       if (fold(await this.events(requestId, tx)).status !== 'awaiting_approval') return false;
       await this.append(tx, requestId, 'approved', actorId, {}, now);
@@ -349,10 +354,12 @@ export class InstitutionUsFunding {
   }
 
   /** Cancels a request nobody has claimed yet, or an ACH the bank still holds as pending. A claimed send is not cancelled. */
-  async cancel(institutionId: string, requestId: string, actorId: string, now: Date): Promise<UsFundingView> {
+  async cancel(institutionId: string, requestId: string, actorId: string, now: Date, check?: (tx: SqlClient) => Promise<void>): Promise<UsFundingView> {
     await this.requireOn();
     await this.requireRequest(institutionId, requestId);
+    // For an ACH already with the bank the transaction only reads: after `check`, one read of the US account precedes the bank's cancel.
     const route = await this.d.db.transaction(async (tx) => {
+      await check?.(tx);
       await tx.query('select 1 from org.us_funding_request where id = $1 for update', [requestId]);
       const s = fold(await this.events(requestId, tx));
       if (s.status === 'awaiting_approval' || s.status === 'approved') {
@@ -509,8 +516,8 @@ export function usFundingHandlers(svc: InstitutionUsFunding, stepUp: StepUpServi
     if (staff.role !== 'finance' && staff.role !== 'admin') throw new DomainError('FORBIDDEN', 'Only finance staff and admins fund the master account');
     return { institutionId, partyId: p.partyId };
   };
-  /** The row again, directly before a write that orders or moves money (the service's transactions follow this read). */
-  const still = (institutionId: string, partyId: string) => staffStill(staffOf, partyId, institutionId, ['finance', 'admin'], () => new DomainError('NOT_FOUND', 'Institution not found'));
+  /** The row again, for the service to read inside the transaction that orders, approves or cancels a funding. */
+  const still = (institutionId: string, partyId: string) => (tx: SqlClient) => staffStill(staffOf, partyId, institutionId, ['finance', 'admin'], () => new DomainError('NOT_FOUND', 'Institution not found'), tx);
   return {
     quoteInstitutionUsFunding: route(async (req) => {
       const { institutionId, partyId } = await own(req);
@@ -520,9 +527,7 @@ export function usFundingHandlers(svc: InstitutionUsFunding, stepUp: StepUpServi
       const { institutionId, partyId } = await own(req);
       await requireStepUp(stepUp, req);
       assertNotRestricted(requirePrincipal(req), 'payout', req.now);
-      const key = requireIdempotencyKey(req);
-      await still(institutionId, partyId);
-      return created(await svc.request(institutionId, partyId, req.body, key, req.now));
+      return created(await svc.request(institutionId, partyId, req.body, requireIdempotencyKey(req), req.now, still(institutionId, partyId)));
     }),
     listInstitutionUsFunding: route(async (req) => {
       const { institutionId } = await own(req);
@@ -532,14 +537,12 @@ export function usFundingHandlers(svc: InstitutionUsFunding, stepUp: StepUpServi
       const { institutionId, partyId } = await own(req);
       await requireStepUp(stepUp, req);
       assertNotRestricted(requirePrincipal(req), 'payout', req.now);
-      await still(institutionId, partyId);
-      return ok(await svc.approve(institutionId, req.params['requestId'] ?? '', partyId, req.now));
+      return ok(await svc.approve(institutionId, req.params['requestId'] ?? '', partyId, req.now, still(institutionId, partyId)));
     }),
     cancelInstitutionUsFunding: route(async (req) => {
       const { institutionId, partyId } = await own(req);
       await requireStepUp(stepUp, req);
-      await still(institutionId, partyId);
-      return ok(await svc.cancel(institutionId, req.params['requestId'] ?? '', partyId, req.now));
+      return ok(await svc.cancel(institutionId, req.params['requestId'] ?? '', partyId, req.now, still(institutionId, partyId)));
     }),
   };
 }

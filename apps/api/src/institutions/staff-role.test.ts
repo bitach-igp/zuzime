@@ -5,7 +5,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { uuidv7 } from '@zuz/domain';
+import { money, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -82,13 +82,21 @@ const answer = (r: Awaited<ReturnType<typeof send>>) => {
   return { status: r.status, code: b.code, detail: b.detail };
 };
 
-/** Every row an institution action could write. */
-const WRITTEN = ['org.allowance_schedule', 'org.allowance_schedule_request', 'org.allowance_payment', 'org.fee_batch', 'org.fee_item', 'org.staff_invite', 'ops.approval_request', 'ops.approval_decision', 'ops.transfer', 'ops.transfer_event', 'ledger.journal', 'audit.entry'];
+/** Every table an institution action could write to. A run's preview row is counted apart: a run is previewed before the row is read again. */
+const WRITTEN = [
+  'org.allowance_schedule', 'org.allowance_schedule_request', 'org.allowance_payment', 'org.fee_batch', 'org.fee_item', 'org.fee_us_collect', 'org.us_funding_quote', 'org.us_funding_request',
+  'org.us_funding_event', 'org.staff_invite', 'ops.payee', 'ops.approval_request', 'ops.approval_decision', 'ops.transfer', 'ops.transfer_event', 'ledger.journal', 'audit.entry',
+];
+const count = async (from: string): Promise<number> => (await db.query<{ n: number }>(`select count(*)::int as n from ${from}`)).rows[0]!.n;
 const written = async (): Promise<Record<string, number>> =>
-  Object.fromEntries(await Promise.all(WRITTEN.map(async (t) => [t, (await db.query<{ n: number }>(`select count(*)::int as n from ${t}`)).rows[0]!.n] as const)));
+  Object.fromEntries(await Promise.all([...WRITTEN, `org.allowance_run where status <> 'preview'`].map(async (t) => [t, await count(t)] as const)));
+const previews = () => count(`org.allowance_run where status = 'preview'`);
 
 let scheduleId = '';
 let waitingPayout = '';
+let waitingFunding = '';
+let feeBatch = '';
+const feeItem = uuidv7(NOW);
 const memberId = uuidv7(NOW);
 
 const allowance = (): Call => ({ method: 'POST', url: `/institutions/${IL}/allowance-runs`, body: { scheduleId, date: '2026-11-12', dryRun: false } });
@@ -122,9 +130,9 @@ const actions: Action[] = [
   at('quoteInstitutionUsFunding', US, 'finance', 'POST', () => `/institutions/${US}/us-funding/quote`, { amount: DOLLAR }, BOTH),
   at('createInstitutionUsFunding', US, 'finance', 'POST', () => `/institutions/${US}/us-funding`, { amount: DOLLAR }, BOTH),
   at('listInstitutionUsFunding', US, 'finance', 'GET', () => `/institutions/${US}/us-funding`, undefined, BOTH),
-  at('approveInstitutionUsFunding', US, 'finance', 'POST', () => `/institutions/${US}/us-funding/${uuidv7(NOW)}/approve`, undefined, BOTH),
-  at('cancelInstitutionUsFunding', US, 'finance', 'POST', () => `/institutions/${US}/us-funding/${uuidv7(NOW)}/cancel`, undefined, BOTH),
-  at('collectFeeBatchInUs', US, 'finance', 'POST', () => `/institutions/${US}/fee-batches/${uuidv7(NOW)}/us-collection`, {}, BOTH),
+  at('approveInstitutionUsFunding', US, 'finance', 'POST', () => `/institutions/${US}/us-funding/${waitingFunding}/approve`, undefined, BOTH),
+  at('cancelInstitutionUsFunding', US, 'finance', 'POST', () => `/institutions/${US}/us-funding/${waitingFunding}/cancel`, undefined, BOTH),
+  { name: 'collectFeeBatchInUs', inst: US, role: 'finance', ...BOTH, call: () => ({ method: 'POST', url: `/institutions/${US}/fee-batches/${feeBatch}/us-collection`, body: { funders: [{ feeItemId: feeItem, name: 'Parent', email: 'parent@example.com', mobile: '+12125550100' }] } }) },
   at('getInstitutionStatement', IL, 'finance', 'GET', () => `/institutions/${IL}/statement?month=2026-11`, undefined, BOTH),
   at('exportInstitutionStatement', IL, 'finance', 'GET', () => `/institutions/${IL}/statement/export?month=2026-11&format=csv`, undefined, BOTH),
   at('getInstitutionUsBanking', US, 'finance', 'GET', () => `/institutions/${US}/us-banking`, undefined, BOTH),
@@ -137,9 +145,19 @@ const actions: Action[] = [
   at('deleteWebhookEndpoint', IL, 'admin', 'DELETE', () => `/institutions/${IL}/webhook-endpoints/${uuidv7(NOW)}`),
 ];
 
+/** A funding the second finance member asked for, waiting for another's approval. */
+async function fundingAsked(): Promise<string> {
+  await row(second, US, 'finance');
+  const q = await send(second.as.finance, { method: 'POST', url: `/institutions/${US}/us-funding/quote`, body: { amount: DOLLAR } });
+  const r = await send(second.as.finance, { method: 'POST', url: `/institutions/${US}/us-funding`, body: { quoteId: (q.body as { quoteId: string }).quoteId } }, true);
+  expect(r.status, JSON.stringify(r.body)).toBe(201);
+  return (r.body as { id: string }).id;
+}
+
 beforeAll(async () => {
   db = await createTestDatabase();
-  app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags });
+  const host = new SimulatorHost();
+  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags, usCollectionCounterpartyRef: 'cp_zuz' });
   await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL'), ($2, 'Yeshiva of Example', 'US'), ($3, 'Other', 'IL')`, [IL, US, OTHER]);
   for (const i of [IL, US, OTHER]) await decideKyb(db, i);
   await verifiedPayoutAccount(db, IL);
@@ -152,11 +170,24 @@ beforeAll(async () => {
   await app.services.ledger.post({ idempotencyKey: 'fund-t1898:settle', kind: 'deposit', effectiveAt: NOW, postings: [{ accountId: await app.services.accounts.systemAccount('partner_settlement', 'ILS'), currency: 'ILS', amountMinor: 10_000_000n }, { accountId: await app.services.accounts.institutionAccount(IL, 'ILS'), currency: 'ILS', amountMinor: -10_000_000n }], metadata: { institutionId: IL } });
   scheduleId = uuidv7();
   await db.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by) values ($1, $2, 'Weekly', 100, 'ILS', 'weekly', '[]', $3)`, [scheduleId, IL, second.partyId]);
-  // A payout over ₪5,000, waiting for a second finance member.
+  // A payout over ₪5,000 to a payee already paid once (no cooling-off), waiting for a second finance member.
+  await db.query(`insert into ops.payee (id, party_id, iban, iban_last4, name, validated_at, first_settled_at, created_at) values ($1, $2, 'IL620108000000099999999', '9999', 'Test institution', $3, $3, $3)`, [uuidv7(NOW), IL, NOW]);
   await row(second, IL, 'finance');
   const made = await send(second.as.finance, { method: 'POST', url: `/institutions/${IL}/payouts`, body: { amount: { minor: '600000', currency: 'ILS' }, reference: 'roof' } }, true);
   expect(made.status).toBe(201);
+  expect(made.body).toMatchObject({ state: 'awaiting_second_approval' });
   waitingPayout = (made.body as { id: string }).id;
+  // The US institution's own account at the bank, a fee batch in dollars, and a funding waiting for a second approval.
+  const bank = host.simulators['institution-banking'];
+  await app.services.usBanking.link(US, second.partyId, { holder: 'institution', usEntity: { legalName: 'American Friends of Example', ein: '12-3456789' } }, 't1898-link-01', '198.51.100.4', NOW);
+  const ref = (await db.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'institution_us_banking' and entity_id = $1`, [US])).rows[0]!.external_id;
+  bank.decide(ref);
+  bank.post(ref, 'credit', money(10_000_000n, 'USD'), 'Wire in');
+  await app.services.usBanking.read(US, NOW);
+  feeBatch = uuidv7(NOW);
+  await db.query(`insert into org.fee_batch (id, idempotency_key, institution_id, description, amount_minor, currency, due_at, member_count, request_hash, created_by, created_at) values ($1, 't1898-batch', $2, 'Tuition', 100, 'USD', '2026-12-01', 1, 'x', $3, $4)`, [feeBatch, US, second.partyId, NOW]);
+  await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at, created_at, batch_id) values ($1, $2, $3, 'Tuition', 100, 'USD', 'due', '2026-12-01', $4, $5)`, [feeItem, US, student, NOW, feeBatch]);
+  waitingFunding = await fundingAsked();
 }, 60_000);
 afterAll(async () => db.close());
 afterEach(() => {
@@ -226,15 +257,29 @@ describe('a write that moves or orders money reads the row again before it write
     ['createInstitutionUsFunding', 'stepUp'],
     ['approveInstitutionUsFunding', 'stepUp'],
     ['cancelInstitutionUsFunding', 'stepUp'],
+    ['collectFeeBatchInUs', 'flag'],
   ];
 
   it.each(writes)('%s: a role changed during the request refuses it, and nothing is ordered', async (name, when) => {
     const x = actions.find((a) => a.name === name)!;
     await row(me, x.inst, 'finance');
+    // A funding is asked for with a quote of one's own.
+    const q = name === 'createInstitutionUsFunding' ? await send(me.as.finance, { method: 'POST', url: `/institutions/${US}/us-funding/quote`, body: { amount: DOLLAR } }) : undefined;
+    const call = q ? { ...x.call(), body: { quoteId: (q.body as { quoteId: string }).quoteId } } : x.call();
     const before = await written();
     duringRequest(when, () => row(me, x.inst, 'staff'));
-    expect(answer(await send(me.as.finance, x.call(), true))).toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(answer(await send(me.as.finance, call, true))).toMatchObject({ status: 403, code: 'FORBIDDEN' });
     expect(await written()).toEqual(before);
+  });
+
+  it('a run refused after its preview leaves the preview row and nothing else', async () => {
+    await row(me, IL, 'finance');
+    const call = { ...allowance(), body: { scheduleId, date: '2026-11-19', dryRun: false } };
+    const [before, seen] = [await written(), await previews()];
+    duringRequest('stepUp', () => row(me, IL, 'staff'));
+    expect(answer(await send(me.as.finance, call, true))).toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(await written()).toEqual(before);
+    expect(await previews()).toBe(seen + 1);
   });
 
   it('a person removed during the request is answered as a removed person', async () => {
@@ -292,14 +337,39 @@ describe('the routes that ask for an institution role', () => {
     expect(reading.sort()).toEqual([...READS_THE_ROW, ...ROW_ONLY].sort());
   }, 60_000);
 
-  it('ask through institutionStaff: no other code requires an institution role of a token', () => {
-    const src = join(dirname(fileURLToPath(import.meta.url)), '..');
-    const files = readdirSync(src, { recursive: true, encoding: 'utf8' })
+  const src = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const files = () =>
+    readdirSync(src, { recursive: true, encoding: 'utf8' })
       .filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts'))
-      .map((f) => ({ name: relative(src, join(src, f)), text: readFileSync(join(src, f), 'utf8') }));
+      .map((f) => ({ name: relative(src, join(src, f)).replaceAll('\\', '/'), text: readFileSync(join(src, f), 'utf8') }));
+
+  /**
+   * Who else may look a party up in org.staff, and how often. None of them decides what the caller may do at an institution: a new place
+   * that needs that asks `institutionStaff` (or `staffOf`).
+   */
+  const BY_PARTY: Record<string, number> = {
+    'app.ts': 1, // `staffOf` itself
+    'admin/institutions.ts': 4, // the console's admins, about the person they manage
+    'institutions/application.ts': 1, // whether an applicant already has an institution
+    'institutions/team.ts': 6, // invites, and the person a team change is about
+    'institutions/staff-deprovision.ts': 2, // the person the directory removed
+    'institutions/staff-idp-link.ts': 1, // the person being linked
+    'institutions/staff-names.ts': 1, // display names
+    'institutions/staff-sso.ts': 2, // whether a sign-in's person is still active
+  };
+  it('look a party up in org.staff only in the written places', () => {
+    const found: Record<string, number> = {};
+    for (const { name, text } of files()) {
+      const n = [...text.matchAll(/\borg\.staff\b(?![_.])[^`;]{0,200}?\bparty_id\s*=\s*(?:any\()?\$/g)].length;
+      if (n) found[name] = n;
+    }
+    expect(found).toEqual(BY_PARTY);
+  });
+
+  it('ask through institutionStaff: no other code requires an institution role of a token', () => {
     const found: string[] = [];
-    for (const { name, text } of files) {
-      if (name === 'http.ts' || name === join('institutions', 'staff-role.ts')) continue;
+    for (const { name, text } of files()) {
+      if (name === 'http.ts' || name === 'institutions/staff-role.ts') continue;
       // Every role is written out, so a list held in a name cannot carry an institution role past this.
       for (const [, args] of text.matchAll(/\brequireRole\(([^)]*)\)/g)) {
         if (!/^\s*\w+(\s*,\s*'(?!org_)\w+')+\s*$/.test(args!)) found.push(`${name}: requireRole(${args})`);
