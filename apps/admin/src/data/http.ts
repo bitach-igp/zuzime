@@ -214,12 +214,16 @@ const riskRecord = (v: Schemas['AdminRiskTier']): RiskTierRecord => ({
 const RAISE_BLOCKS: readonly RaiseBlock[] = ['account_closed', 'recovery_hold', 'open_alert', 'kyc_level'];
 /** The API's refusals of the proposer deciding their own proposal. */
 const RISK_SAME_PERSON = ['A different compliance person decides a risk level change', 'This person already decided'];
-/** A read that answers undefined while risk level changes are off, or there is no such member. */
+/**
+ * A risk level read: undefined while the changes are off, or there is no such member. Whatever else goes wrong, a lost
+ * connection or an answer that cannot be read included, is an AdminDataError, so a caller can say that nothing was read.
+ */
 const unlessOff = async <T>(read: () => Promise<T>): Promise<T | undefined> => {
   try {
     return await read();
   } catch (e) {
     if (e instanceof ApiError && (e.problem.code === 'FEATURE_OFF' || e.problem.code === 'NOT_FOUND')) return undefined;
+    if (!(e instanceof ApiError)) throw new AdminDataError('UNAVAILABLE', 'The risk level could not be read');
     return mapError(e);
   }
 };

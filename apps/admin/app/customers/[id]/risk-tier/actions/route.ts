@@ -47,8 +47,9 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
   if (action !== 'approve' && action !== 'reject') return to(`${back}?error=NOT_FOUND`);
   const requestId = form('requestId') ?? '';
   const typed: RiskTyped = action === 'reject' ? { action, requestId, reason: form('reason') } : { action };
-  // A refused approval has nothing typed: it goes back to the page with its code, unless the API named what stops it.
-  const refused = (status: number, code: string, words = riskErrorWords(code)!): Response => (action === 'reject' ? stay(typed, status, code, words) : to(`${back}?error=${code}`));
+  // A refused approval has nothing typed: it goes back to the page with its code. It is answered in place when the API named
+  // what stops it, or when the changes are off, since the page is not found then.
+  const refused = (status: number, code: string, words = riskErrorWords(code)!): Response => (action === 'reject' || code === 'FEATURE_OFF' ? stay(typed, status, code, words) : to(`${back}?error=${code}`));
   let reason = '';
   if (action === 'reject') {
     const parsed = parseRejectReason(form('reason'));
@@ -63,12 +64,13 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
     if (!(e instanceof AdminDataError)) throw e;
     return refused(503, `${action.toUpperCase()}_NOT_SENT`);
   }
+  if (proposal === 'off') return refused(404, 'FEATURE_OFF');
   if (!proposal) return refused(409, 'NOT_OPEN');
   if (isProposer(proposal, by)) return refused(422, 'SAME_APPROVER');
   try {
     if (action === 'reject') {
       const answered = await data.rejectRiskTier(proposal.id, reason, by, now);
-      return answered.status === 'rejected' ? to(`${back}?done=rejected`) : refused(409, 'NOT_APPLIED');
+      return answered.status === 'rejected' ? to(`${back}?done=rejected`) : refused(409, 'REJECT_NOT_APPLIED');
     }
     const answered = await data.approveRiskTier(proposal.id, by, now);
     return answered.status === 'approved' ? to(`${back}?done=approved`) : refused(409, 'NOT_APPLIED');

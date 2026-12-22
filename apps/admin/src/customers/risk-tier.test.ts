@@ -3,6 +3,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { money } from '@zuz/domain';
+import { exportJWK, generateKeyPair } from 'jose';
 import type * as Types from '../data/types.ts';
 import type { AdminData, CustomerRecord, RiskTierProposalRow, RiskTierRecord } from '../data/types.ts';
 import { STEP_UP_PROMPT_HEADER } from '../ui/step-up-copy.ts';
@@ -48,7 +49,7 @@ describe('risk level view (T-1913, TST-ADM-007)', () => {
   it('has words for each code, and an unknown code reads as a general one', () => {
     for (const code of ['account_closed', 'recovery_hold', 'open_alert', 'kyc_level'] as const) expect(riskBlockWords(code)).toMatch(/\w/);
     for (const code of ['proposed', 'approved', 'rejected']) expect(riskDoneWords(code)).toMatch(/\w/);
-    for (const code of ['INVALID', 'RATE_LIMITED', 'FEATURE_OFF', 'BLOCKED', 'PROPOSE_CONFLICT', 'PROPOSE_SETTLED', 'PROPOSE_UNKNOWN', 'APPROVE_CONFLICT', 'APPROVE_UNKNOWN', 'APPROVE_NOT_SENT', 'REJECT_CONFLICT', 'REJECT_UNKNOWN', 'REJECT_NOT_SENT', 'NOT_OPEN', 'NOT_APPLIED', 'SAME_APPROVER', 'FORBIDDEN', 'NOT_FOUND', 'STEP_UP_REQUIRED']) {
+    for (const code of ['INVALID', 'RATE_LIMITED', 'FEATURE_OFF', 'BLOCKED', 'PROPOSE_CONFLICT', 'PROPOSE_SETTLED', 'PROPOSE_UNKNOWN', 'APPROVE_CONFLICT', 'APPROVE_UNKNOWN', 'APPROVE_NOT_SENT', 'REJECT_CONFLICT', 'REJECT_UNKNOWN', 'REJECT_NOT_SENT', 'REJECT_NOT_APPLIED', 'NOT_OPEN', 'NOT_APPLIED', 'SAME_APPROVER', 'FORBIDDEN', 'NOT_FOUND', 'STEP_UP_REQUIRED']) {
       expect(riskErrorWords(code), code).not.toBe(riskErrorWords('toString'));
     }
     expect(riskErrorWords('toString')).toMatch(/Something went wrong/);
@@ -125,7 +126,10 @@ describe('the risk level page and its actions (T-1913, TST-ADM-007)', () => {
     expect(html).toContain('aria-label="Approve this change"');
     expect(html).toContain('aria-label="Turn this change down"');
     current!.open = { ...open, from: 'new' };
-    expect(await page()).toContain('turn it down and propose again');
+    html = await page();
+    expect(html).toContain('turn it down and propose again');
+    expect(html).not.toContain('aria-label="Approve this change"');
+    expect(html).toContain('aria-label="Turn this change down"');
   });
 
   it('lists what stops a raise and offers only lower levels; only compliance proposes', async () => {
@@ -206,7 +210,6 @@ describe('the risk level page and its actions (T-1913, TST-ADM-007)', () => {
       [new types.RiskTierOutcomeUnknownError('x'), 'APPROVE_UNKNOWN'],
       [new types.AdminDataError('CONFLICT', 'x'), 'APPROVE_CONFLICT'],
       [new types.AdminDataError('SAME_APPROVER', 'x'), 'SAME_APPROVER'],
-      [new types.AdminDataError('CONFLICT', 'x', 'off'), 'FEATURE_OFF'],
     ] as const) {
       data.approveRiskTier!.mockRejectedValueOnce(error);
       expect(to(await send(approve))).toBe(`${back}?error=${code}`);
@@ -242,6 +245,66 @@ describe('the risk level page and its actions (T-1913, TST-ADM-007)', () => {
     expect(await words(await send(reject, true))).toBe(riskErrorWords('REJECT_NOT_SENT'));
     expect(data.rejectRiskTier).toHaveBeenCalledTimes(3);
     expect((await send({ ...reject, reason: '' }, true)).status).toBe(422);
+  });
+
+  it('says the changes are off, and keeps a reason, when a decision finds them off', async () => {
+    actor = CORA;
+    const off = riskErrorWords('FEATURE_OFF')!;
+    const approve = { action: 'approve', requestId: ID };
+    const answers = async (fields: Record<string, string>) => {
+      const plain = await send(fields);
+      expect([plain.status, to(plain)]).toEqual([404, null]);
+      const html = await plain.text();
+      expect(html).toContain(off);
+      const prompted = await send(fields, true);
+      expect([prompted.status, await words(prompted)]).toEqual([404, off]);
+      return html;
+    };
+    current = undefined;
+    await answers(approve);
+    expect(await answers(reject)).toContain('value="Typed &amp; &quot;kept&quot;"');
+    expect([data.approveRiskTier!.mock.calls.length, data.rejectRiskTier!.mock.calls.length]).toEqual([0, 0]);
+    current = { ...structuredClone(view), open };
+    data.approveRiskTier!.mockRejectedValue(new types.AdminDataError('CONFLICT', 'x', 'off'));
+    await answers(approve);
+  });
+
+  it('words an unconfirmed rejection so that it reads true on the page that answers a plain post', async () => {
+    current!.open = open;
+    actor = CORA;
+    data.rejectRiskTier!.mockResolvedValueOnce({ ...open });
+    const res = await send(reject);
+    const html = await res.text();
+    expect([res.status, to(res)]).toEqual([409, null]);
+    expect(html).toContain(riskErrorWords('REJECT_NOT_APPLIED')!);
+    expect(html).not.toMatch(/\bbelow\b/);
+    expect(riskErrorWords('REJECT_NOT_APPLIED')).toContain('turned down');
+  });
+
+  it('answers a read that gets no usable answer as not sent, through the HTTP data source', async () => {
+    const { httpAdminData } = await import('../data/http.ts');
+    const { staffSigner } = await import('../auth/staff-token.ts');
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    actor = CORA;
+    for (const answer of [async () => Promise.reject(new TypeError('fetch failed')), async () => new Response('<html>', { status: 200, headers: { 'content-type': 'application/json' } })]) {
+      const posts: string[] = [];
+      const fetchImpl: typeof fetch = async (url, init) => {
+        if (init?.method === 'POST') posts.push(String(url));
+        return new URL(String(url)).pathname.endsWith('/admin/alerts') ? Response.json({ items: [] }) : answer();
+      };
+      data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => CORA, fetch: fetchImpl }) as unknown as typeof data;
+      expect(to(await send({ action: 'approve', requestId: ID }))).toBe(`${back}?error=APPROVE_NOT_SENT`);
+      const res = await send(reject);
+      expect([res.status, to(res)]).toEqual([503, null]);
+      const html = await res.text();
+      expect(html).toContain('value="Typed &amp; &quot;kept&quot;"');
+      expect(html).toContain(riskErrorWords('REJECT_NOT_SENT')!);
+      expect(await words(await send(reject, true))).toBe(riskErrorWords('REJECT_NOT_SENT'));
+      const list = renderToStaticMarkup(await (await import('../../app/compliance/page.tsx')).default());
+      expect(list).toContain('could not be read');
+      expect(posts).toEqual([]);
+    }
   });
 
   it('lists the open proposals on the compliance page, each with a link and its reason as text', async () => {

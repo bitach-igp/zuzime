@@ -136,13 +136,15 @@ export default async function RiskTierPage({ params, searchParams }: { params: P
           {open.from !== view.tier ? <p className="tag amber">The level moved since this was proposed, so it cannot be approved: turn it down and propose again.</p> : null}
           {canDecide(open, actor, now) ? (
             <>
-              <form method="post" action={action} aria-label="Approve this change">
-                <input type="hidden" name="action" value="approve" />
-                <input type="hidden" name="requestId" value={open.id} />
-                <button type="submit" className="primary">
-                  Approve
-                </button>
-              </form>
+              {open.from === view.tier ? (
+                <form method="post" action={action} aria-label="Approve this change">
+                  <input type="hidden" name="action" value="approve" />
+                  <input type="hidden" name="requestId" value={open.id} />
+                  <button type="submit" className="primary">
+                    Approve
+                  </button>
+                </form>
+              ) : null}
               <form method="post" action={action} aria-label="Turn this change down">
                 <input type="hidden" name="action" value="reject" />
                 <input type="hidden" name="requestId" value={open.id} />

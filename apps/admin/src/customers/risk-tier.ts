@@ -71,6 +71,7 @@ const ERROR_WORDS: Record<string, string> = {
   REJECT_NOT_SENT: 'The proposal could not be read, so nothing was sent. Try again.',
   NOT_OPEN: 'That proposal is no longer waiting, so nothing was sent. Reload the page to see the level.',
   NOT_APPLIED: 'The answer does not say the change was made. Look at the level below before doing anything else.',
+  REJECT_NOT_APPLIED: 'The answer does not say the proposal was turned down. Reload the risk level page to see whether it still waits before doing anything else.',
   SAME_APPROVER: 'You proposed this change, so a different compliance person has to decide it.',
   FORBIDDEN: 'Only Zuz compliance proposes and decides risk level changes, and never about their own account.',
   NOT_FOUND: 'That member or proposal was not found.',
@@ -99,9 +100,11 @@ export function riskRefusal(action: RiskAction, e: AdminDataError): { status: nu
   return is(status, e.code);
 }
 
-/** The open proposal of this member with this id, read just before a decision is sent. */
-export async function openProposal(data: AdminData, partyId: string, requestId: string, by: AdminActor, now: Date): Promise<RiskTierProposalRow | undefined> {
-  const open = (await data.getRiskTier(partyId, by))?.open;
+/** The open proposal of this member with this id, read just before a decision is sent; `off` while the changes are off. */
+export async function openProposal(data: AdminData, partyId: string, requestId: string, by: AdminActor, now: Date): Promise<RiskTierProposalRow | 'off' | undefined> {
+  const view = await data.getRiskTier(partyId, by);
+  if (!view) return 'off';
+  const { open } = view;
   return open && open.id === requestId && isOpen(open, now) ? open : undefined;
 }
 
