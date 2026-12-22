@@ -8,7 +8,7 @@ import { Banner, Button, Card, Screen, Skeleton, Txt } from '../../src/component
 import { intlLocale, t, useLocale, type CopyKey } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams } from '../../src/navigation.ts';
-import { createPayoutDetailModel, outcomeKeys, stateKey, whenText } from './payout.model.ts';
+import { createPayoutDetailModel, headingKey, outcomeKeys, whenText } from './payout.model.ts';
 
 export default function PayoutDetailScreen() {
   const api = useApi();
@@ -48,7 +48,7 @@ export default function PayoutDetailScreen() {
       {s.mode === 'error' || (p && s.stale && !s.busy) ? <Button label={say('common.retry')} onPress={() => void model.load()} testID="payout-retry" /> : null}
       {p ? (
         <Card testID="payout-detail">
-          <Txt variant="title2">{say(stateKey(p.state))}</Txt>
+          <Txt variant="title2">{say(headingKey(p))}</Txt>
           {outcomeKeys(p).map((key) => (
             <Txt key={key}>{say(key)}</Txt>
           ))}

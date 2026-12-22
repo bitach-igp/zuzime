@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { money } from '@zuz/domain';
 import { ibanChecksumOk } from './payout.ts';
 import { payoutContract } from './payout.contract.ts';
 import { PayoutSimulator } from './payout.simulator.ts';
@@ -11,6 +12,15 @@ payoutContract('simulator', () => new PayoutSimulator(), {
   failingPayee: { iban: IL_IBAN, name: 'FAIL' },
   outagePayee: { iban: IL_IBAN, name: 'OUTAGE' },
   nextWebhook: async (port, id) => (port as PayoutSimulator).nextWebhook(id),
+});
+
+describe('PayoutSimulator', () => {
+  it('its status webhooks carry the creation key', async () => {
+    const sim = new PayoutSimulator();
+    const made = await sim.createPayout({ payee: { iban: IL_IBAN, name: 'Yeshivat Example' }, amount: money(100n, 'ILS'), reference: 'r' }, 'po-key-2');
+    const h = sim.nextWebhook(made.payoutId);
+    expect((await sim.parseWebhook(h.headers, h.rawBody)).idempotencyKey).toBe('po-key-2');
+  });
 });
 
 describe('IBAN checksum', () => {
