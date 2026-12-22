@@ -1257,6 +1257,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1890](T-1890.md) | TEST | The API tests that sign a person in give that person an account row | REQ-AUTH-003 | phase 1 · BUILT 2026-12-22 (#1284) |
 | [T-1892](T-1892.md) | WAL | One strict reader for typed amounts, used by every amount field of the app (after T-1776; reviewer-money) | REQ-WAL-002, REQ-PAY-001, REQ-PO-001 | phase 1 · BUILT 2026-12-22 (#1298) |
 | [T-1891](T-1891.md) | WAL | A member's transactions add up to the balance: every credit is a row, and a cleared card spend shows the amount charged (after T-1869; reviewer-money) | REQ-WAL-008, REQ-WAL-009, REQ-WAL-002 | phase 1 · BUILT 2026-12-22 (#1297) |
+| [T-1899](T-1899.md) | CRD | A corrected card hold is over: nothing releases it, and a later claim is charged in full (after T-0685; reviewer-money) | REQ-CRD-003, REQ-LED-001, REQ-LED-003 | phase 1 · BUILT 2026-12-22 (#1306) |
 | [T-1898](T-1898.md) | INS | Every institution action follows the person's role as it is now (after T-1889; reviewer-money) | REQ-INS-020, REQ-INS-003, REQ-INS-004 | phase 1 · BUILT 2026-12-22 (#1308) |
 | [T-1893](T-1893.md) | INS | The two consoles read typed amounts with the shared strict reader (after T-1892, T-1799; reviewer-money) | REQ-INS-008, REQ-PO-001 | phase 1 · BUILT 2026-12-22 (#1304) |
 | [T-1895](T-1895.md) | AGT | An approved proposal's answer says where its money is (after T-1868; reviewer-money) | REQ-AGT-006, REQ-PAY-003 | phase 1 · READY 2026-12-22 (build-ready) |
