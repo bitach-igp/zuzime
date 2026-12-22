@@ -28,6 +28,7 @@ import type { WebhookVerifier } from '../webhooks/verify.ts';
 import { checkPayee, type PayeeCheck } from './iban.ts';
 import type { KybGate } from '../institutions/kyb-gate.ts';
 import type { PayoutAccounts } from '../institutions/payout-account.ts';
+import { memberLanguage } from '../notify/language.ts';
 
 export const PAYOUT_FLAG = 'payouts.nium';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -959,9 +960,10 @@ export class PayoutService implements PayoutActivities {
     // An institution has no devices; its finance staff see the payout in the console's payout list (I09).
     if ((await this.sourceOf(t)).kind === 'institution') return;
     const devices = await this.d.identity.listDevices(t.fromPartyId!);
+    const locale = await memberLanguage(this.d.db, t.fromPartyId!);
     for (const d of devices) {
       if (!d.pushToken) continue;
-      await this.d.notify.send({ channel: 'push', to: d.pushToken, template, locale: 'en', data: { amount: t.amount.minor.toString(), currency: t.amount.currency, ...(reason ? { reason } : {}), transferId: t.id }, category: 'money' }, `${key}:${d.deviceId}`);
+      await this.d.notify.send({ channel: 'push', to: d.pushToken, template, locale, data: { amount: t.amount.minor.toString(), currency: t.amount.currency, ...(reason ? { reason } : {}), transferId: t.id }, category: 'money' }, `${key}:${d.deviceId}`);
     }
   }
 }

@@ -156,6 +156,38 @@ describe('routing on the session', () => {
     expect(unanswered.get().items).toEqual([]);
   });
 
+  it('signing out drops the pending payment, so the next member finds none; a launch still restoring keeps it (T-1769)', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { pendingLoad } = await import('../src/pending-load.ts');
+    const native = fakeNativeStore();
+    const body = { memberPartyId: 'p1', amount: { minor: '100', currency: 'USD' }, method: 'card', purseCurrency: 'USD' } as const;
+    createRootDeps(config, { native: { ...native, passkey: fakePasskey().passkey } });
+    pendingLoad.write('p1', { partyId: 'p1', key: 'key-0001', body });
+    // The next launch, before anyone is signed in.
+    const deps = createRootDeps(config, { native: { ...native, passkey: fakePasskey().passkey } });
+    const router = memoryRouter('/');
+    const view = (segments: string[]) => <RootLayoutView deps={deps} router={router} segments={segments} restoring />;
+    const { rerender } = render(view(['(tabs)', 'home']));
+    expect(pendingLoad.read('p1')?.key).toBe('key-0001');
+    deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+    rerender(view(['(tabs)', 'home']));
+    deps.session.signOut();
+    rerender(view(['(auth)', 'sign-in']));
+    expect([pendingLoad.read('p1'), pendingLoad.read('p2')]).toEqual([undefined, undefined]);
+  });
+
+  it('a pending-payment store that fails is reported with fixed words and no value (T-1769)', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const { pendingLoad } = await import('../src/pending-load.ts');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const native = fakeNativeStore();
+    const failing = () => { throw new Error('key-0001 100'); };
+    createRootDeps(config, { native: { ...native, secureStore: { ...native.secureStore, setItem: (k, v) => (k === 'zuz.pendingLoad' ? failing() : native.secureStore.setItem(k, v)) }, passkey: fakePasskey().passkey } });
+    pendingLoad.write('p1', { partyId: 'p1', key: 'key-0001', body: { memberPartyId: 'p1', amount: { minor: '100', currency: 'USD' }, method: 'hosted', purseCurrency: 'USD', consent: true } });
+    expect(warn.mock.calls).toEqual([['Secure store write failed']]);
+    warn.mockRestore();
+  });
+
   it('signing out forgets an unconfirmed card order (T-1772)', async () => {
     const { RootLayoutView, createRootDeps } = await layoutFor('preview');
     const { unsettledOrder } = await import('./card/card.model.ts');

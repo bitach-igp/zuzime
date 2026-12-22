@@ -38,6 +38,8 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/institution-applications/{id}/submit', operationId: 'submitInstitutionApplication' },
   { method: 'GET', path: '/me/preferences', operationId: 'getPreferences' },
   { method: 'PATCH', path: '/me/preferences', operationId: 'updatePreferences' },
+  { method: 'GET', path: '/me/notification-preferences', operationId: 'getNotificationPreferences' },
+  { method: 'PATCH', path: '/me/notification-preferences', operationId: 'updateNotificationPreferences' },
   { method: 'GET', path: '/.well-known/oauth-authorization-server', operationId: 'getAuthorizationServerMetadata', public: true },
   { method: 'GET', path: '/oauth/jwks', operationId: 'getOAuthJwks', public: true },
   { method: 'GET', path: '/oauth/authorize', operationId: 'authorizeAgent', public: true },

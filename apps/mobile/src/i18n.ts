@@ -515,6 +515,7 @@ const en = {
   'fund.hosted.check': 'Check payment',
   'fund.hosted.stillPending': 'The bank has not confirmed it yet. Check again in a few minutes.',
   'fund.hosted.failed': 'The payment did not go through. If money left your bank account, contact support and we will sort it out.',
+  'fund.continuing': 'This is the same payment of {amount} as before, and it is not confirmed yet. If you have already paid, do not pay again on the payment page.',
   'fund.ach.notice': 'Bank transfers are held for 3 business days before the money is available.',
   'fund.confirm': 'Add {amount}',
   'fund.stepUp': 'Confirm with your passkey to add money.',
@@ -1689,6 +1690,8 @@ const he: Record<CopyKey, string> = {
   'fund.hosted.check': 'בדיקת התשלום',
   'fund.hosted.stillPending': 'הבנק עוד לא אישר את התשלום. בדקו שוב בעוד כמה דקות.',
   'fund.hosted.failed': 'התשלום לא עבר. אם ירד כסף מחשבון הבנק שלכם, פנו לתמיכה ונטפל בזה.',
+  // DRAFT, unreviewed (T-1769): joins the open Hebrew copy review.
+  'fund.continuing': 'זה אותו תשלום על סך {amount} כמו קודם, והוא עוד לא אושר. אם כבר שילמתם, אל תשלמו שוב בדף התשלום.',
   'fund.ach.notice': 'העברות בנקאיות מוחזקות 3 ימי עסקים לפני שהכסף זמין.',
   'fund.confirm': 'הוספת {amount}',
   'fund.stepUp': 'אשרו עם מפתח הגישה כדי להוסיף כסף.',
