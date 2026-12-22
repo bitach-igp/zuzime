@@ -1,7 +1,8 @@
 // In-memory fake of the Airalo Partner API v2 endpoints the adapter calls, in Airalo's wire shape
 // (`{ data, meta }` envelopes, form-encoded requests, Bearer tokens from /v2/token).
-// Fixtures (test only): package "israel-fail-1gb" -> 503 on order; unknown package -> 422 with
-// data.package_id; unknown ICCID -> 404. Control hooks: setRemaining(), outageRequests.
+// Fixtures (test only): package "israel-fail-1gb" -> 503 on order; "israel-refused-1gb" -> 429 on
+// order; unknown package -> 422 with data.package_id; unknown ICCID -> 404.
+// Control hooks: setRemaining(), outageRequests. Counter: purchases.
 import type { Clock } from '@zuz/ports';
 
 export interface FakeAiraloOptions {
@@ -11,6 +12,7 @@ export interface FakeAiraloOptions {
 }
 
 export const FAKE_AIRALO_FAILING_SKU = 'israel-fail-1gb';
+export const FAKE_AIRALO_REFUSED_SKU = 'israel-refused-1gb';
 
 interface Pkg {
   id: string;
@@ -44,6 +46,8 @@ export class FakeAiralo {
   private readonly clientSecret: string;
   private seq = 0;
   tokenRequests = 0;
+  /** eSIMs sold by POST /v2/orders. */
+  purchases = 0;
 
   constructor(opts: FakeAiraloOptions) {
     this.clientId = opts.clientId;
@@ -106,6 +110,7 @@ export class FakeAiralo {
     }
 
     if (method === 'POST' && url.pathname === '/v2/orders') {
+      if (form['package_id'] === FAKE_AIRALO_REFUSED_SKU) return { status: 429, body: { data: null, meta: { message: 'Too Many Requests' } } };
       const pkg = CATALOGUE.find((p) => p.id === form['package_id']);
       if (!pkg) return { status: 422, body: { data: { package_id: ['The selected package id is invalid.'] }, meta: { message: 'the parameter is invalid' } } };
       if (pkg.id === FAKE_AIRALO_FAILING_SKU) return { status: 503, body: { data: null, meta: { message: 'Service Unavailable' } } };
@@ -115,6 +120,7 @@ export class FakeAiralo {
       const smdp = 'fake.smdp.airalo.example';
       const expiredAt = new Date(this.clock.now().getTime() + pkg.day * 86_400_000);
       this.sims.set(iccid, { remaining: pkg.dataMb, total: pkg.dataMb, expiredAt: stamp(expiredAt) });
+      this.purchases += 1;
       return {
         status: 200,
         body: {
