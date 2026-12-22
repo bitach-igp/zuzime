@@ -237,17 +237,24 @@ describe('service status (T-0911)', () => {
     expect(incidentBanner(outage)).toEqual({ title: 'Transfers are paused', body: 'Your money is safe. Details: https://status.example/x' });
     // Two strings and nothing else: no href, no action, so the URL stays words on the screen.
     expect(Object.keys(incidentBanner(outage)!)).toEqual(['title', 'body']);
-    expect(quickActions(outage).map((q) => q.action)).toEqual(['add', 'convert', 'card']);
+    expect(quickActions(outage).map((q) => q.action)).toEqual(['add', 'convert', 'card', 'payout']);
   });
 
   it('all ok shows every quick action and no banner; off hides the action without a banner; unknown shows none', () => {
     expect(incidentBanner({ capabilities: all('ok'), features: { 'growth.referral': false } })).toBeUndefined();
     // "Requests and splits" opens M12, the pay home, and goes with p2p like Send.
-    expect(quickActions({ capabilities: all('ok'), features: { 'growth.referral': false } }).map((q) => q.href)).toEqual(['/fund/add-money', '/pay/recipient', '/pay', '/convert', '/card']);
-    expect(quickActions({ capabilities: { ...all('ok'), fx: 'off', card: 'off' }, features: { 'growth.referral': false } }).map((q) => q.action)).toEqual(['add', 'send', 'requests']);
-    expect(quickActions({ capabilities: { ...all('ok'), wallet: 'degraded' }, features: { 'growth.referral': false } }).map((q) => q.action)).toEqual(['send', 'requests', 'convert', 'card']);
+    expect(quickActions({ capabilities: all('ok'), features: { 'growth.referral': false } }).map((q) => q.href)).toEqual(['/fund/add-money', '/pay/recipient', '/pay', '/convert', '/card', '/payout/new']);
+    expect(quickActions({ capabilities: { ...all('ok'), fx: 'off', card: 'off' }, features: { 'growth.referral': false } }).map((q) => q.action)).toEqual(['add', 'send', 'requests', 'payout']);
+    expect(quickActions({ capabilities: { ...all('ok'), wallet: 'degraded' }, features: { 'growth.referral': false } }).map((q) => q.action)).toEqual(['send', 'requests', 'convert', 'card', 'payout']);
     expect(incidentBanner({ capabilities: { ...all('ok'), fx: 'off' }, features: { 'growth.referral': false }, incident: outage.incident! })).toBeUndefined();
     expect(quickActions(undefined)).toEqual([]);
+  });
+
+  it('T-1776: "Pay out" shows while payouts is ok and in no other state', () => {
+    for (const payouts of ['ok', 'degraded', 'off'] as const) {
+      const actions = quickActions({ capabilities: { ...all('ok'), payouts }, features: { 'growth.referral': false } }).map((q) => q.action);
+      expect(actions.includes('payout'), payouts).toBe(payouts === 'ok');
+    }
   });
 
   it('the model loads the status beside the balances; a status outage costs only the quick actions', async () => {

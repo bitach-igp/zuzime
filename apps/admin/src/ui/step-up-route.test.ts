@@ -26,6 +26,7 @@ let conflict = false;
 const problemOf = (status: number, code: string) => Response.json({ type: 'about:blank', title: code, status, code, detail: code }, { status, headers: { 'content-type': 'application/problem+json' } });
 const dep = { id: '01932e5a-0000-7000-8000-00000000d001', institutionId: YESHIVA, amount: { minor: '10000', currency: 'ILS' }, rail: 'masav', bankReference: 'FT-1', valueDate: '2026-11-09', status: 'pending', approvals: 1, recordedByMe: true, createdAt: '2026-11-10T09:00:00Z' };
 const payout = { id: '01932e5a-0000-7000-8000-00000000e001', institutionId: YESHIVA, holderName: 'Yeshivat Example', ibanMasked: '****9999', currency: 'ILS', status: 'pending', evidenceRef: 'e', recordedBy: 'carl', recordedAt: '2026-11-10T09:00:00Z' };
+const proposal = { id: '01932e5a-0000-7000-8000-00000000cc01', kind: 'credit_limit', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'carl', expiresAt: '2099-01-01T00:00:00Z', payload: { limitMinor: '100', currency: 'ILS', reason: 'r' } };
 const flag = { key: 'billing.stripe', value: true, default: true, owner: 'E', gates: 'S', money: false, pendingFlip: { id: 'req-1', kind: 'flag_flip', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'p', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } } };
 
 const fakeFetch: typeof fetch = async (input, init) => {
@@ -36,10 +37,13 @@ const fakeFetch: typeof fetch = async (input, init) => {
   seen.push({ method, path: p, stepUp: h.get('x-step-up'), idem: h.get('idempotency-key') });
   if (method === 'GET' && p === '/admin/flags') return Response.json({ items: [flag] });
   if (method === 'GET' && p.endsWith('/payout-accounts')) return Response.json({ items: [payout] });
+  if (method === 'GET' && p.endsWith('/credit-limits')) return Response.json({ items: [], pending: [proposal] });
   if (method === 'POST' && h.get('x-step-up') !== FRESH) return problemOf(401, 'STEP_UP_REQUIRED');
   if (conflict) return problemOf(409, 'IDEMPOTENCY_CONFLICT');
   if (p.startsWith('/admin/legal/documents')) return Response.json({ id: 'req-l1', docKey: 'terms', title: { en: 'T', he: 'ת' }, body: { en: 'B', he: 'ג' }, material: false, effectiveAt: '2099-03-01T08:00:00Z', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'p', expiresAt: '2099-03-08T08:00:00Z' }, { status: 201 });
   if (p === `/admin/payout-accounts/${payout.id}/approve`) return Response.json({ ...payout, status: 'active', approvedBy: 'zvi', approvedAt: '2026-11-10T10:00:00Z' });
+  if (p === `/admin/institutions/${YESHIVA}/credit-limits`) return Response.json({ request: proposal }, { status: 201 });
+  if (p === `/admin/credit-limits/${proposal.id}/approve`) return Response.json({ request: { ...proposal, status: 'approved' }, limit: { currency: 'ILS', limit: { minor: '100', currency: 'ILS' } } });
   if (p.endsWith('/deposits')) return Response.json(dep, { status: 201 });
   if (p.endsWith('/decisions')) return Response.json({ partyId: 'x', status: 'verified', revision: 2 });
   return Response.json({ id: 'req-1', kind: 'flag_flip', subject: 's', status: 'approved', approvals: 2, requestedBy: 'p', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } });
@@ -131,6 +135,22 @@ describe('a route handler that calls a guarded operation', () => {
     expect(location(await POST(form(approve), ctx))).toBe(`/institutions/${YESHIVA}/payout-accounts?done=approved`);
   });
 
+  it('the credit limits route (T-1799) asks for the step-up on both actions', async () => {
+    const POST = await load('institutions/[id]/credit-limits/actions/route.ts');
+    const ctx = params({ id: YESHIVA });
+    const back = `/institutions/${YESHIVA}/credit-limits`;
+    for (const [fields, done] of [
+      [{ action: 'propose', currency: 'ILS', amount: '1.00', reason: 'r', key: 'form-key-1' }, 'proposed'],
+      [{ action: 'approve', requestId: proposal.id }, 'approved'],
+    ] as [Record<string, string>, string][]) {
+      cookie = undefined;
+      expect(location(await POST(form(fields), ctx))).toBe(`${back}?error=STEP_UP_REQUIRED`);
+      expect((await POST(form(fields, { [STEP_UP_PROMPT_HEADER]: '1' }), ctx)).status).toBe(401);
+      cookie = FRESH;
+      expect(location(await POST(form(fields), ctx))).toBe(`${back}?done=${done}`);
+    }
+  });
+
   it('every other API refusal maps exactly as before (a conflict is still error=CONFLICT)', async () => {
     const POST = await load('institutions/[id]/deposits/route.ts');
     cookie = FRESH;
@@ -200,14 +220,14 @@ describe('every route handler that reaches a guarded operation goes through with
 
   it('derives the guarded data methods from the SDK header table (positive control)', () => {
     expect(stepUpRows.size).toBeGreaterThanOrEqual(39);
-    expect([...guarded].sort()).toEqual(['approveFlip', 'approveKybDecision', 'approveLegalDocument', 'approvePayoutAccount', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeFlip', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeTeamChange', 'recordDeposit', 'recordPayoutAccount', 'suspendStaff']);
+    expect([...guarded].sort()).toEqual(['approveCreditLimit', 'approveFlip', 'approveKybDecision', 'approveLegalDocument', 'approvePayoutAccount', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeCreditLimit', 'proposeFlip', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeTeamChange', 'recordDeposit', 'recordPayoutAccount', 'suspendStaff']);
   });
 
-  it('no route handler under app/ calls one without the wrapper, and the walk finds the sixteen that do', () => {
+  it('no route handler under app/ calls one without the wrapper, and the walk finds the seventeen that do', () => {
     const problems = routes.map((f) => [path.relative(ADMIN, f), stepUpRouteProblems(fs.readFileSync(f, 'utf8'), guarded)] as const).filter(([, p]) => p.length > 0);
     expect(problems).toEqual([]);
     const wrapped = routes.filter((f) => /withStepUpRoute\(/.test(fs.readFileSync(f, 'utf8')));
-    expect(wrapped.length).toBe(16); // the payout accounts route (T-1798), the eleven data-layer writes, the team route (T-1496), the passkey removal (T-1501, which calls the passkey API, not AdminData) and the two legal routes (T-1622)
+    expect(wrapped.length).toBe(17); // the credit limits route (T-1799), the payout accounts route (T-1798), the eleven data-layer writes, the team route (T-1496), the passkey removal (T-1501, which calls the passkey API, not AdminData) and the two legal routes (T-1622)
   });
 
   it('negative controls: a planted handler without the wrapper, or with a non-exported one, is caught; an unrelated handler is not', () => {
