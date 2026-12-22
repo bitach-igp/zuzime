@@ -1,7 +1,7 @@
 // T-1884 (REQ-AUTH-003): a recovery completion against another one, or against the account's closure, on two real connections as `club_app`. PGlite is one
 // connection and cannot show it. Runs only when TEST_PG_URL and TEST_PG_URL_APP name a migrated Postgres 16 (CI's `postgres` job).
 import { randomBytes, randomInt, randomUUID } from 'node:crypto';
-import { Secret, uuidv7 } from '@zuz/domain';
+import { DomainError, Secret, uuidv7 } from '@zuz/domain';
 import { AuthSimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock, type NotifyPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -335,7 +335,17 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
     const removeRole = () => () => change.repo.withTransaction((tx) => tx.setUserRoles(partyId, ['member']));
     const sessionRoles = async () => (await waiter.repo.listSessions(partyId)).filter((x) => x.deviceId === 'iphone-s').map((x) => x.roles);
 
-    return { recovery, closing, signIn, refresh, addDevice, approve, removeRole, sessionRoles, live, race, repo: waiter.repo, partyId };
+    /** A linked Apple identity and the session a browser sign-in with it writes: the link is read under the account row (T-1916's shape). */
+    const social = async () => {
+      const subject = `sub-${partyId}`;
+      await waiter.repo.linkFederated({ partyId, provider: 'apple', subject, createdAt: clock.now().toISOString() });
+      return () =>
+        write.tokens.issue({ partyId, deviceId: 'social-1' }, async (tx) => {
+          if ((await tx.findSocialLink('apple', subject)) !== partyId) throw new DomainError('UNAUTHENTICATED', 'Not linked');
+        });
+    };
+
+    return { recovery, closing, signIn, refresh, addDevice, approve, removeRole, sessionRoles, social, live, race, repo: waiter.repo, partyId };
   }
 
   const closureOn = (db: Database, clock: ReturnType<typeof fixedClock>, key: Awaited<ReturnType<typeof generateSigningKey>>) => {
@@ -369,6 +379,23 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
       expect(await w.live()).toEqual(RECOVERED);
     });
   }
+
+  // T-1917: both orders end with no link and no session from before the recovery.
+  it('a recovery first, then a social session: it waits and answers 401; no link, the recovery\'s session alone', async () => {
+    const w = await world(HOLD_SET, 'recovery');
+    const [change, other] = [await w.recovery(), await w.social()];
+    expect(await w.race(change, other, USER_SHARE)).toMatchObject([done, refused]);
+    expect(await w.live()).toEqual(RECOVERED);
+    expect(await w.repo.listSocialLinks(w.partyId)).toEqual([]);
+  });
+
+  it('a social session first, then a recovery: the recovery waits for it, ends it and ends the link', async () => {
+    const w = await world(SESSION_WRITTEN, 'other');
+    const [other, change] = [await w.social(), await w.recovery()];
+    expect(await w.race(other, change, USER_LOCK)).toMatchObject([done, done]);
+    expect(await w.live()).toEqual(RECOVERED);
+    expect(await w.repo.listSocialLinks(w.partyId)).toEqual([]);
+  });
 
   it('a recovery first, then an approval: it waits for the recovery and answers 401; no grant and no code', async () => {
     const w = await world(HOLD_SET, 'recovery');

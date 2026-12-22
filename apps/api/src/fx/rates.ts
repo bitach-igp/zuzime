@@ -84,6 +84,12 @@ const toRate = (r: Row): ClubRate => ({
   createdAt: iso(r.created_at),
 });
 
+/**
+ * Writers of a pair's active rate take turns on the pair's first row, held to the end of the transaction: each statement after it
+ * reads what the writer before committed.
+ */
+const lockPair = (tx: SqlClient, pair: RatePair) => tx.query('select 1 from ops.fx_rate where pair = $1 order by version limit 1 for no key update', [pair]);
+
 /** "3.7" | "3.7000" | "3.700000" → 3_700_000n. Up to six decimals, positive, no exponent. */
 export function parseRate(text: string): bigint {
   const m = /^(\d{1,6})(?:\.(\d{1,6}))?$/.exec(text.trim());
@@ -167,6 +173,7 @@ export class RateService {
   async publishFromPort(pair: RatePair, midScaled: bigint, now: Date, provider?: string): Promise<ClubRate | undefined> {
     if (midScaled <= 0n) throw new DomainError('VALIDATION_FAILED', 'rate must be positive');
     const out = await this.db.transaction(async (tx) => {
+      await lockPair(tx, pair);
       const active = await tx.query<Row>(`select * from ops.fx_rate where pair = $1 and status = 'active' for update`, [pair]);
       const cur = active.rows[0];
       // A manual rate stands until it lapses: its valid_until, or (a row active before the cap existed) 24 hours after its activation.
@@ -213,44 +220,61 @@ export class RateService {
     return { rate: { ...rate, approvalId: req.id }, approval };
   }
 
-  /** The second finance approver. Activation supersedes the current rate and writes the audit entry. */
+  /**
+   * The second finance approver. The decision, the activation (which supersedes the current rate) and its audit entry are one
+   * transaction. Lock order: the request's row, the pair's first row, the rate rows, the audit chain.
+   */
   async approve(rateId: string, by: Approver, now: Date): Promise<{ rate: ClubRate; approval: ApprovalRequest }> {
-    const rate = await this.get(rateId);
-    if (!rate || rate.source !== 'manual') throw new DomainError('NOT_FOUND', 'Rate proposal not found');
-    if (rate.status !== 'proposed') throw new DomainError('IDEMPOTENCY_CONFLICT', `This rate is already ${rate.status}`);
-    const req = await this.approvals.find('fx_rate', approvalSubject(rateId));
-    if (!req) throw new DomainError('NOT_FOUND', 'Rate proposal not found');
-    const approval = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'fx_rate' });
-    if (approval.status !== 'approved') return { rate, approval };
-    const p = approval.payload as { reason?: string };
-    return { rate: await this.activate(rate, approval.id, by, p.reason ?? 'approved', now), approval };
-  }
-
-  /** Finance withdraws a proposal, or the second approver refuses it. */
-  async reject(rateId: string, by: Approver, reason: string, now: Date): Promise<{ rate: ClubRate; approval: ApprovalRequest }> {
-    const rate = await this.get(rateId);
-    if (!rate || rate.source !== 'manual') throw new DomainError('NOT_FOUND', 'Rate proposal not found');
-    if (rate.status !== 'proposed') throw new DomainError('IDEMPOTENCY_CONFLICT', `This rate is already ${rate.status}`);
-    const req = await this.approvals.find('fx_rate', approvalSubject(rateId));
-    if (!req) throw new DomainError('NOT_FOUND', 'Rate proposal not found');
-    const approval = await this.approvals.decide(req.id, by, 'reject', now, { expectedKind: 'fx_rate', reason });
-    await this.db.query(`update ops.fx_rate set status = 'rejected' where id = $1 and status = 'proposed'`, [rateId]);
-    return { rate: { ...rate, status: 'rejected' }, approval };
-  }
-
-  private async activate(rate: ClubRate, approvalId: string, by: Approver, reason: string, now: Date): Promise<ClubRate> {
-    if (!(await this.approvals.isApproved('fx_rate', approvalSubject(rate.id)))) throw new DomainError('FORBIDDEN', 'Activation needs an approved request');
+    const { rate, req } = await this.proposal(rateId, now);
     return this.db.transaction(async (tx) => {
-      const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
-      const previous = await tx.query<Row>(`select * from ops.fx_rate where pair = $1 and status = 'active' for update`, [rate.pair]);
-      const before = previous.rows[0] ? { version: previous.rows[0].version, mid: formatRate(BigInt(previous.rows[0].mid_scaled)), source: previous.rows[0].source } : null;
-      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'fx_rate.activate', subject: rate.pair, reason, before, after: { version: rate.version, mid: formatRate(rate.midScaled), source: 'manual' }, payload: { approvalId, rateId: rate.id } }, now, txDb);
-      if (previous.rows[0]) await tx.query(`update ops.fx_rate set status = 'superseded', superseded_at = $2 where id = $1`, [previous.rows[0].id, now]);
-      // A manual rate holds for at most 24 hours; then the feed takes over (REQ-FX-004).
-      const until = new Date(now.getTime() + MANUAL_RATE_MAX_MS);
-      await tx.query(`update ops.fx_rate set status = 'active', valid_from = $2, valid_until = $3, activated_at = $2 where id = $1 and status = 'proposed'`, [rate.id, now, until]);
-      return { ...rate, status: 'active', validFrom: now.toISOString(), validUntil: until.toISOString() };
+      const approval = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'fx_rate', tx });
+      if (approval.status !== 'approved') return { rate, approval };
+      const p = approval.payload as { reason?: string };
+      return { rate: await this.activate(tx, rate, approval.id, by, p.reason ?? 'approved', now), approval };
     });
+  }
+
+  /** Finance withdraws a proposal, or the second approver refuses it: the decision and the rate's state are one transaction. */
+  async reject(rateId: string, by: Approver, reason: string, now: Date): Promise<{ rate: ClubRate; approval: ApprovalRequest }> {
+    const { rate, req } = await this.proposal(rateId, now);
+    return this.db.transaction(async (tx) => {
+      const approval = await this.approvals.decide(req.id, by, 'reject', now, { expectedKind: 'fx_rate', reason, tx });
+      const done = await tx.query(`update ops.fx_rate set status = 'rejected' where id = $1 and status = 'proposed'`, [rateId]);
+      if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This rate is no longer proposed');
+      return { rate: { ...rate, status: 'rejected' as const }, approval };
+    });
+  }
+
+  private async proposal(rateId: string, now: Date): Promise<{ rate: ClubRate; req: ApprovalRequest }> {
+    const rate = await this.get(rateId);
+    if (!rate || rate.source !== 'manual') throw new DomainError('NOT_FOUND', 'Rate proposal not found');
+    if (rate.status !== 'proposed') throw new DomainError('IDEMPOTENCY_CONFLICT', `This rate is already ${rate.status}`);
+    const req = await this.approvals.find('fx_rate', approvalSubject(rateId));
+    if (!req) throw new DomainError('NOT_FOUND', 'Rate proposal not found');
+    await this.refuseExpired(req, now);
+    return { rate, req };
+  }
+
+  /** A request past its time is marked expired on the service's own connection, so the mark stays when the refusal is answered. */
+  private async refuseExpired(req: ApprovalRequest, now: Date): Promise<void> {
+    if ((req.status === 'pending' || req.status === 'awaiting_second_approval') && Date.parse(req.expiresAt) <= now.getTime()) {
+      await this.approvals.expire(req.id, now);
+      throw new DomainError('IDEMPOTENCY_CONFLICT', 'Request expired');
+    }
+  }
+
+  private async activate(tx: SqlClient, rate: ClubRate, approvalId: string, by: Approver, reason: string, now: Date): Promise<ClubRate> {
+    const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
+    await lockPair(tx, rate.pair);
+    const previous = await tx.query<Row>(`select * from ops.fx_rate where pair = $1 and status = 'active' for update`, [rate.pair]);
+    const before = previous.rows[0] ? { version: previous.rows[0].version, mid: formatRate(BigInt(previous.rows[0].mid_scaled)), source: previous.rows[0].source } : null;
+    if (previous.rows[0]) await tx.query(`update ops.fx_rate set status = 'superseded', superseded_at = $2 where id = $1`, [previous.rows[0].id, now]);
+    // A manual rate holds for at most 24 hours; then the feed takes over (REQ-FX-004).
+    const until = new Date(now.getTime() + MANUAL_RATE_MAX_MS);
+    const done = await tx.query(`update ops.fx_rate set status = 'active', valid_from = $2, valid_until = $3, activated_at = $2 where id = $1 and status = 'proposed'`, [rate.id, now, until]);
+    if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This rate is no longer proposed');
+    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'fx_rate.activate', subject: rate.pair, reason, before, after: { version: rate.version, mid: formatRate(rate.midScaled), source: 'manual' }, payload: { approvalId, rateId: rate.id } }, now, txDb);
+    return { ...rate, status: 'active', validFrom: now.toISOString(), validUntil: until.toISOString() };
   }
 
   private async insert(tx: SqlClient, input: { pair: RatePair; midScaled: bigint; source: RateSource; status: RateStatus; validFrom?: Date; validUntil?: Date; proposedBy: string; reason?: string; provider?: string }, now: Date): Promise<ClubRate> {
