@@ -5,9 +5,10 @@
 // body is a conflict. The description is staff-entered text the member sees; it is stored and shown as text.
 import { DomainError, isUuidShape, money, toWire, uuidv7, type Currency } from '@zuz/domain';
 import type { FeatureFlags } from '../billing/capabilities.ts';
-import { isPgError, PG, type Database } from '../db.ts';
+import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
 import { sha256Url } from '../crypto/hash.ts';
-import { ok, requireIdempotencyKey, requireRole, route, type Handler } from '../http.ts';
+import { ok, requireIdempotencyKey, route, type Handler } from '../http.ts';
+import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
 import { COLLECTIONS_FLAG } from './collections.ts';
 
 /** 10,000.00 a member in the institution's currency: above it is a typo, not a fee. */
@@ -87,7 +88,8 @@ export class FeeBilling {
   }
 
   /** Bills the members of `institutionId` once per key; a retry answers the same batch. */
-  async bill(institutionId: string, body: unknown, key: string, by: string, now: Date): Promise<FeeBatchView> {
+  /** `check` runs first inside the writing transaction; what it throws rolls the batch back. */
+  async bill(institutionId: string, body: unknown, key: string, by: string, now: Date, check: (tx: SqlClient) => Promise<void>): Promise<FeeBatchView> {
     const market = (await this.db.query<{ market: string }>('select market from org.institution where id = $1', [institutionId])).rows[0]?.market ?? '';
     const req = parseBill(body, MARKET_CURRENCY[market] ?? 'ILS', isoDate(now));
     const hash = fingerprint(req);
@@ -106,6 +108,7 @@ export class FeeBilling {
     const id = uuidv7(now);
     try {
       await this.db.transaction(async (tx) => {
+        await check(tx);
         await tx.query(
           `insert into org.fee_batch (id, idempotency_key, institution_id, description, amount_minor, currency, due_at, member_count, request_hash, created_by, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
           [id, key, institutionId, req.description, req.amountMinor.toString(), req.currency, req.dueDate, members.rows.length, hash, by, now],
@@ -132,15 +135,17 @@ export class FeeBilling {
 }
 
 /** POST /institutions/{id}/fee-items: finance of this institution only; another institution's existence is not confirmed. */
-export function feeBillingHandlers(d: { billing: FeeBilling; flags: FeatureFlags; staffInstitution: (partyId: string) => Promise<string | undefined> }): Record<'createFeeItems', Handler> {
+export function feeBillingHandlers(d: { billing: FeeBilling; flags: FeatureFlags; staffOf: StaffOf }): Record<'createFeeItems', Handler> {
   return {
     createFeeItems: route(async (req) => {
-      const p = requireRole(req, 'org_finance');
+      const { principal: p, staff } = await institutionStaff(req, d.staffOf, ['finance']);
       const key = requireIdempotencyKey(req);
       const institutionId = req.params['id'] ?? '';
-      if ((await d.staffInstitution(p.partyId)) !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
+      const gone = () => new DomainError('NOT_FOUND', 'Institution not found');
+      if (staff?.institutionId !== institutionId) throw gone();
       if (!(await d.flags.isOn(COLLECTIONS_FLAG))) throw new DomainError('FEATURE_OFF', 'Institution money is not enabled');
-      return ok(await d.billing.bill(institutionId, req.body, key, p.partyId, req.now), 201);
+      // The row again, in the transaction that writes the batch.
+      return ok(await d.billing.bill(institutionId, req.body, key, p.partyId, req.now, (tx) => staffStill(d.staffOf, p.partyId, institutionId, ['finance'], gone, tx)), 201);
     }),
   };
 }

@@ -5,8 +5,8 @@
 // institution reads as not found.
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import { isPgError, PG, type Database } from '../db.ts';
-import { created, ok, requireIdempotencyKey, requireRole, route, type Handler } from '../http.ts';
-import type { StaffOf } from './ach.ts';
+import { created, ok, requireIdempotencyKey, route, type Handler } from '../http.ts';
+import { institutionStaff, type StaffOf } from './staff-role.ts';
 import { day } from '../dates.ts';
 
 export const MAX_BATCH = 500;
@@ -122,9 +122,8 @@ const view = (r: CohortRow): Cohort => ({ id: r.id, name: r.name, startsOn: day(
 export function cohortHandlers(cohorts: Cohorts, staffOf: StaffOf): Record<string, Handler> {
   /** Any active staff role of this institution; another institution reads as not found. */
   const own = async (req: Parameters<Handler>[0]) => {
-    const p = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
+    const { principal: p, staff } = await institutionStaff(req, staffOf);
     const institutionId = req.params['id'] ?? '';
-    const staff = await staffOf(p.partyId);
     if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
     return { institutionId, partyId: p.partyId };
   };

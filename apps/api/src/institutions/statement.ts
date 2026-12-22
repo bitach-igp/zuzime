@@ -6,9 +6,9 @@
 // data in a cell, neutralised against spreadsheet formulas in the CSV, inline strings in the XLSX.
 import { DomainError, format, money, toWire, type Currency, type Money } from '@zuz/domain';
 import type { Database } from '../db.ts';
-import { ok, requireRole, route, type Handler } from '../http.ts';
+import { ok, route, type Handler } from '../http.ts';
+import { institutionStaff, type StaffOf } from './staff-role.ts';
 import type { AccountService } from '../ledger/accounts.ts';
-import type { StaffOf } from './ach.ts';
 import { MONTH, monthBounds, neutralise, xlsx } from './export.ts';
 
 export interface StatementRow {
@@ -124,9 +124,8 @@ const wire = (s: Statement) => ({
 export function statementHandlers(db: Database, accounts: Pick<AccountService, 'institutionAccount' | 'institutionPayoutReserveAccount'>, staffOf: StaffOf): Record<string, Handler> {
   /** Finance staff and admins of this institution; other staff 403, another institution 404. */
   const read = async (req: Parameters<Handler>[0]): Promise<Statement> => {
-    const p = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
+    const { staff } = await institutionStaff(req, staffOf);
     const institutionId = req.params['id'] ?? '';
-    const staff = await staffOf(p.partyId);
     if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
     if (staff.role !== 'finance' && staff.role !== 'admin') throw new DomainError('FORBIDDEN', 'The statement is for finance staff and admins');
     const month = req.query['month'] ?? '';
