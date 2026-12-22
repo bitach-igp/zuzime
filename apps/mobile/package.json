@@ -4,7 +4,7 @@
   "private": true,
   "license": "UNLICENSED",
   "type": "module",
-  "main": "expo-router/entry",
+  "main": "entry.ts",
   "scripts": {
     "web": "expo start --web",
     "typecheck": "tsc -p tsconfig.json --noEmit",
