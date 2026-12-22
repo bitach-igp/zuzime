@@ -4,7 +4,7 @@
 // amount. TST-PAY-005: two POSTs with one key → one transfer, one journal, one notification. TST-PAY-003: a
 // first ₪600 to a new counterparty holds two hours with cancel (T-0506). TST-PAY-006: a send to a member who
 // receives in the other currency converts at the club rate with their plan markup, once, at the start (T-0515).
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice, type NotifySimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -15,6 +15,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { HOLD_MS, holdKey, releaseKey } from './holds.ts';
+import { claimRequest, payKey, REQUEST_TTL_MS } from './requests.ts';
 import { RECEIVED_TEMPLATE, runSend, settleKey } from './send.ts';
 
 let db: TestDatabase;
@@ -541,3 +542,138 @@ describe('T-0544: the sender\'s wallet is locked and checked again where the mon
   });
 });
 
+
+describe('one outcome per request: the posting transaction (T-1885, REQ-PAY-004, REQ-LED-001)', () => {
+  const rowOf = async (id: string) => (await app.services.requests.get(id))!;
+  const journalsOf = async (key: string) => (await db.query<{ n: number }>(`select count(*)::int as n from ledger.journal where idempotency_key in ($1, $2)`, [settleKey(key), holdKey(key)])).rows[0]!.n;
+  const input = (from: string, to: string, minor: bigint, currency: 'ILS' | 'USD' = 'ILS') => ({ fromPartyId: from, toPartyId: to, amount: money(minor, currency) });
+  let phone = 800;
+  const next = () => register(`+972501000${++phone}`);
+  const request = async (requester: Member, payer: Member, amount: { minor: string; currency: string }) => app.services.requests.create(requester.partyId, { payerPartyId: payer.partyId, amount }, `t1885-${requester.partyId}-${++phone}`, NOW);
+
+  it('an instant send marks its request paid with the transfer, in the posting transaction', async () => {
+    const [a, b] = [await next(), await next()];
+    await fund(b, 20_000n);
+    const req = await request(a, b, ils('5000'));
+    const run = await runSend(app.services.p2p, input(b.partyId, a.partyId, 5_000n), payKey(req.id), NOW);
+    expect(run.transfer.state).toBe('settled');
+    expect(await rowOf(req.id)).toMatchObject({ status: 'paid', transferId: run.transfer.id });
+  });
+
+  it('a converted send marks its request paid', async () => {
+    const [a, b] = [await next(), await next()];
+    await app.services.preferences.set(a.partyId, { receiveCurrency: 'ILS' }, NOW);
+    await app.services.rates.publishFromPort('USD/ILS', 3_700_000n, NOW);
+    await fund(b, 20_000n, 'USD');
+    const req = await request(a, b, usd('5000'));
+    const run = await runSend(app.services.p2p, input(b.partyId, a.partyId, 5_000n, 'USD'), payKey(req.id), NOW);
+    expect(run.transfer).toMatchObject({ state: 'settled', conversion: expect.anything() });
+    expect(await rowOf(req.id)).toMatchObject({ status: 'paid', transferId: run.transfer.id });
+  });
+
+  it('a failure after the request update rolls back the request and the journal together', async () => {
+    const [a, b] = [await next(), await next()];
+    await fund(b, 20_000n);
+    const req = await request(a, b, ils('5000'));
+    const spy = vi.spyOn(app.services.p2pLimits, 'recheck').mockRejectedValueOnce(new Error('injected'));
+    await expect(runSend(app.services.p2p, input(b.partyId, a.partyId, 5_000n), payKey(req.id), NOW)).rejects.toThrow('injected');
+    spy.mockRestore();
+    expect(await rowOf(req.id)).toMatchObject({ status: 'open' });
+    expect(await journalsOf(payKey(req.id))).toBe(0);
+    expect(await available(b.partyId)).toBe(20_000n);
+  });
+
+  it('a send interrupted before the post and resumed after a decline posts nothing and ends failed', async () => {
+    const [a, b] = [await next(), await next()];
+    await fund(b, 20_000n);
+    const req = await request(a, b, ils('5000'));
+    const key = payKey(req.id);
+    const spy = vi.spyOn(app.services.p2p, 'post').mockRejectedValueOnce(new Error('process died'));
+    await expect(runSend(app.services.p2p, input(b.partyId, a.partyId, 5_000n), key, NOW)).rejects.toThrow('process died');
+    spy.mockRestore();
+    await app.services.requests.decline(b.partyId, req.id, NOW);
+    await expect(runSend(app.services.p2p, input(b.partyId, a.partyId, 5_000n), key, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', extra: { requestStatus: 'declined' } });
+    expect(await app.services.transfers.byKey(key)).toMatchObject({ state: 'failed', failureCode: 'REQUEST_CLOSED' });
+    expect(await journalsOf(key)).toBe(0);
+    expect(await available(b.partyId)).toBe(20_000n);
+    expect(await rowOf(req.id)).toMatchObject({ status: 'declined' });
+  });
+
+  it('a send resumed after its request\'s time has passed posts nothing', async () => {
+    const [a, b] = [await next(), await next()];
+    await fund(b, 20_000n);
+    const req = await request(a, b, ils('5000'));
+    const key = payKey(req.id);
+    const spy = vi.spyOn(app.services.p2p, 'post').mockRejectedValueOnce(new Error('process died'));
+    await expect(runSend(app.services.p2p, input(b.partyId, a.partyId, 5_000n), key, NOW)).rejects.toThrow('process died');
+    spy.mockRestore();
+    await expect(runSend(app.services.p2p, input(b.partyId, a.partyId, 5_000n), key, new Date(NOW.getTime() + REQUEST_TTL_MS))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', extra: { requestStatus: 'expired' } });
+    expect(await journalsOf(key)).toBe(0);
+    expect(await available(b.partyId)).toBe(20_000n);
+  });
+
+  it('a request already paid by this same transfer is not a refusal; by another it is', async () => {
+    const [a, b] = [await next(), await next()];
+    await fund(b, 20_000n);
+    const req = await request(a, b, ils('5000'));
+    const key = payKey(req.id);
+    const run = await runSend(app.services.p2p, input(b.partyId, a.partyId, 5_000n), key, NOW);
+    const t = (await app.services.transfers.get(run.transfer.id))!;
+    await expect(db.transaction((tx) => claimRequest(tx, t, key, NOW))).resolves.toBeUndefined();
+    await expect(db.transaction((tx) => claimRequest(tx, { ...t, id: uuidv7(NOW) }, key, NOW))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', extra: { requestStatus: 'paid' } });
+  });
+
+  it('a send interrupted after the settle journal is finished from that journal', async () => {
+    const [a, b] = [await next(), await next()];
+    await fund(b, 20_000n);
+    const req = await request(a, b, ils('5000'));
+    const key = payKey(req.id);
+    const spy = vi.spyOn(app.services.p2p, 'settle').mockRejectedValueOnce(new Error('process died'));
+    await expect(runSend(app.services.p2p, input(b.partyId, a.partyId, 5_000n), key, NOW)).rejects.toThrow('process died');
+    spy.mockRestore();
+    expect(await rowOf(req.id)).toMatchObject({ status: 'paid' });
+    expect((await runSend(app.services.p2p, input(b.partyId, a.partyId, 5_000n), key, NOW)).transfer.state).toBe('settled');
+    expect(await journalsOf(key)).toBe(1);
+    expect(await available(b.partyId)).toBe(15_000n);
+  });
+
+  it.each(['payer', 'recipient', 'amount', 'currency'] as const)('a transfer whose %s is not the request\'s is an ordinary send and leaves the request open', async (field) => {
+    const [a, b, c] = [await next(), await next(), await next()];
+    await fund(b, 20_000n);
+    await fund(b, 20_000n, 'USD');
+    await fund(c, 20_000n);
+    const req = await request(a, b, ils('5000'));
+    const sent = {
+      payer: input(c.partyId, a.partyId, 5_000n),
+      recipient: input(b.partyId, c.partyId, 5_000n),
+      amount: input(b.partyId, a.partyId, 4_999n),
+      currency: input(b.partyId, a.partyId, 5_000n, 'USD'),
+    }[field];
+    expect((await runSend(app.services.p2p, sent, payKey(req.id), NOW)).transfer.state).toBe('settled');
+    expect(await rowOf(req.id)).toMatchObject({ status: 'open' });
+  });
+
+  it('nothing is posted or held for any send that has already ended', async () => {
+    const [a, b] = [await next(), await next()];
+    await fund(b, 90_000n);
+    const key = `ended-${b.partyId}`;
+    const submitted = await app.services.p2p.submit(await app.services.p2p.begin(input(b.partyId, a.partyId, 60_000n), key, NOW), NOW);
+    await app.services.transfers.apply(submitted.id, 'fail', NOW, { failureCode: 'INSUFFICIENT_FUNDS' });
+    await expect(app.services.p2p.post(submitted, key, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(app.services.p2p.hold(submitted, key, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await journalsOf(key)).toBe(0);
+    expect(await available(b.partyId)).toBe(90_000n);
+  });
+
+  it('nothing is posted for a transfer that has already ended', async () => {
+    const [a, b] = [await next(), await next()];
+    await fund(b, 20_000n);
+    const req = await request(a, b, ils('5000'));
+    const key = payKey(req.id);
+    const submitted = await app.services.p2p.submit(await app.services.p2p.begin(input(b.partyId, a.partyId, 5_000n), key, NOW), NOW);
+    await app.services.transfers.apply(submitted.id, 'fail', NOW, { failureCode: 'REQUEST_CLOSED' });
+    await expect(app.services.p2p.post(submitted, key, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await journalsOf(key)).toBe(0);
+    expect(await rowOf(req.id)).toMatchObject({ status: 'open' });
+  });
+});

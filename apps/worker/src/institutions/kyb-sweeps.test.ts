@@ -98,6 +98,21 @@ describe('the daily sanctions rescreen (T-0624, TST-INS-013)', () => {
     expect(await count('org.kyb_check where institution_id = $1', [inst])).toBe(checks);
   });
 
+  it('with an older open hit and a later clear, two rescreens with the same answer write nothing (T-1888, REQ-INS-013)', async () => {
+    const inst = await institution(1n);
+    await decideKyb(db, inst, 'approved');
+    const kyb = app.services.institutionKyb;
+    const record = (result: 'hit' | 'clear') => kyb.recordCheck(inst, { kind: 'sanctions', result, provider: 'simulator' }, undefined, NOW);
+    const hit = await record('hit');
+    await record('clear');
+    listed = false;
+    const checks = await count('org.kyb_check where institution_id = $1', [inst]);
+    await rescreen();
+    await rescreen(app.services.flags, new Date('2026-11-11T05:00:00Z'));
+    expect(await count('org.kyb_check where institution_id = $1', [inst])).toBe(checks);
+    expect(await kyb.openSanctionsMatches(inst)).toEqual([hit.id]);
+  });
+
   it('with the checks flag off it asks the provider nothing', async () => {
     expect(await rescreen(new StaticFlags())).toMatchObject({ institutions: 0, skipped: 'flag_off' });
   });
