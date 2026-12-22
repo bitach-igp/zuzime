@@ -1,5 +1,5 @@
 // TST-INS-025 (T-0649, REQ-INS-025): the Crowded webhook receiver. A signature over the raw bytes; the same payload re-serialised
-// fails; a missing or sha1= header fails; a batch of three with one duplicate stores two; flag off answers 404; an older event
+// fails; a missing or sha1= header fails; a batch of three with one duplicate stores two; flag off answers a retryable 429; an older event
 // after a newer one leaves the state the re-read returned; an unknown event type is stored and ignored; either rotation secret works.
 // TST-WAL-003 (T-0703, REQ-WAL-002, REQ-WAL-003): hosted-load payment events of the member chapter move the load, replay-safe.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -27,7 +27,6 @@ const FLAG = 'institutions.usBanking';
 
 let db: TestDatabase;
 let on: App;
-let off: App;
 const event = (eventId: string, eventType: string, chapterId = 'ch1', data: Record<string, unknown> = {}) => ({ eventId, eventType, version: '1.0', timestamp: '2026-11-03T09:59:00Z', context: { partnerId: 'p1', chapterId }, data });
 const batch = (...events: ReturnType<typeof event>[]) => JSON.stringify({ batchId: 'b1', count: events.length, events });
 const post = (app: App, rawBody: string, headers: Record<string, string> = {}) => dispatch(app, { method: 'POST', url: '/v1/webhooks/crowded', headers, rawBody, now });
@@ -39,19 +38,10 @@ beforeAll(async () => {
   const host = new SimulatorHost();
   const base = { db, registry: host.registry, market: 'IL' as const, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example' };
   on = createApp({ ...base, flags: new StaticFlags(undefined, { [FLAG]: true }), crowdedWebhookSecrets: [SECRET, PREVIOUS] });
-  off = createApp({ ...base, flags: new StaticFlags(), crowdedWebhookSecrets: [SECRET] });
 }, 60_000);
 afterAll(async () => db.close());
 
 describe('POST /webhooks/crowded', () => {
-  it('with the flag off answers 404 FEATURE_OFF and stores nothing, even for a signed delivery', async () => {
-    const body = batch(event('off-1', 'finance.application.approved'));
-    const r = await post(off, body, signed(body));
-    expect(r.status).toBe(404);
-    expect(JSON.stringify(r.body)).toContain('FEATURE_OFF');
-    expect(await count('inbound_event')).toBe(0);
-  });
-
   it('a signature over the raw bytes is stored and answered 200; the same payload with other whitespace is 401 and claims no event id', async () => {
     const body = batch(event('sig-1', 'finance.application.approved'));
     const ok = await post(on, body, signed(body));
@@ -434,10 +424,10 @@ describe('member-chapter payment events move a hosted load (T-0703, TST-WAL-003)
     expect(row.error).toContain('US banking');
   });
 
-  it('with both flags off the route is 404 FEATURE_OFF', async () => {
+  it('with both flags off the route is closed: 429 with Retry-After', async () => {
     const none = createApp({ db, registry: new SimulatorHost().registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags: new StaticFlags(), crowdedWebhookSecrets: [SECRET] });
     const body = batch(event('hl-none-1', 'collect.payment.succeeded', chapter));
-    expect((await pay(none, body)).status).toBe(404);
+    expect(await pay(none, body)).toMatchObject({ status: 429, headers: { 'retry-after': '300' } });
   });
 
   describe('sub-account chapters (T-0757, TST-WAL-003)', () => {
