@@ -572,7 +572,7 @@ export class P2pSendService implements SendActivities {
   }
 }
 
-function parse(fromPartyId: string, body: unknown): SendInput {
+export function parse(fromPartyId: string, body: unknown): SendInput {
   const b = (body ?? {}) as { toPartyId?: unknown; amount?: unknown; note?: unknown };
   if (typeof b.toPartyId !== 'string' || !isUuidShape(b.toPartyId)) throw new DomainError('VALIDATION_FAILED', 'toPartyId must be a member id');
   let amount: Money;
@@ -587,7 +587,7 @@ function parse(fromPartyId: string, body: unknown): SendInput {
 }
 
 /** What a send body's `recipientContext` carried, after validation; every field is present only when the sender gave it. */
-interface ParsedContext {
+export interface ParsedContext {
   recipientName?: string;
   category?: RecipientCategory;
   israelConnection?: string;
@@ -604,7 +604,7 @@ const missingField = (f: WizardField): DomainError => refuse(`recipientContext.$
  * member's app may hold a stale capabilities answer). With `wizard` (T-1183) every field is read in the order WIZARD_ORDER and checked; a field
  * missing is refused as `recipientContext.<field>` when `strict`, and left out (for the caller to merge with what is stored) when not.
  */
-function parseContext(body: unknown, wizard?: { organizations: readonly SendWizardOrganization[]; strict: boolean }): ParsedContext | undefined {
+export function parseContext(body: unknown, wizard?: { organizations: readonly SendWizardOrganization[]; strict: boolean }): ParsedContext | undefined {
   const raw = (body as { recipientContext?: unknown } | null)?.recipientContext;
   if (raw === undefined || raw === null) {
     if (wizard?.strict) throw missingField('recipientName');
