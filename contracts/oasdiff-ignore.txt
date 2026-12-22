@@ -134,3 +134,6 @@ POST /admin/cases/{id}/decisions added the new `projection_authorization_failing
 
 # T-1398 (REQ-WAL-014): removing a per-diem funder answers 200 with whether one was removed and the funder choice after it, instead of an empty 204, so a client is never told "removed" when nothing was. The mobile app, the only client of removePerDiemFunder, is not released and reads the new body in the same change.
 DELETE /per-diem/{id}/funder removed the success response with the status `204`
+
+# T-1916 (REQ-AUTH-004): signing in with Apple or Google goes through the browser, in three new operations (startSocialSignIn, socialCallback, exchangeSocialSignIn), so signInWithSocial, which took an id token from the app, is removed. No client calls it: neither the mobile app nor a console has a call, and its flag `auth.social.enabled` is off.
+POST /auth/social/sign-in api path removed without deprecation

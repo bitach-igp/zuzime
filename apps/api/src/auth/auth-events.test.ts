@@ -10,8 +10,8 @@ import { createApp, type App } from '../app.ts';
 import { StaticFlags, type FeatureFlags } from '../billing/capabilities.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
-import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { socialBrowser, SOCIAL_TEST } from '../test-social.ts';
 import { AUTH_EVENT_MAX_ATTEMPTS, AUTH_EVENT_WINDOW_MS, AuthEventDelivery, MemoryAuthEvents, authEventBackoffMs, type AuthEvent } from './auth-events.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
 import { recordSignIn } from './passkeys.ts';
@@ -27,7 +27,7 @@ const base = new StaticFlags();
 const flags: FeatureFlags = { isOn: (k) => (k === 'auth.social.enabled' ? true : base.isOn(k)), keys: () => base.keys() };
 let key: Awaited<ReturnType<typeof generateSigningKey>>;
 /** One API instance: its own identity repository object over the shared database, as a restarted task would have. */
-const boot = (): App => createApp({ db, registry: host.registry, market: 'IL', signingKey: key, issuer: ISSUER, clock: () => NOW, flags, pii, identity: new PostgresIdentityRepository(db, pii) });
+const boot = (): App => createApp({ db, registry: host.registry, market: 'IL', signingKey: key, issuer: ISSUER, clock: () => NOW, flags, pii, identity: new PostgresIdentityRepository(db, pii), social: SOCIAL_TEST });
 
 beforeAll(async () => {
   db = await createTestDatabase();
@@ -76,7 +76,7 @@ describe('T-1127 the auth-event outbox: each sign-in method delivers once', () =
   it('social: a linked member signing in with Apple on a new device is alerted once, through the same outbox', async () => {
     const m = await member('so1', '+972501127002');
     await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('member', $1, 'apple', 'apple:t1127so1')`, [m.partyId]);
-    const res = await dispatch(app, { method: 'POST', url: '/v1/auth/social/sign-in', headers: {}, rawBody: JSON.stringify({ provider: 'apple', idToken: 'ok:t1127so1:nonce=n-t1127', nonce: 'n-t1127', deviceId: 'mac-so1' }), now: NOW });
+    const res = await socialBrowser(app).signIn('apple', 't1127so1', 'mac-so1');
     expect(res.status).toBe(200);
     const events = await app.services.authEvents.list(m.partyId);
     expect(events).toEqual([{ type: 'new_device_sign_in', partyId: m.partyId, deviceId: 'mac-so1', at: NOW.toISOString() }]);
