@@ -10,7 +10,7 @@ import { withStepUp } from '../auth/sign-in.ts';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { memoryAdminData } from './memory.ts';
-import { AdminDataError } from './types.ts';
+import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -696,5 +696,65 @@ describe('adding a person to a KYB record (T-1796)', () => {
     await expect(add()).rejects.toMatchObject({ code: 'FORBIDDEN' });
     await expect(add()).rejects.toMatchObject({ code: 'CONFLICT' });
     await expect(add()).rejects.toMatchObject({ code: 'INVALID' });
+  });
+
+  it('T-1797: records a check and runs the provider checks on their paths; FEATURE_OFF, an outage and a 422 map', async () => {
+    const INST = '01932e5a-0000-7000-8000-0000000000f1';
+    const WHO = { subject: 'cmp-1', roles: ['compliance' as const] };
+    const NOW = new Date('2026-12-22T09:00:00Z');
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const invalid = () => Response.json({ type: 'about:blank', title: 'x', status: 422, code: 'VALIDATION_FAILED', field: 'identifier' }, { status: 422, headers: { 'content-type': 'application/problem+json' } });
+    const answers = [Response.json({}, { status: 201 }), Response.json({}), problemOf(404, 'FEATURE_OFF', 'off'), problemOf(503, 'PROVIDER_UNAVAILABLE', 'down'), invalid(), invalid()];
+    const seen: unknown[] = [];
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      seen.push({ method: init?.method, path: new URL(String(input)).pathname, key: new Headers(init?.headers).get('idempotency-key'), body: JSON.parse(String(init?.body)) });
+      return answers.shift()!;
+    };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl });
+    const check = { kind: 'pep' as const, personId: 'p-1', result: 'excepted' as const, evidenceRef: 'drive:1', reason: 'why' };
+    const run = { identifier: '580000000', legalName: 'Example' };
+    await data.recordKybCheck(INST, check, WHO, NOW);
+    await data.runKybChecks(INST, run, WHO, NOW);
+    expect(seen).toEqual([
+      { method: 'POST', path: `/v1/admin/institutions/${INST}/kyb/checks`, key: null, body: check },
+      { method: 'POST', path: `/v1/admin/institutions/${INST}/kyb/run`, key: null, body: run },
+    ]);
+    const off = await data.runKybChecks(INST, run, WHO, NOW).catch((e: unknown) => e);
+    expect(off).toBeInstanceOf(KybChecksOffError);
+    expect(off).toMatchObject({ code: 'UNAVAILABLE' });
+    const down = await data.runKybChecks(INST, run, WHO, NOW).catch((e: unknown) => e);
+    expect(down).not.toBeInstanceOf(KybChecksOffError);
+    expect(down).toMatchObject({ code: 'UNAVAILABLE' });
+    await expect(data.runKybChecks(INST, run, WHO, NOW)).rejects.toMatchObject({ code: 'INVALID', field: 'identifier' });
+    await expect(data.recordKybCheck(INST, check, WHO, NOW)).rejects.toMatchObject({ code: 'INVALID', field: 'identifier' });
+  });
+
+  it('T-1797: a write with no answer from the API has an unknown outcome; only the API’s own refusal reads otherwise', async () => {
+    const INST = '01932e5a-0000-7000-8000-0000000000f1';
+    const WHO = { subject: 'cmp-1', roles: ['compliance' as const] };
+    const NOW = new Date('2026-12-22T09:00:00Z');
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    let answer: () => Promise<Response> = async () => new Response('');
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: async () => answer() });
+    const record = () => data.recordKybCheck(INST, { kind: 'pep', result: 'clear', evidenceRef: 'e' }, WHO, NOW).catch((e: unknown) => e);
+    const run = () => data.runKybChecks(INST, { identifier: '580000000', legalName: 'Example' }, WHO, NOW).catch((e: unknown) => e);
+    const html = (status: number) => async () => new Response('<html>Gateway</html>', { status, headers: { 'content-type': 'text/html' } });
+    const unanswered = [html(504), html(502), html(503), async () => Promise.reject(new TypeError('fetch failed')), async () => Promise.reject(new DOMException('timed out', 'TimeoutError')), async () => problemOf(500, 'INTERNAL', 'x')];
+    for (const a of unanswered) {
+      answer = a;
+      expect(await record()).toBeInstanceOf(KybOutcomeUnknownError);
+      expect(await run()).toBeInstanceOf(KybOutcomeUnknownError);
+    }
+    // The API says of a provider outage that nothing was recorded; a hand record has no provider behind it.
+    answer = async () => problemOf(503, 'PROVIDER_UNAVAILABLE', 'nothing was recorded');
+    expect(await run()).not.toBeInstanceOf(KybOutcomeUnknownError);
+    expect(await record()).toBeInstanceOf(KybOutcomeUnknownError);
+    answer = async () => problemOf(422, 'VALIDATION_FAILED', 'bad');
+    for (const e of [await record(), await run()]) {
+      expect(e).not.toBeInstanceOf(KybOutcomeUnknownError);
+      expect(e).toMatchObject({ code: 'INVALID' });
+    }
   });
 });

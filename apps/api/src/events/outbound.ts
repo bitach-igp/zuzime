@@ -8,6 +8,7 @@ import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, noContent, ok, requireIdempotencyKey, requireRole, route, type Handler, type HttpRequest } from '../http.ts';
 import { requireStaff, staffActor } from '../admin/staff-token.ts';
+import { REJECTED, type PayoutState } from '../payouts/service.ts';
 import type { OutboxMessage, OutboxSink } from '../transfers/outbox.ts';
 
 export const WEBHOOKS_FLAG = 'webhooks.outbound';
@@ -54,6 +55,39 @@ export const INSTITUTION_EVENTS: Readonly<Record<string, OutboundEventType>> = {
   'roster.import.completed': 'roster.import.completed',
 };
 
+/**
+ * The `InstitutionPayout.state` a transfer transition means (T-1819), read from the message alone so a late drain reports each
+ * change in order. A transition with no such meaning answers undefined.
+ */
+function payoutStatus(m: OutboxMessage): PayoutState | undefined {
+  switch (m.type) {
+    case 'transfer.created':
+      return 'awaiting_second_approval';
+    case 'transfer.pending_hold':
+      return 'cooling_off';
+    case 'transfer.submitted':
+    case 'transfer.pending':
+      return m.payload['journalId'] ? 'processing' : undefined;
+    case 'transfer.settled':
+      return 'settled';
+    case 'transfer.failed':
+      return m.payload['failureCode'] === REJECTED ? 'rejected' : m.payload['reversalJournalId'] ? 'reversed' : 'failed';
+    default:
+      return undefined;
+  }
+}
+
+/** An outbox message an institution may hear of as it stands: its type is subscribable and its payload names the institution. */
+function institutionEvent(m: OutboxMessage): { type: OutboundEventType; institutionId: string; payload: Record<string, string> } | undefined {
+  const type = INSTITUTION_EVENTS[m.type];
+  if (!type) return undefined;
+  const institutionId = typeof m.payload['institutionId'] === 'string' ? m.payload['institutionId'] : undefined;
+  if (!institutionId) return undefined;
+  const thin: Record<string, string> = {};
+  for (const [k, v] of Object.entries(m.payload)) if (typeof v === 'string' && /id$|Id$|^type$|^status$|^count$|^paid$|^failures$/.test(k)) thin[k] = v;
+  return { type, institutionId, payload: thin };
+}
+
 export class OutboundEventsService implements OutboxSink {
   private readonly db: Database;
   private readonly port: EventsPort;
@@ -85,14 +119,21 @@ export class OutboundEventsService implements OutboxSink {
 
   /** OutboxSink: called by the OutboxPublisher for every message; non-institution messages are ignored. */
   async publish(m: OutboxMessage, tx?: SqlClient): Promise<void> {
-    const type = INSTITUTION_EVENTS[m.type];
-    if (!type) return;
-    const institutionId = typeof m.payload['institutionId'] === 'string' ? m.payload['institutionId'] : undefined;
-    if (!institutionId) return;
-    const thin: Record<string, string> = {};
-    for (const [k, v] of Object.entries(m.payload)) if (typeof v === 'string' && /id$|Id$|^type$|^status$|^count$|^paid$|^failures$/.test(k)) thin[k] = v;
-    const sent = await this.port.send({ type, institutionId, payload: { ...thin, aggregateId: m.aggregateId } }, `outbox:${m.id}`);
+    const event = m.type.startsWith('transfer.') ? await this.payoutEvent(m, tx ?? this.db) : institutionEvent(m);
+    if (!event) return;
+    const { type, institutionId, payload } = event;
+    const sent = await this.port.send({ type, institutionId, payload: { ...payload, aggregateId: m.aggregateId } }, `outbox:${m.id}`);
     await (tx ?? this.db).query('insert into notify.outbound_message (message_id, outbox_id, institution_id, event_type, sent_at) values ($1, $2, $3, $4, $5) on conflict do nothing', [sent.messageId, m.id, institutionId, type, new Date(m.createdAt)]);
+  }
+
+  /** A transfer message of a payout from an institution becomes `payout.status_changed`; ids and the status only. */
+  private async payoutEvent(m: OutboxMessage, db: SqlClient): Promise<{ type: OutboundEventType; institutionId: string; payload: Record<string, string> } | undefined> {
+    const status = m.payload['kind'] === 'payout' ? payoutStatus(m) : undefined;
+    if (!status) return undefined;
+    const r = await db.query<{ id: string }>('select i.id from ops.transfer t join org.institution i on i.id = t.from_party_id where t.id = $1', [m.aggregateId]);
+    const institutionId = r.rows[0]?.id;
+    if (!institutionId) return undefined;
+    return { type: 'payout.status_changed', institutionId, payload: { institutionId, payoutId: m.aggregateId, status } };
   }
 
   /** Replay UI: messages for an institution with their attempts. */
