@@ -74,7 +74,7 @@ describe('RosterService (REQ-INS-001)', () => {
   });
 
   it('the importRoster handler requires org staff of that institution', async () => {
-    const h = importRosterHandler({ roster, staffInstitution: async (partyId) => (partyId === staff ? institutionId : undefined) });
+    const h = importRosterHandler({ roster, staffOf: async (partyId) => (partyId === staff ? { institutionId, role: 'staff' } : undefined) });
     const body = { csv: csv(1), mapping, commit: false };
     const ok = await h(makeRequest({ method: 'POST', path: '/x', params: { id: institutionId }, headers: { 'Idempotency-Key': 'imp-9-handler' }, body, principal: { partyId: staff, roles: ['org_staff'], sessionId: 's', deviceId: 'd' }, now }));
     expect(ok.status).toBe(200);

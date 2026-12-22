@@ -1,11 +1,12 @@
 // T-1884 (REQ-AUTH-003): a recovery completion against another one, or against the account's closure, on two real connections as `club_app`. PGlite is one
 // connection and cannot show it. Runs only when TEST_PG_URL and TEST_PG_URL_APP name a migrated Postgres 16 (CI's `postgres` job).
 import { randomBytes, randomInt, randomUUID } from 'node:crypto';
-import { Secret, uuidv7 } from '@zuz/domain';
+import { DomainError, Secret, uuidv7 } from '@zuz/domain';
 import { AuthSimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock, type NotifyPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.ts';
+import { sha256Url } from '../crypto/hash.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database, QueryResult, SqlClient } from '../db.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -18,6 +19,7 @@ import { OtpService } from './otp.ts';
 import { PasskeyService } from './passkeys.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
 import { RecoveryService } from './recovery.ts';
+import type { IdentityRepository, SocialFlowInput } from './repository.ts';
 import { TokenService, generateSigningKey } from './tokens.ts';
 
 const url = process.env['TEST_PG_URL'];
@@ -333,7 +335,17 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
     const removeRole = () => () => change.repo.withTransaction((tx) => tx.setUserRoles(partyId, ['member']));
     const sessionRoles = async () => (await waiter.repo.listSessions(partyId)).filter((x) => x.deviceId === 'iphone-s').map((x) => x.roles);
 
-    return { recovery, closing, signIn, refresh, addDevice, approve, removeRole, sessionRoles, live, race, repo: waiter.repo, partyId };
+    /** A linked Apple identity and the session a browser sign-in with it writes: the link is read under the account row (T-1916's shape). */
+    const social = async () => {
+      const subject = `sub-${partyId}`;
+      await waiter.repo.linkFederated({ partyId, provider: 'apple', subject, createdAt: clock.now().toISOString() });
+      return () =>
+        write.tokens.issue({ partyId, deviceId: 'social-1' }, async (tx) => {
+          if ((await tx.findSocialLink('apple', subject)) !== partyId) throw new DomainError('UNAUTHENTICATED', 'Not linked');
+        });
+    };
+
+    return { recovery, closing, signIn, refresh, addDevice, approve, removeRole, sessionRoles, social, live, race, repo: waiter.repo, partyId };
   }
 
   const closureOn = (db: Database, clock: ReturnType<typeof fixedClock>, key: Awaited<ReturnType<typeof generateSigningKey>>) => {
@@ -367,6 +379,23 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
       expect(await w.live()).toEqual(RECOVERED);
     });
   }
+
+  // T-1917: both orders end with no link and no session from before the recovery.
+  it('a recovery first, then a social session: it waits and answers 401; no link, the recovery\'s session alone', async () => {
+    const w = await world(HOLD_SET, 'recovery');
+    const [change, other] = [await w.recovery(), await w.social()];
+    expect(await w.race(change, other, USER_SHARE)).toMatchObject([done, refused]);
+    expect(await w.live()).toEqual(RECOVERED);
+    expect(await w.repo.listSocialLinks(w.partyId)).toEqual([]);
+  });
+
+  it('a social session first, then a recovery: the recovery waits for it, ends it and ends the link', async () => {
+    const w = await world(SESSION_WRITTEN, 'other');
+    const [other, change] = [await w.social(), await w.recovery()];
+    expect(await w.race(other, change, USER_LOCK)).toMatchObject([done, done]);
+    expect(await w.live()).toEqual(RECOVERED);
+    expect(await w.repo.listSocialLinks(w.partyId)).toEqual([]);
+  });
 
   it('a recovery first, then an approval: it waits for the recovery and answers 401; no grant and no code', async () => {
     const w = await world(HOLD_SET, 'recovery');
@@ -516,5 +545,104 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
     expect(out[1]).toMatchObject({ status: 'fulfilled', value: { state: 'closed' } });
     expect((await w.live()).grants).toBe(0);
     expect((await admin.query(`select status from agent.grant where party_id = $1`, [w.partyId])).rows).toEqual([{ status: 'revoked' }]);
+  });
+}, 30_000);
+
+// T-1914: the one-time takes of a flow row and the end of a link, on two real connections as `club_app`.
+run('T-1914 social flow rows and the end of a link on real Postgres', () => {
+  let app: PgDatabase;
+  let admin: PgDatabase;
+  beforeAll(() => void ((app = createPgDatabase(appUrl!, { max: 6 })), (admin = createPgDatabase(url!, { max: 2 }))));
+  afterAll(async () => {
+    await app.close();
+    await admin.close();
+  });
+
+  const side = (name: string): Database => ({
+    query: (t, p) => app.query(t, p),
+    transaction: <T,>(fn: (tx: SqlClient) => Promise<T>): Promise<T> =>
+      app.transaction(async (raw) => {
+        await tagTransaction(raw, name);
+        return fn(raw);
+      }),
+  });
+  const repo = () => new PostgresIdentityRepository(app, pii);
+  const now = () => new Date().toISOString();
+  const VERIFIER = 'v'.repeat(43);
+  const flow = (): SocialFlowInput => ({ flowId: randomUUID(), state: `state-${randomUUID()}`, mode: 'sign_in', provider: 'google', deviceId: 'd1', challenge: sha256Url(VERIFIER), nonce: 'n' });
+  const claim = (code: string, verifier = VERIFIER) => ({ code, verifier, deviceId: 'd1', mode: 'sign_in' as const });
+  const coded = async () => {
+    const f = flow();
+    const code = `code-${randomUUID()}`;
+    await repo().saveSocialFlow(f, now());
+    await repo().takeSocialState(f.state, now());
+    await repo().saveSocialCode(f.flowId, { code, subject: `sub-${f.flowId}` }, now());
+    return { f, code };
+  };
+
+  /** `first` runs in a transaction that is held open until `second`, on another connection, is seen waiting for it in `like`. */
+  async function race<T>(like: string, first: (r: IdentityRepository) => Promise<T>, second: (r: IdentityRepository) => Promise<T>): Promise<[T, T]> {
+    const names = roundNames('t1914', 'holder', 'waiter');
+    const [entered, gate] = [deferred(), deferred()];
+    const a = new PostgresIdentityRepository(side(names.holder), pii).withTransaction(async (tx) => {
+      const out = await first(tx);
+      entered.release();
+      await gate.p;
+      return out;
+    });
+    a.catch(() => undefined);
+    let b: Promise<T> | undefined;
+    try {
+      await Promise.race([entered.p, a]);
+      b = new PostgresIdentityRepository(side(names.waiter), pii).withTransaction(second);
+      b.catch(() => undefined);
+      await waitForLockWait(admin, { like: `%${like}%`, waiter: names.waiter, holder: names.holder, event: 'transactionid' });
+    } finally {
+      gate.release();
+    }
+    return Promise.all([a, b!]);
+  }
+
+  it('two callbacks with one state have one winner', async () => {
+    const f = flow();
+    await repo().saveSocialFlow(f, now());
+    const take = (r: IdentityRepository) => r.takeSocialState(f.state, now());
+    const [a, b] = await race('update identity.social_flow set state_taken_at', take, take);
+    expect(a?.flowId).toBe(f.flowId);
+    expect(b).toBeUndefined();
+  });
+
+  it('two exchanges of one code have one winner', async () => {
+    const { f, code } = await coded();
+    const take = (r: IdentityRepository) => r.takeSocialCode(claim(code), now());
+    const [a, b] = await race('delete from identity.social_flow where code_hash', take, take);
+    expect(a?.flowId).toBe(f.flowId);
+    expect(b).toBeUndefined();
+  });
+
+  it('wrong verifiers that arrive together stop at five, and the code is then dead', async () => {
+    const { f, code } = await coded();
+    const out = await Promise.all(Array.from({ length: 12 }, () => repo().takeSocialCode(claim(code, 'w'.repeat(43)), now())));
+    expect(out.filter(Boolean)).toEqual([]);
+    expect((await admin.query<{ n: number }>(`select wrong_verifiers as n from identity.social_flow where id = $1`, [f.flowId])).rows).toEqual([{ n: 5 }]);
+    expect(await repo().takeSocialCode(claim(code), now())).toBeUndefined();
+  });
+
+  it('two ends of one link: the second waits for the first and finds none', async () => {
+    const partyId = randomUUID();
+    await repo().linkFederated({ partyId, provider: 'apple', subject: `sub-${partyId}`, refreshTokenSealed: Uint8Array.from([1]), createdAt: now() });
+    const end = (r: IdentityRepository) => r.endSocialLink(partyId, 'apple');
+    expect(await race('select identity.end_social_link', end, end)).toEqual([true, false]);
+  });
+
+  it('club_app cannot delete from ops.external_ref, and the function touches member links of apple or google only', async () => {
+    const partyId = randomUUID();
+    await repo().linkFederated({ partyId, provider: 'apple', subject: `sub-${partyId}`, createdAt: now() });
+    await admin.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('transfer', $1, 'apple', $2), ('member', $1, 'acme', $3)`, [partyId, `t-${partyId}`, `o-${partyId}`]);
+    await expect(app.query(`delete from ops.external_ref where entity_id = $1`, [partyId])).rejects.toMatchObject({ code: '42501' });
+    await expect(app.query(`select identity.end_social_link($1, 'acme')`, [partyId])).rejects.toMatchObject({ code: 'P0001' });
+    expect(await repo().endSocialLink(partyId, 'apple')).toBe(true);
+    const left = await admin.query(`select entity_type, provider from ops.external_ref where entity_id = $1 order by entity_type`, [partyId]);
+    expect(left.rows).toEqual([{ entity_type: 'member', provider: 'acme' }, { entity_type: 'transfer', provider: 'apple' }]);
   });
 }, 30_000);

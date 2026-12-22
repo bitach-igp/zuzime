@@ -92,11 +92,12 @@ export function checkSchedule(d: ScheduleDraft, market: 'IL' | 'US'): { ok: true
   const problems: ScheduleProblem[] = [];
   const name = d.name.trim();
   if (!name || name.length > NAME_MAX) problems.push('name');
-  const minor = parseShekels(d.amountText);
+  const currency = market === 'US' ? 'USD' : 'ILS';
+  const minor = parseShekels(d.amountText, currency);
   if (minor === undefined) problems.push('amount');
   else if (minor > MAX_ALLOWANCE_MINOR) problems.push('over_max');
   if (problems.length || minor === undefined) return { ok: false, problems };
-  return { ok: true, body: { name, amount: { minor: minor.toString(), currency: market === 'US' ? 'USD' : 'ILS' }, cadence: d.cadence, cohort: { kind: 'all' } } };
+  return { ok: true, body: { name, amount: { minor: minor.toString(), currency }, cadence: d.cadence, cohort: { kind: 'all' } } };
 }
 
 const isoDate = (d: Date): string => d.toISOString().slice(0, 10);

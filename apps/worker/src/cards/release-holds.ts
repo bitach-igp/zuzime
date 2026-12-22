@@ -1,7 +1,7 @@
 // Card hold release (T-0410, REQ-CRD-003, ADR-014 decision 9): an approved authorisation holds money in
 // the member's pending purse until the processor clears it. This job runs every hour and releases every
-// hold nobody cleared within 7 days back to the purse that paid it. Exactly once: the release and a
-// clearing share the key `jit:{authId}:end`, so whichever posts first ends the hold.
+// hold nobody cleared within 7 days back to the purse that paid it. One end per hold: a release or a
+// clearing (both keyed `jit:{authId}:end`) or the ledger correction of the hold, whichever posts first.
 import { HOLD_RELEASE_MS, type CardSettlementService } from '@zuz/api/cards/settlement';
 
 export const CYCLE_MS = 3_600_000;

@@ -1,9 +1,10 @@
 // NotifyPort (REQ-NOT-001): one port, four channels (Expo push, Postmark email, Twilio SMS,
 // WhatsApp Cloud API). Preferences and quiet hours are applied by the NotifyService (T-0801) before
-// a message reaches an adapter; the adapter only delivers.
+// a message reaches an adapter; the adapter only delivers. Quiet hours hold back texts and e-mail; a
+// push is sent at any hour.
 
 export type Channel = 'push' | 'email' | 'sms' | 'whatsapp';
-/** Security and emergency messages bypass quiet hours and opt-outs (REQ-NOT-001). */
+/** Security and emergency messages bypass quiet hours and opt-outs on every channel (REQ-NOT-001). */
 export type Category = 'security' | 'emergency' | 'money' | 'service' | 'marketing';
 
 export interface Notification {

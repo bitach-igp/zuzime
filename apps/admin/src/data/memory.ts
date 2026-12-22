@@ -3,7 +3,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
+import { AdminDataError, KybChecksOffError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -113,6 +113,10 @@ export function memoryAdminData(): AdminData {
   const kollel: InstitutionDetail = { id: '01932e5a-0000-7000-8000-0000000000f2', name: 'Kollel Example', market: 'IL', activeStaff: 1, createdAt: T0, paymentReference: 'ZUZ-3K9PW5RT', balances: [money(0n, 'ILS'), money(0n, 'USD')], deposits: [], depositsOff: false, staff: [], pendingGrants: 0 };
   const kollelKyb: Omit<KybView, 'blocking' | 'pendingApproval'> = { decision: { status: 'approved', risk: 'low', reasons: [], decidedAt: T0 }, people: [], checks: [] };
   const recorders = new Map<string, string>();
+  // Institutions created in the console (T-1800), and the attempt key that made each.
+  const created: InstitutionDetail[] = [];
+  const createdByKey = new Map<string, InstitutionDetail>();
+  const institutionRow = ({ id, name, market, activeStaff, createdAt }: InstitutionDetail) => ({ id, name, market, activeStaff, createdAt });
   // The ops queue (T-0931): a shekel credit the bank feed could not place, and a balance break. A suspense case
   // recorded as a deposit notes it and resolves when the deposit posts, as the API does (T-0631).
   const opsCases: OpsCase[] = [
@@ -306,11 +310,25 @@ export function memoryAdminData(): AdminData {
       return structuredClone(f);
     },
     async listInstitutions() {
-      const { id, name, market, activeStaff, createdAt } = yeshiva;
-      return [{ id, name, market, activeStaff, createdAt }, { id: kollel.id, name: kollel.name, market: kollel.market, activeStaff: kollel.activeStaff, createdAt: kollel.createdAt }];
+      return [yeshiva, kollel, ...created].map(institutionRow);
+    },
+    async createInstitution(input, key, by, now) {
+      if (!by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Only admins create institutions');
+      const again = createdByKey.get(key);
+      if (again) {
+        if (again.name !== input.name || again.market !== input.market) throw new AdminDataError('CONFLICT', 'This key created a different institution');
+        return institutionRow(again);
+      }
+      const id = `01932e5a-0000-7000-8000-${(0xa00000 + created.length).toString(16).padStart(12, '0')}`;
+      const made: InstitutionDetail = { id, name: input.name, market: input.market, activeStaff: 0, createdAt: now.toISOString(), balances: [money(0n, 'ILS'), money(0n, 'USD')], deposits: [], depositsOff: false, staff: [], pendingGrants: 0 };
+      created.push(made);
+      createdByKey.set(key, made);
+      log(by, 'institution.create', id, now, input.reason);
+      return institutionRow(made);
     },
     async getInstitution(id, by) {
-      if (id === kollel.id) return structuredClone(kollel);
+      const other = [kollel, ...created].find((i) => i.id === id);
+      if (other) return structuredClone(other);
       return id === yeshiva.id ? { ...yeshiva, deposits: yeshiva.deposits.map((d) => depositView(d, by)) } : undefined;
     },
     async recordDeposit(institutionId, input, by, now) {
@@ -350,6 +368,7 @@ export function memoryAdminData(): AdminData {
       return depositView(d, by);
     },
 
+    ...memoryFx(log),
     async listPlanVersions() {
       return structuredClone(planVersions);
     },
@@ -777,6 +796,55 @@ function memoryLegal(log: (actor: AdminActor, action: string, subject: string, n
       else inForce.push(next);
       log(by, 'legal_document.publish', `${p.docKey}:${version}`, now);
       return structuredClone(p);
+    },
+  };
+}
+
+// A15 Club FX rates (T-1804): the API's two-person rule. The proposal counts as the proposer's decision, so the proposer can
+// neither approve nor reject it; an approval puts the rate in force for 24 hours and supersedes the one before.
+function memoryFx(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listFxRates' | 'proposeFxRate' | 'approveFxRate' | 'rejectFxRate'> {
+  const day = 24 * 60 * 60_000;
+  const seeded = new Date();
+  const rates: FxRateRow[] = [
+    { id: '01932e5a-0000-7000-8000-00000000f501', pair: 'USD/ILS', version: 1, mid: '3.700000', source: 'manual', status: 'active', validFrom: seeded.toISOString(), validUntil: new Date(seeded.getTime() + day).toISOString(), proposedBy: 'staff-finance-1', reason: 'Demo seed', createdAt: seeded.toISOString() },
+  ];
+  const requireFinance = (by: AdminActor) => {
+    if (!by.roles.includes('finance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz finance changes rates');
+  };
+  const decidable = (id: string, by: AdminActor): FxRateRow => {
+    requireFinance(by);
+    const r = rates.find((x) => x.id === id);
+    if (!r) throw new AdminDataError('NOT_FOUND', 'Rate proposal not found');
+    if (r.status !== 'proposed') throw new AdminDataError('CONFLICT', `This rate is already ${r.status}`);
+    if (r.proposedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
+    return r;
+  };
+  return {
+    async listFxRates() {
+      const at = new Date().toISOString();
+      const current = rates.find((r) => r.status === 'active' && (r.validUntil ?? '') > at);
+      return structuredClone({ ...(current ? { current } : {}), items: rates });
+    },
+    async proposeFxRate(input, by, now) {
+      requireFinance(by);
+      const [whole, frac = ''] = input.mid.split('.');
+      const r: FxRateRow = { id: crypto.randomUUID(), pair: 'USD/ILS', version: rates.length + 1, mid: `${BigInt(whole!)}.${frac.padEnd(6, '0')}`, source: 'manual', status: 'proposed', proposedBy: by.subject, reason: input.reason, createdAt: now.toISOString() };
+      rates.unshift(r);
+      log(by, 'fx_rate.propose', r.pair, now, input.reason);
+      return structuredClone(r);
+    },
+    async approveFxRate(id, by, now) {
+      const r = decidable(id, by);
+      for (const x of rates) if (x.status === 'active') x.status = 'superseded';
+      Object.assign(r, { status: 'active', validFrom: now.toISOString(), validUntil: new Date(now.getTime() + day).toISOString() });
+      log(by, 'fx_rate.activate', r.pair, now);
+      return structuredClone(r);
+    },
+    async rejectFxRate(id, reason, by, now) {
+      const r = decidable(id, by);
+      r.status = 'rejected';
+      log(by, 'fx_rate.reject', r.pair, now, reason);
+      return structuredClone(r);
     },
   };
 }

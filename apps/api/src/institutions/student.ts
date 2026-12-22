@@ -6,8 +6,8 @@
 // when the API runs as club_app. Merchant names are untrusted text and travel as data.
 import { DomainError, money, toWire, type Currency } from '@zuz/domain';
 import type { Database } from '../db.ts';
-import { ok, requireRole, route, type Handler } from '../http.ts';
-import type { StaffOf } from './ach.ts';
+import { ok, route, type Handler } from '../http.ts';
+import { institutionStaff, type StaffOf } from './staff-role.ts';
 import type { RosterList, RosterRow } from './roster-list.ts';
 import { day } from '../dates.ts';
 
@@ -72,9 +72,8 @@ export class StudentDetail {
 export function studentHandlers(students: StudentDetail, staffOf: StaffOf): Record<string, Handler> {
   return {
     getInstitutionMember: route(async (req) => {
-      const p = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
+      const { staff } = await institutionStaff(req, staffOf);
       const institutionId = req.params['id'] ?? '';
-      const staff = await staffOf(p.partyId);
       if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
       return ok(await students.read(institutionId, req.params['memberId'] ?? ''));
     }),

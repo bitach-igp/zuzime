@@ -252,6 +252,13 @@
     "turnOnTrigger": "Compliance signs off the thresholds; console queue staffed"
   },
   {
+    "key": "compliance.riskTierChange",
+    "defaultProd": false,
+    "owner": "Noah",
+    "gates": "Staff change a member's risk level: one compliance person proposes, a different one approves (T-1911). Off: each call answers FEATURE_OFF; the levels already set keep applying",
+    "turnOnTrigger": "Compliance signs off the rules for a raise; the API and console cards (T-1912, T-1913) are merged; ledger migration 0061 is applied"
+  },
+  {
     "key": "notify.whatsapp",
     "defaultProd": false,
     "owner": "Kathleen",

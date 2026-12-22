@@ -106,6 +106,13 @@ describe('a new schedule (T-0627)', () => {
     expect(checkSchedule(draft({ amountText: '12.345', name: '  ' }), 'IL')).toEqual({ ok: false, problems: ['name', 'amount'] });
   });
 
+  it('refuses a text that is not one amount of the institution\'s currency (TST-PO-001)', () => {
+    for (const amountText of ['1,50', '1 50', '0,500', '$150']) expect(checkSchedule(draft({ amountText }), 'IL'), amountText).toEqual({ ok: false, problems: ['amount'] });
+    expect(checkSchedule(draft({ amountText: '₪150' }), 'US')).toEqual({ ok: false, problems: ['amount'] });
+    expect(checkSchedule(draft({ amountText: '$150' }), 'US')).toMatchObject({ ok: true, body: { amount: { minor: '15000', currency: 'USD' } } });
+    expect(checkSchedule(draft({ amountText: '₪1,500' }), 'IL')).toMatchObject({ ok: true, body: { amount: { minor: '150000', currency: 'ILS' } } });
+  });
+
   it('shows the dates it would run: today, then a week or a calendar month on; a one-off once', () => {
     expect(runDates('weekly', '2026-11-10')).toEqual(['2026-11-10', '2026-11-17']);
     expect(runDates('monthly', '2027-01-31')).toEqual(['2027-01-31', '2027-02-28']);

@@ -6,7 +6,7 @@ import { DomainError, isUuidShape, uuidv7, type Currency, type Money } from '@zu
 import type { Database, SqlClient } from '../db.ts';
 
 
-export type ApprovalKind = 'allowance_run' | 'payout' | 'flag_flip' | 'provider_binding' | 'ledger_correction' | 'fx_rate' | 'staff_grant' | 'institution_deposit' | 'credit_limit' | 'kyb_decision' | 'price_rule' | 'plan_version' | 'legal_publish' | 'zuz_staff_change';
+export type ApprovalKind = 'allowance_run' | 'payout' | 'flag_flip' | 'provider_binding' | 'ledger_correction' | 'fx_rate' | 'staff_grant' | 'institution_deposit' | 'credit_limit' | 'kyb_decision' | 'price_rule' | 'plan_version' | 'legal_publish' | 'zuz_staff_change' | 'risk_tier_change';
 export type ApprovalStatus = 'pending' | 'awaiting_second_approval' | 'approved' | 'rejected' | 'expired';
 
 /** ₪5,000 (REQ-INS-004): institution money over this needs a second finance approver. */
@@ -50,7 +50,7 @@ interface Row {
 
 /** How many distinct approvers an action needs. */
 export function approversRequired(kind: ApprovalKind, amount?: Money): number {
-  if (kind === 'flag_flip' || kind === 'provider_binding' || kind === 'ledger_correction' || kind === 'fx_rate' || kind === 'staff_grant' || kind === 'institution_deposit' || kind === 'credit_limit' || kind === 'kyb_decision' || kind === 'price_rule' || kind === 'plan_version' || kind === 'legal_publish' || kind === 'zuz_staff_change') return 2;
+  if (kind === 'flag_flip' || kind === 'provider_binding' || kind === 'ledger_correction' || kind === 'fx_rate' || kind === 'staff_grant' || kind === 'institution_deposit' || kind === 'credit_limit' || kind === 'kyb_decision' || kind === 'price_rule' || kind === 'plan_version' || kind === 'legal_publish' || kind === 'zuz_staff_change' || kind === 'risk_tier_change') return 2;
   if (amount && amount.currency === 'ILS' && amount.minor > SECOND_APPROVER_THRESHOLD_ILS_MINOR) return 2;
   if (amount && amount.currency === 'USD' && amount.minor > SECOND_APPROVER_THRESHOLD_ILS_MINOR / 4n) return 2; // ~₪5,000 at 1:4 as a conservative floor
   return 1;
@@ -157,6 +157,10 @@ export class ApprovalService {
       if (r.kind === 'legal_publish' && by.role !== 'admin') throw new DomainError('FORBIDDEN', 'Only admins approve legal documents');
       if (r.kind === 'institution_deposit' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only Zuz finance approves institution deposits');
       if ((r.kind === 'allowance_run' || r.kind === 'payout') && r.required >= 2 && reason !== 'requested' && by.role !== 'finance' && by.role !== 'org_admin') throw new DomainError('FORBIDDEN', 'A finance-role approver is required');
+      // Two compliance people, neither of them the member (T-1911). The proposer's approval is the first of the two; after it, or to
+      // reject, only another person decides.
+      if (r.kind === 'risk_tier_change' && (by.role !== 'compliance' || by.partyId === r.payload['partyId'])) throw new DomainError('FORBIDDEN', 'Only compliance, and never the member concerned, decides a risk level change');
+      if (r.kind === 'risk_tier_change' && by.partyId === r.requested_by && (decision === 'reject' || r.approvals > 0)) throw new DomainError('FORBIDDEN', 'A different compliance person decides a risk level change');
       if (opts.check) await opts.check(toRequest(r), tx);
       // `on conflict`, not a caught unique violation: a Postgres error would abort the caller's transaction.
       const inserted = await tx.query('insert into ops.approval_decision (id, request_id, decided_by, role, decision, reason, at) values ($1, $2, $3, $4, $5, $6, $7) on conflict (request_id, decided_by) do nothing returning id', [uuidv7(now), requestId, by.partyId, by.role, decision, reason ?? null, now]);

@@ -2,6 +2,7 @@
 // identity.device). The interface is what the Postgres implementation must satisfy; the in-memory
 // implementation backs unit tests and the preview simulators. PII fields are kept to what REQ-AUTH
 // needs (constitution art. 9); the phone is stored once, as E.164.
+import { sha256Url } from '../crypto/hash.ts';
 import type { SqlClient } from '../db.ts';
 
 export type UserStatus = 'pending' | 'active' | 'restricted' | 'closed';
@@ -104,6 +105,60 @@ export interface FederatedLinkInput {
 }
 
 export type FederatedLinkResult = 'linked' | 'member_already_linked' | 'subject_taken';
+
+export type SocialFlowMode = 'sign_in' | 'link';
+
+/** How long a started flow waits for the provider's callback, and how long the code it then hands the app is good for (T-1914). */
+export const SOCIAL_STATE_TTL_MS = 10 * 60_000;
+export const SOCIAL_CODE_TTL_MS = 60_000;
+export const SOCIAL_MAX_WRONG_VERIFIERS = 5;
+/** A new flow removes those this long past their expiry. */
+export const SOCIAL_FLOW_KEEP_MS = 60 * 60_000;
+
+/** One started Apple or Google flow (T-1914). `partyId` and `sessionId` are set for mode `link` only. */
+export interface SocialFlowInput {
+  flowId: string;
+  /** Kept only as its SHA-256. */
+  state: string;
+  mode: SocialFlowMode;
+  provider: FederatedLinkProvider;
+  deviceId: string;
+  /** The S256 challenge of the app's verifier. */
+  challenge: string;
+  nonce: string;
+  partyId?: string;
+  sessionId?: string;
+}
+
+/** What the callback reads when it takes a state. */
+export type SocialFlow = Omit<SocialFlowInput, 'state'> & { expiresAt: string };
+
+/** What the callback stores for the exchange. */
+export interface SocialCodeInput {
+  /** Kept only as its SHA-256. */
+  code: string;
+  subject: string;
+  /** Already sealed by the caller; kept for an Apple link only. */
+  refreshTokenSealed?: Uint8Array;
+}
+
+/** What a caller of the exchange presents. */
+export interface SocialCodeClaim {
+  code: string;
+  /** Never stored: its S256 is compared with the flow's challenge. */
+  verifier: string;
+  deviceId: string;
+  mode: SocialFlowMode;
+  partyId?: string;
+  sessionId?: string;
+}
+
+export interface SocialCodeTaken {
+  flowId: string;
+  provider: FederatedLinkProvider;
+  subject: string;
+  refreshTokenSealed?: Uint8Array;
+}
 
 export interface IdentityRepository {
   findUserByPhone(phone: string): Promise<UserAccount | undefined>;
@@ -212,6 +267,36 @@ export interface IdentityRepository {
   deleteFederatedToken(partyId: string, provider: FederatedLinkProvider): Promise<boolean>;
 
   /**
+   * Stores a started flow and answers when its state expires (`SOCIAL_STATE_TTL_MS` after `now`). Also removes the flows more than
+   * `SOCIAL_FLOW_KEEP_MS` past their expiry (T-1914).
+   */
+  saveSocialFlow(flow: SocialFlowInput, now: string): Promise<string>;
+  /** Hands the unexpired flow of this state to exactly one caller; anything else answers undefined and changes nothing. */
+  takeSocialState(state: string, now: string): Promise<SocialFlow | undefined>;
+  /** Stores the code of a flow whose state was taken, good for `SOCIAL_CODE_TTL_MS`; false when the flow is gone, not taken or has a code. */
+  saveSocialCode(flowId: string, code: SocialCodeInput, now: string): Promise<boolean>;
+  /**
+   * Takes an unexpired code once, for the matching device, mode, party and session and the right verifier, and removes the flow. A wrong
+   * verifier from a matching caller is counted, and after `SOCIAL_MAX_WRONG_VERIFIERS` the code is dead; every other refusal changes
+   * nothing. Inside `withTransaction` both the take and the count are undone with it, so call it outside one for them to stay.
+   */
+  takeSocialCode(claim: SocialCodeClaim, now: string): Promise<SocialCodeTaken | undefined>;
+  /** Removes a flow that is finished with without an exchange (a refused or cancelled callback). */
+  dropSocialFlow(flowId: string): Promise<void>;
+  /** Removes every flow of the member (their link flows; a sign-in flow names no member), so none can finish afterwards (T-1917). */
+  dropSocialFlows(partyId: string): Promise<void>;
+
+  /** The member linked to this IdP subject, if any. */
+  findSocialLink(provider: FederatedLinkProvider, subject: string): Promise<string | undefined>;
+  /** The providers the member is linked to, `apple` before `google`. */
+  listSocialLinks(partyId: string): Promise<readonly FederatedLinkProvider[]>;
+  /**
+   * Ends a link and deletes its stored token; true when it did. With `expectedToken` it ends only the link that still holds exactly that
+   * sealed token (null: that holds none), so a caller ends the link it read.
+   */
+  endSocialLink(partyId: string, provider: FederatedLinkProvider, expectedToken?: Uint8Array | null): Promise<boolean>;
+
+  /**
    * Runs `fn` with a repository whose every call is one transaction (T-1238): all of its writes commit together when `fn` returns,
    * and none of them when `fn` throws (the error is re-thrown). `sql` is the transaction's own client, for a write another feature
    * makes on it (the referral attribution); undefined where there is no SQL (in memory). The bound repository keeps the caller's
@@ -235,6 +320,7 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   private readonly stepUps = new Map<string, StepUpRecord>();
   private readonly federatedLinks = new Map<string, string>(); // `${partyId}|${provider}` -> subject
   private readonly federatedTokens = new Map<string, Uint8Array>();
+  private readonly socialFlows = new Map<string, SocialFlowRow>();
   /**
    * The undo log of the transaction this object is bound to (T-1238). Set only on the object `withTransaction` derives, so only writes
    * made through it are undone on failure; a write another caller makes meanwhile is not touched (unless it is to the same key).
@@ -460,4 +546,84 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   async deleteFederatedToken(partyId: string, provider: FederatedLinkProvider) {
     return this.del(this.federatedTokens, `${partyId}|${provider}`);
   }
+
+  async saveSocialFlow(flow: SocialFlowInput, now: string) {
+    const cutoff = Date.parse(now) - SOCIAL_FLOW_KEEP_MS;
+    for (const [id, row] of this.socialFlows) if (Date.parse(row.flow.expiresAt) < cutoff) this.del(this.socialFlows, id);
+    const { state, ...rest } = flow;
+    const expiresAt = new Date(Date.parse(now) + SOCIAL_STATE_TTL_MS).toISOString();
+    this.put(this.socialFlows, flow.flowId, { flow: { ...rest, expiresAt }, stateHash: sha256Url(state), stateTaken: false, wrong: 0 });
+    return expiresAt;
+  }
+  async takeSocialState(state: string, now: string) {
+    const hash = sha256Url(state);
+    for (const [id, row] of this.socialFlows) {
+      if (row.stateHash !== hash || row.stateTaken || row.flow.expiresAt <= now) continue;
+      this.put(this.socialFlows, id, { ...row, stateTaken: true });
+      return { ...row.flow };
+    }
+    return undefined;
+  }
+  async saveSocialCode(flowId: string, code: SocialCodeInput, now: string) {
+    const row = this.socialFlows.get(flowId);
+    if (!row || !row.stateTaken || row.code) return false;
+    const keepsToken = row.flow.mode === 'link' && row.flow.provider === 'apple';
+    this.put(this.socialFlows, flowId, {
+      ...row,
+      code: {
+        hash: sha256Url(code.code),
+        expiresAt: new Date(Date.parse(now) + SOCIAL_CODE_TTL_MS).toISOString(),
+        subject: code.subject,
+        ...(keepsToken && code.refreshTokenSealed ? { refreshTokenSealed: Uint8Array.from(code.refreshTokenSealed) } : {}),
+      },
+    });
+    return true;
+  }
+  async takeSocialCode(claim: SocialCodeClaim, now: string) {
+    const hash = sha256Url(claim.code);
+    for (const [id, row] of this.socialFlows) {
+      const { flow, code } = row;
+      if (!code || code.hash !== hash || code.expiresAt <= now || row.wrong >= SOCIAL_MAX_WRONG_VERIFIERS) continue;
+      if (flow.deviceId !== claim.deviceId || flow.mode !== claim.mode || flow.partyId !== claim.partyId || flow.sessionId !== claim.sessionId) continue;
+      if (flow.challenge !== sha256Url(claim.verifier)) {
+        this.put(this.socialFlows, id, { ...row, wrong: row.wrong + 1 });
+        return undefined;
+      }
+      this.del(this.socialFlows, id);
+      return { flowId: id, provider: flow.provider, subject: code.subject, ...(code.refreshTokenSealed ? { refreshTokenSealed: code.refreshTokenSealed } : {}) };
+    }
+    return undefined;
+  }
+  async dropSocialFlow(flowId: string) {
+    this.del(this.socialFlows, flowId);
+  }
+  async dropSocialFlows(partyId: string) {
+    for (const [id, row] of this.socialFlows) if (row.flow.partyId === partyId) this.del(this.socialFlows, id);
+  }
+
+  async findSocialLink(provider: FederatedLinkProvider, subject: string) {
+    for (const [k, s] of this.federatedLinks) if (s === subject && k.endsWith(`|${provider}`)) return k.slice(0, -(provider.length + 1));
+    return undefined;
+  }
+  async listSocialLinks(partyId: string) {
+    return (['apple', 'google'] as const).filter((p) => this.federatedLinks.has(`${partyId}|${p}`));
+  }
+  async endSocialLink(partyId: string, provider: FederatedLinkProvider, expectedToken?: Uint8Array | null) {
+    const key = `${partyId}|${provider}`;
+    if (!this.federatedLinks.has(key)) return false;
+    if (expectedToken !== undefined) {
+      const stored = this.federatedTokens.get(key);
+      if (expectedToken === null ? stored !== undefined : stored === undefined || !Buffer.from(stored).equals(expectedToken)) return false;
+    }
+    this.del(this.federatedTokens, key);
+    return this.del(this.federatedLinks, key);
+  }
+}
+
+interface SocialFlowRow {
+  flow: SocialFlow;
+  stateHash: string;
+  stateTaken: boolean;
+  wrong: number;
+  code?: { hash: string; expiresAt: string; subject: string; refreshTokenSealed?: Uint8Array };
 }

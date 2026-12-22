@@ -3,7 +3,7 @@
 // minor units (bigint). The proposer of a rule is never offered Approve or Reject; support reads and changes
 // nothing. The worked price is the API's own formula (apps/api/src/addons/pricing.ts), shown so a reviewer sees
 // what a rule does to a real cost before approving it; view.test.ts pins it to the API's example.
-import { applyBps, money, roundUpTo99, type Currency, type Money } from '@zuz/domain';
+import { applyBps, money, parseMajor, roundUpTo99, type Currency, type Money } from '@zuz/domain';
 import type { AdminActor, PriceRuleInput, PriceRuleKind, PriceRuleRow } from '../data/types.ts';
 
 export const KINDS: readonly { kind: PriceRuleKind; label: string }[] = [
@@ -34,13 +34,11 @@ export function percentToBps(text: string): number | undefined {
   return bps <= 20_000 ? bps : undefined;
 }
 
-/** "4.99" → 499n; "0" is a floor too. Undefined above 10,000.00 or with more than two decimals. */
-function floorMinor(text: string): bigint | undefined {
-  const t = text.replace(/[,\s₪$]/g, '') || '0';
-  if (!/^\d+(\.\d{1,2})?$/.test(t)) return undefined;
-  const [whole, frac = ''] = t.split('.');
-  const minor = BigInt(whole!) * 100n + BigInt(frac.padEnd(2, '0'));
-  return minor <= 1_000_000n ? minor : undefined;
+/** "4.99" → 499n; an empty floor is zero. Undefined unless one amount of at most 10,000.00. */
+function floorMinor(text: string, currency: Currency): bigint | undefined {
+  if (!text.trim()) return 0n;
+  const minor = parseMajor(text, currency);
+  return minor !== undefined && minor <= 1_000_000n ? minor : undefined;
 }
 
 /** The propose form, checked before any call: everything the API would refuse for shape is refused here first. */
@@ -61,7 +59,7 @@ export function parseRuleForm(f: Partial<Record<'kind' | 'provider' | 'skuPatter
   const marginBps = percentToBps(f.margin ?? '');
   if (marginBps === undefined) problems.push('margin');
   const currency: Currency | undefined = f.currency === 'ILS' || f.currency === 'USD' ? f.currency : undefined;
-  const floor = floorMinor(f.floor ?? '');
+  const floor = floorMinor(f.floor ?? '', currency ?? 'ILS');
   if (floor === undefined || !currency) problems.push('floor');
   const priority = Number(f.priority ?? '100');
   if (!Number.isInteger(priority) || priority < 1 || priority > 1000) problems.push('priority');

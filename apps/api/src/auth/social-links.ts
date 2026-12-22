@@ -12,6 +12,9 @@ import type { FederatedLinkProvider, IdentityRepository } from './repository.ts'
 /** The cipher's associated data: a sealed token only opens in this column. */
 export const FEDERATED_TOKEN_COLUMN = 'identity.federated_token.refresh_token_sealed';
 
+/** The associated data of the token a flow row holds between the callback and the completion (T-1914). */
+export const SOCIAL_FLOW_TOKEN_COLUMN = 'identity.social_flow.refresh_token_sealed';
+
 const PROVIDERS: readonly FederatedLinkProvider[] = ['apple', 'google'];
 
 export interface SocialLinksDeps {
@@ -24,6 +27,36 @@ export class SocialLinks {
   private readonly d: SocialLinksDeps;
   constructor(deps: SocialLinksDeps) {
     this.d = deps;
+  }
+
+  /** The providers the member is linked to; never the subject. */
+  async list(partyId: string): Promise<readonly FederatedLinkProvider[]> {
+    return this.d.identity.listSocialLinks(partyId);
+  }
+
+  /** Ends the link and deletes its token; true when there was one. Revoking at the provider, and the step-up, are the caller's part. */
+  async unlink(partyId: string, provider: FederatedLinkProvider): Promise<boolean> {
+    if (!PROVIDERS.includes(provider)) throw new DomainError('VALIDATION_FAILED', 'provider must be apple or google');
+    return this.d.identity.endSocialLink(partyId, provider);
+  }
+
+  /** Removes the member's unfinished link flows. */
+  async dropFlows(partyId: string): Promise<void> {
+    await this.d.identity.dropSocialFlows(partyId);
+  }
+
+  /** Opens a sealed token read from the link's own row: for a caller that read it and then ended the link (T-1917). */
+  openStored(sealed: Uint8Array): string {
+    return this.d.pii.open(sealed, FEDERATED_TOKEN_COLUMN);
+  }
+
+  /** Seals a refresh token for the flow row; `link` seals it again for its own column. */
+  sealFlowToken(refreshToken: string): Uint8Array {
+    return this.d.pii.seal(refreshToken, SOCIAL_FLOW_TOKEN_COLUMN);
+  }
+
+  openFlowToken(sealed: Uint8Array): string {
+    return this.d.pii.open(sealed, SOCIAL_FLOW_TOKEN_COLUMN);
   }
 
   /** Links the member to the IdP subject. A second link for the member and provider, or a subject another member holds, is a 409. */
@@ -49,7 +82,7 @@ export class SocialLinks {
 
   /**
    * The unsealed refresh token, for the revoker only (T-0692); undefined when none is stored. It reads and does not
-   * delete: the revoker calls `eraseToken` once it has tried the revoke, whatever the outcome.
+   * delete: the revoker then calls `unlink`, which ends the link and deletes its token, whatever the revoke's outcome.
    */
   async takeForRevoke(partyId: string, provider: FederatedLinkProvider): Promise<string | undefined> {
     const sealed = await this.d.identity.findFederatedToken(partyId, provider);
