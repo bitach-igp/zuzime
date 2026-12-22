@@ -12,12 +12,14 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { SignJWT } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
+import { DatabaseUnavailableError } from '../db.ts';
 import { generateSigningKey, type SigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { MCP_PROTOCOL_VERSION } from './http.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -85,7 +87,7 @@ describe('TST-AGT-001/002: /mcp over HTTP (T-1013)', () => {
 
   it('refuses a token bound to another audience, and a member token', async () => {
     expect((await rpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, await tokenFor('all', ISSUER))).status).toBe(401);
-    const memberToken = (await app.services.tokens.issue({ partyId: member, deviceId: 'phone', roles: ['member'] })).accessToken;
+    const memberToken = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, member), deviceId: 'phone', roles: ['member'] })).accessToken;
     expect((await rpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, memberToken)).status).toBe(401);
   });
 
@@ -93,6 +95,16 @@ describe('TST-AGT-001/002: /mcp over HTTP (T-1013)', () => {
     expect((await call('read', 'initialize', { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 't', version: '1' } })).body).toMatchObject({ jsonrpc: '2.0', result: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: { tools: {} } } });
     expect((await rpc({ jsonrpc: '2.0', method: 'notifications/initialized' }, await tokenFor('read'))).status).toBe(202);
     expect((await call('read', 'no/such')).body).toMatchObject({ error: { code: -32601 } });
+  });
+
+  it('a tool call the database cannot serve says so to the model, as any tool error does (T-1905)', async () => {
+    const spy = vi.spyOn(app.services.accounts, 'purses').mockRejectedValueOnce(new DatabaseUnavailableError(new Error('gone')));
+    try {
+      expect((await call('read', 'tools/call', { name: 'get_balances', arguments: {} })).body).toMatchObject({ result: { isError: true, content: [{ type: 'text', text: 'The service is busy right now. Please try again.' }] } });
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('a read-scoped token lists only read tools; a switched-off tier lists nothing of it', async () => {

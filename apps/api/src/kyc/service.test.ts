@@ -10,6 +10,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { KycService } from './service.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -29,8 +30,8 @@ beforeAll(async () => {
   db = await createTestDatabase();
   const host = new SimulatorHost();
   app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW });
-  noaToken = (await app.services.tokens.issue({ partyId: noa, roles: ['member'], deviceId: 'd1' })).accessToken;
-  danaToken = (await app.services.tokens.issue({ partyId: dana, roles: ['member'], deviceId: 'd2' })).accessToken;
+  noaToken = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, noa), roles: ['member'], deviceId: 'd1' })).accessToken;
+  danaToken = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, dana), roles: ['member'], deviceId: 'd2' })).accessToken;
 }, 60_000);
 afterAll(async () => db.close());
 

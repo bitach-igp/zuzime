@@ -2,6 +2,7 @@
 // shape so every module is unit-testable without sockets, and the NestJS (ADR-001) binding is one
 // adapter file. Errors become RFC 9457 problem+json through DomainError (packages/domain).
 import { DomainError, ERROR_CODES } from '@zuz/domain';
+import { DatabaseUnavailableError } from './db.ts';
 
 export interface Principal {
   /** `staff` for admin-console tokens (ADR-013); absent or `member` for member tokens. */
@@ -64,6 +65,8 @@ export function toProblem(err: unknown, traceId: string): HttpResponse<ProblemBo
   if (err instanceof DomainError) {
     return { status: ERROR_CODES[err.code], body: err.toProblem(traceId) as ProblemBody, headers: { 'content-type': 'application/problem+json' } };
   }
+  // The contract's code set is closed: a client hears the same retryable answer as for any outage.
+  if (err instanceof DatabaseUnavailableError) return toProblem(new DomainError('PROVIDER_UNAVAILABLE', err.message), traceId);
   if (err instanceof HttpError) {
     return { status: err.status, body: { type: 'about:blank', title: err.message, status: err.status, code: err.code, traceId, ...err.extra }, headers: { 'content-type': 'application/problem+json', ...err.headers } };
   }

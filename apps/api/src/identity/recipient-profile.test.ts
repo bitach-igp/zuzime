@@ -14,6 +14,7 @@ import { RECIPIENT_CATEGORIES, RecipientProfileService } from './recipient-profi
 import { createPiiCipher } from '../crypto/pii.ts';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -39,8 +40,8 @@ beforeAll(async () => {
   app = createApp({ ...base, flags: new StaticFlags(undefined, { 'phase1.recipientProfile': true }) });
   appOff = createApp({ ...base, flags: new StaticFlags() });
   for (const [k, id] of Object.entries(ids)) {
-    tokens[k] = (await app.services.tokens.issue({ partyId: id, deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
-    offTokens[k] = (await appOff.services.tokens.issue({ partyId: id, deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
+    tokens[k] = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, id), deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
+    offTokens[k] = (await appOff.services.tokens.issue({ partyId: await signedUp(appOff.services.identity, id), deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
   }
 }, 60_000);
 afterAll(async () => db.close());
@@ -243,7 +244,7 @@ describe('T-1101: the trail', () => {
 
   it('the profile and its history row are written together: a failed history insert leaves the profile unchanged', async () => {
     const m = uuidv7(T0);
-    tokens.zed = (await app.services.tokens.issue({ partyId: m, deviceId: 'phone-zed', roles: ['member'] })).accessToken;
+    tokens.zed = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, m), deviceId: 'phone-zed', roles: ['member'] })).accessToken;
     ids.zed = m;
     await db.query(`create or replace function identity.t1101_fail() returns trigger language plpgsql as $$ begin raise exception 'boom'; end $$`);
     await db.query('create trigger t1101_fail before insert on identity.recipient_profile_history for each row execute function identity.t1101_fail()');
@@ -258,7 +259,7 @@ describe('T-1101: the trail', () => {
 describe('T-1101: two writers for one member', () => {
   const fresh = async (key: string) => {
     ids[key] = uuidv7(T0);
-    tokens[key] = (await app.services.tokens.issue({ partyId: ids[key], deviceId: `phone-${key}`, roles: ['member'] })).accessToken;
+    tokens[key] = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, ids[key]), deviceId: `phone-${key}`, roles: ['member'] })).accessToken;
   };
 
   it('two simultaneous first PATCHes with different fields keep both fields and write revisions 1 and 2', async () => {
