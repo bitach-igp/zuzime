@@ -88,8 +88,10 @@ export function errorWords(code: string | undefined): string | undefined {
       return 'The API refused the rate or the reason as written. Nothing was changed.';
     case 'STEP_UP_REQUIRED':
       return 'Confirm with your passkey, then send it again. Nothing was changed.';
+    case 'RATE_LIMITED':
+      return 'Too many tries. Wait a little, then send it again. Nothing was changed.';
     case 'OUTCOME_UNKNOWN':
-      return 'There was no clear answer, so it may or may not have been recorded. Check the list below before sending it again.';
+      return 'There was no clear answer, so it may or may not have been recorded. Check the list of rates before sending it again.';
     default:
       return 'The API is unavailable right now. Nothing was changed.';
   }

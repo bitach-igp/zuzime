@@ -972,6 +972,21 @@ describe('the club FX rate calls (T-1804)', () => {
     ]);
   });
 
+  it('answers a 429 as too many tries on every write, and an unreachable list as unavailable', async () => {
+    let next = () => problemOf(429, 'RATE_LIMITED', 'Too many requests');
+    const { data } = await fx(() => next());
+    const limited = { code: 'CONFLICT', field: 'rate' };
+    await expect(data.proposeFxRate({ mid: '3.7', reason: 'r' }, WHO, NOW)).rejects.toMatchObject(limited);
+    await expect(data.approveFxRate(ID, WHO, NOW)).rejects.toMatchObject(limited);
+    await expect(data.rejectFxRate(ID, 'r', WHO, NOW)).rejects.toMatchObject(limited);
+    next = () => new Response('slow down', { status: 429 });
+    await expect(data.approveFxRate(ID, WHO, NOW)).rejects.toMatchObject(limited);
+    next = () => {
+      throw new TypeError('fetch failed');
+    };
+    await expect(data.listFxRates()).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  });
+
   it("maps a person's second decision to SAME_APPROVER, other conflicts to CONFLICT, and no clear answer to an unknown outcome", async () => {
     let next = () => problemOf(409, 'IDEMPOTENCY_CONFLICT', 'This person already decided');
     const { data } = await fx(() => next());

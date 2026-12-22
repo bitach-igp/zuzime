@@ -1,4 +1,4 @@
-// A15 Club FX rates (T-1804, REQ-ADM-003, REQ-FX-003, REQ-FX-004): the USD/ILS rate in force and every version of it, with who
+// A15 Club FX rates (T-1804, REQ-ADM-003, REQ-FX-003, REQ-FX-004): the USD/ILS rate in force and its newest 50 versions, with who
 // proposed each and why. Zuz finance proposes a manual rate; a different finance member approves it, or finance rejects it with
 // a reason. Every mid is shown as the API wrote it. Other staff read and change nothing.
 import { getAdminData } from '../../src/data/index.ts';
@@ -66,6 +66,7 @@ export default async function RatesPage({ searchParams }: { searchParams: Promis
           )}
 
           <h2>Rates</h2>
+          <p className="muted">The newest 50 rates are listed; an older proposal may not be among them.</p>
           {rates.items.length === 0 ? <p className="muted">No rates yet.</p> : null}
           <table>
             <thead>
@@ -93,7 +94,12 @@ export default async function RatesPage({ searchParams }: { searchParams: Promis
                   </td>
                   <td>{r.source}</td>
                   <td>
-                    <span className={`tag ${r.status === 'active' ? 'green' : r.status === 'rejected' ? 'red' : r.status === 'proposed' ? 'amber' : ''}`}>{r.status}</span>
+                    {/* The API says which rate is in force: an active one that is not it has passed its validity. */}
+                    {r.status === 'active' && r.id !== current?.id ? (
+                      <span className="tag">expired</span>
+                    ) : (
+                      <span className={`tag ${r.status === 'active' ? 'green' : r.status === 'rejected' ? 'red' : r.status === 'proposed' ? 'amber' : ''}`}>{r.status}</span>
+                    )}
                   </td>
                   {/* Staff text: shown as text. */}
                   <td>

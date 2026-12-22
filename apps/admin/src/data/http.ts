@@ -300,6 +300,7 @@ const fxWrite = async (write: () => Promise<Schemas['FxRate']>): Promise<FxRateR
     return fxRate(await write());
   } catch (e) {
     if (!(e instanceof ApiError) || e.status >= 500) throw new FxOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+    if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
     if (e.problem.code === 'IDEMPOTENCY_CONFLICT' && e.problem.detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
     return mapError(e);
   }
@@ -528,7 +529,10 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       return planVersion(await run(() => client.post('/admin/plans/{code}/versions/{version}/reject', { path, body: { reason: reason ?? '' } })));
     },
     async listFxRates() {
-      const r = await run(() => client.get('/admin/fx/rates', { query: { pair: 'USD/ILS' } }));
+      // No answer at all is "not available" too, so the page keeps the message about the write before it.
+      const r = await run(() => client.get('/admin/fx/rates', { query: { pair: 'USD/ILS' } })).catch((e: unknown) => {
+        throw e instanceof AdminDataError ? e : new AdminDataError('UNAVAILABLE', e instanceof Error ? e.message : 'No answer');
+      });
       return { ...(r.current ? { current: fxRate(r.current) } : {}), items: r.items.map(fxRate) };
     },
     async proposeFxRate(input) {

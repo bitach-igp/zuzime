@@ -1,7 +1,9 @@
 // A15 Club FX rates (T-1804, REQ-ADM-003, REQ-FX-003, REQ-FX-004): the form's mid is a decimal string checked without floating point,
 // the difference from the rate in force is in basis points, and the page and its route show and report only what the API answered.
+import { exportJWK, generateKeyPair } from 'jose';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { staffSigner } from '../auth/staff-token.ts';
 import type * as Types from '../data/types.ts';
 import type { AdminData, FxRateRow, FxRates } from '../data/types.ts';
 import { canApprove, canReject, differenceWords, errorWords, midDifferenceBps, parseProposeForm, rateProblemWords, scaledMid } from './view.ts';
@@ -76,6 +78,8 @@ describe('who decides', () => {
     expect(errorWords('SAME_APPROVER')).toContain('different finance member');
     expect(errorWords('OUTCOME_UNKNOWN')).not.toMatch(/Nothing was changed/);
     expect(errorWords('OUTCOME_UNKNOWN')).toContain('Check the list');
+    expect(errorWords('RATE_LIMITED')).toMatch(/Too many tries.*[Ww]ait.*Nothing was changed/);
+    expect(errorWords('RATE_LIMITED')).not.toContain('decided');
   });
 });
 
@@ -114,6 +118,80 @@ describe('the rates page', () => {
     expect(html).toMatch(/Approve 3\.712345/);
     expect(html).toContain(`value="${ID}"`);
     expect(html).toContain('Propose a manual rate');
+  });
+
+  it('says the list holds the newest 50, and that an older proposal may not be listed', async () => {
+    answers({ items: [] });
+    expect(await render()).toContain('The newest 50 rates are listed; an older proposal may not be among them.');
+  });
+
+  it('shows the validity dates of the rate in force, and a reason with markup as text', async () => {
+    answers({ current: { ...inForce, validFrom: '2026-11-10T09:00:00Z', validUntil: '2026-11-11T09:30:00Z' }, items: [row({ reason: '<img src=x onerror=alert(1)>' })] });
+    const html = await render();
+    expect(html).toContain('from 2026-11-10 09:00 UTC');
+    expect(html).toContain('until 2026-11-11 09:30 UTC');
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    expect(html).not.toContain('<img');
+  });
+
+  it('tags as active only the rate in force; an active rate past its validity is expired', async () => {
+    const lapsed = row({ status: 'active', validUntil: '2026-11-11T09:00:00Z' });
+    answers({ items: [lapsed] });
+    const gone = await render();
+    expect(gone).toContain('No valid rate: quotes are refused.');
+    expect(gone).not.toContain('tag green');
+    expect(gone).toMatch(/<span class="tag[^"]*">expired<\/span>/);
+    answers({ current: inForce, items: [inForce] });
+    expect(await render()).toContain('<span class="tag green">active</span>');
+  });
+
+  it('puts the error on the address into an alert', async () => {
+    answers({ items: [] });
+    for (const code of ['SAME_APPROVER', 'CONFLICT', 'RATE_LIMITED', 'OUTCOME_UNKNOWN']) {
+      const html = await render({ error: code });
+      expect(html, code).toContain(`<p class="tag red" role="alert">${errorWords(code)}</p>`);
+      expect(html, code).not.toContain('role="status"');
+    }
+  });
+
+  it('puts each done answer into a status line, and nothing for one it does not know', async () => {
+    answers({ items: [] });
+    for (const [done, words] of [
+      ['proposed', 'Proposed. A different finance member approves it'],
+      ['approved', 'Approved: this rate is now in force.'],
+      ['awaiting', 'The rate is not in force yet.'],
+      ['rejected', 'Rejected. It will not be used.'],
+    ] as const) {
+      const html = await render({ done });
+      expect(html, done).toContain('role="status"');
+      expect(html, done).toContain(words);
+    }
+    for (const done of ['activated', 'constructor']) expect(await render({ done }), done).not.toContain('role="status"');
+  });
+
+  it('lists the form problems on the address as an alert', async () => {
+    answers({ items: [] });
+    const html = await render({ problem: 'mid,reason,reject_reason,nonsense' });
+    expect(html).toContain('<ul role="alert">');
+    expect(html.match(/<li class="tag red">/g)).toHaveLength(3);
+    for (const p of ['mid', 'reason', 'reject_reason']) expect(html).toContain(rateProblemWords(p)!.slice(0, 20));
+  });
+
+  it('keeps the unknown-outcome warning when the list cannot be reached over the network', async () => {
+    const { httpAdminData } = await import('../data/http.ts');
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    data = httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => actor,
+      fetch: async () => {
+        throw new TypeError('fetch failed');
+      },
+    });
+    const html = await render({ error: 'OUTCOME_UNKNOWN' });
+    expect(html).toContain(errorWords('OUTCOME_UNKNOWN')!);
+    expect(html).toContain('could not be read');
+    expect(html).not.toContain('<form');
   });
 
   it('says quotes are refused when no rate is in force', async () => {
@@ -193,6 +271,8 @@ describe('the rates route', () => {
     const { will } = spy();
     will(async () => Promise.reject(new errors.AdminDataError('SAME_APPROVER', 'no')));
     expect(await send({ action: 'approve', rateId: ID })).toBe('/rates?error=SAME_APPROVER');
+    will(async () => Promise.reject(new errors.AdminDataError('CONFLICT', 'slow down', 'rate')));
+    expect(await send({ action: 'approve', rateId: ID })).toBe('/rates?error=RATE_LIMITED');
     will(async () => Promise.reject(new errors.FxOutcomeUnknownError('No answer')));
     expect(await send({ action: 'propose', mid: '3.7', reason: 'r' })).toBe('/rates?error=OUTCOME_UNKNOWN');
   });
