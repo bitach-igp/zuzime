@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getReactNavigationConfig } from 'expo-router/build/getReactNavigationConfig.js';
 import { getRoutes } from 'expo-router/build/getRoutes.js';
 import { getStateFromPath } from 'expo-router/build/fork/getStateFromPath.js';
-import redirectSystemPath from '../app/+native-intent.tsx';
+import { redirectSystemPath } from '../app/+native-intent.tsx';
 import { APP_LINK_PATHS, LINK_HOST, systemPathFor } from './deep-links.ts';
 
 const opts = { linkHost: 'zuzime.com' };
