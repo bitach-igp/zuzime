@@ -165,7 +165,8 @@ In bash:
 A leg has ended only when its row says `sent` or a failed status (`failed`, `canceled`, `returned`). Every leg that the run's lines show as
 anything but `absent` must have a row. For any other status, or a missing row, wait, list again and do not pay. The same holds after a run you
 stopped, where you may not know which legs were sent. Balances cannot answer this: a leg still on its way leaves them looking like a finished
-one, and a payment by hand plus that late leg moves two cents. If a row stays missing or unfinished, leave the cent where it is and ask.
+one, and a payment by hand plus that late leg moves two cents. If a row stays missing or unfinished, leave the cent where it is and ask:
+a leg the bank refused outright (`failed` in the run's lines) may never get a row, so waiting longer may not bring one.
 
 **2. Where is the cent?** Read the accounts again (the listing commands above; add the balance column: `Select-Object id, product, balance` in
 PowerShell, or `console.log(a.id,a.product,a.balance)` in the bash `show` line) and compare them with what they held before the run. Reads can
@@ -192,7 +193,7 @@ In that run's lines `sender` is the account you typed first. If it does not pass
 not show the extra cent on that account: it would move a cent that is not owed.
 
 **Checking holds one cent more and A or B one cent less.** Only after check 1. The command cannot do this: every move it makes starts at a per-diem account. Send
-one book payment from checking to the account that is short (A, unless the payment that left checking short came from your put-back run above, when it is B), in the sandbox
+one book payment from checking to the account that is short (A, unless the cent got stuck in checking during your put-back run above, when it is B), in the sandbox
 only. Take the checking account id from the listing. In PowerShell:
 
     $checking = Read-Host "Checking account id"
