@@ -100,6 +100,9 @@ describe('T-1857 HelpCases', () => {
     );
     await s.open(he, help(), 'key-input-2');
     expect(inputs[1]!.input).toMatchObject({ locale: 'he' });
+    await db.query(`insert into notify.preference (party_id, language) values ($1, 'en') on conflict (party_id) do update set language = 'en'`, [he]);
+    await s.open(he, help(), 'key-input-3');
+    expect(inputs[2]!.input).toMatchObject({ locale: 'en' });
   });
 
   it('a card number is masked before it leaves', async () => {
@@ -244,21 +247,25 @@ describe('T-1857 HelpCases', () => {
   });
 
   it('the stored hashes are keyed, never a plain hash of the words', async () => {
-    const stored = async (svc: HelpCases, message: string): Promise<string[]> => {
-      const m = uuidv7();
-      const c = await svc.open(m, help(message), 'key-hash-1');
-      await svc.addMessage(m, c.caseId, message, 'key-hash-2');
+    const m = uuidv7();
+    const stored = async (svc: HelpCases, member: string, key: string): Promise<string[]> => {
+      const message = 'yes';
+      const c = await svc.open(member, help(message), `key-hash-${key}`);
+      await svc.addMessage(member, c.caseId, message, `key-mark-${key}`);
       const a = (await db.query<{ request_hash: string }>('select request_hash from ops.help_case where id = $1', [c.caseId])).rows[0]!.request_hash;
-      const marks = (await db.query<{ value: string }>('select value from ops.workflow_marker where subject_id = $1', [m])).rows.map((x) => x.value);
+      const marks = (await db.query<{ value: string }>('select value from ops.workflow_marker where subject_id = $1', [member])).rows.map((x) => x.value);
       const sha = (v: string) => createHash('sha256').update(v).digest('hex');
-      for (const plain of [message, JSON.stringify(['help', message]), JSON.stringify([c.caseId, message])]) expect([a, ...marks]).not.toContain(sha(plain));
+      for (const plain of [message, JSON.stringify(['help', message]), JSON.stringify([member, 'help', message]), JSON.stringify([c.caseId, message])]) expect([a, ...marks]).not.toContain(sha(plain));
       return [a, marks[0]!.length === 64 ? 'keyed' : 'short'];
     };
-    const one = await stored(service(), 'yes');
-    const same = await stored(service(), 'yes');
-    const other = await stored(service(port(), true, { pii: newPii() }), 'yes');
+    const one = await stored(service(), m, 'a');
+    const same = await stored(service(), m, 'b');
+    const other = await stored(service(port(), true, { pii: newPii() }), m, 'c');
+    const someoneElse = await stored(service(), uuidv7(), 'd');
     expect(same[0]).toBe(one[0]);
     expect(other[0]).not.toBe(one[0]);
+    // The same words of another member give another value.
+    expect(someoneElse[0]).not.toBe(one[0]);
     expect(one[1]).toBe('keyed');
   });
 

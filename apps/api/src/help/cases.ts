@@ -6,6 +6,7 @@ import { ConciergeError, type ConciergeCase, type ConciergePort, type Market } f
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { PiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
+import { memberLanguage } from '../notify/language.ts';
 import { linkRef, refOf } from '../ops/external-ref.ts';
 
 const FLAG = 'concierge.partner';
@@ -142,7 +143,7 @@ export class HelpCases {
     const kind = KINDS.find((k) => k === input.kind);
     if (!kind) throw new DomainError('VALIDATION_FAILED', 'Unknown kind of case');
     const summary = cleanMessage(input.message);
-    const hash = this.hashOf(REQUEST_HASH, kind, summary);
+    const hash = this.hashOf(REQUEST_HASH, member, kind, summary);
     const before = await this.byKey(this.d.db, member, key);
     if (!before || before.state === 'opening') await this.refreshAtLimit(member, before?.id);
 
@@ -172,7 +173,7 @@ export class HelpCases {
     const linked = (): Promise<string | undefined> => refOf(this.d.db, REF, row.id, row.provider);
     // A retry that finds the partner's id stored only has the row left to finish.
     if ((await linked()) === undefined) {
-      const locale = await this.language(member);
+      const locale = await memberLanguage(this.d.db, member);
       const opened = await partner(() => this.d.port.openCase({ kind, memberId: member, summary, locale }, row.id));
       if (!(await linkRef(this.d.db, { entityType: REF, entityId: row.id, provider: row.provider, externalId: opened.caseId })) && (await linked()) === undefined) {
         this.log('help_case_link_failed', { code: 'PARTNER_ID_IN_USE' });
@@ -305,11 +306,5 @@ export class HelpCases {
     const found = answer?.memberId === member ? answer : undefined;
     await this.d.db.query('update ops.help_case set state = $2, updated_at = $3 where id = $1 and state <> $2', [row.id, found?.status ?? 'closed', this.d.clock()]);
     return found;
-  }
-
-  /** The language of the member's latest consent; 'en' before any. */
-  private async language(member: string): Promise<'en' | 'he'> {
-    const r = await this.d.db.query<{ locale: 'en' | 'he' }>('select locale from legal.consent where party_id = $1 order by accepted_at desc limit 1', [member]);
-    return r.rows[0]?.locale ?? 'en';
   }
 }
