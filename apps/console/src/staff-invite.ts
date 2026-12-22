@@ -34,10 +34,10 @@ function conflictOf(detail: unknown): 'expired' | 'used' | 'elsewhere' | 'refuse
   return detail === 'Already staff of another institution' ? 'elsewhere' : 'refused';
 }
 
-/** A grant is waiting only while its status says so and its expiry is ahead. */
-function roleOf(grant: Schemas['StaffChange']['grant'], now: Date): JoinedRole {
+/** A role is confirmed only while the person holds the one granted; a grant is waiting only while its status says so and its expiry is ahead. */
+function roleOf({ staff, grant }: Schemas['StaffChange'], now: Date): JoinedRole {
   if (!grant) return 'plain';
-  if (grant.status === 'approved') return 'confirmed';
+  if (grant.status === 'approved') return staff?.role === grant.payload['role'] ? 'confirmed' : 'ask';
   const open = grant.status === 'pending' || grant.status === 'awaiting_second_approval';
   return open && Date.parse(grant.expiresAt) > now.getTime() ? 'waiting' : 'ask';
 }
@@ -46,7 +46,7 @@ function roleOf(grant: Schemas['StaffChange']['grant'], now: Date): JoinedRole {
 export async function acceptInvite(call: () => Promise<Schemas['StaffChange']>, now: Date = new Date()): Promise<Outcome> {
   try {
     const r = await call();
-    return { kind: 'joined', role: roleOf(r.grant, now) };
+    return { kind: 'joined', role: roleOf(r, now) };
   } catch (e) {
     const status = statusOf(e);
     if (status === undefined || status >= 500) return { kind: 'unknown' };

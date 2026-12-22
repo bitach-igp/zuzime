@@ -62,10 +62,11 @@ const fakeFetch = (async (input: unknown, init?: RequestInit) => {
 const ME = '/v1/me/institution';
 const ACCEPT = `/v1/staff-invites/${TOKEN}/accept`;
 const PARTY = '0190a0a0-0000-7000-8000-00000000beef';
-const staffChange: Schemas['StaffChange'] = { staff: { partyId: PARTY, role: 'staff', active: true, since: '2026-12-22T00:00:00Z' } };
-/** A finance invite's answer, with its grant in one status. */
+const member = { partyId: PARTY, role: 'staff', active: true, since: '2026-12-22T00:00:00Z' } as const;
+const staffChange: Schemas['StaffChange'] = { staff: member };
+/** A finance invite's answer, with its grant in one status; an approved one has given the role. */
 const withGrant = (status: Schemas['ApprovalRequest']['status'], expiresAt = '2099-01-01T00:00:00Z'): Schemas['StaffChange'] => ({
-  ...staffChange,
+  staff: { ...member, role: status === 'approved' ? 'finance' : 'staff' },
   grant: {
     id: '0190a0a0-0000-7000-8000-00000000a001',
     kind: 'staff_grant',
@@ -225,6 +226,7 @@ describe('accept (T-1802)', () => {
     ['pending', withGrant('pending'), 'waiting', 'second approver still has to confirm'],
     ['approved', withGrant('approved'), 'confirmed', 'your role is confirmed'],
     ['approved, past its expiry date', withGrant('approved', '2000-01-01T00:00:00Z'), 'confirmed', 'your role is confirmed'],
+    ['approved, and the role was changed since', { ...withGrant('approved'), staff: member }, 'ask', 'Ask your institution about your role'],
     ['rejected', withGrant('rejected'), 'ask', 'Ask your institution about your role'],
     ['expired', withGrant('expired'), 'ask', 'Ask your institution about your role'],
     ['waiting past its expiry date', withGrant('awaiting_second_approval', '2000-01-01T00:00:00Z'), 'ask', 'Ask your institution about your role'],
