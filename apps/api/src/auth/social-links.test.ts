@@ -8,7 +8,7 @@ import { createPiiCipher, PiiSealError } from '../crypto/pii.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
 import { InMemoryIdentityRepository, type IdentityRepository } from './repository.ts';
-import { FEDERATED_TOKEN_COLUMN, SocialLinks } from './social-links.ts';
+import { FEDERATED_TOKEN_COLUMN, SOCIAL_FLOW_TOKEN_COLUMN, SocialLinks } from './social-links.ts';
 
 let db: TestDatabase;
 const key = () => new Secret(randomBytes(32).toString('base64'));
@@ -92,6 +92,29 @@ for (const [name, make] of [
       expect(await identity.findFederatedSubject(m, 'apple')).toBeUndefined();
     });
 
+    it('T-1914: lists the providers of a member and unlinks one, with its token', async () => {
+      const { identity, links } = setup();
+      const m = await newMember(identity);
+      await links.link(m, 'google', { subject: `g-${m}` });
+      await links.link(m, 'apple', { subject: `a-${m}`, refreshToken: TOKEN });
+      expect(await links.list(m)).toEqual(['apple', 'google']);
+      expect(await links.unlink(m, 'apple')).toBe(true);
+      expect(await links.unlink(m, 'apple')).toBe(false);
+      expect(await links.takeForRevoke(m, 'apple')).toBeUndefined();
+      expect(await links.list(m)).toEqual(['google']);
+      await expect(links.unlink(m, 'facebook' as 'apple')).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    });
+
+    it("T-1914: a flow's sealed token opens only in its own column", () => {
+      const { links } = setup();
+      const sealed = links.sealFlowToken(TOKEN);
+      expect(Buffer.from(sealed).toString('latin1')).not.toContain(TOKEN);
+      expect(links.openFlowToken(sealed)).toBe(TOKEN);
+      expect(pii.open(sealed, SOCIAL_FLOW_TOKEN_COLUMN)).toBe(TOKEN);
+      expect(() => pii.open(sealed, FEDERATED_TOKEN_COLUMN)).toThrow(PiiSealError);
+      expect(() => links.openFlowToken(pii.seal(TOKEN, FEDERATED_TOKEN_COLUMN))).toThrow(PiiSealError);
+    });
+
     it('never logs the token and never puts it or the subject in an error', async () => {
       const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((k) => vi.spyOn(console, k).mockImplementation(() => undefined));
       const { identity, links } = setup();
@@ -99,6 +122,11 @@ for (const [name, make] of [
       await links.link(a, 'apple', { subject: `secret-subject-${a}`, refreshToken: TOKEN });
       await links.takeForRevoke(a, 'apple');
       const errors: unknown[] = [];
+      try {
+        links.openFlowToken(pii.seal(TOKEN, FEDERATED_TOKEN_COLUMN));
+      } catch (e) {
+        expect((e as Error).message).not.toContain(TOKEN);
+      }
       for (const p of [links.link(a, 'apple', { subject: 'x-subject-1', refreshToken: TOKEN }), links.link(b, 'apple', { subject: `secret-subject-${a}`, refreshToken: TOKEN })]) {
         await p.catch((e: unknown) => errors.push(e));
       }
@@ -147,5 +175,20 @@ describe('SocialLinks on Postgres at rest', () => {
     await links.link(m, 'google', { subject: `sub-${m}` });
     const row = (await db.query(`select entity_type, entity_id, provider, external_id from ops.external_ref where provider = 'google' and external_id = $1`, [`sub-${m}`])).rows[0];
     expect(row).toEqual({ entity_type: 'member', entity_id: m, provider: 'google', external_id: `sub-${m}` });
+  });
+});
+
+describe('social flow rows on Postgres at rest (T-1914)', () => {
+  it('keeps no state, code or verifier in clear', async () => {
+    const repo = new PostgresIdentityRepository(db, pii);
+    const flowId = randomUUID();
+    const now = NOW.toISOString();
+    await repo.saveSocialFlow({ flowId, state: 'state-in-clear-0001', mode: 'sign_in', provider: 'google', deviceId: 'd', challenge: 'c'.repeat(43), nonce: 'n-1' }, now);
+    await repo.takeSocialState('state-in-clear-0001', now);
+    await repo.saveSocialCode(flowId, { code: 'code-in-clear-0001', subject: 'sub-1' }, now);
+    await repo.takeSocialCode({ code: 'code-in-clear-0001', verifier: 'verifier-in-clear-0001', deviceId: 'd', mode: 'sign_in' }, now);
+    const row = JSON.stringify((await db.query(`select * from identity.social_flow where id = $1`, [flowId])).rows);
+    expect(row).toContain(flowId);
+    for (const clear of ['state-in-clear-0001', 'code-in-clear-0001', 'verifier-in-clear-0001']) expect(row).not.toContain(clear);
   });
 });

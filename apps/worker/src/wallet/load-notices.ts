@@ -1,7 +1,7 @@
 // The load notices hosted in the worker (T-1783, REQ-WAL-003, REQ-NOT-001): the step the `load-sweep` job runs after its money sweep. The body is
 // `LoadNotices.sweep` (T-1782); this module decides with WHICH notify service and for HOW LONG. Nothing about a notice changes the money sweep's result:
 // `run` never throws, and it answers within NOTICE_BUDGET_MS + NOTICE_GRACE_MS, which stays under the worker's DRAIN_MS. With `wallet.enabled` off or no `notify` binding nothing is built.
-// The service is a new one each run, so its deferred list (quiet-hours rows, phone included) is dropped with it; `flush` is never called.
+// The service is a new one each run, so its deferred list (SMS held for quiet hours, phone included) is dropped with it; `flush` is never called.
 //
 // Limits: no load starts after NOTICE_BUDGET_MS. A sweep still not answered NOTICE_GRACE_MS later is left behind: one `notify` provider error is counted
 // and this process starts no other sweep until that one has ended. A send that throws PROVIDER_UNAVAILABLE is counted by the registry's port meter, so the

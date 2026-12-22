@@ -237,7 +237,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     port: () => (registry.bindingFor('member-account', market) ? registry.resolve<MemberAccountPort>('member-account', market) : undefined),
     provider: () => registry.bindingFor('member-account', market)?.provider ?? '',
     identity: s.identity,
-    // A NEW NotifyService per run, built only after the flag check: its deferred list (quiet-hours rows, phone included, never flushed)
+    // A NEW NotifyService per run, built only after the flag check: its deferred list (SMS held for quiet hours, phone included, never flushed)
     // is dropped with the run instead of growing for the life of the process. No `notify` binding means no notice and no throw.
     // T-1647: it also carries the port's `getDelivery`, for the receipt of a push the channel accepted as `queued`.
     notify: () => {
