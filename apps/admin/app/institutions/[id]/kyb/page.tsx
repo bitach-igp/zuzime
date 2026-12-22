@@ -1,6 +1,6 @@
 // An institution's KYB review (T-0926, REQ-INS-010, REQ-INS-011, ADR-017):
 // - the decision and what each money capability does under it;
-// - the people, with their KYC tier;
+// - the people, with their KYC tier, and for compliance a form that adds one (T-1796);
 // - every check, with its result and evidence reference;
 // - Dispose on each open hit;
 // - Decide, with every blocking reason in words before anything is sent;
@@ -11,10 +11,11 @@ import { randomUUID } from 'node:crypto';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../../src/data/index.ts';
-import { blockingWords, canApprove, canDispose, capabilities, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
+import { blockingWords, canAddPerson, canApprove, canDispose, capabilities, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, personProblem, personProblemWords, ROLE_WORDS, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 
 const DONE: Record<string, string> = {
+  person_added: 'Added. The record below lists the person.',
   disposed: 'Disposed of. The record below shows the outcome.',
   decided: 'Decided. The institution’s capabilities below follow the new decision.',
   awaiting_second_approval: 'Proposed. A high-risk approval waits for a second compliance member.',
@@ -31,6 +32,7 @@ export default async function KybPage({ params, searchParams }: { params: Promis
   const one = (key: string) => (typeof sp[key] === 'string' ? sp[key] : undefined);
   const error = kybErrorWords(one('error'));
   const problems = (one('problem') ?? '').split(',').map((p) => decisionProblem(p)).filter((p) => p !== undefined);
+  const personProblems = (one('person') ?? '').split(',').map((p) => personProblem(p)).filter((p) => p !== undefined);
   const done = DONE[one('done') ?? ''];
   const action = `/institutions/${encodeURIComponent(inst.id)}/kyb/actions`;
   const compliance = isCompliance(actor);
@@ -84,6 +86,36 @@ export default async function KybPage({ params, searchParams }: { params: Promis
               ))}
             </ul>
           )}
+          {canAddPerson(actor) ? (
+            <form method="post" action={action} aria-label="Add a person">
+              <h3>Add a person</h3>
+              <input type="hidden" name="action" value="add-person" />
+              <input type="hidden" name="key" value={randomUUID()} />
+              <label>
+                Full name
+                <br />
+                <input name="fullName" required maxLength={200} aria-invalid={personProblems.some((p) => p.startsWith('name'))} />
+              </label>
+              <fieldset aria-invalid={personProblems.some((p) => p.startsWith('role'))}>
+                <legend>Roles</legend>
+                {Object.entries(ROLE_WORDS).map(([value, words]) => (
+                  <label key={value}>
+                    <input type="checkbox" name="roles" value={value} /> {words}{' '}
+                  </label>
+                ))}
+              </fieldset>
+              {personProblems.length ? (
+                <ul role="alert">
+                  {personProblems.map((p) => (
+                    <li key={p} className="tag red">
+                      {personProblemWords(p)}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              <button type="submit">Add person</button>
+            </form>
+          ) : null}
         </div>
       </div>
 

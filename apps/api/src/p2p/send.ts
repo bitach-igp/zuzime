@@ -25,7 +25,7 @@ import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { PiiCipher } from '../crypto/pii.ts';
 import { CONNECTION_MAX, freeText, RECIPIENT_CATEGORIES, type RecipientCategory } from '../identity/recipient-profile.ts';
 import { QUALIFICATION_BASES, type QualificationBasis } from './qualification-basis.ts';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import type { RateService } from '../fx/rates.ts';
 import { rateString } from '../fx/service.ts';
 import type { KycService } from '../kyc/service.ts';
@@ -36,6 +36,7 @@ import type { Transfer, TransferConversion, TransferService } from '../transfers
 import { settleKey } from '../transfers/journal-keys.ts';
 import { RELEASE_JOURNAL_KIND, releaseKey, type P2pHoldService } from './holds.ts';
 import type { P2pLimitService } from './limits.ts';
+import { claimRequest } from './requests.ts';
 
 export const P2P_JOURNAL_KIND = 'p2p';
 export const RECEIVED_TEMPLATE = 'money.p2p_received';
@@ -416,6 +417,28 @@ export class P2pSendService implements SendActivities {
     return { received, rateId: rate.rateId, rateVersion: rate.version, rateScaled: rate.rateScaled, markupBps };
   }
 
+  transferById(id: string): Promise<Transfer | undefined> {
+    return this.d.transfers.get(id);
+  }
+
+  transferByKey(key: string): Promise<Transfer | undefined> {
+    return this.d.transfers.byKey(key);
+  }
+
+  /**
+   * The guard of the post and of the hold, under the sender's wallet lock: a send has one first journal (never both a hold
+   * and a settle), a paid request is claimed with it (T-1885), nothing is posted or held for a send that has ended, and the
+   * limits are counted again. The transfer row is read under a share lock, so a refusal ending it waits for this commit.
+   */
+  private async guard(tx: SqlClient, transfer: Transfer, workflowId: string, step: 'hold' | 'settle', plan: Awaited<ReturnType<P2pLimitService['planFor']>>, now: Date): Promise<void> {
+    const taken = await this.d.holds.journalled(workflowId, tx);
+    if (taken && taken !== step) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This send already has a journal; send it again to continue');
+    await claimRequest(tx, transfer, workflowId, now);
+    const row = await tx.query<{ state: string }>('select state from ops.transfer where id = $1 for share', [transfer.id]);
+    if (row.rows[0]?.state !== 'submitted') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This send has already ended');
+    await this.d.limits.recheck(tx, transfer, plan, usageKey(workflowId), now);
+  }
+
   submit(transfer: Transfer, now: Date): Promise<Transfer> {
     return this.d.transfers.apply(transfer.id, 'submit', now);
   }
@@ -435,14 +458,12 @@ export class P2pSendService implements SendActivities {
           postings: await this.legs(transfer, from),
           metadata: { workflowId, fromPartyId: transfer.fromPartyId, toPartyId: transfer.toPartyId, ...conversionMetadata(transfer) },
         },
-        (tx) => this.d.limits.recheck(tx, transfer, plan, usageKey(workflowId), now),
+        (tx) => this.guard(tx, transfer, workflowId, 'settle', plan, now),
       );
       return { journalId: journal.id };
     } catch (e) {
       // Refused under the lock (another request got there first): the send ends here, nothing moved, the client is told why.
-      if (e instanceof DomainError && (e.code === 'INSUFFICIENT_FUNDS' || e.code === 'LIMIT_EXCEEDED')) {
-        await this.d.transfers.apply(transfer.id, 'fail', now, { failureCode: e.code, reason: 'refused under the wallet lock' });
-      }
+      await this.d.holds.endRefused(transfer, workflowId, e, now);
       throw e;
     }
   }
@@ -482,13 +503,16 @@ export class P2pSendService implements SendActivities {
     return this.d.transfers.apply(transfer.id, 'settle', now, { journalId });
   }
 
-  shouldHold(transfer: Transfer): Promise<boolean> {
+  /** A send that already has a journal continues from it; only one without is judged. */
+  async shouldHold(transfer: Transfer): Promise<boolean> {
+    const taken = await this.d.holds.journalled(transfer.idempotencyKey);
+    if (taken) return taken === 'hold';
     return this.d.holds.shouldHold(transfer.fromPartyId!, transfer.toPartyId!, transfer.amount);
   }
 
   async hold(transfer: Transfer, workflowId: string, now: Date): Promise<Transfer> {
     const plan = await this.d.limits.planFor(transfer.fromPartyId!);
-    return this.d.holds.hold(transfer, workflowId, now, (tx) => this.d.limits.recheck(tx, transfer, plan, usageKey(workflowId), now));
+    return this.d.holds.hold(transfer, workflowId, now, (tx) => this.guard(tx, transfer, workflowId, 'hold', plan, now));
   }
 
   /** A converted hold releases here, at the price fixed when it began; a same-currency one through the hold service. */
