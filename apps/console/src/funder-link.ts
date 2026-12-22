@@ -107,6 +107,3 @@ export function afterCancel(s: LinkState, a: FunderLinkAnswer): { state: LinkSta
   if (a.kind === 'error') return { state: { ...s, cancelUnanswered: true }, answer: { kind: 'cancel_error' } };
   return { state: NO_LINK, answer: a.kind === 'no_open_link' && s.cancelUnanswered ? { kind: 'cancelled' } : a };
 }
-
-/** Once no link is open the kept send key is dropped: a replay of it would send nothing. */
-export const pressAfterCancel = (last: Press | undefined, a: FunderLinkAnswer): Press | undefined => (a.kind === 'cancelled' || a.kind === 'no_open_link' ? undefined : last);

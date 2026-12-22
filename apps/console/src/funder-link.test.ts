@@ -3,7 +3,7 @@
 import { ApiError } from '@zuz/sdk';
 import { describe, expect, it } from 'vitest';
 import { institutionApi } from './api.ts';
-import { afterCancel, afterSend, answerOfError, answerOfSend, canSend, lineOf, NO_LINK, pressAfterCancel, pressFor, settled, showCard, type FunderLinkAnswer } from './funder-link.ts';
+import { afterCancel, afterSend, answerOfError, answerOfSend, canSend, lineOf, NO_LINK, pressFor, settled, showCard, type FunderLinkAnswer } from './funder-link.ts';
 import { COPY } from './i18n.ts';
 
 const INST = '01990a52-0000-7000-8000-0000000000a1';
@@ -130,13 +130,5 @@ describe('T-1807 cancel the open sign-up link', () => {
 
   it('a 404 or FEATURE_OFF on the cancel hides the card', () => {
     for (const e of [problem(404, 'NOT_FOUND'), problem(404, 'FEATURE_OFF')]) expect(afterCancel(afterSend(NO_LINK, sent), answerOfError(e)).answer).toEqual({ kind: 'hidden' });
-  });
-
-  it('a send after a cancel uses a new key; an unanswered cancel keeps the kept one', () => {
-    let n = 0;
-    const newKey = () => `key-${++n}`;
-    const kept = pressFor(undefined, MEMBER, newKey);
-    expect(pressAfterCancel(kept, lost)).toBe(kept);
-    for (const a of [{ kind: 'cancelled' }, noOpen] as FunderLinkAnswer[]) expect(pressFor(pressAfterCancel(kept, a), MEMBER, newKey).key).not.toBe(kept.key);
   });
 });

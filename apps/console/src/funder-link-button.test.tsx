@@ -196,6 +196,18 @@ describe('FunderLink cancel (T-1807, TST-INS-030)', () => {
     expect(cancelButton()).not.toBeNull();
   });
 
+  it('after an unanswered cancel the send uses a new key too, and an open link still offers the cancel', async () => {
+    await sentCard();
+    action.mockRejectedValueOnce(new Error('network down'));
+    await press();
+    cancel.mockRejectedValueOnce(new Error('network down'));
+    await pressCancel();
+    action.mockResolvedValueOnce({ ok: true, value: { kind: 'link_open', expiresAt: '2026-12-17T00:00:00Z' } } as typeof sent);
+    await press();
+    expect(action.mock.calls.map((c) => c[1])).toEqual(['key-1', 'key-2', 'key-3']);
+    expect(cancelButton()).not.toBeNull();
+  });
+
   it('a hidden cancel answer removes the card', async () => {
     await sentCard();
     cancel.mockResolvedValueOnce({ ok: true, value: { kind: 'hidden' } });

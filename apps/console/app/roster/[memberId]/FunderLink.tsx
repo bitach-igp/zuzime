@@ -1,7 +1,7 @@
 'use client';
 // I06's "Parent's sign-up link" card (T-1376, T-1807): send, cancel once a link is open, one line for the answer. The decisions live in src/funder-link.ts.
 import { useState } from 'react';
-import { afterCancel, afterSend, answerOfSend, lineOf, NO_LINK, pressAfterCancel, pressFor, settled, type FunderLinkAnswer, type Press } from '../../../src/funder-link.ts';
+import { afterCancel, afterSend, answerOfSend, lineOf, NO_LINK, pressFor, settled, type FunderLinkAnswer, type Press } from '../../../src/funder-link.ts';
 import { t, type Locale } from '../../../src/i18n.ts';
 import { cancelFunderLink, sendFunderLink } from './actions.ts';
 
@@ -29,7 +29,7 @@ export function FunderLink({ locale, memberId }: { locale: Locale; memberId: str
     const next = afterCancel(link, a);
     setAnswer(next.answer);
     setLink(next.state);
-    setPress(pressAfterCancel(press, a));
+    setPress(undefined); // A replay of a key kept from before the cancel would answer `sent` and send nothing.
   };
   return (
     <div className="card" data-testid="student-funder-link">
