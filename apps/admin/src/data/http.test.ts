@@ -831,6 +831,7 @@ describe('the payout account calls (T-1798)', () => {
 
 describe('the credit limit calls (T-1799)', () => {
   const INST = '01932e5a-0000-7000-8000-0000000000f1';
+  const APPROVED = '01932e5a-0000-7000-8000-0000000000f2';
   const ID = '01932e5a-0000-7000-8000-00000000cc01';
   const WHO = { subject: 'adm-1', roles: ['admin' as const] };
   const NOW = new Date('2026-12-22T09:00:00Z');
@@ -897,12 +898,26 @@ describe('the credit limit calls (T-1799)', () => {
     }
   });
 
+  it('the memory binding holds the KYB gate', async () => {
+    const data = memoryAdminData();
+    await expect(data.proposeCreditLimit(INST, input, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: 'kyb' });
+    expect((await data.listCreditLimits(INST, WHO)).pending).toEqual([]);
+  });
+
+  it('the memory binding scopes a key by currency and institution', async () => {
+    const data = memoryAdminData();
+    const ils = await data.proposeCreditLimit(APPROVED, input, WHO, NOW);
+    const usd = await data.proposeCreditLimit(APPROVED, { ...input, limit: money(1n, 'USD') }, WHO, NOW);
+    expect(usd.id).not.toBe(ils.id);
+    expect((await data.proposeCreditLimit(APPROVED, { ...input, limit: money(1n, 'USD') }, WHO, NOW)).id).toBe(usd.id);
+  });
+
   it('the memory binding holds the two-person rule', async () => {
     const data = memoryAdminData();
     const other = { subject: 'adm-2', roles: ['admin' as const] };
-    const p = await data.proposeCreditLimit(INST, input, WHO, NOW);
-    expect((await data.proposeCreditLimit(INST, input, WHO, NOW)).id).toBe(p.id);
-    await expect(data.proposeCreditLimit(INST, { ...input, limit: money(1n, 'ILS') }, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
+    const p = await data.proposeCreditLimit(APPROVED, input, WHO, NOW);
+    expect((await data.proposeCreditLimit(APPROVED, input, WHO, NOW)).id).toBe(p.id);
+    await expect(data.proposeCreditLimit(APPROVED, { ...input, limit: money(1n, 'ILS') }, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
     await expect(data.approveCreditLimit(p.id, WHO, NOW)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
     await expect(data.approveCreditLimit(p.id, { subject: 'fin-1', roles: ['finance'] }, NOW)).rejects.toMatchObject({ code: 'FORBIDDEN' });
     await expect(data.approveCreditLimit(p.id, other, new Date('2027-01-01T00:00:00Z'))).rejects.toMatchObject({ code: 'CONFLICT' });

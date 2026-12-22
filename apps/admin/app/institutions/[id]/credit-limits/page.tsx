@@ -1,14 +1,16 @@
 // An institution's credit limits (T-1799, REQ-INS-008): how far below zero an allowance run may take its balance. One admin
 // proposes a limit and a different admin approves it; everyone else reads. A proposal's reason is staff text, shown as text.
+// Credit follows the KYB decision (ADR-017): while it is closed no limit is proposed, approved or drawn.
 import { randomUUID } from 'node:crypto';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../../src/data/index.ts';
 import { canApprove, creditDoneWords, creditErrorWords, isAdmin, limitProblem, limitProblemWords, REASON_MAX } from '../../../../src/institutions/credit-limits.ts';
+import { capabilities } from '../../../../src/institutions/kyb.ts';
 import { money$ } from '../../../../src/institutions/view.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 
-const when = (at: string): string => at.slice(0, 16).replace('T', ' ');
+const when = (at: string): string => `${at.slice(0, 16).replace('T', ' ')} UTC`;
 
 export default async function CreditLimitsPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const { id } = await params;
@@ -17,7 +19,10 @@ export default async function CreditLimitsPage({ params, searchParams }: { param
   const data = await getAdminData();
   const inst = await data.getInstitution(id, actor);
   if (!inst) notFound();
-  const { limits, pending } = await data.listCreditLimits(id, actor);
+  const [{ limits, pending }, kyb] = await Promise.all([data.listCreditLimits(id, actor), data.getKyb(id, actor).catch(() => undefined)]);
+  // Unknown when the record cannot be read: the forms stay, and the API decides.
+  const credit = kyb ? capabilities(kyb).find((c) => c.capability === 'credit') : undefined;
+  const closed = credit?.open === false;
   const one = (key: string) => (typeof sp[key] === 'string' ? sp[key] : undefined);
   const error = creditErrorWords(one('error'));
   const done = creditDoneWords(one('done'));
@@ -32,7 +37,13 @@ export default async function CreditLimitsPage({ params, searchParams }: { param
       <h1>
         Credit limits · {inst.name} <span className="tag">{inst.market}</span>
       </h1>
-      <p>An allowance run may take the balance down to minus the limit. Payouts never use it.</p>
+      {closed ? (
+        <p className="tag red">Credit is not available: it is {credit.why}. No limit can be proposed or approved, and none can be drawn.</p>
+      ) : credit ? (
+        <p>An allowance run may take the balance down to minus the limit. Payouts never use it.</p>
+      ) : (
+        <p className="tag amber">The KYB record could not be read, so it is unknown whether credit is available. While it is, an allowance run may take the balance down to minus the limit; payouts never use it.</p>
+      )}
       {error ? (
         <p className="tag red" role="alert">
           {error}
@@ -44,7 +55,7 @@ export default async function CreditLimitsPage({ params, searchParams }: { param
         </p>
       ) : null}
 
-      <h2>In force</h2>
+      <h2>{credit?.open ? 'In force' : 'Recorded limits'}</h2>
       <table>
         <thead>
           <tr>
@@ -66,7 +77,9 @@ export default async function CreditLimitsPage({ params, searchParams }: { param
 
       <h2>Proposals waiting for a second admin</h2>
       {pending.length === 0 ? <p className="muted">None.</p> : null}
-      {pending.map((p) => (
+      {pending.map((p) => {
+        const current = limits.find((l) => l.currency === p.limit.currency);
+        return (
         <div key={p.id} className="card">
           <dl>
             <dt>Proposed limit</dt>
@@ -80,11 +93,13 @@ export default async function CreditLimitsPage({ params, searchParams }: { param
             <dt>Expires</dt>
             <dd>{when(p.expiresAt)}</dd>
           </dl>
-          {canApprove(p, actor, now) ? (
+          {closed ? (
+            <p className="muted">It cannot be approved while credit is closed.</p>
+          ) : canApprove(p, actor, now) ? (
             <form method="post" action={action} aria-label="Approve this limit">
               <input type="hidden" name="action" value="approve" />
               <input type="hidden" name="requestId" value={p.id} />
-              <p>Approving sets the {p.limit.currency} limit to {money$(p.limit)}.</p>
+              <p>{`Approving changes the ${p.limit.currency} limit from ${current?.setAt ? money$(current.limit) : 'no limit'} to ${money$(p.limit)}.`}</p>
               <button type="submit" className="primary">
                 Approve
               </button>
@@ -93,9 +108,10 @@ export default async function CreditLimitsPage({ params, searchParams }: { param
             <p className="muted">{p.proposedBy === actor.subject ? 'You proposed this one, so a different admin has to approve it.' : 'An admin other than the one who proposed it approves it.'}</p>
           )}
         </div>
-      ))}
+        );
+      })}
 
-      {isAdmin(actor) ? (
+      {closed ? null : isAdmin(actor) ? (
         <form method="post" action={action} className="card" aria-label="Propose a limit">
           <h2>Propose a limit</h2>
           <p className="muted">A different admin approves it. Zero closes the credit line.</p>

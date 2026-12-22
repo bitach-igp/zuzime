@@ -7,8 +7,8 @@ import { majorToMinor } from './view.ts';
 export const REASON_MAX = 500;
 /** The largest limit the store holds (a signed 64-bit count of minor units). */
 const MINOR_MAX = 9_223_372_036_854_775_807n;
-/** Digits, grouped in threes by commas or not at all, with up to two decimals. */
-const AMOUNT = /^(\d+|\d{1,3}(,\d{3})+)(\.\d{1,2})?$/;
+/** Digits, grouped in threes by commas or not at all (a grouped amount does not start with zero), with up to two decimals. */
+const AMOUNT = /^(\d+|[1-9]\d{0,2}(,\d{3})+)(\.\d{1,2})?$/;
 
 export const isAdmin = (actor: AdminActor): boolean => actor.roles.includes('admin');
 
@@ -17,7 +17,7 @@ export const isOpen = (p: Pick<CreditProposalRow, 'status' | 'expiresAt'>, now: 
 /** The second approval is an admin's, on an open proposal, and never its proposer's. */
 export const canApprove = (p: CreditProposalRow, actor: AdminActor, now: Date): boolean => isAdmin(actor) && isOpen(p, now) && p.proposedBy !== actor.subject;
 
-/** Major units as typed into minor units, zero allowed; any other shape is refused, so a decimal comma is never read as grouping. */
+/** Major units as typed into minor units, zero allowed. Any other shape is refused: "1,50" and "0,500" are not read as grouped amounts. */
 export function parseLimitAmount(text: string): bigint | undefined {
   const typed = text.trim();
   if (!AMOUNT.test(typed)) return undefined;
@@ -51,12 +51,12 @@ export const limitProblem = (v: string): LimitProblem | undefined => (Object.has
 
 const DONE_WORDS: Record<string, string> = {
   proposed: 'Proposed. A different admin approves it; the limit is unchanged until then.',
-  approved: 'Approved. The limit below is now in force.',
+  approved: 'Approved. The list below shows the limit.',
 };
 export const creditDoneWords = (code: string | undefined): string | undefined => (code && Object.hasOwn(DONE_WORDS, code) ? DONE_WORDS[code] : undefined);
 
 const ERROR_WORDS: Record<string, string> = {
-  INVALID: 'The limit was not proposed: check the amount and the reason.',
+  INVALID: 'The request was refused as invalid, so the limit is unchanged. Look at the limits and proposals below.',
   KYB_CLOSED: 'Credit is closed for this institution: its KYB is not fully approved, or a sanctions match is open. The limit is unchanged.',
   RATE_LIMITED: 'Too many requests. Wait a minute, then look at the limits and proposals below before trying again.',
   PROPOSE_CONFLICT: 'This form already proposed a different limit. Look at the proposals below, then reload the page.',
