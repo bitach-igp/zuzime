@@ -29,8 +29,11 @@ export interface PayoutPort {
   validatePayee(payee: Payee): Promise<PayeeValidation>;
   createPayout(input: { payee: Payee; amount: Money; reference: string }, idempotencyKey: string): Promise<Payout>;
   getPayout(payoutId: string): Promise<Payout>;
-  /** Status webhooks (processing / settled / failed). Duplicate ids return the same event. */
-  parseWebhook(headers: Record<string, string>, rawBody: string): Promise<{ eventId: string; payout: Payout }>;
+  /**
+   * Status webhooks (processing / settled / failed). Duplicate ids return the same event. `idempotencyKey` is the key `createPayout` was
+   * called with, present when the provider's payload carries it, so a payout whose id was never recorded can still be matched.
+   */
+  parseWebhook(headers: Record<string, string>, rawBody: string): Promise<{ eventId: string; payout: Payout; idempotencyKey?: string }>;
 }
 
 export type PayoutErrorCode = 'INVALID_PAYEE' | 'UNKNOWN_PAYOUT' | 'BAD_SIGNATURE' | 'VALIDATION_FAILED' | 'PROVIDER_UNAVAILABLE';

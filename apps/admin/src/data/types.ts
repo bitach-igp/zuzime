@@ -146,7 +146,7 @@ export interface DepositInput {
 }
 
 /** The ops queue (A12, T-0930/T-0931): every ops case that is not a compliance alert. */
-export type OpsCaseKind = 'suspense' | 'deposit_not_on_statement' | 'payout_account_mismatch' | 'balance_break' | 'system_total_break' | 'unbalanced_journal' | 'kyb_application' | 'subaccount_owner_failed' | 'card_dispute' | 'fx_conversion_unclear' | 'per_diem_move_stuck' | 'per_diem_move_resume_blocked' | 'per_diem_credit_stuck' | 'allowance_rail_conflict' | 'allowance_resume_blocked' | 'allowance_payment_conflict' | 'allowance_late_leg' | 'perdiem_owner_rejected' | 'per_diem_open_unconfirmed' | 'per_diem_closure_blocked' | 'projection_break' | 'projection_stale' | 'projection_row_changed' | 'projection_authorization_rejected' | 'projection_authorization_unavailable' | 'projection_authorization_failing';
+export type OpsCaseKind = 'suspense' | 'deposit_not_on_statement' | 'payout_account_mismatch' | 'balance_break' | 'system_total_break' | 'unbalanced_journal' | 'kyb_application' | 'subaccount_owner_failed' | 'card_dispute' | 'fx_conversion_unclear' | 'per_diem_move_stuck' | 'per_diem_move_resume_blocked' | 'per_diem_credit_stuck' | 'allowance_rail_conflict' | 'allowance_resume_blocked' | 'allowance_payment_conflict' | 'allowance_late_leg' | 'perdiem_owner_rejected' | 'per_diem_open_unconfirmed' | 'per_diem_closure_blocked' | 'projection_break' | 'projection_stale' | 'projection_row_changed' | 'projection_authorization_rejected' | 'projection_authorization_unavailable' | 'projection_authorization_failing' | 'payout_outcome_unknown' | 'payout_webhook_unmatched';
 export type OpsCaseStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
 export interface OpsCase {
   id: string;
@@ -421,6 +421,8 @@ export interface AdminData {
   killSwitch(key: string, by: AdminActor, now: Date): Promise<FlagState>;
 
   listInstitutions(): Promise<InstitutionRow[]>;
+  /** Onboards an institution (T-1800), admins only; the same key with the same details answers the same institution. */
+  createInstitution(input: NewInstitutionInput, key: string, by: AdminActor, now: Date): Promise<InstitutionRow>;
   /** `by` decides `recordedByMe` on each deposit. */
   getInstitution(id: string, by: AdminActor): Promise<InstitutionDetail | undefined>;
   /** Zuz finance records a statement line; it is the first of two approvals (REQ-INS-007). */
@@ -678,6 +680,18 @@ export interface AdminData {
 }
 /** A rate write the API gave no clear answer to: it may or may not have been recorded. */
 export class FxOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+
+export interface NewInstitutionInput {
+  name: string;
+  market: Market;
+  reason: string;
+}
+/** A create the API gave no clear answer to (T-1800): the institution may or may not exist. */
+export class InstitutionOutcomeUnknownError extends AdminDataError {
   constructor(message: string) {
     super('UNAVAILABLE', message);
   }
