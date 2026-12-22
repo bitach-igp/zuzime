@@ -1,14 +1,15 @@
 // NotifyIntentsJob (T-1872, REQ-AGT-006, REQ-AGT-007, REQ-NOT-001): a member hears that proposals are waiting, by one
 // notice that covers all of them, in fixed words, inside per-member limits.
+import { createHash } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { NotifyError, NotifySimulator, type Notification, type NotifyPort } from '@zuz/ports';
-import { InMemoryIdentityRepository } from '@zuz/api/auth/repository';
-import { StaticFlags } from '@zuz/api/billing/capabilities';
-import type { Database } from '@zuz/api/db';
-import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
-import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
-import { NOTIFY_INTENTS_CYCLE_MS, NotifyIntentsJob } from './notify-intents.ts';
+import { InMemoryIdentityRepository } from '../auth/repository.ts';
+import { StaticFlags } from '../billing/capabilities.ts';
+import type { Database } from '../db.ts';
+import { PostgresPreferenceStore } from '../notify/preferences.ts';
+import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { NOTIFY_INTENTS_CYCLE_MS, NotifyIntentsJob } from './notices.ts';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -104,7 +105,7 @@ describe('the proposal notice job (TST-AGT-006, TST-NOT-001)', () => {
     const m = await member();
     await propose(m);
     expect(await job().run()).toEqual({ ...zero, sent: 1 });
-    expect(calls).toEqual([{ n: { channel: 'push', to: expect.any(String), template: 'agent.intent', locale: 'en', data: {}, category: 'money' }, key: `agent-notice:${m}:${Math.floor(NOW.getTime() / (10 * MIN))}:push` }]);
+    expect(calls).toEqual([{ n: { channel: 'push', to: expect.any(String), template: 'agent.intent', locale: 'en', data: {}, category: 'money' }, key: `agent-notice:${createHash('sha256').update(m).digest('hex')}:${Math.floor(NOW.getTime() / (10 * MIN))}:push` }]);
     now = at(HOUR);
     expect(await job().run()).toEqual(zero);
     expect(calls).toHaveLength(1);
@@ -285,9 +286,7 @@ describe('the proposal notice job (TST-AGT-006, TST-NOT-001)', () => {
     }
     now = at(HOUR);
     await identity.upsertDevice({ partyId: m, deviceId: 'd1', firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: 'ExponentPushToken[late]' });
-    answer = async () => {
-      throw new NotifyError('PROVIDER_UNAVAILABLE', 'down');
-    };
+    answer = async (n) => ({ messageId: 'x', channel: n.channel, status: 'failed' });
     await propose(m);
     expect(await job().run()).toEqual({ ...zero, failed: 1 });
     answer = undefined;
@@ -381,19 +380,82 @@ describe('the proposal notice job (TST-AGT-006, TST-NOT-001)', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('sends once after an outage answered twice', async () => {
-    await propose(await member());
-    let outages = 2;
-    answer = async () => {
-      if (outages-- > 0) throw new NotifyError('PROVIDER_UNAVAILABLE', 'down');
-      return undefined;
-    };
+  it('sends once after a definite failure answered twice', async () => {
+    await propose(await member({ phone: '' }));
+    let failures = 2;
+    answer = async (n) => (failures-- > 0 ? { messageId: 'x', channel: n.channel, status: 'failed' } : undefined);
     expect(await job().run()).toEqual({ ...zero, failed: 1 });
     now = at(11 * MIN);
+    expect(await job().run()).toEqual({ ...zero, failed: 1 });
+    now = at(22 * MIN);
     expect(await job().run()).toEqual({ ...zero, sent: 1 });
     now = at(HOUR);
     expect(await job().run()).toEqual(zero);
     expect(sim.sent).toHaveLength(1);
+  });
+
+  it('takes a refusal of the message or the channel as definite, and falls back to SMS', async () => {
+    for (const code of ['VALIDATION_FAILED', 'UNSUPPORTED_CHANNEL'] as const) {
+      await propose(await member());
+      answer = async (n) => {
+        if (n.channel === 'push') throw new NotifyError(code, 'refused');
+        return undefined;
+      };
+      expect(await job().run()).toEqual({ ...zero, sent: 1 });
+    }
+    expect(sentTo()).toEqual(['sms', 'sms']);
+  });
+
+  it('sends no SMS and never repeats after a push that was accepted and then answered PROVIDER_UNAVAILABLE', async () => {
+    await propose(await member());
+    answer = async (n) => {
+      await sim.send(n, 'accepted-push');
+      throw new NotifyError('PROVIDER_UNAVAILABLE', 'response lost');
+    };
+    expect(await job().run()).toEqual({ ...zero, failed: 1 });
+    answer = undefined;
+    now = at(HOUR);
+    expect(await job().run()).toEqual(zero);
+    expect(sentTo()).toEqual(['push']);
+    expect(calls).toHaveLength(1);
+    expect(await markers('agent_notice_failed')).toBe(0);
+  });
+
+  it('never repeats an SMS whose outcome is unknown', async () => {
+    await propose(await member({ token: null, phone: '+15550000001' })); // the simulator's outage number
+    expect(await job().run()).toEqual({ ...zero, failed: 1 });
+    now = at(HOUR);
+    expect(await job().run()).toEqual(zero);
+    expect(calls).toHaveLength(1);
+  });
+
+  const down = async (): Promise<never> => {
+    throw new NotifyError('PROVIDER_UNAVAILABLE', 'down');
+  };
+
+  it('stops a run after 5 unknown outcomes in a row and leaves the rest for the next one', async () => {
+    for (let i = 0; i < 7; i += 1) await propose(await member());
+    answer = down;
+    expect(await job().run()).toEqual({ ...zero, failed: 5 });
+    expect(calls).toHaveLength(5);
+    expect(await markers('agent_notice_try')).toBe(5);
+    answer = undefined;
+    expect(await job().run()).toEqual({ ...zero, sent: 2 });
+  });
+
+  it('starts the count of unknown outcomes again after an answer', async () => {
+    for (let i = 0; i < 9; i += 1) await propose(await member(), { expiresAt: at((i + 1) * HOUR) });
+    let n = 0;
+    answer = async () => (++n === 5 ? undefined : down());
+    expect(await job().run()).toEqual({ ...zero, sent: 1, failed: 8 });
+    expect(calls).toHaveLength(9);
+  });
+
+  it('counts an attempt that did not end towards the run cap', async () => {
+    for (let i = 0; i < 3; i += 1) await propose(await member());
+    answer = down;
+    expect(await job({ max: 2 }).run()).toEqual({ ...zero, failed: 2 });
+    expect(calls).toHaveLength(2);
   });
 
   it('goes on to the next member when one fails', async () => {

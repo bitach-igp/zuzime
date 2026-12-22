@@ -15,6 +15,7 @@ import { PostgresAllowanceActivities } from '@zuz/api/institutions/allowance/act
 import { US_BANKING_FLAG } from '@zuz/api/institutions/us-banking';
 import { SocialTokenRevoker } from '@zuz/api/auth/social';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
+import { NOTIFY_INTENTS_CYCLE_MS, NotifyIntentsJob } from '@zuz/api/intents/notices';
 import { perDiemHome } from '@zuz/api/wallet/per-diem-home';
 import { HostedLoadRecon } from '@zuz/api/wallet/load-recon';
 import { RefundRecon } from '@zuz/api/wallet/refund-recon';
@@ -23,7 +24,6 @@ import { FundingError, type BankPort, type BillingPort, type EsimPort, type Fund
 import { guarded, minorToNumber, stdoutMetrics, type Metrics } from '@zuz/domain';
 import { z } from 'zod';
 import { EXPIRE_INTENTS_CYCLE_MS, ExpireIntentsJob } from './agent/expire-intents.ts';
-import { NOTIFY_INTENTS_CYCLE_MS, NotifyIntentsJob } from './agent/notify-intents.ts';
 import { CardHoldReleaseJob, CYCLE_MS as CARD_HOLD_RELEASE_CYCLE_MS } from './cards/release-holds.ts';
 import { CYCLE_MS as TOKEN_EVENTS_CYCLE_MS, TokenEventsJob } from './cards/token-events.ts';
 import { BILLING_EVENTS_CYCLE_MS, BillingEventsJob } from './billing/billing-events-job.ts';

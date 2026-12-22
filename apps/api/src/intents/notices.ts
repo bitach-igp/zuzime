@@ -11,12 +11,17 @@
 //   agent_intent_notice      (intent)         finished: told, or never to be told
 // A covering attempt with no failed marker keeps its proposals out for good, so an attempt with no recorded end is never
 // repeated. Limits and claims are read and written under one advisory lock per member.
-import type { IdentityRepository } from '@zuz/api/auth/repository';
-import type { FeatureFlags } from '@zuz/api/billing/capabilities';
-import type { Database, SqlClient } from '@zuz/api/db';
-import { memberLanguage } from '@zuz/api/notify/language';
-import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
-import { putMarker } from '@zuz/api/ops/workflow-marker';
+// A send ends three ways: taken, definitely not sent (answered `failed`, or refused as VALIDATION_FAILED or
+// UNSUPPORTED_CHANNEL), or unknown (any other error: the message may have gone). Unknown gets no SMS and no failed marker,
+// and a few in a row end the run, so a channel that is down does not use up every waiting member's attempt.
+// The worker hosts this job (`agent-notify-intents`).
+import { createHash } from 'node:crypto';
+import type { IdentityRepository } from '../auth/repository.ts';
+import type { FeatureFlags } from '../billing/capabilities.ts';
+import type { Database, SqlClient } from '../db.ts';
+import { memberLanguage } from '../notify/language.ts';
+import { PostgresPreferenceStore } from '../notify/preferences.ts';
+import { putMarker } from '../ops/workflow-marker.ts';
 import { DEFAULT_PREFERENCES, NotifyError, NotifyService, quietWindow, type Channel, type NotifyPort, type Preferences } from '@zuz/ports';
 
 export const NOTIFY_INTENTS_CYCLE_MS = 60_000;
@@ -27,6 +32,7 @@ const SLOT_MS = 10 * 60_000; // also the least time between two attempts
 const ATTEMPTS_PER_DAY = 10;
 const SMS_PER_DAY = 3;
 const ATTEMPTS_PER_PROPOSAL = 3;
+const UNKNOWN_IN_A_ROW = 5;
 const PUSH_DEVICE_MAX_AGE_MS = 90 * DAY_MS;
 const FLAGS = ['mcp.write.enabled', 'mcp.money.propose', 'card.agentic'] as const;
 
@@ -68,6 +74,9 @@ interface Waiting {
   tries: number;
 }
 
+/** `skipped`: nothing for this member. `finished`: closed with no send. `answered`: the port said. `unknown`: a claimed attempt did not end. */
+type Handled = 'skipped' | 'finished' | 'answered' | 'unknown';
+
 export class NotifyIntentsJob {
   private readonly d: NotifyIntentsJobDeps;
   private readonly maxMembers: number;
@@ -85,6 +94,7 @@ export class NotifyIntentsJob {
     if (!port) return out;
     const now = this.clock();
     let served = 0;
+    let unknown = 0;
     let after: { first: string; party: string } | undefined;
     // Pages of members, soonest deadline first. A member who gets nothing this time does not use up the run's cap.
     for (;;) {
@@ -96,12 +106,16 @@ export class NotifyIntentsJob {
         [now, after?.first ?? null, after?.party ?? null, this.maxMembers],
       );
       for (const row of page.rows) {
+        let handled: Handled = 'skipped';
         try {
-          if (await this.member(port, row.party_id, out)) served += 1;
+          handled = await this.member(port, row.party_id, out);
         } catch {
           out.failed += 1; // this member only; never kept, the message may carry a recipient
         }
-        if (served >= this.maxMembers) return out;
+        if (handled !== 'skipped') served += 1;
+        if (handled === 'unknown') unknown += 1;
+        else if (handled === 'answered') unknown = 0;
+        if (served >= this.maxMembers || unknown >= UNKNOWN_IN_A_ROW) return out;
       }
       const last = page.rows.at(-1);
       if (!last || page.rows.length < this.maxMembers) return out;
@@ -114,19 +128,19 @@ export class NotifyIntentsJob {
     return false;
   }
 
-  /** One member's notice. True when an attempt was made or their proposals were finished. */
-  private async member(port: NotifyPort, party: string, out: NotifyIntentsReport): Promise<boolean> {
+  /** One member's notice. */
+  private async member(port: NotifyPort, party: string, out: NotifyIntentsReport): Promise<Handled> {
     const now = this.clock();
     const prefs: Preferences = (await new PostgresPreferenceStore(this.d.db).get(party)) ?? DEFAULT_PREFERENCES;
     const allows = (channel: Channel) => prefs.channels.money?.includes(channel) ?? true;
     const off = prefs.optOut.includes('money') || (!allows('push') && !allows('sms'));
-    if (!off && quietWindow(now, prefs).quiet) return false;
+    if (!off && quietWindow(now, prefs).quiet) return 'skipped';
     const user = await this.d.identity.findUser(party);
-    if (user?.status === 'closed') return false;
+    if (user?.status === 'closed') return 'skipped';
     if (off) {
       await this.finish(await this.waiting(this.d.db, party, now), 'turned_off');
       out.suppressed += 1;
-      return true;
+      return 'finished';
     }
     const locale = await memberLanguage(this.d.db, party); // outside any transaction
     const devices = await this.d.identity.listDevices(party);
@@ -139,37 +153,44 @@ export class NotifyIntentsJob {
     const slot = Math.floor(now.getTime() / SLOT_MS);
     const claim = await this.claim(party, slot, now);
     if (claim === 'limited') out.limited += 1;
-    if (typeof claim === 'string') return false;
+    if (typeof claim === 'string') return 'skipped';
 
-    // The preferences and the clock are the ones judged above, so the service defers and suppresses nothing it did not.
-    const service = new NotifyService(port, { get: async () => prefs }, () => now);
-    const send = async (channel: 'push' | 'sms', to: string): Promise<boolean> => {
-      try {
-        const o = await service.send(party, { channel, to, template: AGENT_INTENT_TEMPLATE, locale, data: {}, category: 'money' }, `agent-notice:${party}:${slot}:${channel}`);
-        return o.action === 'sent' && o.delivery.status !== 'failed';
-      } catch (e) {
-        if (e instanceof NotifyError) return false; // the port's own answer: nothing went
-        throw e; // anything else leaves the attempt without an end, so it is never repeated
+    // From here the attempt is claimed: whatever is thrown leaves it without an end, so it is never repeated.
+    try {
+      // The preferences and the clock are the ones judged above, so the service defers and suppresses nothing it did not.
+      const service = new NotifyService(port, { get: async () => prefs }, () => now);
+      const ref = createHash('sha256').update(party).digest('hex');
+      const send = async (channel: 'push' | 'sms', to: string): Promise<boolean> => {
+        try {
+          const o = await service.send(party, { channel, to, template: AGENT_INTENT_TEMPLATE, locale, data: {}, category: 'money' }, `agent-notice:${ref}:${slot}:${channel}`);
+          return o.action === 'sent' && o.delivery.status !== 'failed';
+        } catch (e) {
+          if (e instanceof NotifyError && (e.code === 'VALIDATION_FAILED' || e.code === 'UNSUPPORTED_CHANNEL')) return false;
+          throw e; // unknown: it may have gone, so nothing follows it
+        }
+      };
+      let delivered = push ? await send('push', push) : false;
+      if (!delivered && phone) {
+        if (await this.claimSms(party, slot, now)) delivered = await send('sms', phone);
+        else if (!push) {
+          await this.finish(claim, 'sms_limit');
+          out.limited += 1;
+          return 'finished';
+        }
       }
-    };
-    let delivered = push ? await send('push', push) : false;
-    if (!delivered && phone) {
-      if (await this.claimSms(party, slot, now)) delivered = await send('sms', phone);
-      else if (!push) {
-        await this.finish(claim, 'sms_limit');
-        out.limited += 1;
-        return true;
+      if (delivered) {
+        await this.finish(claim, 'told');
+        out.sent += 1;
+      } else {
+        await putMarker(this.d.db, { kind: 'agent_notice_failed', subjectId: party, seq: slot, value: String(now.getTime()) });
+        out.failed += 1;
+        out.gaveUp += claim.filter((i) => i.tries + 1 >= ATTEMPTS_PER_PROPOSAL).length;
       }
-    }
-    if (delivered) {
-      await this.finish(claim, 'told');
-      out.sent += 1;
-    } else {
-      await putMarker(this.d.db, { kind: 'agent_notice_failed', subjectId: party, seq: slot, value: String(now.getTime()) });
+      return 'answered';
+    } catch {
       out.failed += 1;
-      out.gaveUp += claim.filter((i) => i.tries + 1 >= ATTEMPTS_PER_PROPOSAL).length;
+      return 'unknown';
     }
-    return true;
   }
 
   private async waiting(db: SqlClient, party: string, now: Date): Promise<Waiting[]> {
