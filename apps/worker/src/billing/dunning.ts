@@ -7,6 +7,7 @@ import type { BillingEvent, BillingPort, Channel, Market, NotifyPort } from '@zu
 import type { Database, SqlClient } from '@zuz/api/db';
 import type { Membership, MembershipService } from '@zuz/api/billing/memberships';
 import { refOf } from '@zuz/api/ops/external-ref';
+import { memberLanguage } from '@zuz/api/notify/language';
 
 export const DUNNING_SCHEDULE_DAYS: readonly number[] = [3, 5, 7];
 export const MAX_ATTEMPTS = 3;
@@ -153,7 +154,8 @@ export class DunningService {
     // The funder is reached through the party lookup; no contact, no notice.
     const to = await this.recipient(m.funderPartyId);
     if (!to) return;
-    await this.notify.send({ channel: to.channel, to: to.to, template, locale: 'en', data: { membershipId: m.id, ...data }, category: 'money' }, `${template}:${m.id}:${eventId ?? uuidv7()}`);
+    const locale = await memberLanguage(this.db, m.funderPartyId);
+    await this.notify.send({ channel: to.channel, to: to.to, template, locale, data: { membershipId: m.id, ...data }, category: 'money' }, `${template}:${m.id}:${eventId ?? uuidv7()}`);
   }
 
   private result(m: Membership, paidInvoices: number, attempt = m.dunningAttempts): DunningResult {

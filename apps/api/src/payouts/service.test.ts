@@ -12,6 +12,7 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { DatabaseUnavailableError } from '../db.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
+import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { monthlyExport } from '../institutions/export.ts';
@@ -887,5 +888,44 @@ describe('T-0554: an institution payout whose approval is rejected or runs out e
         for (const x of got) expect(x.payee).toEqual(expected.get(x.id));
       }
     }, 120_000);
+  });
+});
+
+describe('T-1845: a payout notice is in the payer\'s language (REQ-NOT-001)', () => {
+  const chose = (partyId: string, language: 'en' | 'he') => new PostgresPreferenceStore(db).set(partyId, { language }, new Date());
+  async function consented(partyId: string, locale: 'en' | 'he') {
+    await db.query(`insert into legal.document_version (doc_key, version, title_en, title_he, body_en, body_he, hash, material, published_by, effective_at, published_at) values ('terms', 1, 'T', 'T', 'b', 'b', 'h', true, $1, $2, $2) on conflict do nothing`, [uuidv7(), new Date('2026-10-01T00:00:00Z')]);
+    await db.query(`insert into legal.consent (id, party_id, doc_key, version, hash, device_id, ip, locale, accepted_at) values ($1, $2, 'terms', 1, 'h', 'd1', null, $3, $4)`, [uuidv7(), partyId, locale, new Date('2026-10-02T00:00:00Z')]);
+  }
+  let seq = 0;
+  /** A member's own payout that the rail fails: the service ends it and pushes to them. */
+  async function told(prepare: (partyId: string) => Promise<unknown>) {
+    const n = seq++;
+    const partyId = uuidv7(now);
+    const token = `ExponentPushToken[lang-${n}]`;
+    await app.services.identity.createUser({ partyId, phone: `+97250188${String(4000 + n)}`, status: 'active', roles: ['member'], createdAt: now.toISOString() });
+    await app.services.identity.upsertDevice({ partyId, deviceId: `lang-${n}`, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: token });
+    await app.services.accounts.provisionMember(partyId);
+    await runLoad(app.services.loads, { payerPartyId: partyId, memberPartyId: partyId, method: 'card', amount: money(100_000n, 'ILS'), paymentMethodId: 'pm_ok' }, `lang-fund-${n}`, now);
+    await prepare(partyId);
+    const key = `lang-po-${n}`;
+    await app.services.payouts.request(partyId, { payee: { iban: IL2, name: 'FAIL' }, amount: { minor: '50000', currency: 'ILS' }, reference: 'tuition' }, key, now);
+    const t = (await app.services.transfers.byKey(key))!;
+    expect((await hook(sim().nextWebhook((await vendorPayoutOf(t.id))!))).status).toBe(200);
+    expect((await hook(sim().nextWebhook((await vendorPayoutOf(t.id))!))).status).toBe(200);
+    expect((await app.services.transfers.get(t.id))!.state).toBe('failed');
+    return notifySim().sent.filter((m) => m.to === token && m.template === 'money.payout_failed').map((m) => m.locale);
+  }
+
+  it('a member who chose Hebrew gets Hebrew', async () => {
+    expect(await told((id) => chose(id, 'he'))).toEqual(['he']);
+  });
+
+  it('a member with a Hebrew consent and no choice gets Hebrew', async () => {
+    expect(await told((id) => consented(id, 'he'))).toEqual(['he']);
+  });
+
+  it('a member with neither gets English', async () => {
+    expect(await told(async () => undefined)).toEqual(['en']);
   });
 });

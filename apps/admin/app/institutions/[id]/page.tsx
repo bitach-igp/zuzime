@@ -76,7 +76,7 @@ export default async function InstitutionPage({ params, searchParams }: { params
         ) : null}
         <div className="card">
           <h2>Staff · {inst.activeStaff} active</h2>
-          {inst.pendingGrants ? <p className="tag amber">{inst.pendingGrants} grant(s) waiting for a second admin</p> : null}
+          {inst.pendingGrants.length ? <p className="tag amber">{inst.pendingGrants.length} grant(s) waiting for a second admin</p> : null}
           <ul>
             {inst.staff.map((s) => (
               <li key={s.partyId}>
@@ -84,6 +84,9 @@ export default async function InstitutionPage({ params, searchParams }: { params
               </li>
             ))}
           </ul>
+          <p>
+            <Link href={`${base}/staff`}>Manage staff →</Link>
+          </p>
         </div>
       </div>
 
