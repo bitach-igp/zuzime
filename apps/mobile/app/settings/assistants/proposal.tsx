@@ -1,7 +1,9 @@
 // M35 assistant proposal (T-1012): the waiting proposals, and the one opened in the member's own words,
 // with the purse, what the recipient receives, the assistant, the time left, and the assistant's note set
 // apart as untrusted text. Approve takes the passkey; decline does not; an expired one offers neither.
-import { useEffect, useMemo } from 'react';
+// A card change is named with its values, or offers Decline only; a purchase's shop is unchecked text (T-1868).
+// What became of a proposal follows its status, and it is read again when its deadline passes here.
+import { useEffect, useMemo, useState } from 'react';
 import { View } from 'react-native';
 import { fromWire, uuidv7 } from '@zuz/domain';
 import { useApi } from '../../../src/api.ts';
@@ -11,7 +13,7 @@ import { t, useLocale } from '../../../src/i18n.ts';
 import { useStore } from '../../../src/model.ts';
 import { useParams } from '../../../src/navigation.ts';
 import { useTheme } from '../../../src/theme.ts';
-import { actionable, createProposalModel, fmt, recipientText, sentence, timeLeft, type ProposalModel } from './proposal.model.ts';
+import { actionable, canApprove, createProposalModel, fmt, limitNow, nameable, namedChange, recipientText, sentence, stateLine, timeLeft, type ProposalModel } from './proposal.model.ts';
 
 export function useProposalModel(): ProposalModel {
   const api = useApi();
@@ -32,6 +34,18 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
   useEffect(() => {
     void model.load().then(() => (initialId ? model.open(initialId) : undefined));
   }, [model, initialId]);
+  // Nothing else re-renders the screen at the deadline; the tick does, whether or not the read answers.
+  const [, setTick] = useState(0);
+  const waitingUntil = s.current?.status === 'pending' ? s.current.expiresAt : undefined;
+  const clock = useNow();
+  useEffect(() => {
+    if (!waitingUntil) return undefined;
+    const timer = setTimeout(() => {
+      setTick((n) => n + 1);
+      void model.refresh();
+    }, Math.max(0, Date.parse(waitingUntil) - clock().getTime() + 1));
+    return () => clearTimeout(timer);
+  }, [model, clock, s.current?.id, waitingUntil]);
 
   if (s.mode === 'loading' && !s.current) {
     return (
@@ -45,14 +59,28 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
   const canAct = actionable(p, now) && !s.approved;
   const footer = canAct ? (
     <View style={{ gap: th.space[2] }}>
-      <Button label={t('proposal.approve', locale)} onPress={() => void model.approve()} loading={s.busy} testID="proposal-approve" />
+      {canApprove(p, now) ? <Button label={t('proposal.approve', locale)} onPress={() => void model.approve()} loading={s.busy} testID="proposal-approve" /> : null}
       <Button label={t('proposal.decline', locale)} variant="secondary" onPress={() => void model.decline()} disabled={s.busy} testID="proposal-decline" />
     </View>
   ) : undefined;
 
   const left = p ? timeLeft(p, now) : undefined;
   const words = p ? sentence(p, locale) : undefined;
-  const done = s.approved && p ? (p.kind === 'send' ? t('proposal.approved', locale, { amount: p.amount ? fmt(fromWire(p.amount), locale) : '', to: recipientText(p) }) : p.kind === 'load' ? t('proposal.approvedLoad', locale, { amount: p.amount ? fmt(fromWire(p.amount), locale) : '' }) : t('proposal.approvedOther', locale)) : undefined;
+  let done: string | undefined;
+  if (s.approved && p) {
+    const amount = p.amount ? fmt(fromWire(p.amount), locale) : '';
+    const change = namedChange(p);
+    if (p.kind === 'send') done = t('proposal.approved', locale, { amount, to: recipientText(p) });
+    else if (p.kind === 'load') done = t('proposal.approvedLoad', locale, { amount });
+    else if (p.kind === 'card_purchase' && p.approvalValidMinutes !== undefined) done = t('proposal.approvedPurchase', locale, { m: p.approvalValidMinutes });
+    else if (change?.action === 'unfreeze') done = t('proposal.doneUnfrozen', locale);
+    else if (change?.dailyLimit) done = t('proposal.doneLimit', locale, { amount: fmt(fromWire(change.dailyLimit), locale) });
+    else done = t('proposal.approvedOther', locale);
+  }
+  const limitLine = p && canAct ? limitNow(p, locale) : undefined;
+  // The done words and the decline notice already say what became of it.
+  const state = p && !s.approved && !s.notice ? stateLine(p, now, locale) : undefined;
+  const merchant = p?.kind === 'card_purchase' ? p.untrusted.merchantName : undefined;
 
   return (
     <Screen title={t('proposal.title', locale)} subtitle={t('proposal.subtitle', locale)} testID="screen-proposal" footer={footer}>
@@ -64,11 +92,21 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
       {p && words ? (
         <Card testID="proposal-card">
           <Txt variant="title2" testID="proposal-sentence">{t(words.key, locale, words.vars)}</Txt>
+          {limitLine ? <Txt tone="secondary" testID="proposal-limit-now">{t(limitLine.key, locale, limitLine.vars)}</Txt> : null}
           {p.amount ? <Txt tone="secondary">{t('proposal.purse', locale, { currency: p.amount.currency })}</Txt> : null}
           {s.preview && p.amount && s.preview.received.currency !== p.amount.currency ? <Txt tone="secondary" testID="proposal-receives">{t('proposal.receives', locale, { received: fmt(fromWire(s.preview.received), locale) })}</Txt> : null}
           <Txt variant="caption" tone="secondary" testID="proposal-assistant">{p.untrusted.clientName ? t('proposal.from', locale, { assistant: p.untrusted.clientName }) : t('proposal.fromUnknown', locale)}</Txt>
           {actionable(p, now) && left ? <Txt variant="caption" tone="secondary" testID="proposal-time-left">{left.h > 0 ? t('proposal.timeLeft', locale, left) : t('proposal.minutesLeft', locale, { m: left.m })}</Txt> : null}
-          {!actionable(p, now) && !s.approved && p.status !== 'rejected' ? <Banner tone="warning" body={t('proposal.expired', locale)} testID="proposal-expired" /> : null}
+          {canApprove(p, now) && !s.approved && p.kind === 'card_purchase' && p.approvalValidMinutes !== undefined ? <Txt testID="proposal-minutes">{t('proposal.minutesToBuy', locale, { m: p.approvalValidMinutes })}</Txt> : null}
+          {canAct && p.change?.lockedByFunder ? <Banner tone="warning" body={t('proposal.funderLocked', locale)} testID="proposal-funder-locked" /> : null}
+          {canAct && !nameable(p) ? <Banner tone="warning" body={t('proposal.unnamed', locale)} testID="proposal-unnamed" /> : null}
+          {state ? <Banner tone={p.status === 'approved' || p.status === 'rejected' ? 'info' : 'warning'} body={t(state.key, locale, state.vars)} testID="proposal-state" /> : null}
+        </Card>
+      ) : null}
+      {merchant ? (
+        <Card testID="proposal-merchant">
+          <Txt variant="caption" tone="secondary">{t('proposal.merchant.title', locale)}</Txt>
+          <Txt testID="proposal-merchant-text">{merchant}</Txt>
         </Card>
       ) : null}
       {p?.untrusted.note ? (
