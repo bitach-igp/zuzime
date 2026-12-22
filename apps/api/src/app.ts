@@ -472,7 +472,7 @@ function buildServices(o: AppOptions) {
   // T-1391: the sender's last wizard values for one recipient (send again); reads the organizations configured now.
   const lastRecipientContext = new LastRecipientContextReader({ db: o.db, pii, organizations: o.sendWizardOrganizations ?? [] });
   // An approved agent intent runs the member's own send or load (T-1008, T-1009), so the intents come after them, and the JIT after the intents.
-  const intents = new IntentService(o.db, transfers, stepUp, { p2p, loads }, flags, undefined, identity);
+  const intents = new IntentService(o.db, transfers, stepUp, { p2p, loads, cards }, flags, undefined, identity);
   const jit = new JitService({ db: o.db, port: cardIssuing, ledger, accounts, memberships, entitlements, plans, flags, intents, fx: { rates, markups: fx } });
   const requests = new PaymentRequestService(o.db, p2p, identity);
   // A request link (T-1109) asks for money before the payer has joined; claiming it makes an ordinary request.
@@ -720,7 +720,7 @@ export function createApp(o: AppOptions): App {
   // The MCP resource server (T-1013): the gateway checks tokens this API's authorization server issued (ADR-009).
   const mcpConfig = { resource: s.oauthConfig.resource, authorizationServers: [s.oauthConfig.issuer.replace(/\/$/, '')] };
   const mcpValidator = new McpTokenValidator(o.db, { key: o.signingKey.publicKey, issuer: mcpConfig.authorizationServers[0]! }, mcpConfig.resource);
-  const gateway = new McpGateway(mcpConfig, o.db, mcpValidator, (now) => toolContext({ accounts: s.accounts, cards: s.cards, intents: s.intents }, now));
+  const gateway = new McpGateway(mcpConfig, o.db, mcpValidator, (now) => toolContext({ accounts: s.accounts, cards: s.cards, intents: s.intents, transactions: s.transactions }, now));
   const mcp = new McpHttp(mcpConfig, gateway, mcpValidator, s.flags);
   return { handlers, authenticate, services: s, mcp, appEnv: o.appEnv ?? 'test' };
 }

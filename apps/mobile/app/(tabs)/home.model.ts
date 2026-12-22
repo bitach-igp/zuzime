@@ -9,12 +9,14 @@
 // member's tier still lacks: a T1 member is told about the card, never that payments are locked. T-0532: a
 // "Your name" row reads the name others see, or "Not set", and opens the screen that sets it.
 import { format, fromWire, money, type Currency, type Money } from '@zuz/domain';
-import { errorIs, type Account, type Capabilities, type Card, type CardsApi, type DisplayNameApi, type KycApi, type KycStatus, type PerDiemApi, type ProposalsApi, type RecipientProfileApi, type ReferralApi, type ServiceStatus, type StatusApi, type Transaction, type WalletApi } from '../../src/api.ts';
+import { errorIs, type Account, type Capabilities, type Card, type CardsApi, type DisplayNameApi, type KycApi, type KycStatus, type PerDiemApi, type ProposalsApi, type QualificationApi, type RecipientProfileApi, type ReferralApi, type ServiceStatus, type StatusApi, type Transaction, type WalletApi } from '../../src/api.ts';
 import { PROFILE_HREF, PROFILE_SETTINGS_HREF } from '../(auth)/profile.model.ts';
 import { safeReturnTo } from '../../src/consent.ts';
 
 /** Where 'My referral code' lives (T-1137). */
 export const REFERRAL_SETTINGS_HREF = '/settings/referral';
+/** Where 'Your qualification' lives (T-1756). */
+export const QUALIFICATION_SETTINGS_HREF = '/settings/qualification';
 import type { IntentGate } from '../intent.model.ts';
 import { FUNDER_LINK_FLAG, FUNDING_LINKS_HREF } from '../settings/funding-links.model.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
@@ -68,6 +70,8 @@ export interface HomeState {
   displayName?: string | undefined;
   /** The Israel profile row (T-1102) shows only while the profile surface answers (`phase1.recipientProfile` on); FEATURE_OFF or any failure hides it. */
   profileAvailable: boolean;
+  /** The 'Your qualification' row (T-1756) shows only while its read answers (`phase1.qualification` on); FEATURE_OFF or any failure hides it. */
+  qualificationAvailable: boolean;
   /** The 'My referral code' row (T-1137) shows only while the referral read answers (`growth.referral` on); FEATURE_OFF or any failure hides it. */
   referralAvailable: boolean;
   /** T-1358: one Home row per per-diem account, in the API's order; empty while `wallet.perDiem` is off, none exist or the read fails. */
@@ -88,6 +92,8 @@ export interface HomeDeps {
   proposals?: Pick<ProposalsApi, 'list'>;
   displayName?: Pick<DisplayNameApi, 'get'>;
   recipientProfile?: Pick<RecipientProfileApi, 'get'>;
+  /** The probe for the qualification row (T-1756): a read only. */
+  qualification?: Pick<QualificationApi, 'mine'>;
   /** The probe for the referral row: `mine` makes nothing. */
   referral?: Pick<ReferralApi, 'mine'>;
   /** T-1358: the per-diem rows; `list` is the only read (no report or card on Home). */
@@ -107,6 +113,7 @@ export interface HomeDeps {
   /** T-1260: where Close account goes; the close screen by default. */
   closeHref?: string;
   profileHref?: string;
+  qualificationHref?: string;
   referralHref?: string;
   /** T-1358: the per-diem screen; `/per-diem` by default. */
   perDiemHref?: string;
@@ -192,7 +199,7 @@ export const hasIntentChoices = (status: ServiceStatus | undefined): boolean => 
 
 export const frozenCard = (cards: readonly Card[]): Card | undefined => cards.find((c) => c.status === 'frozen');
 
-export type QuickAction = 'add' | 'send' | 'requests' | 'convert' | 'card';
+export type QuickAction = 'add' | 'send' | 'requests' | 'convert' | 'card' | 'payout';
 export const QUICK_ACTIONS: readonly { action: QuickAction; capability: keyof ServiceStatus['capabilities']; label: CopyKey; href: string }[] = [
   { action: 'add', capability: 'wallet', label: 'home.quick.add', href: '/fund/add-money' },
   { action: 'send', capability: 'p2p', label: 'home.quick.send', href: '/pay/recipient' },
@@ -200,6 +207,7 @@ export const QUICK_ACTIONS: readonly { action: QuickAction; capability: keyof Se
   { action: 'requests', capability: 'p2p', label: 'home.quick.requests', href: '/pay' },
   { action: 'convert', capability: 'fx', label: 'home.quick.convert', href: '/convert' },
   { action: 'card', capability: 'card', label: 'home.quick.card', href: '/card' },
+  { action: 'payout', capability: 'payouts', label: 'home.quick.payout', href: '/payout/new' },
 ];
 
 /** The quick actions whose capability is ok; none while the status is unknown. */
@@ -279,6 +287,7 @@ export interface HomeModel {
   store: Store<HomeState>;
   load(): Promise<void>;
   goProfile(): void;
+  goQualification(): void;
   goReferral(): void;
   goFundingLinks(): void;
   goPerDiem(enrolmentId: string): void;
@@ -309,7 +318,7 @@ export interface HomeModel {
 
 export function createHomeModel(deps: HomeDeps): HomeModel {
   const locale = deps.locale ?? 'en';
-  const store = createStore<HomeState>({ mode: 'loading', accounts: [], kycOff: false, cards: [], transactions: {}, cursors: {}, activityUnavailable: false, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, referralAvailable: false, perDiems: [], fundedPerDiems: [], funderAvailable: false, fundingLinksAvailable: false });
+  const store = createStore<HomeState>({ mode: 'loading', accounts: [], kycOff: false, cards: [], transactions: {}, cursors: {}, activityUnavailable: false, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, qualificationAvailable: false, referralAvailable: false, perDiems: [], fundedPerDiems: [], funderAvailable: false, fundingLinksAvailable: false });
   const page = async (accountId: string, cursor?: string): Promise<void> => {
     try {
       const p = await deps.wallet.listTransactions(accountId, cursor);
@@ -344,6 +353,8 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         const profileAvailable = profileRead.available;
         // And the referral code: its Settings row shows only while the read answers (flag on).
         const referralAvailable = deps.referral ? await deps.referral.mine().then(() => true, () => false) : false;
+        // And the qualification standing (T-1756): its Settings row shows only while the read answers.
+        const qualificationAvailable = deps.qualification ? await deps.qualification.mine().then(() => true, () => false) : false;
         // And the per-diem accounts: FEATURE_OFF, any other problem or a network failure leave no rows, never an error.
         const perDiems = deps.perDiem ? await deps.perDiem.list().then((r) => r.items.map((i) => ({ enrolmentId: i.enrolmentId, institutionName: i.institutionName }))).catch(() => []) : [];
         // And the per-diems the member funds: first page only; off, any problem or a network failure leave no rows.
@@ -354,7 +365,7 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         const fundingLinksAvailable = features?.[FUNDER_LINK_FLAG] === true;
         const rows = purseRows(accounts.items);
         const selected = store.get().selectedAccountId ?? rows[0]?.accountId;
-        store.patch({ mode: 'ready', accounts: [...accounts.items], kyc, kycOff, cards: [...cards.items], selectedAccountId: selected, service, proposalsWaiting: waiting, displayName, profileAvailable, referralAvailable, perDiems, fundedPerDiems, funderAvailable, fundingLinksAvailable });
+        store.patch({ mode: 'ready', accounts: [...accounts.items], kyc, kycOff, cards: [...cards.items], selectedAccountId: selected, service, proposalsWaiting: waiting, displayName, profileAvailable, qualificationAvailable, referralAvailable, perDiems, fundedPerDiems, funderAvailable, fundingLinksAvailable });
         if (selected) await page(selected);
         // T-1138: the profile step comes before the intent choice (consent, profile, intent, dashboard). Offered once: the flag is set
         // before the replace, and the profile screen sets it too. A store that fails answers no; nothing here ever blocks Home.
@@ -459,6 +470,9 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
     },
     goProfile() {
       deps.router.push(deps.profileHref ?? PROFILE_SETTINGS_HREF);
+    },
+    goQualification() {
+      deps.router.push(deps.qualificationHref ?? QUALIFICATION_SETTINGS_HREF);
     },
     goReferral() {
       deps.router.push(deps.referralHref ?? REFERRAL_SETTINGS_HREF);

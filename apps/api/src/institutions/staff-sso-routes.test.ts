@@ -10,6 +10,7 @@ import { createApp, type App } from '../app.ts';
 import { match, ROUTES } from '../routes.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -203,7 +204,7 @@ describe('staff SSO routes while no behaviour is built (T-1120)', () => {
     expect(anon.status).toBe(401);
     const s = app.services;
     const partyId = '0192a7b2-0000-7000-8000-00000000b001';
-    const token = (await s.tokens.issue({ partyId, deviceId: 'web-1', roles: ['member', 'org_staff'] })).accessToken;
+    const token = (await s.tokens.issue({ partyId: await signedUp(s.identity, partyId, ['member', 'org_staff']), deviceId: 'web-1', roles: ['member', 'org_staff'] })).accessToken;
     off(await dispatch(app, { method: 'POST', url: `/v1/institutions/${INSTITUTION}/sso/link/start`, headers: { authorization: `Bearer ${token}`, 'x-step-up': 'su_x' }, rawBody: '{}' }));
     expect(await stored()).toBe(0);
   });

@@ -11,13 +11,14 @@
 // T-0631 (TST-INS-015, REQ-INS-015): a suspense credit is recorded against the institution from its case, nothing
 // retyped; it posts on the second approval and the case resolves naming the deposit; the same credit cannot be
 // recorded twice; the next reconciliation finds it recorded; only an open suspense case can be recorded this way.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import type { BankRail } from '@zuz/ports';
 import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
+import { DatabaseUnavailableError } from '../db.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
@@ -192,6 +193,22 @@ describe('the bank feed (T-0618, TST-INS-007)', () => {
     await deliver(feed, differs);
     expect(await caseFor(differs.credit.creditId)).toMatchObject({ kind: 'suspense', payload: { reason: 'amount_differs' } });
     expect(await balance()).toBe(before);
+  });
+
+  it('a database failure while KYB is read is not a KYB block: no suspense case, the event is left to be processed again, and the next delivery posts (T-1905)', async () => {
+    const n = credit(7_000n, paymentReference(INST), { bankReference: 'FT2611-DB1' });
+    const before = await balance();
+    const spy = vi.spyOn(feed.services.kybGate, 'require').mockRejectedValueOnce(new DatabaseUnavailableError(new Error('gone')));
+    try {
+      expect((await deliver(feed, n)).status).toBe(200);
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await caseFor(n.credit.creditId)).toBeUndefined();
+    expect(await balance()).toBe(before);
+    expect((await deliver(feed, n)).status).toBe(200);
+    expect(await balance()).toBe(before + 7_000n);
   });
 
   it('no reference, an unknown one, two, the wrong currency for the rail, or a KYB block: a suspense case and no journal, never a guess', async () => {

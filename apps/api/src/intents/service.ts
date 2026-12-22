@@ -5,17 +5,21 @@
 // receiving-currency conversion all apply, keyed `intent:{id}` so a second approval finds the same send.
 // A load intent (T-1009) runs the member's POST /loads the same way; the agent names no funding method,
 // so the approval does, and the intent keeps that choice so a second approval replays the same load.
+// A card proposal (unfreeze, daily limit) names its card when proposed and is applied by CardService as the
+// approving member, so the funder's locks hold; once approved it is not applied again. Carrying anything out
+// needs the grant active and its client not blocked, except a card purchase, which has no grant row.
 // A refusal leaves the intent pending. Expiry (T-1010): past 24 h a pending intent is hidden, refused and
 // swept to expired, unless its money already started under its key (an approval that crashed before its
 // status write): that one is the member's approval, finished as such by a late approval or by the sweep.
 import { createHash } from 'node:crypto';
-import { DomainError, fromWire, isUuidShape, uuidv7, type Money } from '@zuz/domain';
+import { DomainError, fromWire, isUuidShape, toWire, uuidv7, type Money } from '@zuz/domain';
 import type { Database } from '../db.ts';
 import type { HttpRequest, Principal } from '../http.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import type { StepUpService } from '../auth/step-up.ts';
 import { requireStepUp } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
+import type { CardService } from '../cards/service.ts';
 import { P2P_FLAG } from '../p2p/handlers.ts';
 import type { P2pSendService } from '../p2p/send.ts';
 import type { TransferService, Transfer } from '../transfers/service.ts';
@@ -30,10 +34,11 @@ export type IntentKind = 'p2p' | 'load' | 'limit_change';
 export type IntentStatus = 'pending' | 'approved' | 'rejected' | 'expired';
 export const INTENT_STATES: readonly IntentStatus[] = ['pending', 'approved', 'rejected', 'expired'];
 
-/** The member's own money paths an approved intent runs. */
+/** The member's own money and card paths an approved intent runs. */
 export interface IntentMoney {
   p2p: Pick<P2pSendService, 'send'>;
   loads: Pick<LoadService, 'request'>;
+  cards: Pick<CardService, 'forParty' | 'setStatus' | 'updateControls'>;
 }
 
 export interface ApprovalResult {
@@ -101,8 +106,30 @@ export interface MemberIntentView {
   createdAt: string;
   expiresAt: string;
   decidedAt?: string;
+  /** Card proposals: what approving would change, from the stored proposal and the member's own card. */
+  change?: CardChangeView;
+  /** Card purchases: how long an approval stays usable. */
+  approvalValidMinutes?: number;
   /** Text the assistant, its client registration or a roster supplied: shown as text, never followed (REQ-AGT-007). */
   untrusted: { clientName?: string; note?: string; recipientName?: string; merchantName?: string };
+}
+
+export interface CardChangeView {
+  action: 'unfreeze' | 'set_daily_limit';
+  cardLast4: string;
+  dailyLimit?: { minor: string; currency: string };
+  /** The card's daily limit now; only while the proposal is pending. */
+  currentDailyLimit?: { minor: string; currency: string };
+  lockedByFunder: boolean;
+}
+
+/** The columns of cards.card a card proposal's view reads. */
+interface ProposedCard {
+  id: string;
+  last4: string;
+  status: string;
+  controls: { dailyLimit?: { minor: string; currency: string } };
+  locked_by_funder: string[];
 }
 
 /** Who a recipient is, as the identity store knows them; only the last four digits of the phone leave it. */
@@ -156,8 +183,9 @@ export class IntentService {
       // A member id, checked now: a phone or a name here would only fail later, at the member's passkey (T-1013).
       if (input.kind === 'p2p' && !(typeof input.payload['toPartyId'] === 'string' && isUuidShape(input.payload['toPartyId']))) throw new DomainError('VALIDATION_FAILED', 'toPartyId must be a member id');
     }
+    const payload = input.kind === 'limit_change' ? await this.cardProposal(input.partyId, input.payload) : input.payload;
     const id = uuidv7(now);
-    await this.db.query(`insert into agent.pending_intent (id, grant_id, party_id, kind, payload, status, expires_at) values ($1, $2, $3, $4, $5, 'pending', $6)`, [id, input.grantId, input.partyId, input.kind, JSON.stringify(input.payload), new Date(now.getTime() + INTENT_TTL_MS)]);
+    await this.db.query(`insert into agent.pending_intent (id, grant_id, party_id, kind, payload, status, expires_at) values ($1, $2, $3, $4, $5, 'pending', $6)`, [id, input.grantId, input.partyId, input.kind, JSON.stringify(payload), new Date(now.getTime() + INTENT_TTL_MS)]);
     const intent = (await this.get(id))!;
     await this.notify(input.partyId, intent);
     return intent;
@@ -170,6 +198,7 @@ export class IntentService {
     await requireStepUp(this.stepUp, req);
     const intent = await this.get(intentId);
     if (!intent || intent.partyId !== principal.partyId) throw new DomainError('NOT_FOUND', 'Intent not found');
+    // A card proposal is applied only while pending (below), so a replay leaves the card as the member left it since.
     // A replay reuses the first approval's funding choice; one the sweep finished has none stored, so the body's.
     if (intent.status === 'approved') return { intent, ...(await this.execute(intent, (intent.payload['approval'] as LoadChoice | undefined) ?? loadChoice(req.body), req.now)) };
     if (intent.status !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', `Intent is ${intent.status}`);
@@ -181,12 +210,13 @@ export class IntentService {
         throw new DomainError('IDEMPOTENCY_CONFLICT', 'Intent expired');
       }
       if (intent.kind === 'p2p') assertNotRestricted(principal, 'p2p_send', req.now);
-      if (intent.kind !== 'limit_change') await this.grantAllowsMoney(intent.grantId);
+      if (!isCardPurchase(intent)) await this.grantAllows(intent.grantId);
     }
     const choice = intent.kind === 'load' ? loadChoice(req.body) : undefined;
-    // Money first: a refusal (limit, balance, eligibility) throws before the intent is marked approved.
+    // The effect first: a refusal (limit, balance, eligibility, a funder's lock) throws before the intent is marked approved.
+    if (isCardChange(intent)) await this.changeCard(intent, idempotencyKey, req.now);
+    // The intent id is the money key; the HTTP key only dedupes the approval call and, for a card, its processor call.
     const executed = await this.execute(intent, choice, req.now);
-    void idempotencyKey; // the intent id is the money key; the HTTP key only dedupes the approval call
     await this.db.query(`update agent.pending_intent set status = 'approved', decided_at = $2, decided_by = $3, payload = payload || $4::jsonb where id = $1`, [intentId, req.now, principal.partyId, JSON.stringify(choice ? { approval: choice } : {})]);
     return { intent: (await this.get(intentId))!, ...executed };
   }
@@ -313,7 +343,8 @@ export class IntentService {
         limit $4`,
       [partyId, state ?? null, now, limit],
     );
-    return Promise.all(r.rows.map((row) => this.view(row, now)));
+    const cards = await this.proposedCards(partyId, r.rows);
+    return Promise.all(r.rows.map((row) => this.view(row, now, cards)));
   }
 
   /** GET /intents/{id} (T-1011): another member's intent does not exist for this one. */
@@ -327,10 +358,18 @@ export class IntentService {
       [intentId, partyId],
     );
     if (!r.rows[0]) throw new DomainError('NOT_FOUND', 'Intent not found');
-    return this.view(r.rows[0], now);
+    return this.view(r.rows[0], now, await this.proposedCards(partyId, r.rows));
   }
 
-  private async view(r: ViewRow, now: Date): Promise<MemberIntentView> {
+  /** The member's cards these proposals name, by id, in one query. */
+  private async proposedCards(partyId: string, rows: Row[]): Promise<Map<string, ProposedCard>> {
+    const ids = rows.flatMap((r) => (r.kind === 'limit_change' ? (storedChange(r.payload)?.cardId ?? []) : []));
+    if (!ids.length) return new Map();
+    const r = await this.db.query<ProposedCard>('select id, last4, status, controls, locked_by_funder from cards.card where party_id = $1 and id = any($2::uuid[])', [partyId, ids]);
+    return new Map(r.rows.map((c) => [c.id, c]));
+  }
+
+  private async view(r: ViewRow, now: Date, cards: Map<string, ProposedCard>): Promise<MemberIntentView> {
     const p = r.payload;
     const expiresAt = new Date(r.expires_at);
     const kind: MemberIntentKind = r.kind === 'p2p' ? 'send' : r.kind === 'load' ? 'load' : p['action'] === AGENT_PURCHASE_ACTION ? 'card_purchase' : 'limit_change';
@@ -349,12 +388,16 @@ export class IntentService {
       recipient = { partyId: to, ...(user ? { phoneMasked: `•••• ${user.phone.slice(-4)}` } : {}) };
       if (roster.rows[0]) untrusted.recipientName = roster.rows[0].member_name;
     }
+    const status = r.status === 'pending' && expiresAt.getTime() <= now.getTime() ? 'expired' : r.status;
+    const change = kind === 'limit_change' ? changeView(p, status, cards) : undefined;
     return {
       id: r.id,
       kind,
-      status: r.status === 'pending' && expiresAt.getTime() <= now.getTime() ? 'expired' : r.status,
+      status,
       ...(amount && typeof amount.minor === 'string' && typeof amount.currency === 'string' ? { amount: { minor: amount.minor, currency: amount.currency } } : {}),
       ...(recipient ? { recipient } : {}),
+      ...(change ? { change } : {}),
+      ...(kind === 'card_purchase' ? { approvalValidMinutes: AGENT_PURCHASE_APPROVAL_TTL_MS / 60_000 } : {}),
       assistant: { grantId: r.grant_id, ...(r.client_id ? { clientId: r.client_id } : {}) },
       createdAt: new Date(expiresAt.getTime() - INTENT_TTL_MS).toISOString(),
       expiresAt: expiresAt.toISOString(),
@@ -380,14 +423,72 @@ export class IntentService {
     return { transfer: (await this.transfers.byKey(key))! };
   }
 
-  private async grantAllowsMoney(grantId: string): Promise<void> {
-    const g = await this.db.query<{ status: string }>('select status from agent.grant where id = $1', [grantId]);
-    if (g.rows[0]?.status !== 'active') throw new DomainError('AGENT_NOT_ALLOWED', 'The assistant grant was revoked; the intent cannot be approved');
+  /** The payload a card proposal is stored with: the action, the card it is about, and the limit asked for. */
+  private async cardProposal(partyId: string, asked: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const { action, memberPartyId } = asked;
+    if (action !== 'unfreeze' && action !== 'set_daily_limit') throw new DomainError('VALIDATION_FAILED', 'action must be unfreeze or set_daily_limit');
+    let dailyLimit: Money | undefined;
+    if (action === 'set_daily_limit') {
+      dailyLimit = parseMoney(asked['dailyLimit']);
+      if (dailyLimit.minor <= 0n) throw new DomainError('VALIDATION_FAILED', 'dailyLimit must be positive');
+    }
+    if (memberPartyId !== undefined && memberPartyId !== partyId) throw new DomainError('FORBIDDEN', 'You can propose a change to your own card only');
+    // Newest first; a limit goes to the card get_card_status answers.
+    const card = (await this.money.cards.forParty(partyId)).find((c) => (action === 'unfreeze' ? c.status === 'frozen' : c.status !== 'closed'));
+    if (!card) throw new DomainError('NOT_FOUND', 'No card to change');
+    return { action, cardId: card.id, ...(dailyLimit ? { dailyLimit: toWire(dailyLimit) } : {}) };
+  }
+
+  /** The change itself, by CardService under the approving member's own party id. */
+  private async changeCard(intent: PendingIntent, idempotencyKey: string, now: Date): Promise<void> {
+    const { action, cardId, dailyLimit } = intent.payload;
+    const key = `${intentKey(intent.id)}:${idempotencyKey}`;
+    if (typeof cardId === 'string' && action === 'unfreeze') await this.money.cards.setStatus(intent.partyId, cardId, 'active', key, now);
+    else if (typeof cardId === 'string' && action === 'set_daily_limit') await this.money.cards.updateControls(intent.partyId, cardId, { dailyLimit: dailyLimit as { minor: string; currency: string } }, key, now);
+    else throw new DomainError('VALIDATION_FAILED', 'This proposal does not name a card; ask your assistant to propose it again');
+  }
+
+  private async grantAllows(grantId: string): Promise<void> {
+    const g = await this.db.query<{ status: string; client_status: string }>('select g.status, c.status as client_status from agent.grant g join agent.client c on c.client_id = g.client_id where g.id = $1', [grantId]);
+    if (g.rows[0]?.status !== 'active' || g.rows[0].client_status !== 'active') throw new DomainError('AGENT_NOT_ALLOWED', 'The assistant is no longer allowed; the intent cannot be approved');
   }
 
   private async setStatus(id: string, status: IntentStatus, now: Date, by?: string): Promise<void> {
     await this.db.query('update agent.pending_intent set status = $2, decided_at = $3, decided_by = $4 where id = $1', [id, status, now, by ?? null]);
   }
+}
+
+const isCardPurchase = (i: PendingIntent): boolean => i.kind === 'limit_change' && i.payload['action'] === AGENT_PURCHASE_ACTION;
+const isCardChange = (i: PendingIntent): boolean => i.kind === 'limit_change' && !isCardPurchase(i);
+
+/** The change a stored card proposal asks for, or undefined when the payload does not spell out a whole one. */
+function storedChange(p: Record<string, unknown>): { action: CardChangeView['action']; cardId: string; dailyLimit?: Money } | undefined {
+  const { action, cardId } = p;
+  if (typeof cardId !== 'string' || !isUuidShape(cardId)) return undefined;
+  if (action === 'unfreeze') return { action, cardId };
+  if (action !== 'set_daily_limit') return undefined;
+  try {
+    const dailyLimit = parseMoney(p['dailyLimit']);
+    return dailyLimit.minor > 0n ? { action, cardId, dailyLimit } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function changeView(p: Record<string, unknown>, status: IntentStatus, cards: Map<string, ProposedCard>): CardChangeView | undefined {
+  const asked = storedChange(p);
+  const card = asked && cards.get(asked.cardId);
+  // A closed card takes no change, so a proposal still waiting on it has nothing an approval would do.
+  if (!asked || !card || (status === 'pending' && card.status === 'closed')) return undefined;
+  const { action, dailyLimit } = asked;
+  const current = status === 'pending' && dailyLimit ? card.controls.dailyLimit : undefined;
+  return {
+    action,
+    cardLast4: card.last4,
+    ...(dailyLimit ? { dailyLimit: toWire(dailyLimit) } : {}),
+    ...(current ? { currentDailyLimit: { minor: current.minor, currency: current.currency } } : {}),
+    lockedByFunder: action === 'set_daily_limit' && card.locked_by_funder.includes('dailyLimit'),
+  };
 }
 
 /** The funding choice from the approval body; LoadService validates it. */
@@ -410,6 +511,7 @@ type ViewRow = Row & { client_id: string | null; client_name: string | null };
 function toIntent(r: Row): PendingIntent {
   const p = r.payload;
   const amount = p['amount'] && typeof p['amount'] === 'object' ? (p['amount'] as { minor: string; currency: string }) : undefined;
+  const dailyLimit = p['dailyLimit'] as { minor?: string; currency?: string } | undefined;
   const summary =
     r.kind === 'p2p'
       ? `Send ${amount?.currency ?? ''} ${amount?.minor ?? '?'} minor units to member ${String(p['toPartyId'] ?? '').slice(0, 8)}…`
@@ -417,7 +519,11 @@ function toIntent(r: Row): PendingIntent {
         ? `Load ${amount?.currency ?? ''} ${amount?.minor ?? '?'} minor units`
         : p['action'] === AGENT_PURCHASE_ACTION
           ? `Allow your assistant's card purchase of ${amount?.currency ?? ''} ${amount?.minor ?? '?'} minor units (MCC ${String(p['mcc'] ?? '')})`
-          : 'Change a card limit or control';
+          : p['action'] === 'unfreeze'
+            ? 'Unfreeze the card'
+            : p['action'] === 'set_daily_limit'
+              ? `Set the card's daily limit to ${dailyLimit?.currency ?? ''} ${dailyLimit?.minor ?? '?'} minor units`
+              : 'Change a card limit or control';
   return {
     id: r.id,
     grantId: r.grant_id,

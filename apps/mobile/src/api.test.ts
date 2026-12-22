@@ -109,6 +109,18 @@ describe('request links and recipient invites binding (T-1136)', () => {
     for (const s of seen) expect(Object.keys(s.headers).filter((h) => /idempotency|step-up/i.test(h))).toEqual([]);
   });
 
+  it('binds the two qualification operations (T-1756) with these methods and paths, and asking sends no body, idempotency key or step-up', async () => {
+    const standing = { status: 'pending', reasonCategory: null, updatedAt: '2026-12-20T10:00:00Z' } as const;
+    const { api, seen } = wire({ status: 200, body: standing });
+    expect(await api.qualification.mine()).toEqual(standing);
+    expect(await api.qualification.request()).toEqual(standing);
+    expect(seen.map((s) => [s.method, s.url, s.body])).toEqual([
+      ['GET', '/v1/me/qualification', undefined],
+      ['POST', '/v1/me/qualification/request', undefined],
+    ]);
+    for (const s of seen) expect(Object.keys(s.headers).filter((h) => /idempotency|step-up/i.test(h))).toEqual([]);
+  });
+
   it('surfaceOn over the referral read is true only while the flag is on', async () => {
     expect(await surfaceOn(() => wire().api.referral.mine())).toBe(true);
     expect(await surfaceOn(() => wire(problem(404, 'FEATURE_OFF')).api.referral.mine())).toBe(false);
@@ -293,6 +305,39 @@ describe('per-diem binding (T-1355)', () => {
         expect(COPY[locale][k]).toBeDefined();
       }
     }
+  });
+});
+
+// TST-CRD-004: every card status change except a freeze takes the passkey step-up.
+describe('card status step-up (T-1771)', () => {
+  function wire() {
+    const seen: { url: string; body: unknown; headers: Headers }[] = [];
+    let stepUps = 0;
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      seen.push({ url: new URL(url).pathname, body: JSON.parse(String(init?.body)), headers: new Headers(init?.headers) });
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getStepUpToken: () => { stepUps += 1; return 'STEP-UP'; } });
+    return { api: sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]), seen, stepUps: () => stepUps };
+  }
+
+  it('frozen sends no step-up', async () => {
+    const { api, seen, stepUps } = wire();
+    await api.cards.setStatus('c1', 'frozen', 'k-12345678');
+    expect([seen[0]!.url, seen[0]!.body, seen[0]!.headers.get('idempotency-key')]).toEqual(['/v1/cards/c1/status', { status: 'frozen' }, 'k-12345678']);
+    expect(seen[0]!.headers.get('x-step-up')).toBeNull();
+    expect(stepUps()).toBe(0);
+  });
+
+  it.each([
+    ['active', undefined],
+    ['closed', 'stolen'],
+  ] as const)('%s sends one step-up with the key and reason unchanged', async (status, reason) => {
+    const { api, seen, stepUps } = wire();
+    await api.cards.setStatus('c1', status, 'k-87654321', reason);
+    expect([seen[0]!.url, seen[0]!.body, seen[0]!.headers.get('idempotency-key')]).toEqual(['/v1/cards/c1/status', { status, ...(reason ? { reason } : {}) }, 'k-87654321']);
+    expect(seen[0]!.headers.get('x-step-up')).toBe('STEP-UP');
+    expect(stepUps()).toBe(1);
   });
 });
 
@@ -481,5 +526,47 @@ describe('payment request cancel binding (T-1750)', () => {
     const api = sdkApi(client, memorySession('install-7f3a'), { esim: {}, concierge: {} } as unknown as Parameters<typeof sdkApi>[2]);
     await api.pay.cancelRequest('r1', 'cancel-request-r1');
     expect(seen).toEqual([['POST', '/v1/requests/r1/cancel', 'cancel-request-r1']]);
+  });
+});
+
+// TST-PO-001: a payout is sent under the caller's key and with a passkey step-up.
+describe('payout binding (T-1775)', () => {
+  it('posts /v1/payouts with the key and one step-up', async () => {
+    const seen: { url: string; method: string | undefined; body: unknown; headers: Headers }[] = [];
+    let stepUps = 0;
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      seen.push({ url: new URL(url).pathname, method: init?.method, body: JSON.parse(String(init?.body)), headers: new Headers(init?.headers) });
+      return new Response('{}', { status: 201, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getStepUpToken: () => { stepUps += 1; return 'STEP-UP'; } });
+    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const body = { payee: { iban: 'IL620108000000099999999', name: 'Dana Levi' }, amount: { minor: '125050', currency: 'ILS' as const }, reference: 'Rent' };
+    await api.payouts.create(body, 'k-12345678');
+    expect([seen[0]!.method, seen[0]!.url, seen[0]!.body]).toEqual(['POST', '/v1/payouts', body]);
+    expect([seen[0]!.headers.get('idempotency-key'), seen[0]!.headers.get('x-step-up'), stepUps]).toEqual(['k-12345678', 'STEP-UP', 1]);
+  });
+});
+
+describe('member payout binding (T-1776)', () => {
+  it('reads with GET, no key and no step-up; cancel posts with its key and no step-up', async () => {
+    const seen: { method: string; path: string; key: string | null; stepUp: string | null; body: unknown }[] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      const u = new URL(url);
+      const headers = new Headers(init?.headers);
+      seen.push({ method: init?.method ?? 'GET', path: u.pathname + u.search, key: headers.get('idempotency-key'), stepUp: [...headers.keys()].find((h) => h.includes('step-up')) ?? null, body: init?.body });
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    await api.payouts.list();
+    await api.payouts.list('c 1');
+    await api.payouts.get('p1');
+    await api.payouts.cancel('p1', 'key-00000001');
+    const read = { method: 'GET', key: null, stepUp: null, body: undefined };
+    expect(seen).toEqual([
+      { ...read, path: '/v1/payouts' },
+      { ...read, path: '/v1/payouts?cursor=c+1' },
+      { ...read, path: '/v1/payouts/p1' },
+      { method: 'POST', path: '/v1/payouts/p1/cancel', key: 'key-00000001', stepUp: null, body: undefined },
+    ]);
   });
 });

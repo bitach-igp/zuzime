@@ -208,6 +208,22 @@ export interface KybPersonInput {
   roles: KybRole[];
 }
 
+/** A check compliance records by hand (T-1797). The evidence reference says where the evidence is kept. */
+export interface KybCheckInput {
+  kind: KybCheckView['kind'];
+  /** Absent for a check on the institution itself. */
+  personId?: string | undefined;
+  result: KybCheckView['result'];
+  evidenceRef: string;
+  reason?: string | undefined;
+}
+
+/** What the provider checks are run under (T-1797): the registry number and the registered name. */
+export interface KybRunInput {
+  identifier: string;
+  legalName: string;
+}
+
 export interface KybDecisionInput {
   status: KybStatus;
   risk?: Risk | undefined;
@@ -424,12 +440,30 @@ export interface AdminData {
   getKyb(institutionId: string, by: AdminActor): Promise<KybView | undefined>;
   /** Compliance adds a person (T-1796); a retry with the same key and name adds no second one. */
   addKybPerson(institutionId: string, input: KybPersonInput, key: string, by: AdminActor, now: Date): Promise<void>;
+  /** Compliance records a check by hand (T-1797): a new row each time. */
+  recordKybCheck(institutionId: string, input: KybCheckInput, by: AdminActor, now: Date): Promise<void>;
+  /** Compliance starts the provider checks (T-1797); throws `KybChecksOffError` while they are off. */
+  runKybChecks(institutionId: string, input: KybRunInput, by: AdminActor, now: Date): Promise<void>;
   /** Compliance disposes of a screening hit once, as a false positive or a true match, with a note. */
   disposeKybCheck(checkId: string, outcome: 'false_positive' | 'true_match', note: string, by: AdminActor, now: Date): Promise<void>;
   /** Compliance decides; a high-risk approval waits for a second compliance member instead. */
   decideKyb(institutionId: string, input: KybDecisionInput, by: AdminActor, now: Date): Promise<'decided' | 'awaiting_second_approval'>;
   /** A different compliance member approves a high-risk approval. */
   approveKybDecision(approvalId: string, by: AdminActor, now: Date): Promise<void>;
+
+  /** An institution's payout accounts, newest first, numbers masked (T-1798). */
+  listPayoutAccounts(institutionId: string, by: AdminActor): Promise<PayoutAccountRow[]>;
+  /** Compliance records an account; it takes effect when a different compliance member approves it. A retry with the same key records no second one. */
+  recordPayoutAccount(institutionId: string, input: PayoutAccountInput, by: AdminActor, now: Date): Promise<PayoutAccountRow>;
+  /** A different compliance member approves that record; the recorder is SAME_APPROVER. The answer's status says whether it is still the latest. */
+  approvePayoutAccount(accountId: string, by: AdminActor, now: Date): Promise<PayoutAccountRow>;
+
+  /** An institution's credit limit in each currency, and the proposals waiting for a second admin (T-1799). */
+  listCreditLimits(institutionId: string, by: AdminActor): Promise<{ limits: CreditLimitRow[]; pending: CreditProposalRow[] }>;
+  /** An admin proposes a limit; nothing changes until a different admin approves. A retry with the same key answers the first proposal. */
+  proposeCreditLimit(institutionId: string, input: CreditProposalInput, by: AdminActor, now: Date): Promise<CreditProposalRow>;
+  /** A different admin approves. The limit applied only when the answer is `approved` and carries it. */
+  approveCreditLimit(requestId: string, by: AdminActor, now: Date): Promise<{ status: CreditProposalRow['status']; limit?: CreditLimitRow | undefined }>;
 
   /** A05 (T-0929): the add-on price rules, newest first. */
   listPriceRules(): Promise<PriceRuleRow[]>;
@@ -542,4 +576,75 @@ export interface LegalProposalInput {
   material: boolean;
   /** An instant, RFC 3339 with Z. */
   effectiveAt: string;
+}
+
+/** The provider KYB checks are switched off (T-1797): unavailable, and told apart from an outage. */
+export class KybChecksOffError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+
+/** A KYB write the API never answered for (T-1797): it may or may not have been recorded. */
+export class KybOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+
+/** An institution's payout account (T-1798): the number only as the API masks it. */
+export interface PayoutAccountRow {
+  id: string;
+  currency: 'USD' | 'ILS';
+  ibanMasked: string;
+  holderName: string;
+  evidenceRef: string;
+  status: 'active' | 'pending' | 'superseded';
+  /** A staff id: what an actor's `subject` is. */
+  recordedBy: string;
+  recordedAt: string;
+  approvedBy?: string | undefined;
+  approvedAt?: string | undefined;
+}
+export interface PayoutAccountInput {
+  /** The full number: it goes in the request body and nowhere else. */
+  iban: string;
+  holderName: string;
+  evidenceRef: string;
+  key: string;
+}
+
+/** A payout account write the API never answered for (T-1798): it may or may not have been made. */
+export class PayoutOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+
+/** An institution's approved credit limit in one currency (T-1799); no `setAt` while none was ever approved. */
+export interface CreditLimitRow {
+  currency: 'USD' | 'ILS';
+  limit: Money;
+  setAt?: string | undefined;
+}
+/** A proposed limit (T-1799). `proposedBy` is a staff id: what an actor's `subject` is. */
+export interface CreditProposalRow {
+  id: string;
+  status: 'pending' | 'awaiting_second_approval' | 'approved' | 'rejected' | 'expired';
+  limit: Money;
+  reason: string;
+  proposedBy: string;
+  expiresAt: string;
+}
+export interface CreditProposalInput {
+  limit: Money;
+  reason: string;
+  key: string;
+}
+
+/** A credit limit write the API never answered for (T-1799): it may or may not have been made. */
+export class CreditLimitOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
 }

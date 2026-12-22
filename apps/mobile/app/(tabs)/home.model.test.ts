@@ -237,17 +237,24 @@ describe('service status (T-0911)', () => {
     expect(incidentBanner(outage)).toEqual({ title: 'Transfers are paused', body: 'Your money is safe. Details: https://status.example/x' });
     // Two strings and nothing else: no href, no action, so the URL stays words on the screen.
     expect(Object.keys(incidentBanner(outage)!)).toEqual(['title', 'body']);
-    expect(quickActions(outage).map((q) => q.action)).toEqual(['add', 'convert', 'card']);
+    expect(quickActions(outage).map((q) => q.action)).toEqual(['add', 'convert', 'card', 'payout']);
   });
 
   it('all ok shows every quick action and no banner; off hides the action without a banner; unknown shows none', () => {
     expect(incidentBanner({ capabilities: all('ok'), features: { 'growth.referral': false } })).toBeUndefined();
     // "Requests and splits" opens M12, the pay home, and goes with p2p like Send.
-    expect(quickActions({ capabilities: all('ok'), features: { 'growth.referral': false } }).map((q) => q.href)).toEqual(['/fund/add-money', '/pay/recipient', '/pay', '/convert', '/card']);
-    expect(quickActions({ capabilities: { ...all('ok'), fx: 'off', card: 'off' }, features: { 'growth.referral': false } }).map((q) => q.action)).toEqual(['add', 'send', 'requests']);
-    expect(quickActions({ capabilities: { ...all('ok'), wallet: 'degraded' }, features: { 'growth.referral': false } }).map((q) => q.action)).toEqual(['send', 'requests', 'convert', 'card']);
+    expect(quickActions({ capabilities: all('ok'), features: { 'growth.referral': false } }).map((q) => q.href)).toEqual(['/fund/add-money', '/pay/recipient', '/pay', '/convert', '/card', '/payout/new']);
+    expect(quickActions({ capabilities: { ...all('ok'), fx: 'off', card: 'off' }, features: { 'growth.referral': false } }).map((q) => q.action)).toEqual(['add', 'send', 'requests', 'payout']);
+    expect(quickActions({ capabilities: { ...all('ok'), wallet: 'degraded' }, features: { 'growth.referral': false } }).map((q) => q.action)).toEqual(['send', 'requests', 'convert', 'card', 'payout']);
     expect(incidentBanner({ capabilities: { ...all('ok'), fx: 'off' }, features: { 'growth.referral': false }, incident: outage.incident! })).toBeUndefined();
     expect(quickActions(undefined)).toEqual([]);
+  });
+
+  it('T-1776: "Pay out" shows while payouts is ok and in no other state', () => {
+    for (const payouts of ['ok', 'degraded', 'off'] as const) {
+      const actions = quickActions({ capabilities: { ...all('ok'), payouts }, features: { 'growth.referral': false } }).map((q) => q.action);
+      expect(actions.includes('payout'), payouts).toBe(payouts === 'ok');
+    }
   });
 
   it('the model loads the status beside the balances; a status outage costs only the quick actions', async () => {
@@ -873,5 +880,29 @@ describe('the funding-links row on Home (T-1758, REQ-WAL-015)', () => {
     for (const probe of [async () => ({ features: { 'wallet.funderLink': false, 'billing.stripe': true } }), () => Promise.reject(new Error('offline')), undefined]) {
       expect((await load(probe)).m.store.get()).toMatchObject({ mode: 'ready', fundingLinksAvailable: false });
     }
+  });
+});
+
+describe('The qualification row on Home (T-1756)', () => {
+  const standing = { status: null, reasonCategory: null, updatedAt: null } as const;
+  it('shows only while the read answers; FEATURE_OFF, an error or no network hides it and Home still loads', async () => {
+    const on = createHomeModel({ ...fakes(), qualification: { mine: async () => standing }, router: memoryRouter(), now: () => NOW });
+    await on.load();
+    expect(on.store.get()).toMatchObject({ mode: 'ready', qualificationAvailable: true });
+    for (const failure of [Object.assign(new Error('off'), { status: 404, code: 'FEATURE_OFF' }), Object.assign(new Error('boom'), { status: 500 }), new TypeError('offline')]) {
+      const m = createHomeModel({ ...fakes(), qualification: { mine: () => Promise.reject(failure) }, router: memoryRouter(), now: () => NOW });
+      await m.load();
+      expect(m.store.get()).toMatchObject({ mode: 'ready', qualificationAvailable: false });
+      expect(m.store.get().accounts).toHaveLength(2);
+    }
+    const none = createHomeModel({ ...fakes(), router: memoryRouter(), now: () => NOW });
+    await none.load();
+    expect(none.store.get().qualificationAvailable).toBe(false);
+  });
+
+  it('opens /settings/qualification', () => {
+    const router = memoryRouter('/(tabs)/home');
+    createHomeModel({ ...fakes(), router, now: () => NOW }).goQualification();
+    expect(router.current()).toBe('/settings/qualification');
   });
 });

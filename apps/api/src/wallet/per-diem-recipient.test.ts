@@ -68,11 +68,12 @@ async function student(o: StudentSpec = {}): Promise<Student> {
   n += 1;
   const partyId = uuidv7(NOW);
   const phone = `+97250125${String(1000 + n)}`;
-  await identity.createUser({ partyId, phone, status: o.account ?? 'active', roles: ['member'], createdAt: NOW.toISOString() });
+  await identity.createUser({ partyId, phone, status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
   if (o.t1 !== false) await db.query(`insert into identity.kyc_session (session_id, party_id, tier, market, provider, status, started_at, expires_at, decided_at) values ($1, $2, 'T1', 'IL', 'simulator', 'approved', $3, $3::timestamptz + interval '1 day', $3)`, [`kyc-${partyId}`, partyId, NOW]);
   if (o.name) await app.services.displayNames.set(partyId, { firstName: o.name, lastName: 'Example' }, NOW);
   const enrolment = o.enrolment === null ? uuidv7(NOW) : await enrol(partyId, o.institution ?? INST, o.enrolment ?? 'active', o.ref === undefined ? PROVIDER : o.ref);
   const token = (await app.services.tokens.issue({ partyId, deviceId: `phone-${n}`, roles: ['member'] })).accessToken;
+  if (o.account) await identity.setUserStatus(partyId, o.account); // signed in first: a closed account gets no session
   return { partyId, phone, token, enrolment };
 }
 

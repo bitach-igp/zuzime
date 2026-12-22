@@ -154,11 +154,11 @@ beforeAll(async () => {
       email.send({ channel: 'email', to: 'noa@example.com', template: 'agent.intent', locale: 'he', data, category: 'security' }, `email:${intent.id}`),
     ]);
   };
-  const intents = new IntentService(db, new TransferService(db), stepUp, { p2p: { send: () => Promise.reject(new Error('approval is not exercised here')) }, loads: { request: () => Promise.reject(new Error('approval is not exercised here')) } }, new StaticFlags(), notifyAll);
+  const intents = new IntentService(db, new TransferService(db), stepUp, { p2p: { send: () => Promise.reject(new Error('approval is not exercised here')) }, loads: { request: () => Promise.reject(new Error('approval is not exercised here')) }, cards: { forParty: async () => [{ id: card.cardId, type: 'virtual', status: 'frozen', last4: '0001', controls: { blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' } }, lockedByFunder: [], tokens: [] }], setStatus: () => Promise.reject(new Error('approval is not exercised here')), updateControls: () => Promise.reject(new Error('approval is not exercised here')) } }, new StaticFlags(), notifyAll);
   const ctx = (at: Date): ToolContext => ({
     now: at,
     accounts: async (m) => (await accounts.purses(m)).map((p) => ({ id: p.id, currency: p.currency, settled: p.settled, holds: p.holds, available: p.available })),
-    transactions: async () => [{ id: 't1', kind: 'card', amount: money(1_800n, 'ILS'), at: '2026-10-30T12:00:00Z', state: 'settled', merchantName: 'Super-Pharm', mcc: '5912' }],
+    transactions: async () => ({ more: false, rows: [{ id: 't1', kind: 'card', direction: 'out', amount: money(1_800n, 'ILS'), at: '2026-10-30T12:00:00Z', state: 'settled', merchantName: 'Super-Pharm', mcc: '5912' }] }),
     card: async () => ({ id: card.cardId, status: (await cards.getCard(card.cardId)).status, controls: {}, last4: card.last4 }),
     esimUsage: async () => {
       const u = await esim.getUsage(esimOrder.iccid);

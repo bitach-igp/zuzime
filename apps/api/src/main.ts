@@ -15,7 +15,7 @@ import { PostgresIdentityRepository } from './auth/pg-repository.ts';
 import { importSigningKey } from './auth/tokens.ts';
 import { assertDocumentKek, loadApiConfig, QUALIFICATION_EVIDENCE_FLAG, wireOrgSso, type ApiConfig } from './config.ts';
 import { createPiiCipher } from './crypto/pii.ts';
-import { createPgDatabase } from './pg.ts';
+import { createPgDatabase, servicePoolOptions } from './pg.ts';
 import { assertStaffAuthNotSimulated, createRegistry, crowdedWebhookSecrets, overridesFromConfig } from './registry.ts';
 import { createServer } from './server.ts';
 
@@ -35,7 +35,7 @@ export const log = createLogger({ service: 'api' });
 export async function main(env: Record<string, string | undefined>): Promise<RunningApi> {
   const config: ApiConfig = loadApiConfig(env); // throws ConfigError, naming every problem, before anything opens
   const logger = createLogger({ service: 'api', market: config.MARKET });
-  const db = createPgDatabase(config.DATABASE_URL, { max: config.DATABASE_POOL_MAX });
+  const db = createPgDatabase(config.DATABASE_URL, servicePoolOptions(config.DATABASE_POOL_MAX, config.SERVICE_ROLE));
   try {
     const pii = createPiiCipher({ dataKey: config.PII_DATA_KEY, indexKey: config.PII_INDEX_KEY });
     const signingKey = await importSigningKey(JSON.parse(config.JWT_SIGNING_KEY.reveal()) as JWK, config.JWT_SIGNING_KID);

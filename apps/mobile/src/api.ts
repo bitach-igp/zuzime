@@ -70,7 +70,19 @@ export interface LastRecipientAnswer {
   context?: LastRecipientContext | undefined;
 }
 export type MyReferral = Schemas['MyReferral'];
+export type MyQualification = Schemas['MyQualification'];
 export type OtpPurpose = 'register' | 'recovery';
+export type PayoutRequest = Schemas['PayoutRequest'];
+export type Payout = Schemas['Payout'];
+export type MemberPayout = Schemas['MemberPayout'];
+/** T-1775 (REQ-PO-001): send shekels to an Israeli bank account; a key and a passkey step-up. */
+export interface PayoutsApi {
+  create(input: PayoutRequest, idempotencyKey: string): Promise<Payout>;
+  /** T-1776: the member's own payouts, newest first. */
+  list(cursor?: string): Promise<{ items: readonly MemberPayout[]; nextCursor?: string }>;
+  get(id: string): Promise<MemberPayout>;
+  cancel(id: string, idempotencyKey: string): Promise<Payout>;
+}
 
 /** The legal documents and the member's consents (T-0061, read by T-0062). `documents` is public; the other two need a signed-in member. */
 export interface LegalApi {
@@ -97,6 +109,12 @@ export interface ReferralApi {
   mine(): Promise<MyReferral>;
   create(): Promise<MyReferral>;
   rotate(): Promise<MyReferral>;
+}
+
+/** The member's own qualification standing (T-1756, `phase1.qualification`): off answers FEATURE_OFF (404) to both. Asking takes no Idempotency-Key: repeating it changes nothing. */
+export interface QualificationApi {
+  mine(): Promise<MyQualification>;
+  request(): Promise<MyQualification>;
 }
 
 export interface AuthApi {
@@ -407,6 +425,7 @@ export interface Api {
   wallet: WalletApi;
   fx: FxApi;
   fund: FundApi;
+  payouts: PayoutsApi;
   reload: AutoReloadApi;
   proposals: ProposalsApi;
   closure: ClosureApi;
@@ -417,6 +436,7 @@ export interface Api {
   legal: LegalApi;
   recipientProfile: RecipientProfileApi;
   referral: ReferralApi;
+  qualification: QualificationApi;
   requestLinks: RequestLinkApi;
   recipientInvites: RecipientInvitesApi;
   perDiem: PerDiemApi;
@@ -472,7 +492,7 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
     cards: {
       listCards: () => client.get('/cards'),
       getCard: (id) => client.get('/cards/{id}', { path: { id } }),
-      setStatus: (id, status, idempotencyKey, reason) => client.post('/cards/{id}/status', { path: { id }, body: { status, ...(reason ? { reason } : {}) }, idempotencyKey }),
+      setStatus: (id, status, idempotencyKey, reason) => client.post('/cards/{id}/status', { path: { id }, body: { status, ...(reason ? { reason } : {}) }, idempotencyKey, ...(status === 'frozen' ? {} : { stepUp: true as const }) }),
       updateControls: (id, patch, idempotencyKey) => client.patch('/cards/{id}/controls', { path: { id }, body: patch, idempotencyKey }),
       orderPhysical: (shipTo, idempotencyKey) => client.post('/cards/physical', { body: { shipTo }, idempotencyKey }),
       activate: (id, last4, idempotencyKey) => client.post('/cards/{id}/activate', { path: { id }, body: { last4 }, idempotencyKey }),
@@ -515,6 +535,12 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
     fx: {
       quote: (input, idempotencyKey) => client.post('/fx/quotes', { body: input, idempotencyKey }),
       convert: (quoteId, idempotencyKey) => client.post('/fx/conversions', { body: { quoteId }, idempotencyKey }),
+    },
+    payouts: {
+      create: (input, idempotencyKey) => client.post('/payouts', { body: input, idempotencyKey, stepUp: true as const }),
+      list: (cursor) => client.get('/payouts', cursor ? { query: { cursor } } : {}),
+      get: (id) => client.get('/payouts/{id}', { path: { id } }),
+      cancel: (id, idempotencyKey) => client.post('/payouts/{id}/cancel', { path: { id }, idempotencyKey }),
     },
     fund: {
       // The signed-in member's own purses, then each member they fund (T-0535); while the household is not
@@ -586,6 +612,10 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
     recipientProfile: {
       get: () => client.get('/me/recipient-profile'),
       set: (patch) => client.patch('/me/recipient-profile', { body: patch }),
+    },
+    qualification: {
+      mine: () => client.get('/me/qualification'),
+      request: () => client.post('/me/qualification/request'),
     },
     referral: {
       mine: () => client.get('/me/referral'),

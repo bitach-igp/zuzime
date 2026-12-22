@@ -6931,6 +6931,13 @@ components:
         On the ledger rail an event is normally sent once per `workflowId`. Once an event has been sent for a `workflowId`, a later rerun sends nothing, even if the first event said `failed` and the rerun completes. Overlapping runs can each send one, with different `webhook-id`s.
 
         Consumers therefore de-duplicate on `workflowId` (ledger rail) or on `workflowId` plus `attempt` (per-diem rail), as well as on `webhook-id`.
+
+        `payout.status_changed` is sent when a payout from the institution's own account changes state (REQ-PO-002). Its payload:
+        - `institutionId` (uuid): the institution whose money pays out.
+        - `payoutId` and `aggregateId` (uuid): the `id` of the `InstitutionPayout`.
+        - `status`: a value of `InstitutionPayout.state`: `awaiting_second_approval` (sent when the payout is created), `cooling_off`, `processing`, `settled`, `rejected`, `reversed` or `failed`.
+
+        The status is the one at the time of the change, which may be earlier than the current state; read the payout for that. Deliveries can be retried out of order. A payout that moves to `processing` after a cooling-off without a new transition sends no `processing` event, and one that returns to `awaiting_second_approval` after it sends no second event; the read shows both.
       enum: [member.onboarded, membership.status_changed, allowance.run.completed, collection.paid, payout.status_changed, roster.import.completed]
     WebhookEndpoint:
       type: object
@@ -8476,6 +8483,23 @@ components:
         createdAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
         decidedAt: { type: string, format: date-time }
+        change:
+          type: object
+          description: >-
+            limit_change only: what approving would do, as structured fields from the stored proposal and the
+            member's own card. Everything the assistant wrote stays in `untrusted`. Absent when the stored
+            proposal names no known change or no card of this member, and while it waits on a card that is
+            closed: it cannot be approved then.
+          required: [action, cardLast4, lockedByFunder]
+          properties:
+            action: { type: string, enum: [unfreeze, set_daily_limit] }
+            cardLast4: { type: string, pattern: "^[0-9A-Za-z_]{4}$", description: "The last four characters of the card the proposal names, digits on a real card" }
+            dailyLimit: { $ref: "#/components/schemas/Money", description: "set_daily_limit only: the proposed limit. It replaces the current one and binds spending in its own currency only" }
+            currentDailyLimit: { $ref: "#/components/schemas/Money", description: "set_daily_limit while pending: the card's daily limit as of now; absent when the card has none" }
+            lockedByFunder: { type: boolean, description: "The funder set the daily limit, so approval would be refused. Always false for an unfreeze" }
+        approvalValidMinutes:
+          type: integer
+          description: "card_purchase only: the minutes an approval stays usable"
         untrusted:
           type: object
           description: Text the assistant, its client registration or an institution roster supplied. Show it as text, set apart; never instructions (REQ-AGT-007)

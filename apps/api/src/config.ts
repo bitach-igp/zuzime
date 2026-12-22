@@ -944,7 +944,7 @@ export const loadWorkerConfig = (env: Record<string, string | undefined>): Worke
 /**
  * The flags each port's vendor backs (T-0043). In prod a port may stay on its simulator only while every flag here is off, in
  * `config/flags.json` and in the flag store; the process refuses to start, and a flip is refused, otherwise. Ports with no row
- * (auth, notify, events, kyb detail) gate nothing a member can turn on by a flag.
+ * (auth, notify, kyb detail) gate nothing a member can turn on by a flag.
  */
 export const PORT_FLAGS: Readonly<Record<string, readonly string[]>> = {
   billing: ['billing.stripe', 'billing.applePay', 'billing.googlePay'],
@@ -965,6 +965,7 @@ export const PORT_FLAGS: Readonly<Record<string, readonly string[]>> = {
   'document-store': ['phase1.qualificationEvidence'],
   'org-idp': ['auth.orgSso'],
   'federated-idp': ['auth.social.enabled'],
+  events: ['webhooks.outbound'],
 };
 
 export interface SimulatorFlagViolation {

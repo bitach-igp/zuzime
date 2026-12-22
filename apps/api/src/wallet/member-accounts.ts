@@ -42,7 +42,7 @@
 import { DomainError } from '@zuz/domain';
 import { isMemberAccountPort, MemberAccountError, type MemberAccountStatus, type OpenMemberAccountInput } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
-import type { Database, SqlClient } from '../db.ts';
+import { allowBankCall, type Database, type SqlClient } from '../db.ts';
 import { openCase } from '../ops/cases.ts';
 import { linkRef, refOf } from '../ops/external-ref.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
@@ -208,6 +208,7 @@ export class MemberAccountService {
     const unconfirmed: { error?: unknown } = {};
     try {
       return await db.transaction(async (tx): Promise<CallOutcome> => {
+        await allowBankCall(tx);
         const member = await lockEnrolment(tx, enrolmentId);
         const stored = await storedAnswer(tx, enrolmentId, provider);
         if (stored) return { kind: 'done', value: stored };

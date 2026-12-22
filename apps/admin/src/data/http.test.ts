@@ -10,7 +10,7 @@ import { withStepUp } from '../auth/sign-in.ts';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { memoryAdminData } from './memory.ts';
-import { AdminDataError } from './types.ts';
+import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -696,5 +696,232 @@ describe('adding a person to a KYB record (T-1796)', () => {
     await expect(add()).rejects.toMatchObject({ code: 'FORBIDDEN' });
     await expect(add()).rejects.toMatchObject({ code: 'CONFLICT' });
     await expect(add()).rejects.toMatchObject({ code: 'INVALID' });
+  });
+
+  it('T-1797: records a check and runs the provider checks on their paths; FEATURE_OFF, an outage and a 422 map', async () => {
+    const INST = '01932e5a-0000-7000-8000-0000000000f1';
+    const WHO = { subject: 'cmp-1', roles: ['compliance' as const] };
+    const NOW = new Date('2026-12-22T09:00:00Z');
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const invalid = () => Response.json({ type: 'about:blank', title: 'x', status: 422, code: 'VALIDATION_FAILED', field: 'identifier' }, { status: 422, headers: { 'content-type': 'application/problem+json' } });
+    const answers = [Response.json({}, { status: 201 }), Response.json({}), problemOf(404, 'FEATURE_OFF', 'off'), problemOf(503, 'PROVIDER_UNAVAILABLE', 'down'), invalid(), invalid()];
+    const seen: unknown[] = [];
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      seen.push({ method: init?.method, path: new URL(String(input)).pathname, key: new Headers(init?.headers).get('idempotency-key'), body: JSON.parse(String(init?.body)) });
+      return answers.shift()!;
+    };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl });
+    const check = { kind: 'pep' as const, personId: 'p-1', result: 'excepted' as const, evidenceRef: 'drive:1', reason: 'why' };
+    const run = { identifier: '580000000', legalName: 'Example' };
+    await data.recordKybCheck(INST, check, WHO, NOW);
+    await data.runKybChecks(INST, run, WHO, NOW);
+    expect(seen).toEqual([
+      { method: 'POST', path: `/v1/admin/institutions/${INST}/kyb/checks`, key: null, body: check },
+      { method: 'POST', path: `/v1/admin/institutions/${INST}/kyb/run`, key: null, body: run },
+    ]);
+    const off = await data.runKybChecks(INST, run, WHO, NOW).catch((e: unknown) => e);
+    expect(off).toBeInstanceOf(KybChecksOffError);
+    expect(off).toMatchObject({ code: 'UNAVAILABLE' });
+    const down = await data.runKybChecks(INST, run, WHO, NOW).catch((e: unknown) => e);
+    expect(down).not.toBeInstanceOf(KybChecksOffError);
+    expect(down).toMatchObject({ code: 'UNAVAILABLE' });
+    await expect(data.runKybChecks(INST, run, WHO, NOW)).rejects.toMatchObject({ code: 'INVALID', field: 'identifier' });
+    await expect(data.recordKybCheck(INST, check, WHO, NOW)).rejects.toMatchObject({ code: 'INVALID', field: 'identifier' });
+  });
+
+  it('T-1797: a write with no answer from the API has an unknown outcome; only the API’s own refusal reads otherwise', async () => {
+    const INST = '01932e5a-0000-7000-8000-0000000000f1';
+    const WHO = { subject: 'cmp-1', roles: ['compliance' as const] };
+    const NOW = new Date('2026-12-22T09:00:00Z');
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    let answer: () => Promise<Response> = async () => new Response('');
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: async () => answer() });
+    const record = () => data.recordKybCheck(INST, { kind: 'pep', result: 'clear', evidenceRef: 'e' }, WHO, NOW).catch((e: unknown) => e);
+    const run = () => data.runKybChecks(INST, { identifier: '580000000', legalName: 'Example' }, WHO, NOW).catch((e: unknown) => e);
+    const html = (status: number) => async () => new Response('<html>Gateway</html>', { status, headers: { 'content-type': 'text/html' } });
+    const unanswered = [html(504), html(502), html(503), async () => Promise.reject(new TypeError('fetch failed')), async () => Promise.reject(new DOMException('timed out', 'TimeoutError')), async () => problemOf(500, 'INTERNAL', 'x')];
+    for (const a of unanswered) {
+      answer = a;
+      expect(await record()).toBeInstanceOf(KybOutcomeUnknownError);
+      expect(await run()).toBeInstanceOf(KybOutcomeUnknownError);
+    }
+    // The API says of a provider outage that nothing was recorded; a hand record has no provider behind it.
+    answer = async () => problemOf(503, 'PROVIDER_UNAVAILABLE', 'nothing was recorded');
+    expect(await run()).not.toBeInstanceOf(KybOutcomeUnknownError);
+    expect(await record()).toBeInstanceOf(KybOutcomeUnknownError);
+    answer = async () => problemOf(422, 'VALIDATION_FAILED', 'bad');
+    for (const e of [await record(), await run()]) {
+      expect(e).not.toBeInstanceOf(KybOutcomeUnknownError);
+      expect(e).toMatchObject({ code: 'INVALID' });
+    }
+  });
+});
+
+describe('the payout account calls (T-1798)', () => {
+  const INST = '01932e5a-0000-7000-8000-0000000000f1';
+  const ID = '01932e5a-0000-7000-8000-00000000ba01';
+  const WHO = { subject: 'cmp-1', roles: ['compliance' as const] };
+  const NOW = new Date('2026-12-22T09:00:00Z');
+  const account = { id: ID, currency: 'ILS', ibanMasked: 'IL62 •••• 9999', holderName: 'Yeshivat Example', evidenceRef: 'e', status: 'pending', recordedBy: 'cmp-1', recordedAt: '2026-12-22T09:00:00Z' };
+  const input = { iban: 'IL620108000000099999999', holderName: 'Yeshivat Example', evidenceRef: 'e', key: 'form-key-1' };
+  const calls: { method: string; path: string; body: unknown; idem: string | null; stepUp: string | null }[] = [];
+  let answer: () => Promise<Response> = async () => Response.json(account);
+
+  const make = async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const h = new Headers(init?.headers);
+      calls.push({ method: init?.method ?? 'GET', path: new URL(String(url)).pathname.replace(/^\/v1/, ''), body: init?.body ? JSON.parse(String(init.body)) : undefined, idem: h.get('idempotency-key'), stepUp: h.get('x-step-up') });
+      return answer();
+    };
+    return httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl, stepUpToken: async () => 'su' });
+  };
+  const refusal = (status: number, code: string, extra: Record<string, unknown> = {}) => async () => Response.json({ type: 'about:blank', title: code, status, code, detail: code, ...extra }, { status, headers: { 'content-type': 'application/problem+json' } });
+
+  it('lists, records with the body, key and step-up, and approves with the step-up', async () => {
+    const data = await make();
+    calls.length = 0;
+    answer = async () => Response.json({ items: [{ ...account, status: 'active', approvedBy: 'cmp-2', approvedAt: '2026-12-22T10:00:00Z' }] });
+    expect(await data.listPayoutAccounts(INST, WHO)).toEqual([{ ...account, status: 'active', approvedBy: 'cmp-2', approvedAt: '2026-12-22T10:00:00Z' }]);
+    answer = async () => Response.json(account, { status: 201 });
+    expect(await data.recordPayoutAccount(INST, input, WHO, NOW)).toEqual(account);
+    answer = async () => Response.json({ ...account, status: 'active' });
+    expect((await data.approvePayoutAccount(ID, WHO, NOW)).status).toBe('active');
+    expect(calls.map((c) => [c.method, c.path])).toEqual([['GET', `/admin/institutions/${INST}/payout-accounts`], ['POST', `/admin/institutions/${INST}/payout-accounts`], ['POST', `/admin/payout-accounts/${ID}/approve`]]);
+    expect(calls[1]).toMatchObject({ body: { iban: input.iban, holderName: input.holderName, evidenceRef: 'e' }, idem: 'form-key-1', stepUp: 'su' });
+    expect(Object.keys(calls[1]!.body as object).sort()).toEqual(['evidenceRef', 'holderName', 'iban']);
+    expect(calls[2]).toMatchObject({ stepUp: 'su' });
+  });
+
+  it('maps a holder-name mismatch to INVALID with its field, and the other refusals too', async () => {
+    const data = await make();
+    const record = () => data.recordPayoutAccount(INST, input, WHO, NOW);
+    for (const [extra, field] of [
+      [{ reason: 'holder_not_registered_name', registeredName: 'Other' }, 'holderName'],
+      [{ reason: 'no_registered_name' }, 'registeredName'],
+      [{ problems: ['IBAN_CHECKSUM'] }, 'iban'],
+      [{ problems: ['NOT_ISRAELI'] }, 'iban'],
+      [{ problems: ['NAME_INVALID'] }, 'holderName'],
+    ] as const) {
+      answer = refusal(422, 'VALIDATION_FAILED', extra);
+      await expect(record()).rejects.toMatchObject({ code: 'INVALID', field });
+    }
+    answer = refusal(409, 'IDEMPOTENCY_CONFLICT');
+    await expect(record()).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(data.approvePayoutAccount(ID, WHO, NOW)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    answer = refusal(401, 'STEP_UP_REQUIRED');
+    await expect(record()).rejects.toMatchObject({ code: 'STEP_UP_REQUIRED', stepUpRequired: true });
+    await expect(data.approvePayoutAccount(ID, WHO, NOW)).rejects.toMatchObject({ code: 'STEP_UP_REQUIRED', stepUpRequired: true });
+    answer = refusal(403, 'FORBIDDEN');
+    await expect(record()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+
+  it('a write with no answer, or a 5xx, has an unknown outcome', async () => {
+    const data = await make();
+    for (const a of [async () => Promise.reject(new TypeError('fetch failed')), refusal(500, 'INTERNAL'), refusal(503, 'PROVIDER_UNAVAILABLE'), async () => new Response('<html></html>', { status: 504 })]) {
+      answer = a;
+      await expect(data.recordPayoutAccount(INST, input, WHO, NOW)).rejects.toBeInstanceOf(PayoutOutcomeUnknownError);
+      await expect(data.approvePayoutAccount(ID, WHO, NOW)).rejects.toBeInstanceOf(PayoutOutcomeUnknownError);
+    }
+  });
+});
+
+describe('the credit limit calls (T-1799)', () => {
+  const INST = '01932e5a-0000-7000-8000-0000000000f1';
+  const APPROVED = '01932e5a-0000-7000-8000-0000000000f2';
+  const ID = '01932e5a-0000-7000-8000-00000000cc01';
+  const WHO = { subject: 'adm-1', roles: ['admin' as const] };
+  const NOW = new Date('2026-12-22T09:00:00Z');
+  const request = { id: ID, kind: 'credit_limit', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'adm-1', expiresAt: '2026-12-29T09:00:00.000Z', payload: { institutionId: INST, limitMinor: '9007199254740993', currency: 'ILS', reason: 'Term opens' } };
+  const proposal = { id: ID, status: 'awaiting_second_approval', limit: money(9_007_199_254_740_993n, 'ILS'), reason: 'Term opens', proposedBy: 'adm-1', expiresAt: '2026-12-29T09:00:00.000Z' };
+  const input = { limit: money(9_007_199_254_740_993n, 'ILS'), reason: 'Term opens', key: 'form-key-1' };
+  const calls: { method: string; path: string; body: unknown; idem: string | null; stepUp: string | null }[] = [];
+  let answer: () => Promise<Response> = async () => Response.json({ request });
+
+  const make = async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const h = new Headers(init?.headers);
+      calls.push({ method: init?.method ?? 'GET', path: new URL(String(url)).pathname.replace(/^\/v1/, ''), body: init?.body ? JSON.parse(String(init.body)) : undefined, idem: h.get('idempotency-key'), stepUp: h.get('x-step-up') });
+      return answer();
+    };
+    return httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl, stepUpToken: async () => 'su' });
+  };
+  const refusal = (status: number, code: string) => async () => Response.json({ type: 'about:blank', title: code, status, code, detail: code }, { status, headers: { 'content-type': 'application/problem+json' } });
+
+  it('lists limits and open proposals, proposes with the body, key and step-up, and approves with the step-up', async () => {
+    const data = await make();
+    calls.length = 0;
+    answer = async () => Response.json({ items: [{ currency: 'ILS', limit: { minor: '500', currency: 'ILS' }, setAt: '2026-12-01T09:00:00.000Z' }, { currency: 'USD', limit: { minor: '0', currency: 'USD' } }], pending: [request] });
+    expect(await data.listCreditLimits(INST, WHO)).toEqual({ limits: [{ currency: 'ILS', limit: money(500n, 'ILS'), setAt: '2026-12-01T09:00:00.000Z' }, { currency: 'USD', limit: money(0n, 'USD') }], pending: [proposal] });
+    answer = async () => Response.json({ request }, { status: 201 });
+    expect(await data.proposeCreditLimit(INST, input, WHO, NOW)).toEqual(proposal);
+    answer = async () => Response.json({ request: { ...request, status: 'approved', approvals: 2 }, limit: { currency: 'ILS', limit: { minor: '9007199254740993', currency: 'ILS' }, setAt: '2026-12-22T09:00:00.000Z' } });
+    expect(await data.approveCreditLimit(ID, WHO, NOW)).toEqual({ status: 'approved', limit: { currency: 'ILS', limit: input.limit, setAt: '2026-12-22T09:00:00.000Z' } });
+    answer = async () => Response.json({ request });
+    expect(await data.approveCreditLimit(ID, WHO, NOW)).toEqual({ status: 'awaiting_second_approval' });
+    expect(calls.map((c) => [c.method, c.path])).toEqual([['GET', `/admin/institutions/${INST}/credit-limits`], ['POST', `/admin/institutions/${INST}/credit-limits`], ['POST', `/admin/credit-limits/${ID}/approve`], ['POST', `/admin/credit-limits/${ID}/approve`]]);
+    expect(calls[1]).toMatchObject({ body: { limit: { minor: '9007199254740993', currency: 'ILS' }, reason: 'Term opens' }, idem: 'form-key-1', stepUp: 'su' });
+    expect(calls[2]).toMatchObject({ stepUp: 'su' });
+  });
+
+  it('maps a refusal of either write: a 409 as for deposits, a closed KYB and a rate limit told apart', async () => {
+    const data = await make();
+    for (const write of [() => data.proposeCreditLimit(INST, input, WHO, NOW), () => data.approveCreditLimit(ID, WHO, NOW)]) {
+      for (const [status, code, mapped] of [
+        [409, 'IDEMPOTENCY_CONFLICT', { code: 'CONFLICT', field: undefined }],
+        [404, 'FEATURE_OFF', { code: 'CONFLICT', field: 'kyb' }],
+        [429, 'RATE_LIMITED', { code: 'CONFLICT', field: 'rate' }],
+        [403, 'FORBIDDEN', { code: 'FORBIDDEN' }],
+        [404, 'NOT_FOUND', { code: 'NOT_FOUND' }],
+        [422, 'VALIDATION_FAILED', { code: 'INVALID' }],
+        [401, 'STEP_UP_REQUIRED', { code: 'STEP_UP_REQUIRED', stepUpRequired: true }],
+      ] as const) {
+        answer = refusal(status, code);
+        const e = await write().then(() => undefined, (x: unknown) => x);
+        expect(e, code).toMatchObject(mapped);
+        expect(e, code).not.toBeInstanceOf(CreditLimitOutcomeUnknownError);
+      }
+    }
+  });
+
+  it('a write with no answer, or a 5xx, has an unknown outcome', async () => {
+    const data = await make();
+    for (const a of [async () => Promise.reject(new TypeError('fetch failed')), refusal(500, 'INTERNAL'), refusal(503, 'PROVIDER_UNAVAILABLE'), async () => new Response('<html></html>', { status: 504 })]) {
+      answer = a;
+      await expect(data.proposeCreditLimit(INST, input, WHO, NOW)).rejects.toBeInstanceOf(CreditLimitOutcomeUnknownError);
+      await expect(data.approveCreditLimit(ID, WHO, NOW)).rejects.toBeInstanceOf(CreditLimitOutcomeUnknownError);
+    }
+  });
+
+  it('the memory binding holds the KYB gate', async () => {
+    const data = memoryAdminData();
+    await expect(data.proposeCreditLimit(INST, input, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: 'kyb' });
+    expect((await data.listCreditLimits(INST, WHO)).pending).toEqual([]);
+  });
+
+  it('the memory binding scopes a key by currency and institution', async () => {
+    const data = memoryAdminData();
+    const ils = await data.proposeCreditLimit(APPROVED, input, WHO, NOW);
+    const usd = await data.proposeCreditLimit(APPROVED, { ...input, limit: money(1n, 'USD') }, WHO, NOW);
+    expect(usd.id).not.toBe(ils.id);
+    expect((await data.proposeCreditLimit(APPROVED, { ...input, limit: money(1n, 'USD') }, WHO, NOW)).id).toBe(usd.id);
+  });
+
+  it('the memory binding holds the two-person rule', async () => {
+    const data = memoryAdminData();
+    const other = { subject: 'adm-2', roles: ['admin' as const] };
+    const p = await data.proposeCreditLimit(APPROVED, input, WHO, NOW);
+    expect((await data.proposeCreditLimit(APPROVED, input, WHO, NOW)).id).toBe(p.id);
+    await expect(data.proposeCreditLimit(APPROVED, { ...input, limit: money(1n, 'ILS') }, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(data.approveCreditLimit(p.id, WHO, NOW)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    await expect(data.approveCreditLimit(p.id, { subject: 'fin-1', roles: ['finance'] }, NOW)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(data.approveCreditLimit(p.id, other, new Date('2027-01-01T00:00:00Z'))).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect((await data.approveCreditLimit(p.id, other, NOW)).status).toBe('approved');
+    await expect(data.approveCreditLimit(p.id, other, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
   });
 });

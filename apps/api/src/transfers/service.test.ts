@@ -5,7 +5,9 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { isPgError } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { OutboxPublisher, type OutboxMessage } from './outbox.ts';
+import { AccountService } from '../ledger/accounts.ts';
+import { PostgresLedger } from '../ledger/post.ts';
+import { enqueue, OutboxPublisher, type OutboxMessage } from './outbox.ts';
 import { TransferService } from './service.ts';
 import { next, TERMINAL_STATES, type TransferEvent, type TransferState } from './state-machine.ts';
 import { seedTransfer } from '../test-seed.ts';
@@ -130,6 +132,23 @@ describe('TransferService', () => {
     expect(outbox.rows.map((r) => r.type)).toEqual(['transfer.created', 'transfer.submitted', 'transfer.pending_hold', 'transfer.pending', 'transfer.settled']);
   });
 
+  it('the outbox payload carries the journal and reversal journal ids when the transition has them, and not otherwise (T-1819)', async () => {
+    const t = await transfers.create({ idempotencyKey: `ids-${uuidv7()}`, kind: 'payout', fromPartyId: uuidv7(), amount: money(100n, 'ILS') }, now);
+    const ledger = new PostgresLedger(db);
+    const accounts = new AccountService(db, ledger);
+    const [a, b] = [await accounts.systemAccount('partner_settlement', 'ILS'), await accounts.systemAccount('suspense', 'ILS')];
+    const journal = async (amountMinor: bigint) => (await ledger.post({ idempotencyKey: `ids-journal-${uuidv7()}`, kind: 'payout', postings: [{ accountId: a, currency: 'ILS', amountMinor }, { accountId: b, currency: 'ILS', amountMinor: -amountMinor }] })).id;
+    const [journalId, reversalJournalId] = [await journal(100n), await journal(-100n)];
+    await transfers.apply(t.id, 'submit', now, { journalId });
+    await transfers.apply(t.id, 'fail', now, { failureCode: 'PAYOUT_FAILED', reversalJournalId });
+    const plain = await transfers.create({ idempotencyKey: `no-ids-${uuidv7()}`, kind: 'payout', fromPartyId: uuidv7(), amount: money(100n, 'ILS') }, now);
+    await transfers.apply(plain.id, 'submit', now);
+    const payloads = async (id: string) => (await db.query<{ payload: Record<string, unknown> }>(`select payload from ops.outbox where aggregate_id = $1 and type <> 'transfer.created' order by id`, [id])).rows.map((r) => r.payload);
+    const base = { kind: 'payout', amount: expect.anything() };
+    expect(await payloads(t.id)).toEqual([{ ...base, from: 'created', journalId }, { ...base, from: 'submitted', failureCode: 'PAYOUT_FAILED', reversalJournalId }]);
+    expect(await payloads(plain.id)).toEqual([{ ...base, from: 'created' }]);
+  });
+
   it('an invalid transition rolls back everything: no row change, no history, no outbox', async () => {
     const t = await transfers.create({ idempotencyKey: `inv-${uuidv7()}`, kind: 'load', toPartyId: uuidv7(), amount: money(100n, 'USD') }, now);
     await expect(transfers.apply(t.id, 'settle', now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
@@ -166,6 +185,18 @@ describe('TransferService', () => {
     expect(seen.some((m) => m.aggregateId === t.id && m.type === 'transfer.created')).toBe(true);
     expect(seen.find((m) => m.aggregateId === t.id)!.payload).toMatchObject({ amount: { minor: '2500', currency: 'USD' } });
     expect(await publisher.backlog()).toBe(0);
+  });
+
+  it('the publisher drains in numeric id order, also when the ids gain a digit (T-1819)', async () => {
+    const drained: string[] = [];
+    const publisher = new OutboxPublisher(db, { publish: async (m) => void drained.push(m.type) });
+    await publisher.publishBatch(1000);
+    drained.length = 0;
+    await db.query(`select setval(pg_get_serial_sequence('ops.outbox', 'id'), 999999998)`);
+    await enqueue(db, 'test', uuidv7(), 'order.first', {});
+    await enqueue(db, 'test', uuidv7(), 'order.second', {});
+    await publisher.publishBatch();
+    expect(drained).toEqual(['order.first', 'order.second']);
   });
 
   it('the app role can run the whole lifecycle (grants on ops.transfer / transfer_event / outbox)', async () => {

@@ -34,6 +34,7 @@ import type { PostgresLedger } from '../ledger/post.ts';
 import type { PreferenceService } from '../me/preferences.ts';
 import type { Transfer, TransferConversion, TransferService } from '../transfers/service.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
+import { claimSendKey } from '../wallet/per-diem-send-store.ts';
 import { RELEASE_JOURNAL_KIND, releaseKey, type P2pHoldService } from './holds.ts';
 import type { P2pLimitService } from './limits.ts';
 import { claimRequest } from './requests.ts';
@@ -93,6 +94,14 @@ export type RecipientContextThresholds = Readonly<Partial<Record<Currency, bigin
  * (a ledger send's note is member text). Every ledger path checks it before it holds, posts or looks up an account (T-1320).
  */
 export const isLedgerSend = (t: Transfer): boolean => t.kind === 'p2p' && t.fromPartyId !== undefined && t.toPartyId !== undefined;
+
+/**
+ * What a send under a key is answered with (T-1906): a ledger send of this member's own, checked before anything is stored beside it or
+ * driven. A per-diem move leg (one party) is never driven through the ledger (T-1320).
+ */
+function ownSend(t: Transfer, input: SendInput): void {
+  if (!isLedgerSend(t) || t.fromPartyId !== input.fromPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+}
 
 export interface SendInput {
   fromPartyId: string;
@@ -382,8 +391,7 @@ export class P2pSendService implements SendActivities {
   async begin(input: SendInput, workflowId: string, now: Date): Promise<Transfer> {
     const existing = await this.d.transfers.byKey(workflowId);
     if (existing) {
-      // Before any hold, post or account lookup: a per-diem move leg (one party) is never driven through the ledger (T-1320).
-      if (!isLedgerSend(existing)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+      ownSend(existing, input);
       // Still `created`: the request that made it did not get past the store below. Nothing has moved, so this replay finishes that
       // step; a transfer past `created` takes no context from a replay, so a later request can neither add one nor change it.
       if (existing.state === 'created' && input.recipientContext) await this.storeContext(existing.id, input.recipientContext, now);
@@ -391,8 +399,13 @@ export class P2pSendService implements SendActivities {
       return existing; // a replay keeps the price it was created at
     }
     const conversion = await this.price(input, now);
-    const t = await this.d.transfers.create({ idempotencyKey: workflowId, kind: 'p2p', fromPartyId: input.fromPartyId, toPartyId: input.toPartyId, amount: input.amount, ...(input.note ? { note: input.note } : {}), ...(conversion ? { conversion } : {}) }, now);
-    if (!isLedgerSend(t)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+    // One key, one rail (T-1731): a key that names a per-diem send, or that was closed, is refused in the transaction of the insert.
+    const t = await this.d.transfers.create(
+      { idempotencyKey: workflowId, kind: 'p2p', fromPartyId: input.fromPartyId, toPartyId: input.toPartyId, amount: input.amount, ...(input.note ? { note: input.note } : {}), ...(conversion ? { conversion } : {}) },
+      now,
+      (tx) => claimSendKey(tx, input.fromPartyId, workflowId, 'ledger'),
+    );
+    ownSend(t, input); // judged before anything is stored beside it (T-1906)
     // Right after the transfer and before it is submitted. A separate statement, not the transfer's transaction (TransferService is the
     // one writer of ops.transfer): were it to fail here, the transfer is `created`, no journal exists and no money has moved, the request
     // answers an error, and a retry under the key (above) stores it and goes on. A payment is never lost, never doubled and never

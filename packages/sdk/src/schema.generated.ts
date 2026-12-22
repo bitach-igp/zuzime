@@ -6156,11 +6156,26 @@ export interface components {
         };
         readonly MemberIntent: {
             readonly amount?: components["schemas"]["Money"];
+            /** @description card_purchase only: the minutes an approval stays usable */
+            readonly approvalValidMinutes?: number;
             readonly assistant: {
                 /** @description The assistant client's registered id */
                 readonly clientId?: string;
                 /** Format: uuid */
                 readonly grantId: string;
+            };
+            /** @description limit_change only: what approving would do, as structured fields from the stored proposal and the member's own card. Everything the assistant wrote stays in `untrusted`. Absent when the stored proposal names no known change or no card of this member, and while it waits on a card that is closed: it cannot be approved then. */
+            readonly change?: {
+                /** @enum {string} */
+                readonly action: "unfreeze" | "set_daily_limit";
+                /** @description The last four characters of the card the proposal names, digits on a real card */
+                readonly cardLast4: string;
+                /** @description set_daily_limit while pending: the card's daily limit as of now; absent when the card has none */
+                readonly currentDailyLimit?: components["schemas"]["Money"];
+                /** @description set_daily_limit only: the proposed limit. It replaces the current one and binds spending in its own currency only */
+                readonly dailyLimit?: components["schemas"]["Money"];
+                /** @description The funder set the daily limit, so approval would be refused. Always false for an unfreeze */
+                readonly lockedByFunder: boolean;
             };
             /** Format: date-time */
             readonly createdAt: string;
@@ -7298,6 +7313,13 @@ export interface components {
          *     On the ledger rail an event is normally sent once per `workflowId`. Once an event has been sent for a `workflowId`, a later rerun sends nothing, even if the first event said `failed` and the rerun completes. Overlapping runs can each send one, with different `webhook-id`s.
          *
          *     Consumers therefore de-duplicate on `workflowId` (ledger rail) or on `workflowId` plus `attempt` (per-diem rail), as well as on `webhook-id`.
+         *
+         *     `payout.status_changed` is sent when a payout from the institution's own account changes state (REQ-PO-002). Its payload:
+         *     - `institutionId` (uuid): the institution whose money pays out.
+         *     - `payoutId` and `aggregateId` (uuid): the `id` of the `InstitutionPayout`.
+         *     - `status`: a value of `InstitutionPayout.state`: `awaiting_second_approval` (sent when the payout is created), `cooling_off`, `processing`, `settled`, `rejected`, `reversed` or `failed`.
+         *
+         *     The status is the one at the time of the change, which may be earlier than the current state; read the payout for that. Deliveries can be retried out of order. A payout that moves to `processing` after a cooling-off without a new transition sends no `processing` event, and one that returns to `awaiting_second_approval` after it sends no second event; the read shows both.
          * @enum {string}
          */
         readonly WebhookEventType: "member.onboarded" | "membership.status_changed" | "allowance.run.completed" | "collection.paid" | "payout.status_changed" | "roster.import.completed";

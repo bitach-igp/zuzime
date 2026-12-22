@@ -4,6 +4,7 @@ import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { ConfigError, Secret } from '@zuz/domain';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
+import { PORTS } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { assertAuthNotSimulated, assertDocumentKek, assertNoLiveFlagOnSimulator, assertOrgSsoAgreement, authPasskeyConfig, buildOrgSso, loadApiConfig, loadWorkerConfig, parseFxProviders, PORT_FLAGS, staffAuthPasskeyConfig, simulatorFlagViolations, wireOrgSso } from './config.ts';
 import type { SqlClient } from './db.ts';
@@ -850,6 +851,15 @@ describe('simulators in production (T-0043)', () => {
   it('R8: institutions.usBankingRecon is gated on the institution-banking port, in the order written', () => {
     expect(PORT_FLAGS['institution-banking']).toEqual(['institutions.usBanking', 'institutions.usBankingRecon', 'institutions.deposits', 'institutions.money']);
     expect(simulatorFlagViolations((cap) => (cap === 'institution-banking' ? 'sim' : 'sandbox'), (k) => k === 'institutions.usBankingRecon')).toEqual([{ port: 'institution-banking', flag: 'institutions.usBankingRecon' }]);
+  });
+
+  // T-1820: the outbound webhooks flag is gated on the events port.
+  it('gates on the events port exactly the flags the catalogue lists for it, and names the pair only while the port is sim and the flag is on', () => {
+    expect(PORT_FLAGS['events']).toEqual(PORTS.find((p) => p.capability === 'events')!.flags);
+    const found = (mode: string, on: boolean) => simulatorFlagViolations((cap) => (cap === 'events' ? mode : 'sandbox'), (k) => on && k === 'webhooks.outbound');
+    expect(found('sim', true)).toEqual([{ port: 'events', flag: 'webhooks.outbound' }]);
+    expect(found('sim', false)).toEqual([]);
+    expect(found('sandbox', true)).toEqual([]);
   });
 
   it('allows a simulator whose flags are all off, and a vendor-bound port whatever its flags', () => {
