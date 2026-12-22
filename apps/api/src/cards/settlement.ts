@@ -5,9 +5,12 @@
 // (C above H) or goes back to (C below H) the purse that paid. A hold nobody clears within 7 days is
 // released to that purse whole.
 //
-// The journal that ends a hold, by clearing or by release, is keyed `jit:{authId}:end`, so whichever posts
-// first wins and the other finds it: a hold is never released twice. A clearing that arrives after the
-// release (late presentment) draws the whole amount from the purse that paid, under `jit:{authId}:late`.
+// A hold is over once one of three journals exists: its clearing or its release, both keyed
+// `jit:{authId}:end`, or the reversal of the hold itself (a ledger correction, T-1899). Exactly one of them
+// ends it: each writer reads what ended the hold and writes its journal in one transaction, under one lock
+// per hold. A clearing that arrives after a release or a correction (late presentment) draws the whole
+// amount from the purse that paid, under `jit:{authId}:late`. A clearing that finance has corrected is not
+// charged again: another delivery of it answers the first journal.
 //
 // A converted hold (T-0409) clears in the authorisation's currency; the difference moves through
 // fx_position at the hold's own club rate. Money drawn converts with the hold's markup, as the hold did.
@@ -15,9 +18,9 @@
 // cleared amount costs at the hold's rate and markup, so a hold released unspent costs nothing.
 import { applyBps, DomainError, fromWire, money, type Currency, type Money, type Posting } from '@zuz/domain';
 import { applyRate } from '@zuz/ports';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import type { AccountService } from '../ledger/accounts.ts';
-import type { PostgresLedger } from '../ledger/post.ts';
+import type { PostedJournal, PostgresLedger } from '../ledger/post.ts';
 import type { InboundEvent } from '../webhooks/store.ts';
 import { holdKey } from './jit.ts';
 
@@ -28,6 +31,34 @@ export const CLEARING_JOURNAL_KIND = 'card_clearing';
 export const RELEASE_JOURNAL_KIND = 'auth_release';
 export const endKey = (authId: string): string => `${holdKey(authId)}:end`;
 export const lateKey = (authId: string): string => `${holdKey(authId)}:late`;
+
+/**
+ * The one lock of a hold, named by the hold journal's key. A writer that ends a hold takes it in its posting transaction, before it
+ * reads what has ended the hold and before any balance row.
+ */
+export const lockHold = async (tx: SqlClient, holdJournalKey: string): Promise<void> => {
+  await tx.query(`select pg_advisory_xact_lock(hashtextextended('card-hold:' || $1::text, 0))`, [holdJournalKey]);
+};
+
+/** Thrown inside the posting transaction: a correction has ended the hold, so nothing is written under `:end`. */
+class HoldCorrected extends Error {}
+
+/**
+ * The guard of the post that ends a hold: under the hold's lock, a correction that has ended it stops the post. It reads only the
+ * correction, never the `:end` key, so a second delivery that waited for the lock still finds the first journal.
+ */
+const endsHold = (authId: string) => async (tx: SqlClient): Promise<void> => {
+  await lockHold(tx, holdKey(authId));
+  const corrected = await tx.query('select 1 from ledger.journal h join ledger.journal r on r.reverses_id = h.id where h.idempotency_key = $1', [holdKey(authId)]);
+  if (corrected.rows.length > 0) throw new HoldCorrected();
+};
+
+/** The journal posted, or the one already under its key; undefined when a correction has ended the hold. */
+const unlessCorrected = (posted: Promise<PostedJournal>): Promise<PostedJournal | undefined> =>
+  posted.catch((e: unknown) => {
+    if (e instanceof HoldCorrected) return undefined;
+    throw e;
+  });
 
 export interface ClearingEvent {
   eventId: string;
@@ -86,9 +117,11 @@ export class CardSettlementService {
     if (!hold) throw new DomainError('NOT_FOUND', `No hold for authorisation ${c.authId}`);
     if (c.amount.currency !== hold.held.currency) throw new DomainError('VALIDATION_FAILED', 'A clearing settles in the authorisation currency');
     const metadata = { authId: c.authId, eventId: c.eventId, held: hold.held.minor.toString(), cleared: c.amount.minor.toString(), currency: c.amount.currency };
-    const ended = await this.ledger.post({ idempotencyKey: endKey(c.authId), kind: CLEARING_JOURNAL_KIND, effectiveAt: now, postings: await this.legs(hold, c.amount.minor, true), metadata });
-    if (ended.kind === CLEARING_JOURNAL_KIND) return { authId: c.authId, journalId: ended.id, late: false };
-    // Released before the merchant claimed: the whole amount comes from the purse that paid.
+    const postings = await this.legs(hold, c.amount.minor, true);
+    const ended = await unlessCorrected(this.ledger.post({ idempotencyKey: endKey(c.authId), kind: CLEARING_JOURNAL_KIND, effectiveAt: now, postings, metadata }, endsHold(c.authId)));
+    if (ended?.kind === CLEARING_JOURNAL_KIND) return { authId: c.authId, journalId: ended.id, late: false };
+    // Released or corrected before the merchant claimed: the whole amount comes from the purse that paid. A hold that is over stays
+    // over, so this journal needs no lock; its key keeps it single.
     const late = await this.ledger.post({ idempotencyKey: lateKey(c.authId), kind: CLEARING_JOURNAL_KIND, effectiveAt: now, postings: await this.legs(hold, c.amount.minor, false), metadata: { ...metadata, late: true } });
     return { authId: c.authId, journalId: late.id, late: true };
   }
@@ -99,6 +132,7 @@ export class CardSettlementService {
       `select j.metadata->>'authId' as auth_id from ledger.journal j
         where j.kind = 'auth_hold' and j.effective_at <= $1
           and not exists (select 1 from ledger.journal e where e.idempotency_key = j.idempotency_key || ':end')
+          and not exists (select 1 from ledger.journal r where r.reverses_id = j.id)
         order by j.effective_at limit $2`,
       [new Date(now.getTime() - HOLD_RELEASE_MS), limit],
     );
@@ -109,14 +143,17 @@ export class CardSettlementService {
         const hold = await this.hold(auth_id);
         if (!hold) throw new Error('hold journal lacks its wallet or pending leg');
         const metadata = { authId: auth_id, held: hold.held.minor.toString(), currency: hold.held.currency, reason: 'no clearing within 7 days' };
-        const j = await this.ledger.post({ idempotencyKey: endKey(auth_id), kind: RELEASE_JOURNAL_KIND, effectiveAt: now, postings: await this.legs(hold, 0n, true), metadata });
-        if (j.kind === RELEASE_JOURNAL_KIND) released += 1;
+        const postings = await this.legs(hold, 0n, true);
+        const j = await unlessCorrected(this.ledger.post({ idempotencyKey: endKey(auth_id), kind: RELEASE_JOURNAL_KIND, effectiveAt: now, postings, metadata }, endsHold(auth_id)));
+        if (j?.kind === RELEASE_JOURNAL_KIND) released += 1;
       } catch (e) {
         errors.push({ authId: auth_id, error: (e as Error).message.slice(0, 200) });
       }
     }
     const open = await this.db.query<{ oldest: string | Date | null }>(
-      `select min(j.effective_at) as oldest from ledger.journal j where j.kind = 'auth_hold' and not exists (select 1 from ledger.journal e where e.idempotency_key = j.idempotency_key || ':end')`,
+      `select min(j.effective_at) as oldest from ledger.journal j where j.kind = 'auth_hold'
+          and not exists (select 1 from ledger.journal e where e.idempotency_key = j.idempotency_key || ':end')
+          and not exists (select 1 from ledger.journal r where r.reverses_id = j.id)`,
     );
     const oldest = open.rows[0]?.oldest;
     return { released, errors, oldestOpenMs: oldest ? now.getTime() - new Date(oldest).getTime() : 0 };

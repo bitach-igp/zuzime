@@ -15,7 +15,7 @@ import type { ApprovalService } from '../approvals/service.ts';
 import { approversRequired, SECOND_APPROVER_THRESHOLD_ILS_MINOR } from '../approvals/service.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { openCase } from '../ops/cases.ts';
 import { entityOf, linkRef, refOf } from '../ops/external-ref.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
@@ -558,9 +558,10 @@ export class PayoutService implements PayoutActivities {
    * The second finance member's decision on an institution payout waiting for one. Approve resumes the
    * workflow at once (journal, then the rail); reject fails the transfer with REJECTED before anything
    * moved. The requester cannot decide their own payout (one decision per person); the same person
-   * approving again is a no-op that answers the payout as it stands.
+   * approving again is a no-op that answers the payout as it stands. `check` runs inside the decision's transaction, after the request
+   * row is locked (the approval service's hook; its expiry write stays its own), and what it throws records no decision.
    */
-  async decide(transferId: string, institutionId: string, by: { partyId: string; role: 'finance' | 'org_admin' }, decision: 'approve' | 'reject', now: Date, reason?: string): Promise<Transfer> {
+  async decide(transferId: string, institutionId: string, by: { partyId: string; role: 'finance' | 'org_admin' }, decision: 'approve' | 'reject', now: Date, reason?: string, check?: (tx: SqlClient) => Promise<void>): Promise<Transfer> {
     const t = /^[0-9a-f-]{36}$/i.test(transferId) ? await this.d.transfers.get(transferId) : undefined;
     // Another institution's payout, or a member's, is not found: its existence is not this caller's to confirm.
     if (!t || t.kind !== 'payout' || t.fromPartyId !== institutionId) throw new DomainError('NOT_FOUND', 'Payout not found');
@@ -571,7 +572,7 @@ export class PayoutService implements PayoutActivities {
     const mine = await this.d.db.query<{ decision: string }>('select decision from ops.approval_decision where request_id = $1 and decided_by = $2', [req.id, by.partyId]);
     if (mine.rows[0] && mine.rows[0].decision === decision && by.partyId !== req.requestedBy) return t;
     if (req.status !== 'awaiting_second_approval') throw new DomainError('IDEMPOTENCY_CONFLICT', `This payout is already ${req.status === 'approved' ? 'approved' : req.status}`);
-    const after = await this.d.approvals.decide(req.id, by, decision, now, { expectedKind: 'payout', ...(reason !== undefined ? { reason } : {}) });
+    const after = await this.d.approvals.decide(req.id, by, decision, now, { expectedKind: 'payout', ...(reason !== undefined ? { reason } : {}), ...(check ? { check: (_request, tx) => check(tx) } : {}) });
     if (decision === 'reject') await this.unreserve(t);
     if (decision === 'reject') return this.d.transfers.apply(t.id, 'fail', now, { failureCode: REJECTED, reason: 'rejected by a second finance member' });
     if (after.status !== 'approved') return t;
