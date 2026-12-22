@@ -18,6 +18,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { inviteHash } from './staff-invites.ts';
 import { StaffRepository } from './staff-repository.ts';
+import { signedUp } from '../test-accounts.ts';
 
 const START = new Date('2026-12-14T09:00:00Z');
 const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
@@ -200,7 +201,7 @@ describe('(c), (d) who may call', () => {
   });
 
   it('(d) a member token is 403 and no token is 401, on every operation', async () => {
-    const member = (await app.services.tokens.issue({ partyId: uuidv7(), deviceId: 'phone-1', roles: ['member'] })).accessToken;
+    const member = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, uuidv7()), deviceId: 'phone-1', roles: ['member'] })).accessToken;
     const id = uuidv7();
     for (const [m, p, body] of everyCall(id, id)) {
       expect([m, p, (await call(m, p, { as: member, ...(body ? { body } : {}) })).status]).toEqual([m, p, 403]);

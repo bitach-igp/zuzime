@@ -9,6 +9,7 @@ import { createApp, type App, type AppOptions } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { kycAvailable } from './service.ts';
+import { signedUp } from '../test-accounts.ts';
 
 const NOW = new Date('2026-12-19T09:00:00Z');
 let db: TestDatabase;
@@ -31,7 +32,7 @@ const build = (extra: Partial<AppOptions> & { kycMode?: 'sim' | 'sandbox' | 'liv
 const tokenOf = async (app: App): Promise<string> => {
   const known = tokens.get(app);
   if (known) return known;
-  const t = (await app.services.tokens.issue({ partyId: parties.get(app)!, roles: ['member'], deviceId: 'd1' })).accessToken;
+  const t = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, parties.get(app)!), roles: ['member'], deviceId: 'd1' })).accessToken;
   tokens.set(app, t);
   return t;
 };

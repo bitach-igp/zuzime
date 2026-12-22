@@ -469,7 +469,7 @@ function buildServices(o: AppOptions) {
   // T-1391: the sender's last wizard values for one recipient (send again); reads the organizations configured now.
   const lastRecipientContext = new LastRecipientContextReader({ db: o.db, pii, organizations: o.sendWizardOrganizations ?? [] });
   // An approved agent intent runs the member's own send or load (T-1008, T-1009), so the intents come after them, and the JIT after the intents.
-  const intents = new IntentService(o.db, transfers, stepUp, { p2p, loads }, flags, undefined, identity);
+  const intents = new IntentService(o.db, transfers, stepUp, { p2p, loads, cards }, flags, undefined, identity);
   const jit = new JitService({ db: o.db, port: cardIssuing, ledger, accounts, memberships, entitlements, plans, flags, intents, fx: { rates, markups: fx } });
   const requests = new PaymentRequestService(o.db, p2p, identity);
   // A request link (T-1109) asks for money before the payer has joined; claiming it makes an ordinary request.

@@ -41,7 +41,7 @@ export class OutboxPublisher {
   async publishBatch(limit = 100): Promise<{ published: number; failed: number }> {
     return this.db.transaction(async (tx) => {
       const rows = await tx.query<{ id: string; aggregate: string; aggregate_id: string; type: string; payload: Record<string, unknown>; created_at: string | Date }>(
-        'select id::text as id, aggregate, aggregate_id, type, payload, created_at from ops.outbox where published_at is null order by id limit $1 for update skip locked',
+        'select id::text as id, aggregate, aggregate_id, type, payload, created_at from ops.outbox where published_at is null order by ops.outbox.id limit $1 for update skip locked',
         [limit],
       );
       let published = 0;

@@ -10,6 +10,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { OfferedPlan } from './plan-catalogue.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -25,7 +26,7 @@ const propose = async (planCode: string, market: 'IL' | 'US', minor: bigint, rea
 beforeAll(async () => {
   db = await createTestDatabase();
   app = createApp({ db, registry: new SimulatorHost().registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW });
-  ben = (await app.services.tokens.issue({ partyId: uuidv7(NOW), deviceId: 'phone', roles: ['member'] })).accessToken;
+  ben = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, uuidv7(NOW)), deviceId: 'phone', roles: ['member'] })).accessToken;
   await app.services.planCatalogue.approve('demo-club-us', (await propose('demo-club-us', 'US', 4_900n, 'Demo price')).version, FINANCE_B, NOW);
   await app.services.planCatalogue.approve('demo-club-il', (await propose('demo-club-il', 'IL', 18_000n, 'Demo price')).version, FINANCE_B, NOW);
 }, 60_000);
