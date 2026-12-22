@@ -142,7 +142,7 @@ describe('one key, one rail (TST-PAY-005)', () => {
     const req = (await call(b, '/v1/requests', { payerPartyId: a.partyId, amount: { minor: '1500', currency: 'USD' } }, 'rail-req-1')).body as { id: string };
     expect((await call(a, `/v1/requests/${req.id}/pay`, undefined, 'rail-pay-1')).body).toMatchObject({ status: 'paid', transfer: { state: 'settled' } });
 
-    const intents = new IntentService(db, app.services.transfers, app.services.stepUp, { p2p: app.services.p2p, loads: app.services.loads }, new StaticFlags(undefined, { 'p2p.enabled': true }), async () => undefined);
+    const intents = new IntentService(db, app.services.transfers, app.services.stepUp, { p2p: app.services.p2p, loads: app.services.loads, cards: app.services.cards }, new StaticFlags(undefined, { 'p2p.enabled': true }), async () => undefined);
     const grantId = uuidv7();
     await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ('https://a.example/c', 'A', '{}', now()) on conflict do nothing`);
     await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, 'https://a.example/c', $2, $3, 'active', now())`, [grantId, a.partyId, ['p2p:propose']]);
