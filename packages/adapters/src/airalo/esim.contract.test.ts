@@ -83,6 +83,11 @@ describe('AiraloEsimAdapter order outcomes (REQ-ESIM-001)', () => {
     expect(await order(orderAnswers(json(status)).port)).toMatchObject({ outcome: 'refused' });
   });
 
+  it.each([401, 422, 429])('a %i with an unreadable body is refused', async (status) => {
+    const { port } = orderAnswers(() => new Response(VENDOR_TEXT, { status }));
+    expect(await order(port)).toMatchObject({ outcome: 'refused' });
+  });
+
   it.each([500, 502, 503, 504])('a %i is unknown', async (status) => {
     expect(await order(orderAnswers(json(status)).port)).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', outcome: 'unknown' });
   });
@@ -203,5 +208,95 @@ describe('AiraloEsimAdapter specifics', () => {
     expect(() => decimalToMinor(-1, 'USD')).toThrow(RangeError);
     expect(() => decimalToMinor('abc', 'USD')).toThrow(RangeError);
     expect(() => decimalToMinor(undefined, 'USD')).toThrow(RangeError);
+  });
+});
+
+describe('AiraloEsimAdapter repeated order keys (REQ-ESIM-001)', () => {
+  const SKU = 'israel-7days-1gb';
+
+  /** The fake Airalo; each order request takes the next answer, and after the last one the fake's own. */
+  function scripted(...answers: (() => Response)[]) {
+    const clock = fixedClock() as AdvanceableClock;
+    const fake = new FakeAiralo({ clientId, clientSecret, clock });
+    const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const real = await fake.fetch(input, init);
+      if (!String(input).endsWith('/v2/orders')) return real;
+      const answer = answers.shift();
+      return answer ? answer() : real;
+    }) as typeof globalThis.fetch;
+    const orders = () => fake.calls.filter((c) => c.path === '/v2/orders').length;
+    return { clock, fake, orders, port: new AiraloEsimAdapter({ clientId, clientSecret, fetch, clock }) };
+  }
+
+  const lost = (): Response => {
+    throw new TypeError('fetch failed');
+  };
+  const unknown = { code: 'PROVIDER_UNAVAILABLE', outcome: 'unknown' };
+
+  it('after a lost answer, the same key with a token failure to come answers unknown', async () => {
+    const { clock, fake, orders, port } = scripted(lost);
+    await expect(port.order(SKU, 'k')).rejects.toMatchObject(unknown);
+    clock.advance(3600 * 1000);
+    fake.outageRequests = 1;
+    await expect(port.order(SKU, 'k')).rejects.toMatchObject(unknown);
+    expect(orders()).toBe(1);
+  });
+
+  it('after a lost answer, the same key with a 422 to come answers unknown', async () => {
+    const { orders, port } = scripted(lost, json(422));
+    await expect(port.order(SKU, 'k')).rejects.toMatchObject(unknown);
+    await expect(port.order(SKU, 'k')).rejects.toMatchObject(unknown);
+    expect(orders()).toBe(1);
+  });
+
+  it('after a lost answer, the same key sends nothing to a vendor that would succeed', async () => {
+    const { fake, orders, port } = scripted(lost);
+    await expect(port.order(SKU, 'k')).rejects.toMatchObject(unknown);
+    await expect(port.order(SKU, 'k')).rejects.toMatchObject(unknown);
+    expect(orders()).toBe(1);
+    expect(fake.purchases).toBe(1);
+  });
+
+  it.each([
+    ['a 500', json(500)],
+    ['an unlisted status', json(409)],
+    ['a 200 without an eSIM', json(200, { data: {} })],
+  ])('after %s, the same key sends nothing more', async (_name, answer) => {
+    const { orders, port } = scripted(answer);
+    await expect(port.order(SKU, 'k')).rejects.toMatchObject(unknown);
+    await expect(port.order(SKU, 'k')).rejects.toMatchObject(unknown);
+    expect(orders()).toBe(1);
+  });
+
+  it('after a refusal the same key sends again, and a success then replays', async () => {
+    const { orders, port } = scripted(json(422));
+    await expect(port.order(SKU, 'k')).rejects.toMatchObject({ outcome: 'refused' });
+    const bought = await port.order(SKU, 'k');
+    expect(await port.order(SKU, 'k')).toEqual(bought);
+    expect(orders()).toBe(2);
+  });
+
+  it('after a token failure the same key sends the order', async () => {
+    const { fake, orders, port } = scripted();
+    fake.outageRequests = 1;
+    await expect(port.order(SKU, 'k')).rejects.toMatchObject({ outcome: 'refused' });
+    await port.order(SKU, 'k');
+    expect(orders()).toBe(1);
+  });
+
+  it('concurrent calls with one key send one order and share a lost answer', async () => {
+    const { orders, port } = scripted(lost);
+    const results = await Promise.allSettled([port.order(SKU, 'k'), port.order(SKU, 'k')]);
+    const reasons = results.map((r) => (r.status === 'rejected' ? (r.reason as unknown) : undefined));
+    expect(reasons[0]).toMatchObject(unknown);
+    expect(reasons[1]).toBe(reasons[0]);
+    expect(orders()).toBe(1);
+  });
+
+  it('a remembered key holds back no other key', async () => {
+    const { orders, port } = scripted(lost);
+    await expect(port.order(SKU, 'k')).rejects.toMatchObject(unknown);
+    await port.order(SKU, 'other');
+    expect(orders()).toBe(2);
   });
 });

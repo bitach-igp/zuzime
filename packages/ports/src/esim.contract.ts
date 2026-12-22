@@ -64,6 +64,12 @@ export function esimContract(name: string, make: () => EsimPort, opts: EsimContr
         await expect(port.order(refusedSku, 'idem-6')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', outcome: 'refused' });
         if (purchases) expect(purchases(port)).toBe(0);
       });
+
+      it('a repeat of a refused key is asked again and stays refused', async () => {
+        const port = make();
+        await expect(port.order(refusedSku, 'idem-8')).rejects.toMatchObject({ outcome: 'refused' });
+        await expect(port.order(refusedSku, 'idem-8')).rejects.toMatchObject({ outcome: 'refused' });
+      });
     }
 
     if (purchases) {
@@ -72,6 +78,14 @@ export function esimContract(name: string, make: () => EsimPort, opts: EsimContr
         const [pkg] = await port.listPackages('IL');
         await port.order(pkg!.sku, 'idem-7');
         await port.order(pkg!.sku, 'idem-7');
+        expect(purchases(port)).toBe(1);
+      });
+
+      it('concurrent calls with one key record one purchase and share the eSIM', async () => {
+        const port = make();
+        const [pkg] = await port.listPackages('IL');
+        const [a, b] = await Promise.all([port.order(pkg!.sku, 'idem-9'), port.order(pkg!.sku, 'idem-9')]);
+        expect(b).toEqual(a);
         expect(purchases(port)).toBe(1);
       });
     }

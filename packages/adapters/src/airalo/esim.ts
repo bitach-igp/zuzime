@@ -5,6 +5,7 @@
 //   POST /v2/orders/topups (package_id, iccid)                -> then usage
 // Airalo has no idempotency header, so mutating calls are guarded by a local IdempotencyStore keyed
 // by the workflow's key (also sent as the order `description` for reconciliation). No retries here.
+// An order key whose request may have reached Airalo is not sent again (in memory; see EsimPort.order).
 import type { Currency } from '@zuz/domain';
 import { type Clock, EsimError, type EsimOrder, type EsimOutcome, type EsimPackage, type EsimPort, type EsimUsage, IdempotencyStore } from '@zuz/ports';
 import { isRecord, str } from '../json.ts';
@@ -34,6 +35,10 @@ export class AiraloEsimAdapter implements EsimPort {
   private readonly currency: Currency;
   private readonly orders = new IdempotencyStore<EsimOrder>();
   private readonly topUps = new IdempotencyStore<EsimUsage>();
+  /** Order calls in flight, so that concurrent calls with one key share one request and one answer. */
+  private readonly ordering = new Map<string, Promise<EsimOrder>>();
+  /** Keys whose order request may have reached Airalo. Only that request's own refusal removes one. */
+  private readonly sent = new Set<string>();
 
   constructor(opts: AiraloEsimOptions) {
     this.client = new AiraloClient({ clientId: opts.clientId, clientSecret: opts.clientSecret, ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}), ...(opts.fetch ? { fetch: opts.fetch } : {}), ...(opts.clock ? { clock: opts.clock } : {}) });
@@ -57,19 +62,33 @@ export class AiraloEsimAdapter implements EsimPort {
   }
 
   async order(sku: string, idempotencyKey: string): Promise<EsimOrder> {
-    return this.orders.run(idempotencyKey, async () => {
-      const body = await this.call(() => this.client.post('/v2/orders', { package_id: sku, quantity: '1', type: 'sim', description: idempotencyKey }, { redirect: 'manual' }), {
+    const running = this.ordering.get(idempotencyKey);
+    if (running) return running;
+    const attempt = this.orders.run(idempotencyKey, () => this.placeOrder(sku, idempotencyKey)).finally(() => this.ordering.delete(idempotencyKey));
+    this.ordering.set(idempotencyKey, attempt);
+    return attempt;
+  }
+
+  private async placeOrder(sku: string, idempotencyKey: string): Promise<EsimOrder> {
+    if (this.sent.has(idempotencyKey)) throw new EsimError('PROVIDER_UNAVAILABLE', 'An earlier Airalo order for this key has no known outcome', 'unknown');
+    this.sent.add(idempotencyKey);
+    let body;
+    try {
+      body = await this.call(() => this.client.post('/v2/orders', { package_id: sku, quantity: '1', type: 'sim', description: idempotencyKey }, { redirect: 'manual' }), {
         unknownSku: sku,
         purchase: true,
       });
-      const data = isRecord(body['data']) ? body['data'] : undefined;
-      const sim = data ? listOf(data['sims'])[0] : undefined;
-      const orderId = data ? idString(data['id']) : undefined;
-      const iccid = sim ? str(sim['iccid']) : undefined;
-      if (!data || !orderId || !sim || !iccid) throw unexpected('order without id/sims/iccid');
-      const lpa = lpaOf(sim);
-      return { orderId, sku: str(data['package_id']) ?? sku, iccid, lpa, installUrl: appleInstallUrl(lpa) };
-    });
+    } catch (e) {
+      if (e instanceof EsimError && e.outcome === 'refused') this.sent.delete(idempotencyKey);
+      throw e;
+    }
+    const data = isRecord(body['data']) ? body['data'] : undefined;
+    const sim = data ? listOf(data['sims'])[0] : undefined;
+    const orderId = data ? idString(data['id']) : undefined;
+    const iccid = sim ? str(sim['iccid']) : undefined;
+    if (!data || !orderId || !sim || !iccid) throw unexpected('order without id/sims/iccid');
+    const lpa = lpaOf(sim);
+    return { orderId, sku: str(data['package_id']) ?? sku, iccid, lpa, installUrl: appleInstallUrl(lpa) };
   }
 
   async topUp(iccid: string, sku: string, idempotencyKey: string): Promise<EsimUsage> {

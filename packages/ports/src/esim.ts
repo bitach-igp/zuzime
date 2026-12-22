@@ -29,7 +29,12 @@ export interface EsimUsage {
 
 export interface EsimPort {
   listPackages(country: string): Promise<EsimPackage[]>;
-  /** Idempotent by key: the same key returns the same order. */
+  /**
+   * Idempotent by key: the same key returns the same order, and concurrent calls with one key make one purchase.
+   * An adapter that cannot look an order up sends nothing for a repeat of a key whose order may have reached the
+   * vendor, and answers `unknown`. It holds that in memory: a restart forgets it, and the caller's own record
+   * covers that (T-1832).
+   */
   order(sku: string, idempotencyKey: string): Promise<EsimOrder>;
   topUp(iccid: string, sku: string, idempotencyKey: string): Promise<EsimUsage>;
   getUsage(iccid: string): Promise<EsimUsage>;
