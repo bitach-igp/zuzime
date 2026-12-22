@@ -9,7 +9,7 @@ import { POST } from '../../app/institutions/[id]/credit-limits/actions/route.ts
 import { StepUpRequiredError } from '../data/http.ts';
 import { memoryAdminData } from '../data/memory.ts';
 import { AdminDataError, CreditLimitOutcomeUnknownError, type AdminActor, type AdminData, type CreditProposalRow, type KybView } from '../data/types.ts';
-import { canApprove, creditErrorWords, parseLimitAmount, parseLimitForm } from './credit-limits.ts';
+import { canApprove, creditErrorWords, limitProblemWords, parseLimitForm } from './credit-limits.ts';
 
 const session = vi.hoisted(() => ({ data: undefined as unknown, actor: { subject: 'adm-1', roles: ['admin'] } as AdminActor }));
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => session.data }));
@@ -24,6 +24,10 @@ const FINA: AdminActor = { subject: 'fin-1', roles: ['finance'] };
 const NOW = new Date('2026-12-22T09:00:00Z');
 const good = { currency: 'ILS', amount: '1,250.50', reason: ' Term opens before the transfer lands ', key: 'form-key-1' };
 
+const read = (amount: string, currency = 'ILS') => {
+  const r = parseLimitForm({ ...good, currency, amount });
+  return r.ok ? r.input.limit.minor : undefined;
+};
 const post = async (fields: Record<string, string>) => {
   const res = await POST(new Request('https://admin.example/actions', { method: 'POST', body: new URLSearchParams(fields) }), { params: Promise.resolve({ id: KOLLEL }) });
   return { status: res.status, location: res.headers.get('location') };
@@ -40,15 +44,21 @@ beforeEach(() => {
 
 describe('the proposal form (T-1799)', () => {
   it('reads an amount into bigint minor units, zero included', () => {
-    expect(parseLimitAmount('0')).toBe(0n);
-    expect(parseLimitAmount('0.00')).toBe(0n);
-    expect(parseLimitAmount(' 1,250.50 ')).toBe(125_050n);
-    expect(parseLimitAmount('1250.5')).toBe(125_050n);
-    expect(parseLimitAmount('90,071,992,547,409.93')).toBe(9_007_199_254_740_993n);
+    expect(read('0')).toBe(0n);
+    expect(read('0.00')).toBe(0n);
+    expect(read(' 1,250.50 ')).toBe(125_050n);
+    expect(read('1250.5')).toBe(125_050n);
+    expect(read('20,000.50')).toBe(2_000_050n);
+    expect(read('₪ 1 250')).toBe(125_000n);
+    expect(read('$100', 'USD')).toBe(10_000n);
+    expect(read('90,071,992,547,409.93')).toBe(9_007_199_254_740_993n);
   });
 
   it('refuses every other shape of amount, never reading it as a different number', () => {
-    for (const text of ['0,500', '00,500', '01,000', '', '-1', '-0', '1.234', 'abc', '1,50', '1 50', '1,2500', '12,50.00', '1.', '.5', '$100', '1e3', '92,233,720,368,547,758.08']) expect(parseLimitAmount(text), text).toBeUndefined();
+    for (const text of ['0,500', '00,500', '01,000', '', '-1', '-0', '1.234', 'abc', '1,50', '1 50', '1,2500', '12,50.00', '1.', '.5', '$100', '1e3', '92,233,720,368,547,758.08']) expect(read(text), text).toBeUndefined();
+    expect(read('₪100', 'USD')).toBeUndefined();
+    expect(parseLimitForm({ ...good, amount: '1,50' })).toEqual({ ok: false, problems: ['amount'] });
+    expect(limitProblemWords('amount')).toBe('Enter the limit as an amount of zero or more, like 20,000.00, with a point before the decimals.');
   });
 
   it('names each field it refuses, and builds the proposal in minor units', () => {
