@@ -201,7 +201,7 @@ export class PerDiemSendService {
     try {
       account = await port.account(sender.accountRef);
     } catch {
-      throw new DomainError('PROVIDER_UNAVAILABLE', 'Your account could not be read right now. Nothing was sent.');
+      throw new DomainError('PROVIDER_UNAVAILABLE', 'Your account could not be read right now.');
     }
     if (account.status !== 'open') throw off();
     if (account.available.minor < amount.minor) {
@@ -254,7 +254,8 @@ export class PerDiemSendService {
           if (e instanceof DomainError && e.code !== 'PROVIDER_UNAVAILABLE') await refuseUnsentMove(deps, move, now);
         }
       }
-      await finishSend(deps, send.id, now, { answered: true });
+      // No notice marker: nothing here can know that the answer arrived, so T-1901 still tells the sender.
+      await finishSend(deps, send.id, now);
     } catch (e) {
       if (e instanceof DatabaseUnavailableError) throw e;
     }

@@ -22,7 +22,7 @@ import { TransferService } from '../transfers/service.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
 import { legKey, NOT_SENT } from './per-diem-move.ts';
 import { PerDiemRecipients } from './per-diem-recipient.ts';
-import { SEND_NOTICE_MARKER } from './per-diem-send-outcome.ts';
+import { endHeldSend, SEND_NOTICE_MARKER } from './per-diem-send-outcome.ts';
 import { claimSendKey, sendByKey } from './per-diem-send-store.ts';
 import { PerDiemSendService, SEND_CONNECTION_COL, SEND_NAME_COL, type PerDiemSendDeps } from './per-diem-send.ts';
 
@@ -35,7 +35,7 @@ let inTx = 0;
 /** An open transaction took the key lock or the limit lock. */
 let sendLock = false;
 /** Statements that start this way fail, once armed. */
-let failQuery: { match: string; error: Error } | undefined;
+let failQuery: { match: string; error: Error; outsideTxOnly?: boolean } | undefined;
 const db: Database = {
   query: (text, params) => {
     if (failQuery && text.includes(failQuery.match)) return Promise.reject(failQuery.error);
@@ -48,7 +48,7 @@ const db: Database = {
         return await fn({
           query: (text, params) => {
             if (text.includes("'member-send-")) sendLock = true;
-            return failQuery && text.includes(failQuery.match) ? Promise.reject(failQuery.error) : tx.query(text, params);
+            return failQuery && !failQuery.outsideTxOnly && text.includes(failQuery.match) ? Promise.reject(failQuery.error) : tx.query(text, params);
           },
         });
       } finally {
@@ -248,7 +248,6 @@ describe('TST-PAY-001: one record, two bank legs', () => {
     expect([await balance(a), await balance(b)]).toEqual([97_500n, 2_500n]);
     expect(r.state).toBe('settled');
     expect(await usage(key)).toBe(1);
-    expect(await getMarker(db, SEND_NOTICE_MARKER, r.id)).toBeDefined();
     // The legs run under the minted workflow id, never under the public one.
     expect(await deps.transfers.byKey(legKey(r.workflowId, 'out'))).toBeDefined();
     expect(await deps.transfers.byKey(legKey(r.id, 'out'))).toBeUndefined();
@@ -352,6 +351,33 @@ describe('TST-PAY-005: one key, one send', () => {
     expect(await service.close(a.party, heldKey)).toEqual(held);
     expect(await service.close(a.party, pendingKey)).toEqual(pending);
     expect([await row(heldKey), await row(pendingKey)]).toEqual(before);
+  });
+});
+
+describe('TST-PAY-005: close answers the recorded send in every state and changes nothing', () => {
+  /** Held sends first: a settled one would end "new" for this pair. */
+  const states: readonly (readonly [string, bigint, (key: string) => Promise<void> | void, string?])[] = [
+    ['held', 20_000n, () => undefined],
+    ['cancelled', 20_000n, async (key) => void (await endHeldSend(deps, (await row(key)).id, 'cancelled', 'RECOVERY_HOLD', NOW)), 'RECOVERY_HOLD'],
+    ['pending', 2_500n, () => void (sim.onMove = () => new MemberAccountError('PROVIDER_UNAVAILABLE', 'down'))],
+    ['failed', 2_500n, () => void (sim.onMove = () => ({ status: 'rejected', reason: 'INSUFFICIENT_FUNDS' }) as MoveResult), 'INSUFFICIENT_FUNDS'],
+    ['returned', 2_500n, () => void (sim.onMove = (k) => (k.endsWith(':in') ? ({ status: 'rejected', reason: 'ACCOUNT_FROZEN' } as MoveResult) : undefined))],
+    ['in_review', 2_500n, () => void (sim.onMove = (k) => (k.endsWith(':out') ? undefined : ({ status: 'rejected', reason: 'ACCOUNT_FROZEN' } as MoveResult)))],
+    ['settled', 2_500n, () => undefined],
+  ];
+  it.each(states)('%s', async (state, amount, arrange, failureCode) => {
+    const key = newKey();
+    // `cancelled` is reached from a held send; every other state by what the bank answers its moves.
+    if (state !== 'cancelled') await arrange(key);
+    await send(amount, key);
+    if (state === 'cancelled') await arrange(key);
+    const before = await row(key);
+    sim.calls = [];
+    const answer = await service.close(a.party, key);
+    expect([answer?.id, answer?.state, answer?.failureCode]).toEqual([before.id, state, failureCode]);
+    expect(await row(key)).toEqual(before);
+    expect(await service.keyState(a.party, key)).toEqual(answer);
+    expect(sim.calls).toEqual([]);
   });
 });
 
@@ -476,26 +502,51 @@ describe('after the insert: the answer comes from the legs (TST-PAY-012)', () =>
   const rejects = (...legs: string[]) => {
     sim.onMove = (key) => (legs.some((l) => key.endsWith(`:${l}`)) ? ({ status: 'rejected', reason: 'ACCOUNT_FROZEN' } as MoveResult) : undefined);
   };
-  const outcomes: readonly (readonly [string, () => void, string, number])[] = [
+  const outcomes: readonly (readonly [string, () => void, string, number, string?])[] = [
     ['the bank answers pending', () => {
       sim.onMove = () => ({ status: 'pending', paymentRef: 'p:chap:1' }) as MoveResult;
     }, 'pending', 0],
     ['the answer is lost after the move', () => {
       sim.lose = true;
     }, 'pending', 0],
-    ['`out` is rejected', () => rejects('out'), 'failed', 1],
+    ['`out` is rejected', () => rejects('out'), 'failed', 1, NOT_SENT],
     ['`in` is rejected', () => rejects('in'), 'returned', 1],
     ['`in` and `undo` are rejected', () => rejects('in', 'undo'), 'in_review', 0],
   ];
-  it.each(outcomes)('%s', async (_name, arrange, state, givenBack) => {
+  it.each(outcomes)('%s', async (_name, arrange, state, givenBack, failureCode) => {
     await member();
     arrange();
     const key = newKey();
     const out = await send(2_500n, key);
-    expect(out.state).toBe(state);
+    expect([out.state, out.failureCode]).toEqual([state, failureCode]);
     expect(await usage(key, ':return')).toBe(givenBack);
     expect((await row(key)).state).toBe(state === 'failed' || state === 'returned' ? state : 'started');
     await noFallback();
+  });
+
+  const shortAtTheBank = () => {
+    sim.onMove = () => ({ status: 'rejected', reason: 'INSUFFICIENT_FUNDS' }) as MoveResult;
+  };
+
+  it('the bank refuses the first leg for funds: closing it unsent changes nothing, and the send says why', async () => {
+    await member();
+    shortAtTheBank();
+    const key = newKey();
+    expect(await send(2_500n, key)).toMatchObject({ state: 'failed', failureCode: 'INSUFFICIENT_FUNDS' });
+    expect(await row(key)).toMatchObject({ state: 'failed', failureCode: 'INSUFFICIENT_FUNDS' });
+    expect((await deps.transfers.byKey(legKey((await row(key)).workflowId, 'out')))!.failureCode).toBe('INSUFFICIENT_FUNDS');
+    expect(await usage(key, ':return')).toBe(1);
+  });
+
+  it('a refused send whose read fails afterwards has no notice marker, so the sender is still told', async () => {
+    shortAtTheBank();
+    failQuery = { match: 'from ops.transfer where idempotency_key = any', error: new DomainError('NOT_FOUND', 'x'), outsideTxOnly: true };
+    const key = newKey();
+    expect((await refusal(send(2_500n, key))).code).toBe('PROVIDER_UNAVAILABLE');
+    failQuery = undefined;
+    const r = await row(key);
+    expect(r.state).toBe('failed');
+    expect(await getMarker(db, SEND_NOTICE_MARKER, r.id)).toBeUndefined();
   });
 
   it('a refusal of the move before anything went out ends the send NOT_SENT, once', async () => {
