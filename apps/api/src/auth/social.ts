@@ -71,7 +71,7 @@ export class SocialSignIn {
     const at = this.d.clock.now().toISOString();
     const deviceId = input.deviceId;
     await recordSignIn(this.d.identity, this.d.events, user.partyId, deviceId, at);
-    return { tokens: await this.d.tokens.issue({ partyId: user.partyId, deviceId, roles: user.roles }) };
+    return { tokens: await this.d.tokens.issue({ partyId: user.partyId, deviceId }) };
   }
 }
 
