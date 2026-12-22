@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -215,6 +215,20 @@ const payoutField = (problem: object): string | undefined => {
   return list.some((p) => p.startsWith('NAME')) ? 'holderName' : undefined;
 };
 
+const institutionStaffRow = (m: Schemas['InstitutionStaffMember']): InstitutionStaffRow => ({ partyId: m.partyId, role: m.role, active: m.active, phoneMasked: m.phoneMasked });
+/** A grant's member, role and reason are in the approval's payload, as the API wrote them. */
+const staffGrant = (r: Schemas['ApprovalRequest']): StaffGrantRow => {
+  const p = r.payload as { partyId: string; role: StaffGrantRow['role']; reason: string };
+  return { id: r.id, partyId: p.partyId, role: p.role, reason: p.reason, requestedBy: r.requestedBy, status: r.status, expiresAt: r.expiresAt };
+};
+/** The API's reasons for refusing a staff change with a conflict, as the closed names the page has words for. */
+const staffConflict = (detail: string): string | undefined => {
+  if (/^Request already /.test(detail)) return 'decided';
+  if (detail === 'Request expired') return 'expired';
+  if (detail === 'Already staff of another institution') return 'elsewhere';
+  return /account is /.test(detail) ? 'account' : undefined;
+};
+
 /** How long a create is waited for before its outcome counts as unknown (T-1800): well inside the load balancer's own limit. */
 const CREATE_TIMEOUT_MS = 20_000;
 
@@ -366,6 +380,27 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     }
   };
 
+  /**
+   * An institution staff write (T-1801). Only the API's own refusal says nothing was changed: no answer, a 5xx, a page from something
+   * in between, or an answer without what was asked for (`read` answers undefined) does not.
+   */
+  const staffWrite = async <T, R>(write: (signal: AbortSignal) => Promise<T>, read: (answer: T) => R | undefined): Promise<R> => {
+    try {
+      const out = read(await write(AbortSignal.timeout(CREATE_TIMEOUT_MS)));
+      if (out === undefined) throw new Error('The answer was not the one asked for');
+      return out;
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new StaffOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+      if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
+      if (e.problem.code === 'IDEMPOTENCY_CONFLICT') {
+        const detail = e.problem.detail ?? '';
+        if (detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
+        throw new AdminDataError('CONFLICT', e.message, staffConflict(detail));
+      }
+      return mapError(e);
+    }
+  };
+
   /** A credit limit write. No answer, or any 5xx, leaves the outcome unknown. */
   const creditWrite = async <T>(write: () => Promise<T>): Promise<T> => {
     try {
@@ -492,10 +527,29 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
         balances: (deposits?.balances ?? []).map((b) => fromWire(b)),
         deposits: (deposits?.items ?? []).map(deposit),
         depositsOff: deposits === undefined,
-        staff: staff.items.map((m) => ({ partyId: m.partyId, role: m.role, active: m.active, phoneMasked: m.phoneMasked })),
-        pendingGrants: staff.pendingGrants.length,
+        staff: staff.items.map(institutionStaffRow),
+        pendingGrants: staff.pendingGrants.map(staffGrant),
       };
       return detail;
+    },
+    async assignInstitutionStaff(institutionId, input, key) {
+      const body = { partyId: input.partyId, role: input.role, reason: input.reason };
+      return staffWrite(
+        (signal) => client.post('/admin/institutions/{id}/staff', { path: { id: institutionId }, body, idempotencyKey: key, signal }),
+        (a) => (a?.staff ? { staff: institutionStaffRow(a.staff) } : a?.grant ? { grant: staffGrant(a.grant) } : undefined),
+      );
+    },
+    async removeInstitutionStaff(institutionId, partyId, reason) {
+      await staffWrite(
+        (signal) => client.post('/admin/institutions/{id}/staff/{partyId}/remove', { path: { id: institutionId, partyId }, body: { reason }, signal }),
+        (m) => (m?.active === false ? true : undefined),
+      );
+    },
+    async approveStaffGrant(grantId) {
+      return staffWrite(
+        (signal) => client.post('/admin/staff-grants/{id}/approve', { path: { id: grantId }, signal }),
+        (a) => (a?.grant ? { applied: a.grant.status === 'approved' } : undefined),
+      );
     },
     async recordDeposit(institutionId, input) {
       const body = { amount: { minor: input.amount.minor.toString(), currency: input.amount.currency }, rail: input.rail, bankReference: input.bankReference, valueDate: input.valueDate, ...(input.note ? { note: input.note } : {}), ...(input.caseId ? { caseId: input.caseId } : {}) };

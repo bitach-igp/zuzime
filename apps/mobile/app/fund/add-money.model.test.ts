@@ -5,6 +5,8 @@ import { readFileSync } from 'node:fs';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { FundApi, FundMember, FxQuote, Load } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
+import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
+import { createPendingLoadStore, type PendingLoad, type PendingLoadStore } from '../../src/pending-load.ts';
 import { recordingOpener, type Opener } from '../../src/linking.ts';
 import { createAddMoneyModel, HOSTED_DETAILS, METHODS, methodsFor, type PaymentSheet, parseAmount } from './add-money.model.ts';
 
@@ -23,7 +25,7 @@ class Problem extends Error {
 
 const quoteFor = (fromMinor: string, totalMinor: string, expiresInS = 30): FxQuote => ({ quoteId: 'q1', from: { minor: fromMinor, currency: 'USD' }, total: { minor: totalMinor, currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: NOW.toISOString(), expiresAt: new Date(NOW.getTime() + expiresInS * 1000).toISOString() });
 
-function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled' | 'none'; now?: () => Date } = {}) {
+function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled' | 'none'; now?: () => Date; pending?: PendingLoadStore; partyId?: () => string | undefined; onPost?: () => unknown } = {}) {
   const loads: { input: Parameters<FundApi['createLoad']>[0]; key: string }[] = [];
   const quotes: unknown[] = [];
   const sheets: string[] = [];
@@ -36,6 +38,7 @@ function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & 
     async createLoad(input, key) {
       loads.push({ input, key });
       await Promise.resolve();
+      await opts.onPost?.();
       const next = queue.shift() ?? { id: 'l1', amount: input.amount, state: 'settled' };
       if (next instanceof Error) throw next;
       return next;
@@ -62,6 +65,8 @@ function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & 
     opener,
     newKey: () => `key-${++n}`,
     now: opts.now ?? (() => NOW),
+    ...(opts.pending ? { pending: opts.pending } : {}),
+    ...(opts.partyId ? { partyId: opts.partyId } : {}),
   });
   return { model, loads, quotes, sheets, opener };
 }
@@ -541,5 +546,321 @@ describe('TST-WAL-002 the typed amount (T-1892)', () => {
     expect(parseAmount('0', 'USD')).toEqual({ problem: 'fund.amount.zero' });
     expect(parseAmount('1,500', 'USD')).toEqual({ amount: { minor: 150_000n, currency: 'USD' } });
     expect(parseAmount('1500.5', 'ILS')).toEqual({ amount: { minor: 150_050n, currency: 'ILS' } });
+  });
+});
+
+describe('TST-WAL-002 the pending payment survives (T-1769)', () => {
+  const lost = () => new TypeError('Failed to fetch');
+  const done: Load = { id: 'l1', amount: AMOUNT, state: 'settled' };
+  const me = { id: SELF as string | undefined };
+  /** A screen over a shared record store, so a second call is a second screen or the app after a restart. */
+  async function screenOver(pending: PendingLoadStore, opts: Parameters<typeof setup>[0] = {}) {
+    const t = setup({ ach: true, pending, partyId: () => me.id, ...opts });
+    await t.model.load();
+    return t;
+  }
+  const fresh = () => {
+    me.id = SELF;
+    return createPendingLoadStore();
+  };
+  async function pay(pending: PendingLoadStore, opts: Parameters<typeof setup>[0] = {}, amount = '100') {
+    const t = await screenOver(pending, opts);
+    t.model.setMethod('hosted');
+    t.model.setAmount(amount);
+    t.model.setConsent(true);
+    await t.model.confirm();
+    return t;
+  }
+
+  async function payCard(pending: PendingLoadStore, opts: Parameters<typeof setup>[0] = {}) {
+    const t = await screenOver(pending, opts);
+    t.model.setMethod('card');
+    t.model.setAmount('100');
+    await t.model.confirm();
+    return t;
+  }
+  /** A phone's store, kept across launches. */
+  const phone = () => {
+    const items = new Map<string, string>();
+    return { WHEN_UNLOCKED_THIS_DEVICE_ONLY: 6, getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => void items.set(k, v), deleteItemAsync: async (k: string) => void items.delete(k) };
+  };
+
+  it('a new model posts the same key and body and shows the pending card', async () => {
+    const pending = fresh();
+    await pay(pending, { loads: [pageLoad()] });
+    const next = await screenOver(pending, { loads: [pageLoad()] });
+    expect(next.loads).toEqual([{ input: HOSTED_BODY, key: 'key-1' }]);
+    expect(next.model.store.get()).toMatchObject({ pending: { url: PAGE }, held: { amount: { minor: 10000n, currency: 'USD' }, restored: true } });
+    expect(next.opener.opened).toEqual([]);
+  });
+
+  it('the record is written before the first post', async () => {
+    const pending = fresh();
+    const seen: unknown[] = [];
+    const t = await screenOver(pending, { onPost: () => seen.push(pending.read(SELF)) });
+    t.model.setAmount('100');
+    t.model.setMethod('card');
+    await t.model.confirm();
+    expect(seen).toEqual([{ partyId: SELF, key: 'key-1', body: { memberPartyId: SELF, amount: AMOUNT, method: 'card', purseCurrency: 'USD' } }]);
+  });
+
+  it('an answer lost after the server accepted is recovered by the next model under the same key', async () => {
+    const pending = fresh();
+    const first = await pay(pending, { loads: [lost()] });
+    expect(first.model.store.get().held).toMatchObject({ restored: false });
+    const next = await screenOver(pending, { loads: [done] });
+    expect(next.loads).toEqual([{ input: HOSTED_BODY, key: 'key-1' }]);
+    expect(next.model.store.get().receipt).toMatchObject({ state: 'settled' });
+    expect(pending.read(SELF)).toBeUndefined();
+  });
+
+  it('while it is pending the form cannot start another payment', async () => {
+    const pending = fresh();
+    const t = await pay(pending, { loads: [lost(), lost()] });
+    t.model.setAmount('5');
+    t.model.setMember(OTHER);
+    t.model.startOver();
+    expect(t.model.store.get()).toMatchObject({ amountText: '100', attemptKey: 'key-1', memberPartyId: SELF });
+    await t.model.confirm();
+    expect(t.loads.map((l) => [l.key, l.input.amount.minor])).toEqual([['key-1', '10000'], ['key-1', '10000']]);
+  });
+
+  it('a second screen opened before the first post shows the payment and posts nothing of its own', async () => {
+    const pending = fresh();
+    const a = await screenOver(pending, { loads: [lost()] });
+    const b = await screenOver(pending);
+    for (const x of [a, b]) {
+      x.model.setMethod('card');
+      x.model.setAmount('100');
+    }
+    b.model.setAmount('7');
+    await Promise.all([a.model.confirm(), b.model.confirm()]);
+    expect([a.loads.length, b.loads.length]).toEqual([1, 0]);
+    expect(b.model.store.get()).toMatchObject({ held: { amount: { minor: 10000n, currency: 'USD' }, restored: true }, busy: false });
+  });
+
+  it.each([
+    ['settled', { ...done }],
+    ['on_hold', { ...done, state: 'on_hold', holdUntil: '2026-11-04' }],
+    ['failed', { ...done, state: 'failed' }],
+    ['a 422', refuse(422, 'VALIDATION_FAILED')],
+    ['a limit', refuse(422, 'LIMIT_EXCEEDED')],
+    ['a passkey step-up refusal', refuse(401, 'STEP_UP_REQUIRED')],
+    ['a cancelled passkey', new PasskeyCancelled()],
+    ['a flag that is off', refuse(404, 'FEATURE_OFF')],
+    ['no passkey on the device', new NoPasskey()],
+    ['too many requests', refuse(429, 'RATE_LIMITED')],
+  ] as const)('%s on the first post clears the record and the next payment has a new key', async (_name, answer) => {
+    const pending = fresh();
+    const t = await pay(pending, { loads: [answer as Load | Error] });
+    expect([pending.read(SELF), t.model.store.get().held]).toEqual([undefined, undefined]);
+    t.model.startOver();
+    t.model.setAmount('50');
+    t.model.setConsent(true);
+    await t.model.confirm();
+    expect(t.loads.map((l) => l.key)).toEqual(['key-1', 'key-2']);
+  });
+
+  it.each([
+    ['a lost answer', lost()],
+    ['a server error', refuse(500, 'INTERNAL')],
+    ['an unavailable provider', refuse(503, 'PROVIDER_UNAVAILABLE')],
+    ['a conflict', refuse(409, 'IDEMPOTENCY_CONFLICT')],
+    ['a request timeout', refuse(408, 'TIMEOUT')],
+  ])('%s keeps the record', async (_name, answer) => {
+    const pending = fresh();
+    await pay(pending, { loads: [answer] });
+    expect(pending.read(SELF)?.key).toBe('key-1');
+  });
+
+  it.each([
+    ['a step-up refusal', refuse(401, 'STEP_UP_REQUIRED')],
+    ['a cancelled passkey', new PasskeyCancelled()],
+    ['a flag that is off', refuse(404, 'FEATURE_OFF')],
+    ['a closed account', refuse(403, 'FORBIDDEN')],
+    ['an unreadable address', refuse(422, 'VALIDATION_FAILED', HOSTED_DETAILS.address)],
+    ['no passkey on the device', new NoPasskey()],
+  ])('%s on a repeat of a card payment keeps the record: an earlier post may have made the load', async (_name, answer) => {
+    const pending = fresh();
+    await payCard(pending, { loads: [lost()] });
+    const next = await screenOver(pending, { loads: [answer] });
+    expect(pending.read(SELF)?.key).toBe('key-1');
+    expect(next.model.store.get()).toMatchObject({ held: { restored: true }, busy: false });
+  });
+
+  it.each([
+    ['consent', refuse(422, 'VALIDATION_FAILED', undefined, { field: 'consent' })],
+    ['details', refuse(422, 'VALIDATION_FAILED', undefined, { detailsRequired: true })],
+    ['enrolment', refuse(422, 'VALIDATION_FAILED', undefined, { enrolmentRequired: true })],
+    ['limit', refuse(422, 'LIMIT_EXCEEDED')],
+  ])('a %s refusal on a repeat says no load exists and clears the record', async (_name, answer) => {
+    const pending = fresh();
+    await pay(pending, { loads: [lost()] });
+    const next = await screenOver(pending, { loads: [answer] });
+    expect([pending.read(SELF), next.model.store.get().held, next.model.store.get().attemptKey]).toEqual([undefined, undefined, undefined]);
+  });
+
+  it.each([
+    ['a flag that is off', refuse(404, 'FEATURE_OFF'), 'fund.off'],
+    ['a closed account', refuse(403, 'FORBIDDEN'), 'common.error.generic'],
+    ['an unreadable address', refuse(422, 'VALIDATION_FAILED', HOSTED_DETAILS.address), 'fund.hosted.address'],
+  ] as const)('%s on a repeat, with no page ever answered, clears the record and returns the form with its words', async (_name, answer, key) => {
+    const pending = fresh();
+    await pay(pending, { loads: [lost()] });
+    const next = await screenOver(pending, { loads: [answer] });
+    expect(pending.read(SELF)).toBeUndefined();
+    expect(next.model.store.get()).toMatchObject({ held: undefined, attemptKey: undefined, error: { key }, busy: false });
+  });
+
+  it.each([
+    ['a step-up refusal', refuse(401, 'STEP_UP_REQUIRED')],
+    ['a cancelled passkey', new PasskeyCancelled()],
+    ['no passkey on the device', new NoPasskey()],
+    ['a request timeout', refuse(408, 'TIMEOUT')],
+    ['a conflict', refuse(409, 'IDEMPOTENCY_CONFLICT')],
+    ['too many requests', refuse(429, 'RATE_LIMITED')],
+    ['a server error', refuse(500, 'INTERNAL')],
+  ])('%s on a repeat of a page payment keeps the record', async (_name, answer) => {
+    const pending = fresh();
+    await pay(pending, { loads: [lost()] });
+    await screenOver(pending, { loads: [answer] });
+    expect(pending.read(SELF)?.key).toBe('key-1');
+  });
+
+  it.each([
+    ['another institution', refuse(422, 'VALIDATION_FAILED', undefined, { enrolmentRequired: true })],
+    ['a closed account', refuse(403, 'FORBIDDEN')],
+    ['a limit', refuse(422, 'LIMIT_EXCEEDED')],
+  ])('after a restart, %s never clears a load the server has answered with', async (_name, answer) => {
+    const secure = phone();
+    const pending = fresh();
+    pending.bind(secure);
+    await pay(pending, { loads: [pageLoad()] });
+    pending.bind(secure);
+    const next = await screenOver(pending, { loads: [answer] });
+    expect(pending.read(SELF)).toMatchObject({ key: 'key-1', answered: true });
+    expect(next.model.store.get()).toMatchObject({ held: { restored: true } });
+  });
+
+  it('a screen with an older copy of the record keeps one another screen has had answered', async () => {
+    const pending = fresh();
+    await pay(pending, { loads: [lost()] });
+    const older = await screenOver(pending, { loads: [lost(), refuse(403, 'FORBIDDEN')] });
+    await screenOver(pending, { loads: [pageLoad()] });
+    await older.model.checkPending();
+    expect(pending.read(SELF)).toMatchObject({ key: 'key-1', answered: true });
+  });
+
+  /** A first post still out while a second screen repeats it, is refused and so clears the record. */
+  async function clearedWhileOut(pending: PendingLoadStore, late: Load, then: (other: Awaited<ReturnType<typeof screenOver>>) => unknown = () => undefined) {
+    return pay(pending, {
+      loads: [late],
+      onPost: async () => {
+        const other = await screenOver(pending, { loads: [refuse(403, 'FORBIDDEN')] });
+        expect(pending.read(SELF)).toBeUndefined();
+        await then(other);
+      },
+    });
+  }
+
+  it('a page that arrives after the record was cleared is recorded again', async () => {
+    const pending = fresh();
+    const t = await clearedWhileOut(pending, pageLoad());
+    expect(pending.read(SELF)).toMatchObject({ key: 'key-1', answered: true });
+    expect(t.model.store.get()).toMatchObject({ pending: { url: PAGE }, held: { restored: false } });
+  });
+
+  it('a page that arrives after a sign-out is not recorded, also when the same member is back', async () => {
+    const pending = fresh();
+    const t = await clearedWhileOut(pending, pageLoad(), () => pending.clear());
+    expect(pending.read(SELF)).toBeUndefined();
+    expect(t.opener.opened).toEqual([]);
+  });
+
+  it('a late page leaves a newer payment in place and is not opened', async () => {
+    const pending = fresh();
+    const newer: PendingLoad = { partyId: SELF, key: 'key-newer', body: { memberPartyId: SELF, amount: { minor: '700', currency: 'USD' }, method: 'hosted', purseCurrency: 'USD', consent: true } };
+    const t = await clearedWhileOut(pending, pageLoad(), () => pending.write(SELF, newer));
+    expect(pending.read(SELF)).toEqual(newer);
+    expect(t.opener.opened).toEqual([]);
+    expect(t.model.store.get()).toMatchObject({ held: { amount: { minor: 700n, currency: 'USD' } }, attemptKey: 'key-newer', busy: false });
+  });
+
+  it('the form returns on the account the payment was for', async () => {
+    const pending = fresh();
+    const members: FundMember[] = [{ partyId: SELF, self: true }, { partyId: OTHER, self: false }];
+    const first = await screenOver(pending, { members, loads: [lost()] });
+    first.model.setMember(OTHER);
+    first.model.setMethod('card');
+    first.model.setAmount('100');
+    await first.model.confirm();
+    const next = await screenOver(pending, { members, loads: [refuse(422, 'LIMIT_EXCEEDED')] });
+    expect(next.model.store.get()).toMatchObject({ held: undefined, memberPartyId: OTHER });
+    const gone = fresh();
+    gone.write(SELF, { partyId: SELF, key: 'key-old', body: { memberPartyId: OTHER, amount: AMOUNT, method: 'card', purseCurrency: 'USD' } });
+    const without = await screenOver(gone, { loads: [refuse(422, 'LIMIT_EXCEEDED')] });
+    expect(without.model.store.get().memberPartyId).toBe(SELF);
+  });
+
+  it('a refusal after the server has answered with a load keeps the record', async () => {
+    const pending = fresh();
+    const t = await pay(pending, { loads: [pageLoad(), refuse(422, 'LIMIT_EXCEEDED')] });
+    await t.model.checkPending();
+    expect(pending.read(SELF)?.key).toBe('key-1');
+  });
+
+  it('a first post refused after another screen repeated it keeps the record', async () => {
+    const pending = fresh();
+    let next: Awaited<ReturnType<typeof screenOver>> | undefined;
+    await payCard(pending, { loads: [refuse(403, 'FORBIDDEN')], onPost: async () => void (next = await screenOver(pending, { loads: [lost()] })) });
+    expect(next!.loads.map((l) => l.key)).toEqual(['key-1']);
+    expect(pending.read(SELF)?.key).toBe('key-1');
+  });
+
+  it('a payment sheet is not opened by the repeat on opening, only by the member', async () => {
+    const pending = fresh();
+    const sheet: Load = { id: 'l1', amount: AMOUNT, state: 'requires_action', clientSecret: 's1' };
+    const t = await screenOver(pending, { loads: [lost()] });
+    t.model.setMethod('card');
+    t.model.setAmount('100');
+    await t.model.confirm();
+    const next = await screenOver(pending, { loads: [sheet, sheet] });
+    expect(next.sheets).toEqual([]);
+    await next.model.checkPending();
+    expect(next.sheets).toEqual(['s1']);
+    expect(next.model.store.get().receipt).toMatchObject({ state: 'processing' });
+    expect(pending.read(SELF)?.key).toBe('key-1');
+    next.model.startOver();
+    expect(next.model.store.get()).toMatchObject({ receipt: undefined, held: { amount: { minor: 10000n, currency: 'USD' } } });
+  });
+
+  it.each([
+    ['settled', done],
+    ['lost', lost()],
+    ['refused', refuse(422, 'VALIDATION_FAILED')],
+    ['a payment page', pageLoad()],
+  ])('a late answer (%s) after sign-out neither writes nor clears the next member\'s record', async (_name, answer) => {
+    const pending = fresh();
+    const theirs: PendingLoad = { partyId: OTHER, key: 'key-other', body: { memberPartyId: OTHER, amount: AMOUNT, method: 'card', purseCurrency: 'USD' } };
+    const t = await pay(pending, {
+      loads: [answer as Load | Error],
+      onPost: () => {
+        pending.clear();
+        me.id = OTHER;
+        pending.write(OTHER, theirs);
+      },
+    });
+    expect(pending.read(OTHER)).toEqual(theirs);
+    expect(t.opener.opened).toEqual([]);
+    expect(t.model.store.get()).toMatchObject({ error: undefined, receipt: undefined, busy: false });
+    await t.model.checkPending();
+    expect(t.loads).toHaveLength(1);
+  });
+
+  it('a record that cannot be written still pays', async () => {
+    const pending = fresh();
+    pending.bind({ WHEN_UNLOCKED_THIS_DEVICE_ONLY: 6, getItem: () => null, setItem: () => { throw new Error('full'); }, deleteItemAsync: async () => undefined });
+    const t = await pay(pending, { loads: [done] });
+    expect(t.model.store.get().receipt).toMatchObject({ state: 'settled' });
   });
 });
