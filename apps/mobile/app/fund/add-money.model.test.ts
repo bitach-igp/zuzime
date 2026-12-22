@@ -6,7 +6,7 @@ import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { FundApi, FundMember, FxQuote, Load } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
 import { recordingOpener, type Opener } from '../../src/linking.ts';
-import { createAddMoneyModel, HOSTED_DETAILS, METHODS, methodsFor, type PaymentSheet } from './add-money.model.ts';
+import { createAddMoneyModel, HOSTED_DETAILS, METHODS, methodsFor, type PaymentSheet, parseAmount } from './add-money.model.ts';
 
 const NOW = new Date('2026-11-01T09:00:00Z');
 const SELF = '0190a0a0-0000-7000-8000-000000000001';
@@ -522,5 +522,24 @@ describe('TST-WAL-002 card and wallet loads (REQ-WAL-002, REQ-WAL-003)', () => {
       await model.confirm();
       expect(model.store.get()).toMatchObject({ error: { key: 'common.error.generic' }, attemptKey: 'key-1', busy: false, receipt: undefined });
     });
+  });
+});
+
+describe('TST-WAL-002 the typed amount (T-1892)', () => {
+  it.each(['1,50', '1 50', '12,5'])('%j shows the invalid words and asks for no quote and no load', async (text) => {
+    const { model, quotes, loads } = setup();
+    await model.load();
+    model.setAmount(text);
+    await model.setPurse('ILS');
+    await model.requote();
+    await model.confirm();
+    expect(model.store.get().error).toEqual({ key: 'fund.amount.invalid' });
+    expect([quotes, loads]).toEqual([[], []]);
+  });
+
+  it('zero has its own words; grouped and decimal amounts read as written', () => {
+    expect(parseAmount('0', 'USD')).toEqual({ problem: 'fund.amount.zero' });
+    expect(parseAmount('1,500', 'USD')).toEqual({ amount: { minor: 150_000n, currency: 'USD' } });
+    expect(parseAmount('1500.5', 'ILS')).toEqual({ amount: { minor: 150_050n, currency: 'ILS' } });
   });
 });

@@ -191,3 +191,20 @@ describe('T-1423 the server\'s amount at the screen', () => {
     expect(f.converts).toEqual([]);
   });
 });
+
+describe('TST-FX-001 the typed amount (T-1892)', () => {
+  it.each(['1,50', '1 50', '12,5'])('%j shows the invalid words and asks for no quote', async (text) => {
+    const f = fakeFx();
+    const m = createFxModel({ fx: f.api, accounts: f.accounts, newKey: () => 'k', now: f.nowRef });
+    await m.load();
+    m.setAmount(text);
+    await m.getQuote();
+    expect(m.store.get().error).toEqual({ key: 'fx.amount.invalid' });
+    expect(f.quotes).toEqual([]);
+  });
+
+  it('grouped and decimal amounts read as written', () => {
+    expect(parseAmount('1,500', 'USD')).toEqual({ amount: { minor: 150_000n, currency: 'USD' } });
+    expect(parseAmount('1500.5', 'ILS')).toEqual({ amount: { minor: 150_050n, currency: 'ILS' } });
+  });
+});

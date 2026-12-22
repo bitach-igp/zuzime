@@ -169,3 +169,15 @@ variable "staging_deploy_cutover" {
   type        = bool
   default     = true
 }
+
+# T-1902: enrolments a per-diem may be opened for while testing in staging. envs/prod has no such variable, and the process refuses the key there.
+variable "perdiem_test_enrolments" {
+  description = "Enrolment ids (lower-case uuids, at most 20, distinct) that staging may open a per-diem for; name adult test members only. The default [] passes nothing, and every open is refused."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for id in var.perdiem_test_enrolments : can(regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", id))]) && length(distinct(var.perdiem_test_enrolments)) == length(var.perdiem_test_enrolments) && length(var.perdiem_test_enrolments) <= 20
+    error_message = "perdiem_test_enrolments must be at most 20 distinct lower-case enrolment uuids."
+  }
+}
