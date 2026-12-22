@@ -9,6 +9,7 @@ import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type NotifySimulator, type PayoutSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
+import { DatabaseUnavailableError } from '../db.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
@@ -233,6 +234,35 @@ describe('TST-PO-002: cooling off, approval, settlement and reversal', () => {
     const out = await runPayout(payouts, await payouts.inputFor(t), 'po-outage-3', now);
     expect(out).toMatchObject({ waiting: 'review', transfer: { state: 'submitted' } });
     expect(await journals(`${settleKey('po-outage-3')}:reversal`)).toBe(0);
+  });
+
+  it('a database failure after the rail accepted is not the rail being down: thirty minutes on, nothing is failed or reversed (T-1905)', async () => {
+    await signInAgain();
+    const first = await payout({ payee: { iban: IL3, name: 'OUTAGE' }, amount: { minor: '1000', currency: 'ILS' } }, 'po-db-fail');
+    expect(first.body).toMatchObject({ status: 503 });
+    const t = (await app.services.transfers.byKey('po-db-fail'))!;
+    const payouts = app.services.payouts;
+    const input = await payouts.inputFor(t);
+    const before = await available();
+    advance(31 * 60_000);
+    // This time the rail takes it, and the database cannot record its reference.
+    const accepted = vi.spyOn(sim(), 'createPayout').mockResolvedValueOnce({ payoutId: 'po_db_1', status: 'processing' } as never);
+    const query = db.query.bind(db);
+    const broken = vi.spyOn(db, 'query').mockImplementation((async (text: string, params?: readonly unknown[]) => {
+      if (/insert into ops\.external_ref/.test(text)) throw new DatabaseUnavailableError(new Error('gone'));
+      return query(text, params);
+    }) as typeof db.query);
+    try {
+      await expect(runPayout(payouts, input, 'po-db-fail', now)).rejects.toBeInstanceOf(DatabaseUnavailableError);
+      expect(accepted).toHaveBeenCalledTimes(1);
+    } finally {
+      broken.mockRestore();
+      accepted.mockRestore();
+    }
+    expect((await app.services.transfers.get(t.id))!.state).toBe('submitted');
+    expect(await available()).toBe(before);
+    expect(await journals(`${settleKey('po-db-fail')}:reversal`)).toBe(0);
+    expect((await db.query<{ n: number }>(`select count(*)::int as n from ops.case where kind = 'payout_stranded' and payload->>'transferId' = $1`, [t.id])).rows[0]!.n).toBe(0);
   });
 
   it('a payout the old rail took is at a rail whatever the current provider: it is not sent again, and the sweep does not list it', async () => {

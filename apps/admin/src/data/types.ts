@@ -451,6 +451,13 @@ export interface AdminData {
   /** A different compliance member approves a high-risk approval. */
   approveKybDecision(approvalId: string, by: AdminActor, now: Date): Promise<void>;
 
+  /** An institution's payout accounts, newest first, numbers masked (T-1798). */
+  listPayoutAccounts(institutionId: string, by: AdminActor): Promise<PayoutAccountRow[]>;
+  /** Compliance records an account; it takes effect when a different compliance member approves it. A retry with the same key records no second one. */
+  recordPayoutAccount(institutionId: string, input: PayoutAccountInput, by: AdminActor, now: Date): Promise<PayoutAccountRow>;
+  /** A different compliance member approves that record; the recorder is SAME_APPROVER. The answer's status says whether it is still the latest. */
+  approvePayoutAccount(accountId: string, by: AdminActor, now: Date): Promise<PayoutAccountRow>;
+
   /** A05 (T-0929): the add-on price rules, newest first. */
   listPriceRules(): Promise<PriceRuleRow[]>;
   /** Zuz finance proposes; the proposer is the first of two approvers and the rule waits inactive. */
@@ -573,6 +580,35 @@ export class KybChecksOffError extends AdminDataError {
 
 /** A KYB write the API never answered for (T-1797): it may or may not have been recorded. */
 export class KybOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+
+/** An institution's payout account (T-1798): the number only as the API masks it. */
+export interface PayoutAccountRow {
+  id: string;
+  currency: 'USD' | 'ILS';
+  ibanMasked: string;
+  holderName: string;
+  evidenceRef: string;
+  status: 'active' | 'pending' | 'superseded';
+  /** A staff id: what an actor's `subject` is. */
+  recordedBy: string;
+  recordedAt: string;
+  approvedBy?: string | undefined;
+  approvedAt?: string | undefined;
+}
+export interface PayoutAccountInput {
+  /** The full number: it goes in the request body and nowhere else. */
+  iban: string;
+  holderName: string;
+  evidenceRef: string;
+  key: string;
+}
+
+/** A payout account write the API never answered for (T-1798): it may or may not have been made. */
+export class PayoutOutcomeUnknownError extends AdminDataError {
   constructor(message: string) {
     super('UNAVAILABLE', message);
   }

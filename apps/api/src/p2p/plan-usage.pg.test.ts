@@ -1,6 +1,7 @@
 // T-1431 (TST-PAY-002) on real Postgres. G2: one member's sends in TWO currencies share no wallet lock (the lock is per wallet account), yet the plan's
 // P2P counter is one number. PGlite is one connection and cannot overlap them; here an owner transaction holds the member's usage row and both sends
-// are parked on it inside their posting transactions, then released together: exactly one settles, the other fails before its money moves.
+// are parked inside their posting transactions (the second behind the first on the member's limit lock since T-1731), then released together:
+// exactly one settles, the other fails before its money moves.
 // Runs only when TEST_PG_URL (owner: seeds, the row lock, `pg_stat_activity`, the reads) and TEST_PG_URL_APP (`club_app`: the app under test, so the
 // `update` grant on billing.entitlement_usage is exercised by the real role) both name a migrated Postgres 16; see
 // handoff/desktop/T-1431-plan-usage-race.md. A skip is a failure there. "Waiting" is observed in `pg_stat_activity` (bounded 10 s), never slept for.
@@ -67,11 +68,11 @@ run('the plan usage of a P2P send on real Postgres', () => {
   }, 90_000);
   afterAll(async () => { await owner.close(); await appDb.close(); });
 
-  /** Polls until at least `n` club_app backends running a statement on the usage table wait on a lock. */
+  /** Polls until at least `n` club_app backends wait on a lock in a send's posting: on the usage row, or before it on the member's limit lock (T-1731). */
   async function waitForWaiters(n: number): Promise<void> {
     const deadline = Date.now() + WAIT_MS;
     for (;;) {
-      const r = await owner.query<{ c: string }>(`select count(*)::text as c from pg_stat_activity where usename = 'club_app' and wait_event_type = 'Lock' and query like '%billing.entitlement_usage%'`);
+      const r = await owner.query<{ c: string }>(`select count(*)::text as c from pg_stat_activity where usename = 'club_app' and wait_event_type = 'Lock' and (query like '%billing.entitlement_usage%' or query like '%member-send-limit%')`);
       if (Number(r.rows[0]!.c) >= n) return;
       if (Date.now() > deadline) throw new Error(`fewer than ${n} sends waiting on the usage row after ${WAIT_MS} ms`);
       await new Promise((r2) => setTimeout(r2, 25));
@@ -111,7 +112,7 @@ run('the plan usage of a P2P send on real Postgres', () => {
       const sends = (['ILS', 'USD'] as const).map((currency) =>
         sut.services.p2p.send(a, { toPartyId: b, amount: { minor: '40000', currency } }, keys[currency], NOW).then((v) => ({ ok: true as const, currency, v }), (e: unknown) => ({ ok: false as const, currency, e })),
       );
-      await waitForWaiters(2); // both posting transactions are parked on the usage row, each under its own wallet lock
+      await waitForWaiters(2); // each posting transaction is parked under its own wallet lock: one on the usage row, the other behind it on the limit lock
       release();
       await holder;
       const res = await Promise.all(sends);
