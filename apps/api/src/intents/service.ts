@@ -106,8 +106,30 @@ export interface MemberIntentView {
   createdAt: string;
   expiresAt: string;
   decidedAt?: string;
+  /** Card proposals: what approving would change, from the stored proposal and the member's own card. */
+  change?: CardChangeView;
+  /** Card purchases: how long an approval stays usable. */
+  approvalValidMinutes?: number;
   /** Text the assistant, its client registration or a roster supplied: shown as text, never followed (REQ-AGT-007). */
   untrusted: { clientName?: string; note?: string; recipientName?: string; merchantName?: string };
+}
+
+export interface CardChangeView {
+  action: 'unfreeze' | 'set_daily_limit';
+  cardLast4: string;
+  dailyLimit?: { minor: string; currency: string };
+  /** The card's daily limit now; only while the proposal is pending. */
+  currentDailyLimit?: { minor: string; currency: string };
+  lockedByFunder: boolean;
+}
+
+/** The columns of cards.card a card proposal's view reads. */
+interface ProposedCard {
+  id: string;
+  last4: string;
+  status: string;
+  controls: { dailyLimit?: { minor: string; currency: string } };
+  locked_by_funder: string[];
 }
 
 /** Who a recipient is, as the identity store knows them; only the last four digits of the phone leave it. */
@@ -321,7 +343,8 @@ export class IntentService {
         limit $4`,
       [partyId, state ?? null, now, limit],
     );
-    return Promise.all(r.rows.map((row) => this.view(row, now)));
+    const cards = await this.proposedCards(partyId, r.rows);
+    return Promise.all(r.rows.map((row) => this.view(row, now, cards)));
   }
 
   /** GET /intents/{id} (T-1011): another member's intent does not exist for this one. */
@@ -335,10 +358,18 @@ export class IntentService {
       [intentId, partyId],
     );
     if (!r.rows[0]) throw new DomainError('NOT_FOUND', 'Intent not found');
-    return this.view(r.rows[0], now);
+    return this.view(r.rows[0], now, await this.proposedCards(partyId, r.rows));
   }
 
-  private async view(r: ViewRow, now: Date): Promise<MemberIntentView> {
+  /** The member's cards these proposals name, by id, in one query. */
+  private async proposedCards(partyId: string, rows: Row[]): Promise<Map<string, ProposedCard>> {
+    const ids = rows.flatMap((r) => (r.kind === 'limit_change' ? (storedChange(r.payload)?.cardId ?? []) : []));
+    if (!ids.length) return new Map();
+    const r = await this.db.query<ProposedCard>('select id, last4, status, controls, locked_by_funder from cards.card where party_id = $1 and id = any($2::uuid[])', [partyId, ids]);
+    return new Map(r.rows.map((c) => [c.id, c]));
+  }
+
+  private async view(r: ViewRow, now: Date, cards: Map<string, ProposedCard>): Promise<MemberIntentView> {
     const p = r.payload;
     const expiresAt = new Date(r.expires_at);
     const kind: MemberIntentKind = r.kind === 'p2p' ? 'send' : r.kind === 'load' ? 'load' : p['action'] === AGENT_PURCHASE_ACTION ? 'card_purchase' : 'limit_change';
@@ -357,12 +388,16 @@ export class IntentService {
       recipient = { partyId: to, ...(user ? { phoneMasked: `•••• ${user.phone.slice(-4)}` } : {}) };
       if (roster.rows[0]) untrusted.recipientName = roster.rows[0].member_name;
     }
+    const status = r.status === 'pending' && expiresAt.getTime() <= now.getTime() ? 'expired' : r.status;
+    const change = kind === 'limit_change' ? changeView(p, status, cards) : undefined;
     return {
       id: r.id,
       kind,
-      status: r.status === 'pending' && expiresAt.getTime() <= now.getTime() ? 'expired' : r.status,
+      status,
       ...(amount && typeof amount.minor === 'string' && typeof amount.currency === 'string' ? { amount: { minor: amount.minor, currency: amount.currency } } : {}),
       ...(recipient ? { recipient } : {}),
+      ...(change ? { change } : {}),
+      ...(kind === 'card_purchase' ? { approvalValidMinutes: AGENT_PURCHASE_APPROVAL_TTL_MS / 60_000 } : {}),
       assistant: { grantId: r.grant_id, ...(r.client_id ? { clientId: r.client_id } : {}) },
       createdAt: new Date(expiresAt.getTime() - INTENT_TTL_MS).toISOString(),
       expiresAt: expiresAt.toISOString(),
@@ -425,6 +460,36 @@ export class IntentService {
 
 const isCardPurchase = (i: PendingIntent): boolean => i.kind === 'limit_change' && i.payload['action'] === AGENT_PURCHASE_ACTION;
 const isCardChange = (i: PendingIntent): boolean => i.kind === 'limit_change' && !isCardPurchase(i);
+
+/** The change a stored card proposal asks for, or undefined when the payload does not spell out a whole one. */
+function storedChange(p: Record<string, unknown>): { action: CardChangeView['action']; cardId: string; dailyLimit?: Money } | undefined {
+  const { action, cardId } = p;
+  if (typeof cardId !== 'string' || !isUuidShape(cardId)) return undefined;
+  if (action === 'unfreeze') return { action, cardId };
+  if (action !== 'set_daily_limit') return undefined;
+  try {
+    const dailyLimit = parseMoney(p['dailyLimit']);
+    return dailyLimit.minor > 0n ? { action, cardId, dailyLimit } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function changeView(p: Record<string, unknown>, status: IntentStatus, cards: Map<string, ProposedCard>): CardChangeView | undefined {
+  const asked = storedChange(p);
+  const card = asked && cards.get(asked.cardId);
+  // A closed card takes no change, so a proposal still waiting on it has nothing an approval would do.
+  if (!asked || !card || (status === 'pending' && card.status === 'closed')) return undefined;
+  const { action, dailyLimit } = asked;
+  const current = status === 'pending' && dailyLimit ? card.controls.dailyLimit : undefined;
+  return {
+    action,
+    cardLast4: card.last4,
+    ...(dailyLimit ? { dailyLimit: toWire(dailyLimit) } : {}),
+    ...(current ? { currentDailyLimit: { minor: current.minor, currency: current.currency } } : {}),
+    lockedByFunder: action === 'set_daily_limit' && card.locked_by_funder.includes('dailyLimit'),
+  };
+}
 
 /** The funding choice from the approval body; LoadService validates it. */
 function loadChoice(body: unknown): LoadChoice {
