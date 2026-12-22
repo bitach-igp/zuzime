@@ -443,7 +443,8 @@ export interface Platform {
 export function createRootDeps(config: MobileConfig, platform: Platform = {}): RootDeps {
   // On a phone the tokens and the install id live in the secure store; on web and in tests (no native bindings) it is memory plus localStorage.
   const secure = platform.native?.secureStore;
-  pendingLoad.bind(secure);
+  // A store failure is reported in fixed words that hold nothing of the record.
+  pendingLoad.bind(secure, (e) => console.warn(e.message));
   const stored = secure ? secureSession(secure, installId(secureInstallIdStore(secure), () => uuidv7())) : memorySession(installId(platform.storage, () => uuidv7()));
   // Not available in this build yet (the eSIM usage has no operation in the contract). Same pattern as `extras` below.
   const unbound = () => Promise.reject(new Error('Not available in this build yet'));

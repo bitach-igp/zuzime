@@ -79,6 +79,30 @@ describe('TST-WAL-002 the pending load record (T-1769)', () => {
     expect(new Set(errors)).toEqual(new Set(['Secure store read failed', 'Secure store write failed']));
   });
 
+  it('keeps whether the server has answered with a load across a launch', () => {
+    const phone = fakeSecure();
+    launch(phone.store).write('p1', { ...RECORD, answered: true });
+    expect(launch(phone.store).read('p1')).toEqual({ ...RECORD, answered: true });
+  });
+
+  it('counts a clear as a sign-out, and not a done or a deleted record', () => {
+    const s = launch();
+    s.write('p1', RECORD);
+    s.done('key-0001');
+    s.write('p1', RECORD);
+    s.read('p2');
+    expect(s.signOuts()).toBe(0);
+    s.clear();
+    expect(s.signOuts()).toBe(1);
+  });
+
+  it('peek answers the record without deleting anything', () => {
+    const s = launch();
+    s.write('p1', RECORD);
+    expect(s.peek()).toEqual(RECORD);
+    expect(s.read('p1')).toEqual(RECORD);
+  });
+
   it('clear removes it for the next launch; done() removes only the record of that key', () => {
     const phone = fakeSecure();
     const s = launch(phone.store);

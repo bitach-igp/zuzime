@@ -13,6 +13,8 @@ export interface PendingLoad {
   partyId: string;
   key: string;
   body: LoadRequest;
+  /** The server has answered this key with a load, so one exists. */
+  answered?: boolean;
 }
 
 export interface PendingLoadStore {
@@ -21,7 +23,12 @@ export interface PendingLoadStore {
   /** The record of this party; a damaged one or another party's is deleted. */
   read(partyId: string): PendingLoad | undefined;
   write(partyId: string, record: PendingLoad): void;
+  /** The record as it is, whoever's; deletes nothing. */
+  peek(): PendingLoad | undefined;
+  /** Sign-out: removes the record. */
   clear(): void;
+  /** How many times `clear` has run, so a request that outlives a sign-out can tell. */
+  signOuts(): number;
   /** Removes the record only while it is the one under this key, so a late answer leaves a later record alone. */
   done(key: string): void;
   /** Notes that a request is about to be made under this key; `posts` says how many have been since the record was last removed. */
@@ -42,7 +49,9 @@ function shape(value: unknown): PendingLoad | undefined {
   if (typeof amount.minor !== 'string' || !/^\d+$/.test(amount.minor) || !currency(amount.currency) || !currency(purseCurrency)) return undefined;
   if (method !== 'card' && method !== 'apple_pay' && method !== 'google_pay' && method !== 'ach' && method !== 'hosted') return undefined;
   if (consent !== undefined && typeof consent !== 'boolean') return undefined;
-  return { partyId: r.partyId, key: r.key, body: { memberPartyId: b['memberPartyId'], amount: { minor: amount.minor, currency: amount.currency }, method, purseCurrency, ...(consent === undefined ? {} : { consent }) } };
+  const answered = (r as { answered?: unknown }).answered;
+  if (answered !== undefined && typeof answered !== 'boolean') return undefined;
+  return { ...(answered ? { answered } : {}), partyId: r.partyId, key: r.key, body: { memberPartyId: b['memberPartyId'], amount: { minor: amount.minor, currency: amount.currency }, method, purseCurrency, ...(consent === undefined ? {} : { consent }) } };
 }
 
 const parse = (raw: string): PendingLoad | undefined => {
@@ -80,7 +89,8 @@ export function createPendingLoadStore(): PendingLoadStore {
       return false;
     }
   };
-  const clear = () => {
+  let signOuts = 0;
+  const remove = () => {
     posted.clear();
     if (!put(NONE)) void secure?.deleteItemAsync(PENDING_LOAD_KEY).catch(() => fail('delete'));
   };
@@ -96,17 +106,22 @@ export function createPendingLoadStore(): PendingLoadStore {
       if (held === NONE) return undefined;
       const record = parse(held);
       if (record?.partyId === partyId) return record;
-      clear();
+      remove();
       return undefined;
     },
     write(partyId, record) {
       const kept = shape({ ...record, partyId });
       if (kept) put(JSON.stringify(kept));
     },
-    clear,
+    peek: () => parse(raw()),
+    clear() {
+      signOuts += 1;
+      remove();
+    },
+    signOuts: () => signOuts,
     done(key) {
       posted.delete(key);
-      if (parse(raw())?.key === key) clear();
+      if (parse(raw())?.key === key) remove();
     },
     posting: (key) => void posted.set(key, (posted.get(key) ?? 0) + 1),
     posts: (key) => posted.get(key) ?? 0,

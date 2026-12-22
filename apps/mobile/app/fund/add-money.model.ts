@@ -142,17 +142,18 @@ export function problemFor(e: unknown, method?: Method): Problem | 'stepUp' | 'e
 }
 
 /**
- * Whether a refused request proves that no load exists under its key. The first request of a key: any refusal, or a passkey that sent
- * nothing. A repeat: only the refusals the server never gives for a load it has already made, since its flag, membership and address
- * checks run before it looks the key up.
+ * Whether a refusal of a load the server never answered lets its record go. The first request of a key: any refusal, or a passkey that
+ * sent nothing. A repeat on the payment page: any refusal but a step-up, a timeout, a conflict or a rate limit, since no page was shown, so
+ * nobody can have paid on one. A repeat of another method: only the refusals the server never gives for a load it has already made, since
+ * its flag, membership and address checks run before it looks the key up.
  */
-function noLoad(e: unknown, first: boolean): boolean {
+function lets(e: unknown, first: boolean, hosted: boolean): boolean {
   const p = problemOf(e);
   if (p?.['detailsRequired'] === true || p?.['enrolmentRequired'] === true || p?.['field'] === 'consent' || errorIs(e, { code: 'LIMIT_EXCEEDED' })) return true;
-  if (!first) return false;
-  if (e instanceof PasskeyCancelled || e instanceof NoPasskey || errorIs(e, { code: 'QUOTE_EXPIRED' })) return true;
+  if (first && (e instanceof PasskeyCancelled || e instanceof NoPasskey || errorIs(e, { code: 'QUOTE_EXPIRED' }))) return true;
   const status = typeof e === 'object' && e !== null ? (e as { status?: unknown }).status : undefined;
-  return typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 409;
+  if (typeof status !== 'number' || status < 400 || status >= 500 || status === 408 || status === 409) return false;
+  return first || (hosted && status !== 401 && status !== 429);
 }
 
 export interface AddMoneyModel {
@@ -180,9 +181,8 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
   const pending = deps.pending ?? createPendingLoadStore();
   // '' is an account that cannot be named: its payment goes on, and nothing is recorded.
   const party = () => (deps.partyId ? (deps.partyId() ?? '') : 'local');
-  /** The payment this screen is finishing, and whether the server has answered it with a load. */
+  /** The payment this screen is finishing. */
   let kept: PendingLoad | undefined;
-  let answered = false;
   const store = createStore<AddMoneyState>({ mode: 'loading', members: [], amountText: '', currency: 'USD', purse: 'USD', sheetBound: deps.paymentSheet !== undefined, consent: false, achEnabled: false, secondsLeft: 0, busy: false, needsStepUp: false });
   /** Any input change is a new attempt: a new key, and no quote or receipt from before. */
   const changed = (patch: Partial<AddMoneyState>) => store.get().held || store.patch({ ...patch, attemptKey: undefined, quote: undefined, secondsLeft: 0, receipt: undefined, error: undefined, notice: undefined, needsStepUp: false, consent: false });
@@ -249,8 +249,10 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
   /** Takes up a recorded payment this screen did not make: it is shown, and its key is the attempt's. */
   const adopt = (record: PendingLoad) => {
     kept = record;
-    answered = false;
-    store.patch({ held: heldFrom(record, true), attemptKey: record.key, receipt: undefined, error: undefined, notice: undefined, needsStepUp: false });
+    const { memberPartyId } = record.body;
+    // The form, should it return, is on the account the payment was for, while that account is still offered.
+    if (store.get().members.some((m) => m.partyId === memberPartyId)) store.patch({ memberPartyId });
+    store.patch({ held: heldFrom(record, true), attemptKey: record.key, pending: undefined, receipt: undefined, error: undefined, notice: undefined, needsStepUp: false });
   };
 
   /** Sends `record`, the first time or again. `checking` leaves the payment page closed; `byMember` is false for the repeat on opening. */
@@ -258,22 +260,36 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     if (party() !== record.partyId) return;
     const { method } = record.body;
     pending.posting(record.key);
+    const signOuts = pending.signOuts();
+    // False once the member has signed out, also if they are back: the answer then writes, clears and opens nothing.
+    const theirs = () => party() === record.partyId && pending.signOuts() === signOuts;
     store.patch({ busy: true, error: undefined, notice: undefined });
     try {
       const load = await deps.fund.createLoad(record.body, record.key);
-      // The member signed out while this was out: the answer is theirs, and nothing is written, cleared or opened for whoever is here now.
-      if (party() !== record.partyId) return store.patch({ busy: false });
-      answered = true;
+      if (!theirs()) return store.patch({ busy: false });
       store.patch({ needsStepUp: false });
       if (load.state === 'settled' || load.state === 'on_hold' || load.state === 'failed') {
         pending.done(record.key);
         release();
-      } else store.patch({ held: heldFrom(record, store.get().held?.restored ?? false) });
+      } else {
+        const stored = pending.peek();
+        // Another payment has been recorded since this one's record was let go: that one is shown, and this page is not opened.
+        if (stored && stored.partyId === record.partyId && stored.key !== record.key) {
+          adopt(stored);
+          return store.patch({ busy: false });
+        }
+        // A load exists: recorded as answered, also again when a refusal of a repeat had let the record go.
+        kept = { ...record, answered: true };
+        if (record.partyId) pending.write(record.partyId, kept);
+        store.patch({ held: heldFrom(record, store.get().held?.restored ?? false) });
+      }
       await settle(load, fromWire(record.body.amount), method, checking, byMember);
     } catch (e) {
       const p = problemFor(e, method);
-      if (party() !== record.partyId) return store.patch({ busy: false });
-      if (!answered && noLoad(e, first && pending.posts(record.key) === 1)) {
+      if (!theirs()) return store.patch({ busy: false });
+      const stored = pending.peek();
+      const answered = record.answered || (stored?.key === record.key && stored.answered);
+      if (!answered && lets(e, first && pending.posts(record.key) === 1, method === 'hosted')) {
         pending.done(record.key);
         release();
         if (!first) store.patch({ attemptKey: undefined });
@@ -304,7 +320,11 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
         const next = { members: [...members], memberPartyId: s.memberPartyId ?? members[0]?.partyId, achEnabled: caps.features['funding.ach'] === true };
         const me = party();
         const record = !me || kept ? undefined : pending.read(me);
-        if (record) adopt(record);
+        if (record) {
+          store.patch({ members: next.members });
+          adopt(record);
+          next.memberPartyId = store.get().memberPartyId ?? next.memberPartyId;
+        }
         store.patch({ mode: 'ready', ...next, method: pickMethod(s.method, offeredMethods({ ...s, ...next })) });
         if (record) await checkPending(false);
       } catch (e) {
@@ -382,7 +402,6 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       store.patch({ attemptKey: key });
       const record: PendingLoad = { partyId: me, key, body: body(s, parsed.amount) };
       kept = record;
-      answered = false;
       // Recorded before it is sent, with no await between, so another screen or the next launch finds it.
       if (me) pending.write(me, record);
       await post(record, { first: true });

@@ -8,9 +8,13 @@ import type { FundApi, FundMember, Load } from '../../src/api.ts';
 import { recordingOpener } from '../../src/linking.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { ApiProvider, type Api } from '../../src/api.ts';
+import { OpenerProvider } from '../../src/linking.ts';
+import { SessionProvider, memorySession } from '../../src/session.ts';
+import { pendingLoad } from '../../src/pending-load.ts';
 import { createPendingLoadStore, type PendingLoadStore } from '../../src/pending-load.ts';
 import { createAddMoneyModel } from './add-money.model.ts';
-import { AddMoneyView } from './add-money.tsx';
+import AddMoneyScreen, { AddMoneyView } from './add-money.tsx';
 
 const NOW = new Date('2026-11-01T09:00:00Z');
 
@@ -211,5 +215,33 @@ describe('TST-WAL-002 a payment being continued (T-1769)', () => {
     expect(screen.getByTestId('fund-hosted-check')).toBeTruthy();
     expect(screen.queryByTestId('fund-amount')).toBeNull();
     expect(screen.queryByTestId('fund-confirm')).toBeNull();
+  });
+
+  it('the app screen reads the record kept for the signed-in member', async () => {
+    pendingLoad.bind(undefined);
+    pendingLoad.write('p1', { partyId: 'p1', key: 'key-0001', body });
+    const session = memorySession('device-1');
+    session.signIn({ accessToken: `h.${btoa(JSON.stringify({ sub: 'p1' }))}.s`, refreshToken: 'r', accessExpiresAt: '2026-11-01T10:00:00Z' });
+    const keys: string[] = [];
+    const api = { fund: { members: async () => [{ partyId: 'p1', self: true }], createLoad: async (_b: unknown, key: string) => (keys.push(key), { id: 'l1', amount: body.amount, state: 'settled' }) }, fx: {}, club: { getCapabilities: async () => ({ features: {} }) } } as unknown as Api;
+    render(
+      <ApiProvider value={api}>
+        <SessionProvider value={session}>
+          <OpenerProvider value={recordingOpener()}>
+            <RouterProvider value={router}>
+              <AddMoneyScreen />
+            </RouterProvider>
+          </OpenerProvider>
+        </SessionProvider>
+      </ApiProvider>,
+    );
+    await screen.findByTestId('fund-receipt');
+    expect(keys).toEqual(['key-0001']);
+  });
+
+  it('the words promise nothing about the charge and say not to pay again', () => {
+    expect(COPY.en['fund.continuing']).toContain('do not pay again');
+    expect(COPY.en['fund.continuing']).not.toMatch(/charged|twice/i);
+    expect(COPY.he['fund.continuing']).not.toContain('תחויבו');
   });
 });
