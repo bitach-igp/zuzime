@@ -74,7 +74,7 @@ export class MemoryWebhookStore implements WebhookStore {
     if (!d?.listed || d.position !== claim.position) return undefined;
     if (attempt.status === 'failed' && attempt.nextRetryAt) d.dueAt = Date.parse(attempt.nextRetryAt);
     else delete d.dueAt;
-    const stored = { ...attempt, attemptNumber: d.listed.attemptNumber };
+    const stored = { ...attempt, attemptId: d.listed.attemptId, attemptNumber: d.listed.attemptNumber };
     this.log[this.log.indexOf(d.listed)] = stored;
     d.listed = stored;
     return { ...stored };

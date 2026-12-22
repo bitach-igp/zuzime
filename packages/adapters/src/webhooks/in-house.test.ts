@@ -303,6 +303,16 @@ describe('InHouseEvents: sending and delivering', () => {
     expect(listed.at(-1)).not.toHaveProperty('responseStatus');
   });
 
+  it('an attempt keeps its id from the claim to its outcome', async () => {
+    const h = harness();
+    const ep = await h.endpoint();
+    const { messageId } = await h.send('send-same-id');
+    const [claim] = await h.store.claimDue(1, h.clock.now(), { leaseMs: LEASE_MS, retryAfterMs: RETRY_SCHEDULE_MS, giveUpAfterMs: 72 * 3_600_000 });
+    const [listed] = await h.port.listAttempts(messageId);
+    const kept = await h.store.recordDelivery(claim!, { attemptId: 'att_other', messageId, endpointId: ep.endpointId, status: 'succeeded', at: h.clock.now().toISOString() });
+    expect(kept).toMatchObject({ attemptId: listed!.attemptId, status: 'succeeded' });
+  });
+
   it('counts what succeeded, what failed and what was not recorded', async () => {
     const h = harness();
     await h.endpoint('ok');
