@@ -1,6 +1,7 @@
 // P2P limits (T-0505, REQ-PAY-002). TST-PAY-002: ₪1,200 against ₪1,000 remaining → LIMIT_EXCEEDED
 // carrying the remaining amount, the lower of the plan's entitlement and the risk tier; usage is this
 // month's sends that did not fail; a staff tier change moves the cap.
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { BillingSimulator } from '@zuz/ports';
@@ -9,6 +10,7 @@ import { MembershipService } from '../billing/memberships.ts';
 import { PlanService } from '../billing/plans.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
+import { insertSend, mintSendIds, moveSend, type SendState } from '../wallet/per-diem-send-store.ts';
 import { P2P_ENTITLEMENT, P2pLimitService } from './limits.ts';
 
 let db: TestDatabase;
@@ -85,5 +87,142 @@ describe('TST-PAY-002', () => {
     expect((await limits.check(p, money(100_000n, 'ILS'), NOW)).allowed).toBe(true);
     await expect(limits.setTier(p, 'standard', 'staff:ops-1', '  ', NOW)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
     expect(await limits.tierOf(p)).toBe('trusted');
+  });
+});
+
+/** A per-diem send recorded by the store alone, in the state asked for. */
+const perDiem = async (from: string, minor: bigint, state: SendState = 'started', at = NOW) => {
+  const start = state === 'held' || state === 'cancelled' ? 'held' : 'started';
+  const s = await db.transaction((tx) =>
+    insertSend(tx, mintSendIds(at), { fromPartyId: from, idempotencyKey: `pd-${randomUUID()}`, senderEnrolmentId: randomUUID(), recipientEnrolmentId: randomUUID(), toPartyId: randomUUID(), amount: money(minor, 'USD'), market: 'IL', state: start, ...(start === 'held' ? { holdReleasesAt: at } : {}), now: at }),
+  );
+  if (state !== start) await db.transaction((tx) => moveSend(tx, s.id, start, state, { now: at }));
+  return s;
+};
+const ledgerSend = async (from: string, minor: bigint, events: readonly ('submit' | 'settle' | 'fail' | 'hold' | 'cancel' | 'reverse')[], at = NOW) => {
+  const t = await transfers.create({ idempotencyKey: `l-${randomUUID()}`, kind: 'p2p', fromPartyId: from, toPartyId: uuidv7(at), amount: money(minor, 'USD') }, at);
+  for (const e of events) await transfers.apply(t.id, e, at, e === 'hold' ? { holdReleasesAt: at } : {});
+  return t;
+};
+const usedOf = async (p: string) => (await limits.decide(p, money(1n, 'USD'), NOW)).risk.used.minor;
+/**
+ * What the posting transaction counts besides the send it judges: a probe send larger than any cap, created after everything else, is refused with
+ * what is left of the new tier's 300.00.
+ */
+const recheckUsed = async (p: string): Promise<bigint> => {
+  const t = await ledgerSend(p, 1_000_000n, ['submit'], new Date(NOW.getTime() + 1_000));
+  const refused = (await db.transaction((tx) => limits.recheckRisk(tx, p, t, NOW)).then(() => undefined, (e: unknown) => e)) as { code: string; extra: { remaining: string } };
+  await transfers.apply(t.id, 'fail', NOW, { failureCode: 'x' });
+  expect(refused.code).toBe('LIMIT_EXCEEDED');
+  return 30_000n - BigInt(refused.extra.remaining);
+};
+
+describe('one monthly limit for both rails (TST-PAY-002, T-1731)', () => {
+  it.each(['held', 'started', 'settled'] as const)('100.00 on the ledger and 100.00 in a %s per-diem send are 200.00 used', async (state) => {
+    const p = uuidv7(NOW);
+    await ledgerSend(p, 10_000n, ['submit', 'settle']);
+    await perDiem(p, 10_000n, state);
+    expect(await usedOf(p)).toBe(20_000n);
+    expect(await recheckUsed(p)).toBe(20_000n);
+    await expect(limits.check(p, money(10_001n, 'USD'), NOW)).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED', extra: { remaining: '10000', limitedBy: 'risk' } });
+  });
+
+  it('each send counts once or not at all: returned, failed, cancelled and reversed count nothing on either rail', async () => {
+    const p = uuidv7(NOW);
+    for (const state of ['returned', 'failed', 'cancelled'] as const) await perDiem(p, 7_000n, state);
+    await ledgerSend(p, 1n, ['fail']);
+    await ledgerSend(p, 2n, ['submit', 'hold', 'cancel']);
+    await ledgerSend(p, 4n, ['submit', 'settle', 'reverse']);
+    expect(await usedOf(p)).toBe(0n);
+    await ledgerSend(p, 8n, []);
+    await ledgerSend(p, 16n, ['submit']);
+    await ledgerSend(p, 32n, ['submit', 'hold']);
+    await ledgerSend(p, 64n, ['submit', 'settle']);
+    await perDiem(p, 128n, 'held');
+    await perDiem(p, 256n, 'started');
+    await perDiem(p, 512n, 'settled');
+    expect(await usedOf(p)).toBe(1_016n);
+    expect(await recheckUsed(p)).toBe(1_016n);
+  });
+
+  it('a move\'s one-party legs are not counted beside their send', async () => {
+    const p = uuidv7(NOW);
+    const s = await perDiem(p, 5_000n, 'settled');
+    const out = await transfers.create({ idempotencyKey: `${s.workflowId}:out`, kind: 'p2p', fromPartyId: p, amount: money(5_000n, 'USD') }, NOW);
+    await transfers.apply(out.id, 'submit', NOW);
+    await transfers.apply(out.id, 'settle', NOW);
+    await transfers.create({ idempotencyKey: `${s.workflowId}:undo`, kind: 'p2p', toPartyId: p, amount: money(5_000n, 'USD') }, NOW);
+    expect(await usedOf(p)).toBe(5_000n);
+    expect(await recheckUsed(p)).toBe(5_000n);
+  });
+
+  it('last month\'s per-diem sends, another member\'s and ILS stay separate', async () => {
+    const p = uuidv7(NOW);
+    await perDiem(p, 9_000n, 'settled', new Date('2026-10-31T23:59:59Z'));
+    await perDiem(uuidv7(NOW), 9_000n);
+    await perDiem(p, 3_000n, 'settled', new Date('2026-11-01T00:00:00Z'));
+    expect(await usedOf(p)).toBe(3_000n);
+    expect((await limits.decide(p, money(1n, 'ILS'), NOW)).risk.used.minor).toBe(0n);
+  });
+
+  it('the recheck counts every live per-diem send, also one recorded after the send it judges', async () => {
+    const p = uuidv7(NOW);
+    const t = await ledgerSend(p, 15_000n, ['submit']);
+    await db.transaction((tx) => limits.recheckRisk(tx, p, t, NOW));
+    await perDiem(p, 20_000n, 'started', new Date(NOW.getTime() + 60_000));
+    await expect(db.transaction((tx) => limits.recheckRisk(tx, p, t, NOW))).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED', extra: { remaining: '10000', currency: 'USD', limitedBy: 'risk' } });
+  });
+});
+
+describe('admitPerDiem and giveBack (TST-PAY-002, T-1731)', () => {
+  const member = async (planLimit?: string) => {
+    const p = uuidv7(NOW);
+    if (!planLimit) return { p, plan: undefined };
+    const code = `pd-${randomUUID()}`;
+    const plans = new PlanService(db);
+    await plans.ensurePlan(code, code);
+    await plans.createVersion({ planCode: code, price: money(900n, 'USD'), termMonths: 10, entitlements: { [P2P_ENTITLEMENT]: { limit: planLimit, unit: 'minor', period: 'month' } }, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
+    const m = await memberships.create({ idempotencyKey: `m-${p}`, memberPartyId: p, funderPartyId: p, funderEmail: 'd@example.com', planCode: code }, NOW);
+    await memberships.setStatus(m.id, 'active', NOW);
+    return { p, plan: await limits.planFor(p) };
+  };
+  const admit = (p: string, minor: bigint, plan: Awaited<ReturnType<P2pLimitService['planFor']>>, key = `${randomUUID()}:usage`) =>
+    db.transaction((tx) => limits.admitPerDiem(tx, p, money(minor, 'USD'), plan, key, NOW));
+  const consumed = async (key: string) => (await db.query<{ amount: string }>('select amount::text as amount from billing.entitlement_consumption where idempotency_key = $1', [key])).rows[0]?.amount;
+
+  it('admits up to the monthly risk limit, counting both rails, and refuses one cent over', async () => {
+    const { p } = await member();
+    await ledgerSend(p, 10_000n, ['submit']);
+    await perDiem(p, 10_000n, 'held');
+    await admit(p, 10_000n, undefined);
+    await expect(admit(p, 10_001n, undefined)).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED', extra: { remaining: '10000', currency: 'USD', limitedBy: 'risk' } });
+  });
+
+  it('consumes the plan\'s usage under the given key; the lower cap is the one refused with, as on the ledger', async () => {
+    const low = await member('8000');
+    await admit(low.p, 5_000n, low.plan, 'low-1:usage');
+    expect(await consumed('low-1:usage')).toBe('5000');
+    await expect(admit(low.p, 3_001n, low.plan, 'low-2:usage')).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED', extra: { remaining: '3000', currency: 'USD', limitedBy: 'entitlement' } });
+    expect(await consumed('low-2:usage')).toBeUndefined();
+    // Over both caps: the lower one answers, as decide does.
+    await expect(admit(low.p, 40_000n, low.plan)).rejects.toMatchObject({ extra: { remaining: '3000', limitedBy: 'entitlement' } });
+    const high = await member('90000');
+    await expect(admit(high.p, 40_000n, high.plan)).rejects.toMatchObject({ extra: { remaining: '30000', limitedBy: 'risk' } });
+  });
+
+  it('giveBack in the caller\'s transaction returns the usage once, and not at all when that transaction rolls back', async () => {
+    const { p, plan } = await member('8000');
+    await admit(p, 8_000n, plan, 'back-1:usage');
+    await expect(
+      db.transaction(async (tx) => {
+        await limits.giveBack('back-1:usage', tx);
+        throw new Error('roll back');
+      }),
+    ).rejects.toThrow('roll back');
+    expect(await consumed('back-1:usage:return')).toBeUndefined();
+    await db.transaction((tx) => limits.giveBack('back-1:usage', tx));
+    await limits.giveBack('back-1:usage');
+    expect(await consumed('back-1:usage:return')).toBe('-8000');
+    await admit(p, 8_000n, plan);
   });
 });
