@@ -16,8 +16,9 @@ const MAX_MESSAGES_PER_HOUR = 20;
 const MAX_MESSAGE = 500;
 const MAX_PARTNER_TEXT = 2_000;
 const HOUR_MS = 3_600_000;
+/** How long a case still `opening` holds one of the member's places; `open` and `in_progress` always do. */
+const OPENING_COUNTS_MS = 10 * 60_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const UNFINISHED = `('opening', 'open', 'in_progress')`;
 
 export type HelpKind = (typeof KINDS)[number];
 export type HelpState = 'opening' | ConciergeCase['status'];
@@ -87,15 +88,22 @@ export class HelpCases {
     if (!kind) throw new DomainError('VALIDATION_FAILED', 'Unknown kind of case');
     const summary = cleanMessage(input.message);
     const hash = hashOf(kind, summary);
-    if (!(await this.byKey(this.d.db, member, key))) await this.refreshAtLimit(member);
+    const before = await this.byKey(this.d.db, member, key);
+    if (!before || before.state === 'opening') await this.refreshAtLimit(member, before?.id);
 
     const row = await this.locked(member, async (tx) => {
       const prior = await this.byKey(tx, member, key);
       if (prior) {
         if (prior.request_hash !== hash) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was used for a different case');
+        if (prior.state !== 'opening') return prior;
+      }
+      // A new case, or one still opening: the member's OTHER counted cases leave room for it.
+      if ((await this.counted(tx, member, prior?.id)) >= MAX_OPEN) throw new DomainError('LIMIT_EXCEEDED', `At most ${MAX_OPEN} open cases`);
+      if (prior) {
+        // It holds its place again while the partner is asked, so nothing opened meanwhile takes it.
+        await tx.query('update ops.help_case set updated_at = $2 where id = $1', [prior.id, this.d.clock()]);
         return prior;
       }
-      if ((await this.unfinished(tx, member)) >= MAX_OPEN) throw new DomainError('LIMIT_EXCEEDED', `At most ${MAX_OPEN} open cases`);
       const now = this.d.clock();
       const created = await tx.query<Row>(
         `insert into ops.help_case (id, member_party_id, market, kind, provider, state, idempotency_key, request_hash, opened_at, updated_at)
@@ -175,13 +183,19 @@ export class HelpCases {
     return (await db.query<Row>(`select ${COLUMNS} from ops.help_case where member_party_id = $1 and idempotency_key = $2`, [member, key])).rows[0];
   }
 
-  private async unfinished(db: SqlClient, member: string): Promise<number> {
-    return (await db.query<{ n: number }>(`select count(*)::int as n from ops.help_case where member_party_id = $1 and state in ${UNFINISHED}`, [member])).rows[0]!.n;
+  /** The member's cases that hold a place, `except` aside. An `opening` one does so for OPENING_COUNTS_MS after it was opened or last taken up. */
+  private async counted(db: SqlClient, member: string, except?: string): Promise<number> {
+    const r = await db.query<{ n: number }>(
+      `select count(*)::int as n from ops.help_case where member_party_id = $1 and id is distinct from $2::uuid
+         and (state in ('open', 'in_progress') or (state = 'opening' and greatest(opened_at, updated_at) > $3))`,
+      [member, except ?? null, new Date(this.d.clock().getTime() - OPENING_COUNTS_MS)],
+    );
+    return r.rows[0]!.n;
   }
 
   /** At the limit, asks the partner about the open cases first: one it has resolved no longer counts, whether the member read it or not. */
-  private async refreshAtLimit(member: string): Promise<void> {
-    if ((await this.unfinished(this.d.db, member)) < MAX_OPEN) return;
+  private async refreshAtLimit(member: string, except?: string): Promise<void> {
+    if ((await this.counted(this.d.db, member, except)) < MAX_OPEN) return;
     const r = await this.d.db.query<Row>(`select ${COLUMNS} from ops.help_case where member_party_id = $1 and state in ('open', 'in_progress')`, [member]);
     for (const row of r.rows) await this.sync(row);
   }

@@ -145,6 +145,61 @@ describe('T-1857 HelpCases', () => {
     expect((await s.open(m, help(), 'key-limit-4')).status).toBe('open');
   });
 
+  /** A service whose partner is unreachable while `down.now` is true. */
+  function flaky(): { s: HelpCases; down: { now: boolean } } {
+    const down = { now: true };
+    const s = service(port({ openCase: (i, k) => (inputs.push({ op: 'open', input: i, key: k }), sim.openCase(down.now ? { ...i, summary: 'OUTAGE' } : i, k)) }));
+    return { s, down };
+  }
+  const later = (ms: number): void => void (now = new Date(now.getTime() + ms));
+  const MINUTES_10 = 600_000;
+
+  it('a case still opening counts toward the three for 10 minutes only', async () => {
+    const [{ s, down }, m] = [flaky(), uuidv7()];
+    for (const k of ['key-wait-1', 'key-wait-2', 'key-wait-3']) await expect(s.open(m, help(), k)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    down.now = false;
+    later(MINUTES_10 - 1);
+    await expect(s.open(m, help(), 'key-wait-4')).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+    later(1);
+    expect((await s.open(m, help(), 'key-wait-4')).status).toBe('open');
+  });
+
+  it('a case left opening is not finished past three others, until one of them is resolved', async () => {
+    const [{ s, down }, m] = [flaky(), uuidv7()];
+    await expect(s.open(m, help(), 'key-old-0')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    down.now = false;
+    later(MINUTES_10);
+    const others = [];
+    for (const k of ['key-new-1', 'key-new-2', 'key-new-3']) others.push(await s.open(m, help(), k));
+    inputs.length = 0;
+    await expect(s.open(m, help(), 'key-old-0')).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+    expect(inputs).toHaveLength(0);
+    sim.resolve(await partnerId(others[0]!.caseId), 'done');
+    expect((await s.open(m, help(), 'key-old-0')).status).toBe('open');
+  });
+
+  it('a case left opening still finishes with its own key at the limit, never counting against itself', async () => {
+    const [{ s, down }, m] = [flaky(), uuidv7()];
+    await expect(s.open(m, help(), 'key-self-0')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    down.now = false;
+    await s.open(m, help(), 'key-self-1');
+    await s.open(m, help(), 'key-self-2');
+    expect((await s.open(m, help(), 'key-self-0')).status).toBe('open');
+  });
+
+  it('a case being finished after 10 minutes holds its place while the partner answers', async () => {
+    const [{ s, down }, m] = [flaky(), uuidv7()];
+    await expect(s.open(m, help(), 'key-hold-0')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    down.now = false;
+    later(MINUTES_10);
+    await s.open(m, help(), 'key-hold-1');
+    await s.open(m, help(), 'key-hold-2');
+    let meanwhile: unknown;
+    const slow = service(port({ openCase: async (i, k) => { meanwhile = await s.open(m, help(), 'key-hold-3').catch((e: unknown) => e); return sim.openCase(i, k); } }));
+    expect((await slow.open(m, help(), 'key-hold-0')).status).toBe('open');
+    expect(meanwhile).toMatchObject({ code: 'LIMIT_EXCEEDED' });
+  });
+
   it('flag off refuses new cases and messages and keeps reads', async () => {
     const m = uuidv7();
     const c = await service().open(m, help(), 'key-flag-1');
