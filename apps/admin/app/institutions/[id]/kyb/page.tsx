@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../../src/data/index.ts';
-import { blockingWords, canAddPerson, canApprove, canDispose, canRecordCheck, capabilities, CHECK_KINDS, CHECK_REASON_MAX, checkProblem, checkProblemWords, hitsInTheWay, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, personProblem, personProblemWords, RESULT_WORDS, ROLE_WORDS, runProblem, runProblemWords, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
+import { blockingWords, canAddPerson, canApprove, canDispose, canRecordCheck, capabilities, CHECK_KINDS, checkProblem, checkProblemWords, hitsInTheWay, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, personProblem, personProblemWords, RESULT_WORDS, ROLE_WORDS, runProblem, runProblemWords, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 
 const DONE: Record<string, string> = {
@@ -229,7 +229,7 @@ export default async function KybPage({ params, searchParams }: { params: Promis
             <label>
               Reason
               <br />
-              <textarea name="reason" rows={2} maxLength={CHECK_REASON_MAX} aria-invalid={checkProblems.some((p) => p.startsWith('reason'))} />
+              <textarea name="reason" rows={2} maxLength={750} aria-invalid={checkProblems.some((p) => p.startsWith('reason'))} />
             </label>
             {checkProblems.length ? (
               <ul role="alert">

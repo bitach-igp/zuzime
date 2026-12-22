@@ -170,13 +170,14 @@ describe('record a check (T-1797)', () => {
   });
   const good = { kind: 'exempt_status', about: 'institution', result: 'clear', evidenceRef: ' drive:letter-1 ' };
 
-  it('the longest Hebrew form the page takes fits the body limit of the public WAF', () => {
+  it('the longest Hebrew form the page takes fits the body limit of the public WAF', async () => {
     const f = { kind: 'exempt_status', about: '01890a5d-ac96-774b-bcce-b302099a8057', result: 'excepted', evidenceRef: 'א'.repeat(500), reason: 'א'.repeat(1000) };
     let longest = 1000;
     while (parseCheckForm({ ...f, about: 'institution', reason: f.reason.slice(0, longest) }, record()).ok === false) longest -= 1;
     expect(longest).toBe(750);
     const body = new URLSearchParams({ ...f, reason: f.reason.slice(0, longest), action: 'record-check', key: crypto.randomUUID() }).toString();
     expect(body.length).toBeLessThan(8192);
+    expect(await render()).toMatch(/<textarea name="reason"[^>]*maxLength="750"/);
   });
 
   it('refuses each bad form with its code', () => {
