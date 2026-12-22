@@ -458,6 +458,13 @@ export interface AdminData {
   /** A different compliance member approves that record; the recorder is SAME_APPROVER. The answer's status says whether it is still the latest. */
   approvePayoutAccount(accountId: string, by: AdminActor, now: Date): Promise<PayoutAccountRow>;
 
+  /** An institution's credit limit in each currency, and the proposals waiting for a second admin (T-1799). */
+  listCreditLimits(institutionId: string, by: AdminActor): Promise<{ limits: CreditLimitRow[]; pending: CreditProposalRow[] }>;
+  /** An admin proposes a limit; nothing changes until a different admin approves. A retry with the same key answers the first proposal. */
+  proposeCreditLimit(institutionId: string, input: CreditProposalInput, by: AdminActor, now: Date): Promise<CreditProposalRow>;
+  /** A different admin approves. The limit applied only when the answer is `approved` and carries it. */
+  approveCreditLimit(requestId: string, by: AdminActor, now: Date): Promise<{ status: CreditProposalRow['status']; limit?: CreditLimitRow | undefined }>;
+
   /** A05 (T-0929): the add-on price rules, newest first. */
   listPriceRules(): Promise<PriceRuleRow[]>;
   /** Zuz finance proposes; the proposer is the first of two approvers and the rule waits inactive. */
@@ -609,6 +616,34 @@ export interface PayoutAccountInput {
 
 /** A payout account write the API never answered for (T-1798): it may or may not have been made. */
 export class PayoutOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+
+/** An institution's approved credit limit in one currency (T-1799); no `setAt` while none was ever approved. */
+export interface CreditLimitRow {
+  currency: 'USD' | 'ILS';
+  limit: Money;
+  setAt?: string | undefined;
+}
+/** A proposed limit (T-1799). `proposedBy` is a staff id: what an actor's `subject` is. */
+export interface CreditProposalRow {
+  id: string;
+  status: 'pending' | 'awaiting_second_approval' | 'approved' | 'rejected' | 'expired';
+  limit: Money;
+  reason: string;
+  proposedBy: string;
+  expiresAt: string;
+}
+export interface CreditProposalInput {
+  limit: Money;
+  reason: string;
+  key: string;
+}
+
+/** A credit limit write the API never answered for (T-1799): it may or may not have been made. */
+export class CreditLimitOutcomeUnknownError extends AdminDataError {
   constructor(message: string) {
     super('UNAVAILABLE', message);
   }

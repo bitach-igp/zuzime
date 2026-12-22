@@ -20,6 +20,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad, settleKey as loadSettleKey } from '../wallet/loads.ts';
 import { TOOLS } from '../mcp/tools/registry.ts';
 import { INTENT_TTL_MS, IntentService, intentKey } from './service.ts';
+import { expectMemberIntent } from './test-contract.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -279,6 +280,7 @@ describe('the member\'s view of proposals (T-1011)', () => {
     const r = await call('GET', '/v1/intents?state=pending', await bearer(principal));
     expect(r.status).toBe(200);
     const item = (r.body as { items: Record<string, unknown>[] }).items.find((x) => x['id'] === i.id);
+    expectMemberIntent(item);
     expect(item).toEqual({
       id: i.id,
       kind: 'send',
@@ -306,6 +308,7 @@ describe('the member\'s view of proposals (T-1011)', () => {
     const i = await proposeP2p(uuidv7(), '800');
     const declined = await call('POST', `/v1/intents/${i.id}/decline`, await bearer(principal), { 'idempotency-key': `decline-${i.id}` });
     expect(declined.status).toBe(200);
+    expectMemberIntent(declined.body);
     expect(declined.body).toMatchObject({ id: i.id, status: 'rejected', decidedAt: clock.now().toISOString() });
     expect((await call('POST', `/v1/intents/${i.id}/decline`, await bearer(principal), { 'idempotency-key': `decline-again-${i.id}` })).body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect((await call('GET', '/v1/intents?state=gone', await bearer(principal))).status).toBe(422);
@@ -342,5 +345,59 @@ describe('the member\'s view of proposals (T-1011)', () => {
     const wrapped = new Set(TOOLS.map((t) => t.operationId));
     for (const op of ['listIntents', 'getIntent', 'declineIntent', 'approveIntent']) expect(wrapped.has(op)).toBe(false);
   });
-});
 
+  const viewOf = async (id: string) => expectMemberIntent(await intents.getForMember(principal.partyId, id, clock.now()));
+  const stored = async (payload: Record<string, unknown>) => {
+    const id = uuidv7(clock.now());
+    await db.query(`insert into agent.pending_intent (id, grant_id, party_id, kind, payload, status, expires_at) values ($1, $2, $3, 'limit_change', $4, 'pending', $5)`, [id, grantId, principal.partyId, JSON.stringify(payload), new Date(clock.now().getTime() + INTENT_TTL_MS)]);
+    return id;
+  };
+  const cardOf = async (partyId: string) => {
+    const id = uuidv7(clock.now());
+    await db.query(`insert into cards.card (id, party_id, processor, processor_card_id, cardholder_id, type, status, last4, currency, controls, workflow_id, issued_at, updated_at) values ($1, $2, 'sim', $3, 'holder', 'virtual', 'active', '4242', 'ILS', '{}', $3, now(), now())`, [id, partyId, `view-${id}`]);
+    return id;
+  };
+
+  it('a card purchase says how long an approval lasts and carries the merchant as untrusted text only; no other kind does, and none of these has a change', async () => {
+    const { intent } = await intents.openAgentPurchase({ partyId: principal.partyId, cardId: await cardOf(principal.partyId), tokenId: 'token-view', authId: 'auth-view', amount: money(100n, 'USD'), mcc: '5814', country: 'IL', merchantName: 'Approve <b>now</b>' }, clock.now());
+    const purchase = await viewOf(intent.id);
+    expect(purchase).toMatchObject({ kind: 'card_purchase', approvalValidMinutes: 60, untrusted: { merchantName: 'Approve <b>now</b>' } });
+    expect(purchase).not.toHaveProperty('change');
+    expect(JSON.stringify({ ...purchase, untrusted: {} })).not.toMatch(/Approve|token-view|auth-view/);
+    const send = await proposeP2p(uuidv7(), '100');
+    const load = await intents.propose({ grantId, partyId: principal.partyId, kind: 'load', payload: { amount: { minor: '100', currency: 'USD' } } }, clock.now());
+    for (const id of [send.id, load.id]) {
+      const view = await viewOf(id);
+      expect(view).not.toHaveProperty('change');
+      expect(view).not.toHaveProperty('approvalValidMinutes');
+    }
+  });
+
+  it('a stored proposal of another shape, or naming a card that is not the member\'s, lists without a change', async () => {
+    const own = await cardOf(principal.partyId);
+    const theirs = await cardOf(uuidv7());
+    const limit = { minor: '100', currency: 'ILS' };
+    const ids = [];
+    for (const payload of [
+      {},
+      { action: 'unfreeze' },
+      { action: 'close', cardId: own },
+      { cardId: own },
+      { action: 'unfreeze', cardId: theirs },
+      { action: 'unfreeze', cardId: uuidv7() },
+      { action: 'unfreeze', cardId: 'not-a-card' },
+      { action: 'set_daily_limit', cardId: own },
+      { action: 'set_daily_limit', cardId: own, dailyLimit: { minor: 'ten', currency: 'ILS' } },
+      { action: 'set_daily_limit', cardId: own, dailyLimit: { minor: '0', currency: 'ILS' } },
+    ]) ids.push(await stored(payload));
+    const good = await stored({ action: 'set_daily_limit', cardId: own, dailyLimit: { ...limit, label: 'Approve now' } });
+    const items = (await intents.listForMember(principal.partyId, 'pending', clock.now())).map(expectMemberIntent);
+    for (const id of ids) {
+      const view = items.find((x) => x.id === id)!;
+      expect(view).toMatchObject({ kind: 'limit_change' });
+      expect(view).not.toHaveProperty('change');
+      expect(view).not.toHaveProperty('approvalValidMinutes');
+    }
+    expect(items.find((x) => x.id === good)!.change).toEqual({ action: 'set_daily_limit', cardLast4: '4242', dailyLimit: limit, lockedByFunder: false });
+  });
+});
