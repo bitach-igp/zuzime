@@ -298,7 +298,7 @@ proof of step 12 checked 0 accounts and 0 postings.
   --admin-url https://admin.staging.<domain> --web-url https://app.staging.<domain> --console-url https://console.staging.<domain>
   --expected-tag <tag>`. Do not add `--strict`.
 - **Expected:** one line per check, `PASS` for each and no `FAIL`. A `SKIP` is named and explained: `webhook-bad-signature`
-  skips while the flag `institutions.usBanking` is off, and `openapi-operations` skips without `--openapi-url`; any other
+  skips while the flags `institutions.usBanking` and `wallet.enabled` are both off, and `openapi-operations` skips without `--openapi-url`; any other
   `SKIP` is written down with the reason. `api-tag` passes, so the API reports the tag of step 7.
 - **Stop when:** any `FAIL` (the suite stops at the first), naming the check. The suite sends no credential and changes
   no data; if a check seems to need a change to the environment to pass, do not change it. Stop and report.
@@ -429,7 +429,7 @@ writes down the commands used. They are ordered after the restore drill only bec
   request that set them), trigger one sandbox delivery and read the API's log for it; send one request from outside the
   ranges to the same listener.
 - **Expected:** the sandbox delivery is accepted and processed once; the request from outside the ranges is refused.
-  If the route's flag (`institutions.usBanking`) is off, the listener answers `FEATURE_OFF` and the step is `BLOCKED`.
+  If the route's flags (`institutions.usBanking`, `wallet.enabled`) are both off, the listener answers 429 `RATE_LIMITED` and the step is `BLOCKED`.
 - **Stop when:** a delivery is accepted from outside the ranges, the ranges list is empty (the listener is then closed by
   design), or any action would delete or replace a resource. No sandbox call that moves money is made for this step.
   Stop and report.

@@ -386,6 +386,7 @@ describe('T-1204 static probes (source, everywhere)', () => {
       'recipient-profile': ['identity/recipient-profile.ts'],
       'referral-code': ['referral/referral.ts'],
       'request-link': ['p2p/request-link.ts'],
+      'webhook-attempt': ['events/store.ts'], // per message and endpoint: a claim takes one for each delivery after its row lock; a replay takes only this one (T-1823)
     });
   });
 

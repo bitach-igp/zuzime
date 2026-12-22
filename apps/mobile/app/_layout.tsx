@@ -6,7 +6,7 @@
 // Which authenticator is decided by the build alone: `process.env.EXPO_PUBLIC_APP_ENV` is spelled out,
 // so the bundler inlines it and drops the development branch, the demo personas and their seeded
 // passkeys from every other bundle. Nothing the API answers can switch it.
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { Linking, Pressable, StyleSheet, View } from 'react-native';
 import { Slot, useGlobalSearchParams, useRootNavigationState, useRouter as useExpoRouter, useSegments, type Href as ExpoHref } from 'expo-router';
 import { uuidv7 } from '@zuz/domain';
@@ -28,6 +28,7 @@ import { AuthenticatorProvider, seededAuthenticator, webAuthnAuthenticator, type
 // No extension on this one: Metro then picks native-bindings.native.ts on iOS and Android and native-bindings.ts on web and in Vitest.
 import { nativeBindings, type NativeBindings } from '../src/native-bindings';
 import { expectedRpId, nativeAuthenticator } from '../src/native-passkeys.ts';
+import { pendingLoad } from '../src/pending-load.ts';
 import { secureInstallIdStore, secureSession } from '../src/secure-session.ts';
 import { createSeenStore, SeenStoreProvider } from '../src/seen-store.ts';
 import type { IntentSeenStore } from './intent.model.ts';
@@ -62,6 +63,8 @@ export interface RootDeps {
   opener: Opener;
   locale: Locale;
   device: Device;
+  /** The phone's scanner sheet (T-1922); absent on web: no camera. */
+  scanSheet?: ComponentType | undefined;
   /** Where the one-time prompts are remembered (T-1758); absent: in memory for the run. */
   seenStore?: IntentSeenStore | undefined;
   /** Held while the member owes a consent (T-0062). */
@@ -138,7 +141,11 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
   // Signing out of a signed-in session clears any held link and its notices; one held while signed out waits for the sign-in.
   const wasSignedIn = useRef(signedIn);
   useEffect(() => {
-    if (wasSignedIn.current && !signedIn) entry?.dismiss();
+    if (wasSignedIn.current && !signedIn) {
+      entry?.dismiss();
+      // Only on leaving a signed-in session (T-1769): a launch that is still restoring keeps the pending payment.
+      pendingLoad.clear();
+    }
     wasSignedIn.current = signedIn;
   }, [signedIn, entry]);
   // A request link (T-1136): held in memory when the app opens on one, claimed once the member is signed in, owes no consent and
@@ -189,6 +196,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
     };
   }, [signedIn, shared, deps.api]);
   const held = restoring || (signedIn && !released);
+  const ScanSheet = deps.scanSheet;
   // The tab bar (T-1266): Card, Club and Pay show only while something behind them is on. A deep link to a hidden tab goes Home
   // once the reads are in; until then only Home and Help show.
   const tabs = useTabs(deps.api, account);
@@ -231,6 +239,8 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                             </Chrome>
                           </View>
                           {held ? <HeldFrame /> : null}
+                          {/* Mounted for a signed-in member only (T-1922): signing out takes it from the tree, which ends an open scan. */}
+                          {signedIn && ScanSheet ? <ScanSheet /> : null}
                           </View>
                         </ParamsProvider>
                       </RouterProvider>
@@ -440,6 +450,8 @@ export interface Platform {
 export function createRootDeps(config: MobileConfig, platform: Platform = {}): RootDeps {
   // On a phone the tokens and the install id live in the secure store; on web and in tests (no native bindings) it is memory plus localStorage.
   const secure = platform.native?.secureStore;
+  // A store failure is reported in fixed words that hold nothing of the record.
+  pendingLoad.bind(secure, (e) => console.warn(e.message));
   const stored = secure ? secureSession(secure, installId(secureInstallIdStore(secure), () => uuidv7())) : memorySession(installId(platform.storage, () => uuidv7()));
   // Not available in this build yet (the eSIM usage has no operation in the contract). Same pattern as `extras` below.
   const unbound = () => Promise.reject(new Error('Not available in this build yet'));
@@ -485,6 +497,7 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
     locale: platform.language?.startsWith('he') ? 'he' : 'en',
     // A phone answers from its own modules (T-1254); web and tests keep the browser's.
     device: platform.native?.device ?? webDevice(platform.navigator),
+    ...(platform.native?.scanSheet ? { scanSheet: platform.native.scanSheet } : {}),
     seenStore: createSeenStore({ secure, storage: platform.storage }),
     consent: createConsentGate(),
     appearance: createSharedAppearance(),
