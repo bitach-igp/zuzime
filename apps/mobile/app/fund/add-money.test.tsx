@@ -8,6 +8,7 @@ import type { FundApi, FundMember, Load } from '../../src/api.ts';
 import { recordingOpener } from '../../src/linking.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { createPendingLoadStore, type PendingLoadStore } from '../../src/pending-load.ts';
 import { createAddMoneyModel } from './add-money.model.ts';
 import { AddMoneyView } from './add-money.tsx';
 
@@ -15,7 +16,7 @@ const NOW = new Date('2026-11-01T09:00:00Z');
 
 const router = memoryRouter('/fund/add-money');
 
-function mount(load: Load | (() => Load), opts: { ach?: boolean; locale?: Locale; sheet?: false; members?: FundMember[] } = {}) {
+function mount(load: Load | (() => Load), opts: { ach?: boolean; locale?: Locale; sheet?: false; members?: FundMember[]; pending?: PendingLoadStore } = {}) {
   const fund: FundApi = { members: async () => opts.members ?? [{ partyId: 'p1', self: true }], createLoad: async () => (typeof load === 'function' ? load() : load) };
   const model = createAddMoneyModel({
     fund,
@@ -25,6 +26,7 @@ function mount(load: Load | (() => Load), opts: { ach?: boolean; locale?: Locale
     opener: recordingOpener(),
     newKey: () => 'k',
     now: () => NOW,
+    ...(opts.pending ? { pending: opts.pending, partyId: () => 'p1' } : {}),
   });
   render(
     <LocaleProvider value={opts.locale ?? 'en'}>
@@ -193,5 +195,21 @@ describe('the typed amount on the screen (T-1892, TST-WAL-002)', () => {
       await type(good);
       expect(words(locale), good).toEqual([false, false]);
     }
+  });
+});
+
+describe('TST-WAL-002 a payment being continued (T-1769)', () => {
+  const body = { memberPartyId: 'p1', amount: { minor: '5000', currency: 'USD' }, method: 'card', purseCurrency: 'USD' } as const;
+
+  it.each(['en', 'he'] as const)('says so with its amount while it is sent again, and hides the form (%s)', async (locale) => {
+    const pending = createPendingLoadStore();
+    pending.write('p1', { partyId: 'p1', key: 'key-0001', body });
+    mount(() => { throw new TypeError('Failed to fetch'); }, { locale, pending });
+    const banner = await screen.findByTestId('fund-continuing');
+    expect(banner.textContent).toContain('50.00');
+    expect(banner.textContent).toContain(COPY[locale]['fund.continuing'].split('{amount}')[0]);
+    expect(screen.getByTestId('fund-hosted-check')).toBeTruthy();
+    expect(screen.queryByTestId('fund-amount')).toBeNull();
+    expect(screen.queryByTestId('fund-confirm')).toBeNull();
   });
 });

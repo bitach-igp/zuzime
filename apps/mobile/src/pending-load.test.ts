@@ -1,0 +1,94 @@
+// The record of a payment still being made (T-1769, TST-WAL-002): one entry, this device only, one party.
+import { describe, expect, it } from 'vitest';
+import { createPendingLoadStore, PENDING_LOAD_KEY, type PendingLoad } from './pending-load.ts';
+import type { SecureKeyStore } from './secure-session.ts';
+
+const RECORD: PendingLoad = { partyId: 'p1', key: 'key-0001', body: { memberPartyId: 'p1', amount: { minor: '10000', currency: 'USD' }, method: 'hosted', purseCurrency: 'USD', consent: true } };
+
+function fakeSecure() {
+  const items = new Map<string, string>();
+  const options: unknown[] = [];
+  const store: SecureKeyStore = {
+    WHEN_UNLOCKED_THIS_DEVICE_ONLY: 6,
+    getItem: (k) => items.get(k) ?? null,
+    setItem: (k, v, o) => (options.push(o), void items.set(k, v)),
+    deleteItemAsync: async (k) => void items.delete(k),
+  };
+  return { store, items, options };
+}
+/** A store over `secure` as a new launch of the app would see it. */
+const launch = (secure?: SecureKeyStore, errors: string[] = []) => {
+  const s = createPendingLoadStore();
+  s.bind(secure, (e) => errors.push(e.message));
+  return s;
+};
+
+describe('TST-WAL-002 the pending load record (T-1769)', () => {
+  it('is read back by the next launch, written for this device only, under one key', () => {
+    const phone = fakeSecure();
+    launch(phone.store).write('p1', RECORD);
+    expect([...phone.items.keys()]).toEqual([PENDING_LOAD_KEY]);
+    expect(PENDING_LOAD_KEY).toBe('zuz.pendingLoad');
+    expect(phone.options).toEqual([{ keychainAccessible: 6 }]);
+    expect(launch(phone.store).read('p1')).toEqual(RECORD);
+  });
+
+  it('with no native store it stays in memory for the life of the app', () => {
+    const web = launch();
+    web.write('p1', RECORD);
+    expect(web.read('p1')).toEqual(RECORD);
+  });
+
+  it('another party reads nothing and the record is gone', () => {
+    const phone = fakeSecure();
+    launch(phone.store).write('p1', RECORD);
+    expect(launch(phone.store).read('p2')).toBeUndefined();
+    expect(launch(phone.store).read('p1')).toBeUndefined();
+  });
+
+  it.each([
+    ['not JSON', '{'],
+    ['no key', JSON.stringify({ ...RECORD, key: undefined })],
+    ['a numeric amount', JSON.stringify(RECORD).replace('"10000"', '10000')],
+    ['an unknown method', JSON.stringify({ ...RECORD, body: { ...RECORD.body, method: 'cash' } })],
+    ['no body', JSON.stringify({ partyId: 'p1', key: 'key-0001' })],
+  ])('%s reads nothing and is deleted', (_name, raw) => {
+    const phone = fakeSecure();
+    phone.items.set(PENDING_LOAD_KEY, raw);
+    expect(launch(phone.store).read('p1')).toBeUndefined();
+    expect(phone.items.get(PENDING_LOAD_KEY)).not.toBe(raw);
+  });
+
+  it('holds no page address', () => {
+    const phone = fakeSecure();
+    const extra = { ...RECORD, url: 'https://pay.example/l1', body: { ...RECORD.body, url: 'https://pay.example/l1' } } as PendingLoad;
+    launch(phone.store).write('p1', extra);
+    expect(phone.items.get(PENDING_LOAD_KEY)).not.toContain('pay.example');
+  });
+
+  it('a store that throws reads as empty, keeps the record in memory and reports fixed words only', () => {
+    const phone = fakeSecure();
+    const broken: SecureKeyStore = { ...phone.store, getItem: () => { throw new Error('key-0001 10000'); }, setItem: () => { throw new Error('key-0001 10000'); } };
+    const errors: string[] = [];
+    const s = launch(broken, errors);
+    expect(s.read('p1')).toBeUndefined();
+    s.write('p1', RECORD);
+    expect(s.read('p1')).toEqual(RECORD);
+    s.clear();
+    expect(s.read('p1')).toBeUndefined();
+    expect(new Set(errors)).toEqual(new Set(['Secure store read failed', 'Secure store write failed']));
+  });
+
+  it('clear removes it for the next launch; done() removes only the record of that key', () => {
+    const phone = fakeSecure();
+    const s = launch(phone.store);
+    s.write('p1', RECORD);
+    s.done('key-0002');
+    expect(launch(phone.store).read('p1')).toEqual(RECORD);
+    s.done('key-0001');
+    expect(launch(phone.store).read('p1')).toBeUndefined();
+    s.write('p1', RECORD);
+    s.clear();
+    expect(launch(phone.store).read('p1')).toBeUndefined();
+  });
+});

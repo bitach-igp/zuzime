@@ -156,6 +156,26 @@ describe('routing on the session', () => {
     expect(unanswered.get().items).toEqual([]);
   });
 
+  it('signing out drops the pending payment, so the next member finds none; a launch still restoring keeps it (T-1769)', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { pendingLoad } = await import('../src/pending-load.ts');
+    const native = fakeNativeStore();
+    const body = { memberPartyId: 'p1', amount: { minor: '100', currency: 'USD' }, method: 'card', purseCurrency: 'USD' } as const;
+    createRootDeps(config, { native: { ...native, passkey: fakePasskey().passkey } });
+    pendingLoad.write('p1', { partyId: 'p1', key: 'key-0001', body });
+    // The next launch, before anyone is signed in.
+    const deps = createRootDeps(config, { native: { ...native, passkey: fakePasskey().passkey } });
+    const router = memoryRouter('/');
+    const view = (segments: string[]) => <RootLayoutView deps={deps} router={router} segments={segments} restoring />;
+    const { rerender } = render(view(['(tabs)', 'home']));
+    expect(pendingLoad.read('p1')?.key).toBe('key-0001');
+    deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+    rerender(view(['(tabs)', 'home']));
+    deps.session.signOut();
+    rerender(view(['(auth)', 'sign-in']));
+    expect([pendingLoad.read('p1'), pendingLoad.read('p2')]).toEqual([undefined, undefined]);
+  });
+
   it('an assistant\'s consent request survives sign-in; nothing else does (T-1017)', async () => {
     const { RootLayoutView, createRootDeps, resumable } = await layoutFor('preview');
     expect([resumable(['connect', '[id]'], { id: 'req 1' }), resumable(['pay'], { id: 'x' }), resumable(['connect', '[id]'], {})]).toEqual(['/connect/req%201', undefined, undefined]);

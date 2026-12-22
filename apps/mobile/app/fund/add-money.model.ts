@@ -4,11 +4,15 @@
 // (T-1768): the sheet methods need a bound payment sheet. ACH appears only while `funding.ach` is
 // on, and says the money is held until a date. One Idempotency-Key per attempt, kept through the passkey
 // step-up and a retry after a network error, so a double tap or a flaky link is one load.
+// The key and request are recorded before they are sent (T-1769): while a payment is pending the form is not
+// shown, and opening the screen again, also after a restart, repeats that same request.
 import { format, fromWire, money, parseMajor, toWire, type Currency, type Money } from '@zuz/domain';
 import { errorIs, problemOf, type FundApi, type FundMember, type FxApi, type Load } from '../../src/api.ts';
 import type { Opener } from '../../src/linking.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
+import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
+import { createPendingLoadStore, type PendingLoad, type PendingLoadStore } from '../../src/pending-load.ts';
 import { hold, secondsLeft, type HeldQuote } from '../../src/quote-lock.ts';
 
 export type Method = 'card' | 'apple_pay' | 'google_pay' | 'ach' | 'hosted';
@@ -63,6 +67,8 @@ export interface AddMoneyState {
   secondsLeft: number;
   /** The Idempotency-Key of the attempt in flight or being retried; a changed input starts a new attempt. */
   attemptKey?: string | undefined;
+  /** A payment not yet finished (T-1769), shown instead of the form; `restored` when this screen found it rather than made it. */
+  held?: { amount: Money; restored: boolean } | undefined;
   busy: boolean;
   needsStepUp: boolean;
   receipt?: Receipt | undefined;
@@ -78,6 +84,9 @@ export interface AddMoneyDeps {
   opener: Pick<Opener, 'openURL'>;
   newKey: () => string;
   now: () => Date;
+  /** Where the pending payment is kept, and whose it is; absent, this model keeps it for itself. */
+  pending?: PendingLoadStore;
+  partyId?: () => string | undefined;
 }
 
 export function parseAmount(text: string, currency: Currency): { amount: Money } | { problem: CopyKey } {
@@ -123,13 +132,27 @@ export function problemFor(e: unknown, method?: Method): Problem | 'stepUp' | 'e
     if (code === 'PROVIDER_UNAVAILABLE' && detail === HOSTED_DETAILS.pageUnusable) return { key: 'fund.hosted.pageUnavailable' };
     if (code === 'VALIDATION_FAILED') return { key: 'common.error.generic' };
   }
-  if (errorIs(e, { code: 'STEP_UP_REQUIRED' })) return 'stepUp';
+  if (errorIs(e, { code: 'STEP_UP_REQUIRED' }) || e instanceof PasskeyCancelled) return 'stepUp';
   if (errorIs(e, { code: 'QUOTE_EXPIRED' })) return 'expired';
   if (errorIs(e, { code: 'LIMIT_EXCEEDED' })) return { key: 'fund.limit' };
   if (errorIs(e, { code: 'FEATURE_OFF' })) return { key: 'fund.off' };
   if (errorIs(e, { status: 503 }) || errorIs(e, { code: 'PROVIDER_UNAVAILABLE' })) return { key: 'common.error.unavailable' };
   if (errorIs(e, { code: 'VALIDATION_FAILED' })) return { key: 'fund.amount.invalid' };
   return { key: 'common.error.generic' };
+}
+
+/**
+ * Whether a refused request proves that no load exists under its key. The first request of a key: any refusal, or a passkey that sent
+ * nothing. A repeat: only the refusals the server never gives for a load it has already made, since its flag, membership and address
+ * checks run before it looks the key up.
+ */
+function noLoad(e: unknown, first: boolean): boolean {
+  const p = problemOf(e);
+  if (p?.['detailsRequired'] === true || p?.['enrolmentRequired'] === true || p?.['field'] === 'consent' || errorIs(e, { code: 'LIMIT_EXCEEDED' })) return true;
+  if (!first) return false;
+  if (e instanceof PasskeyCancelled || e instanceof NoPasskey || errorIs(e, { code: 'QUOTE_EXPIRED' })) return true;
+  const status = typeof e === 'object' && e !== null ? (e as { status?: unknown }).status : undefined;
+  return typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 409;
 }
 
 export interface AddMoneyModel {
@@ -154,9 +177,15 @@ export interface AddMoneyModel {
 }
 
 export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
+  const pending = deps.pending ?? createPendingLoadStore();
+  // '' is an account that cannot be named: its payment goes on, and nothing is recorded.
+  const party = () => (deps.partyId ? (deps.partyId() ?? '') : 'local');
+  /** The payment this screen is finishing, and whether the server has answered it with a load. */
+  let kept: PendingLoad | undefined;
+  let answered = false;
   const store = createStore<AddMoneyState>({ mode: 'loading', members: [], amountText: '', currency: 'USD', purse: 'USD', sheetBound: deps.paymentSheet !== undefined, consent: false, achEnabled: false, secondsLeft: 0, busy: false, needsStepUp: false });
   /** Any input change is a new attempt: a new key, and no quote or receipt from before. */
-  const changed = (patch: Partial<AddMoneyState>) => store.patch({ ...patch, attemptKey: undefined, quote: undefined, secondsLeft: 0, receipt: undefined, error: undefined, notice: undefined, needsStepUp: false, consent: false });
+  const changed = (patch: Partial<AddMoneyState>) => store.get().held || store.patch({ ...patch, attemptKey: undefined, quote: undefined, secondsLeft: 0, receipt: undefined, error: undefined, notice: undefined, needsStepUp: false, consent: false });
 
   const requote = async (): Promise<boolean> => {
     const s = store.get();
@@ -197,18 +226,71 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     }
   };
 
-  const settle = async (load: Load, paid: Money, method: Method, checking = false): Promise<void> => {
+  const settle = async (load: Load, paid: Money, method: Method, checking: boolean, byMember: boolean): Promise<void> => {
     const credited = load.credited ? fromWire(load.credited) : paid;
     const receipt: Receipt = { state: load.state, method, paid, credited, rateVersion: load.rateVersion, holdUntil: load.holdUntil };
     if (load.state === 'failed') return store.patch({ busy: false, attemptKey: undefined, pending: undefined, error: { key: method === 'hosted' ? 'fund.hosted.failed' : 'fund.declined' } });
     if (load.state === 'requires_action') {
       if (load.action) return showPage(load.action.url, checking);
       if (!load.clientSecret || !deps.paymentSheet) return store.patch({ busy: false, error: { key: 'common.error.generic' } });
+      if (!byMember) return store.patch({ busy: false }); // the sheet opens only on the member's own press
       const outcome = await deps.paymentSheet.present(load.clientSecret);
       if (outcome === 'cancelled') return store.patch({ busy: false, notice: { key: 'fund.sheet.cancelled' } });
       return store.patch({ busy: false, attemptKey: undefined, receipt: { ...receipt, state: 'processing' } });
     }
     store.patch({ busy: false, attemptKey: undefined, pending: undefined, receipt });
+  };
+
+  const heldFrom = (record: PendingLoad, restored: boolean) => ({ amount: fromWire(record.body.amount), restored });
+  const release = () => {
+    kept = undefined;
+    store.patch({ held: undefined });
+  };
+  /** Takes up a recorded payment this screen did not make: it is shown, and its key is the attempt's. */
+  const adopt = (record: PendingLoad) => {
+    kept = record;
+    answered = false;
+    store.patch({ held: heldFrom(record, true), attemptKey: record.key, receipt: undefined, error: undefined, notice: undefined, needsStepUp: false });
+  };
+
+  /** Sends `record`, the first time or again. `checking` leaves the payment page closed; `byMember` is false for the repeat on opening. */
+  const post = async (record: PendingLoad, { first = false, checking = false, byMember = true } = {}): Promise<void> => {
+    if (party() !== record.partyId) return;
+    const { method } = record.body;
+    pending.posting(record.key);
+    store.patch({ busy: true, error: undefined, notice: undefined });
+    try {
+      const load = await deps.fund.createLoad(record.body, record.key);
+      // The member signed out while this was out: the answer is theirs, and nothing is written, cleared or opened for whoever is here now.
+      if (party() !== record.partyId) return store.patch({ busy: false });
+      answered = true;
+      store.patch({ needsStepUp: false });
+      if (load.state === 'settled' || load.state === 'on_hold' || load.state === 'failed') {
+        pending.done(record.key);
+        release();
+      } else store.patch({ held: heldFrom(record, store.get().held?.restored ?? false) });
+      await settle(load, fromWire(record.body.amount), method, checking, byMember);
+    } catch (e) {
+      const p = problemFor(e, method);
+      if (party() !== record.partyId) return store.patch({ busy: false });
+      if (!answered && noLoad(e, first && pending.posts(record.key) === 1)) {
+        pending.done(record.key);
+        release();
+        if (!first) store.patch({ attemptKey: undefined });
+      } else store.patch({ held: heldFrom(record, store.get().held?.restored ?? false) });
+      if (p === 'stepUp') return store.patch({ busy: false, needsStepUp: true });
+      if (p === 'expired') {
+        store.patch({ busy: false, notice: { key: 'fund.quote.expired' } });
+        await requote();
+        return;
+      }
+      // The key stays: retrying this attempt after a network error replays it rather than paying twice.
+      store.patch({ busy: false, error: p, ...(p.key === 'fund.hosted.consent.needed' ? { consent: false } : {}) });
+    }
+  };
+
+  const checkPending = async (byMember = true): Promise<void> => {
+    if (!store.get().busy && kept) await post(kept, { checking: true, byMember });
   };
 
   return {
@@ -220,7 +302,11 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
         const [members, caps] = await Promise.all([deps.fund.members(), deps.capabilities()]);
         const s = store.get();
         const next = { members: [...members], memberPartyId: s.memberPartyId ?? members[0]?.partyId, achEnabled: caps.features['funding.ach'] === true };
+        const me = party();
+        const record = !me || kept ? undefined : pending.read(me);
+        if (record) adopt(record);
         store.patch({ mode: 'ready', ...next, method: pickMethod(s.method, offeredMethods({ ...s, ...next })) });
+        if (record) await checkPending(false);
       } catch (e) {
         const p = problemFor(e);
         store.patch({ mode: 'error', error: typeof p === 'string' ? { key: 'common.error.generic' } : p });
@@ -260,19 +346,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       if (url) await open(url);
     },
 
-    async checkPending() {
-      const s = store.get();
-      const parsed = parseAmount(s.amountText, s.currency);
-      if (s.busy || !s.pending || !s.attemptKey || !s.memberPartyId || !s.method || 'problem' in parsed) return;
-      store.patch({ busy: true, error: undefined, notice: undefined });
-      try {
-        await settle(await deps.fund.createLoad(body(s, parsed.amount), s.attemptKey), parsed.amount, s.method, true);
-      } catch (e) {
-        const p = problemFor(e, s.method);
-        if (p === 'stepUp') return store.patch({ busy: false, needsStepUp: true });
-        store.patch({ busy: false, error: typeof p === 'string' ? { key: 'common.error.generic' } : p });
-      }
-    },
+    checkPending: () => checkPending(),
 
     async requote() {
       await requote();
@@ -289,6 +363,11 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     async confirm() {
       const s = store.get();
       if (s.busy || s.receipt) return; // a second tap while the first is in flight, or after it landed, is not a second load
+      if (s.held) return checkPending();
+      const me = party();
+      // Another screen's payment is still pending: it is shown, and nothing is sent until the member asks.
+      const other = me ? pending.read(me) : undefined;
+      if (other) return adopt(other);
       if (!s.memberPartyId) return store.patch({ error: { key: 'fund.member.none' } });
       if (!s.method) return;
       const parsed = parseAmount(s.amountText, s.currency);
@@ -300,22 +379,13 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       }
       if (s.method === 'hosted' && !s.consent) return store.patch({ error: { key: 'fund.hosted.consent.needed' } });
       const key = s.attemptKey ?? deps.newKey();
-      store.patch({ busy: true, attemptKey: key, error: undefined, notice: undefined });
-      try {
-        const load = await deps.fund.createLoad(body(s, parsed.amount), key);
-        store.patch({ needsStepUp: false });
-        await settle(load, parsed.amount, s.method);
-      } catch (e) {
-        const p = problemFor(e, s.method);
-        if (p === 'stepUp') return store.patch({ busy: false, needsStepUp: true });
-        if (p === 'expired') {
-          store.patch({ busy: false, notice: { key: 'fund.quote.expired' } });
-          await requote();
-          return;
-        }
-        // The key stays: retrying this attempt after a network error replays it rather than paying twice.
-        store.patch({ busy: false, error: p, ...(p.key === 'fund.hosted.consent.needed' ? { consent: false } : {}) });
-      }
+      store.patch({ attemptKey: key });
+      const record: PendingLoad = { partyId: me, key, body: body(s, parsed.amount) };
+      kept = record;
+      answered = false;
+      // Recorded before it is sent, with no await between, so another screen or the next launch finds it.
+      if (me) pending.write(me, record);
+      await post(record, { first: true });
     },
 
     stepUpDone() {
@@ -323,6 +393,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     },
 
     startOver() {
+      if (store.get().held) return store.patch({ receipt: undefined });
       changed({ amountText: '' });
     },
   };
