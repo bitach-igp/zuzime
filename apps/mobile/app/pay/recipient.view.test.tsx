@@ -42,6 +42,7 @@ function mount(locale: Locale, view: 'home' | 'recipient', offered: Offered) {
     createSplit: unused,
     payRequest: unused,
     declineRequest: unused,
+    cancelRequest: unused,
   };
   const router = memoryRouter('/pay');
   const model = createPayModel({ pay: api, router, newKey: () => 'k', now: () => new Date(), me: ME, locale, ...offered });
