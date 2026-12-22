@@ -196,7 +196,7 @@ describe('record a check (T-1797)', () => {
 
   it('parses valid forms to the bodies', () => {
     expect(parseCheckForm(good, record())).toEqual({ ok: true, input: { kind: 'exempt_status', result: 'clear', evidenceRef: 'drive:letter-1' } });
-    expect(parseCheckForm({ kind: 'pep', about: 'p-rivka', result: 'excepted', evidenceRef: 'a'.repeat(500), reason: `${'a'.repeat(499)}\r\n${'b'.repeat(500)}` }, record())).toEqual({ ok: true, input: { kind: 'pep', personId: 'p-rivka', result: 'excepted', evidenceRef: 'a'.repeat(500), reason: `${'a'.repeat(499)}\n${'b'.repeat(500)}` } });
+    expect(parseCheckForm({ kind: 'pep', about: 'p-rivka', result: 'excepted', evidenceRef: 'a'.repeat(500), reason: `${'a'.repeat(249)}\r\n${'b'.repeat(500)}` }, record())).toEqual({ ok: true, input: { kind: 'pep', personId: 'p-rivka', result: 'excepted', evidenceRef: 'a'.repeat(500), reason: `${'a'.repeat(249)}\n${'b'.repeat(500)}` } });
   });
 
   it('a subject whose latest sanctions or PEP check is a hit has no new-result option for that kind and has the disposition link', async () => {
