@@ -4288,6 +4288,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/per-diem/{id}/recipients/resolve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Who the caller's per-diem can pay, by phone or member id
+         * @description REQ-PAY-001 (T-1732). Bearer, `p2p.enabled`, `wallet.perDiem` and a per-diem provider (FEATURE_OFF otherwise); nothing is created, and no Idempotency-Key or step-up is asked: it is a read. `{id}` is the caller's own enrolment, `verified` or `active`, with a per-diem account; anything else is NOT_FOUND. A recipient is another student of the same institution who can be paid now; the answer is their id and the name they set. Everyone else (no member, a member who cannot receive, a member with no per-diem, a member of another institution) is one and the same NOT_FOUND, which never says which. The caller's own number or member id is VALIDATION_FAILED. The lookups share the count of /p2p/recipients/resolve: 30 a minute per member over both; the 31st answers RATE_LIMITED.
+         */
+        readonly post: operations["resolvePerDiemRecipient"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/per-diem/{id}/report": {
         readonly parameters: {
             readonly query?: never;
@@ -5936,7 +5956,7 @@ export interface components {
         readonly KybRecord: {
             /** @description What an approval would be refused for today; empty when it is supported */
             readonly blocking: readonly string[];
-            /** @description The latest check of each kind for the institution and each person */
+            /** @description The latest check of each kind for the institution and each person, then any older screening hit that still counts: one not disposed of, or a true match with no later clear from the provider */
             readonly checks: readonly components["schemas"]["KybCheck"][];
             readonly decision: components["schemas"]["KybDecision"];
             /** Format: uuid */
@@ -6405,6 +6425,12 @@ export interface components {
         readonly PerDiemCard: {
             /** @enum {string} */
             readonly status: "active" | "frozen" | "closed" | "lost" | "stolen";
+        };
+        readonly PerDiemRecipient: {
+            /** @description The first name and last initial the recipient set; absent when they set none. Member text */
+            readonly displayName?: string;
+            /** Format: uuid */
+            readonly partyId: string;
         };
         readonly PerDiemReport: {
             readonly account: {
@@ -14245,6 +14271,38 @@ export interface operations {
                         };
                         readonly removed: boolean;
                     };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly resolvePerDiemRecipient: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly memberId?: string;
+                    /** @description International form */
+                    readonly phone?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The recipient */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["PerDiemRecipient"];
                 };
             };
             readonly default: components["responses"]["Problem"];

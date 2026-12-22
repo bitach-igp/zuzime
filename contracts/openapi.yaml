@@ -2454,6 +2454,38 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/PerDiemReport" }
         default: { $ref: "#/components/responses/Problem" }
+  /per-diem/{id}/recipients/resolve:
+    post:
+      operationId: resolvePerDiemRecipient
+      summary: Who the caller's per-diem can pay, by phone or member id
+      description: >-
+        REQ-PAY-001 (T-1732). Bearer, `p2p.enabled`, `wallet.perDiem` and a per-diem provider (FEATURE_OFF otherwise); nothing is created,
+        and no Idempotency-Key or step-up is asked: it is a read. `{id}` is the caller's own enrolment, `verified` or `active`, with a
+        per-diem account; anything else is NOT_FOUND. A recipient is another student of the same institution who can be paid now; the
+        answer is their id and the name they set. Everyone else (no member, a member who cannot receive, a member with no per-diem, a member
+        of another institution) is one and the same NOT_FOUND, which never says which. The caller's own number or member id is
+        VALIDATION_FAILED. The lookups share the count of /p2p/recipients/resolve: 30 a minute per member over both; the 31st answers
+        RATE_LIMITED.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Exactly one of phone or memberId.
+              properties:
+                phone: { type: string, description: International form, like +972501234567 }
+                memberId: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The recipient
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PerDiemRecipient" }
+        default: { $ref: "#/components/responses/Problem" }
   /cards/{id}/provisioning/{wallet}:
     post:
       operationId: startPushProvisioning
@@ -6199,7 +6231,7 @@ components:
         institutionId: { type: string, format: uuid }
         decision: { $ref: "#/components/schemas/KybDecision" }
         people: { type: array, items: { $ref: "#/components/schemas/KybPerson" } }
-        checks: { type: array, items: { $ref: "#/components/schemas/KybCheck" }, description: The latest check of each kind for the institution and each person }
+        checks: { type: array, items: { $ref: "#/components/schemas/KybCheck" }, description: "The latest check of each kind for the institution and each person, then any older screening hit that still counts: one not disposed of, or a true match with no later clear from the provider" }
         blocking: { type: array, items: { type: string }, description: What an approval would be refused for today; empty when it is supported }
         pendingApproval: { $ref: "#/components/schemas/ApprovalRequest" }
         proposedByMe: { type: boolean, description: With pendingApproval, true for the compliance member who proposed it, who cannot approve it (T-0926) }
@@ -7683,6 +7715,13 @@ components:
         partyId: { type: string, format: uuid }
         displayName: { type: string, description: The first name and last initial the recipient set; absent when they set none. Member text, shown as text. }
         canReceive: { type: boolean, description: False until the recipient has passed T1 verification }
+    PerDiemRecipient:
+      type: object
+      additionalProperties: false
+      required: [partyId]
+      properties:
+        partyId: { type: string, format: uuid }
+        displayName: { type: string, description: The first name and last initial the recipient set; absent when they set none. Member text, shown as text. }
     RecipientInvite:
       type: object
       required: [id, status, createdAt, expiresAt]
