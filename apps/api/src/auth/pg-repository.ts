@@ -56,6 +56,11 @@ export class PostgresIdentityRepository implements IdentityRepository {
     return r.rows[0] && this.user(r.rows[0]);
   }
 
+  async shareUser(partyId: string): Promise<UserAccount | undefined> {
+    const r = await this.db.query<UserRow>(`select party_id, phone_sealed, status, roles, created_at from identity.user_account where party_id = $1 for share`, [partyId]);
+    return r.rows[0] && this.user(r.rows[0]);
+  }
+
   async findUsers(partyIds: readonly string[]): Promise<Map<string, UserAccount>> {
     const ids = [...new Set(partyIds)];
     if (ids.length === 0) return new Map();
@@ -239,13 +244,16 @@ export class PostgresIdentityRepository implements IdentityRepository {
     return row && { session: session(row), isCurrent: row.is_current };
   }
 
-  async rotateSession(sessionId: string, newHash: string, previousHash: string): Promise<void> {
-    // One statement: the old hash moves to the rotated table as the new one becomes current.
-    await this.db.query(
-      `with s as (update identity.session set current_refresh_hash = $2 where session_id = $1 returning session_id)
-       insert into identity.session_rotated_hash (refresh_hash, session_id) select $3, session_id from s on conflict (refresh_hash) do nothing`,
+  async rotateSession(sessionId: string, newHash: string, previousHash: string): Promise<boolean> {
+    // One statement: the old hash moves to the rotated table as the new one becomes current. The update's own predicate decides, so a
+    // concurrent rotation or revocation that commits first leaves no row to change.
+    const r = await this.db.query(
+      `with s as (update identity.session set current_refresh_hash = $2 where session_id = $1 and current_refresh_hash = $3 and revoked_at is null returning session_id),
+       h as (insert into identity.session_rotated_hash (refresh_hash, session_id) select $3, session_id from s on conflict (refresh_hash) do nothing)
+       select session_id from s`,
       [sessionId, newHash, previousHash],
     );
+    return r.rows.length === 1;
   }
 
   async revokeSession(sessionId: string, reason: string, at: string): Promise<void> {

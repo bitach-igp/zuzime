@@ -340,7 +340,6 @@ export class StaffSso {
     // T-1128: a link accepted through an invite whose post-commit settle failed has a staff row and no token role; the role is reconciled from the
     // staff row before the token is issued, so the next sign-in is whole. A failure here fails the exchange and the code is not consumed.
     if (!(await this.d.team.healRole(rec.party))) throw fail('exchange_stale');
-    const user = (await this.d.identity.findUser(rec.party)) ?? found;
     for (let g = 0; g < MAX_GENERATIONS; g += 1) {
       if (!(await putMarker(this.d.db, { kind: 'sso_code_used', subjectId: row.subject_id, seq: g, value: 'used' }))) {
         if ((await getMarker(this.d.db, 'sso_code_released', row.subject_id, g)) !== undefined) continue;
@@ -352,7 +351,7 @@ export class StaffSso {
         // without the device row, so no session without the alert). T-1127: the event goes to the durable outbox BEFORE the device row, so a
         // failure in between leaves the device unknown and the retry emits again (one row, by key): the alert survives the released claim.
         await recordSignIn(this.d.identity, this.d.events, rec.party, rec.device, now.toISOString());
-        return { tokens: await this.d.tokens.issue({ partyId: rec.party, deviceId: rec.device, roles: user.roles }), institutionId: rec.inst };
+        return { tokens: await this.d.tokens.issue({ partyId: rec.party, deviceId: rec.device }), institutionId: rec.inst };
       } catch (e) {
         await putMarker(this.d.db, { kind: 'sso_code_released', subjectId: row.subject_id, seq: g, value: 'released' });
         throw e;
