@@ -4,8 +4,9 @@
 // The service is a new one each run, so its deferred list (quiet-hours rows, phone included) is dropped with it; `flush` is never called.
 //
 // Limits: no load starts after NOTICE_BUDGET_MS. A sweep still not answered NOTICE_GRACE_MS later is left behind: one `notify` provider error is counted
-// and this process starts no other sweep until that one has ended. A send that throws is counted by the registry's port meter, so the step counts only what
-// that meter cannot see: a sweep that itself threw, and one left behind. Answers and counts carry no phone, token, party id or message.
+// and this process starts no other sweep until that one has ended. A send that throws PROVIDER_UNAVAILABLE is counted by the registry's port meter, so the
+// step counts a sweep that itself threw and one left behind (whose send may be counted again by the meter if it throws later). Any other row that threw is
+// in the answer's `failed`. Answers and counts carry no phone, token, party id or message.
 //
 // No two at once: the step runs under the job's lock. That lock is given back when the job answers, so after a sweep is left behind another worker process
 // may sweep while its last send is still out. That load has no marker yet, so what can then repeat is at most that ONE notice: the left-behind sweep's time

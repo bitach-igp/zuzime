@@ -178,6 +178,29 @@ describe('TST-WAL-003 load notices in the worker (T-1783)', () => {
     expect(w.errors()).toEqual(['notify']);
   });
 
+  it('a notify port that cannot be built is caught and counted, and the next run builds it again', async () => {
+    const providerError = vi.fn();
+    let builds = 0;
+    const step = new LoadNoticesStep({
+      db,
+      flags: { isOn: () => true },
+      market: 'US',
+      identity: {} as never,
+      notify: () => {
+        builds += 1;
+        if (builds === 1) throw new Error('no adapter');
+        return { send: async () => Promise.reject(new Error('unused')) };
+      },
+      metrics: { providerError },
+      time: new FakeTime(),
+    });
+    expect(await step.run(new Date(0))).toEqual({ error: true });
+    expect(providerError.mock.calls).toEqual([['notify']]);
+    expect(await step.run(new Date(0))).toEqual({ scanned: 0, sent: 0, deferred: 0, suppressed: 0, failed: 0 });
+    expect(builds).toBe(2);
+    expect(providerError).toHaveBeenCalledTimes(1);
+  });
+
   it('the whole step is shorter than the time a shutdown waits for running jobs', () => {
     expect([NOTICE_BUDGET_MS, NOTICE_GRACE_MS]).toEqual([10_000, 5_000]);
     expect(NOTICE_BUDGET_MS + NOTICE_GRACE_MS).toBeLessThan(DRAIN_MS);
