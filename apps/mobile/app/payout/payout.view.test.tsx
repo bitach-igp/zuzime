@@ -5,10 +5,15 @@ import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ApiError } from '@zuz/sdk';
 import { ApiProvider, type Api } from '../../src/api.ts';
-import { LocaleProvider, t, type Locale } from '../../src/i18n.ts';
+import { intlLocale, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { PasskeyCancelled } from '../../src/passkeys.ts';
 import NewPayoutScreen, { NewPayoutView } from './new.tsx';
 import { createPayoutModel, forgetUnanswered } from './payout.model.ts';
+import PayoutDetailScreen from './[id].tsx';
+import PayoutListScreen from './index.tsx';
+import { CloseView } from '../settings/close.tsx';
+import { createCloseModel } from '../settings/close.model.ts';
+import { ParamsProvider } from '../../src/navigation.ts';
 
 afterEach(() => {
   cleanup();
@@ -52,13 +57,13 @@ async function fill() {
 }
 
 describe('payout screen (T-1775)', () => {
-  it.each(['en', 'he'] as const)('reviews name, IBAN, amount and reference, then shows the receipt (%s)', async (locale) => {
-    await mount(locale);
+  it.each(['en', 'he'] as const)('reviews name, IBAN, amount and reference, then opens the payout (%s)', async (locale) => {
+    const { router } = await mount(locale);
     await fill();
     for (const value of ['Dana Levi', 'IL620108000000099999999', locale === 'en' ? '₪1,250.50' : '1,250.50 ₪', 'Rent', t('payout.review.wait', locale)]) expect(shown()).toContain(value);
     expect(getComputedStyle(screen.getByTestId('payout-review-iban')).direction).toBe('ltr');
     await press('payout-confirm');
-    expect(shown()).toContain(t('payout.state.cooling_off', locale));
+    expect(router.current()).toBe('/payout/p1');
     expect(shown()).not.toContain('IL620108000000099999999');
     expect(shown()).not.toContain('Dana Levi');
   });
@@ -114,10 +119,184 @@ describe('payout screen (T-1775)', () => {
     expect(model.store.get().form.iban).toBe('');
   });
 
+  it('links to the list', async () => {
+    const { router } = await mount('en');
+    await press('payout-list');
+    expect(router.current()).toBe('/payout');
+  });
+
   it('with payouts off shows no field', async () => {
     await mount('en', 'off');
     expect(shown()).toContain(t('payout.off', 'en'));
     expect(document.querySelectorAll('input')).toHaveLength(0);
     expect(screen.queryAllByRole('button')).toEqual([]);
+  });
+});
+
+const IBAN = 'IL620108000000099999999';
+// An answer with more than the screens may show: nothing but the last four digits reaches them.
+const mine = (over: Record<string, unknown> = {}) => ({ id: 'p1', state: 'cooling_off', amount: { minor: '125050', currency: 'ILS' }, payee: { name: 'Dana Levi', ibanLast4: '9999', iban: IBAN }, reference: 'Rent', createdAt: '2026-12-22T10:00:00Z', scheduledFor: '2026-12-23T10:00:00Z', cancellable: true, ...over });
+
+async function open(locale: Locale, path: '/payout' | '/payout/p1', payouts: Partial<Api['payouts']>) {
+  const router = memoryRouter(path);
+  render(
+    <LocaleProvider value={locale}>
+      <ApiProvider value={{ payouts } as unknown as Api}>
+        <RouterProvider value={router}>
+          <ParamsProvider value={path === '/payout' ? {} : { id: 'p1' }}>{path === '/payout' ? <PayoutListScreen /> : <PayoutDetailScreen />}</ParamsProvider>
+        </RouterProvider>
+      </ApiProvider>
+    </LocaleProvider>,
+  );
+  await act(async () => undefined);
+  return router;
+}
+
+describe('payout list and detail screens (T-1776)', () => {
+  it.each(['en', 'he'] as const)('the list shows each payout and opens it (%s)', async (locale) => {
+    const router = await open(locale, '/payout', { list: async () => ({ items: [mine()], nextCursor: 'c' }) as never });
+    for (const value of ['Dana Levi', t('payout.state.cooling_off', locale), locale === 'en' ? '₪1,250.50' : '1,250.50 ₪', t('payout.list.more', locale)]) expect(shown()).toContain(value);
+    expect(shown()).not.toContain(IBAN);
+    await press('payout-row-p1');
+    expect(router.current()).toBe('/payout/p1');
+  });
+
+  it.each(['en', 'he'] as const)('an empty list offers a new payout (%s)', async (locale) => {
+    const router = await open(locale, '/payout', { list: async () => ({ items: [] }) });
+    expect(shown()).toContain(t('payout.list.empty', locale));
+    await press('payout-new');
+    expect(router.current()).toBe('/payout/new');
+  });
+
+  it.each(['en', 'he'] as const)('the detail shows the last four digits only, and asks before it cancels (%s)', async (locale) => {
+    let cancels = 0;
+    await open(locale, '/payout/p1', { get: async () => mine() as never, cancel: async () => (cancels++, { id: 'p1', state: 'cancelled', amount: { minor: '125050', currency: 'ILS' } }) });
+    for (const value of ['Dana Levi', '9999', 'Rent', t('payout.state.cooling_off', locale), t('payout.receipt.due', locale)]) expect(shown()).toContain(value);
+    expect(shown()).not.toContain(IBAN);
+    expect(getComputedStyle(screen.getByTestId('payout-last4')).direction).toBe('ltr');
+    await press('payout-cancel');
+    expect(cancels).toBe(0);
+    expect(shown()).toContain(t('payout.cancel.ask', locale));
+    await press('payout-cancel-yes');
+    expect(cancels).toBe(1);
+    expect(shown()).toContain(t('payout.state.cancelled', locale));
+    expect(screen.queryByTestId('payout-cancel')).toBeNull();
+    expect(shown()).not.toContain(t('payout.receipt.due', locale));
+  });
+
+  it.each(['en', 'he'] as const)('a reversed payout says why in plain words and that the money is back (%s)', async (locale) => {
+    await open(locale, '/payout/p1', { get: async () => mine({ state: 'reversed', failureCode: 'ACCOUNT_CLOSED', cancellable: false }) as never });
+    for (const key of ['payout.state.reversed', 'payout.failure.ACCOUNT_CLOSED', 'payout.detail.returned'] as const) expect(shown()).toContain(t(key, locale));
+    expect(shown()).not.toContain('ACCOUNT_CLOSED');
+    // The answer still carries a due time; it is shown only while the payout cools off.
+    expect(shown()).not.toContain(t('payout.receipt.due', locale));
+    expect(screen.queryByTestId('payout-cancel')).toBeNull();
+  });
+
+  it('a code with no words of its own is never shown; a payout with no funds to set aside claims no return', async () => {
+    await open('en', '/payout/p1', { get: async () => mine({ state: 'failed', failureCode: 'BANK_SAYS_X17', cancellable: false }) as never });
+    expect(shown()).toContain(t('payout.failure.other', 'en'));
+    expect(shown()).not.toContain('X17');
+    cleanup();
+    await open('en', '/payout/p1', { get: async () => mine({ state: 'failed', failureCode: 'INSUFFICIENT_FUNDS', cancellable: false }) as never });
+    expect(shown()).not.toContain(t('payout.detail.returned', 'en'));
+  });
+
+  it.each(['/payout', '/payout/p1'] as const)('%s with payouts off says so and offers nothing', async (path) => {
+    const gone = async () => Promise.reject(new ApiError(404, { type: 'about:blank', title: 'x', status: 404, code: 'FEATURE_OFF' } as ApiError['problem']));
+    await open('en', path, { list: gone, get: gone });
+    expect(shown()).toContain(t('payout.off', 'en'));
+    expect(screen.queryAllByRole('button')).toEqual([]);
+  });
+});
+
+describe('payout screens, further (T-1776)', () => {
+  it('a return to the list reads it again from the first page', async () => {
+    const asked: (string | undefined)[] = [];
+    let state = 'cooling_off';
+    const list = async (cursor?: string) => (asked.push(cursor), { items: [mine({ state, id: cursor ? 'p2' : 'p1' })], ...(cursor ? {} : { nextCursor: 'c1' }) }) as never;
+    await open('en', '/payout', { list });
+    await press('payout-more');
+    // The root layout renders only the current route, so going to a payout unmounts the list and Back mounts it anew.
+    cleanup();
+    state = 'cancelled';
+    await open('en', '/payout', { list });
+    expect(asked).toEqual([undefined, 'c1', undefined]);
+    expect(shown()).toContain(t('payout.state.cancelled', 'en'));
+    expect(screen.queryByTestId('payout-row-p2')).toBeNull();
+  });
+
+  it.each(['en', 'he'] as const)('an unknown state and reason show general words, and Cancel follows cancellable alone (%s)', async (locale) => {
+    const odd = { state: 'on_review_at_bank', failureCode: 'BANK_SAYS_X17' };
+    await open(locale, '/payout/p1', { get: async () => mine({ ...odd, cancellable: undefined }) as never });
+    expect(shown()).toContain(t('payout.state.other', locale));
+    expect(shown()).not.toMatch(/on_review|X17|payout\.state/);
+    expect(screen.queryByTestId('payout-cancel')).toBeNull();
+    cleanup();
+    await open(locale, '/payout/p1', { get: async () => mine(odd) as never });
+    expect(screen.getByTestId('payout-cancel')).toBeTruthy();
+    cleanup();
+    await open(locale, '/payout', { list: async () => ({ items: [mine(odd)] }) as never });
+    expect(shown()).toContain(t('payout.state.other', locale));
+    expect(shown()).not.toMatch(/on_review|X17|payout\.state/);
+  });
+
+  it.each(['en', 'he'] as const)('closing: the words fit the button, and point at support without it (%s)', async (locale) => {
+    for (const on of [true, false]) {
+      const closure = { state: 'blocked', blockedReason: 'NO_REFUND_SOURCE', balances: [{ currency: 'ILS', available: { minor: '12000', currency: 'ILS' }, holds: { minor: '0', currency: 'ILS' } }], refunds: [] };
+      const model = createCloseModel({ closure: { get: async () => closure as never, close: async () => closure as never }, status: { get: async () => ({ capabilities: { payouts: on ? 'ok' : 'off' } }) as never }, newKey: () => 'key-00000000' });
+      const router = memoryRouter('/settings/close');
+      render(
+        <LocaleProvider value={locale}>
+          <RouterProvider value={router}>
+            <CloseView model={model} />
+          </RouterProvider>
+        </LocaleProvider>,
+      );
+      await act(async () => undefined);
+      expect(shown()).toContain(t(on ? 'close.blocked.NO_REFUND_SOURCE.payout' : 'close.blocked.NO_REFUND_SOURCE', locale));
+      if (on) {
+        await press('close-payout');
+        expect(router.current()).toBe('/payout/new');
+      } else expect(screen.queryByTestId('close-payout')).toBeNull();
+      cleanup();
+    }
+  });
+});
+
+describe('telling payouts apart, and a cancel in flight (T-1776)', () => {
+  const when = (iso: string, locale: Locale) => new Date(iso).toLocaleString(intlLocale(locale));
+  const [OLD, NEW] = ['2026-11-20T08:15:00Z', '2026-12-22T10:00:00Z'];
+
+  it.each(['en', 'he'] as const)('two payouts alike in all but the time show and speak their own date and time (%s)', async (locale) => {
+    const settled = { state: 'settled', cancellable: false, scheduledFor: undefined };
+    await open(locale, '/payout', { list: async () => ({ items: [mine({ ...settled, id: 'p1', createdAt: NEW }), mine({ ...settled, id: 'p2', createdAt: OLD })] }) as never });
+    expect(when(NEW, locale)).not.toBe(when(OLD, locale));
+    for (const [id, at] of [['p1', NEW], ['p2', OLD]] as const) {
+      const el = screen.getByTestId(`payout-row-${id}`);
+      expect(el.textContent).toContain(when(at, locale));
+      for (const value of ['Dana Levi', t('payout.state.settled', locale), locale === 'en' ? '₪1,250.50' : '1,250.50 ₪', when(at, locale)]) expect(el.getAttribute('aria-label')).toContain(value);
+    }
+  });
+
+  it.each(['en', 'he'] as const)('the detail shows when the payout was made (%s)', async (locale) => {
+    await open(locale, '/payout/p1', { get: async () => mine({ createdAt: OLD }) as never });
+    expect(shown()).toContain(t('payout.detail.created', locale));
+    expect(shown()).toContain(when(OLD, locale));
+  });
+
+  it('Retry is not offered while a cancel is in flight', async () => {
+    let reads = 0;
+    let cancels = 0;
+    await open('en', '/payout/p1', {
+      get: async () => (++reads === 2 ? Promise.reject(new TypeError('network')) : (mine() as never)),
+      cancel: async () => (++cancels === 1 ? Promise.reject(new TypeError('network')) : new Promise<never>(() => undefined)),
+    });
+    await press('payout-cancel');
+    await press('payout-cancel-yes');
+    expect(screen.getByTestId('payout-retry')).toBeTruthy();
+    await press('payout-cancel');
+    await press('payout-cancel-yes');
+    expect(screen.queryByTestId('payout-retry')).toBeNull();
   });
 });
