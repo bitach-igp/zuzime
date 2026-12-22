@@ -25,8 +25,8 @@ export type Fetcher = (url: string, init: { signal: AbortSignal; redirect: 'manu
 /** The default transport: resolves once and connects only to the address it checked, within the limits above. */
 export function cimdFetcher(resolve: Resolver, connect?: PinnedDeps['connect']): Fetcher {
   const send = pinnedHttps({ resolve, isPublic: isPublicAddress, ...(connect ? { connect } : {}) });
-  // One byte past the cap, so that an over-long document is seen as over-long.
-  return (url, init) => send(url, { method: 'GET', headers: { accept: 'application/json', 'user-agent': 'zuzime-client-metadata' }, signal: init.signal, deadlineMs: CIMD_TIMEOUT_MS, maxBytes: CIMD_MAX_BYTES + 1 });
+  // Past the cap by one byte, and by the three of a byte-order mark that is dropped, so that an over-long document is seen as over-long.
+  return (url, init) => send(url, { method: 'GET', headers: { accept: 'application/json', 'user-agent': 'zuzime-client-metadata' }, signal: init.signal, deadlineMs: CIMD_TIMEOUT_MS, maxBytes: CIMD_MAX_BYTES + 4 });
 }
 
 export class CimdRegistry {
