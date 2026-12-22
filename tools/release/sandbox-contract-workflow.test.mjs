@@ -353,3 +353,19 @@ test('the awsEnv guard fails on a new name, a wired name, an env() read of a lis
   assert.match(problems(`${sandboxSource}\nawsEnv('SANDBOX_SES_SECRET_KEY')`), /SANDBOX_SES_SECRET_KEY looks like a secret/);
   assert.match(problems(sandboxSource.replaceAll("awsEnv('SANDBOX_SES_TO')", 'undefined')), /SANDBOX_SES_TO is in AWS_UNWIRED but no test reads it/);
 });
+
+// T-1729. The per-diem move check moves money between two per-diem accounts: a person runs it on their own PC. No workflow sets its opt-in, and
+// this workflow runs no apps/api test at all, so neither the schedule nor a manual dispatch can reach it.
+test('no workflow can run the per-diem move check: its opt-in is in no workflow file and this workflow runs the adapter suites only', () => {
+  const dir = path.join(root, '.github/workflows');
+  for (const f of fs.readdirSync(dir)) assert.doesNotMatch(fs.readFileSync(path.join(dir, f), 'utf8'), /CROWDED_SANDBOX_PERDIEM|per-diem-move\.sandbox/, f);
+  for (const b of runBlocks(code)) {
+    if (/vitest/.test(b)) assert.match(b, /pnpm --filter @zuz\/adapters exec vitest run/, b);
+    assert.doesNotMatch(b, /@zuz\/api|apps\/api|pnpm test/, b);
+  }
+  const check = read('apps/api/src/wallet/per-diem-move.sandbox.test.ts');
+  assert.match(check, /const on = process\.env\.CROWDED_SANDBOX_PERDIEM_MOVE === '1';/);
+  assert.match(check, /describe\.skipIf\(!on\)\('Crowded per-diem move sandbox'/);
+  assert.equal(check.match(/\bdescribe\b[.(]/g).length, 1);
+  assert.match(read('apps/api/src/wallet/test-per-diem-move-check.ts'), /if \(env\['CROWDED_SANDBOX_PERDIEM_MOVE'\] !== '1'\) return undefined;/);
+});

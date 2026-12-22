@@ -351,6 +351,9 @@ proof of step 12 checked 0 accounts and 0 postings.
 - **Expected:** the send is accepted and reaches its end state; the sender's balance falls and the recipient's rises by the
   same amount. Copy the app's own status wording, in order. If `p2p.enabled` is off in staging, the app shows no send
   button: record `BLOCKED: flag off (p2p.enabled)`, with no flag changed here.
+- **The bank side:** a send in the app moves ledger balances only. The bank transfer of a member send is checked
+  separately, by the command in [sandbox-contracts.md](../setup/sandbox-contracts.md) (T-1729); the member's own start of
+  that transfer is T-1148.
 - **Stop when:** the two balances disagree at the end state, or the send does not reach one. Do not send again to get a
   pass. Stop and report.
 - **Evidence:** screenshots of both phones with names, amounts and ids hidden; the status words in order; `balances agree`
