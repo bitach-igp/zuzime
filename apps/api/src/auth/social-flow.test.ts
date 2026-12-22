@@ -222,9 +222,14 @@ describe('browser sign-in (T-1916, TST-AUTH-004)', () => {
     const m = await member();
     const { identity, tokens, clock, authEvents, socialLinks } = app.services;
     const social = new SocialFlows({ flags, port: idp, identity, tokens, clock, events: authEvents, links: socialLinks, callbackUrl: SOCIAL_TEST.callbackUrl, providerWaitMs: 20 });
+    const before = await flows();
     const flow = await web.start('apple', m.device);
-    vi.spyOn(idp(), 'exchangeCode').mockReturnValue(new Promise<FederatedIdentity>(() => undefined));
+    let fail = (_: Error): void => undefined;
+    vi.spyOn(idp(), 'exchangeCode').mockReturnValue(new Promise<FederatedIdentity>((_, reject) => (fail = reject)));
     expect(await social.callback({ state: flow.state, code: `ok:${m.name}` })).toBe('zuz://auth/social?error=unavailable');
+    expect(await flows()).toBe(before);
+    fail(new Error('late')); // an answer after the bound is dropped: an unhandled rejection fails the run
+    await new Promise((r) => setTimeout(r, 5));
     vi.spyOn(idp(), 'authorizationUrl').mockReturnValue(new Promise(() => undefined));
     await expect(social.start({ provider: 'apple', deviceId: m.device, challenge: 'c'.repeat(43) })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
   });

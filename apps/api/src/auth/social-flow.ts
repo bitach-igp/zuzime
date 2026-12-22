@@ -74,7 +74,7 @@ export class SocialFlows {
     return { providers: (await this.redirectUri()) === undefined ? [] : [...SOCIAL_PROVIDERS] };
   }
 
-  /** Every operation begins here; the callback and the exchange ask again, so switching the flag off ends flows already started. */
+  /** Every operation begins here; the callback and the exchange ask again, so a flow already started is refused while the flag is off. */
   async requireOn(): Promise<string> {
     const uri = await this.redirectUri();
     if (uri === undefined) throw new DomainError('FEATURE_OFF', 'Sign in with Apple and Google is not available');
