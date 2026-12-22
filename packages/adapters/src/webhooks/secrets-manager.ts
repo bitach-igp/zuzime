@@ -45,7 +45,8 @@ function parse(text: string | undefined): Stored {
   }
   const stored = value as Partial<Stored> | null;
   const texts = [stored?.previous, stored?.previousUntil, stored?.rotatedAt];
-  if (typeof stored?.current !== 'string' || !Array.isArray(stored.keys) || !texts.every((t) => t === undefined || typeof t === 'string')) throw unavailable();
+  const isKey = (k: Partial<Stored['keys'][number]> | null): boolean => typeof k?.hash === 'string' && typeof k.at === 'number';
+  if (typeof stored?.current !== 'string' || !Array.isArray(stored.keys) || !stored.keys.every(isKey) || !texts.every((t) => t === undefined || typeof t === 'string')) throw unavailable();
   return stored as Stored;
 }
 
@@ -71,6 +72,7 @@ export class SecretsManagerWebhookSecrets implements WebhookSecretStore {
     const hit = this.#cache.get(endpointId);
     // An entry from after `at` means the clock moved back: its age is unknown, so it is read again.
     if (hit && at >= hit.at && at - hit.at < CACHE_MS) return live(hit.secret, at);
+    if (hit) this.#cache.delete(endpointId);
     const changes = this.#changes;
     const found = await this.#read(name);
     if (!found) return undefined;
@@ -92,7 +94,8 @@ export class SecretsManagerWebhookSecrets implements WebhookSecretStore {
       this.#drop(endpointId);
     }
     const found = await this.#read(name);
-    if (!found) throw deleted();
+    // It exists and was not read: the endpoint is gone only where a deletion is scheduled.
+    if (!found) throw (await this.#scheduled(name)) ? deleted() : unavailable();
     const { keys: _keys, ...stored } = found.stored;
     return live(stored, this.#now());
   }

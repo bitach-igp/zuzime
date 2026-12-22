@@ -92,7 +92,10 @@ export const ROTATION_KEYS_KEPT = 100;
 
 export interface WebhookSecretStore {
   get(endpointId: string): Promise<WebhookSecret | undefined>;
-  /** Put-if-absent: never overwrites; answers the stored secret. */
+  /**
+   * Put-if-absent: never overwrites; answers the stored secret. A store that removes a secret by scheduling its deletion
+   * (Secrets Manager) throws EventsError UNKNOWN_ENDPOINT while that deletion is pending; the in-memory store creates anew.
+   */
   create(endpointId: string, secret: string): Promise<WebhookSecret>;
   /**
    * `current` becomes `previous` and `secret` the current one, atomically. A call whose key hash is among those remembered

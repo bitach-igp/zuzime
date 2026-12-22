@@ -291,8 +291,21 @@ describe('SecretsManagerWebhookSecrets: rotation', () => {
     const ended = { current: 'whsec_two', rotatedAt: next.rotatedAt };
     expect(await store.get(ID)).toEqual(ended);
     expect(await store.create(ID, 'whsec_x')).toEqual(ended);
-    // A rotation's answer keeps the end it wrote; the value that ended is not in it.
-    expect(await store.rotate(ID, { ...next, rotatedAt: clock.now().toISOString() })).toMatchObject({ current: expect.any(String), previousUntil: expect.any(String) });
+  });
+
+  it('a repeat of a remembered key answers without a previous secret from its end on, and keeps the end', async () => {
+    const { clock, fake, store } = setup();
+    await store.create(ID, 'whsec_one');
+    // An end well before the key is forgotten.
+    const next = { ...rotation(clock, 'whsec_two', 'a'), previousUntil: new Date(clock.now().getTime() + HOUR).toISOString() };
+    await store.rotate(ID, next);
+    const repeat = () => store.rotate(ID, { ...next, secret: 'whsec_repeat', rotatedAt: clock.now().toISOString() });
+    const ended = { current: 'whsec_two', previousUntil: next.previousUntil, rotatedAt: next.rotatedAt };
+    clock.advance(HOUR - 1);
+    expect(await repeat()).toEqual({ ...ended, previous: 'whsec_one' });
+    clock.advance(1);
+    expect(await repeat()).toEqual(ended);
+    expect(fake.count('putSecretValue')).toBe(1);
   });
 
   it('a rotation in this process or another at once takes effect after the first, and neither is lost', async () => {
@@ -369,6 +382,42 @@ describe('SecretsManagerWebhookSecrets: rotation', () => {
   });
 });
 
+describe('SecretsManagerWebhookSecrets: a secret that exists and cannot be read', () => {
+  it('create answers PROVIDER_UNAVAILABLE unless a deletion is scheduled', async () => {
+    const { fake, store } = setup();
+    await store.create(ID, 'whsec_one');
+    fake.before = (method) => {
+      if (method === 'getSecretValue') throw awsError('ResourceNotFoundException');
+    };
+    await expect(store.create(ID, 'whsec_two')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    fake.secrets.get(NAME)!.deletedDate = new Date();
+    fake.before = (method) => {
+      if (method === 'createSecret') throw awsError('ResourceExistsException');
+    };
+    await expect(store.create(ID, 'whsec_two')).rejects.toMatchObject({ code: 'UNKNOWN_ENDPOINT' });
+  });
+
+  it.each([
+    ['get', (s: WebhookSecretStore) => s.get(ID)],
+    ['create', (s: WebhookSecretStore) => s.create(ID, MARKER)],
+    ['rotate', (s: WebhookSecretStore, clock: AdvanceableClock) => s.rotate(ID, rotation(clock, MARKER, 'a'))],
+    ['remove', (s: WebhookSecretStore) => s.remove(ID)],
+  ] as const)('a failing describe makes %s PROVIDER_UNAVAILABLE with no value', async (_name, run) => {
+    const { clock, fake, store } = setup();
+    await store.create(ID, MARKER);
+    await store.remove(ID);
+    fake.before = (method, input) => {
+      if (method === 'describeSecret') throw awsError('ThrottlingException', { ...input, marker: MARKER });
+    };
+    const error = await run(store, clock).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(error).toMatchObject({ name: 'EventsError', code: 'PROVIDER_UNAVAILABLE' });
+    expect(`${String(error)} ${inspect(error, { depth: 10, showHidden: true })}`).not.toContain(MARKER);
+  });
+});
+
 describe('SecretsManagerWebhookSecrets: cache', () => {
   it('serves for 5 minutes and reads again after', async () => {
     const { clock, fake, store, other } = setup();
@@ -394,6 +443,22 @@ describe('SecretsManagerWebhookSecrets: cache', () => {
     const reads = fake.count('getSecretValue');
     await store.get(ID);
     expect(fake.count('getSecretValue')).toBe(reads + 1);
+  });
+
+  it('drops an entry that a read finds expired', async () => {
+    const start = Date.parse('2026-11-01T10:00:00Z');
+    let now = start;
+    const fake = new FakeSecrets();
+    const store = new SecretsManagerWebhookSecrets({ client: fake, prefix: PREFIX, clock: { now: () => new Date(now) } });
+    await store.create(ID, 'whsec_one');
+    await store.get(ID);
+    now = start + CACHE_MS;
+    fake.before = () => {
+      throw awsError('ThrottlingException');
+    };
+    await expect(store.get(ID)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    now = start + 1;
+    await expect(store.get(ID)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
   });
 
   it('a cached secret past its end is read without it', async () => {
@@ -476,15 +541,18 @@ describe('SecretsManagerWebhookSecrets: failures and values', () => {
     }
   });
 
-  it.each([`{"current":"${MARKER}`, `"${MARKER}"`, `{"current":7,"keys":[],"x":"${MARKER}"}`, `{"current":"${MARKER}"}`, 'null'])('a stored value of another shape is PROVIDER_UNAVAILABLE with no value (%#)', async (stored) => {
+  it.each([`{"current":"${MARKER}`, `"${MARKER}"`, `{"current":7,"keys":[],"x":"${MARKER}"}`, `{"current":"${MARKER}"}`, 'null', `{"current":"${MARKER}","keys":[null]}`, `{"current":"${MARKER}","keys":["${MARKER}"]}`, `{"current":"${MARKER}","keys":[{"hash":7,"at":0}]}`, `{"current":"${MARKER}","keys":[{"hash":"h"}]}`])('a stored value of another shape is PROVIDER_UNAVAILABLE with no value (%#)', async (stored) => {
     const { fake, store } = setup();
     await fake.createSecret({ Name: NAME, SecretString: stored });
     const error = await store.get(ID).then(
       () => undefined,
       (e: unknown) => e,
     );
-    expect(error).toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(error).toMatchObject({ name: 'EventsError', code: 'PROVIDER_UNAVAILABLE', message: 'The webhook secret store is unavailable' });
     expect(shown(error)).not.toContain(MARKER);
+    const rotated = fake.secrets.get(NAME)!;
+    await expect(store.rotate(ID, rotation(fixedClock() as AdvanceableClock, 'whsec_two', 'a'))).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(rotated.versions.size).toBe(1);
   });
 
   it('the store shows no value when inspected or serialised, and logs none', async () => {
