@@ -70,6 +70,7 @@ export interface LastRecipientAnswer {
   context?: LastRecipientContext | undefined;
 }
 export type MyReferral = Schemas['MyReferral'];
+export type MyQualification = Schemas['MyQualification'];
 export type OtpPurpose = 'register' | 'recovery';
 export type PayoutRequest = Schemas['PayoutRequest'];
 export type Payout = Schemas['Payout'];
@@ -103,6 +104,12 @@ export interface ReferralApi {
   mine(): Promise<MyReferral>;
   create(): Promise<MyReferral>;
   rotate(): Promise<MyReferral>;
+}
+
+/** The member's own qualification standing (T-1756, `phase1.qualification`): off answers FEATURE_OFF (404) to both. Asking takes no Idempotency-Key: repeating it changes nothing. */
+export interface QualificationApi {
+  mine(): Promise<MyQualification>;
+  request(): Promise<MyQualification>;
 }
 
 export interface AuthApi {
@@ -424,6 +431,7 @@ export interface Api {
   legal: LegalApi;
   recipientProfile: RecipientProfileApi;
   referral: ReferralApi;
+  qualification: QualificationApi;
   requestLinks: RequestLinkApi;
   recipientInvites: RecipientInvitesApi;
   perDiem: PerDiemApi;
@@ -596,6 +604,10 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
     recipientProfile: {
       get: () => client.get('/me/recipient-profile'),
       set: (patch) => client.patch('/me/recipient-profile', { body: patch }),
+    },
+    qualification: {
+      mine: () => client.get('/me/qualification'),
+      request: () => client.post('/me/qualification/request'),
     },
     referral: {
       mine: () => client.get('/me/referral'),

@@ -109,6 +109,18 @@ describe('request links and recipient invites binding (T-1136)', () => {
     for (const s of seen) expect(Object.keys(s.headers).filter((h) => /idempotency|step-up/i.test(h))).toEqual([]);
   });
 
+  it('binds the two qualification operations (T-1756) with these methods and paths, and asking sends no body, idempotency key or step-up', async () => {
+    const standing = { status: 'pending', reasonCategory: null, updatedAt: '2026-12-20T10:00:00Z' } as const;
+    const { api, seen } = wire({ status: 200, body: standing });
+    expect(await api.qualification.mine()).toEqual(standing);
+    expect(await api.qualification.request()).toEqual(standing);
+    expect(seen.map((s) => [s.method, s.url, s.body])).toEqual([
+      ['GET', '/v1/me/qualification', undefined],
+      ['POST', '/v1/me/qualification/request', undefined],
+    ]);
+    for (const s of seen) expect(Object.keys(s.headers).filter((h) => /idempotency|step-up/i.test(h))).toEqual([]);
+  });
+
   it('surfaceOn over the referral read is true only while the flag is on', async () => {
     expect(await surfaceOn(() => wire().api.referral.mine())).toBe(true);
     expect(await surfaceOn(() => wire(problem(404, 'FEATURE_OFF')).api.referral.mine())).toBe(false);
