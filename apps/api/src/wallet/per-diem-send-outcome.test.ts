@@ -111,7 +111,7 @@ const run = (w: World) =>
   );
 const refuse = (w: World) => refuseUnsentMove(w.move, w.send, NOW);
 const read = (w: World) => readSend(db, w.send);
-const finish = (w: World, opts?: { answered?: boolean }) => finishSend(deps, w.send.id, LATER, opts);
+const finish = (w: World) => finishSend(deps, w.send.id, LATER);
 const rowOf = async (w: World) => (await sendById(db, w.send.id))!;
 const legId = async (w: World, leg: 'out' | 'in' | 'undo') => (await w.move.transfers.byKey(legKey(w.send.workflowId, leg)))!.id;
 const givenBack = async (w: World) => (await db.query(`select 1 from billing.entitlement_consumption where idempotency_key = $1`, [`${w.send.workflowId}:usage:return`])).rows.length;
@@ -348,7 +348,7 @@ describe('finishSend: an end is recorded once (TST-PAY-012)', () => {
     const review = await stuckWorld();
     sim.moves = [];
     for (const [w, state] of [[pending, 'started'], [held, 'held'], [review, 'started']] as const) {
-      expect(await finish(w, { answered: true })).toBeUndefined();
+      expect(await finish(w)).toBeUndefined();
       expect((await rowOf(w)).state).toBe(state);
       expect(await givenBack(w)).toBe(0);
       expect(await marker(w)).toBeUndefined();
@@ -357,18 +357,18 @@ describe('finishSend: an end is recorded once (TST-PAY-012)', () => {
     expect(sim.moves).toHaveLength(0);
   });
 
-  it('`answered` writes the notice marker with the end', async () => {
+  it('writes no notice marker with an end: only the notice itself does (T-1901)', async () => {
     const w = await world();
     await run(w);
-    expect(await finish(w, { answered: true })).toEqual({ state: 'settled' });
+    expect(await finish(w)).toEqual({ state: 'settled' });
     expect(SEND_NOTICE_MARKER).toBe('perdiem_send_notice');
-    expect(await marker(w)).toBe('answered');
+    expect(await marker(w)).toBeUndefined();
   });
 
   it('a give-back that fails records nothing at all; the next call records both', async () => {
     const w = await returnedWorld();
     const broken: SendOutcomeDeps = { db, limits: { giveBack: async () => Promise.reject(new Error('process died')) } };
-    await expect(finishSend(broken, w.send.id, LATER, { answered: true })).rejects.toThrow('process died');
+    await expect(finishSend(broken, w.send.id, LATER)).rejects.toThrow('process died');
     expect((await rowOf(w)).state).toBe('started');
     expect(await marker(w)).toBeUndefined();
     expect(await finish(w)).toEqual({ state: 'returned' });
