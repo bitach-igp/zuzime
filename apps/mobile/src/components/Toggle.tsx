@@ -15,7 +15,7 @@ export interface ToggleProps {
 export function Toggle({ label, hint, value, onChange, disabled = false, testID }: ToggleProps) {
   const th = useTheme();
   return (
-    <Pressable accessibilityRole="switch" accessibilityLabel={label} {...(hint !== undefined ? { accessibilityHint: hint } : {})} accessibilityState={{ checked: value, disabled }} disabled={disabled} onPress={() => onChange(!value)} testID={testID} style={[styles.row, { gap: th.space[3], minHeight: 44, opacity: disabled ? 0.4 : 1 }]}>
+    <Pressable accessibilityRole="switch" accessibilityLabel={label} {...(hint !== undefined ? { accessibilityHint: hint } : {})} accessibilityState={{ checked: value, disabled }} aria-checked={value} aria-disabled={disabled} disabled={disabled} onPress={() => onChange(!value)} testID={testID} style={[styles.row, { gap: th.space[3], minHeight: 44, opacity: disabled ? 0.4 : 1 }]}>
       <View style={styles.text}>
         <Txt variant="body">{label}</Txt>
         {hint ? (

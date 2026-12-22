@@ -2,7 +2,7 @@
 // T-1267: the Help hub renders inside the provider the root layout mounts, shows only the contacts that exist, has no chat row,
 // and offers Emergency only with a number. A deep link to Emergency without a number lands on a calm not-available screen.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type * as ReactNative from 'react-native';
 import { createRootDeps, RootLayoutView } from '../_layout.tsx';
 import { COPY, type Locale } from '../../src/i18n.ts';
@@ -82,6 +82,38 @@ describe('Help hub (T-1267)', () => {
       expect(keys).toContain('emergency.subtitle');
       for (const k of keys) expect(COPY[locale][k], `${locale} ${k}`).not.toMatch(/\bcase\b|location|funder|family|minute|call you back|\{sla\}|\{caseId\}|פנייה|מיקום|מממן|משפחה|דקה|דקות|נחזור/i);
     }
+  });
+});
+
+describe('Write to us (T-1859)', () => {
+  function hub(on: boolean, cases: number) {
+    const base = createRootDeps({ apiUrl: 'http://localhost:3000', appEnv: 'development' });
+    const api = {
+      ...base.api,
+      help: { list: async () => ({ items: Array.from({ length: cases }, (_, i) => ({ id: String(i) })) }) },
+      club: { getCapabilities: async () => ({ features: { 'concierge.partner': on }, entitlements: {} }) },
+    } as unknown as typeof base.api;
+    const router = memoryRouter('/help');
+    render(
+      <RootLayoutView deps={{ ...base, api }} router={router} segments={['help']} ready={false}>
+        <HelpHubScreen />
+      </RootLayoutView>,
+    );
+    return router;
+  }
+
+  for (const [on, cases] of [[true, 0], [false, 1]] as const) {
+    it(`the row opens the cases (flag ${on ? 'on' : 'off'}, ${cases} cases)`, async () => {
+      const router = hub(on, cases);
+      fireEvent.click(await waitFor(() => screen.getByTestId('help-write')));
+      expect(router.current()).toBe('/help/cases');
+    });
+  }
+
+  it('the flag off and no case shows no row', async () => {
+    hub(false, 0);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByTestId('help-write')).toBeNull();
   });
 });
 

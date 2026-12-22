@@ -906,3 +906,11 @@ describe('The qualification row on Home (T-1756)', () => {
     expect(router.current()).toBe('/settings/qualification');
   });
 });
+
+describe('the Notifications row (T-1844)', () => {
+  it('the row opens the route', () => {
+    const router = memoryRouter('/(tabs)/home');
+    createHomeModel({ wallet: {} as never, kyc: {} as never, cards: {} as never, router, now: () => new Date('2026-11-10T09:00:00Z') }).goNotifications();
+    expect(router.current()).toBe('/settings/notifications');
+  });
+});
