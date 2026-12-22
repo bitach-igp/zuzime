@@ -7,7 +7,9 @@ import { money, type Money } from '@zuz/domain';
 import type { AdminActor, DepositRail, OpsCase, OpsCaseFilter, OpsCaseKind, OpsCaseStatus } from '../data/types.ts';
 
 /** The queue's order: money with no owner first, then what the bank statement disagrees with, then the proofs. */
-export const KINDS: readonly OpsCaseKind[] = ['suspense', 'deposit_not_on_statement', 'payout_account_mismatch', 'balance_break', 'system_total_break', 'unbalanced_journal', 'kyb_application', 'subaccount_owner_failed', 'card_dispute', 'fx_conversion_unclear',
+export const KINDS: readonly OpsCaseKind[] = ['suspense', 'deposit_not_on_statement', 'payout_account_mismatch',
+  // T-1907: payouts a person has to check.
+  'payout_outcome_unknown', 'payout_webhook_unmatched', 'balance_break', 'system_total_break', 'unbalanced_journal', 'kyb_application', 'subaccount_owner_failed', 'card_dispute', 'fx_conversion_unclear',
   'per_diem_move_stuck', 'per_diem_move_resume_blocked', 'per_diem_credit_stuck', 'allowance_rail_conflict', 'allowance_resume_blocked', 'allowance_payment_conflict', 'allowance_late_leg', 'perdiem_owner_rejected',
   'per_diem_open_unconfirmed', 'per_diem_closure_blocked',
   // T-1444: the projection's cases, after the money paths' own.
@@ -47,6 +49,8 @@ export const KIND_WORDS: Record<OpsCaseKind, { label: string; hint: string }> = 
   projection_authorization_rejected: { label: 'Card authorization listing refused', hint: 'A listing of a per-diem card\'s authorizations was refused as invalid (a currency that is not USD, or a row outside the window asked for), so the authorizations of that window were not recorded. Nothing was edited and no money moved. The window is in the payload; check the card listing for that account and raise it with the bank in writing; read RUN-03.' },
   projection_authorization_unavailable: { label: 'Card authorization listing unavailable', hint: "One week of a per-diem card's authorizations could not be read from the bank for four sweep runs in a row (a day), while the other weeks were read, so a malformed row at the bank is likelier than an outage. The week is in the payload. Nothing was edited and no money moved; the member's balance is the bank's. Check the card listing for that account and raise it with the bank in writing; read RUN-03. Resolving does not reopen it while the same run of failures goes on; a new one after a good read opens a new case." },
   projection_authorization_failing: { label: 'Card authorization sweep failing', hint: "One per-diem card's authorization sweep failed with an error of ours (not a bank outage) in four runs in a row, a day. The error class is in the payload, never a message. Nothing was edited and no money moved; the member's balance is the bank's. Ask engineering to read the worker log for that account; read RUN-03. A run where half the cards failed is left to the job alarm and writes no case.", },
+  payout_outcome_unknown: { label: 'Payout outcome unknown', hint: "A payout was sent to the bank and no answer was had. The member's money stays reserved and the member was told it is being checked. Ask the bank whether it has this payout; read RUN-01. No staff action settles or returns it yet, so resolve only once the payout reads settled or failed. Resolving moves no money." },
+  payout_webhook_unmatched: { label: 'Payout message to check', hint: 'The bank sent a status for a payout that could not be applied: no payout of ours answers it, or it says paid for one already ended. Check the payload against the bank; read RUN-01. Resolving moves no money.' },
   subaccount_owner_failed: { label: 'Member owner refused', hint: 'The vendor refused a member sub-account owner, so loads to it wait uncredited. Fix or re-invite the owner at the vendor, then resolve this case: that lets the loads be credited. Dismissing keeps them blocked and the case reopens when the next load is blocked.' },
 };
 

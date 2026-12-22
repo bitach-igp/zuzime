@@ -39,10 +39,18 @@ export const COOL_OFF_MS = 24 * 60 * 60_000;
 /** A first payout to a payee above this cools off (REQ-PO-002: ₪2,000). */
 export const COOL_OFF_THRESHOLD_MINOR = 200_000n;
 export const FAILED_TEMPLATE = 'money.payout_failed';
+export const CHECKING_TEMPLATE = 'money.payout_checking';
+/** `ops.workflow_marker` kind: this payout (the transfer) is held for a person (T-1907). Written once, last in the hold. */
+const HELD_KIND = 'payout_unconfirmed';
+export const HELD_CASE = 'payout_outcome_unknown';
+export const UNMATCHED_CASE = 'payout_webhook_unmatched';
 export type PayoutState = 'cooling_off' | 'awaiting_second_approval' | 'submitted' | 'processing' | 'settled' | 'failed' | 'reversed' | 'rejected' | 'cancelled';
 /** A second finance member rejected the payout: the transfer fails with this code before anything moved. */
 export const REJECTED = 'REJECTED';
-/** A payout the rail never took (it was down) is retried by the sweep from this age, and failed (reversed, the member told) at STRANDED_AFTER_MS (T-0541, RUN-01). */
+/**
+ * A payout sent to the rail with no reference recorded is retried by the sweep from RETRY_AFTER_MS. When an attempt still fails
+ * STRANDED_AFTER_MS after the first, it is held for a person (T-0541, T-1907, RUN-01): the rail may have it, so nothing reverses it by itself.
+ */
 export const RETRY_AFTER_MS = 5 * 60_000;
 export const STRANDED_AFTER_MS = 30 * 60_000;
 /** A payout whose second approval was never given within its time (T-0540): failed, and its reserve released. */
@@ -67,6 +75,8 @@ export interface PayoutView {
   state: PayoutState;
   amount: ReturnType<typeof toWire>;
   scheduledFor?: string;
+  /** Present and true while the payout is held for a person because the rail's answer is not known (T-1907). */
+  beingChecked?: true;
 }
 
 /** One institution payout as the list shows it; names come from the handler, which knows the staff. */
@@ -108,8 +118,15 @@ export interface PayoutActivities {
   expireIfDue(transfer: Transfer, input: PayoutInput, now: Date): Promise<Transfer | undefined>;
   /** True when the vendor has a payout for this transfer (its webhook finishes it). */
   atRail(transfer: Transfer): Promise<boolean>;
-  /** A submitted (or cooled-off, `pending`) payout the rail still refuses 30 minutes after its first attempt: failed and reversed once, the payer told, a case opened. Undefined when it is not due. */
-  stranded(transfer: Transfer, now: Date): Promise<Transfer | undefined>;
+  /** True when the payout is held for a person: the rail is not asked again. */
+  isHeld(transfer: Transfer): Promise<boolean>;
+  /**
+   * After a failed attempt: a payout the rail may have, with no reference recorded, is held once 30 minutes have passed since its first
+   * attempt: its money stays where it is, one case is opened and the payer told. Undefined when it is not due.
+   */
+  holdIfUnknown(transfer: Transfer, now: Date): Promise<Transfer | undefined>;
+  /** A final status the rail sent for this payout before its reference was recorded. */
+  keptOutcome(transfer: Transfer, payoutId: string): Promise<{ status: 'settled' | 'failed'; failureReason?: string } | undefined>;
   /** The journal (from the reserve, or the wallet when nothing was reserved → partner_settlement) and the vendor pull, both keyed by the workflow id. */
   submit(transfer: Transfer, input: PayoutInput, workflowId: string, now: Date): Promise<{ transfer: Transfer; payout: VendorPayout }>;
   settle(transfer: Transfer, now: Date): Promise<Transfer>;
@@ -121,7 +138,7 @@ export interface PayoutRun {
   workflowId: string;
   transfer: Transfer;
   /** Why the run stopped short of the vendor, when it did. */
-  waiting?: 'cooling_off' | 'approval';
+  waiting?: 'cooling_off' | 'approval' | 'review';
   replayed: boolean;
 }
 
@@ -133,6 +150,7 @@ export async function runPayout(a: PayoutActivities, input: PayoutInput, workflo
   let t = await a.begin(input, workflowId, now);
   const replayed = t.state !== 'created';
   if (t.state === 'settled' || t.state === 'failed' || t.state === 'cancelled' || t.state === 'reversed') return { workflowId, transfer: t, replayed };
+  if (await a.isHeld(t)) return { workflowId, transfer: t, waiting: 'review', replayed };
   // At the rail already: its webhook finishes it. Otherwise (a `submitted` payout with no vendor ref) the rail was down, or its answer
   // was lost: it is asked again under the same key below (the journal is posted once, the vendor makes one payout).
   if (t.state === 'submitted' && (await a.atRail(t))) return { workflowId, transfer: t, replayed };
@@ -165,17 +183,18 @@ export async function runPayout(a: PayoutActivities, input: PayoutInput, workflo
   try {
     r = await a.submit(t, input, workflowId, now);
   } catch (e) {
-    // The rail answered "unavailable" to this attempt too. Only now, 30 minutes after the first attempt, is the payout given up on: the
-    // vendor was asked once more first (it may have taken the payout and lost its answer, or be back), so a payout it holds is never refunded.
-    if (e instanceof DomainError && e.code === 'PROVIDER_UNAVAILABLE') {
-      const dead = await a.stranded(t, now);
-      if (dead) return { workflowId, transfer: dead, replayed };
-    }
+    // The attempt has no usable answer. The vendor has been asked once more first (it may have taken the payout and lost its answer, or be
+    // back), and only then is a payout it may have handed to a person. It is never reversed here (T-1907).
+    const held = await a.holdIfUnknown(t, now);
+    if (held) return { workflowId, transfer: held, waiting: 'review', replayed };
     throw e;
   }
   t = r.transfer;
-  if (r.payout.status === 'settled') t = await a.settle(t, now);
-  else if (r.payout.status === 'failed') t = await a.fail(t, r.payout.failureReason ?? 'PAYOUT_FAILED', now);
+  // The rail's message may have ended it while it was being sent.
+  if (t.state === 'settled' || t.state === 'failed' || t.state === 'cancelled' || t.state === 'reversed') return { workflowId, transfer: t, replayed };
+  const outcome = r.payout.status === 'settled' || r.payout.status === 'failed' ? r.payout : await a.keptOutcome(t, r.payout.payoutId);
+  if (outcome?.status === 'settled') t = await a.settle(t, now);
+  else if (outcome?.status === 'failed') t = await a.fail(t, outcome.failureReason ?? 'PAYOUT_FAILED', now);
   return { workflowId, transfer: t, replayed };
 }
 
@@ -322,14 +341,53 @@ export class PayoutService implements PayoutActivities {
     return (await this.d.db.query(`select 1 from ops.external_ref where entity_type = 'transfer' and entity_id = $1`, [transfer.id])).rows.length > 0;
   }
 
-  async stranded(transfer: Transfer, now: Date): Promise<Transfer | undefined> {
-    if (transfer.state !== 'submitted' && transfer.state !== 'pending') return undefined;
-    // Thirty minutes from the first attempt: the settle journal is posted by it (the transfer's own age would count a cool-off or an approval wait).
-    const first = await this.d.db.query<{ effective_at: string | Date }>(`select effective_at from ledger.journal where idempotency_key = $1`, [settleKey(transfer.idempotencyKey)]);
+  async isHeld(transfer: Transfer): Promise<boolean> {
+    return (await getMarker(this.d.db, HELD_KIND, transfer.id)) !== undefined;
+  }
+
+  async holdIfUnknown(transfer: Transfer, now: Date): Promise<Transfer | undefined> {
+    const t = await this.d.transfers.get(transfer.id);
+    if (!t || this.d.transfers.isTerminal(t)) return undefined;
+    if (await this.isHeld(t)) return t;
+    if (await this.atRail(t)) return undefined;
+    // The payout journal is posted before the rail is first asked: without it the rail cannot have the payout. Its time is the first
+    // attempt's (the transfer's own age would count a cool-off or an approval wait).
+    const first = await this.d.db.query<{ effective_at: string | Date }>(`select effective_at from ledger.journal where idempotency_key = $1`, [settleKey(t.idempotencyKey)]);
     if (!first.rows[0] || now.getTime() - new Date(first.rows[0].effective_at).getTime() < STRANDED_AFTER_MS) return undefined;
-    // The case first (deduped): a crash after the fail must still leave ops the signal.
-    await openCase(this.d.db, { kind: 'payout_stranded', dedupeKey: `payout_stranded:${transfer.id}`, severity: 'high', payload: { transferId: transfer.id, runbook: 'RUN-01', summary: 'A payout the rail never took in 30 minutes was failed and reversed' }, now });
-    return this.fail(transfer, 'PROVIDER_UNAVAILABLE', now, 'the rail stayed down for 30 minutes');
+    return this.hold(t, now);
+  }
+
+  /**
+   * Holds a payout for a person. The case first and the marker last, so a run that stops in between is taken up by the next attempt
+   * (the case is deduped, the notice keyed).
+   */
+  private async hold(transfer: Transfer, now: Date): Promise<Transfer> {
+    await openCase(this.d.db, { kind: HELD_CASE, dedupeKey: `${HELD_CASE}:${transfer.id}`, severity: 'high', payload: { transferId: transfer.id, amount: toWire(transfer.amount), provider: this.d.provider, runbook: 'RUN-01', summary: 'A payout whose outcome at the rail is not known: the money stays reserved until a person decides' }, now });
+    const t = await this.markSent(transfer, (await this.journalIdOf(settleKey(transfer.idempotencyKey)))!, now, 'held: the outcome at the rail is not known');
+    // Ended by the rail's message meanwhile: nothing to hold.
+    if (this.d.transfers.isTerminal(t)) return t;
+    // A notice that fails does not undo the hold; the payout reads as being checked either way.
+    await this.tellPayer(t, CHECKING_TEMPLATE, `${t.idempotencyKey}:checking`).catch(() => undefined);
+    await putMarker(this.d.db, { kind: HELD_KIND, subjectId: t.id, value: 'held' });
+    return t;
+  }
+
+  /** The transfer as one that went to the rail: `submitted` with its journal, or, past its cool-off (`pending`), with the journal recorded. */
+  private async markSent(transfer: Transfer, journalId: string, now: Date, reason: string): Promise<Transfer> {
+    // Read afresh: the rail's message (matched by key) may have moved it since the caller's read.
+    const current = (await this.d.transfers.get(transfer.id))!;
+    if (this.d.transfers.isTerminal(current)) return current;
+    if (current.state === 'created') {
+      try {
+        return await this.d.transfers.apply(current.id, 'submit', now, { journalId, reason });
+      } catch (e) {
+        const moved = (await this.d.transfers.get(current.id))!;
+        if (moved.state === 'created') throw e;
+        return moved;
+      }
+    }
+    await this.d.db.query(`update ops.transfer set journal_id = coalesce(journal_id, $2), updated_at = $3 where id = $1`, [current.id, journalId, now]);
+    return (await this.d.transfers.get(current.id))!;
   }
 
   async expireIfDue(transfer: Transfer, input: PayoutInput, now: Date): Promise<Transfer | undefined> {
@@ -456,6 +514,8 @@ export class PayoutService implements PayoutActivities {
         : await this.d.accounts.institutionAccount(input.partyId, 'ILS')
       : await this.d.accounts.memberAccount(input.partyId, reserved ? 'pending' : 'wallet', 'ILS');
     const partner = await this.d.accounts.systemAccount('partner_settlement', 'ILS');
+    // Already there: an earlier attempt may have reached the rail.
+    const askedBefore = (await this.journalIdOf(settleKey(workflowId))) !== undefined;
     const journal = await this.d.ledger.post({
       idempotencyKey: settleKey(workflowId),
       kind: PAYOUT_JOURNAL_KIND,
@@ -474,10 +534,16 @@ export class PayoutService implements PayoutActivities {
     } catch (e) {
       if (e instanceof PayoutError && e.code === 'PROVIDER_UNAVAILABLE') {
         // The rail is down: the money is reserved on the journal and the same key retries the pull.
-        if (t.state === 'created') await this.d.transfers.apply(t.id, 'submit', now, { journalId: journal.id, reason: 'vendor unavailable; retry' });
+        // Past a cool-off (`pending`) the journal is not recorded on the transfer, which is what keeps the sweep asking.
+        if (t.state === 'created') await this.markSent(t, journal.id, now, 'vendor unavailable; retry');
         throw mapPayoutError(e);
       }
       if (e instanceof PayoutError && e.code === 'INVALID_PAYEE') {
+        // A refusal of this attempt says nothing of an earlier one, whose answer was never had: that one is for a person (T-1907).
+        if (askedBefore && (await this.journalIdOf(`${settleKey(workflowId)}:reversal`)) === undefined) {
+          await this.hold(t, now);
+          throw mapPayoutError(e);
+        }
         await this.d.ledger.reverse(journal.id, `${settleKey(workflowId)}:reversal`);
         await this.unreserve(t);
         if (t.state === 'created') await this.d.transfers.apply(t.id, 'submit', now, { journalId: journal.id });
@@ -489,9 +555,8 @@ export class PayoutService implements PayoutActivities {
     await linkRef(this.d.db, { entityType: 'transfer', entityId: t.id, provider: this.d.provider, externalId: payout.payoutId });
     // A payout that cooled off is already past 'submitted' (pending after the hold); it keeps the journal id and
     // waits for the rail's webhook there. A fresh one moves to submitted now.
-    if (t.state === 'created') t = await this.d.transfers.apply(t.id, 'submit', now, { journalId: journal.id, reason: 'sent to the rail' });
-    else await this.d.db.query(`update ops.transfer set journal_id = coalesce(journal_id, $2), updated_at = $3 where id = $1`, [t.id, journal.id, now]);
-    return { transfer: (await this.d.transfers.get(t.id))!, payout };
+    t = await this.markSent(t, journal.id, now, 'sent to the rail');
+    return { transfer: t, payout };
   }
 
   async settle(transfer: Transfer, now: Date): Promise<Transfer> {
@@ -508,7 +573,7 @@ export class PayoutService implements PayoutActivities {
     if (posted) reversalJournalId = (await this.d.ledger.reverse(posted, `${settleKey(transfer.idempotencyKey)}:reversal`)).id;
     await this.unreserve(transfer);
     const t = await this.d.transfers.apply(transfer.id, 'fail', now, { failureCode: code, reason, ...(reversalJournalId ? { reversalJournalId } : {}) });
-    await this.tellPayer(t, code, now);
+    await this.tellPayer(t, FAILED_TEMPLATE, `${t.idempotencyKey}:failed`, code);
     return t;
   }
 
@@ -525,8 +590,8 @@ export class PayoutService implements PayoutActivities {
         }
         const eventId = typeof (body as { eventId?: unknown })?.eventId === 'string' ? (body as { eventId: string }).eventId : '';
         try {
-          const { eventId: id, payout } = await this.d.port.parseWebhook(headers, rawBody);
-          return { ok: true, eventId: id, payload: { eventId: id, payout: { ...payout, payee: { last4: payout.payee.iban.slice(-4) }, amount: toWire(payout.amount) } } };
+          const { eventId: id, payout, idempotencyKey } = await this.d.port.parseWebhook(headers, rawBody);
+          return { ok: true, eventId: id, payload: { eventId: id, ...(idempotencyKey ? { idempotencyKey } : {}), payout: { ...payout, payee: { last4: payout.payee.iban.slice(-4) }, amount: toWire(payout.amount) } } };
         } catch (e) {
           if (e instanceof PayoutError && e.code === 'BAD_SIGNATURE') return { ok: false, eventId, payload: body, reason: 'bad signature' };
           if (e instanceof PayoutError && e.code === 'UNKNOWN_PAYOUT') return { ok: true, eventId, payload: { eventId, ignored: 'unknown payout' } };
@@ -536,17 +601,63 @@ export class PayoutService implements PayoutActivities {
     };
   }
 
-  /** settled or failed, once; processing is noted and nothing else changes. */
+  /**
+   * settled or failed, once; processing is noted and nothing else changes. A message no recorded reference answers is matched by our own
+   * key when it carries one, else kept for staff in a case (T-1907): it is never dropped.
+   */
   async applyWebhook(event: InboundEvent, now: Date): Promise<Transfer | undefined> {
-    const p = event.payload as { payout?: { payoutId: string; status: VendorPayout['status']; failureReason?: string; amount: { minor: string; currency: string } } } | undefined;
+    const p = event.payload as { ignored?: string; idempotencyKey?: string; payout?: { payoutId: string; status: VendorPayout['status']; failureReason?: string; amount: { minor: string; currency: string } } } | undefined;
+    if (p?.ignored !== undefined) await this.keepForStaff(event, 'unknown_to_provider', now);
     if (!p?.payout) return undefined;
-    const transfer = await this.byVendorPayout(p.payout.payoutId);
-    if (!transfer) return undefined;
-    if (fromWire(p.payout.amount).minor !== transfer.amount.minor) throw new DomainError('VALIDATION_FAILED', 'Webhook amount differs from the payout');
-    if (transfer.state === 'settled' || transfer.state === 'failed' || transfer.state === 'reversed' || transfer.state === 'cancelled') return transfer;
+    const found = (await this.byVendorPayout(p.payout.payoutId)) ?? (p.idempotencyKey ? await this.sentUnrecorded(p.idempotencyKey) : undefined);
+    if (!found) {
+      await this.keepForStaff(event, 'no_reference', now, p.payout);
+      return undefined;
+    }
+    if (fromWire(p.payout.amount).minor !== found.amount.minor) throw new DomainError('VALIDATION_FAILED', 'Webhook amount differs from the payout');
+    let transfer = found;
+    if (this.d.transfers.isTerminal(transfer)) {
+      if (p.payout.status === 'settled' && transfer.state !== 'settled') await this.keepForStaff(event, 'paid_after_ended', now, p.payout, transfer.id);
+      return transfer;
+    }
+    if (!(await this.atRail(transfer))) {
+      await linkRef(this.d.db, { entityType: 'transfer', entityId: transfer.id, provider: this.d.provider, externalId: p.payout.payoutId });
+      transfer = await this.markSent(transfer, (await this.journalIdOf(settleKey(transfer.idempotencyKey)))!, now, 'matched by the rail\'s webhook');
+    }
     if (p.payout.status === 'settled') return this.settle(transfer, now);
     if (p.payout.status === 'failed') return this.fail(transfer, p.payout.failureReason ?? 'PAYOUT_FAILED', now);
     return transfer;
+  }
+
+  /** The payout under our key that was sent (its journal is posted) and has no rail reference yet. */
+  private async sentUnrecorded(key: string): Promise<Transfer | undefined> {
+    const t = await this.d.transfers.byKey(key);
+    if (!t || t.kind !== 'payout' || (await this.atRail(t)) || (await this.journalIdOf(settleKey(key))) === undefined) return undefined;
+    return t;
+  }
+
+  private async keepForStaff(event: InboundEvent, reason: 'no_reference' | 'unknown_to_provider' | 'paid_after_ended', now: Date, payout?: { payoutId: string; status: string; amount: { minor: string; currency: string } }, transferId?: string): Promise<void> {
+    await openCase(this.d.db, {
+      kind: UNMATCHED_CASE,
+      // One case for each payout and status however often the rail repeats it.
+      dedupeKey: `${UNMATCHED_CASE}:${event.provider}:${payout ? `${payout.payoutId}:${payout.status}` : event.eventId}`,
+      severity: 'high',
+      payload: { provider: this.d.provider, eventId: event.eventId, reason, ...(payout ? { payoutId: payout.payoutId, status: payout.status, amount: payout.amount } : {}), ...(transferId ? { transferId } : {}), runbook: 'RUN-01', summary: `A payout status message for a person to check (${reason.replace(/_/g, ' ')})` },
+      now,
+    });
+  }
+
+  async keptOutcome(transfer: Transfer, payoutId: string): Promise<{ status: 'settled' | 'failed'; failureReason?: string } | undefined> {
+    const r = await this.d.db.query<{ status: 'settled' | 'failed'; reason: string | null; minor: string }>(
+      `select payload->'payout'->>'status' as status, payload->'payout'->>'failureReason' as reason, payload->'payout'->'amount'->>'minor' as minor
+         from ops.inbound_event
+        where provider = $1 and signature_ok and payload->'payout'->>'payoutId' = $2 and payload->'payout'->>'status' in ('settled', 'failed')
+        order by received_at desc limit 1`,
+      [PAYOUT_PROVIDER, payoutId],
+    );
+    const row = r.rows[0];
+    if (!row || BigInt(row.minor) !== transfer.amount.minor) return undefined;
+    return { status: row.status, ...(row.reason ? { failureReason: row.reason } : {}) };
   }
 
   // ---- institution payouts (T-0527) ----
@@ -704,7 +815,9 @@ export class PayoutService implements PayoutActivities {
       default:
         state = 'failed';
     }
-    return { id: t.id, state, amount: toWire(t.amount), ...(t.state === 'pending_hold' && t.holdReleasesAt ? { scheduledFor: t.holdReleasesAt } : {}) };
+    // Being checked: held, not ended, and the rail has not since named it.
+    const beingChecked = state === 'processing' && (await this.isHeld(t)) && !(await this.atRail(t));
+    return { id: t.id, state, amount: toWire(t.amount), ...(t.state === 'pending_hold' && t.holdReleasesAt ? { scheduledFor: t.holdReleasesAt } : {}), ...(beingChecked ? { beingChecked: true as const } : {}) };
   }
 
   /** Rebuilds the workflow input for a rerun (the worker's sweep, a replay with the same key). */
@@ -738,7 +851,8 @@ export class PayoutService implements PayoutActivities {
               and not exists (select 1 from ops.external_ref x where x.entity_type = 'transfer' and x.entity_id = t.id))
           or (t.state in ('created', 'pending') and t.journal_id is null
               and exists (select 1 from ops.approval_request a where a.kind = 'payout' and a.subject = t.id::text and (a.status in ('rejected', 'expired') or (a.status in ('pending', 'awaiting_second_approval') and a.expires_at <= $1))))
-       ) and t.market = $3 order by t.created_at limit $2`,
+       ) and not exists (select 1 from ops.workflow_marker h where h.kind = '${HELD_KIND}' and h.subject_id = t.id and h.seq = 0)
+         and t.market = $3 order by t.created_at limit $2`,
       [now, limit, this.d.transfers.market, RETRY_AFTER_MS],
     );
     return this.d.transfers.getMany(r.rows.map((row) => row.id));
@@ -755,15 +869,14 @@ export class PayoutService implements PayoutActivities {
     return id !== undefined ? this.d.transfers.get(id) : undefined;
   }
 
-  private async tellPayer(t: Transfer, code: string, now: Date): Promise<void> {
-    // An institution has no devices; its finance staff see the reversal in the console's payout list (I09).
+  private async tellPayer(t: Transfer, template: string, key: string, reason?: string): Promise<void> {
+    // An institution has no devices; its finance staff see the payout in the console's payout list (I09).
     if ((await this.sourceOf(t)).kind === 'institution') return;
     const devices = await this.d.identity.listDevices(t.fromPartyId!);
     for (const d of devices) {
       if (!d.pushToken) continue;
-      await this.d.notify.send({ channel: 'push', to: d.pushToken, template: FAILED_TEMPLATE, locale: 'en', data: { amount: t.amount.minor.toString(), currency: t.amount.currency, reason: code, transferId: t.id }, category: 'money' }, `${t.idempotencyKey}:failed:${d.deviceId}`);
+      await this.d.notify.send({ channel: 'push', to: d.pushToken, template, locale: 'en', data: { amount: t.amount.minor.toString(), currency: t.amount.currency, ...(reason ? { reason } : {}), transferId: t.id }, category: 'money' }, `${key}:${d.deviceId}`);
     }
-    void now;
   }
 }
 

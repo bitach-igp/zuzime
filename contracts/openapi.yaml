@@ -6484,7 +6484,7 @@ components:
         escalatedToBank: { type: boolean }
     OpsCaseKind:
       type: string
-      enum: [suspense, deposit_not_on_statement, payout_account_mismatch, balance_break, system_total_break, unbalanced_journal, kyb_application, subaccount_owner_failed, card_dispute, fx_conversion_unclear, per_diem_move_stuck, per_diem_move_resume_blocked, per_diem_credit_stuck, allowance_rail_conflict, allowance_resume_blocked, allowance_payment_conflict, allowance_late_leg, perdiem_owner_rejected, per_diem_open_unconfirmed, per_diem_closure_blocked, projection_break, projection_stale, projection_row_changed, projection_authorization_rejected, projection_authorization_unavailable, projection_authorization_failing]
+      enum: [suspense, deposit_not_on_statement, payout_account_mismatch, balance_break, system_total_break, unbalanced_journal, kyb_application, subaccount_owner_failed, card_dispute, fx_conversion_unclear, per_diem_move_stuck, per_diem_move_resume_blocked, per_diem_credit_stuck, allowance_rail_conflict, allowance_resume_blocked, allowance_payment_conflict, allowance_late_leg, perdiem_owner_rejected, per_diem_open_unconfirmed, per_diem_closure_blocked, projection_break, projection_stale, projection_row_changed, projection_authorization_rejected, projection_authorization_unavailable, projection_authorization_failing, payout_outcome_unknown, payout_webhook_unmatched]
     OpsCase:
       type: object
       required: [id, kind, severity, status, summary, payload, openedAt]
@@ -8390,6 +8390,7 @@ components:
         state: { type: string, enum: [cooling_off, awaiting_second_approval, submitted, processing, settled, failed, reversed, cancelled] }
         amount: { $ref: "#/components/schemas/Money" }
         scheduledFor: { type: string, format: date-time }
+        beingChecked: { type: boolean, description: "Present and true while the payout is held for a person because the bank's answer is not known" }
     MemberPayout:
       type: object
       description: A member's own payout as they read it (T-1774). The full IBAN is never returned.
@@ -8409,6 +8410,7 @@ components:
         scheduledFor: { type: string, format: date-time, description: "Set while a new payee over ₪2,000 cools off" }
         failureCode: { type: string, description: "Why it failed, on a failed or reversed payout" }
         cancellable: { type: boolean, description: Present and true while cancelPayout would cancel it }
+        beingChecked: { type: boolean, description: "Present and true while the payout is held for a person because the bank's answer is not known" }
     InstitutionPayout:
       type: object
       required: [id, state, amount, payee, reference, createdAt, approvedBy, requiredApprovals, requestedByMe]

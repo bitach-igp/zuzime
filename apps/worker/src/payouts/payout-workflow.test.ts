@@ -203,7 +203,7 @@ describe('T-0541: a payout hit by a rail outage is retried, not stranded (F10)',
     expect(rail.calls - callsBefore).toBe(1);
   });
 
-  it('a persistent outage fails the payout after 30 minutes and reverses it once; the member is told and ops get a case', async () => {
+  it('a persistent outage holds the payout after 30 minutes: the money stays reserved, ops get one case and the sweep leaves it (T-1907)', async () => {
     const a = await funded(100_000n);
     const key = `po-dead-${a}`;
     rail.down = true;
@@ -214,16 +214,17 @@ describe('T-0541: a payout hit by a rail outage is retried, not stranded (F10)',
     expect((await wf2.sweep()).attempted).toBe(1);
     expect((await t2.get(t.id))!.state).toBe('submitted'); // ten minutes in: still retrying
     c2.advance(25 * 60_000);
-    await wf2.sweep();
-    expect(await t2.get(t.id)).toMatchObject({ state: 'failed', failureCode: 'PROVIDER_UNAVAILABLE' });
-    expect(await avail(a)).toBe(100_000n);
-    expect(await jr(`${settleKey(key)}:reversal`)).toBe(1);
-    expect((await db2.query<{ n: number }>(`select count(*)::int as n from ops.case where kind = 'payout_stranded' and payload->>'transferId' = $1`, [t.id])).rows[0]!.n).toBe(1);
-    // Failed once: further sweeps and the recovery of the rail change nothing.
+    expect(await wf2.sweep()).toMatchObject({ attempted: 1, submitted: 0, stillWaiting: 1, errors: [] });
+    expect((await t2.get(t.id))!.state).toBe('submitted');
+    expect(await avail(a)).toBe(60_000n);
+    expect(await jr(`${settleKey(key)}:reversal`)).toBe(0);
+    expect((await db2.query<{ n: number }>(`select count(*)::int as n from ops.case where kind = 'payout_outcome_unknown' and payload->>'transferId' = $1`, [t.id])).rows[0]!.n).toBe(1);
+    // Held: further sweeps, and the rail's recovery, neither send it again nor return the money.
     rail.down = false;
+    const calls = rail.calls;
     expect(await wf2.sweep()).toMatchObject({ attempted: 0 });
-    expect(await avail(a)).toBe(100_000n);
-    expect(await jr(`${settleKey(key)}:reversal`)).toBe(1);
+    expect(rail.calls).toBe(calls);
+    expect(await avail(a)).toBe(60_000n);
   });
 
   it('a payout under the approval threshold that cooled off is resumed by the sweep (no approver is needed)', async () => {
@@ -254,10 +255,10 @@ describe('T-0541: a payout hit by a rail outage is retried, not stranded (F10)',
     expect((await t2.get(t.id))!.state).toBe('submitted');
     expect(await jr(`${settleKey(key)}:reversal`)).toBe(0);
     expect(await avail(a)).toBe(70_000n);
-    expect((await db2.query<{ n: number }>(`select count(*)::int as n from ops.case where kind = 'payout_stranded' and payload->>'transferId' = $1`, [t.id])).rows[0]!.n).toBe(0);
+    expect((await db2.query<{ n: number }>(`select count(*)::int as n from ops.case where kind = 'payout_outcome_unknown' and payload->>'transferId' = $1`, [t.id])).rows[0]!.n).toBe(0);
   });
 
-  it('a payout that cooled off and then met a persistent outage is failed and reversed too, measured from its first attempt (not from the cool-off)', async () => {
+  it('a payout that cooled off and then met a persistent outage is held too, measured from its first attempt (not from the cool-off)', async () => {
     const a = await funded(500_000n);
     const key = `po-cooldead-${a}`;
     rail.down = false;
@@ -274,13 +275,11 @@ describe('T-0541: a payout hit by a rail outage is retried, not stranded (F10)',
     expect(await jr(settleKey(key))).toBe(1);
     c2.advance(35 * 60_000);
     await wf2.sweep();
-    expect(await t2.get(t.id)).toMatchObject({ state: 'failed', failureCode: 'PROVIDER_UNAVAILABLE' });
-    expect(await avail(a)).toBe(500_000n);
-    expect(await jr(`${settleKey(key)}:reversal`)).toBe(1);
-    expect(await jr(`${key}:unreserve`)).toBe(1);
+    expect(await t2.get(t.id)).toMatchObject({ state: 'pending', journalId: expect.any(String) });
+    expect(await avail(a)).toBe(200_000n);
+    expect(await jr(`${settleKey(key)}:reversal`)).toBe(0);
+    expect(await jr(`${key}:unreserve`)).toBe(0);
     rail.down = false;
     expect(await wf2.sweep()).toMatchObject({ attempted: 0 });
-    expect(await avail(a)).toBe(500_000n);
   });
 });
-

@@ -1256,3 +1256,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1887](T-1887.md) | AUTH | Recovery hold on institution access, linked bank accounts and closing an account (after T-1883; reviewer-money) | REQ-AUTH-003, REQ-INS-020, REQ-INS-022, REQ-WAL-005 | phase 1 · BUILT 2026-12-22 (#1258). |
 | [T-1890](T-1890.md) | TEST | The API tests that sign a person in give that person an account row | REQ-AUTH-003 | phase 1 · BUILT 2026-12-22 (#1284) |
 | [T-1904](T-1904.md) | FIX | A mobile development build works from a clean clone: the dev client is in the repository, every build profile pins Node, and no build can fetch an over-the-air update (reviewer-money) | — | phase 1 · CODED 2026-12-22; not yet merged. |
+| [T-1907](T-1907.md) | PO | A payout whose outcome at the rail is not known is held for a person, never reversed by itself (reviewer-money) | REQ-PO-002 | fix · CODED 2026-12-22; the review is owed. Was: SLICED 2026-12-22 |
