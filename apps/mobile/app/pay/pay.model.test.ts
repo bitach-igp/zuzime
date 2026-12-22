@@ -425,6 +425,22 @@ describe('recipient from a contact or a code (M13, M19)', () => {
   });
 });
 
+describe('what the device offers (T-1753)', () => {
+  it('canScan follows the camera and canPickContact follows the contacts', () => {
+    const { api } = fakePay();
+    const camera = { scanOnce: async () => ({ status: 'cancelled' as const }) };
+    const contacts = { pickOne: async () => ({ status: 'cancelled' as const }) };
+    const offered = (over: Partial<PayDeps>) => {
+      const { m } = model(api, over);
+      return { canScan: m.canScan, canPickContact: m.canPickContact };
+    };
+    expect(offered({})).toEqual({ canScan: false, canPickContact: false });
+    expect(offered({ camera })).toEqual({ canScan: true, canPickContact: false });
+    expect(offered({ contacts })).toEqual({ canScan: false, canPickContact: true });
+    expect(offered({ camera, contacts })).toEqual({ canScan: true, canPickContact: true });
+  });
+});
+
 describe('requests, splits and the inbox (M16–M18)', () => {
   it('a request needs a recipient and an amount; the note goes as written', async () => {
     const { api, created, requests } = fakePay();
