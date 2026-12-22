@@ -875,3 +875,27 @@ describe('the funding-links row on Home (T-1758, REQ-WAL-015)', () => {
     }
   });
 });
+
+describe('The qualification row on Home (T-1756)', () => {
+  const standing = { status: null, reasonCategory: null, updatedAt: null } as const;
+  it('shows only while the read answers; FEATURE_OFF, an error or no network hides it and Home still loads', async () => {
+    const on = createHomeModel({ ...fakes(), qualification: { mine: async () => standing }, router: memoryRouter(), now: () => NOW });
+    await on.load();
+    expect(on.store.get()).toMatchObject({ mode: 'ready', qualificationAvailable: true });
+    for (const failure of [Object.assign(new Error('off'), { status: 404, code: 'FEATURE_OFF' }), Object.assign(new Error('boom'), { status: 500 }), new TypeError('offline')]) {
+      const m = createHomeModel({ ...fakes(), qualification: { mine: () => Promise.reject(failure) }, router: memoryRouter(), now: () => NOW });
+      await m.load();
+      expect(m.store.get()).toMatchObject({ mode: 'ready', qualificationAvailable: false });
+      expect(m.store.get().accounts).toHaveLength(2);
+    }
+    const none = createHomeModel({ ...fakes(), router: memoryRouter(), now: () => NOW });
+    await none.load();
+    expect(none.store.get().qualificationAvailable).toBe(false);
+  });
+
+  it('opens /settings/qualification', () => {
+    const router = memoryRouter('/(tabs)/home');
+    createHomeModel({ ...fakes(), router, now: () => NOW }).goQualification();
+    expect(router.current()).toBe('/settings/qualification');
+  });
+});
