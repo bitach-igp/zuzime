@@ -7,7 +7,8 @@
 //     - a refresh token: opaque, stored as a hash, good for 30 days.
 // - `refresh_token`: rotates; the old one stops working. Presenting one already rotated is taken as theft and
 //   revokes the whole grant, so the next /mcp call is 401 (the validator checks the grant on every call).
-// A revoked grant (the grants screen, T-1006) refreshes nothing: every exchange checks the grant is active.
+// A revoked grant (the grants screen, T-1006) refreshes nothing: every exchange checks the grant is active, and
+// that its party's account is not closed (T-1865).
 import { randomBytes, randomUUID } from 'node:crypto';
 import { sha256Buf, sha256Url } from '../crypto/hash.ts';
 import { SignJWT } from 'jose';
@@ -17,6 +18,7 @@ import type { Database, SqlClient } from '../db.ts';
 import { route, type Handler, type HttpResponse } from '../http.ts';
 import { MCP_FLAG, type OAuthConfig } from './authorize.ts';
 import { codeHash } from './consent.ts';
+import { GRANT_PARTY_NOT_CLOSED_SQL } from './grants.ts';
 
 export const ACCESS_TTL_S = 600;
 export const REFRESH_TTL_MS = 30 * 86_400_000;
@@ -104,8 +106,8 @@ export class TokenEndpoint {
     const bad = (why = 'The refresh token is invalid, expired or revoked') => new OAuthError('invalid_grant', why);
     const replayed = await this.db.transaction(async (tx) => {
       const r = (
-        await tx.query<{ grant_id: string; family: string; expires_at: string | Date; rotated_at: string | Date | null; client_id: string; party_id: string; scopes: string[]; status: string }>(
-          `select t.grant_id, t.family, t.expires_at, t.rotated_at, g.client_id, g.party_id, g.scopes, g.status
+        await tx.query<{ grant_id: string; family: string; expires_at: string | Date; rotated_at: string | Date | null; client_id: string; party_id: string; scopes: string[]; status: string; party_open: boolean }>(
+          `select t.grant_id, t.family, t.expires_at, t.rotated_at, g.client_id, g.party_id, g.scopes, g.status, ${GRANT_PARTY_NOT_CLOSED_SQL} as party_open
              from agent.refresh_token t join agent.grant g on g.id = t.grant_id where t.token_hash = $1 for update of t`,
           [sha256Buf(token)],
         )
@@ -116,7 +118,7 @@ export class TokenEndpoint {
         await tx.query(`update agent.grant set status = 'revoked', revoked_at = $2 where id = $1 and status = 'active'`, [r.grant_id, now]);
         return true;
       }
-      if (r.status !== 'active' || new Date(r.expires_at) <= now) throw bad();
+      if (r.status !== 'active' || !r.party_open || new Date(r.expires_at) <= now) throw bad();
       await tx.query('update agent.refresh_token set rotated_at = $2 where token_hash = $1', [sha256Buf(token), now]);
       return this.issue(tx, { grantId: r.grant_id, clientId: r.client_id, partyId: r.party_id, scopes: r.scopes }, r.family, new Date(r.expires_at), now);
     });
@@ -125,7 +127,7 @@ export class TokenEndpoint {
   }
 
   private async activeGrant(tx: SqlClient, grantId: string): Promise<boolean> {
-    return ((await tx.query(`select 1 from agent.grant where id = $1 and status = 'active'`, [grantId])).rowCount ?? 0) > 0;
+    return ((await tx.query(`select 1 from agent.grant g where g.id = $1 and g.status = 'active' and ${GRANT_PARTY_NOT_CLOSED_SQL}`, [grantId])).rowCount ?? 0) > 0;
   }
 
   /** An access token for the MCP audience and a fresh refresh token in the family; the family keeps its first expiry. */

@@ -131,6 +131,7 @@ export function payoutHandlers(payouts: PayoutService, stepUp: StepUpService, d:
     approvePayout: route(async (req) => {
       const { p, institutionId, approver } = await financeOf(d, req, undefined);
       await requireStepUp(stepUp, req);
+      assertNotRestricted(p, 'payout', req.now);
       requireIdempotencyKey(req);
       const id = req.params['id'] ?? '';
       await payouts.decide(id, institutionId, approver, 'approve', req.now);
