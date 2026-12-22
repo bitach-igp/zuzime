@@ -3,7 +3,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
+import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -90,6 +90,8 @@ export function memoryAdminData(): AdminData {
   const complaints = seedComplaints(customers);
   const bindings = seedBindings();
   const flags = seedFlags();
+  const riskTiers = new Map<string, { tier: RiskTierName; setBy: string; reason: string; setAt: string }>();
+  const tierOf = (partyId: string): RiskTierName => riskTiers.get(partyId)?.tier ?? 'new';
   const audit: AuditRow[] = [];
   const log = (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void audit.push({ at: now.toISOString(), actor: actor.subject, action, subject, ...(detail ? { detail } : {}) });
   const flag = (key: string) => {
@@ -236,8 +238,9 @@ export function memoryAdminData(): AdminData {
     },
     async getCustomer(partyId) {
       const c = customers.find((x) => x.partyId === partyId);
-      return c ? structuredClone(c) : undefined;
+      return c ? { ...structuredClone(c), ...(flag(RISK_FLAG).on ? { riskTier: tierOf(partyId) } : {}) } : undefined;
     },
+    ...memoryRiskTiers(() => flag(RISK_FLAG).on, (id) => customers.some((c) => c.partyId === id), riskTiers, log),
     async listAlerts() {
       return structuredClone(alerts);
     },
@@ -660,6 +663,78 @@ export function memoryAdminData(): AdminData {
 
     async auditLog() {
       return [...audit].reverse();
+    },
+  };
+}
+
+// Risk levels (T-1913): off with its flag, one open proposal per member, decided by a compliance person who did not propose it.
+const RISK_FLAG = 'compliance.riskTierChange';
+const riskLimit = (ils: bigint, usd: bigint) => ({ ILS: money(ils, 'ILS'), USD: money(usd, 'USD') });
+const RISK_LIMITS: RiskTierRecord['limits'] = { new: riskLimit(100_000n, 30_000n), standard: riskLimit(500_000n, 150_000n), trusted: riskLimit(2_000_000n, 600_000n) };
+
+function memoryRiskTiers(
+  on: () => boolean,
+  isMember: (partyId: string) => boolean,
+  tiers: Map<string, { tier: RiskTierName; setBy: string; reason: string; setAt: string }>,
+  log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void,
+): Pick<AdminData, 'getRiskTier' | 'listRiskTierProposals' | 'proposeRiskTier' | 'approveRiskTier' | 'rejectRiskTier'> {
+  const proposals: (RiskTierProposalRow & { key: string })[] = [];
+  const row = (p: RiskTierProposalRow & { key: string }): RiskTierProposalRow => {
+    const out: RiskTierProposalRow & { key?: string } = { ...p };
+    delete out.key;
+    return out;
+  };
+  const isOpen = (p: RiskTierProposalRow, at: string) => p.status === 'awaiting_second_approval' && p.expiresAt > at;
+  const guard = (by: AdminActor) => {
+    if (!on()) throw new AdminDataError('CONFLICT', 'Risk level changes are not enabled', 'off');
+    if (!by.roles.includes('compliance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz compliance changes a risk level');
+  };
+  const decide = (id: string, by: AdminActor, now: Date): RiskTierProposalRow & { key: string } => {
+    guard(by);
+    const p = proposals.find((x) => x.id === id);
+    if (!p) throw new AdminDataError('NOT_FOUND', 'Risk level proposal not found');
+    if (!isOpen(p, now.toISOString())) throw new AdminDataError('CONFLICT', 'This proposal is no longer open');
+    if (p.proposedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'A different compliance person decides a risk level change');
+    return p;
+  };
+  return {
+    async getRiskTier(partyId) {
+      if (!on() || !isMember(partyId)) return undefined;
+      const set = tiers.get(partyId);
+      const open = proposals.find((p) => p.partyId === partyId && isOpen(p, new Date().toISOString()));
+      return { ...(set ?? { tier: 'new' }), limits: structuredClone(RISK_LIMITS), raiseBlockedBy: [], ...(open ? { open: row(open) } : {}) };
+    },
+    async listRiskTierProposals() {
+      return on() ? proposals.filter((p) => isOpen(p, new Date().toISOString())).map(row) : undefined;
+    },
+    async proposeRiskTier(partyId, input, by, now) {
+      guard(by);
+      if (!isMember(partyId)) throw new AdminDataError('NOT_FOUND', 'Member not found');
+      const again = proposals.find((p) => p.partyId === partyId && p.key === input.key);
+      if (again) {
+        if (again.to !== input.tier || again.reason !== input.reason || again.proposedBy !== by.subject) throw new AdminDataError('CONFLICT', 'This Idempotency-Key proposed a different change');
+        return row(again);
+      }
+      const from = tiers.get(partyId)?.tier ?? 'new';
+      if (from === input.tier) throw new AdminDataError('INVALID', 'The member is already at that level');
+      if (proposals.some((p) => p.partyId === partyId && isOpen(p, now.toISOString()))) throw new AdminDataError('CONFLICT', 'A change is already open');
+      const p = { id: `risk-${proposals.length + 1}`, key: input.key, partyId, from, to: input.tier, reason: input.reason, proposedBy: by.subject, status: 'awaiting_second_approval' as const, expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString() };
+      proposals.push(p);
+      log(by, 'risk_tier.proposed', partyId, now, input.reason);
+      return row(p);
+    },
+    async approveRiskTier(id, by, now) {
+      const p = decide(id, by, now);
+      p.status = 'approved';
+      tiers.set(p.partyId, { tier: p.to, setBy: by.subject, reason: p.reason, setAt: now.toISOString() });
+      log(by, 'risk_tier.approved', p.partyId, now, p.reason);
+      return row(p);
+    },
+    async rejectRiskTier(id, reason, by, now) {
+      const p = decide(id, by, now);
+      p.status = 'rejected';
+      log(by, 'risk_tier.rejected', p.partyId, now, reason);
+      return row(p);
     },
   };
 }

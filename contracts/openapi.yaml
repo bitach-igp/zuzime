@@ -553,6 +553,60 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Preferences" }
         default: { $ref: "#/components/responses/Problem" }
+  /me/notification-preferences:
+    get:
+      operationId: getNotificationPreferences
+      summary: The member's notification preferences
+      description: >-
+        REQ-NOT-001. The stored choices, or the defaults for a member who has stored none. A security alert, an emergency
+        message and a sign-in code are sent whatever is chosen here. `quietHours` is the member's local time in
+        `timeZone`: quiet hours hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at
+        any hour. null means no quiet hours. `effectiveLanguage` is the member's notice language: `language`, else the language of
+        their latest agreement, else `en`. Today only the per diem notices and the notices of money added to the wallet
+        read `optOut`, `timeZone` and `quietHours`; other messages are sent without reading them. A notice
+        that follows the member's language is sent in `effectiveLanguage`, and any other notice in English; a help case is
+        opened in `effectiveLanguage`.
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: Notification preferences
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NotificationPreferences" }
+        default: { $ref: "#/components/responses/Problem" }
+    patch:
+      operationId: updateNotificationPreferences
+      summary: Change the member's notification preferences
+      description: >-
+        REQ-NOT-001. Send any of the fields; a field left out keeps its stored value. `language` null clears the choice.
+        `optOut` replaces the list; it takes `money`, `service` and `marketing` only, since security alerts, emergency
+        messages and sign-in codes always arrive. `timeZone` is a time zone name such as `Europe/London`, not an offset.
+        `quietHours` hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at any hour.
+        Equal `start` and `end` turn quiet hours off. Which messages read these choices today is stated on getNotificationPreferences. An
+        empty body, an unknown field or a bad value answers VALIDATION_FAILED and changes nothing.
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              additionalProperties: false
+              properties:
+                language: { type: [string, "null"], enum: [en, he, null] }
+                optOut:
+                  type: array
+                  items: { type: string, enum: [money, service, marketing] }
+                timeZone: { type: string }
+                quietHours: { $ref: "#/components/schemas/QuietHours" }
+      responses:
+        "200":
+          description: Notification preferences after the change
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NotificationPreferences" }
+        default: { $ref: "#/components/responses/Problem" }
   /.well-known/oauth-authorization-server:
     servers: [{ url: "https://api.zuz.example" }]
     get:
@@ -3967,7 +4021,8 @@ paths:
       operationId: crowdedWebhook
       summary: Crowded webhook batch; signature over the raw body, events stored and deduped by event id
       description: |
-        REQ-INS-025, behind the flag institutions.usBanking (404 FEATURE_OFF when off). Authenticated by
+        REQ-INS-025, behind the flags institutions.usBanking and wallet.enabled. While both are off the answer is 429
+        RATE_LIMITED with Retry-After, whatever is sent, and nothing is stored (T-1928). Authenticated by
         `X-Webhook-Signature: sha256=<hex>`, the HMAC-SHA256 of the raw request bytes; no bearer. A bad or missing signature is
         401 and claims no event id. A valid delivery stores every event as (crowded, eventId), repeats are no-ops, and the answer
         is 200 at once: the provider's current state is re-read later by the worker, never taken from the event body.
@@ -4008,7 +4063,15 @@ paths:
                   stored: { type: integer }
                   duplicates: { type: integer }
         "401": { $ref: "#/components/responses/Problem" }
-        "404": { $ref: "#/components/responses/Problem" }
+        "429":
+          description: Not taking deliveries now (both flags off); send it again later
+          headers:
+            Retry-After:
+              description: Seconds to wait
+              schema: { type: integer }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
         default: { $ref: "#/components/responses/Problem" }
   /hooks/{provider}:
     post:
@@ -8257,6 +8320,30 @@ components:
       properties:
         id: { type: string, format: uuid }
         recordedAt: { type: string, format: date-time }
+    QuietHours:
+      type: object
+      required: [start, end]
+      additionalProperties: false
+      properties:
+        start: { type: string, pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$" }
+        end: { type: string, pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$" }
+    NotificationPreferences:
+      type: object
+      required: [language, effectiveLanguage, optOut, timeZone, quietHours, alwaysOn]
+      properties:
+        language: { type: [string, "null"], enum: [en, he, null] }
+        effectiveLanguage: { type: string, enum: [en, he] }
+        optOut:
+          type: array
+          items: { type: string, enum: [money, service, marketing] }
+        timeZone: { type: string }
+        quietHours:
+          oneOf:
+            - { $ref: "#/components/schemas/QuietHours" }
+            - { type: "null" }
+        alwaysOn:
+          type: array
+          items: { type: string, enum: [security, emergency] }
     Preferences:
       type: object
       required: [receiveCurrency, theme]

@@ -32,6 +32,8 @@ import { McpGateway } from './mcp/gateway.ts';
 import { McpHttp, toolContext } from './mcp/http.ts';
 import { lookup } from 'node:dns/promises';
 import { PreferenceService, preferenceHandlers } from './me/preferences.ts';
+import { notificationPreferenceHandlers } from './notify/preference-handlers.ts';
+import { PostgresPreferenceStore } from './notify/preferences.ts';
 import { RecipientProfileService, recipientProfileHandlers } from './identity/recipient-profile.ts';
 import { ReferralService, referralHandlers } from './referral/referral.ts';
 import { QualificationService, qualificationHandlers } from './admin/qualification.ts';
@@ -676,6 +678,7 @@ export function createApp(o: AppOptions): App {
     ...depositHandlers(s.deposits),
     ...caseHandlers(new OpsCases(o.db, s.audit, o.registry.bindingFor('funding', o.market)?.provider ?? 'simulator')),
     ...preferenceHandlers(s.preferences),
+    ...notificationPreferenceHandlers({ store: new PostgresPreferenceStore(o.db), db: o.db }),
     ...displayNameHandlers(s.displayNames),
     ...pushTokenHandlers(s.identity),
     ...fundingDetailsHandlers(s.fundingDetails),

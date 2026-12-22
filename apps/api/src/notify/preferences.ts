@@ -5,6 +5,21 @@ import { DEFAULT_PREFERENCES, type Category, type Channel, type PreferenceStore,
 import type { Database } from '../db.ts';
 import { asLanguage } from './language.ts';
 
+interface Row {
+  channels: Partial<Record<Category, Channel[]>>;
+  opt_out: string[];
+  time_zone: string;
+  quiet_start: string;
+  quiet_end: string;
+  language: string | null;
+}
+
+/** Equal quiet times mean no quiet hours. */
+function fromRow(p: Row): Preferences {
+  const language = asLanguage(p.language);
+  return { channels: p.channels, optOut: p.opt_out as Preferences['optOut'], timeZone: p.time_zone, ...(p.quiet_start === p.quiet_end ? {} : { quietHours: { start: p.quiet_start, end: p.quiet_end } }), ...(language ? { language } : {}) };
+}
+
 export class PostgresPreferenceStore implements PreferenceStore {
   private readonly db: Database;
   constructor(db: Database) {
@@ -12,27 +27,43 @@ export class PostgresPreferenceStore implements PreferenceStore {
   }
 
   async get(partyId: string): Promise<Preferences | undefined> {
-    const r = await this.db.query<{ channels: Partial<Record<Category, Channel[]>>; opt_out: string[]; time_zone: string; quiet_start: string; quiet_end: string; language: string | null }>('select * from notify.preference where party_id = $1', [partyId]);
-    const p = r.rows[0];
-    const language = asLanguage(p?.language);
-    return p ? { channels: p.channels, optOut: p.opt_out as Preferences['optOut'], timeZone: p.time_zone, quietHours: { start: p.quiet_start, end: p.quiet_end }, ...(language ? { language } : {}) } : undefined;
+    const r = await this.db.query<Row>('select * from notify.preference where party_id = $1', [partyId]);
+    return r.rows[0] ? fromRow(r.rows[0]) : undefined;
   }
 
-  async set(partyId: string, prefs: Partial<Preferences>, now: Date): Promise<Preferences> {
-    const merged: Preferences = { ...DEFAULT_PREFERENCES, ...(await this.get(partyId)), ...prefs };
-    if ((merged.optOut as string[]).some((c) => c === 'security' || c === 'emergency')) throw new DomainError('VALIDATION_FAILED', 'Security and emergency messages cannot be turned off');
+  /** A zone name must be listed, spelled exactly so, by the database and be usable by the runtime. */
+  private async checkTimeZone(timeZone: string): Promise<void> {
+    const unknown = new DomainError('VALIDATION_FAILED', 'Unknown time zone');
     try {
-      Intl.DateTimeFormat('en-US', { timeZone: merged.timeZone });
+      Intl.DateTimeFormat('en-US', { timeZone });
     } catch {
-      throw new DomainError('VALIDATION_FAILED', 'Unknown time zone');
+      throw unknown;
     }
-    // The stored language is written only when the caller names it, so a save of another setting keeps it.
-    await this.db.query(
+    const r = await this.db.query('select 1 from pg_timezone_names where name = $1', [timeZone]);
+    if (r.rows.length === 0) throw unknown;
+  }
+
+  /** Writes only the fields given, so saves made at once keep each other's. A first save takes the defaults for the rest. */
+  async set(partyId: string, prefs: Partial<Preferences>, now: Date): Promise<Preferences> {
+    if (((prefs.optOut ?? []) as string[]).some((c) => c === 'security' || c === 'emergency')) throw new DomainError('VALIDATION_FAILED', 'Security and emergency messages cannot be turned off');
+    if (prefs.timeZone !== undefined) await this.checkTimeZone(prefs.timeZone);
+    const first: Preferences = { ...DEFAULT_PREFERENCES, ...prefs };
+    const r = await this.db.query<Row>(
       `insert into notify.preference (party_id, channels, opt_out, time_zone, quiet_start, quiet_end, updated_at, language) values ($1, $2, $3, $4, $5, $6, $7, $8)
-       on conflict (party_id) do update set channels = excluded.channels, opt_out = excluded.opt_out, time_zone = excluded.time_zone, quiet_start = excluded.quiet_start, quiet_end = excluded.quiet_end, updated_at = excluded.updated_at, language = case when $9::boolean then excluded.language else preference.language end`,
-      [partyId, JSON.stringify(merged.channels), [...merged.optOut], merged.timeZone, merged.quietHours?.start ?? '23:00', merged.quietHours?.end ?? '07:00', now, merged.language ?? null, prefs.language !== undefined],
+       on conflict (party_id) do update set
+         channels = case when $9::boolean then excluded.channels else preference.channels end,
+         opt_out = case when $10::boolean then excluded.opt_out else preference.opt_out end,
+         time_zone = case when $11::boolean then excluded.time_zone else preference.time_zone end,
+         quiet_start = case when $12::boolean then excluded.quiet_start else preference.quiet_start end,
+         quiet_end = case when $12::boolean then excluded.quiet_end else preference.quiet_end end,
+         language = case when $13::boolean then excluded.language else preference.language end,
+         updated_at = excluded.updated_at
+       returning *`,
+      [
+        partyId, JSON.stringify(first.channels), [...first.optOut], first.timeZone, first.quietHours?.start ?? '23:00', first.quietHours?.end ?? '07:00', now, first.language ?? null,
+        prefs.channels !== undefined, prefs.optOut !== undefined, prefs.timeZone !== undefined, prefs.quietHours !== undefined, prefs.language !== undefined,
+      ],
     );
-    if (merged.language === null) delete merged.language;
-    return merged;
+    return fromRow(r.rows[0]!);
   }
 }

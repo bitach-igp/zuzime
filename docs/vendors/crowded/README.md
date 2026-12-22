@@ -165,6 +165,23 @@ mobile deposit or lockbox).
 - **Where they answer 409** (published docs; table in api-inventory.md section 5.5): the direct application submit while a hosted form is in progress (`ResourceConflictError`); ACH and wire payment creates, counterparty creates and counterparty deletes while another request with the same key (or the same counterparty) is in flight (`DUPLICATE_REQUEST`, "retry shortly"). A repeat of an ACH or wire after the first completed returns the original payment, not an error.
 - **Webhooks:** signature header, batch envelope, headers (`X-Webhook-Attempt` carries the attempt number) and the retry policy (exponential backoff with jitter, 1 s doubling to a 1 hour cap, then hourly for up to about 48 hours, then the dead-letter queue; `at_most_once` makes one attempt) match api-inventory.md sections 5.1 to 5.3. The signature wording is in the answers log (question 10).
 
+## Delivery, payments, limits and cards (stated by the vendor 2026-12-22, not yet observed)
+**Webhook delivery**
+- Retried for about two days: timeouts, 429 and most 5xx answers. **Not retried: 403 and 404.** A 2xx is expected within 30 seconds.
+- While both flags of our receiver are off it answers 429 `RATE_LIMITED` with `Retry-After` and stores nothing (T-1928).
+- A missed event is listed with `GET /api/v1/webhooks/{webhookId}/events?filter[status]=dlq` and replayed with `POST /api/v1/webhooks/{webhookId}/events/{id}/retry`, where `id` is the `id` of the list row, not the `eventId`.
+- Several endpoints may be registered.
+
+**Money movement and records**
+- A book transfer between two members of one chapter goes as two `book` payments through checking; send the second only after the first is `Sent`.
+- An originated ACH that converts to an internal transfer is final at once, and the payment then carries an `accounts` object.
+- A real return sets the payment to `returned` with a `returnReason`. The sandbox simulation only sends the webhook.
+- A transaction row for a payment we originate carries no payment id; rows of collected payments keep `collectPaymentId`.
+- Each account has its own `limits`.
+
+**Cards**
+- A card cannot be added to a phone wallet through the API.
+
 ## Sandbox check, 2026-11-10 (our key, read-only)
 To see which published view is right, we called the live sandbox with calls that create nothing (reads, the documented side-effect-free quotes, and bodies the server rejects):
 - **All 17 requests that only `2sBYArTsS6` lists exist in the sandbox**, each exercised without creating anything. A route that does not exist answers `NotFoundException: Cannot GET ...`; these answer `NotExistError` (the id is unknown) or `ValidationError` (the body is wrong):
@@ -426,7 +443,9 @@ Run against the sandbox with the API key held by the network proxy (Node needs `
 `node tools/crowded-webhooks.mjs list | create --url … | delete --id … --yes`, with `--dry-run` to print the request
 with the token and secret redacted. Run by a person on the desktop, never from CI. It needs `CROWDED_BASE_URL`,
 `CROWDED_API_TOKEN` and `CROWDED_WEBHOOK_SECRET` in the environment; none is ever printed. Crowded has no test
-delivery in sandbox: use the replay endpoint on a delivered event to exercise the receiver.
+delivery in sandbox. The receiver's path is matched exactly, so register `/webhooks/crowded` or `/v1/webhooks/crowded`:
+another spelling answers 404, which the sender does not retry. Listing and replaying missed events:
+[RUN-05](../../runbooks/RUN-05-webhook-backlog.md).
 
 ## Run the sandbox smoke test (key held by the network proxy)
 In a session whose network proxy holds the sandbox key, Node reaches it only with the proxy variables, and the token the client sends is replaced by the proxy, so any placeholder works:
@@ -512,7 +531,7 @@ Registered one webhook to a throwaway `webhook.site` URL the owner supplied, tri
 - **Batching.** A batch holds the events created close together: two events one second apart (23:24:18) shared a batch; the authorization and its transaction (23:24:25, 23:24:26) shared one; the next transaction (23:24:27) was alone. Each delivery was one POST, `X-Webhook-Attempt: 1`, answered 200 by the receiver in 321 to 358 ms.
 - **Headers and body (matches the docs).** `User-Agent: Crowded-Webhooks/1.0`, `Content-Type: application/json`, `X-Webhook-Batch` (equals `batchId` in the body), `X-Webhook-Batch-Count`, `X-Webhook-Attempt`, `X-Webhook-Signature: sha256=<hex>`. Body `{batchId, count, events: [{eventId, eventType, version: "1.0", timestamp, context: {partnerId, organizationId, chapterId}, data}]}`. No timestamp header (replay protection still absent). The `eventId` in the body is not the delivery `id` that `GET /webhooks/{id}/events` returns (two different UUIDs for one event).
 - **Delivery record.** `GET /webhooks/{id}/events/{deliveryId}` shows `status: delivered`, `deliveredAt`, and `deliveryAttempts[]` (`attemptNumber`, `statusCode`, `responseBody`, `requestDurationMs`, `attemptedAt`). `attempts` reads **0** while one attempt was made and succeeded, so `attempts` counts retries, not tries.
-- **CONFLICT: re-queue.** `POST /webhooks/{id}/events/{eventId}` (the docs' Retry Event, `postman-2sBYArTsS6.md:16347`; documented as 202, and a 400 for a delivered event) answered **404 `NotFoundException`, "Cannot POST ..."** for a delivered event, for a second delivered event and for a made-up id. The router does not know the route in the sandbox (a real route answers `NotExistError` for an unknown id, as the `GET` and `DELETE` do). So the documented manual retry does not exist here, and nothing was re-queued. Do not build the dead-letter retry on it until Crowded confirms; delivered events could not be replayed.
+- **Re-queue.** The retry route is `POST /webhooks/{webhookId}/events/{id}/retry` (stated by the vendor 2026-12-22, not yet observed), where `id` is the delivery `id` of the list row. `POST /webhooks/{webhookId}/events/{eventId}`, which the snapshot lists, answers 404 `NotFoundException`, "Cannot POST ...", in the sandbox: do not use it.
 - **Signatures: both methods match.** For all 4 batches the header equals HMAC-SHA256 (hex, with the secret we set) over **(a) the raw body bytes**, and over **(b) `JSON.stringify(JSON.parse(body))`**. The two are the same here because the sender writes compact JSON with no whitespace, so the raw body already equals its re-stringified form (checked: identical). This does NOT settle the docs' conflict: it shows the sender signs the bytes it sends, and that re-stringifying is harmless only while the body stays compact and key order is preserved. **Verify over the raw bytes**; the header was `sha256=` plus 64 hex in every case.
 - **Left behind:** ACH payment 18282237 ($1, returned R01; whether the $2.49 fee came back was not checked), authorization 26992526 ($1, open) on per diem account 24940608, the owner's one-cent book transfer to wallet 24549813. The webhook is gone.
 
