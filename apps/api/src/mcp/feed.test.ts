@@ -4,9 +4,11 @@
 // - kind and direction filter together, and at most 100 items are answered (25 by default);
 // - another member's purse and an unknown id answer the same tool error, and with wallet.enabled off a tool error;
 // - the summary counts money out only, never a released or reversed row, per purse and never across currencies;
-// - a purse read stops at 2,000 rows and says so;
+// - a purse read stops at 2,000 rows and says so, and a list that leaves matching rows out says so;
+// - card spend counts at the amount authorised, weeks are ISO weeks in UTC, and both texts say so;
 // - `mcc` and `country` are data only in their own shapes; any other value is under `untrusted`.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { SignJWT } from 'jose';
 import fc from 'fast-check';
 import { money, uuidv7, type Currency } from '@zuz/domain';
@@ -100,6 +102,18 @@ async function clear(authId: string, minor: bigint): Promise<void> {
   expect((await dispatch(app, { method: 'POST', url: '/v1/hooks/card-issuing', headers: signed.headers, rawBody: signed.rawBody, now })).status).toBe(200);
 }
 
+/** Rows of `kind` out of a shekel purse, one for each minute before the question from `first` to `last`, in one statement. */
+async function bulk(purse: string, kind: string, first: number, last: number): Promise<void> {
+  const other = await app.services.accounts.systemAccount('partner_settlement', 'ILS');
+  await db.query(
+    `with j as (insert into ledger.journal (id, idempotency_key, kind, effective_at, metadata)
+                select gen_random_uuid(), 'bulk-' || $2::uuid || '-' || g, $6, $1::timestamptz - make_interval(mins => g), '{}' from generate_series($4::int, $5::int) g returning id)
+     insert into ledger.posting (journal_id, account_id, currency, amount_minor)
+     select j.id, v.account, 'ILS', v.amount from j cross join (values ($2::uuid, 1::bigint), ($3::uuid, -1::bigint)) v(account, amount)`,
+    [ASK, purse, other, first, last, kind],
+  );
+}
+
 /** A payout the bank refuses: the reserve and the posting are undone by reversing journals. */
 async function failedPayout(who: Person, minor: string, k: string): Promise<void> {
   const view = await app.services.payouts.request(who.partyId, { payee: { iban: IBAN, name: 'FAIL' }, amount: { minor, currency: 'ILS' }, reference: 'tuition' }, k, now);
@@ -168,6 +182,27 @@ describe('list_transactions from the ledger feed (TST-AGT-007, T-1869)', () => {
     for (const bad of [{ kind: 'shopping' }, { direction: 'sideways' }]) expect(await tool(noa, 'list_transactions', { accountId, ...bad })).toMatchObject({ isError: true });
   });
 
+  it('says complete only when no matching row inside the 90 days was left out', async () => {
+    const complete = async (who: Person, args: Record<string, unknown>) => (await tool(who, 'list_transactions', { accountId: who.wallet.ILS, ...args })).structuredContent.data['complete'];
+    const exact = await person('exact');
+    await bulk(exact.wallet.ILS, 'p2p', 1, 25);
+    await bulk(exact.wallet.ILS, 'p2p', 91 * 24 * 60, 91 * 24 * 60); // older than 90 days: not left out of anything asked for
+    expect([await complete(exact, {}), await complete(exact, { limit: 25 }), await complete(exact, { limit: 24 })]).toEqual([true, true, false]);
+    await bulk(exact.wallet.ILS, 'p2p', 26, 26);
+    expect([await complete(exact, { limit: 25 }), await complete(exact, { limit: 26 })]).toEqual([false, true]);
+    await bulk(exact.wallet.ILS, 'p2p', 27, 100);
+    expect(await complete(exact, { limit: 100 })).toBe(true);
+    await bulk(exact.wallet.ILS, 'p2p', 101, 101);
+    expect(await complete(exact, { limit: 100 })).toBe(false);
+
+    const filtered = await person('filtered');
+    await bulk(filtered.wallet.ILS, 'fee', 1, 3);
+    await bulk(filtered.wallet.ILS, 'p2p', 4, 150); // the feed goes on past the first page, with no further match
+    expect([await complete(filtered, { kind: 'fee', limit: 3 }), await complete(filtered, { kind: 'fee', limit: 2 }), await complete(filtered, { direction: 'in' })]).toEqual([true, false, true]);
+    await bulk(filtered.wallet.ILS, 'fee', 151, 151); // a fourth match, on a later page
+    expect([await complete(filtered, { kind: 'fee', limit: 3 }), await complete(filtered, { kind: 'fee', limit: 4 })]).toEqual([false, true]);
+  });
+
   it("another member's purse, an unknown id and a purse with the wallet off are tool errors, never an empty list", async () => {
     for (const name of ['list_transactions', 'spending_summary']) {
       for (const accountId of [ari.wallet.ILS, uuidv7(), 'not-an-id']) {
@@ -190,22 +225,46 @@ describe('spending_summary from the ledger feed (TST-AGT-007, T-1869)', () => {
     expect(await summary(noa, { accountId: noa.wallet.USD })).toEqual([dollars]);
   });
 
+  it('counts a card spend at the amount authorised, spends still on hold included', async () => {
+    const tip = await person('tip');
+    await load(tip, 10_000n, 'ILS', 'tip-load');
+    const cleared = await authorize(tip, 500n);
+    await clear(cleared, 120n);
+    const accountId = tip.wallet.ILS;
+    expect((await summary(tip, { accountId }))[0]!.byCategory).toEqual({ '5912': '500' });
+    await authorize(tip, 70n); // still on hold
+    expect((await summary(tip, { accountId }))[0]!.byCategory).toEqual({ '5912': '570' });
+  });
+
+  it('puts a row in its ISO week in UTC: just after Sunday midnight in Israel is still the week before', async () => {
+    const late = await person('late');
+    const minutes = (ASK.getTime() - Date.parse('2026-11-16T00:30:00+02:00')) / 60_000; // Sunday 22:30 UTC
+    await bulk(late.wallet.ILS, 'p2p', minutes, minutes);
+    expect((await summary(late, { accountId: late.wallet.ILS }))[0]!.byWeek).toEqual({ '2026-W46': '1' });
+  });
+
+  it('says in the description and in the catalogue what the sums are made of and when a list is complete', () => {
+    const catalogue = readFileSync(new URL('../../../../contracts/mcp-tools.md', import.meta.url), 'utf8').split('\n');
+    const texts = (name: string) => [toolByName(name)!.description, catalogue.find((l) => l.startsWith(`| \`${name}\``))!];
+    for (const text of texts('spending_summary')) {
+      expect(text).toMatch(/amount authorised, spends still on hold included, which can differ from the amount finally charged/);
+      expect(text).toMatch(/correction that takes money out of the purse counts under `?reversal/);
+      expect(text).toMatch(/ISO weeks? in UTC/);
+    }
+    for (const text of texts('list_transactions')) expect(text).toMatch(/`?complete`? is false when .*left out/);
+  });
+
   it('reads at most 2,000 rows a purse and says from when it counted; at most 100 items are listed, 25 by default', async () => {
     const accountId = many.wallet.ILS;
-    const other = await app.services.accounts.systemAccount('partner_settlement', 'ILS');
     const at = (minutes: number) => new Date(ASK.getTime() - minutes * 60_000);
-    const sends = (first: number, last: number) =>
-      db.query(
-        `with j as (insert into ledger.journal (id, idempotency_key, kind, effective_at, metadata)
-                    select gen_random_uuid(), 'bulk-' || g, 'p2p', $1::timestamptz - make_interval(mins => g), '{}' from generate_series($4::int, $5::int) g returning id)
-         insert into ledger.posting (journal_id, account_id, currency, amount_minor)
-         select j.id, v.account, 'ILS', v.amount from j cross join (values ($2::uuid, 1::bigint), ($3::uuid, -1::bigint)) v(account, amount)`,
-        [ASK, accountId, other, first, last],
-      );
+    const sends = (first: number, last: number) => bulk(accountId, 'p2p', first, last);
     await sends(1, 2_000);
     expect((await summary(many, { accountId }))[0]).toMatchObject({ byCategory: { p2p: '2000' }, complete: true, from: SINCE.toISOString() });
     await sends(2_001, 2_001);
+    const pages = vi.spyOn(app.services.transactions, 'page');
     expect((await summary(many, { accountId }))[0]).toMatchObject({ byCategory: { p2p: '2000' }, complete: false, from: at(2_000).toISOString() });
+    expect(pages).toHaveBeenCalledTimes(20); // 100 rows a page: the row past the cap is seen by the cursor, not read
+    pages.mockRestore();
 
     expect(await items(many, { accountId })).toHaveLength(25);
     const most = await items(many, { accountId, limit: 101 });

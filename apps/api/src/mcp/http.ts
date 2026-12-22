@@ -38,15 +38,16 @@ export function toolContext(d: { accounts: Pick<AccountService, 'listAccountsBod
     now,
     accounts: async (partyId) =>
       (await d.accounts.listAccountsBody(partyId)).items.map((a) => ({ id: a.id, currency: a.currency, settled: fromWire(a.settled) as Money, holds: fromWire(a.holds) as Money, available: fromWire(a.available) as Money })),
-    transactions: async (accountId, partyId, since, limit, match = () => true) => {
+    transactions: async (accountId, partyId, since, limit, match) => {
       const rows: ToolTransaction[] = [];
       let cursor: string | undefined;
       do {
         const page = await d.transactions.page(accountId, partyId, cursor, 100, since);
         const reversed = await d.transactions.reversedAmong(page.items.map((t) => t.id));
-        rows.push(...page.items.map((t) => ({ ...t, amount: fromWire(t.amount) as Money, hasReversal: reversed.has(t.id) })).filter(match));
+        rows.push(...page.items.map((t) => ({ ...t, amount: fromWire(t.amount) as Money, hasReversal: reversed.has(t.id) })).filter(match ?? (() => true)));
         cursor = page.nextCursor;
-      } while (cursor && rows.length < limit);
+        // With a filter, only a further match says one was left out: read on to it or to the end of the feed.
+      } while (cursor && (match ? rows.length <= limit : rows.length < limit));
       return { rows: rows.slice(0, limit), more: cursor !== undefined || rows.length > limit };
     },
     card: async (partyId) => {
