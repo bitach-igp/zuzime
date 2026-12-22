@@ -214,7 +214,7 @@ const FIXTURES: Partial<Record<keyof Simulators, Fixture[]>> = {
   ],
   'federated-idp': [
     { trigger: 'code ok:<subject>', effect: 'verified identity' },
-    { trigger: 'code ok:<subject>:relay', effect: 'Apple private-relay email' },
+    { trigger: 'code ok:<subject>:relay', effect: 'Apple private-relay account' },
     { trigger: 'code outage', effect: 'PROVIDER_UNAVAILABLE' },
   ],
   'org-idp': [

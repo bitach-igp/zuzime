@@ -1,4 +1,5 @@
 // TST-AUTH-004 at the adapter layer: Google sign-in over a fake IdP.
+import { createHash } from 'node:crypto';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { federatedIdPContract } from '@zuz/ports/contracts';
@@ -14,6 +15,8 @@ beforeAll(async () => {
   env = await fakedProviders(clock);
 });
 
+const fakeOf = (provider: 'apple' | 'google') => (provider === 'apple' ? env.appleFake : env.googleFake);
+
 federatedIdPContract('google', () => env.router, {
   goodCode: 'ok:noa',
   relayCode: 'ok:noa:relay',
@@ -21,7 +24,7 @@ federatedIdPContract('google', () => env.router, {
   outageCode: 'outage',
   identity: {
     // The router sends each provider's token to its own adapter, so a token is minted by that provider's fake IdP.
-    good: (provider) => (provider === 'apple' ? env.appleFake : env.googleFake).mintIdToken('noa'),
+    good: (provider) => fakeOf(provider).mintIdToken('noa'),
     rejected: async () => {
       const out: string[] = [];
       for (const fake of [env.appleFake, env.googleFake]) {
@@ -30,6 +33,9 @@ federatedIdPContract('google', () => env.router, {
       }
       return [...out, 'garbage'];
     },
+    wrongIssuer: (provider) => fakeOf(provider).mintIdToken('noa', { issuer: 'https://issuer.example' }),
+    incomplete: async (provider) => Promise.all([{ sub: null }, { sub: '' }, { exp: false as const }].map((o) => fakeOf(provider).mintIdToken('noa', o))),
+    expiredFor: (provider, seconds) => fakeOf(provider).mintIdToken('noa', { ttlMs: -seconds * 1000 }),
   },
 });
 
@@ -40,18 +46,50 @@ describe('GoogleFederatedIdPAdapter', () => {
     await expect(env.google.revoke('apple', 'rt', 'k')).rejects.toMatchObject({ code: 'UNSUPPORTED_PROVIDER' });
   });
 
-  it('builds the Google authorize URL asking for an offline refresh token', async () => {
+  it('builds the Google authorize URL asking for the identity only (T-1915)', async () => {
     const a = await env.google.authorizationUrl('google', { state: 's1', nonce: 'n1', redirectUri });
     const u = new URL(a.url);
     expect(u.origin + u.pathname).toBe('https://accounts.google.com/o/oauth2/v2/auth');
-    expect(u.searchParams.get('scope')).toBe('openid email profile');
-    expect(u.searchParams.get('access_type')).toBe('offline');
+    expect(u.searchParams.get('scope')).toBe('openid');
+    expect(u.searchParams.get('prompt')).toBe('select_account');
+    expect(u.searchParams.has('access_type')).toBe(false);
     expect(u.searchParams.get('redirect_uri')).toBe(redirectUri);
   });
 
-  it('exchanges with the static client secret and never flags a relay', async () => {
+  const challengeOf = async (port: GoogleFederatedIdPAdapter, nonce: string) =>
+    new URL((await port.authorizationUrl('google', { state: 's', nonce, redirectUri })).url).searchParams;
+
+  it('puts an S256 challenge in the URL and its verifier in the exchange, per flow (T-1915)', async () => {
+    const { google, googleFake } = await fakedProviders(clock);
+    const q = await challengeOf(google, 'flow-a');
+    expect(q.get('code_challenge_method')).toBe('S256');
+    expect(q.get('code_challenge')).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect((await challengeOf(google, 'flow-b')).get('code_challenge')).not.toBe(q.get('code_challenge'));
+    googleFake.codeChallenge = q.get('code_challenge')!;
+    await google.exchangeCode('google', { code: 'ok:noa:nonce=flow-a', nonce: 'flow-a', redirectUri });
+    const verifier = googleFake.tokenRequests.at(-1)!['code_verifier']!;
+    expect(verifier).toMatch(/^[A-Za-z0-9._~-]{43,128}$/);
+    expect(createHash('sha256').update(verifier).digest('base64url')).toBe(q.get('code_challenge'));
+    expect(q.toString()).not.toContain(verifier);
+  });
+
+  it('gets a code declined when it is exchanged with another flow\'s verifier (T-1915)', async () => {
+    const { google, googleFake } = await fakedProviders(clock);
+    const challenge = (await challengeOf(google, 'flow-a')).get('code_challenge');
+    expect(challenge).toBeTruthy();
+    googleFake.codeChallenge = challenge!;
+    await expect(google.exchangeCode('google', { code: 'ok:noa:nonce=flow-b', nonce: 'flow-b', redirectUri })).rejects.toMatchObject({ code: 'INVALID_CODE' });
+  });
+
+  it('derives the verifier under the client secret, so the public nonce does not give it away (T-1915)', async () => {
+    const { google } = await fakedProviders(clock);
+    const other = new GoogleFederatedIdPAdapter({ ...GOOGLE_TEST_CLIENT, clientSecret: 'another-secret', clock });
+    expect((await challengeOf(other, 'flow-a')).get('code_challenge')).not.toBe((await challengeOf(google, 'flow-a')).get('code_challenge'));
+  });
+
+  it('exchanges with the static client secret', async () => {
     const id = await env.google.exchangeCode('google', { code: 'ok:dani', nonce: 'n1', redirectUri });
-    expect(id).toMatchObject({ provider: 'google', subject: 'google-sub-dani', email: 'dani@example.com', emailVerified: true, isPrivateRelay: false, refreshToken: 'rt_dani' });
+    expect(id).toEqual({ provider: 'google', subject: 'google-sub-dani', refreshToken: 'rt_dani' });
     expect(env.googleFake.tokenRequests.at(-1)).toMatchObject({ client_secret: GOOGLE_TEST_CLIENT.clientSecret, redirect_uri: redirectUri });
   });
 

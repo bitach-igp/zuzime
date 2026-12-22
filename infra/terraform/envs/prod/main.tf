@@ -132,6 +132,10 @@ locals {
     STAFF_AUTH_ORIGIN  = "https://${local.hosts.admin}"
   }
 
+  # T-1915: the one redirect address of Sign in with Apple and Google, registered at each. It is part of the `oidc` set, which the
+  # config takes whole or not at all, so it is passed only with that choice, to the api and worker (never jit: it has no auth routes).
+  social_env = { for k, v in { SOCIAL_CALLBACK_URL = "https://${local.hosts.api}/auth/social/callback" } : k => v if var.provider_federated_idp == "oidc" }
+
   common_secrets = {
     PGPASSWORD      = module.secrets.arns["db-app-password"]
     JWT_SIGNING_KEY = module.secrets.arns["jwt-signing-key"]
@@ -762,7 +766,7 @@ module "api" {
   desired_count              = 2
   min_capacity               = 2
   max_capacity               = 8
-  environment                = merge(local.common_env, { SERVICE_ROLE = "api", MARKET = each.value.code }, local.staff_auth_env, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
+  environment                = merge(local.common_env, { SERVICE_ROLE = "api", MARKET = each.value.code }, local.social_env, local.staff_auth_env, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, { PROVIDER_WEBHOOK_SECRETS = module.secrets.arns["provider-webhook-secrets"] }, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
   database_access            = true
@@ -887,7 +891,7 @@ module "worker" {
   desired_count              = 2
   min_capacity               = 2
   max_capacity               = 6
-  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.staff_auth_env, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
+  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.social_env, local.staff_auth_env, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
   database_access            = true
