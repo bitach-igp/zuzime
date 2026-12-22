@@ -127,6 +127,13 @@ describe('legal.consentRequired', () => {
   it('never gates a cancel or a read: a member can always stop a movement', async () => {
     const r = await post(on, members['cy']!.token, '/transfers/00000000-0000-7000-8000-000000000000/cancel', {});
     expect(code(r)).not.toBe('CONSENT_REQUIRED');
+    // T-1735: a per-diem send is gated at its start only; cancelling one and settling a lost answer never are.
+    expect(CONSENT_GATED_OPERATIONS).toContain('createPerDiemSend');
+    for (const url of ['/per-diem/00000000-0000-7000-8000-000000000000/sends/00000000-0000-7000-8000-000000000000/cancel', '/per-diem-sends/close']) {
+      const c = await post(on, members['cy']!.token, url, {});
+      expect(ROUTES.some((route) => `/v1${route.path}`.replace(/\{[^}]+\}/g, '00000000-0000-7000-8000-000000000000') === `/v1${url}`), url).toBe(true);
+      expect(code(c), url).not.toBe('CONSENT_REQUIRED');
+    }
     const g = await dispatch(on, { method: 'GET', url: '/v1/me/consents', headers: { authorization: `Bearer ${members['cy']!.token}` }, rawBody: '', now: t0 });
     expect(g.status).toBe(200);
   });
