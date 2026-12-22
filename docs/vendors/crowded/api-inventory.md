@@ -160,6 +160,8 @@ Officer title enum: `CEO`, `COO`, `CFO`, `President`, `BenefitsAdministrationOff
 | GET | /api/v1/chapters/{chapterId}/accounts | List deposit accounts | `sort[field]` (createdAt), `include=limits` (opt) | `data[]`: `id`, `name` (holder), `status` (Open, Closed, Frozen), `accountNumber` (documented as "Bank account number"; shown unmasked in the example), `routingNumber`, `currency`, `balance`, `hold`, `available` (cents), `contactId`, `product` (checking, wallet, perdiem, hold, org), `createdAt`, `limits` (with `include=limits`) |
 | GET | /api/v1/chapters/{chapterId}/accounts/{accountId} | Get one account | none | Same as list item; `limits` always included (best-effort). `limits.ach` and `limits.wire` each have `limits` (daily and monthly caps) and `totalsDaily` and `totalsMonthly` usage |
 
+Stated by the vendor 2026-12-22, not yet observed: each account has its own `limits`.
+
 ### 4.7 Cards (11): debit cards issued to contacts
 
 | Method | Path | Purpose | Key request fields | Key response fields |
@@ -175,6 +177,8 @@ Officer title enum: `CEO`, `COO`, `CFO`, `President`, `BenefitsAdministrationOff
 | POST | /api/v1/chapters/{chapterId}/cards/{cardId}/report-stolen | Permanently deactivate a stolen card (irreversible). Email to cardholder for physical cards | none | Same shape; `status` Stolen |
 | POST | /api/v1/chapters/{chapterId}/cards/{cardId}/report-lost | Permanently deactivate a lost card (irreversible) | none | Same shape; `status` Lost |
 | POST | /api/v1/chapters/{chapterId}/cards/{cardId}/replace | Ship a replacement physical card with the same number, expiry and PIN. Only for Active or Inactive cards | `data.shippingAddress` (req; US only) | Same shape; `cardId` unchanged; `last4Digits` unchanged; `type` physical |
+
+Stated by the vendor 2026-12-22, not yet observed: a card cannot be added to a phone wallet through the API.
 
 Card lifecycle (from docs): Create → Active; Active ↔ Frozen; Active or Frozen → ClosedByCustomer, Stolen or Lost (all final); Active or Inactive → replace (same credentials).
 
@@ -236,6 +240,11 @@ All origination requests POST to `/api/v1/chapters/{chapterId}/payments` with `d
 | POST | /api/v1/chapters/{chapterId}/payments/quotes/ach | Price an ACH before sending. Side-effect free; no key needed | `amount` (min 100), `applyFee` (default true), `sameDay` (default false), `counterpartyId` OR (`routingNumber`, `accountNumber`) | `type`, `amount`, `applyFee`, `fee` (`feeType`, `amount`, `waiverApplied`, `convertsToInstantTransfer`, `calculationRules[]`), `totalDebit`, `eligibility` (`sameDayAchSupported`, `minAmount`), `balance` (`sufficient`), `returnFee` (`feeType`, `calculationRules`), `quotedAt` |
 | POST | /api/v1/chapters/{chapterId}/payments/quotes/wire | Price a wire before sending. Side-effect free | `amount` (min 10000), `applyFee`, `counterpartyId` OR `routingNumber` | `type`, `amount`, `applyFee`, `fee` (as ACH, without the instant flag), `totalDebit`, `eligibility` (`wireSupported`, `minAmount`), `balance` (`sufficient`), `returnFee`, `quotedAt` |
 
+Stated by the vendor 2026-12-22, not yet observed:
+- A book transfer between two members of one chapter is two `book` payments through checking, the second only after the first is `Sent`.
+- An originated ACH that converts to an internal transfer is final at once, and the payment then carries an `accounts` object (so not only a `book` payment has one).
+- A real return sets the payment to `returned` with `returnReason`; the sandbox simulation only sends the webhook.
+
 The release-funds, move-fees and platform-charges endpoints are the only held-funds operations. Origination webhooks: `finance.ach_payment.*` and `finance.wire_payment.*` (section 5).
 
 ### 4.12 Transactions (2): read-only ledger
@@ -244,6 +253,8 @@ The release-funds, move-fees and platform-charges endpoints are the only held-fu
 |---|---|---|---|---|
 | GET | /api/v1/chapters/{chapterId}/transactions | List ledger transactions across the chapter's accounts | `search` (title, type, summary, external ID), `sort[field]` (createdAt, amount, direction, type), `filter[direction]` (Credit or Debit), `filter[amount][min|max]`, `filter[createdAt][min|max]`, `filter[type]` (e.g. purchaseTransaction), `filter[accountId]`, pagination | `data[]`: `id` (number), `accountId`, `type` (purchaseTransaction, bookTransaction, achTransaction, wireTransaction, feeTransaction, and card types), `direction`, `amount`, `title`, `summary`, `createdAt`, `category`, `cardId` (card types), `transactionTags[]` (`id`, `name`), `counterparty` (book only: `accountId`, `product`, `contactName`), `collectPaymentId`, `collectRequestId`, `collectIntentId` (fund-release reconciliation) |
 | GET | /api/v1/chapters/{chapterId}/accounts/{accountId}/transactions | Same, scoped to one account | As above, without `filter[accountId]` | Same as chapter list |
+
+Stated by the vendor 2026-12-22, not yet observed: transaction rows carry no payment id.
 
 ### 4.13 Embedded tokens (1)
 
@@ -263,7 +274,7 @@ The release-funds, move-fees and platform-charges endpoints are the only held-fu
 | GET | /api/v1/webhooks/event-types | List subscribable event types (public, no auth) | none | `events[]` (flat list), `byNamespace` (`collect`, `platform`, `finance`), `wildcardSupported` (true) |
 | GET | /api/v1/webhooks/{webhookId}/events | List deliveries for a registration | `sort[field]` (createdAt, status, eventType), `sort[direction]`, `filter[status]` (pending, processing, delivered, failed, dlq), `filter[eventType]`, pagination | `data[]`: `id`, `eventType`, `eventId`, `status`, `attempts`, `nextRetryAt`, `deliveredAt`, `createdAt` |
 | GET | /api/v1/webhooks/{webhookId}/events/{eventId} | Get one delivery with attempt history | none | Delivery fields plus `deliveryAttempts[]` (most recent first): `attemptNumber`, `statusCode`, `responseBody` (truncated to 10 KB), `requestDurationMs`, `errorMessage`, `errorCode` (e.g. ECONNREFUSED), `attemptedAt` |
-| POST | /api/v1/webhooks/{webhookId}/events/{eventId} | Re-queue a failed or dlq delivery for immediate redelivery | none | 202 Accepted. 400 if not retryable (delivered events cannot be retried). Attempt counter is not reset |
+| POST | /api/v1/webhooks/{webhookId}/events/{id}/retry | Re-queue a failed or dlq delivery for immediate redelivery; `id` is the list row's `id`, not `eventId` (stated by the vendor 2026-12-22, not yet observed) | none | 202 Accepted. 400 if not retryable (delivered events cannot be retried). Attempt counter is not reset |
 
 
 ### 4.15 Sandbox (5): test-only simulators
@@ -298,6 +309,7 @@ Not part of the REST API: scripts and iframes served by Crowded, loaded in a bro
 - Every delivery is a batch, even for one event: `{ "batchId": "<uuid>", "count": n, "events": [ { "eventId", "eventType", "version": "1.0", "timestamp", "context": { "partnerId", "organizationId", "chapterId" }, "data": {...} } ] }`.
 - Headers: `Content-Type: application/json`, `X-Webhook-Batch` (batch id), `X-Webhook-Batch-Count`, `X-Webhook-Signature: sha256=<hex>`, `X-Webhook-Attempt` (1, 2, 3…), `User-Agent: Crowded-Webhooks/1.0`, and `Authorization` (custom value, if configured).
 - The endpoint must respond with 2xx within 30 seconds.
+- Several endpoints may be registered (stated by the vendor 2026-12-22, not yet observed).
 - Duplicates are possible. Deduplicate on `eventId`. Ordering is not guaranteed. The ACH and wire payment events are "at-least-once and unordered": treat the payload as a hint and call Get Payment for current state.
 
 ### 5.2 Signature verification (conflicting guidance)
@@ -308,6 +320,7 @@ Not part of the REST API: scripts and iframes served by Crowded, loaded in a bro
 
 ### 5.3 Retry policy (at_least_once only)
 - Failures are retried with exponential backoff (1s, 2s, 4s…) up to a 1-hour cap, then hourly, for up to about 48 hours.
+- Stated by the vendor 2026-12-22, not yet observed: timeouts, 429 and most 5xx answers are retried for about two days; 403 and 404 are not retried.
 - After retries are exhausted, the event moves to the dead-letter queue (`dlq`) and can be retried manually.
 - Statuses: `pending`, `processing`, `delivered`, `failed` (will retry), `dlq`.
 - `at_most_once`: one attempt, no retries.
@@ -344,7 +357,7 @@ Registrations created before these types existed do not get them until updated o
 
 ### 5.6 Event management
 - `GET /api/v1/webhooks/{id}/events` and `GET .../events/{eventId}` expose delivery history (attempts with status codes and response bodies). Use them to debug failures.
-- `POST .../events/{eventId}` re-queues failed or dlq events.
+- `POST .../events/{id}/retry` re-queues a missed event; `id` is the `id` of the list row, not the `eventId` (stated by the vendor 2026-12-22, not yet observed). `filter[status]=dlq` on the list shows what was missed.
 
 ---
 
