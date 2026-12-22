@@ -3,7 +3,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type Deposit, type FlagState, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
+import { AdminDataError, KybChecksOffError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type Deposit, type FlagState, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
 
@@ -171,6 +171,9 @@ export function memoryAdminData(): AdminData {
   const requireCompliance = (by: AdminActor) => {
     if (!by.roles.includes('compliance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz compliance decides KYB');
   };
+  // Payout accounts (T-1798), newest first, under the API's rules; only the masked number is kept.
+  const payoutAccounts: PayoutAccountRow[] = [];
+  const payoutKeys = new Map<string, string>();
   const complaint = (id: string) => {
     const c = complaints.find((x) => x.id === id);
     if (!c) throw new AdminDataError('NOT_FOUND', `Unknown complaint ${id}`);
@@ -464,6 +467,39 @@ export function memoryAdminData(): AdminData {
       kyb.decision = { status: pending.outcome, risk: pending.risk, reasons: pending.reasons, decidedAt: now.toISOString() };
       pending = undefined;
       log(by, 'institution.kyb.decide', yeshiva.id, now, 'second approval');
+    },
+
+    async listPayoutAccounts(institutionId) {
+      if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
+      return structuredClone(payoutAccounts);
+    },
+    async recordPayoutAccount(institutionId, input, by, now) {
+      if (!by.roles.includes('compliance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz compliance records a payout account');
+      if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
+      if (!/^IL\d{21}$/.test(input.iban)) throw new AdminDataError('INVALID', 'The account could not be validated', 'iban');
+      if (input.holderName.toLowerCase() !== yeshiva.name.toLowerCase()) throw new AdminDataError('INVALID', 'The account holder is not the registered name', 'holderName');
+      const ibanMasked = `${input.iban.slice(0, 4)} •••• ${input.iban.slice(-4)}`;
+      const again = payoutAccounts.find((a) => a.id === payoutKeys.get(input.key));
+      if (again) {
+        if (again.ibanMasked !== ibanMasked) throw new AdminDataError('CONFLICT', 'This Idempotency-Key recorded a different account');
+        return structuredClone(again);
+      }
+      for (const a of payoutAccounts) a.status = 'superseded';
+      const account: PayoutAccountRow = { id: `payout-${payoutAccounts.length + 1}`, currency: 'ILS', ibanMasked, holderName: input.holderName, evidenceRef: input.evidenceRef, status: 'pending', recordedBy: by.subject, recordedAt: now.toISOString() };
+      payoutAccounts.unshift(account);
+      payoutKeys.set(input.key, account.id);
+      log(by, 'institution.payout_account.record', institutionId, now, account.id);
+      return structuredClone(account);
+    },
+    async approvePayoutAccount(accountId, by, now) {
+      if (!by.roles.includes('compliance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz compliance approves a payout account');
+      const a = payoutAccounts.find((x) => x.id === accountId);
+      if (!a) throw new AdminDataError('NOT_FOUND', 'Payout account not found');
+      if (a.approvedBy) return structuredClone(a);
+      if (a.recordedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'The member who recorded the account cannot approve it');
+      Object.assign(a, { approvedBy: by.subject, approvedAt: now.toISOString(), ...(a.status === 'pending' ? { status: 'active' } : {}) });
+      log(by, 'institution.payout_account.approve', yeshiva.id, now, a.id);
+      return structuredClone(a);
     },
 
     ...memoryTeam(log),
