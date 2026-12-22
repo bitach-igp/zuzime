@@ -2,7 +2,7 @@
 // processor must pass it against the sandbox before card.virtual turns on).
 import { describe, expect, it } from 'vitest';
 import { money } from '@zuz/domain';
-import { CardIssuingError, type CardControls, type CardIssuingPort } from './card-issuing.ts';
+import { CardIssuingError, type CardControls, type CardIssuingPort, type CardShipTo } from './card-issuing.ts';
 
 export interface CardIssuingContractOptions {
   kycSessionId: string;
@@ -12,6 +12,8 @@ export interface CardIssuingContractOptions {
 }
 
 const controls: CardControls = { blockedMccs: ['7995'], atm: false, online: true, agentPurchases: 'off' };
+const US: CardShipTo = { name: 'Dana Example', line1: '1 Main St', line2: 'Apt 4', city: 'Brooklyn', region: 'NY', postalCode: '11201', country: 'US' };
+const IL: CardShipTo = { name: 'Noa Example', line1: 'Herzl 12', city: 'Jerusalem', postalCode: '9100000', country: 'IL' };
 const LUHN = /\b(?:\d[ -]?){13,19}\b/;
 
 export function cardIssuingContract(name: string, make: () => CardIssuingPort, opts: CardIssuingContractOptions): void {
@@ -49,13 +51,31 @@ export function cardIssuingContract(name: string, make: () => CardIssuingPort, o
     it('physical cards ship inactive with tracking and activate with last4 (REQ-CRD-009)', async () => {
       const port = make();
       const { cardholderId } = await port.createCardholder({ partyId: 'p4', kycSessionId: opts.kycSessionId }, 'ch-4');
-      const card = await port.issueCard({ cardholderId, type: 'physical', controls, shipTo: { country: 'IL' } }, 'card-4');
+      const card = await port.issueCard({ cardholderId, type: 'physical', controls, shipTo: IL }, 'card-4');
       expect(card.status).toBe('inactive');
       expect(card.shipping?.trackingUrl).toMatch(/^https:\/\//);
       await expect(port.activate(card.cardId, { last4: '0000' }, 'a-0')).rejects.toBeInstanceOf(CardIssuingError);
       const active = await port.activate(card.cardId, { last4: card.last4 }, 'a-1');
       expect(active.status).toBe('active');
       expect(active.shipping?.activatedAt).toBeTruthy();
+    });
+
+    it('issues a physical card to a full US or IL address, and a repeat of the key gives the same card', async () => {
+      const port = make();
+      const { cardholderId } = await port.createCardholder({ partyId: 'p7', kycSessionId: opts.kycSessionId }, 'ch-7');
+      for (const shipTo of [US, IL].filter((a) => (port.shipToCountries ?? ['US', 'IL']).includes(a.country))) {
+        const a = await port.issueCard({ cardholderId, type: 'physical', controls, shipTo }, `card-7-${shipTo.country}`);
+        const b = await port.issueCard({ cardholderId, type: 'physical', controls, shipTo }, `card-7-${shipTo.country}`);
+        expect(a.type).toBe('physical');
+        expect(b.cardId).toBe(a.cardId);
+      }
+    });
+
+    it('refuses a physical card without an address and a virtual card with one', async () => {
+      const port = make();
+      const { cardholderId } = await port.createCardholder({ partyId: 'p8', kycSessionId: opts.kycSessionId }, 'ch-8');
+      await expect(port.issueCard({ cardholderId, type: 'physical', controls }, 'card-8a')).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+      await expect(port.issueCard({ cardholderId, type: 'virtual', controls, shipTo: US }, 'card-8b')).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
     });
 
     it('declares ship-to countries as a non-empty subset of US and IL, or nothing (REQ-CRD-010)', () => {

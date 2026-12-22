@@ -4,7 +4,7 @@
 // idempotent by the key it receives. Reads return status, controls and wallet tokens; the PAN, CVV and
 // expiry are never here. Card details reach the app only as the processor's short-lived token.
 import { DomainError, fromWire, toWire, uuidv7, type Money } from '@zuz/domain';
-import { CardIssuingError, type Card, type CardControls, type CardIssuingPort, type CardStatus, type CardType } from '@zuz/ports';
+import { CardIssuingError, type Card, type CardControls, type CardIssuingPort, type CardShipTo, type CardStatus, type CardType } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import type { KycService } from '../kyc/service.ts';
@@ -127,7 +127,7 @@ export class CardService {
     return this.provider(() => this.port.createCardholder({ partyId, kycSessionId }, key));
   }
 
-  async issueCard(cardholderId: string, key: string, type: CardType = 'virtual', controls: CardControls = DEFAULT_VIRTUAL_CONTROLS, shipTo?: { country: 'US' | 'IL' }): Promise<Card> {
+  async issueCard(cardholderId: string, key: string, type: CardType = 'virtual', controls: CardControls = DEFAULT_VIRTUAL_CONTROLS, shipTo?: CardShipTo): Promise<Card> {
     return this.provider(() => this.port.issueCard({ cardholderId, type, controls, ...(shipTo ? { shipTo } : {}) }, key));
   }
 

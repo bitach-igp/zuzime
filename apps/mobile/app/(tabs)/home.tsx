@@ -11,9 +11,9 @@ import { Banner, BalanceHero, Button, Card, ListRow, Screen, Skeleton, Txt } fro
 import { useTheme } from '../../src/theme.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { useSeenStore } from '../../src/seen-store.ts';
 import { useSession } from '../../src/session.ts';
 import { createIntentGate, createProfileGate } from '../intent.model.ts';
-import { seenStore } from '../intent.tsx';
 import { partyIdOf } from '../pay/pay.model.ts';
 import { useRouter } from '../../src/navigation.ts';
 import { createHomeModel, declinedCopy, fmt, frozenCard, greeting, heroActions, heroOf, HERO_ACTIONS, incidentBanner, kycCard, moneyOn, purseRows, quickActions, showBalanceHero, showRecentActivity, signedAmount, walletOn, type HomeModel } from './home.model.ts';
@@ -28,7 +28,8 @@ export function useHomeModel(): HomeModel {
   const locale = useLocale();
   const session = useSession();
   const account = partyIdOf(session.accessToken());
-  return useMemo(() => createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, referral: api.referral, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seenStore(), accountId: account }), profilePrompt: createProfileGate({ store: seenStore(), accountId: account }), router, now, locale }), [api, router, now, locale, account]);
+  const seen = useSeenStore();
+  return useMemo(() => createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, referral: api.referral, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale }), [api, router, now, locale, account, seen]);
 }
 
 export default function HomeScreen() {
@@ -129,6 +130,7 @@ export function HomeView({ model }: { model: HomeModel }) {
         {/* Member text, shown as written. */}
         <ListRow title={t('home.yourName', locale)} subtitle={s.displayName ?? t('home.yourName.notSet', locale)} onPress={model.goName} testID="home-your-name" />
         {s.profileAvailable ? <ListRow title={t('profile.entry', locale)} subtitle={t('profile.entry.hint', locale)} onPress={model.goProfile} testID="home-profile" /> : null}
+        {s.fundingLinksAvailable ? <ListRow title={t('fundingLinks.title', locale)} onPress={model.goFundingLinks} testID="home-funding-links" /> : null}
         {s.referralAvailable ? <ListRow title={t('referral.entry', locale)} subtitle={t('referral.entry.hint', locale)} onPress={model.goReferral} testID="home-referral" /> : null}
         <ListRow title={t('legal.entry', locale)} subtitle={t('legal.entry.hint', locale)} onPress={() => router.push(LEGAL_SETTINGS_HREF)} testID="home-legal" />
         <ListRow title={t('close.entry', locale)} subtitle={t('close.entry.hint', locale)} onPress={model.goClose} last testID="home-close" />
