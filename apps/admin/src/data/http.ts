@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -284,6 +284,22 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     }
   };
 
+  /**
+   * A KYB write. No answer (the fetch threw), or a 5xx that is not the API's own problem body (the SDK titles
+   * those `Unexpected response`), leaves the outcome unknown; so does any other 5xx, save the refusals `said`
+   * names, where the API says what happened.
+   */
+  const kybWrite = async (write: () => Promise<unknown>, said: readonly string[] = []): Promise<void> => {
+    try {
+      await write();
+    } catch (e) {
+      if (e instanceof KybChecksOffError) throw e;
+      if (!(e instanceof ApiError)) throw new KybOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+      if (e.status >= 500 && !(e.problem.title !== 'Unexpected response' && said.includes(e.problem.code))) throw new KybOutcomeUnknownError(e.message);
+      mapError(e);
+    }
+  };
+
   const listDeposits = (id: string) => client.get('/admin/institutions/{id}/deposits', { path: { id } });
 
   const data: AdminData = {
@@ -462,16 +478,18 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     },
     async recordKybCheck(institutionId, input) {
       const body = { kind: input.kind, ...(input.personId ? { personId: input.personId } : {}), result: input.result, evidenceRef: input.evidenceRef, ...(input.reason ? { reason: input.reason } : {}) };
-      await run(() => client.post('/admin/institutions/{id}/kyb/checks', { path: { id: institutionId }, body }));
+      await kybWrite(() => client.post('/admin/institutions/{id}/kyb/checks', { path: { id: institutionId }, body }));
     },
     async runKybChecks(institutionId, input) {
       const body = { identifier: input.identifier, legalName: input.legalName };
-      try {
-        await client.post('/admin/institutions/{id}/kyb/run', { path: { id: institutionId }, body });
-      } catch (e) {
-        if (e instanceof ApiError && e.problem.code === 'FEATURE_OFF') throw new KybChecksOffError(e.message);
-        mapError(e);
-      }
+      await kybWrite(async () => {
+        try {
+          await client.post('/admin/institutions/{id}/kyb/run', { path: { id: institutionId }, body });
+        } catch (e) {
+          if (e instanceof ApiError && e.problem.code === 'FEATURE_OFF') throw new KybChecksOffError(e.message);
+          throw e;
+        }
+      }, ['PROVIDER_UNAVAILABLE']);
     },
     async disposeKybCheck(checkId, outcome, note) {
       await run(() => client.post('/admin/kyb/checks/{id}/dispose', { path: { id: checkId }, body: { outcome, note } }));

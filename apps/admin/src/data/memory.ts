@@ -143,8 +143,13 @@ export function memoryAdminData(): AdminData {
   };
   Object.assign(kyb.checks.find((c) => c.id === 'kyb-c-sanctions-kyb-p-2')!, { result: 'hit', evidenceRef: 'sim-screen:2:sdn' });
   let pending: { id: string; status: string; outcome: 'approved' | 'approved_with_limits'; risk: 'high'; proposer: string; reasons: string[] } | undefined;
+  const screening = (kind: KybCheckView['kind']) => kind === 'sanctions' || kind === 'pep';
+  const own = (kind: KybCheckView['kind']) => kyb.checks.find((c) => c.kind === kind && !c.personId)?.result;
   const blocking = (): string[] => [
-    ...kyb.checks.filter((c) => c.result === 'hit' && !c.disposition).map((c) => `${c.kind}_hit_undisposed:${c.id}`),
+    // The register and number checks need a clear; exempt status a clear or an exception. Only screening hits are disposed of.
+    ...(['registry', 'identifier'] as const).filter((kind) => own(kind) !== 'clear').map((kind) => `${kind}_not_clear`),
+    ...(['clear', 'excepted'].includes(own('exempt_status') ?? '') ? [] : ['exempt_status_not_shown']),
+    ...kyb.checks.filter((c) => screening(c.kind) && c.result === 'hit' && !c.disposition).map((c) => `${c.kind}_hit_undisposed:${c.id}`),
     ...kyb.checks.filter((c) => c.kind === 'sanctions' && c.disposition?.outcome === 'true_match').map((c) => `sanctions_true_match:${c.id}`),
     ...kyb.people.filter((p) => p.roles.includes('control') && p.kycTier !== 'T2').map((p) => `control_person_not_t2:${p.id}`),
     // Screening is never excepted: a missing or excepted latest check is not a screening.
@@ -158,7 +163,7 @@ export function memoryAdminData(): AdminData {
   let recorded = 0;
   const addCheck = (check: Omit<KybCheckView, 'id' | 'checkedAt'>, now: Date) => {
     const counts = (c: KybCheckView) =>
-      c.result === 'hit' && (c.kind === 'sanctions' || c.kind === 'pep') && (!c.disposition || (c.disposition.outcome === 'true_match' && !(check.result === 'clear' && check.provider !== 'compliance')));
+      c.result === 'hit' && screening(c.kind) && (!c.disposition || (c.disposition.outcome === 'true_match' && !(check.result === 'clear' && check.provider !== 'compliance')));
     kyb.checks = [{ ...check, id: `kyb-c-new-${++recorded}`, checkedAt: now.toISOString() }, ...kyb.checks.filter((c) => c.kind !== check.kind || c.personId !== check.personId || counts(c))];
   };
   /** The people added from the form, by its key, as the API answers a retry (T-1796). */
@@ -433,7 +438,7 @@ export function memoryAdminData(): AdminData {
       const c = kyb.checks.find((x) => x.id === checkId);
       if (!c) throw new AdminDataError('NOT_FOUND', 'Check not found');
       if (c.disposition) throw new AdminDataError('CONFLICT', 'This hit is already disposed of');
-      if (c.result !== 'hit' || !note.trim()) throw new AdminDataError('INVALID', 'Only a screening hit is disposed of, with a note');
+      if (c.result !== 'hit' || !screening(c.kind) || !note.trim()) throw new AdminDataError('INVALID', 'Only a screening hit is disposed of, with a note');
       c.disposition = { outcome, note: note.trim(), decidedBy: by.subject, decidedAt: now.toISOString() };
       log(by, 'institution.kyb.dispose', yeshiva.id, now, outcome);
     },

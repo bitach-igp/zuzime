@@ -243,6 +243,8 @@ export function kybErrorWords(code: string | undefined): string | undefined {
       return 'That hit is already disposed of, or the decision was already made. The page shows where it stands.';
     case 'PERSON_CONFLICT':
       return 'This person was already added with other details; reload the page.';
+    case 'OUTCOME_UNKNOWN':
+      return 'No answer came back, so we do not know whether it was recorded. Look at the record below before trying again.';
     case 'CHECK_INVALID':
       return 'The check was not recorded: check the fields.';
     case 'RUN_OFF':

@@ -8,7 +8,7 @@ import { POST } from '../../app/institutions/[id]/kyb/actions/route.ts';
 import KybPage from '../../app/institutions/[id]/kyb/page.tsx';
 import { memoryAdminData } from '../data/memory.ts';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type AdminActor, type AdminData, type KybView } from '../data/types.ts';
+import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, type AdminActor, type AdminData, type KybView } from '../data/types.ts';
 import { blockingWords, canAddPerson, canApprove, canDispose, capabilities, checkProblemWords, hitsInTheWay, kybErrorWords, parseCheckForm, parseDecisionForm, parsePersonForm, parseRunForm, personProblemWords, runProblemWords } from './kyb.ts';
 
 const session = vi.hoisted(() => ({ actor: undefined as unknown, data: undefined as unknown }));
@@ -299,5 +299,53 @@ describe('run the checks (T-1797)', () => {
     const latest = k.checks.filter((c) => c.checkedAt === '2026-12-22T09:00:00.000Z');
     expect(latest).toHaveLength(9);
     expect(k.checks.map((c) => c.id)).toContain('kyb-c-sanctions-kyb-p-2');
+  });
+});
+
+describe('an unanswered write and the non-screening kinds (T-1797)', () => {
+  let data: AdminData;
+  beforeEach(() => {
+    data = memoryAdminData();
+    session.data = data;
+    session.actor = CLEO;
+  });
+
+  it('an unknown outcome points at the record, on both forms, and claims neither way', async () => {
+    const lost = async () => Promise.reject(new KybOutcomeUnknownError('no answer'));
+    session.data = { ...data, recordKybCheck: lost, runKybChecks: lost };
+    expect(await send('record-check', [['check', 'pep:kyb-p-1'], ['result', 'clear'], ['evidenceRef', 'e']])).toEqual(back('error=OUTCOME_UNKNOWN'));
+    expect(await send('run-checks', [['identifier', '580000000'], ['legalName', 'Example']])).toEqual(back('error=OUTCOME_UNKNOWN'));
+    const words = kybErrorWords('OUTCOME_UNKNOWN')!;
+    expect(words).toContain('do not know whether it was recorded');
+    expect(words).toContain('record below before trying again');
+    expect(words).not.toMatch(/nothing was recorded/i);
+  });
+
+  it('the memory binding blocks on the registry, identifier and exempt-status checks as the API does', async () => {
+    const put = (kind: 'registry' | 'identifier' | 'exempt_status', result: 'clear' | 'hit' | 'missing' | 'excepted') => data.recordKybCheck(YESHIVA_ID, { kind, result, evidenceRef: 'e', reason: 'why' }, CLEO, new Date());
+    const codes = async () => (await data.getKyb(YESHIVA_ID, CLEO))!.blocking.filter((c) => /^(registry|identifier|exempt)/.test(c));
+    for (const result of ['missing', 'hit', 'excepted'] as const) {
+      await put('registry', result);
+      await put('identifier', result);
+      await put('exempt_status', result);
+      expect(await codes()).toEqual(['registry_not_clear', 'identifier_not_clear', ...(result === 'excepted' ? [] : ['exempt_status_not_shown'])]);
+    }
+    for (const kind of ['registry', 'identifier', 'exempt_status'] as const) await put(kind, 'clear');
+    expect(await codes()).toEqual([]);
+    await put('registry', 'hit');
+    const hit = (await data.getKyb(YESHIVA_ID, CLEO))!.checks.find((c) => c.kind === 'registry')!;
+    await expect(data.disposeKybCheck(hit.id, 'false_positive', 'n', CLEO, new Date())).rejects.toMatchObject({ code: 'INVALID' });
+  });
+
+  it('a register or exempt-status hit says what clears it, never that it is disposed of', async () => {
+    for (const kind of ['registry', 'identifier', 'exempt_status'] as const) await data.recordKybCheck(YESHIVA_ID, { kind, result: 'hit', evidenceRef: 'e' }, CLEO, new Date());
+    for (const actor of [CLEO, SAM]) {
+      session.actor = actor;
+      const rows = (await render()).split('<tr').filter((r) => /register standing|registry number and name|exempt status/.test(r) && r.includes('>hit<'));
+      expect(rows).toHaveLength(3);
+      for (const row of rows) expect(row).not.toContain('disposes of it');
+      expect(rows.filter((r) => r.includes('No disposition: an approval needs a later clear result'))).toHaveLength(2);
+      expect(rows.filter((r) => r.includes('No disposition: an approval needs a later clear or excepted result'))).toHaveLength(1);
+    }
   });
 });

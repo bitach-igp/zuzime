@@ -570,3 +570,10 @@ export class KybChecksOffError extends AdminDataError {
     super('UNAVAILABLE', message);
   }
 }
+
+/** A KYB write the API never answered for (T-1797): it may or may not have been recorded. */
+export class KybOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}

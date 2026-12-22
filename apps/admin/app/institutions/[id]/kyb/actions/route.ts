@@ -4,7 +4,7 @@
 // in words. The decide form is checked here first, and its key makes a double submit decide once. It lives
 // under /actions because Next.js serves a page or a route handler at one path, not both.
 import { getAdminData } from '../../../../../src/data/index.ts';
-import { AdminDataError, KybChecksOffError } from '../../../../../src/data/types.ts';
+import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError } from '../../../../../src/data/types.ts';
 import { parseCheckForm, parseDecisionForm, parsePersonForm, parseRunForm } from '../../../../../src/institutions/kyb.ts';
 import { currentActor } from '../../../../../src/ui/actor.ts';
 import { field } from '../../../../../src/ui/handler.ts';
@@ -12,6 +12,7 @@ import { withStepUpRoute } from '../../../../../src/ui/step-up-route.ts';
 
 /** The code the page puts in words: some refusals read differently on each form. */
 function errorCode(action: string | undefined, e: AdminDataError): string {
+  if (e instanceof KybOutcomeUnknownError) return 'OUTCOME_UNKNOWN';
   const own = (codes: Partial<Record<AdminDataError['code'], string>>) => codes[e.code] ?? e.code;
   switch (action) {
     case 'add-person':

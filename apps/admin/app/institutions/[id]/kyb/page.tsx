@@ -167,8 +167,10 @@ export default async function KybPage({ params, searchParams }: { params: Promis
                     <input name="note" placeholder="Why" required maxLength={1000} aria-label="Note" />{' '}
                     <button type="submit">Dispose</button>
                   </form>
-                ) : c.result === 'hit' ? (
+                ) : c.result === 'hit' && (c.kind === 'sanctions' || c.kind === 'pep') ? (
                   <span className="muted">Open: compliance disposes of it</span>
+                ) : c.result === 'hit' ? (
+                  <span className="muted">No disposition: an approval needs a later clear{c.kind === 'exempt_status' ? ' or excepted' : ''} result</span>
                 ) : (
                   '—'
                 )}
