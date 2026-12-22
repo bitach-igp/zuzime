@@ -494,7 +494,7 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
     ...(platform.fetch ? { fetch: platform.fetch } : {}),
   });
   const clientFor = (accessToken: string) => createClient({ baseUrl: config.apiUrl, getAccessToken: () => accessToken, ...(platform.fetch ? { fetch: platform.fetch } : {}) });
-  const api = sdkApi(client, session, { esim: { usage: unbound }, clientFor, ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
+  const api = sdkApi(client, session, { esim: { usage: unbound }, clientFor, ...(refresher ? { renew: () => refresher.accessToken() } : {}), ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
   const opener: Opener = { openURL: (url) => Linking.openURL(url).then(() => undefined), openSettings: () => Linking.openSettings() };
   return {
     api,

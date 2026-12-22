@@ -6,24 +6,32 @@
 import { createContext, useContext } from 'react';
 import type { InstallIdStore } from './session.ts';
 
-/** `unreadable`: the store cannot say, so no per-diem send is started while that lasts. */
-export type OpenSend = { state: 'none' } | { state: 'open'; key: string } | { state: 'unreadable' };
+export type OpenSend =
+  /** The record was emptied by this app: nothing is open. */
+  | { state: 'none' }
+  /** No record: never written, or lost (Android's secure store deletes a value it cannot decrypt and then answers null). */
+  | { state: 'absent' }
+  | { state: 'open'; key: string }
+  /** The store cannot say, or holds a text that is not a key (`clearable`). No per-diem send is started while this lasts. */
+  | { state: 'unreadable'; clearable: boolean };
 
 export interface OpenSends {
   open(partyId: string): OpenSend;
   /**
    * Call before the first byte of the send, and send nothing on false. True only when this key can be read back. A different key
-   * already open for the member (another screen, another tab) is false and is not written over.
+   * already open for the member (another screen, another tab) is false and is not written over, and so is an unreadable record.
    */
   remember(partyId: string, key: string): boolean;
   /** Empties the record only while it still holds this key. */
   settle(partyId: string, key: string): void;
+  /** Empties a record only while it holds a text that is not a key; a key is never removed by this. */
+  clearUnreadable(partyId: string): void;
 }
 
 /** An emptied record. Written, never deleted, so a late delete cannot remove a newer record. */
 const NONE = 'none';
-/** An Idempotency-Key is 8 to 128 characters; a stored text of any other length was not written by this app. */
-const isKey = (v: unknown): v is string => typeof v === 'string' && v.length >= 8 && v.length <= 128;
+/** An Idempotency-Key that can be sent in a header: 8 to 128 visible ASCII characters. */
+const isKey = (v: unknown): v is string => typeof v === 'string' && /^[\x21-\x7e]{8,128}$/.test(v);
 /** The secure store allows only these in a name; a party id outside them names no record. */
 const PARTY = /^[A-Za-z0-9._-]+$/;
 const nameOf = (partyId: string): string | undefined => (PARTY.test(partyId) ? `zuz.openSend.${partyId}` : undefined);
@@ -32,12 +40,15 @@ const nameOf = (partyId: string): string | undefined => (PARTY.test(partyId) ? `
 export function createOpenSends(store: InstallIdStore | undefined): OpenSends {
   const open = (partyId: string): OpenSend => {
     const name = nameOf(partyId);
-    if (!store || !name) return { state: 'unreadable' };
+    if (!store || !name) return { state: 'unreadable', clearable: false };
     try {
       const held = store.getItem(name);
-      return isKey(held) ? { state: 'open', key: held } : { state: 'none' };
+      // This app never writes an empty text, so one is no record either.
+      if (held === null || held === undefined || held === '') return { state: 'absent' };
+      if (held === NONE) return { state: 'none' };
+      return isKey(held) ? { state: 'open', key: held } : { state: 'unreadable', clearable: true };
     } catch {
-      return { state: 'unreadable' };
+      return { state: 'unreadable', clearable: false };
     }
   };
   const holds = (partyId: string, key: string): boolean => {
@@ -64,6 +75,10 @@ export function createOpenSends(store: InstallIdStore | undefined): OpenSends {
     },
     settle(partyId, key) {
       if (holds(partyId, key)) put(partyId, NONE);
+    },
+    clearUnreadable(partyId) {
+      const now = open(partyId);
+      if (now.state === 'unreadable' && now.clearable) put(partyId, NONE);
     },
   };
 }

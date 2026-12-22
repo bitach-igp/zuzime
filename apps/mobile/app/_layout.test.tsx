@@ -575,7 +575,26 @@ describe('the record of an unanswered per-diem send outlives the session (T-1900
     await act(async () => void next.deps.session.signIn(tokens));
     next.rerender();
     expect(next.sends().open(MEMBER)).toEqual({ state: 'open', key: KEY });
-    expect(next.sends().open(OTHER)).toEqual({ state: 'none' });
+    expect(next.sends().open(OTHER)).toEqual({ state: 'absent' });
+  });
+
+  it('the built app renews an expiring token before it closes a key, and sends the renewed one', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const jwt = (n: number) => `h.${btoa(JSON.stringify({ sub: MEMBER, n }))}.s`;
+    const sent: [string, string | null][] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      sent.push([path, new Headers(init?.headers).get('authorization')]);
+      const body = path.endsWith('/refresh') ? { accessToken: jwt(2), refreshToken: 'rt2', accessExpiresAt: '2099-01-01T00:00:00Z' } : { closed: true };
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const deps = createRootDeps(config, { native: { ...fakeNativeStore(), passkey: fakePasskey().passkey }, fetch });
+    deps.session.signIn({ ...tokens, accessToken: jwt(1), accessExpiresAt: '2020-01-01T00:00:00Z' });
+    expect(await deps.api.perDiem.closeSendKey(KEY, MEMBER)).toEqual({ closed: true });
+    expect(sent).toEqual([
+      ['/auth/token/refresh', 'Bearer rt'],
+      ['/per-diem-sends/close', `Bearer ${jwt(2)}`],
+    ]);
   });
 
   it('it survives a session that ended by itself', async () => {

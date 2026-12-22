@@ -24,11 +24,16 @@ const boom = (): never => {
 };
 const NONE = { state: 'none' };
 const open = (key: string) => ({ state: 'open', key });
+const ABSENT = { state: 'absent' };
+/** Something is stored that is not a key: the member may clear it. */
+const GARBLED = { state: 'unreadable', clearable: true };
+/** The store itself cannot say. */
+const DOWN = { state: 'unreadable', clearable: false };
 
 describe('TST-PAY-005 the key of an unanswered per-diem send (T-1900)', () => {
   it('is found by a new instance over the same store, until it is settled', () => {
     const d = device();
-    expect(createOpenSends(d.store).open(MEMBER)).toEqual(NONE);
+    expect(createOpenSends(d.store).open(MEMBER)).toEqual(ABSENT);
     expect(createOpenSends(d.store).remember(MEMBER, KEY)).toBe(true);
     expect(createOpenSends(d.store).open(MEMBER)).toEqual(open(KEY));
     createOpenSends(d.store).settle(MEMBER, KEY);
@@ -88,11 +93,11 @@ describe('TST-PAY-005 the key of an unanswered per-diem send (T-1900)', () => {
     const d = device();
     const sends = createOpenSends(d.store);
     sends.remember(MEMBER, KEY);
-    expect(sends.open(OTHER)).toEqual(NONE);
+    expect(sends.open(OTHER)).toEqual(ABSENT);
     expect(sends.remember(OTHER, NEWER)).toBe(true);
     sends.settle(OTHER, KEY);
     expect([sends.open(MEMBER), sends.open(OTHER)]).toEqual([open(KEY), open(NEWER)]);
-    expect(createOpenSends(device().store).open(MEMBER)).toEqual(NONE);
+    expect(createOpenSends(device().store).open(MEMBER)).toEqual(ABSENT);
   });
 
   it('on a phone is written for this device only', () => {
@@ -130,7 +135,7 @@ describe('TST-PAY-005 the key of an unanswered per-diem send (T-1900)', () => {
     createOpenSends(d.store).remember(MEMBER, KEY);
     let down = true;
     const sends = createOpenSends({ getItem: (k) => (down ? boom() : d.store.getItem(k)), setItem: d.store.setItem });
-    expect(sends.open(MEMBER)).toEqual({ state: 'unreadable' });
+    expect(sends.open(MEMBER)).toEqual(DOWN);
     expect(sends.remember(MEMBER, NEWER)).toBe(false);
     expect(() => sends.settle(MEMBER, KEY)).not.toThrow();
     expect(d.writes).toHaveLength(1);
@@ -148,18 +153,50 @@ describe('TST-PAY-005 the key of an unanswered per-diem send (T-1900)', () => {
 
   it('with no store at all nothing can be remembered', () => {
     const sends = createOpenSends(undefined);
-    expect(sends.open(MEMBER)).toEqual({ state: 'unreadable' });
+    expect(sends.open(MEMBER)).toEqual(DOWN);
     expect(sends.remember(MEMBER, KEY)).toBe(false);
     expect(() => sends.settle(MEMBER, KEY)).not.toThrow();
   });
 
-  it.each(['', 'abc', 'none', 'k'.repeat(7), 'k'.repeat(129)])('a stored text of %j is not a key: nothing is open', (text) => {
+  it('tells a record that was emptied from one that is not there: the second may have been lost', () => {
     const d = device();
-    d.items.set(`zuz.openSend.${MEMBER}`, text);
-    expect(createOpenSends(d.store).open(MEMBER)).toEqual(NONE);
+    const sends = createOpenSends(d.store);
+    expect(sends.open(MEMBER)).toEqual(ABSENT);
+    sends.remember(MEMBER, KEY);
+    sends.settle(MEMBER, KEY);
+    expect(sends.open(MEMBER)).toEqual(NONE);
+    // Android's secure store deletes a value it cannot decrypt and answers null from then on.
+    d.items.delete(`zuz.openSend.${MEMBER}`);
+    expect(sends.open(MEMBER)).toEqual(ABSENT);
+    expect(sends.remember(MEMBER, NEWER)).toBe(true);
   });
 
-  it.each(['k'.repeat(8), 'k'.repeat(128), '{"broken":', 'אבגדהוזחט'])('a stored text of a key length, %j, stays open until it is settled', (text) => {
+  it.each([null, undefined, ''])('a store that answers %j has no record: absent', (held) => {
+    const sends = createOpenSends({ getItem: () => held as unknown as string | null, setItem: () => undefined });
+    expect(sends.open(MEMBER)).toEqual(ABSENT);
+  });
+
+  it.each([
+    'abc',
+    'k'.repeat(7),
+    'k'.repeat(129),
+    'key with a space',
+    'key-0001\n',
+    'key\u0000-0001',
+    'key-0001\u007f',
+    'אבגדהוזחט',
+    'NONE',
+  ])('a stored text %j is unreadable, never nothing open, and is not written over', (text) => {
+    const d = device();
+    d.items.set(`zuz.openSend.${MEMBER}`, text);
+    const sends = createOpenSends(d.store);
+    expect(sends.open(MEMBER)).toEqual(GARBLED);
+    expect(sends.remember(MEMBER, KEY)).toBe(false);
+    sends.settle(MEMBER, text);
+    expect(d.writes).toEqual([]);
+  });
+
+  it.each(['k'.repeat(8), 'k'.repeat(128), '{"broken":', '!~!~!~!~'])('a stored text in the shape of a key, %j, stays open until it is settled', (text) => {
     const d = device();
     d.items.set(`zuz.openSend.${MEMBER}`, text);
     const sends = createOpenSends(d.store);
@@ -167,12 +204,32 @@ describe('TST-PAY-005 the key of an unanswered per-diem send (T-1900)', () => {
     expect(sends.remember(MEMBER, KEY)).toBe(false);
   });
 
-  it('a store that answers no text at all does not crash', () => {
-    const sends = createOpenSends({ getItem: () => undefined as unknown as string, setItem: () => undefined });
+  it('clears a stored text that is not a key, when asked', () => {
+    const d = device();
+    d.items.set(`zuz.openSend.${MEMBER}`, 'abc');
+    const sends = createOpenSends(d.store);
+    sends.clearUnreadable(MEMBER);
     expect(sends.open(MEMBER)).toEqual(NONE);
+    expect(d.writes).toEqual([[`zuz.openSend.${MEMBER}`, 'none']]);
   });
 
-  it.each(['k'.repeat(7), 'k'.repeat(129), ''])('%j cannot be remembered and nothing is written', (key) => {
+  it('clearing never removes a key, and writes nothing where there is nothing to clear', () => {
+    const d = device();
+    const sends = createOpenSends(d.store);
+    sends.clearUnreadable(MEMBER);
+    sends.remember(MEMBER, KEY);
+    sends.clearUnreadable(MEMBER);
+    expect(sends.open(MEMBER)).toEqual(open(KEY));
+    sends.settle(MEMBER, KEY);
+    sends.clearUnreadable(MEMBER);
+    expect(d.writes).toHaveLength(2);
+    const down = createOpenSends({ getItem: boom, setItem: d.store.setItem });
+    expect(() => down.clearUnreadable(MEMBER)).not.toThrow();
+    expect(() => createOpenSends(undefined).clearUnreadable(MEMBER)).not.toThrow();
+    expect(d.writes).toHaveLength(2);
+  });
+
+  it.each(['k'.repeat(7), 'k'.repeat(129), '', 'key with space', 'key-0001\n', 'אבגדהוזחט'])('%j cannot be remembered and nothing is written', (key) => {
     const d = device();
     expect(createOpenSends(d.store).remember(MEMBER, key)).toBe(false);
     expect(d.writes).toEqual([]);
@@ -181,7 +238,7 @@ describe('TST-PAY-005 the key of an unanswered per-diem send (T-1900)', () => {
   it.each(['', 'a:b', 'a b'])('a party id %j names no record: nothing is read or written', (party) => {
     const d = device();
     const sends = createOpenSends(d.store);
-    expect(sends.open(party)).toEqual({ state: 'unreadable' });
+    expect(sends.open(party)).toEqual(DOWN);
     expect(sends.remember(party, KEY)).toBe(false);
     sends.settle(party, KEY);
     expect(d.writes).toEqual([]);

@@ -414,13 +414,57 @@ export interface PerDiemApi {
 /** What `closeSendKey` learned: the send under the key, or that no per-diem send exists under it and none ever will. */
 export type ClosedSendKey = { closed: true } | { closed: false; send: Schemas['PerDiemSend'] };
 
+/** How long one per-diem send or close call may take before it counts as no answer. */
+export const SEND_CALL_TIMEOUT_MS = 15_000;
+const NOT_THE_MEMBER = 'Not signed in as this member';
+
 /** T-1900 (REQ-PAY-005). */
 export interface PerDiemSendApi {
   /**
-   * Settles the key of a send that got no answer: one POST under exactly this key, no body, no step-up. It resolves only with a
-   * well-formed answer; a refusal, a lost connection or anything else throws, and the key stays open.
+   * Settles the key of a send that got no answer: one POST under exactly this key, no body, no step-up, with a token of
+   * `partyId` and no other. It resolves only with a well-formed answer while that member stayed signed in; a refusal, a lost
+   * connection, the time limit or anything else throws, and the key stays open.
    */
-  closeSendKey(key: string): Promise<ClosedSendKey>;
+  closeSendKey(key: string, partyId: string): Promise<ClosedSendKey>;
+}
+
+/**
+ * The token is checked and pinned in one step: the shared client asks for its token later, when another member may be signed in,
+ * and that member's close would answer "closed" for a key that is not theirs. Any sign-in or sign-out while the call is out,
+ * a token refresh included, discards the answer.
+ */
+async function closeSendKey(session: Session, extras: { clientFor: (accessToken: string) => Client; renew?: () => Promise<unknown> }, key: string, partyId: string): Promise<ClosedSendKey> {
+  const abort = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      abort.abort();
+      reject(new Error('The call took too long'));
+    }, SEND_CALL_TIMEOUT_MS);
+  });
+  const call = async () => {
+    await extras.renew?.();
+    const token = session.accessToken();
+    if (abort.signal.aborted || !token || subjectOf(token) !== partyId) throw new Error(NOT_THE_MEMBER);
+    const generation = session.generation();
+    const stillTheMember = () => {
+      if (session.generation() !== generation) throw new Error(NOT_THE_MEMBER);
+    };
+    const answer = await extras
+      .clientFor(token)
+      .post('/per-diem-sends/close', { idempotencyKey: key, signal: abort.signal })
+      .catch((e: unknown) => {
+        stillTheMember();
+        throw e;
+      });
+    stillTheMember();
+    return closedSendKey(answer);
+  };
+  try {
+    return await Promise.race([call(), limit]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** An answer counts only in one of the two shapes of the contract. */
@@ -509,7 +553,7 @@ export function subjectOf(accessToken: string | undefined): string | undefined {
  * Binds the generated SDK client. `extras` cover operations the contract does not expose yet, and `clientFor`, a client that sends the
  * given access token and no other (the push removal runs after sign-out, when the session has none to give).
  */
-export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsageApi; clientFor: (accessToken: string) => Client; paymentMethods?: () => Promise<readonly SavedPaymentMethod[]> }): Api {
+export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsageApi; clientFor: (accessToken: string) => Client; paymentMethods?: () => Promise<readonly SavedPaymentMethod[]>; renew?: () => Promise<unknown> }): Api {
   return {
     auth: {
       startOtp: ({ phone, locale }) => client.post('/auth/otp', { body: { phone, locale } }),
@@ -686,7 +730,7 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
       funder: (id) => client.get('/per-diem/{id}/funder', { path: { id } }),
       setFunder: (id, funderId, idempotencyKey) => client.post('/per-diem/{id}/funder', { path: { id }, body: { funderId }, idempotencyKey }),
       removeFunder: (id) => client.delete('/per-diem/{id}/funder', { path: { id } }),
-      closeSendKey: async (key) => closedSendKey(await client.post('/per-diem-sends/close', { idempotencyKey: key })),
+      closeSendKey: (key, partyId) => closeSendKey(session, extras, key, partyId),
     },
     feeAuthorization: {
       get: (id) => client.get('/per-diem/{id}/fee-authorization', { path: { id } }),
