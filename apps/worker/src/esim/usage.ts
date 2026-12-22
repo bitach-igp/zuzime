@@ -4,6 +4,7 @@
 import { uuidv7 } from '@zuz/domain';
 import type { EsimPort, Market, NotifyPort } from '@zuz/ports';
 import type { Database } from '@zuz/api/db';
+import { memberLanguage } from '@zuz/api/notify/language';
 
 export const LOW_DATA_THRESHOLD_PCT = 20;
 export const EXPIRY_WARNING_DAYS = 3;
@@ -77,6 +78,7 @@ export class EsimUsagePoller {
   private async push(memberPartyId: string, template: string, data: Record<string, string>, key: string): Promise<void> {
     const to = await this.pushToken(memberPartyId);
     if (!to) return;
-    await this.notify.send({ channel: 'push', to, template, locale: 'en', data, category: 'service' }, `${key}:${uuidv7()}`);
+    const locale = await memberLanguage(this.db, memberPartyId);
+    await this.notify.send({ channel: 'push', to, template, locale, data, category: 'service' }, `${key}:${uuidv7()}`);
   }
 }
