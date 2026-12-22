@@ -43,6 +43,8 @@
 // No name, mobile, email, vendor ref or account id is in a memo, error, case payload or log line.
 // T-1284: THE CLAIM and everything else that drives ONE leg at the bank (create and conflict check, claim, advance, the stuck test) live in
 // per-diem-leg.ts (`PerDiemLeg`); this file keeps the guards, the note, the three-leg composition, the resume rules and the case.
+// T-1733 (REQ-PAY-012): `refuseUnsentMove` closes a move that sent nothing, by failing its `out` leg `NOT_SENT` while it is still `created`. A
+// run reads that leg as closed: `IDEMPOTENCY_CONFLICT`, no bank call and NO case.
 import { createHash } from 'node:crypto';
 import { DomainError, type Money } from '@zuz/domain';
 import { isMemberAccountPort, type MemberAccountPort, type MoveRejection } from '@zuz/ports';
@@ -59,6 +61,9 @@ export { PAYMENT_REF, REJECTION_MARKER };
 
 export const MOVE_FLAG = 'p2p.enabled';
 export const STUCK_CASE = 'per_diem_move_stuck';
+/** The `out` leg's `failureCode` when the move was closed before anything went to the bank (T-1733). */
+export const NOT_SENT = 'NOT_SENT';
+const closedUnsent = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'This move was closed before it was sent');
 export const MAX_WORKFLOW_ID = 120;
 const MIN_WORKFLOW_ID = 5;
 const MAX_CENTS = BigInt(Number.MAX_SAFE_INTEGER);
@@ -127,6 +132,8 @@ export async function runPerDiemMove(deps: PerDiemMoveDeps, input: PerDiemMoveIn
   if (input.senderEnrolmentId === input.recipientEnrolmentId) throw new DomainError('VALIDATION_FAILED', 'A per-diem cannot send to itself');
 
   const existing = await deps.transfers.byKey(legKey(workflowId, 'out'));
+  // Closed unsent (T-1733): answered before the sides are read, so a member row that is gone opens no `cannot_resume` case.
+  if (existing?.state === 'failed' && existing.failureCode === NOT_SENT) throw closedUnsent();
   // Money may have moved once `out` left `created`; until then it is a new move and every admission guard applies (the kill-switch included).
   const running = existing !== undefined && existing.state !== 'created';
   const port = isMemberAccountPort(deps.port) ? deps.port : undefined;
@@ -186,6 +193,41 @@ export async function runPerDiemMove(deps: PerDiemMoveDeps, input: PerDiemMoveIn
   if (undo.state === 'settled') return run.outcome('failed', out.transfer.id, undefined, inn.transfer.id, undo.transfer.id);
   if (undo.state === 'pending') return run.outcome('pending', out.transfer.id, 'undo', inn.transfer.id, undo.transfer.id);
   return run.stuck('undo', out.transfer.id, inn.transfer.id, undo.transfer.id, 'compensation_rejected');
+}
+
+/** What closing an unsent move needs, every value from the send's own row. */
+export interface UnsentMove {
+  workflowId: string;
+  fromPartyId: string;
+  senderEnrolmentId: string;
+  recipientEnrolmentId: string;
+  amount: Money;
+}
+
+/**
+ * Closes a move that sent nothing (T-1733): makes the `out` leg if it is missing and fails it `NOT_SENT`, only while it is `created` under its
+ * row lock. A run submits a leg under that same lock before it claims it, so one of the two wins: after `true` no bank call for this move was or
+ * ever will be made; `false` means the leg is past `created` (at the bank, or ended) and nothing changed. It reads no enrolment, account, home or
+ * flag. Anything but that refusal is thrown, and the caller has ended nothing.
+ */
+export async function refuseUnsentMove(deps: Pick<PerDiemMoveDeps, 'transfers'>, move: UnsentMove, now: Date): Promise<boolean> {
+  // A leg made here names no home, so no run's note equals it: left `created` by a crash, it can still never be sent.
+  const note = `${NOTE_PREFIX}${move.senderEnrolmentId}:${move.recipientEnrolmentId}${HOME_TAG}${homeTag(undefined)}`;
+  const out = await deps.transfers.create({ idempotencyKey: legKey(move.workflowId, 'out'), kind: 'p2p', fromPartyId: move.fromPartyId, amount: move.amount, note }, now);
+  const moved = new Error('the leg is past created');
+  try {
+    await deps.transfers.apply(out.id, 'fail', now, {
+      failureCode: NOT_SENT,
+      reason: 'closed before it was sent',
+      guard: async (_tx, current) => {
+        if (current.state !== 'created') throw moved;
+      },
+    });
+  } catch (e) {
+    if (e === moved) return false;
+    throw e;
+  }
+  return true;
 }
 
 /** `strict`: the admission guards of a new move. Not strict: only what a resume cannot do without (the party); refs may be missing. */
@@ -286,6 +328,8 @@ class Runner {
   async firstLegError(code: string): Promise<DomainError> {
     // T-1336: first, and with no case: no bank call was made and nothing is stuck (the default branch below would block the other party's closure).
     if (code === MEMBER_CLOSED) return new DomainError('NOT_FOUND', 'Enrolment not found');
+    // T-1733: the same for a move closed unsent while this run was already past its first read.
+    if (code === NOT_SENT) return closedUnsent();
     if (code === 'INSUFFICIENT_FUNDS') return new DomainError('INSUFFICIENT_FUNDS', 'There is not enough money in the per-diem account');
     if (code === 'ACCOUNT_FROZEN') return new DomainError('FEATURE_OFF', 'Your per-diem account is frozen');
     if (code === 'ACCOUNT_CLOSED') return new DomainError('FEATURE_OFF', 'Your per-diem account is closed');
