@@ -4,7 +4,7 @@
 import { randomBytes } from 'node:crypto';
 import { DomainError } from '@zuz/domain';
 import { AuthError, type AuthPort, type Clock } from '@zuz/ports';
-import type { IdentityRepository } from './repository.ts';
+import type { IdentityRepository, OtpSession } from './repository.ts';
 
 const E164 = /^\+[1-9]\d{6,14}$/;
 const OTP_SESSION_TTL_MS = 10 * 60_000;
@@ -78,7 +78,15 @@ export class OtpService {
    * a transaction's (T-1238, sign-up), so a sign-up that fails before its commit leaves the session unspent; this service's own by default.
    */
   async consumeSession(token: string, purpose: OtpPurpose, on: Pick<IdentityRepository, 'takeOtpSession'> = this.repo): Promise<{ phone: string }> {
-    const s = await on.takeOtpSession(token);
+    return this.usable(await on.takeOtpSession(token), purpose);
+  }
+
+  /** The same checks without taking the session (T-1884, recovery's first step and the check before verification). */
+  async readSession(token: string, purpose: OtpPurpose): Promise<{ phone: string }> {
+    return this.usable(await this.repo.findOtpSession(token), purpose);
+  }
+
+  private usable(s: OtpSession | undefined, purpose: OtpPurpose): { phone: string } {
     if (!s || s.purpose !== purpose || Date.parse(s.expiresAt) <= this.clock.now().getTime()) {
       throw new DomainError('UNAUTHENTICATED', 'Phone verification missing, used or expired');
     }
