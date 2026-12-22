@@ -269,6 +269,19 @@ export const failureKey = (code: string | undefined): CopyKey => {
   return known ? `payout.failure.${known}` : 'payout.failure.other';
 };
 
+/** The server's time for a payout, date and time: what tells two alike apart. */
+export const whenText = (iso: string, locale: Locale): string => new Date(iso).toLocaleString(intlLocale(locale));
+
+/** The lines under the state, for a payout that did not go through. The state decides first, then the reason. */
+export function outcomeKeys({ state, failureCode }: Pick<MemberPayout, 'state' | 'failureCode'>): CopyKey[] {
+  const reason = failureKey(failureCode);
+  // Returned money did leave the purse, so the line about it being spent first does not apply.
+  if (state === 'reversed') return [failureCode === 'INSUFFICIENT_FUNDS' ? 'payout.failure.other' : reason, 'payout.detail.returned'];
+  if (stateKey(state) !== 'payout.state.failed') return [];
+  // Nothing was set aside for a payout with no funds, so there is nothing to give back.
+  return failureCode === 'INSUFFICIENT_FUNDS' ? [reason] : [reason, 'payout.detail.returned'];
+}
+
 export interface PayoutListState {
   mode: 'loading' | 'ready' | 'off' | 'error';
   items: readonly MemberPayout[];
@@ -321,14 +334,17 @@ export function createPayoutDetailModel(deps: { payouts: Pick<PayoutsApi, 'get' 
   const store = createStore<PayoutDetailState>({ mode: 'loading', asking: false, busy: false, stale: false });
   /** One key for this payout's cancel, however often it is pressed. */
   let key: string | undefined;
+  /** The latest read: an older one that answers late is dropped. */
+  let reads = 0;
 
   const gone = (e: unknown): 'off' | 'missing' | undefined => (errorIs(e, { code: 'FEATURE_OFF' }) ? 'off' : errorIs(e, { code: 'NOT_FOUND' }) ? 'missing' : undefined);
 
   const readAgain = async (problem: CopyKey) => {
     try {
       const payout = await deps.payouts.get(deps.id);
-      // A payout the server calls cancelled leaves nothing to explain.
-      store.patch({ payout, problem: payout.state === 'cancelled' ? undefined : problem, stale: false, busy: false });
+      // A payout the server calls cancelled leaves nothing to explain; one that can no longer be cancelled has moved on.
+      const said = problem === 'payout.cancel.unknown' && !payout.cancellable ? 'payout.cancel.moved' : problem;
+      store.patch({ payout, problem: payout.state === 'cancelled' ? undefined : said, stale: false, busy: false });
     } catch (e) {
       const mode = gone(e);
       store.patch(mode ? { mode, payout: undefined, busy: false } : { problem, stale: true, busy: false });
@@ -338,11 +354,15 @@ export function createPayoutDetailModel(deps: { payouts: Pick<PayoutsApi, 'get' 
   return {
     store,
     async load() {
+      // A cancel in flight reads the payout itself when it is done.
+      if (store.get().busy) return;
+      const mine = ++reads;
       store.patch({ mode: 'loading', asking: false });
       try {
-        store.patch({ mode: 'ready', payout: await deps.payouts.get(deps.id), problem: undefined, stale: false });
+        const payout = await deps.payouts.get(deps.id);
+        if (mine === reads) store.patch({ mode: 'ready', payout, problem: undefined, stale: false });
       } catch (e) {
-        store.patch({ mode: gone(e) ?? 'error' });
+        if (mine === reads) store.patch({ mode: gone(e) ?? 'error' });
       }
     },
     ask() {
@@ -353,7 +373,7 @@ export function createPayoutDetailModel(deps: { payouts: Pick<PayoutsApi, 'get' 
     async cancel() {
       const s = store.get();
       // `asking` is only ever set by `ask`, which needs `cancellable`.
-      if (s.busy || !s.asking || !s.payout) return;
+      if (s.busy || s.mode !== 'ready' || !s.asking || !s.payout) return;
       key ??= deps.newKey();
       store.patch({ asking: false, busy: true, problem: undefined });
       try {

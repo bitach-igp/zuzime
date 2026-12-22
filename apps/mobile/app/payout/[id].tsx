@@ -8,7 +8,7 @@ import { Banner, Button, Card, Screen, Skeleton, Txt } from '../../src/component
 import { intlLocale, t, useLocale, type CopyKey } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams } from '../../src/navigation.ts';
-import { createPayoutDetailModel, failureKey, stateKey } from './payout.model.ts';
+import { createPayoutDetailModel, outcomeKeys, stateKey, whenText } from './payout.model.ts';
 
 export default function PayoutDetailScreen() {
   const api = useApi();
@@ -19,7 +19,6 @@ export default function PayoutDetailScreen() {
   useEffect(() => void model.load(), [model]);
   const say = (key: CopyKey) => t(key, locale);
   const p = s.mode === 'ready' ? s.payout : undefined;
-  const failed = p && ['failed', 'reversed', 'rejected'].includes(p.state);
   const row = (label: CopyKey, value: string) => (
     <View>
       <Txt variant="caption" tone="secondary">
@@ -46,13 +45,13 @@ export default function PayoutDetailScreen() {
       {s.mode === 'missing' ? <Txt>{say('payout.detail.missing')}</Txt> : null}
       {s.mode === 'error' ? <Txt>{say('common.error.generic')}</Txt> : null}
       {s.problem && p ? <Banner tone="warning" body={say(s.problem)} testID="payout-problem" /> : null}
-      {s.mode === 'error' || (p && s.stale) ? <Button label={say('common.retry')} onPress={() => void model.load()} testID="payout-retry" /> : null}
+      {s.mode === 'error' || (p && s.stale && !s.busy) ? <Button label={say('common.retry')} onPress={() => void model.load()} testID="payout-retry" /> : null}
       {p ? (
         <Card testID="payout-detail">
           <Txt variant="title2">{say(stateKey(p.state))}</Txt>
-          {failed ? <Txt>{say(failureKey(p.failureCode))}</Txt> : null}
-          {/* A payout with nothing to set aside took nothing, so there is nothing to give back. */}
-          {failed && p.failureCode !== 'INSUFFICIENT_FUNDS' ? <Txt>{say('payout.detail.returned')}</Txt> : null}
+          {outcomeKeys(p).map((key) => (
+            <Txt key={key}>{say(key)}</Txt>
+          ))}
           {row('payout.amount', format(fromWire(p.amount), intlLocale(locale)))}
           {row('payout.name', p.payee.name)}
           <View>
@@ -65,7 +64,8 @@ export default function PayoutDetailScreen() {
             </View>
           </View>
           {row('payout.reference', p.reference)}
-          {p.state === 'cooling_off' && p.scheduledFor ? row('payout.receipt.due', new Date(p.scheduledFor).toLocaleString(intlLocale(locale))) : null}
+          {row('payout.detail.created', whenText(p.createdAt, locale))}
+          {p.state === 'cooling_off' && p.scheduledFor ? row('payout.receipt.due', whenText(p.scheduledFor, locale)) : null}
         </Card>
       ) : null}
     </Screen>

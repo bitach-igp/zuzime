@@ -4,7 +4,7 @@ import { ApiError } from '@zuz/sdk';
 import type { Account, MemberPayout, Payout, PayoutRequest, PayoutsApi } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
 import { PasskeyCancelled } from '../../src/passkeys.ts';
-import { createPayoutDetailModel, createPayoutListModel, createPayoutModel, failureKey, forgetUnanswered, stateKey, unanswered, type Field, type PayoutForm } from './payout.model.ts';
+import { createPayoutDetailModel, createPayoutListModel, createPayoutModel, failureKey, outcomeKeys, forgetUnanswered, stateKey, unanswered, type Field, type PayoutForm } from './payout.model.ts';
 
 const IBAN = 'IL620108000000099999999';
 const FORM: PayoutForm = { name: 'Dana  Levi ', iban: 'il62 0108 0000 0009 9999 999', amount: '1,250.50', reference: ' Rent ' };
@@ -474,5 +474,61 @@ describe('payout list and detail (T-1776)', () => {
     await h.model.load();
     expect(h.state()).toMatchObject({ payout: { state: 'cancelled' }, stale: false });
     expect(h.state().problem).toBeUndefined();
+  });
+});
+
+describe('payout detail, further (T-1776)', () => {
+  it('a payout waiting to reach the bank is not said to await an approval', () => {
+    expect(COPY.en['payout.state.awaiting_second_approval']).toBe('Waiting to be sent');
+    expect(COPY.he['payout.state.awaiting_second_approval']).toBe('ממתינה לשליחה');
+  });
+
+  it('the state decides before the reason: a reversed payout says the money is back and never that it was spent', () => {
+    expect(outcomeKeys(row({ state: 'reversed', failureCode: 'INSUFFICIENT_FUNDS' }))).toEqual(['payout.failure.other', 'payout.detail.returned']);
+    expect(outcomeKeys(row({ state: 'reversed', failureCode: 'ACCOUNT_CLOSED' }))).toEqual(['payout.failure.ACCOUNT_CLOSED', 'payout.detail.returned']);
+    expect(outcomeKeys(row({ state: 'failed', failureCode: 'INSUFFICIENT_FUNDS' }))).toEqual(['payout.failure.INSUFFICIENT_FUNDS']);
+    expect(outcomeKeys(row({ state: 'failed', failureCode: 'INVALID_PAYEE' }))).toEqual(['payout.failure.INVALID_PAYEE', 'payout.detail.returned']);
+    expect(outcomeKeys(row({ state: 'settled', failureCode: 'INVALID_PAYEE' }))).toEqual([]);
+  });
+
+  it.each(['awaiting_second_approval', 'processing', 'settled', 'failed', 'reversed'] as const)('after no answer, a payout read as %s has moved on', async (state) => {
+    const h = await detail({ get: [row(), row({ state, cancellable: false })], cancel: [new TypeError('network')] });
+    await cancelNow(h.model);
+    expect(h.state()).toMatchObject({ payout: { state }, problem: 'payout.cancel.moved' });
+  });
+
+  it('nothing is read while a cancel is in flight', async () => {
+    const wait = pending();
+    const h = await detail({ get: [row()], cancel: [wait.promise.then(() => ({ id: 'p1', state: 'cancelled', amount: ils('125050') }))] });
+    h.model.ask();
+    const cancelling = h.model.cancel();
+    await h.model.load();
+    wait.answer();
+    await cancelling;
+    expect(h.calls.filter((c) => c.startsWith('get'))).toHaveLength(1);
+    expect(h.state().payout?.state).toBe('cancelled');
+  });
+
+  it.each([['an older answer', row()], ['an older failure', new TypeError('network')]])('%s does not replace a newer read', async (_, older) => {
+    const wait = pending();
+    const h = api({ get: [wait.promise.then(() => (older instanceof Error ? Promise.reject(older) : older)), row({ state: 'settled', cancellable: false })] });
+    const model = createPayoutDetailModel({ payouts: h.payouts, id: 'p1', newKey: () => 'key-00000000' });
+    const first = model.load();
+    await model.load();
+    wait.answer();
+    await first;
+    expect(model.store.get()).toMatchObject({ mode: 'ready', payout: { state: 'settled' } });
+  });
+
+  it('no cancel is sent while the payout is being read', async () => {
+    const wait = pending();
+    const h = await detail({ get: [row(), wait.promise.then(() => row())] });
+    h.model.ask();
+    const reading = h.model.load();
+    h.model.ask();
+    await h.model.cancel();
+    wait.answer();
+    await reading;
+    expect(h.calls).toEqual(['get:p1', 'get:p1']);
   });
 });

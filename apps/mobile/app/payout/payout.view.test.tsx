@@ -5,7 +5,7 @@ import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ApiError } from '@zuz/sdk';
 import { ApiProvider, type Api } from '../../src/api.ts';
-import { LocaleProvider, t, type Locale } from '../../src/i18n.ts';
+import { intlLocale, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { PasskeyCancelled } from '../../src/passkeys.ts';
 import NewPayoutScreen, { NewPayoutView } from './new.tsx';
 import { createPayoutModel, forgetUnanswered } from './payout.model.ts';
@@ -261,5 +261,42 @@ describe('payout screens, further (T-1776)', () => {
       } else expect(screen.queryByTestId('close-payout')).toBeNull();
       cleanup();
     }
+  });
+});
+
+describe('telling payouts apart, and a cancel in flight (T-1776)', () => {
+  const when = (iso: string, locale: Locale) => new Date(iso).toLocaleString(intlLocale(locale));
+  const [OLD, NEW] = ['2026-11-20T08:15:00Z', '2026-12-22T10:00:00Z'];
+
+  it.each(['en', 'he'] as const)('two payouts alike in all but the time show and speak their own date and time (%s)', async (locale) => {
+    const settled = { state: 'settled', cancellable: false, scheduledFor: undefined };
+    await open(locale, '/payout', { list: async () => ({ items: [mine({ ...settled, id: 'p1', createdAt: NEW }), mine({ ...settled, id: 'p2', createdAt: OLD })] }) as never });
+    expect(when(NEW, locale)).not.toBe(when(OLD, locale));
+    for (const [id, at] of [['p1', NEW], ['p2', OLD]] as const) {
+      const el = screen.getByTestId(`payout-row-${id}`);
+      expect(el.textContent).toContain(when(at, locale));
+      for (const value of ['Dana Levi', t('payout.state.settled', locale), locale === 'en' ? '₪1,250.50' : '1,250.50 ₪', when(at, locale)]) expect(el.getAttribute('aria-label')).toContain(value);
+    }
+  });
+
+  it.each(['en', 'he'] as const)('the detail shows when the payout was made (%s)', async (locale) => {
+    await open(locale, '/payout/p1', { get: async () => mine({ createdAt: OLD }) as never });
+    expect(shown()).toContain(t('payout.detail.created', locale));
+    expect(shown()).toContain(when(OLD, locale));
+  });
+
+  it('Retry is not offered while a cancel is in flight', async () => {
+    let reads = 0;
+    let cancels = 0;
+    await open('en', '/payout/p1', {
+      get: async () => (++reads === 2 ? Promise.reject(new TypeError('network')) : (mine() as never)),
+      cancel: async () => (++cancels === 1 ? Promise.reject(new TypeError('network')) : new Promise<never>(() => undefined)),
+    });
+    await press('payout-cancel');
+    await press('payout-cancel-yes');
+    expect(screen.getByTestId('payout-retry')).toBeTruthy();
+    await press('payout-cancel');
+    await press('payout-cancel-yes');
+    expect(screen.queryByTestId('payout-retry')).toBeNull();
   });
 });

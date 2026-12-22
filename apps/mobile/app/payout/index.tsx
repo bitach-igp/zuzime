@@ -6,7 +6,7 @@ import { Button, Card, ListRow, Screen, Skeleton, Txt } from '../../src/componen
 import { intlLocale, t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
-import { createPayoutListModel, stateKey } from './payout.model.ts';
+import { createPayoutListModel, stateKey, whenText } from './payout.model.ts';
 
 export default function PayoutListScreen() {
   const api = useApi();
@@ -30,17 +30,23 @@ export default function PayoutListScreen() {
       {s.mode === 'ready' && !s.items.length ? <Txt>{t('payout.list.empty', locale)}</Txt> : null}
       {s.items.length ? (
         <Card>
-          {s.items.map((p, i) => (
-            <ListRow
-              key={p.id}
-              title={p.payee.name}
-              subtitle={t(stateKey(p.state), locale)}
-              trailing={format(fromWire(p.amount), intlLocale(locale))}
-              onPress={() => router.push(`/payout/${encodeURIComponent(p.id)}`)}
-              last={i === s.items.length - 1}
-              testID={`payout-row-${p.id}`}
-            />
-          ))}
+          {s.items.map((p, i) => {
+            const state = t(stateKey(p.state), locale);
+            const amount = format(fromWire(p.amount), intlLocale(locale));
+            const when = whenText(p.createdAt, locale);
+            return (
+              <ListRow
+                key={p.id}
+                title={p.payee.name}
+                subtitle={`${state} · ${when}`}
+                trailing={amount}
+                accessibilityLabel={`${p.payee.name}. ${state}. ${amount}. ${when}`}
+                onPress={() => router.push(`/payout/${encodeURIComponent(p.id)}`)}
+                last={i === s.items.length - 1}
+                testID={`payout-row-${p.id}`}
+              />
+            );
+          })}
         </Card>
       ) : null}
       {s.moreFailed ? <Txt>{t('common.error.generic', locale)}</Txt> : null}
