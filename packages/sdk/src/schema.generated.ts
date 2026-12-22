@@ -3616,6 +3616,30 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/me/notification-preferences": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The member's notification preferences
+         * @description REQ-NOT-001. The stored choices, or the defaults for a member who has stored none. A security alert, an emergency message and a sign-in code are sent whatever is chosen here. `quietHours` is the member's local time in `timeZone`: quiet hours hold back text messages and e-mail only; a push notification is sent at any hour. null means no quiet hours. `effectiveLanguage` is the member's notice language: `language`, else the language of their latest agreement, else `en`. Today only the per diem notices and the notices of money added to the wallet read `optOut`, `timeZone` and `quietHours`; other messages are sent without reading them. Notices are sent in English whatever the language; a help case is opened in `effectiveLanguage`.
+         */
+        readonly get: operations["getNotificationPreferences"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        /**
+         * Change the member's notification preferences
+         * @description REQ-NOT-001. Send any of the fields; a field left out keeps its stored value. `language` null clears the choice. `optOut` replaces the list; it takes `money`, `service` and `marketing` only, since security alerts, emergency messages and sign-in codes always arrive. `timeZone` is a time zone name such as `Europe/London`, not an offset. `quietHours` hold back text messages and e-mail only; a push notification is sent at any hour. Equal `start` and `end` turn quiet hours off. Which messages read these choices today is stated on getNotificationPreferences. An empty body, an unknown field or a bad value answers VALIDATION_FAILED and changes nothing.
+         */
+        readonly patch: operations["updateNotificationPreferences"];
+        readonly trace?: never;
+    };
     readonly "/me/preferences": {
         readonly parameters: {
             readonly query?: never;
@@ -6412,6 +6436,16 @@ export interface components {
             /** @description 8 characters, upper case; null until the member makes one */
             readonly code: string | null;
         };
+        readonly NotificationPreferences: {
+            readonly alwaysOn: readonly ("security" | "emergency")[];
+            /** @enum {string} */
+            readonly effectiveLanguage: "en" | "he";
+            /** @enum {string|null} */
+            readonly language: "en" | "he" | null;
+            readonly optOut: readonly ("money" | "service" | "marketing")[];
+            readonly quietHours: components["schemas"]["QuietHours"] | null;
+            readonly timeZone: string;
+        };
         readonly OAuthError: {
             /** @enum {string} */
             readonly error: "invalid_request" | "invalid_grant" | "unsupported_grant_type" | "invalid_target";
@@ -6825,6 +6859,10 @@ export interface components {
          * @enum {string}
          */
         readonly QualificationReason: "evidence_missing" | "evidence_unclear" | "evidence_expired" | "details_mismatch" | "not_eligible" | "other";
+        readonly QuietHours: {
+            readonly end: string;
+            readonly start: string;
+        };
         readonly Receipt: {
             readonly amount: components["schemas"]["Money"];
             /** @description Untrusted text from the institution */
@@ -13344,6 +13382,58 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["InstitutionApplication"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getNotificationPreferences: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Notification preferences */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["NotificationPreferences"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly updateNotificationPreferences: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @enum {string|null} */
+                    readonly language?: "en" | "he" | null;
+                    readonly optOut?: readonly ("money" | "service" | "marketing")[];
+                    readonly quietHours?: components["schemas"]["QuietHours"];
+                    readonly timeZone?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Notification preferences after the change */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["NotificationPreferences"];
                 };
             };
             readonly default: components["responses"]["Problem"];

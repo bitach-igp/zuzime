@@ -1,6 +1,7 @@
 // T-1842 (REQ-NOT-001): the notice language is kept on the member's notification preferences.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
+import type { Preferences } from '@zuz/ports';
 import type { Database } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { PostgresPreferenceStore } from './preferences.ts';
@@ -35,13 +36,12 @@ describe('PostgresPreferenceStore language (REQ-NOT-001)', () => {
   it('a language stored while another setting is being saved is kept', async () => {
     const p = uuidv7(NOW);
     await store.set(p, { language: 'en' }, NOW);
-    // The language changes between the save's read and its write.
+    // The language changes just before the save writes.
     const interleaved: Database = {
       transaction: (fn) => db.transaction(fn),
       query: async (text, params) => {
-        const r = await db.query<never>(text, params);
-        if (text.startsWith('select')) await store.set(p, { language: 'he' }, NOW);
-        return r;
+        if (text.startsWith('insert')) await store.set(p, { language: 'he' }, NOW);
+        return db.query<never>(text, params);
       },
     };
     await new PostgresPreferenceStore(interleaved).set(p, { optOut: ['marketing'] }, NOW);
@@ -69,5 +69,45 @@ describe('PostgresPreferenceStore language (REQ-NOT-001)', () => {
       await expect(db.query(`insert into notify.preference (party_id, opt_out, language) values ($1, $2, 'he')`, [uuidv7(NOW), [c]])).rejects.toThrow(/check/i);
     }
     expect(await store.get(p)).toBeUndefined();
+  });
+
+  it('a save of one field keeps a field stored by another save at the same moment', async () => {
+    const saves: { partyId: string; first: Partial<Preferences>; second: Partial<Preferences> }[] = [
+      { partyId: uuidv7(NOW), first: { optOut: ['marketing'] }, second: { timeZone: 'Europe/London' } },
+      { partyId: uuidv7(NOW), first: { timeZone: 'Europe/London' }, second: { quietHours: { start: '22:00', end: '06:00' } } },
+      { partyId: uuidv7(NOW), first: { quietHours: { start: '22:00', end: '06:00' } }, second: { optOut: ['marketing'] } },
+    ];
+    for (const { partyId, first, second } of saves) {
+      await store.set(partyId, { language: 'en' }, NOW);
+      // The second save lands just before the first one writes.
+      const interleaved: Database = {
+        transaction: (fn) => db.transaction(fn),
+        query: async (text, params) => {
+          if (text.startsWith('insert')) await store.set(partyId, second, NOW);
+          return db.query<never>(text, params);
+        },
+      };
+      const r = await new PostgresPreferenceStore(interleaved).set(partyId, first, NOW);
+      expect(r).toMatchObject({ ...first, ...second, language: 'en' });
+      expect(await store.get(partyId)).toEqual(r);
+    }
+  });
+
+  it('a time zone the database does not list is refused', async () => {
+    const p = uuidv7(NOW);
+    for (const timeZone of ['+03:00', 'europe/london', 'Mars/Olympus']) await expect(store.set(p, { timeZone }, NOW)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    expect(await store.get(p)).toBeUndefined();
+  });
+
+  it('a zone only the database lists is refused', async () => {
+    const p = uuidv7(NOW);
+    await expect(store.set(p, { timeZone: 'Factory' }, NOW)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+  });
+
+  it('equal quiet times read as no quiet hours and stay so through a later save', async () => {
+    const p = uuidv7(NOW);
+    expect((await store.set(p, { quietHours: { start: '08:00', end: '08:00' } }, NOW)).quietHours).toBeUndefined();
+    await store.set(p, { optOut: ['money'] }, NOW);
+    expect((await store.get(p))?.quietHours).toBeUndefined();
   });
 });
