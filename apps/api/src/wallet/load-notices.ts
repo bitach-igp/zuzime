@@ -19,10 +19,11 @@
 // Limits (T-1783): `mayStart` is asked before each load, and LOAD_NOTICE_MAX_THROWS loads in a row whose send or read threw end the run; any answer starts
 // that count again. A load not reached has no marker, so a later run tells it, and the report says `stopped`.
 import { createHash } from 'node:crypto';
-import type { NotifyService, Notification } from '@zuz/ports';
+import type { NotifyService } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
+import { memberLanguage } from '../notify/language.ts';
 import { putMarker } from '../ops/workflow-marker.ts';
 import { PAGE_EXPIRED } from './load-cases.ts';
 import { WALLET_FLAG } from './flag.ts';
@@ -38,12 +39,6 @@ export const LOAD_NOTICE_MAX_THROWS = 50;
 const DAY_MS = 86_400_000;
 
 export type LoadNoticeEvent = 'released' | 'returned' | 'failed';
-
-/** The locale of one member's notice. `en`, as the other member notices are; a shared locale choice replaces this function and nothing else. */
-export function noticeLocale(partyId: string): Notification['locale'] {
-  void partyId;
-  return 'en';
-}
 
 export interface LoadNoticesDeps {
   db: Database;
@@ -147,7 +142,7 @@ export class LoadNotices {
     const [amount, currency] = event === 'released' && row.received_minor !== null ? [row.received_minor, row.received_currency!] : [row.amount_minor, row.currency];
     const notice = {
       template: `wallet.load.${event}`,
-      locale: noticeLocale(partyId),
+      locale: await memberLanguage(this.d.db, partyId),
       data: { amount, currency, transferId: row.id },
       category: 'money' as const,
     };
