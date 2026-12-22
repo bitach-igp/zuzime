@@ -11,6 +11,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { sheetCells, unzipStored } from './export.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -29,7 +30,7 @@ beforeAll(async () => {
   for (const [who, inst, role, orgRole] of [['finance', OHR, 'finance', 'org_finance'], ['coordinator', OHR, 'staff', 'org_staff'], ['stranger', OTHER, 'finance', 'org_finance']] as const) {
     const partyId = uuidv7(NOW);
     await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, $3)`, [partyId, inst, role]);
-    tokens[who] = (await app.services.tokens.issue({ partyId, deviceId: 'web', roles: ['member', orgRole] })).accessToken;
+    tokens[who] = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId, ['member', orgRole]), deviceId: 'web', roles: ['member', orgRole] })).accessToken;
   }
   const { accounts, ledger } = app.services;
   const ohr = await accounts.institutionAccount(OHR, 'ILS');
@@ -94,7 +95,7 @@ describe('money set aside for a payout is still the institution\'s (T-0555, REQ-
     await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Reserve', 'IL')`, [RES]);
     const partyId = uuidv7(NOW);
     await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [partyId, RES]);
-    tokens['resFinance'] = (await app.services.tokens.issue({ partyId, deviceId: 'web', roles: ['member', 'org_finance'] })).accessToken;
+    tokens['resFinance'] = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId, ['member', 'org_finance']), deviceId: 'web', roles: ['member', 'org_finance'] })).accessToken;
     const { accounts, ledger } = app.services;
     const master = await accounts.institutionAccount(RES, 'ILS');
     const reserve = await accounts.institutionPayoutReserveAccount(RES, 'ILS');

@@ -19,6 +19,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { MCP_PROTOCOL_VERSION } from './http.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -86,7 +87,7 @@ describe('TST-AGT-001/002: /mcp over HTTP (T-1013)', () => {
 
   it('refuses a token bound to another audience, and a member token', async () => {
     expect((await rpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, await tokenFor('all', ISSUER))).status).toBe(401);
-    const memberToken = (await app.services.tokens.issue({ partyId: member, deviceId: 'phone', roles: ['member'] })).accessToken;
+    const memberToken = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, member), deviceId: 'phone', roles: ['member'] })).accessToken;
     expect((await rpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, memberToken)).status).toBe(401);
   });
 

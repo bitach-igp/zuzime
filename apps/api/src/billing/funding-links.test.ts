@@ -13,6 +13,7 @@ import type { SqlClient } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { StaticFlags } from './capabilities.ts';
 import { FundingLinks, type LinkSource } from './funding-links.ts';
+import { signedUp } from '../test-accounts.ts';
 
 const NOW = new Date('2026-12-09T09:00:00Z');
 let db: TestDatabase;
@@ -333,7 +334,7 @@ describe('a link alone grants nothing (TST-WAL-015, the money review’s pin)', 
     const su = await s.stepUp.start(principal);
     f5StepUp = (await s.stepUp.complete(principal, await device.authenticate(su.options))).stepUpToken;
     m = party();
-    mAccess = (await s.tokens.issue({ partyId: m, deviceId: 'phone-m', roles: ['member'] })).accessToken;
+    mAccess = (await s.tokens.issue({ partyId: await signedUp(s.identity, m), deviceId: 'phone-m', roles: ['member'] })).accessToken;
     // M's card exists (T2 approved), so a 404 for F5 means "not yours", not "no such card".
     const session = await s.kyc.start(m, 'T2', `kyc:${m}`, NOW);
     await dispatch(app2, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt:${m}`, sessionId: session.sessionId, status: 'approved' }), now: NOW });
