@@ -6,7 +6,7 @@
 import { DomainError, isUuidShape, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
 import type { AuditService } from '../audit/service.ts';
-import { lockHold } from '../cards/settlement.ts';
+import { CLEARING_JOURNAL_KIND, lockHold } from '../cards/settlement.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
@@ -59,7 +59,7 @@ async function holdRule(db: SqlClient, journalId: string): Promise<HoldRule | nu
     return {
       holdJournalKey: root.key,
       require: async (at) => {
-        if (root.depth > 0) refuse('The correction of a card hold is final: a later claim is charged in full');
+        if (root.depth > 0) refuse('The correction of a card hold is final: a first claim after it is charged in full, and a clearing already corrected is not charged again');
         const end = await at.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [`${root.key}:end`]);
         if (end.rows[0] && (await inForce(at, end.rows[0].id))) refuse('A clearing or a release of this hold is in force: correct that journal first, then the hold');
       },
@@ -75,7 +75,9 @@ async function holdRule(db: SqlClient, journalId: string): Promise<HoldRule | nu
     holdJournalKey,
     require: async (at) => {
       const corrected = await at.query('select 1 from ledger.journal where reverses_id = $1', [holdId]);
-      if (corrected.rows.length > 0) refuse('This hold has been corrected, so its clearing or release stays corrected: a later claim is charged in full');
+      if (corrected.rows.length === 0) return;
+      if (root.kind === CLEARING_JOURNAL_KIND) refuse('This hold has been corrected, so its clearing stays corrected and is not charged again');
+      refuse('This hold has been corrected, so its release stays corrected: a later claim is charged in full');
     },
   };
 }

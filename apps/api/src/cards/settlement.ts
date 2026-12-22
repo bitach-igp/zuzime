@@ -9,7 +9,8 @@
 // `jit:{authId}:end`, or the reversal of the hold itself (a ledger correction, T-1899). Exactly one of them
 // ends it: each writer reads what ended the hold and writes its journal in one transaction, under one lock
 // per hold. A clearing that arrives after a release or a correction (late presentment) draws the whole
-// amount from the purse that paid, under `jit:{authId}:late`.
+// amount from the purse that paid, under `jit:{authId}:late`. A clearing that finance has corrected is not
+// charged again: another delivery of it answers the first journal.
 //
 // A converted hold (T-0409) clears in the authorisation's currency; the difference moves through
 // fx_position at the hold's own club rate. Money drawn converts with the hold's markup, as the hold did.

@@ -256,7 +256,7 @@ describe('a correction of a card hold (T-1899)', () => {
     const h = await hold('chain-final');
     const reversal = await correctIt(h.id);
     const before = await balances();
-    expectRefused(await proposeAny(reversal), 'is final');
+    expectRefused(await proposeAny(reversal), 'is final: a first claim after it is charged in full, and a clearing already corrected is not charged again');
     expect(await reversalsOf(reversal)).toBe(0);
     expect(await balances()).toEqual(before);
   });
@@ -267,8 +267,9 @@ describe('a correction of a card hold (T-1899)', () => {
     const early = body(await proposeAny(out))['id'] as string;
     await correctIt(h.id);
     const before = await balances();
-    expectRefused(await proposeAny(out), 'stays corrected');
-    expectRefused(await approveTwice(early), 'stays corrected');
+    const words = kind === 'card_clearing' ? 'its clearing stays corrected and is not charged again' : 'its release stays corrected: a later claim is charged in full';
+    expectRefused(await proposeAny(out), words);
+    expectRefused(await approveTwice(early), words);
     expect(await reversalsOf(out)).toBe(0);
     expect(await balances()).toEqual(before);
   });
