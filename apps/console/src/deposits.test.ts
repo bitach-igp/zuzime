@@ -3,6 +3,7 @@
 // and a new amount gets a new one; 404 and FEATURE_OFF read as sentences; an IL institution has no Deposits.
 import { describe, expect, it } from 'vitest';
 import type { Result } from './api.ts';
+import { COPY } from './i18n.ts';
 import { attemptFor, errorKey, parseDollars, showsDeposits, stateLine, submitPull, type AchPull, type AchPullRequest, type PullDeps } from './deposits.ts';
 import type { Landing } from './session.ts';
 
@@ -33,6 +34,16 @@ describe('T-0630 Deposits', () => {
     const f = fake([]);
     expect(await submitPull(f.deps, '1.234', undefined)).toEqual({ outcome: { kind: 'invalid' }, attempt: undefined });
     expect(f.calls.create).toEqual([]);
+  });
+
+  it('a text that is not one dollar amount is refused and never pulled (TST-PO-001)', async () => {
+    for (const bad of ['1,50', '1 50', '0,500', '1,0,00', '₪100']) {
+      const f = fake([]);
+      expect(await submitPull(f.deps, bad, undefined), bad).toEqual({ outcome: { kind: 'invalid' }, attempt: undefined });
+      expect(f.calls.create).toEqual([]);
+    }
+    expect([parseDollars('20,000.50'), parseDollars('90,071,992,547,409.93')]).toEqual([2_000_050n, 9_007_199_254_740_993n]);
+    expect([COPY.en['deposits.form.problem'], COPY.he['deposits.form.problem']].every((w) => w.includes('10,000.00'))).toBe(true);
   });
 
   it('a held pull shows its date, a settled one is the institution\'s, a returned one says so', () => {
