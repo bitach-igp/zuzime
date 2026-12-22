@@ -120,6 +120,15 @@ describe('step-up when asked (TST-AUTH-006)', () => {
     expect(asked()).toBe(0);
   });
 
+  it('passkey registration sends x-step-up only when asked, and no idempotency key (T-1740)', async () => {
+    const { api, calls, asked } = setup();
+    await api.post('/auth/passkeys/register', { body: { deviceId: 'd-1', purpose: 'register' } });
+    await api.post('/auth/passkeys/register', { body: { deviceId: 'd-1', purpose: 'register' }, stepUp: true });
+    expect(asked()).toBe(1);
+    expect(calls.map((c) => headersOf(c)['x-step-up'])).toEqual([undefined, 'su-secret-1']);
+    expect(headersOf(calls[1]!)['idempotency-key']).toBeUndefined();
+  });
+
   it('stepUp: true with no getStepUpToken on a when-asked operation rejects before any fetch', async () => {
     const { api, calls } = setup({ withToken: false });
     await expect(api.post('/cards/{id}/status', { path: { id: ID }, body: { status: 'active' }, stepUp: true })).rejects.toThrow(/step-up/);
@@ -236,9 +245,9 @@ describe('sdk client', () => {
     expect(calls).toHaveLength(3);
   });
 
-  it('exactly two operations take the step-up when asked', () => {
+  it('exactly three operations take the step-up when asked', () => {
     const { ops, componentsLine } = parseContract();
-    const ask = ['post /cards/{id}/status', 'post /per-diem/{id}/card/status'];
+    const ask = ['post /auth/passkeys/register', 'post /cards/{id}/status', 'post /per-diem/{id}/card/status'];
     expect([...ops].filter(([, v]) => v.stepUp === 'when-asked').map(([k]) => k).sort()).toEqual(ask);
     expect(Object.entries(operationHeaders).filter(([, v]) => v.stepUp === 'when-asked').map(([k]) => k).sort()).toEqual(ask);
     // the shared StepUp component (name: X-Step-Up under components:) marks nothing

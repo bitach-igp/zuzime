@@ -3,6 +3,7 @@
 // member or the funder; a funder-set key is locked for the member (REQ-CRD-005). The authorisation path is public to the
 // bearer middleware and authenticated by the processor's signature inside the port.
 import { DomainError } from '@zuz/domain';
+import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import { ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from '../http.ts';
 import type { ControlsPatch } from './controls.ts';
@@ -69,6 +70,7 @@ export function cardHandlers(cards: CardService, jit: JitService, provisioning: 
       const p = requirePrincipal(req);
       requireIdempotencyKey(req);
       await requireStepUp(stepUp, req);
+      assertNotRestricted(p, 'card_push_provisioning', req.now);
       const b = (req.body ?? {}) as { deviceId?: unknown; clientData?: unknown };
       if (typeof b.deviceId !== 'string') throw new DomainError('VALIDATION_FAILED', 'deviceId is required');
       const clientData = b.clientData && typeof b.clientData === 'object' && !Array.isArray(b.clientData) ? Object.fromEntries(Object.entries(b.clientData as Record<string, unknown>).filter(([, v]) => typeof v === 'string') as [string, string][]) : undefined;
