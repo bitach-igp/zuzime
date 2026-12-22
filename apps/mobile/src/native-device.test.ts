@@ -1,6 +1,6 @@
 // T-1254 (TST-ESIM-001): the phone's device facts, location and clipboard behind the `Device` seam. The three native modules are fakes
 // that record what they are asked; nothing here loads expo-device, expo-location or expo-clipboard.
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -174,7 +174,8 @@ describe('clipboard.copy (TST-ESIM-001 c)', () => {
 });
 
 describe('nativeDevice (TST-ESIM-001 d)', () => {
-  const device = nativeDevice({ device: fakeFacts(), location: fakeLocation().module, clipboard: { setStringAsync: async () => true } as unknown as ClipboardModule }, 'android');
+  const camera = { scanOnce: async () => ({ status: 'cancelled' as const }) };
+  const device = nativeDevice({ device: fakeFacts(), location: fakeLocation().module, clipboard: { setStringAsync: async () => true } as unknown as ClipboardModule, camera }, 'android');
 
   it('is the Device seam: info, location and clipboard', () => {
     expect(device.info.platform).toBe('android');
@@ -182,10 +183,31 @@ describe('nativeDevice (TST-ESIM-001 d)', () => {
     expect(typeof device.clipboard.copy).toBe('function');
   });
 
-  it('leaves the camera and the contact picker absent, so no new permission prompt appears', () => {
-    expect('camera' in device).toBe(false);
+  it('has the camera it is given (T-1922) and no contact picker', () => {
+    expect(device.camera).toBe(camera);
     expect('contacts' in device).toBe(false);
-    expect(read('./native-bindings.native.ts')).not.toMatch(/expo-camera|expo-contacts|expo-image-picker/);
+    expect(read('./native-bindings.native.ts')).not.toMatch(/expo-contacts|expo-image-picker/);
+  });
+});
+
+describe('only the bindings file imports the camera module (T-1922)', () => {
+  const sources = (dir: string): string[] =>
+    readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? sources(path.join(dir, e.name)) : /\.tsx?$/.test(e.name) && !/\.test\.tsx?$/.test(e.name) ? [path.join(dir, e.name)] : []));
+
+  it('every other file imports types at most', () => {
+    const importing = [...sources(here), ...sources(path.resolve(here, '../app'))].filter((f) =>
+      readFileSync(f, 'utf8')
+        .split('\n')
+        .some((l) => /(from|import\(|require\()\s*['"](expo-camera|barcode-detector)/.test(l) && !/^import type /.test(l)),
+    );
+    expect(importing.map((f) => path.relative(here, f))).toEqual(['native-bindings.native.ts']);
+  });
+
+  it('the bindings give the device a scanner and the sheet the camera view', () => {
+    const native = read('./native-bindings.native.ts');
+    expect(native).toMatch(/createScanner\(Camera, AppState\)/);
+    expect(native).toMatch(/createElement\(ScannerSheet, \{ scanner, CameraView \}\)/);
+    expect(native).toMatch(/camera: scanner/);
   });
 });
 

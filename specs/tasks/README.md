@@ -1204,7 +1204,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1820](T-1820.md) | FEAT | Production refuses `webhooks.outbound` while the events port is bound to its simulator (after T-0803, T-0043; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1267). |
 | [T-1821](T-1821.md) | FEAT | One public-address guard and one pinned https transport, used by the client-metadata fetch and by webhook delivery (after T-1003, T-0803; reviewer-money) | REQ-NOT-002, REQ-AGT-003 | later · BUILT 2026-12-22 (#1245). |
 | [T-1822](T-1822.md) | FEAT | The in-house events adapter: signed webhooks, durable attempts through a store, the retry ladder and secret rotation (after T-1821; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1319). |
-| [T-1823](T-1823.md) | FEAT | Webhook endpoints, messages, deliveries and attempts are kept in Postgres (after T-1822; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
+| [T-1823](T-1823.md) | FEAT | Webhook endpoints, messages, deliveries and attempts are kept in Postgres (after T-1822; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1329). |
 | [T-1824](T-1824.md) | FEAT | An AWS-backed `WebhookSecretStore` for the webhook adapter (after T-1822; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
 | [T-1825](T-1825.md) | FEAT | `PROVIDER_EVENTS` binds the in-house events adapter, and nothing is sent while `webhooks.outbound` is off (after T-1820, T-1823, T-1824; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
 | [T-1826](T-1826.md) | FEAT | The worker delivers due webhooks and retries them inside its outbox cycle (after T-1825; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
@@ -1271,7 +1271,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1910](T-1910.md) | NOT | A push is sent at any hour; quiet hours hold back texts and e-mail only (after T-0801, T-1782; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1307). |
 | [T-1911](T-1911.md) | ADM | The risk level of a member changes only by two compliance people: the service and its approval kind (after T-0505, T-1799; reviewer-money) | REQ-ADM-007, REQ-PAY-002, REQ-ADM-001 | later · BUILT 2026-12-22 (#1310). |
 | [T-1912](T-1912.md) | ADM | Risk level API: read, propose, approve, reject, and the list of open proposals (after T-1911; reviewer-money) | REQ-ADM-007, REQ-AUTH-006 | later · BUILT 2026-12-22 (#1317). |
-| [T-1913](T-1913.md) | ADM | Admin console: see a member's risk level, propose a change and approve one (after T-1912, T-1799; reviewer-money) | REQ-ADM-007 | later · READY 2026-12-22 (build-ready). |
+| [T-1913](T-1913.md) | ADM | Admin console: see a member's risk level, propose a change and approve one (after T-1912, T-1799; reviewer-money) | REQ-ADM-007 | later · BUILT 2026-12-22 (#1331). |
 | [T-1914](T-1914.md) | AUTH | The store of an Apple or Google sign-in: a one-time flow row, and the end of a link (after T-0694, T-1261, T-1889; reviewer-money) | REQ-AUTH-004, REQ-AUTH-013 | later · BUILT 2026-12-22 (#1305). |
 | [T-1915](T-1915.md) | AUTH | Apple and Google adapters ask for the identity only, and the feature exists only when both are configured (after T-0117, T-0691; reviewer-money) | REQ-AUTH-004 | later · READY 2026-12-22 (build-ready). |
 | [T-1916](T-1916.md) | AUTH | Sign in with Apple or Google through the browser: start, callback, exchange (after T-1914, T-1915, T-1889; reviewer-money) | REQ-AUTH-004, REQ-AUTH-003 | later · READY 2026-12-22 (build-ready). |
@@ -1280,7 +1280,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1919](T-1919.md) | APP | Member app: continue with Apple or Google on the sign-in screen (after T-1916, T-1250, T-1256; reviewer-money) | REQ-AUTH-004, REQ-AUTH-002 | later · READY 2026-12-22 (build-ready). |
 | [T-1920](T-1920.md) | APP | Settings, Sign-in methods: add and remove Apple or Google (after T-1918, T-1919; reviewer-money) | REQ-AUTH-013 | later · READY 2026-12-22 (build-ready). |
 | [T-1921](T-1921.md) | PAY | Scan and contacts in the pay flow: flags, every state, and a picked number the member sees before it is looked up (after T-1753, T-0530; reviewer-money) | REQ-PAY-013, REQ-PAY-014, REQ-PAY-001 | later · BUILT 2026-12-22 (#1321). |
-| [T-1922](T-1922.md) | APP | Scan a pay code with the phone's camera (after T-1921, T-1250; reviewer-money) | REQ-PAY-013 | later · READY 2026-12-22 (build-ready). |
+| [T-1922](T-1922.md) | APP | Scan a pay code with the phone's camera (after T-1921, T-1250; reviewer-money) | REQ-PAY-013 | later · BUILT 2026-12-22 (#1330). |
 | [T-1923](T-1923.md) | APP | Pick one person to pay with the phone's own contact picker (after T-1921, T-1250; reviewer-money) | REQ-PAY-014 | later · READY 2026-12-22 (build-ready). |
 | [T-1924](T-1924.md) | PAY | The sender's own per-diem sends: cancel a held one, list them and read one (after T-1734; reviewer-money) | REQ-PAY-001, REQ-PAY-003 | later · CODED 2026-12-22 (#1318); the review is owed. Was: SLICED 2026-12-22. |
 | [T-1925](T-1925.md) | PAY | Account closure waits while a payout of the member has no final state (after T-1907; reviewer-money) | REQ-WAL-005, REQ-PO-002 | fix · SLICED 2026-12-22 |
