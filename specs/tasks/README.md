@@ -1119,7 +1119,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1747](T-1747.md) | FEAT | Add a passkey from "Passkeys and devices" (after T-1740, T-1746; reviewer-money) | REQ-AUTH-006, REQ-AUTH-002 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1748](T-1748.md) | FIX | P2P rows in activity: a hold reads pending, a released send reaches the recipient's list, and the row names the other member (reviewer-money) | REQ-WAL-008, REQ-WAL-009, REQ-PAY-003, REQ-PAY-008 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1749](T-1749.md) | FEAT | Cancel a held payment from its transaction screen, with the release time and the note shown (after T-1748; reviewer-money) | REQ-PAY-003, REQ-WAL-008 | phase 1 · READY 2026-12-22 (build-ready). |
-| [T-1750](T-1750.md) | FEAT | The requester can cancel an open payment request from the inbox (reviewer-money) | REQ-PAY-004 | phase 1 · READY 2026-12-22 (build-ready). |
+| [T-1750](T-1750.md) | FEAT | The requester can cancel an open payment request from the inbox (reviewer-money) | REQ-PAY-004 | phase 1 · BUILT 2026-12-22 (#1250). |
 | [T-1751](T-1751.md) | FEAT | A payment request says who is asking: the requester's display name on `GET /requests` and in the inbox (after T-1750; reviewer-money) | REQ-PAY-008, REQ-PAY-004 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1752](T-1752.md) | FEAT | Notices for a payment request: one text when it arrives, one when it is declined, and one when it is paid (after T-1751, T-1885; reviewer-money) | REQ-PAY-004 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1753](T-1753.md) | FIX | The scan and contacts buttons show only where the device offers them (reviewer) | REQ-PAY-001 | phase 1 · READY 2026-12-22 (build-ready). |
