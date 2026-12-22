@@ -6,7 +6,7 @@ import { Button, Card, ListRow, Screen, Skeleton, Txt } from '../../src/componen
 import { intlLocale, t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
-import { createPayoutListModel, stateKey, whenText } from './payout.model.ts';
+import { createPayoutListModel, headingKey, whenText } from './payout.model.ts';
 
 export default function PayoutListScreen() {
   const api = useApi();
@@ -31,7 +31,7 @@ export default function PayoutListScreen() {
       {s.items.length ? (
         <Card>
           {s.items.map((p, i) => {
-            const state = t(stateKey(p.state), locale);
+            const state = t(headingKey(p), locale);
             const amount = format(fromWire(p.amount), intlLocale(locale));
             const when = whenText(p.createdAt, locale);
             return (
