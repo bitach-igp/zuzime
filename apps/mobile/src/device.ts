@@ -38,12 +38,12 @@ export interface Camera {
 
 export interface Contact {
   name: string;
-  /** E.164 where the OS gives one; the API resolves it, the app never guesses. */
+  /** As the phone holds it; `toE164` (src/phone.ts) reads it or refuses it, the app never guesses. */
   phone: string;
 }
-export type ContactsResult = { status: 'granted'; contact: Contact } | { status: 'denied' } | { status: 'cancelled' };
+export type ContactsResult = { status: 'granted'; contact: Contact } | { status: 'denied' } | { status: 'cancelled' } | { status: 'unavailable' };
 export interface Contacts {
-  /** Asks for contacts permission if needed and lets the member pick one (M13). */
+  /** Opens the phone's own contact picker and answers the one number the member chose (M13). Asks for no access to the address book (REQ-PAY-014). */
   pickOne(): Promise<ContactsResult>;
 }
 

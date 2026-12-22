@@ -2,7 +2,7 @@
 // approval issues a virtual card through the workflow keyed card-issue:{partyId}, once, within the SLA;
 // TST-CRD-002: the record, the views and the details-token path never hold or return PAN, CVV or expiry.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { uuidv7 } from '@zuz/domain';
+import { DomainError, uuidv7 } from '@zuz/domain';
 import { CardIssuingError, type CardIssuingPort, type CardIssuingSimulator, type KycPort, type KycSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -211,5 +211,15 @@ describe('freeze cascades to tokens (TST-CRD-004) and funder controls override (
     expect((await patch(memberToken, { atm: 'yes' }, 'controls-m-6')).status).toBe(422);
     expect((await dispatch(app, { method: 'PATCH', url: `/v1/cards/${cardId}/controls`, headers: { authorization: `Bearer ${memberToken}` }, rawBody: JSON.stringify({ atm: true }), now: NOW })).status).toBe(422);
     expect((await dispatch(app, { method: 'PATCH', url: `/v1/cards/${cardId}/controls`, headers: { authorization: `Bearer ${(await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, uuidv7(NOW)), roles: ['member'], deviceId: 'd9' })).accessToken}`, 'idempotency-key': 'controls-x-1' }, rawBody: JSON.stringify({ atm: true }), now: NOW })).status).toBe(404);
+  });
+});
+
+describe('a repeated issuing key with other input (T-1927)', () => {
+  it('is a 409 of the closed set, in our own words', async () => {
+    const issuer = { issueCard: async () => Promise.reject(new CardIssuingError('IDEMPOTENCY_CONFLICT', 'words of the issuer')) } as unknown as CardIssuingPort;
+    const service = new CardService(db, issuer, app.services.kyc, new StaticFlags());
+    const refused = await service.issueCard('ch_1', 'key-held-1').then(() => undefined, (e: unknown) => e);
+    expect(refused).toBeInstanceOf(DomainError);
+    expect(refused).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'An earlier card request is still being settled' });
   });
 });

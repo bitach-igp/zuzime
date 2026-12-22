@@ -3,19 +3,27 @@
 // the card like any other (cards.card, status inactive until activation) and keep nothing about the
 // shipment or the PIN: the address goes to the processor once, tracking and the activation stamp are
 // read back from it, and the PIN is set inside the processor's SDK so it never reaches this API.
+import { createHash } from 'node:crypto';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { CardIssuingError, DEFAULT_SHIP_TO_COUNTRIES, type Card, type CardIssuingPort, type CardShipTo } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import type { KycService } from '../kyc/service.ts';
 import { provisionPendingAccounts } from '../ledger/accounts.ts';
-import { controlsToWire, DEFAULT_VIRTUAL_CONTROLS, type CardService, type CardView } from './service.ts';
+import { getMarker, putMarker } from '../ops/workflow-marker.ts';
+import { controlsToWire, DEFAULT_VIRTUAL_CONTROLS, issueWorkflowId, type CardService, type CardView } from './service.ts';
 
 export const PHYSICAL_FLAG = 'card.physical';
 /** last_event_id marker on tokens deleted because the card was closed (lost, stolen, damaged). */
 export const CLOSE_MARKER = 'card.closed';
 export type CloseReason = 'lost' | 'stolen' | 'damaged' | 'other';
-export const physicalWorkflowId = (partyId: string, idempotencyKey: string): string => `card-physical:${partyId}:${idempotencyKey}`;
+/**
+ * One order per place: `place` is the number of the member's physical card, closed ones counted. Earlier rows end in their request's
+ * idempotency key instead, which is at least 8 characters and so never reads as a place.
+ */
+export const physicalWorkflowId = (partyId: string, place: number | string): string => `card-physical:${partyId}:${place}`;
+/** The workflow marker that keeps which place a request's key ordered (subject: the member). It holds a hash of the key and the place. */
+const keyMarker = (idempotencyKey: string): string => `card_physical_key:${createHash('sha256').update(idempotencyKey).digest('hex')}`;
 
 export type ShipTo = CardShipTo;
 
@@ -91,32 +99,40 @@ export class PhysicalCardService {
    * Orders one physical card for the member: flag on, T2 approved, a valid address in a country the issuer ships to (US or IL unless it declares fewer), and no
    * physical card already on its way or in use. Idempotent by key: the same key returns the card the
    * first call ordered. The card arrives inactive; activation makes it active.
+   * The issuer is called with a key made from the place, so requests for one place make one card, and an order whose answer
+   * was lost is settled by the next one. No transaction or lock is held during an issuer call.
    */
   async order(partyId: string, shipTo: ShipTo, idempotencyKey: string, now: Date): Promise<PhysicalCardView> {
     if (!(await this.flags.isOn(PHYSICAL_FLAG, { partyId }))) throw new DomainError('FEATURE_OFF', 'Physical cards are not available');
     // REQ-CRD-010: the issuer decides where it mails; refuse before it is called and before anything is written.
     const countries = this.port.shipToCountries ?? DEFAULT_SHIP_TO_COUNTRIES;
     if (!countries.includes(shipTo.country)) throw new DomainError('VALIDATION_FAILED', `shipTo.country must be ${countries.join(' or ')}`, { countries: [...countries] });
-    const wf = physicalWorkflowId(partyId, idempotencyKey);
-    const same = await this.db.query<Row>(`select * from cards.card where workflow_id = $1`, [wf]);
-    if (same.rows[0]) return this.view(same.rows[0].id, partyId);
+    // One statement gives both the open card and the place. The marker is read after it: a row seen here has its key's marker.
+    const had = (await this.db.query<Row>(`select * from cards.card where party_id = $1 and type = 'physical'`, [partyId])).rows;
+    const kept = await getMarker(this.db, keyMarker(idempotencyKey), partyId);
+    const same = had.find((c) => c.workflow_id === physicalWorkflowId(partyId, idempotencyKey) || (kept !== undefined && c.workflow_id === physicalWorkflowId(partyId, kept)));
+    if (same) return this.view(same.id, partyId);
     await this.kyc.requireApproved(partyId, 'T2');
-    const open = await this.db.query<Row>(`select * from cards.card where party_id = $1 and type = 'physical' and status in ('inactive', 'active', 'frozen') limit 1`, [partyId]);
-    if (open.rows[0]) throw new DomainError('IDEMPOTENCY_CONFLICT', 'A physical card is already on its way or in use; freeze and replace it instead');
+    if (had.some((c) => c.status !== 'closed')) throw new DomainError('IDEMPOTENCY_CONFLICT', 'A physical card is already on its way or in use; freeze and replace it instead');
+    const place = had.length + 1;
+    const wf = physicalWorkflowId(partyId, place);
     const cardholder = await this.db.query<{ cardholder_id: string }>(`select cardholder_id from cards.card where party_id = $1 order by issued_at desc limit 1`, [partyId]);
     const approved = await this.db.query<{ session_id: string }>(`select session_id from identity.kyc_session where party_id = $1 and tier = 'T2' and status = 'approved' order by decided_at desc limit 1`, [partyId]);
-    const cardholderId = cardholder.rows[0]?.cardholder_id ?? (await this.provider(() => this.port.createCardholder({ partyId, kycSessionId: approved.rows[0]!.session_id }, `${wf}:cardholder`))).cardholderId;
+    const cardholderId = cardholder.rows[0]?.cardholder_id ?? (await this.provider(() => this.port.createCardholder({ partyId, kycSessionId: approved.rows[0]!.session_id }, `${issueWorkflowId(partyId)}:cardholder`))).cardholderId;
+    await putMarker(this.db, { kind: keyMarker(idempotencyKey), subjectId: partyId, value: String(place) });
     // The address goes to the issuing port and nowhere else.
     const card = await this.provider(() => this.port.issueCard({ cardholderId, type: 'physical', controls: DEFAULT_VIRTUAL_CONTROLS, shipTo }, `${wf}:card`));
     await provisionPendingAccounts(this.db, partyId); // T-0413: the authorisation path only reads accounts
-    const r = await this.db.query<Row>(
+    await this.db.query(
       `insert into cards.card (id, party_id, processor, processor_card_id, cardholder_id, type, status, last4, currency, controls, locked_by_funder, workflow_id, issued_at, updated_at)
        values ($1, $2, $3, $4, $5, 'physical', $6, $7, $8, $9, '{}', $10, $11, $11)
-       on conflict (workflow_id) do update set updated_at = cards.card.updated_at
-       returning *`,
+       on conflict do nothing`,
       [uuidv7(now), partyId, this.processor, card.cardId, card.cardholderId, card.status, card.last4, card.currency, JSON.stringify(controlsToWire(card.controls)), wf, now],
     );
-    return this.view(r.rows[0]!.id, partyId, card);
+    // The row of this place: ours, or the one a request running beside this one wrote.
+    const r = await this.db.query<Row>(`select * from cards.card where workflow_id = $1`, [wf]);
+    if (!r.rows[0]) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The card order could not be recorded; check your cards');
+    return this.view(r.rows[0].id, partyId, card);
   }
 
   /** Activation on delivery: owner only, the last four digits must match, a fresh step-up is the handler's check. */
@@ -166,6 +182,8 @@ export class PhysicalCardService {
     } catch (e) {
       if (e instanceof CardIssuingError) {
         if (e.code === 'PROVIDER_UNAVAILABLE') throw new DomainError('PROVIDER_UNAVAILABLE', 'The card processor is unavailable right now');
+        // Our own words: an issuer's message about a repeated key is not passed on.
+        if (e.code === 'IDEMPOTENCY_CONFLICT') throw new DomainError('IDEMPOTENCY_CONFLICT', 'An earlier card order is still being settled; order again with the same address to complete it');
         if (e.code === 'VALIDATION_FAILED' || e.code === 'INVALID_STATE') throw new DomainError('VALIDATION_FAILED', e.message);
         if (e.code === 'UNKNOWN_CARD' || e.code === 'UNKNOWN_CARDHOLDER') throw new DomainError('NOT_FOUND', 'Card not found at the processor');
       }

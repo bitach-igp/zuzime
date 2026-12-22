@@ -50,6 +50,12 @@ export interface CardState {
   /** Field-level error on the physical order form: the field's copy key. */
   fieldError?: { field: keyof AddressForm; key: CopyKey } | undefined;
   address: AddressForm;
+  /** `card.physical` for this member, read with the cards; a read that fails counts as off. */
+  physicalOn: boolean;
+  /** The key of an order that is on its way or whose answer was lost: the address stays as sent until it is settled. */
+  orderKey?: string | undefined;
+  /** An order sent before this form was filled is not confirmed: its key is used again, and the card may go to the address given then. */
+  earlier: boolean;
   last4: string;
   payload?: ProvisioningPayload | undefined;
 }
@@ -59,12 +65,29 @@ export interface CardDeps {
   router: Router;
   newKey: () => string;
   deviceId: () => string;
+  capabilities: () => Promise<{ features: Readonly<Record<string, boolean>> }>;
   kycHref?: string;
   physicalHref?: string;
   activateHref?: string;
 }
 
 export const EMPTY_ADDRESS: AddressForm = { name: '', line1: '', line2: '', city: '', region: '', postalCode: '', country: 'IL' };
+
+/**
+ * The key of an order not known to be settled, kept past the screen that sent it so the next press repeats that order. The
+ * key and nothing else; cleared when the order is settled and on sign-out.
+ */
+export const unsettledOrder = createStore<{ key?: string | undefined }>({});
+const clearKey = (): void => unsettledOrder.set({ key: undefined });
+let signOuts = 0;
+/** For a sign-out: an answer that arrives after it stores no key. */
+export const forgetUnsettledOrder = (): void => {
+  signOuts += 1;
+  clearKey();
+};
+const dropKey = (key: string) => {
+  if (unsettledOrder.get().key === key) clearKey();
+};
 
 // ---- pure views -------------------------------------------------------------------------------
 
@@ -108,6 +131,24 @@ export function shippingView(card: Card): ShippingView | undefined {
 }
 
 const money = (m: { minor: string; currency: string } | undefined, locale: Locale): string | undefined => (m ? format({ minor: BigInt(m.minor), currency: m.currency as 'USD' | 'ILS' }, intlLocale(locale)) : undefined);
+
+/** A physical card that is on its way or in use: no other can be ordered. */
+export const holdsPhysical = (cards: readonly Card[]): boolean => cards.some((c) => c.type === 'physical' && c.status !== 'closed');
+
+/** Card home offers the first order only for a member whose cards are read, with the flag on and no physical card held. */
+export const orderRowShown = (s: CardState): boolean => s.physicalOn && s.mode === 'ready' && !holdsPhysical(s.cards);
+
+/**
+ * What a refused or unanswered order says about the order under its key. `unknown`: it may have landed. `kept`: refused before
+ * the server looked at the key, so an order sent before stays open. `settled`: no order is waiting under this key.
+ * `repeat`: the key was sent before; `earlier`: with details this form may not hold.
+ */
+function orderOutcome(e: unknown, repeat: boolean, earlier: boolean): 'unknown' | 'kept' | 'settled' {
+  const status = (e as { status?: unknown } | null)?.status;
+  if (typeof status !== 'number' || status >= 500 || status === 408 || (repeat && (status === 401 || status === 429))) return 'unknown';
+  if (repeat && (errorIs(e, { code: 'CONSENT_REQUIRED' }) || errorIs(e, { code: 'FEATURE_OFF' }))) return 'kept';
+  return earlier && errorIs(e, { code: 'VALIDATION_FAILED' }) ? 'kept' : 'settled';
+}
 
 /** Every control as a row, with the funder's lock and a display value. */
 export function controlRows(card: Card, locale: Locale): ControlRow[] {
@@ -157,6 +198,10 @@ export interface CardModel {
   setLimit(key: 'dailyLimit' | 'monthlyLimit', amount: { minor: string; currency: 'USD' | 'ILS' } | null): Promise<void>;
   setAddress(patch: Partial<AddressForm>): void;
   orderPhysical(): Promise<void>;
+  /** The screen closed: the address is cleared and no answer still on its way is written. */
+  close(): void;
+  /** Reads the cards again after a conflict whose read failed, and says what they show. */
+  checkCards(): Promise<void>;
   setLast4(v: string): void;
   activate(): Promise<void>;
   addToWallet(wallet: Wallet): Promise<void>;
@@ -166,7 +211,9 @@ export interface CardModel {
 }
 
 export function createCardModel(deps: CardDeps): CardModel {
-  const store = createStore<CardState>({ mode: 'loading', cards: [], busy: false, needsStepUp: false, address: EMPTY_ADDRESS, last4: '' });
+  const store = createStore<CardState>({ mode: 'loading', cards: [], busy: false, needsStepUp: false, address: EMPTY_ADDRESS, physicalOn: false, earlier: false, last4: '' });
+  /** Moves on each close: an answer asked for before it is dropped. */
+  let screen = 0;
   const replace = (card: Card) => store.set((s) => ({ ...s, cards: s.cards.some((c) => c.id === card.id) ? s.cards.map((c) => (c.id === card.id ? card : c)) : [card, ...s.cards], selectedId: card.id, mode: 'ready' }));
   const selected = () => {
     const s = store.get();
@@ -198,16 +245,45 @@ export function createCardModel(deps: CardDeps): CardModel {
       .catch((e: unknown) => (errorIs(e, { code: 'FORBIDDEN' }) ? store.patch({ busy: false, error: 'card.locked.refused' }) : fail(e)));
   };
 
+  /** The order landed: the card is on its way and the address is no longer needed. */
+  const ordered = () => store.patch({ busy: false, error: undefined, notice: 'card.physical.ordered', address: EMPTY_ADDRESS, orderKey: undefined });
+  /** Reads the cards again in place: whether a physical card is now held, or undefined when the read failed, which changes nothing. */
+  const reread = async (asked: number) => {
+    try {
+      const { items } = await deps.cards.listCards();
+      if (asked !== screen) return undefined;
+      store.patch({ cards: [...items], mode: items.some((c) => c.status !== 'closed') ? 'ready' : 'none', selectedId: primaryCard(items)?.id });
+      if (holdsPhysical(items)) clearKey();
+      return holdsPhysical(items);
+    } catch {
+      return undefined;
+    }
+  };
+  /** What to say after a conflict: an order is called open only when the cards were read and show none. */
+  const conflict = (held: boolean | undefined): CopyKey => (held === undefined ? 'card.physical.unread' : held ? 'card.physical.exists' : 'card.physical.settling');
+
   return {
     store,
     selected,
     async load() {
+      const asked = screen;
       store.patch({ mode: 'loading', error: undefined });
       try {
-        const { items } = await deps.cards.listCards();
+        const [{ items }, physicalOn] = await Promise.all([
+          deps.cards.listCards(),
+          Promise.resolve()
+            .then(deps.capabilities)
+            .then((c) => c.features['card.physical'] === true)
+            .catch(() => false),
+        ]);
+        if (asked !== screen) return;
         const open = items.filter((c) => c.status !== 'closed');
-        store.patch({ mode: open.length ? 'ready' : 'none', cards: [...items], selectedId: primaryCard(open)?.id });
+        // A physical card that is there ends any order still waiting.
+        if (holdsPhysical(items)) clearKey();
+        const earlier = unsettledOrder.get().key !== undefined && store.get().orderKey === undefined;
+        store.patch({ mode: open.length ? 'ready' : 'none', cards: [...items], selectedId: primaryCard(open)?.id, physicalOn, earlier });
       } catch (e) {
+        if (asked !== screen) return;
         store.patch({ mode: 'error', error: errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic' });
       }
     },
@@ -234,7 +310,7 @@ export function createCardModel(deps: CardDeps): CardModel {
       if (after.error || after.needsStepUp) return;
       const stillOpen = after.cards.filter((c) => c.status !== 'closed');
       store.patch({ closed: after.cards.find((c) => c.id === card.id), selectedId: primaryCard(stillOpen)?.id, mode: stillOpen.length ? 'ready' : 'none' });
-      if (card.type === 'physical') deps.router.push(deps.physicalHref ?? '/card/physical');
+      if (card.type === 'physical' && after.physicalOn) deps.router.push(deps.physicalHref ?? '/card/physical');
     },
     setToggle(key, value) {
       return patchControls({ [key]: value });
@@ -243,24 +319,64 @@ export function createCardModel(deps: CardDeps): CardModel {
       return patchControls({ [key]: amount } as CardControlsPatch);
     },
     setAddress(patch) {
+      if (store.get().orderKey) return;
       store.set((s) => ({ ...s, address: { ...s.address, ...patch }, fieldError: undefined, error: undefined }));
     },
     async orderPhysical() {
-      const a = store.get().address;
-      const problem = addressProblem(a);
+      const { address, busy, orderKey } = store.get();
+      if (busy) return;
+      const problem = addressProblem(address);
       if (problem) return store.patch({ fieldError: problem });
-      store.patch({ busy: true, error: undefined, notice: undefined });
+      // An order not known to be settled is sent again under its key, so that it stays one order.
+      const kept = unsettledOrder.get().key;
+      const key = orderKey ?? kept ?? deps.newKey();
+      const repeat = orderKey !== undefined || kept !== undefined;
+      const earlier = store.get().earlier || (orderKey === undefined && kept !== undefined);
+      const asked = screen;
+      const signedIn = signOuts;
+      unsettledOrder.set({ key });
+      store.patch({ busy: true, error: undefined, notice: undefined, orderKey: key });
       try {
-        replace(await deps.cards.orderPhysical(toShipTo(a), deps.newKey()));
-        store.patch({ busy: false, notice: 'card.physical.ordered', address: EMPTY_ADDRESS });
+        const card = await deps.cards.orderPhysical(toShipTo(address), key);
+        dropKey(key);
+        if (asked !== screen) return;
+        // An old key can answer with a card closed since: that is no order on its way.
+        if (card.status === 'closed') return store.patch({ busy: false, orderKey: undefined, earlier: false, error: 'card.physical.closed' });
+        replace(card);
+        ordered();
       } catch (e) {
-        if (errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' }) || errorIs(e, { status: 409 })) return store.patch({ busy: false, error: 'card.physical.exists' });
-        if (errorIs(e, { code: 'FORBIDDEN' })) {
-          store.patch({ busy: false });
-          return deps.router.push(deps.kycHref ?? '/kyc');
-        }
+        const outcome = orderOutcome(e, repeat, earlier);
+        const exists = errorIs(e, { status: 409 }) || errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' });
+        // A conflict on a repeat can be the earlier order still being settled, so its key is not dropped for it.
+        if (outcome === 'settled' && !(exists && repeat)) dropKey(key);
+        if (asked !== screen) return;
+        // Stored again: a late answer to an earlier send under this key may have dropped it.
+        if (signedIn === signOuts && (outcome !== 'settled' || (exists && repeat))) unsettledOrder.set({ key });
+        // Before anything is said about an order that may have landed, the cards are read again.
+        const held = outcome !== 'settled' || exists || repeat ? await reread(asked) : false;
+        if (asked !== screen) return;
+        if (outcome === 'unknown') return held ? ordered() : store.patch({ busy: false, error: 'card.physical.unconfirmed' });
+        // A conflict on a repeat is a card ordered under another key, so it is not this order.
+        if (held && repeat && !exists) return ordered();
+        store.patch({ busy: false, orderKey: undefined, earlier: outcome === 'kept' || (exists && repeat && !held) });
+        if (exists) return store.patch({ error: conflict(held) });
+        if (errorIs(e, { code: 'FORBIDDEN' })) return deps.router.push(deps.kycHref ?? '/kyc');
+        if (errorIs(e, { code: 'CONSENT_REQUIRED' })) return store.patch({ error: 'payout.error.consent' });
+        if (errorIs(e, { code: 'FEATURE_OFF' })) store.patch({ physicalOn: false });
         fail(e);
       }
+    },
+    async checkCards() {
+      if (store.get().busy) return;
+      const asked = screen;
+      store.patch({ busy: true });
+      const held = await reread(asked);
+      if (asked !== screen) return;
+      store.patch({ busy: false, error: conflict(held), ...(held ? { earlier: false } : {}) });
+    },
+    close() {
+      screen += 1;
+      store.patch({ busy: false, address: EMPTY_ADDRESS, orderKey: undefined, earlier: false, fieldError: undefined, error: undefined, notice: undefined });
     },
     setLast4(v) {
       store.patch({ last4: v.replace(/\D/g, '').slice(0, 4), error: undefined });
