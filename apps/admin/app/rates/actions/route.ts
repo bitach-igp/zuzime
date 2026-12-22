@@ -39,7 +39,7 @@ async function post(request: Request): Promise<Response> {
     return to('error=NOT_FOUND');
   } catch (e) {
     if (e instanceof FxOutcomeUnknownError) return to('error=OUTCOME_UNKNOWN');
-    if (e instanceof AdminDataError) return to(`error=${e.field === 'rate' ? 'RATE_LIMITED' : e.code}`);
+    if (e instanceof AdminDataError) return to(`error=${e.code === 'CONFLICT' && e.field === 'rate' ? 'RATE_LIMITED' : e.code}`);
     throw e;
   }
 }
