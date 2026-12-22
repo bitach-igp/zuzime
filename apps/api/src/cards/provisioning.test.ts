@@ -2,10 +2,11 @@
 // fresh step-up, owner only, flag on, and ALREADY_PROVISIONED for a device that already holds the
 // token. TST-CRD-007: token.created / suspended / deleted webhooks update cards.card_token, deduped
 // by event id; a forged event changes nothing; an event for an unknown card waits for replay.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice, type CardIssuingPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -22,6 +23,7 @@ let access = '';
 let stepUpToken = '';
 let cardId = '';
 let processorCardId = '';
+let passkey: SimPasskeyDevice;
 
 const headers = (extra: Record<string, string> = {}) => ({ authorization: `Bearer ${access}`, 'idempotency-key': 'provision-apple-1', ...extra });
 const provision = (wallet: string, body: unknown, h: Record<string, string> = headers({ 'x-step-up': stepUpToken })) =>
@@ -38,6 +40,7 @@ beforeAll(async () => {
   const started = await s.otp.start({ phone: '+972501234567', locale: 'he' });
   const verified = await s.otp.verify({ otpId: started.otpId, code: SIM_OTP_CODE, purpose: 'register' });
   const device = new SimPasskeyDevice();
+  passkey = device;
   const r1 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: 'iphone-1', deviceName: 'Noa' });
   const r2 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: 'iphone-1', deviceName: 'Noa', response: await device.register(r1.options!) });
   access = r2.tokens!.accessToken;
@@ -91,6 +94,52 @@ describe('POST /cards/{id}/provisioning/{wallet} (TST-CRD-006)', () => {
     await app.services.cards.setStatus(member, cardId, 'active', 'unfreeze-p', NOW);
     expect((await provision('samsung', { deviceId: 'ipad-2', clientData: {} }, headers({ 'x-step-up': stepUpToken, 'idempotency-key': 'provision-x-1' }))).status).toBe(422);
     expect((await provision('apple', { deviceId: 'ipad-2' }, headers({ 'x-step-up': stepUpToken, 'idempotency-key': 'provision-x-2' }))).status).toBe(422);
+  });
+});
+
+describe('TST-AUTH-003: the 24-hour recovery hold covers adding a card to a wallet (T-1741)', () => {
+  // The last minute of a hold: it started RECOVERY_HOLD_MS before `until`.
+  const started = NOW.getTime() + 60_000 - RECOVERY_HOLD_MS;
+  const until = new Date(started + RECOVERY_HOLD_MS);
+  let held: Record<string, string>;
+  beforeAll(async () => {
+    const s = app.services;
+    await s.identity.setRestriction(member, until.toISOString(), 'otp_recovery');
+    const token = (await s.tokens.issue({ partyId: member, deviceId: 'iphone-1', roles: ['member'] })).accessToken;
+    const principal = await s.tokens.verifyAccess(token);
+    const su = await s.stepUp.start(principal);
+    const stepUp = (await s.stepUp.complete(principal, await passkey.authenticate(su.options))).stepUpToken;
+    held = { authorization: `Bearer ${token}`, 'idempotency-key': 'provision-held-1', 'x-step-up': stepUp };
+  });
+  const call = (url: string, body: unknown, now: Date) => dispatch(app, { method: 'POST', url, headers: held, rawBody: JSON.stringify(body), now });
+  const written = async () => ({
+    tokens: (await db.query('select * from cards.card_token order by token_id')).rows,
+    cards: (await db.query('select * from cards.card order by id')).rows,
+    events: (await db.query('select count(*)::int as n from ops.inbound_event')).rows[0],
+    audit: (await db.query('select count(*)::int as n from audit.entry')).rows[0],
+  });
+
+  it('is refused with RECOVERY_HOLD to the last millisecond, with no write and no processor call, and works when the hold ends', async () => {
+    const processor = vi.spyOn(host.registry.resolve<CardIssuingPort>('card-issuing', 'IL'), 'showDetailsToken');
+    const untouched = await written();
+    for (const now of [NOW, new Date(until.getTime() - 1)]) {
+      const r = await call(`/v1/cards/${cardId}/provisioning/apple`, { deviceId: 'ipad-held', clientData: {} }, now);
+      expect(r.status).toBe(403);
+      expect(r.body).toMatchObject({ code: 'RECOVERY_HOLD', restrictedUntil: until.toISOString() });
+    }
+    expect(processor).not.toHaveBeenCalled();
+    expect(await written()).toEqual(untouched);
+    expect((await call(`/v1/cards/${cardId}/provisioning/apple`, { deviceId: 'ipad-held', clientData: {} }, until)).status).toBe(200);
+    expect(processor).toHaveBeenCalledTimes(1);
+    processor.mockRestore();
+  });
+
+  it('freezing and viewing the card stay open in the hold', async () => {
+    expect((await dispatch(app, { method: 'GET', url: `/v1/cards/${cardId}`, headers: held, rawBody: '', now: NOW })).status).toBe(200);
+    const r = await call(`/v1/cards/${cardId}/status`, { status: 'frozen' }, NOW);
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ status: 'frozen' });
+    await app.services.cards.setStatus(member, cardId, 'active', 'unfreeze-held', NOW);
   });
 });
 

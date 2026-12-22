@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -23,6 +24,7 @@ const ISSUER = 'https://api.zuz.example';
 const CLIENT = 'https://assistant.example/oauth/client.json';
 const REDIRECT = 'https://assistant.example/oauth/callback';
 const challenge = createHash('sha256').update(randomBytes(32).toString('base64url')).digest('base64url');
+const devices = new Map<string, SimPasskeyDevice>();
 const people: Record<'dana' | 'avi', { partyId: string; access: string; stepUp: string }> = { dana: { partyId: '', access: '', stepUp: '' }, avi: { partyId: '', access: '', stepUp: '' } };
 
 const resolve: Resolver = async () => ['93.184.216.34'];
@@ -40,6 +42,7 @@ async function person(phone: string) {
   const r1 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: `web-${phone}`, deviceName: 'Phone' });
   const r2 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: `web-${phone}`, deviceName: 'Phone', response: await device.register(r1.options!) });
   const access = r2.tokens!.accessToken;
+  devices.set(phone, device);
   const principal = await s.tokens.verifyAccess(access);
   const su = await s.stepUp.start(principal);
   return { partyId: principal.partyId, access, stepUp: (await s.stepUp.complete(principal, await device.authenticate(su.options))).stepUpToken };
@@ -109,5 +112,59 @@ describe('TST-AGT-010: consent (T-1015)', () => {
     expect((await call(people.avi, 'GET', `/oauth/requests/${late}`)).status).toBe(409);
     expect((await call(people.avi, 'GET', `/oauth/requests/${uuidv7()}`)).status).toBe(404);
     expect((await call(people.avi, 'GET', '/oauth/requests/not-an-id')).status).toBe(404);
+  });
+});
+
+/** A session of an account recovered so that the 24-hour hold ends at `until`, with its own fresh step-up. */
+async function recovered(phone: string, until: Date) {
+  const s = app.services;
+  const who = await person(phone);
+  await s.identity.setRestriction(who.partyId, until.toISOString(), 'otp_recovery');
+  const access = (await s.tokens.issue({ partyId: who.partyId, deviceId: `web-${phone}`, roles: ['member'] })).accessToken;
+  const principal = await s.tokens.verifyAccess(access);
+  const su = await s.stepUp.start(principal);
+  const stepUp = (await s.stepUp.complete(principal, await devices.get(phone)!.authenticate(su.options))).stepUpToken;
+  return { partyId: who.partyId, access, stepUp };
+}
+/** Everything an approval could write. */
+const written = async (id: string) => ({
+  request: (await db.query('select * from agent.authorization_request where id = $1', [id])).rows[0],
+  grants: (await db.query('select * from agent.grant order by id')).rows,
+  audit: (await db.query(`select count(*)::int as n from audit.entry where action = 'agent.grant.approve'`)).rows[0],
+});
+
+describe('TST-AUTH-003: the 24-hour recovery hold covers an assistant grant (T-1741)', () => {
+  // The last minute of a hold: it started RECOVERY_HOLD_MS before `until`.
+  const started = NOW.getTime() + 60_000 - RECOVERY_HOLD_MS;
+  const until = new Date(started + RECOVERY_HOLD_MS);
+  const before = new Date(until.getTime() - 1);
+  let noa: Awaited<ReturnType<typeof recovered>>;
+  beforeAll(async () => {
+    noa = await recovered('+972501250003', until);
+  });
+
+  it('approve is refused with RECOVERY_HOLD to the last millisecond, writes nothing, and works when the hold ends', async () => {
+    const id = await requested();
+    const untouched = await written(id);
+    for (const now of [NOW, before]) {
+      const r = await call(noa, 'POST', `/oauth/requests/${id}/approve`, { scopes: ['balances:read'] }, now);
+      expect(r.status).toBe(403);
+      expect(r.body).toMatchObject({ code: 'RECOVERY_HOLD', restrictedUntil: until.toISOString() });
+    }
+    expect(await written(id)).toEqual(untouched);
+    expect((await call(noa, 'POST', `/oauth/requests/${id}/approve`, { scopes: ['balances:read'] }, until)).status).toBe(200);
+    expect((await db.query('select scopes, status from agent.grant where party_id = $1', [noa.partyId])).rows).toEqual([{ scopes: ['balances:read'], status: 'active' }]);
+  });
+
+  it('in the hold a grant\'s scopes cannot be raised, while viewing, denying and revoking stay open', async () => {
+    const grant = async () => (await db.query<{ id: string; scopes: string[]; status: string }>('select id, scopes, status from agent.grant where party_id = $1', [noa.partyId])).rows[0]!;
+    const held = await grant();
+    const id = await requested('balances:read esim:read');
+    expect((await call(noa, 'GET', `/oauth/requests/${id}`)).status).toBe(200);
+    expect((await call(noa, 'POST', `/oauth/requests/${id}/approve`, { scopes: ['balances:read', 'esim:read'] })).body).toMatchObject({ code: 'RECOVERY_HOLD' });
+    expect(await grant()).toEqual(held);
+    expect((await call(noa, 'POST', `/oauth/requests/${id}/deny`)).status).toBe(200);
+    expect((await call(noa, 'DELETE', `/agent-grants/${held.id}`)).status).toBe(204);
+    expect((await grant()).status).toBe('revoked');
   });
 });
