@@ -1,7 +1,7 @@
 // TST-NOT-002: outbound webhooks use Standard Webhooks signing with retries (exponential backoff,
 // 72 h) and a replay UI. Given a 500 from the receiver, retries at 5 s, 5 m, 30 m, 2 h, 8 h, 24 h.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { uuidv7 } from '@zuz/domain';
+import { money, uuidv7 } from '@zuz/domain';
 import { EventsSimulator, RETRY_SCHEDULE_MS, fixedClock, type AdvanceableClock, type DeliveryAttempt, type EventsPort } from '@zuz/ports';
 import { exportJWK, generateKeyPair } from 'jose';
 import { SimulatorHost } from '@zuz/simulators';
@@ -11,7 +11,8 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { dispatch } from '../server.ts';
 import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { OutboxPublisher, enqueue } from '../transfers/outbox.ts';
+import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
+import { OutboxPublisher, enqueue, type OutboxMessage } from '../transfers/outbox.ts';
 import { OutboundEventsService, assertPublicHttpsUrl } from './outbound.ts';
 import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { signedUp } from '../test-accounts.ts';
@@ -410,5 +411,132 @@ describe('messages() reads attempts concurrently (T-0777)', () => {
         else expect(JSON.stringify(now), `${name} limit ${limit}`).toBe(JSON.stringify(was));
       }
     }
+  });
+});
+
+describe('payout.status_changed for an institution\'s own payouts (T-1819, REQ-NOT-002, REQ-PO-002, REQ-INS-012)', () => {
+  const NOW = new Date('2026-11-10T09:00:00Z');
+  const IBAN = 'IL620108000000099999999';
+  let pdb: TestDatabase;
+  let host: SimulatorHost;
+  let app: App;
+  const requester = uuidv7(NOW);
+  const second = { partyId: uuidv7(NOW), role: 'finance' as const };
+
+  beforeAll(async () => {
+    pdb = await createTestDatabase();
+    host = new SimulatorHost();
+    app = createApp({ db: pdb, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'payouts.nium': true }) });
+  }, 60_000);
+  afterAll(async () => pdb.close());
+
+  const drain = async () => expect((await new OutboxPublisher(pdb, app.services.outbound).publishBatch(1000)).failed).toBe(0);
+  const listen = async (inst: string) => {
+    const url = `https://hooks.example/${inst}`;
+    await app.services.outbound.createEndpoint({ institutionId: inst, url, eventTypes: ['payout.status_changed'], createdBy: requester }, NOW);
+    return url;
+  };
+  const received = (url: string) => host.simulators.events.delivered.filter((d) => d.url === url).map((d) => JSON.parse(d.body) as { type: string; data: Record<string, string> });
+  async function institution(minor = 1_000_000n) {
+    const inst = uuidv7(NOW);
+    await pdb.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [inst]);
+    await decideKyb(pdb, inst);
+    await verifiedPayoutAccount(pdb, inst, IBAN, 'Yeshivat Example');
+    const master = await app.services.accounts.institutionAccount(inst, 'ILS');
+    const partner = await app.services.accounts.systemAccount('partner_settlement', 'ILS');
+    await app.services.ledger.post({ idempotencyKey: `fund-${inst}`, kind: 'deposit', postings: [{ accountId: partner, currency: 'ILS', amountMinor: minor }, { accountId: master, currency: 'ILS', amountMinor: -minor }] });
+    return { inst, url: await listen(inst), master, partner };
+  }
+  const ask = async (inst: string, key: string, minor: bigint, at = NOW) => {
+    await app.services.payouts.request(inst, { payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: { minor: minor.toString(), currency: 'ILS' }, reference: 'tuition' }, key, at, { kind: 'institution', requestedBy: requester, requesterRole: 'finance' });
+    return (await app.services.transfers.byKey(key))!;
+  };
+  /** The statuses delivered for one payout, each checked to carry the ids and the status only. */
+  const statuses = (url: string, inst: string, payoutId: string) =>
+    received(url).map((e) => {
+      expect(e.type).toBe('payout.status_changed');
+      expect(e.data).toEqual({ institutionId: inst, payoutId, status: e.data['status'], aggregateId: payoutId });
+      return e.data['status'];
+    });
+
+  it('a settled payout reports each change in order, though the drain runs after all of them', async () => {
+    const { inst, url } = await institution();
+    const t = await ask(inst, `ev-settled-${inst}`, 100_000n);
+    await app.services.payouts.settle((await app.services.transfers.get(t.id))!, NOW);
+    await drain();
+    expect(statuses(url, inst, t.id)).toEqual(['awaiting_second_approval', 'processing', 'settled']);
+  });
+
+  it('a rejected payout reports its cool-off and then rejected', async () => {
+    const { inst, url } = await institution();
+    const t = await ask(inst, `ev-rejected-${inst}`, 600_000n);
+    const later = new Date(NOW.getTime() + 25 * 3_600_000);
+    await app.services.payouts.release((await app.services.transfers.get(t.id))!, later);
+    await app.services.payouts.decide(t.id, inst, second, 'reject', later, 'wrong payee');
+    await drain();
+    expect(statuses(url, inst, t.id)).toEqual(['awaiting_second_approval', 'cooling_off', 'rejected']);
+  });
+
+  it('a payout that fails before its amount is reserved reports failed', async () => {
+    const { inst, url, master, partner } = await institution();
+    const input = { partyId: inst, source: { kind: 'institution' as const, requestedBy: requester, requesterRole: 'finance' as const }, payeeId: uuidv7(NOW), payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: money(600_000n, 'ILS'), reference: 'tuition' };
+    const t = await app.services.payouts.begin(input, `ev-failed-${inst}`, NOW);
+    await app.services.ledger.post({ idempotencyKey: `spend-${inst}`, kind: 'deposit', postings: [{ accountId: master, currency: 'ILS', amountMinor: 900_000n }, { accountId: partner, currency: 'ILS', amountMinor: -900_000n }] });
+    expect(await app.services.payouts.reserve(t, input, NOW)).toMatchObject({ state: 'failed' });
+    await drain();
+    expect(statuses(url, inst, t.id)).toEqual(['awaiting_second_approval', 'failed']);
+  });
+
+  it('a payout the rail fails after its journal reports reversed', async () => {
+    const { inst, url } = await institution();
+    const t = await ask(inst, `ev-reversed-${inst}`, 100_000n);
+    await app.services.payouts.fail((await app.services.transfers.get(t.id))!, 'PAYOUT_FAILED', NOW);
+    await drain();
+    expect(statuses(url, inst, t.id)).toEqual(['awaiting_second_approval', 'processing', 'reversed']);
+  });
+
+  it('pending reports processing only with a journal; cancelled and reversed transitions report nothing', async () => {
+    const { inst, url } = await institution();
+    const t = await app.services.transfers.create({ idempotencyKey: `ev-map-${inst}`, kind: 'payout', fromPartyId: inst, amount: money(100n, 'ILS') }, NOW);
+    const message = (type: string, extra: Record<string, unknown> = {}): OutboxMessage => ({ id: String(800_000 + type.length + Object.keys(extra).length), aggregate: 'transfer', aggregateId: t.id, type, payload: { kind: 'payout', ...extra }, createdAt: NOW.toISOString() });
+    for (const type of ['transfer.submitted', 'transfer.pending', 'transfer.cancelled', 'transfer.reversed']) await app.services.outbound.publish(message(type));
+    expect(received(url)).toEqual([]);
+    await app.services.outbound.publish(message('transfer.pending', { journalId: uuidv7(NOW) }));
+    expect(statuses(url, inst, t.id)).toEqual(['processing']);
+  });
+
+  it('a member\'s payout, a load, a P2P send and another kind from an institution send nothing; another institution\'s endpoint gets nothing', async () => {
+    const { inst, url } = await institution();
+    const other = await institution();
+    await drain();
+    const before = host.simulators.events.delivered.length;
+    const create = (kind: 'payout' | 'load' | 'p2p' | 'allowance', parties: { fromPartyId?: string; toPartyId?: string }) => app.services.transfers.create({ idempotencyKey: `ev-${kind}-${uuidv7(NOW)}`, kind, ...parties, amount: money(100n, 'ILS') }, NOW);
+    const all = [
+      await create('payout', { fromPartyId: uuidv7(NOW) }),
+      await create('load', { toPartyId: uuidv7(NOW) }),
+      await create('p2p', { fromPartyId: uuidv7(NOW), toPartyId: uuidv7(NOW) }),
+      await create('allowance', { fromPartyId: inst, toPartyId: uuidv7(NOW) }),
+    ];
+    const journalId = (await app.services.ledger.post({ idempotencyKey: `quiet-${inst}`, kind: 'deposit', postings: [{ accountId: other.partner, currency: 'ILS', amountMinor: 1n }, { accountId: other.master, currency: 'ILS', amountMinor: -1n }] })).id;
+    for (const t of all) {
+      await app.services.transfers.apply(t.id, 'submit', NOW, { journalId });
+      await app.services.transfers.apply(t.id, 'settle', NOW);
+    }
+    await drain();
+    expect(host.simulators.events.delivered.length).toBe(before);
+    const mine = await ask(inst, `ev-own-${inst}`, 100_000n);
+    await drain();
+    expect(statuses(url, inst, mine.id)).toEqual(['awaiting_second_approval', 'processing']);
+    expect(received(other.url)).toEqual([]);
+  });
+
+  it('draining the same message twice gives one provider message', async () => {
+    const { inst, url } = await institution();
+    const t = await app.services.transfers.create({ idempotencyKey: `ev-twice-${inst}`, kind: 'payout', fromPartyId: inst, amount: money(100n, 'ILS') }, NOW);
+    const m: OutboxMessage = { id: '900500', aggregate: 'transfer', aggregateId: t.id, type: 'transfer.created', payload: { kind: 'payout' }, createdAt: NOW.toISOString() };
+    await app.services.outbound.publish(m);
+    await app.services.outbound.publish(m);
+    expect(received(url).length).toBe(1);
+    expect((await app.services.outbound.messages(inst)).length).toBe(1);
   });
 });

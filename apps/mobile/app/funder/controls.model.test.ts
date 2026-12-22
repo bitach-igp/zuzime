@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Card, CardControlsPatch, CardsApi } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
+import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { BLOCKABLE, createControlsModel, isBlocked, refusal, withCategory, withCountry } from './controls.model.ts';
 
 class Problem extends Error {
@@ -30,8 +31,8 @@ const CARD: Card = {
 type Call = { op: 'controls'; patch: CardControlsPatch; key: string } | { op: 'status'; status: string; key: string };
 
 /** A fake card API: applies patches the way the server does, locking the keys a funder names. */
-function setup(script: { fail?: Error[] } = {}) {
-  let card: Card = structuredClone(CARD);
+function setup(script: { fail?: Error[]; status?: Card['status'] } = {}) {
+  let card: Card = { ...structuredClone(CARD), ...(script.status ? { status: script.status } : {}) };
   const calls: Call[] = [];
   const fail = [...(script.fail ?? [])];
   let n = 0;
@@ -149,4 +150,16 @@ describe('T-0412 P09 funder card controls', () => {
     await gone.load();
     expect(gone.store.get()).toMatchObject({ mode: 'error', error: 'controls.error.notFound' });
   });
+
+  it.each([new PasskeyCancelled(), new NoPasskey(), new Problem('STEP_UP_REQUIRED', 401)])('$code on unfreeze shows the step-up line, keeps the card frozen and retries nothing; the next run clears the line', async (refused) => {
+    const { model, calls } = setup({ fail: [refused], status: 'frozen' });
+    await model.load();
+    await model.unfreeze();
+    expect(model.store.get()).toMatchObject({ needsStepUp: true, busy: false, error: undefined, card: { status: 'frozen' } });
+    expect(calls).toHaveLength(1);
+    await model.unfreeze();
+    expect(model.store.get()).toMatchObject({ needsStepUp: false, notice: 'controls.unfrozen', card: { status: 'active' } });
+    expect(calls.map((c) => c.key)).toEqual([calls[0]!.key, calls[0]!.key]);
+  });
 });
+

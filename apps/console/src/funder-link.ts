@@ -1,5 +1,6 @@
 // I06's "Parent's sign-up link" card (T-1376, REQ-INS-030): one button that asks the API (T-1370) to email the roster's parent one sign-up
 // link. The console never sees or sends the address. Finance and admins see the card while wallet.funderLink is on; every answer is one line.
+// T-1807: once the card knows a link is open, a second button cancels it.
 import type { ApiError } from '@zuz/sdk';
 import type { MyInstitution, Result } from './api.ts';
 import { t, type CopyKey, type Locale } from './i18n.ts';
@@ -10,6 +11,9 @@ export type FunderLinkAnswer =
   | { kind: 'has_funder' }
   | { kind: 'not_joined' }
   | { kind: 'no_parent_email' }
+  | { kind: 'cancelled' }
+  | { kind: 'no_open_link' }
+  | { kind: 'cancel_error' }
   | { kind: 'hidden' }
   | { kind: 'error' };
 
@@ -29,6 +33,7 @@ export function answerOfError(e: ApiError): FunderLinkAnswer {
   if (e.status === 404 || e.code === 'FEATURE_OFF') return { kind: 'hidden' };
   if (e.status === 409 && reason === 'link_open') return { kind: 'link_open', ...(expiresAt ? { expiresAt } : {}) };
   if (e.status === 409 && reason === 'has_funder') return { kind: 'has_funder' };
+  if (e.status === 409 && reason === 'no_open_link') return { kind: 'no_open_link' };
   if (e.status === 422 && reason === 'not_joined') return { kind: 'not_joined' };
   if (e.status === 422 && reason === 'no_parent_email') return { kind: 'no_parent_email' };
   return { kind: 'error' };
@@ -53,6 +58,12 @@ export function lineOf(a: FunderLinkAnswer, locale: Locale): { text: string; err
       return line('funderLink.noParentEmail', true);
     case 'error':
       return line('funderLink.error', true);
+    case 'cancelled':
+      return line('funderLink.cancelled', false);
+    case 'no_open_link':
+      return line('funderLink.noOpenLink', true);
+    case 'cancel_error':
+      return line('funderLink.cancelError', true);
     case 'hidden':
       return undefined;
   }
@@ -76,4 +87,23 @@ export async function answerOfSend(send: () => Promise<Result<FunderLinkAnswer>>
   } catch {
     return { kind: 'error' };
   }
+}
+
+/** What the card knows about the link: whether one is open, and whether a cancel of it is still unanswered. */
+export interface LinkState {
+  open: boolean;
+  cancelUnanswered: boolean;
+}
+export const NO_LINK: LinkState = { open: false, cancelUnanswered: false };
+
+/** A send's answer: `sent` and `link_open` say a link is open, `has_funder` says there is none to cancel; anything else changes nothing. */
+export function afterSend(s: LinkState, a: FunderLinkAnswer): LinkState {
+  if (a.kind === 'sent' || a.kind === 'link_open') return { open: true, cancelUnanswered: false };
+  return a.kind === 'has_funder' ? NO_LINK : s;
+}
+
+/** A cancel's answer and what the card reads: `no_open_link` after the person's own unanswered cancel is done. */
+export function afterCancel(s: LinkState, a: FunderLinkAnswer): { state: LinkState; answer: FunderLinkAnswer } {
+  if (a.kind === 'error') return { state: { ...s, cancelUnanswered: true }, answer: { kind: 'cancel_error' } };
+  return { state: NO_LINK, answer: a.kind === 'no_open_link' && s.cancelUnanswered ? { kind: 'cancelled' } : a };
 }

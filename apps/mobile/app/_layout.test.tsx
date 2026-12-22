@@ -236,6 +236,13 @@ describe('a consent that is owed keeps the member on the consent screen (T-0062)
   });
 });
 
+describe('the app binds no emergency case operation (T-1856)', () => {
+  it('the built API has no concierge entry', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    expect(createRootDeps(config).api).not.toHaveProperty('concierge');
+  });
+});
+
 describe('the device reaches every screen (T-0528)', () => {
   it('a screen that reads the device renders under the root layout instead of throwing "DeviceProvider is missing"', async () => {
     const { RootLayoutView, createRootDeps } = await layoutFor('preview');

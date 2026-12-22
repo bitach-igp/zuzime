@@ -2471,7 +2471,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Create an allowance schedule for every active member or a listed few
-         * @description REQ-INS-003 (T-0627). The institution's finance staff only: other staff answer 403, another institution 404. The amount is per member, in the institution's currency, above zero and at most 10,000.00; a listed cohort names active members by their roster member id, and naming anyone else answers 422. A retry with the same Idempotency-Key answers the schedule it made; the same key with a different body answers 409. Behind `institutions.money`.
+         * @description REQ-INS-003 (T-0627). The institution's finance staff only: other staff answer 403, another institution 404. The amount is per member, in the institution's currency, above zero and at most 10,000.00; a listed cohort names active members by their roster member id, and naming anyone else answers 422. A retry with the same Idempotency-Key answers the schedule it made; the same key with a different body answers 409. Requires a step-up token younger than 5 minutes (REQ-AUTH-006), on a retry too. Behind `institutions.money`.
          */
         readonly post: operations["createAllowanceSchedule"];
         readonly delete?: never;
@@ -7298,6 +7298,13 @@ export interface components {
          *     On the ledger rail an event is normally sent once per `workflowId`. Once an event has been sent for a `workflowId`, a later rerun sends nothing, even if the first event said `failed` and the rerun completes. Overlapping runs can each send one, with different `webhook-id`s.
          *
          *     Consumers therefore de-duplicate on `workflowId` (ledger rail) or on `workflowId` plus `attempt` (per-diem rail), as well as on `webhook-id`.
+         *
+         *     `payout.status_changed` is sent when a payout from the institution's own account changes state (REQ-PO-002). Its payload:
+         *     - `institutionId` (uuid): the institution whose money pays out.
+         *     - `payoutId` and `aggregateId` (uuid): the `id` of the `InstitutionPayout`.
+         *     - `status`: a value of `InstitutionPayout.state`: `awaiting_second_approval` (sent when the payout is created), `cooling_off`, `processing`, `settled`, `rejected`, `reversed` or `failed`.
+         *
+         *     The status is the one at the time of the change, which may be earlier than the current state; read the payout for that. Deliveries can be retried out of order. A payout that moves to `processing` after a cooling-off without a new transition sends no `processing` event, and one that returns to `awaiting_second_approval` after it sends no second event; the read shows both.
          * @enum {string}
          */
         readonly WebhookEventType: "member.onboarded" | "membership.status_changed" | "allowance.run.completed" | "collection.paid" | "payout.status_changed" | "roster.import.completed";
@@ -11335,6 +11342,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];
