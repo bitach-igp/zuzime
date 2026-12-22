@@ -1,4 +1,5 @@
 export * from './money.ts';
+export * from './amount.ts';
 export * from './errors.ts';
 export * from './ledger.ts';
 export * from './config.ts';

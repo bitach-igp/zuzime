@@ -4,7 +4,7 @@
 // (T-1768): the sheet methods need a bound payment sheet. ACH appears only while `funding.ach` is
 // on, and says the money is held until a date. One Idempotency-Key per attempt, kept through the passkey
 // step-up and a retry after a network error, so a double tap or a flaky link is one load.
-import { format, fromWire, money, toWire, type Currency, type Money } from '@zuz/domain';
+import { format, fromWire, money, parseMajor, toWire, type Currency, type Money } from '@zuz/domain';
 import { errorIs, problemOf, type FundApi, type FundMember, type FxApi, type Load } from '../../src/api.ts';
 import type { Opener } from '../../src/linking.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
@@ -81,11 +81,9 @@ export interface AddMoneyDeps {
 }
 
 export function parseAmount(text: string, currency: Currency): { amount: Money } | { problem: CopyKey } {
-  const cleaned = text.replace(/[,\s₪$]/g, '');
-  if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) return { problem: 'fund.amount.invalid' };
-  const [whole, frac = ''] = cleaned.split('.');
-  const minor = BigInt(whole!) * 100n + BigInt(frac.padEnd(2, '0'));
-  if (minor <= 0n) return { problem: 'fund.amount.zero' };
+  const minor = parseMajor(text, currency);
+  if (minor === undefined) return { problem: 'fund.amount.invalid' };
+  if (minor === 0n) return { problem: 'fund.amount.zero' };
   return { amount: money(minor, currency) };
 }
 
