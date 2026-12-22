@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { METRIC_DEFS, METRICS_NAMESPACE } from '@zuz/domain';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { apiConfigSchema, AUTH_PASSKEY_PORT, PROVIDER_PORTS, workerConfigSchema } from './config.ts';
+import { apiConfigSchema, AUTH_PASSKEY_PORT, EVENTS_PORT, PROVIDER_PORTS, workerConfigSchema } from './config.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const MANIFEST_DIR = path.join(ROOT, 'contracts/runtime-config');
@@ -33,9 +33,9 @@ const keysOf = (schema: SchemaLike): { required: string[]; optional: string[] } 
 const sortedAdapters = (adapters: Readonly<Record<string, readonly string[]>>): Record<string, string[]> =>
   Object.fromEntries(Object.entries(adapters).map(([adapter, keys]) => [adapter, [...keys].sort()]));
 
-/** `PROVIDER_PORTS` plus the passkey leg of the auth port: per port the key that chooses its provider and each adapter's key set. */
+/** `PROVIDER_PORTS` plus the passkey leg of the auth port and the events port: per port the key that chooses its provider and each adapter's key set. */
 const providerPorts = (): unknown[] =>
-  [...Object.entries(PROVIDER_PORTS as Record<string, { env: string; adapters: Record<string, readonly string[]>; plain?: Record<string, readonly string[]> }>), ['auth-passkey', AUTH_PASSKEY_PORT as { env: string; adapters: Record<string, readonly string[]> }] as const]
+  [...Object.entries(PROVIDER_PORTS as Record<string, { env: string; adapters: Record<string, readonly string[]>; plain?: Record<string, readonly string[]> }>), ['auth-passkey', AUTH_PASSKEY_PORT as { env: string; adapters: Record<string, readonly string[]> }] as const, ['events', EVENTS_PORT as { env: string; adapters: Record<string, readonly string[]> }] as const]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([port, row]) => ({
       port,

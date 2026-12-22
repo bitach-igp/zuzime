@@ -1554,3 +1554,45 @@ describe('PERDIEM_TEST_ENROLMENTS (T-1902)', () => {
     expect(load({ ...staging, CROWDED_BINDING: 'sandbox', [KEY]: id(1) }).PERDIEM_TEST_ENROLMENTS).toEqual([id(1)]);
   });
 });
+
+// T-1825: the events port's keys.
+describe('PROVIDER_EVENTS (T-1825, REQ-NOT-002)', () => {
+  const inHouse = { ...env, PROVIDER_EVENTS: 'in-house', EVENTS_SECRET_PREFIX: 'zuz/webhooks-do-not-print', AWS_REGION: 'il-central-1' };
+  const loaders = [['api', loadApiConfig], ['worker', loadWorkerConfig]] as const;
+
+  it.each(loaders)('%s: sim is the default and needs nothing; in-house takes the prefix and the region', (_name, load) => {
+    expect(load(env).PROVIDER_EVENTS).toBe('sim');
+    expect(load({ ...env, PROVIDER_EVENTS: 'sim' }).EVENTS_SECRET_PREFIX).toBeUndefined();
+    expect(load(inHouse)).toMatchObject({ PROVIDER_EVENTS: 'in-house', EVENTS_SECRET_PREFIX: 'zuz/webhooks-do-not-print', AWS_REGION: 'il-central-1' });
+  });
+
+  it.each(loaders)('%s: in-house without a key is refused by its name', (_name, load) => {
+    for (const key of ['EVENTS_SECRET_PREFIX', 'AWS_REGION'] as const) {
+      const err = thrown(() => load({ ...inHouse, [key]: undefined }));
+      expect([...err.missing, ...err.invalid].join(' ')).toContain(key);
+      expect(err.message).not.toContain('do-not-print');
+    }
+    // Beside another problem the missing key is still named.
+    expect(thrown(() => load({ ...inHouse, EVENTS_SECRET_PREFIX: '', MARKET: 'XX' })).missing).toContain('EVENTS_SECRET_PREFIX');
+  });
+
+  it('a malformed prefix is refused by its name and never quoted', () => {
+    for (const bad of ['/do-not-print', 'do-not-print/', 'do not print', 'do-not-print//x', `do-not-print/${'a'.repeat(400)}`]) {
+      const err = thrown(() => loadApiConfig({ ...inHouse, EVENTS_SECRET_PREFIX: bad }));
+      expect(err.invalid.join(' '), bad).toContain('EVENTS_SECRET_PREFIX');
+      expect(err.message, bad).not.toContain('do-not-print');
+      expect(err.message, bad).not.toContain('do not print');
+    }
+  });
+
+  it.each(loaders)('%s: AWS_REGION is checked only where the in-house adapter uses it', (_name, load) => {
+    expect(() => load({ ...env, AWS_REGION: 'Not-A-Region-do-not-print' })).not.toThrow();
+    const err = thrown(() => load({ ...inHouse, AWS_REGION: 'Not-A-Region-do-not-print' }));
+    expect(err.invalid.join(' ')).toContain('AWS_REGION');
+    expect(err.message).not.toContain('Not-A-Region');
+  });
+
+  it('an unknown value is refused', () => {
+    expect(thrown(() => loadApiConfig({ ...env, PROVIDER_EVENTS: 'svix' })).invalid.join(' ')).toContain('PROVIDER_EVENTS');
+  });
+});
