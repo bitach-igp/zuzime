@@ -186,8 +186,8 @@ answers it `/`.
 ## A phone's language (T-1931)
 
 The app speaks Hebrew or English. On a phone `src/device-language.ts` reads React Native's own modules (Android
-`I18nManager`'s `localeIdentifier`; iOS `Settings`, the first of `AppleLanguages`), so a language picked for this app in the phone's
-settings wins over the phone's own. `he` and `iw`, with any region, are Hebrew. A browser uses `navigator.language`. It is read at
+`I18nManager`'s `localeIdentifier`; iOS `Settings`, the first of `AppleLanguages`), so on an iPhone a language
+picked for this app in the settings wins over the phone's own. `he` and `iw`, with any region, are Hebrew. A browser uses `navigator.language`. It is read at
 start. The layout direction is the platform's, from the first start.
 
 ## Tests
