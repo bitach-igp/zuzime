@@ -6,7 +6,7 @@ import type { Database } from './db.ts';
 import type { StaffAuthPort } from './registry.ts';
 import type { AuthPort, BankPort, BillingPort, CardIssuingPort, EventsPort, FederatedIdPPort, FundingPort, FxPort, InstitutionBankingPort, PayoutPort, KycPort, KybPort, NotifyPort, OrgIdPPort, ProviderRegistry, Market, DocumentStorePort, MemberAccountPort } from '@zuz/ports';
 import { isMemberCardPort } from '@zuz/ports';
-import { ok, requireIdempotencyKey, requirePrincipal, requireRole, route, type Handler, type HttpRequest } from './http.ts';
+import { ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from './http.ts';
 import { authHandlers, bearerMiddleware } from './auth/handlers.ts';
 import { CeremonyRateLimiter } from './auth/rate-limit.ts';
 import { adminHandlers } from './admin/handlers.ts';
@@ -135,7 +135,8 @@ import { AddonOrderService } from './addons/orders.ts';
 import { CreditService } from './addons/credit.ts';
 import { CollectionsService, collectionsHandlers } from './institutions/collections.ts';
 import { FeeBilling, feeBillingHandlers } from './institutions/fee-billing.ts';
-import { achPullHandlers, InstitutionAch, type StaffOf } from './institutions/ach.ts';
+import { achPullHandlers, InstitutionAch } from './institutions/ach.ts';
+import { institutionStaff, type StaffOf } from './institutions/staff-role.ts';
 import { allowanceRunHandlers } from './institutions/allowance-runs.ts';
 import { PostgresAllowanceActivities } from './institutions/allowance/activities.ts';
 import { creditHandlers, InstitutionCredit } from './institutions/credit.ts';
@@ -518,8 +519,8 @@ export function createApp(o: AppOptions): App {
   // The console lists and flips the stored flags (two-person approved) even when a test or the demo
   // process injects in-memory evaluation flags; those decide what members see, not what the console shows.
   const flagStore = s.flags instanceof FlagService ? s.flags : new FlagService(o.db, s.approvals, s.audit, simulatorFlipGuard(o));
-  const staffInstitution = async (partyId: string) => (await o.db.query<{ institution_id: string }>('select institution_id from org.staff where party_id = $1 and active', [partyId])).rows[0]?.institution_id;
-  const staffOf: StaffOf = async (partyId) => (await o.db.query<{ institution_id: string; role: 'staff' | 'finance' | 'admin' }>('select institution_id, role from org.staff where party_id = $1 and active', [partyId])).rows.map((x) => ({ institutionId: x.institution_id, role: x.role }))[0];
+  // The caller's active staff row. In a writing transaction it is locked for share, so a role change waits for that write.
+  const staffOf: StaffOf = async (partyId, tx) => (await (tx ?? o.db).query<{ institution_id: string; role: 'staff' | 'finance' | 'admin' }>(`select institution_id, role from org.staff where party_id = $1 and active${tx ? ' for share' : ''}`, [partyId])).rows.map((x) => ({ institutionId: x.institution_id, role: x.role }))[0];
   const legalService = new LegalService(o.db);
   // T-1222: the per-diem card binding T-1192 resolves; with none bound the service gets no port and every call is FEATURE_OFF.
   const cardBinding = o.registry.bindingFor('member-card', o.market);
@@ -566,11 +567,10 @@ export function createApp(o: AppOptions): App {
     listAccounts: route(async (req) => ok(await s.accounts.listAccountsBody(requirePrincipal(req).partyId))),
     // The institution console's landing (T-0608): the same active staff row every institution handler checks.
     getMyInstitution: route(async (req) => {
-      const p = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
-      const r = await o.db.query<{ id: string; name: string; market: 'US' | 'IL'; role: 'staff' | 'finance' | 'admin' }>('select i.id, i.name, i.market, s.role from org.staff s join org.institution i on i.id = s.institution_id where s.party_id = $1 and s.active', [p.partyId]);
-      const x = r.rows[0];
-      if (!x) throw new DomainError('FORBIDDEN', 'Not staff of an institution');
-      return ok({ institution: { id: x.id, name: x.name, market: x.market }, role: x.role, paymentReference: paymentReference(x.id) });
+      const { staff } = await institutionStaff(req, staffOf);
+      const x = staff && (await o.db.query<{ id: string; name: string; market: 'US' | 'IL' }>('select id, name, market from org.institution where id = $1', [staff.institutionId])).rows[0];
+      if (!staff || !x) throw new DomainError('FORBIDDEN', 'Not staff of an institution');
+      return ok({ institution: { id: x.id, name: x.name, market: x.market }, role: staff.role, paymentReference: paymentReference(x.id) });
     }),
     createMembership: route(async (req) => {
       const p = requirePrincipal(req);
@@ -611,12 +611,12 @@ export function createApp(o: AppOptions): App {
       const order = await s.orders.create({ idempotencyKey: requireIdempotencyKey(req), memberPartyId: p.partyId, membership, sku: b.sku, ...(b.quantity !== undefined ? { quantity: b.quantity } : {}), ...(b.disclosuresAcknowledged !== undefined ? { disclosuresAcknowledged: b.disclosuresAcknowledged } : {}) }, req.now);
       return { status: 201, body: { id: order.id, sku: order.sku, state: order.state, price: toWire(order.price), creditApplied: toWire(order.credit), ...(order.fulfilment ? { fulfilment: order.fulfilment } : {}) } };
     }),
-    importRoster: importRosterHandler({ roster: s.roster, staffInstitution, onCommitted: (importId, now) => s.invites.fanOut(importId, now) }),
+    importRoster: importRosterHandler({ roster: s.roster, staffOf, onCommitted: (importId, now) => s.invites.fanOut(importId, now) }),
     ...inviteHandlers(s.invites),
-    ...collectionsHandlers(s.collections, s.stepUp, staffInstitution),
+    ...collectionsHandlers(s.collections, s.stepUp, staffOf),
     ...achPullHandlers(new InstitutionAch({ db: o.db, loads: s.loads, transfers: s.transfers, accounts: s.accounts, flags: s.flags, kyb: s.kybGate, audit: s.audit }), s.stepUp, staffOf),
-    ...feeBillingHandlers({ billing: new FeeBilling(o.db), flags: s.flags, staffInstitution }),
-    ...allowanceRunHandlers({ activities: new PostgresAllowanceActivities(o.db, s.ledger, s.accounts, s.approvals, s.transfers, s.institutionCredit, s.clock.now, { flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, kyb: s.kybGate }), perDiemProvider: accountBinding?.provider ?? 'none', credit: s.institutionCredit, flags: s.flags, staffInstitution, db: o.db, identity: s.identity, stepUp: s.stepUp }),
+    ...feeBillingHandlers({ billing: new FeeBilling(o.db), flags: s.flags, staffOf }),
+    ...allowanceRunHandlers({ activities: new PostgresAllowanceActivities(o.db, s.ledger, s.accounts, s.approvals, s.transfers, s.institutionCredit, s.clock.now, { flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, kyb: s.kybGate }), perDiemProvider: accountBinding?.provider ?? 'none', credit: s.institutionCredit, flags: s.flags, staffOf, db: o.db, identity: s.identity, stepUp: s.stepUp }),
     ...creditHandlers(s.institutionCredit),
     ...payoutAccountHandlers(s.payoutAccounts),
     ...kybHandlers(s.institutionKyb, new KybChecks({ db: o.db, kyb: s.institutionKyb, flags: s.flags, port: (m) => o.registry.resolve<KybPort>('kyb', m), provider: (m) => o.registry.bindingFor('kyb', m)?.provider ?? 'simulator' })),
@@ -657,7 +657,7 @@ export function createApp(o: AppOptions): App {
     ...oauthHandlers({ authorize: s.authorize, cfg: s.oauthConfig, jwks: () => s.tokens.jwks(), flags: s.flags }),
     ...consentHandlers({ consent: s.consent, stepUp: s.stepUp, flags: s.flags }),
     ...tokenHandler({ endpoint: s.tokenEndpoint, flags: s.flags }),
-    exportCollections: exportHandler(o.db, staffInstitution),
+    exportCollections: exportHandler(o.db, staffOf),
     // The member's own view of what their assistants proposed (T-1011): member tokens only; never an MCP tool.
     listIntents: route(async (req) => {
       const p = requirePrincipal(req);

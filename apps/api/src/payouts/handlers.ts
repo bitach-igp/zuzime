@@ -10,7 +10,8 @@ import { assertNotRestricted } from '../auth/recovery.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { Database } from '../db.ts';
-import { created, ok, requireIdempotencyKey, requirePrincipal, requireRole, route, type Handler, type HttpRequest, type Principal } from '../http.ts';
+import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest, type Principal } from '../http.ts';
+import { institutionStaff, staffStill, type StaffOf } from '../institutions/staff-role.ts';
 import type { PayoutAccounts } from '../institutions/payout-account.ts';
 import { staffNames } from '../institutions/staff-names.ts';
 import type { InstitutionPayoutRow, PayoutService } from './service.ts';
@@ -19,7 +20,7 @@ export interface InstitutionPayoutDeps {
   db: Database;
   identity: Pick<IdentityRepository, 'findUsers'>;
   /** The institution a member is active staff of, and their role there. */
-  staffOf(partyId: string): Promise<{ institutionId: string; role: 'staff' | 'finance' | 'admin' } | undefined>;
+  staffOf: StaffOf;
   /** Institution payouts are withdrawals to the own verified account (T-0623, T-0625). */
   accounts: Pick<PayoutAccounts, 'active' | 'summary'>;
 }
@@ -29,9 +30,8 @@ const MEMBER_PAGE_MAX = 50;
 
 /** Finance staff of `institutionId` (else 404); their approver identity for the approval service. */
 async function financeOf(d: InstitutionPayoutDeps, req: HttpRequest, institutionId: string | undefined): Promise<{ p: Principal; institutionId: string; approver: { partyId: string; role: 'finance' } }> {
-  const p = requireRole(req, 'org_finance');
-  const staff = await d.staffOf(p.partyId);
-  if (!staff || staff.role !== 'finance' || (institutionId !== undefined && staff.institutionId !== institutionId)) throw new DomainError('NOT_FOUND', 'Institution not found');
+  const { principal: p, staff } = await institutionStaff(req, d.staffOf, ['finance']);
+  if (!staff || (institutionId !== undefined && staff.institutionId !== institutionId)) throw new DomainError('NOT_FOUND', 'Institution not found');
   return { p, institutionId: staff.institutionId, approver: { partyId: p.partyId, role: 'finance' } };
 }
 
@@ -68,6 +68,8 @@ async function bodies(d: InstitutionPayoutDeps, rows: readonly InstitutionPayout
 
 export function payoutHandlers(payouts: PayoutService, stepUp: StepUpService, d: InstitutionPayoutDeps): Record<string, Handler> {
   const one = async (institutionId: string, id: string, viewer: string) => (await bodies(d, [await payouts.institutionPayout(institutionId, id, viewer)]))[0]!;
+  /** The row again, directly before a payout is ordered, approved or rejected (the service's transactions follow this read). */
+  const still = (partyId: string, institutionId: string) => staffStill(d.staffOf, partyId, institutionId, ['finance'], () => new DomainError('NOT_FOUND', 'Institution not found'));
   return {
     createPayout: route(async (req) => {
       const p = requirePrincipal(req);
@@ -123,6 +125,7 @@ export function payoutHandlers(payouts: PayoutService, stepUp: StepUpService, d:
       const own = await d.accounts.active(institutionId);
       if (!own) throw new DomainError('VALIDATION_FAILED', 'The institution has no verified payout account yet', { reason: 'no_verified_account' });
       const body = { payee: { iban: own.iban, name: own.holderName }, amount: b.amount, reference: b.reference };
+      await still(p.partyId, institutionId);
       const { newPayee, id } = await payouts.request(institutionId, body, key, req.now, { kind: 'institution', requestedBy: p.partyId, requesterRole: 'finance' });
       if (newPayee) assertNotRestricted(p, 'new_payee', req.now);
       return created(await one(institutionId, id, p.partyId));
@@ -134,6 +137,7 @@ export function payoutHandlers(payouts: PayoutService, stepUp: StepUpService, d:
       assertNotRestricted(p, 'payout', req.now);
       requireIdempotencyKey(req);
       const id = req.params['id'] ?? '';
+      await still(p.partyId, institutionId);
       await payouts.decide(id, institutionId, approver, 'approve', req.now);
       return ok(await one(institutionId, id, p.partyId));
     }),
@@ -145,6 +149,7 @@ export function payoutHandlers(payouts: PayoutService, stepUp: StepUpService, d:
       const reason = typeof (req.body as { reason?: unknown } | undefined)?.reason === 'string' ? (req.body as { reason: string }).reason.trim() : '';
       if (!reason || reason.length > 500) throw new DomainError('VALIDATION_FAILED', 'A reason of 1 to 500 characters is required');
       const id = req.params['id'] ?? '';
+      await still(p.partyId, institutionId);
       await payouts.decide(id, institutionId, approver, 'reject', req.now, reason);
       return ok(await one(institutionId, id, p.partyId));
     }),

@@ -5,8 +5,8 @@
 // create accounts, so a GET writes nothing.
 import { DomainError, isUuidShape, money, toWire, type Currency } from '@zuz/domain';
 import type { Database } from '../db.ts';
-import { ok, requireRole, route, type Handler } from '../http.ts';
-import type { StaffOf } from './ach.ts';
+import { ok, route, type Handler } from '../http.ts';
+import { institutionStaff, type StaffOf } from './staff-role.ts';
 
 export const PAGE = 50;
 const STATUSES = ['invited', 'verified', 'active', 'declined', 'removed'] as const;
@@ -139,9 +139,8 @@ export class RosterList {
 export function rosterListHandlers(roster: RosterList, staffOf: StaffOf): Record<string, Handler> {
   return {
     listInstitutionMembers: route(async (req) => {
-      const p = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
+      const { staff } = await institutionStaff(req, staffOf);
       const institutionId = req.params['id'] ?? '';
-      const staff = await staffOf(p.partyId);
       if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
       return ok(await roster.page(institutionId, { status: req.query['status'], cohort: req.query['cohort'], cursor: req.query['cursor'] }));
     }),

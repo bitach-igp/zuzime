@@ -17,7 +17,8 @@ import { assertNotRestricted } from '../auth/recovery.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { Database } from '../db.ts';
-import { created, ok, requireIdempotencyKey, requirePrincipal, requireRole, route, type Handler, type HttpRequest } from '../http.ts';
+import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from '../http.ts';
+import { institutionStaff, type StaffOf } from './staff-role.ts';
 import { ORG_ROLE, STAFF_ROLES, type StaffRole } from '../admin/institutions.ts';
 import { approvalBody } from '../admin/handlers.ts';
 import { iso } from '../dates.ts';
@@ -316,14 +317,11 @@ export class InstitutionTeam {
   }
 }
 
-type StaffOfFn = (partyId: string) => Promise<{ institutionId: string; role: StaffRole } | undefined>;
-
-export function teamHandlers(team: InstitutionTeam, stepUp: StepUpService, staffOf: StaffOfFn): Record<string, Handler> {
+export function teamHandlers(team: InstitutionTeam, stepUp: StepUpService, staffOf: StaffOf): Record<string, Handler> {
   /** Active staff of this institution; `admin` only when asked. Another institution reads as not found. */
   const own = async (req: HttpRequest, admin: boolean) => {
-    const p = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
+    const { principal: p, staff } = await institutionStaff(req, staffOf);
     const institutionId = req.params['id'] ?? '';
-    const staff = await staffOf(p.partyId);
     if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
     if (admin && staff.role !== 'admin') throw new DomainError('FORBIDDEN', 'Only institution admins manage the team');
     return { institutionId, partyId: p.partyId };

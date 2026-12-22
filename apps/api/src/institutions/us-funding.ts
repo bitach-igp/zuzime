@@ -24,7 +24,8 @@ import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
-import { created, ok, requireIdempotencyKey, requirePrincipal, requireRole, route, type Handler, type HttpRequest } from '../http.ts';
+import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from '../http.ts';
+import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
 import { openCase } from '../ops/cases.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { DEPOSITS_FLAG, paymentReference, type InstitutionDeposits } from './deposits.ts';
@@ -499,18 +500,17 @@ export class InstitutionUsFunding {
   }
 }
 
-type StaffOfFn = (partyId: string) => Promise<{ institutionId: string; role: 'staff' | 'finance' | 'admin' } | undefined>;
-
-export function usFundingHandlers(svc: InstitutionUsFunding, stepUp: StepUpService, staffOf: StaffOfFn): Record<string, Handler> {
+export function usFundingHandlers(svc: InstitutionUsFunding, stepUp: StepUpService, staffOf: StaffOf): Record<string, Handler> {
   /** Finance staff and admins of this institution. Another institution reads as not found. */
   const own = async (req: HttpRequest) => {
-    const p = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
+    const { principal: p, staff } = await institutionStaff(req, staffOf);
     const institutionId = req.params['id'] ?? '';
-    const staff = await staffOf(p.partyId);
     if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
     if (staff.role !== 'finance' && staff.role !== 'admin') throw new DomainError('FORBIDDEN', 'Only finance staff and admins fund the master account');
     return { institutionId, partyId: p.partyId };
   };
+  /** The row again, directly before a write that orders or moves money (the service's transactions follow this read). */
+  const still = (institutionId: string, partyId: string) => staffStill(staffOf, partyId, institutionId, ['finance', 'admin'], () => new DomainError('NOT_FOUND', 'Institution not found'));
   return {
     quoteInstitutionUsFunding: route(async (req) => {
       const { institutionId, partyId } = await own(req);
@@ -520,7 +520,9 @@ export function usFundingHandlers(svc: InstitutionUsFunding, stepUp: StepUpServi
       const { institutionId, partyId } = await own(req);
       await requireStepUp(stepUp, req);
       assertNotRestricted(requirePrincipal(req), 'payout', req.now);
-      return created(await svc.request(institutionId, partyId, req.body, requireIdempotencyKey(req), req.now));
+      const key = requireIdempotencyKey(req);
+      await still(institutionId, partyId);
+      return created(await svc.request(institutionId, partyId, req.body, key, req.now));
     }),
     listInstitutionUsFunding: route(async (req) => {
       const { institutionId } = await own(req);
@@ -530,11 +532,13 @@ export function usFundingHandlers(svc: InstitutionUsFunding, stepUp: StepUpServi
       const { institutionId, partyId } = await own(req);
       await requireStepUp(stepUp, req);
       assertNotRestricted(requirePrincipal(req), 'payout', req.now);
+      await still(institutionId, partyId);
       return ok(await svc.approve(institutionId, req.params['requestId'] ?? '', partyId, req.now));
     }),
     cancelInstitutionUsFunding: route(async (req) => {
       const { institutionId, partyId } = await own(req);
       await requireStepUp(stepUp, req);
+      await still(institutionId, partyId);
       return ok(await svc.cancel(institutionId, req.params['requestId'] ?? '', partyId, req.now));
     }),
   };

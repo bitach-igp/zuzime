@@ -14,7 +14,8 @@ import { InstitutionBankingError, type InstitutionBankingPort, type ProviderRegi
 import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
-import { created, requireIdempotencyKey, requireRole, route, type Handler, type HttpRequest } from '../http.ts';
+import { created, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
+import { institutionStaff, type StaffOf } from './staff-role.ts';
 import { openCase } from '../ops/cases.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import type { KybGate } from './kyb-gate.ts';
@@ -210,17 +211,14 @@ export class UsCollections {
   }
 }
 
-type StaffOfFn = (partyId: string) => Promise<{ institutionId: string; role: 'staff' | 'finance' | 'admin' } | undefined>;
-
-export function usCollectionsHandlers(svc: UsCollections, staffOf: StaffOfFn): Record<string, Handler> {
+export function usCollectionsHandlers(svc: UsCollections, staffOf: StaffOf): Record<string, Handler> {
   return {
     collectFeeBatchInUs: route(async (req: HttpRequest) => {
-      const p = requireRole(req, 'org_finance', 'org_admin');
+      const { principal: p, staff } = await institutionStaff(req, staffOf, ['finance', 'admin']);
       requireIdempotencyKey(req);
       const institutionId = req.params['id'] ?? '';
-      const staff = await staffOf(p.partyId);
       if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
-      if (staff.role !== 'finance' && staff.role !== 'admin') throw new DomainError('FORBIDDEN', 'Only finance staff and admins collect fees');
+      // The row was read directly before this write: nothing is awaited between the two.
       return created(await svc.collect(institutionId, req.params['batchId'] ?? '', req.body, p.partyId, req.now));
     }),
   };
