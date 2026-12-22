@@ -304,6 +304,36 @@ describe('TST-NOT-001 load notices (T-1782)', () => {
     expect(messages()).toEqual([sms(a, 'wallet.load.failed', t)]);
   });
 
+  /** 23:30 in Jerusalem for a member with quiet hours, and a registered device. */
+  const atNight = async () => {
+    const { a, t } = await failedLoad();
+    await new PostgresPreferenceStore(db).set(a.id, { timeZone: 'Asia/Jerusalem', quietHours: { start: '23:00', end: '07:00' } }, now);
+    await device(a, 'ExponentPushToken[night]');
+    return { a, t, night: new Date(now.getTime() + 12 * HOUR + 30 * 60_000) };
+  };
+
+  it('a push at night goes at once and is marked', async () => {
+    const { a, t, night } = await atNight();
+    expect(await sweep(night)).toEqual(counts({ scanned: 1, sent: 1 }));
+    expect(messages()).toEqual([{ ...sms(a, 'wallet.load.failed', t), channel: 'push', to: 'ExponentPushToken[night]' }]);
+    expect(await marker(t)).toBe('failed');
+    expect(await sweep(new Date(night.getTime() + 9 * HOUR))).toEqual(counts());
+    expect(port.sent).toHaveLength(1);
+  });
+
+  it('a failed push at night: the SMS goes in the morning, once', async () => {
+    const { a, t, night } = await atNight();
+    port.failPush = true;
+    expect(await sweep(night)).toEqual(counts({ scanned: 1, deferred: 1 }));
+    expect(port.keys).toEqual([`load-notice:${t.id}:failed:push`]); // the push was tried at night
+    expect(port.sent).toHaveLength(0);
+    expect(await marker(t)).toBeUndefined();
+    const morning = new Date(night.getTime() + 9 * HOUR);
+    expect(await sweep(morning)).toEqual(counts({ scanned: 1, sent: 1 }));
+    expect(await sweep(morning)).toEqual(counts());
+    expect(messages()).toEqual([sms(a, 'wallet.load.failed', t)]);
+  });
+
   it('pushes to the most recently seen device with a token, and sends no SMS', async () => {
     const { a, t } = await failedLoad();
     await device(a, 'ExponentPushToken[older]', new Date(now.getTime() - 24 * HOUR), 'phone-1');

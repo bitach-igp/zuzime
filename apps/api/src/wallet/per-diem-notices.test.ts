@@ -923,19 +923,58 @@ describe('PerDiemNotices by push first (T-1613)', () => {
     expect(w.sms.attempts).toBe(1);
   });
 
-  it('quiet hours still defer through NotifyService before the channel: the row is left unmarked, and a later sweep pushes it once', async () => {
-    let at = new Date('2026-12-07T21:30:00Z'); // 23:30 in Asia/Jerusalem
-    const w = world({ notifyAt: () => at });
+  const NIGHT = new Date('2026-12-07T21:30:00Z'); // 23:30 in Asia/Jerusalem
+  const BEFORE_SEVEN = new Date('2026-12-08T04:59:00Z'); // 06:59
+  const SEVEN = new Date('2026-12-08T05:00:00Z'); // 07:00
+  /** A member with a phone and one token, and one posted row, in a world whose notify clock the test moves. */
+  const nightWorld = async () => {
+    const clock = { now: NIGHT };
+    const w = world({ notifyAt: () => clock.now });
     const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: '2026-12-07T08:00:00Z' }] });
     w.bank.credit(s.accountRef, USD(100n));
-    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 0, deferred: 1, failed: 0 });
-    expect(w.sms.attempts).toBe(0);
-    expect(await markers(s.enrolment)).toBe(0);
-    at = new Date('2026-12-08T06:00:00Z');
-    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, deferred: 0 });
-    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0 });
+    return { w, s, clock };
+  };
+
+  it('a push at 23:30 is sent and marked at once, and the morning run sends nothing', async () => {
+    const { w, s, clock } = await nightWorld();
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1, deferred: 0, failed: 0 });
+    expect(await markers(s.enrolment)).toBe(1);
+    clock.now = SEVEN;
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, deferred: 0 });
     expect(pushes(w)).toHaveLength(1);
     expect(texts(w)).toHaveLength(0);
+  });
+
+  it.each(['INVALID_RECIPIENT', 'RATE_LIMITED'] as const)('a push that fails at 23:30 (%s) sends no SMS until 07:00, then one SMS, and one message in total', async (code) => {
+    const { w, s, clock } = await nightWorld();
+    w.sms.failPush = true;
+    w.sms.pushFailureCode = code;
+    for (const at of [NIGHT, BEFORE_SEVEN]) {
+      clock.now = at;
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, deferred: 1, failed: 0 });
+    }
+    expect(w.sms.attempts).toBeGreaterThan(0); // the push was tried at night
+    expect(w.sms.sent).toHaveLength(0);
+    expect(await markers(s.enrolment)).toBe(0);
+    clock.now = SEVEN;
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, deferred: 0 });
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0 });
+    expect(texts(w)).toHaveLength(1);
+    expect(w.sms.sent).toHaveLength(1);
+  });
+
+  it('a push that fails at 23:30 and is accepted on the next run sends no SMS', async () => {
+    const { w, s, clock } = await nightWorld();
+    w.sms.failPush = true;
+    w.sms.pushFailureCode = 'PROVIDER_UNAVAILABLE';
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, deferred: 1 });
+    const again = w.independent(); // an adapter with no cached failure for the push key
+    expect(await again.sweeper().sweep(NOW)).toMatchObject({ sent: 1, deferred: 0 });
+    expect(await markers(s.enrolment)).toBe(1);
+    clock.now = SEVEN;
+    expect(await again.sweeper().sweep(NOW)).toMatchObject({ sent: 0 });
+    expect(again.sms2.sent.map((n) => n.channel)).toEqual(['push']);
+    expect(w.sms.sent).toHaveLength(0);
   });
 });
 

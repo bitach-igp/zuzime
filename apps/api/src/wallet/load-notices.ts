@@ -10,9 +10,10 @@
 // The notice holds an amount, its currency and the transfer id (`released`: what reached the purse, so the received side of a converted load; else what was paid): no name, failure code, provider or balance.
 //
 // The channel is the per-diem notices' (T-1613, T-1646): push to the most recently seen device with a token seen within PUSH_DEVICE_MAX_AGE_DAYS, else SMS; a
-// push answered `failed` goes by SMS, and a refused token is cleared by compare-and-clear. The gate (opt-out, allowed channels, quiet hours) is NotifyService's.
+// push answered `failed` goes by SMS, and a refused token is cleared by compare-and-clear. The gate (opt-out, allowed channels, quiet hours) is NotifyService's:
+// quiet hours hold back the SMS only (T-1910), so a push goes at any hour, and after a failed push at night the SMS goes when they end.
 // The notify key is `load-notice:{transferId}:{event}` (the push adds `:push`, so its cached answer never meets the SMS). The write-once marker `load_notice`
-// follows an answer; a quiet-hours deferral or a throw writes none and a later run sends. Keys are deduped in one process only, so, as with the per-diem notices,
+// follows an answer; a quiet-hours deferral (of the SMS) or a throw writes none and a later run sends. Keys are deduped in one process only, so, as with the per-diem notices,
 // a crash between the send and the marker can repeat a notice from a new process. Overlapping runs are kept apart by the caller (T-1783), which also never
 // `flush`es the NotifyService.
 // Limits (T-1783): `mayStart` is asked before each load, and LOAD_NOTICE_MAX_THROWS loads in a row whose send or read threw end the run; any answer starts
@@ -58,7 +59,7 @@ export interface LoadNoticeSweep {
   scanned: number;
   /** Notices a channel took, counted by the run that wrote the marker. */
   sent: number;
-  /** Held back by quiet hours, left unmarked. */
+  /** SMS held back by quiet hours, left unmarked. */
   deferred: number;
   /** Answered with no message: opted out, no allowed channel, or nobody to reach. Marked. */
   suppressed: number;

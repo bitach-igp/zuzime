@@ -14,7 +14,7 @@
 // a name or a balance. The marker's claim is the hash and its value the enrolment id: no phone, name or vendor ref is stored. A member with
 // no phone is marked and skipped; an opt-out or a channel refusal ('suppressed') and a delivery reported `failed` (a bounced or unsubscribed
 // recipient: permanent, adapters cache it per key) are answers, so they are marked (a failed one is still counted as failed). A quiet-hours
-// deferral is NOT marked: NotifyService holds deferred messages in memory and nothing flushes them, so a later sweep (the 48h lookback
+// deferral (of the SMS: a push is sent at any hour, T-1910) is NOT marked: NotifyService holds deferred messages in memory and nothing flushes them, so a later sweep (the 48h lookback
 // covers quiet hours) sends the row. A thrown notify error leaves the row unmarked for the next run. Errors never carry a ref or phone: a failed
 // listing or send is counted, never kept.
 //
@@ -44,8 +44,9 @@
 // notices), looked up once per account per run and only when a row needs telling. A push the channel accepted is never followed by an SMS. The push has its own
 // notify key (`{noticeKey}:push`) and the SMS keeps `{noticeKey}` as before: an adapter caches a delivery per key, so a failed push under the SMS's key would answer
 // the fallback with the failed push. The claim marker is written after either channel's answer, so a replay after the fallback sends nothing on either. The
-// existing gate (opt-out, per-channel allow-list, quiet hours: NotifyService) runs ahead of the channel, per send and unchanged: a push deferred by quiet hours
-// leaves the row unmarked as an SMS does; a push 'suppressed' as opted out is an answer for every channel: marked, no SMS; a push 'suppressed' as
+// existing gate (opt-out, per-channel allow-list, quiet hours: NotifyService) runs ahead of the channel, per send and unchanged: quiet hours hold back the SMS only (T-1910), so a
+// push goes at night and its row is marked at once; a push answered `failed` at night owes the SMS, which waits for the end of quiet hours while the row stays unmarked
+// (a later run tries the push again under its own key, then the SMS: the member gets one of the two). A push 'suppressed' as opted out is an answer for every channel: marked, no SMS; a push 'suppressed' as
 // channel_not_allowed (the member's money allow-list has no push) goes on to the SMS, which meets the same gate, so a list with no SMS either ends suppressed there and the
 // row is marked; neither case is counted failed. A push whose send THROWS keeps T-1224's behaviour for a thrown send: counted failed, row unmarked,
 // retried next run; it does not fall back. The push carries what the SMS carries (template, amount and currency, locale en, category money) and nothing more.
@@ -127,7 +128,7 @@ export const RECEIPT_MAX_AGE_MS = 24 * 3_600_000;
 /** The receipts read, and the unresolved ones expired, per run. */
 export const RECEIPT_PAGE = 200;
 /**
- * The attempts recorded per owed SMS (T-1647 part B). A quiet-hours deferral takes an attempt (the run that wins one cannot know the gate's answer before it sends), and the default
+ * The attempts recorded per owed SMS (T-1647 part B). A quiet-hours deferral of that SMS takes an attempt (the run that wins one cannot know the gate's answer before it sends), and the default
  * quiet window is eight hours of a 5-minute cycle, about 100 runs; this leaves room for it and for crashed attempts. A receipt that has used them all is given up with an
  * `abandoned` done marker and counted (`receiptFallbacksAbandoned`), so a poison receipt cannot hold a place in the page for ever and is not dropped without a trace.
  */
@@ -158,7 +159,7 @@ export interface PerDiemNoticeSweep {
   unavailable: number;
   /** The error codes (never messages) of those listing failures, so a persistent bug shows; `UNKNOWN` for an error with no code. */
   unavailableCodes: Record<string, number>;
-  /** Rows held back by quiet hours this run, left unmarked for a later sweep. */
+  /** Rows whose SMS is held back by quiet hours this run, left unmarked for a later sweep. */
   deferred: number;
   /** Rows left unmarked for the next run because the notice could not be sent. */
   failed: number;
@@ -318,7 +319,7 @@ export class PerDiemNotices {
 
   /**
    * One money notice through NotifyService, the same for both sources: by push when the member has a token, by SMS when not or when the push is answered `failed`
-   * (T-1613). `'deferred'` (quiet hours) and `'threw'` (a send threw, counted as failed): leave the row unmarked for a later run; otherwise the row is answered and
+   * (T-1613). `'deferred'` (the SMS waits for quiet hours to end; a push never does) and `'threw'` (a send threw, counted as failed): leave the row unmarked for a later run; otherwise the row is answered and
    * the caller marks it, `delivered` saying whether a channel took it (a permanent failure is counted, once).
    */
   private async tell(out: PerDiemNoticeSweep, partyId: string, reach: Reach, kind: 'credit' | 'debit', amount: string, currency: string, h: string): Promise<{ delivered: boolean } | 'deferred' | 'threw'> {
