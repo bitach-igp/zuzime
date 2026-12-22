@@ -34,6 +34,7 @@ import type { PostgresLedger } from '../ledger/post.ts';
 import type { PreferenceService } from '../me/preferences.ts';
 import type { Transfer, TransferConversion, TransferService } from '../transfers/service.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
+import { claimSendKey } from '../wallet/per-diem-send-store.ts';
 import { RELEASE_JOURNAL_KIND, releaseKey, type P2pHoldService } from './holds.ts';
 import type { P2pLimitService } from './limits.ts';
 import { claimRequest } from './requests.ts';
@@ -391,7 +392,12 @@ export class P2pSendService implements SendActivities {
       return existing; // a replay keeps the price it was created at
     }
     const conversion = await this.price(input, now);
-    const t = await this.d.transfers.create({ idempotencyKey: workflowId, kind: 'p2p', fromPartyId: input.fromPartyId, toPartyId: input.toPartyId, amount: input.amount, ...(input.note ? { note: input.note } : {}), ...(conversion ? { conversion } : {}) }, now);
+    // One key, one rail (T-1731): a key that names a per-diem send, or that was closed, is refused in the transaction of the insert.
+    const t = await this.d.transfers.create(
+      { idempotencyKey: workflowId, kind: 'p2p', fromPartyId: input.fromPartyId, toPartyId: input.toPartyId, amount: input.amount, ...(input.note ? { note: input.note } : {}), ...(conversion ? { conversion } : {}) },
+      now,
+      (tx) => claimSendKey(tx, input.fromPartyId, workflowId, 'ledger'),
+    );
     if (!isLedgerSend(t)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
     // Right after the transfer and before it is submitted. A separate statement, not the transfer's transaction (TransferService is the
     // one writer of ops.transfer): were it to fail here, the transfer is `created`, no journal exists and no money has moved, the request
