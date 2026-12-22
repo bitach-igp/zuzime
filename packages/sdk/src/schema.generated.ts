@@ -5980,7 +5980,7 @@ export interface components {
         readonly KybRecord: {
             /** @description What an approval would be refused for today; empty when it is supported */
             readonly blocking: readonly string[];
-            /** @description The latest check of each kind for the institution and each person */
+            /** @description The latest check of each kind for the institution and each person, then any older screening hit that still counts: one not disposed of, or a true match with no later clear from the provider */
             readonly checks: readonly components["schemas"]["KybCheck"][];
             readonly decision: components["schemas"]["KybDecision"];
             /** Format: uuid */

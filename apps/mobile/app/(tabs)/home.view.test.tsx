@@ -6,8 +6,11 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { Account, CardsApi, KycApi, StatusApi, WalletApi } from '../../src/api.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { ApiProvider, type Api } from '../../src/api.ts';
+import { SeenStoreProvider } from '../../src/seen-store.ts';
+import { memorySession, SessionProvider } from '../../src/session.ts';
 import { createHomeModel } from './home.model.ts';
-import { HomeView } from './home.tsx';
+import HomeScreen, { HomeView } from './home.tsx';
 
 afterEach(cleanup);
 
@@ -47,7 +50,7 @@ const off = () =>
     }),
   );
 
-async function mount(locale: Locale, opts: { statusFails?: boolean; capsOff?: boolean; perDiems?: string[]; funded?: { institutionName: string; memberName?: string }[] } = {}) {
+async function mount(locale: Locale, opts: { features?: Record<string, boolean>; statusFails?: boolean; capsOff?: boolean; perDiems?: string[]; funded?: { institutionName: string; memberName?: string }[] } = {}) {
   const router = memoryRouter();
   const status = opts.statusFails ? ({ get: () => Promise.reject(new Error('down')) } as unknown as StatusApi) : undefined;
   const model = createHomeModel({
@@ -59,6 +62,7 @@ async function mount(locale: Locale, opts: { statusFails?: boolean; capsOff?: bo
       ? { perDiem: { list: async () => ({ items: (opts.perDiems ?? []).map((n, i) => ({ enrolmentId: `e${i}`, institutionId: `i${i}`, institutionName: n, hasCard: false })) }), funded: async () => ({ items: (opts.funded ?? []).map((f, i) => ({ enrolmentId: `f${i}`, ...f })) }) } }
       : {}),
     ...(opts.capsOff ? { capabilities: off as never } : {}),
+    ...(opts.features ? { capabilities: async () => ({ features: opts.features! }) } : {}),
     router,
     now: () => new Date('2026-11-10T09:00:00Z'),
     locale,
@@ -244,5 +248,61 @@ describe('Home with every money capability off (T-1696)', () => {
     await mountPosture('en', { caps: { wallet: 'degraded' } });
     expect(screen.queryByTestId('home-empty')).toBeNull();
     expect(screen.queryByTestId('home-kyc')).toBeNull();
+  });
+});
+
+describe('Home funding-links row (T-1758, REQ-WAL-015)', () => {
+  for (const locale of ['en', 'he'] as const) {
+    it(`${locale}: with only wallet.funderLink on the row is in the settings card, Close account stays last, and it opens the screen`, async () => {
+      const router = await mount(locale, { features: { 'wallet.funderLink': true } });
+      expect(screen.getByTestId('home-funding-links').textContent).toContain(COPY[locale]['fundingLinks.title']);
+      expect(screen.queryByTestId('home-profile')).toBeNull();
+      const ids = rows();
+      expect(ids).toContain('home-funding-links');
+      expect(ids[ids.length - 1]).toBe('home-close');
+      fireEvent.click(screen.getByTestId('home-funding-links'));
+      expect(router.current()).toBe('/settings/funding-links');
+    });
+  }
+
+  it('is absent with the flag off or a failed read', async () => {
+    await mount('en', { features: { 'wallet.funderLink': false } });
+    expect(screen.queryByTestId('home-funding-links')).toBeNull();
+    cleanup();
+    await mount('en', { capsOff: true });
+    expect(screen.queryByTestId('home-funding-links')).toBeNull();
+  });
+});
+
+describe('the Home screen reads the provided seen store (T-1758)', () => {
+  const unset = { category: null, program: null, israelConnection: null, updatedAt: null };
+  async function launch(member: string, items: Map<string, string>) {
+    const router = memoryRouter('/(tabs)/home');
+    const session = memorySession('d');
+    session.signIn({ accessToken: `h.${btoa(JSON.stringify({ sub: member }))}.s`, refreshToken: 'r', accessExpiresAt: '2030-01-01T00:00:00Z' });
+    const api = { wallet, kyc, cards, recipientProfile: { get: async () => unset }, club: { getCapabilities: off } } as unknown as Api;
+    render(
+      <RouterProvider value={router}>
+        <ApiProvider value={api}>
+          <SessionProvider value={session}>
+            <SeenStoreProvider value={{ getItem: (k) => items.get(k) ?? null, setItem: (k, v) => void items.set(k, v) }}>
+              <HomeScreen />
+            </SeenStoreProvider>
+          </SessionProvider>
+        </ApiProvider>
+      </RouterProvider>,
+    );
+    await act(async () => undefined);
+    await act(async () => undefined);
+    return router.current();
+  }
+
+  it('asks and writes the flag there; a member it already holds is not asked', async () => {
+    const items = new Map<string, string>();
+    expect(await launch('0190aaaa-0000-7000-8000-0000000000e1', items)).toContain('/(auth)/profile');
+    expect([...items]).toEqual([['profile.prompted.0190aaaa-0000-7000-8000-0000000000e1', '1']]);
+    cleanup();
+    const seen = '0190aaaa-0000-7000-8000-0000000000e2';
+    expect(await launch(seen, new Map([[`profile.prompted.${seen}`, '1'], [`intent.seen.${seen}`, '1']]))).toBe('/(tabs)/home');
   });
 });
