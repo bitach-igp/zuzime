@@ -263,3 +263,119 @@ describe('the staff list and staff labels read users in one query (T-0775)', () 
     });
   });
 });
+
+describe('admin console: removing and changing a role are whole (T-1932, TST-ADM-004)', () => {
+  const inst = uuidv7(NOW);
+  const second = uuidv7(NOW);
+  let a: string;
+  let b: string;
+  let n = 0;
+  async function user(): Promise<string> {
+    const partyId = uuidv7(NOW);
+    await app.services.identity.createUser({ partyId, phone: `+97250111${2000 + n++}`, status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
+    return partyId;
+  }
+  const assign = (partyId: string, role: string, key: string, institution = inst) => call('POST', `/v1/admin/institutions/${institution}/staff`, { body: { partyId, role, reason: 'Hired' }, token: a, key });
+  const remove = (partyId: string) => call('POST', `/v1/admin/institutions/${inst}/staff/${partyId}/remove`, { body: { reason: 'Left' }, token: a });
+  const approve = (gid: string) => call('POST', `/v1/admin/staff-grants/${gid}/approve`, { token: b });
+  const grantOf = (r: { body?: unknown }) => (r.body as { grant: { id: string; status: string } }).grant;
+  const status = async (gid: string) => (await db.query<{ status: string }>('select status from ops.approval_request where id = $1', [gid])).rows[0]!.status;
+  const decisions = async (gid: string) => (await db.query('select 1 from ops.approval_decision where request_id = $1', [gid])).rows.length;
+  const row = async (party: string) => (await db.query<{ role: string; active: boolean }>('select role, active from org.staff where party_id = $1', [party])).rows[0];
+  const orgRoles = async (party: string) => (await roles(party)).filter((r) => r.startsWith('org_'));
+  const audits = async (party: string, action: string) => (await db.query('select 1 from audit.entry where subject = $1 and action = $2', [party, `institution.staff.${action}`])).rows.length;
+  const requestsOf = async (party: string) => (await db.query(`select 1 from ops.approval_request where payload->>'partyId' = $1`, [party])).rows.length;
+  const failAudit = () => vi.spyOn(app.services.audit, 'record').mockRejectedValueOnce(new Error('between the steps'));
+  const failRole = () => vi.spyOn(app.services.identity, 'setUserRoles').mockRejectedValueOnce(new Error('between the steps'));
+
+  beforeAll(async () => {
+    a = await staffToken('admin-a');
+    b = await staffToken('admin-b');
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Whole Yeshiva', 'IL'), ($2, 'Second Yeshiva', 'IL')`, [inst, second]);
+  });
+
+  it('a removal ends the open grants; a person never staff can be granted; after a removal only a new grant works', async () => {
+    const party = await user();
+    const first = grantOf(await assign(party, 'finance', 'wa-never-1')).id;
+    expect((await approve(first)).status).toBe(200);
+    const stale = grantOf(await assign(party, 'admin', 'wa-never-2')).id;
+    const other = await user();
+    const others = grantOf(await assign(other, 'finance', 'wa-never-3')).id;
+    const elsewhere = grantOf(await assign(party, 'finance', 'wa-never-4')).id;
+    await db.query(`update ops.approval_request set payload = jsonb_set(payload, '{institutionId}', to_jsonb($2::text)) where id = $1`, [elsewhere, second]);
+    expect((await remove(party)).status).toBe(200);
+    expect([await status(stale), await status(others), await status(elsewhere)]).toEqual(['expired', 'awaiting_second_approval', 'awaiting_second_approval']);
+    const before = await decisions(stale);
+    expect(await approve(stale)).toMatchObject({ status: 409 });
+    expect([await decisions(stale), (await row(party))!.active]).toEqual([before, false]);
+    expect(await approve(grantOf(await assign(party, 'finance', 'wa-never-5')).id)).toMatchObject({ status: 200, body: { staff: { role: 'finance', active: true } } });
+    expect(await orgRoles(party)).toEqual(['org_finance']);
+  });
+
+  it('a removal is one step with its audit line; a repeat answers the row, clears a role still there and audits nothing more', async () => {
+    const party = await user();
+    await assign(party, 'staff', 'wa-remove-1');
+    const gid = grantOf(await assign(party, 'finance', 'wa-remove-2')).id;
+    failAudit();
+    expect((await remove(party)).status).toBe(500);
+    expect([(await row(party))!.active, await status(gid)]).toEqual([true, 'awaiting_second_approval']);
+    failRole();
+    expect((await remove(party)).status).toBe(500);
+    expect([(await row(party))!.active, await status(gid)]).toEqual([false, 'expired']);
+    expect(await remove(party)).toMatchObject({ status: 200, body: { partyId: party, active: false } });
+    expect(await orgRoles(party)).toEqual([]);
+    expect(await audits(party, 'remove')).toBe(1);
+  });
+
+  it('assign and approve are one step each; the same request completes the token role', async () => {
+    const party = await user();
+    failAudit();
+    expect((await assign(party, 'staff', 'wa-assign-1')).status).toBe(500);
+    expect(await row(party)).toBeUndefined();
+    failRole();
+    expect((await assign(party, 'staff', 'wa-assign-1')).status).toBe(500);
+    expect((await assign(party, 'staff', 'wa-assign-1')).status).toBe(201);
+    expect([await orgRoles(party), await audits(party, 'grant')]).toEqual([['org_staff'], 1]);
+    failAudit();
+    expect((await assign(party, 'finance', 'wa-assign-2')).status).toBe(500);
+    expect(await requestsOf(party)).toBe(0);
+    const gid = grantOf(await assign(party, 'finance', 'wa-assign-2')).id;
+    failAudit();
+    expect((await approve(gid)).status).toBe(500);
+    expect([await status(gid), await decisions(gid), (await row(party))!.role]).toEqual(['awaiting_second_approval', 1, 'staff']);
+    failRole();
+    expect((await approve(gid)).status).toBe(500);
+    expect([await status(gid), (await row(party))!.role]).toEqual(['approved', 'finance']);
+    expect(await approve(gid)).toMatchObject({ status: 200, body: { grant: { status: 'approved' }, staff: { role: 'finance' } } });
+    expect([await orgRoles(party), await audits(party, 'grant'), await audits(party, 'propose')]).toEqual([['org_finance'], 2, 1]);
+    expect((await call('POST', `/v1/admin/staff-grants/${gid}/approve`, { token: await staffToken('admin-c') })).status).toBe(409);
+    // a change back to staff
+    failRole();
+    expect((await assign(party, 'staff', 'wa-assign-3')).status).toBe(500);
+    expect((await assign(party, 'staff', 'wa-assign-3')).status).toBe(201);
+    expect([(await row(party))!.role, await orgRoles(party), await audits(party, 'grant')]).toEqual(['staff', ['org_staff'], 3]);
+  });
+
+  it('the staff role honours its Idempotency-Key after a removal or a role change, and the key is stored only hashed', async () => {
+    const party = await user();
+    const first = await assign(party, 'staff', 'wa-key-first');
+    // a key first used when the person already holds the role is remembered too
+    const noop = await assign(party, 'staff', 'wa-key-noop');
+    expect([first.status, noop.status]).toEqual([201, 201]);
+    await remove(party);
+    for (const [key, was] of [['wa-key-first', first], ['wa-key-noop', noop]] as const) {
+      const again = await assign(party, 'staff', key);
+      expect([again.status, again.body]).toEqual([was.status, was.body]);
+    }
+    expect([(await row(party))!.active, await orgRoles(party)]).toEqual([false, []]);
+    await approve(grantOf(await assign(party, 'finance', 'wa-key-fin')).id);
+    expect((await assign(party, 'staff', 'wa-key-first')).body).toEqual(first.body);
+    expect([(await row(party))!.role, await orgRoles(party), await audits(party, 'grant')]).toEqual(['finance', ['org_finance'], 2]);
+    const other = await user();
+    for (const r of [await assign(other, 'staff', 'wa-key-first'), await assign(party, 'finance', 'wa-key-first'), await assign(party, 'staff', 'wa-key-fin'), await assign(party, 'staff', 'wa-key-first', second)]) {
+      expect([r.status, (r.body as { code: string }).code]).toEqual([409, 'IDEMPOTENCY_CONFLICT']);
+    }
+    expect(await row(other)).toBeUndefined();
+    expect(JSON.stringify((await db.query('select * from audit.entry')).rows)).not.toContain('wa-key-');
+  });
+});

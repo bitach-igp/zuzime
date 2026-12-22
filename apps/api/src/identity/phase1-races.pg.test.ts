@@ -375,6 +375,7 @@ describe('T-1204 static probes (source, everywhere)', () => {
       'funding-link-invite': ['billing/funding-link-invites.ts'], // one per sender, never nested: the only lock a free invite's send takes (T-1368)
       'help-case': ['help/cases.ts'], // one per member, never nested: the only lock its transactions take (T-1857)
       'institution-credit': ['institutions/credit.ts'],
+      'institution-staff': ['admin/institutions.ts'], // per assignment key, then per person, before any grant, staff or audit lock (T-1932)
       'invite-phone': ['p2p/recipient-invite.ts'], // nested: always second, after recipient-invite
       legal: ['legal/service.ts'],
       'legal-propose': ['legal/admin.ts'],

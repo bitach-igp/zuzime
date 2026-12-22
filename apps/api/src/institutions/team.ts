@@ -8,6 +8,9 @@
 // - Removing someone deactivates their staff row, which every institution handler checks per request, so their next
 //   call is refused; their org role leaves their token at the next sign-in. The last active admin cannot be removed
 //   or demoted. Every change is audited. Only admins act; other staff read the list.
+// - A removal also ends the person's open grants here (T-1932). The staff row, a grant's decision and the audit line
+//   are one transaction, under the person's lock; the token role follows after the commit, and the same request sent
+//   again completes it.
 import { createHash, randomBytes } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import type { NotifyPort } from '@zuz/ports';
@@ -16,10 +19,10 @@ import type { AuditService } from '../audit/service.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, type StaffOf } from './staff-role.ts';
-import { ORG_ROLE, STAFF_ROLES, type StaffRole } from '../admin/institutions.ts';
+import { approvedBy, followStaffRole, inTx, lockStaffPerson, removeStaffRow, STAFF_ROLES, writeOrgRole, type StaffRole } from '../admin/institutions.ts';
 import { approvalBody } from '../admin/handlers.ts';
 import { iso } from '../dates.ts';
 
@@ -66,6 +69,9 @@ export interface TeamDeps {
   audit: AuditService;
   notify: NotifyPort;
 }
+
+const notStaff = (): DomainError => new DomainError('NOT_FOUND', 'Not active staff of this institution');
+const removedMember = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'This member was removed');
 
 const asRole = (v: unknown): StaffRole => {
   if (typeof v !== 'string' || !(STAFF_ROLES as readonly string[]).includes(v)) throw new DomainError('VALIDATION_FAILED', 'role must be staff, finance or admin');
@@ -186,63 +192,100 @@ export class InstitutionTeam {
   async change(institutionId: string, admin: string, partyId: string, body: unknown, key: string, now: Date): Promise<{ staff: TeamMember; grant?: ApprovalRequest }> {
     const b = (body ?? {}) as Record<string, unknown>;
     const target = isUuidShape(partyId) ? await this.member(institutionId, partyId.toLowerCase()) : undefined;
-    if (!target || !target.active) throw new DomainError('NOT_FOUND', 'Not active staff of this institution');
+    if (!target) throw notStaff();
     if (b['active'] === false) {
-      await this.requireAnotherAdmin(institutionId, target);
-      await this.deactivate(institutionId, target.partyId);
-      await this.clearOrgRole(target.partyId);
-      await this.d.audit.record({ actorId: admin, actorRole: 'org_admin', action: 'institution.staff.remove', subject: target.partyId, reason: 'Removed by an institution admin', before: { institutionId, role: target.role, active: true }, after: { institutionId, role: target.role, active: false }, payload: { institutionId } }, now);
+      // A repeat finds the row already inactive: it only completes the token role, and audits nothing.
+      if (target.active) {
+        await this.requireAnotherAdmin(institutionId, target);
+        await this.d.db.transaction(async (tx) => {
+          await lockStaffPerson(tx, target.partyId);
+          const role = (await this.member(institutionId, target.partyId, inTx(tx)))!.role;
+          if (!(await this.deactivate(institutionId, target.partyId, now, tx))) return;
+          await this.d.audit.record({ actorId: admin, actorRole: 'org_admin', action: 'institution.staff.remove', subject: target.partyId, reason: 'Removed by an institution admin', before: { institutionId, role, active: true }, after: { institutionId, role, active: false }, payload: { institutionId } }, now, inTx(tx));
+        });
+      }
+      await followStaffRole(this.d.db, this.d.identity, target.partyId);
       return { staff: (await this.member(institutionId, target.partyId))! };
     }
+    if (!target.active) throw notStaff();
     const role = asRole(b['role']);
-    if (role === target.role) return { staff: target };
+    if (role === target.role) {
+      await followStaffRole(this.d.db, this.d.identity, target.partyId);
+      return { staff: target };
+    }
     if (role === 'staff') {
       await this.requireAnotherAdmin(institutionId, target);
-      return { staff: await this.apply(institutionId, target.partyId, 'staff', { partyId: admin, role: 'org_admin' }, `Role changed from ${target.role}`, now) };
+      const staff = await this.d.db.transaction(async (tx) => {
+        await lockStaffPerson(tx, target.partyId);
+        const current = await this.member(institutionId, target.partyId, inTx(tx));
+        if (!current?.active) throw removedMember();
+        if (current.role === role) return current;
+        return this.apply(institutionId, target.partyId, role, { partyId: admin, role: 'org_admin' }, `Role changed from ${current.role}`, now, undefined, inTx(tx));
+      });
+      if (!(await followStaffRole(this.d.db, this.d.identity, target.partyId))) throw removedMember();
+      return { staff };
     }
     if (target.partyId === admin) throw new DomainError('FORBIDDEN', 'You cannot raise your own role');
     return { staff: target, grant: await this.propose(institutionId, target.partyId, role, { partyId: admin, role: 'org_admin' }, key, `Raised to ${role}`, now) };
   }
 
   /**
-   * The removal body `change` and the IdP deprovision (T-0790) share: sets the staff row of THIS institution inactive, and says whether
-   * it was active there. A party active at another institution is never touched. `db` lets a caller put it in its own transaction.
+   * The removal body `change` and the IdP deprovision (T-0790) share: ends this person's open grants of THIS institution, sets their staff
+   * row there inactive, and says whether it was active there. A party active at another institution is never touched. `tx` lets a caller
+   * put it in its own transaction.
    */
-  async deactivate(institutionId: string, partyId: string, db: Pick<Database, 'query'> = this.d.db): Promise<boolean> {
-    const r = await db.query('update org.staff set active = false where party_id = $1 and institution_id = $2 and active', [partyId, institutionId]);
-    return r.rowCount > 0;
+  async deactivate(institutionId: string, partyId: string, now: Date = new Date(), tx?: SqlClient): Promise<boolean> {
+    const run = async (t: SqlClient) => !!(await removeStaffRow(t, this.d.approvals, institutionId, partyId, now));
+    return tx ? run(tx) : this.d.db.transaction(run);
   }
 
   /** The other half of the removal: the `org_*` role leaves the user, so it is not in their next token. Idempotent. */
   async clearOrgRole(partyId: string): Promise<void> {
-    await this.setOrgRole(partyId, undefined);
+    await writeOrgRole(this.d.identity, partyId, undefined);
   }
 
   /**
-   * The second admin's approval; the proposer cannot approve their own grant. Applies the role once approved. A member removed meanwhile is not granted
-   * (T-1199): the answer is 409 `IDEMPOTENCY_CONFLICT`, and the grant stays `approved` in `approvals` (the decision happened; nothing was granted).
+   * The second admin's approval; the proposer cannot approve their own grant. Applies the role once approved. A grant ended by a removal
+   * answers 409 `IDEMPOTENCY_CONFLICT` and writes nothing. The approver's request sent again completes the token role.
    */
   async approve(institutionId: string, admin: string, grantId: string, now: Date): Promise<{ grant: ApprovalRequest; staff?: TeamMember }> {
     const pre = isUuidShape(grantId) ? await this.d.approvals.get(grantId) : undefined;
     const p = pre?.payload as unknown as GrantPayload | undefined;
     if (!pre || pre.kind !== 'staff_grant' || p?.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Grant not found');
     if (p.partyId === admin) throw new DomainError('FORBIDDEN', 'You cannot approve your own role');
-    const grant = await this.d.approvals.decide(grantId, { partyId: admin, role: 'org_admin' }, 'approve', now, { expectedKind: 'staff_grant' });
-    if (grant.status !== 'approved') return { grant };
-    return { grant, staff: await this.apply(institutionId, p.partyId, p.role, { partyId: admin, role: 'org_admin' }, p.reason, now, grantId) };
+    if (await approvedBy(this.d.db, pre, admin)) {
+      const staff = await this.member(institutionId, p.partyId);
+      if (staff?.active && staff.role === p.role) {
+        await followStaffRole(this.d.db, this.d.identity, p.partyId);
+        return { grant: pre, staff };
+      }
+    }
+    const done = await this.d.db.transaction(async (tx) => {
+      await lockStaffPerson(tx, p.partyId);
+      const grant = await this.d.approvals.decide(grantId, { partyId: admin, role: 'org_admin' }, 'approve', now, { expectedKind: 'staff_grant', tx });
+      if (grant.status !== 'approved') return { grant };
+      return { grant, staff: await this.apply(institutionId, p.partyId, p.role, { partyId: admin, role: 'org_admin' }, p.reason, now, grantId, inTx(tx)) };
+    });
+    if (done.staff && !(await followStaffRole(this.d.db, this.d.identity, p.partyId))) throw removedMember();
+    return done;
   }
 
+  /** Proposed only for someone who is active staff here once the person's lock is held: a removal ends it, or comes first and refuses it. */
   private async propose(institutionId: string, partyId: string, role: StaffRole, by: Approver, key: string, reason: string, now: Date): Promise<ApprovalRequest> {
     const payload: GrantPayload = { institutionId, partyId, role, reason };
-    let grant = await this.d.approvals.request({ kind: 'staff_grant', subject: `staff:${institutionId}:${partyId}:${role}:${key}`, scope: `institution:${institutionId}`, requestedBy: by, payload: { ...payload } }, now);
-    if (grant.approvals === 0) {
-      grant = await this.d.approvals.decide(grant.id, by, 'approve', now, { expectedKind: 'staff_grant', reason: 'proposed' });
-      await this.d.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'institution.staff.propose', subject: partyId, reason, payload: { institutionId, role, grantId: grant.id } }, now);
-    }
-    return grant;
+    return this.d.db.transaction(async (tx) => {
+      await lockStaffPerson(tx, partyId);
+      if (!(await this.member(institutionId, partyId, inTx(tx)))?.active) throw removedMember();
+      let grant = await this.d.approvals.request({ kind: 'staff_grant', subject: `staff:${institutionId}:${partyId}:${role}:${key}`, scope: `institution:${institutionId}`, requestedBy: by, payload: { ...payload } }, now, { tx });
+      if (grant.approvals === 0) {
+        grant = await this.d.approvals.decide(grant.id, by, 'approve', now, { expectedKind: 'staff_grant', reason: 'proposed', tx });
+        await this.d.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'institution.staff.propose', subject: partyId, reason, payload: { institutionId, role, grantId: grant.id } }, now, inTx(tx));
+      }
+      return grant;
+    });
   }
 
-  /** Writes the staff row and the token role; nobody moves between institutions. */
+  /** Writes the staff row and its audit line (with no `tx`, the token role too); nobody moves between institutions. */
   private async apply(institutionId: string, partyId: string, role: StaffRole, actor: Approver, reason: string, now: Date, grantId?: string, tx?: Database): Promise<TeamMember> {
     const r = await (tx ?? this.d.db).query(
       `insert into org.staff (party_id, institution_id, role, active, created_at) values ($1, $2, $3, true, $4)
@@ -253,7 +296,7 @@ export class InstitutionTeam {
     );
     if (!r.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Already staff of another institution');
     // Outside a transaction the role is written and looked at again (T-1199): a removal that landed since the upsert is honoured, and no grant audit line is written.
-    // Inside a transaction the caller settles the role after the commit (`acceptById`), through the same heal.
+    // Inside a transaction the caller settles the role after the commit (`acceptById`, `change`, `approve`).
     if (!tx) await this.healOrRefuse(partyId, 'This member was removed');
     await this.d.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.staff.grant', subject: partyId, reason, after: { institutionId, role, active: true }, payload: { institutionId, role, ...(grantId ? { grantId } : {}) } }, now, tx);
     return (await this.member(institutionId, partyId, tx))!;
@@ -271,34 +314,14 @@ export class InstitutionTeam {
    * is whole at the next sign-in. Writes only when the stored role differs, and never for a party with no active staff row.
    */
   async healRole(partyId: string): Promise<boolean> {
-    const r = await this.d.db.query<{ role: StaffRole }>('select role from org.staff where party_id = $1 and active', [partyId]);
-    if (!r.rows[0]) return false;
-    await this.ensureOrgRole(partyId, r.rows[0].role);
-    // A removal (deactivate, then clearOrgRole) can land between the read and the write above, and the write would then outlive it:
-    // look again, and take the role back out if the row is no longer active. The caller must not treat that member as healed.
-    if ((await this.d.db.query('select 1 from org.staff where party_id = $1 and active', [partyId])).rowCount) return true;
-    await this.clearOrgRole(partyId);
-    return false;
+    if (!(await this.d.db.query('select 1 from org.staff where party_id = $1 and active', [partyId])).rowCount) return false;
+    // A removal can land between the read and the write: `followStaffRole` reads the row again and takes the role back out.
+    return followStaffRole(this.d.db, this.d.identity, partyId);
   }
 
   /** The heal of the accept and of `apply`: a removal that landed since the reads above is honoured (the role is taken back out) and the write is refused. */
   private async healOrRefuse(partyId: string, message = 'This invite was already accepted'): Promise<void> {
     if (!(await this.healRole(partyId))) throw new DomainError('IDEMPOTENCY_CONFLICT', message);
-  }
-
-  private async ensureOrgRole(partyId: string, role: StaffRole): Promise<void> {
-    const user = await this.d.identity.findUser(partyId);
-    if (!user) return;
-    const held = user.roles.filter((r) => r.startsWith('org_'));
-    if (held.length === 1 && held[0] === ORG_ROLE[role]) return;
-    await this.setOrgRole(partyId, role);
-  }
-
-  private async setOrgRole(partyId: string, role: StaffRole | undefined): Promise<void> {
-    const user = await this.d.identity.findUser(partyId);
-    if (!user) return;
-    const kept = user.roles.filter((r) => !r.startsWith('org_'));
-    await this.d.identity.setUserRoles(partyId, role ? [...kept, ORG_ROLE[role]] : kept);
   }
 
   private async member(institutionId: string, partyId: string, tx?: Database): Promise<TeamMember | undefined> {

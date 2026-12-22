@@ -347,7 +347,7 @@ describe('apply re-checks removal before the role stays written (TST-AUTH-008, T
     expect(await grantAudits(party)).toBe(0);
   });
 
-  it('(c) approve of a finance grant with the removal landing in the write: 409, no org_finance, row inactive, no grant audit line for that grant, the grant stays approved', async () => {
+  it('(c) approve of a finance grant with the removal landing in the write: 409, no org_finance, row inactive, one grant audit line for that grant, the grant stays approved', async () => {
     await person('t1199c', '+972501231004', ['member']);
     const party = people['t1199c']!.partyId;
     const { token } = await invite('+972501231004', 'finance');
@@ -364,7 +364,8 @@ describe('apply re-checks removal before the role stays written (TST-AUTH-008, T
     expect((await app.services.identity.findUser(party))?.roles).not.toContain('org_finance');
     expect(await orgRoles(party)).toEqual([]);
     expect(await active(party)).toEqual([false]);
-    expect(await grantAudits(party, gid)).toBe(0);
+    // the approval and its audit line were one committed step before the removal
+    expect(await grantAudits(party, gid)).toBe(1);
     expect((await db.query<{ status: string }>('select status from ops.approval_request where id = $1', [gid])).rows).toEqual([{ status: 'approved' }]);
   });
 
@@ -383,7 +384,7 @@ describe('apply re-checks removal before the role stays written (TST-AUTH-008, T
     expect(res.status).toBe(409);
     expect(await orgRoles(party)).toEqual([]);
     expect(await active(party)).toEqual([false]);
-    expect(await grantAudits(party)).toBe(0);
+    expect(await grantAudits(party)).toBe(1);
   });
 
   it('regression: with no removal, approve, change and both accepts write exactly the role they wrote before, in one setUserRoles call each', async () => {
@@ -520,5 +521,138 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers who may move an institu
     await hold('held-invitee', ['member']);
     await call('rivka', 'POST', `/institutions/${OHR}/staff-invites`, { phone: '+972501232007', role: 'staff' }, { key: 'held-accept-1' });
     expect(await call('held-invitee', 'POST', `/staff-invites/${tokenOf('+972501232007')}/accept`)).toMatchObject({ status: 200, body: { staff: { role: 'staff', active: true } } });
+  });
+});
+
+describe('removing a member and changing a role are whole (TST-INS-020, T-1932)', () => {
+  const status = async (gid: string) => (await db.query<{ status: string }>('select status from ops.approval_request where id = $1', [gid])).rows[0]!.status;
+  const decisions = async (gid: string) => (await db.query('select 1 from ops.approval_decision where request_id = $1', [gid])).rows.length;
+  const row = async (party: string) => (await db.query<{ role: string; active: boolean }>('select role, active from org.staff where party_id = $1', [party])).rows[0];
+  const orgRoles = async (party: string) => (await app.services.identity.findUser(party))?.roles.filter((r) => r.startsWith('org_'));
+  const audits = async (party: string, action: string) => (await db.query('select 1 from audit.entry where subject = $1 and action = $2', [party, `institution.staff.${action}`])).rows.length;
+  const requestsOf = async (party: string) => (await db.query(`select 1 from ops.approval_request where payload->>'partyId' = $1`, [party])).rows.length;
+  let n = 0;
+  async function member(name: string, role: 'staff' | 'finance' = 'staff'): Promise<string> {
+    await person(name, `+97250123${4000 + n++}`, ['member', `org_${role}`]);
+    await db.query('insert into org.staff (party_id, institution_id, role) values ($1, $2, $3)', [people[name]!.partyId, OHR, role]);
+    return people[name]!.partyId;
+  }
+  const change = (party: string, body: unknown, key: string) => call('rivka', 'PATCH', `/institutions/${OHR}/team/${party}`, body, { key });
+  const raise = async (party: string, role: 'finance' | 'admin', key: string) => ((await change(party, { role }, key)).body as Change).grant!.id;
+  const approve = (gid: string, who = 'avi') => call(who, 'POST', `/institutions/${OHR}/staff-grants/${gid}/approve`, undefined, { stepUp: true });
+  const failAudit = () => vi.spyOn(app.services.audit, 'record').mockRejectedValueOnce(new Error('between the steps'));
+  const failRole = () => vi.spyOn(app.services.identity, 'setUserRoles').mockRejectedValueOnce(new Error('between the steps'));
+
+  it('a removal ends the open grants of that person here, and no others; a person added again gets a new grant', async () => {
+    const party = await member('w-ended');
+    const other = await member('w-other');
+    const finance = await raise(party, 'finance', 'w-ended-fin');
+    const admin = await raise(party, 'admin', 'w-ended-adm');
+    const others = await raise(other, 'finance', 'w-other-fin');
+    const elsewhere = (await app.services.approvals.request({ kind: 'staff_grant', subject: `staff:${SOLO}:${party}:finance:w`, scope: 'platform', requestedBy: { partyId: uuidv7(NOW), role: 'admin' }, payload: { institutionId: SOLO, partyId: party, role: 'finance', reason: 'r' } }, NOW)).id;
+    expect((await change(party, { active: false }, 'w-ended-remove')).status).toBe(200);
+    expect([await status(finance), await status(admin), await status(others), await status(elsewhere)]).toEqual(['expired', 'expired', 'awaiting_second_approval', 'awaiting_second_approval']);
+    const before = await decisions(finance);
+    expect(await approve(finance)).toMatchObject({ status: 409 });
+    expect(await decisions(finance)).toBe(before);
+    expect(await row(party)).toMatchObject({ role: 'staff', active: false });
+    expect(await orgRoles(party)).toEqual([]);
+    // added again: the old grant stays ended, a new one works
+    await db.query('update org.staff set active = true where party_id = $1', [party]);
+    expect(await approve(finance)).toMatchObject({ status: 409 });
+    expect(await approve(await raise(party, 'finance', 'w-ended-fin-2'))).toMatchObject({ status: 200, body: { staff: { role: 'finance', active: true } } });
+    expect(await orgRoles(party)).toEqual(['org_finance']);
+  });
+
+  it('a removal is one step with its audit line; the same request sent again completes the token role and audits nothing more', async () => {
+    const party = await member('w-remove');
+    const gid = await raise(party, 'finance', 'w-remove-fin');
+    const send = () => change(party, { active: false }, 'w-remove-1');
+    failAudit();
+    expect((await send()).status).toBe(500);
+    expect(await row(party)).toMatchObject({ active: true });
+    expect(await status(gid)).toBe('awaiting_second_approval');
+    failRole();
+    expect((await send()).status).toBe(500);
+    expect(await row(party)).toMatchObject({ active: false });
+    expect(await status(gid)).toBe('expired');
+    expect(await send()).toMatchObject({ status: 200, body: { staff: { partyId: party, active: false } } });
+    expect(await orgRoles(party)).toEqual([]);
+    await app.services.identity.setUserRoles(party, ['member', 'org_staff']);
+    expect((await send()).status).toBe(200);
+    expect(await orgRoles(party)).toEqual([]);
+    expect(await audits(party, 'remove')).toBe(1);
+  });
+
+  it('an approval is one step: decision, staff row and audit line together; the same request completes the token role', async () => {
+    const party = await member('w-approve');
+    const gid = await raise(party, 'finance', 'w-approve-fin');
+    failAudit();
+    expect((await approve(gid)).status).toBe(500);
+    expect([await status(gid), await decisions(gid), (await row(party))!.role]).toEqual(['awaiting_second_approval', 1, 'staff']);
+    failRole();
+    expect((await approve(gid)).status).toBe(500);
+    expect([await status(gid), (await row(party))!.role, await audits(party, 'grant')]).toEqual(['approved', 'finance', 1]);
+    expect(await approve(gid)).toMatchObject({ status: 200, body: { grant: { status: 'approved' }, staff: { role: 'finance' } } });
+    expect(await orgRoles(party)).toEqual(['org_finance']);
+    expect(await audits(party, 'grant')).toBe(1);
+    // only the person who approved sends it again; its proposer and anyone else are refused
+    expect((await approve(gid, 'rivka')).status).toBe(409);
+    expect((await approve(gid, 'held')).status).not.toBe(200);
+  });
+
+  it('a change to staff is one step with its audit line; the same request, or the next sign-in heal, completes the token role', async () => {
+    const party = await member('w-lower', 'finance');
+    const send = (key = 'w-lower-1') => change(party, { role: 'staff' }, key);
+    failAudit();
+    expect((await send()).status).toBe(500);
+    expect([(await row(party))!.role, await audits(party, 'grant')]).toEqual(['finance', 0]);
+    failRole();
+    expect((await send()).status).toBe(500);
+    expect([(await row(party))!.role, await audits(party, 'grant')]).toEqual(['staff', 1]);
+    expect(await send()).toMatchObject({ status: 200, body: { staff: { role: 'staff' } } });
+    expect(await orgRoles(party)).toEqual(['org_staff']);
+    expect(await audits(party, 'grant')).toBe(1);
+    await app.services.identity.setUserRoles(party, ['member', 'org_finance']);
+    expect(await app.services.team.healRole(party)).toBe(true);
+    expect(await orgRoles(party)).toEqual(['org_staff']);
+  });
+
+  it('a change to staff that runs after a removal writes nothing and leaves no role', async () => {
+    const party = await member('w-late-lower', 'finance');
+    const team = app.services.team as unknown as { requireAnotherAdmin: () => Promise<void> };
+    vi.spyOn(team, 'requireAnotherAdmin').mockImplementationOnce(async () => {
+      expect((await change(party, { active: false }, 'w-late-remove')).status).toBe(200);
+    });
+    expect((await change(party, { role: 'staff' }, 'w-late-lower-1')).status).toBe(409);
+    expect([(await row(party))!.active, await orgRoles(party), await audits(party, 'grant')]).toEqual([false, [], 0]);
+  });
+
+  it('a proposal is one step: request, first decision and audit line together', async () => {
+    const party = await member('w-propose');
+    const send = () => change(party, { role: 'finance' }, 'w-propose-1');
+    failAudit();
+    expect((await send()).status).toBe(500);
+    expect(await requestsOf(party)).toBe(0);
+    expect((await send()).status).toBe(200);
+    expect((await send()).status).toBe(200);
+    expect([await requestsOf(party), await audits(party, 'propose')]).toEqual([1, 1]);
+  });
+
+  it('an invite settle that runs after a removal opens no grant', async () => {
+    await person('w-settle', '+972501235001', ['member']);
+    const party = people['w-settle']!.partyId;
+    await call('rivka', 'POST', `/institutions/${OHR}/staff-invites`, { phone: '+972501235001', role: 'finance' }, { key: 'w-settle-invite' });
+    const id = (await db.query<{ id: string }>('select id from org.staff_invite where token_hash = $1', [createHash('sha256').update(tokenOf('+972501235001')).digest('hex')])).rows[0]!.id;
+    const done = await db.transaction(async (raw) => app.services.team.acceptById(id, party, NOW, { query: raw.query, transaction: async (fn) => fn(raw) } as Database));
+    const heal = app.services.team.healRole.bind(app.services.team);
+    vi.spyOn(app.services.team, 'healRole').mockImplementationOnce(async (p) => {
+      const healed = await heal(p);
+      expect((await change(party, { active: false }, 'w-settle-remove')).status).toBe(200);
+      return healed;
+    });
+    await expect(done.settle!()).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await requestsOf(party)).toBe(0);
+    expect(await orgRoles(party)).toEqual([]);
   });
 });

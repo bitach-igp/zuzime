@@ -19,7 +19,7 @@ import type { Database, SqlClient } from '../db.ts';
 import type { InboundEvent } from '../webhooks/store.ts';
 import { simulatorVerifier, type Verified, type WebhookVerifier } from '../webhooks/verify.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
-import { ORG_ROLE } from '../admin/institutions.ts';
+import { lockStaffPerson, ORG_ROLE } from '../admin/institutions.ts';
 import { StaffIdpLinks } from './staff-idp-link.ts';
 import type { InstitutionTeam } from './team.ts';
 
@@ -203,8 +203,10 @@ export class StaffDeprovisioner {
       const txdb = inTx(tx);
       const link = (await tx.query<{ party_id: string; linked_at: string | Date }>('select party_id, linked_at from org.staff_idp_link where institution_id = $1 and idp_subject = $2 and unlinked_at is null and ($3::uuid is null or id = $3::uuid) for update', [institutionId, subject, how.linkId ?? null])).rows[0];
       if (!link) return undefined;
+      // The person's lock comes before their rows (T-1932).
+      await lockStaffPerson(tx, link.party_id);
       const member = (await tx.query<{ role: string }>('select role from org.staff where party_id = $1 and institution_id = $2 and active for update', [link.party_id, institutionId])).rows[0];
-      const removed = member ? await this.d.team.deactivate(institutionId, link.party_id, txdb) : false;
+      const removed = member ? await this.d.team.deactivate(institutionId, link.party_id, now, tx) : false;
       const adminNone = removed && member?.role === 'admin' && (await tx.query("select 1 from org.staff where institution_id = $1 and active and role = 'admin'", [institutionId])).rowCount === 0;
       await this.d.audit.record({ ...SYSTEM, action: 'institution.staff.deprovision', subject: link.party_id, reason: how.reason, payload: { institutionId, eventId, removed, adminNone, ...how.payload } }, now, txdb);
       if (adminNone) await this.d.audit.record({ ...SYSTEM, action: 'institution.admin.none', subject: institutionId, reason: `Directory event ${eventId} removed the last active admin`, payload: { institutionId, eventId } }, now, txdb);
