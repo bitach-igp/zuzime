@@ -170,13 +170,22 @@ describe('record a check (T-1797)', () => {
   });
   const good = { kind: 'exempt_status', about: 'institution', result: 'clear', evidenceRef: ' drive:letter-1 ' };
 
+  it('the longest Hebrew form the page takes fits the body limit of the public WAF', () => {
+    const f = { kind: 'exempt_status', about: '01890a5d-ac96-774b-bcce-b302099a8057', result: 'excepted', evidenceRef: 'א'.repeat(500), reason: 'א'.repeat(1000) };
+    let longest = 1000;
+    while (parseCheckForm({ ...f, about: 'institution', reason: f.reason.slice(0, longest) }, record()).ok === false) longest -= 1;
+    expect(longest).toBe(750);
+    const body = new URLSearchParams({ ...f, reason: f.reason.slice(0, longest), action: 'record-check', key: crypto.randomUUID() }).toString();
+    expect(body.length).toBeLessThan(8192);
+  });
+
   it('refuses each bad form with its code', () => {
     const problems = (over: Record<string, string | undefined>) => parseCheckForm({ ...good, ...over }, record());
     expect(problems({ result: 'excepted' })).toEqual({ ok: false, problems: ['reason'] });
     expect(problems({ result: 'excepted', reason: '  ' })).toEqual({ ok: false, problems: ['reason'] });
     expect(problems({ evidenceRef: undefined })).toEqual({ ok: false, problems: ['evidence'] });
     expect(problems({ evidenceRef: 'a'.repeat(501) })).toEqual({ ok: false, problems: ['evidence_long'] });
-    expect(problems({ reason: 'a'.repeat(1001) })).toEqual({ ok: false, problems: ['reason_long'] });
+    expect(problems({ reason: 'a'.repeat(751) })).toEqual({ ok: false, problems: ['reason_long'] });
     expect(problems({ kind: 'credit_score' })).toEqual({ ok: false, problems: ['kind'] });
     expect(problems({ about: 'p-nobody' })).toEqual({ ok: false, problems: ['about'] });
     expect(problems({ about: undefined })).toEqual({ ok: false, problems: ['about'] });

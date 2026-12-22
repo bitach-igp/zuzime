@@ -167,6 +167,9 @@ export const RESULT_WORDS: Record<KybCheckView['result'], string> = { clear: 'Cl
 export const hitsInTheWay = (k: Pick<KybView, 'checks'>): KybCheckView[] =>
   k.checks.filter((c, i) => (c.kind === 'sanctions' || c.kind === 'pep') && c.result === 'hit' && k.checks.findIndex((x) => x.kind === c.kind && x.personId === c.personId) === i);
 
+/** Shorter than REASONS_MAX: this form also carries a 500-character evidence reference under the same body limit (T-1620). */
+export const CHECK_REASON_MAX = 750;
+
 export type CheckProblem = 'kind' | 'about' | 'result' | 'hit' | 'evidence' | 'evidence_long' | 'reason' | 'reason_long';
 
 /** The record-a-check form, checked before the call. `about` is `institution` or a listed person's id. */
@@ -188,7 +191,7 @@ export function parseCheckForm(
   // A line break is posted as two characters and counted as one, as in the decide form.
   const reason = (f.reason ?? '').replace(/\r\n/g, '\n').trim();
   if (result === 'excepted' && !reason) problems.push('reason');
-  else if (reason.length > 1000) problems.push('reason_long');
+  else if (reason.length > CHECK_REASON_MAX) problems.push('reason_long');
   if (problems.length || !kind || !result) return { ok: false, problems };
   return { ok: true, input: { kind, ...(personId ? { personId } : {}), result, evidenceRef, ...(reason ? { reason } : {}) } };
 }
@@ -201,7 +204,7 @@ const CHECK_PROBLEM_WORDS: Record<CheckProblem, string> = {
   evidence: 'Say where the evidence is kept.',
   evidence_long: 'The evidence reference is at most 500 characters.',
   reason: 'An exception needs a reason.',
-  reason_long: 'The reason is at most 1 000 characters.',
+  reason_long: 'The reason is at most 750 characters.',
 };
 export const checkProblemWords = (p: CheckProblem): string => CHECK_PROBLEM_WORDS[p];
 export const checkProblem = (v: string): CheckProblem | undefined => (Object.hasOwn(CHECK_PROBLEM_WORDS, v) ? (v as CheckProblem) : undefined);
