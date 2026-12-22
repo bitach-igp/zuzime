@@ -11,6 +11,7 @@ import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { StaticFlags } from '../billing/capabilities.ts';
 import { staffFor } from '../test-staff.ts';
 import { maskPhone, type Customer360, type CustomerSummary } from './customers.ts';
 
@@ -25,6 +26,10 @@ const dana = uuidv7(T0);
 const NOA_PHONE = '+972501234567';
 const DANA_PHONE = '+12125550123';
 const institution = uuidv7(T0);
+/** The flags the app reads; one test turns the risk level on. */
+let riskTierOn = false;
+const defaults = new StaticFlags();
+const flags = { isOn: (k: string) => (k === 'compliance.riskTierChange' ? riskTierOn : defaults.isOn(k)), keys: () => defaults.keys() };
 
 const staffToken = async (sub: string, roles: string[] = ['ops']) =>
   staffFor(db, sub, roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
@@ -37,7 +42,7 @@ beforeAll(async () => {
   const pair = await generateKeyPair('ES256');
   privateKey = pair.privateKey;
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
-  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', identity, staffJwks: [jwk], clock: () => NOW });
+  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', identity, staffJwks: [jwk], flags, clock: () => NOW });
   const s = app.services;
 
   await identity.createUser({ partyId: noa, phone: NOA_PHONE, status: 'active', roles: ['member'], createdAt: T0.toISOString() });
@@ -110,6 +115,17 @@ describe('GET /admin/customers (search)', () => {
 });
 
 describe('GET /admin/customers/{id} (Customer 360)', () => {
+  it('carries the risk level only while its flag is on (T-1912, TST-ADM-007)', async () => {
+    const read = async () => (await call(`/v1/admin/customers/${noa}`, await staffToken('ops-1'))).body as Customer360;
+    expect(await read()).not.toHaveProperty('riskTier');
+    riskTierOn = true;
+    expect((await read()).riskTier).toBe('new');
+    await app.services.p2pLimits.setTier(noa, 'trusted', 'system', 'seed', NOW);
+    expect((await read()).riskTier).toBe('trusted');
+    riskTierOn = false;
+    expect(await read()).not.toHaveProperty('riskTier');
+  });
+
   it('reads KYC and cards from where they live (T-0925): the highest approved tier wins, a later pending session does not hide it; cards newest first with active tokens counted, last four only', async () => {
     const party = uuidv7(T0);
     await identity.createUser({ partyId: party, phone: '+12125550188', status: 'active', roles: ['member'], createdAt: T0.toISOString() });

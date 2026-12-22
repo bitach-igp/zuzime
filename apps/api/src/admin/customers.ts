@@ -5,10 +5,13 @@
 import { isUuidShape, toWire, type Currency } from '@zuz/domain';
 import type { AuditService } from '../audit/service.ts';
 import type { IdentityRepository, UserAccount } from '../auth/repository.ts';
+import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import { iso } from '../dates.ts';
+import type { P2pLimitService, RiskTier } from '../p2p/limits.ts';
+import { RISK_TIER_FLAG } from '../p2p/risk-tier-change.ts';
 
 export interface CustomerSummary {
   partyId: string;
@@ -40,6 +43,8 @@ export interface FeeAuthorizationView {
 
 export interface Customer360 extends CustomerSummary {
   restrictedUntil?: string;
+  /** The member's risk level (T-1912); present only while `compliance.riskTierChange` is on. */
+  riskTier?: RiskTier;
   /**
    * From identity.kyc_session (T-0925): verified at the highest approved tier, else the latest session's
    * state (review reads as pending); `none` before any session. Never a document or an image: none is stored.
@@ -62,6 +67,8 @@ export interface CustomerReadModelDeps {
   identity: IdentityRepository;
   ledger: PostgresLedger;
   audit: AuditService;
+  flags: FeatureFlags;
+  limits: Pick<P2pLimitService, 'tierOf'>;
 }
 
 const E164 = /^\+[1-9]\d{5,14}$/;
@@ -114,8 +121,10 @@ export class CustomerReadModel {
       this.feeAuthorizations(partyId),
       this.d.audit.list(partyId, AUDIT_TAIL),
     ]);
+    const riskTier = (await this.d.flags.isOn(RISK_TIER_FLAG)) ? await this.d.limits.tierOf(partyId) : undefined;
     return {
       ...summary,
+      ...(riskTier ? { riskTier } : {}),
       ...(restriction ? { restrictedUntil: restriction.until } : {}),
       kyc,
       memberships,

@@ -5721,6 +5721,121 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/AdminCustomer" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/customers/{id}/risk-tier:
+    get:
+      operationId: getAdminRiskTier
+      tags: [admin]
+      summary: A member's risk level, the monthly send limit of each level, what stops a raise and the open proposal
+      description: >-
+        REQ-ADM-007 (T-1912). Staff token with the finance, compliance or admin role, the roles that read the compliance
+        alerts (any other staff role is 403). Behind `compliance.riskTierChange` (FEATURE_OFF).
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: The risk level
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminRiskTier" }
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      operationId: proposeAdminRiskTier
+      tags: [admin]
+      summary: Propose another risk level for a member
+      description: >-
+        REQ-ADM-007 (T-1912). Compliance, with a step-up token younger than 5 minutes (REQ-AUTH-006); audited. Nothing
+        changes until a different compliance person approves; one proposal is open per member and it lives 7 days. The
+        same Idempotency-Key with the same body answers the same proposal, `expired` once past its time. A raise that
+        cannot be made now is 409 IDEMPOTENCY_CONFLICT with `blockedBy`. Behind `compliance.riskTierChange` (FEATURE_OFF).
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/StepUp" }
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tier, reason]
+              properties:
+                tier: { $ref: "#/components/schemas/RiskTierName" }
+                reason: { type: string, minLength: 1, maxLength: 500, description: Staff-entered plain text }
+      responses:
+        "201":
+          description: The proposal, waiting for a second compliance person
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RiskTierProposal" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/risk-tiers:
+    get:
+      operationId: listAdminRiskTierProposals
+      tags: [admin]
+      summary: The open risk level proposals, oldest first
+      description: >-
+        REQ-ADM-007 (T-1912). Staff token with the finance, compliance or admin role. Expired and decided proposals are
+        not listed. Behind `compliance.riskTierChange` (FEATURE_OFF).
+      security: [{ staff: [] }]
+      responses:
+        "200":
+          description: Open proposals
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/RiskTierProposal" } }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/risk-tiers/{id}/approve:
+    post:
+      operationId: approveAdminRiskTier
+      tags: [admin]
+      summary: Second compliance approval of a risk level proposal; the level and the limit change then
+      description: >-
+        REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5
+        minutes (REQ-AUTH-006); audited. A raise that cannot be made now is 409 IDEMPOTENCY_CONFLICT with `blockedBy`.
+        Behind `compliance.riskTierChange` (FEATURE_OFF).
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }]
+      responses:
+        "200":
+          description: The approved proposal
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RiskTierProposal" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/risk-tiers/{id}/reject:
+    post:
+      operationId: rejectAdminRiskTier
+      tags: [admin]
+      summary: Turn a risk level proposal down
+      description: >-
+        REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5
+        minutes (REQ-AUTH-006) and a reason; audited. The level stays. Behind `compliance.riskTierChange` (FEATURE_OFF).
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500, description: Staff-entered plain text }
+      responses:
+        "200":
+          description: The rejected proposal
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RiskTierProposal" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/complaints:
     get:
       operationId: listAdminComplaints
@@ -6335,6 +6450,51 @@ components:
         market: { type: string, enum: [US, IL] }
         provider: { type: string }
         mode: { type: string, enum: [sim, sandbox, live] }
+    RiskTierName:
+      type: string
+      enum: [new, standard, trusted]
+    RiskTierRaiseBlock:
+      type: string
+      enum: [account_closed, recovery_hold, open_alert, kyc_level]
+    RiskTierLimit:
+      type: object
+      required: [ILS, USD]
+      properties:
+        ILS: { $ref: "#/components/schemas/Money" }
+        USD: { $ref: "#/components/schemas/Money" }
+    RiskTierProposal:
+      type: object
+      required: [id, partyId, from, to, reason, proposedBy, status, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        partyId: { type: string, format: uuid, description: The member }
+        from: { $ref: "#/components/schemas/RiskTierName" }
+        to: { $ref: "#/components/schemas/RiskTierName" }
+        reason: { type: string, description: Staff-entered text }
+        proposedBy: { type: string, format: uuid, description: The staff account that proposed it }
+        status: { type: string, enum: [pending, awaiting_second_approval, approved, rejected, expired] }
+        expiresAt: { type: string, format: date-time }
+    AdminRiskTier:
+      type: object
+      required: [tier, limits, raiseBlockedBy]
+      properties:
+        tier: { $ref: "#/components/schemas/RiskTierName" }
+        setBy: { type: string, description: The staff account that approved it, or `system`; absent while no level was ever set }
+        reason: { type: string, description: Staff-entered text }
+        setAt: { type: string, format: date-time }
+        limits:
+          type: object
+          description: The monthly send limit of each level
+          required: [new, standard, trusted]
+          properties:
+            new: { $ref: "#/components/schemas/RiskTierLimit" }
+            standard: { $ref: "#/components/schemas/RiskTierLimit" }
+            trusted: { $ref: "#/components/schemas/RiskTierLimit" }
+        raiseBlockedBy:
+          type: array
+          description: What stops a raise to the next level now; empty for `trusted`
+          items: { $ref: "#/components/schemas/RiskTierRaiseBlock" }
+        open: { $ref: "#/components/schemas/RiskTierProposal" }
     AdminCustomerSummary:
       type: object
       required: [partyId, displayName, phoneMasked, status, locale, mode, createdAt]
@@ -6353,6 +6513,7 @@ components:
           required: [kyc, memberships, purses, cards, openCases, consents, grants, feeAuthorizations, audit]
           properties:
             restrictedUntil: { type: string, format: date-time, description: Recovery hold (REQ-AUTH-009) still in force }
+            riskTier: { $ref: "#/components/schemas/RiskTierName", description: "The member's risk level; present only while `compliance.riskTierChange` is on" }
             kyc:
               type: object
               required: [status]
@@ -6615,6 +6776,7 @@ components:
         reserved: { $ref: "#/components/schemas/Money", description: "INSUFFICIENT_FUNDS on an allowance run: what runs already started still owe" }
         needed: { $ref: "#/components/schemas/Money", description: "INSUFFICIENT_FUNDS on an allowance run: what this run needs" }
         countries: { type: array, items: { type: string, enum: [US, IL] }, description: "VALIDATION_FAILED on a physical card order: the countries the card issuer mails to (REQ-CRD-010)" }
+        blockedBy: { type: array, items: { $ref: "#/components/schemas/RiskTierRaiseBlock" }, description: "IDEMPOTENCY_CONFLICT on a risk level change: what stops it" }
         documents:
           type: array
           description: "CONSENT_REQUIRED: the legal documents the member must accept first (title and reason only, never the document text)"

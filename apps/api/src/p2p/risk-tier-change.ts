@@ -126,7 +126,9 @@ export class RiskTierChange {
       if (made) {
         const p = proposal(made);
         if (p.to !== tier || p.reason !== why || p.proposedBy !== by.partyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key proposed a different change');
-        return p;
+        // A stored request turns `expired` only when someone decides it; a replay says so from its time.
+        const open = p.status === 'pending' || p.status === 'awaiting_second_approval';
+        return open && Date.parse(p.expiresAt) <= now.getTime() ? { ...p, status: 'expired' } : p;
       }
       const from = await this.d.limits.tierOf(id, tx);
       if (from === tier) throw new DomainError('VALIDATION_FAILED', `The member is already ${tier}`);
