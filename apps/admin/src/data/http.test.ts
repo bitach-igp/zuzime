@@ -10,7 +10,7 @@ import { withStepUp } from '../auth/sign-in.ts';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { memoryAdminData } from './memory.ts';
-import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError } from './types.ts';
+import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -923,5 +923,71 @@ describe('the credit limit calls (T-1799)', () => {
     await expect(data.approveCreditLimit(p.id, other, new Date('2027-01-01T00:00:00Z'))).rejects.toMatchObject({ code: 'CONFLICT' });
     expect((await data.approveCreditLimit(p.id, other, NOW)).status).toBe('approved');
     await expect(data.approveCreditLimit(p.id, other, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
+  });
+});
+
+describe('the club FX rate calls (T-1804)', () => {
+  const ID = '01932e5a-0000-7000-8000-00000000f501';
+  const WHO = { subject: 'zvi', roles: ['finance'] };
+  const NOW = new Date();
+  const wire = { id: ID, pair: 'USD/ILS', version: 2, mid: '3.712345', source: 'manual', status: 'proposed', proposedBy: 'dana', reason: 'Fixing', createdAt: '2026-11-10T09:00:00Z', approval: { id: 'a', status: 'awaiting_second_approval' } };
+  const { approval: _approval, ...shown } = wire;
+
+  async function fx(answer: (path: string, method: string) => Response) {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const calls: { url: string; method: string; body?: unknown; stepUp: string | null }[] = [];
+    const data = httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => WHO,
+      stepUpToken: async () => 'su_token',
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        const path = url.pathname.replace(/^\/v1/, '') + url.search;
+        calls.push({ url: path, method: init?.method ?? 'GET', stepUp: new Headers(init?.headers).get('x-step-up'), ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) });
+        return answer(path, init?.method ?? 'GET');
+      },
+    });
+    return { data, calls };
+  }
+
+  it('lists the rates for USD/ILS with and without a rate in force, the mid as the API wrote it', async () => {
+    let current = true;
+    const { data, calls } = await fx(() => Response.json({ pair: 'USD/ILS', ...(current ? { current: { ...wire, status: 'active', validFrom: '2026-11-10T09:00:00Z', validUntil: '2026-11-11T09:00:00Z' } } : {}), items: [wire] }));
+    expect(await data.listFxRates()).toEqual({ current: { ...shown, status: 'active', validFrom: '2026-11-10T09:00:00Z', validUntil: '2026-11-11T09:00:00Z' }, items: [shown] });
+    current = false;
+    expect(await data.listFxRates()).toEqual({ items: [shown] });
+    expect(calls[0]).toMatchObject({ method: 'GET', url: '/admin/fx/rates?pair=USD%2FILS' });
+  });
+
+  it('proposes, approves and rejects with the step-up, the mid a string', async () => {
+    const { data, calls } = await fx((path) => Response.json(wire, { status: path === '/admin/fx/rates' ? 201 : 200 }));
+    await data.proposeFxRate({ mid: '3.712345', reason: 'Fixing' }, WHO, NOW);
+    await data.approveFxRate(ID, WHO, NOW);
+    await data.rejectFxRate(ID, 'Typo', WHO, NOW);
+    expect(calls).toEqual([
+      { method: 'POST', url: '/admin/fx/rates', stepUp: 'su_token', body: { pair: 'USD/ILS', mid: '3.712345', reason: 'Fixing' } },
+      { method: 'POST', url: `/admin/fx/rates/${ID}/approve`, stepUp: 'su_token' },
+      { method: 'POST', url: `/admin/fx/rates/${ID}/reject`, stepUp: 'su_token', body: { reason: 'Typo' } },
+    ]);
+  });
+
+  it("maps a person's second decision to SAME_APPROVER, other conflicts to CONFLICT, and no clear answer to an unknown outcome", async () => {
+    let next = () => problemOf(409, 'IDEMPOTENCY_CONFLICT', 'This person already decided');
+    const { data } = await fx(() => next());
+    await expect(data.approveFxRate(ID, WHO, NOW)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    await expect(data.rejectFxRate(ID, 'r', WHO, NOW)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    next = () => problemOf(409, 'IDEMPOTENCY_CONFLICT', 'This rate is already active');
+    await expect(data.approveFxRate(ID, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
+    next = () => problemOf(403, 'FORBIDDEN', 'Only finance');
+    await expect(data.proposeFxRate({ mid: '3.7', reason: 'r' }, WHO, NOW)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    next = () => problemOf(500, 'INTERNAL', 'boom');
+    await expect(data.approveFxRate(ID, WHO, NOW)).rejects.toBeInstanceOf(FxOutcomeUnknownError);
+    next = () => {
+      throw new TypeError('fetch failed');
+    };
+    await expect(data.proposeFxRate({ mid: '3.7', reason: 'r' }, WHO, NOW)).rejects.toBeInstanceOf(FxOutcomeUnknownError);
+    next = () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
+    await expect(data.rejectFxRate(ID, 'r', WHO, NOW)).rejects.toBeInstanceOf(StepUpRequiredError);
   });
 });
