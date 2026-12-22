@@ -4,15 +4,18 @@
 // details token under step-up (REQ-CRD-002).
 import { inspect } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { uuidv7 } from '@zuz/domain';
-import { CardIssuingSimulator, SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
+import { DomainError, uuidv7 } from '@zuz/domain';
+import { CardIssuingError, CardIssuingSimulator, SIM_OTP_CODE, SimPasskeyDevice, type Card } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
+import type { Database } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { parseShipTo, PhysicalCardService } from './physical.ts';
+import { CardService } from './service.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -274,5 +277,200 @@ describe('the address reaches the issuer (T-1779)', () => {
     expect([open.status, invalid.status]).toEqual([409, 422]);
     for (const needle of PRIVATE) expect(JSON.stringify([open.body, invalid.body])).not.toContain(needle);
     await expectNowhere();
+  });
+});
+
+describe('one order at a time (T-1927)', () => {
+  const HOME = { name: 'Ysolde Marrowick', line1: '7 Cobaltine Mews', city: 'Fennimore', postalCode: 'ZV-40817', country: 'IL' };
+  const AWAY = { name: 'Ysolde Marrowick', line1: '93 Periwinkle Quay', city: 'Harrowgate', postalCode: 'ZV-55102', country: 'IL' };
+  const PRIVATE = ['Ysolde', 'Marrowick', 'Cobaltine', 'Fennimore', 'ZV-40817', 'Periwinkle', 'Harrowgate', 'ZV-55102'];
+  const lines: string[] = [];
+  let db4: TestDatabase;
+  let app4: App;
+  const flags = new StaticFlags(undefined, { 'card.physical': true });
+
+  /** The simulator with a record of what it made, one-shot faults, and, when `strict`, the refusal of a repeated key with other details. */
+  class Issuer extends CardIssuingSimulator {
+    fault: 'before-card' | 'after-card' | 'after-cardholder' | undefined;
+    strict = false;
+    readonly cards4 = new Map<string, Set<string>>();
+    readonly holders = new Map<string, Set<string>>();
+    private readonly details = new Map<string, string>();
+    private take(at: Issuer['fault']): void {
+      if (this.fault !== at) return;
+      this.fault = undefined;
+      throw new CardIssuingError('PROVIDER_UNAVAILABLE', 'lost');
+    }
+    override async createCardholder(input: { partyId: string; kycSessionId: string }, key: string): Promise<{ cardholderId: string }> {
+      const made = await super.createCardholder(input, key);
+      this.holders.set(input.partyId, (this.holders.get(input.partyId) ?? new Set()).add(made.cardholderId));
+      this.take('after-cardholder');
+      return made;
+    }
+    override async issueCard(input: Parameters<CardIssuingSimulator['issueCard']>[0], key: string): Promise<Card> {
+      this.take('before-card');
+      const details = JSON.stringify(input);
+      if (this.strict && (this.details.get(key) ?? details) !== details) throw new CardIssuingError('IDEMPOTENCY_CONFLICT', 'the key is held with other details');
+      this.details.set(key, details);
+      const card = await super.issueCard(input, key);
+      this.cards4.set(input.cardholderId, (this.cards4.get(input.cardholderId) ?? new Set()).add(card.cardId));
+      this.take('after-card');
+      return card;
+    }
+  }
+
+  const setup = async () => {
+    const member = uuidv7(NOW);
+    const kyc = await app4.services.kyc.start(member, 'T2', `kyc-${member}`, NOW);
+    await dispatch(app4, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt-${member}`, sessionId: kyc.sessionId, status: 'approved' }), now: NOW });
+    const issuer = new Issuer();
+    freshSimulatorIds([issuer]);
+    const over = (database: Database) => new PhysicalCardService(database, issuer, app4.services.kyc, app4.services.cards, flags);
+    const service = over(db4);
+    const place = (key: string, to: unknown = HOME) => service.order(member, parseShipTo(to), key, NOW);
+    const rows = async () => (await db4.query<{ id: string; workflow_id: string; status: string }>(`select id, workflow_id, status from cards.card where party_id = $1 and type = 'physical' order by workflow_id`, [member])).rows;
+    const issued = () => [...issuer.cards4.values()].reduce((n, ids) => n + ids.size, 0);
+    const holders = () => issuer.holders.get(member)?.size ?? 0;
+    return { member, issuer, service, over, place, rows, issued, holders };
+  };
+
+  beforeAll(async () => {
+    for (const k of ['log', 'info', 'warn', 'error', 'debug'] as const) vi.spyOn(console, k).mockImplementation((...a: unknown[]) => void lines.push(a.map((x) => (typeof x === 'string' ? x : inspect(x))).join(' ')));
+    for (const stream of [process.stdout, process.stderr]) vi.spyOn(stream, 'write').mockImplementation((c: unknown) => (lines.push(String(c)), true));
+    db4 = await createTestDatabase();
+    const host4 = new SimulatorHost();
+    app4 = createApp({ db: db4, registry: host4.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags });
+  }, 60_000);
+
+  afterAll(async () => {
+    vi.restoreAllMocks();
+    await db4.close();
+  });
+
+  it.each([['two keys', 'at-once-key-b'], ['one key', 'at-once-key-a']])('two orders at once with %s give one card at the issuer and one row', async (_name, second) => {
+    const m = await setup();
+    const results = await Promise.allSettled([m.place('at-once-key-a'), m.place(second)]);
+    const ids = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value.id] : []));
+    for (const r of results) if (r.status === 'rejected') expect(r.reason).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(ids.length).toBeGreaterThan(0);
+    const rows = await m.rows();
+    expect(rows.map((r) => r.workflow_id)).toEqual([`card-physical:${m.member}:1`]);
+    expect(new Set(ids)).toEqual(new Set([rows[0]!.id]));
+    expect([m.issued(), m.holders()]).toEqual([1, 1]);
+  });
+
+  it.each([['another key', 'cut-key-b'], ['the same key', 'cut-key-a']])('a whole order with %s fitting between any two steps of an order leaves one card', async (_name, second) => {
+    let cuts = 0;
+    for (let k = 1; ; k++) {
+      const m = await setup();
+      let seen = 0;
+      let inner: PromiseSettledResult<{ id: string }> | undefined;
+      const cut: Database = {
+        query: async (t, p) => {
+          const r = await db4.query(t, p);
+          if (++seen === k) [inner] = await Promise.allSettled([m.place(second)]);
+          return r as never;
+        },
+        transaction: (fn) => db4.transaction(fn),
+      };
+      const [outer] = await Promise.allSettled([m.over(cut).order(m.member, parseShipTo(HOME), 'cut-key-a', NOW)]);
+      if (!inner) break;
+      cuts++;
+      const rows = await m.rows();
+      expect([rows.length, m.issued(), m.holders()], `step ${k}`).toEqual([1, 1, 1]);
+      for (const r of [inner, outer!]) {
+        if (r.status === 'fulfilled') expect(r.value.id, `step ${k}`).toBe(rows[0]!.id);
+        else {
+          expect(second, `step ${k}: one key is never refused`).not.toBe('cut-key-a');
+          expect(r.reason, `step ${k}`).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+        }
+      }
+    }
+    expect(cuts).toBeGreaterThan(5);
+  }, 60_000);
+
+  it('an answer lost after the issuer made the card is settled by the next order', async () => {
+    const m = await setup();
+    m.issuer.fault = 'after-card';
+    await expect(m.place('lost-key-1')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await m.rows()).toEqual([]);
+    const card = await m.place('lost-key-2');
+    expect((await m.rows()).map((r) => r.id)).toEqual([card.id]);
+    expect([m.issued(), m.holders()]).toEqual([1, 1]);
+    // The first request's key answers the same card.
+    expect((await m.place('lost-key-1')).id).toBe(card.id);
+  });
+
+  it('an order the issuer never made takes the address of the request that reaches it', async () => {
+    const m = await setup();
+    m.issuer.fault = 'before-card';
+    await expect(m.place('never-key-1', HOME)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await m.place('never-key-2', AWAY);
+    expect(m.issuer.lastShipTo()).toStrictEqual(AWAY);
+    expect([(await m.rows()).length, m.issued()]).toEqual([1, 1]);
+  });
+
+  it('a cardholder whose answer was lost is found again', async () => {
+    const m = await setup();
+    m.issuer.fault = 'after-cardholder';
+    await expect(m.place('holder-key-1')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await m.place('holder-key-2');
+    expect([m.holders(), m.issued()]).toEqual([1, 1]);
+  });
+
+  it('a cardholder made for a first virtual card whose answer was lost is the one the order uses', async () => {
+    const m = await setup();
+    m.issuer.fault = 'after-cardholder';
+    const virtual = new CardService(db4, m.issuer, app4.services.kyc, new StaticFlags(undefined, { 'card.virtual': true }));
+    await expect(virtual.issueVirtual(m.member, NOW)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await m.place('virtual-holder-1');
+    expect(m.holders()).toBe(1);
+  });
+
+  it('other details for a card the issuer holds are a 409 that writes no card', async () => {
+    const m = await setup();
+    m.issuer.strict = true;
+    m.issuer.fault = 'after-card';
+    await expect(m.place('other-key-1', HOME)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const refused = await m.place('other-key-2', AWAY).then(() => undefined, (e: unknown) => e);
+    expect(refused).toBeInstanceOf(DomainError);
+    expect(refused).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await m.rows()).toEqual([]);
+    const card = await m.place('other-key-3', HOME);
+    expect((await m.rows()).map((r) => r.id)).toEqual([card.id]);
+    expect(m.issued()).toBe(1);
+  });
+
+  it('the same key answers the same card after it is closed, and a new order takes the next place', async () => {
+    const m = await setup();
+    const first = await m.place('place-key-1');
+    await m.service.close(m.member, first.id, 'lost', 'close-key-1', NOW);
+    expect(await m.place('place-key-1')).toMatchObject({ id: first.id, status: 'closed' });
+    expect(m.issued()).toBe(1);
+    const next = await m.place('place-key-2');
+    expect(next.id).not.toBe(first.id);
+    expect((await m.rows()).map((r) => r.workflow_id)).toEqual([`card-physical:${m.member}:1`, `card-physical:${m.member}:2`]);
+    expect((await m.place('place-key-1')).id).toBe(first.id);
+    expect([m.issued(), m.holders()]).toEqual([2, 1]);
+  });
+
+  it('the key of an earlier card, whose workflow id holds the key, answers that card, and it counts as a place', async () => {
+    const m = await setup();
+    const older = await m.place('older-key-1');
+    await db4.query(`update cards.card set workflow_id = $2 where id = $1`, [older.id, `card-physical:${m.member}:earlier-order-key`]);
+    expect((await m.place('earlier-order-key')).id).toBe(older.id);
+    await m.service.close(m.member, older.id, 'damaged', 'close-key-2', NOW);
+    expect((await m.place('earlier-order-key')).id).toBe(older.id);
+    await m.place('older-key-2');
+    expect((await m.rows()).map((r) => r.workflow_id)).toContain(`card-physical:${m.member}:2`);
+    expect(m.issued()).toBe(2);
+  });
+
+  it('keeps the address in no row and no log line', async () => {
+    const tables = await db4.query<{ name: string }>(`select format('%I.%I', table_schema, table_name) as name from information_schema.tables where table_type = 'BASE TABLE' and table_schema not in ('pg_catalog', 'information_schema')`);
+    for (const needle of PRIVATE) {
+      for (const { name } of tables.rows) expect((await db4.query<{ n: string }>(`select count(*)::text as n from ${name} t where strpos(t::text, $1) > 0`, [needle])).rows[0]!.n, `${needle} in ${name}`).toBe('0');
+      expect(lines.join('\n')).not.toContain(needle);
+    }
   });
 });

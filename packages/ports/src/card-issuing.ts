@@ -90,6 +90,12 @@ export interface CardIssuingPort {
   /** Countries this issuer mails a physical card to: a non-empty subset of US and IL; absent means US and IL (REQ-CRD-010). */
   readonly shipToCountries?: readonly ShipToCountry[];
   createCardholder(input: { partyId: string; kycSessionId: string }, idempotencyKey: string): Promise<{ cardholderId: string }>;
+  /**
+   * Both creating calls keep the idempotency key: a repeat of a key with the same input, later or while the first is still
+   * running, makes nothing new and answers what the first made. A repeat of an `issueCard` key with other input also makes
+   * nothing new: it answers the first card, or throws `IDEMPOTENCY_CONFLICT`. An adapter maps its issuer's refusal to that code
+   * and keeps none of the input.
+   */
   /** Virtual cards must be active within 60 s of KYC approval (REQ-CRD-001). */
   /** `shipTo` is required for a physical card and refused for a virtual one; `CardShipTo` says how an adapter treats it. */
   issueCard(input: { cardholderId: string; type: CardType; controls: CardControls; shipTo?: CardShipTo }, idempotencyKey: string): Promise<Card>;
@@ -106,7 +112,7 @@ export interface CardIssuingPort {
   encodeDecision(decision: JitDecision): { status: number; body: unknown };
 }
 
-export type CardIssuingErrorCode = 'UNKNOWN_CARD' | 'UNKNOWN_CARDHOLDER' | 'INVALID_STATE' | 'BAD_SIGNATURE' | 'VALIDATION_FAILED' | 'PROVIDER_UNAVAILABLE';
+export type CardIssuingErrorCode = 'UNKNOWN_CARD' | 'UNKNOWN_CARDHOLDER' | 'INVALID_STATE' | 'BAD_SIGNATURE' | 'VALIDATION_FAILED' | 'PROVIDER_UNAVAILABLE' | 'IDEMPOTENCY_CONFLICT';
 
 export class CardIssuingError extends Error {
   readonly code: CardIssuingErrorCode;

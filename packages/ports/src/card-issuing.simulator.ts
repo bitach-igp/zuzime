@@ -12,6 +12,7 @@ export class CardIssuingSimulator implements CardIssuingPort {
   private readonly ids = new Sequence('card');
   private readonly chIds = new Sequence('ch');
   private readonly authIds = new Sequence('auth');
+  private readonly running = new Map<string, Promise<unknown>>();
   private shippedTo: CardShipTo | undefined;
 
   readonly clock: Clock;
@@ -24,7 +25,7 @@ export class CardIssuingSimulator implements CardIssuingPort {
 
   async createCardholder(input: { partyId: string; kycSessionId: string }, key: string): Promise<{ cardholderId: string }> {
     if (input.kycSessionId === 'kyc_outage') throw new CardIssuingError('PROVIDER_UNAVAILABLE', 'Simulated processor outage');
-    return (await this.idem.run(key, async () => {
+    return (await this.once(key, async () => {
       const cardholderId = this.chIds.next();
       this.cardholders.add(cardholderId);
       return { cardholderId };
@@ -42,7 +43,7 @@ export class CardIssuingSimulator implements CardIssuingPort {
       for (const field of required) if (!to[field]?.trim()) throw new CardIssuingError('VALIDATION_FAILED', `shipTo.${field} is required`);
     }
     if (input.type === 'physical' && this.shipToCountries && input.shipTo && !this.shipToCountries.includes(input.shipTo.country)) throw new CardIssuingError('VALIDATION_FAILED', `Cannot ship to ${input.shipTo.country}`);
-    return (await this.idem.run(key, async () => {
+    return (await this.once(key, async () => {
       const cardId = this.ids.next();
       const card: Card = {
         cardId,
@@ -131,6 +132,16 @@ export class CardIssuingSimulator implements CardIssuingPort {
   dispute(kind: 'opened' | 'won' | 'lost', input: { disputeId: string; authId: string; amount: { minor: bigint; currency: 'USD' | 'ILS' }; eventId?: string }): { headers: Record<string, string>; rawBody: string } {
     const eventId = input.eventId ?? `dsp_${input.disputeId}_${kind}`;
     return { headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId, type: `dispute.${kind}`, disputeId: input.disputeId, authId: input.authId, amount: toWire(input.amount) }) };
+  }
+
+  /** The creating calls: a repeat of a key that is still running waits for it. */
+  private once(key: string, make: () => Promise<unknown>): Promise<unknown> {
+    let p = this.running.get(key);
+    if (!p) {
+      p = this.idem.run(key, make).finally(() => this.running.delete(key));
+      this.running.set(key, p);
+    }
+    return p;
   }
 
   private must(id: string): Card {
