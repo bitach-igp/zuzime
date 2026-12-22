@@ -243,6 +243,18 @@ describe('sdk client', () => {
     await expect(api.get('/me/capabilities')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', status: 503 });
   });
 
+  it('opening a help case and replying to it send an idempotency key and no step-up (T-1858)', async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 201, body: {} }));
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'tok', getStepUpToken: () => 'su', newIdempotencyKey: () => 'generated-key' });
+    await api.post('/help/cases', { body: { kind: 'help', message: 'hi' } });
+    await api.post('/help/cases/{id}/messages', { path: { id: '11111111-1111-4111-8111-111111111111' }, body: { message: 'hi' } });
+    for (const c of calls) {
+      expect(headersOf(c)['idempotency-key']).toBe('generated-key');
+      expect(headersOf(c)['x-step-up']).toBeUndefined();
+    }
+    expect(calls).toHaveLength(2);
+  });
+
   it('refuses to call a money operation without a step-up provider', async () => {
     const { fetch } = fakeFetch(() => ({ status: 201 }));
     const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'tok' });

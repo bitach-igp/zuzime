@@ -92,6 +92,8 @@ const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when
   'post /per-diem-sends/close': { idempotency: true, stepUp: false },
   'post /institutions/{id}/members/{memberId}/per-diem': { idempotency: true, stepUp: true },
   'post /institutions/{id}/members/{memberId}/funder-link': { idempotency: true, stepUp: false },
+  'post /help/cases': { idempotency: true, stepUp: false },
+  'post /help/cases/{id}/messages': { idempotency: true, stepUp: false },
   'post /institution-applications': { idempotency: true, stepUp: false },
   'post /institution-applications/{id}/signatories': { idempotency: true, stepUp: false },
   'post /institutions/{id}/cohorts': { idempotency: true, stepUp: false },
