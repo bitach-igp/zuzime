@@ -51,7 +51,7 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
   if (account.status === 'superseded') return to('error=REPLACED');
   try {
     const answered = await data.approvePayoutAccount(account.id, by, now);
-    return to(answered.status === 'superseded' ? 'done=replaced' : 'done=approved');
+    return to(answered.status === 'superseded' ? 'error=REPLACED_SINCE' : 'done=approved');
   } catch (e) {
     if (e instanceof AdminDataError) return to(`error=${errorCode('approve', e)}`);
     throw e;

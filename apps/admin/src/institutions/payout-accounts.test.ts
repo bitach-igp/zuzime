@@ -107,6 +107,8 @@ describe('the payout accounts page and its actions (T-1798)', () => {
     await record({ iban: 'IL170108000000012345678', key: 'form-key-2' });
     session.actor = { ...CARL };
     expect(await post({ action: 'approve', accountId: read.id })).toEqual(back('error=REPLACED'));
+    // Someone else may have approved it before it was replaced, so the words speak of this request only.
+    expect(payoutErrorWords('REPLACED')).toContain('your approval was not sent');
     expect((await data.listPayoutAccounts(YESHIVA, CARL)).map((a) => a.status)).toEqual(['pending', 'superseded']);
     expect(await post({ action: 'approve', accountId: 'no-such-account' })).toEqual(back('error=NOT_FOUND'));
   });
@@ -116,7 +118,8 @@ describe('the payout accounts page and its actions (T-1798)', () => {
     const read = await first();
     session.actor = { ...CARL };
     session.data = { ...data, approvePayoutAccount: async () => ({ ...read, status: 'superseded' as const }) };
-    expect(await post({ action: 'approve', accountId: read.id })).toEqual(back('done=replaced'));
+    expect(await post({ action: 'approve', accountId: read.id })).toEqual(back('error=REPLACED_SINCE'));
+    expect(payoutErrorWords('REPLACED_SINCE')).toContain('not where payouts go');
   });
 
   it('answers a failed form with codes and no part of the typed IBAN in the location', async () => {

@@ -39,7 +39,6 @@ export const payoutProblem = (v: string): PayoutProblem | undefined => (Object.h
 const DONE_WORDS: Record<string, string> = {
   recorded: 'Recorded. A different compliance member approves it; payouts stop until then.',
   approved: 'Approved. The list below shows the account payouts go to.',
-  replaced: 'A newer account was recorded while you approved, so the one you approved is not where payouts go. Look at the list below.',
 };
 export const payoutDoneWords = (code: string | undefined): string | undefined => (code && Object.hasOwn(DONE_WORDS, code) ? DONE_WORDS[code] : undefined);
 
@@ -52,7 +51,8 @@ const ERROR_WORDS: Record<string, string> = {
   RECORD_UNKNOWN: 'No answer came back, so we do not know whether the account was recorded. Look at the accounts below before trying again.',
   APPROVE_UNKNOWN: 'No answer came back, so we do not know whether the account was approved. Look at the accounts below before trying again.',
   APPROVE_NOT_SENT: 'The accounts could not be read, so the approval was not sent. Look at the accounts below before trying again.',
-  REPLACED: 'That account was replaced by a newer one, so it was not approved. Check the pending account below.',
+  REPLACED: 'That account was replaced by a newer one, so your approval was not sent. Look at the accounts below.',
+  REPLACED_SINCE: 'A newer account was recorded while you approved, so the one you approved is not where payouts go. Look at the accounts below.',
   SAME_APPROVER: 'You recorded this account, so a different compliance member has to approve it.',
   FORBIDDEN: 'Only Zuz compliance records and approves payout accounts.',
   NOT_FOUND: 'That institution or account was not found.',

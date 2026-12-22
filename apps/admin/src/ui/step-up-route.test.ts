@@ -25,6 +25,7 @@ let conflict = false;
 
 const problemOf = (status: number, code: string) => Response.json({ type: 'about:blank', title: code, status, code, detail: code }, { status, headers: { 'content-type': 'application/problem+json' } });
 const dep = { id: '01932e5a-0000-7000-8000-00000000d001', institutionId: YESHIVA, amount: { minor: '10000', currency: 'ILS' }, rail: 'masav', bankReference: 'FT-1', valueDate: '2026-11-09', status: 'pending', approvals: 1, recordedByMe: true, createdAt: '2026-11-10T09:00:00Z' };
+const payout = { id: '01932e5a-0000-7000-8000-00000000e001', institutionId: YESHIVA, holderName: 'Yeshivat Example', ibanMasked: '****9999', currency: 'ILS', status: 'pending', evidenceRef: 'e', recordedBy: 'carl', recordedAt: '2026-11-10T09:00:00Z' };
 const flag = { key: 'billing.stripe', value: true, default: true, owner: 'E', gates: 'S', money: false, pendingFlip: { id: 'req-1', kind: 'flag_flip', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'p', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } } };
 
 const fakeFetch: typeof fetch = async (input, init) => {
@@ -34,9 +35,11 @@ const fakeFetch: typeof fetch = async (input, init) => {
   const method = init?.method ?? 'GET';
   seen.push({ method, path: p, stepUp: h.get('x-step-up'), idem: h.get('idempotency-key') });
   if (method === 'GET' && p === '/admin/flags') return Response.json({ items: [flag] });
+  if (method === 'GET' && p.endsWith('/payout-accounts')) return Response.json({ items: [payout] });
   if (method === 'POST' && h.get('x-step-up') !== FRESH) return problemOf(401, 'STEP_UP_REQUIRED');
   if (conflict) return problemOf(409, 'IDEMPOTENCY_CONFLICT');
   if (p.startsWith('/admin/legal/documents')) return Response.json({ id: 'req-l1', docKey: 'terms', title: { en: 'T', he: 'ת' }, body: { en: 'B', he: 'ג' }, material: false, effectiveAt: '2099-03-01T08:00:00Z', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'p', expiresAt: '2099-03-08T08:00:00Z' }, { status: 201 });
+  if (p === `/admin/payout-accounts/${payout.id}/approve`) return Response.json({ ...payout, status: 'active', approvedBy: 'zvi', approvedAt: '2026-11-10T10:00:00Z' });
   if (p.endsWith('/deposits')) return Response.json(dep, { status: 201 });
   if (p.endsWith('/decisions')) return Response.json({ partyId: 'x', status: 'verified', revision: 2 });
   return Response.json({ id: 'req-1', kind: 'flag_flip', subject: 's', status: 'approved', approvals: 2, requestedBy: 'p', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } });
@@ -121,6 +124,11 @@ describe('a route handler that calls a guarded operation', () => {
     const record = { action: 'record', iban: 'IL620108000000099999999', holderName: 'Yeshivat Example', evidenceRef: 'e', key: 'form-key-1' };
     expect(location(await POST(form(record), ctx))).toBe(`/institutions/${YESHIVA}/payout-accounts?error=STEP_UP_REQUIRED`);
     expect((await POST(form(record, { [STEP_UP_PROMPT_HEADER]: '1' }), ctx)).status).toBe(401);
+    const approve = { action: 'approve', accountId: payout.id };
+    expect(location(await POST(form(approve), ctx))).toBe(`/institutions/${YESHIVA}/payout-accounts?error=STEP_UP_REQUIRED`);
+    expect((await POST(form(approve, { [STEP_UP_PROMPT_HEADER]: '1' }), ctx)).status).toBe(401);
+    cookie = FRESH;
+    expect(location(await POST(form(approve), ctx))).toBe(`/institutions/${YESHIVA}/payout-accounts?done=approved`);
   });
 
   it('every other API refusal maps exactly as before (a conflict is still error=CONFLICT)', async () => {
