@@ -95,6 +95,14 @@ export type RecipientContextThresholds = Readonly<Partial<Record<Currency, bigin
  */
 export const isLedgerSend = (t: Transfer): boolean => t.kind === 'p2p' && t.fromPartyId !== undefined && t.toPartyId !== undefined;
 
+/**
+ * What a send under a key is answered with (T-1906): a ledger send of this member's own, checked before anything is stored beside it or
+ * driven. A per-diem move leg (one party) is never driven through the ledger (T-1320).
+ */
+function ownSend(t: Transfer, input: SendInput): void {
+  if (!isLedgerSend(t) || t.fromPartyId !== input.fromPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+}
+
 export interface SendInput {
   fromPartyId: string;
   toPartyId: string;
@@ -383,8 +391,7 @@ export class P2pSendService implements SendActivities {
   async begin(input: SendInput, workflowId: string, now: Date): Promise<Transfer> {
     const existing = await this.d.transfers.byKey(workflowId);
     if (existing) {
-      // Before any hold, post or account lookup: a per-diem move leg (one party) is never driven through the ledger (T-1320).
-      if (!isLedgerSend(existing)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+      ownSend(existing, input);
       // Still `created`: the request that made it did not get past the store below. Nothing has moved, so this replay finishes that
       // step; a transfer past `created` takes no context from a replay, so a later request can neither add one nor change it.
       if (existing.state === 'created' && input.recipientContext) await this.storeContext(existing.id, input.recipientContext, now);
@@ -398,7 +405,7 @@ export class P2pSendService implements SendActivities {
       now,
       (tx) => claimSendKey(tx, input.fromPartyId, workflowId, 'ledger'),
     );
-    if (!isLedgerSend(t)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+    ownSend(t, input); // judged before anything is stored beside it (T-1906)
     // Right after the transfer and before it is submitted. A separate statement, not the transfer's transaction (TransferService is the
     // one writer of ops.transfer): were it to fail here, the transfer is `created`, no journal exists and no money has moved, the request
     // answers an error, and a retry under the key (above) stores it and goes on. A payment is never lost, never doubled and never
