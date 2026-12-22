@@ -1,19 +1,22 @@
 // T-1346 (REQ-WAL-005, REQ-WAL-012, REQ-ADM-001): each step a closure owes after its commit is recorded once, in `ops.workflow_marker`
 // (write-once, first writer wins), so a step that did not finish can be found and retried (T-1350's sweep) and one that did is never repeated.
-//  - `account_closed`: written in the closure's locked transaction, with `status = 'closed'`: the durable record that the three steps below are owed.
+//  - `account_closed`: written in the closure's locked transaction, with `status = 'closed'`: the durable record that the four steps below are owed.
 //  - `account_closed_audited`: written with the `account.closed` audit row in ONE transaction (the pattern `ErasureService.eraseClosed` uses), so
 //    the row exists exactly once however often this runs.
-//  - `account_closed_revoked`, `account_closed_erased`: written when the Apple revoke and the erasure return.
+//  - `account_closed_grants`, `account_closed_revoked`, `account_closed_erased`: written when ending the assistants' grants (T-1865), the Apple
+//    revoke and the erasure return.
 // Values are ISO timestamps, never PII.
 import type { SocialTokenRevoker } from '../auth/social.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { ERASURE_FLAG, type ErasureService } from '../identity/erasure.ts';
+import { endGrantsFor } from '../oauth/grants.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 
 export const CLOSED_MARKER = 'account_closed';
 export const CLOSED_AUDIT_MARKER = 'account_closed_audited';
+export const CLOSED_GRANTS_MARKER = 'account_closed_grants';
 export const CLOSED_REVOKE_MARKER = 'account_closed_revoked';
 export const CLOSED_ERASE_MARKER = 'account_closed_erased';
 
@@ -30,6 +33,13 @@ export async function recordClosedOnce(db: Database, audit: AuditService, a: { p
     await audit.record({ actorId: a.partyId, actorRole: 'member', action: 'account.closed', subject: a.partyId, reason: 'member closed the account (REQ-WAL-005)', payload: { refunds: [...a.refunds], ...(a.recovered ? { recovered: true } : {}) } }, now, inTx(tx));
     return true;
   });
+}
+
+/** Ends the member's assistant grants, once (T-1865): skipped when its marker exists; the marker is written only when the statement returns. */
+export async function endGrantsOnce(db: Database, partyId: string, now: Date): Promise<void> {
+  if ((await getMarker(db, CLOSED_GRANTS_MARKER, partyId)) !== undefined) return;
+  await endGrantsFor(db, partyId, now);
+  await putMarker(db, { kind: CLOSED_GRANTS_MARKER, subjectId: partyId, value: now.toISOString() });
 }
 
 /** The Apple revoke, once: skipped when its marker exists; the marker is written only when the revoke returns. */
