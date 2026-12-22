@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '@zuz/sdk';
 import type { ConsoleApi, MyInstitution, TokenPair } from './api.ts';
-import { cookieOptions, cookieWrites, decodeLanding, encodeLanding, resolveSession } from './session.ts';
+import { cookieOptions, cookieWrites, inviteCookie, decodeLanding, encodeLanding, resolveSession } from './session.ts';
 
 const YESHIVA = '0190a0a0-0000-7000-8000-0000000000f1';
 const OTHER = '0190a0a0-0000-7000-8000-0000000000f2';
@@ -101,6 +101,16 @@ describe('console session (T-0608, TST-INS-004)', () => {
       ['zuz_console_refresh', '', 0],
     ]);
     expect(cookieWrites(undefined, 'production', now)).toEqual([]);
+  });
+
+  it('the invite cookie is httpOnly, same-site strict and lasts 30 minutes, Secure everywhere but a local console (T-1802)', () => {
+    for (const environment of ['preview', 'staging', 'production']) {
+      expect(inviteCookie('tok', environment)).toEqual({ name: 'zuz_console_invite', value: 'tok', options: { httpOnly: true, sameSite: 'strict', secure: true, path: '/', maxAge: 1800 } });
+    }
+    expect(inviteCookie('tok', 'local').options).toEqual({ httpOnly: true, sameSite: 'strict', secure: false, path: '/', maxAge: 1800 });
+    expect(inviteCookie('clear', 'production')).toMatchObject({ value: '', options: { maxAge: 0, secure: true, sameSite: 'strict', httpOnly: true } });
+    // Ending a session does not end a waiting invite: it is kept across sign-in.
+    expect(cookieWrites('clear', 'production', new Date()).map((w) => w.name)).not.toContain('zuz_console_invite');
   });
 
   it('the landing survives the header round trip with a Hebrew name, and garbage reads as signed out', () => {

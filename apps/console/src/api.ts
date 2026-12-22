@@ -130,6 +130,8 @@ export function memberApi(baseUrl: string, accessToken: string, opts: { fetch?: 
     preferences: (signal?: AbortSignal) => c.get('/me/preferences', signal ? { signal } : {}),
     setTheme: (theme: Schemas['Preferences']['theme']) => c.patch('/me/preferences', { body: { theme } }),
     myApplication: () => c.get('/me/institution-application'),
+    /** T-1802: the person joins an institution's staff with their own token. */
+    acceptStaffInvite: (token: string, signal?: AbortSignal) => c.post('/staff-invites/{token}/accept', { path: { token }, ...(signal ? { signal } : {}) }),
     createApplication: (body: Schemas['InstitutionApplicationRequest'], idempotencyKey: string) => c.post('/institution-applications', { body, idempotencyKey }),
     addSignatory: (id: string, body: { fullName: string; roles: ('board' | 'control' | 'signatory')[]; self?: boolean }, idempotencyKey: string) => c.post('/institution-applications/{id}/signatories', { path: { id }, body, idempotencyKey }),
     proposeAccount: (id: string, body: { holderName: string; iban?: string; routingNumber?: string; accountNumber?: string }) => c.post('/institution-applications/{id}/account', { path: { id }, body }),
