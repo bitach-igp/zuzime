@@ -327,7 +327,7 @@ export class ClosureService {
    *
    * Lock order (every path takes its locks left to right):
    *  - account recovery (`auth/recovery.ts`): its `identity.otp_session` row, then `identity.user_account` `for update`, then that member's
-   *    session, passkey and device rows.
+   *    session and passkey rows, Apple and Google link, token and flow rows, the new `ops.case` row of the revoke, and the device rows (T-1917).
    *  - a session issue, a session refresh, adding a device (`auth/tokens.ts`, `auth/passkeys.ts`) and an assistant approval
    *    (`oauth/consent.ts`): `identity.user_account` `for share` first, then the session, passkey and device rows, or the `agent.grant` row and
    *    then the authorization request (the approval also reads the session and the recovery hold). None of them takes the user row again in a stronger mode.

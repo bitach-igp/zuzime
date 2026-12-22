@@ -3,7 +3,7 @@ Owner: on-call engineer, with the security lead when a sign-in is not the member
 Alert: `Security alert undelivered (ticket)` (`auth.alert_undelivered`, 1 or more in 5 minutes; alarm `<env>-auth-alert-undelivered`, tickets topic)
 Related: REQ-AUTH-008, T-1127; worker job `auth-event-deliver`; tables `ops.auth_event`, `ops.auth_event_attempt`, `ops.auth_event_delivery`; port `notify` (push); RUN-05 for a dead worker
 
-A member signed in on a new device (passkey, Apple/Google or staff SSO) or added a passkey, and the alert telling their other devices was never sent. The sign-in itself already happened. The question this runbook answers is whether that sign-in was the member's.
+A member signed in on a new device (passkey, Apple/Google or staff SSO) or added a passkey, or an Apple or Google sign-in was added to or removed from the account (`sign_in_method_added`, `sign_in_method_removed`; these go to every device), and the alert was never sent. The sign-in or change itself already happened. The question this runbook answers is whether it was the member's.
 
 **Do NOT degrade the notify binding for this alarm, and do not pause any money sweep.** This is not a provider outage (RUN-01 is for that, and its steps would stop every other member's messages). A degraded notify port would also stop the security alerts still waiting to be retried.
 
@@ -25,7 +25,7 @@ A member signed in on a new device (passkey, Apple/Google or staff SSO) or added
 
 ## Resolution path
 For each party in the list, treat the sign-in as possibly an account takeover until it is shown to be the member's:
-- Compare it with the member's sessions on the replica: `select session_id, device_id, created_at, revoked_at from identity.session where party_id = $1 order by created_at desc`. Look for a session created at the event's `occurred_at` on a device the member had not used before. A `passkey_added` event has no session of its own: look at the session that added it (the same time).
+- Compare it with the member's sessions on the replica: `select session_id, device_id, created_at, revoked_at from identity.session where party_id = $1 order by created_at desc`. Look for a session created at the event's `occurred_at` on a device the member had not used before. A `passkey_added` or `sign_in_method_*` event has no session of its own: look at the session that made the change (the same time).
 - Decide whether to reach the member another way. If the new device is the member's usual pattern (a phone replaced, the same time zone, a sign-in they started from support), note it and close. If it is not, or you cannot tell, contact the member over a channel already on file (email or SMS) with the message below. Do not use the push channel that failed.
 - If the member does not recognise it, hand it to the security lead: revoke every session of the party and restrict the account. There is no console action for this yet. The code paths are `TokenService.revokeAll(partyId, reason)` (what OTP recovery uses) and `IdentityRepository.setRestriction`, run as a reviewed one-off by two people, never as a hand-written SQL update. Then follow RUN-07 (data incident) for the account takeover.
 - Do not insert, update or delete rows in `ops.auth_event*` by hand: the tables are insert-only for the app, and a stopped event stays stopped. There is no re-send tool. Contacting the member by another channel is the re-send.

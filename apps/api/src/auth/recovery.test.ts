@@ -1,17 +1,22 @@
 // TST-AUTH-003: recovery via OTP puts the account in a 24 h restricted state (no money out, no new
 // payees, no agent grants) and notifies all bound devices. Within the hold, P2P send is refused
 // with RECOVERY_HOLD.
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Secret } from '@zuz/domain';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { AuthSimulator, NotifySimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
+import { AuthSimulator, FederatedIdPError, NotifySimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
+import { SimulatorHost } from '@zuz/simulators';
+import { createApp, type App } from '../app.ts';
+import { StaticFlags, type FeatureFlags } from '../billing/capabilities.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
+import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
 import { InMemoryIdentityRepository } from './repository.ts';
 import { OtpService } from './otp.ts';
 import { PasskeyService } from './passkeys.ts';
 import { RecoveryService, assertNotRestricted, RECOVERY_HOLD_MS } from './recovery.ts';
+import { SocialTokenRevoker } from './social.ts';
 import { TokenService, generateSigningKey } from './tokens.ts';
 
 async function setup() {
@@ -339,4 +344,164 @@ describe('RecoveryService completes on any instance, all or nothing (T-1884, REQ
       });
     });
   }
+});
+
+// T-1917: a recovery leaves the new passkey as the only way in.
+describe('recovery ends the links (T-1917, TST-AUTH-013)', () => {
+  const NOW = new Date('2026-12-22T09:00:00Z');
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  const base = new StaticFlags();
+  const flags: FeatureFlags = { isOn: (k) => (k === 'auth.social.enabled' ? true : base.isOn(k)), keys: () => base.keys() };
+  let db: TestDatabase;
+  let host: SimulatorHost;
+  let app: App;
+  let seq = 0;
+
+  beforeAll(async () => {
+    db = await createTestDatabase();
+    host = new SimulatorHost();
+    app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags, pii, identity: new PostgresIdentityRepository(db, pii) });
+  }, 60_000);
+  afterAll(async () => db.close());
+
+  const idp = () => host.simulators['federated-idp'];
+  const revoker = () => new SocialTokenRevoker({ db, links: app.services.socialLinks, port: () => idp() });
+
+  async function member() {
+    const n = ++seq;
+    const phone = `+97250${String(1_917_000 + n)}`;
+    const session = async (purpose: 'register' | 'recovery') => {
+      const { otpId } = await app.services.otp.start({ phone, locale: 'en' });
+      return (await app.services.otp.verify({ otpId, code: SIM_OTP_CODE, purpose })).otpSessionToken!;
+    };
+    const signUp = { otpSessionToken: await session('register'), deviceId: `old-${n}`, deviceName: 'old' };
+    const step = await app.services.passkeys.register(signUp);
+    await app.services.passkeys.register({ ...signUp, response: await new SimPasskeyDevice().register(step.options!) });
+    const partyId = (await app.services.identity.findUserByPhone(phone))!.partyId;
+    const name = `t1917m${n}`;
+    const link = async (token: string | undefined = `apple-token-${n}`) => {
+      await app.services.socialLinks.link(partyId, 'apple', { subject: `apple:${name}`, ...(token ? { refreshToken: token } : {}) });
+      await app.services.socialLinks.link(partyId, 'google', { subject: `google:${name}` });
+    };
+    /** Options, then the completion, on `service` (the app's own unless the test brings another). */
+    const prepare = async (service: RecoveryService = app.services.recovery) => {
+      const input = { otpSessionToken: await session('recovery'), deviceId: `new-${n}-${++seq}`, deviceName: 'new' };
+      const options = await service.recover(input);
+      const response = await new SimPasskeyDevice().register(options.options!);
+      return () => service.recover({ ...input, response });
+    };
+    const recover = async () => (await prepare())();
+    const signIn = async (provider: 'apple' | 'google') =>
+      (await dispatch(app, { method: 'POST', url: '/v1/auth/social/sign-in', headers: {}, rawBody: JSON.stringify({ provider, idToken: `ok:${name}:nonce=n1`, nonce: 'n1', deviceId: `social-${n}` }), now: NOW })).status;
+    const links = () => app.services.identity.listSocialLinks(partyId);
+    return { n, partyId, link, prepare, recover, signIn, links };
+  }
+
+  const cases = async (partyId: string) =>
+    (await db.query<{ dedupe_key: string; status: string; payload: { provider: string } }>(`select dedupe_key, status, payload from ops.case where kind = 'apple_revoke_failed' and payload->>'partyId' = $1 order by opened_at, id`, [partyId])).rows;
+  const sealed = async (partyId: string) => (await app.services.identity.findFederatedToken(partyId, 'apple'))!;
+  const hashOf = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+
+  it('after a recovery neither provider signs the person in, and the unfinished link flow is gone', async () => {
+    const m = await member();
+    await m.link();
+    expect([await m.signIn('apple'), await m.signIn('google')]).toEqual([200, 200]);
+    await app.services.identity.saveSocialFlow({ flowId: randomUUID(), state: `st-${m.n}`, mode: 'link', provider: 'google', deviceId: 'd', challenge: 'c', nonce: 'n', partyId: m.partyId, sessionId: randomUUID() }, NOW.toISOString());
+    await m.recover();
+    expect([await m.signIn('apple'), await m.signIn('google')]).toEqual([404, 404]);
+    expect(await m.links()).toEqual([]);
+    expect(await app.services.identity.findFederatedToken(m.partyId, 'apple')).toBeUndefined();
+    expect(await app.services.identity.takeSocialState(`st-${m.n}`, NOW.toISOString())).toBeUndefined();
+  });
+
+  it('a recovery that rolls back keeps both links and opens no case', async () => {
+    const m = await member();
+    await m.link();
+    const identity = app.services.identity;
+    const flaky = Object.assign(Object.create(identity) as typeof identity, { upsertDevice: async () => Promise.reject(new Error('injected')) });
+    const service = new RecoveryService(flaky, app.services.otp, app.services.passkeys, app.services.tokens, new NotifySimulator(), { now: () => NOW }, () => revoker());
+    const complete = await m.prepare(service);
+    const revoke = vi.spyOn(idp(), 'revoke');
+    await expect(complete()).rejects.toThrow('injected');
+    expect(await m.links()).toEqual(['apple', 'google']);
+    expect(await cases(m.partyId)).toEqual([]);
+    expect(revoke).not.toHaveBeenCalled();
+    revoke.mockRestore();
+  });
+
+  it('a revoke that succeeds revokes the stored token under a key of this link and leaves no case open', async () => {
+    const m = await member();
+    await m.link('apple-token-success');
+    const key = `link:${hashOf(await sealed(m.partyId))}:apple-revoke`;
+    const real = idp().revoke.bind(idp());
+    const atRevoke: unknown[] = [];
+    const revoke = vi.spyOn(idp(), 'revoke').mockImplementationOnce(async (...args) => {
+      atRevoke.push(await m.links(), (await cases(m.partyId)).map((c) => c.status));
+      return real(...args);
+    });
+    await m.recover();
+    expect(revoke.mock.calls).toEqual([['apple', 'apple-token-success', key]]);
+    // The link is already gone and the case is already there when the provider is called.
+    expect(atRevoke).toEqual([[], ['open']]);
+    expect((await cases(m.partyId)).map((c) => c.status)).toEqual(['resolved']);
+    revoke.mockRestore();
+  });
+
+  it('a failed Apple revoke leaves one open case and the recovery stands', async () => {
+    const m = await member();
+    await m.link();
+    const revoke = vi.spyOn(idp(), 'revoke').mockRejectedValueOnce(new FederatedIdPError('PROVIDER_UNAVAILABLE', 'down'));
+    const done = await m.recover();
+    expect(done.tokens).toBeDefined();
+    expect(await m.links()).toEqual([]);
+    const open = await cases(m.partyId);
+    expect(open.map((c) => [c.status, c.payload.provider])).toEqual([['open', 'apple']]);
+    expect(JSON.stringify(open)).not.toContain('apple-token');
+    revoke.mockRestore();
+  });
+
+  it('a stop between the commit and the revoke leaves one open case and the recovery stands', async () => {
+    const m = await member();
+    await m.link();
+    const stop = vi.spyOn(SocialTokenRevoker.prototype, 'revokeEnded').mockRejectedValueOnce(new Error('process stopped'));
+    await expect(m.recover()).rejects.toThrow('process stopped');
+    stop.mockRestore();
+    expect(await m.links()).toEqual([]);
+    expect((await app.services.identity.findUser(m.partyId))!.status).toBe('restricted');
+    expect((await cases(m.partyId)).map((c) => c.status)).toEqual(['open']);
+  });
+
+  it('an account with no link, and an Apple link with no stored token, recover with no revoke and no case', async () => {
+    const revoke = vi.spyOn(idp(), 'revoke');
+    const plain = await member();
+    expect((await plain.recover()).tokens).toBeDefined();
+    const bare = await member();
+    await app.services.socialLinks.link(bare.partyId, 'apple', { subject: `apple:bare${bare.n}` });
+    await bare.recover();
+    expect(await bare.links()).toEqual([]);
+    expect(revoke).not.toHaveBeenCalled();
+    expect([...(await cases(plain.partyId)), ...(await cases(bare.partyId))]).toEqual([]);
+    revoke.mockRestore();
+  });
+
+  it('link, recover, link again and recover again revokes two tokens under two keys', async () => {
+    const m = await member();
+    const revoke = vi.spyOn(idp(), 'revoke');
+    await m.link('apple-token-first');
+    await m.recover();
+    await m.link('apple-token-second');
+    await m.recover();
+    expect(revoke.mock.calls.map((c) => c[1])).toEqual(['apple-token-first', 'apple-token-second']);
+    expect(new Set(revoke.mock.calls.map((c) => c[2])).size).toBe(2);
+    expect((await cases(m.partyId)).map((c) => c.status)).toEqual(['resolved', 'resolved']);
+    revoke.mockRestore();
+  });
+
+  it('the links end also with no revoker wired, on the in-memory repository', async () => {
+    const s = await setup();
+    await s.repo.linkFederated({ partyId: s.partyId, provider: 'apple', subject: 'a', refreshTokenSealed: Uint8Array.from([1]), createdAt: 'x' });
+    await s.repo.linkFederated({ partyId: s.partyId, provider: 'google', subject: 'g', createdAt: 'x' });
+    await recover(s);
+    expect(await s.repo.listSocialLinks(s.partyId)).toEqual([]);
+  });
 });
