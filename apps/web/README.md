@@ -53,7 +53,7 @@ WEB_ENV=local LEGAL_API_URL=http://localhost:3000/v1 pnpm --filter @zuz/web dev
 content types and cache control, invalidates CloudFront. GitHub environment variables: `LEGAL_API_URL`, `WEB_BUCKET`,
 `WEB_DISTRIBUTION_ID` (from `terraform output web_bucket_name` / `web_distribution_id`), and optionally `STRIPE_APPLE_PAY_DOMAIN_FILE_CONTENT` (optional in every environment, T-1166; unset, the file is not published).
 `apple-app-site-association` has no extension and is uploaded as `application/json`.
-With `associations_only` (staging only, T-1903) it publishes just the `.well-known` association files that have real ids, without building the site.
+With `associations_only` (staging only, T-1903) it publishes just the `.well-known` association files that have real ids, without building the site; that run reads `AWS_CI_ROLE_ARN`, `AWS_STAGING_ACCOUNT_ID`, `WEB_BUCKET` and `WEB_DISTRIBUTION_ID` from secrets of the `staging` environment (`docs/setup/mobile-release.md`, section 2).
 
 The product origin, the origin of `marketingUrl` in `apps/mobile/store/listing.json`, MUST be served from the bucket this workflow publishes to (`WEB_BUCKET`, behind `WEB_DISTRIBUTION_ID`): every other address in the listing on that origin is a route of this site, and `src/build.test.ts` checks them against the build, not against the host.
 

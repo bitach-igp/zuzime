@@ -49,10 +49,11 @@ certificate of the EAS default keystore; when Google issues the Play App Signing
 | `appleTeamId` | The 10-character Apple Team ID (upper-case letters and digits) | developer.apple.com, Membership details (**H**, after enrolment) |
 | `androidCertSha256` | SHA-256 fingerprint(s) of the signing certificate, 32 colon-separated hex bytes each | Play Console, the app, Setup, App signing: "App signing key certificate" SHA-256 (the key Google signs releases with). Add the "Upload key certificate" too while testing from an uploaded build. `eas credentials` shows the upload key's fingerprint (**H**) |
 
-Change only those two fields in `apps/web/src/app-ids.ts` (and remove `PLACEHOLDER` from them), run `node --test tools/release/*.test.mjs`
-and the web tests (`pnpm --filter @zuz/web test`; the tests that pin today's values must then be updated honestly),
-and redeploy the site with `deploy-web`. `mobile-build.yml` refuses a `production` build while `app-ids.ts` still contains
-`PLACEHOLDER`.
+`androidPackage` and the upload key's entry of `androidCertSha256` are already set. What is left in `apps/web/src/app-ids.ts` is
+`appleTeamId` (replace the whole placeholder) and, once Google issues it, the Play App Signing certificate as a second entry of
+`androidCertSha256`. After either change run `node --test tools/release/*.test.mjs` and the web tests (`pnpm --filter @zuz/web test`;
+the tests that pin today's values must then be updated honestly), and publish with `deploy-web`. `mobile-build.yml` refuses a
+`production` build while `app-ids.ts` still contains `PLACEHOLDER`.
 
 ### Publishing only the Android file to staging (T-1903)
 
@@ -62,6 +63,20 @@ API). `assetlinks.json` can go out alone. A person with the right to dispatch ru
 ```
 gh workflow run deploy-web.yml --ref main -f environment=staging -f associations_only=true
 ```
+
+Before the first run the owner adds four **secrets** (not variables) on the `staging` environment: repository Settings, Environments,
+`staging`, Environment secrets, or from a terminal, where each command asks for the value so it is not typed on the command line:
+
+```
+gh secret set AWS_CI_ROLE_ARN --env staging --repo bitach-igp/zuzime
+gh secret set AWS_STAGING_ACCOUNT_ID --env staging --repo bitach-igp/zuzime
+gh secret set WEB_BUCKET --env staging --repo bitach-igp/zuzime
+gh secret set WEB_DISTRIBUTION_ID --env staging --repo bitach-igp/zuzime
+```
+
+The values are the ones the full deploy takes from the variables of the same names; the bucket and distribution also come from
+`terraform output web_bucket_name` and `web_distribution_id` of `envs/staging`. This run reads only the secrets (and the repository
+variable `AWS_WORKLOAD_REGION`), and names the missing secret when one is unset.
 
 It writes `.well-known/assetlinks.json` (and `apple-app-site-association` only once the Apple Team ID is real) with the content type and
 cache lifetime of a full deploy, invalidates those paths only, and touches no other object. A later full deploy writes the same bytes. It

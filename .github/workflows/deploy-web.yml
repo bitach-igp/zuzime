@@ -243,11 +243,12 @@ jobs:
     environment: staging
     env:
       ENVIRONMENT: ${{ inputs.environment }}
-      WEB_BUCKET: ${{ vars.WEB_BUCKET }}
-      WEB_DISTRIBUTION_ID: ${{ vars.WEB_DISTRIBUTION_ID }}
-      CI_ROLE: ${{ vars.AWS_CI_ROLE_ARN }}
-      DEPLOY_CI_ROLE: ${{ vars.AWS_CI_ROLE_ARN }}
-      STAGING_ACCOUNT: ${{ vars.AWS_STAGING_ACCOUNT_ID }}
+      # Secrets of the `staging` environment, not variables: a public repository prints variables in step headers
+      # (docs/setup/public-repo.md). docs/setup/mobile-release.md says how the owner adds them.
+      WEB_BUCKET: ${{ secrets.WEB_BUCKET }}
+      WEB_DISTRIBUTION_ID: ${{ secrets.WEB_DISTRIBUTION_ID }}
+      CI_ROLE: ${{ secrets.AWS_CI_ROLE_ARN }}
+      STAGING_ACCOUNT: ${{ secrets.AWS_STAGING_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v4
 
@@ -262,12 +263,18 @@ jobs:
             echo "::error::associations_only publishes to staging only."
             exit 1
           fi
-          for name in CI_ROLE STAGING_ACCOUNT AWS_WORKLOAD_REGION WEB_BUCKET WEB_DISTRIBUTION_ID; do
-            if [ -z "${!name:-}" ]; then
-              echo "::error::${name} is not set; see apps/web/README.md and docs/setup/release.md."
-              exit 1
-            fi
-          done
+          missing() { # missing <secret name>: names the secret, never a value
+            echo "::error::Set the secret $1 on the GitHub environment staging; see docs/setup/mobile-release.md."
+            exit 1
+          }
+          [ -n "${CI_ROLE:-}" ] || missing AWS_CI_ROLE_ARN
+          [ -n "${STAGING_ACCOUNT:-}" ] || missing AWS_STAGING_ACCOUNT_ID
+          [ -n "${WEB_BUCKET:-}" ] || missing WEB_BUCKET
+          [ -n "${WEB_DISTRIBUTION_ID:-}" ] || missing WEB_DISTRIBUTION_ID
+          if [ -z "${AWS_WORKLOAD_REGION:-}" ]; then
+            echo "::error::Set the repository variable AWS_WORKLOAD_REGION (staging's region) first; see docs/setup/release.md."
+            exit 1
+          fi
           if ! [[ "$AWS_WORKLOAD_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]]; then
             echo "::error::AWS_WORKLOAD_REGION is not an AWS region name."
             exit 1
@@ -275,7 +282,8 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # render-associations.mjs imports .ts modules, which Node reads without a flag from 22.18.
+          node-version: ^22.18.0
 
       - name: Render the association files
         run: |
@@ -286,7 +294,8 @@ jobs:
       - name: Assume the CI role (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ env.DEPLOY_CI_ROLE }}
+          role-to-assume: ${{ env.CI_ROLE }}
+          mask-aws-account-id: true
           role-session-name: deploy-web-associations-${{ github.run_id }}
           aws-region: ${{ env.AWS_WORKLOAD_REGION }}
 
@@ -298,7 +307,7 @@ jobs:
           set -euo pipefail
           origin="$(aws cloudfront get-distribution --profile deploy --id "$WEB_DISTRIBUTION_ID" --query 'Distribution.DistributionConfig.Origins.Items[0].DomainName' --output text)"
           if [[ "$origin" != "${WEB_BUCKET}.s3."* ]]; then
-            echo "::error::The distribution ${WEB_DISTRIBUTION_ID} does not serve the bucket ${WEB_BUCKET}. Check the variables WEB_BUCKET and WEB_DISTRIBUTION_ID (terraform output web_bucket_name / web_distribution_id)."
+            echo "::error::The distribution does not serve the bucket. Check the secrets WEB_BUCKET and WEB_DISTRIBUTION_ID of the GitHub environment staging (terraform output web_bucket_name / web_distribution_id)."
             exit 1
           fi
 

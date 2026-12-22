@@ -148,6 +148,26 @@ a redirect. The entitlements and the Android filter name the apex `zuzime.com`, 
   The Play App Signing certificate still has to be added when Google issues it.
   Note that the distribution answers a missing path with `index.html` and status 200 (single-page fallback): check the body and the content type, not only the status.
 
+### Publishing `assetlinks.json` to staging by hand (T-1903)
+
+For staging only, when the `deploy-web` run with `associations_only` cannot be used. Never for prod. On a machine with Node 22.18 or
+later, in a checkout of `main`, render the file (in PowerShell set `$env:ENVIRONMENT = 'staging'` first and drop the prefix):
+
+```
+ENVIRONMENT=staging node tools/release/render-associations.mjs out-associations
+```
+
+In AWS CloudShell, signed in to the staging account in the staging region, upload `out-associations/assetlinks.json` (Actions, Upload
+file), then write that one object and invalidate only its path. The bucket and distribution are the `terraform output` values
+`web_bucket_name` and `web_distribution_id` of `envs/staging`; do not paste them into the repository, an issue or a pull request.
+
+```
+aws s3 cp assetlinks.json "s3://<WEB_BUCKET>/.well-known/assetlinks.json" --content-type "application/json" --cache-control "public, max-age=300"
+aws cloudfront create-invalidation --distribution-id "<WEB_DISTRIBUTION_ID>" --paths "/.well-known/assetlinks.json"
+```
+
+Upload nothing else from the output folder and never use `aws s3 sync`. Then check the body as in step 4 below.
+
 ### Owner steps
 
 1. Delegation: `zuzime.com` must already be delegated to the zone in `club-shared` (step 3 above). `staging.zuzime.com` is a name in the same zone, so it

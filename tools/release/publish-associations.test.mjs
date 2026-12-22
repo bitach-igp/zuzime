@@ -126,10 +126,58 @@ test('with no assetlinks.json rendered it fails before any call', (t) => {
 
 test('the job uses the existing roles, checks the distribution, builds no site and needs no install', () => {
   const text = job('associations');
-  assert.match(text, /role-to-assume: \$\{\{ env\.DEPLOY_CI_ROLE \}\}/);
+  assert.match(text, /role-to-assume: \$\{\{ env\.CI_ROLE \}\}/);
   assert.match(text, /bash "\$GITHUB_WORKSPACE\/tools\/release\/deploy\/configure-profiles\.sh"/);
-  assert.equal(runOf(text, 'The distribution serves the bucket'), runOf(job('deploy'), 'The distribution serves the bucket'));
+  assert.match(text, /node-version: \^22\.18\.0\n/);
   assert.doesNotMatch(text, /pnpm|LEGAL_API_URL|s3 sync|s3 rm|delete|--recursive|'\/\*'/);
+});
+
+// The four values of this public repository's job: env name to the secret (on the `staging` environment) it is read from.
+const SECRETS = { CI_ROLE: 'AWS_CI_ROLE_ARN', STAGING_ACCOUNT: 'AWS_STAGING_ACCOUNT_ID', WEB_BUCKET: 'WEB_BUCKET', WEB_DISTRIBUTION_ID: 'WEB_DISTRIBUTION_ID' };
+const VALUES = { CI_ROLE: 'value-of-role', STAGING_ACCOUNT: 'value-of-account', WEB_BUCKET: 'value-of-bucket', WEB_DISTRIBUTION_ID: 'value-of-distribution' };
+
+test('the job reads the role, the account, the bucket and the distribution from secrets, never from variables, and masks the account id', () => {
+  const text = job('associations');
+  for (const [env, secret] of Object.entries(SECRETS)) {
+    assert.ok(text.includes(`\n      ${env}: \${{ secrets.${secret} }}\n`), env);
+    assert.ok(!text.includes(`vars.${secret}`), `vars.${secret}`);
+  }
+  assert.deepEqual([...text.matchAll(/vars\.(\w+)/g)].map((m) => m[1]), []);
+  assert.match(text, /uses: aws-actions\/configure-aws-credentials@v4\n {8}with:\n(?: {10}.*\n)*? {10}mask-aws-account-id: true\n/);
+  // No line that prints names one of the four variables' values.
+  const printing = text.split('\n').filter((l) => /\b(echo|printf|tee|cat)\b/.test(l));
+  assert.ok(printing.length > 0);
+  for (const l of printing) assert.doesNotMatch(l, /\$\{?!?(CI_ROLE|STAGING_ACCOUNT|WEB_BUCKET|WEB_DISTRIBUTION_ID|origin|name)\b/, l);
+  assert.doesNotMatch(text, /set -x|\bprintenv\b|^\s*env\s*$/m);
+});
+
+test('a missing secret is refused by its name, and no value is printed on any failure', (t) => {
+  const script = runOf(job('associations'), CHECK);
+  const good = { ENVIRONMENT: 'staging', GITHUB_REF: 'refs/heads/main', AWS_WORKLOAD_REGION: 'xx-test-1', ...VALUES };
+  for (const [env, secret] of Object.entries(SECRETS)) {
+    const res = shell(script, { ...good, [env]: '' });
+    assert.notEqual(res.status, 0, env);
+    assert.ok(res.stdout.includes(`secret ${secret} `), `${env}: ${res.stdout}`);
+    assert.doesNotMatch(res.stdout + res.stderr, /value-of-/);
+  }
+  // A distribution that serves another bucket.
+  const bin = temp(t);
+  fs.writeFileSync(path.join(bin, 'aws'), '#!/usr/bin/env bash\necho other.s3.example\n', { mode: 0o755 });
+  const res = shell(runOf(job('associations'), 'The distribution serves the bucket'), { PATH: `${bin}:${process.env.PATH}`, ...VALUES });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stdout, /WEB_DISTRIBUTION_ID/);
+  assert.doesNotMatch(res.stdout + res.stderr, /value-of-|other\.s3/);
+});
+
+test('the docs say how to add the four environment secrets and how to publish the one file by hand', () => {
+  const runbook = read('docs/setup/mobile-release.md');
+  for (const secret of Object.values(SECRETS)) assert.ok(runbook.includes(`gh secret set ${secret} --env staging`), secret);
+  const domain = read('docs/setup/domain.md');
+  for (const part of [
+    'ENVIRONMENT=staging node tools/release/render-associations.mjs',
+    'aws s3 cp assetlinks.json "s3://<WEB_BUCKET>/.well-known/assetlinks.json" --content-type "application/json" --cache-control "public, max-age=300"',
+    'aws cloudfront create-invalidation --distribution-id "<WEB_DISTRIBUTION_ID>" --paths "/.well-known/assetlinks.json"',
+  ]) assert.ok(domain.includes(part), part);
 });
 
 test('the runbook gives the dispatch, the key hash of this certificate and the Play certificate still to add', () => {
