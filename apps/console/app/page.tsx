@@ -8,6 +8,7 @@ import { fmt } from '../src/allowances.ts';
 import { t } from '../src/i18n.ts';
 import { requestContext } from '../src/request.ts';
 import { decodeLanding, LANDING_HEADER } from '../src/session.ts';
+import { ImportLink } from './roster/ImportLink.tsx';
 import { signOut } from './sign-in/actions.ts';
 
 /** I01 (T-0633): someone with no institution continues their application, or starts one while applications are open. */
@@ -68,7 +69,12 @@ export default async function Home() {
           <div className="card" data-testid="dash-funnel">
             <h2>{t('dash.funnel', locale)}</h2>
             {isEmpty(d) ? (
-              <p data-testid="dash-empty">{t('dash.empty', locale)}</p>
+              <>
+                <p data-testid="dash-empty">{t('dash.empty', locale)}</p>
+                <p>
+                  <ImportLink locale={locale} />
+                </p>
+              </>
             ) : (
               <dl>
                 {(['invited', 'verified', 'active'] as const).map((k) => (
