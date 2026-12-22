@@ -4,8 +4,7 @@
 // stay strings (node-postgres never parses int8 to a JS number unless told to, and nothing here tells it),
 // errors keep their Postgres `code`, and `rowCount` is a number, never null.
 import pg from 'pg';
-import { DomainError } from '@zuz/domain';
-import type { Database, QueryResult, SqlClient } from './db.ts';
+import { DatabaseUnavailableError, type Database, type QueryResult, type SqlClient } from './db.ts';
 
 /** How long a query or transaction waits for a connection before it fails. */
 export const CONNECT_TIMEOUT_MS = 30_000;
@@ -41,14 +40,10 @@ export interface PgOptions {
 export const servicePoolOptions = (poolMax: number, role?: 'api' | 'jit'): PgOptions =>
   role === 'jit' ? { max: poolMax } : { max: Math.max(1, poolMax - VENDOR_KEY_POOL_MAX), vendorKeyMax: VENDOR_KEY_POOL_MAX };
 
-/** No connection in time, or the transaction's connection was lost: retryable. The cause stays off the problem body. */
-const unavailable = (cause: unknown): DomainError =>
-  Object.assign(new DomainError('PROVIDER_UNAVAILABLE', 'The service is busy right now. Please try again.'), { cause });
-
 /** node-postgres has no code for these two; pg.test.ts and leg-claim.pg.test.ts hold the texts. */
 const POOL_TIMEOUT = /^(timeout exceeded when trying to connect|Connection terminated due to connection timeout)$/;
 const orUnavailable = (e: unknown): never => {
-  throw e instanceof Error && POOL_TIMEOUT.test(e.message) ? unavailable(e) : e;
+  throw e instanceof Error && POOL_TIMEOUT.test(e.message) ? new DatabaseUnavailableError(e) : e;
 };
 
 const wrap = (q: pg.Pool | pg.PoolClient): SqlClient => ({
@@ -115,7 +110,7 @@ export function createPgDatabase(url: string, opts: PgOptions = {}): PooledPgDat
           (rollbackError: unknown) => lost ?? (rollbackError instanceof Error ? rollbackError : true),
         );
         release(broken);
-        throw broken ? unavailable(e) : e;
+        throw broken ? new DatabaseUnavailableError(e) : e;
       }
     },
     close: async () => {

@@ -3,7 +3,7 @@
 // The vendor key ledger uses its own bounded connections, a wait for a connection is a retryable error, the claim transaction may stay idle
 // for as long as the bank call takes, and a claim that loses its connection rejects the work; a replay under the same key makes one payment.
 // Runs only when TEST_PG_URL (owner: ends backends) and TEST_PG_URL_APP name a migrated Postgres 16; CI's `postgres` job runs it.
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { FakeCrowded } from '@zuz/adapters';
 import { money, Secret, uuidv7 } from '@zuz/domain';
@@ -35,7 +35,9 @@ const deferred = () => {
 
 run('T-1905 a bank call under a leg claim on real Postgres', () => {
   let admin: PooledPgDatabase;
-  const fake = new FakeCrowded({ token: TOKEN });
+  const fake = new FakeCrowded({ token: TOKEN, now: () => NOW });
+  // The fake numbers its ids from 1 in every process and the database keeps the payment refs: each run starts somewhere else (as `freshSimulatorIds`).
+  Reflect.set(fake, 'n', randomInt(1_000_000, 900_000_000));
   const chapter = fake.seedChapter();
   const open: PooledPgDatabase[] = [];
   /** Held around the bank's book payment: `before` the bank sees it, or `after` it booked it and before the answer returns. */
@@ -136,7 +138,7 @@ run('T-1905 a bank call under a leg claim on real Postgres', () => {
     expect(paid(before)).toBe(24n);
   }, 60_000);
 
-  it('answers a retryable PROVIDER_UNAVAILABLE, not a hang, when the key ledger has no free connection; the replay pays once', async () => {
+  it("answers a retryable PROVIDER_UNAVAILABLE, not a hang, when the key ledger has no free connection (the adapter's ledger guard); the replay pays once", async () => {
     const p = processOf({ vendorKeyMax: 1, vendorKeyConnectTimeoutMs: 300 });
     const toRef = await account(p.port);
     const before = fake.checkingBalance(chapter);
@@ -149,14 +151,14 @@ run('T-1905 a bank call under a leg claim on real Postgres', () => {
     expect(paid(before)).toBe(1n);
   }, 30_000);
 
-  it('answers a retryable PROVIDER_UNAVAILABLE when no connection is free for the claim', async () => {
+  it('answers a retryable database error when no connection is free for the claim', async () => {
     const p = processOf({ max: 1, connectTimeoutMs: 300 });
     const toRef = await account(p.port);
     const before = fake.checkingBalance(chapter);
     const free = deferred();
     const busy = p.db.transaction(() => free.p);
     try {
-      await expect(leg(p, newKey(), toRef)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      await expect(leg(p, newKey(), toRef)).rejects.toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
     } finally {
       free.release();
       await busy;
@@ -194,8 +196,10 @@ run('T-1905 a bank call under a leg claim on real Postgres', () => {
       await held.entered;
       await endClaim(p.name);
       held.release();
-      expect(await first).toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      expect(await first).toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
       expect(await stateOf(key)).toBe('submitted');
+      // The replay reads the payment back under its key and takes its ref; the next run reads that ref's status.
+      await expect(leg(p, key, toRef)).resolves.toMatchObject({ state: 'pending' });
       await expect(leg(p, key, toRef)).resolves.toMatchObject({ state: 'settled' });
       expect(await stateOf(key)).toBe('settled');
       expect(paid(before)).toBe(1n);
@@ -219,10 +223,28 @@ run('T-1905 a bank call under a leg claim on real Postgres', () => {
     // The lock is free: the second process asks the bank under the same key, and the bank books it once.
     await expect(leg(two, key, toRef)).resolves.toMatchObject({ state: 'settled' });
     held.release();
-    expect(await first).toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await first).toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
     expect(bookPosts - posts).toBe(2);
     expect(paid(before)).toBe(1n);
     await expect(leg(one, key, toRef)).resolves.toMatchObject({ state: 'settled' });
+    expect(paid(before)).toBe(1n);
+  }, 30_000);
+
+  it('answers a retryable database error to a second run of the same leg that waits past the statement timeout', async () => {
+    const one = processOf();
+    const two = processOf({ statementTimeoutMs: 300 });
+    const toRef = await account(one.port);
+    const before = fake.checkingBalance(chapter);
+    const key = newKey();
+    const held = hold('before');
+    const first = leg(one, key, toRef);
+    await held.entered;
+    try {
+      await expect(leg(two, key, toRef)).rejects.toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
+    } finally {
+      held.release();
+    }
+    await expect(first).resolves.toMatchObject({ state: 'settled' });
     expect(paid(before)).toBe(1n);
   }, 30_000);
 
@@ -270,5 +292,82 @@ run('T-1905 a bank call under a leg claim on real Postgres', () => {
     const service = new InstitutionUsBanking({ db: p.db, flags: new StaticFlags(undefined, { [US_BANKING_FLAG]: true }), audit: new AuditService(p.db), kyb: undefined as never, registry, platformEntityRef: () => undefined });
     const body = { holder: 'institution', usEntity: { legalName: 'Example Friends', ein: '12-3456789' } };
     await expect(service.link(await institution(), uuidv7(), body, `link-${uuidv7()}`, '203.0.113.7', NOW)).resolves.toMatchObject({ holder: 'institution' });
+  }, 30_000);
+
+  /** A bank answer held until `release`, so the claim can be ended while the call is out. */
+  const parked = () => {
+    const entered = deferred();
+    const go = deferred();
+    const park = <T,>(value: Promise<T>): Promise<T> => {
+      entered.release();
+      return go.p.then(() => value);
+    };
+    return { park, entered: entered.p, release: go.release };
+  };
+
+  it('rejects an account opening that loses its connection while the bank call is out, and the replay opens it', async () => {
+    const p = processOf();
+    const held = parked();
+    let lose = true;
+    class ParkedBank extends MemberAccountSimulator {
+      override openAccount(...args: Parameters<MemberAccountSimulator['openAccount']>) {
+        const out = super.openAccount(...args);
+        if (!lose) return out;
+        lose = false;
+        return held.park(out);
+      }
+    }
+    const bank = new ParkedBank(fixedClock(NOW.toISOString()));
+    freshSimulatorIds([bank]);
+    const enrolmentId = uuidv7();
+    await admin.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, 'active')`, [enrolmentId, await institution(), uuidv7()]);
+    const service = new MemberAccountService({
+      db: p.db,
+      flags: new StaticFlags(undefined, { [PER_DIEM_FLAG]: true }),
+      port: bank,
+      provider: 'simulator',
+      homeOf: async () => `h:${chapter}`,
+      owners: { read: async () => ({ owner: { firstName: 'Noa', lastName: 'Example', email: 'lost@example.test', mobile: '+14155560002' } }) },
+      eligible: async () => true,
+    });
+    const first = service.open({ enrolmentId }, NOW).then(
+      (r) => r,
+      (e: unknown) => e,
+    );
+    await held.entered;
+    await endClaim(p.name);
+    held.release();
+    expect(await first).toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
+    await expect(service.open({ enrolmentId }, NOW)).resolves.toMatchObject({ created: true, status: 'open' });
+  }, 30_000);
+
+  it('rejects a US banking link that loses its connection while the bank call is out, and the replay links it', async () => {
+    const p = processOf();
+    const held = parked();
+    let lose = true;
+    class ParkedBank extends InstitutionBankingSimulator {
+      override createEntity(...args: Parameters<InstitutionBankingSimulator['createEntity']>) {
+        const out = super.createEntity(...args);
+        if (!lose) return out;
+        lose = false;
+        return held.park(out);
+      }
+    }
+    const port = new ParkedBank(fixedClock(NOW.toISOString()) as AdvanceableClock);
+    freshSimulatorIds([port]);
+    const registry = { resolve: () => port, bindingFor: () => ({ provider: 'simulator' }) } as unknown as ProviderRegistry;
+    const service = new InstitutionUsBanking({ db: p.db, flags: new StaticFlags(undefined, { [US_BANKING_FLAG]: true }), audit: new AuditService(p.db), kyb: undefined as never, registry, platformEntityRef: () => undefined });
+    const body = { holder: 'institution', usEntity: { legalName: 'Example Friends', ein: '12-3456789' } };
+    const id = await institution();
+    const key = `link-${uuidv7()}`;
+    const first = service.link(id, uuidv7(), body, key, '203.0.113.7', NOW).then(
+      (r) => r,
+      (e: unknown) => e,
+    );
+    await held.entered;
+    await endClaim(p.name);
+    held.release();
+    expect(await first).toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
+    await expect(service.link(id, uuidv7(), body, key, '203.0.113.7', NOW)).resolves.toMatchObject({ holder: 'institution' });
   }, 30_000);
 });

@@ -4,11 +4,12 @@
 // that keeps commit and rollback unambiguous.
 import type { PGlite } from '@electric-sql/pglite';
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
-import { uuidv7 } from '@zuz/domain';
+import { DomainError, uuidv7 } from '@zuz/domain';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Secret } from '@zuz/domain';
-import { isPgError, PG, type SqlClient } from './db.ts';
+import { DatabaseUnavailableError, isPgError, PG, type SqlClient } from './db.ts';
+import { toProblem } from './http.ts';
 import { createPgDatabase, servicePoolOptions, type PgDatabase } from './pg.ts';
 import { overridesFromConfig } from './registry.ts';
 import { createMigratedPGlite } from './test-db.ts';
@@ -162,7 +163,7 @@ describe('createPgDatabase under a claim (T-1905)', () => {
     const { seen, restore } = checkouts();
     try {
       const err = await pool.transaction(async () => void seen.at(-1)!.emit('error', new Error('server closed the connection'))).catch((e: unknown) => e);
-      expect(err).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', extra: {} });
+      expect(err).toMatchObject({ name: 'DatabaseUnavailableError', code: 'DATABASE_UNAVAILABLE' });
       await pool.transaction(async (tx) => tx.query('select 1'));
       expect(seen[1]).not.toBe(seen[0]);
     } finally {
@@ -171,16 +172,24 @@ describe('createPgDatabase under a claim (T-1905)', () => {
     await pool.close();
   });
 
-  it('fails a wait for a connection as PROVIDER_UNAVAILABLE, for a query and for a transaction', async () => {
+  it('fails a wait for a connection as a database error, for a query and for a transaction', async () => {
     const pool = createPgDatabase(url(), { max: 1, connectTimeoutMs: 100 });
     let free!: () => void;
     const held = pool.transaction(() => new Promise<void>((r) => (free = r)));
     await new Promise((r) => setTimeout(r, 50));
-    await expect(pool.query('select 1')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
-    await expect(pool.transaction(async () => undefined)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(pool.query('select 1')).rejects.toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
+    await expect(pool.transaction(async () => undefined)).rejects.toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
     free();
     await held;
     await pool.close();
+  });
+
+  it('is never an error of the domain or of a provider, and clients are told to retry (503)', () => {
+    const e = new DatabaseUnavailableError(new Error('the cause stays off the problem body'));
+    expect(e).not.toBeInstanceOf(DomainError);
+    expect(e.code).not.toBe('PROVIDER_UNAVAILABLE');
+    expect(toProblem(e, 'trace-1')).toMatchObject({ status: 503, body: { status: 503, code: 'PROVIDER_UNAVAILABLE', detail: e.message, traceId: 'trace-1' } });
+    expect(JSON.stringify(toProblem(e, 'trace-1'))).not.toContain('the cause stays off');
   });
 
   it('keeps the vendor key connections inside the service pool size', () => {
