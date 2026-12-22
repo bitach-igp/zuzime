@@ -4,11 +4,14 @@ import { useEffect } from 'react';
 import { Banner, Button, Card, ListRow, Screen, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { useParams } from '../../src/navigation.ts';
 import type { CardModel, LostReason } from './card.model.ts';
-import { useCardModel } from './index.tsx';
+import { useChosenCard, useCardModel } from './index.tsx';
 
 export default function LostCardScreen() {
-  return <LostCardView model={useCardModel()} />;
+  const model = useCardModel();
+  useChosenCard(model, useParams()['card']);
+  return <LostCardView model={model} />;
 }
 
 const REASONS: LostReason[] = ['lost', 'stolen', 'damaged'];
@@ -23,12 +26,16 @@ export function LostCardView({ model }: { model: CardModel }) {
       {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="lost-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="lost-done" /> : null}
-      <Txt>{t('card.lost.body', locale)}</Txt>
-      <Card>
-        {REASONS.map((r, i) => (
-          <ListRow key={r} title={t(`card.lost.reason.${r}`, locale)} onPress={() => void model.reportLost(r)} last={i === REASONS.length - 1} testID={`lost-${r}`} />
-        ))}
-      </Card>
+      {card && card.status !== 'closed' ? (
+        <>
+          <Txt>{t('card.lost.body', locale)}</Txt>
+          <Card>
+            {REASONS.map((r, i) => (
+              <ListRow key={r} title={t(`card.lost.reason.${r}`, locale)} onPress={() => void model.reportLost(r)} last={i === REASONS.length - 1} testID={`lost-${r}`} />
+            ))}
+          </Card>
+        </>
+      ) : null}
       {card?.status === 'active' || card?.status === 'inactive' ? <Button label={t('card.freeze', locale)} variant="secondary" onPress={() => void model.freeze()} loading={s.busy} testID="lost-freeze" /> : null}
     </Screen>
   );

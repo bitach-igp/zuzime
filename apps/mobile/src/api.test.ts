@@ -296,6 +296,39 @@ describe('per-diem binding (T-1355)', () => {
   });
 });
 
+// TST-CRD-004: every card status change except a freeze takes the passkey step-up.
+describe('card status step-up (T-1771)', () => {
+  function wire() {
+    const seen: { url: string; body: unknown; headers: Headers }[] = [];
+    let stepUps = 0;
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      seen.push({ url: new URL(url).pathname, body: JSON.parse(String(init?.body)), headers: new Headers(init?.headers) });
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getStepUpToken: () => { stepUps += 1; return 'STEP-UP'; } });
+    return { api: sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]), seen, stepUps: () => stepUps };
+  }
+
+  it('frozen sends no step-up', async () => {
+    const { api, seen, stepUps } = wire();
+    await api.cards.setStatus('c1', 'frozen', 'k-12345678');
+    expect([seen[0]!.url, seen[0]!.body, seen[0]!.headers.get('idempotency-key')]).toEqual(['/v1/cards/c1/status', { status: 'frozen' }, 'k-12345678']);
+    expect(seen[0]!.headers.get('x-step-up')).toBeNull();
+    expect(stepUps()).toBe(0);
+  });
+
+  it.each([
+    ['active', undefined],
+    ['closed', 'stolen'],
+  ] as const)('%s sends one step-up with the key and reason unchanged', async (status, reason) => {
+    const { api, seen, stepUps } = wire();
+    await api.cards.setStatus('c1', status, 'k-87654321', reason);
+    expect([seen[0]!.url, seen[0]!.body, seen[0]!.headers.get('idempotency-key')]).toEqual(['/v1/cards/c1/status', { status, ...(reason ? { reason } : {}) }, 'k-87654321']);
+    expect(seen[0]!.headers.get('x-step-up')).toBe('STEP-UP');
+    expect(stepUps()).toBe(1);
+  });
+});
+
 // T-1372 (TST-WAL-015): the seven funding-link operations over the SDK. Only invite and accept carry a key; none takes a step-up.
 describe('funding-link binding (T-1372)', () => {
   type Seen = { method: string; url: string; search: string; body: unknown; headers: Record<string, string> };
@@ -467,5 +500,19 @@ describe('problemMoney (T-1423)', () => {
     const plain = Object.assign(new Error('x'), { code: 'LIMIT_EXCEEDED', remaining: '100', currency: 'ILS' });
     expect(problemMoney(plain, 'remaining')).toBeUndefined();
     expect(problemMoney(undefined, 'available')).toBeUndefined();
+  });
+});
+
+describe('payment request cancel binding (T-1750)', () => {
+  it('posts to the cancel path of that request with the caller\'s idempotency key', async () => {
+    const seen: unknown[] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      seen.push([init?.method, new URL(url).pathname, new Headers(init?.headers).get('idempotency-key')]);
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch });
+    const api = sdkApi(client, memorySession('install-7f3a'), { esim: {}, concierge: {} } as unknown as Parameters<typeof sdkApi>[2]);
+    await api.pay.cancelRequest('r1', 'cancel-request-r1');
+    expect(seen).toEqual([['POST', '/v1/requests/r1/cancel', 'cancel-request-r1']]);
   });
 });

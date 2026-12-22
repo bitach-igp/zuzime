@@ -10,7 +10,7 @@ Nothing here was run: no build has been made, no store was contacted, no device 
 | Blocker | What it stops | Card |
 |---|---|---|
 | `https://api.zuzime.com` is created by Terraform since T-1174 (an alias of the IL API for phase 1, the member token issuer's name) but the record exists only after the owner's next apply of `envs/prod` | **A `production` build is BLOCKED** until that apply has run and the smoke suite has passed against `https://api.zuzime.com` (it would otherwise point at a host that does not resolve). The owner confirmed `api.zuzime.com`; the mobile config enforces it | T-1174 (built; apply is the owner's) |
-| The apex `zuzime.com` serves the site and the `.well-known` files since T-1178, but only after the owner's apply of `envs/staging` and `envs/prod`, a deploy of the web site with the real Apple Team ID and Android fingerprint in `apps/web/src/app-ids.ts` (placeholders today), and no other CloudFront distribution holding the alias | **Blocks T-0059**: passkeys and universal links cannot be verified on a device until then | owner apply + `app-ids.ts` (T-1178 built) |
+| The apex `zuzime.com` serves the site and the `.well-known` files since T-1178, but only after the owner's apply of `envs/staging` and `envs/prod`, a deploy of the web site with the real Apple Team ID in `apps/web/src/app-ids.ts` (a placeholder today; the Android upload-key fingerprint is set, T-1903, and can be published to staging alone, section 2), and no other CloudFront distribution holding the alias | **Blocks T-0059**: passkeys and universal links cannot be verified on a device until then | owner apply + `app-ids.ts` (T-1178 built) |
 | The staging apex `staging.zuzime.com` needs the same apply and the same `app-ids.ts` values for the `review` build | The review build's passkeys and links | owner apply (T-1178 built) |
 | The reviewer's sign-in needs a real passkey ceremony on staging: the API side is built (staging runs the WebAuthn leg on `staging.zuzime.com`), but the app cannot create a passkey until native passkeys exist, and staging needs its first apply and the real ids (section 8) | **Blocks the store submission** | T-1175 (design), T-1210 to T-1214 (built), T-0059, T-0060, T-0058 ids |
 | Before any process binds a non-simulated sign-in code leg, the End User Messaging protect configuration's country rule set and the account's monthly text message spend limit must be set, and the sender registered for every country a member's number is in where that country requires it (setting names: `docs/setup/notify-aws.md`, "Sign-in codes"). The `production` build binds `PROVIDER_AUTH_OTP=eum-sms` with the real passkey leg (the T-1176 guard accepts no simulated `auth` port there); staging keeps `PROVIDER_AUTH_OTP=sim` for the store reviewer (R2). Migrations `identity/0019` and `identity/0020` are applied and verified on a fresh Postgres | Any process that binds `eum-sms`, so any `production` build | T-1176, T-1692 (#1194), T-1700 (#1200) |
@@ -39,18 +39,64 @@ choose, and it cannot change once `eas init` has run).
 ## 2. What the web site still needs from a person
 
 `apps/web` renders `/.well-known/apple-app-site-association` and `/.well-known/assetlinks.json` from `apps/web/src/app-ids.ts`. After
-this card two of its four fields are real. The other two are **placeholders on purpose** (an invented value would break passkeys and
-universal links silently) and a staging or production site build refuses them until they are set:
+T-1903 three of its four fields are real. `appleTeamId` is a **placeholder on purpose** (an invented value would break passkeys and
+universal links silently) and a staging or production site build refuses it until it is set. `androidCertSha256` holds the upload key
+certificate of the EAS default keystore; when Google issues the Play App Signing key, its certificate must be added as a second entry
+(apps installed from Play are signed with that key, so without it their passkeys and links fail):
 
 | Field | Input | Where a person gets it |
 |---|---|---|
 | `appleTeamId` | The 10-character Apple Team ID (upper-case letters and digits) | developer.apple.com, Membership details (**H**, after enrolment) |
 | `androidCertSha256` | SHA-256 fingerprint(s) of the signing certificate, 32 colon-separated hex bytes each | Play Console, the app, Setup, App signing: "App signing key certificate" SHA-256 (the key Google signs releases with). Add the "Upload key certificate" too while testing from an uploaded build. `eas credentials` shows the upload key's fingerprint (**H**) |
 
-Change only those two fields in `apps/web/src/app-ids.ts` (and remove `PLACEHOLDER` from them), run `node --test tools/release/*.test.mjs`
-and the web tests (`pnpm --filter @zuz/web test`; the test that says the two stay placeholders must then be updated honestly),
-and redeploy the site with `deploy-web`. `mobile-build.yml` refuses a `production` build while `app-ids.ts` still contains
-`PLACEHOLDER`.
+`androidPackage` and the upload key's entry of `androidCertSha256` are already set. What is left in `apps/web/src/app-ids.ts` is
+`appleTeamId` (replace the whole placeholder) and, once Google issues it, the Play App Signing certificate as a second entry of
+`androidCertSha256`. After either change run `node --test tools/release/*.test.mjs` and the web tests (`pnpm --filter @zuz/web test`;
+the tests that pin today's values must then be updated honestly), and publish with `deploy-web`. `mobile-build.yml` refuses a
+`production` build while `app-ids.ts` still contains `PLACEHOLDER`.
+
+### Publishing only the Android file to staging (T-1903)
+
+The staging site cannot be built yet (Apple Team ID, support address and join link are placeholders, and the legal pages come from the
+API). `assetlinks.json` can go out alone. A person with the right to dispatch runs, after the change is on `main`:
+
+```
+gh workflow run deploy-web.yml --ref main -f environment=staging -f associations_only=true
+```
+
+Before the first run the owner adds four **secrets** (not variables) on the `staging` environment: repository Settings, Environments,
+`staging`, Environment secrets, or from a terminal, where each command asks for the value so it is not typed on the command line:
+
+```
+gh secret set AWS_CI_ROLE_ARN --env staging --repo bitach-igp/zuzime
+gh secret set AWS_STAGING_ACCOUNT_ID --env staging --repo bitach-igp/zuzime
+gh secret set WEB_BUCKET --env staging --repo bitach-igp/zuzime
+gh secret set WEB_DISTRIBUTION_ID --env staging --repo bitach-igp/zuzime
+```
+
+The values are the ones the full deploy takes from the variables of the same names; the bucket and distribution also come from
+`terraform output web_bucket_name` and `web_distribution_id` of `envs/staging`. This run reads only the secrets (and the repository
+variable `AWS_WORKLOAD_REGION`), and names the missing secret when one is unset.
+
+It writes `.well-known/assetlinks.json` (and `apple-app-site-association` only once the Apple Team ID is real) with the content type and
+cache lifetime of a full deploy, invalidates those paths only, and touches no other object. A later full deploy writes the same bytes. It
+needs the staging web bucket and distribution to exist. Then check `https://staging.zuzime.com/.well-known/assetlinks.json` as in
+`docs/setup/domain.md`: the body, not only the status, because a missing path answers with the landing page.
+
+The API needs the matching origin: the staging Terraform variable, applied by the owner, takes the base64url SHA-256 of the same
+certificate. For the certificate in `app-ids.ts` today:
+
+```
+auth_android_apk_key_hashes = ["6Vl0JtQM45hmbGNjAJ2VYaJMmgGNjJ8V0nvGJ-w9d9g"]
+```
+
+To derive it for another certificate (`apkKeyHash` in `apps/web/src/well-known.ts` does the same):
+
+```
+node -e "console.log(Buffer.from(process.argv[1].replaceAll(':',''),'hex').toString('base64url'))" AA:BB:...
+```
+
+The Play App Signing certificate, once issued, is added to both `androidCertSha256` and this list.
 
 **The files must be served at `https://zuzime.com/.well-known/...`** (the apex), because that is the domain in the entitlements.
 Since T-1178 the Terraform serves the apex as an alias of the web distribution, with no redirect, in both environments (`docs/setup/domain.md`, section on the apex). **Until the owner applies it** (and deploys the site with the real ids), the apex serves nothing and passkeys and links on a device do not work. The `review` build needs the real ids on the **staging** site too (`staging.zuzime.com`), so staging needs the same apply and the same `app-ids.ts` values. Apple also requires the AASA file over HTTPS with no redirect, as
@@ -66,16 +112,16 @@ filter in `app.json`; iOS in the AASA `components` (`apps/web/src/well-known.ts`
 
 ## 3. Build profiles (`apps/mobile/eas.json`)
 
-Each profile sets exactly two build-time values; there are no secrets in the file (a test checks). The app refuses a bad pair at
+Each profile sets its build-time values (the API and the environment, and outside `development` the support e-mail) and pins `node`; there are no secrets in the file (a test checks). The app refuses a bad pair at
 start (`apps/mobile/src/config.ts`): a `prod` build takes `https://api.zuzime.com` only, no other environment may use that host,
 and `staging` and `preview` take an https host under `zuzime.com`.
 
-| Profile | For | Distribution | `EXPO_PUBLIC_APP_ENV` | API | Update channel |
-|---|---|---|---|---|---|
-| `development` | Dev client for the team (T-0059 passkeys need one) | internal | `development` | staging | `development` |
-| `preview` | Internal testers, ad hoc iOS and APK | internal | `preview` | the standing preview API, `https://preview.staging.zuzime.com` (T-1482) | `preview` |
-| `review` | **The build App Review and Play review get (D4, section 8)** | store | `staging` | staging | `review` |
-| `production` | The release to the closed cohort and after; submitted for its own store review after the `review` build is approved (section 8) | store | `prod` | `api.zuzime.com` | `production` |
+| Profile | For | Distribution | `EXPO_PUBLIC_APP_ENV` | API |
+|---|---|---|---|---|
+| `development` | Dev client for the team (T-0059 passkeys need one) | internal | `development` | staging |
+| `preview` | Internal testers, ad hoc iOS and APK | internal | `preview` | the standing preview API, `https://preview.staging.zuzime.com` (T-1482) |
+| `review` | **The build App Review and Play review get (D4, section 8)** | store | `staging` | staging |
+| `production` | The release to the closed cohort and after; submitted for its own store review after the `review` build is approved (section 8) | store | `prod` | `api.zuzime.com` |
 
 `review` is a fourth profile beyond the card's three: an internal-distribution build cannot be submitted to App Review, and the
 `production` profile is (by the config rule) bound to the production API. The staging API URL `https://api-il.staging.zuzime.com`
@@ -98,14 +144,60 @@ and DNS then needs a few minutes; the prod deploy's smoke suite checks `https://
 release `production` before then. The staging twin is `api.staging.zuzime.com`, which staging builds still do not use (they use `api-il.staging.zuzime.com`).
 The WAF's large-body exemption for roster imports names `api-il.<domain>` only, so an import over 8 KB through `api.<domain>` is refused; mobile and web do not import rosters.
 
-**Over-the-air updates.** `expo.runtimeVersion` is `{ "policy": "appVersion" }`, so an update can only reach a binary with the same
-app version, and each profile has its own channel, so a `preview` update never reaches `production`. Only JavaScript and assets may
-go by update; a native change (a new module, a permission, an entitlement, an id) needs a new build and a new app version. The
-`expo-updates` package is **not installed** by this card (it adds a native module, which is T-0059's side) and `eas update:configure`
-has not been run, so no update can reach a build yet. Decide with T-0059 whether phase 1 ships updates at all; the store rules on
-downloaded code (**verify**) allow JavaScript updates that do not change the app's purpose.
+**Node version (T-1904).** Every profile sets `node` to the version the repository's Dockerfiles use, so the EAS builder does not
+pick its own: the iOS prebuild loads `plist` 5, an ES module, with `require` (T-1728), which needs Node 22.12 or later. A test
+compares the pin with `apps/api/Dockerfile`; bump them together.
+
+**The development client (T-1904).** `expo-dev-client` is a dependency of `apps/mobile`, so a `development` build from a clean clone
+needs no install step. Its launcher and menu are compiled into Debug builds only, and only `developmentClient: true` (the
+`development` profile) makes EAS build Debug (`:app:assembleDebug` on Android, the `Debug` configuration on iOS); `preview`, `review`
+and `production` are release builds. The plugin's own `exp+zuz` URL scheme is switched off (`addGeneratedScheme: false`), because it
+would be added to store builds too.
+
+**Over-the-air updates: none.** `expo-updates` is **not installed**, `app.json` has no `updates` block and no profile names a
+`channel`, so no build can fetch or run an update (tests pin all three). `expo.runtimeVersion` stays `{ "policy": "appVersion" }`
+for the day it is used. Turning updates on is its own card: it adds a native module, changes what runs on a member's phone without a
+store review or this repository's release gate, and needs a new build of every profile it covers. Do not run `eas update:configure`,
+and answer **no** if `eas build` offers to install `expo-updates` (it asks, with yes as the default, when a profile names a channel
+and the package is missing). If `eas` leaves edits in `apps/mobile`, do not commit them; say what it asked for in a card.
 
 What to do about a serious problem in a build members already have (no update can reach it; halt the rollout, switch the surface off by flag, ship a fixed build) is `docs/runbooks/RUN-15-mobile-release-halt.md`.
+
+### Starting a development build on a phone
+
+1. Build it: `mobile-build` with the `development` profile (section 6), or from `apps/mobile`
+   `eas build --profile development --platform android` (**H**). Install it from the build's page on expo.dev: open the page or scan
+   its QR code on the phone. Android asks you to allow installs from the browser. An iPhone must be registered before the build
+   (`eas device:create`, **verify**).
+2. On your computer, from a checkout of the repository, run `pnpm install --frozen-lockfile`, then from `apps/mobile` set the two
+   variables and start the bundler. The `env` of the build profile is **not** carried into the bundle your computer serves.
+
+   PowerShell:
+
+   ```powershell
+   $env:EXPO_PUBLIC_API_URL = "https://api-il.staging.zuzime.com"
+   $env:EXPO_PUBLIC_APP_ENV = "development"
+   pnpm exec expo start --dev-client --scheme zuz
+   ```
+
+   bash:
+
+   ```bash
+   EXPO_PUBLIC_API_URL=https://api-il.staging.zuzime.com EXPO_PUBLIC_APP_ENV=development pnpm exec expo start --dev-client --scheme zuz
+   ```
+
+3. Put the phone and the computer on the same network, open the installed app and pick the server it lists, or scan the QR code the
+   bundler prints.
+
+A `development` bundle signs in as a seeded demo person (`apps/mobile/app/_layout.tsx`, `chooseAuthenticator`), not with the phone's
+passkey. Those people exist on the local demo stack (`docs/setup/demo.md`), so against the staging API the app starts and sign-in does
+not complete. To sign in on an **Android** phone with a real
+passkey, start the same installed build with a staging bundle: set `EXPO_PUBLIC_APP_ENV=staging` and
+`EXPO_PUBLIC_SUPPORT_EMAIL` (required outside `development`) beside the staging API address, and run the same start command.
+The app then uses the phone's passkeys on `staging.zuzime.com`, which needs that host to serve `assetlinks.json` with the build's
+signing certificate and staging's `auth_android_apk_key_hashes` to hold the same certificate's hash. Not run on a phone yet.
+An **iPhone** cannot do this with a `development` build: the domain `webcredentials:staging.zuzime.com` is signed into the app when
+it is built (`apps/mobile/app.config.ts`, only with `EXPO_PUBLIC_APP_ENV=staging`), so it needs a native build that carries it.
 
 ## 4. Apple: H items
 
@@ -273,11 +365,12 @@ What the reviewer sees:
   - **T-0059**, native passkeys in the app: until they exist the app cannot show the system sheet.
   - **T-0060**, staging's first deploy, with `var.domain` = `staging.zuzime.com` (any other domain fails the API's rpId rule at boot,
     on purpose), and the owner's apply of `envs/staging`; no `terraform apply` runs from a session.
-  - **The two person-held ids** (T-0058): the Apple Team ID and the Android signing fingerprint, in `apps/web/src/app-ids.ts`, so the
-    staging apex serves real `apple-app-site-association` and `assetlinks.json` files (T-1178).
+  - **The person-held ids** (T-0058): the Apple Team ID in `apps/web/src/app-ids.ts`, so the staging apex serves a real
+    `apple-app-site-association` (T-1178). `assetlinks.json` can be published alone before that (section 2, T-1903).
   - **The Android hash list**: `auth_android_apk_key_hashes` (a staging Terraform variable, default empty) takes the base64url
     SHA-256 of each signing certificate, 43 characters, one `android:apk-key-hash:` origin each. While it is empty only the https
-    origin is allowed and **Android cannot complete a passkey yet**; iOS is not affected. The Play app-signing key hash is a person's to supply.
+    origin is allowed and **Android cannot complete a passkey yet**; iOS is not affected. The upload key's value is in section 2
+    (T-1903); the Play app-signing key hash is a person's to supply.
   **Store-policy risks, not verified** (design doc `docs/ops/t-1175-review-signin-design.md` section 6; check the current text per
   section 9): whether App Review accepts a passkey-only sign-in as the "demo account", a reviewer device or Apple ID with no passkey
   support, an Android emulator or a device with no screen lock (passkey creation can fail there), and the same for Play's "App
