@@ -44,6 +44,7 @@ async function person(app: App, name: string, phone: string, roles: string[]): P
   const r1 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: `web-${phone}`, deviceName: 'Console' });
   const r2 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: `web-${phone}`, deviceName: 'Console', response: await device.register(r1.options!) });
   const partyId = (await s.tokens.verifyAccess(r2.tokens!.accessToken)).partyId;
+  await s.identity.setUserRoles(partyId, roles);
   people[name] = { app, partyId, access: (await s.tokens.issue({ partyId, deviceId: `web-${phone}`, roles })).accessToken };
 }
 

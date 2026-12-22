@@ -142,6 +142,35 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       expect(await repo.withTransaction((tx) => tx.lockUserByPhone(phone()))).toBeUndefined();
     });
 
+    it('T-1889: shareUser answers what findUser does, inside a transaction, and nothing for an unknown party', async () => {
+      const repo = await make();
+      const user = { partyId: randomUUID(), phone: phone(), status: 'active' as const, roles: ['member'], createdAt: at(0) };
+      await repo.createUser(user);
+      expect(await repo.withTransaction((tx) => tx.shareUser(user.partyId))).toEqual(user);
+      await repo.setUserStatus(user.partyId, 'closed');
+      expect((await repo.withTransaction((tx) => tx.shareUser(user.partyId)))?.status).toBe('closed');
+      expect(await repo.withTransaction((tx) => tx.shareUser(randomUUID()))).toBeUndefined();
+    });
+
+    it('T-1889: rotateSession changes a live session on its current hash only, and says whether it did', async () => {
+      const repo = await make();
+      const partyId = randomUUID();
+      const s: SessionFamily = { sessionId: randomUUID(), partyId, deviceId: 'd1', roles: ['member'], currentRefreshHash: `r0-${partyId}`, rotatedHashes: [], createdAt: at(0), refreshExpiresAt: at(60) };
+      await repo.createSession(s);
+      expect(await repo.rotateSession(s.sessionId, `r1-${partyId}`, `r0-${partyId}`)).toBe(true);
+      const rotated = { ...s, currentRefreshHash: `r1-${partyId}`, rotatedHashes: [`r0-${partyId}`] };
+      expect(await repo.findSession(s.sessionId)).toEqual(rotated);
+      // The hash already rotated out, and a hash the session never had.
+      expect(await repo.rotateSession(s.sessionId, `r2-${partyId}`, `r0-${partyId}`)).toBe(false);
+      expect(await repo.rotateSession(s.sessionId, `r2-${partyId}`, `never-${partyId}`)).toBe(false);
+      expect(await repo.rotateSession(randomUUID(), `r2-${partyId}`, `r1-${partyId}`)).toBe(false);
+      expect(await repo.findSession(s.sessionId)).toEqual(rotated);
+      expect(await repo.findSessionByRefreshHash(`r2-${partyId}`)).toBeUndefined();
+      await repo.revokeSession(s.sessionId, 'revoked', at(5));
+      expect(await repo.rotateSession(s.sessionId, `r2-${partyId}`, `r1-${partyId}`)).toBe(false);
+      expect(await repo.findSession(s.sessionId)).toEqual({ ...rotated, revokedAt: at(5), revokedReason: 'revoked' });
+    });
+
     it('T-1884: reads an unspent OTP session without taking it, and nothing for a taken or unknown token', async () => {
       const repo = await make();
       const p = phone();

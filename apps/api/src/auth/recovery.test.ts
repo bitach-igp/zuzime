@@ -299,6 +299,24 @@ describe('RecoveryService completes on any instance, all or nothing (T-1884, REQ
         expect((await s.a.repo.findOtpSession(token))?.purpose).toBe('recovery');
       });
 
+      it('a passkey removed between the recovery and its session answers 401 and writes no session (T-1889)', async () => {
+        const s = await stackOn(make());
+        const token = await s.session();
+        const step = await s.a.recovery.recover(s.input(token));
+        const response = await new SimPasskeyDevice().register(step.options!);
+        const partyId = (await s.a.tokens.verifyAccess(s.oldTokens.accessToken)).partyId;
+        await s.a.repo.upsertDevice({ partyId, deviceId: 'iphone-1', firstSeenAt: s.clock.now().toISOString(), lastSeenAt: s.clock.now().toISOString(), pushToken: 'ExponentPushToken[t1889]' });
+        // The notices go out between the commit and the session.
+        const sent = vi.spyOn(s.notify, 'send').mockImplementationOnce(async () => {
+          await s.a.repo.removePasskeys(partyId);
+          return {} as never;
+        });
+        await expect(s.a.recovery.recover({ ...s.input(token), response })).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+        expect(sent).toHaveBeenCalledTimes(1);
+        sent.mockRestore();
+        expect((await s.a.repo.listSessions(partyId)).filter((x) => !x.revokedAt)).toEqual([]);
+      });
+
       it('a ceremony started one way is not completed another way with the same device id', async () => {
         const s = await stackOn(make());
         const token = await s.session();

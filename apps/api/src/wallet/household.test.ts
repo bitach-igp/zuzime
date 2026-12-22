@@ -3,6 +3,10 @@
 // invited. Past-due still shows Dana's balance (dunning never freezes money already loaded). Ben asking for another
 // household id, Dana's or Tal's, answers 404, as does Dana asking for Ben's; a member Ben no longer funds drops out.
 // With wallet.enabled off, FEATURE_OFF.
+//
+// TST-WAL-009 the household reads a card spend as the member's own rows do (T-1891): the amount charged once cleared
+// (late, after a release, included), the amount held until then, nothing for one released and never cleared, each in
+// the month it was authorised.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
@@ -91,5 +95,71 @@ describe("the funder's household (TST-WAL-007, T-0534)", () => {
   it('with wallet.enabled off, FEATURE_OFF', async () => {
     const r = await household('ben', party('ben'), off);
     expect([r.status, (r.body as { code: string }).code]).toEqual([404, 'FEATURE_OFF']);
+  });
+});
+
+describe('a funder reads the same card spend as the member (TST-WAL-009, T-1891)', () => {
+  const later = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+  let wallet: string;
+  let pending: string;
+
+  const post = async (kind: string, key: string, legs: [string, bigint][], at: Date, metadata: Record<string, unknown> = {}) =>
+    app.services.ledger.post({ idempotencyKey: key, kind, effectiveAt: at, postings: legs.map(([accountId, amountMinor]) => ({ accountId, currency: 'USD' as const, amountMinor })), metadata });
+  const hold = (id: string, minor: bigint, at: Date, mcc: string) => post('auth_hold', `jit:${id}`, [[wallet, minor], [pending, -minor]], at, { authId: id, mcc, country: 'US' });
+  const release = (id: string, minor: bigint, at: Date) => post('auth_release', `jit:${id}:end`, [[pending, minor], [wallet, -minor]], at, { authId: id });
+  /** Clears `charged` against a hold of `held` still in pending; the difference moves from or to the purse. */
+  const clear = async (id: string, held: bigint, charged: bigint, at: Date) => {
+    const partner = await app.services.accounts.systemAccount('partner_settlement', 'USD');
+    const diff: [string, bigint][] = charged === held ? [] : [[wallet, charged - held]];
+    await post('card_clearing', `jit:${id}:end`, [[pending, held], [partner, -charged], ...diff], at, { authId: id });
+  };
+  const clearLate = async (id: string, charged: bigint, at: Date) => post('card_clearing', `jit:${id}:late`, [[wallet, charged], [await app.services.accounts.systemAccount('partner_settlement', 'USD'), -charged]], at, { authId: id });
+
+  const read = async (now: Date) => {
+    const activity = await app.services.households.member(party('lee'), party('gil'), party('lee'), now);
+    const view = await app.services.households.get(party('lee'), party('lee'), now);
+    return { byCategory: Object.fromEntries(activity.spendByCategory.map((c) => [c.category, c.amount.minor])), lastSpend: view.members[0]!.lastSpend, rows: activity.transactions.filter((t) => t.kind === 'card').map((t) => `${t.amount.minor} ${t.state}`) };
+  };
+
+  beforeAll(async () => {
+    for (const who of ['lee', 'gil']) {
+      const partyId = uuidv7(NOW);
+      people[who] = { partyId, token: (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken };
+    }
+    await app.services.memberships.create({ idempotencyKey: 'seed-lee-gil', memberPartyId: party('gil'), funderPartyId: party('lee'), funderEmail: 'lee@example.com', planCode: 'demo-club-us' }, NOW);
+    wallet = await app.services.accounts.memberAccount(party('gil'), 'wallet', 'USD');
+    pending = await app.services.accounts.memberAccount(party('gil'), 'pending', 'USD');
+  });
+
+  it('a spend released and never cleared counts nowhere, lastSpend included', async () => {
+    await hold('gone', 800n, later(1), '5812');
+    await release('gone', 800n, later(2));
+    expect(await read(later(3))).toEqual({ byCategory: {}, lastSpend: undefined, rows: ['800 reversed'] });
+  });
+
+  it('counts the amount held, then the amount charged, less or more than held', async () => {
+    await hold('less', 500n, later(10), '5411');
+    expect(await read(later(11))).toMatchObject({ byCategory: { groceries: '500' }, lastSpend: { amount: { minor: '500', currency: 'USD' } } });
+    await clear('less', 500n, 120n, later(12));
+    await hold('more', 100n, later(13), '5814');
+    await clear('more', 100n, 118n, later(14));
+    await hold('same', 90n, later(15), '5541');
+    await clear('same', 90n, 90n, later(16));
+    await hold('dropped', 4_000n, later(17), '5999');
+    await release('dropped', 4_000n, later(18));
+    expect(await read(later(19))).toEqual({
+      byCategory: { groceries: '120', food_drink: '118', transport: '90' },
+      lastSpend: { amount: { minor: '90', currency: 'USD' }, at: later(15).toISOString(), mcc: '5541', country: 'US' },
+      rows: ['4000 reversed', '90 settled', '118 settled', '120 settled', '800 reversed'],
+    });
+  });
+
+  it('a spend released and cleared late counts, in the month it was authorised', async () => {
+    await hold('late', 700n, later(20), '5912');
+    await release('late', 700n, later(21));
+    const nextMonth = new Date('2026-12-02T09:00:00Z');
+    await clearLate('late', 650n, nextMonth);
+    expect(await read(later(30))).toMatchObject({ byCategory: { shopping: '650' }, lastSpend: { amount: { minor: '650', currency: 'USD' }, at: later(20).toISOString() } });
+    expect((await read(nextMonth)).byCategory).toEqual({});
   });
 });
