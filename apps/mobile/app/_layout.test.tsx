@@ -462,6 +462,33 @@ describe('the native bindings choose the session store (T-1250, TST-AUTH-002)', 
   });
 });
 
+describe('the scanner sheet is the phone\'s alone (T-1922)', () => {
+  const Sheet = () => <div data-testid="scan-sheet-host" />;
+  const phone = () => ({ ...fakeNativeStore(), passkey: fakePasskey().passkey, scanSheet: Sheet }) satisfies NativeBindings;
+
+  it('the web build has none: no sheet and no camera', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const { nativeBindings } = await import('../src/native-bindings.ts');
+    const native = nativeBindings();
+    const web = createRootDeps(config, native ? { native } : {});
+    expect(web.scanSheet).toBeUndefined();
+    expect(web.device.camera).toBeUndefined();
+  });
+
+  it('a signed-in member has the sheet mounted; signed out it is not in the tree', async () => {
+    const { createRootDeps, RootLayoutView } = await layoutFor('preview');
+    const deps = withStoredAppearance(createRootDeps(config, { native: phone() }));
+    expect(deps.scanSheet).toBe(Sheet);
+    deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2099-01-01T00:00:00Z' });
+    const view = render(<RootLayoutView deps={deps} router={memoryRouter()} segments={['pay']} />);
+    await act(async () => {});
+    expect(screen.getByTestId('scan-sheet-host')).toBeTruthy();
+    await act(async () => void deps.session.signOut());
+    view.rerender(<RootLayoutView deps={deps} router={memoryRouter()} segments={['pay']} />);
+    expect(screen.queryByTestId('scan-sheet-host')).toBeNull();
+  });
+});
+
 describe('the layout provides the seen store (T-1758)', () => {
   async function provided(platform: Parameters<Awaited<ReturnType<typeof layoutFor>>['createRootDeps']>[1]) {
     const { RootLayoutView, createRootDeps } = await layoutFor('preview');

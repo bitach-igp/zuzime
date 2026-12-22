@@ -4,7 +4,7 @@
   "private": true,
   "license": "UNLICENSED",
   "type": "module",
-  "main": "expo-router/entry",
+  "main": "entry.ts",
   "scripts": {
     "web": "expo start --web",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -19,6 +19,7 @@
     "@zuz/tokens": "workspace:*",
     "@zuz/ui": "workspace:*",
     "expo": "~58.0.16",
+    "expo-camera": "58.0.14",
     "expo-clipboard": "58.0.4",
     "expo-constants": "~58.0.16",
     "expo-dev-client": "~58.0.22",

@@ -126,9 +126,35 @@ the code (`device` in `NativeBindings`), and `createRootDeps` uses it instead of
   off, a timeout, an error or a fix without an accuracy is `unavailable`. Nothing is cached, and there is no background permission,
   watch or last-known read. `app.json` switches off the plugin's background, always, motion, full-accuracy and foreground-service defaults.
 - `clipboard.copy(text)` writes the text and never reads the clipboard; a module error rejects.
-- Camera and contacts stay absent (M19, M13), so no new permission prompt appears.
+- `camera` is the code scanner and `contacts` the picker of one number (both below).
 - `ua-parser-js` (a dependency of `expo-device`) is pinned to 0.7.41 by `pnpm.overrides` in the root `package.json`, because 0.7.42 was
   younger than 14 days when this was added; drop the override once 0.7.42 is older or `expo-device` moves on.
+
+## Scanning a pay code (T-1922)
+
+`src/scanner.ts` (`createScanner`) is the phone's `device.camera` over `expo-camera` 58.0.14 (pinned exactly); `components/ScannerSheet.tsx`
+is its full-screen sheet, mounted by the root layout for a signed-in member. `native-bindings.native.ts` is the one file that imports the
+module, so the web build has neither the module nor the sheet.
+
+- The permission is asked for on a press of Scan, never at launch. Refused, once or for good, answers `denied`.
+- QR codes only; the first code closes the sheet. Close, Android back, the app going to the background and the sheet leaving the tree
+  answer `cancelled`; a camera that fails or does not report ready in 10 s answers `unavailable`. A second call gets the first one's answer.
+- No picture or video is taken or kept, and a code's content is not logged.
+- The camera text is in `app.json` (plugin), its Hebrew in `locales/he.json`; no microphone text or recording permission.
+- `barcode-detector` (the module's web-only dependency) is held at 3.2.5 by the lockfile and is in no bundle of this app.
+- A build with the camera permission goes to the stores only together with switching `p2p.scanCode` on.
+
+## Picking a contact's number (T-1923)
+
+`modules/contact-picker` is a local Expo module with one function, `pickPhone()`, and `src/native-contact-picker.ts` maps it to the phone's
+`device.contacts`. iOS shows `CNContactPickerViewController` with phone numbers only; Android sends `ACTION_PICK` on the phone-number
+list and reads the one chosen row. Neither has access to the address book or asks for a permission, so there is no contacts prompt.
+
+- The answer is one number and its display name. Close, a swipe down and a row without a number answer `cancelled`; no screen or app to
+  show the picker answers `unavailable`; on Android a chosen row that cannot be read answers `cancelled`. A second call gets the first one's answer.
+- On Android, a picker that is gone without an answer is `cancelled` 3 s after the app is in front again.
+- Nothing is kept or logged. The web build has no picker, and the button shows only while `p2p.contactPick` is on.
+- `mobile-build.yml` compiles the Swift and the Kotlin; before the flag is switched on, a person checks an iPhone and an Android phone.
 
 ## Restoring and refreshing the session (T-1251)
 

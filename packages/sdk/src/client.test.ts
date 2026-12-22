@@ -142,6 +142,43 @@ describe('step-up when asked (TST-AUTH-006)', () => {
   });
 });
 
+describe('a per-diem send and its close take the caller\'s own key (T-1735, REQ-PAY-005)', () => {
+  const ID = '11111111-1111-4111-8111-111111111111';
+  const body = { toPartyId: ID, amount: toWire(money(1n, 'USD')) };
+  const setup = () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 200, body: {} }));
+    let asked = 0;
+    let minted = 0;
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'tok', getStepUpToken: () => (asked++, 'su'), newIdempotencyKey: () => (minted++, 'generated-key') });
+    return { api, calls, asked: () => asked, minted: () => minted };
+  };
+
+  it.each([
+    ['post /per-diem-sends/close', {}],
+    ['post /per-diem-sends/close', { idempotencyKey: '' }],
+    ['post /per-diem/{id}/sends', { path: { id: ID }, body }],
+    ['post /per-diem/{id}/sends', { path: { id: ID }, body, idempotencyKey: '' }],
+  ])('%s with %o rejects before any fetch, passkey or key of its own', async (op, opts) => {
+    const { api, calls, asked, minted } = setup();
+    await expect(api.post(op.slice('post '.length) as '/per-diem-sends/close', opts as never)).rejects.toThrow(`${op} needs the caller's Idempotency-Key`);
+    expect([calls.length, asked(), minted()]).toEqual([0, 0, 0]);
+  });
+
+  it('with the key given, both send exactly it', async () => {
+    const { api, calls, minted } = setup();
+    await api.post('/per-diem-sends/close', { idempotencyKey: 'member-key-1' });
+    await api.post('/per-diem/{id}/sends', { path: { id: ID }, body, idempotencyKey: 'member-key-2' });
+    expect(calls.map((c) => headersOf(c)['idempotency-key'])).toEqual(['member-key-1', 'member-key-2']);
+    expect(minted()).toBe(0);
+  });
+
+  it('cancel still takes a generated key: nothing is stored under it', async () => {
+    const { api, calls } = setup();
+    await api.post('/per-diem/{id}/sends/{sendId}/cancel', { path: { id: ID, sendId: ID } });
+    expect(headersOf(calls[0]!)['idempotency-key']).toBe('generated-key');
+  });
+});
+
 describe('sdk client', () => {
   it('sends the bearer token, JSON body, path and query params', async () => {
     const { fetch, calls } = fakeFetch(() => ({ status: 200, body: { items: [], nextCursor: undefined } }));
@@ -204,6 +241,18 @@ describe('sdk client', () => {
     const f = (async () => new Response('<html>bad gateway</html>', { status: 503 })) as typeof fetch;
     const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch: f });
     await expect(api.get('/me/capabilities')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', status: 503 });
+  });
+
+  it('opening a help case and replying to it send an idempotency key and no step-up (T-1858)', async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 201, body: {} }));
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'tok', getStepUpToken: () => 'su', newIdempotencyKey: () => 'generated-key' });
+    await api.post('/help/cases', { body: { kind: 'help', message: 'hi' } });
+    await api.post('/help/cases/{id}/messages', { path: { id: '11111111-1111-4111-8111-111111111111' }, body: { message: 'hi' } });
+    for (const c of calls) {
+      expect(headersOf(c)['idempotency-key']).toBe('generated-key');
+      expect(headersOf(c)['x-step-up']).toBeUndefined();
+    }
+    expect(calls).toHaveLength(2);
   });
 
   it('refuses to call a money operation without a step-up provider', async () => {

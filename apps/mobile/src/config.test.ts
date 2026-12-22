@@ -365,11 +365,12 @@ describe('app.json and the web site agree (T-0058, owner decision 2026-12-03)', 
     expect([...(filters[0]?.category ?? [])].sort()).toEqual(['BROWSABLE', 'DEFAULT']);
   });
 
-  it('declares the permission strings it needs and none for the camera, photos or Face ID, which no code uses (T-0059 adds Face ID only if it binds LocalAuthentication); Android has notifications and foreground location only (T-1254)', () => {
+  it('declares the permission strings it needs and none for the microphone, photos or Face ID, which no code uses (T-0059 adds Face ID only if it binds LocalAuthentication); Android has notifications, foreground location (T-1254) and the camera (T-1922) only', () => {
     const plist = app.ios?.infoPlist ?? {};
     expect(String(plist['NSLocationWhenInUseUsageDescription'] ?? ''), 'NSLocationWhenInUseUsageDescription').not.toBe('');
+    // The camera text is written by the expo-camera plugin, not here.
     expect(Object.keys(plist).filter((k) => /FaceID|Camera|PhotoLibrary|Microphone|Tracking|Bluetooth|Always/.test(k))).toEqual([]);
-    expect(app.android?.permissions).toEqual(['android.permission.POST_NOTIFICATIONS', 'android.permission.ACCESS_FINE_LOCATION', 'android.permission.ACCESS_COARSE_LOCATION']);
+    expect(app.android?.permissions).toEqual(['android.permission.POST_NOTIFICATIONS', 'android.permission.ACCESS_FINE_LOCATION', 'android.permission.ACCESS_COARSE_LOCATION', 'android.permission.CAMERA']);
   });
 
   it('the privacy manifest declares no tracking, and every collected type is linked and for app functionality only', () => {
@@ -686,6 +687,133 @@ describe('location is foreground, once, and nothing else (T-1254)', () => {
   });
 });
 
+describe('the camera is for reading a pay code, and nothing else (T-1922)', () => {
+  const app = json<{ expo: { plugins?: unknown[]; locales?: Record<string, string>; ios?: { infoPlist?: Record<string, unknown>; privacyManifests?: { NSPrivacyCollectedDataTypes?: { NSPrivacyCollectedDataType: string }[] } }; android?: { permissions?: string[]; blockedPermissions?: string[] } } }>('../app.json').expo;
+  const entry = (app.plugins ?? []).find((p): p is [string, Record<string, unknown>] => Array.isArray(p) && p[0] === 'expo-camera');
+  const english = 'Zuz uses the camera only to scan a pay code. No photo is taken.';
+  const he = () => json<{ ios: Record<string, string> }>('../locales/he.json');
+
+  it('the plugin writes the camera text, with no microphone text and no recording permission', () => {
+    expect(entry?.[1]).toEqual({ cameraPermission: english, microphonePermission: false, recordAudioAndroid: false });
+    expect(app.android?.permissions).not.toContain('android.permission.RECORD_AUDIO');
+    expect(app.android?.blockedPermissions).toEqual(['android.permission.RECORD_AUDIO']);
+  });
+
+  it('the camera and location texts are in Hebrew too, and iOS may mix the languages', () => {
+    expect(app.locales).toEqual({ he: './locales/he.json' });
+    expect(app.ios?.infoPlist?.['CFBundleAllowMixedLocalizations']).toBe(true);
+    expect(Object.keys(he())).toEqual(['ios']);
+    expect(Object.keys(he().ios).sort()).toEqual(['NSCameraUsageDescription', 'NSLocationWhenInUseUsageDescription']);
+    for (const text of Object.values(he().ios)) expect(text).toMatch(/[\u0590-\u05FF]/);
+    expect(he().ios['NSCameraUsageDescription']).toContain('קוד תשלום');
+    for (const text of [english, ...Object.values(he().ios)]) expect(text).not.toMatch(/microphone|photo library|מיקרופון/i);
+  });
+
+  it('the privacy manifest gains no type for the camera', () => {
+    expect((app.ios?.privacyManifests?.NSPrivacyCollectedDataTypes ?? []).map((t) => t.NSPrivacyCollectedDataType)).toEqual(
+      ['Name', 'PhoneNumber', 'DeviceID', 'UserID', 'OtherUserContent', 'PreciseLocation'].map((t) => `NSPrivacyCollectedDataType${t}`),
+    );
+  });
+
+  it('the camera module is pinned exactly, inside the range of the SDK in use', () => {
+    expect(json<{ dependencies: Record<string, string> }>('../package.json').dependencies['expo-camera']).toBe('58.0.14');
+    expect(json<Record<string, string>>('../node_modules/expo/bundledNativeModules.json')['expo-camera']).toMatch(/^~58\.0\./);
+  });
+
+  it('section 7 has the scanned code and the barcode library, names the camera, and ties the build to the flag', () => {
+    const doc = read('../../../docs/setup/mobile-release.md');
+    const section = doc.slice(doc.indexOf('## 7. Privacy'), doc.indexOf('## 8. '));
+    const row = (name: string) => section.split('\n').find((l) => l.startsWith(`| ${name}`)) ?? '';
+    expect(row('A scanned pay code')).toMatch(/read on the phone/i);
+    expect(row('A scanned pay code')).toMatch(/no image/i);
+    expect(row('Usage data of the barcode library')).toContain('**verify**');
+    expect(row('Usage data of the barcode library')).toMatch(/Android/);
+    expect(section).toMatch(/`CAMERA`/);
+    expect(section).toMatch(/camera permission goes to the stores only for the release that switches `p2p\.scanCode` on/);
+  });
+});
+
+describe('the contact picker takes one number and no access to contacts (T-1923)', () => {
+  const modules = path.resolve(here, '../modules');
+  const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? (e.name === 'build' ? [] : files(path.join(dir, e.name))) : [path.join(dir, e.name)]));
+  const named = (pattern: RegExp) => files(modules).filter((f) => pattern.test(f));
+  const relative = (list: string[]) => list.map((f) => path.relative(modules, f).split(path.sep).join('/')).sort();
+
+  it('no contacts permission in app.json or in a manifest under modules/, which asks for no permission at all', () => {
+    expect(read('../app.json')).not.toMatch(/_CONTACTS|NSContacts/);
+    const manifests = named(/AndroidManifest\.xml$/);
+    expect(relative(manifests)).toEqual(['contact-picker/android/src/main/AndroidManifest.xml']);
+    for (const m of manifests) expect(readFileSync(m, 'utf8'), m).not.toMatch(/uses-permission|_CONTACTS/);
+  });
+
+  // Android 11 and later show an app the other apps it names here.
+  it('the manifest names the pick of a phone number among the things the app looks for', () => {
+    const manifest = read('../modules/contact-picker/android/src/main/AndroidManifest.xml');
+    expect(manifest).toMatch(/<queries>\s*<intent>\s*<action android:name="android\.intent\.action\.PICK"\s*\/>\s*<data android:mimeType="vnd\.android\.cursor\.dir\/phone_v2"\s*\/>\s*<\/intent>\s*<\/queries>/);
+  });
+
+  it('no package with access to contacts is a dependency', () => {
+    const pkg = json<{ dependencies: Record<string, string>; devDependencies: Record<string, string> }>('../package.json');
+    expect(Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).filter((d) => /contact|address-?book/i.test(d))).toEqual([]);
+  });
+
+  it('the Swift and Kotlin sources never open the address book and write no log', () => {
+    const native = named(/\.(swift|kt|java|m|mm)$/);
+    expect(relative(native)).toEqual(['contact-picker/android/src/main/java/com/zuzime/contactpicker/ContactPickerModule.kt', 'contact-picker/ios/ContactPickerModule.swift']);
+    for (const f of native) {
+      const code = readFileSync(f, 'utf8');
+      expect(code, f).not.toMatch(/CNContactStore|requestAccess|READ_CONTACTS|WRITE_CONTACTS|ContactsContract\s*\.\s*Contacts\b|Contacts\.CONTENT_URI/);
+      expect(code, f).not.toMatch(/\b(print|println|debugPrint|dump|NSLog|os_log|printStackTrace)\s*\(|\bLogger\b|\bTimber\b|\bLog\.[a-z]+\s*\(|\b(appContext\.)?log\.[a-z]+\s*\(|android\.util\.Log/);
+    }
+  });
+
+  // The code without its comment lines, so a line that is only written about does not count.
+  const codeOf = (rel: string) => readFileSync(path.join(modules, 'contact-picker', rel), 'utf8').replace(/^\s*\/\/.*$/gm, '');
+  const swift = () => codeOf('ios/ContactPickerModule.swift');
+  const kotlin = () => codeOf('android/src/main/java/com/zuzime/contactpicker/ContactPickerModule.kt');
+
+  it('on iOS a number is chosen, not a contact', () => {
+    expect(swift()).toMatch(/picker\.predicateForSelectionOfContact = NSPredicate\(value: false\)/);
+  });
+
+  // The formatter may only read a contact that carries its keys.
+  it('on iOS the name is formatted only when its keys were fetched, and the number is answered without one otherwise', () => {
+    expect(swift()).toMatch(/areKeysAvailable\(\[CNContactFormatter\.descriptorForRequiredKeys\(for: \.fullName\)\]\)\s*\?\s*CNContactFormatter\.string\(from: \w+, style: \.fullName\) \?\? ""\s*:\s*""/);
+    expect(swift().match(/CNContactFormatter\.string\(/g)).toHaveLength(1);
+  });
+
+  it('on Android exactly two columns are read, the name and the number', () => {
+    expect(kotlin().match(/\.query\(.*/g)).toEqual(['.query(uri, arrayOf(Phone.DISPLAY_NAME, Phone.NUMBER), null, null, null)?.use { cursor ->']);
+  });
+
+  it('on Android only the result of the pick that waits is taken', () => {
+    expect(kotlin()).toMatch(/if \(promise != null && payload\.requestCode == requestCode\) \{/);
+  });
+
+  it('on Android a row that cannot be read is a pick with nothing chosen; unavailable is kept for a picker that cannot open', () => {
+    expect(kotlin()).toMatch(/catch \(e: Exception\) \{\s*promise\.resolve\(null\)\s*\}/);
+    expect(kotlin().match(/promise\.reject\(UNAVAILABLE/g)).toHaveLength(3);
+  });
+
+  it('section 7 asks for no manifest change for the picker, and says a recipient number is typed or picked', () => {
+    const doc = read('../../../docs/setup/mobile-release.md');
+    const section = doc.slice(doc.indexOf('## 7. Privacy'), doc.indexOf('## 8. '));
+    const row = (name: string) => section.split('\n').find((l) => l.startsWith(`| ${name}`)) ?? '';
+    expect(section).not.toMatch(/contact picker, MUST NOT be turned on before the manifest change/);
+    expect(section).toMatch(/`p2p\.contactPick` needs no manifest change[^.]*\. It MUST NOT be turned on before a native build with the picker/);
+    expect(row('Phone number')).not.toMatch(/typed only/);
+    expect(row('Phone number')).toMatch(/typed, or picked while `p2p\.contactPick` is on, only in the send and invite screens/);
+    expect(row('A picked contact').split('|')[4]?.trim()).toBe('Contacts: not collected (**verify**)');
+  });
+
+  it('section 7 says the member picks one number, what leaves the phone and when, and keeps Contacts not collected', () => {
+    const doc = read('../../../docs/setup/mobile-release.md');
+    const line = doc.split('\n').find((l) => l.startsWith('| A picked contact')) ?? '';
+    for (const said of [/chooses one number in the phone's own picker/, /no access to (the )?contacts/, /only when the member presses Continue, as a typed one does/, /lookup stores nothing/, /Contacts: not collected \(\*\*verify\*\*\)/, /`p2p\.contactPick`/]) expect(line, String(said)).toMatch(said);
+    expect(json<{ key: string; defaultProd: boolean }[]>('../../../config/flags.json').find((f) => f.key === 'p2p.contactPick')?.defaultProd).toBe(false);
+  });
+});
+
 describe('Android backup never carries a token or the install id (T-1250)', () => {
   // WHEN_UNLOCKED_THIS_DEVICE_ONLY covers iOS only. On Android the secure store's preferences sit in app storage, so Auto Backup would
   // restore them to another phone unless the build excludes them: the expo-secure-store plugin's backup rules do that.
@@ -826,7 +954,7 @@ describe('the privacy label table (mobile-release.md section 7) describes what t
     }
   });
 
-  it('a picked contact is not collected: the table says so and the app binds no contact picker', () => {
+  it('a picked contact is not collected: the table says so and nothing declares access to contacts', () => {
     expect(row('A picked contact')?.status).toBe('none');
     expect(Object.keys(expo.ios?.infoPlist ?? {})).not.toContain('NSContactsUsageDescription');
     expect(section).not.toMatch(/NSContactsUsageDescription|contacts \(one contact\)/);
