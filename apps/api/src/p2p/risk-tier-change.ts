@@ -69,6 +69,15 @@ const reasonOf = (v: unknown): string => {
 };
 /** The audit service wants a Database; inside a transaction the client is the transaction. */
 const inTx = (tx: SqlClient): Database => ({ query: tx.query, transaction: async (fn) => fn(tx) });
+/** True for an active staff account that holds the compliance role now. */
+const isLiveCompliance = async (tx: SqlClient, staffId: string): Promise<boolean> => {
+  const r = await tx.query(
+    `select 1 from identity.staff_account a where a.id = $1 and a.status = 'active'
+        and exists (select 1 from identity.staff_role r where r.staff_id = a.id and r.role = 'compliance' and r.revoked_at is null)`,
+    [staffId],
+  );
+  return r.rows.length > 0;
+};
 const noMember = (): DomainError => new DomainError('NOT_FOUND', 'Member not found');
 
 export class RiskTierChange {
@@ -143,6 +152,8 @@ export class RiskTierChange {
         // Runs with the proposal's row locked and after the role rules, before the decision is written.
         check: async (row, t) => {
           const p = payloadOf(row);
+          // Read without a lock: a suspension holds the staff row and then takes the person's open requests, the other way round.
+          if (!(await isLiveCompliance(t, row.requestedBy))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The person who proposed this no longer works in compliance: reject it and propose it again');
           await lockMemberLimit(t, partyId);
           if ((await this.d.limits.tierOf(partyId, t)) !== p.from) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The member\'s risk level changed since this was proposed');
           await this.requireAllowed(t, partyId, status, p.from, p.to, now);

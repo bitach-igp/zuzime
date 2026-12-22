@@ -144,7 +144,7 @@ describe('ApprovalService (REQ-ADM-002)', () => {
 
 // T-1502 (ADR-020 section 5): decide() decides only the kind its caller expects, on the caller's transaction, with a check after the row lock.
 describe('ApprovalService.decide expects a kind (T-1502, TST-ADM-002 a to e)', () => {
-  const KINDS: ApprovalKind[] = ['allowance_run', 'payout', 'flag_flip', 'provider_binding', 'ledger_correction', 'fx_rate', 'staff_grant', 'institution_deposit', 'credit_limit', 'kyb_decision', 'price_rule', 'plan_version', 'legal_publish', 'zuz_staff_change'];
+  const KINDS: ApprovalKind[] = ['allowance_run', 'payout', 'flag_flip', 'provider_binding', 'ledger_correction', 'fx_rate', 'staff_grant', 'institution_deposit', 'credit_limit', 'kyb_decision', 'price_rule', 'plan_version', 'legal_publish', 'zuz_staff_change', 'risk_tier_change'];
   const decisions = async (id: string) => Number((await db.query<{ n: string }>('select count(*)::text as n from ops.approval_decision where request_id = $1', [id])).rows[0]!.n);
   const open = (kind: ApprovalKind, subject: string, requestedBy = admin1) => approvals.request({ kind, subject, scope: 'platform', requestedBy, payload: {} }, now);
   const refusal = async (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => e as DomainError);

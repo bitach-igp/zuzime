@@ -36,10 +36,16 @@ beforeAll(async () => {
   const plans = new PlanService(db);
   limits = new P2pLimitService(db, new MembershipService(db, plans, new BillingSimulator()), new EntitlementService(db, plans), plans);
   tiers = service();
+  for (const s of [alice, bruno, carla]) await staff(s.partyId);
 }, 60_000);
 afterAll(async () => db.close());
 
 let n = 0;
+/** An active staff account with the compliance role. */
+async function staff(id: string): Promise<void> {
+  await db.query(`insert into identity.staff_account (id, display_name, email_sealed, email_index, status, created_via, created_at, status_changed_at) values ($1, 'Staff', $2, $2, 'active', 'invite', $3, $3)`, [id, Buffer.from(id), NOW]);
+  await db.query(`insert into identity.staff_role (id, staff_id, role, granted_at, approval_id) values ($1, $2, 'compliance', $3, $4)`, [uuidv7(), id, NOW, uuidv7()]);
+}
 async function member(opts: { kyc?: 'none' | 'T1' | 'T2'; tier?: RiskTier; partyId?: string } = {}): Promise<string> {
   const partyId = opts.partyId ?? uuidv7(NOW);
   n += 1;
@@ -300,6 +306,21 @@ describe('one proposal, one change', () => {
     const before = await written(m);
     await expect(tiers.approve(p.id, bruno, later(1000))).rejects.toMatchObject(conflict);
     expect(await written(m)).toEqual(before);
+  });
+
+  it.each([
+    ['suspended', `update identity.staff_account set status = 'suspended' where id = $1`],
+    ['moved out of compliance', `update identity.staff_role set revoked_at = now(), revoked_by = staff_id where staff_id = $1`],
+  ])('a proposal of a person since %s is not approved; another compliance person may turn it down', async (_name, sql) => {
+    const left = { partyId: uuidv7(), role: 'compliance' };
+    await staff(left.partyId);
+    const m = await member();
+    const p = await tiers.propose(m, 'standard', 'why', left, NOW);
+    await db.query(sql, [left.partyId]);
+    const before = await written(m);
+    await expect(tiers.approve(p.id, bruno, later(1000))).rejects.toMatchObject(conflict);
+    expect(await written(m)).toEqual(before);
+    expect((await tiers.reject(p.id, 'propose it again', bruno, later(2000))).status).toBe('rejected');
   });
 
   it('an audit write that fails leaves no proposal, and an approval or a rejection as if never made', async () => {

@@ -88,7 +88,13 @@ run('T-1911 risk tier changes on real Postgres (two connections as club_app)', (
   let signing: Awaited<ReturnType<typeof generateSigningKey>>;
   const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
   const flags = new StaticFlags(undefined, { [RISK_TIER_FLAG]: true, 'wallet.enabled': true });
-  const officer = () => ({ partyId: uuidv7(), role: 'compliance' });
+  /** A compliance person with an active staff account, as an approval asks of the proposer. */
+  const officer = async () => {
+    const partyId = uuidv7();
+    await admin.query(`insert into identity.staff_account (id, display_name, email_sealed, email_index, status, created_via, created_at, status_changed_at) values ($1, 'Staff', $2, $2, 'active', 'invite', $3, $3)`, [partyId, Buffer.from(partyId), NOW]);
+    await admin.query(`insert into identity.staff_role (id, staff_id, role, granted_at, approval_id) values ($1, $2, 'compliance', $3, $4)`, [uuidv7(), partyId, NOW, uuidv7()]);
+    return { partyId, role: 'compliance' };
+  };
 
   const limitsOn = (db: Database): P2pLimitService => {
     const plans = new PlanService(db);
@@ -144,7 +150,7 @@ run('T-1911 risk tier changes on real Postgres (two connections as club_app)', (
     const m = await member();
     const names = roundNames('t1911', 'first', 'second');
     const held = holdAfter(ACCOUNT_LOCK);
-    const [a, b] = await overlap(held, { like: WAITS_ON_ACCOUNT }, names, () => tiersOn(side(app, names.first, held)).propose(m, one, 'first', officer(), NOW), () => tiersOn(side(app, names.second)).propose(m, two, 'second', officer(), NOW));
+    const [a, b] = await overlap(held, { like: WAITS_ON_ACCOUNT }, names, async () => tiersOn(side(app, names.first, held)).propose(m, one, 'first', await officer(), NOW), async () => tiersOn(side(app, names.second)).propose(m, two, 'second', await officer(), NOW));
     expect(a).toMatchObject({ status: 'fulfilled', value: { to: one } });
     expect(b).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
     expect(await openCount(m)).toBe(1);
@@ -153,11 +159,11 @@ run('T-1911 risk tier changes on real Postgres (two connections as club_app)', (
 
   it('two approvals at once change the tier once', async () => {
     const m = await member();
-    const p = await tiersOn(app).propose(m, 'standard', 'why', officer(), NOW);
+    const p = await tiersOn(app).propose(m, 'standard', 'why', await officer(), NOW);
     const names = roundNames('t1911', 'first', 'second');
     const held = holdAfter(ACCOUNT_LOCK);
-    const by = officer();
-    const [a, b] = await overlap(held, { like: WAITS_ON_ACCOUNT }, names, () => tiersOn(side(app, names.first, held)).approve(p.id, by, NOW), () => tiersOn(side(app, names.second)).approve(p.id, officer(), NOW));
+    const by = await officer();
+    const [a, b] = await overlap(held, { like: WAITS_ON_ACCOUNT }, names, async () => tiersOn(side(app, names.first, held)).approve(p.id, by, NOW), async () => tiersOn(side(app, names.second)).approve(p.id, await officer(), NOW));
     expect(a).toMatchObject({ status: 'fulfilled', value: { status: 'approved' } });
     expect(b).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
     expect((await admin.query('select set_by from ops.risk_tier where party_id = $1', [m])).rows).toEqual([{ set_by: by.partyId }]);
@@ -166,10 +172,10 @@ run('T-1911 risk tier changes on real Postgres (two connections as club_app)', (
 
   it('a send first: the lowering waits for it, and the next send sees the lower tier', async () => {
     const m = await member('standard');
-    const p = await tiersOn(app).propose(m, 'new', 'precaution', officer(), NOW);
+    const p = await tiersOn(app).propose(m, 'new', 'precaution', await officer(), NOW);
     const names = roundNames('t1911', 'send', 'approve');
     const held = holdAfter(LIMIT_LOCK);
-    const [a, b] = await overlap(held, { like: '%member-send-limit%', event: 'advisory' }, { first: names.send, second: names.approve }, () => send(side(app, names.send, held), m, 500_000n), () => tiersOn(side(app, names.approve)).approve(p.id, officer(), NOW));
+    const [a, b] = await overlap(held, { like: '%member-send-limit%', event: 'advisory' }, { first: names.send, second: names.approve }, async () => send(side(app, names.send, held), m, 500_000n), async () => tiersOn(side(app, names.approve)).approve(p.id, await officer(), NOW));
     expect(a.status).toBe('fulfilled');
     expect(b).toMatchObject({ status: 'fulfilled', value: { status: 'approved' } });
     await expect(send(app, m, 500_000n)).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
@@ -177,10 +183,10 @@ run('T-1911 risk tier changes on real Postgres (two connections as club_app)', (
 
   it('a lowering first: the send waits for it and is judged by the lower tier', async () => {
     const m = await member('standard');
-    const p = await tiersOn(app).propose(m, 'new', 'precaution', officer(), NOW);
+    const p = await tiersOn(app).propose(m, 'new', 'precaution', await officer(), NOW);
     const names = roundNames('t1911', 'approve', 'send');
     const held = holdAfter(LIMIT_LOCK);
-    const [a, b] = await overlap(held, { like: '%member-send-limit%', event: 'advisory' }, { first: names.approve, second: names.send }, () => tiersOn(side(app, names.approve, held)).approve(p.id, officer(), NOW), () => send(side(app, names.send), m, 500_000n));
+    const [a, b] = await overlap(held, { like: '%member-send-limit%', event: 'advisory' }, { first: names.approve, second: names.send }, async () => tiersOn(side(app, names.approve, held)).approve(p.id, await officer(), NOW), () => send(side(app, names.send), m, 500_000n));
     expect(a).toMatchObject({ status: 'fulfilled', value: { status: 'approved' } });
     expect(b).toMatchObject({ status: 'rejected', reason: { code: 'LIMIT_EXCEEDED' } });
   });
@@ -188,12 +194,12 @@ run('T-1911 risk tier changes on real Postgres (two connections as club_app)', (
   it('a closure first: a proposal and an approval wait for it and are refused', async () => {
     for (const step of ['propose', 'approve'] as const) {
       const m = await member();
-      const id = step === 'approve' ? (await tiersOn(app).propose(m, 'standard', 'why', officer(), NOW)).id : '';
+      const id = step === 'approve' ? (await tiersOn(app).propose(m, 'standard', 'why', await officer(), NOW)).id : '';
       const names = roundNames('t1911', 'closure', 'change');
       const held = holdAfter(SET_CLOSED);
-      const [a, b] = await overlap(held, { like: WAITS_ON_ACCOUNT }, { first: names.closure, second: names.change }, () => closureOn(side(app, names.closure, held)).close(m, NOW), () => {
+      const [a, b] = await overlap(held, { like: WAITS_ON_ACCOUNT }, { first: names.closure, second: names.change }, () => closureOn(side(app, names.closure, held)).close(m, NOW), async () => {
         const tiers = tiersOn(side(app, names.change));
-        return step === 'approve' ? tiers.approve(id, officer(), NOW) : tiers.propose(m, 'standard', 'why', officer(), NOW);
+        return step === 'approve' ? tiers.approve(id, await officer(), NOW) : tiers.propose(m, 'standard', 'why', await officer(), NOW);
       });
       expect(a).toMatchObject({ status: 'fulfilled', value: { state: 'closed' } });
       expect(b).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT', extra: { blockedBy: ['account_closed'] } } });
@@ -204,12 +210,12 @@ run('T-1911 risk tier changes on real Postgres (two connections as club_app)', (
   it('a change first: the closure waits for it, so the account is open when the change applies', async () => {
     for (const step of ['propose', 'approve'] as const) {
       const m = await member();
-      const id = step === 'approve' ? (await tiersOn(app).propose(m, 'standard', 'why', officer(), NOW)).id : '';
+      const id = step === 'approve' ? (await tiersOn(app).propose(m, 'standard', 'why', await officer(), NOW)).id : '';
       const names = roundNames('t1911', 'change', 'closure');
       const held = holdAfter(ACCOUNT_LOCK);
-      const [a, b] = await overlap(held, { like: WAITS_ON_ACCOUNT }, { first: names.change, second: names.closure }, () => {
+      const [a, b] = await overlap(held, { like: WAITS_ON_ACCOUNT }, { first: names.change, second: names.closure }, async () => {
         const tiers = tiersOn(side(app, names.change, held));
-        return step === 'approve' ? tiers.approve(id, officer(), NOW) : tiers.propose(m, 'standard', 'why', officer(), NOW);
+        return step === 'approve' ? tiers.approve(id, await officer(), NOW) : tiers.propose(m, 'standard', 'why', await officer(), NOW);
       }, () => closureOn(side(app, names.closure)).close(m, NOW));
       expect(a.status).toBe('fulfilled');
       expect(b).toMatchObject({ status: 'fulfilled', value: { state: 'closed' } });
