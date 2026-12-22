@@ -1205,7 +1205,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1821](T-1821.md) | FEAT | One public-address guard and one pinned https transport, used by the client-metadata fetch and by webhook delivery (after T-1003, T-0803; reviewer-money) | REQ-NOT-002, REQ-AGT-003 | later · BUILT 2026-12-22 (#1245). |
 | [T-1822](T-1822.md) | FEAT | The in-house events adapter: signed webhooks, durable attempts through a store, the retry ladder and secret rotation (after T-1821; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1319). |
 | [T-1823](T-1823.md) | FEAT | Webhook endpoints, messages, deliveries and attempts are kept in Postgres (after T-1822; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1329). |
-| [T-1824](T-1824.md) | FEAT | An AWS-backed `WebhookSecretStore` for the webhook adapter (after T-1822; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
+| [T-1824](T-1824.md) | FEAT | An AWS-backed `WebhookSecretStore` for the webhook adapter (after T-1822; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1333). |
 | [T-1825](T-1825.md) | FEAT | `PROVIDER_EVENTS` binds the in-house events adapter, and nothing is sent while `webhooks.outbound` is off (after T-1820, T-1823, T-1824; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
 | [T-1826](T-1826.md) | FEAT | The worker delivers due webhooks and retries them inside its outbox cycle (after T-1825; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
 | [T-1827](T-1827.md) | FEAT | Institution console: webhook endpoints and their deliveries (after T-0803, T-0643; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1313). |
@@ -1239,7 +1239,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1855](T-1855.md) | NOT | Tapping a notice opens the screen it is about (after T-1255, T-1256, T-1837; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1856](T-1856.md) | MKT | The emergency screen offers only what works: the call, with no case, location or funder option (after T-1267; reviewer) | — | phase 1 · BUILT 2026-12-22 (#1274). |
 | [T-1857](T-1857.md) | MKT | Help cases: a member's case and its messages, kept through the concierge port on the simulator (after T-0730; reviewer-money) | REQ-MKT-001 | later · BUILT 2026-12-22 (#1283). |
-| [T-1858](T-1858.md) | MKT | The help case operations: open, list, read and reply (after T-1857; reviewer-money) | REQ-MKT-001 | later · READY 2026-12-22 (build-ready). |
+| [T-1858](T-1858.md) | MKT | The help case operations: open, list, read and reply (after T-1857; reviewer-money) | REQ-MKT-001 | later · BUILT 2026-12-22 (#1332). |
 | [T-1859](T-1859.md) | MKT | Help cases in the app: start one, read the answers, reply (after T-1856, T-1858; reviewer) | REQ-MKT-001 | later · READY 2026-12-22 (build-ready). |
 | [T-1860](T-1860.md) | ADM | The console's sign-in and home pages speak Hebrew too (after T-0678; reviewer) | — | phase 1 · BUILT 2026-12-22 (#1270). |
 | [T-1740](T-1740.md) | AUTH | Adding a passkey to a signed-in account carries a step-up (after T-0110, T-0115; reviewer-money) | REQ-AUTH-006, REQ-AUTH-002 | phase 1 · CODED 2026-12-22; not yet merged. |
