@@ -19,8 +19,8 @@ export function RecipientView({ model }: { model: PayModel }) {
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="recipient-notice" /> : null}
       <TextField label={t('pay.recipient.label', locale)} helper={t('pay.recipient.helper', locale)} value={s.recipient} onChangeText={model.setRecipient} autoCapitalize="none" autoCorrect={false} testID="recipient-input" />
       {s.canInvite ? <Button label={t('pay.invite.cta', locale)} variant="secondary" onPress={() => void model.inviteRecipient()} disabled={s.busy} testID="recipient-invite" /> : null}
-      <Button label={t('pay.recipient.contacts', locale)} variant="secondary" onPress={() => void model.pickContact()} testID="recipient-contacts" />
-      <Button label={t('pay.recipient.scan', locale)} variant="secondary" onPress={() => void model.scan()} testID="recipient-scan" />
+      {model.canPickContact ? <Button label={t('pay.recipient.contacts', locale)} variant="secondary" onPress={() => void model.pickContact()} testID="recipient-contacts" /> : null}
+      {model.canScan ? <Button label={t('pay.recipient.scan', locale)} variant="secondary" onPress={() => void model.scan()} testID="recipient-scan" /> : null}
     </Screen>
   );
 }

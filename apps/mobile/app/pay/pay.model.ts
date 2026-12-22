@@ -361,6 +361,10 @@ export interface PayModel {
   setContextConnection(v: string): void;
   /** Characters used in the statement, as the API counts them (code points). */
   contextCount(): number;
+  /** The device offers a camera: the scan button is shown (T-1753). */
+  readonly canScan: boolean;
+  /** The device offers contacts: the contacts button is shown (T-1753). */
+  readonly canPickContact: boolean;
   /** M13: a contact from the phone book, resolved to a member by the API. */
   pickContact(): Promise<void>;
   /** M19 (scanner side): a code with the recipient and maybe an amount. */
@@ -534,6 +538,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
 
   const model: PayModel = {
     store,
+    canScan: deps.camera !== undefined,
+    canPickContact: deps.contacts !== undefined,
     async load() {
       store.patch({ mode: 'loading', error: undefined });
       try {

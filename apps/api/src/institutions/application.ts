@@ -11,6 +11,7 @@
 // The account is a proposal; compliance still records the verified account from the bank's letter (T-0623).
 import { DomainError, isUuidShape, uuidv7, type Currency } from '@zuz/domain';
 import type { AuditService } from '../audit/service.ts';
+import { assertNotRestricted } from '../auth/recovery.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
@@ -281,7 +282,11 @@ export function applicationHandlers(apps: InstitutionApplications): Record<strin
     createInstitutionApplication: route(async (req) => created(await apps.create(requirePrincipal(req).partyId, body(req.body), requireIdempotencyKey(req), req.now))),
     getMyInstitutionApplication: route(async (req) => ok(await apps.mine(requirePrincipal(req).partyId))),
     addApplicationSignatory: route(async (req) => ok(await apps.addSignatory(req.params['id'] ?? '', requirePrincipal(req).partyId, body(req.body), requireIdempotencyKey(req), req.now))),
-    proposeApplicationAccount: route(async (req) => ok(await apps.proposeAccount(req.params['id'] ?? '', requirePrincipal(req).partyId, body(req.body), req.now))),
+    proposeApplicationAccount: route(async (req) => {
+      const p = requirePrincipal(req);
+      assertNotRestricted(p, 'new_payee', req.now);
+      return ok(await apps.proposeAccount(req.params['id'] ?? '', p.partyId, body(req.body), req.now));
+    }),
     submitInstitutionApplication: route(async (req) => ok(await apps.submit(req.params['id'] ?? '', requirePrincipal(req).partyId, req.now))),
   };
 }
