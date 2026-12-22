@@ -202,7 +202,7 @@ describe('PasskeyService ceremonies across two instances (T-0682)', () => {
 });
 
 describe('PasskeyService registration ceremony key (REQ-AUTH-001)', () => {
-  // The key is what the second step looks the ceremony up by, and what the table stores: sha256 of `deviceId|subject`, base64url.
+  // The key is what the second step looks the ceremony up by, and what the table stores: sha256 of `kind|subject|deviceId`, base64url (T-1884).
   // The expected values come from node:crypto here, not from the code under test.
   const keyOf = (text: string) => createHash('sha256').update(text, 'utf8').digest('base64url');
   const capture = (s: Awaited<ReturnType<typeof setup>>) => {
@@ -212,42 +212,41 @@ describe('PasskeyService registration ceremony key (REQ-AUTH-001)', () => {
     return keys;
   };
 
-  it('is sha256 of deviceId|otpSessionToken for a new member', async () => {
+  it('is sha256 of otp|otpSessionToken|deviceId for a new member', async () => {
     const s = await setup();
     const keys = capture(s);
     const { otpId } = await s.otp.start({ phone: '+972501234567', locale: 'en' });
     const v = await s.otp.verify({ otpId, code: SIM_OTP_CODE, purpose: 'register' });
     await s.passkeys.register({ otpSessionToken: v.otpSessionToken!, deviceId: 'iphone-1', deviceName: 'x' });
-    expect(keys).toEqual([keyOf(`iphone-1|${v.otpSessionToken!}`)]);
-    expect(keys[0]).not.toBe(keyOf('iphone-1|'));
+    expect(keys).toEqual([keyOf(`otp|${v.otpSessionToken!}|iphone-1`)]);
+    expect(keys[0]).not.toBe(keyOf('otp||iphone-1'));
   });
 
-  it('is sha256 of deviceId|partyId for a signed-in member, and of deviceId|recoveryFor for a recovery', async () => {
+  it('is sha256 of access|partyId|deviceId for a signed-in member, and of recovery|otpSessionToken|deviceId for a recovery', async () => {
     const s = await setup();
     const { tokens } = await registerUser(s);
     const principal = await s.tokens.verifyAccess(tokens.accessToken);
     const keys = capture(s);
     await s.passkeys.register({ principal, deviceId: 'pixel-1', deviceName: 'x' });
-    await s.passkeys.register({ recoveryFor: 'party-recover-1', deviceId: 'pixel-2', deviceName: 'x' });
-    expect(keys).toEqual([keyOf(`pixel-1|${principal.partyId}`), keyOf('pixel-2|party-recover-1')]);
+    await s.passkeys.recoveryOptions({ otpSessionToken: 'tok-r', deviceId: 'pixel-2', partyId: 'party-recover-1' });
+    expect(keys).toEqual([keyOf(`access|${principal.partyId}|pixel-1`), keyOf('recovery|tok-r|pixel-2')]);
   });
 
-  it('prefers the otp session token, then the principal, then recoveryFor, when more than one is given', async () => {
+  it('a signed-in member is named by the access token, whatever otp token is also given', async () => {
     const s = await setup();
     const { tokens } = await registerUser(s);
     const principal = await s.tokens.verifyAccess(tokens.accessToken);
     const keys = capture(s);
-    await s.passkeys.register({ otpSessionToken: 'tok-1', principal, recoveryFor: 'party-x', deviceId: 'd', deviceName: 'x' }).catch(() => undefined);
-    await s.passkeys.register({ principal, recoveryFor: 'party-x', deviceId: 'd', deviceName: 'x' });
-    expect(keys).toEqual([keyOf('d|tok-1'), keyOf(`d|${principal.partyId}`)]);
+    await s.passkeys.register({ otpSessionToken: 'tok-1', principal, deviceId: 'd', deviceName: 'x' });
+    expect(keys).toEqual([keyOf(`access|${principal.partyId}|d`)]);
   });
 
-  it('separates devices and subjects (the | cannot be forged across them)', async () => {
+  it('the same token and device give a different key for sign-up and for recovery', async () => {
     const s = await setup();
     const keys = capture(s);
-    await s.passkeys.register({ recoveryFor: 'b', deviceId: 'a', deviceName: 'x' });
-    await s.passkeys.register({ recoveryFor: 'a|b', deviceId: 'x', deviceName: 'x' });
-    expect(keys).toEqual([keyOf('a|b'), keyOf('x|a|b')]);
+    await s.passkeys.register({ otpSessionToken: 't', deviceId: 'a', deviceName: 'x' });
+    await s.passkeys.recoveryOptions({ otpSessionToken: 't', deviceId: 'a', partyId: 'p' });
+    expect(keys).toEqual([keyOf('otp|t|a'), keyOf('recovery|t|a')]);
     expect(keys[0]).not.toBe(keys[1]);
   });
 });
@@ -571,8 +570,8 @@ describe('PasskeyService sign-up is all or nothing (T-1238, REQ-AUTH-001)', () =
     expect((await repo.listPasskeys(user!.partyId)).length).toBe(1);
   });
 
-  // The two other branches are unchanged: no transaction, no OTP, no attribution, the same writes and the same events.
-  it('add-device and recovery on PostgresIdentityRepository open no transaction: add-device emits passkey_added and issues no tokens, recovery re-keys under the hold', async () => {
+  // The two other branches: add-device opens no transaction and takes no OTP; recovery (T-1884) takes its OTP session in its own one.
+  it('add-device on PostgresIdentityRepository opens no transaction, emits passkey_added and issues no tokens; recovery re-keys under the hold in one transaction', async () => {
     const repo = new PostgresIdentityRepository(db, pii);
     const s = await stackOn(repo);
     const events = new MemoryAuthEvents();
@@ -590,6 +589,8 @@ describe('PasskeyService sign-up is all or nothing (T-1238, REQ-AUTH-001)', () =
     expect(events.items.filter((e) => e.type === 'passkey_added')).toEqual([expect.objectContaining({ partyId: principal.partyId, deviceId: 'pixel-1', credentialId: added.credentialId })]);
     expect((await repo.listPasskeys(principal.partyId)).length).toBe(2);
 
+    expect(tx).not.toHaveBeenCalled();
+
     const recovery = new RecoveryService(repo, s.otp, passkeys, s.tokens, new NotifySimulator(), s.clock);
     const { otpId } = await s.otp.start({ phone, locale: 'en' });
     const rtoken = (await s.otp.verify({ otpId, code: SIM_OTP_CODE, purpose: 'recovery' })).otpSessionToken!;
@@ -599,9 +600,9 @@ describe('PasskeyService sign-up is all or nothing (T-1238, REQ-AUTH-001)', () =
     expect((await repo.listPasskeys(principal.partyId)).map((p) => p.deviceId)).toEqual(['phone-2']);
     expect((await repo.findUser(principal.partyId))?.status).toBe('restricted');
 
-    expect(tx).not.toHaveBeenCalled();
+    expect(tx).toHaveBeenCalledTimes(1);
     expect(attribute).not.toHaveBeenCalled();
-    // Recovery takes its OTP session itself, once, on the plain repository (no transaction handle); add-device takes none.
-    expect(consume.mock.calls).toEqual([[rtoken, 'recovery']]);
+    // Recovery takes its OTP session once, on the transaction's repository; add-device takes none.
+    expect(consume.mock.calls).toEqual([[rtoken, 'recovery', expect.anything()]]);
   });
 });

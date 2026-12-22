@@ -31,9 +31,10 @@ export interface RecoverInput {
   response?: PasskeyRegistrationResponse;
 }
 
-export class RecoveryService {
-  private readonly pending = new Map<string, { partyId: string; phone: string }>();
+/** One answer for an unknown phone, a closed account and a failed recovery: it does not reveal whether the phone has an account. */
+const refused = (): DomainError => new DomainError('UNAUTHENTICATED', 'Recovery could not be completed');
 
+export class RecoveryService {
   private readonly repo: IdentityRepository;
   private readonly otp: OtpService;
   private readonly passkeys: PasskeyService;
@@ -56,44 +57,50 @@ export class RecoveryService {
     this.clock = clock;
   }
 
-  /** Two-step like registration; the otp-session is consumed on the first step and remembered for the second. */
+  /**
+   * Two-step like registration, and the two steps may reach two instances (T-1884): the first reads the otp-session without taking it, the
+   * second takes it. The new credential is verified first; then everything that changes the account is ONE transaction, so any failure before
+   * its commit leaves the account as it was and the otp-session unspent. Notices, then tokens, come after the commit; a member whose tokens
+   * could not be issued signs in with the new passkey.
+   */
   async recover(input: RecoverInput): Promise<{ options?: PasskeyRegistrationOptions; tokens?: TokenPair }> {
     const now = this.clock.now();
-    let target = this.pending.get(input.otpSessionToken);
-    if (!target) {
-      const { phone } = await this.otp.consumeSession(input.otpSessionToken, 'recovery');
-      const user = await this.repo.findUserByPhone(phone);
-      // Same error either way: do not reveal whether the phone has an account.
-      if (!user || user.status === 'closed') throw new DomainError('UNAUTHENTICATED', 'Recovery could not be completed');
-      target = { partyId: user.partyId, phone };
-      this.pending.set(input.otpSessionToken, target);
-    }
-    if (!input.response) {
-      const step = await this.passkeys.register({ deviceId: input.deviceId, deviceName: input.deviceName, recoveryFor: target.partyId });
-      return { options: step.options! };
-    }
-    this.pending.delete(input.otpSessionToken);
+    const { otpSessionToken, deviceId, deviceName, response } = input;
+    const session = await this.otp.readSession(otpSessionToken, 'recovery');
+    const user = await this.repo.findUserByPhone(session.phone);
+    if (!user || user.status === 'closed') throw refused();
+    if (!response) return { options: await this.passkeys.recoveryOptions({ otpSessionToken, deviceId, partyId: user.partyId }) };
 
-    // Order matters: hold first, so the tokens issued below already carry it.
-    const until = new Date(now.getTime() + RECOVERY_HOLD_MS).toISOString();
-    await this.repo.setRestriction(target.partyId, until, 'otp_recovery');
-    await this.repo.setUserStatus(target.partyId, 'restricted');
+    const { cred, partyId } = await this.passkeys.verifyRecovery({ otpSessionToken, deviceId, response });
 
-    const devices = await this.repo.listDevices(target.partyId);
-    await this.repo.removePasskeys(target.partyId);
-    await this.tokens.revokeAll(target.partyId, 'otp_recovery');
+    const at = now.toISOString();
+    const { roles, devices } = await this.repo.withTransaction(async (tx) => {
+      // Taking the session first settles concurrent completions: exactly one gets it.
+      const { phone } = await this.otp.consumeSession(otpSessionToken, 'recovery', tx);
+      const account = await tx.lockUserByPhone(phone);
+      if (!account || account.status === 'closed' || account.partyId !== partyId) throw refused();
 
-    const step = await this.passkeys.register({ deviceId: input.deviceId, deviceName: input.deviceName, recoveryFor: target.partyId, response: input.response });
-    const tokens = await this.tokens.issue({ partyId: target.partyId, deviceId: input.deviceId, roles: (await this.repo.findUser(target.partyId))?.roles ?? ['member'] });
+      // Under the user row lock from here: a closure or another recovery of this account waits for the commit.
+      await tx.setRestriction(partyId, new Date(now.getTime() + RECOVERY_HOLD_MS).toISOString(), 'otp_recovery');
+      await tx.setUserStatus(partyId, 'restricted');
 
+      const devices = await tx.listDevices(partyId);
+      await tx.removePasskeys(partyId);
+      await this.tokens.revokeAll(partyId, 'otp_recovery', tx);
+
+      await tx.addPasskey({ credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId, deviceName, createdAt: at });
+      await tx.upsertDevice({ partyId, deviceId, firstSeenAt: at, lastSeenAt: at });
+      return { roles: account.roles, devices };
+    });
     for (const d of devices) {
-      if (d.deviceId === input.deviceId || !d.pushToken) continue;
+      if (d.deviceId === deviceId || !d.pushToken) continue;
       await this.notify.send(
-        { channel: 'push', to: d.pushToken, template: 'security.account_recovered', locale: 'en', data: { device: input.deviceName }, category: 'security' },
-        `recovery:${target.partyId}:${d.deviceId}:${now.getTime()}`,
+        { channel: 'push', to: d.pushToken, template: 'security.account_recovered', locale: 'en', data: { device: deviceName }, category: 'security' },
+        `recovery:${partyId}:${d.deviceId}:${now.getTime()}`,
       ).catch(() => undefined); // best effort: a dead push token never blocks recovery
     }
-    void step;
+    // After the commit, so they carry the hold; after the notices, so a failure here does not lose them.
+    const tokens = await this.tokens.issue({ partyId, deviceId, roles });
     return { tokens };
   }
 }

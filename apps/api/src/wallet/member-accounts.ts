@@ -35,8 +35,8 @@
 //     never silently dropped. The case is written outside the transactions: its decision takes `org.member`, so it must never be written under it.
 // Lock order (T-1336; nothing takes `identity.user_account` and then `org.member`): `open` takes `org.member for update`, then `user_account for
 // share`, and `noneClosed` is the LAST lock each of its transactions takes (the owner reader and `homeOf` only read). T-1335's closure takes
-// `user_account for update` alone and no `org.member` lock; the other writers of that row (`setUserStatus`, `eraseClosed`) are single statements
-// that take no lock afterwards. The one write after `noneClosed` that is not a ref or marker is (B)'s `owner_rejected` case: its row is locked only by
+// `user_account for update` alone and no `org.member` lock; `eraseClosed` is a single statement that takes no lock afterwards. Recovery (T-1884)
+// takes `user_account for update` before `setUserStatus` and then only its member's auth rows (hold, sessions, passkeys, devices), no `org.member`. The one write after `noneClosed` that is not a ref or marker is (B)'s `owner_rejected` case: its row is locked only by
 // its own decision, which takes neither `org.member` nor the user row, so nothing waiting on it can be waiting on us. It is a row lock: no advisory prefix is added (P8 unchanged). PGlite runs one transaction at a time, so the lock
 // itself is proven only on real Postgres (a two-connection probe is a desktop-handoff follow-up).
 import { DomainError } from '@zuz/domain';
