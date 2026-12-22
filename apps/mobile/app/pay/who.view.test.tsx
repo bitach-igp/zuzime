@@ -29,6 +29,7 @@ function mount(locale: Locale, last?: Record<string, unknown>) {
     createSplit: unused,
     payRequest: unused,
     declineRequest: unused,
+    cancelRequest: unused,
   };
   const router = memoryRouter('/pay/who');
   const model = createPayModel({ pay: api, router, newKey: () => 'k', now: () => new Date(), me: '11111111-1111-7111-8111-111111111111', whoHandoff: createWhoHandoff(), capabilities: async () => ({ features: { 'phase1.sendWizard': true, 'phase1.recipientContext': true } }), locale }, { recipient: BOB });
