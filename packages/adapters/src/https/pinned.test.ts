@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { connect as tcpConnect, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type * as TlsModule from 'node:tls';
 import { createServer as createTlsServer, type ConnectionOptions } from 'node:tls';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isPublicAddress } from '@zuz/domain';
@@ -12,7 +13,7 @@ import { pinnedHttps, tlsConnect, type PinnedTarget } from './pinned.ts';
 /** The options of every TLS connection the transport opens; the real `connect` still runs. */
 const tlsOptions = vi.hoisted(() => [] as ConnectionOptions[]);
 vi.mock('node:tls', async (original) => {
-  const real = await original<typeof import('node:tls')>();
+  const real = await original<typeof TlsModule>();
   return { ...real, connect: (options: ConnectionOptions) => (tlsOptions.push(options), real.connect(options)) };
 });
 
