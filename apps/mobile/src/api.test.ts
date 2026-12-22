@@ -739,6 +739,42 @@ describe('closeSendKey binding (T-1900)', () => {
   });
 });
 
+// T-1859 (REQ-MKT-001): the four help-case calls use the contract paths; the two writes send the caller's key.
+describe('help case binding (T-1859)', () => {
+  it('binds list, open, read and reply, writes with a key', async () => {
+    const seen: { method: string; path: string; key: string | null; body: unknown }[] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      const u = new URL(url);
+      seen.push({ method: init?.method ?? 'GET', path: u.pathname + u.search, key: new Headers(init?.headers).get('idempotency-key'), body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), { esim: { usage: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const id = '0190b1c2-0000-7000-8000-000000000001';
+    await api.help.list();
+    await api.help.list(id);
+    await api.help.open({ kind: 'travel', message: 'hi' }, 'key-00000001');
+    await api.help.get(id);
+    await api.help.reply(id, 'again', 'key-00000002');
+    expect(seen).toEqual([
+      { method: 'GET', path: '/v1/help/cases', key: null, body: undefined },
+      { method: 'GET', path: `/v1/help/cases?cursor=${id}`, key: null, body: undefined },
+      { method: 'POST', path: '/v1/help/cases', key: 'key-00000001', body: { kind: 'travel', message: 'hi' } },
+      { method: 'GET', path: `/v1/help/cases/${id}`, key: null, body: undefined },
+      { method: 'POST', path: `/v1/help/cases/${id}/messages`, key: 'key-00000002', body: { message: 'again' } },
+    ]);
+    const signal = new AbortController().signal;
+    const signals: unknown[] = [];
+    const spy = createClient({ baseUrl: 'http://localhost:3000/v1', fetch: (async (_url: URL, init?: RequestInit) => (signals.push(init?.signal), new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }))) as typeof globalThis.fetch });
+    const bound = sdkApi(spy, memorySession('install-7f3a'), { esim: { usage: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    await bound.help.list(undefined, signal);
+    await bound.help.open({ kind: 'help', message: 'hi' }, 'key-00000001', signal);
+    await bound.help.get(id, signal);
+    await bound.help.reply(id, 'hi', 'key-00000002', signal);
+    await bound.club.getCapabilities(signal);
+    expect(signals).toEqual(Array(5).fill(signal));
+  });
+});
+
 describe('notification preferences binding (T-1844)', () => {
   it('uses the contract paths, and sends the patch as given', async () => {
     const seen: { method: string; path: string; body: unknown }[] = [];
