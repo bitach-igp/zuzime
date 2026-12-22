@@ -31,7 +31,7 @@ async function setup() {
   return { clock, repo, port, otp, tokens, passkeys, events };
 }
 
-async function registerUser(s: Awaited<ReturnType<typeof setup>>, phone = '+972501234567') {
+async function registerUser(s: Pick<Awaited<ReturnType<typeof setup>>, 'otp' | 'passkeys'>, phone = '+972501234567') {
   const { otpId } = await s.otp.start({ phone, locale: 'en' });
   const v = await s.otp.verify({ otpId, code: SIM_OTP_CODE, purpose: 'register' });
   const device = new SimPasskeyDevice();
@@ -570,8 +570,8 @@ describe('PasskeyService sign-up is all or nothing (T-1238, REQ-AUTH-001)', () =
     expect((await repo.listPasskeys(user!.partyId)).length).toBe(1);
   });
 
-  // The two other branches: add-device opens no transaction and takes no OTP; recovery (T-1884) takes its OTP session in its own one.
-  it('add-device on PostgresIdentityRepository opens no transaction, emits passkey_added and issues no tokens; recovery re-keys under the hold in one transaction', async () => {
+  // The two other branches: add-device (T-1889) writes in one transaction and takes no OTP; recovery (T-1884) takes its OTP session in its own one.
+  it('add-device on PostgresIdentityRepository writes in one transaction, emits passkey_added and issues no tokens; recovery re-keys under the hold in one transaction', async () => {
     const repo = new PostgresIdentityRepository(db, pii);
     const s = await stackOn(repo);
     const events = new MemoryAuthEvents();
@@ -589,7 +589,8 @@ describe('PasskeyService sign-up is all or nothing (T-1238, REQ-AUTH-001)', () =
     expect(events.items.filter((e) => e.type === 'passkey_added')).toEqual([expect.objectContaining({ partyId: principal.partyId, deviceId: 'pixel-1', credentialId: added.credentialId })]);
     expect((await repo.listPasskeys(principal.partyId)).length).toBe(2);
 
-    expect(tx).not.toHaveBeenCalled();
+    expect(tx).toHaveBeenCalledTimes(1);
+    tx.mockClear();
 
     const recovery = new RecoveryService(repo, s.otp, passkeys, s.tokens, new NotifySimulator(), s.clock);
     const { otpId } = await s.otp.start({ phone, locale: 'en' });
@@ -600,9 +601,122 @@ describe('PasskeyService sign-up is all or nothing (T-1238, REQ-AUTH-001)', () =
     expect((await repo.listPasskeys(principal.partyId)).map((p) => p.deviceId)).toEqual(['phone-2']);
     expect((await repo.findUser(principal.partyId))?.status).toBe('restricted');
 
-    expect(tx).toHaveBeenCalledTimes(1);
+    // The recovery itself, then the session it issues.
+    expect(tx).toHaveBeenCalledTimes(2);
     expect(attribute).not.toHaveBeenCalled();
     // Recovery takes its OTP session once, on the transaction's repository; add-device takes none.
     expect(consume.mock.calls).toEqual([[rtoken, 'recovery', expect.anything()]]);
   });
+});
+
+describe('PasskeyService writes against the account as it is (T-1889, REQ-AUTH-001, REQ-AUTH-007)', () => {
+  let db: TestDatabase;
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  beforeAll(async () => {
+    db = await createTestDatabase();
+  });
+  afterAll(async () => db.close());
+
+  const refused = { code: 'UNAUTHENTICATED' };
+  const kinds: [string, () => InMemoryIdentityRepository | PostgresIdentityRepository][] = [
+    ['in memory', () => new InMemoryIdentityRepository()],
+    ['Postgres (PGlite)', () => new PostgresIdentityRepository(db, pii)],
+  ];
+  let seq = 0;
+
+  for (const [name, make] of kinds) {
+    describe(name, () => {
+      async function stack() {
+        const clock = fixedClock() as AdvanceableClock;
+        const repo = make();
+        const port = new AuthSimulator(clock);
+        const otp = new OtpService(port, repo, clock);
+        const tokens = new TokenService(repo, await generateSigningKey(), { issuer: 'https://api.zuz.example', audience: 'https://api.zuz.example', clock });
+        const events = new MemoryAuthEvents();
+        const passkeys = new PasskeyService(port, repo, tokens, clock, otp, undefined, events);
+        const s = { clock, repo, port, otp, tokens, passkeys, events };
+        const phone = `+97250${String(7_000_000 + ++seq)}`;
+        const reg = await registerUser(s, phone);
+        const partyId = (await repo.findUserByPhone(phone))!.partyId;
+        const sessions = async () => (await repo.listSessions(partyId)).map((x) => x.deviceId);
+        return { ...s, device: reg.device, tokens_: reg.tokens, partyId, sessions };
+      }
+
+      it('a passkey removed between the assertion and the session answers 401 and writes no session', async () => {
+        const s = await stack();
+        const step = await s.passkeys.authenticate({ deviceId: 'iphone-2' });
+        const response = await s.device.authenticate(step.options!);
+        const count = s.repo.updatePasskeyCounter.bind(s.repo);
+        s.repo.updatePasskeyCounter = async (...args) => {
+          const ok = await count(...args);
+          await s.repo.removePasskeys(s.partyId);
+          return ok;
+        };
+        await expect(s.passkeys.authenticate({ deviceId: 'iphone-2', response })).rejects.toMatchObject(refused);
+        expect(await s.sessions()).toEqual(['iphone-1']);
+        expect(s.events.items.map((e) => [e.type, e.deviceId])).toEqual([['new_device_sign_in', 'iphone-2']]);
+      });
+
+      it('the first session after a sign-up needs the new passkey still stored (401, no session)', async () => {
+        const s = await stack();
+        const phone = `+97250${String(8_000_000 + ++seq)}`;
+        const issue = s.tokens.issue.bind(s.tokens);
+        // Between the sign-up's commit and its session.
+        s.tokens.issue = async (input, confirm) => {
+          await s.repo.removePasskeys(input.partyId);
+          return issue(input, confirm);
+        };
+        await expect(registerUser(s, phone)).rejects.toMatchObject(refused);
+        expect(await s.repo.listSessions((await s.repo.findUserByPhone(phone))!.partyId)).toEqual([]);
+      });
+
+      it('a role removed after the sign-in read the account is not on the session', async () => {
+        const s = await stack();
+        await s.repo.setUserRoles(s.partyId, ['member', 'org_admin']);
+        const step = await s.passkeys.authenticate({ deviceId: 'iphone-1' });
+        const response = await s.device.authenticate(step.options!);
+        const count = s.repo.updatePasskeyCounter.bind(s.repo);
+        s.repo.updatePasskeyCounter = async (...args) => {
+          const ok = await count(...args);
+          await s.repo.setUserRoles(s.partyId, ['member']);
+          return ok;
+        };
+        const { tokens } = await s.passkeys.authenticate({ deviceId: 'iphone-1', response });
+        expect((await s.tokens.verifyAccess(tokens!.accessToken)).roles).toEqual(['member']);
+      });
+
+      async function adding(s: Awaited<ReturnType<typeof stack>>) {
+        const principal = await s.tokens.verifyAccess(s.tokens_.accessToken);
+        const input = { principal, deviceId: 'pixel-1', deviceName: 'Pixel' };
+        const step = await s.passkeys.register(input);
+        return { principal, full: { ...input, response: await new SimPasskeyDevice().register(step.options!) } };
+      }
+      const rows = async (s: Awaited<ReturnType<typeof stack>>) => [(await s.repo.listPasskeys(s.partyId)).map((p) => p.deviceId), (await s.repo.listDevices(s.partyId)).map((d) => d.deviceId)];
+
+      it('a session revoked between the ceremony and the write of a new device answers 401 and writes neither row', async () => {
+        const s = await stack();
+        const { principal, full } = await adding(s);
+        await s.repo.revokeSession(principal.sessionId, 'otp_recovery', s.clock.now().toISOString());
+        await expect(s.passkeys.register(full)).rejects.toMatchObject(refused);
+        expect(await rows(s)).toEqual([['iphone-1'], ['iphone-1']]);
+        expect(s.events.items.map((e) => [e.type, e.deviceId])).toEqual([['passkey_added', 'pixel-1']]);
+      });
+
+      it('a closed account adds no device', async () => {
+        const s = await stack();
+        const { full } = await adding(s);
+        await s.repo.setUserStatus(s.partyId, 'closed');
+        await expect(s.passkeys.register(full)).rejects.toMatchObject(refused);
+        expect(await rows(s)).toEqual([['iphone-1'], ['iphone-1']]);
+      });
+
+      it('the passkey and the device of a new device are written together or not at all', async () => {
+        const s = await stack();
+        const { full } = await adding(s);
+        s.repo.upsertDevice = async () => Promise.reject(new Error('device store down'));
+        await expect(s.passkeys.register(full)).rejects.toThrow('device store down');
+        expect(await rows(s)).toEqual([['iphone-1'], ['iphone-1']]);
+      });
+    });
+  }
 });
