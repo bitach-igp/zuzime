@@ -1224,7 +1224,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1840](T-1840.md) | ADM | Two finance members settle an eSIM order whose purchase outcome is unknown (after T-1833, T-1839; reviewer-money) | REQ-MKT-001, REQ-ADM-005 | later · READY 2026-12-22 (build-ready). |
 | [T-1841](T-1841.md) | ADM | The add-on orders page of the admin app: list, one order, propose and decide (after T-1840; reviewer-money) | REQ-MKT-001, REQ-ADM-005 | later · READY 2026-12-22 (build-ready). |
 | [T-1842](T-1842.md) | NOT | A member's notice language is stored on their notification preferences, and one function answers it (after T-0801; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1262). |
-| [T-1843](T-1843.md) | NOT | The notification preferences API: language, quiet hours, time zone and what a member turned off (after T-1842; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
+| [T-1843](T-1843.md) | NOT | The notification preferences API: language, quiet hours, time zone and what a member turned off (after T-1842; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1328). |
 | [T-1844](T-1844.md) | NOT | Settings, Notifications: language, quiet hours and what to receive (after T-1843; reviewer) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1845](T-1845.md) | NOT | Money and service notices to a member go out in that member's language (after T-1842; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1325). |
 | [T-1846](T-1846.md) | NOT | Per-diem, card and security notices go out in the member's language (after T-1845; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
