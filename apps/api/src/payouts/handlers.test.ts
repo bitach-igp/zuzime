@@ -2,7 +2,9 @@
 // pay out of its own account (T-0613) and list its payouts; over ₪5,000 a second finance member approves,
 // never the requester; a rejected payout ends with no journal; replaying an approve is a no-op; another
 // institution's staff get 404; the account never goes below zero; the export reads the payout.
+import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { exportJWK, generateKeyPair } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
 import { fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type PayoutSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -11,9 +13,11 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { monthlyExport } from '../institutions/export.ts';
+import { McpTokenValidator } from '../mcp/auth.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
+import { staffFor } from '../test-staff.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { runPayout, settleKey } from './service.ts';
 
@@ -24,9 +28,14 @@ const NOW = new Date('2026-11-10T09:00:00Z');
 const INST = uuidv7(NOW);
 const OTHER = uuidv7(NOW);
 const IBAN = 'IL620108000000099999999';
+const ISSUER = 'https://api.zuz.example';
+const CLIENT = 'https://assistant.example/oauth/client.json';
+const REDIRECT = 'https://assistant.example/oauth/callback';
 const devices = new Map<string, SimPasskeyDevice>();
 const staff: Record<'one' | 'two' | 'other', { partyId: string; access: string; stepUp: string }> = { one: { partyId: '', access: '', stepUp: '' }, two: { partyId: '', access: '', stepUp: '' }, other: { partyId: '', access: '', stepUp: '' } };
 let memberAccess = '';
+let appOff: App;
+let staffBearer = '';
 
 type Item = { id: string; state: string; amount: { minor: string }; payee: { name: string; ibanLast4: string }; requestedBy?: { displayName: string }; approvedBy: { displayName: string }[]; requiredApprovals: number; requestedByMe: boolean; coolOffEndsAt?: string; failureCode?: string };
 
@@ -58,7 +67,16 @@ async function person(phone: string, roles: string[]): Promise<{ partyId: string
 beforeAll(async () => {
   db = await createTestDatabase();
   host = new SimulatorHost(fixedClock(NOW.toISOString()) as AdvanceableClock);
-  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'payouts.nium': true, 'institutions.money': true }) });
+  const keys = await generateKeyPair('ES256');
+  const jwk = { ...(await exportJWK(keys.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
+  const base = { db, registry: host.registry, market: 'IL' as const, signingKey: await generateSigningKey(), issuer: ISSUER, clock: () => NOW, staffJwks: [jwk], oauth: { consentUrl: 'https://app.zuz.example/connect' }, cimd: {
+    resolve: async () => ['93.184.216.34'],
+    fetch: async (url: string) => ({ status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ client_id: url, client_name: 'Trip Planner', redirect_uris: [REDIRECT] }) }),
+  } };
+  app = createApp({ ...base, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'payouts.nium': true, 'institutions.money': true, 'mcp.enabled': true }) });
+  // The sessions are the first app's, so a bearer signed in there is good here too.
+  appOff = createApp({ ...base, identity: app.services.identity, flags: new StaticFlags(undefined, { 'wallet.enabled': true }) });
+  staffBearer = await (await staffFor(db, 'ada', ['admin'], { key: keys.privateKey, now: NOW })).token(NOW);
   await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL'), ($2, 'Other', 'IL')`, [INST, OTHER]);
   for (const i of [INST, OTHER]) {
     await decideKyb(db, i);
@@ -210,6 +228,156 @@ describe('T-0556: an institution payout is not a member\'s to cancel', () => {
     const asStaff = await call(staff.one, 'POST', `/v1/payouts/${item.id}/cancel`, undefined, 'inst-cancel-2');
     expect(asStaff.status).toBe(404);
     expect((await app.services.transfers.get(item.id))!.state).toBe(before);
+  });
+});
+
+describe('TST-PO-001: member payout reads (T-1774)', () => {
+  const MEMBER_IBAN = 'IL070108000000012345678';
+  type Mine = { id: string; state: string; amount: { minor: string; currency: string }; payee: { name: string; ibanLast4: string }; reference: string; createdAt: string; scheduledFor?: string; failureCode?: string; cancellable?: boolean };
+  type Page = { items: Mine[]; nextCursor?: string };
+  let seq = 0;
+  let phone = 0;
+
+  async function newMember() {
+    const m = await person(`+9725012417${String(phone++).padStart(2, '0')}`, ['member']);
+    await runLoad(app.services.loads, { payerPartyId: m.partyId, memberPartyId: m.partyId, method: 'card', amount: money(1_000_000n, 'ILS'), paymentMethodId: 'pm_ok' }, `fund-mine-${m.partyId}`, NOW);
+    return m;
+  }
+  const ask = (party: string, minor: bigint, at = NOW) =>
+    app.services.payouts.request(party, { payee: { iban: MEMBER_IBAN, name: 'Noa Example' }, amount: { minor: minor.toString(), currency: 'ILS' }, reference: 'rent' }, `mine-po-${++seq}-${party}`, at);
+  /** The assistant's request, the member's approval and the code trade, through the API. */
+  async function assistantToken(m: { access: string; stepUp: string }): Promise<string> {
+    const verifier = randomBytes(32).toString('base64url');
+    const scopes = ['balances:read', 'transactions:read'];
+    const q = new URLSearchParams({ response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT, state: 's', scope: scopes.join(' '), code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', resource: `${ISSUER}/mcp` });
+    const asked = await dispatch(app, { method: 'GET', url: `/oauth/authorize?${q}`, headers: {}, rawBody: '', now: NOW });
+    const request = new URL(asked.headers!['location']!).pathname.split('/').pop()!;
+    const approved = await call(m, 'POST', `/oauth/requests/${request}/approve`, { scopes });
+    const code = new URL((approved.body as { redirect: string }).redirect).searchParams.get('code')!;
+    const trade = new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: CLIENT, redirect_uri: REDIRECT });
+    const r = await dispatch(app, { method: 'POST', url: '/oauth/token', headers: { 'content-type': 'application/x-www-form-urlencoded' }, rawBody: trade.toString(), now: NOW });
+    return (r.body as { access_token: string }).access_token;
+  }
+  const get = (who: { access: string }, path = '') => call(who, 'GET', `/v1/payouts${path}`);
+  const page = async (who: { access: string }, query = '') => (await get(who, query)).body as Page;
+  const one = async (who: { access: string }, id: string) => (await get(who, `/${id}`)).body as Mine;
+  const cancel = (who: { access: string }, id: string) => call(who, 'POST', `/v1/payouts/${id}/cancel`, undefined, `mine-cancel-${++seq}`);
+
+  it('lists newest first, two to a page by the cursor, and ends; each answers alone; only the last four digits of the IBAN appear', async () => {
+    const m = await newMember();
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) ids.push((await ask(m.partyId, 1_000n, new Date(NOW.getTime() + i * 1000))).id);
+    const first = await page(m, '?limit=2');
+    expect(first.items.map((x) => x.id)).toEqual([ids[2], ids[1]]);
+    const second = await page(m, `?limit=2&cursor=${first.nextCursor}`);
+    expect(second.items.map((x) => x.id)).toEqual([ids[0]]);
+    expect(second.nextCursor).toBeUndefined();
+    expect(await one(m, ids[0]!)).toEqual({ id: ids[0], state: 'processing', amount: { minor: '1000', currency: 'ILS' }, payee: { name: 'Noa Example', ibanLast4: '5678' }, reference: 'rent', createdAt: NOW.toISOString() });
+    for (const r of [await get(m), await get(m, `/${ids[0]}`)]) {
+      const text = JSON.stringify(r.body);
+      expect(text).toContain('"ibanLast4":"5678"');
+      expect(text).not.toContain(MEMBER_IBAN);
+    }
+  });
+
+  it('payouts of the same millisecond page with none lost or repeated', async () => {
+    const m = await newMember();
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) ids.push((await ask(m.partyId, 1_000n)).id);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const p: Page = await page(m, `?limit=1${cursor ? `&cursor=${cursor}` : ''}`);
+      seen.push(...p.items.map((x) => x.id));
+      cursor = p.nextCursor;
+    } while (cursor && seen.length < 10);
+    expect([...seen].sort()).toEqual([...ids].sort());
+  });
+
+  it('a page holds 20 by default and 50 at most', async () => {
+    const m = await newMember();
+    for (let i = 0; i < 51; i++) await ask(m.partyId, 100n);
+    expect((await page(m)).items).toHaveLength(20);
+    expect((await page(m, '?limit=500')).items).toHaveLength(50);
+    expect((await page(m, '?limit=2.5')).items).toHaveLength(2);
+  }, 60_000);
+
+  it('a cursor this API did not give is a 422', async () => {
+    const m = await newMember();
+    const forged = (c: unknown) => Buffer.from(JSON.stringify(c)).toString('base64url');
+    const id = uuidv7(NOW);
+    const bad = ['nope', forged({ at: NOW.toISOString(), id: '-'.repeat(36) }), ...['1', '0000-01-01T00:00:00.000Z', '0999-12-31T23:59:59.999Z', '+010000-01-01T00:00:00.000Z', '-000001-01-01T00:00:00.000Z'].map((at) => forged({ at, id }))];
+    for (const c of bad) {
+      for (const r of [await get(m, `?cursor=${c}`), await call(staff.one, 'GET', `/v1/institutions/${INST}/payouts?cursor=${c}`)]) {
+        expect([r.status, (r.body as { code: string }).code]).toEqual([422, 'VALIDATION_FAILED']);
+      }
+    }
+  });
+
+  it('another member\'s payout, an institution\'s, an unknown and a badly formed id are the same 404; the list holds only the caller\'s', async () => {
+    const [m, other] = [await newMember(), await newMember()];
+    const theirs = (await ask(other.partyId, 1_000n)).id;
+    const institutions = (await list(staff.one)).items[0]!.id;
+    const answers = [];
+    for (const id of [theirs, institutions, uuidv7(NOW), 'not-an-id', '-'.repeat(36)]) {
+      const r = await get(m, `/${id}`);
+      const { traceId, ...problem } = r.body as Record<string, unknown>;
+      expect(traceId).toBeDefined();
+      answers.push({ status: r.status, problem });
+    }
+    expect(answers[0]).toMatchObject({ status: 404, problem: { code: 'NOT_FOUND' } });
+    for (const a of answers) expect(a).toEqual(answers[0]);
+    expect((await page(m)).items).toEqual([]);
+    expect((await page(staff.one)).items).toEqual([]);
+  });
+
+  it('with payouts.nium off both are FEATURE_OFF, a known and an unknown id alike; no bearer is 401; a staff bearer is refused', async () => {
+    const m = await newMember();
+    const id = (await ask(m.partyId, 1_000n)).id;
+    const send = (target: App, url: string, headers: Record<string, string>) => dispatch(target, { method: 'GET', url, headers, rawBody: '', now: NOW });
+    for (const url of ['/v1/payouts', '/v1/payouts?cursor=nope', `/v1/payouts/${id}`, `/v1/payouts/${uuidv7(NOW)}`]) {
+      const off = await send(appOff, url, { authorization: `Bearer ${m.access}` });
+      expect([off.status, (off.body as { code: string }).code]).toEqual([404, 'FEATURE_OFF']);
+      expect((await send(app, url, {})).status).toBe(401);
+      const asStaff = await send(app, url, { authorization: `Bearer ${staffBearer}` });
+      expect([asStaff.status, (asStaff.body as { code: string }).code]).toEqual([403, 'FORBIDDEN']);
+    }
+  });
+
+  it('an assistant token, good on /mcp, is refused on both reads', async () => {
+    const m = await newMember();
+    const id = (await ask(m.partyId, 1_000n)).id;
+    const assistant = await assistantToken(m);
+    expect(await new McpTokenValidator(db, { jwks: (await app.services.tokens.jwks()) as never, issuer: ISSUER }, `${ISSUER}/mcp`).validate(`Bearer ${assistant}`, NOW)).toMatchObject({ ok: true, principal: { partyId: m.partyId } });
+    for (const path of ['', `/${id}`]) expect((await get({ access: assistant }, path)).status).toBe(401);
+  });
+
+  it('TST-PO-002: a cooling-off payout shows when it is due and can be cancelled; a submitted one cannot; cancelPayout agrees', async () => {
+    const m = await newMember();
+    const cooling = (await ask(m.partyId, 300_000n)).id;
+    expect(await one(m, cooling)).toMatchObject({ state: 'cooling_off', scheduledFor: new Date(NOW.getTime() + 24 * 3_600_000).toISOString(), cancellable: true });
+    expect((await cancel(m, cooling)).status).toBe(200);
+    const after = await one(m, cooling);
+    expect(after.state).toBe('cancelled');
+    expect(after).not.toHaveProperty('cancellable');
+    expect(after).not.toHaveProperty('scheduledFor');
+
+    const sent = (await ask(m.partyId, 1_000n)).id;
+    const view = await one(m, sent);
+    expect(view.state).toBe('processing');
+    expect(view).not.toHaveProperty('cancellable');
+    expect((await cancel(m, sent)).status).toBe(409);
+  });
+
+  it('TST-PO-002: a failed payout shows failed with its code, and a reversed one keeps it', async () => {
+    const m = await newMember();
+    for (const [minor, state] of [[300_000n, 'failed'], [1_000n, 'reversed']] as const) {
+      const id = (await ask(m.partyId, minor)).id;
+      await app.services.payouts.fail((await app.services.transfers.get(id))!, 'PAYOUT_FAILED', NOW);
+      const view = await one(m, id);
+      expect(view).toMatchObject({ state, failureCode: 'PAYOUT_FAILED' });
+      expect(view).not.toHaveProperty('cancellable');
+    }
   });
 });
 

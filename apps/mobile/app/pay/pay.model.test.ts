@@ -65,6 +65,7 @@ function fakePay(
   const created: string[] = [];
   const paid: string[] = [];
   const declined: string[] = [];
+  const withdrawn: string[] = [];
   const requests: PaymentRequest[] = opts.requests ?? [];
   let fail = opts.fail;
   const lookups: unknown[] = [];
@@ -152,8 +153,15 @@ function fakePay(
       requests.splice(i, 1, r);
       return r;
     },
+    async cancelRequest(id, key) {
+      withdrawn.push(`${id}:${key}`);
+      const i = requests.findIndex((x) => x.id === id);
+      const r: PaymentRequest = { ...requests[i]!, status: 'cancelled' };
+      requests.splice(i, 1, r);
+      return r;
+    },
   };
-  return { api, sends, previews, cancels, created, paid, declined, requests, lookups, orgCalls, lastCalls, setOrgsFail: (e: unknown) => void (orgsFail = e), setFail: (f: typeof fail) => void (fail = f) };
+  return { api, sends, previews, cancels, created, paid, declined, withdrawn, requests, lookups, orgCalls, lastCalls, setOrgsFail: (e: unknown) => void (orgsFail = e), setFail: (f: typeof fail) => void (fail = f) };
 }
 
 function model(api: PayApi, over: Partial<PayDeps> = {}, initial: Parameters<typeof createPayModel>[1] = {}) {
@@ -513,6 +521,116 @@ describe('requests, splits and the inbox (M16–M18)', () => {
     await m.declineRequest('r-asked');
     expect(declined).toEqual(['r-asked:decline-request-r-asked']);
     expect(inboxView(m.store.get().requests, ME).history.map((r) => r.id).sort()).toEqual(['r-asked', 'r-owed']);
+  });
+});
+
+describe('the requester cancels (T-1750, REQ-PAY-004)', () => {
+  const asked: PaymentRequest = { id: 'r-asked', requesterPartyId: ME, payerPartyId: CAL, amount: ils('700'), status: 'open', createdAt: NOW.toISOString(), expiresAt: NOW.toISOString() };
+  const owed: PaymentRequest = { ...asked, id: 'r-owed', requesterPartyId: BOB, payerPartyId: ME };
+
+  async function open(over: Partial<PayApi> = {}) {
+    const fake = fakePay({ requests: [{ ...owed }, { ...asked }] });
+    const { m } = model({ ...fake.api, ...over });
+    await m.load();
+    const view = () => inboxView(m.store.get().requests, ME);
+    return { ...fake, m, view };
+  }
+
+  it('asks first, then makes one call with the derived key and moves the row to the history from the answer', async () => {
+    const { m, view, withdrawn } = await open();
+    m.askCancelRequest('r-asked');
+    expect(m.store.get().confirmingCancel).toBe('r-asked');
+    expect(withdrawn).toEqual([]);
+    await m.cancelRequest('r-asked');
+    expect(withdrawn).toEqual(['r-asked:cancel-request-r-asked']);
+    expect(view().asked).toEqual([]);
+    expect(view().history.map((r) => [r.id, r.status])).toEqual([['r-asked', 'cancelled']]);
+    expect(m.store.get()).toMatchObject({ busy: false, confirmingCancel: undefined, error: undefined });
+  });
+
+  it('keep closes the question without a call', async () => {
+    const { m, withdrawn } = await open();
+    m.askCancelRequest('r-asked');
+    m.keepRequest();
+    expect(m.store.get().confirmingCancel).toBeUndefined();
+    expect(withdrawn).toEqual([]);
+  });
+
+  it('on a 409 loads again and shows the true state', async () => {
+    const fake = fakePay({ requests: [{ ...asked }] });
+    const { m } = model({
+      ...fake.api,
+      async cancelRequest() {
+        fake.requests.splice(0, 1, { ...asked, status: 'paid' });
+        throw refusal('IDEMPOTENCY_CONFLICT', 409);
+      },
+    });
+    await m.load();
+    m.askCancelRequest('r-asked');
+    await m.cancelRequest('r-asked');
+    expect(inboxView(m.store.get().requests, ME).history.map((r) => r.status)).toEqual(['paid']);
+    expect(m.store.get()).toMatchObject({ busy: false, confirmingCancel: undefined, error: { key: 'pay.inbox.gone' } });
+  });
+
+  it('when the load after a 409 fails too, keeps the row and shows the load error', async () => {
+    let down = false;
+    const fake = fakePay({ requests: [{ ...asked }] });
+    const { m } = model({
+      ...fake.api,
+      async listRequests() {
+        if (down) throw new TypeError('Network request failed');
+        return fake.api.listRequests();
+      },
+      async cancelRequest() {
+        down = true;
+        throw refusal('IDEMPOTENCY_CONFLICT', 409);
+      },
+    });
+    await m.load();
+    m.askCancelRequest('r-asked');
+    await m.cancelRequest('r-asked');
+    expect(inboxView(m.store.get().requests, ME).asked.map((r) => r.id)).toEqual(['r-asked']);
+    expect(m.store.get()).toMatchObject({ busy: false, confirmingCancel: undefined, error: { key: 'common.error.generic' } });
+  });
+
+  it('a network failure keeps the row and says so', async () => {
+    const { m, view } = await open({
+      async cancelRequest() {
+        throw new TypeError('Network request failed');
+      },
+    });
+    m.askCancelRequest('r-asked');
+    await m.cancelRequest('r-asked');
+    expect(view().asked.map((r) => r.id)).toEqual(['r-asked']);
+    expect(m.store.get()).toMatchObject({ busy: false, error: { key: 'pay.inbox.cancelFailed' } });
+  });
+
+  it('a second tap while busy sends nothing', async () => {
+    let calls = 0;
+    let finish = () => {};
+    const { m } = await open({
+      cancelRequest: () => {
+        calls += 1;
+        return new Promise<PaymentRequest>((resolve) => (finish = () => resolve({ ...asked, status: 'cancelled' })));
+      },
+    });
+    const first = m.cancelRequest('r-asked');
+    await m.cancelRequest('r-asked');
+    expect(calls).toBe(1);
+    finish();
+    await first;
+  });
+
+  it('a request the member owes, or one no longer open, is refused without a call', async () => {
+    const { m, withdrawn } = await open();
+    m.askCancelRequest('r-owed');
+    expect(m.store.get().confirmingCancel).toBeUndefined();
+    await m.cancelRequest('r-owed');
+    await m.cancelRequest('r-unknown');
+    expect(withdrawn).toEqual([]);
+    await m.cancelRequest('r-asked');
+    await m.cancelRequest('r-asked');
+    expect(withdrawn).toEqual(['r-asked:cancel-request-r-asked']);
   });
 });
 
