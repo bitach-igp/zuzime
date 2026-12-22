@@ -22,8 +22,6 @@ export interface RegisterInput {
   /** Existing account adding a device. */
   principal?: Principal;
   response?: PasskeyRegistrationResponse;
-  /** Set by RecoveryService: the ceremony re-keys an existing account. */
-  recoveryFor?: string;
   /** A referral code the new member carried (T-1110): untrusted, optional, only read for a brand-new account. */
   referralCode?: unknown;
 }
@@ -41,6 +39,15 @@ export interface ReferralAttributor {
 const PHONE_UNIQUE = 'user_account_phone_index_key';
 /** The one answer to "this phone already has an account", from the check and from the race alike (T-1238). */
 const phoneTaken = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'An account with this phone already exists; sign in or recover');
+
+/** What authenticated a registration ceremony. It is part of the ceremony's key, so one kind never answers for another (T-1884). */
+type CeremonyVia = 'otp' | 'access' | 'recovery';
+
+export interface RecoveryCeremony {
+  /** The recovery otp-session token: it names the ceremony. */
+  otpSessionToken: string;
+  deviceId: string;
+}
 
 export interface RegisterResult {
   options?: PasskeyRegistrationOptions;
@@ -96,45 +103,56 @@ export class PasskeyService {
 
   async register(input: RegisterInput): Promise<RegisterResult> {
     const now = this.clock.now();
-    // The key may embed the otp-session token, so only its hash reaches the table.
-    const ceremonyKey = sha256Url(`${input.deviceId}|${input.otpSessionToken ?? input.principal?.partyId ?? input.recoveryFor ?? ''}`);
+    const via: CeremonyVia = input.principal ? 'access' : 'otp';
+    const secret = input.principal?.partyId ?? input.otpSessionToken ?? '';
     if (!input.response) {
-      const partyId = input.recoveryFor ?? input.principal?.partyId ?? `pending:${randomUUID()}`;
-      const options = await this.port.registrationOptions({ id: partyId, name: input.principal ? partyId : 'new member' });
-      await this.repo.saveCeremony({ ceremonyId: uuidv7(), kind: 'registration', key: ceremonyKey, partyId, options, issuedAt: now.toISOString() }, this.staleBefore(now));
-      return { options };
+      const partyId = input.principal?.partyId ?? `pending:${randomUUID()}`;
+      return { options: await this.startCeremony(via, secret, input.deviceId, partyId, input.principal ? partyId : 'new member', now) };
     }
-    const pending = await this.repo.takeCeremony('registration', ceremonyKey, now.toISOString());
-    if (!pending || now.getTime() - Date.parse(pending.issuedAt) > CEREMONY_TTL_MS) throw new DomainError('UNAUTHENTICATED', 'Registration ceremony missing or expired');
+    const { cred, partyId } = await this.finishCeremony(via, secret, input.deviceId, input.response, now);
 
-    let cred;
-    try {
-      cred = await this.port.verifyRegistration(pending.options as PasskeyRegistrationOptions, input.response);
-    } catch {
-      throw new DomainError('UNAUTHENTICATED', 'Passkey registration could not be verified');
-    }
+    if (!input.principal) return this.signUp(input, cred, now);
 
-    if (!input.recoveryFor && !input.principal) return this.signUp(input, cred, now);
-
-    // Recovery (re-keys an existing account) and add-device (a signed-in member): unchanged by T-1238, no transaction, no OTP here.
-    let partyId = pending.partyId;
-    let roles: readonly string[] = ['member'];
-    if (input.recoveryFor) {
-      partyId = input.recoveryFor;
-      roles = (await this.repo.findUser(partyId))?.roles ?? roles;
-    } else if (input.principal) {
-      roles = input.principal.roles;
-    }
-
+    // Add-device (a signed-in member): no transaction, no OTP here.
     const stored: StoredPasskey = { credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId: input.deviceId, deviceName: input.deviceName, createdAt: now.toISOString() };
     // The event before the writes (T-1127), keyed on the credential id: a failure after it can only repeat the insert, which the key makes a
     // no-op. Emitting after the passkey row would lose the alert when the emit fails (the ceremony is spent, nothing retries it), and a single
     // transaction needs the identity store; the residual cost is an alert for a verified passkey whose row then failed to write.
-    if (input.principal) await this.events.emit({ type: 'passkey_added', partyId, deviceId: input.deviceId, at: now.toISOString(), credentialId: cred.credentialId });
+    await this.events.emit({ type: 'passkey_added', partyId, deviceId: input.deviceId, at: now.toISOString(), credentialId: cred.credentialId });
     await this.repo.addPasskey(stored);
     await this.repo.upsertDevice({ partyId, deviceId: input.deviceId, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString() });
-    const tokens = input.principal ? undefined : await this.tokens.issue({ partyId, deviceId: input.deviceId, roles });
-    return { credentialId: cred.credentialId, ...(tokens ? { tokens } : {}) };
+    return { credentialId: cred.credentialId };
+  }
+
+  /** Recovery, first step (T-0114): the options for the account `partyId`. Writes only the ceremony. */
+  async recoveryOptions(input: RecoveryCeremony & { partyId: string }): Promise<PasskeyRegistrationOptions> {
+    return this.startCeremony('recovery', input.otpSessionToken, input.deviceId, input.partyId, 'new member', this.clock.now());
+  }
+
+  /** Recovery, second step: takes the ceremony and verifies the new credential. Writes nothing to the account; RecoveryService does. */
+  async verifyRecovery(input: RecoveryCeremony & { response: PasskeyRegistrationResponse }): Promise<{ cred: PasskeyCredential; partyId: string }> {
+    return this.finishCeremony('recovery', input.otpSessionToken, input.deviceId, input.response, this.clock.now());
+  }
+
+  /** The key may embed the otp-session token, so only its hash reaches the table. The device id is untrusted and comes last. */
+  private ceremonyKey(via: CeremonyVia, secret: string, deviceId: string): string {
+    return sha256Url(`${via}|${secret}|${deviceId}`);
+  }
+
+  private async startCeremony(via: CeremonyVia, secret: string, deviceId: string, partyId: string, name: string, now: Date): Promise<PasskeyRegistrationOptions> {
+    const options = await this.port.registrationOptions({ id: partyId, name });
+    await this.repo.saveCeremony({ ceremonyId: uuidv7(), kind: 'registration', key: this.ceremonyKey(via, secret, deviceId), partyId, options, issuedAt: now.toISOString() }, this.staleBefore(now));
+    return options;
+  }
+
+  private async finishCeremony(via: CeremonyVia, secret: string, deviceId: string, response: PasskeyRegistrationResponse, now: Date): Promise<{ cred: PasskeyCredential; partyId: string }> {
+    const pending = await this.repo.takeCeremony('registration', this.ceremonyKey(via, secret, deviceId), now.toISOString());
+    if (!pending || now.getTime() - Date.parse(pending.issuedAt) > CEREMONY_TTL_MS) throw new DomainError('UNAUTHENTICATED', 'Registration ceremony missing or expired');
+    try {
+      return { cred: await this.port.verifyRegistration(pending.options as PasskeyRegistrationOptions, response), partyId: pending.partyId };
+    } catch {
+      throw new DomainError('UNAUTHENTICATED', 'Passkey registration could not be verified');
+    }
   }
 
   /**
