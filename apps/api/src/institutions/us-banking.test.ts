@@ -4,10 +4,11 @@
 // provider approving does not open money while KYB is pending. A rejection followed by a new application appends rows and updates none.
 // A platform institution gets a sub-account (own number, or sharing a pooled account). Only admins link, finance and admins read; the
 // flag off answers 404. The provider's own application event maps its id back to OUR institution and ignores one it does not know.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -32,6 +33,7 @@ const TWIN = uuidv7(NOW);
 const DUP = uuidv7(NOW);
 type Who = { app: App; partyId: string; access: string; stepUp: string };
 const people: Record<string, Who> = {};
+const devices = new Map<string, SimPasskeyDevice>();
 let main: App;
 let host: SimulatorHost;
 let pooled: App;
@@ -41,13 +43,13 @@ let formOpened = false;
 let ohrEntity = '';
 const sim = (h: SimulatorHost) => h.simulators['institution-banking'];
 
-const call = (who: string, method: string, url: string, body?: unknown, opts: { key?: string; stepUp?: boolean; ip?: boolean } = {}) =>
+const call = (who: string, method: string, url: string, body?: unknown, opts: { key?: string; stepUp?: boolean; ip?: boolean; at?: Date } = {}) =>
   dispatch(people[who]!.app, {
     method,
     url: `/v1${url}`,
     headers: { authorization: `Bearer ${people[who]!.access}`, ...(opts.key ? { 'idempotency-key': opts.key } : {}), ...(opts.stepUp === false ? {} : { 'x-step-up': people[who]!.stepUp }), ...(opts.ip === false ? {} : { 'x-forwarded-for': `203.0.113.99, ${IP}` }) },
     rawBody: body === undefined ? '' : JSON.stringify(body),
-    now: NOW,
+    now: opts.at ?? NOW,
   });
 const link = (who: string, inst: string, body: unknown, key: string, opts: { stepUp?: boolean; ip?: boolean } = {}) => call(who, 'POST', `/institutions/${inst}/us-banking`, body, { key, ...opts });
 const status = (who: string, inst: string) => call(who, 'GET', `/institutions/${inst}/us-banking`);
@@ -63,6 +65,7 @@ async function person(app: App, name: string, phone: string, roles: string[]): P
   const partyId = (await s.tokens.verifyAccess(r2.tokens!.accessToken)).partyId;
   const access = (await s.tokens.issue({ partyId, deviceId: `web-${phone}`, roles })).accessToken;
   const principal = await s.tokens.verifyAccess(access);
+  devices.set(name, device);
   const su = await s.stepUp.start(principal);
   people[name] = { app, partyId, access, stepUp: (await s.stepUp.complete(principal, await device.authenticate(su.options))).stepUpToken };
 }
@@ -317,5 +320,44 @@ describe('the requester\'s address behind the load balancers (T-0069)', () => {
     expect(of(undefined)).toBeUndefined();
     expect(of('not-an-ip')).toBeUndefined();
     expect(of('198.51.100.4, junk')).toBeUndefined();
+  });
+});
+
+describe('TST-AUTH-003: the 24-hour recovery hold covers linking a US bank account (T-1887)', () => {
+  // The last minute of a hold: it started RECOVERY_HOLD_MS before `until`.
+  const started = NOW.getTime() + 60_000 - RECOVERY_HOLD_MS;
+  const until = new Date(started + RECOVERY_HOLD_MS);
+  const before = new Date(until.getTime() - 1);
+  const HELD = uuidv7(NOW);
+  beforeAll(async () => {
+    const s = main.services;
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Held School', 'IL')`, [HELD]);
+    await person(main, 'heldAdmin', '+972501240021', ['member', 'org_admin']);
+    const who = people['heldAdmin']!;
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [who.partyId, HELD]);
+    await s.identity.setRestriction(who.partyId, until.toISOString(), 'otp_recovery');
+    const access = (await s.tokens.issue({ partyId: who.partyId, deviceId: 'web-+972501240021', roles: ['member', 'org_admin'] })).accessToken;
+    const principal = await s.tokens.verifyAccess(access);
+    const su = await s.stepUp.start(principal);
+    people['heldAdmin'] = { ...who, access, stepUp: (await s.stepUp.complete(principal, await devices.get('heldAdmin')!.authenticate(su.options))).stepUpToken };
+  });
+  const written = async () => ({
+    events: await rows(HELD),
+    refs: await refs(HELD),
+    keys: (await db.query('select count(*)::int as n from org.us_banking_key')).rows[0],
+    audit: (await db.query('select count(*)::int as n from audit.entry')).rows[0],
+  });
+
+  it('linking is refused to the last millisecond, writes nothing and calls no provider, and works when the hold ends; reading stays open', async () => {
+    const attempt = (at: Date) => call('heldAdmin', 'POST', `/institutions/${HELD}/us-banking`, { holder: 'institution', usEntity: { legalName: 'Held School Friends', ein: '44-5555555' } }, { key: 'held-link-0001', at });
+    const calls = [vi.spyOn(sim(host), 'createEntity'), vi.spyOn(sim(host), 'createSubAccount'), vi.spyOn(sim(host), 'startApplication')];
+    const untouched = await written();
+    for (const at of [NOW, before]) expect(await attempt(at)).toMatchObject({ status: 403, body: { code: 'RECOVERY_HOLD', restrictedUntil: until.toISOString() } });
+    for (const c of calls) expect(c).not.toHaveBeenCalled();
+    expect(await written()).toEqual(untouched);
+    expect((await status('heldAdmin', HELD)).status).toBe(200);
+    expect(await attempt(until)).toMatchObject({ status: 201, body: { status: 'pending' } });
+    expect(calls[0]).toHaveBeenCalledTimes(1);
+    for (const c of calls) c.mockRestore();
   });
 });

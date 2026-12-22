@@ -3654,7 +3654,46 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Payout" }
         default: { $ref: "#/components/responses/Problem" }
+  /payouts/{id}:
+    get:
+      operationId: getPayout
+      summary: One of your own payouts
+      description: >-
+        REQ-PO-001, REQ-PO-002 (T-1774). The signed-in member's own payout. Another member's, an institution's, an unknown
+        and a badly formed id all answer 404 NOT_FOUND. Read only, no step-up. Behind payouts.nium (404 FEATURE_OFF).
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+      responses:
+        "200":
+          description: The payout
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MemberPayout" }
+        default: { $ref: "#/components/responses/Problem" }
   /payouts:
+    get:
+      operationId: listPayouts
+      summary: Your own payouts, newest first
+      description: >-
+        REQ-PO-001, REQ-PO-002 (T-1774). The signed-in member's own payouts, cursor-paged; a cursor this API did not give
+        answers 422 VALIDATION_FAILED. Read only, no step-up. Behind payouts.nium (404 FEATURE_OFF).
+      security: [{ bearer: [] }]
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, maxLength: 200 } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        "200":
+          description: Payouts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/MemberPayout" } }
+                  nextCursor: { type: string }
+        default: { $ref: "#/components/responses/Problem" }
     post:
       operationId: createPayout
       summary: Pay out ILS to a validated payee
@@ -8343,6 +8382,25 @@ components:
         state: { type: string, enum: [cooling_off, awaiting_second_approval, submitted, processing, settled, failed, reversed, cancelled] }
         amount: { $ref: "#/components/schemas/Money" }
         scheduledFor: { type: string, format: date-time }
+    MemberPayout:
+      type: object
+      description: A member's own payout as they read it (T-1774). The full IBAN is never returned.
+      required: [id, state, amount, payee, reference, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        state: { type: string, enum: [cooling_off, awaiting_second_approval, submitted, processing, settled, failed, reversed, cancelled] }
+        amount: { $ref: "#/components/schemas/Money" }
+        payee:
+          type: object
+          required: [name, ibanLast4]
+          properties:
+            name: { type: string, description: Member-entered text }
+            ibanLast4: { type: string }
+        reference: { type: string, description: Member-entered text }
+        createdAt: { type: string, format: date-time }
+        scheduledFor: { type: string, format: date-time, description: "Set while a new payee over ₪2,000 cools off" }
+        failureCode: { type: string, description: "Why it failed, on a failed or reversed payout" }
+        cancellable: { type: boolean, description: Present and true while cancelPayout would cancel it }
     InstitutionPayout:
       type: object
       required: [id, state, amount, payee, reference, createdAt, approvedBy, requiredApprovals, requestedByMe]

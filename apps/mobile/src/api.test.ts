@@ -469,3 +469,17 @@ describe('problemMoney (T-1423)', () => {
     expect(problemMoney(undefined, 'available')).toBeUndefined();
   });
 });
+
+describe('payment request cancel binding (T-1750)', () => {
+  it('posts to the cancel path of that request with the caller\'s idempotency key', async () => {
+    const seen: unknown[] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      seen.push([init?.method, new URL(url).pathname, new Headers(init?.headers).get('idempotency-key')]);
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch });
+    const api = sdkApi(client, memorySession('install-7f3a'), { esim: {}, concierge: {} } as unknown as Parameters<typeof sdkApi>[2]);
+    await api.pay.cancelRequest('r1', 'cancel-request-r1');
+    expect(seen).toEqual([['POST', '/v1/requests/r1/cancel', 'cancel-request-r1']]);
+  });
+});
