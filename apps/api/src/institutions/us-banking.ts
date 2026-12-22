@@ -15,11 +15,12 @@ import { createHash } from 'node:crypto';
 import { DomainError, toWire, uuidv7 } from '@zuz/domain';
 import { InstitutionBankingError, type ApplicationStatus, type InstitutionBankingPort, type ProviderRegistry } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
+import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { clientIp } from '../client-ip.ts';
-import { created, ok, requireIdempotencyKey, requireRole, route, type Handler, type HttpRequest } from '../http.ts';
+import { created, ok, requireIdempotencyKey, requirePrincipal, requireRole, route, type Handler, type HttpRequest } from '../http.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import type { KybGate } from './kyb-gate.ts';
 
@@ -289,6 +290,7 @@ export function usBankingHandlers(svc: InstitutionUsBanking, stepUp: StepUpServi
       await svc.requireFlag();
       const { institutionId, partyId } = await own(req, ['admin']);
       await requireStepUp(stepUp, req);
+      assertNotRestricted(requirePrincipal(req), 'new_payee', req.now);
       return created(await svc.link(institutionId, partyId, req.body, requireIdempotencyKey(req), clientIp(req), req.now));
     }),
     getInstitutionUsBanking: route(async (req) => {

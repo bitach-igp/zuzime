@@ -9,6 +9,7 @@ import { money, Secret, toWire, uuidv7 } from '@zuz/domain';
 import { FederatedIdPError, FundingError, fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createPiiCipher } from '../crypto/pii.ts';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -46,7 +47,7 @@ async function register(phone: string): Promise<Member> {
   return { partyId: principal.partyId, access, stepUp, device };
 }
 
-const close = (m: Member, key = 'closure-1') => dispatch(app, { method: 'POST', url: '/v1/me/closure', headers: { authorization: `Bearer ${m.access}`, 'idempotency-key': key, 'x-step-up': m.stepUp }, rawBody: '', now: NOW });
+const close = (m: Member, key = 'closure-1', at = NOW) => dispatch(app, { method: 'POST', url: '/v1/me/closure', headers: { authorization: `Bearer ${m.access}`, 'idempotency-key': key, 'x-step-up': m.stepUp }, rawBody: '', now: at });
 const status = (m: Member) => dispatch(app, { method: 'GET', url: '/v1/me/closure', headers: { authorization: `Bearer ${m.access}` }, rawBody: '', now: NOW });
 const load = (m: Member, minor: bigint, pm = 'pm_ok', key = `load-${m.partyId}-${minor}-${pm}`) => runLoad(app.services.loads, { payerPartyId: m.partyId, memberPartyId: m.partyId, method: 'card', amount: money(minor, 'USD'), paymentMethodId: pm }, key, NOW);
 const usd = async (partyId: string) => (await app.services.accounts.purses(partyId)).find((p) => p.currency === 'USD')!;
@@ -716,5 +717,57 @@ describe('TST-AGT-008: closing revokes the member\'s active grants (T-1865)', ()
       expect(await read(m.partyId)).toEqual([active, active]);
       expect(await markers(m.partyId)).toBe(0);
     }
+  });
+});
+
+describe('TST-AUTH-003: the 24-hour recovery hold covers closing an account (T-1887)', () => {
+  // The last minute of a hold: it started RECOVERY_HOLD_MS before `until`.
+  const started = NOW.getTime() + 60_000 - RECOVERY_HOLD_MS;
+  const until = new Date(started + RECOVERY_HOLD_MS);
+  const before = new Date(until.getTime() - 1);
+  const refusal = { status: 403, body: { code: 'RECOVERY_HOLD', restrictedUntil: until.toISOString() } };
+
+  /** Puts a member into the hold, with a token and a step-up issued inside it. */
+  async function hold(m: Member): Promise<Member> {
+    const s = app.services;
+    await s.identity.setRestriction(m.partyId, until.toISOString(), 'otp_recovery');
+    const access = (await s.tokens.issue({ partyId: m.partyId, deviceId: 'iphone-1', roles: ['member'] })).accessToken;
+    const principal = await s.tokens.verifyAccess(access);
+    const su = await s.stepUp.start(principal);
+    return { ...m, access, stepUp: (await s.stepUp.complete(principal, await m.device.authenticate(su.options))).stepUpToken };
+  }
+  const written = async (partyId: string) => ({
+    transfers: (await db.query('select * from ops.transfer order by id')).rows,
+    events: (await db.query('select count(*)::int as n from ops.transfer_event')).rows[0],
+    journals: (await db.query('select count(*)::int as n from ledger.journal')).rows[0],
+    autoReload: (await db.query('select * from ops.auto_reload where party_id = $1', [partyId])).rows,
+    audit: (await db.query('select count(*)::int as n from audit.entry')).rows[0],
+    status: (await app.services.identity.findUser(partyId))!.status,
+  });
+
+  it('closing is refused to the last millisecond, writes nothing and calls no provider, and works when the hold ends', async () => {
+    const signedUp = await register('+12125550601');
+    await load(signedUp, 3_000n);
+    await app.services.autoReload.set(signedUp.partyId, (await usd(signedUp.partyId)).id, { threshold: { minor: '1000', currency: 'USD' }, target: { minor: '2000', currency: 'USD' }, method: 'card', paymentMethodId: 'pm_ok' }, NOW);
+    const m = await hold(signedUp);
+    const refund = vi.spyOn(host.simulators.funding, 'refund');
+    const untouched = await written(m.partyId);
+    for (const at of [NOW, before]) expect(await close(m, 'held-closure-1', at)).toMatchObject(refusal);
+    expect(refund).not.toHaveBeenCalled();
+    expect(await written(m.partyId)).toEqual(untouched);
+    expect(await close(m, 'held-closure-1', until)).toMatchObject({ status: 200, body: { state: 'closed' } });
+    expect(refund).toHaveBeenCalledTimes(1);
+    refund.mockRestore();
+  });
+
+  it('a closure started before the hold finishes through GET /me/closure', async () => {
+    const signedUp = await register('+12125550602');
+    await load(signedUp, 4_500n, 'pm_slowrefund');
+    expect((await close(signedUp, 'held-closure-2')).body).toMatchObject({ state: 'refunding' });
+    const m = await hold(signedUp);
+    expect(await close(m, 'held-closure-2')).toMatchObject(refusal);
+    const refundId = (await db.query<{ external_id: string }>(`select x.external_id from ops.external_ref x join ops.transfer t on t.id = x.entity_id where x.entity_type = 'refund' and t.from_party_id = $1`, [m.partyId])).rows[0]!.external_id;
+    host.simulators.funding.settleRefund(refundId);
+    expect(await status(m)).toMatchObject({ status: 200, body: { state: 'closed' } });
   });
 });

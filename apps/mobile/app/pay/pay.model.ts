@@ -134,6 +134,8 @@ export interface PayState {
   mode: PayMode;
   accounts: Account[];
   requests: PaymentRequest[];
+  /** M18 (T-1750): the asked request whose cancel is waiting for the member's answer. */
+  confirmingCancel?: string | undefined;
   currency: Currency;
   recipient: string;
   /** M15 (T-0530): the name the recipient set, "Avi E.", as the API resolved it; undefined until resolved or when they set none. */
@@ -394,6 +396,10 @@ export interface PayModel {
   /** M18. */
   payRequest(id: string): Promise<void>;
   declineRequest(id: string): Promise<void>;
+  /** M18 (T-1750): cancel a request the member asked for; asked once in place first. */
+  askCancelRequest(id: string): void;
+  keepRequest(): void;
+  cancelRequest(id: string): Promise<void>;
   /** M19 (my code). */
   setQrAmount(v: string): void;
   qrPayload(): string;
@@ -535,6 +541,9 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     const { items } = await deps.pay.listRequests();
     store.patch({ requests: [...items] });
   };
+
+  /** An open request the member asked for: the only kind they can cancel. */
+  const cancellable = (id: string) => store.get().requests.some((r) => r.id === id && r.requesterPartyId === deps.me && r.status === 'open');
 
   const model: PayModel = {
     store,
@@ -873,6 +882,32 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         await refreshRequests().catch(() => undefined);
       } catch (e) {
         fail(e);
+      }
+    },
+    askCancelRequest(id) {
+      if (!store.get().busy && cancellable(id)) store.patch({ confirmingCancel: id, error: undefined, notice: undefined });
+    },
+    keepRequest() {
+      store.patch({ confirmingCancel: undefined });
+    },
+    async cancelRequest(id) {
+      if (store.get().busy || !cancellable(id)) return;
+      store.patch({ busy: true, error: undefined, notice: undefined });
+      try {
+        const answer = await deps.pay.cancelRequest(id, `cancel-request-${id}`);
+        store.set((cur) => ({ ...cur, busy: false, confirmingCancel: undefined, requests: cur.requests.map((r) => (r.id === id ? answer : r)) }));
+      } catch (e) {
+        if (!errorIs(e, { status: 409 })) return store.patch({ busy: false, error: { key: 'pay.inbox.cancelFailed' } });
+        // Paid, declined or expired meanwhile: the server's list says which.
+        // If that load fails too, the row stays as it was and the load's own problem is shown.
+        const error = await refreshRequests().then(
+          (): Problem => ({ key: 'pay.inbox.gone' }),
+          (x: unknown): Problem => {
+            const p = problemFor(x, locale);
+            return p === 'stepUp' ? { key: 'common.error.generic' } : p;
+          },
+        );
+        store.patch({ busy: false, confirmingCancel: undefined, error });
       }
     },
     setQrAmount(v) {
