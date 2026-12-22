@@ -5,7 +5,7 @@
 // rate unchanged, a second distinct finance approver activates it with an audit entry, a manual rate
 // outlives the port window and blocks port publishing, a proposal can be rejected, and the role is
 // checked at the door.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
@@ -293,5 +293,87 @@ describe('TST-FX-008: the club rate records the provider that fed it (T-1198)', 
     expect(await r.publishFromPort('USD/ILS', 4_010_000n, t(35 * 60_000), 'currencycloud')).toBeUndefined();
     expect((await db3.query<{ provider: string | null }>(`select provider from ops.fx_rate where id = $1`, [rate.id])).rows[0]!.provider).toBeNull();
     expect((await r.current('USD/ILS', t(35 * 60_000)))?.source).toBe('manual');
+  });
+});
+
+describe('the approval and its effect are one (T-1894)', () => {
+  let db4: TestDatabase;
+  let a: App;
+  let r: RateService;
+  const T0 = new Date('2026-11-16T09:00:00Z');
+  const finance = () => ({ partyId: uuidv7(T0), role: 'finance', subject: `auth0|${uuidv7(T0)}` });
+  const propose = async () => (await r.propose('USD/ILS', 3_900_000n, finance(), 'Fixing', T0)).rate;
+  const state = async (id: string) => {
+    const rate = (await r.get(id))!;
+    const req = (await a.services.approvals.get(rate.approvalId!))!;
+    return {
+      rate: rate.status,
+      request: req.status,
+      decisions: (await db4.query('select 1 from ops.approval_decision where request_id = $1', [req.id])).rows.length,
+      active: (await db4.query<{ id: string }>(`select id from ops.fx_rate where status = 'active'`)).rows.map((x) => x.id),
+      audit: (await db4.query(`select 1 from audit.entry where action = 'fx_rate.activate' and payload->>'rateId' = $1`, [id])).rows.length,
+    };
+  };
+  async function failing(event: 'insert' | 'update', table: string, work: () => Promise<void>): Promise<void> {
+    await db4.query(`create or replace function public.t1894_fail() returns trigger language plpgsql as $$ begin raise exception 't1894 injected'; end $$`);
+    await db4.query(`create trigger t1894_fail before ${event} on ${table} for each row execute function public.t1894_fail()`);
+    try {
+      await work();
+    } finally {
+      await db4.query(`drop trigger t1894_fail on ${table}`);
+    }
+  }
+  let port = '';
+
+  beforeAll(async () => {
+    db4 = await createTestDatabase();
+    a = createApp({ db: db4, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T0 });
+    r = a.services.rates;
+    port = (await r.publishFromPort('USD/ILS', 3_710_000n, T0))!.id;
+  }, 60_000);
+  afterAll(async () => db4.close());
+
+  it.each([['insert', 'audit.entry'], ['update', 'ops.fx_rate']] as const)('a failing %s on %s leaves the proposal open and the old rate in force; the same approver then activates it once', async (event, table) => {
+    const rate = await propose();
+    const before = await state(rate.id);
+    const by = finance();
+    await failing(event, table, async () => expect(r.approve(rate.id, by, T0)).rejects.toThrow('t1894 injected'));
+    expect(await state(rate.id)).toEqual(before);
+    expect(before).toMatchObject({ rate: 'proposed', request: 'awaiting_second_approval', decisions: 1, audit: 0 });
+    await r.approve(rate.id, by, T0);
+    expect(await state(rate.id)).toEqual({ rate: 'active', request: 'approved', decisions: 2, active: [rate.id], audit: 1 });
+    await expect(r.approve(rate.id, by, T0)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await state(rate.id)).toMatchObject({ decisions: 2, audit: 1 });
+  });
+
+  it('a failed rejection leaves the proposal open; the same person then rejects it', async () => {
+    const rate = await propose();
+    const before = await state(rate.id);
+    const by = finance();
+    await failing('update', 'ops.fx_rate', async () => expect(r.reject(rate.id, by, 'No', T0)).rejects.toThrow('t1894 injected'));
+    expect(await state(rate.id)).toEqual(before);
+    await r.reject(rate.id, by, 'No', T0);
+    expect(await state(rate.id)).toMatchObject({ rate: 'rejected', request: 'rejected', decisions: 2, audit: 0 });
+    expect(before.active).not.toContain(port);
+  });
+
+  it.each(['approve', 'reject'] as const)('%s of a request past its time is refused and it reads as expired', async (what) => {
+    const rate = await propose();
+    const later = new Date(T0.getTime() + 8 * 86_400_000);
+    await expect(what === 'approve' ? r.approve(rate.id, finance(), later) : r.reject(rate.id, finance(), 'No', later)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await state(rate.id)).toMatchObject({ rate: 'proposed', request: 'expired', decisions: 1, audit: 0 });
+  });
+
+  it.each(['approve', 'reject'] as const)('%s of a rate that stopped being the one proposed leaves the request open', async (what) => {
+    const rate = await propose();
+    const find = a.services.approvals.find.bind(a.services.approvals);
+    const spy = vi.spyOn(a.services.approvals, 'find').mockImplementationOnce(async (kind, subject) => {
+      await db4.query(`update ops.fx_rate set status = 'superseded' where id = $1`, [rate.id]);
+      return find(kind, subject);
+    });
+    const active = (await state(rate.id)).active;
+    await expect(what === 'approve' ? r.approve(rate.id, finance(), T0) : r.reject(rate.id, finance(), 'No', T0)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    spy.mockRestore();
+    expect(await state(rate.id)).toEqual({ rate: 'superseded', request: 'awaiting_second_approval', decisions: 1, active, audit: 0 });
   });
 });

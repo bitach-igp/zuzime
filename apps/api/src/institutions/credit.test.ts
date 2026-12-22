@@ -200,3 +200,70 @@ describe('money set aside for a payout is not credit headroom (T-0555)', () => {
   });
 });
 
+
+describe('the approval and its effect are one (T-1894)', () => {
+  const admin = () => ({ partyId: uuidv7(), role: 'admin' });
+  const propose = (inst: string) => app.services.institutionCredit.propose({ idempotencyKey: `t1894-${uuidv7()}`, institutionId: inst, limit: { minor: '500000', currency: 'ILS' }, reason: 'Term credit line' }, admin(), NOW);
+  const approve = (id: string, by = admin(), now = NOW) => app.services.institutionCredit.approve(id, by, now);
+  const state = async (inst: string, id: string) => ({
+    status: (await app.services.approvals.get(id))!.status,
+    decisions: (await db.query('select 1 from ops.approval_decision where request_id = $1', [id])).rows.length,
+    limits: (await db.query('select 1 from ops.institution_credit_limit where institution_id = $1', [inst])).rows.length,
+    audit: (await db.query(`select 1 from audit.entry where action = 'institution.credit.set' and subject = $1`, [inst])).rows.length,
+  });
+  const open = { status: 'awaiting_second_approval', decisions: 1, limits: 0, audit: 0 };
+  const done = { status: 'approved', decisions: 2, limits: 1, audit: 1 };
+  async function failingInsert(table: string, work: () => Promise<void>): Promise<void> {
+    await db.query(`create or replace function public.t1894_fail() returns trigger language plpgsql as $$ begin raise exception 't1894 injected'; end $$`);
+    await db.query(`create trigger t1894_fail before insert on ${table} for each row execute function public.t1894_fail()`);
+    try {
+      await work();
+    } finally {
+      await db.query(`drop trigger t1894_fail on ${table}`);
+    }
+  }
+
+  it.each(['audit.entry', 'ops.institution_credit_limit'])('a failing write of %s leaves the request open and no limit; the same approver then sets it once', async (table) => {
+    const inst = await institution(0n);
+    const req = await propose(inst);
+    const by = admin();
+    await failingInsert(table, async () => expect(approve(req.id, by)).rejects.toThrow('t1894 injected'));
+    expect(await state(inst, req.id)).toEqual(open);
+    await approve(req.id, by);
+    expect(await state(inst, req.id)).toEqual(done);
+  });
+
+  it('a repeated approval is refused as already decided and writes nothing more', async () => {
+    const inst = await institution(0n);
+    const req = await propose(inst);
+    const by = admin();
+    await approve(req.id, by);
+    await expect(approve(req.id, by)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(approve(req.id)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await state(inst, req.id)).toEqual(done);
+  });
+
+  it('a request past its time is refused and reads as expired afterwards', async () => {
+    const inst = await institution(0n);
+    const req = await propose(inst);
+    await expect(approve(req.id, admin(), new Date(NOW.getTime() + 8 * 86_400_000))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await state(inst, req.id)).toEqual({ ...open, status: 'expired' });
+  });
+
+  it('an institution that lost its KYB approval after the proposal gets no limit, and the request stays open', async () => {
+    const inst = await institution(0n);
+    const req = await propose(inst);
+    await decideKyb(db, inst, 'approved_with_limits');
+    await expect(approve(req.id)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+    expect(await state(inst, req.id)).toEqual(open);
+  });
+
+  it('the limit applied later is the one in force, also when its clock reads earlier', async () => {
+    const inst = await institution(0n);
+    const first = await propose(inst);
+    const second = await app.services.institutionCredit.propose({ idempotencyKey: `t1894-${uuidv7()}`, institutionId: inst, limit: { minor: '700000', currency: 'ILS' }, reason: 'Term credit line' }, admin(), NOW);
+    await approve(first.id, admin(), new Date(NOW.getTime() + 60_000));
+    await approve(second.id);
+    expect((await app.services.institutionCredit.limit(inst, 'ILS')).minor).toBe(700_000n);
+  });
+});

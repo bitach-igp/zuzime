@@ -2,7 +2,7 @@
 // approves it; until then no one joins on it. The proposer cannot approve (409) and support cannot propose (403); then
 // B approves and a new membership quotes the new price, while a member on the earlier version keeps theirs. A bad
 // price, term or currency answers 422; a rejected version is never offered; a version is never edited.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
@@ -11,7 +11,8 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import type { PlanVersionView } from './plan-catalogue.ts';
+import { approvalSubject, parseVersion, PlanCatalogue, type PlanVersionView } from './plan-catalogue.ts';
+import { PlanService } from './plans.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -114,5 +115,72 @@ describe('plan versions (TST-ADM-006, T-0932)', () => {
     await expect(join('club-us')).rejects.toMatchObject({ code: 'NOT_FOUND' });
     expect((await call(B, 'POST', '/admin/plans/club-us/versions/99/approve')).status).toBe(404);
     expect((await call(B, 'POST', '/admin/plans/NOPE/versions/1/approve')).status).toBe(404);
+  });
+});
+
+describe('the approval and its effect are one (T-1894)', () => {
+  const finance = () => ({ partyId: uuidv7(NOW), role: 'finance', subject: `auth0|${uuidv7(NOW)}` });
+  const catalogue = () => new PlanCatalogue(db, new PlanService(db), app.services.approvals, app.services.audit);
+  const propose = async () => (await catalogue().propose(parseVersion(proposal({ planCode: 'club-t1894' }), NOW), finance(), NOW)).version.version;
+  const state = async (version: number) => {
+    const req = (await app.services.approvals.find('plan_version', approvalSubject('club-t1894', version)))!;
+    return {
+      version: (await catalogue().get('club-t1894', version, NOW))!.state,
+      request: req.status,
+      decisions: (await db.query('select 1 from ops.approval_decision where request_id = $1', [req.id])).rows.length,
+      audit: (await db.query(`select 1 from audit.entry where action = 'plan_version.activate' and subject = $1`, [`club-t1894:${version}`])).rows.length,
+    };
+  };
+  const open = { version: 'proposed', request: 'awaiting_second_approval', decisions: 1, audit: 0 };
+  const done = { version: 'active', request: 'approved', decisions: 2, audit: 1 };
+  const approve = (v: number, by = finance(), now = NOW) => catalogue().approve('club-t1894', v, by, now);
+  const reject = (v: number, by = finance(), now = NOW) => catalogue().reject('club-t1894', v, by, 'No', now);
+  async function failing(event: 'insert' | 'update', table: string, work: () => Promise<void>): Promise<void> {
+    await db.query(`create or replace function public.t1894_fail() returns trigger language plpgsql as $$ begin raise exception 't1894 injected'; end $$`);
+    await db.query(`create trigger t1894_fail before ${event} on ${table} for each row execute function public.t1894_fail()`);
+    try {
+      await work();
+    } finally {
+      await db.query(`drop trigger t1894_fail on ${table}`);
+    }
+  }
+
+  it.each([['insert', 'audit.entry'], ['update', 'billing.plan_version']] as const)('a failing %s on %s leaves the proposal open; the same approver then activates it once', async (event, table) => {
+    const v = await propose();
+    const by = finance();
+    await failing(event, table, async () => expect(approve(v, by)).rejects.toThrow('t1894 injected'));
+    expect(await state(v)).toEqual(open);
+    await approve(v, by);
+    expect(await state(v)).toEqual(done);
+    await expect(approve(v, by)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await state(v)).toEqual(done);
+  });
+
+  it('a failed rejection leaves the proposal open; the same person then rejects it', async () => {
+    const v = await propose();
+    const by = finance();
+    await failing('update', 'billing.plan_version', async () => expect(reject(v, by)).rejects.toThrow('t1894 injected'));
+    expect(await state(v)).toEqual(open);
+    await reject(v, by);
+    expect(await state(v)).toEqual({ version: 'rejected', request: 'rejected', decisions: 2, audit: 0 });
+  });
+
+  it.each(['approve', 'reject'] as const)('%s of a request past its time is refused and it reads as expired', async (what) => {
+    const v = await propose();
+    const later = new Date(NOW.getTime() + 8 * 86_400_000);
+    await expect(what === 'approve' ? approve(v, finance(), later) : reject(v, finance(), later)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await state(v)).toEqual({ ...open, request: 'expired' });
+  });
+
+  it.each(['approve', 'reject'] as const)('%s of a version that stopped being the one proposed leaves the request open', async (what) => {
+    const v = await propose();
+    const find = app.services.approvals.find.bind(app.services.approvals);
+    const spy = vi.spyOn(app.services.approvals, 'find').mockImplementationOnce(async (kind, subject) => {
+      await db.query(`update billing.plan_version set state = 'rejected' where plan_code = 'club-t1894' and version = $1`, [v]);
+      return find(kind, subject);
+    });
+    await expect(what === 'approve' ? approve(v) : reject(v)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    spy.mockRestore();
+    expect(await state(v)).toEqual({ ...open, version: 'rejected' });
   });
 });

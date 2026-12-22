@@ -200,25 +200,44 @@ export class PlanCatalogue {
     return { version: (await this.get(v.planCode, v.version, now))!, approval };
   }
 
-  /** The second finance approver; the version is then offered from its effective date, audited. The proposer is refused by the approvals service. */
+  /**
+   * The second finance approver; the version is then offered from its effective date. The decision, that change and its audit entry
+   * are one transaction. Lock order: the request's row, the version's row, the audit chain. The proposer is refused by the approvals service.
+   */
   async approve(planCode: string, version: number, by: Approver, now: Date): Promise<{ version: PlanVersionView; approval: ApprovalRequest }> {
     const { current, req } = await this.proposal(planCode, version, now);
-    const approval = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'plan_version' });
-    if (approval.status !== 'approved') return { version: current, approval };
-    await this.db.transaction(async (tx) => {
+    await this.refuseExpired(req, now);
+    const approval = await this.db.transaction(async (tx) => {
       const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
-      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'plan_version.activate', subject: `${planCode}:${version}`, reason: current.reason ?? 'approved', before: null, after: { price: current.price, termMonths: current.termMonths, entitlements: current.entitlements, fxMarkupBps: current.fxMarkupBps, effectiveFrom: current.effectiveFrom }, payload: { approvalId: approval.id } }, now, txDb);
-      await tx.query(`update billing.plan_version set state = 'active', decided_at = $3 where plan_code = $1 and version = $2 and state = 'proposed'`, [planCode, version, now]);
+      const decided = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'plan_version', tx });
+      if (decided.status !== 'approved') return decided;
+      const done = await tx.query(`update billing.plan_version set state = 'active', decided_at = $3 where plan_code = $1 and version = $2 and state = 'proposed'`, [planCode, version, now]);
+      if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This version is no longer proposed');
+      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'plan_version.activate', subject: `${planCode}:${version}`, reason: current.reason ?? 'approved', before: null, after: { price: current.price, termMonths: current.termMonths, entitlements: current.entitlements, fxMarkupBps: current.fxMarkupBps, effectiveFrom: current.effectiveFrom }, payload: { approvalId: decided.id } }, now, txDb);
+      return decided;
     });
     return { version: (await this.get(planCode, version, now))!, approval };
   }
 
-  /** Either finance member withdraws or refuses a proposal, with a reason; it is never offered. */
+  /** Either finance member withdraws or refuses a proposal, with a reason; it is never offered. The decision and the version's state are one transaction. */
   async reject(planCode: string, version: number, by: Approver, reason: string, now: Date): Promise<{ version: PlanVersionView; approval: ApprovalRequest }> {
     const { req } = await this.proposal(planCode, version, now);
-    const approval = await this.approvals.decide(req.id, by, 'reject', now, { expectedKind: 'plan_version', reason });
-    await this.db.query(`update billing.plan_version set state = 'rejected', decided_at = $3 where plan_code = $1 and version = $2 and state = 'proposed'`, [planCode, version, now]);
+    await this.refuseExpired(req, now);
+    const approval = await this.db.transaction(async (tx) => {
+      const decided = await this.approvals.decide(req.id, by, 'reject', now, { expectedKind: 'plan_version', reason, tx });
+      const done = await tx.query(`update billing.plan_version set state = 'rejected', decided_at = $3 where plan_code = $1 and version = $2 and state = 'proposed'`, [planCode, version, now]);
+      if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This version is no longer proposed');
+      return decided;
+    });
     return { version: (await this.get(planCode, version, now))!, approval };
+  }
+
+  /** A request past its time is marked expired on the service's own connection, so the mark stays when the refusal is answered. */
+  private async refuseExpired(req: ApprovalRequest, now: Date): Promise<void> {
+    if ((req.status === 'pending' || req.status === 'awaiting_second_approval') && Date.parse(req.expiresAt) <= now.getTime()) {
+      await this.approvals.expire(req.id, now);
+      throw new DomainError('IDEMPOTENCY_CONFLICT', 'Request expired');
+    }
   }
 
   private async proposal(planCode: string, version: number, now: Date): Promise<{ current: PlanVersionView; req: ApprovalRequest }> {
