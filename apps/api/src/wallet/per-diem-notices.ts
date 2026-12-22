@@ -49,7 +49,7 @@
 // (a later run asks again for a push: to the same token under the same key, which answers as before while the process lives, or to another token of the member under its own
 // key; when none is accepted, the SMS: the member gets one of the two). So the answer for one token is never taken for another's, and only the token that was refused is
 // cleared. The other side of it: a marker write that fails after an accepted push can be followed by a second push if the member's token has changed by the next run (the
-// receipt record stays the first push's). A push 'suppressed' as opted out is an answer for every channel: marked, no SMS; a push 'suppressed' as
+// receipt record stays the first push's, so its owed SMS also goes if that receipt fails). A push 'suppressed' as opted out is an answer for every channel: marked, no SMS; a push 'suppressed' as
 // channel_not_allowed (the member's money allow-list has no push) goes on to the SMS, which meets the same gate, so a list with no SMS either ends suppressed there and the
 // row is marked; neither case is counted failed. A push whose send THROWS keeps T-1224's behaviour for a thrown send: counted failed, row unmarked,
 // retried next run; it does not fall back. The push carries what the SMS carries (template, amount and currency, locale en, category money) and nothing more.
