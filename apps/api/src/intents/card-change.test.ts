@@ -14,7 +14,9 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { makeRequest } from '../test-http.ts';
 import { runLoad } from '../wallet/loads.ts';
-import { INTENT_TTL_MS, intentKey } from './service.ts';
+import { INTENT_TTL_MS, IntentService, intentKey } from './service.ts';
+import type { Database } from '../db.ts';
+import { expectMemberIntent } from './test-contract.ts';
 
 const ISSUER = 'https://api.zuz.example';
 let db: TestDatabase;
@@ -326,5 +328,95 @@ describe('what can be proposed', () => {
     await expect(propose(m, { action: 'set_daily_limit', memberPartyId: other.principal.partyId, dailyLimit: ils('1') })).rejects.toMatchObject({ code: 'FORBIDDEN' });
     await expect(propose(none, { action: 'unfreeze' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
     expect(await intentCount()).toBe(before);
+  });
+});
+
+// What the approval screen reads (T-1867): the change as structured fields from the stored proposal and the
+// member's own card.
+describe('the member\'s view says what a card proposal would change (TST-AGT-006)', () => {
+  type View = { id: string; change?: Record<string, unknown>; approvalValidMinutes?: number };
+  const get = async (m: Member, url: string) => (await dispatch(app, { method: 'GET', url, headers: { authorization: `Bearer ${m.accessToken}` }, rawBody: '', now: clock.now() })).body;
+  const one = async (m: Member, id: string) => expectMemberIntent((await get(m, `/v1/intents/${id}`)) as View);
+  const listed = async (m: Member) => ((await get(m, '/v1/intents')) as { items: View[] }).items.map(expectMemberIntent);
+
+  it('a pending unfreeze names the action and the last four digits, with no limit; get, list and decline answer alike', async () => {
+    const m = await register();
+    const c = await card(m);
+    await freeze(m, c.id);
+    expect((await controls(m, c.id, { dailyLimit: ils('900') })).status).toBe(200);
+    const id = await proposeUnfreeze(m);
+    const view = await one(m, id);
+    expect(view.change).toEqual({ action: 'unfreeze', cardLast4: c.last4, lockedByFunder: false });
+    expect(view).not.toHaveProperty('approvalValidMinutes');
+    expect(await listed(m)).toEqual([view]);
+    const declined = expectMemberIntent((await post(m, `/v1/intents/${id}/decline`, {}, {})).body as View);
+    expect(declined.change).toEqual(view.change);
+    expect(declined).toEqual(await one(m, id));
+  });
+
+  it('a pending limit names the new limit beside the card\'s current one, read as of now; a decided one keeps only the new', async () => {
+    const m = await register();
+    const c = await card(m);
+    const id = await proposeLimit(m);
+    const proposed = { action: 'set_daily_limit', cardLast4: c.last4, dailyLimit: ils('5000'), lockedByFunder: false };
+    expect((await one(m, id)).change).toEqual(proposed);
+    expect((await controls(m, c.id, { dailyLimit: ils('900') })).status).toBe(200);
+    expect((await one(m, id)).change).toEqual({ ...proposed, currentDailyLimit: ils('900') });
+    expect((await controls(m, c.id, { dailyLimit: { minor: '700', currency: 'USD' } })).status).toBe(200);
+    expect((await listed(m))[0]!.change).toEqual({ ...proposed, currentDailyLimit: { minor: '700', currency: 'USD' } });
+    expect((await approve(m, id)).status).toBe(200);
+    expect((await one(m, id)).change).toEqual(proposed);
+
+    const declined = await proposeLimit(m, '100');
+    const answer = expectMemberIntent((await post(m, `/v1/intents/${declined}/decline`, {}, {})).body as View);
+    expect(answer.change).toEqual({ ...proposed, dailyLimit: ils('100') });
+  });
+
+  it('a proposal past its 24 h answers no current limit, swept or not', async () => {
+    const m = await register();
+    const c = await card(m);
+    expect((await controls(m, c.id, { dailyLimit: ils('900') })).status).toBe(200);
+    const id = await proposeLimit(m);
+    const later = new Date(clock.now().getTime() + INTENT_TTL_MS + 1);
+    expect(expectMemberIntent(await app.services.intents.getForMember(m.principal.partyId, id, later))).toMatchObject({ status: 'expired', change: { action: 'set_daily_limit' } });
+    expect((await app.services.intents.getForMember(m.principal.partyId, id, later)).change).not.toHaveProperty('currentDailyLimit');
+  });
+
+  it('lockedByFunder follows the funder\'s lock on the daily limit and its release, and is false for an unfreeze', async () => {
+    const funder = await register();
+    const kid = await register();
+    const s = app.services;
+    await s.plans.ensurePlan('club', 'Zuz');
+    await s.plans.createVersion({ planCode: 'club', price: money(4_900n, 'USD'), termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
+    const membership = await s.memberships.create({ idempotencyKey: `v-${kid.principal.partyId}`, memberPartyId: kid.principal.partyId, funderPartyId: funder.principal.partyId, funderEmail: 'funder@example.com', planCode: 'club' }, clock.now());
+    await s.memberships.setStatus(membership.id, 'active', clock.now());
+    const c = await card(kid);
+    const id = await proposeLimit(kid);
+    expect((await controls(funder, c.id, { dailyLimit: ils('1000') })).status).toBe(200);
+    await freeze(kid, c.id);
+    const unfreeze = await proposeUnfreeze(kid);
+    expect((await one(kid, id)).change).toMatchObject({ lockedByFunder: true, currentDailyLimit: ils('1000') });
+    expect((await one(kid, unfreeze)).change).toMatchObject({ lockedByFunder: false });
+    expect((await controls(funder, c.id, { release: ['dailyLimit'] })).status).toBe(200);
+    expect((await one(kid, id)).change).toMatchObject({ lockedByFunder: false });
+  });
+
+  it('a page of ten proposals reads the card rows in one query', async () => {
+    const m = await register();
+    const c = await card(m);
+    for (let i = 1; i <= 10; i++) await proposeLimit(m, String(i * 100));
+    const cardQueries: string[] = [];
+    const counting: Database = {
+      query: (sql, params) => {
+        if (sql.includes('cards.card')) cardQueries.push(sql);
+        return db.query(sql, params);
+      },
+      transaction: (fn) => db.transaction(fn),
+    };
+    const s = app.services;
+    const service = new IntentService(counting, s.transfers, s.stepUp, { p2p: s.p2p, loads: s.loads, cards: s.cards }, new StaticFlags());
+    const items = await service.listForMember(m.principal.partyId, undefined, clock.now());
+    expect(items.map((x) => expectMemberIntent(x).change?.cardLast4)).toEqual(Array(10).fill(c.last4));
+    expect(cardQueries).toHaveLength(1);
   });
 });

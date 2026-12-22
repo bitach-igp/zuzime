@@ -6156,11 +6156,26 @@ export interface components {
         };
         readonly MemberIntent: {
             readonly amount?: components["schemas"]["Money"];
+            /** @description card_purchase only: the minutes an approval stays usable */
+            readonly approvalValidMinutes?: number;
             readonly assistant: {
                 /** @description The assistant client's registered id */
                 readonly clientId?: string;
                 /** Format: uuid */
                 readonly grantId: string;
+            };
+            /** @description limit_change only: what approving would do, as structured fields from the stored proposal and the member's own card. Everything the assistant wrote stays in `untrusted`. Absent when the stored proposal names no known change or no card of this member. */
+            readonly change?: {
+                /** @enum {string} */
+                readonly action: "unfreeze" | "set_daily_limit";
+                /** @description The last four digits of the card the proposal names */
+                readonly cardLast4: string;
+                /** @description set_daily_limit while pending: the card's daily limit as of now; absent when the card has none */
+                readonly currentDailyLimit?: components["schemas"]["Money"];
+                /** @description set_daily_limit only: the proposed limit. It replaces the current one and binds spending in its own currency only */
+                readonly dailyLimit?: components["schemas"]["Money"];
+                /** @description The funder set the daily limit, so approval would be refused. Always false for an unfreeze */
+                readonly lockedByFunder: boolean;
             };
             /** Format: date-time */
             readonly createdAt: string;
