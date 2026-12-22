@@ -41,6 +41,8 @@ export interface CardState {
   mode: CardMode;
   cards: Card[];
   selectedId?: string | undefined;
+  /** The card just closed as lost: it stays the one shown and acted on until another is picked, whatever a later load answers. */
+  closed?: Card | undefined;
   busy: boolean;
   needsStepUp: boolean;
   notice?: CopyKey | undefined;
@@ -138,6 +140,9 @@ export const toShipTo = (a: AddressForm): ShipTo => ({ name: a.name.trim(), line
 
 // ---- model ------------------------------------------------------------------------------------
 
+/** A step-up still to be given: the server asked for one, the passkey prompt was dismissed, or there is no passkey here. */
+export const needsPasskey = (e: unknown): boolean => ['STEP_UP_REQUIRED', 'PASSKEY_CANCELLED', 'NO_PASSKEY'].some((code) => errorIs(e, { code }));
+
 export interface CardModel {
   store: Store<CardState>;
   load(): Promise<void>;
@@ -165,14 +170,14 @@ export function createCardModel(deps: CardDeps): CardModel {
   const replace = (card: Card) => store.set((s) => ({ ...s, cards: s.cards.some((c) => c.id === card.id) ? s.cards.map((c) => (c.id === card.id ? card : c)) : [card, ...s.cards], selectedId: card.id, mode: 'ready' }));
   const selected = () => {
     const s = store.get();
-    return s.cards.find((c) => c.id === s.selectedId) ?? primaryCard(s.cards);
+    return s.closed ?? s.cards.find((c) => c.id === s.selectedId) ?? primaryCard(s.cards);
   };
   const fail = (e: unknown, fallback: CopyKey = 'common.error.generic') => {
-    if (errorIs(e, { code: 'STEP_UP_REQUIRED' })) return store.patch({ busy: false, needsStepUp: true });
+    if (needsPasskey(e)) return store.patch({ busy: false, needsStepUp: true });
     store.patch({ busy: false, error: errorIs(e, { code: 'FEATURE_OFF' }) || errorIs(e, { status: 503 }) ? 'common.error.unavailable' : fallback });
   };
   const act = async (fn: () => Promise<Card>, notice?: CopyKey) => {
-    store.patch({ busy: true, error: undefined, notice: undefined });
+    store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined });
     try {
       replace(await fn());
       store.patch({ busy: false, ...(notice ? { notice } : {}) });
@@ -207,7 +212,8 @@ export function createCardModel(deps: CardDeps): CardModel {
       }
     },
     select(id) {
-      store.patch({ selectedId: id, error: undefined, notice: undefined });
+      if (id === store.get().closed?.id) return;
+      store.patch({ selectedId: id, closed: undefined, error: undefined, notice: undefined });
     },
     goVerify() {
       deps.router.push(deps.kycHref ?? '/kyc');
@@ -222,12 +228,12 @@ export function createCardModel(deps: CardDeps): CardModel {
     },
     async reportLost(reason) {
       const card = selected();
-      if (!card) return;
+      if (!card || card.status === 'closed' || store.get().busy) return;
       await act(() => deps.cards.setStatus(card.id, 'closed', deps.newKey(), reason), 'card.lost.done');
       const after = store.get();
       if (after.error || after.needsStepUp) return;
       const stillOpen = after.cards.filter((c) => c.status !== 'closed');
-      store.patch({ selectedId: primaryCard(stillOpen)?.id, mode: stillOpen.length ? 'ready' : 'none' });
+      store.patch({ closed: after.cards.find((c) => c.id === card.id), selectedId: primaryCard(stillOpen)?.id, mode: stillOpen.length ? 'ready' : 'none' });
       if (card.type === 'physical') deps.router.push(deps.physicalHref ?? '/card/physical');
     },
     setToggle(key, value) {
@@ -263,7 +269,7 @@ export function createCardModel(deps: CardDeps): CardModel {
       const card = selected();
       const last4 = store.get().last4;
       if (!card || last4.length !== 4) return store.patch({ error: 'card.activate.wrong' });
-      store.patch({ busy: true, error: undefined, notice: undefined });
+      store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined });
       try {
         replace(await deps.cards.activate(card.id, last4, deps.newKey()));
         store.patch({ busy: false, notice: 'card.activate.done', last4: '' });
@@ -275,7 +281,7 @@ export function createCardModel(deps: CardDeps): CardModel {
     async addToWallet(wallet) {
       const card = selected();
       if (!card) return;
-      store.patch({ busy: true, error: undefined, notice: undefined, payload: undefined });
+      store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined, payload: undefined });
       try {
         const payload = await deps.cards.startProvisioning(card.id, wallet, deps.deviceId(), {}, deps.newKey());
         store.patch({ busy: false, payload, notice: 'card.wallet.added' });
@@ -287,7 +293,7 @@ export function createCardModel(deps: CardDeps): CardModel {
     async showDetails() {
       const card = selected();
       if (!card) return undefined;
-      store.patch({ error: undefined });
+      store.patch({ needsStepUp: false, error: undefined });
       try {
         return await deps.cards.detailsToken(card.id);
       } catch (e) {

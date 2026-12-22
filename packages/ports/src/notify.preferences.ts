@@ -3,6 +3,8 @@
 // bypass both. A deferred message is queued with its release time and sent by `flush()`.
 import type { Category, Channel, Delivery, Notification, NotifyPort } from './notify.ts';
 
+export type NoticeLanguage = Notification['locale'];
+
 export interface Preferences {
   /** Channels the user allows per category; absent category = all channels allowed. */
   channels: Partial<Record<Category, readonly Channel[]>>;
@@ -10,6 +12,8 @@ export interface Preferences {
   optOut: readonly Exclude<Category, 'security' | 'emergency'>[];
   timeZone: string;
   quietHours?: { start: string; end: string };
+  /** The language the member chose for notices. Absent: never chosen. Setting null clears it. */
+  language?: NoticeLanguage | null;
 }
 
 export const DEFAULT_PREFERENCES: Preferences = { channels: {}, optOut: [], timeZone: 'Asia/Jerusalem', quietHours: { start: '23:00', end: '07:00' } };

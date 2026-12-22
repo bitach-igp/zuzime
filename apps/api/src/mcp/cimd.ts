@@ -1,7 +1,8 @@
 // Client ID Metadata Documents (T-1003, REQ-AGT-003, THR-11, THR-14): a client is its https
 // metadata URL. The fetch is SSRF-guarded: https only, no credentials or ports, the host must
 // resolve to public addresses only, 5 KB cap, 1 s timeout, redirects refused, cached 24 h.
-import { DomainError } from '@zuz/domain';
+import { pinnedHttps, type PinnedDeps } from '@zuz/adapters';
+import { DomainError, isPublicAddress } from '@zuz/domain';
 import type { Database } from '../db.ts';
 
 export const CIMD_MAX_BYTES = 5 * 1024;
@@ -21,26 +22,11 @@ export interface ClientMetadata {
 export type Resolver = (hostname: string) => Promise<string[]>;
 export type Fetcher = (url: string, init: { signal: AbortSignal; redirect: 'manual' }) => Promise<{ status: number; headers: { get(name: string): string | null }; text(): Promise<string> }>;
 
-/** RFC 1918/4193/… ranges plus loopback, link-local, metadata and multicast. Both IPv4 and IPv6. */
-export function isPublicAddress(ip: string): boolean {
-  const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(ip);
-  if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    if (a === 10 || a === 127 || a === 0) return false;
-    if (a === 169 && b === 254) return false; // link-local + cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return false;
-    if (a === 192 && b === 168) return false;
-    if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT
-    if (a >= 224) return false; // multicast + reserved
-    return true;
-  }
-  const v6 = ip.toLowerCase();
-  if (v6 === '::1' || v6 === '::') return false;
-  if (v6.startsWith('fc') || v6.startsWith('fd')) return false; // ULA
-  if (v6.startsWith('fe8') || v6.startsWith('fe9') || v6.startsWith('fea') || v6.startsWith('feb')) return false; // link-local
-  if (v6.startsWith('::ffff:')) return isPublicAddress(v6.slice(7)); // mapped v4
-  if (v6.startsWith('ff')) return false; // multicast
-  return /^[0-9a-f:]+$/.test(v6);
+/** The default transport: resolves once and connects only to the address it checked, within the limits above. */
+export function cimdFetcher(resolve: Resolver, connect?: PinnedDeps['connect']): Fetcher {
+  const send = pinnedHttps({ resolve, isPublic: isPublicAddress, ...(connect ? { connect } : {}) });
+  // Past the cap by one byte, and by the three of a byte-order mark that is dropped, so that an over-long document is seen as over-long.
+  return (url, init) => send(url, { method: 'GET', headers: { accept: 'application/json', 'user-agent': 'zuzime-client-metadata' }, signal: init.signal, deadlineMs: CIMD_TIMEOUT_MS, maxBytes: CIMD_MAX_BYTES + 4 });
 }
 
 export class CimdRegistry {

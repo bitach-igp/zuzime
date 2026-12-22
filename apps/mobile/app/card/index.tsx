@@ -9,7 +9,7 @@ import { Badge, Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt
 import { useDevice } from '../../src/device.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
-import { useRouter } from '../../src/navigation.ts';
+import { href, useRouter } from '../../src/navigation.ts';
 import { useTheme } from '../../src/theme.ts';
 import { cardArt, createCardModel, shippingView, statusBanner, type CardModel } from './card.model.ts';
 
@@ -20,6 +20,14 @@ export function useCardModel(): CardModel {
   return useMemo(() => createCardModel({ cards: api.cards, router, newKey: uuidv7, deviceId: () => `${device.info.platform}:${device.info.osVersion}` }), [api, router, device]);
 }
 
+/** Selects the card named by the `card` route param once the cards have loaded; any other value leaves the default. */
+export function useChosenCard(model: CardModel, cardId: string | undefined): void {
+  const loaded = useStore(model.store).mode !== 'loading';
+  useEffect(() => {
+    if (loaded && model.store.get().cards.some((c) => c.id === cardId)) model.select(cardId!);
+  }, [model, loaded, cardId]);
+}
+
 export default function CardHomeScreen() {
   return <CardHomeView model={useCardModel()} />;
 }
@@ -27,6 +35,7 @@ export default function CardHomeScreen() {
 export function CardHomeView({ model }: { model: CardModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
+  const router = useRouter();
   useEffect(() => void model.load(), [model]);
   const card = model.selected();
   const banner = card ? statusBanner(card) : undefined;
@@ -69,10 +78,10 @@ export function CardHomeView({ model }: { model: CardModel }) {
       <Card>
         <ListRow title={t(`card.status.${card.status}`, locale)} trailing={card.last4} />
         {shipping?.shipped && !shipping.activated ? <ListRow title={t('card.physical.ordered', locale)} {...(shipping.trackingUrl ? { subtitle: shipping.trackingUrl } : {})} /> : null}
-        {shipping && !shipping.activated ? <ListRow title={t('card.activate.title', locale)} onPress={() => model.select(card.id)} accessibilityHint="/card/activate" /> : null}
-        <ListRow title={t('card.controls', locale)} onPress={() => model.select(card.id)} accessibilityHint="/card/controls" />
+        {shipping && !shipping.activated ? <ListRow title={t('card.activate.title', locale)} onPress={() => router.push(href('/card/activate', { card: card.id }))} /> : null}
+        <ListRow title={t('card.controls', locale)} onPress={() => router.push(href('/card/controls', { card: card.id }))} />
         <ListRow title={t('card.details', locale)} onPress={() => void model.showDetails()} />
-        <ListRow title={t('card.lost', locale)} onPress={() => model.select(card.id)} accessibilityHint="/card/lost" last />
+        <ListRow title={t('card.lost', locale)} onPress={() => router.push(href('/card/lost', { card: card.id }))} last />
       </Card>
       <Txt variant="display">{t('card.tokens.title', locale)}</Txt>
       <Card>

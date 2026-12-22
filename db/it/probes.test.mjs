@@ -214,7 +214,7 @@ describe('handoff probes: two sessions (real Postgres)', { skip: SKIP_REASON }, 
     const aggregateId = uuidv7();
     const { a, b } = await pair();
     await admin.query("insert into ops.outbox (aggregate, aggregate_id, type, payload) select 'test', $1, 'claim.' || g, '{}' from generate_series(1, 4) g", [aggregateId]);
-    const claim = (c) => c.query("select id::text from ops.outbox where aggregate_id = $1 and published_at is null order by id limit 2 for update skip locked", [aggregateId]);
+    const claim = (c) => c.query("select id::text from ops.outbox where aggregate_id = $1 and published_at is null order by ops.outbox.id limit 2 for update skip locked", [aggregateId]);
     try {
       await a.query('begin');
       await b.query('begin');
