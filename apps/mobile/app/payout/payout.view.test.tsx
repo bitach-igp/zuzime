@@ -15,7 +15,7 @@ afterEach(() => {
   forgetUnanswered();
 });
 
-async function mount(locale: Locale, payouts = 'ok', failures: Error[] = []) {
+async function mount(locale: Locale, payouts = 'ok', failures: Error[] = [], receipt: Record<string, unknown> = { state: 'cooling_off', scheduledFor: '2026-12-23T10:00:00Z' }) {
   const api = {
     status: { get: async () => ({ capabilities: { payouts } }) },
     wallet: { listAccounts: async () => ({ items: [{ currency: 'ILS', available: { minor: '800000', currency: 'ILS' } }] }) },
@@ -23,7 +23,7 @@ async function mount(locale: Locale, payouts = 'ok', failures: Error[] = []) {
       create: async () => {
         const failure = failures.shift();
         if (failure) throw failure;
-        return { id: 'p1', state: 'cooling_off', amount: { minor: '125050', currency: 'ILS' }, scheduledFor: '2026-12-23T10:00:00Z' };
+        return { id: 'p1', amount: { minor: '125050', currency: 'ILS' }, ...receipt };
       },
     },
   } as unknown as Api;
@@ -61,6 +61,14 @@ describe('payout screen (T-1775)', () => {
     expect(shown()).toContain(t('payout.state.cooling_off', locale));
     expect(shown()).not.toContain('IL620108000000099999999');
     expect(shown()).not.toContain('Dana Levi');
+  });
+
+  it.each(['en', 'he'] as const)('a payout being checked says so on its receipt (T-1907, %s)', async (locale) => {
+    await mount(locale, 'ok', [], { state: 'processing', beingChecked: true });
+    await fill();
+    await press('payout-confirm');
+    expect(shown()).toContain(t('payout.state.beingChecked', locale));
+    expect(shown()).not.toContain(t('payout.state.processing', locale));
   });
 
   it('with an outcome unknown, a cancelled passkey keeps the warning and no text says nothing was sent', async () => {

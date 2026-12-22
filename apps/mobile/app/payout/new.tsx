@@ -72,7 +72,7 @@ export function NewPayoutView({ model }: { model: PayoutModel }) {
       ) : null}
       {receipt ? (
         <Card testID="payout-receipt">
-          <Txt variant="title2">{say(`payout.state.${receipt.state}`)}</Txt>
+          <Txt variant="title2">{say(receipt.beingChecked ? 'payout.state.beingChecked' : `payout.state.${receipt.state}`)}</Txt>
           {row('payout.amount', amount(fromWire(receipt.amount)))}
           {receipt.scheduledFor ? row('payout.receipt.due', new Date(receipt.scheduledFor).toLocaleString(intlLocale(locale))) : null}
         </Card>
