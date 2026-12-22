@@ -226,8 +226,9 @@ export class InstitutionKyb {
       return { decision: await this.write(institutionId, { status, ...(risk ? { risk } : {}), reasons }, key, actor, now) };
     }
     if (!risk) throw new DomainError('VALIDATION_FAILED', 'An approval names its risk rating');
-    const hits = await this.countingHits(institutionId);
-    const blocking = await this.blocking(await this.people(institutionId), await this.latestChecks(institutionId), hits);
+    const [people, checks] = [await this.people(institutionId), await this.latestChecks(institutionId)];
+    const hits = await this.countingHits(institutionId); // read last, so a hit recorded meanwhile counts
+    const blocking = await this.blocking(people, checks, hits);
     // A politically exposed person is not a bar, but the institution is then high risk: two reviewers.
     if (risk !== 'high' && hits.some((c) => c.kind === 'pep' && c.disposition?.outcome === 'true_match')) blocking.push('pep_requires_high_risk');
     if (blocking.length) throw new DomainError('VALIDATION_FAILED', 'The KYB record does not support an approval yet', { blocking });
