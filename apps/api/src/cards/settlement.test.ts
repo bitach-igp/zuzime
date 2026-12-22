@@ -6,6 +6,10 @@
 // (ADR-016, T-0411).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7, type Currency } from '@zuz/domain';
+import { LedgerCorrections } from '../approvals/ledger-correction.ts';
+import type { Database } from '../db.ts';
+import { AccountService } from '../ledger/accounts.ts';
+import { PostgresLedger } from '../ledger/post.ts';
 import { type CardIssuingPort, type CardIssuingSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -15,7 +19,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { provisionAuthorisationSystemAccounts } from '../ledger/accounts.ts';
 import { holdKey } from './jit.ts';
-import { endKey, HOLD_RELEASE_MS, lateKey } from './settlement.ts';
+import { CardSettlementService, endKey, HOLD_RELEASE_MS, lateKey } from './settlement.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -195,4 +199,208 @@ describe('release after 7 days (TST-CRD-003)', () => {
     expect(await held(ari.pending.USD, 'USD')).toBe(0n);
     expect(await feeIncome('ILS')).toBe(fees);
   });
+});
+
+const FINANCE = [uuidv7(), uuidv7(), uuidv7()] as const;
+const finance = (i: 0 | 1 | 2) => ({ partyId: FINANCE[i], role: 'finance' });
+const corrections = (over: Database = db) => new LedgerCorrections(over, app.services.approvals, over === db ? app.services.ledger : new PostgresLedger(over), app.services.audit);
+const holdJournal = async (authId: string) => (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [holdKey(authId)])).rows[0]!.id;
+const reversals = async (authId: string) => (await db.query('select 1 from ledger.journal where reverses_id = $1', [await holdJournal(authId)])).rows.length;
+/** A correction of the hold, proposed and given its first approval: the second approval executes it. */
+async function proposeCorrection(authId: string): Promise<string> {
+  const c = await corrections().propose({ journalId: await holdJournal(authId), reason: 'posted in error', idempotencyKey: `corr-${authId}` }, finance(0), now);
+  await corrections().approve(c.id, finance(1), now);
+  return c.id;
+}
+const correct = async (authId: string) => corrections().approve(await proposeCorrection(authId), finance(2), now);
+const clearingEvent = (authId: string, minor: string, currency: Currency) => ({ provider: 'card-issuing', eventId: `clr_${authId}_direct`, receivedAt: now.toISOString(), signatureOk: true, payload: { eventId: `clr_${authId}_direct`, type: 'authorization.cleared', authId, amount: { minor, currency } } });
+/** A database on which `first` commits after the caller's earlier reads and before its next transaction. */
+function preceded(first: () => Promise<unknown>): Database {
+  let pending: (() => Promise<unknown>) | undefined = first;
+  return {
+    query: (t, p) => db.query(t, p),
+    transaction: async (fn) => {
+      const run = pending;
+      pending = undefined;
+      await run?.();
+      return db.transaction(fn);
+    },
+  };
+}
+/** Each authorisation gets its own minute, clear of the card's per-minute velocity control. */
+let minutes = 0;
+const fresh = () => new Date(NOW.getTime() + ++minutes * 61_000);
+const settlementOn = (over: Database) => new CardSettlementService(over, new PostgresLedger(over), new AccountService(over, new PostgresLedger(over)));
+const later = (from: Date) => new Date(from.getTime() + HOLD_RELEASE_MS + 60_000);
+
+describe('a corrected hold is over (TST-CRD-003, T-1899)', () => {
+  beforeAll(async () => {
+    await load(noa.wallet.ILS, 'ILS', 500_000n, 'load:noa:corrected');
+    await load(ari.wallet.ILS, 'ILS', 2_000_000n, 'load:ari:corrected');
+  });
+
+  it('is not released after 7 days, gives the held amount back once, and is not the oldest open hold', async () => {
+    now = fresh();
+    await app.services.settlement.releaseExpired(later(now));
+    const wallet = await held(noa.wallet.ILS, 'ILS');
+    const authId = await authorize(noa, 900n, 'ILS');
+    await correct(authId);
+    expect(await held(noa.wallet.ILS, 'ILS')).toBe(wallet);
+
+    expect(await app.services.settlement.releaseExpired(later(now))).toEqual({ released: 0, errors: [], oldestOpenMs: 0 });
+    expect(await held(noa.wallet.ILS, 'ILS')).toBe(wallet);
+    expect(await held(noa.pending.ILS, 'ILS')).toBe(0n);
+    expect(await journals(authId)).toEqual([{ idempotency_key: holdKey(authId), kind: 'auth_hold' }]);
+  });
+
+  it('takes no place in the release sweep\'s batch', async () => {
+    now = fresh();
+    const corrected = await authorize(noa, 100n, 'ILS');
+    await correct(corrected);
+    now = fresh();
+    const open = await authorize(noa, 100n, 'ILS');
+    expect(await app.services.settlement.releaseExpired(later(now), 1)).toMatchObject({ released: 1, errors: [] });
+    expect((await journals(open)).map((j) => j.kind)).toEqual(['auth_hold', 'auth_release']);
+  });
+
+  it('a clearing after it charges the purse the whole claim once, however often the event arrives', async () => {
+    now = fresh();
+    const wallet = await held(noa.wallet.ILS, 'ILS');
+    const owed = await partner('ILS');
+    const authId = await authorize(noa, 1_000n, 'ILS');
+    await correct(authId);
+
+    expect(await clear(authId, 1_300n, 'ILS')).toMatchObject({ status: 200, body: { duplicate: false } });
+    await clear(authId, 1_300n, 'ILS');
+    await clear(authId, 1_300n, 'ILS', `clr_${authId}_again`);
+    expect(await held(noa.wallet.ILS, 'ILS')).toBe(wallet - 1_300n);
+    expect(await held(noa.pending.ILS, 'ILS')).toBe(0n);
+    expect(await partner('ILS')).toBe(owed - 1_300n);
+    expect(await journals(authId)).toEqual([{ idempotency_key: holdKey(authId), kind: 'auth_hold' }, { idempotency_key: lateKey(authId), kind: 'card_clearing' }]);
+  });
+
+  it('a late clearing of a corrected converted hold converts the whole claim at the hold rate and markup, once', async () => {
+    now = fresh();
+    const shekels = await held(ari.wallet.ILS, 'ILS');
+    const fees = await feeIncome('ILS');
+    const owed = await partner('USD');
+    const authId = await authorize(ari, 8_000n, 'USD');
+    await correct(authId);
+    expect(await held(ari.wallet.ILS, 'ILS')).toBe(shekels);
+
+    await clear(authId, 12_000n, 'USD'); // $120 × 3.70 = ₪444.00 + ₪3.33 at 75 bps
+    await clear(authId, 12_000n, 'USD', `clr_${authId}_again`);
+    expect(await held(ari.wallet.ILS, 'ILS')).toBe(shekels - 44_733n);
+    expect(await feeIncome('ILS')).toBe(fees + 333n);
+    expect(await held(ari.pending.USD, 'USD')).toBe(0n);
+    expect(await partner('USD')).toBe(owed - 12_000n);
+  });
+
+  it('the same clearing applied twice at once answers one journal, on an open hold and on a corrected one', async () => {
+    now = fresh();
+    for (const corrected of [false, true]) {
+      const authId = await authorize(noa, 700n, 'ILS');
+      if (corrected) await correct(authId);
+      const event = clearingEvent(authId, '700', 'ILS');
+      const [a, b] = await Promise.all([app.services.settlement.applyClearing(event, now), app.services.settlement.applyClearing(event, now)]);
+      expect(a).toEqual(b);
+      expect(a.late).toBe(corrected);
+    }
+  });
+
+  it('a clearing reads what ended the hold in its posting transaction: a correction committed just before it makes it late', async () => {
+    now = fresh();
+    const wallet = await held(noa.wallet.ILS, 'ILS');
+    const authId = await authorize(noa, 600n, 'ILS');
+    const id = await proposeCorrection(authId);
+    const r = await settlementOn(preceded(() => corrections().approve(id, finance(2), now))).applyClearing(clearingEvent(authId, '600', 'ILS'), now);
+    expect(r.late).toBe(true);
+    expect(await held(noa.wallet.ILS, 'ILS')).toBe(wallet - 600n);
+    expect(await held(noa.pending.ILS, 'ILS')).toBe(0n);
+  });
+
+  it('a release reads what ended the hold in its posting transaction: a correction committed just before it releases nothing', async () => {
+    now = fresh();
+    const wallet = await held(noa.wallet.ILS, 'ILS');
+    const authId = await authorize(noa, 650n, 'ILS');
+    const id = await proposeCorrection(authId);
+    expect(await settlementOn(preceded(() => corrections().approve(id, finance(2), now))).releaseExpired(later(now))).toMatchObject({ released: 0, errors: [] });
+    expect(await held(noa.wallet.ILS, 'ILS')).toBe(wallet);
+    expect(await held(noa.pending.ILS, 'ILS')).toBe(0n);
+  });
+
+  it('a correction reads what ended the hold in its posting transaction: a clearing or a release committed just before it refuses it', async () => {
+    now = fresh();
+    for (const end of ['clearing', 'release'] as const) {
+      const wallet = await held(noa.wallet.ILS, 'ILS');
+      const authId = await authorize(noa, 550n, 'ILS');
+      const id = await proposeCorrection(authId);
+      const first = () => (end === 'clearing' ? app.services.settlement.applyClearing(clearingEvent(authId, '550', 'ILS'), now) : app.services.settlement.releaseExpired(later(now)));
+      await expect(corrections(preceded(first)).approve(id, finance(2), now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await reversals(authId)).toBe(0);
+      expect(await held(noa.wallet.ILS, 'ILS')).toBe(end === 'clearing' ? wallet - 550n : wallet);
+      expect(await held(noa.pending.ILS, 'ILS')).toBe(0n);
+    }
+  });
+
+  it('each writer takes the hold\'s lock in its posting transaction, ahead of what it reads and writes', async () => {
+    const transactions: string[][] = [];
+    const recording: Database = {
+      query: (t, p) => db.query(t, p),
+      transaction: (fn) =>
+        db.transaction((tx) => {
+          const log: string[] = [];
+          transactions.push(log);
+          return fn({ query: <R,>(t: string, p?: readonly unknown[]) => (log.push(t), tx.query<R>(t, p)) });
+        }),
+    };
+    const writers: ((authId: string) => Promise<unknown>)[] = [
+      (authId) => settlementOn(recording).applyClearing(clearingEvent(authId, '100', 'ILS'), now),
+      () => settlementOn(recording).releaseExpired(later(now)),
+      async (authId) => corrections(recording).approve(await proposeCorrection(authId), finance(2), now),
+    ];
+    for (const write of writers) {
+      now = fresh();
+      const authId = await authorize(noa, 100n, 'ILS');
+      transactions.length = 0;
+      await write(authId);
+      const posting = transactions.filter((log) => log.some((t) => t.includes('insert into ledger.journal')));
+      expect(posting).toHaveLength(1);
+      const at = (needle: string) => posting[0]!.findIndex((t) => t.includes(needle));
+      expect(at("hashtextextended('card-hold:'")).toBeGreaterThan(-1);
+      // The one statement ahead of the lock is the ledger's replay check of the writer's own key.
+      expect(at("hashtextextended('card-hold:'")).toBeLessThanOrEqual(1);
+      expect(at("hashtextextended('card-hold:'")).toBeLessThan(at('insert into ledger.journal'));
+    }
+  });
+
+  it('property: in every order of correction, clearing, a second clearing event and the 7-day release, pending ends at zero and the purse pays exactly the claim', async () => {
+    type Op = 'propose' | 'execute' | 'clear' | 'clearAgain' | 'release';
+    const orders = (ops: Op[]): Op[][] => (ops.length === 0 ? [[]] : ops.flatMap((o) => orders(ops.filter((x) => x !== o)).map((rest) => [o, ...rest])));
+    const all = orders(['propose', 'execute', 'clear', 'clearAgain', 'release']).filter((o) => o.indexOf('propose') < o.indexOf('execute'));
+    expect(all).toHaveLength(60);
+    const refused = async (p: Promise<unknown>) => p.then(() => undefined, (e: { code?: string }) => expect(e.code).toBe('IDEMPOTENCY_CONFLICT'));
+    for (const [i, order] of all.entries()) {
+      now = fresh();
+      await app.services.rates.publishFromPort('USD/ILS', 3_700_000n, now); // a club rate is good for minutes, and the test clock moves
+      // Shekels claim above the hold; dollars claim below it (amounts whose conversion has no remainder).
+      const c = i % 2 === 0 ? { m: noa, ccy: 'ILS' as const, hold: 1_000n, claim: 1_300n, cost: 1_300n } : { m: ari, ccy: 'USD' as const, hold: 8_000n, claim: 4_000n, cost: 14_911n };
+      const wallet = await held(c.m.wallet.ILS, 'ILS');
+      const pending = await held(c.m.pending[c.ccy], c.ccy);
+      const authId = await authorize(c.m, c.hold, c.ccy);
+      let id: string | undefined;
+      let over = false;
+      for (const op of order) {
+        if (op === 'propose') await refused(proposeCorrection(authId).then((x) => (id = x)));
+        else if (op === 'execute') {
+          if (id) await refused(corrections().approve(id, finance(2), now));
+        } else if (op === 'release') await app.services.settlement.releaseExpired(later(now));
+        else await clear(authId, c.claim, c.ccy, `clr_${authId}_${op}`);
+        over ||= op !== 'propose' && (op !== 'execute' || id !== undefined);
+        if (over) expect(await held(c.m.pending[c.ccy], c.ccy), `${order.join(',')} at ${op}`).toBe(pending);
+      }
+      expect(pending, order.join(',')).toBe(0n);
+      expect(wallet - (await held(c.m.wallet.ILS, 'ILS')), order.join(',')).toBe(c.cost);
+    }
+  }, 120_000);
 });

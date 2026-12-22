@@ -1,16 +1,24 @@
 // A ledger correction (T-0685, REQ-LED-001, REQ-ADM-002): finance proposes reversing one journal, two OTHER finance
 // users approve it (the proposer's own approval never counts), and the second approval posts ONE reversing journal under
 // the key `{approvalId}:reverse`. The ledger stays insert-only: the reversal is a new journal linked by reverses_id.
+// A card hold that a clearing or a release has ended is not correctable (T-1899): the journal that ended it is corrected.
 import { DomainError, isUuidShape, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
 import type { AuditService } from '../audit/service.ts';
-import type { Database } from '../db.ts';
+import { lockHold } from '../cards/settlement.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import type { ApprovalRequest, ApprovalService, Approver } from './service.ts';
 
 const subjectOf = (key: string) => `ledger-correction:${key}`;
 const reverseKey = (approvalId: string) => `${approvalId}:reverse`;
+
+/** Refuses the correction of a card hold that its clearing or release (`{hold key}:end`) has ended. */
+async function requireOpenHold(db: SqlClient, holdJournalKey: string): Promise<void> {
+  const ended = await db.query('select 1 from ledger.journal where idempotency_key = $1', [`${holdJournalKey}:end`]);
+  if (ended.rows.length > 0) throw new DomainError('IDEMPOTENCY_CONFLICT', 'A clearing or a release has ended this hold: correct the journal that ended it');
+}
 
 export interface LedgerCorrection {
   id: string;
@@ -49,10 +57,11 @@ export class LedgerCorrections {
       if ((prior.payload as { journalId?: string }).journalId !== input.journalId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was used for another correction');
       return this.view(prior);
     }
-    const j = await this.db.query<{ id: string }>('select id from ledger.journal where id = $1', [input.journalId]);
-    if (j.rowCount === 0) throw new DomainError('NOT_FOUND', 'Journal not found');
+    const holdJournalKey = await this.holdKeyOf(input.journalId);
+    if (holdJournalKey === null) throw new DomainError('NOT_FOUND', 'Journal not found');
     const reversed = await this.db.query<{ id: string }>('select id from ledger.journal where reverses_id = $1', [input.journalId]);
     if (reversed.rowCount && reversed.rowCount > 0) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Journal already reversed');
+    if (holdJournalKey !== undefined) await requireOpenHold(this.db, holdJournalKey);
     const req = await this.approvals.request({ kind: 'ledger_correction', subject, scope: 'platform', requestedBy: by, payload: { journalId: input.journalId, reason } }, now);
     return this.view(req);
   }
@@ -89,13 +98,28 @@ export class LedgerCorrections {
     return req;
   }
 
+  /** The journal's key when it is a card hold, undefined for any other journal, null when there is no such journal. */
+  private async holdKeyOf(journalId: string): Promise<string | null | undefined> {
+    const r = await this.db.query<{ kind: string; idempotency_key: string }>('select kind, idempotency_key from ledger.journal where id = $1', [journalId]);
+    const j = r.rows[0];
+    if (!j) return null;
+    return j.kind === 'auth_hold' ? j.idempotency_key : undefined;
+  }
+
   /** Posts the reversal exactly once: the key is the approval's, so a replay finds its own journal and writes no second audit entry. */
   private async execute(req: ApprovalRequest, by: Approver, now: Date): Promise<void> {
     const { journalId, reason } = req.payload as { journalId: string; reason: string };
     const key = reverseKey(req.id);
     const existing = await this.db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [key]);
     if (existing.rowCount && existing.rowCount > 0) return;
-    const reversal = await this.ledger.reverse(journalId, key, { effectiveAt: now });
+    // A card hold is read as open and reversed in one transaction, under the hold's lock. A refusal posts nothing and leaves the request
+    // approved with no reversal; approving it again answers the same refusal.
+    const holdJournalKey = await this.holdKeyOf(journalId);
+    const guard = async (tx: SqlClient): Promise<void> => {
+      await lockHold(tx, holdJournalKey!);
+      await requireOpenHold(tx, holdJournalKey!);
+    };
+    const reversal = await this.ledger.reverse(journalId, key, { effectiveAt: now, ...(holdJournalKey ? { guard } : {}) });
     await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'ledger_correction.execute', subject: `journal:${journalId}`, reason, before: { journalId, reversed: false }, after: { journalId, reversed: true, reversalJournalId: reversal.id }, payload: { approvalId: req.id, journalId, reversalJournalId: reversal.id, requestedBy: req.requestedBy } }, now);
   }
 

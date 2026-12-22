@@ -145,3 +145,61 @@ describe('POST /v1/admin/ledger-corrections (T-0685)', () => {
     expect(r.status).toBe(404);
   });
 });
+
+/** A card hold as JIT posts it (`jit:{authId}`), and the journal that ends it, when one is asked for. */
+async function hold(authId: string): Promise<{ id: string; end: (kind: 'card_clearing' | 'auth_release') => Promise<string> }> {
+  const legs = [{ accountId: acct.ils, currency: 'ILS' as const, amountMinor: 1_800n }, { accountId: acct.ils2, currency: 'ILS' as const, amountMinor: -1_800n }];
+  const j = await app.services.ledger.post({ idempotencyKey: `jit:${authId}`, kind: 'auth_hold', postings: legs, metadata: { authId } });
+  return { id: j.id, end: async (kind) => (await app.services.ledger.post({ idempotencyKey: `jit:${authId}:end`, kind, postings: legs.map((l) => ({ ...l, amountMinor: -l.amountMinor })), metadata: { authId } })).id };
+}
+const reversalsOf = async (id: string) => (await db.query('select 1 from ledger.journal where reverses_id = $1', [id])).rows.length;
+const approveTwice = async (id: string) => {
+  await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-2');
+  return call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-3');
+};
+
+describe('a correction of a card hold (T-1899)', () => {
+  it.each(['card_clearing', 'auth_release'] as const)('is refused at the proposal once a %s has ended the hold; the journal that ended it can be corrected', async (kind) => {
+    const h = await hold(`prop-${kind}`);
+    const endId = await h.end(kind);
+    const r = await propose(h.id, `key-hold-p-${kind}`);
+    expect(r.status).toBe(409);
+    expect(body(r)).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(JSON.stringify(body(r))).toContain('correct the journal that ended it');
+    expect(await reversalsOf(h.id)).toBe(0);
+    const c = body(await propose(endId, `key-hold-e-${kind}`))['id'] as string;
+    expect((await approveTwice(c)).status).toBe(200);
+    expect(await reversalsOf(endId)).toBe(1);
+  });
+
+  it.each(['card_clearing', 'auth_release'] as const)('proposed before a %s and approved after it is refused at the execution: nothing is posted and the approval can be read', async (kind) => {
+    const h = await hold(`exec-${kind}`);
+    const id = body(await propose(h.id, `key-hold-x-${kind}`))['id'] as string;
+    await h.end(kind);
+    const second = await approveTwice(id);
+    expect(second.status).toBe(409);
+    expect(body(second)).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(JSON.stringify(body(second))).toContain('correct the journal that ended it');
+    const retry = await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-4');
+    expect(retry.status).toBe(409);
+    expect(body(retry)).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await reversalsOf(h.id)).toBe(0);
+    expect(await app.services.approvals.get(id)).toMatchObject({ status: 'approved', approvals: 2 });
+    expect((await app.services.audit.list(`journal:${h.id}`)).filter((e) => e.action === 'ledger_correction.execute')).toHaveLength(0);
+    // A replay of the proposal answers the same request, with no reversal.
+    const replay = await propose(h.id, `key-hold-x-${kind}`);
+    expect(body(replay)).toMatchObject({ id, status: 'approved' });
+    expect(body(replay)['reversal']).toBeUndefined();
+  });
+
+  it('an open hold is corrected once, and a later approval answers the same reversal', async () => {
+    const h = await hold('open');
+    const id = body(await propose(h.id, 'key-hold-open-1'))['id'] as string;
+    const done = await approveTwice(id);
+    expect(done.status).toBe(200);
+    const replay = await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-4');
+    expect(replay.status).toBe(200);
+    expect(body(replay)['reversal']).toEqual(body(done)['reversal']);
+    expect(await reversalsOf(h.id)).toBe(1);
+  });
+});
