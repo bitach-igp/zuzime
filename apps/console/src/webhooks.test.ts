@@ -145,10 +145,10 @@ describe('the webhook model and actions (T-1827)', () => {
 
   it('a delivery to an endpoint no longer listed does not promise a retry', () => {
     const a = (endpointId: string, status: 'failed' | 'succeeded' | 'pending', nextRetryAt?: string) => ({ attemptId: endpointId, messageId: 'm', endpointId, attemptNumber: 1, status, at: '2026-12-01T09:00:00Z', ...(nextRetryAt ? { nextRetryAt } : {}) });
-    const lines = attemptLines([a('gone', 'failed', '2026-12-01T09:05:00Z'), a('gone2', 'pending'), a('gone3', 'succeeded'), a('ep_1', 'failed', '2026-12-01T09:05:00Z')], [endpoint]);
+    const lines = attemptLines([a('gone', 'failed', '2026-12-01T09:05:00Z'), a('gone2', 'pending'), a('gone3', 'succeeded'), a('ep_1', 'failed', '2026-12-01T09:05:00Z')], [endpoint], Date.parse('2026-12-01T09:00:00Z'));
     expect(lines.map((l) => [l.key, l.retryAt])).toEqual([
       ['webhooks.attempt.removed', undefined],
-      ['webhooks.attempt.removed', undefined],
+      ['webhooks.attempt.unknown', undefined],
       ['webhooks.attempt.sent', undefined],
       ['webhooks.attempt.retrying', '2026-12-01T09:05:00Z'],
     ]);
@@ -206,13 +206,38 @@ describe('the webhook model and actions (T-1827)', () => {
     const at = '2026-12-01T09:00:00Z';
     const a = (endpointId: string, attemptNumber: number, status: 'failed' | 'succeeded' | 'exhausted' | 'pending', nextRetryAt?: string) => ({ attemptId: `${endpointId}-${attemptNumber}`, messageId: 'm', endpointId, attemptNumber, status, at, ...(nextRetryAt ? { nextRetryAt } : {}) });
     const attempts = [a('e1', 1, 'exhausted', at), a('e1', 2, 'succeeded'), a('e2', 1, 'failed', '2026-12-01T09:05:00Z'), a('e3', 7, 'exhausted'), a('e4', 1, 'pending')];
-    expect(attemptLines(attempts).map((l) => [l.attempt.attemptId, l.key, l.retryAt])).toEqual([
+    expect(attemptLines(attempts, undefined, Date.parse(at)).map((l) => [l.attempt.attemptId, l.key, l.retryAt])).toEqual([
       ['e1-1', 'webhooks.attempt.failed', undefined],
       ['e1-2', 'webhooks.attempt.sent', undefined],
       ['e2-1', 'webhooks.attempt.retrying', '2026-12-01T09:05:00Z'],
       ['e3-7', 'webhooks.attempt.givenUp', undefined],
       ['e4-1', 'webhooks.attempt.pending', undefined],
     ]);
+  });
+});
+
+describe('a pending attempt (T-1825)', () => {
+  const at = '2026-12-01T09:00:00Z';
+  const a = (attemptNumber: number, status: 'pending' | 'succeeded', endpointId = 'ep_1') => ({ attemptId: `${endpointId}-${attemptNumber}`, messageId: 'm', endpointId, attemptNumber, status, at });
+  const keys = (attempts: ReturnType<typeof a>[], after: number) => attemptLines(attempts, undefined, Date.parse(at) + after).map((l) => l.key);
+
+  it('waits for ten minutes, and past them its outcome is not known', () => {
+    expect(keys([a(1, 'pending')], 10 * 60_000)).toEqual(['webhooks.attempt.pending']);
+    expect(keys([a(1, 'pending')], 10 * 60_000 + 1)).toEqual(['webhooks.attempt.unknown']);
+  });
+
+  it('followed by another attempt to its endpoint, its outcome is not known, whatever its age', () => {
+    expect(keys([a(1, 'pending'), a(2, 'succeeded')], 0)).toEqual(['webhooks.attempt.unknown', 'webhooks.attempt.sent']);
+    expect(keys([a(1, 'pending'), a(2, 'succeeded', 'ep_2')], 0)).toEqual(['webhooks.attempt.pending', 'webhooks.attempt.sent']);
+  });
+
+  it('reads as outcome not known, with no word of failure', () => {
+    expect(t('webhooks.attempt.unknown', 'en')).toBe('outcome not known');
+  });
+
+  it('the page measures the age against the present time', async () => {
+    reply = (url) => ({ status: 200, body: { items: url.endsWith('deliveries') ? [{ ...delivery, attempts: [{ ...delivery.attempts[0]!, status: 'pending', nextRetryAt: undefined, responseStatus: undefined, at: new Date(Date.now() - 3_600_000).toISOString() }] }] : [endpoint] } });
+    expect((await pageHtml()).text).toContain('outcome not known');
   });
 });
 

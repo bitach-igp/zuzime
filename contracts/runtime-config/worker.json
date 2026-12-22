@@ -13,6 +13,7 @@
     "AUTH_OTP_HOURLY_CEILING",
     "AUTH_OTP_PHONE_DAILY_CAP",
     "AUTH_RP_ID",
+    "AWS_REGION",
     "COVER_GENIUS_API_KEY",
     "COVER_GENIUS_API_SECRET",
     "COVER_GENIUS_BASE_URL",
@@ -37,6 +38,7 @@
     "EUM_ORIGINATION_IDENTITY",
     "EUM_REGION",
     "EUM_SMS_TEMPLATES",
+    "EVENTS_SECRET_PREFIX",
     "EXPO_ACCESS_TOKEN",
     "EXPO_TEMPLATES",
     "FX_PROVIDERS",
@@ -53,6 +55,7 @@
     "PROVIDER_AUTH_OTP",
     "PROVIDER_AUTH_PASSKEY",
     "PROVIDER_ESIM",
+    "PROVIDER_EVENTS",
     "PROVIDER_FEDERATED_IDP",
     "PROVIDER_FUNDING",
     "PROVIDER_INSTITUTION_BANKING",
@@ -71,6 +74,7 @@
     "SES_FROM",
     "SES_REGION",
     "SES_TEMPLATES",
+    "SOCIAL_CALLBACK_URL",
     "STAFF_ALERT_EMAIL",
     "STAFF_AUTH_ORIGIN",
     "STAFF_AUTH_PASSKEY",
@@ -111,16 +115,31 @@
     },
     {
       "adapters": {
+        "in-house": [
+          "EVENTS_SECRET_PREFIX"
+        ]
+      },
+      "env": "PROVIDER_EVENTS",
+      "port": "events"
+    },
+    {
+      "adapters": {
         "oidc": [
           "APPLE_CLIENT_ID",
           "APPLE_KEY_ID",
           "APPLE_PRIVATE_KEY",
           "APPLE_TEAM_ID",
           "GOOGLE_CLIENT_ID",
-          "GOOGLE_CLIENT_SECRET"
+          "GOOGLE_CLIENT_SECRET",
+          "SOCIAL_CALLBACK_URL"
         ]
       },
       "env": "PROVIDER_FEDERATED_IDP",
+      "plain": {
+        "oidc": [
+          "SOCIAL_CALLBACK_URL"
+        ]
+      },
       "port": "federated-idp"
     },
     {

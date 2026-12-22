@@ -164,7 +164,8 @@ describe('marketplace and identity providers are opt-in in Terraform (T-0042)', 
       const plainEnv = block(hcl, 'notify_plain_env');
       const secretsBlock = block(hcl, 'adapter_secrets');
       const names = new Set([...(/names\s*=\s*\[([\s\S]*?)\]/.exec(hcl.slice(hcl.indexOf('module "secrets"')))?.[1] ?? '').matchAll(/"([a-z0-9-]+)"/g)].map((m) => m[1]!));
-      const wired = Object.values(PROVIDER_PORTS).flatMap((port) => Object.values((port as { plain?: Record<string, readonly string[]> }).plain ?? {}).flat());
+      // The callback address of `oidc` is plain too, but is built from the domain rather than a variable: see the T-1915 case below.
+      const wired = Object.entries(PROVIDER_PORTS).filter(([capability]) => capability !== 'federated-idp').flatMap(([, port]) => Object.values((port as { plain?: Record<string, readonly string[]> }).plain ?? {}).flat());
       expect(wired.sort()).toEqual(['EUM_CONFIGURATION_SET', 'EUM_ORIGINATION_IDENTITY', 'EUM_REGION', 'EUM_SMS_TEMPLATES', 'SES_CONFIGURATION_SET', 'SES_FROM', 'SES_REGION', 'SES_TEMPLATES']);
       for (const k of wired) {
         const variable = k.toLowerCase();
@@ -184,6 +185,19 @@ describe('marketplace and identity providers are opt-in in Terraform (T-0042)', 
       const jit = hcl.slice(hcl.indexOf('module "jit" {'), hcl.indexOf('\nmodule "', hcl.indexOf('module "jit" {') + 10));
       expect(jit).not.toMatch(/notify_plain_env/);
       for (const port of ['PROVIDER_NOTIFY_SMS', 'PROVIDER_NOTIFY_EMAIL']) expect(jit, port).toMatch(new RegExp(`${port}\\s*=\\s*"sim"`));
+    });
+
+    it(`${file}: the sign-in callback address is plain, built from the domain, for the api and worker with oidc only (T-1915)`, () => {
+      const hcl = read(file);
+      expect(PROVIDER_PORTS['federated-idp'].plain).toEqual({ oidc: ['SOCIAL_CALLBACK_URL'] });
+      expect(hcl).toContain('social_env = { for k, v in { SOCIAL_CALLBACK_URL = "https://${local.hosts.api}/auth/social/callback" } : k => v if var.provider_federated_idp == "oidc" }');
+      expect(block(hcl, 'common_env')).not.toContain('SOCIAL_CALLBACK_URL');
+      expect(block(hcl, 'adapter_secrets')).not.toContain('SOCIAL_CALLBACK_URL');
+      for (const module of ['api', 'worker', 'jit']) {
+        const body = hcl.slice(hcl.indexOf(`module "${module}" {`), hcl.indexOf('\nmodule "', hcl.indexOf(`module "${module}" {`) + 10));
+        if (module === 'jit') expect(body).not.toContain('social_env');
+        else expect(body, `module ${module}`).toMatch(/environment\s*=\s*merge\([^\n]*local\.social_env,/);
+      }
     });
 
     it(`${file}: the notify variable validations allow the AWS adapters and keep postmark and twilio`, () => {
@@ -889,5 +903,29 @@ describe('only staging can name per-diem test enrolments (T-1902)', () => {
     for (const file of ['infra/terraform/envs/prod/main.tf', 'infra/terraform/envs/prod/variables.tf', 'infra/terraform/envs/prod/outputs.tf', 'infra/preview/main.tf']) {
       expect(read(file), file).not.toMatch(/perdiem_test|PERDIEM_TEST/);
     }
+  });
+});
+
+// T-1825: the keys the config asks for with PROVIDER_EVENTS=in-house.
+describe('an environment that can run the in-house events adapter passes its keys (T-1825)', () => {
+  /** The keys missing from a Terraform text that gives PROVIDER_EVENTS any value but the literal "sim". */
+  const missing = (hcl: string): string[] => {
+    const code = hcl.replace(/^\s*#.*$/gm, '');
+    const chosen = [...code.matchAll(/\bPROVIDER_EVENTS\s*=\s*([^,}\n]+)/g)].some((m) => m[1]!.trim() !== '"sim"');
+    return chosen ? ['EVENTS_SECRET_PREFIX', 'AWS_REGION'].filter((k) => !new RegExp(`\\b${k}\\s*=`).test(code)) : [];
+  };
+
+  it.each(['infra/terraform/envs/staging/main.tf', 'infra/terraform/envs/prod/main.tf', 'infra/preview/main.tf'])('%s', (file) => {
+    expect(missing(read(file))).toEqual([]);
+  });
+
+  it('the rule names what is missing, for a literal or a variable', () => {
+    for (const value of ['"in-house"', 'var.provider_events']) {
+      expect(missing(`  PROVIDER_EVENTS = ${value}\n`)).toEqual(['EVENTS_SECRET_PREFIX', 'AWS_REGION']);
+      expect(missing(`env = { PROVIDER_EVENTS = ${value}, AWS_REGION = var.region }`)).toEqual(['EVENTS_SECRET_PREFIX']);
+      expect(missing(`  PROVIDER_EVENTS = ${value}\n  EVENTS_SECRET_PREFIX = var.prefix\n  AWS_REGION = var.region\n`)).toEqual([]);
+    }
+    expect(missing('  PROVIDER_EVENTS = "sim"\n')).toEqual([]);
+    expect(missing('  # PROVIDER_EVENTS = "in-house"\n')).toEqual([]);
   });
 });
