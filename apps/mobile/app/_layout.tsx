@@ -18,6 +18,7 @@ import { buildEnv, parseMobileConfig, type AppEnv, type MobileConfig } from '../
 import { DeviceProvider, type Device } from '../src/device.ts';
 import { LocaleProvider, t, useLocale, type Locale } from '../src/i18n.ts';
 import { OpenerProvider, type Opener } from '../src/linking.ts';
+import { forgetUnsettledOrder } from './card/card.model.ts';
 import { forgetUnanswered } from './payout/payout.model.ts';
 import { CONSENT_HREF, ConsentGateProvider, createConsentGate, legalBuild, type ConsentGate } from '../src/consent.ts';
 import { useStore } from '../src/model.ts';
@@ -163,6 +164,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
     if (!signedIn) {
       resetSharedAppearance(shared);
       forgetUnanswered();
+      forgetUnsettledOrder();
       setReleased(false);
       return;
     }

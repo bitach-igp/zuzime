@@ -71,6 +71,43 @@ export function cardIssuingContract(name: string, make: () => CardIssuingPort, o
       }
     });
 
+    it('makes one cardholder and one card for calls with one key running at once', async () => {
+      const port = make();
+      const holders = await Promise.all([1, 2].map(() => port.createCardholder({ partyId: 'p9', kycSessionId: opts.kycSessionId }, 'ch-9')));
+      expect(holders[1]!.cardholderId).toBe(holders[0]!.cardholderId);
+      const cardholderId = holders[0]!.cardholderId;
+      const shipTo = (port.shipToCountries ?? ['US']).includes('US') ? US : IL;
+      const cards = await Promise.all([1, 2].map(() => port.issueCard({ cardholderId, type: 'physical', controls, shipTo }, 'card-9')));
+      expect(cards[1]!.cardId).toBe(cards[0]!.cardId);
+    });
+
+    it('answers a repeated key with other input by the first card or IDEMPOTENCY_CONFLICT, never by another card', async () => {
+      const port = make();
+      const { cardholderId } = await port.createCardholder({ partyId: 'p10', kycSessionId: opts.kycSessionId }, 'ch-10');
+      const shipTo = (port.shipToCountries ?? ['US']).includes('US') ? US : IL;
+      const first = await port.issueCard({ cardholderId, type: 'physical', controls, shipTo }, 'card-10');
+      const again = await port.issueCard({ cardholderId, type: 'physical', controls, shipTo: { ...shipTo, line1: '2 Other St' } }, 'card-10').then(
+        (c) => c.cardId,
+        (e: unknown) => (e as CardIssuingError).code,
+      );
+      expect([first.cardId, 'IDEMPOTENCY_CONFLICT']).toContain(again);
+    });
+
+    it('holds nothing under the key of a refused call: the same key with corrected details makes the card', async () => {
+      const port = make();
+      const { cardholderId } = await port.createCardholder({ partyId: 'p11', kycSessionId: opts.kycSessionId }, 'ch-11');
+      const shipTo = (port.shipToCountries ?? ['US']).includes('US') ? US : IL;
+      await expect(port.issueCard({ cardholderId, type: 'physical', controls }, 'card-11')).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+      await expect(port.issueCard({ cardholderId, type: 'physical', controls, shipTo }, 'card-11')).resolves.toMatchObject({ type: 'physical', cardholderId });
+    });
+
+    it('answers a repeated cardholder key with the first cardholder, also with other input', async () => {
+      const port = make();
+      const first = await port.createCardholder({ partyId: 'p12', kycSessionId: opts.kycSessionId }, 'ch-12');
+      const again = await port.createCardholder({ partyId: 'p12', kycSessionId: `${opts.kycSessionId}-later` }, 'ch-12');
+      expect(again.cardholderId).toBe(first.cardholderId);
+    });
+
     it('refuses a physical card without an address and a virtual card with one', async () => {
       const port = make();
       const { cardholderId } = await port.createCardholder({ partyId: 'p8', kycSessionId: opts.kycSessionId }, 'ch-8');
