@@ -19,12 +19,15 @@ export interface StoredMessage {
   createdAt: string;
 }
 
-/** A delivery held under a lease. Each claim is one attempt of the retry ladder. */
+/** A delivery held under a lease. Each claim is one step of the retry ladder. */
 export interface ClaimedDelivery {
   messageId: string;
   endpointId: string;
-  /** The number of the attempt about to be made, written by this claim; only the latest claim may write an outcome. */
-  attempt: number;
+  /**
+   * The delivery's place on the retry ladder, written by this claim; only the latest claim may write an outcome. It is not
+   * the listed `attemptNumber`, which replays share.
+   */
+  position: number;
   /** Set by the first claim: no attempt is scheduled at or after it. */
   giveUpAt: string;
   body: string;
@@ -32,15 +35,12 @@ export interface ClaimedDelivery {
 
 export interface Ladder {
   leaseMs: number;
-  /** The wait after attempt n is `retryAfterMs[n - 1]`; an attempt with none is the last. */
+  /** The wait after position n is `retryAfterMs[n - 1]`; a position with none is the last. */
   retryAfterMs: readonly number[];
   giveUpAfterMs: number;
 }
 
-/**
- * The store numbers attempts per message and endpoint: a delivery's is its claim's `attempt`, a replay's follows the last
- * one claimed or recorded, and neither repeats an earlier number.
- */
+/** An outcome, without the number the list gives it. */
 export type NewAttempt = Omit<DeliveryAttempt, 'attemptNumber'>;
 
 export interface WebhookStore {
@@ -56,19 +56,22 @@ export interface WebhookStore {
   addMessage(message: StoredMessage, tx?: EventsTx): Promise<void>;
   message(messageId: string): Promise<StoredMessage | undefined>;
   /**
-   * Takes due deliveries of active endpoints, atomically between callers, and in the same write counts the attempt and
-   * sets what holds if no outcome is ever recorded: the attempt failed when the lease ended, so the delivery is due again
-   * one rung after `now + leaseMs`, or never when that attempt is the last or the time would reach `giveUpAt`.
+   * Takes due deliveries of active endpoints, atomically between callers, and in the same write moves each one place up
+   * the ladder, lists a `pending` attempt under the next number of its message and endpoint, and sets what holds if no
+   * outcome is ever recorded: the attempt failed when the lease ended, so the delivery is due again one rung after
+   * `now + leaseMs`, or never when that place is the last or the time would reach `giveUpAt`.
    */
   claimDue(limit: number, now: Date, ladder: Ladder): Promise<ClaimedDelivery[]>;
   /**
-   * In one step, only while `claim.attempt` is still the delivery's latest: stores the attempt and moves the delivery on
-   * (`failed` is due again at `nextRetryAt`; any other status ends it). Otherwise writes nothing and answers undefined.
+   * In one step, only while `claim.position` is still the delivery's latest: the claim's pending attempt takes this outcome,
+   * keeping its number, and the delivery moves on (`failed` is due again at `nextRetryAt`; any other status ends it).
+   * Otherwise writes nothing and answers undefined.
    */
-  recordDelivery(claim: Pick<ClaimedDelivery, 'messageId' | 'endpointId' | 'attempt'>, attempt: NewAttempt): Promise<DeliveryAttempt | undefined>;
+  recordDelivery(claim: Pick<ClaimedDelivery, 'messageId' | 'endpointId' | 'position'>, attempt: NewAttempt): Promise<DeliveryAttempt | undefined>;
   replayed(key: string): Promise<DeliveryAttempt | undefined>;
-  /** Put-if-absent by key; leaves the delivery's schedule as it is. */
+  /** Put-if-absent by key, under the next number of its message and endpoint; leaves the delivery as it is. */
   recordReplay(key: string, attempt: NewAttempt): Promise<DeliveryAttempt>;
+  /** In the order the numbers were given. */
   attempts(messageId: string): Promise<DeliveryAttempt[]>;
 }
 

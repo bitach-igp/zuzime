@@ -117,8 +117,9 @@ export class OutboundEventsService implements OutboxSink {
 
   async rotateSecret(endpointId: string, now: Date, idempotencyKey?: string): Promise<Endpoint> {
     const ep = await this.port.rotateSecret(endpointId, `rotate:${endpointId}:${idempotencyKey ?? now.getTime()}`);
-    // The port's time of its latest rotation, written on every call: a repeat also repairs a write that did not happen.
-    await this.db.query('update notify.outbound_endpoint set rotated_at = $2 where endpoint_id = $1', [endpointId, ep.rotatedAt]);
+    // The port's time of its latest rotation, written on every call so a repeat also repairs a write that did not happen.
+    // It only moves forward: of two rotations at once, the later time stays whichever is written last.
+    await this.db.query('update notify.outbound_endpoint set rotated_at = greatest(rotated_at, $2::timestamptz) where endpoint_id = $1', [endpointId, ep.rotatedAt]);
     return ep;
   }
 

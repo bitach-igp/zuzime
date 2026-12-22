@@ -29,6 +29,7 @@ export interface OutboundEvent {
   payload: Record<string, string>;
 }
 
+/** `pending`: the attempt was taken up and no outcome is recorded (yet, or at all). */
 export type AttemptStatus = 'pending' | 'succeeded' | 'failed' | 'exhausted';
 
 export interface DeliveryAttempt {

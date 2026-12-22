@@ -132,7 +132,7 @@ export class InHouseEvents implements EventsPort {
     const answer = await this.post(claim.endpointId, claim.messageId, claim.body);
     if (!answer) return undefined;
     const at = this.d.clock.now().getTime();
-    const wait = RETRY_SCHEDULE_MS[claim.attempt - 1];
+    const wait = RETRY_SCHEDULE_MS[claim.position - 1];
     const retry = !answer.ok && wait !== undefined && at + wait < Date.parse(claim.giveUpAt);
     const status = answer.ok ? 'succeeded' : retry ? 'failed' : 'exhausted';
     const kept = await this.d.store.recordDelivery(claim, {

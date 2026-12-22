@@ -129,7 +129,7 @@ describe('InHouseEvents: sending and delivering', () => {
     slow.open(500);
     expect(await late).toEqual({ ...NOTHING, unrecorded: 1 });
     expect(h.requests.map((r) => r.headers['webhook-id'])).toEqual([messageId, messageId]);
-    expect(await h.port.listAttempts(messageId)).toMatchObject([{ status: 'succeeded', attemptNumber: 2 }]);
+    expect(await h.port.listAttempts(messageId)).toMatchObject([{ status: 'pending', attemptNumber: 1 }, { status: 'succeeded', attemptNumber: 2 }]);
     h.clock.advance(100 * 3_600_000);
     expect(await h.run()).toEqual(NOTHING);
   });
@@ -146,7 +146,7 @@ describe('InHouseEvents: sending and delivering', () => {
     await h.run();
     slow.open(200);
     expect(await late).toEqual({ ...NOTHING, unrecorded: 1 });
-    expect(await h.port.listAttempts(messageId)).toMatchObject([{ status: 'failed' }]);
+    expect(await h.port.listAttempts(messageId)).toMatchObject([{ status: 'pending' }, { status: 'failed' }]);
     h.clock.advance(RETRY_SCHEDULE_MS[1]!);
     expect(await h.run()).toEqual({ ...NOTHING, failed: 1 });
   });
@@ -168,10 +168,11 @@ describe('InHouseEvents: sending and delivering', () => {
     const slow = gate();
     h.control.answer = async (r) => (r.url.endsWith('/fail') ? slow.wait : 200);
     const running = h.run();
-    await vi.waitFor(async () => expect(await h.port.listAttempts(messageId)).toMatchObject([{ endpointId: good.endpointId, status: 'succeeded' }]));
+    const of = async (endpointId: string) => (await h.port.listAttempts(messageId)).filter((a) => a.endpointId === endpointId);
+    await vi.waitFor(async () => expect(await of(good.endpointId)).toMatchObject([{ status: 'succeeded' }]));
     slow.open(500);
     await running;
-    expect((await h.port.listAttempts(messageId)).at(-1)).toMatchObject({ endpointId: bad.endpointId, status: 'failed' });
+    expect(await of(bad.endpointId)).toMatchObject([{ status: 'failed' }]);
   });
 
   it('posts at most ten at a time', async () => {
@@ -252,20 +253,54 @@ describe('InHouseEvents: sending and delivering', () => {
     await h.endpoint();
     const { messageId } = await h.send('send-stopped');
     const claim = () => h.store.claimDue(10, h.clock.now(), { leaseMs: LEASE_MS, retryAfterMs: RETRY_SCHEDULE_MS, giveUpAfterMs: 72 * 3_600_000 });
-    expect(await claim()).toMatchObject([{ attempt: 1 }]);
+    expect(await claim()).toMatchObject([{ position: 1 }]);
     h.clock.advance(LEASE_MS + RETRY_SCHEDULE_MS[0]! - 1);
     expect(await h.run()).toEqual(NOTHING);
     h.clock.advance(1);
     expect(await h.run()).toEqual({ ...NOTHING, succeeded: 1 });
-    expect(await h.port.listAttempts(messageId)).toMatchObject([{ attemptNumber: 2 }]);
+    expect(await h.port.listAttempts(messageId)).toMatchObject([{ attemptNumber: 1, status: 'pending' }, { attemptNumber: 2, status: 'succeeded' }]);
   });
 
-  it('numbers a replay after an attempt that is claimed and not yet recorded', async () => {
+  it('claim, replay, claim: one list of numbers, and the second claim is still accepted', async () => {
     const h = harness();
     const ep = await h.endpoint();
     const { messageId } = await h.send('send-numbered');
-    await h.store.claimDue(10, h.clock.now(), { leaseMs: LEASE_MS, retryAfterMs: RETRY_SCHEDULE_MS, giveUpAfterMs: 72 * 3_600_000 });
+    expect(await h.store.claimDue(10, h.clock.now(), { leaseMs: LEASE_MS, retryAfterMs: RETRY_SCHEDULE_MS, giveUpAfterMs: 72 * 3_600_000 })).toMatchObject([{ position: 1 }]);
     expect((await h.port.replay(messageId, ep.endpointId, 'replay-numbered')).attemptNumber).toBe(2);
+    h.clock.advance(LEASE_MS + RETRY_SCHEDULE_MS[0]!);
+    expect(await h.run()).toEqual({ ...NOTHING, succeeded: 1 });
+    expect((await h.port.listAttempts(messageId)).map((a) => [a.attemptNumber, a.status])).toEqual([[1, 'pending'], [2, 'succeeded'], [3, 'succeeded']]);
+  });
+
+  it('a replay made while a claim is in flight does not stop its outcome', async () => {
+    const h = harness();
+    const ep = await h.endpoint();
+    const { messageId } = await h.send('send-flight');
+    const slow = gate();
+    h.control.answer = async () => (h.requests.length === 1 ? slow.wait : 200);
+    const running = h.run();
+    await vi.waitFor(() => expect(h.requests).toHaveLength(1));
+    expect((await h.port.replay(messageId, ep.endpointId, 'replay-flight')).attemptNumber).toBe(2);
+    slow.open(500);
+    expect(await running).toEqual({ ...NOTHING, failed: 1 });
+    expect((await h.port.listAttempts(messageId)).map((a) => [a.attemptNumber, a.status])).toEqual([[1, 'failed'], [2, 'succeeded']]);
+  });
+
+  it('an unrecorded seventh attempt is listed with no outcome and no time to come', async () => {
+    const h = harness();
+    await h.endpoint('fail');
+    const { messageId } = await h.send('send-seventh');
+    for (const wait of RETRY_SCHEDULE_MS) {
+      await h.run();
+      h.clock.advance(wait);
+    }
+    vi.spyOn(h.store, 'recordDelivery').mockRejectedValue(new Error('store down'));
+    expect(await h.run()).toEqual({ ...NOTHING, unrecorded: 1 });
+    const listed = await h.port.listAttempts(messageId);
+    expect(listed).toHaveLength(7);
+    expect(listed.at(-1)).toMatchObject({ attemptNumber: 7, status: 'pending' });
+    expect(listed.at(-1)).not.toHaveProperty('nextRetryAt');
+    expect(listed.at(-1)).not.toHaveProperty('responseStatus');
   });
 
   it('counts what succeeded, what failed and what was not recorded', async () => {
@@ -418,7 +453,7 @@ describe('InHouseEvents: secrets', () => {
     });
     expect(await h.run()).toEqual(NOTHING);
     expect(h.requests).toEqual([]);
-    expect(await h.port.listAttempts(messageId)).toEqual([]);
+    expect(await h.port.listAttempts(messageId)).toMatchObject([{ status: 'pending' }]);
   });
 
   it('a rotation or a replay that meets a delete answers UNKNOWN_ENDPOINT and writes no secret', async () => {
@@ -458,7 +493,7 @@ describe('InHouseEvents: secrets', () => {
     await h.run();
     const kept = JSON.stringify(await h.port.listAttempts(messageId));
     for (const marker of [ep.secret, 'body-marker', 'receiver-text-marker']) expect(kept).not.toContain(marker);
-    expect(await h.port.listAttempts(messageId)).toHaveLength(2);
+    expect((await h.port.listAttempts(messageId)).map((x) => x.status)).toEqual(['failed', 'failed']);
     expect(h.requests).toHaveLength(1);
     for (const spy of logs) {
       expect(spy).not.toHaveBeenCalled();

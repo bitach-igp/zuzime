@@ -1,5 +1,6 @@
 // In-memory WebhookStore and WebhookSecretStore, for tests. Each method runs without yielding, which is what makes the
 // claim and the conditional writes atomic here.
+import { randomUUID } from 'node:crypto';
 import type { DeliveryAttempt, EventsTx } from '@zuz/ports';
 import { ROTATION_KEY_MEMORY_MS, ROTATION_KEYS_KEPT, type ClaimedDelivery, type Ladder, type NewAttempt, type RotatedSecret, type StoredEndpoint, type StoredMessage, type WebhookSecret, type WebhookSecretStore, type WebhookStore } from './types.ts';
 
@@ -8,7 +9,9 @@ interface Delivery {
   endpointId: string;
   /** Absent once the delivery has ended. */
   dueAt?: number;
-  attempt: number;
+  position: number;
+  /** The latest claim's entry in the list. */
+  listed?: DeliveryAttempt;
   giveUpAt?: string;
 }
 
@@ -40,7 +43,7 @@ export class MemoryWebhookStore implements WebhookStore {
     this.messages.set(message.messageId, { ...message });
     for (const e of this.endpoints.values()) {
       if (e.active && e.institutionId === message.institutionId && e.eventTypes.includes(message.type)) {
-        this.deliveries.push({ messageId: message.messageId, endpointId: e.endpointId, dueAt: Date.parse(message.createdAt), attempt: 0 });
+        this.deliveries.push({ messageId: message.messageId, endpointId: e.endpointId, dueAt: Date.parse(message.createdAt), position: 0 });
       }
     }
   }
@@ -56,21 +59,25 @@ export class MemoryWebhookStore implements WebhookStore {
       .sort((a, b) => a.dueAt! - b.dueAt!)
       .slice(0, limit)
       .map((d) => {
-        d.attempt += 1;
+        d.position += 1;
+        d.listed = this.append({ attemptId: `att_${randomUUID()}`, messageId: d.messageId, endpointId: d.endpointId, status: 'pending', at: now.toISOString() });
         const giveUpAt = (d.giveUpAt ??= new Date(at + ladder.giveUpAfterMs).toISOString());
-        const wait = ladder.retryAfterMs[d.attempt - 1];
+        const wait = ladder.retryAfterMs[d.position - 1];
         if (wait !== undefined && at + ladder.leaseMs + wait < Date.parse(giveUpAt)) d.dueAt = at + ladder.leaseMs + wait;
         else delete d.dueAt;
-        return { messageId: d.messageId, endpointId: d.endpointId, attempt: d.attempt, giveUpAt, body: this.messages.get(d.messageId)!.body };
+        return { messageId: d.messageId, endpointId: d.endpointId, position: d.position, giveUpAt, body: this.messages.get(d.messageId)!.body };
       });
   }
 
-  async recordDelivery(claim: Pick<ClaimedDelivery, 'messageId' | 'endpointId' | 'attempt'>, attempt: NewAttempt): Promise<DeliveryAttempt | undefined> {
+  async recordDelivery(claim: Pick<ClaimedDelivery, 'messageId' | 'endpointId' | 'position'>, attempt: NewAttempt): Promise<DeliveryAttempt | undefined> {
     const d = this.delivery(claim);
-    if (!d || d.attempt !== claim.attempt) return undefined;
+    if (!d?.listed || d.position !== claim.position) return undefined;
     if (attempt.status === 'failed' && attempt.nextRetryAt) d.dueAt = Date.parse(attempt.nextRetryAt);
     else delete d.dueAt;
-    return this.append(attempt, claim.attempt);
+    const stored = { ...attempt, attemptNumber: d.listed.attemptNumber };
+    this.log[this.log.indexOf(d.listed)] = stored;
+    d.listed = stored;
+    return { ...stored };
   }
 
   async replayed(key: string): Promise<DeliveryAttempt | undefined> {
@@ -79,7 +86,7 @@ export class MemoryWebhookStore implements WebhookStore {
   }
 
   async recordReplay(key: string, attempt: NewAttempt): Promise<DeliveryAttempt> {
-    if (!this.replays.has(key)) this.replays.set(key, this.append(attempt, (this.delivery(attempt)?.attempt ?? 0) + 1));
+    if (!this.replays.has(key)) this.replays.set(key, this.append(attempt));
     return { ...this.replays.get(key)! };
   }
 
@@ -91,12 +98,12 @@ export class MemoryWebhookStore implements WebhookStore {
     return this.deliveries.find((d) => d.messageId === of.messageId && d.endpointId === of.endpointId);
   }
 
-  /** `atLeast` is the claim's number for a delivery, and one past the last claimed for a replay. */
-  private append(attempt: NewAttempt, atLeast: number): DeliveryAttempt {
+  /** Adds an entry under the next number of its message and endpoint; answers the stored entry itself. */
+  private append(attempt: NewAttempt): DeliveryAttempt {
     const last = Math.max(0, ...this.log.filter((a) => a.messageId === attempt.messageId && a.endpointId === attempt.endpointId).map((a) => a.attemptNumber));
-    const stored = { ...attempt, attemptNumber: Math.max(atLeast, last + 1) };
+    const stored = { ...attempt, attemptNumber: last + 1 };
     this.log.push(stored);
-    return { ...stored };
+    return stored;
   }
 }
 

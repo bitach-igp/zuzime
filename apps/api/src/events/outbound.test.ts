@@ -116,6 +116,15 @@ describe('outbound webhooks (REQ-NOT-002)', () => {
     expect((await svc.endpoints(institutionId)).find((e) => e.endpointId === ep.endpointId)!.rotatedAt).toBe(at);
   });
 
+  it('rotatedAt only moves forward when an earlier rotation is written last', async () => {
+    const ep = await svc.createEndpoint({ institutionId, url: 'https://console.yeshiva.example/hooks/v6', eventTypes: ['collection.paid'], createdBy: staff }, clock.now());
+    const port = { rotateSecret: async (_id: string, key: string) => ({ ...ep, rotatedAt: key.endsWith(':earlier') ? '2026-11-07T10:00:00.000Z' : '2026-11-07T11:00:00.000Z' }) } as unknown as EventsPort;
+    const both = new OutboundEventsService(db, port);
+    await both.rotateSecret(ep.endpointId, clock.now(), 'later');
+    await both.rotateSecret(ep.endpointId, clock.now(), 'earlier');
+    expect((await both.endpoints(institutionId)).find((e) => e.endpointId === ep.endpointId)!.rotatedAt).toBe('2026-11-07T11:00:00.000Z');
+  });
+
   it('publish hands the drain transaction to the port', async () => {
     const seen: unknown[] = [];
     const port = { send: async (_e: unknown, _k: string, tx?: unknown) => (seen.push(tx), { messageId: `msg_tx_${seen.length}`, attempts: [] }) } as unknown as EventsPort;
