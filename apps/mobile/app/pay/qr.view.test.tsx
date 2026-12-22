@@ -33,8 +33,8 @@ describe('M19 the amount on my code (TST-PAY-001)', () => {
     expect(screen.getByText(COPY.en['pay.amount.zero'])).toBeTruthy();
   });
 
-  it.each(['', ' ', '1,500', '49.90'])('"%s" shows no error', (amount) => {
-    type(amount, 'en');
+  it.each([['', undefined], [' ', undefined], ['1,500', 150_000n], ['49.90', 4_990n]] as const)('"%s" shows no error and the code asks for what was typed', (amount, minor) => {
+    expect(type(amount, 'en')).toEqual({ to: ME, ...(minor === undefined ? {} : { amount: { minor, currency: 'ILS' } }) });
     expect(screen.queryByText(COPY.en['pay.amount.invalid'])).toBeNull();
     expect(screen.queryByText(COPY.en['pay.amount.zero'])).toBeNull();
   });

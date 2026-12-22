@@ -75,6 +75,7 @@ describe('payout form (T-1775)', () => {
     ['amount', '8000.01', 'payout.amount.over'],
     ['amount', '1.005', 'payout.amount.invalid'],
     ['amount', '1,50', 'payout.amount.invalid'],
+    ['amount', '92233720368547758.08', 'payout.amount.invalid'],
     ['amount', '-5', 'payout.amount.invalid'],
     ['name', '  ', 'payout.name.required'],
     ['reference', ' ', 'payout.reference.required'],

@@ -34,6 +34,8 @@ describe('TST-WAL-002, TST-PAY-001 parseMajor', () => {
     ...['', ' ', '.', '.5', '50.', '1.005', '-5', '+5', '−5', '1e3', '0x10', 'abc', 'NaN', 'Infinity'],
     // A comma or a space that does not group thousands.
     ...['1,50', '1 50', '12,5', '15,00', '1,5000', '1,500,00', ',50', '50,', '1,,500', '1  500', '1500 0', '1,500.5,0', '50 .5', '50. 5', '50.5 0'],
+    // Two points.
+    ...['1.5.0', '1.500.00', '1.5.', '1..5', '0.1.2', '1.50.000'],
     // Two kinds of separator, a group that starts with zero, other white space.
     ...['1,500 000', '1 500,000', '1\u00a0500 000', '0,500', '0 500', '05,000', '1\t500', '1\n500', '1\u2009500'],
     // Other digits and direction marks.
@@ -96,14 +98,19 @@ describe('TST-WAL-002, TST-PAY-001 parseMajor', () => {
   });
 
   const piece = fc.constantFrom('0', '1', '5', '00', '500', '000', ...SEPARATORS, '.', '₪', '$', '\t', '-', '\u200f');
-  const typed = fc.array(piece, { maxLength: 9 }).map((p) => p.join(''));
+  const run = fc.array(piece, { maxLength: 9 }).map((p) => p.join(''));
+  /** Also runs joined by points, so that texts with two points come up often. */
+  const typed = fc.oneof(run, fc.array(fc.array(piece, { maxLength: 3 }).map((p) => p.join('')), { maxLength: 4 }).map((p) => p.join('.')));
 
   it('no accepted text changes its value: the only separators it holds are thousands groups', () => {
     fc.assert(
       fc.property(typed, fc.constantFrom<Currency>(...CURRENCIES), (text, currency) => {
         const minor = parseMajor(text, currency);
         if (minor === undefined) return;
-        const [whole = '', frac = ''] = text.trim().replaceAll(SIGN[currency], '').trim().split('.');
+        const parts = text.trim().replaceAll(SIGN[currency], '').trim().split('.');
+        expect(parts.length).toBeLessThanOrEqual(2);
+        const [whole = '', frac = ''] = parts;
+        expect(frac).toMatch(/^\d{0,2}$/);
         const separators = new Set(whole.match(/\D/g));
         expect(separators.size).toBeLessThanOrEqual(1);
         const [first = '', ...rest] = whole.split(/\D/);
