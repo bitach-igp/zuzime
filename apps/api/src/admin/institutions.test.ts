@@ -12,7 +12,7 @@ import { createApp, type App } from '../app.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import { staffNames } from '../institutions/staff-names.ts';
-import { InstitutionAdmin } from './institutions.ts';
+import { followStaffRole, InstitutionAdmin } from './institutions.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { paymentReference } from '../institutions/deposits.ts';
@@ -377,5 +377,67 @@ describe('admin console: removing and changing a role are whole (T-1932, TST-ADM
     }
     expect(await row(other)).toBeUndefined();
     expect(JSON.stringify((await db.query('select * from audit.entry')).rows)).not.toContain('wa-key-');
+  });
+
+  it('a repeat of a staff key answers for its own institution, also once the person is staff of another', async () => {
+    const party = await user();
+    const first = await assign(party, 'staff', 'wa-moved-1');
+    await remove(party);
+    expect((await assign(party, 'staff', 'wa-moved-2', second)).status).toBe(201);
+    const again = await assign(party, 'staff', 'wa-moved-1');
+    expect([again.status, again.body]).toEqual([201, first.body]);
+    expect(JSON.stringify(again.body)).not.toContain(second);
+    expect((await db.query('select institution_id, active from org.staff where party_id = $1', [party])).rows).toEqual([{ institution_id: second, active: true }]);
+    expect(await orgRoles(party)).toEqual(['org_staff']);
+  });
+
+  it('a repeat of a removal ends the grants still open, with an audit line only when it ended one', async () => {
+    const party = await user();
+    await assign(party, 'staff', 'wa-left-1');
+    await remove(party);
+    expect((await remove(party)).status).toBe(200);
+    expect(await audits(party, 'grants_ended')).toBe(0);
+    const open = grantOf(await assign(party, 'finance', 'wa-left-2')).id;
+    expect(await remove(party)).toMatchObject({ status: 200, body: { active: false } });
+    expect([await status(open), await audits(party, 'grants_ended'), await audits(party, 'remove')]).toEqual(['expired', 1, 1]);
+    expect((await approve(open)).status).toBe(409);
+    expect((await row(party))!.active).toBe(false);
+    // never staff here: nothing to remove, and their grant stays
+    const never = await user();
+    const theirs = grantOf(await assign(never, 'finance', 'wa-left-3')).id;
+    expect((await remove(never)).status).toBe(404);
+    expect(await status(theirs)).toBe('awaiting_second_approval');
+  });
+
+  it('an approval is refused when the person was removed after the grant was proposed, whatever the request says', async () => {
+    const party = await user();
+    await assign(party, 'staff', 'wa-since-1');
+    const open = grantOf(await assign(party, 'finance', 'wa-since-2')).id;
+    await remove(party);
+    await db.query(`update ops.approval_request set status = 'awaiting_second_approval', decided_at = null where id = $1`, [open]);
+    const before = await decisions(open);
+    expect(await approve(open)).toMatchObject({ status: 409 });
+    expect([await decisions(open), await status(open), (await row(party))!.active]).toEqual([before, 'awaiting_second_approval', false]);
+  });
+});
+
+describe('the token role follows the row until the row holds still (T-1932)', () => {
+  /** `rows` are the roles successive reads of the staff row find (undefined: no active row); the last one repeats. */
+  const follow = async (rows: (string | undefined)[]) => {
+    let reads = 0;
+    let held: readonly string[] = ['member'];
+    const sql = { query: async () => { const r = rows[Math.min(reads++, rows.length - 1)]; return { rows: r ? [{ role: r }] : [], rowCount: r ? 1 : 0 }; } } as never;
+    const identity = { findUser: async () => ({ roles: held }) as never, setUserRoles: async (_: string, r: readonly string[]) => void (held = r) };
+    const out = await followStaffRole(sql, identity, uuidv7(NOW)).then((v) => ({ active: v }), (e: { code: string }) => ({ code: e.code }));
+    return { ...out, held: [...held] };
+  };
+
+  it('two changes while it writes: the last row wins', async () => {
+    expect(await follow(['finance', 'admin', undefined])).toEqual({ active: false, held: ['member'] });
+    expect(await follow(['admin', 'finance', 'staff'])).toEqual({ active: true, held: ['member', 'org_staff'] });
+  });
+
+  it('a row that keeps changing past the bound leaves no institution role and answers a conflict', async () => {
+    expect(await follow(['finance', 'admin', 'finance', 'admin', 'finance', 'admin'])).toEqual({ code: 'IDEMPOTENCY_CONFLICT', held: ['member'] });
   });
 });

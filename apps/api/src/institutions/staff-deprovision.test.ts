@@ -435,13 +435,24 @@ describe('a directory removal ends the open grants (TST-AUTH-008, T-1932)', () =
     const kept = await staffer('kept', OHR, 'staff');
     await links.link(OHR, 'idp-gone', gone, SYSTEM, NOW);
     const open = async (institutionId: string, partyId: string) =>
-      (await app.services.approvals.request({ kind: 'staff_grant', subject: `staff:${institutionId}:${partyId}:finance:t1929`, scope: 'platform', requestedBy: { partyId: people['rivka']!.partyId, role: 'org_admin' }, payload: { institutionId, partyId, role: 'finance', reason: 'r' } }, NOW)).id;
+      (await app.services.approvals.request({ kind: 'staff_grant', subject: `staff:${institutionId}:${partyId}:finance:t1932`, scope: 'platform', requestedBy: { partyId: people['rivka']!.partyId, role: 'org_admin' }, payload: { institutionId, partyId, role: 'finance', reason: 'r' } }, NOW)).id;
     const [mine_, others, elsewhere] = [await open(OHR, gone), await open(OHR, kept), await open(NER, gone)];
     expect((await hook(body('evt-gone', 'idp-gone'))).status).toBe(200);
     const status = async (id: string) => (await app.services.approvals.get(id))!.status;
     expect([await status(mine_), await status(others), await status(elsewhere)]).toEqual(['expired', 'awaiting_second_approval', 'awaiting_second_approval']);
     await expect(app.services.team.approve(OHR, people['rivka']!.partyId, mine_, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect(await staffRow(gone)).toMatchObject({ active: false });
+  });
+});
+
+describe('a directory removal of a person already removed (TST-AUTH-008, T-1932)', () => {
+  it('ends the grants still open for them at this institution', async () => {
+    const party = await staffer('already', OHR, 'staff');
+    await links.link(OHR, 'idp-already', party, SYSTEM, NOW);
+    await db.query('update org.staff set active = false where party_id = $1', [party]);
+    const id = (await app.services.approvals.request({ kind: 'staff_grant', subject: `staff:${OHR}:${party}:finance:left`, scope: 'platform', requestedBy: { partyId: people['rivka']!.partyId, role: 'org_admin' }, payload: { institutionId: OHR, partyId: party, role: 'finance', reason: 'r' } }, NOW)).id;
+    expect((await hook(body('evt-already', 'idp-already'))).status).toBe(200);
+    expect((await app.services.approvals.get(id))!.status).toBe('expired');
   });
 });
 

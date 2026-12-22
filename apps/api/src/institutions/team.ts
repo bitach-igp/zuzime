@@ -22,7 +22,7 @@ import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, type StaffOf } from './staff-role.ts';
-import { approvedBy, followStaffRole, inTx, lockStaffPerson, removeStaffRow, STAFF_ROLES, writeOrgRole, type StaffRole } from '../admin/institutions.ts';
+import { approvedBy, followStaffRole, inTx, lockStaffPerson, refuseRemovedSince, removeStaffRow, STAFF_ROLES, writeOrgRole, type StaffRole } from '../admin/institutions.ts';
 import { approvalBody } from '../admin/handlers.ts';
 import { iso } from '../dates.ts';
 
@@ -194,18 +194,19 @@ export class InstitutionTeam {
     const target = isUuidShape(partyId) ? await this.member(institutionId, partyId.toLowerCase()) : undefined;
     if (!target) throw notStaff();
     if (b['active'] === false) {
-      // A repeat finds the row already inactive: it only completes the token role, and audits nothing.
-      if (target.active) {
-        await this.requireAnotherAdmin(institutionId, target);
-        await this.d.db.transaction(async (tx) => {
-          await lockStaffPerson(tx, target.partyId);
-          const role = (await this.member(institutionId, target.partyId, inTx(tx)))!.role;
-          if (!(await this.deactivate(institutionId, target.partyId, now, tx))) return;
-          await this.d.audit.record({ actorId: admin, actorRole: 'org_admin', action: 'institution.staff.remove', subject: target.partyId, reason: 'Removed by an institution admin', before: { institutionId, role, active: true }, after: { institutionId, role, active: false }, payload: { institutionId } }, now, inTx(tx));
-        });
-      }
+      // A repeat finds the row already inactive: it ends any grant still open (audited only then) and completes the token role.
+      if (target.active) await this.requireAnotherAdmin(institutionId, target);
+      await this.d.db.transaction(async (tx) => {
+        const { row, ended } = await removeStaffRow(tx, this.d.approvals, institutionId, target.partyId, now);
+        const by = { actorId: admin, actorRole: 'org_admin', subject: target.partyId, reason: 'Removed by an institution admin' };
+        if (row) await this.d.audit.record({ ...by, action: 'institution.staff.remove', before: { institutionId, role: row.role, active: true }, after: { institutionId, role: row.role, active: false }, payload: { institutionId } }, now, inTx(tx));
+        else if (ended.length) await this.d.audit.record({ ...by, action: 'institution.staff.grants_ended', payload: { institutionId, grantIds: ended } }, now, inTx(tx));
+      });
       await followStaffRole(this.d.db, this.d.identity, target.partyId);
-      return { staff: (await this.member(institutionId, target.partyId))! };
+      // Staff of another institution by now: there is nothing of theirs to show here.
+      const removed = await this.member(institutionId, target.partyId);
+      if (!removed) throw notStaff();
+      return { staff: removed };
     }
     if (!target.active) throw notStaff();
     const role = asRole(b['role']);
@@ -235,7 +236,7 @@ export class InstitutionTeam {
    * put it in its own transaction.
    */
   async deactivate(institutionId: string, partyId: string, now: Date = new Date(), tx?: SqlClient): Promise<boolean> {
-    const run = async (t: SqlClient) => !!(await removeStaffRow(t, this.d.approvals, institutionId, partyId, now));
+    const run = async (t: SqlClient) => !!(await removeStaffRow(t, this.d.approvals, institutionId, partyId, now)).row;
     return tx ? run(tx) : this.d.db.transaction(run);
   }
 
@@ -262,7 +263,7 @@ export class InstitutionTeam {
     }
     const done = await this.d.db.transaction(async (tx) => {
       await lockStaffPerson(tx, p.partyId);
-      const grant = await this.d.approvals.decide(grantId, { partyId: admin, role: 'org_admin' }, 'approve', now, { expectedKind: 'staff_grant', tx });
+      const grant = await this.d.approvals.decide(grantId, { partyId: admin, role: 'org_admin' }, 'approve', now, { expectedKind: 'staff_grant', tx, check: refuseRemovedSince });
       if (grant.status !== 'approved') return { grant };
       return { grant, staff: await this.apply(institutionId, p.partyId, p.role, { partyId: admin, role: 'org_admin' }, p.reason, now, grantId, inTx(tx)) };
     });

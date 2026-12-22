@@ -9,7 +9,7 @@
 // lock first, then the approval rows, then the staff row (then the audit chain); the token role lives
 // outside SQL and follows the row after the commit.
 import { createHash } from 'node:crypto';
-import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
+import { DomainError, isUuidShape, uuidv7, uuidv7Time } from '@zuz/domain';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
@@ -76,10 +76,13 @@ export async function lockStaffPerson(tx: SqlClient, id: string): Promise<void> 
   await tx.query(`select pg_advisory_xact_lock(hashtextextended('institution-staff:' || $1::text, 0))`, [id.toLowerCase()]);
 }
 
-/** A removal's SQL half: the person's open grants of this institution end, then the row goes inactive. Undefined when there was no active row. */
-export async function removeStaffRow(tx: SqlClient, approvals: ApprovalService, institutionId: string, partyId: string, now: Date): Promise<StaffRow | undefined> {
+/**
+ * A removal's SQL half, also of a person already removed: the person's open grants of this institution end, and an active row goes inactive.
+ * `row` is the row this call deactivated, `ended` the grants it ended. Someone with no row at this institution is left as they are.
+ */
+export async function removeStaffRow(tx: SqlClient, approvals: ApprovalService, institutionId: string, partyId: string, now: Date): Promise<{ row?: StaffRow; ended: string[] }> {
   await lockStaffPerson(tx, partyId);
-  if (!(await tx.query('select 1 from org.staff where party_id = $1 and institution_id = $2 and active', [partyId, institutionId])).rowCount) return undefined;
+  if (!(await tx.query('select 1 from org.staff where party_id = $1 and institution_id = $2', [partyId, institutionId])).rowCount) return { ended: [] };
   const open = await tx.query<{ id: string }>(
     `select id from ops.approval_request where kind = 'staff_grant' and status in ('pending','awaiting_second_approval')
       and lower(payload->>'institutionId') = lower($1) and lower(payload->>'partyId') = lower($2) order by id for update`,
@@ -87,7 +90,26 @@ export async function removeStaffRow(tx: SqlClient, approvals: ApprovalService, 
   );
   for (const g of open.rows) await approvals.expire(g.id, now, tx);
   const r = await tx.query<StaffRow>('update org.staff set active = false where party_id = $1 and institution_id = $2 and active returning party_id, institution_id, role, active, created_at', [partyId, institutionId]);
-  return r.rows[0];
+  return { ...(r.rows[0] ? { row: r.rows[0] } : {}), ended: open.rows.map((g) => g.id) };
+}
+
+/** How far before a grant's own time its audit lines are looked for: more than the clocks of two writers differ. */
+const CLOCK_SLACK_MS = 3_600_000;
+
+/**
+ * The approval's check (`decide`'s `check`): 409 when the grant's person was removed from its institution after it was proposed. The order is
+ * the audit chain's `seq`: a removal line after the grant's own propose line. The unique index on `id` (a time-ordered uuid) bounds the read.
+ */
+export async function refuseRemovedSince(grant: ApprovalRequest, tx: SqlClient): Promise<void> {
+  const p = grant.payload as unknown as GrantPayload;
+  const ms = Math.max(0, uuidv7Time(grant.id) - CLOCK_SLACK_MS).toString(16).padStart(12, '0');
+  const floor = `${ms.slice(0, 8)}-${ms.slice(8)}-0000-0000-000000000000`;
+  const r = await tx.query(
+    `select 1 from audit.entry where id >= $1 and subject = $2 and action in ('institution.staff.remove', 'institution.staff.deprovision') and lower(payload->>'institutionId') = lower($3)
+      and seq > (select seq from audit.entry where id >= $1 and action = 'institution.staff.propose' and payload->>'grantId' = $4 order by seq limit 1) limit 1`,
+    [floor, p.partyId, p.institutionId, grant.id],
+  );
+  if (r.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This member was removed after the role was proposed');
 }
 
 /** Sets the account's `org_*` role to `role` (none when undefined); writes only when it differs. */
@@ -100,17 +122,25 @@ export async function writeOrgRole(identity: Pick<IdentityRepository, 'findUser'
   await identity.setUserRoles(partyId, [...user.roles.filter((r) => !r.startsWith('org_')), ...want]);
 }
 
+/** How many times one follow writes the role before it gives up on a row that keeps changing. */
+const MAX_ROLE_WRITES = 3;
+
 /**
- * The token role follows the active staff row, after the commit that changed it. The row is read again after the write, so a change that
- * landed in between is honoured. True when the person is still active staff.
+ * The token role follows the active staff row, after the commit that changed it. The row is read again after each write, until the row the
+ * write followed is unchanged. True when the person is still active staff. A row still changing after `MAX_ROLE_WRITES` writes leaves no
+ * institution role (the next sign-in heals it) and answers 409: the same request sent again completes it.
  */
 export async function followStaffRole(db: SqlClient, identity: Pick<IdentityRepository, 'findUser' | 'setUserRoles'>, partyId: string): Promise<boolean> {
   const held = async () => (await db.query<{ role: StaffRole }>('select role from org.staff where party_id = $1 and active', [partyId])).rows[0]?.role;
-  const role = await held();
-  await writeOrgRole(identity, partyId, role);
-  const after = await held();
-  if (after !== role) await writeOrgRole(identity, partyId, after);
-  return after !== undefined;
+  let role = await held();
+  for (let write = 0; write < MAX_ROLE_WRITES; write += 1) {
+    await writeOrgRole(identity, partyId, role);
+    const after = await held();
+    if (after === role) return after !== undefined;
+    role = after;
+  }
+  await writeOrgRole(identity, partyId, undefined);
+  throw new DomainError('IDEMPOTENCY_CONFLICT', "This member's role is changing; send the request again");
 }
 
 /** Whether this person gave the second approval of an approved grant: their request sent again completes it. */
@@ -232,11 +262,12 @@ export class InstitutionAdmin {
       const seen = await this.assigned(tx, assignKeyHash);
       if (seen && (seen.subject !== partyId || seen.payload.institutionId !== institutionId || seen.payload.role !== role)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key made a different assignment');
       if (role === 'staff') {
-        const found = await tx.query<StaffRow>('select party_id, institution_id, role, active, created_at from org.staff where party_id = $1 and institution_id = $2', [partyId, institutionId]);
+        // A person has one row, whichever institution it is at now. A repeat answers what the first request did at its own institution, whatever
+        // happened to the person since; only `created_at`, which no change rewrites, is taken from the row.
+        const found = await tx.query<StaffRow>('select party_id, institution_id, role, active, created_at from org.staff where party_id = $1', [partyId]);
         const row = found.rows[0];
-        // A repeat answers what the first request did, whatever happened to the person since.
-        if (seen) return { row: { ...row!, role, active: true }, repeat: true };
-        if (row?.active && row.role === role) {
+        if (seen) return { row: { ...row!, institution_id: institutionId, role, active: true }, repeat: true };
+        if (row?.active && row.institution_id === institutionId && row.role === role) {
           await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.staff.confirm', subject: partyId, reason, payload: { institutionId, role, assignKeyHash } }, now, inTx(tx));
           return { row };
         }
@@ -271,7 +302,7 @@ export class InstitutionAdmin {
     if (pre.status === 'awaiting_second_approval') await this.requireAssignable(p.institutionId, p.partyId);
     const done = await this.db.transaction(async (tx) => {
       await lockStaffPerson(tx, p.partyId);
-      const grant = await this.approvals.decide(grantId, actor, 'approve', now, { expectedKind: 'staff_grant', tx });
+      const grant = await this.approvals.decide(grantId, actor, 'approve', now, { expectedKind: 'staff_grant', tx, check: refuseRemovedSince });
       if (grant.status !== 'approved') return { grant };
       return { grant, row: await this.apply(tx, p, actor, now, { grantId, proposedBy: pre.requestedBy, approvedBy: actor.partyId }) };
     });
@@ -280,14 +311,15 @@ export class InstitutionAdmin {
     return { grant: done.grant, staff: await this.view(done.row) };
   }
 
-  /** Ends the open grants, deactivates the member's staff row and strips their org role. Removing someone already removed answers the row. */
+  /** Ends the open grants, deactivates the member's staff row and strips their org role. Removing someone already removed answers the row, after ending any grant still open. */
   async remove(input: { institutionId: string; partyId: string; reason: unknown }, actor: Approver, now: Date): Promise<InstitutionStaffMember> {
     const reason = requireReason(input.reason);
     await this.requireInstitution(input.institutionId);
     const institutionId = input.institutionId.toLowerCase();
     const partyId = input.partyId.toLowerCase();
     const removed = await this.db.transaction(async (tx) => {
-      const row = await removeStaffRow(tx, this.approvals, institutionId, partyId, now);
+      const { row, ended } = await removeStaffRow(tx, this.approvals, institutionId, partyId, now);
+      if (!row && ended.length) await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.staff.grants_ended', subject: partyId, reason, payload: { institutionId, grantIds: ended } }, now, inTx(tx));
       if (row) await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.staff.remove', subject: partyId, reason, before: { institutionId, role: row.role, active: true }, after: { institutionId, role: row.role, active: false }, payload: { institutionId, role: row.role } }, now, inTx(tx));
       return row;
     });

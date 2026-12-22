@@ -628,6 +628,39 @@ describe('removing a member and changing a role are whole (TST-INS-020, T-1932)'
     expect([(await row(party))!.active, await orgRoles(party), await audits(party, 'grant')]).toEqual([false, [], 0]);
   });
 
+  it('a person who moves to another institution while being removed here is answered as not found', async () => {
+    const move = async (party: string) => void (await db.query('update org.staff set institution_id = $2, active = true where party_id = $1', [party, SOLO]));
+    // moved before the removal's transaction
+    const early = await member('w-moves-early', 'finance');
+    const team = app.services.team as unknown as { requireAnotherAdmin: () => Promise<void> };
+    vi.spyOn(team, 'requireAnotherAdmin').mockImplementationOnce(async () => move(early));
+    expect((await change(early, { active: false }, 'w-moves-early-1')).status).toBe(404);
+    expect((await row(early))!.active).toBe(true);
+    // moved after it, before the answer is read
+    const late = await member('w-moves-late', 'finance');
+    const write = app.services.identity.setUserRoles.bind(app.services.identity);
+    vi.spyOn(app.services.identity, 'setUserRoles').mockImplementationOnce(async (p, r) => {
+      await move(late);
+      await write(p, r);
+    });
+    expect((await change(late, { active: false }, 'w-moves-late-1')).status).toBe(404);
+  });
+
+  it('a repeat of a removal ends the grants still open, and an approval after a removal is refused', async () => {
+    const party = await member('w-left');
+    const gid = await raise(party, 'finance', 'w-left-fin');
+    const reopen = () => db.query(`update ops.approval_request set status = 'awaiting_second_approval', decided_at = null where id = $1`, [gid]);
+    expect((await change(party, { active: false }, 'w-left-1')).status).toBe(200);
+    await reopen();
+    const before = await decisions(gid);
+    expect((await approve(gid)).status).toBe(409);
+    expect([await decisions(gid), await status(gid), (await row(party))!.active]).toEqual([before, 'awaiting_second_approval', false]);
+    expect((await change(party, { active: false }, 'w-left-1')).status).toBe(200);
+    expect([await status(gid), await audits(party, 'grants_ended'), await audits(party, 'remove')]).toEqual(['expired', 1, 1]);
+    expect((await change(party, { active: false }, 'w-left-1')).status).toBe(200);
+    expect(await audits(party, 'grants_ended')).toBe(1);
+  });
+
   it('a proposal is one step: request, first decision and audit line together', async () => {
     const party = await member('w-propose');
     const send = () => change(party, { role: 'finance' }, 'w-propose-1');

@@ -96,14 +96,14 @@ run('a removal and a grant of one person on real Postgres (T-1932)', () => {
 
   const consoles = {
     'admin console': {
-      propose: (s: Side, party: string) => s.console.assign({ idempotencyKey: `t1929-${party}`, institutionId: INST, partyId: party, role: 'finance', reason: 'r' }, actor, NOW).then((r) => r.grant!.id),
+      propose: (s: Side, party: string) => s.console.assign({ idempotencyKey: `t1932-${party}`, institutionId: INST, partyId: party, role: 'finance', reason: 'r' }, actor, NOW).then((r) => r.grant!.id),
       approve: (s: Side, _party: string, gid: string) => s.console.approve(gid, { partyId: SECOND, role: 'admin' }, NOW) as Promise<unknown>,
       remove: (s: Side, party: string) => s.console.remove({ institutionId: INST, partyId: party, reason: 'r' }, actor, NOW) as Promise<unknown>,
     },
     'institution console': {
-      propose: (s: Side, party: string) => s.team.change(INST, BY, party, { role: 'finance' }, `t1929-${party}`, NOW).then((r) => r.grant!.id),
+      propose: (s: Side, party: string) => s.team.change(INST, BY, party, { role: 'finance' }, `t1932-${party}`, NOW).then((r) => r.grant!.id),
       approve: (s: Side, _party: string, gid: string) => s.team.approve(INST, SECOND, gid, NOW),
-      remove: (s: Side, party: string) => s.team.change(INST, BY, party, { active: false }, `t1929-rm-${party}`, NOW),
+      remove: (s: Side, party: string) => s.team.change(INST, BY, party, { active: false }, `t1932-rm-${party}`, NOW),
     },
   };
 
@@ -122,8 +122,8 @@ run('a removal and a grant of one person on real Postgres (T-1932)', () => {
   for (const [which, c] of Object.entries(consoles)) {
     it(`${which}: the removal first, then the approval: refused, the person stays removed`, async () => {
       const party = await staffer();
-      const gid = await c.propose(side('t1929-setup'), party);
-      const names = roundNames('t1929', 'first', 'second');
+      const gid = await c.propose(side('t1932-setup'), party);
+      const names = roundNames('t1932', 'first', 'second');
       const first = side(names.first, 'update org.staff set active = false');
       const second = side(names.second);
       const [removed, approved] = await race(names, first, () => c.remove(first, party), () => c.approve(second, party, gid));
@@ -134,8 +134,8 @@ run('a removal and a grant of one person on real Postgres (T-1932)', () => {
 
     it(`${which}: the approval first, then the removal: the removal wins and no role outlives it`, async () => {
       const party = await staffer();
-      const gid = await c.propose(side('t1929-setup'), party);
-      const names = roundNames('t1929', 'first', 'second');
+      const gid = await c.propose(side('t1932-setup'), party);
+      const names = roundNames('t1932', 'first', 'second');
       const first = side(names.first, 'insert into org.staff');
       const second = side(names.second);
       const [approved, removed] = await race(names, first, () => c.approve(first, party, gid), () => c.remove(second, party));
@@ -147,7 +147,7 @@ run('a removal and a grant of one person on real Postgres (T-1932)', () => {
 
     it(`${which}: a proposal and a removal in both orders leave no open grant`, async () => {
       const early = await staffer();
-      let names = roundNames('t1929', 'first', 'second');
+      let names = roundNames('t1932', 'first', 'second');
       let first = side(names.first, 'insert into ops.approval_request');
       let second = side(names.second);
       const [proposed, removed] = await race(names, first, () => c.propose(first, early), () => c.remove(second, early));
@@ -155,7 +155,7 @@ run('a removal and a grant of one person on real Postgres (T-1932)', () => {
       expect([await active(early), await open(early)]).toEqual([false, ['expired']]);
       // The removal first: a proposal of the institution console is then refused; the admin console opens a grant proposed after the removal.
       const late = await staffer();
-      names = roundNames('t1929', 'first', 'second');
+      names = roundNames('t1932', 'first', 'second');
       first = side(names.first, 'update org.staff set active = false');
       second = side(names.second);
       // The institution console reads the member before its transaction, so it is past that read when it waits.
@@ -169,15 +169,54 @@ run('a removal and a grant of one person on real Postgres (T-1932)', () => {
 
   it('a directory removal that arrives during an approval waits for it, then removes the person', async () => {
     const party = await staffer();
-    const gid = await consoles['institution console'].propose(side('t1929-setup'), party);
-    const subject = `idp-t1929-${party}`;
+    const gid = await consoles['institution console'].propose(side('t1932-setup'), party);
+    const subject = `idp-t1932-${party}`;
     await new StaffIdpLinks({ db: admin, audit: new AuditService(admin) }).link(INST, subject, party, { actorId: BY, actorRole: 'system' }, NOW);
-    const names = roundNames('t1929', 'first', 'second');
+    const names = roundNames('t1932', 'first', 'second');
     const first = side(names.first, 'insert into org.staff');
     const second = side(names.second);
-    const [approved, removed] = await race(names, first, () => first.team.approve(INST, SECOND, gid, NOW), () => second.directory.remove(INST, subject, `evt-t1929-${party}`, NOW, { reason: 'Directory event' }));
+    const [approved, removed] = await race(names, first, () => first.team.approve(INST, SECOND, gid, NOW), () => second.directory.remove(INST, subject, `evt-t1932-${party}`, NOW, { reason: 'Directory event' }));
     expect(removed).toMatchObject({ status: 'fulfilled', value: true });
     if (approved.status === 'rejected') expect(approved.reason).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect([await active(party), await open(party), roles.get(party)]).toEqual([false, ['approved'], ['member']]);
+  });
+
+  it('a directory removal first, then an approval: refused, the person stays removed', async () => {
+    const party = await staffer();
+    const gid = await consoles['institution console'].propose(side('t1932-setup'), party);
+    const subject = `idp-t1932-first-${party}`;
+    await new StaffIdpLinks({ db: admin, audit: new AuditService(admin) }).link(INST, subject, party, { actorId: BY, actorRole: 'system' }, NOW);
+    const names = roundNames('t1932', 'first', 'second');
+    const first = side(names.first, 'update org.staff set active = false');
+    const second = side(names.second);
+    const [removed, approved] = await race(names, first, () => first.directory.remove(INST, subject, `evt-t1932-first-${party}`, NOW, { reason: 'Directory event' }), () => second.team.approve(INST, SECOND, gid, NOW));
+    expect(removed).toMatchObject({ status: 'fulfilled', value: true });
+    expect(approved).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
+    expect([await active(party), await open(party), roles.get(party)]).toEqual([false, ['expired'], ['member']]);
+  });
+
+  it('two assignments with one key at once: one row, one audit line, one answer', async () => {
+    const party = uuidv7();
+    const names = roundNames('t1932', 'first', 'second');
+    const first = side(names.first, 'insert into org.staff');
+    const second = side(names.second);
+    const assign = (s: Side) => s.console.assign({ idempotencyKey: `t1932-twice-${party}`, institutionId: INST, partyId: party, role: 'staff', reason: 'r' }, actor, NOW);
+    const [a, b] = await race(names, first, () => assign(first), () => assign(second));
+    expect([a.status, b.status]).toEqual(['fulfilled', 'fulfilled']);
+    expect((b as PromiseFulfilledResult<unknown>).value).toEqual((a as PromiseFulfilledResult<unknown>).value);
+    expect((await admin.query('select 1 from org.staff where party_id = $1', [party])).rows).toHaveLength(1);
+    expect((await admin.query(`select 1 from audit.entry where subject = $1 and action like 'institution.staff.%'`, [party])).rows).toHaveLength(1);
+  });
+
+  it('one key for two people at once: the second waits and is refused', async () => {
+    const [one, two] = [uuidv7(), uuidv7()];
+    const names = roundNames('t1932', 'first', 'second');
+    const first = side(names.first, 'insert into org.staff');
+    const second = side(names.second);
+    const assign = (s: Side, partyId: string) => s.console.assign({ idempotencyKey: `t1932-shared-${one}`, institutionId: INST, partyId, role: 'staff', reason: 'r' }, actor, NOW);
+    const [a, b] = await race(names, first, () => assign(first, one), () => assign(second, two));
+    expect(a.status).toBe('fulfilled');
+    expect(b).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
+    expect((await admin.query('select 1 from org.staff where party_id = $1', [two])).rows).toHaveLength(0);
   });
 });
