@@ -1281,7 +1281,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1920](T-1920.md) | APP | Settings, Sign-in methods: add and remove Apple or Google (after T-1918, T-1919; reviewer-money) | REQ-AUTH-013 | later · READY 2026-12-22 (build-ready). |
 | [T-1921](T-1921.md) | PAY | Scan and contacts in the pay flow: flags, every state, and a picked number the member sees before it is looked up (after T-1753, T-0530; reviewer-money) | REQ-PAY-013, REQ-PAY-014, REQ-PAY-001 | later · BUILT 2026-12-22 (#1321). |
 | [T-1922](T-1922.md) | APP | Scan a pay code with the phone's camera (after T-1921, T-1250; reviewer-money) | REQ-PAY-013 | later · BUILT 2026-12-22 (#1330). |
-| [T-1923](T-1923.md) | APP | Pick one person to pay with the phone's own contact picker (after T-1921, T-1250; reviewer-money) | REQ-PAY-014 | later · READY 2026-12-22 (build-ready). |
+| [T-1923](T-1923.md) | APP | Pick one person to pay with the phone's own contact picker (after T-1921, T-1250; reviewer-money) | REQ-PAY-014 | later · BUILT 2026-12-22 (#1336). |
 | [T-1924](T-1924.md) | PAY | The sender's own per-diem sends: cancel a held one, list them and read one (after T-1734; reviewer-money) | REQ-PAY-001, REQ-PAY-003 | later · CODED 2026-12-22 (#1318); the review is owed. Was: SLICED 2026-12-22. |
 | [T-1925](T-1925.md) | PAY | Account closure waits while a payout of the member has no final state (after T-1907; reviewer-money) | REQ-WAL-005, REQ-PO-002 | fix · SLICED 2026-12-22 |
 | [T-1926](T-1926.md) | PAY | The worker starts a per-diem send whose caller went away, records the end, and runs the release (after T-1736, T-1323; reviewer-money) | REQ-PAY-003, REQ-PAY-012, REQ-AUTH-003 | later · CODED 2026-12-22 (#1334); the review is owed. |
