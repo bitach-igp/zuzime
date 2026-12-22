@@ -4,10 +4,17 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { connect as tcpConnect, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createServer as createTlsServer } from 'node:tls';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createServer as createTlsServer, type ConnectionOptions } from 'node:tls';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isPublicAddress } from '@zuz/domain';
 import { pinnedHttps, tlsConnect, type PinnedTarget } from './pinned.ts';
+
+/** The options of every TLS connection the transport opens; the real `connect` still runs. */
+const tlsOptions = vi.hoisted(() => [] as ConnectionOptions[]);
+vi.mock('node:tls', async (original) => {
+  const real = await original<typeof import('node:tls')>();
+  return { ...real, connect: (options: ConnectionOptions) => (tlsOptions.push(options), real.connect(options)) };
+});
 
 const PUBLIC = '93.184.216.34';
 const limits = { method: 'GET', deadlineMs: 1000, maxBytes: 1024 } as const;
@@ -171,8 +178,6 @@ describe('tlsConnect (REQ-NOT-002)', () => {
     const tls = createTlsServer({ key: readFileSync(join(dir, 'k.pem')), cert: readFileSync(join(dir, 'c.pem')), SNICallback: (name, cb) => ((servername = name), cb(null)) });
     tls.on('tlsClientError', () => {});
     await new Promise<void>((done) => tls.listen(0, '127.0.0.1', done));
-    const before = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
     try {
       const socket = tlsConnect({ address: '127.0.0.1', port: (tls.address() as AddressInfo).port, servername: 'hooks.example' });
       const outcome = await new Promise<string>((done) => {
@@ -181,9 +186,9 @@ describe('tlsConnect (REQ-NOT-002)', () => {
       });
       socket.destroy();
       expect([outcome, servername]).toEqual(['DEPTH_ZERO_SELF_SIGNED_CERT', 'hooks.example']);
+      // Asked for explicitly, so a process-wide setting cannot change it.
+      expect(tlsOptions).toMatchObject([{ servername: 'hooks.example', rejectUnauthorized: true }]);
     } finally {
-      if (before === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = before;
       tls.close();
       rmSync(dir, { recursive: true, force: true });
     }
