@@ -17,7 +17,7 @@ import type { AccountService } from '../ledger/accounts.ts';
 import type { DisplayNameService } from '../me/display-name.ts';
 import type { CardService, CardView } from '../cards/service.ts';
 import { requireWalletOn } from './flag.ts';
-import { PAGE, type Transaction, type TransactionService } from './transactions.ts';
+import { cardEnd, CHARGED, PAGE, type Transaction, type TransactionService } from './transactions.ts';
 
 export interface HouseholdMember {
   partyId: string;
@@ -26,7 +26,7 @@ export interface HouseholdMember {
   membershipId: string;
   planCode: string;
   balances: ReturnType<typeof toWire>[];
-  /** The member's latest card spend: what left the purse, when, and the merchant's category and country. */
+  /** The member's latest card spend: what left the purse (T-1891: as their own row shows it), when it was authorised, and the merchant's category and country. */
   lastSpend?: { amount: ReturnType<typeof toWire>; at: string; mcc?: string; country?: string };
 }
 
@@ -70,7 +70,7 @@ export interface MemberActivity {
   displayName: string;
   /** The latest page across both purses, newest first. */
   transactions: Transaction[];
-  /** This calendar month's card spend (UTC), held or cleared but not released, per category and currency. */
+  /** Card spend authorised this calendar month (UTC), at the amount of the member's own rows (none for one released and never cleared), per category and currency. */
   spendByCategory: { category: SpendCategory; amount: ReturnType<typeof toWire> }[];
   cards: Pick<CardView, 'id' | 'type' | 'status' | 'last4' | 'lockedByFunder'>[];
 }
@@ -132,10 +132,11 @@ export class HouseholdService {
       .slice(0, PAGE);
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     const spend = await this.d.db.query<{ mcc: string | null; currency: Currency; total: string }>(
-      `select j.metadata->>'mcc' as mcc, p.currency, sum(p.amount_minor)::text as total
+      `select j.metadata->>'mcc' as mcc, p.currency, sum(${CHARGED})::text as total
          from ledger.journal j join ledger.posting p on p.journal_id = j.id join ledger.account a on a.id = p.account_id
+         ${cardEnd('j', 'p.account_id')}
         where j.kind = 'auth_hold' and a.owner_party_id = $1 and a.type = 'wallet' and p.amount_minor > 0 and j.effective_at >= $2
-          and not exists (select 1 from ledger.journal x where x.kind = 'auth_release' and x.metadata->>'authId' = j.metadata->>'authId')
+          and (s.cleared or not s.released)
         group by 1, 2`,
       [memberPartyId, monthStart],
     );
@@ -160,12 +161,14 @@ export class HouseholdService {
     if (!isUuidShape(householdId) || householdId.toLowerCase() !== callerPartyId.toLowerCase()) throw new DomainError('NOT_FOUND', 'Household not found');
   }
 
-  /** The latest card authorisation on the member's own purses: what left the purse (`auth_hold`, T-0405/T-0409). */
+  /** The latest card authorisation on the member's own purses that was not released and left uncleared, at what the purse gave (T-1891). */
   private async lastSpend(partyId: string): Promise<HouseholdMember['lastSpend']> {
     const r = await this.d.db.query<{ amount_minor: string; currency: Currency; effective_at: string | Date; metadata: { mcc?: string; country?: string } }>(
-      `select p.amount_minor::text as amount_minor, p.currency, j.effective_at, j.metadata
+      `select (${CHARGED})::text as amount_minor, p.currency, j.effective_at, j.metadata
          from ledger.journal j join ledger.posting p on p.journal_id = j.id join ledger.account a on a.id = p.account_id
+         ${cardEnd('j', 'p.account_id')}
         where j.kind = 'auth_hold' and a.owner_party_id = $1 and a.type = 'wallet' and p.amount_minor > 0
+          and (s.cleared or not s.released)
         order by j.effective_at desc, j.created_at desc limit 1`,
       [partyId],
     );
