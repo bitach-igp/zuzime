@@ -45,7 +45,7 @@ export interface LoadNoticesDeps {
   market: string;
   identity: Pick<IdentityRepository, 'findUser' | 'listDevices' | 'clearPushTokenIf'>;
   notify: Pick<NotifyService, 'send'>;
-  /** Loads read per run (default 200). */
+  /** Loads read per page (default 200); a run reads at most LOAD_NOTICE_MAX_PAGES pages. */
   page?: number;
 }
 
