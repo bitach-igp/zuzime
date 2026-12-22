@@ -164,12 +164,15 @@ export class HouseholdService {
   /** The latest card authorisation on the member's own purses that was not released and left uncleared, at what the purse gave (T-1891). */
   private async lastSpend(partyId: string): Promise<HouseholdMember['lastSpend']> {
     const r = await this.d.db.query<{ amount_minor: string; currency: Currency; effective_at: string | Date; metadata: { mcc?: string; country?: string } }>(
-      `select (${CHARGED})::text as amount_minor, p.currency, j.effective_at, j.metadata
-         from ledger.journal j join ledger.posting p on p.journal_id = j.id join ledger.account a on a.id = p.account_id
-         ${cardEnd('j', 'p.account_id')}
-        where j.kind = 'auth_hold' and a.owner_party_id = $1 and a.type = 'wallet' and p.amount_minor > 0
-          and (s.cleared or not s.released)
-        order by j.effective_at desc, j.created_at desc limit 1`,
+      // The holds are put in order first, so the ends are read only for the newest ones, up to the first that counts.
+      `select (${CHARGED})::text as amount_minor, p.currency, p.effective_at, p.metadata
+         from (select j.kind, j.idempotency_key, j.effective_at, j.created_at, j.metadata, p.account_id, p.currency, p.amount_minor
+                 from ledger.journal j join ledger.posting p on p.journal_id = j.id join ledger.account a on a.id = p.account_id
+                where j.kind = 'auth_hold' and a.owner_party_id = $1 and a.type = 'wallet' and p.amount_minor > 0
+                order by j.effective_at desc, j.created_at desc) p
+         ${cardEnd('p', 'p.account_id')}
+        where s.cleared or not s.released
+        order by p.effective_at desc, p.created_at desc limit 1`,
       [partyId],
     );
     const row = r.rows[0];

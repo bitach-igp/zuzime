@@ -421,7 +421,7 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
               break;
             }
             case 'cardConverted': {
-              // More dollars than the dollar purse can hold here, so the shekel purse pays, converted.
+              // A dollar spend: the shekel purse pays it, converted, unless an earlier conversion left enough dollars. The test above fixes the conversion.
               const auth = await authorize(me, 5_000n + amount, 'USD');
               await clear(auth, 4_000n + clears, 'USD');
               break;
