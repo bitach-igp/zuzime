@@ -1,7 +1,7 @@
 // M18 request inbox: what the member owes (pay or decline) and what they asked for, then history.
 // Notes are other members' text: shown as written.
 import { useEffect } from 'react';
-import { Badge, Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useSession } from '../../src/session.ts';
@@ -51,8 +51,19 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
       {v.asked.length ? (
         <Card testID="inbox-asked">
           <Txt variant="headline">{t('pay.inbox.asked', locale)}</Txt>
-          {v.asked.map((r, i) => (
-            <ListRow key={r.id} title={formatMoney(r.amount, locale)} {...(r.note ? { subtitle: r.note } : {})} trailing={t('pay.inbox.expires', locale, { date: date(r.expiresAt) })} last={i === v.asked.length - 1} />
+          {v.asked.map((r) => (
+            <Card key={r.id} testID={`inbox-asked-${r.id}`}>
+              <ListRow title={formatMoney(r.amount, locale)} {...(r.note ? { subtitle: r.note } : {})} trailing={t('pay.inbox.expires', locale, { date: date(r.expiresAt) })} last />
+              {s.confirmingCancel === r.id ? (
+                <>
+                  <Banner tone="warning" body={t('pay.inbox.cancel.confirm', locale)} testID={`inbox-cancel-confirm-${r.id}`} />
+                  <Button label={t('pay.inbox.cancel.yes', locale)} variant="destructive" onPress={() => void model.cancelRequest(r.id)} loading={s.busy} testID={`inbox-cancel-yes-${r.id}`} />
+                  <Button label={t('pay.inbox.cancel.keep', locale)} variant="tertiary" onPress={() => model.keepRequest()} disabled={s.busy} testID={`inbox-cancel-keep-${r.id}`} />
+                </>
+              ) : (
+                <Button label={t('pay.inbox.cancel', locale)} variant="tertiary" onPress={() => model.askCancelRequest(r.id)} accessibilityLabel={t('pay.inbox.cancel.label', locale, { amount: formatMoney(r.amount, locale) })} disabled={s.busy} testID={`inbox-cancel-${r.id}`} />
+              )}
+            </Card>
           ))}
         </Card>
       ) : null}
@@ -61,7 +72,6 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
           {v.history.map((r, i) => (
             <ListRow key={r.id} title={formatMoney(r.amount, locale)} {...(r.note ? { subtitle: r.note } : {})} trailing={t(`pay.inbox.status.${r.status}`, locale)} last={i === v.history.length - 1} />
           ))}
-          <Badge label={t('pay.inbox.paid', locale)} />
         </Card>
       ) : null}
     </Screen>

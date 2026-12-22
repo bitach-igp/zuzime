@@ -4,11 +4,14 @@ import { useEffect } from 'react';
 import { Banner, Button, Screen, TextField, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { useParams } from '../../src/navigation.ts';
 import { shippingView, type CardModel } from './card.model.ts';
-import { useCardModel } from './index.tsx';
+import { useChosenCard, useCardModel } from './index.tsx';
 
 export default function ActivateCardScreen() {
-  return <ActivateCardView model={useCardModel()} />;
+  const model = useCardModel();
+  useChosenCard(model, useParams()['card']);
+  return <ActivateCardView model={model} />;
 }
 
 export function ActivateCardView({ model }: { model: CardModel }) {

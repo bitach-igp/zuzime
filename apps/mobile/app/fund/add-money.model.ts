@@ -1,6 +1,7 @@
 // P07 add money, one-time (T-0524; REQ-WAL-002, REQ-WAL-003, REQ-WAL-006): who, how much, into which purse,
 // and how to pay. When the purse is not the amount's currency the screen shows the club-rate quote (what
-// lands, at which rate version) and asks again once it expires. ACH appears only while `funding.ach` is
+// lands, at which rate version) and asks again once it expires. Only a method that can complete is offered
+// (T-1768): the sheet methods need a bound payment sheet. ACH appears only while `funding.ach` is
 // on, and says the money is held until a date. One Idempotency-Key per attempt, kept through the passkey
 // step-up and a retry after a network error, so a double tap or a flaky link is one load.
 import { format, fromWire, money, toWire, type Currency, type Money } from '@zuz/domain';
@@ -49,7 +50,10 @@ export interface AddMoneyState {
   currency: Currency;
   /** The purse credited. */
   purse: Currency;
-  method: Method;
+  /** Always one of the offered methods; undefined while none is offered. */
+  method?: Method | undefined;
+  /** Whether a provider payment sheet is bound. */
+  sheetBound: boolean;
   /** The payer agrees to pay on the payment page; only ever sent with a hosted load. */
   consent: boolean;
   /** The payment page opened for the attempt in flight; the form is replaced by Check payment while set. */
@@ -70,7 +74,7 @@ export interface AddMoneyDeps {
   fund: FundApi;
   fx: Pick<FxApi, 'quote'>;
   capabilities: () => Promise<{ features: Readonly<Record<string, boolean>> }>;
-  paymentSheet: PaymentSheet;
+  paymentSheet?: PaymentSheet;
   opener: Pick<Opener, 'openURL'>;
   newKey: () => string;
   now: () => Date;
@@ -87,7 +91,17 @@ export function parseAmount(text: string, currency: Currency): { amount: Money }
 
 export const crossCurrency = (s: Pick<AddMoneyState, 'currency' | 'purse'>): boolean => s.currency !== s.purse;
 export const fmt = (m: Money, locale: Locale): string => format(m, intlLocale(locale));
-export const methodsFor = (achEnabled: boolean, payerIsMember: boolean): readonly Method[] => METHODS.filter((m) => (m !== 'ach' || achEnabled) && (m !== 'hosted' || (achEnabled && payerIsMember)));
+export const methodsFor = (achEnabled: boolean, payerIsMember: boolean, sheetBound: boolean): readonly Method[] =>
+  METHODS.filter((m) => (m === 'hosted' ? achEnabled && payerIsMember : sheetBound && (m !== 'ach' || achEnabled)));
+
+export const offeredMethods = (s: Pick<AddMoneyState, 'achEnabled' | 'members' | 'memberPartyId' | 'sheetBound'>): readonly Method[] =>
+  methodsFor(s.achEnabled, s.members.find((m) => m.partyId === s.memberPartyId)?.self === true, s.sheetBound);
+
+/** The one fallback rule: the current method while offered, else the payment page, else the first offered. */
+const pickMethod = (current: Method | undefined, offered: readonly Method[]): Method | undefined => {
+  if (current && offered.includes(current)) return current;
+  return offered.includes('hosted') ? 'hosted' : offered[0];
+};
 
 const isHttps = (url: string): boolean => {
   try {
@@ -142,13 +156,14 @@ export interface AddMoneyModel {
 }
 
 export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
-  const store = createStore<AddMoneyState>({ mode: 'loading', members: [], amountText: '', currency: 'USD', purse: 'USD', method: 'card', consent: false, achEnabled: false, secondsLeft: 0, busy: false, needsStepUp: false });
+  const store = createStore<AddMoneyState>({ mode: 'loading', members: [], amountText: '', currency: 'USD', purse: 'USD', sheetBound: deps.paymentSheet !== undefined, consent: false, achEnabled: false, secondsLeft: 0, busy: false, needsStepUp: false });
   /** Any input change is a new attempt: a new key, and no quote or receipt from before. */
   const changed = (patch: Partial<AddMoneyState>) => store.patch({ ...patch, attemptKey: undefined, quote: undefined, secondsLeft: 0, receipt: undefined, error: undefined, notice: undefined, needsStepUp: false, consent: false });
 
   const requote = async (): Promise<boolean> => {
     const s = store.get();
     if (!crossCurrency(s)) return true;
+    if (!s.method) return false; // nothing to pay with, so nothing to price
     const parsed = parseAmount(s.amountText, s.currency);
     if ('problem' in parsed) {
       store.patch({ error: { key: parsed.problem } });
@@ -167,7 +182,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     }
   };
 
-  const body = (s: AddMoneyState, amount: Money) => ({ memberPartyId: s.memberPartyId!, amount: toWire(amount), method: s.method, purseCurrency: s.purse, ...(s.method === 'hosted' && s.consent ? { consent: true } : {}) });
+  const body = (s: AddMoneyState, amount: Money) => ({ memberPartyId: s.memberPartyId!, amount: toWire(amount), method: s.method!, purseCurrency: s.purse, ...(s.method === 'hosted' && s.consent ? { consent: true } : {}) });
 
   /** Opens the payment page of a hosted load; only an https url is ever used or kept. */
   const showPage = async (url: string, checking: boolean): Promise<void> => {
@@ -190,7 +205,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     if (load.state === 'failed') return store.patch({ busy: false, attemptKey: undefined, pending: undefined, error: { key: method === 'hosted' ? 'fund.hosted.failed' : 'fund.declined' } });
     if (load.state === 'requires_action') {
       if (load.action) return showPage(load.action.url, checking);
-      if (!load.clientSecret) return store.patch({ busy: false, error: { key: 'common.error.generic' } });
+      if (!load.clientSecret || !deps.paymentSheet) return store.patch({ busy: false, error: { key: 'common.error.generic' } });
       const outcome = await deps.paymentSheet.present(load.clientSecret);
       if (outcome === 'cancelled') return store.patch({ busy: false, notice: { key: 'fund.sheet.cancelled' } });
       return store.patch({ busy: false, attemptKey: undefined, receipt: { ...receipt, state: 'processing' } });
@@ -206,7 +221,8 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       try {
         const [members, caps] = await Promise.all([deps.fund.members(), deps.capabilities()]);
         const s = store.get();
-        store.patch({ mode: 'ready', members: [...members], memberPartyId: s.memberPartyId ?? members[0]?.partyId, achEnabled: caps.features['funding.ach'] === true, method: (s.method === 'ach' || s.method === 'hosted') && caps.features['funding.ach'] !== true ? 'card' : s.method });
+        const next = { members: [...members], memberPartyId: s.memberPartyId ?? members[0]?.partyId, achEnabled: caps.features['funding.ach'] === true };
+        store.patch({ mode: 'ready', ...next, method: pickMethod(s.method, offeredMethods({ ...s, ...next })) });
       } catch (e) {
         const p = problemFor(e);
         store.patch({ mode: 'error', error: typeof p === 'string' ? { key: 'common.error.generic' } : p });
@@ -215,7 +231,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
 
     setMember(partyId) {
       const s = store.get();
-      changed({ memberPartyId: partyId, ...(s.method === 'hosted' && !s.members.find((m) => m.partyId === partyId)?.self ? { method: 'card' as const } : {}) });
+      changed({ memberPartyId: partyId, method: pickMethod(s.method, offeredMethods({ ...s, memberPartyId: partyId })) });
     },
 
     setAmount(text) {
@@ -233,9 +249,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     },
 
     setMethod(m) {
-      const s = store.get();
-      if (m === 'ach' && !s.achEnabled) return;
-      if (m === 'hosted' && !methodsFor(s.achEnabled, s.members.find((x) => x.partyId === s.memberPartyId)?.self === true).includes('hosted')) return;
+      if (!offeredMethods(store.get()).includes(m)) return;
       changed({ method: m });
     },
 
@@ -251,7 +265,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     async checkPending() {
       const s = store.get();
       const parsed = parseAmount(s.amountText, s.currency);
-      if (s.busy || !s.pending || !s.attemptKey || !s.memberPartyId || 'problem' in parsed) return;
+      if (s.busy || !s.pending || !s.attemptKey || !s.memberPartyId || !s.method || 'problem' in parsed) return;
       store.patch({ busy: true, error: undefined, notice: undefined });
       try {
         await settle(await deps.fund.createLoad(body(s, parsed.amount), s.attemptKey), parsed.amount, s.method, true);
@@ -278,6 +292,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       const s = store.get();
       if (s.busy || s.receipt) return; // a second tap while the first is in flight, or after it landed, is not a second load
       if (!s.memberPartyId) return store.patch({ error: { key: 'fund.member.none' } });
+      if (!s.method) return;
       const parsed = parseAmount(s.amountText, s.currency);
       if ('problem' in parsed) return store.patch({ error: { key: parsed.problem } });
       if (crossCurrency(s) && secondsLeft(s.quote, deps.now()) === 0) {
