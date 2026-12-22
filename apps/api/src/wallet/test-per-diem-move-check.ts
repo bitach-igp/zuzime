@@ -3,7 +3,8 @@
 // app imports this file. The database is a throwaway PGlite in this process, seeded from the environment: no staging or production database, and
 // the two flags are on in this run only. The command is in docs/setup/sandbox-contracts.md.
 // Every line returned is built here from fixed words, leg names, states, booleans, counts, milliseconds and an error's class and code: never an
-// id, a balance, a name, a token, a URL or the vendor's text.
+// id, a balance, a name, a token, a URL or the vendor's text. Each line is handed to `print` as it happens, and a run that ends badly says where
+// the cent is, or that it does not know: a person acts on these lines.
 import { randomBytes } from 'node:crypto';
 import { checkingAccountId, CrowdedApiError, CrowdedClient, CrowdedPerDiemAccounts, SANDBOX_BASE_URL } from '@zuz/adapters';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
@@ -31,6 +32,8 @@ export interface CheckDeps {
   /** Milliseconds, for the time limits and the printed durations. */
   clock?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  /** Given each line the moment it exists, so a run that is stopped or times out keeps what it had. */
+  print?: (line: string) => void;
 }
 
 export interface CheckResult {
@@ -58,6 +61,8 @@ function readConfig(env: Env): Config | string {
     else if (!shape.test(v)) bad.push(`refused: ${name} malformed`);
     return v ?? '';
   };
+  // A person runs this on their own PC: never under CI.
+  if (value('CI') !== undefined) return 'refused: CI set';
   const base = value('CROWDED_BASE_URL');
   if (base !== undefined && base !== SANDBOX_BASE_URL) return 'refused: CROWDED_BASE_URL not_the_sandbox_host';
   need('SANDBOX_CONTRACTS', /^1$/);
@@ -74,24 +79,32 @@ function readConfig(env: Env): Config | string {
 /** `undefined` (nothing read, nothing requested) unless `CROWDED_SANDBOX_PERDIEM_MOVE` is `1`. */
 export async function perDiemMoveCheckFromEnv(env: Env, deps: CheckDeps): Promise<CheckResult | undefined> {
   if (env['CROWDED_SANDBOX_PERDIEM_MOVE'] !== '1') return undefined;
-  const config = readConfig(env);
-  if (typeof config === 'string') return { ok: false, lines: [config, 'result: FAIL'] };
   const lines: string[] = [];
+  const say = (line: string): void => {
+    lines.push(line);
+    deps.print?.(line);
+  };
+  const config = readConfig(env);
+  if (typeof config === 'string') {
+    say(config);
+    say('result: FAIL');
+    return { ok: false, lines };
+  }
   let ok = false;
   let step = 'preflight';
   let db: TestDatabase | undefined;
-  // True from the moment the cent has reached the recipient until a `return:` line has said what became of it.
-  const owed = { cent: false };
+  // What still has to be said about the cent if the run throws from here on.
+  const onThrow: { lines: string[] } = { lines: [] };
   try {
     db = await createTestDatabase();
-    ok = await check(config, deps, db, lines, (s) => (step = s), owed);
+    ok = await check(config, deps, db, say, (s) => (step = s), onThrow);
   } catch (e) {
-    lines.push(errorLine(step, e));
-    if (owed.cent) lines.push('return: FAILED the one cent was not returned');
+    say(errorLine(step, e));
+    onThrow.lines.forEach(say);
   } finally {
     await db?.close();
   }
-  lines.push(`result: ${ok ? 'PASS' : 'FAIL'}`);
+  say(`result: ${ok ? 'PASS' : 'FAIL'}`);
   return { ok, lines };
 }
 
@@ -108,7 +121,7 @@ interface Balances {
   checking: bigint;
 }
 
-async function check(c: Config, deps: CheckDeps, db: TestDatabase, lines: string[], at: (step: string) => void, owed: { cent: boolean }): Promise<boolean> {
+async function check(c: Config, deps: CheckDeps, db: TestDatabase, say: (line: string) => void, at: (step: string) => void, onThrow: { lines: string[] }): Promise<boolean> {
   const clock = deps.clock ?? (() => Date.now());
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const host = new URL(SANDBOX_BASE_URL).origin;
@@ -133,7 +146,7 @@ async function check(c: Config, deps: CheckDeps, db: TestDatabase, lines: string
   const recipient = await port.account(recipientRef);
   const checkingId = await checkingAccountId(client, c.chapterId);
   const open = { sender: sender.status === 'open', recipient: recipient.status === 'open', funded: sender.available.minor >= ONE_CENT, checking: checkingId !== undefined };
-  lines.push(`preflight: sender_open=${open.sender} recipient_open=${open.recipient} sender_has_one_cent=${open.funded} home_checking_open=${open.checking}`);
+  say(`preflight: sender_open=${open.sender} recipient_open=${open.recipient} sender_has_one_cent=${open.funded} home_checking_open=${open.checking}`);
   if (!open.sender || !open.recipient || !open.funded || !open.checking) return false;
 
   const checkingCents = async (): Promise<bigint> => {
@@ -168,13 +181,16 @@ async function check(c: Config, deps: CheckDeps, db: TestDatabase, lines: string
     const found = await Promise.all(LEGS.map(async (l) => [l, (await transfers.byKey(legKey(workflowId, l)))?.state ?? 'absent'] as const));
     return Object.fromEntries(found) as Record<MoveLeg, string>;
   };
-  const notes = (s: Record<MoveLeg, string>): void => {
-    if (s.out === 'settled' && s.in !== 'settled' && s.undo !== 'settled') lines.push('note: the cent may be in home checking');
-    if (LEGS.some((l) => s[l] === 'submitted')) lines.push('note: a leg may still complete at the bank; nothing here continues it: look in the sandbox before running again');
+  /** For a move that did not settle: where its legs say the cent is. `holder` is who had it before the move. */
+  const notes = (s: Record<MoveLeg, string>, holder: 'sender' | 'recipient'): void => {
+    const open = LEGS.some((l) => s[l] === 'submitted');
+    if (s.out === 'settled' && s.in !== 'settled' && s.undo !== 'settled') say('note: the cent may be in home checking');
+    else if (!open) say(`note: the cent is with the ${holder}`);
+    if (open) say('note: a leg may still complete at the bank; nothing here continues it: look in the sandbox before running again');
   };
 
   /** Drives ONE workflow id until it ends or the time limit: every retry is a replay of the same id, never a new move. */
-  const move = async (label: 'forward' | 'return', workflowId: string, from: string, to: string): Promise<PerDiemMoveOutcome | undefined> => {
+  const move = async (label: 'forward' | 'return', workflowId: string, from: string, to: string): Promise<{ settled: PerDiemMoveOutcome | undefined; open: boolean }> => {
     const input = { workflowId, senderEnrolmentId: from, recipientEnrolmentId: to, amount: money(ONE_CENT, 'USD') };
     const started = clock();
     const before = paymentsSent;
@@ -195,12 +211,12 @@ async function check(c: Config, deps: CheckDeps, db: TestDatabase, lines: string
     }
     const s = await states(workflowId);
     const waiting = outcome?.waitingOn;
-    lines.push(`${label}: status=${outcome?.status ?? 'error'} out=${s.out} in=${s.in} undo=${s.undo} waiting_on=${waiting ?? 'none'} payments_sent=${paymentsSent - before} elapsed_ms=${clock() - started}`);
+    say(`${label}: status=${outcome?.status ?? 'error'} out=${s.out} in=${s.in} undo=${s.undo} waiting_on=${waiting ?? 'none'} payments_sent=${paymentsSent - before} elapsed_ms=${clock() - started}`);
     const unfinished = waiting ?? (failure instanceof DomainError && failure.code === 'PROVIDER_UNAVAILABLE' ? LEGS.find((l) => s[l] === 'submitted') : undefined);
-    if (unfinished) lines.push(`${label}: not_finished leg=${unfinished} state=${s[unfinished]} last_answer=${waiting ? 'pending' : 'provider_unavailable'} elapsed_ms=${clock() - started}`);
-    if (failure !== undefined) lines.push(errorLine(label, failure));
-    if (outcome?.status !== 'settled') notes(s);
-    return outcome?.status === 'settled' ? outcome : undefined;
+    if (unfinished) say(`${label}: not_finished leg=${unfinished} state=${s[unfinished]} last_answer=${waiting ? 'pending' : 'provider_unavailable'} elapsed_ms=${clock() - started}`);
+    if (failure !== undefined) say(errorLine(label, failure));
+    if (outcome?.status !== 'settled') notes(s, label === 'forward' ? 'sender' : 'recipient');
+    return { settled: outcome?.status === 'settled' ? outcome : undefined, open: LEGS.some((l) => s[l] === 'submitted') };
   };
 
   /** Reads until both accounts moved by exactly one cent and home checking is where it was, or the time limit. */
@@ -220,7 +236,7 @@ async function check(c: Config, deps: CheckDeps, db: TestDatabase, lines: string
       const r = now.recipient === before.recipient + direction * ONE_CENT;
       const h = now.checking === before.checking;
       if ((s && r && h) || clock() - started >= BALANCE_WAIT_MS) {
-        lines.push(`${label}: balances sender_moved_one_cent=${s} recipient_moved_one_cent=${r} home_checking_unchanged=${h} elapsed_ms=${clock() - started}`);
+        say(`${label}: balances sender_moved_one_cent=${s} recipient_moved_one_cent=${r} home_checking_unchanged=${h} elapsed_ms=${clock() - started}`);
         return s && r && h;
       }
       await sleep(POLL_MS);
@@ -230,8 +246,10 @@ async function check(c: Config, deps: CheckDeps, db: TestDatabase, lines: string
   const found = await read();
   const workflowId = `sbx-pdm-${deps.runId ?? randomBytes(8).toString('hex')}`;
   at('forward');
-  const forward = await move('forward', workflowId, a, b);
-  owed.cent = forward !== undefined && !c.keep;
+  const forward = (await move('forward', workflowId, a, b)).settled;
+  const withRecipient = 'note: the forward legs settled: the cent is with the recipient';
+  if (forward) onThrow.lines = c.keep ? [withRecipient] : [withRecipient, 'return: FAILED the one cent was not returned'];
+  let unproven = withRecipient;
   let proven = forward !== undefined && (await proveBalances('forward', found, 1n));
 
   if (forward && proven) {
@@ -242,31 +260,46 @@ async function check(c: Config, deps: CheckDeps, db: TestDatabase, lines: string
     const same = again.transfers.out === forward.transfers.out && again.transfers.in === forward.transfers.in && again.transfers.undo === forward.transfers.undo;
     const after = await read();
     const unchanged = after.sender === moved.sender && after.recipient === moved.recipient && after.checking === moved.checking;
-    lines.push(`replay: status=${again.status} same_transfers=${same} new_payments=${paymentsSent - before} balances_unchanged=${unchanged}`);
+    say(`replay: status=${again.status} same_transfers=${same} new_payments=${paymentsSent - before} balances_unchanged=${unchanged}`);
     proven = again.status === 'settled' && same && paymentsSent === before && unchanged;
+    if (!proven) unproven = 'note: the replay did not hold: read the three accounts in the sandbox before moving anything';
   }
 
   at('return');
   if (c.keep) {
-    lines.push('return: skipped reason=kept_by_request');
+    say('return: skipped reason=kept_by_request');
+    if (forward && !proven) say(unproven);
     return proven;
   }
-  if (!proven) {
-    owed.cent = false;
-    lines.push('return: skipped reason=forward_not_proven');
+  if (!forward || !proven) {
+    say('return: skipped reason=forward_not_proven');
+    // A forward move that did not settle has already said where the cent is.
+    if (forward) say(unproven);
     return false;
   }
   const beforeReturn = await read();
+  onThrow.lines = ['return: unconfirmed reason=not_read'];
   const back = await move('return', `${workflowId}-back`, b, a);
-  // The return is B to A, so A (the first sender) goes up: the direction is reversed.
-  if (!back || !(await proveBalances('return', beforeReturn, -1n))) {
-    owed.cent = false;
-    lines.push('return: FAILED the one cent was not returned');
+  if (!back.settled) {
+    // "Not returned" only when no leg can still complete.
+    onThrow.lines = [];
+    say(back.open ? 'return: unconfirmed reason=leg_still_open' : 'return: FAILED the one cent was not returned');
     return false;
   }
-  const end = await read();
-  owed.cent = false;
-  const asFound = end.sender === found.sender && end.recipient === found.recipient && end.checking === found.checking;
-  lines.push(asFound ? 'return: balances_as_found=true' : 'return: FAILED the one cent was not returned');
+  // Both return legs settled: whatever the reads say from here, the cent must not be moved a second time.
+  const settled = 'note: the return legs settled: do not move the cent again';
+  onThrow.lines = [settled, 'return: unconfirmed reason=not_read'];
+  // The return is B to A, so A (the first sender) goes up: the direction is reversed.
+  let asFound = await proveBalances('return', beforeReturn, -1n);
+  if (asFound) {
+    const end = await read();
+    asFound = end.sender === found.sender && end.recipient === found.recipient && end.checking === found.checking;
+  }
+  onThrow.lines = [];
+  if (asFound) say('return: balances_as_found=true');
+  else {
+    say(settled);
+    say('return: unconfirmed reason=balances_not_proven');
+  }
   return asFound;
 }

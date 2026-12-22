@@ -15,14 +15,14 @@ const LEG = '(?:settled|submitted|failed|created|pending_hold|reversed|released|
 const BOOL = '(?:true|false)';
 const LEGS = `out=${LEG} in=${LEG} undo=${LEG}`;
 const ALLOWED = [
-  /^refused: (?:[A-Z][A-Z_]+) (?:missing|malformed|not_the_sandbox_host|same_account)$/,
+  /^refused: (?:[A-Z][A-Z_]+) (?:missing|malformed|not_the_sandbox_host|same_account|set)$/,
   new RegExp(`^preflight: sender_open=${BOOL} recipient_open=${BOOL} sender_has_one_cent=${BOOL} home_checking_open=${BOOL}$`),
   new RegExp(`^(?:forward|return): status=(?:settled|pending|failed|stuck|error) ${LEGS} waiting_on=(?:out|in|undo|none) payments_sent=\\d+ elapsed_ms=\\d+$`),
   new RegExp(`^(?:forward|return): not_finished leg=(?:out|in|undo) state=${LEG} last_answer=(?:pending|provider_unavailable) elapsed_ms=\\d+$`),
   new RegExp(`^(?:forward|return): balances sender_moved_one_cent=${BOOL} recipient_moved_one_cent=${BOOL} home_checking_unchanged=${BOOL} elapsed_ms=\\d+$`),
   new RegExp(`^replay: status=(?:settled|pending|failed|stuck|error) same_transfers=${BOOL} new_payments=\\d+ balances_unchanged=${BOOL}$`),
-  /^return: (?:skipped reason=(?:kept_by_request|forward_not_proven)|balances_as_found=true|FAILED the one cent was not returned)$/,
-  /^note: (?:the cent may be in home checking|a leg may still complete at the bank; nothing here continues it: look in the sandbox before running again)$/,
+  /^return: (?:skipped reason=(?:kept_by_request|forward_not_proven)|balances_as_found=true|FAILED the one cent was not returned|unconfirmed reason=(?:not_read|balances_not_proven|leg_still_open))$/,
+  /^note: (?:the cent may be in home checking|the cent is with the (?:sender|recipient)|a leg may still complete at the bank; nothing here continues it: look in the sandbox before running again|the (?:forward legs settled: the cent is with the recipient|return legs settled: do not move the cent again|replay did not hold: read the three accounts in the sandbox before moving anything))$/,
   /^error: step=(?:preflight|forward|replay|return) class=[A-Za-z]+ code=(?:[A-Z_]+|status_\d{3}|none)$/,
   /^result: (?:PASS|FAIL)$/,
 ];
@@ -128,6 +128,7 @@ describe('the per-diem move sandbox check (T-1729)', () => {
     expect(r.ok).toBe(false);
     expect(r.lines).toContain('forward: not_finished leg=out state=submitted last_answer=pending elapsed_ms=60000');
     expect(r.lines).toContain('return: skipped reason=forward_not_proven');
+    expect(r.lines).not.toContain('note: the cent is with the sender');
     expect(w.payments()).toHaveLength(1);
     expect(w.fake.bookRows(w.chapter).map((p) => p.description)).toEqual([`${FORWARD}:out`]);
   }, 60_000);
@@ -148,6 +149,7 @@ describe('the per-diem move sandbox check (T-1729)', () => {
     const r = await w.run();
     expect(r.ok).toBe(false);
     expect(r.lines).toContain('forward: status=failed out=settled in=failed undo=settled waiting_on=none payments_sent=3 elapsed_ms=0');
+    expect(r.lines).toContain('note: the cent is with the sender');
     expect(w.balances()).toEqual(START);
     expect(w.payments()).toHaveLength(3);
   }, 60_000);
@@ -157,8 +159,120 @@ describe('the per-diem move sandbox check (T-1729)', () => {
     w.fake.refuseBook(wire(`${BACK}:out`), 'ACCOUNT_FROZEN');
     const r = await w.run();
     expect(r.ok).toBe(false);
-    expect(r.lines).toContain('return: FAILED the one cent was not returned');
+    expect(r.lines.slice(-3)).toEqual(['note: the cent is with the recipient', 'return: FAILED the one cent was not returned', 'result: FAIL']);
     expect(w.balances().recipient).toBe(RECIPIENT_CENTS + 1n);
+  }, 60_000);
+
+  it('a rejected second leg of the return is undone: not returned, the cent is still with the recipient', async () => {
+    const w = await world();
+    w.fake.refuseBook(wire(`${BACK}:in`), 'ACCOUNT_FROZEN');
+    const r = await w.run();
+    expect(r.lines.slice(-3)).toEqual(['note: the cent is with the recipient', 'return: FAILED the one cent was not returned', 'result: FAIL']);
+    expect(w.balances()).toEqual({ sender: SENDER_CENTS - 1n, recipient: RECIPIENT_CENTS + 1n, checking: CHECKING_CENTS });
+  }, 60_000);
+
+  it('a return leg still open at the time limit is unconfirmed, not "not returned"', async () => {
+    const w = await world();
+    w.fake.bookStatus(wire(`${BACK}:in`), 'Pending');
+    const r = await w.run();
+    expect(r.lines).toContain('note: the cent may be in home checking');
+    expect(r.lines.slice(-2)).toEqual(['return: unconfirmed reason=leg_still_open', 'result: FAIL']);
+    expect(r.lines).not.toContain('return: FAILED the one cent was not returned');
+  }, 60_000);
+
+  /** Runs `then` before every GET the check makes once `payments` payments were posted, with how many GETs of the sender came since. */
+  function afterPayments(w: Awaited<ReturnType<typeof world>>, payments: number, then: (senderReads: number) => void): void {
+    let senderReads = 0;
+    w.deps.fetch = (input, init) => {
+      if ((init?.method ?? 'GET') === 'GET' && w.payments().length === payments) {
+        if (String(input).endsWith(`/accounts/${w.sender}`)) senderReads += 1;
+        then(senderReads);
+      }
+      return w.fake.fetch(input, init);
+    };
+  }
+
+  it('both forward legs settled but the balances are not shown: nothing is returned and the line says where the cent is', async () => {
+    const w = await world();
+    afterPayments(w, 2, () => w.fake.setBalance(Number(w.sender), SENDER_CENTS));
+    const r = await w.run();
+    expect(r.ok).toBe(false);
+    expect(r.lines).toContain('forward: balances sender_moved_one_cent=false recipient_moved_one_cent=true home_checking_unchanged=true elapsed_ms=30000');
+    expect(r.lines.slice(-3)).toEqual(['return: skipped reason=forward_not_proven', 'note: the forward legs settled: the cent is with the recipient', 'result: FAIL']);
+    expect(w.payments()).toHaveLength(2);
+  }, 60_000);
+
+  it('with KEEP, unshown balances still say where the cent is', async () => {
+    const w = await world();
+    afterPayments(w, 2, () => w.fake.setBalance(Number(w.sender), SENDER_CENTS));
+    const r = await w.run({ CROWDED_SANDBOX_PERDIEM_KEEP: '1' });
+    expect(r.lines).toContain('note: the forward legs settled: the cent is with the recipient');
+    expect(r.ok).toBe(false);
+  }, 60_000);
+
+  it('a replay that does not hold sends nothing back and claims no location', async () => {
+    const w = await world();
+    afterPayments(w, 2, (reads) => {
+      if (reads === 3) w.fake.setBalance(Number(w.sender), SENDER_CENTS);
+    });
+    const r = await w.run();
+    expect(r.lines).toContain('replay: status=settled same_transfers=true new_payments=0 balances_unchanged=false');
+    expect(r.lines.slice(-3)).toEqual(['return: skipped reason=forward_not_proven', 'note: the replay did not hold: read the three accounts in the sandbox before moving anything', 'result: FAIL']);
+    expect(w.payments()).toHaveLength(2);
+  }, 60_000);
+
+  it('return legs settled but the reads fail: unconfirmed, and the cent is not to be moved again', async () => {
+    const w = await world();
+    afterPayments(w, 4, () => (w.fake.outageRequests = 1));
+    const r = await w.run();
+    expect(r.lines.slice(-4)).toEqual(['error: step=return class=MemberAccountError code=PROVIDER_UNAVAILABLE', 'note: the return legs settled: do not move the cent again', 'return: unconfirmed reason=not_read', 'result: FAIL']);
+    expect(r.lines).not.toContain('return: FAILED the one cent was not returned');
+    expect(w.balances()).toEqual(START);
+  }, 60_000);
+
+  it('return legs settled but the balances differ: unconfirmed, not "not returned"', async () => {
+    const w = await world();
+    afterPayments(w, 4, () => w.fake.setBalance(Number(w.sender), SENDER_CENTS + 5n));
+    const r = await w.run();
+    expect(r.lines.slice(-3)).toEqual(['note: the return legs settled: do not move the cent again', 'return: unconfirmed reason=balances_not_proven', 'result: FAIL']);
+    expect(r.lines).not.toContain('return: FAILED the one cent was not returned');
+  }, 60_000);
+
+  it('every request goes to the sandbox and refuses a redirect', async () => {
+    const w = await world();
+    const seen: { origin: string; redirect: string | undefined }[] = [];
+    w.deps.fetch = (input, init) => {
+      seen.push({ origin: new URL(String(input)).origin, redirect: init?.redirect });
+      return w.fake.fetch(input, init);
+    };
+    expect((await w.run()).ok).toBe(true);
+    expect(seen.length).toBe(w.fake.calls.length);
+    expect(seen.length).toBeGreaterThan(10);
+    expect(new Set(seen.map((s) => `${s.origin} ${s.redirect}`))).toEqual(new Set([`${new URL(SANDBOX_BASE_URL).origin} error`]));
+  }, 60_000);
+
+  it('each line is handed out as it happens, so a stopped run keeps what it had', async () => {
+    const w = await world();
+    const printed: string[] = [];
+    const atPayment: string[][] = [];
+    w.deps.print = (line) => printed.push(line);
+    w.deps.fetch = (input, init) => {
+      if (init?.method === 'POST') atPayment.push([...printed]);
+      return w.fake.fetch(input, init);
+    };
+    const r = await w.run();
+    expect(printed).toEqual(r.lines);
+    expect(atPayment[0]).toEqual([r.lines[0]]);
+    expect(atPayment[2]!.some((l) => l.startsWith('replay: '))).toBe(true);
+    printed.length = 0;
+    await w.run({ CI: 'true' });
+    expect(printed).toEqual(['refused: CI set', 'result: FAIL']);
+  }, 60_000);
+
+  it('is refused under CI, with no request', async () => {
+    const w = await world();
+    for (const CI of ['true', '1', 'false']) expect(await w.run({ CI })).toEqual({ ok: false, lines: ['refused: CI set', 'result: FAIL'] });
+    expect(w.fake.calls).toHaveLength(0);
   }, 60_000);
 
   it('a vendor that stops answering reads after the move says the cent was not returned', async () => {
@@ -169,7 +283,7 @@ describe('the per-diem move sandbox check (T-1729)', () => {
     };
     const r = await w.run();
     expect(r.ok).toBe(false);
-    expect(r.lines.slice(-3)).toEqual(['error: step=forward class=MemberAccountError code=PROVIDER_UNAVAILABLE', 'return: FAILED the one cent was not returned', 'result: FAIL']);
+    expect(r.lines.slice(-4)).toEqual(['error: step=forward class=MemberAccountError code=PROVIDER_UNAVAILABLE', 'note: the forward legs settled: the cent is with the recipient', 'return: FAILED the one cent was not returned', 'result: FAIL']);
     expect(w.payments()).toHaveLength(2);
   }, 60_000);
 

@@ -79,7 +79,10 @@ The values it needs. Type them on your own PC; never paste them into a file, an 
 | `CROWDED_SANDBOX_PERDIEM_RECIPIENT_ACCOUNT_ID` | account B: `perdiem`, open, another account of the same chapter | `GET /chapters/{id}/accounts` |
 
 `SANDBOX_CONTRACTS=1` and `CROWDED_SANDBOX_PERDIEM_MOVE=1` switch it on. Optional: `CROWDED_SANDBOX_PERDIEM_KEEP=1` leaves the cent with B (no
-return). `CROWDED_BASE_URL` must be unset or exactly the sandbox URL.
+return). `CROWDED_BASE_URL` must be unset or exactly the sandbox URL. It refuses to run when `CI` is set.
+
+The listings in the commands below come in pages. If a chapter or an account you expect is missing, add
+`?pagination[limit]=100&pagination[offset]=100` (then 200, and so on) to the address; in bash give `curl` the `-g` option too.
 
 PowerShell:
 
@@ -89,21 +92,21 @@ PowerShell:
     $api = "https://sandbox-api.crowdedfinance.com/api/v1"
     $auth = @{ Authorization = "Bearer $env:CROWDED_SANDBOX_TOKEN" }
 
-    # The chapter ids, then the chosen chapter's per-diem accounts (id and status only).
+    # The chapter ids, then the chosen chapter's per-diem and checking accounts (id, product and status only).
     (Invoke-RestMethod -Headers $auth -Uri "$api/chapters").data | Select-Object id, name
     $env:CROWDED_SANDBOX_CHAPTER_ID = Read-Host "Home chapter id"
     $r = (Invoke-RestMethod -Headers $auth -Uri "$api/chapters/$env:CROWDED_SANDBOX_CHAPTER_ID/accounts").data
     if ($r.data) { $r = $r.data }
-    $r | Where-Object product -eq 'perdiem' | Select-Object id, status
+    $r | Where-Object { $_.product -in 'perdiem', 'checking' } | Select-Object id, product, status
 
     $env:CROWDED_SANDBOX_PERDIEM_SENDER_ACCOUNT_ID = Read-Host "Sender per-diem account id"
     $env:CROWDED_SANDBOX_PERDIEM_RECIPIENT_ACCOUNT_ID = Read-Host "Recipient per-diem account id"
     $env:SANDBOX_CONTRACTS = "1"
     $env:CROWDED_SANDBOX_PERDIEM_MOVE = "1"
-    pnpm --filter @zuz/api exec vitest run src/wallet/per-diem-move.sandbox.test.ts --reporter=verbose
+    pnpm --filter '@zuz/api' exec vitest run src/wallet/per-diem-move.sandbox.test.ts --reporter=verbose
 
-    # Afterwards, always:
-    Remove-Item Env:CROWDED_SANDBOX_TOKEN, Env:CROWDED_SANDBOX_PERDIEM_MOVE, Env:SANDBOX_CONTRACTS
+    # Afterwards, always (after any put-back below, which needs these):
+    Remove-Item -ErrorAction SilentlyContinue Env:CROWDED_SANDBOX_TOKEN, Env:CROWDED_SANDBOX_CHAPTER_ID, Env:CROWDED_SANDBOX_PERDIEM_SENDER_ACCOUNT_ID, Env:CROWDED_SANDBOX_PERDIEM_RECIPIENT_ACCOUNT_ID, Env:CROWDED_SANDBOX_PERDIEM_KEEP, Env:CROWDED_SANDBOX_PERDIEM_MOVE, Env:SANDBOX_CONTRACTS
     Remove-Variable auth
 
 bash:
@@ -119,23 +122,70 @@ bash:
 
     read -rp "Sender per-diem account id: " CROWDED_SANDBOX_PERDIEM_SENDER_ACCOUNT_ID; export CROWDED_SANDBOX_PERDIEM_SENDER_ACCOUNT_ID
     read -rp "Recipient per-diem account id: " CROWDED_SANDBOX_PERDIEM_RECIPIENT_ACCOUNT_ID; export CROWDED_SANDBOX_PERDIEM_RECIPIENT_ACCOUNT_ID
-    SANDBOX_CONTRACTS=1 CROWDED_SANDBOX_PERDIEM_MOVE=1 pnpm --filter @zuz/api exec vitest run src/wallet/per-diem-move.sandbox.test.ts --reporter=verbose
+    SANDBOX_CONTRACTS=1 CROWDED_SANDBOX_PERDIEM_MOVE=1 pnpm --filter '@zuz/api' exec vitest run src/wallet/per-diem-move.sandbox.test.ts --reporter=verbose
 
-    # Afterwards, always:
-    unset CROWDED_SANDBOX_TOKEN
+    # Afterwards, always (after any put-back below, which needs these):
+    unset CROWDED_SANDBOX_TOKEN CROWDED_SANDBOX_CHAPTER_ID CROWDED_SANDBOX_PERDIEM_SENDER_ACCOUNT_ID CROWDED_SANDBOX_PERDIEM_RECIPIENT_ACCOUNT_ID CROWDED_SANDBOX_PERDIEM_KEEP
 
-Reading the output. Every line is fixed words, leg names (`out`: A to checking, `in`: checking to B, `undo`: checking back to A), states,
-true or false, counts, milliseconds, and an error's class and code. A pass ends `result: PASS`, with `new_payments=0` on the `replay` line and,
-unless you kept the cent, `return: balances_as_found=true`. It is safe to share those lines.
+Reading the output. Lines appear as the run goes. Each is fixed words, leg names (`out`: from the paying account to checking, `in`: checking to
+the paid account, `undo`: checking back to the paying account), states, true or false, counts, milliseconds, and an error's class and code.
+In them `sender` is always account A and `recipient` account B, on the way back too. A pass ends `result: PASS`, with `new_payments=0` on the
+`replay` line and, unless you kept the cent, `return: balances_as_found=true`. It is safe to share those lines.
 
 If it does not pass:
 
-- `refused: <VARIABLE> ...`: that variable is missing or wrong. Nothing was requested.
-- `not_finished leg=...`: the bank had not finished that leg after a minute. Nothing was sent under a new id. The leg may still complete at
-  the bank and nothing continues the move after the command ends, so look at the three accounts in the sandbox before running it again.
-- `note: the cent may be in home checking`: A was debited and neither B nor A was credited.
-- `return: FAILED the one cent was not returned`: the cent left A and is not back. Look at B and checking in the sandbox.
-- A run you stop with Ctrl+C can leave a move half done in the same way.
+- `refused: ...`: that variable is missing or wrong, or `CI` is set. Nothing was requested.
+- `not_finished leg=...`: the bank had not finished that leg after a minute. Nothing was sent under a new id. The leg may still complete.
+- `note: a leg may still complete at the bank`: nothing continues the move after the command ends. Move nothing until the leg has ended.
+- `return: skipped reason=forward_not_proven`: the move to B was not shown to be right, so nothing was sent back. The `note:` line beside it
+  says where the cent is: with the sender (A), with the recipient (B), in home checking, or, after `the replay did not hold`, unknown.
+- `return: FAILED the one cent was not returned`: the return did not happen and no leg of it is still open. The `note:` line says where the
+  cent is.
+- `return: unconfirmed`: the cent may well be back. `not_read`: the accounts or the legs could not be read. `balances_not_proven`: the return
+  legs settled and the balances do not show it. `leg_still_open`: a return leg has not ended. Do not send a cent on the strength of this line.
+- A run stopped with Ctrl+C, or by the time limit, ends without these last lines and can leave a move half done.
+
+### Putting the cent back
+
+First read the accounts again (the listing commands above; add the balance column: `Select-Object id, product, balance` in PowerShell, or
+`console.log(a.id,a.product,a.balance)` in the bash `show` line) and compare them with what they held before the run. Reads can trail a
+payment, so give it a few minutes. Act only on what the balances show, and only when no leg is still open. If they are as before, do nothing.
+
+**B holds one cent more and A one cent less.** Run this same command with the two account ids swapped and `KEEP` on. It moves one cent from
+B to A and stops. `KEEP` is required: without it the command moves the cent back to B again. In PowerShell:
+
+    $env:CROWDED_SANDBOX_PERDIEM_SENDER_ACCOUNT_ID, $env:CROWDED_SANDBOX_PERDIEM_RECIPIENT_ACCOUNT_ID = $env:CROWDED_SANDBOX_PERDIEM_RECIPIENT_ACCOUNT_ID, $env:CROWDED_SANDBOX_PERDIEM_SENDER_ACCOUNT_ID
+    $env:CROWDED_SANDBOX_PERDIEM_KEEP = "1"
+    pnpm --filter '@zuz/api' exec vitest run src/wallet/per-diem-move.sandbox.test.ts --reporter=verbose
+
+In bash:
+
+    SANDBOX_CONTRACTS=1 CROWDED_SANDBOX_PERDIEM_MOVE=1 CROWDED_SANDBOX_PERDIEM_KEEP=1 \
+      CROWDED_SANDBOX_PERDIEM_SENDER_ACCOUNT_ID="$CROWDED_SANDBOX_PERDIEM_RECIPIENT_ACCOUNT_ID" \
+      CROWDED_SANDBOX_PERDIEM_RECIPIENT_ACCOUNT_ID="$CROWDED_SANDBOX_PERDIEM_SENDER_ACCOUNT_ID" \
+      pnpm --filter '@zuz/api' exec vitest run src/wallet/per-diem-move.sandbox.test.ts --reporter=verbose
+
+In that run's lines the roles are swapped too. If it does not pass, read the balances again before doing anything else. Do not use the swapped
+command when a leg is still open, or when the balances do not show the cent on B: it would move a cent that is not owed.
+
+**Checking holds one cent more and A or B one cent less.** The command cannot do this: every move it makes starts at a per-diem account. Send
+one book payment from checking to the account that is short (A, unless you were putting back from B with the swapped command), in the sandbox
+only. Take the checking account id from the listing. In PowerShell:
+
+    $checking = Read-Host "Checking account id"
+    $short = Read-Host "Per-diem account id that is one cent short"
+    $body = @{ data = @{ type = 'book'; payments = @(@{ sourceAccountId = $checking; destinationAccountId = $short; amount = 1; description = 'sandbox put-back'; idempotencyKey = [guid]::NewGuid().ToString() }) } } | ConvertTo-Json -Depth 5
+    (Invoke-RestMethod -Method Post -Headers $auth -ContentType 'application/json' -Uri "$api/chapters/$env:CROWDED_SANDBOX_CHAPTER_ID/payments" -Body $body).data.results
+
+In bash:
+
+    read -rp "Checking account id: " checking
+    read -rp "Per-diem account id that is one cent short: " short
+    body=$(printf '{"data":{"type":"book","payments":[{"sourceAccountId":"%s","destinationAccountId":"%s","amount":1,"description":"sandbox put-back","idempotencyKey":"%s"}]}}' "$checking" "$short" "$(node -e 'console.log(crypto.randomUUID())')")
+    printf 'header = "Authorization: Bearer %s"\n' "$CROWDED_SANDBOX_TOKEN" | curl -sS -K - -H 'Content-Type: application/json' -d "$body" "$api/chapters/$CROWDED_SANDBOX_CHAPTER_ID/payments"
+
+The answer's item says `success` and `Sent` when it moved. If you get no answer, send the same `$body` again (the same key books once), or
+read the balances first; never build a new one to retry.
 
 ## Ports with no sandbox suite yet
 
