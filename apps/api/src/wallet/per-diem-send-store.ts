@@ -2,10 +2,26 @@
 // The row says what the member asked for; the bank legs in `ops.transfer` stay the only record of money. `id` is the public send id. `workflowId`
 // is the id the move runs under, so the prefix of the leg keys: it is minted here (`mintSendIds`), never taken from a request, and goes into no
 // answer (`publicSend`). The table's guard trigger enforces the same moves as `MOVES`.
+//
+// ONE KEY, ONE RAIL (T-1731). A member's Idempotency-Key names one send: a ledger send (`ops.transfer`) or a per-diem send (this table), never both.
+// Whoever creates either one calls `claimSendKey` in the transaction of the insert, so the look at the other rail and the insert are one step. A key
+// can also be closed for good (`closeSendKey`): a write-once marker under the same lock, so a request that is late or still running either inserted
+// first or never inserts. No clock is involved.
+//
+// LOCK ORDER of a send, both rails (every lock is held to the end of its transaction; a transaction takes only the ones on its line, left to right):
+//   ledger insert          member-send-key:{key} -> the new ops.transfer row
+//   close                  member-send-key:{key} -> the closed marker
+//   ledger hold or post    wallet:{account}, the debited accounts in id order -> the paid request's row -> the transfer's row (share)
+//                          -> member-send-limit:{party} -> the plan's usage row -> the balance rows, in account-id order
+//   per-diem insert        member-send-key:{key} -> member-send-limit:{party} -> the plan's usage row -> the new ops.per_diem_send row
+// No transaction holds the key lock together with a wallet lock, and every one that takes both of the limit lock and the usage row takes them in
+// that order, so no two of these can wait on each other in a circle.
 import { randomUUID } from 'node:crypto';
-import { uuidv7, type Money } from '@zuz/domain';
+import { DomainError, uuidv7, type Money } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
-import type { SqlClient } from '../db.ts';
+import { sha256Buf } from '../crypto/hash.ts';
+import type { Database, SqlClient } from '../db.ts';
+import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 
 export type SendState = 'held' | 'started' | 'settled' | 'returned' | 'failed' | 'cancelled';
 
@@ -202,4 +218,46 @@ export async function moveSend(tx: SqlClient, id: string, from: SendState, to: S
     MOVES[to].length === 0 ? extra.now : null,
   ]);
   return r.rowCount > 0;
+}
+
+export type SendRail = 'ledger' | 'per_diem';
+
+/** `ops.workflow_marker` kind of a key closed for good (T-1731): subject a uuid derived from sha256 of `{partyId}:{key}`. Never deleted. */
+export const CLOSED_KEY_KIND = 'per_diem_send_key_closed';
+
+function closedKeySubject(partyId: string, key: string): string {
+  const h = sha256Buf(`${partyId}:${key}`).toString('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+/** By key alone, not by member: a ledger key is one across all members. Every read after it sees what the previous holder committed (READ COMMITTED). */
+const lockKey = async (tx: SqlClient, key: string): Promise<void> => {
+  await tx.query(`select pg_advisory_xact_lock(hashtextextended('member-send-key:' || $1::text, 0))`, [key]);
+};
+
+const isClosed = async (tx: SqlClient, partyId: string, key: string): Promise<boolean> => (await getMarker(tx, CLOSED_KEY_KIND, closedKeySubject(partyId, key))) !== undefined;
+
+/**
+ * Takes the key for one rail, until the caller's transaction ends: call it first in the transaction that inserts the send. Refuses a key this member
+ * closed (409 with `reason: start_new_send`) and a key the other rail already holds (409): for the ledger, this member's per-diem send; for the
+ * per-diem rail, any transfer under the key. A per-diem send of the same rail is not refused: the caller reads `sendByKey` and answers its replay.
+ */
+export async function claimSendKey(tx: SqlClient, partyId: string, key: string, rail: SendRail): Promise<void> {
+  await lockKey(tx, key);
+  if (await isClosed(tx, partyId, key)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was closed; start a new send', { reason: 'start_new_send' });
+  const taken = rail === 'ledger' ? (await sendByKey(tx, partyId, key)) !== undefined : (await tx.query('select 1 from ops.transfer where idempotency_key = $1', [key])).rows.length > 0;
+  if (taken) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+}
+
+/**
+ * Settles what a member's key means for the per-diem rail: the send recorded under it, unchanged, or else nothing, in which case the key is closed
+ * for good and no send on either rail can be recorded under it from now on. Repeating it answers the same.
+ */
+export function closeSendKey(db: Database, partyId: string, key: string): Promise<PerDiemSend | undefined> {
+  return db.transaction(async (tx) => {
+    await lockKey(tx, key);
+    const send = await sendByKey(tx, partyId, key);
+    if (!send) await putMarker(tx, { kind: CLOSED_KEY_KIND, subjectId: closedKeySubject(partyId, key), value: 'closed' });
+    return send;
+  });
 }
