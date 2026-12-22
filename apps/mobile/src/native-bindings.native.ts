@@ -8,9 +8,10 @@ import * as deviceFacts from 'expo-device';
 import * as location from 'expo-location';
 import * as notifications from 'expo-notifications';
 import * as secureStore from 'expo-secure-store';
-import { AppState, Platform } from 'react-native';
+import { AppState, I18nManager, Platform, Settings } from 'react-native';
 import { Passkey } from 'react-native-passkey';
 import { ScannerSheet } from './components/ScannerSheet.tsx';
+import { deviceLanguage } from './device-language.ts';
 import type { NativeBindings } from './native-bindings.ts';
 import { nativeDevice } from './native-device.ts';
 import { nativePush } from './native-push.ts';
@@ -26,5 +27,6 @@ export function nativeBindings(): NativeBindings | undefined {
   const scanSheet = () => createElement(ScannerSheet, { scanner, CameraView });
   const device = nativeDevice({ device: deviceFacts, location, clipboard, camera: scanner }, os);
   const push = nativePush({ notifications, constants }, os);
-  return { secureStore, passkey, device, push, scanSheet };
+  const language = deviceLanguage(os, { I18nManager, Settings });
+  return { secureStore, passkey, device, push, scanSheet, ...(language ? { language } : {}) };
 }

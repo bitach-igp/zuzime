@@ -51,10 +51,9 @@ On Windows PowerShell, set `$env:EXPO_PUBLIC_API_URL` and `$env:EXPO_PUBLIC_APP_
   inlines `process.env.EXPO_PUBLIC_APP_ENV` and drops the development branch. An exported `prod` web
   bundle contains no persona and no seeded-passkey code. Nothing the API answers switches it.
 - The install id that every passkey ceremony sends (T-0120) is kept in `localStorage` on web.
-- Known noise, development only:
-  - Expo Router warns that each `*.model.ts` under `app/` lacks a default export, because it takes every
-    file there for a route. Moving the view models out of `app/` silences it.
-  - React Native Web logs "Invalid style property of direction" from a dependency.
+- The view models (`*.model.ts`) sit beside their screens under `app/` and are not routes: the router's list of screens
+  (`src/router-context.js`) leaves them out. Every other file there is a screen, a layout or a `+` file.
+- Known noise, development only: React Native Web logs "Invalid style property of direction" from a dependency.
 
 ## Native session store (T-1250)
 
@@ -162,13 +161,22 @@ module, so the web build has neither the module nor the sheet.
 
 `app/+native-intent.tsx` is expo-router's `redirectSystemPath`: every URL the system opens the app with (the `zuz` scheme, or
 `https://zuzime.com`) goes through `systemPathFor` in `src/deep-links.ts`, which answers from an allowlist and otherwise `/` (home,
-where the guard decides). It never logs a URL, path or token.
+where the guard decides). It never logs a URL, path or token. The router reads the export by that name (`src/native-intent.test.ts`).
+The development client's link (`zuz://expo-development-client/?url=…`) is acted on by the launcher in native code; the app it opens
+answers it `/`.
 
-- `/invite?token=…` and `/join?token=…` (route groups such as `(auth)` are not in a URL) and `/connect/<id>` (id percent-encoded).
+- `/invite?token=…`, `/link?token=…` and `/join?token=…` (route groups such as `(auth)` are not in a URL) and `/connect/<id>` (id percent-encoded).
 - A request link `https://zuzime.com/r#<token>` answers `/`: the token never enters a route or query string. The link holder (T-1136)
   reads the full URL from `Linking`. `zuz://r#…` is not a request link.
 - Anything else (unknown path, other host, `http:`, userinfo, a port, a malformed or over-2 KB URL) answers `/`.
 - The link host is `zuzime.com` for every build.
+
+## A phone's language (T-1931)
+
+The app speaks Hebrew or English. On a phone `src/device-language.ts` reads React Native's own modules (Android
+`I18nManager`'s `localeIdentifier`; iOS `Settings`, the first of `AppleLanguages`), so a language picked for this app in the phone's
+settings wins over the phone's own. `he` and `iw`, with any region, are Hebrew. A browser uses `navigator.language`. It is read at
+start. The layout direction is the platform's, from the first start.
 
 ## Tests
 
