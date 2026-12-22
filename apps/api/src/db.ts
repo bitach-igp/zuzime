@@ -16,6 +16,17 @@ export interface Database extends SqlClient {
   transaction<T>(fn: (tx: SqlClient) => Promise<T>): Promise<T>;
 }
 
+/** The client a vendor key ledger writes through: the database's own bounded connections for it when it has them (pg.ts), else the database. */
+export const vendorKeyClient = (db: SqlClient): SqlClient => (db as { vendorKeys?: SqlClient }).vendorKeys ?? db;
+
+/** How long a transaction that holds a claim across a bank call may sit idle: many times the bank client's 15 s request timeout, and bounded. */
+export const BANK_CALL_IDLE_LIMIT_MS = 300_000;
+
+/** Sets that limit for this transaction only (`set local`): call it in a transaction before a bank call. The session keeps its own limit. */
+export const allowBankCall = async (tx: SqlClient): Promise<void> => {
+  await tx.query(`set local idle_in_transaction_session_timeout = ${BANK_CALL_IDLE_LIMIT_MS}`);
+};
+
 /** Postgres error shape we care about (both node-postgres and PGlite expose these). */
 export interface PgError extends Error {
   code?: string;

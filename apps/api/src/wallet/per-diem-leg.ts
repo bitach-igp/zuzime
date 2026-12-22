@@ -9,6 +9,8 @@
 //    `sent` too (a crash before the settle is recovered by `moveStatus`), and a bank rejection is recorded in the same transaction
 //    (`perdiem_rejection` workflow marker) so a waiter or a replay never asks the bank again. PGlite runs one transaction at a time, so the lock
 //    is proven only on real Postgres (desktop apply);
+//  - the claim transaction may sit idle for the whole bank call (`allowBankCall`), and a claim that loses its connection rejects the leg as
+//    PROVIDER_UNAVAILABLE (pg.ts): the bank may have been asked, so the replay under the same key reads or repeats that key (T-1905);
 //  - ADMIT (T-1336, REQ-WAL-012): a caller may pass `admit(tx)`, run under the claim immediately before this leg's FIRST `port.move` (the leg is
 //    `submitted` and no payment ref and no rejection marker is stored). False makes no port call: the leg is failed `MEMBER_CLOSED` directly
 //    (neither `refine` nor `holdOnRejection`, both of which can ask the bank) and a replay reads that failed row through `classify`. With a
@@ -24,7 +26,7 @@
 import { createHash } from 'node:crypto';
 import { DomainError, type Money } from '@zuz/domain';
 import { MemberAccountError, type MemberAccountPort, type MoveRejection } from '@zuz/ports';
-import type { Database, SqlClient } from '../db.ts';
+import { allowBankCall, type Database, type SqlClient } from '../db.ts';
 import { linkRef, refOf } from '../ops/external-ref.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import { MEMBER_CLOSED } from './member-closed.ts';
@@ -130,6 +132,8 @@ export class PerDiemLeg {
       const port = await this.s.port();
       const memo = this.s.memo;
       const answer = await db.transaction(async (tx): Promise<{ done: true } | { refused: true } | { done: false; status: 'sent' | 'pending' | 'rejected'; reason: MoveRejection | undefined }> => {
+        // The claim stays open, idle, for as long as the bank call takes.
+        await allowBankCall(tx);
         await lockLeg(tx, key);
         // Re-read under the claim: a run that waited for the lock finds the first run's work and calls nobody.
         const cur = (await tx.query<{ state: string }>('select state from ops.transfer where id = $1', [t.id])).rows[0];
