@@ -1204,7 +1204,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1820](T-1820.md) | FEAT | Production refuses `webhooks.outbound` while the events port is bound to its simulator (after T-0803, T-0043; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1267). |
 | [T-1821](T-1821.md) | FEAT | One public-address guard and one pinned https transport, used by the client-metadata fetch and by webhook delivery (after T-1003, T-0803; reviewer-money) | REQ-NOT-002, REQ-AGT-003 | later · BUILT 2026-12-22 (#1245). |
 | [T-1822](T-1822.md) | FEAT | The in-house events adapter: signed webhooks, durable attempts through a store, the retry ladder and secret rotation (after T-1821; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1319). |
-| [T-1823](T-1823.md) | FEAT | Webhook endpoints, messages, deliveries and attempts are kept in Postgres (after T-1822; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
+| [T-1823](T-1823.md) | FEAT | Webhook endpoints, messages, deliveries and attempts are kept in Postgres (after T-1822; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1329). |
 | [T-1824](T-1824.md) | FEAT | An AWS-backed `WebhookSecretStore` for the webhook adapter (after T-1822; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
 | [T-1825](T-1825.md) | FEAT | `PROVIDER_EVENTS` binds the in-house events adapter, and nothing is sent while `webhooks.outbound` is off (after T-1820, T-1823, T-1824; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
 | [T-1826](T-1826.md) | FEAT | The worker delivers due webhooks and retries them inside its outbox cycle (after T-1825; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
