@@ -72,6 +72,12 @@ export interface LastRecipientAnswer {
 export type MyReferral = Schemas['MyReferral'];
 export type MyQualification = Schemas['MyQualification'];
 export type OtpPurpose = 'register' | 'recovery';
+export type PayoutRequest = Schemas['PayoutRequest'];
+export type Payout = Schemas['Payout'];
+/** T-1775 (REQ-PO-001): send shekels to an Israeli bank account; a key and a passkey step-up. */
+export interface PayoutsApi {
+  create(input: PayoutRequest, idempotencyKey: string): Promise<Payout>;
+}
 
 /** The legal documents and the member's consents (T-0061, read by T-0062). `documents` is public; the other two need a signed-in member. */
 export interface LegalApi {
@@ -414,6 +420,7 @@ export interface Api {
   wallet: WalletApi;
   fx: FxApi;
   fund: FundApi;
+  payouts: PayoutsApi;
   reload: AutoReloadApi;
   proposals: ProposalsApi;
   closure: ClosureApi;
@@ -523,6 +530,9 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
     fx: {
       quote: (input, idempotencyKey) => client.post('/fx/quotes', { body: input, idempotencyKey }),
       convert: (quoteId, idempotencyKey) => client.post('/fx/conversions', { body: { quoteId }, idempotencyKey }),
+    },
+    payouts: {
+      create: (input, idempotencyKey) => client.post('/payouts', { body: input, idempotencyKey, stepUp: true as const }),
     },
     fund: {
       // The signed-in member's own purses, then each member they fund (T-0535); while the household is not
