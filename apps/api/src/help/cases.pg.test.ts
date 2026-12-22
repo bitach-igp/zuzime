@@ -1,10 +1,12 @@
 // T-1857 on real Postgres (REQ-MKT-001): two `open` calls on two connections make one case, on one key and at the limit. PGlite is one connection
 // and cannot overlap them. An owner transaction holds the member's lock, both calls are parked behind it, then released. Runs only when TEST_PG_URL
 // (owner: the held lock, `pg_stat_activity`, the reads) and TEST_PG_URL_APP (`club_app`: the service under test) both name a migrated Postgres 16.
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { uuidv7 } from '@zuz/domain';
+import { Secret, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { StaticFlags } from '../billing/capabilities.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { HelpCases } from './cases.ts';
@@ -26,7 +28,7 @@ run('help cases opened at once on real Postgres', () => {
     expect((await appDb.query<{ u: string }>('select current_user as u')).rows[0]!.u).toBe('club_app');
     host = new SimulatorHost();
     freshSimulatorIds([host]);
-    cases = new HelpCases({ db: appDb, port: host.simulators.concierge, provider: 'simulator', market: 'IL', flags: new StaticFlags(undefined, { 'concierge.partner': true }), clock: () => new Date() });
+    cases = new HelpCases({ db: appDb, port: host.simulators.concierge, provider: 'simulator', market: 'IL', flags: new StaticFlags(undefined, { 'concierge.partner': true }), clock: () => new Date(), pii: createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) }) });
   }, 60_000);
   afterAll(async () => { await owner.close(); await appDb.close(); });
 

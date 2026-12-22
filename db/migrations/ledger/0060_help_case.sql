@@ -1,5 +1,5 @@
 -- T-1857 help cases (REQ-MKT-001): whose a partner case is, known without asking the partner. No message text is stored here or anywhere else;
--- the partner's case id lives only in ops.external_ref (entity_type 'help_case'). request_hash is over the kind and the message as sent (card numbers masked).
+-- the partner's case id lives only in ops.external_ref (entity_type 'help_case'). request_hash is a keyed hash (the PII index key, its own purpose label) of the kind and the message as sent (card numbers masked).
 -- ops.* is not insert-only: club_app gets select, insert and update (no delete). A new table with no rows: the constraints are inline.
 create table ops.help_case (
   id uuid primary key,

@@ -1,10 +1,10 @@
 // T-1857 (REQ-MKT-001): a member's help cases. `ops.help_case` says whose a case is; the partner keeps the messages, read through the
 // ConciergePort each time. A member's words are personal data: they go to the port and back to the member, never to a row, log line,
 // audit entry or error. The partner's text is untrusted data: length-capped, never interpreted.
-import { createHash } from 'node:crypto';
-import { DomainError, uuidv7 } from '@zuz/domain';
+import { createLogger, DomainError, uuidv7, type Logger } from '@zuz/domain';
 import { ConciergeError, type ConciergeCase, type ConciergePort, type Market } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
+import type { PiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { linkRef, refOf } from '../ops/external-ref.ts';
 
@@ -18,6 +18,9 @@ const MAX_PARTNER_TEXT = 2_000;
 const HOUR_MS = 3_600_000;
 /** How long a case still `opening` holds one of the member's places; `open` and `in_progress` always do. */
 const OPENING_COUNTS_MS = 10 * 60_000;
+/** Purpose labels of the keyed hashes: a value matches no other index. */
+const REQUEST_HASH = 'ops.help_case.request_hash';
+const MESSAGE_HASH = 'ops.workflow_marker.help_message';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type HelpKind = (typeof KINDS)[number];
@@ -41,6 +44,9 @@ export interface HelpCasesDeps {
   market: Market;
   flags: Pick<FeatureFlags, 'isOn'>;
   clock: () => Date;
+  /** Its blind index keys the stored hashes: a short message is not found by guessing. */
+  pii: Pick<PiiCipher, 'index'>;
+  log?: Logger;
 }
 
 interface Row {
@@ -55,14 +61,61 @@ interface Row {
 const COLUMNS = 'id, kind, provider, state, request_hash, opened_at, updated_at';
 
 const view = (r: Row): HelpCase => ({ caseId: r.id, kind: r.kind, status: r.state, openedAt: new Date(r.opened_at).toISOString(), updatedAt: new Date(r.updated_at).toISOString() });
-const hashOf = (...parts: string[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 
-/** The message as it is sent: control and format characters out, trimmed, 1 to 500 characters, a card number (13 digits or more) down to its last 4. */
+/** Digits of any script, written with the usual separators. */
+const DIGIT_RUN = /\p{Nd}(?:[\s._\-\u2010-\u2015\u2212]{0,3}\p{Nd})*/gu;
+
+const digitValue = (digit: string): number => {
+  const code = digit.codePointAt(0)!;
+  let zero = code;
+  while (/\p{Nd}/u.test(String.fromCodePoint(zero - 1))) zero--;
+  return (code - zero) % 10;
+};
+
+const luhn = (digits: string): boolean =>
+  [...digits].reverse().reduce((sum, c, i) => sum + (i % 2 ? (Number(c) > 4 ? Number(c) * 2 - 9 : Number(c) * 2) : Number(c)), 0) % 10 === 0;
+
+/**
+ * The first card number in a run of digits: 13 to 19 of them that pass Luhn, starting and ending where a written group does (anywhere
+ * in an unbroken group of more than 16), every group but the last of 4 or more, so dates and phone numbers are not read as cards.
+ * The usual lengths are tried first, so digits written after a card are not taken for its end.
+ */
+function findCard(run: string): { from: number; to: number; last4: string } | undefined {
+  const found = [...run.matchAll(/\p{Nd}/gu)];
+  const digits = found.map((m) => digitValue(m[0])).join('');
+  const n = found.length;
+  const starts = found.flatMap((m, i) => (i === 0 || m.index !== found[i - 1]!.index + found[i - 1]![0].length ? [i] : []));
+  const edges = new Set([...starts, n]);
+  starts.forEach((from, g) => {
+    const end = starts[g + 1] ?? n;
+    if (end - from > 16) for (let i = from; i < end; i++) edges.add(i);
+  });
+  for (const i of [...edges].sort((a, b) => a - b)) {
+    for (const length of [/^3[47]/.test(digits.slice(i)) ? 15 : 16, 16, 15, 19, 18, 17, 14, 13]) {
+      const j = i + length;
+      if (!edges.has(j) || !luhn(digits.slice(i, j))) continue;
+      const cuts = [i, ...starts.filter((s) => s > i && s < j)];
+      if (cuts.every((c, k) => k === cuts.length - 1 || cuts[k + 1]! - c >= 4)) return { from: found[i]!.index, to: found[j - 1]!.index + found[j - 1]![0].length, last4: digits.slice(j - 4, j) };
+    }
+  }
+  return undefined;
+}
+
+/** A card number is cut to its last 4, and every digit written after it is hidden: an expiry or a security code follows a card. */
+function maskCards(text: string): string {
+  for (const run of text.matchAll(DIGIT_RUN)) {
+    const card = findCard(run[0]);
+    if (card) return `${text.slice(0, run.index + card.from)}****${card.last4}${text.slice(run.index + card.to).replace(/\p{Nd}/gu, '*')}`;
+  }
+  return text;
+}
+
+/** The message as it is sent: control and format characters out, trimmed, 1 to 500 characters, card numbers masked. */
 function cleanMessage(raw: unknown): string {
   const text = typeof raw === 'string' ? raw.normalize('NFKC').replace(/\p{Cf}/gu, '').replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ').trim() : '';
   const length = [...text].length;
   if (length < 1 || length > MAX_MESSAGE) throw new DomainError('VALIDATION_FAILED', `A message is 1 to ${MAX_MESSAGE} characters`);
-  return text.replace(/\d(?:[\s._\-\u2010-\u2015]{0,3}\d){12,}/g, (run) => `****${run.replace(/\D/g, '').slice(-4)}`);
+  return maskCards(text);
 }
 
 /** Any failure of the partner answers with fixed copy: its own message may repeat what was sent. */
@@ -77,8 +130,10 @@ async function partner<T>(call: () => Promise<T>): Promise<T> {
 
 export class HelpCases {
   private readonly d: HelpCasesDeps;
+  private readonly log: Logger;
   constructor(deps: HelpCasesDeps) {
     this.d = deps;
+    this.log = deps.log ?? createLogger({ service: 'api', market: deps.market });
   }
 
   /** Row first (`opening`), then the partner under the row id, then its case id and `open`. The same key finishes a case left in `opening`. */
@@ -87,7 +142,7 @@ export class HelpCases {
     const kind = KINDS.find((k) => k === input.kind);
     if (!kind) throw new DomainError('VALIDATION_FAILED', 'Unknown kind of case');
     const summary = cleanMessage(input.message);
-    const hash = hashOf(kind, summary);
+    const hash = this.hashOf(REQUEST_HASH, kind, summary);
     const before = await this.byKey(this.d.db, member, key);
     if (!before || before.state === 'opening') await this.refreshAtLimit(member, before?.id);
 
@@ -114,9 +169,16 @@ export class HelpCases {
     });
     if (row.state !== 'opening') return view(row);
 
-    const locale = await this.language(member);
-    const opened = await partner(() => this.d.port.openCase({ kind, memberId: member, summary, locale }, row.id));
-    await linkRef(this.d.db, { entityType: REF, entityId: row.id, provider: row.provider, externalId: opened.caseId });
+    const linked = (): Promise<string | undefined> => refOf(this.d.db, REF, row.id, row.provider);
+    // A retry that finds the partner's id stored only has the row left to finish.
+    if ((await linked()) === undefined) {
+      const locale = await this.language(member);
+      const opened = await partner(() => this.d.port.openCase({ kind, memberId: member, summary, locale }, row.id));
+      if (!(await linkRef(this.d.db, { entityType: REF, entityId: row.id, provider: row.provider, externalId: opened.caseId })) && (await linked()) === undefined) {
+        this.log('help_case_link_failed', { code: 'PARTNER_ID_IN_USE' });
+        throw new DomainError('PROVIDER_UNAVAILABLE', 'The help service is not available; try again');
+      }
+    }
     await this.d.db.query(`update ops.help_case set state = 'open', updated_at = $2 where id = $1 and state = 'opening'`, [row.id, this.d.clock()]);
     return view(await this.own(member, row.id));
   }
@@ -129,22 +191,26 @@ export class HelpCases {
   async get(member: string, caseId: string): Promise<HelpCase & { messages: HelpMessage[] }> {
     const row = await this.own(member, caseId);
     if (row.state === 'opening') return { ...view(row), messages: [] };
-    const found = await this.sync(row);
-    const messages = found.messages.map((m) => ({ from: m.from, text: m.text.slice(0, MAX_PARTNER_TEXT), at: m.at }));
+    const found = await this.sync(member, row);
+    const messages = (found?.messages ?? []).map((m) => ({ from: m.from, text: m.text.slice(0, MAX_PARTNER_TEXT), at: m.at }));
     return { ...view(await this.own(member, caseId)), messages };
   }
 
-  /** An accepted key is marked in `ops.workflow_marker` (hashes only), which is also what the hourly limit counts. */
+  /**
+   * An accepted key is marked in `ops.workflow_marker` (keyed hashes only), which is also what the hourly limit counts, and marked again
+   * once the partner has it: the same key then answers that message again (the port returns the first result for a key it has seen).
+   */
   async addMessage(member: string, caseId: string, message: unknown, key: string): Promise<HelpMessage> {
     await this.requireOn(member);
     const row = await this.own(member, caseId);
     const text = cleanMessage(message);
     if (row.state === 'opening') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This case is not open yet');
-    const { status } = await this.sync(row);
-    if (status === 'resolved' || status === 'closed') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This case is closed');
-
+    const found = await this.sync(member, row);
     const claim = `${member}:${key}`;
-    const value = hashOf(row.id, text);
+    const value = this.hashOf(MESSAGE_HASH, row.id, text);
+    const delivered = (await this.d.db.query(`select 1 from ops.workflow_marker where kind = 'help_message_sent' and claim = $1 and value = $2`, [claim, value])).rows.length > 0;
+    if (!found || (!delivered && (found.status === 'resolved' || found.status === 'closed'))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This case is closed');
+
     await this.locked(member, async (tx) => {
       const prior = await tx.query<{ value: string }>(`select value from ops.workflow_marker where kind = 'help_message' and claim = $1`, [claim]);
       if (prior.rows[0]) {
@@ -163,8 +229,17 @@ export class HelpCases {
 
     const externalId = (await refOf(this.d.db, REF, row.id, row.provider))!;
     const sent = await partner(() => this.d.port.addMessage(externalId, text, `${row.id}:${key}`));
+    await this.d.db.query(
+      `insert into ops.workflow_marker (kind, subject_id, seq, value, claim, created_at)
+       select 'help_message_sent', subject_id, seq, value, claim, $2 from ops.workflow_marker where kind = 'help_message' and claim = $1 on conflict do nothing`,
+      [claim, this.d.clock()],
+    );
     await this.d.db.query('update ops.help_case set updated_at = $2 where id = $1', [row.id, this.d.clock()]);
-    return { from: sent.from, text: sent.text, at: sent.at };
+    return { from: sent.from, text: sent.text.slice(0, MAX_PARTNER_TEXT), at: sent.at };
+  }
+
+  private hashOf(purpose: string, ...parts: string[]): string {
+    return this.d.pii.index(JSON.stringify(parts), purpose).toString('hex');
   }
 
   private async requireOn(member: string): Promise<void> {
@@ -193,11 +268,18 @@ export class HelpCases {
     return r.rows[0]!.n;
   }
 
-  /** At the limit, asks the partner about the open cases first: one it has resolved no longer counts, whether the member read it or not. */
+  /**
+   * At the limit, asks the partner about the open cases first: one it has resolved no longer counts, whether the member read it or not.
+   * Each is asked on its own; one the partner cannot answer for now stays as it is.
+   */
   private async refreshAtLimit(member: string, except?: string): Promise<void> {
     if ((await this.counted(this.d.db, member, except)) < MAX_OPEN) return;
-    const r = await this.d.db.query<Row>(`select ${COLUMNS} from ops.help_case where member_party_id = $1 and state in ('open', 'in_progress')`, [member]);
-    for (const row of r.rows) await this.sync(row);
+    const r = await this.d.db.query<Row>(`select ${COLUMNS} from ops.help_case where member_party_id = $1 and state in ('open', 'in_progress') order by opened_at, id`, [member]);
+    for (const row of r.rows) {
+      await this.sync(member, row).catch((e: unknown) => {
+        if (!(e instanceof DomainError)) throw e;
+      });
+    }
   }
 
   private async own(member: string, caseId: string): Promise<Row> {
@@ -206,11 +288,22 @@ export class HelpCases {
     return row;
   }
 
-  /** Reads the case from the partner and keeps its status on our row. */
-  private async sync(row: Row) {
-    const externalId = (await refOf(this.d.db, REF, row.id, row.provider))!;
-    const found = await partner(() => this.d.port.getCase(externalId));
-    await this.d.db.query('update ops.help_case set state = $2, updated_at = $3 where id = $1 and state <> $2', [row.id, found.status, this.d.clock()]);
+  /**
+   * Reads the case from the partner and keeps its status on our row. A case the partner does not know, or holds for another member, is
+   * recorded `closed` and answers undefined: nothing of it is read or written.
+   */
+  private async sync(member: string, row: Row) {
+    const externalId = await refOf(this.d.db, REF, row.id, row.provider);
+    const answer = await partner(async () => {
+      try {
+        return externalId === undefined ? undefined : await this.d.port.getCase(externalId);
+      } catch (e) {
+        if (e instanceof ConciergeError && e.code === 'UNKNOWN_CASE') return undefined;
+        throw e;
+      }
+    });
+    const found = answer?.memberId === member ? answer : undefined;
+    await this.d.db.query('update ops.help_case set state = $2, updated_at = $3 where id = $1 and state <> $2', [row.id, found?.status ?? 'closed', this.d.clock()]);
     return found;
   }
 

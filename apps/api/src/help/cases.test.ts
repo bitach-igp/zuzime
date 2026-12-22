@@ -1,11 +1,13 @@
 // T-1857 (REQ-MKT-001): a member's help case and its messages through the concierge port, on PGlite and the simulator.
+import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { uuidv7 } from '@zuz/domain';
+import { createLogger, Secret, uuidv7 } from '@zuz/domain';
 import { ConciergeError, ConciergeSimulator, fixedClock, type ConciergePort } from '@zuz/ports';
 import { StaticFlags } from '../billing/capabilities.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
-import { HelpCases } from './cases.ts';
+import { HelpCases, type HelpCasesDeps } from './cases.ts';
 
 let db: TestDatabase;
 let sim: ConciergeSimulator;
@@ -22,6 +24,7 @@ beforeEach(() => {
   // One database for the file: each test's partner ids must be its own.
   freshSimulatorIds([sim]);
   inputs.length = 0;
+  logged.length = 0;
 });
 afterEach(() => vi.restoreAllMocks());
 
@@ -34,9 +37,13 @@ function port(over: Partial<ConciergePort> = {}): ConciergePort {
     ...over,
   };
 }
-const service = (p: ConciergePort = port(), on = true): HelpCases =>
-  new HelpCases({ db, port: p, provider: 'simulator', market: 'IL', flags: new StaticFlags(undefined, { 'concierge.partner': on }), clock: () => now });
+const newPii = () => createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+const pii = newPii();
+const logged: string[] = [];
+const service = (p: ConciergePort = port(), on = true, over: Partial<HelpCasesDeps> = {}): HelpCases =>
+  new HelpCases({ db, port: p, provider: 'simulator', market: 'IL', flags: new StaticFlags(undefined, { 'concierge.partner': on }), clock: () => now, pii, log: createLogger({ service: 'api', write: (l) => void logged.push(l) }), ...over });
 const help = (message = 'Where is my card?') => ({ kind: 'help', message });
+const later = (ms: number): void => void (now = new Date(now.getTime() + ms));
 const partnerCases = (): number => (sim as unknown as { cases: Map<string, unknown> }).cases.size;
 const rows = async (member: string) => (await db.query<{ id: string; state: string }>('select id, state from ops.help_case where member_party_id = $1', [member])).rows;
 const partnerId = async (rowId: string) =>
@@ -97,14 +104,51 @@ describe('T-1857 HelpCases', () => {
 
   it('a card number is masked before it leaves', async () => {
     const [s, m] = [service(), uuidv7()];
-    const c = await s.open(m, help('  Card 4111 1111 1111 1234\nis lost\u0007  '), 'key-pan-1');
-    expect(inputs[0]!.input).toMatchObject({ summary: 'Card ****1234 is lost' });
-    await s.addMessage(m, c.caseId, 'again 4111-1111-1111-1234, 41111111\u200B11111234 and ４１１１１１１１１１１１１２３４', 'key-pan-msg');
-    expect(inputs[1]!.input).toBe('again ****1234, ****1234 and ****1234');
-    await s.addMessage(m, c.caseId, 'order 123456789012', 'key-pan-short');
-    expect(inputs[2]!.input).toBe('order 123456789012');
+    const c = await s.open(m, help('  Card 4111 1111 1111 1111\nis lost\u0007  '), 'key-pan-1');
+    expect(inputs[0]!.input).toMatchObject({ summary: 'Card ****1111 is lost' });
+    let n = 0;
+    const sent = async (text: string): Promise<unknown> => {
+      later(3_600_001);
+      await s.addMessage(m, c.caseId, text, `key-mask-${n++}`);
+      return inputs.at(-1)!.input;
+    };
+    for (const [text, out] of [
+      ['4111 1111 1111 1111', '****1111'],
+      ['4111-1111-1111-1111', '****1111'],
+      ['4111 - 1111 - 1111 - 1111', '****1111'],
+      ['4111.1111.1111.1111', '****1111'],
+      ['4111111111111111', '****1111'],
+      ['3782 822463 10005', '****0005'],
+      ['378282246310005 1234', '****0005 ****'],
+      ['41111111\u200B11111111', '****1111'],
+      ['４１１１１１１１１１１１１１１１', '****1111'],
+      ['٤١١١ ١١١١ ١١١١ ١١١١', '****1111'],
+      ['4111 1111 1111 1111 123', '****1111 ***'],
+      ['4111111111111111123', '****1111***'],
+      // A longer reading passes the check too: the card's own length wins.
+      ['4111 1111 1111 1111 102', '****1111 ***'],
+      ['3782822463100052006', '****0005****'],
+      ['4111 1111 1111 1111 12/27 123', '****1111 **/** ***'],
+      ['4111111111111111 exp 12/27 cvv ١٢٣', '****1111 exp **/** cvv ***'],
+      ['item 1 4111 1111 1111 1111', 'item 1 ****1111'],
+    ]) {
+      expect(await sent(text!), text).toBe(out);
+    }
+    for (const kept of [
+      '10.12.2026 - 20.12.2026',
+      '050-123-4567 052-765-4321',
+      '0501234567 0527654321',
+      '+972 50 123 4567',
+      '212-555-0147 646-555-0199',
+      'IL62 0108 0000 0009 9999 999',
+      'order 1234 5678 9012 3456',
+      'order 1234567890123456',
+      'order 123456789012',
+    ]) {
+      expect(await sent(kept), kept).toBe(kept);
+    }
     for (const bad of ['', '  \n ', 'x'.repeat(501)]) await expect(s.addMessage(m, c.caseId, bad, 'key-pan-bad')).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
-    await s.addMessage(m, c.caseId, 'x'.repeat(500), 'key-pan-max');
+    await sent('x'.repeat(500));
   });
 
   it('medical and emergency kinds are refused', async () => {
@@ -151,7 +195,6 @@ describe('T-1857 HelpCases', () => {
     const s = service(port({ openCase: (i, k) => (inputs.push({ op: 'open', input: i, key: k }), sim.openCase(down.now ? { ...i, summary: 'OUTAGE' } : i, k)) }));
     return { s, down };
   }
-  const later = (ms: number): void => void (now = new Date(now.getTime() + ms));
   const MINUTES_10 = 600_000;
 
   it('a case still opening counts toward the three for 10 minutes only', async () => {
@@ -198,6 +241,114 @@ describe('T-1857 HelpCases', () => {
     const slow = service(port({ openCase: async (i, k) => { meanwhile = await s.open(m, help(), 'key-hold-3').catch((e: unknown) => e); return sim.openCase(i, k); } }));
     expect((await slow.open(m, help(), 'key-hold-0')).status).toBe('open');
     expect(meanwhile).toMatchObject({ code: 'LIMIT_EXCEEDED' });
+  });
+
+  it('the stored hashes are keyed, never a plain hash of the words', async () => {
+    const stored = async (svc: HelpCases, message: string): Promise<string[]> => {
+      const m = uuidv7();
+      const c = await svc.open(m, help(message), 'key-hash-1');
+      await svc.addMessage(m, c.caseId, message, 'key-hash-2');
+      const a = (await db.query<{ request_hash: string }>('select request_hash from ops.help_case where id = $1', [c.caseId])).rows[0]!.request_hash;
+      const marks = (await db.query<{ value: string }>('select value from ops.workflow_marker where subject_id = $1', [m])).rows.map((x) => x.value);
+      const sha = (v: string) => createHash('sha256').update(v).digest('hex');
+      for (const plain of [message, JSON.stringify(['help', message]), JSON.stringify([c.caseId, message])]) expect([a, ...marks]).not.toContain(sha(plain));
+      return [a, marks[0]!.length === 64 ? 'keyed' : 'short'];
+    };
+    const one = await stored(service(), 'yes');
+    const same = await stored(service(), 'yes');
+    const other = await stored(service(port(), true, { pii: newPii() }), 'yes');
+    expect(same[0]).toBe(one[0]);
+    expect(other[0]).not.toBe(one[0]);
+    expect(one[1]).toBe('keyed');
+  });
+
+  it('a message marker changes with the key', async () => {
+    const [m, key] = [uuidv7(), 'key-mark-1'];
+    const c = await service().open(m, help(), 'key-mark-0');
+    await service().addMessage(m, c.caseId, 'yes', key);
+    await expect(service(port(), true, { pii: newPii() }).addMessage(m, c.caseId, 'yes', key)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+  });
+
+  /** Three open cases a millisecond apart, oldest first, with the partner's ids. */
+  async function full(m: string): Promise<{ caseId: string; partner: string }[]> {
+    const out = [];
+    for (const k of ['key-full-1', 'key-full-2', 'key-full-3']) {
+      later(1);
+      const { caseId } = await service().open(m, help(), k);
+      out.push({ caseId, partner: await partnerId(caseId) });
+    }
+    return out;
+  }
+  const failing = (bad: string, code: 'UNKNOWN_CASE' | 'PROVIDER_UNAVAILABLE'): ConciergePort =>
+    port({ getCase: async (id) => { if (id === bad) throw new ConciergeError(code, id); return sim.getCase(id); } });
+
+  it('one case the partner cannot answer for never stops the others being refreshed', async () => {
+    const m = uuidv7();
+    const [a, b] = await full(m);
+    sim.resolve(b!.partner, 'done');
+    expect((await service(failing(a!.partner, 'PROVIDER_UNAVAILABLE')).open(m, help(), 'key-full-4')).status).toBe('open');
+  });
+
+  it('a case the partner does not know is closed and stops counting; an outage closes nothing', async () => {
+    const m = uuidv7();
+    const [a] = await full(m);
+    const down = service(port({ getCase: async () => { throw new ConciergeError('PROVIDER_UNAVAILABLE', 'down'); } }));
+    await expect(down.open(m, help(), 'key-full-4')).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+    expect((await rows(m)).map((r) => r.state)).toEqual(['open', 'open', 'open']);
+    const gone = service(failing(a!.partner, 'UNKNOWN_CASE'));
+    expect((await gone.open(m, help(), 'key-full-4')).status).toBe('open');
+    expect(await gone.get(m, a!.caseId)).toMatchObject({ status: 'closed', messages: [] });
+    await expect(gone.addMessage(m, a!.caseId, 'hi', 'key-full-5')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+  });
+
+  it("a partner case of another member is never read or written through this one", async () => {
+    const [m, other] = [uuidv7(), uuidv7()];
+    const c = await service().open(m, help(), 'key-mine-1');
+    const theirs = service(port({ getCase: async (id) => ({ ...(await sim.getCase(id)), memberId: other }) }));
+    await expect(theirs.addMessage(m, c.caseId, 'hi', 'key-mine-2')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await theirs.get(m, c.caseId)).toMatchObject({ status: 'closed', messages: [] });
+    expect(inputs.filter((i) => i.op === 'add')).toHaveLength(0);
+  });
+
+  it('a partner id that belongs to another case never opens this one', async () => {
+    const [m, other] = [uuidv7(), uuidv7()];
+    const theirs = await service().open(other, help(), 'key-taken-1');
+    const taken = await sim.getCase(await partnerId(theirs.caseId));
+    await expect(service(port({ openCase: async () => taken })).open(m, help('SENTINEL words'), 'key-taken-2')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect((await rows(m)).map((r) => r.state)).toEqual(['opening']);
+    expect(logged).toHaveLength(1);
+    expect(JSON.parse(logged[0]!)).toMatchObject({ level: 'error', event: 'help_case_link_failed' });
+    for (const secret of ['SENTINEL', m, other, theirs.caseId, taken.caseId, (await rows(m))[0]!.id]) expect(logged[0]).not.toContain(secret);
+  });
+
+  it('the answer to a sent message is length-capped', async () => {
+    const m = uuidv7();
+    const c = await service().open(m, help(), 'key-cap-1');
+    const long = service(port({ addMessage: async () => ({ messageId: 'x', from: 'member', text: 'R'.repeat(5_000), at: now.toISOString() }) }));
+    expect((await long.addMessage(m, c.caseId, 'hi', 'key-cap-2')).text).toBe('R'.repeat(2_000));
+  });
+
+  it('a crash after the partner id is stored is finished without asking the partner again', async () => {
+    const m = uuidv7();
+    const broken = { query: (t: string, p?: readonly unknown[]) => (t.includes("set state = 'open'") ? Promise.reject(new Error('gone')) : db.query(t, p)), transaction: db.transaction.bind(db) } as HelpCasesDeps['db'];
+    await expect(service(port(), true, { db: broken }).open(m, help(), 'key-ref-1')).rejects.toThrow('gone');
+    expect((await rows(m))[0]!.state).toBe('opening');
+    inputs.length = 0;
+    expect((await service().open(m, help(), 'key-ref-1')).status).toBe('open');
+    expect(inputs).toHaveLength(0);
+  });
+
+  it('a delivered message is answered again, also once the case is resolved, and reaches the partner once', async () => {
+    const m = uuidv7();
+    const c = await service().open(m, help(), 'key-again-1');
+    const first = await service().addMessage(m, c.caseId, 'hello', 'key-again-2');
+    const lost = service(port({ addMessage: async () => { throw new ConciergeError('PROVIDER_UNAVAILABLE', 'down'); } }));
+    await expect(lost.addMessage(m, c.caseId, 'not sent', 'key-again-3')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    sim.resolve(await partnerId(c.caseId), 'done');
+    expect(await service().addMessage(m, c.caseId, 'hello', 'key-again-2')).toEqual(first);
+    expect((await service().get(m, c.caseId)).messages.filter((x) => x.text === 'hello')).toHaveLength(1);
+    await expect(service().addMessage(m, c.caseId, 'not sent', 'key-again-3')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(service().addMessage(m, c.caseId, 'changed', 'key-again-2')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
   });
 
   it('flag off refuses new cases and messages and keeps reads', async () => {
