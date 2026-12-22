@@ -634,8 +634,8 @@ paths:
         in it is cut to its last 4 digits, and the digits after it are hidden, before it is sent. At most 3 cases are open
         at once (LIMIT_EXCEEDED, nothing is sent). The same key with the same request answers that case; with another kind
         or text it is IDEMPOTENCY_CONFLICT. PROVIDER_UNAVAILABLE: the text is not kept here and may or may not have reached
-        support; the case can stay listed as `opening`. Send the same request with the same key to finish it. No answer time
-        is promised.
+        support; the case can stay listed as `opening`. Send the same request with the same key to finish it; with 3 other
+        cases open by then it answers LIMIT_EXCEEDED. No answer time is promised.
       security: [{ bearer: [] }]
       parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
       requestBody:
@@ -684,7 +684,8 @@ paths:
         REQ-MKT-001. Behind `concierge.partner` (FEATURE_OFF). Member tokens only; open to an account under a recovery hold.
         `message` is cleaned, limited and masked as on openHelpCase and is not stored by this service. Another member's case
         and an unknown id answer the same NOT_FOUND. IDEMPOTENCY_CONFLICT: the case is not open yet, or is resolved or
-        closed, or the key was used for another message. At most 20 messages an hour (LIMIT_EXCEEDED, nothing is sent).
+        closed, or the key was used for another message. At most 20 messages an hour for each member, over all their
+        cases together (LIMIT_EXCEEDED, nothing is sent).
         PROVIDER_UNAVAILABLE: the text is not kept here and may or may not have reached support; send the same text with the
         same key again and it is added once. If the case is resolved or closed by then, that repeat can answer
         IDEMPOTENCY_CONFLICT although the earlier send arrived: read the case to see. No answer time is promised.

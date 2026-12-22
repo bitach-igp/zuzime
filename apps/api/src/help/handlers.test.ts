@@ -201,6 +201,11 @@ describe('help case operations (REQ-MKT-001)', () => {
     } while (cursor && sizes.length < 5);
     expect(sizes).toEqual([20, 20, 3]);
     expect(seen).toEqual(all);
+    // A case opened between two pages is on neither of the later ones, and moves nothing.
+    const first = await m.list();
+    await m.open();
+    const second = await m.list(`?cursor=${(first.body as { nextCursor: string }).nextCursor}`);
+    expect(items(second).map((c) => c['id'])).toEqual(all.slice(20, 40));
     const other = await fresh();
     for (const bad of [uuidv7(), 'x', all[0]!]) expect(problem(await other.list(`?cursor=${bad}`))).toEqual([422, 'VALIDATION_FAILED']);
   });
