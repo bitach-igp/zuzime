@@ -11,6 +11,7 @@ import { StaticFlags } from './capabilities.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { FundingLinkInvite } from './funding-link-invites.ts';
+import { signedUp } from '../test-accounts.ts';
 
 const NOW = new Date('2026-11-10T09:00:00Z');
 const MIN = 60_000;
@@ -59,7 +60,7 @@ beforeAll(async () => {
   for (const who of ['ben', 'ann', 'carol', 'rita', 'dave', 'erin', 'frank']) {
     const partyId = uuidv7(NOW);
     people[who] = { partyId };
-    for (const a of [app, wide, off]) tokens.set(a, { ...tokens.get(a), [who]: (await a.services.tokens.issue({ partyId, deviceId: 'phone', roles: ['member'] })).accessToken });
+    for (const a of [app, wide, off]) tokens.set(a, { ...tokens.get(a), [who]: (await a.services.tokens.issue({ partyId: await signedUp(a.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken });
   }
   for (const who of ['ben', 'carol', 'rita', 'dave', 'erin', 'frank']) await verify(people[who]!.partyId);
 }, 60_000);

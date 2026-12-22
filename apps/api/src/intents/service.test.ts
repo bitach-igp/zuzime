@@ -57,7 +57,7 @@ beforeAll(async () => {
   apiKey = await generateSigningKey();
   app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: apiKey, issuer: 'https://api.zuz.example', clock: () => clock.now(), flags });
   const s = app.services;
-  intents = new IntentService(db, s.transfers, s.stepUp, { p2p: s.p2p, loads: s.loads }, flags, async (_p, i) => void notified.push(i.summary));
+  intents = new IntentService(db, s.transfers, s.stepUp, { p2p: s.p2p, loads: s.loads, cards: s.cards }, flags, async (_p, i) => void notified.push(i.summary));
   ({ principal, device } = await register('+972501234567'));
   await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ('https://a.example/c', 'A', '{}', now())`);
   await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, 'https://a.example/c', $2, $3, 'active', now())`, [grantId, principal.partyId, ['p2p:propose']]);
@@ -107,7 +107,7 @@ describe('IntentService (REQ-AGT-006)', () => {
     expect(await app.services.transfers.byKey(`intent:${over.id}`)).toBeUndefined();
 
     const s = app.services;
-    const off = new IntentService(db, s.transfers, s.stepUp, { p2p: s.p2p, loads: s.loads }, new StaticFlags());
+    const off = new IntentService(db, s.transfers, s.stepUp, { p2p: s.p2p, loads: s.loads, cards: s.cards }, new StaticFlags());
     const small = await proposeP2p(dan.partyId, '100');
     await expect(off.approve(approveReq(await freshStepUp()), small.id, 'k')).rejects.toMatchObject({ code: 'FEATURE_OFF' });
     expect((await intents.get(small.id))!.status).toBe('pending');
@@ -211,7 +211,7 @@ describe('approving a load intent (T-1009)', () => {
 
   it('the wallet flag off answers FEATURE_OFF and the intent stays pending; a load into the other purse converts at the club rate less the plan markup (T-0517, T-0519)', async () => {
     const s = app.services;
-    const off = new IntentService(db, s.transfers, s.stepUp, { p2p: s.p2p, loads: s.loads }, new StaticFlags(undefined, { 'p2p.enabled': true }));
+    const off = new IntentService(db, s.transfers, s.stepUp, { p2p: s.p2p, loads: s.loads, cards: s.cards }, new StaticFlags(undefined, { 'p2p.enabled': true }));
     const i = await proposeLoad(principal.partyId, '10000', 'USD');
     await expect(approve(i.id, { method: 'card', paymentMethodId: 'pm_ok', purseCurrency: 'ILS' }, off)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
     expect((await intents.get(i.id))!.status).toBe('pending');
