@@ -10,6 +10,7 @@
 // goes once under the notice's SMS key, and only the markers (never an in-process cache) keep a second run from sending again.
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
+import { ExpoPushNotifyAdapter } from '@zuz/adapters';
 import { money, uuidv7 } from '@zuz/domain';
 import { fixedClock, MemberAccountError, MemberAccountSimulator, NotifyError, NotifyService, NotifySimulator, type AdvanceableClock, type Delivery, type MemberAccountPort, type MemberAccountTransaction, type Notification, type NotifyPort } from '@zuz/ports';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
@@ -953,7 +954,8 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       clock.now = at;
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, deferred: 1, failed: 0 });
     }
-    expect(w.sms.attempts).toBeGreaterThan(0); // the push was tried at night
+    // Calls to the port by 06:59: a refused token is cleared and not asked again; otherwise each run asks for the push, under the one key.
+    expect(w.sms.attempts).toBe(code === 'INVALID_RECIPIENT' ? 1 : 2);
     expect(w.sms.sent).toHaveLength(0);
     expect(await markers(s.enrolment)).toBe(0);
     clock.now = SEVEN;
@@ -975,6 +977,60 @@ describe('PerDiemNotices by push first (T-1613)', () => {
     expect(await again.sweeper().sweep(NOW)).toMatchObject({ sent: 0 });
     expect(again.sms2.sent.map((n) => n.channel)).toEqual(['push']);
     expect(w.sms.sent).toHaveLength(0);
+  });
+
+  /** The Expo adapter over a fake transport, ONE instance for every run (it answers a repeated key from its store); `refused` tokens get DeviceNotRegistered. */
+  const expoPush = () => {
+    const asked: string[] = [];
+    const refused = new Set<string>();
+    const fetch = (async (_url: unknown, init?: { body?: unknown }) => {
+      const [m] = JSON.parse(String(init?.body)) as { to: string }[];
+      asked.push(m!.to);
+      const ticket = refused.has(m!.to) ? { status: 'error', details: { error: 'DeviceNotRegistered' } } : { status: 'ok', id: randomUUID() };
+      return new Response(JSON.stringify({ data: [ticket] }));
+    }) as typeof globalThis.fetch;
+    const text = { title: { en: 't', he: 't' }, body: { en: 'b', he: 'b' } };
+    return { asked, refused, adapter: new ExpoPushNotifyAdapter({ templates: { [CREDIT_TEMPLATE]: text, [DEBIT_TEMPLATE]: text }, fetch }) };
+  };
+  /** `nightWorld` with the Expo adapter for the push and the simulator for the SMS; `run` is one sweep with a new NotifyService over the same adapters. */
+  const expoNight = async () => {
+    const night = await nightWorld();
+    const expo = expoPush();
+    const port: NotifyPort = { send: (n, key) => (n.channel === 'push' ? expo.adapter.send(n, key) : night.w.sms.send(n, key)), getDelivery: (id) => expo.adapter.getDelivery(id) };
+    const run = () => night.w.sweeper(night.w.bank, false, db, notifierOf(new NotifyService(port, new PostgresPreferenceStore(db), () => night.clock.now), port)).sweep(NOW);
+    const register = (pushToken: string) => night.w.identity.upsertDevice({ partyId: night.s.party, deviceId: 'dev-0', firstSeenAt: T0, lastSeenAt: NOW.toISOString(), pushToken });
+    const tokens = async () => (await night.w.identity.listDevices(night.s.party)).map((d) => d.pushToken);
+    return { ...night, expo, run, register, tokens };
+  };
+  const NEXT = 'ExponentPushToken[member-next]';
+
+  it('a token refused at 23:30 is cleared, the next token gets the push on the next run and stays, and no SMS follows', async () => {
+    const { w, s, clock, expo, run, register, tokens } = await expoNight();
+    expo.refused.add(TOKEN);
+    expect(await run()).toMatchObject({ sent: 0, deferred: 1, tokensCleared: 1 });
+    expect(await tokens()).toEqual([undefined]);
+    await register(NEXT);
+    expect(await run()).toMatchObject({ sent: 1, deferred: 0, tokensCleared: 0 });
+    expect(await tokens()).toEqual([NEXT]);
+    expect(await markers(s.enrolment)).toBe(1);
+    clock.now = SEVEN;
+    expect(await run()).toMatchObject({ sent: 0 });
+    expect(expo.asked).toEqual([TOKEN, NEXT]);
+    expect(w.sms.sent).toHaveLength(0);
+  });
+
+  it('a second refused token is cleared on its own answer, and one SMS goes after quiet hours', async () => {
+    const { w, clock, expo, run, register, tokens } = await expoNight();
+    expo.refused.add(TOKEN).add(NEXT);
+    expect(await run()).toMatchObject({ deferred: 1, tokensCleared: 1 });
+    await register(NEXT);
+    expect(await run()).toMatchObject({ deferred: 1, tokensCleared: 1 });
+    expect(expo.asked).toEqual([TOKEN, NEXT]);
+    expect(await tokens()).toEqual([undefined]);
+    clock.now = SEVEN;
+    expect(await run()).toMatchObject({ sent: 1 });
+    expect(await run()).toMatchObject({ sent: 0 });
+    expect(w.sms.sent.map((n) => n.channel)).toEqual(['sms']);
   });
 });
 

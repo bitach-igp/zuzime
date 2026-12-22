@@ -12,12 +12,13 @@
 // The channel is the per-diem notices' (T-1613, T-1646): push to the most recently seen device with a token seen within PUSH_DEVICE_MAX_AGE_DAYS, else SMS; a
 // push answered `failed` goes by SMS, and a refused token is cleared by compare-and-clear. The gate (opt-out, allowed channels, quiet hours) is NotifyService's:
 // quiet hours hold back the SMS only (T-1910), so a push goes at any hour, and after a failed push at night the SMS goes when they end.
-// The notify key is `load-notice:{transferId}:{event}` (the push adds `:push`, so its cached answer never meets the SMS). The write-once marker `load_notice`
+// The notify key is `load-notice:{transferId}:{event}`; the push adds `:push:{token hash}` (T-1910), so its cached answer never meets the SMS, nor another token. The write-once marker `load_notice`
 // follows an answer; a quiet-hours deferral (of the SMS) or a throw writes none and a later run sends. Keys are deduped in one process only, so, as with the per-diem notices,
-// a crash between the send and the marker can repeat a notice from a new process. Overlapping runs are kept apart by the caller (T-1783), which also never
+// a crash between the send and the marker can repeat a notice from a new process (and, from the same one, a push to a token the member changed to since). Overlapping runs are kept apart by the caller (T-1783), which also never
 // `flush`es the NotifyService.
 // Limits (T-1783): `mayStart` is asked before each load, and LOAD_NOTICE_MAX_THROWS loads in a row whose send or read threw end the run; any answer starts
 // that count again. A load not reached has no marker, so a later run tells it, and the report says `stopped`.
+import { createHash } from 'node:crypto';
 import type { NotifyService, Notification } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -160,7 +161,7 @@ export class LoadNotices {
 
     let pushFailed = false;
     if (device?.pushToken) {
-      const o = await this.d.notify.send(partyId, { channel: 'push', to: device.pushToken, ...notice }, `${key}:push`);
+      const o = await this.d.notify.send(partyId, { channel: 'push', to: device.pushToken, ...notice }, `${key}:push:${createHash('sha256').update(device.pushToken).digest('hex').slice(0, 16)}`);
       if (o.action === 'deferred') return 'deferred';
       if (o.action === 'sent') {
         if (o.delivery.status !== 'failed') return 'sent';

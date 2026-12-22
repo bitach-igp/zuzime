@@ -5,11 +5,11 @@
 // `sweep(now)`: flag off or no port answers all zeros with NO vendor call. Else the accounts are the `perdiem_account` refs under
 // `provider` whose `org.member` row is verified or active and has a party, in pages of 200 by entity_id. For each row of the lookback window,
 // h = sha256("{provider}:{transactionRef}"). A marker of kind `perdiem_txn_notice` with claim h means done. Otherwise: send (key
-// `perdiem-txn:{h}`), THEN putMarker. A crash between them is a replay the notify key absorbs, never a lost notice; a row already marked is
-// never sent. LIMIT: "never two" holds within ONE process only. The notify key is deduped by each adapter's in-memory IdempotencyStore, so a
+// `perdiem-txn:{h}`), THEN putMarker. A crash between them is a replay the notify key absorbs (a push only to the same token, see T-1910 below),
+// never a lost notice; a row already marked is never sent. LIMIT: "never two" holds within ONE process only. The notify key is deduped by each adapter's in-memory IdempotencyStore, so a
 // crash between the send and the marker, or two worker replicas (or overlapping runs), can send a row twice. T-1224 must run this job on a
 // single worker with no overlapping runs until a durable key store or a claim-before-send exists (owner decision pending). Two sweeps in one
-// process (one adapter) send once and the marker claim lets one of them count it.
+// process (one adapter) that see the same token send once and the marker claim lets one of them count it.
 // The SMS carries the amount and currency only (the pattern of P2pSendService.notify): never the memo (untrusted, may name a person), a ref,
 // a name or a balance. The marker's claim is the hash and its value the enrolment id: no phone, name or vendor ref is stored. A member with
 // no phone is marked and skipped; an opt-out or a channel refusal ('suppressed') and a delivery reported `failed` (a bounced or unsubscribed
@@ -32,7 +32,7 @@
 // lookback ends and is never given up early (a channel outage must not drop notices). A quiet-hours deferral is not an attempt.
 // Both paths dedupe: a row the bank path already told holds the bank path's claim and is not read here, and a projection notice writes the bank path's claim
 // FIRST and its own claim second, so a crash between the two leaves the bank claim (the row then counts as told for both sources: a miss would need the
-// reverse order, where a flag turned off would send it again); a crash before either is the replay the notify key absorbs, as on the bank path. The projection
+// reverse order, where a flag turned off would send it again); a crash before either is the replay the notify key absorbs as far as it does on the bank path. The projection
 // notice's notify key (`perdiem-txn:{entry hash}`) differs from the bank path's, so the in-memory key store does not dedupe across the two sources: that is
 // carried by the claims, and, like the bank path, by the ONE-replica, no-overlap rule for this sweep (two overlapping sweeps can both pass the claim read).
 // An entry whose bank key has no `|` cannot be matched to the bank path's claim: it is counted in `failed`, skipped, and never sent (ProjectionService always
@@ -42,11 +42,14 @@
 // T-1613, the channel (both sources, one `tell`): a member with a push token is told by PUSH, and by SMS only when none is registered or the push comes back
 // `failed`. The token is the one on the member's most recently seen device that has one (`listDevices`, newest `lastSeenAt`: the pattern of dunning and eSIM
 // notices), looked up once per account per run and only when a row needs telling. A push the channel accepted is never followed by an SMS. The push has its own
-// notify key (`{noticeKey}:push`) and the SMS keeps `{noticeKey}` as before: an adapter caches a delivery per key, so a failed push under the SMS's key would answer
+// notify key (`{noticeKey}:push:{token hash}`, T-1910) and the SMS keeps `{noticeKey}` as before: an adapter caches a delivery per key, so a failed push under the SMS's key would answer
 // the fallback with the failed push. The claim marker is written after either channel's answer, so a replay after the fallback sends nothing on either. The
 // existing gate (opt-out, per-channel allow-list, quiet hours: NotifyService) runs ahead of the channel, per send and unchanged: quiet hours hold back the SMS only (T-1910), so a
 // push goes at night and its row is marked at once; a push answered `failed` at night owes the SMS, which waits for the end of quiet hours while the row stays unmarked
-// (a later run tries the push again under its own key, then the SMS: the member gets one of the two). A push 'suppressed' as opted out is an answer for every channel: marked, no SMS; a push 'suppressed' as
+// (a later run asks again for a push: to the same token under the same key, which answers as before while the process lives, or to another token of the member under its own
+// key; when none is accepted, the SMS: the member gets one of the two). So the answer for one token is never taken for another's, and only the token that was refused is
+// cleared. The other side of it: a marker write that fails after an accepted push can be followed by a second push if the member's token has changed by the next run (the
+// receipt record stays the first push's). A push 'suppressed' as opted out is an answer for every channel: marked, no SMS; a push 'suppressed' as
 // channel_not_allowed (the member's money allow-list has no push) goes on to the SMS, which meets the same gate, so a list with no SMS either ends suppressed there and the
 // row is marked; neither case is counted failed. A push whose send THROWS keeps T-1224's behaviour for a thrown send: counted failed, row unmarked,
 // retried next run; it does not fall back. The push carries what the SMS carries (template, amount and currency, locale en, category money) and nothing more.
@@ -178,8 +181,11 @@ export interface PerDiemNoticeSweep {
 /** The hex SHA-256 of `{provider}:{transactionRef}`: the notice's claim and the base of its notify key. */
 export const noticeHash = (provider: string, transactionRef: string): string => createHash('sha256').update(`${provider}:${transactionRef}`).digest('hex');
 export const noticeKey = (h: string): string => `perdiem-txn:${h}`;
-/** The notify key of the push (T-1613): the SMS keeps `noticeKey`, so a failed push's cached answer never meets the fallback SMS. */
-export const pushNoticeKey = (h: string): string => `${noticeKey(h)}:push`;
+/**
+ * The notify key of the push (T-1613): the SMS keeps `noticeKey`, so a failed push's cached answer never meets the fallback SMS. It names the token by a short hash
+ * (T-1910), never the token itself: an adapter answers a repeated key from its store, and that answer belongs to one token.
+ */
+export const pushNoticeKey = (h: string, token: string): string => `${noticeKey(h)}:push:${sha256Hex(token).slice(0, 16)}`;
 
 /**
  * The page of per-diem projection accounts the projection sweep reads (T-1447, T-1648): $1 the `projection_account` ref type, $2 the provider, $3 the last
@@ -327,7 +333,7 @@ export class PerDiemNotices {
     let pushFailed = false;
     if (reach.push) {
       try {
-        const o = await this.d.notify.send(partyId, { channel: 'push', to: reach.push.token, template, locale: 'en', data: { amount, currency }, category: 'money' }, pushNoticeKey(h));
+        const o = await this.d.notify.send(partyId, { channel: 'push', to: reach.push.token, template, locale: 'en', data: { amount, currency }, category: 'money' }, pushNoticeKey(h, reach.push.token));
         if (o.action === 'deferred') {
           out.deferred += 1;
           return 'deferred';
