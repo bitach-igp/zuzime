@@ -6,19 +6,11 @@ import { Banner, Button, Card, ListRow, Screen, Skeleton } from '../src/componen
 import { t, useLocale } from '../src/i18n.ts';
 import { useStore } from '../src/model.ts';
 import { useRouter } from '../src/navigation.ts';
+import { useSeenStore } from '../src/seen-store.ts';
 import { useSession } from '../src/session.ts';
 import { partyIdOf } from './pay/pay.model.ts';
-import { createIntentGate, createIntentModel, type IntentModel, type IntentSeenStore } from './intent.model.ts';
+import { createIntentGate, createIntentModel, type IntentModel } from './intent.model.ts';
 import { useRequestLinksOn } from './pay/request-link.tsx';
-
-/** The browser's localStorage when there is one and it can be read; otherwise none (the gate then keeps it in memory). */
-export function seenStore(): IntentSeenStore | undefined {
-  try {
-    return typeof localStorage === 'undefined' ? undefined : localStorage;
-  } catch {
-    return undefined;
-  }
-}
 
 export default function IntentScreen() {
   const api = useApi();
@@ -27,9 +19,10 @@ export default function IntentScreen() {
   const router = useRouter();
   const session = useSession();
   const account = partyIdOf(session.accessToken());
+  const seen = useSeenStore();
   const model = useMemo(
-    () => createIntentModel({ status: api.status, gate: createIntentGate({ store: seenStore(), accountId: account }), router, requestLink: linksOn === true }),
-    [api, router, account, linksOn],
+    () => createIntentModel({ status: api.status, gate: createIntentGate({ store: seen, accountId: account }), router, requestLink: linksOn === true }),
+    [api, router, account, linksOn, seen],
   );
   return <IntentView model={model} />;
 }
