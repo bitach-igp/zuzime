@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-pinpoint-sms-voice-v2": "3.1170.0",
+    "@aws-sdk/client-secrets-manager": "3.1170.0",
     "@aws-sdk/client-sesv2": "3.1170.0",
     "@simplewebauthn/server": "14.1.0",
     "@zuz/domain": "workspace:*",
