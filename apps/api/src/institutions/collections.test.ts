@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -21,6 +22,7 @@ const NOW = new Date('2026-11-10T09:00:00Z');
 let member = '';
 let access = '';
 let stepUpToken = '';
+let passkey: SimPasskeyDevice;
 let staffToken = '';
 let otherStaffToken = '';
 const INST = uuidv7(NOW);
@@ -41,6 +43,7 @@ beforeAll(async () => {
   const started = await s.otp.start({ phone: '+972509000001', locale: 'he' });
   const verified = await s.otp.verify({ otpId: started.otpId, code: SIM_OTP_CODE, purpose: 'register' });
   const device = new SimPasskeyDevice();
+  passkey = device;
   const r1 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: 'iphone-1', deviceName: 'Noa' });
   const r2 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: 'iphone-1', deviceName: 'Noa', response: await device.register(r1.options!) });
   access = r2.tokens!.accessToken;
@@ -155,5 +158,41 @@ describe('TST-INS-006', () => {
     expect(sheet).toHaveLength(7);
     expect((await dispatch(app, { method: 'GET', url: `/v1/institutions/${INST}/collections/export?month=2026-11&format=pdf`, headers: { authorization: `Bearer ${staffToken}` }, rawBody: '', now: NOW })).body).toMatchObject({ code: 'VALIDATION_FAILED' });
     expect((await dispatch(app, { method: 'GET', url: `/v1/institutions/${INST}/collections/export?month=2026-11&format=csv`, headers: { authorization: `Bearer ${otherStaffToken}` }, rawBody: '', now: NOW })).body).toMatchObject({ code: 'FORBIDDEN' });
+  });
+});
+
+describe('TST-AUTH-003: the 24-hour recovery hold covers paying a fee item (T-1883)', () => {
+  // The last minute of a hold: it started RECOVERY_HOLD_MS before `until`.
+  const started = NOW.getTime() + 60_000 - RECOVERY_HOLD_MS;
+  const until = new Date(started + RECOVERY_HOLD_MS);
+  const before = new Date(until.getTime() - 1);
+  const refusal = { status: 403, body: { code: 'RECOVERY_HOLD', restrictedUntil: until.toISOString() } };
+  let held: Record<string, string>;
+  beforeAll(async () => {
+    const s = app.services;
+    await s.identity.setRestriction(member, until.toISOString(), 'otp_recovery');
+    const token = (await s.tokens.issue({ partyId: member, deviceId: 'iphone-1', roles: ['member'] })).accessToken;
+    const principal = await s.tokens.verifyAccess(token);
+    const su = await s.stepUp.start(principal);
+    const stepUp = (await s.stepUp.complete(principal, await passkey.authenticate(su.options))).stepUpToken;
+    held = { authorization: `Bearer ${token}`, 'idempotency-key': 'pay-held-1', 'x-step-up': stepUp };
+  });
+  const written = async () => ({
+    fees: (await db.query('select * from org.fee_item order by id')).rows,
+    transfers: (await db.query('select count(*)::int as n from ops.transfer')).rows[0],
+    journals: (await db.query('select count(*)::int as n from ledger.journal')).rows[0],
+    audit: (await db.query('select count(*)::int as n from audit.entry')).rows[0],
+  });
+
+  it('pay is refused to the last millisecond and writes nothing, works when the hold ends, its replay is refused, and viewing stays open', async () => {
+    const id = uuidv7(NOW);
+    await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at) values ($1, $2, $3, 'Books', 1000, 'ILS', 'due', '2026-11-30')`, [id, INST, member]);
+    const payAt = (now: Date) => dispatch(app, { method: 'POST', url: `/v1/fee-items/${id}/pay`, headers: held, rawBody: '', now });
+    const untouched = await written();
+    for (const now of [NOW, before]) expect(await payAt(now)).toMatchObject(refusal);
+    expect(await written()).toEqual(untouched);
+    expect((await dispatch(app, { method: 'GET', url: '/v1/fee-items', headers: held, rawBody: '', now: NOW })).status).toBe(200);
+    expect((await payAt(until)).status).toBe(200);
+    expect(await payAt(before)).toMatchObject(refusal);
   });
 });

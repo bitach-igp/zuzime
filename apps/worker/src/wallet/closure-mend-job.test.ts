@@ -30,7 +30,7 @@ describe('ClosureMendJob (T-1350)', () => {
     expect(CLOSURE_MEND_LIMIT).toBe(50);
     const { db } = dbWith([]);
     const job = new ClosureMendJob({ db, audit: {}, revoker: { revokeForClosure: async () => undefined } } as unknown as MendDeps, () => NOW);
-    expect(await job.run()).toEqual({ ranAt: NOW.toISOString(), marked: 0, audited: 0, revoked: 0, erased: 0, errors: 0 });
+    expect(await job.run()).toEqual({ ranAt: NOW.toISOString(), marked: 0, audited: 0, grantsEnded: 0, revoked: 0, erased: 0, errors: 0 });
   });
 
   it('keeps its cursor between runs: a full page continues after its last member, a short page wraps', async () => {
