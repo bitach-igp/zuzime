@@ -17,7 +17,8 @@ import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { dispatch } from '../server.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
-import { claimSendKey, closeSendKey, insertSend, mintSendIds, sendByKey, type PerDiemSend } from '../wallet/per-diem-send-store.ts';
+import { putMarker } from '../ops/workflow-marker.ts';
+import { claimSendKey, CLOSED_KEY_KIND, closedKeySubject, closeSendKey, insertSend, isClosed, mintSendIds, sendByKey, type PerDiemSend } from '../wallet/per-diem-send-store.ts';
 import { P2P_ENTITLEMENT } from './limits.ts';
 import { settleKey } from './send.ts';
 
@@ -43,14 +44,15 @@ const holdAfter = (marker: string) => {
   };
   return { entered, release, hook };
 };
-/** The pool, with each transaction tagged by the side's name and, for the holding side, the barrier after each statement. */
-const side = (base: Database, name: string, hook?: (sql: string) => Promise<void>): Database => ({
+/** The pool, with each transaction tagged by the side's name, a barrier after each statement of the holding side, or one before a statement. */
+const side = (base: Database, name: string, hook?: (sql: string) => Promise<void>, before?: (sql: string) => Promise<void>): Database => ({
   query: (t, p) => base.query(t, p),
   transaction: <T,>(fn: (tx: SqlClient) => Promise<T>): Promise<T> =>
     base.transaction(async (raw) => {
       await tagTransaction(raw, name);
       return fn({
         query: async <R,>(t: string, p?: readonly unknown[]): Promise<QueryResult<R>> => {
+          if (before) await before(t);
           const r = await raw.query<R>(t, p);
           if (hook) await hook(t);
           return r;
@@ -195,6 +197,64 @@ run('one key, one rail and one limit on real Postgres (two connections as club_a
       expect(rows.journals).toBe(rows.ledger);
     }
   }, 60_000);
+
+  /**
+   * A request that has read "no send under this key" and opened its insert transaction, stopped just before it takes the key, while `meanwhile`
+   * runs to its end. Then it goes on.
+   */
+  async function late<T>(request: (db: Database) => Promise<T>, meanwhile: () => Promise<void>): Promise<PromiseSettledResult<T>> {
+    const h = holdAfter('member-send-key');
+    const running = request(side(appDb, roundNames('t1731', 'late').late, undefined, h.hook));
+    running.catch(() => undefined);
+    try {
+      await Promise.race([h.entered, running]);
+      await meanwhile();
+    } finally {
+      h.release();
+    }
+    return (await Promise.allSettled([running]))[0]!;
+  }
+  /** No call of the store leaves both a transfer and a closed marker; `marker` puts one there, to show the transfer is read first. */
+  async function close(partyId: string, key: string, marker: boolean): Promise<void> {
+    await expect(closeSendKey(appDb, partyId, key)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', extra: { reason: 'other_operation' } });
+    expect(await isClosed(appDb, partyId, key)).toBe(false);
+    if (marker) await putMarker(appDb, { kind: CLOSED_KEY_KIND, subjectId: closedKeySubject(partyId, key), value: 'closed' });
+  }
+
+  it.each([false, true])('two ledger requests under one key, the second late: it replays the first, with one journal (marker standing: %s)', async (marker) => {
+    const [a, b] = await pair();
+    const key = `late-l-${rnd()}`;
+    let first: string | undefined;
+    const out = await late((db) => ledgerSend(db, a, b, key), async () => {
+      first = (await ledgerSend(appDb, a, b, key)).id;
+      await close(a, key, marker);
+    });
+    expect(value(out)).toMatchObject({ id: first, state: 'settled' });
+    expect(await under(key)).toEqual(LEDGER);
+  }, 30_000);
+
+  it.each([false, true])('a per-diem request late behind a ledger send under its key: the plain 409, never start_new_send (marker standing: %s)', async (marker) => {
+    const [a, b] = await pair();
+    const key = `late-x-${rnd()}`;
+    const out = await late((db) => perDiemSend(db, a, key), async () => {
+      await ledgerSend(appDb, a, b, key);
+      await close(a, key, marker);
+    });
+    expect(reason(out)).toMatchObject({ ...TAKEN, extra: {} });
+    expect(await under(key)).toEqual(LEDGER);
+  }, 30_000);
+
+  it('two per-diem requests under one key, the second late: the close answers the first send and the second replays it', async () => {
+    const [a] = await pair();
+    const key = `late-p-${rnd()}`;
+    let first: string | undefined;
+    const out = await late((db) => perDiemSend(db, a, key), async () => {
+      first = (await perDiemSend(appDb, a, key)).id;
+      expect(await closeSendKey(appDb, a, key)).toMatchObject({ id: first });
+    });
+    expect(value(out).id).toBe(first);
+    expect(await under(key)).toEqual(PER_DIEM);
+  }, 30_000);
 
   it.each(['per_diem', 'ledger'] as const)('a close first: the %s insert under the key waits and is refused, and nothing is recorded', async (rail) => {
     const [a, b] = await pair();

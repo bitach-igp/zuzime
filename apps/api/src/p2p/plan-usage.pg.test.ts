@@ -1,7 +1,7 @@
 // T-1431 (TST-PAY-002) on real Postgres. G2: one member's sends in TWO currencies share no wallet lock (the lock is per wallet account), yet the plan's
 // P2P counter is one number. PGlite is one connection and cannot overlap them; here an owner transaction holds the member's usage row and both sends
-// are parked inside their posting transactions (the
-// second behind the first on the member's limit lock since T-1731), then released together: exactly one settles, the other fails before its money moves.
+// are parked inside their posting transactions (the second behind the first on the member's limit lock since T-1731), then released together:
+// exactly one settles, the other fails before its money moves.
 // Runs only when TEST_PG_URL (owner: seeds, the row lock, `pg_stat_activity`, the reads) and TEST_PG_URL_APP (`club_app`: the app under test, so the
 // `update` grant on billing.entitlement_usage is exercised by the real role) both name a migrated Postgres 16; see
 // handoff/desktop/T-1431-plan-usage-race.md. A skip is a failure there. "Waiting" is observed in `pg_stat_activity` (bounded 10 s), never slept for.

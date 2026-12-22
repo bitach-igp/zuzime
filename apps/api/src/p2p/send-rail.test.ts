@@ -14,13 +14,13 @@ import { makeRequest } from '../test-http.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
-import { claimSendKey, closeSendKey, insertSend, mintSendIds, moveSend, type SendRail, type SendState } from '../wallet/per-diem-send-store.ts';
+import { putMarker } from '../ops/workflow-marker.ts';
+import { claimSendKey, CLOSED_KEY_KIND, closedKeySubject, closeSendKey, insertSend, isClosed, mintSendIds, moveSend, type SendRail, type SendState } from '../wallet/per-diem-send-store.ts';
 import { holdKey } from './holds.ts';
 import { settleKey } from './send.ts';
 
 const NOW = new Date('2026-12-22T09:00:00Z');
 const LATER = new Date(NOW.getTime() + 2 * 60 * 60_000);
-const CLOSED_KIND = 'per_diem_send_key_closed';
 
 let db: TestDatabase;
 let app: App;
@@ -115,7 +115,7 @@ describe('one key, one rail (TST-PAY-005)', () => {
     expect((await send(a, b, 'rail-shared-key')).body).toMatchObject({ state: 'settled' });
   });
 
-  it('a ledger replay answers as before, even over a per-diem send or a closed marker recorded under its key afterwards', async () => {
+  it('a ledger replay answers as before, even over a per-diem send or a closed marker recorded under its key', async () => {
     const [a, b] = [await register(), await register()];
     await fund(a);
     const first = await send(a, b, 'rail-replay-1');
@@ -125,9 +125,12 @@ describe('one key, one rail (TST-PAY-005)', () => {
     await perDiemSend(a.partyId, 'rail-replay-1');
     expect((await send(a, b, 'rail-replay-1')).body).toEqual(first.body);
 
+    // No call of the store writes both; a marker put there directly still loses to the transfer.
     const second = await send(a, b, 'rail-replay-2');
-    expect(await closeSendKey(db, a.partyId, 'rail-replay-2')).toBeUndefined();
+    await putMarker(db, { kind: CLOSED_KEY_KIND, subjectId: closedKeySubject(a.partyId, 'rail-replay-2'), value: 'closed' });
     expect((await send(a, b, 'rail-replay-2')).body).toEqual(second.body);
+    await claim(a.partyId, 'rail-replay-2', 'ledger');
+    await expect(claim(a.partyId, 'rail-replay-2', 'per_diem')).rejects.toMatchObject({ ...CONFLICT, extra: {} });
     expect(await available(a)).toBe(98_000n);
   });
 
@@ -152,7 +155,7 @@ describe('one key, one rail (TST-PAY-005)', () => {
 });
 
 describe('closeSendKey (TST-PAY-005)', () => {
-  const markers = async () => count('ops.workflow_marker where kind = $1', [CLOSED_KIND]);
+  const markers = async () => count('ops.workflow_marker where kind = $1', [CLOSED_KEY_KIND]);
 
   it('with no send it closes the key: twice is the same, and both rails refuse it for that member alone', async () => {
     const [a, b] = [await register(), await register()];
@@ -167,6 +170,20 @@ describe('closeSendKey (TST-PAY-005)', () => {
     expect(await count('ops.transfer where idempotency_key = $1', ['close-empty-1'])).toBe(0);
     await claim(b.partyId, 'close-empty-1', 'per_diem');
     expect((await send(b, a, 'close-empty-1')).body).toMatchObject({ state: 'settled' });
+  });
+
+  it('a key that the member\'s own transfer holds is never reported as unsent: 409, and no marker', async () => {
+    const [a, b] = [await register(), await register()];
+    await fund(a);
+    expect((await send(a, b, 'close-ledger-1')).status).toBe(201);
+    const before = await markers();
+    for (const key of ['close-ledger-1', `fund-${a.partyId}`]) await expect(closeSendKey(db, a.partyId, key)).rejects.toMatchObject({ ...CONFLICT, extra: { reason: 'other_operation' } });
+    expect(await markers()).toBe(before);
+    expect(await isClosed(db, a.partyId, 'close-ledger-1')).toBe(false);
+    // Another member sent nothing under it, so for them it closes; the sender's replay is untouched.
+    expect(await closeSendKey(db, b.partyId, 'close-ledger-1')).toBeUndefined();
+    expect(await isClosed(db, b.partyId, 'close-ledger-1')).toBe(true);
+    expect((await send(a, b, 'close-ledger-1')).body).toMatchObject({ state: 'settled' });
   });
 
   it('with a send, in every state, it answers the send, writes no marker and changes nothing', async () => {
@@ -184,8 +201,8 @@ describe('closeSendKey (TST-PAY-005)', () => {
   it('the marker is never deleted or changed as club_app', async () => {
     const a = await register();
     await closeSendKey(db, a.partyId, 'close-forever-1');
-    await expect(db.asRole('club_app', (q) => q.query('delete from ops.workflow_marker where kind = $1', [CLOSED_KIND]))).rejects.toThrow(/only a failed-owner marker/);
-    await expect(db.asRole('club_app', (q) => q.query(`update ops.workflow_marker set kind = 'x' where kind = $1`, [CLOSED_KIND]))).rejects.toThrow(/permission denied/);
+    await expect(db.asRole('club_app', (q) => q.query('delete from ops.workflow_marker where kind = $1', [CLOSED_KEY_KIND]))).rejects.toThrow(/only a failed-owner marker/);
+    await expect(db.asRole('club_app', (q) => q.query(`update ops.workflow_marker set kind = 'x' where kind = $1`, [CLOSED_KEY_KIND]))).rejects.toThrow(/permission denied/);
     await expect(claim(a.partyId, 'close-forever-1', 'per_diem')).rejects.toMatchObject(CLOSED);
   });
 });

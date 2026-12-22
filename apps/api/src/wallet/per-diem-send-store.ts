@@ -5,8 +5,9 @@
 //
 // ONE KEY, ONE RAIL (T-1731). A member's Idempotency-Key names one send: a ledger send (`ops.transfer`) or a per-diem send (this table), never both.
 // Whoever creates either one calls `claimSendKey` in the transaction of the insert, so the look at the other rail and the insert are one step. A key
-// can also be closed for good (`closeSendKey`): a write-once marker under the same lock, so a request that is late or still running either inserted
-// first or never inserts. No clock is involved.
+// that carries nothing can also be closed for good (`closeSendKey`): a write-once marker under the same lock, so a request that is late or still
+// running either inserted first or never inserts. A transfer under the key is always read before the marker: a closed key never turns the replay of
+// a send that exists into an invitation to start a new one. No clock is involved.
 //
 // LOCK ORDER of a send, both rails (every lock is held to the end of its transaction; a transaction takes only the ones on its line, left to right):
 //   ledger insert          member-send-key:{key} -> the new ops.transfer row
@@ -225,7 +226,7 @@ export type SendRail = 'ledger' | 'per_diem';
 /** `ops.workflow_marker` kind of a key closed for good (T-1731): subject a uuid derived from sha256 of `{partyId}:{key}`. Never deleted. */
 export const CLOSED_KEY_KIND = 'per_diem_send_key_closed';
 
-function closedKeySubject(partyId: string, key: string): string {
+export function closedKeySubject(partyId: string, key: string): string {
   const h = sha256Buf(`${partyId}:${key}`).toString('hex');
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
@@ -235,29 +236,43 @@ const lockKey = async (tx: SqlClient, key: string): Promise<void> => {
   await tx.query(`select pg_advisory_xact_lock(hashtextextended('member-send-key:' || $1::text, 0))`, [key]);
 };
 
-const isClosed = async (tx: SqlClient, partyId: string, key: string): Promise<boolean> => (await getMarker(tx, CLOSED_KEY_KIND, closedKeySubject(partyId, key))) !== undefined;
+/** Whether this member closed the key. It takes no lock: an answer of `false` can be out of date by the time it is used. */
+export const isClosed = async (db: SqlClient, partyId: string, key: string): Promise<boolean> => (await getMarker(db, CLOSED_KEY_KIND, closedKeySubject(partyId, key))) !== undefined;
+
+const taken = (extra?: Record<string, string>): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation', extra);
 
 /**
- * Takes the key for one rail, until the caller's transaction ends: call it first in the transaction that inserts the send. Refuses a key this member
- * closed (409 with `reason: start_new_send`) and a key the other rail already holds (409): for the ledger, this member's per-diem send; for the
- * per-diem rail, any transfer under the key. A per-diem send of the same rail is not refused: the caller reads `sendByKey` and answers its replay.
+ * Takes the key for one rail, until the caller's transaction ends: call it first in the transaction that inserts the send.
+ *
+ * A transfer under the key is looked for first. On the ledger rail it lets the caller through: the insert then meets the unique key and answers
+ * that transfer, the replay it is. On the per-diem rail it is a plain 409. Only then is a closed key refused (409 with `reason: start_new_send`),
+ * and last, for the ledger, a per-diem send of this member (409). A per-diem send of the same rail is not refused: the caller reads `sendByKey`
+ * and answers its replay.
  */
 export async function claimSendKey(tx: SqlClient, partyId: string, key: string, rail: SendRail): Promise<void> {
   await lockKey(tx, key);
+  if ((await tx.query('select 1 from ops.transfer where idempotency_key = $1', [key])).rows.length > 0) {
+    if (rail === 'ledger') return;
+    throw taken();
+  }
   if (await isClosed(tx, partyId, key)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was closed; start a new send', { reason: 'start_new_send' });
-  const taken = rail === 'ledger' ? (await sendByKey(tx, partyId, key)) !== undefined : (await tx.query('select 1 from ops.transfer where idempotency_key = $1', [key])).rows.length > 0;
-  if (taken) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+  if (rail === 'ledger' && (await sendByKey(tx, partyId, key))) throw taken();
 }
 
 /**
  * Settles what a member's key means for the per-diem rail: the send recorded under it, unchanged, or else nothing, in which case the key is closed
- * for good and no send on either rail can be recorded under it from now on. Repeating it answers the same.
+ * for good and no send on either rail can be recorded under it from now on. Repeating it answers the same. When a transfer of this member holds the
+ * key, neither is true, so it is refused (409 with `reason: other_operation`) and nothing is written: it never says that nothing was sent under a
+ * key that moved money. Another member's transfer under the key says nothing about this member, so it does not stop the close.
  */
 export function closeSendKey(db: Database, partyId: string, key: string): Promise<PerDiemSend | undefined> {
   return db.transaction(async (tx) => {
     await lockKey(tx, key);
     const send = await sendByKey(tx, partyId, key);
-    if (!send) await putMarker(tx, { kind: CLOSED_KEY_KIND, subjectId: closedKeySubject(partyId, key), value: 'closed' });
-    return send;
+    if (send) return send;
+    const own = await tx.query('select 1 from ops.transfer where idempotency_key = $1 and from_party_id = $2', [key, partyId]);
+    if (own.rows.length > 0) throw taken({ reason: 'other_operation' });
+    await putMarker(tx, { kind: CLOSED_KEY_KIND, subjectId: closedKeySubject(partyId, key), value: 'closed' });
+    return undefined;
   });
 }
