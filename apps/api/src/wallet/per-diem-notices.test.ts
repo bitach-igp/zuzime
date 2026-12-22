@@ -1092,7 +1092,7 @@ describe('PerDiemNotices reads the push receipt (T-1647)', () => {
       expect(rows).toHaveLength(1);
       const row = rows[0]!;
       expect(row.seq).toBe(0);
-      expect(JSON.parse(row.value)).toEqual({ messageId: pushes(w)[0]!.messageId, deviceId: 'dev-0', partyId: s.party, tokenHash: sha256(TOKEN), amount: '2500', currency: 'USD', template: CREDIT_TEMPLATE });
+      expect(JSON.parse(row.value)).toEqual({ messageId: pushes(w)[0]!.messageId, deviceId: 'dev-0', partyId: s.party, tokenHash: sha256(TOKEN), amount: '2500', currency: 'USD', template: CREDIT_TEMPLATE, locale: 'en' });
       expect(row.value).not.toContain(TOKEN);
       expect(row.value).not.toContain(s.phone!);
       expect(row.claim).toMatch(/^[0-9a-f]{64}$/);
@@ -1505,3 +1505,161 @@ async function collect(bank: MemberAccountPort, accountRef: string): Promise<Mem
   for await (const r of bank.transactions({ accountRef, from: '2026-12-01T00:00:00Z', to: '2026-12-31T00:00:00Z' })) out.push(r);
   return out;
 }
+
+describe('T-1846: a per-diem notice is in the member\'s language (REQ-NOT-001)', () => {
+  const TOKEN = 'ExponentPushToken[lang]';
+  const seen = '2026-12-06T00:00:00Z';
+  const chose = (partyId: string, language: 'en' | 'he') => new PostgresPreferenceStore(db).set(partyId, { language }, NOW);
+  const later = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+  /** `db` whose read of the language fails or never answers; `asked` counts the reads. */
+  const languageRead = (how: 'counted' | 'fails' | 'hangs') => {
+    const asked = { count: 0 };
+    const database: Database = {
+      transaction: (fn) => db.transaction(fn),
+      query: <R>(text: string, params?: readonly unknown[]) => {
+        if (!text.includes('legal.consent')) return db.query<R>(text, params);
+        asked.count += 1;
+        if (how === 'fails') return Promise.reject(new Error('connection lost'));
+        return how === 'hangs' ? new Promise<never>(() => undefined) : db.query<R>(text, params);
+      },
+    };
+    return { asked, database };
+  };
+  const told = (w: ReturnType<typeof world>, to: string) => w.sms.sent.filter((n) => n.to === to).map((n) => [n.template, n.locale]).sort();
+
+  describe.each([{ source: 'the bank listing', projection: false }, { source: 'the projection', projection: true }])('on $source', ({ projection }) => {
+    /** A Hebrew member by push, one by SMS and one with no choice, each with a debit and a credit. */
+    const three = async () => {
+      const w = world({ projection });
+      const members = [await w.student({ devices: [{ token: TOKEN, lastSeenAt: seen }] }), await w.student(), await w.student()];
+      await chose(members[0]!.party, 'he');
+      await chose(members[1]!.party, 'he');
+      for (const s of members) {
+        w.bank.credit(s.accountRef, USD(700n));
+        await w.bank.move({ fromRef: s.accountRef, toRef: w.homeRef, amount: USD(200n), memo: 'm' }, `lang-move:${s.enrolment}`);
+        if (projection) await w.ingest(s);
+      }
+      return { w, push: members[0]!, he: members[1]!, en: members[2]! };
+    };
+
+    it('debit and credit use the member\'s language', async () => {
+      const { w, push, he, en } = await three();
+      await w.sweeper().sweep(NOW);
+      const both = (locale: string) => [[CREDIT_TEMPLATE, locale], [DEBIT_TEMPLATE, locale]];
+      expect(told(w, TOKEN)).toEqual(both('he'));
+      expect(told(w, he.phone!)).toEqual(both('he'));
+      expect(told(w, en.phone!)).toEqual(both('en'));
+      expect(told(w, push.phone!)).toEqual([]);
+    });
+
+    it('a run over many members makes one language query', async () => {
+      const { w } = await three();
+      const { asked, database } = languageRead('counted');
+      expect((await w.sweeper(w.bank, projection, database).sweep(NOW)).sent).toBe(6);
+      expect(asked.count).toBe(1);
+      // Nothing left to tell: nothing is read.
+      await w.sweeper(w.bank, projection, database).sweep(later(5));
+      expect(asked.count).toBe(1);
+    });
+
+    it.each(['fails', 'hangs'] as const)('a language read that %s sends every notice in English in the same run', async (how) => {
+      const { w, he } = await three();
+      const { asked, database } = languageRead(how);
+      expect((await w.sweeper(w.bank, projection, database).sweep(NOW)).sent).toBe(6);
+      expect(told(w, he.phone!)).toEqual([[CREDIT_TEMPLATE, 'en'], [DEBIT_TEMPLATE, 'en']]);
+      expect(asked.count).toBe(1);
+    });
+  });
+
+  // No plan is stored for a row left unmarked, so the run that sends it reads the language again; the key does not name the language.
+  describe.each([{ source: 'the bank listing', projection: false }, { source: 'the projection', projection: true }])('a row left unmarked, on $source', ({ projection }) => {
+    const oneRow = async (notifyAt?: () => Date) => {
+      const w = world({ projection, ...(notifyAt ? { notifyAt } : {}) });
+      const s = await w.student();
+      await chose(s.party, 'en');
+      w.bank.credit(s.accountRef, USD(100n));
+      if (projection) await w.ingest(s);
+      return { w, s };
+    };
+    /** The key of the row's SMS, as the bank path or the projection path names it. */
+    const keyOf = async (w: ReturnType<typeof world>, s: { accountRef: string; enrolment: string }) => {
+      if (!projection) return noticeKey(noticeHash(w.provider, (await collect(w.bank, s.accountRef))[0]!.transactionRef));
+      const r = await db.query<{ id: string }>('select e.id from ledger.projection_entry e join ledger.projection_account a on a.id = e.account_id where a.subject_id = $1', [s.enrolment]);
+      return noticeKey(entryNoticeHash(r.rows[0]!.id));
+    };
+
+    it('a notice whose send threw is sent once by a later run, in the language of that moment, under the same key', async () => {
+      const { w, s } = await oneRow();
+      w.sms.failNext = 1;
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, failed: 1 });
+      await chose(s.party, 'he');
+      expect((await w.sweeper().sweep(later(5))).sent).toBe(1);
+      expect((await w.sweeper().sweep(later(10))).sent).toBe(0);
+      expect(told(w, s.phone!)).toEqual([[CREDIT_TEMPLATE, 'he']]);
+      const key = await keyOf(w, s);
+      expect(w.sms.smsKeys).toEqual([key, key]);
+    });
+
+    it('a deferred notice is sent once by a later run, in the language of that moment, under the same key', async () => {
+      let at = new Date('2026-12-07T21:30:00Z'); // 23:30 in Asia/Jerusalem
+      const { w, s } = await oneRow(() => at);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, deferred: 1 });
+      await chose(s.party, 'he');
+      at = new Date('2026-12-08T06:00:00Z'); // 08:00, quiet hours over
+      expect((await w.sweeper().sweep(NOW)).sent).toBe(1);
+      expect((await w.sweeper().sweep(NOW)).sent).toBe(0);
+      expect(told(w, s.phone!)).toEqual([[CREDIT_TEMPLATE, 'he']]);
+      expect(w.sms.smsKeys).toEqual([await keyOf(w, s)]);
+    });
+  });
+
+  it('a retried notice keeps its text', async () => {
+    const w = world();
+    w.sms.queuePush = true;
+    const s = await w.student({ devices: [{ token: TOKEN, lastSeenAt: seen }] });
+    await chose(s.party, 'he');
+    w.bank.credit(s.accountRef, USD(2500n));
+    await w.sweeper().sweep(NOW);
+    await chose(s.party, 'en');
+    w.sms.receipt = 'DeviceNotRegistered';
+    const { asked, database } = languageRead('counted');
+    const run = await w.sweeper(w.bank, false, database).sweep(await receiptDue(s.party));
+    expect(run.receiptFallbacks).toBe(1);
+    expect(told(w, s.phone!)).toEqual([[CREDIT_TEMPLATE, 'he']]);
+    expect(asked.count).toBe(0);
+  });
+
+  /** The first moment the sweep reads this member's receipt: the marker's time is the database's clock. */
+  const receiptDue = async (party: string) => {
+    const r = await db.query<{ created_at: string | Date }>('select created_at from ops.workflow_marker where kind = $1 and value like $2', [RECEIPT_MARKER_KIND, `%${party}%`]);
+    return new Date(new Date(r.rows[0]!.created_at).getTime() + RECEIPT_MIN_AGE_MS + 1000);
+  };
+
+  it('a receipt that holds an unknown language is told in the member\'s current language', async () => {
+    const w = world();
+    const s = await w.student();
+    await chose(s.party, 'he');
+    const h = noticeHash(w.provider, 'unknown-language');
+    const value = JSON.stringify({ messageId: 'm-unknown', deviceId: 'dev-0', partyId: s.party, tokenHash: 'x', amount: '100', currency: 'USD', template: CREDIT_TEMPLATE, locale: 'fr' });
+    await putMarker(db, { kind: RECEIPT_MARKER_KIND, subjectId: noticeSubjectId(h), value, claim: h });
+    await putMarker(db, { kind: RECEIPT_FAILED_KIND, subjectId: noticeSubjectId(h), value: 'PROVIDER_UNAVAILABLE' });
+    expect((await w.sweeper().sweep(NOW)).receiptFallbacks).toBe(1);
+    expect(told(w, s.phone!)).toEqual([[CREDIT_TEMPLATE, 'he']]);
+  });
+
+  it('a receipt that holds no language is told in the member\'s language of that moment, read once for all of them', async () => {
+    const w = world();
+    const members = [await w.student(), await w.student()];
+    for (const [i, s] of members.entries()) {
+      await chose(s.party, 'he');
+      const h = noticeHash(w.provider, `no-language-${i}`);
+      const value = JSON.stringify({ messageId: `m-${i}`, deviceId: 'dev-0', partyId: s.party, tokenHash: 'x', amount: '100', currency: 'USD', template: CREDIT_TEMPLATE });
+      await putMarker(db, { kind: RECEIPT_MARKER_KIND, subjectId: noticeSubjectId(h), value, claim: h });
+      await putMarker(db, { kind: RECEIPT_FAILED_KIND, subjectId: noticeSubjectId(h), value: 'PROVIDER_UNAVAILABLE' });
+    }
+    const { asked, database } = languageRead('counted');
+    await w.sweeper(w.bank, false, database).sweep(NOW);
+    for (const s of members) expect(told(w, s.phone!)).toEqual([[CREDIT_TEMPLATE, 'he']]);
+    expect(asked.count).toBe(1);
+  });
+});

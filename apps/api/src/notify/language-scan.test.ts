@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
-/** A template of the staff mailbox, or a file whose card has not landed, with the number of literals that file holds. */
+/** A template of the staff mailbox. The `file` form holds a file whose card has not landed to its number of literals; none is listed. */
 type Allowed = { card: string } & ({ template: string; file?: never } | { file: string; count: number; template?: never });
 
 const ALLOWED: readonly Allowed[] = [
@@ -18,17 +18,6 @@ const ALLOWED: readonly Allowed[] = [
   { template: 'zuz_staff.suspended', card: 'T-1845' },
   { template: 'zuz_staff.founding_issued', card: 'T-1845' },
   { template: 'institution.admin_none', card: 'T-1845' },
-  // Security and per-diem senders.
-  { file: 'apps/api/src/wallet/per-diem-notices.ts', count: 3, card: 'T-1846' },
-  { file: 'apps/api/src/cards/per-diem-card.ts', count: 1, card: 'T-1846' },
-  { file: 'apps/api/src/auth/auth-events.ts', count: 1, card: 'T-1846' },
-  { file: 'apps/api/src/auth/recovery.ts', count: 1, card: 'T-1846' },
-  // Invites to people without an account.
-  { file: 'apps/api/src/institutions/invites.ts', count: 1, card: 'T-1847' },
-  { file: 'apps/api/src/institutions/team.ts', count: 1, card: 'T-1847' },
-  { file: 'apps/api/src/institutions/funder-link.ts', count: 1, card: 'T-1847' },
-  { file: 'apps/api/src/billing/funding-link-invites.ts', count: 1, card: 'T-1847' },
-  { file: 'apps/api/src/billing/funder-invites.ts', count: 1, card: 'T-1847' },
 ];
 
 interface Literal {
@@ -106,6 +95,10 @@ describe('REQ-NOT-001: no sender writes its own language', () => {
     expect(read.has('apps/api/src/p2p/send.ts') && read.has('apps/worker/src/billing/dunning.ts')).toBe(true);
     expect(judge(read, ALLOWED)).toEqual({ refused: [], stale: [] });
   }, 30_000);
+
+  it('the final allow-list is exact', () => {
+    expect(ALLOWED.map((a) => a.template ?? a.file)).toEqual(['zuz_staff.sign_in_failures', 'zuz_staff.suspended', 'zuz_staff.founding_issued', 'institution.admin_none']);
+  });
 
   it('a planted literal fails, however it is laid out', () => {
     const planted = [

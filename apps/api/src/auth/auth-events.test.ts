@@ -10,6 +10,8 @@ import { createApp, type App } from '../app.ts';
 import { StaticFlags, type FeatureFlags } from '../billing/capabilities.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
+import type { Database } from '../db.ts';
+import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { AUTH_EVENT_MAX_ATTEMPTS, AUTH_EVENT_WINDOW_MS, AuthEventDelivery, MemoryAuthEvents, authEventBackoffMs, type AuthEvent } from './auth-events.ts';
@@ -418,5 +420,75 @@ describe('T-1917 sign_in_method_added and sign_in_method_removed', () => {
     expect(keys).toEqual([expect.stringContaining(`:${sha256Url(m.token).slice(0, 16)}`)]);
     expect(keys[0]).not.toContain(m.token);
     expect(keys[0]!.length).toBeLessThanOrEqual(128);
+  });
+});
+
+describe('T-1846: a security alert is in the member\'s language (REQ-NOT-001)', () => {
+  const chose = (partyId: string) => new PostgresPreferenceStore(db).set(partyId, { language: 'he' }, NOW);
+  const newDevice = (partyId: string, deviceId: string): AuthEvent => ({ type: 'new_device_sign_in', partyId, deviceId, at: NOW.toISOString() });
+  const languageRead = (answer: () => Promise<never>): Database => ({
+    transaction: (fn) => db.transaction(fn),
+    query: <R>(text: string, params?: readonly unknown[]) => (text.includes('legal.consent') ? answer() : db.query<R>(text, params)),
+  });
+
+  it('a device still owed the alert gets it once, under the retry key, in the language of that moment; an accepted one is not sent again after a change of language', async () => {
+    await app.services.authEventDelivery.run();
+    let now = NOW;
+    const partyId = crypto.randomUUID();
+    const [ok, limited] = ['ExponentPushToken[lang-ok]', 'ExponentPushToken[lang-rl]'];
+    for (const [deviceId, token] of [['ok-lang', ok], ['rl-lang', limited]] as const) {
+      await app.services.identity.upsertDevice({ partyId, deviceId, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: token });
+    }
+    await new PostgresPreferenceStore(db).set(partyId, { language: 'en' }, NOW);
+    await app.services.authEvents.emit(newDevice(partyId, 'new-lang'));
+    // Idempotent by key: a key answers its first result again. `limited` is rate limited once.
+    const byKey = new Map<string, Delivery>();
+    const out: [string, string, string][] = [];
+    let limits = 1;
+    const port: NotifyPort = {
+      send: async (n, k) => {
+        const prior = byKey.get(k);
+        if (prior) return prior;
+        const refused = n.to === limited && limits-- > 0;
+        const d: Delivery = refused ? { messageId: `l${byKey.size}`, channel: 'push', status: 'failed', failureCode: 'RATE_LIMITED' } : { messageId: `l${byKey.size}`, channel: 'push', status: 'sent' };
+        if (!refused) out.push([n.to, n.locale, k]);
+        byKey.set(k, d);
+        return d;
+      },
+      getDelivery: (id) => host.simulators.notify.getDelivery(id),
+    };
+    const consumer = new AuthEventDelivery({ db, identity: app.services.identity, notify: () => port, clock: { now: () => now }, metrics: { put: () => undefined } });
+    expect(await consumer.run()).toMatchObject({ delivered: 0, failed: 1 });
+    await chose(partyId);
+    now = new Date(now.getTime() + authEventBackoffMs(1));
+    expect(await consumer.run()).toMatchObject({ delivered: 1, failed: 0 });
+    const id = (await db.query<{ id: string }>('select id from ops.auth_event where party_id = $1', [partyId])).rows[0]!.id;
+    const base = (deviceId: string) => `auth-event:${id}:${sha256Url(deviceId).slice(0, 22)}`;
+    expect(out).toEqual([
+      [ok, 'en', base('ok-lang')],
+      [limited, 'he', `${base('rl-lang')}:r1`],
+    ]);
+    expect([...byKey.keys()].sort()).toEqual([base('ok-lang'), base('rl-lang'), `${base('rl-lang')}:r1`].sort());
+  });
+
+  it('Hebrew for a member who chose it', async () => {
+    const m = await member('he1', '+972501846001');
+    await chose(m.partyId);
+    await app.services.authEvents.emit(newDevice(m.partyId, 'tablet-he1'));
+    await app.services.authEventDelivery.run();
+    expect(alertsTo(m.token).map((n) => [n.template, n.locale])).toEqual([['security.new_device_sign_in', 'he']]);
+  });
+
+  it.each([
+    ['fails', 'he2', '+972501846002', () => Promise.reject(new Error('connection lost'))],
+    ['does not answer', 'he3', '+972501846003', () => new Promise<never>(() => undefined)],
+  ] as const)('English when the read fails, and the alert still goes out in the same run (the read %s)', async (_name, tag, phone, answer) => {
+    await app.services.authEventDelivery.run();
+    const m = await member(tag, phone);
+    await chose(m.partyId);
+    await app.services.authEvents.emit(newDevice(m.partyId, `tablet-${tag}`));
+    const consumer = new AuthEventDelivery({ db: languageRead(answer), identity: app.services.identity, notify: () => host.simulators.notify, clock: { now: () => NOW }, metrics: { put: () => undefined } });
+    expect(await consumer.run()).toMatchObject({ delivered: 1, failed: 0 });
+    expect(alertsTo(m.token).map((n) => [n.template, n.category, n.locale])).toEqual([['security.new_device_sign_in', 'security', 'en']]);
   });
 });
