@@ -3,7 +3,7 @@
 // after the refund journal posts; a zero balance closes at once. Also: holds and an overdrawn purse
 // block; a refused refund blocks with the reason; a pending refund closes on the next read once the
 // vendor confirms; money with no load behind it waits on a payout; a closed account no longer signs in.
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, Secret, toWire, uuidv7 } from '@zuz/domain';
 import { FederatedIdPError, FundingError, fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock } from '@zuz/ports';
@@ -20,6 +20,8 @@ import { refOf } from '../ops/external-ref.ts';
 import { runLoad } from './loads.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { ErasureService } from '../identity/erasure.ts';
+import { SocialTokenRevoker } from '../auth/social.ts';
+import { mendClosures } from './closure-mend.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -328,7 +330,7 @@ describe('T-0692: closing revokes the Apple token', () => {
     const m = await register('+12125550408');
     const before = revokeCalls().filter((c) => c.refreshToken === TOKEN).length;
     await linkApple(m.partyId);
-    const erase = vi.spyOn(app.services.socialLinks, 'eraseToken').mockRejectedValueOnce(new Error('connection lost'));
+    const erase = vi.spyOn(app.services.socialLinks, 'unlink').mockRejectedValueOnce(new Error('connection lost'));
     const spy = vi.spyOn(host.simulators['federated-idp'], 'revoke');
     await expect(app.services.closure.close(m.partyId, NOW)).rejects.toThrow('connection lost');
     expect(await tokenRows(m.partyId)).toBe(1);
@@ -341,6 +343,70 @@ describe('T-0692: closing revokes the Apple token', () => {
     expect(revokeCalls().filter((c) => c.refreshToken === TOKEN && c.provider === 'apple').length).toBe(before + 1);
     erase.mockRestore();
     spy.mockRestore();
+  });
+});
+
+// T-1917: a closed account keeps no Apple or Google link and no flow.
+describe('closure ends the links (T-1917, TST-AUTH-013)', () => {
+  const idp = () => host.simulators['federated-idp'];
+  const linkBoth = async (partyId: string) => {
+    await app.services.socialLinks.link(partyId, 'apple', { subject: `apple-${partyId}`, refreshToken: 'r.t1917-closure' });
+    await app.services.socialLinks.link(partyId, 'google', { subject: `google-${partyId}` });
+  };
+  const flow = async (partyId: string) => {
+    const state = `state-${partyId}-${Math.random()}`;
+    await app.services.identity.saveSocialFlow({ flowId: randomUUID(), state, mode: 'link', provider: 'google', deviceId: 'd', challenge: 'c', nonce: 'n', partyId, sessionId: randomUUID() }, NOW.toISOString());
+    return state;
+  };
+
+  it('revokes first, then both links and the flows are gone, and another member can link the same subjects', async () => {
+    const m = await register('+12125550421');
+    await linkBoth(m.partyId);
+    const state = await flow(m.partyId);
+    const real = idp().revoke.bind(idp());
+    const atRevoke: unknown[] = [];
+    const spy = vi.spyOn(idp(), 'revoke').mockImplementationOnce(async (...args) => {
+      atRevoke.push(await app.services.identity.listSocialLinks(m.partyId));
+      return real(...args);
+    });
+    expect((await close(m)).body).toMatchObject({ state: 'closed' });
+    spy.mockRestore();
+    expect(atRevoke).toEqual([['apple', 'google']]);
+    expect(await app.services.identity.listSocialLinks(m.partyId)).toEqual([]);
+    expect(await app.services.identity.takeSocialState(state, NOW.toISOString())).toBeUndefined();
+    const other = await register('+12125550422');
+    await app.services.socialLinks.link(other.partyId, 'apple', { subject: `apple-${m.partyId}` });
+    await app.services.socialLinks.link(other.partyId, 'google', { subject: `google-${m.partyId}` });
+    // A repeat is harmless and takes nothing from the other member.
+    await app.services.closure.close(m.partyId, NOW);
+    expect(await app.services.identity.listSocialLinks(other.partyId)).toEqual(['apple', 'google']);
+  });
+
+  it('a Google link alone, and a closure the mend sweep finishes, end with no link', async () => {
+    const g = await register('+12125550423');
+    await app.services.socialLinks.link(g.partyId, 'google', { subject: `google-${g.partyId}` });
+    await close(g);
+    expect(await app.services.identity.listSocialLinks(g.partyId)).toEqual([]);
+
+    const m = await register('+12125550424');
+    await linkBoth(m.partyId);
+    const stop = vi.spyOn(SocialTokenRevoker.prototype, 'revokeForClosure').mockRejectedValueOnce(new Error('connection lost'));
+    expect((await close(m)).status).not.toBe(200);
+    stop.mockRestore();
+    expect(await app.services.identity.listSocialLinks(m.partyId)).toEqual(['apple', 'google']);
+    const revoker = new SocialTokenRevoker({ db, links: app.services.socialLinks, port: () => idp() });
+    await mendClosures({ db, audit: app.services.audit, revoker }, new Date(NOW.getTime() + 6 * 60_000), 500);
+    expect(await app.services.identity.listSocialLinks(m.partyId)).toEqual([]);
+  });
+
+  it('erasing a closed account removes its flows', async () => {
+    const m = await register('+12125550425');
+    await close(m);
+    const state = await flow(m.partyId);
+    const kept = await flow(randomUUID());
+    expect(await app.services.erasure.eraseClosed(m.partyId, NOW)).toBe(true);
+    expect(await app.services.identity.takeSocialState(state, NOW.toISOString())).toBeUndefined();
+    expect(await app.services.identity.takeSocialState(kept, NOW.toISOString())).toBeDefined();
   });
 });
 

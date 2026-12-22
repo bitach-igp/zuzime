@@ -184,6 +184,18 @@ describe('payout list and detail screens (T-1776)', () => {
     expect(shown()).not.toContain(t('payout.receipt.due', locale));
   });
 
+  it.each(['en', 'he'] as const)('a payout being checked says so on the list and on its own screen (%s)', async (locale) => {
+    const held = () => mine({ state: 'processing', beingChecked: true, cancellable: false, scheduledFor: undefined });
+    await open(locale, '/payout', { list: async () => ({ items: [held()] }) as never });
+    expect(shown()).toContain(t('payout.state.beingChecked', locale));
+    expect(shown()).not.toContain(t('payout.state.processing', locale));
+    cleanup();
+    await open(locale, '/payout/p1', { get: async () => held() as never });
+    for (const key of ['payout.state.beingChecked', 'payout.detail.beingChecked'] as const) expect(shown()).toContain(t(key, locale));
+    expect(shown()).not.toContain(t('payout.state.processing', locale));
+    expect(screen.queryByTestId('payout-cancel')).toBeNull();
+  });
+
   it.each(['en', 'he'] as const)('a reversed payout says why in plain words and that the money is back (%s)', async (locale) => {
     await open(locale, '/payout/p1', { get: async () => mine({ state: 'reversed', failureCode: 'ACCOUNT_CLOSED', cancellable: false }) as never });
     for (const key of ['payout.state.reversed', 'payout.failure.ACCOUNT_CLOSED', 'payout.detail.returned'] as const) expect(shown()).toContain(t(key, locale));

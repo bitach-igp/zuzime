@@ -49,6 +49,14 @@ export function payoutContract(name: string, make: () => PayoutPort, opts: Payou
       await expect(port.parseWebhook({ 'x-sim-signature': 'forged', 'x-signature': 'forged' }, h2.rawBody)).rejects.toMatchObject({ code: 'BAD_SIGNATURE' });
     });
 
+    it('a webhook that carries the creation key reports that key', async () => {
+      const port = make();
+      const made = await port.createPayout({ payee: opts.goodPayee, amount, reference: 'r' }, 'po-key-1');
+      const h = await opts.nextWebhook(port, made.payoutId);
+      const event = await port.parseWebhook(h.headers, h.rawBody);
+      if (event.idempotencyKey !== undefined) expect(event.idempotencyKey).toBe('po-key-1');
+    });
+
     it('unknown payouts are typed errors', async () => {
       await expect(make().getPayout('nope')).rejects.toBeInstanceOf(PayoutError);
     });

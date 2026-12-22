@@ -5,10 +5,11 @@
 // (entity_type 'member', provider 'apple' | 'google'). An identity nobody is linked to answers NOT_FOUND and creates no
 // member. Linking from settings is a later card; until then the link rows are written by support or a test.
 // The member gets the same token pair as a passkey sign-in, and a new device raises the same new_device_sign_in event.
+import { createHash } from 'node:crypto';
 import { DomainError } from '@zuz/domain';
 import { FederatedIdPError, type FederatedIdPPort, type FederatedProvider } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { ok, route, type Handler } from '../http.ts';
 import { openCase } from '../ops/cases.ts';
 import type { AuthEventSink } from './auth-events.ts';
@@ -87,6 +88,11 @@ export function socialHandlers(social: SocialSignIn): Record<string, Handler> {
 export const appleRevokeKey = (partyId: string): string => `closure:${partyId}:apple-revoke`;
 export const appleRevokeCaseKey = (partyId: string): string => `apple-revoke:${partyId}`;
 
+/** A link ended while the account stays (recovery, T-1917) has its own keys: the sealed token is new at every link. */
+const linkHash = (sealed: Uint8Array): string => createHash('sha256').update(sealed).digest('hex');
+export const linkRevokeKey = (sealed: Uint8Array): string => `link:${linkHash(sealed)}:apple-revoke`;
+export const linkRevokeCaseKey = (sealed: Uint8Array): string => `apple-revoke:link:${linkHash(sealed)}`;
+
 export interface SocialTokenRevokerDeps {
   db: Database;
   links: SocialLinks;
@@ -95,13 +101,15 @@ export interface SocialTokenRevokerDeps {
 }
 
 /**
- * Account closure revokes the member's Apple refresh token (T-0692, REQ-AUTH-005). Called by ClosureService after the
- * account is closed, never before. It reads the token (T-0694), revokes it under `closure:{partyId}:apple-revoke`, then
- * erases the row. A failed revoke does not block the closure: it opens one ops.case (dedupe `apple-revoke:{partyId}`)
- * and the token is erased anyway, so no usable token outlives the account. A crash between revoke and erase is mended
- * by the next call: the same key makes the revoke a replay, then the erase runs. With no stored token (Google only,
- * a passkey only, an Apple link without a token, or already erased) it does nothing. The token never reaches a log,
- * a case payload or an error: the case carries a failure code only.
+ * Revokes a member's Apple refresh token. The token never reaches a log, a case payload or an error: a case carries a failure code only.
+ *
+ * Account closure (T-0692, REQ-AUTH-005): called by ClosureService after the account is closed, never before. It reads the token (T-0694),
+ * revokes it under `closure:{partyId}:apple-revoke`, then ends both links, with or without a stored token, and the unfinished link flows
+ * (T-1917). A failed revoke does not block the closure: it opens one ops.case (dedupe `apple-revoke:{partyId}`) and the links are ended
+ * anyway, so no usable token outlives the account. A crash in between is mended by the next call: the same key makes the revoke a replay.
+ *
+ * A link already ended (recovery, T-1917): the caller hands over the sealed token it read before it ended the link. The case is opened
+ * first and resolved only by a revoke that succeeded; key and case are per link.
  */
 export class SocialTokenRevoker {
   private readonly d: SocialTokenRevokerDeps;
@@ -113,15 +121,31 @@ export class SocialTokenRevoker {
     let failure: string | undefined;
     try {
       const token = await this.d.links.takeForRevoke(partyId, 'apple');
-      if (token === undefined) return;
-      await this.d.port().revoke('apple', token, appleRevokeKey(partyId));
+      if (token !== undefined) await this.d.port().revoke('apple', token, appleRevokeKey(partyId));
     } catch (e) {
       failure = e instanceof FederatedIdPError ? e.code : 'REVOKE_FAILED';
     }
-    // The case first: if recording it fails the token stays and a retry tries again; once it is there the token goes.
+    // The case first: if recording it fails the links stay and a retry tries again; once it is there they go.
     if (failure !== undefined) {
       await openCase(this.d.db, { kind: 'apple_revoke_failed', dedupeKey: appleRevokeCaseKey(partyId), severity: 'high', payload: { partyId, provider: 'apple', failure }, now });
     }
-    await this.d.links.eraseToken(partyId, 'apple');
+    await this.d.links.dropFlows(partyId);
+    for (const provider of SOCIAL_PROVIDERS) await this.d.links.unlink(partyId, provider);
+  }
+
+  /** The case of a link's revoke, on `db` (the transaction that ends the link, so it exists exactly when the link is gone). */
+  async openEndedCase(db: SqlClient, partyId: string, sealed: Uint8Array, now: Date): Promise<void> {
+    await openCase(db, { kind: 'apple_revoke_failed', dedupeKey: linkRevokeCaseKey(sealed), severity: 'high', payload: { partyId, provider: 'apple', failure: 'REVOKE_PENDING' }, now });
+  }
+
+  /** The revoke of a link already ended. Call it after the commit, holding no lock. It does not throw: the case stays open instead. */
+  async revokeEnded(partyId: string, sealed: Uint8Array, now: Date): Promise<void> {
+    try {
+      await this.openEndedCase(this.d.db, partyId, sealed, now);
+      await this.d.port().revoke('apple', this.d.links.openStored(sealed), linkRevokeKey(sealed));
+      await this.d.db.query(`update ops.case set status = 'resolved', resolved_at = $2, resolution = 'token revoked' where dedupe_key = $1 and status in ('open', 'investigating')`, [linkRevokeCaseKey(sealed), now]);
+    } catch {
+      // Nothing is logged: an error may carry the token. The open case is the record.
+    }
   }
 }

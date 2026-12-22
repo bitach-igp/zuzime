@@ -1,4 +1,4 @@
-h1:cV9xrAhhNy3ZuMiXpuCDVph4tP6t4y2LNjoMcK9D/ZQ=
+h1:mSB6v72gXuDBedaOqo1YkPQlGkWtpWtPTdJdNhboBvA=
 0001_init.sql h1:ZrrdW7mXkbbIJynu5sFLd2v9tyEB7eNKAr5IFKdeREU=
 0002_ops_cases.sql h1:bRigLmpekJbcbckrtq4u+CpvpxE74ykwBAn5BYDGWXA=
 0003_transfers.sql h1:bJpjeMI+oWyJCk+436SDn0P19BEr8y5kUFEbdFsYWiU=
@@ -60,3 +60,4 @@ h1:cV9xrAhhNy3ZuMiXpuCDVph4tP6t4y2LNjoMcK9D/ZQ=
 0059_per_diem_send.sql h1:3GxrYPFf4F1QFR3zs4iNcqiXmB+qMsxTMpDGlRKfc8w=
 0060_help_case.sql h1:ZEduiSUmZNPODckJ2st/Sxjmn/ri1tWb6wTz2MsZrbo=
 0061_risk_tier_approval_kind.sql h1:RcobfOvoF4HJ0o6vCT3epj/OJJtVNwvBF4F72bIhLgs=
+0062_auth_event_sign_in_method.sql h1:s1EzWmffzzVZKhApf+/ZUI/PY5izjGs91AkkhaHn7YU=
