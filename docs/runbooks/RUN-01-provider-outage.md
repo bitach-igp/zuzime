@@ -16,6 +16,16 @@ Related: REQ-LED-003, REQ-WAL-002, REQ-PO-002; flags `wallet.enabled`, `card.vir
 - Flip the binding back from `degraded` in the order Tab 1 lists; a money binding needs two admins (REQ-ADM-002).
 - Post-incident note within 2 business days.
 
+## Held payouts
+A `payout_outcome_unknown` case is a payout that may be at the bank: the member's money MUST stay reserved until the bank's answer is recorded (T-1907).
+1. Open the case and note the transfer id, amount, provider and the payout's key (the transfer's Idempotency-Key). Set the case to being worked.
+2. Ask the bank named by the case whether it has a payout under that key, and its status. Keep the answer with the case.
+3. If the bank has it, ask it to send the status message again. A final status is applied to the payout, or opens a `payout_webhook_unmatched` case to compare with the bank.
+4. Never send the payout again by hand or under a new key, never post a journal for it, and never edit `ops.*` or `ledger.*` rows.
+5. Tell a member who asks that the payout is being checked and the money is set aside. Do not promise a refund or a date.
+6. If the payout does not read settled or failed within 2 business days, or the bank says it has no such payout, escalate to finance and the engineering lead with the bank's answer. Keep the case open.
+7. Resolve the case only once the payout reads settled or failed. Resolving moves no money.
+
 ## Member message
 "Card top-ups are delayed. Your money is safe." · Channel: banner (and push to members with a transfer in flight)
 

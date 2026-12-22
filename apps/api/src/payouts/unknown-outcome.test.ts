@@ -160,7 +160,8 @@ describe('T-1907: an unknown outcome is held, never reversed by itself', () => {
     advance(STRANDED_AFTER_MS);
     expect((await resume(key)).waiting).toBe('review');
     const t = await transfer(key);
-    expect(t).toMatchObject({ state: 'pending', journalId: expect.any(String) });
+    expect(t.state).toBe('pending');
+    expect(t.journalId).toBeUndefined();
     expect(await app.services.payouts.view(t)).toMatchObject({ state: 'processing', beingChecked: true });
     expect((await app.services.payouts.resumable(now, 1000)).map((x) => x.id)).not.toContain(t.id);
     expect(await reversals(key)).toBe(0);
@@ -193,7 +194,7 @@ describe('T-1907: an unknown outcome is held, never reversed by itself', () => {
     });
     await expect(ask(a, key)).rejects.toThrow('stopped');
     spy.mockRestore();
-    await expect(resume(key)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    expect((await resume(key)).transfer.state).toBe('failed');
     expect(await transfer(key)).toMatchObject({ state: 'failed', failureCode: 'INVALID_PAYEE' });
     expect(await reversals(key)).toBe(1);
   });
@@ -346,5 +347,172 @@ describe('T-1907: a status message with no stored reference', () => {
     const eventId = `evt-unknown-${++n}`;
     expect((await hook({ headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId, payoutId: 'po_elsewhere', status: 'settled' }) })).status).toBe(200);
     expect((await casesFor('payout_webhook_unmatched')).filter((c) => c.payload['eventId'] === eventId)).toHaveLength(1);
+  });
+});
+
+const refusal = () => new PayoutError('INVALID_PAYEE', 'NAME_MISMATCH');
+const sweepList = async () => (await app.services.payouts.resumable(new Date(now.getTime() + 6 * 60_000), 1000)).map((t) => t.id);
+/** The process stops after the money of a refused payout went back and before the payout was ended. */
+async function stoppedAfterReturn(party: string, key: string, minor = 30_000n) {
+  const apply = app.services.transfers.apply.bind(app.services.transfers);
+  const stop = vi.spyOn(app.services.transfers, 'apply').mockImplementation(async (id, event, at, extra) => {
+    if (event === 'fail') throw new Error('stopped');
+    return apply(id, event, at, extra);
+  });
+  if (minor > 200_000n) {
+    await ask(party, key, Number(minor));
+    advance(COOL_OFF_MS);
+    vi.spyOn(sim(), 'createPayout').mockRejectedValueOnce(refusal());
+    await expect(resume(key)).rejects.toThrow('stopped');
+  } else {
+    vi.spyOn(sim(), 'createPayout').mockRejectedValueOnce(refusal());
+    await expect(ask(party, key)).rejects.toThrow('stopped');
+  }
+  stop.mockRestore();
+  vi.restoreAllMocks();
+}
+
+describe('T-1907: a payout whose money went back is only ended, never sent', () => {
+  it.each(['would accept', 'is down'])('by a resume or a replay, with a rail that %s', async (rail) => {
+    for (const drive of ['resume', 'replay'] as const) {
+      const start = await available(a);
+      const key = fresh();
+      await stoppedAfterReturn(a, key);
+      const spy = rail === 'is down' ? railDown() : vi.spyOn(sim(), 'createPayout');
+      advance(STRANDED_AFTER_MS + 60_000);
+      if (drive === 'resume') await resume(key);
+      else await ask(a, key);
+      expect(spy).not.toHaveBeenCalled();
+      expect(await transfer(key)).toMatchObject({ state: 'failed', failureCode: 'INVALID_PAYEE' });
+      expect(await reversals(key)).toBe(1);
+      expect(await available(a)).toBe(start);
+      expect(await heldCases((await transfer(key)).id)).toBe(0);
+      expect(told((await transfer(key)).id, FAILED_TEMPLATE)).toBe(1);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each([30_000n, 300_000n])('the sweep lists it and ends it (%s)', async (minor) => {
+    const start = await available(a);
+    const key = fresh();
+    await stoppedAfterReturn(a, key, minor);
+    const t = await transfer(key);
+    expect(await sweepList()).toContain(t.id);
+    const spy = vi.spyOn(sim(), 'createPayout');
+    await resume(key);
+    expect(spy).not.toHaveBeenCalled();
+    expect((await transfer(key)).state).toBe('failed');
+    expect(await available(a)).toBe(start);
+    expect(await sweepList()).not.toContain(t.id);
+  });
+
+  it('a stop between the refusal being recorded and the money going back is finished the same way', async () => {
+    const start = await available(a);
+    const key = fresh();
+    vi.spyOn(sim(), 'createPayout').mockRejectedValueOnce(refusal());
+    vi.spyOn(app.services.ledger, 'reverse').mockRejectedValueOnce(new Error('stopped'));
+    await expect(ask(a, key)).rejects.toThrow('stopped');
+    expect(await sweepList()).toContain((await transfer(key)).id);
+    const spy = vi.spyOn(sim(), 'createPayout');
+    spy.mockClear();
+    await resume(key);
+    expect(spy).not.toHaveBeenCalled();
+    expect(await transfer(key)).toMatchObject({ state: 'failed', failureCode: 'INVALID_PAYEE' });
+    expect(await available(a)).toBe(start);
+  });
+
+  it('a payout the rail took and then reported failed is ended too, when the first try to end it stopped', async () => {
+    const start = await available(a);
+    const key = fresh();
+    await ask(a, key);
+    const t = await transfer(key);
+    const [po] = await refs(t.id);
+    const apply = app.services.transfers.apply.bind(app.services.transfers);
+    const stop = vi.spyOn(app.services.transfers, 'apply').mockImplementation(async (id, event, at, extra) => {
+      if (event === 'fail') throw new Error('stopped');
+      return apply(id, event, at, extra);
+    });
+    await hook(message(po!, { status: 'failed' }));
+    stop.mockRestore();
+    expect((await transfer(key)).state).toBe('submitted');
+    expect(await sweepList()).toContain(t.id);
+    expect((await resume(key)).transfer.state).toBe('failed');
+    expect(await reversals(key)).toBe(1);
+    expect(await available(a)).toBe(start);
+  });
+
+  it('a later message that says paid does not settle it', async () => {
+    const key = fresh();
+    await stoppedAfterReturn(a, key);
+    const late = await sim().createPayout({ payee: { iban: IL, name: 'Yeshivat Example' }, amount: money(30_000n, 'ILS'), reference: 'tuition' }, key);
+    const w = message(late.payoutId);
+    const eventId = (JSON.parse(w.rawBody) as { eventId: string }).eventId;
+    expect((await hook(w)).status).toBe(200);
+    expect((await transfer(key)).state).toBe('failed');
+    expect((await casesFor('payout_webhook_unmatched')).filter((c) => c.payload['eventId'] === eventId).map((c) => c.payload['reason'])).toEqual(['paid_after_ended']);
+  });
+});
+
+describe('T-1907: only a refusal of the only attempt returns the money', () => {
+  it('an attempt that stopped before it was recorded counts: the next refusal is held', async () => {
+    const key = fresh();
+    const query = db.query.bind(db);
+    const stop = vi.spyOn(db, 'query').mockImplementation(((sql: string, params?: readonly unknown[]) => {
+      if (sql.includes('insert into ops.workflow_marker') && params?.[0] === 'payout_attempt') return Promise.reject(new Error('stopped'));
+      return query(sql, params);
+    }) as typeof db.query);
+    const spy = vi.spyOn(sim(), 'createPayout').mockRejectedValueOnce(refusal());
+    await expect(ask(a, key)).rejects.toThrow('stopped');
+    expect(spy).not.toHaveBeenCalled();
+    stop.mockRestore();
+    expect((await resume(key)).waiting).toBe('review');
+    expect(await reversals(key)).toBe(0);
+  });
+
+  it.each([0, STRANDED_AFTER_MS])('an unanswered attempt is never sent to another provider (after %s ms)', async (wait) => {
+    const d = (app.services.payouts as unknown as { d: { provider: string } }).d;
+    const first = d.provider;
+    const key = fresh();
+    railDown();
+    await expect(ask(a, key)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    vi.restoreAllMocks();
+    advance(wait);
+    const spy = vi.spyOn(sim(), 'createPayout');
+    d.provider = 'another';
+    try {
+      expect((await resume(key)).waiting).toBe('review');
+    } finally {
+      d.provider = first;
+    }
+    expect(spy).not.toHaveBeenCalled();
+    const t = await transfer(key);
+    expect((await casesFor('payout_outcome_unknown')).filter((c) => c.payload['transferId'] === t.id).map((c) => c.payload['provider'])).toEqual([first]);
+    expect(await reversals(key)).toBe(0);
+    expect((await resume(key)).waiting).toBe('review');
+  });
+});
+
+describe('T-1907: a hold that stopped part way is taken up again', () => {
+  it.each([30_000, 300_000])('when the hold mark could not be written (%s)', async (minor) => {
+    const key = fresh();
+    railDown();
+    if (minor > 200_000) {
+      await ask(a, key, minor);
+      advance(COOL_OFF_MS);
+      await expect(resume(key)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    } else await expect(ask(a, key)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    advance(STRANDED_AFTER_MS);
+    const query = db.query.bind(db);
+    const stop = vi.spyOn(db, 'query').mockImplementation(((sql: string, params?: readonly unknown[]) => {
+      if (sql.includes('insert into ops.workflow_marker') && params?.[0] === 'payout_unconfirmed') return Promise.reject(new Error('stopped'));
+      return query(sql, params);
+    }) as typeof db.query);
+    await expect(resume(key)).rejects.toThrow();
+    stop.mockRestore();
+    const t = await transfer(key);
+    expect(await sweepList()).toContain(t.id);
+    expect((await resume(key)).waiting).toBe('review');
+    expect(await app.services.payouts.view(await transfer(key))).toMatchObject({ state: 'processing', beingChecked: true });
+    expect(await heldCases(t.id)).toBe(1);
   });
 });

@@ -275,7 +275,8 @@ describe('T-0541: a payout hit by a rail outage is retried, not stranded (F10)',
     expect(await jr(settleKey(key))).toBe(1);
     c2.advance(35 * 60_000);
     await wf2.sweep();
-    expect(await t2.get(t.id)).toMatchObject({ state: 'pending', journalId: expect.any(String) });
+    expect(await t2.get(t.id)).toMatchObject({ state: 'pending' });
+    expect((await t2.get(t.id))!.journalId).toBeUndefined();
     expect(await avail(a)).toBe(200_000n);
     expect(await jr(`${settleKey(key)}:reversal`)).toBe(0);
     expect(await jr(`${key}:unreserve`)).toBe(0);
