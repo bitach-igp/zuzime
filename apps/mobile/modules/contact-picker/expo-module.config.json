@@ -1,0 +1,9 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["ContactPickerModule"]
+  },
+  "android": {
+    "modules": ["com.zuzime.contactpicker.ContactPickerModule"]
+  }
+}

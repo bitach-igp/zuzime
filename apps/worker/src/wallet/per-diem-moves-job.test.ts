@@ -1,6 +1,6 @@
 // TST-PAY-012 the worker hosts `resumePerDiemMoves` (T-1323, REQ-PAY-012): a `market` job on the module's 5-minute cycle, keyed on the `member-account`
 // binding and NOT on a flag (T-1163 RESUME FIRST). The body is the api's (T-1324); these tests cover the hosting: the table row, zeros with no
-// binding and no query, a started move finished with BOTH flags off, the rotating cursor, a fault raised only after the cursor is kept, and the
+// binding and no bank call (T-1926: the send sweep still runs), a started move finished with BOTH flags off, the rotating cursor, a fault raised only after the cursor is kept, and the
 // overlap guard. PGlite, the MemberAccountSimulator and the real TransferService; each test gets its own database because a pass reads every
 // unfinished move of the market. Money asserts compare bigint.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,6 +14,7 @@ import { PERDIEM_ACCOUNT_REF } from '@zuz/api/wallet/member-accounts';
 import { legKey, runPerDiemMove, type PerDiemMoveDeps } from '@zuz/api/wallet/per-diem-move';
 import { MOVE_PAST_HORIZON_SQL, MOVE_RESUME_SQL } from '@zuz/api/wallet/per-diem-move-select';
 import { TransferService } from '@zuz/api/transfers/service';
+import { insertSend, mintSendIds, sendById } from '@zuz/api/wallet/per-diem-send-store';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { fixedClock, MemberAccountSimulator, type AdvanceableClock, type MemberAccountPort } from '@zuz/ports';
 import { buildJobs, loadCatalogueConfig, pgRunLog } from '../jobs.ts';
@@ -25,7 +26,10 @@ const MIN = 60_000;
 const PROVIDER = 'crowded';
 const usd = (minor: bigint) => money(minor, 'USD');
 const at = (ms: number) => new Date(NOW.getTime() + ms);
-const ZERO = { held: 0, settled: 0, failed: 0, pending: 0, stuck: 0, blocked: 0, pastHorizon: 0, errors: 0 };
+const NO_SENDS = { released: 0, started: 0, ended: 0, finished: 0, blocked: 0, errors: 0 };
+const ZERO = { held: 0, settled: 0, failed: 0, pending: 0, stuck: 0, blocked: 0, pastHorizon: 0, errors: 0, sends: NO_SENDS };
+/** What the sweep needs of the api's services; no case here gets as far as a release. */
+const sweepDeps = { limits: { giveBack: async () => undefined }, sends: { mayStart: async () => 'ok' as const } };
 
 /** A plain Error the leg driver passes through unwrapped (PerDiemLeg.portError only maps a MemberAccountError). */
 class SimFault extends Error {
@@ -93,6 +97,7 @@ const journals = async () => Number((await db.query<{ n: string }>(`select count
 const homeOf = async (i: string) => homes.get(i);
 const jobOf = (o: { flags?: StaticFlags; bound?: boolean; limit?: number } = {}) =>
   new PerDiemMovesJob({
+    ...sweepDeps,
     db,
     flags: o.flags ?? new StaticFlags(undefined, {}),
     port: () => (o.bound === false ? undefined : (sim as MemberAccountPort)),
@@ -121,11 +126,13 @@ describe('the per-diem-moves job in the table (T-1323)', () => {
 });
 
 describe('keyed on the binding, not on a flag (T-1323)', () => {
-  it('with no binding it returns zeros, does not throw and does not query the database, however often it runs', async () => {
+  it('with no binding it returns zeros, does not throw, reads no move and calls no bank, however often it runs', async () => {
     const queries = vi.spyOn(db, 'query');
     const job = jobOf({ bound: false });
     for (let i = 0; i < 3; i++) await expect(job.run()).resolves.toEqual(ZERO);
-    expect(queries).not.toHaveBeenCalled();
+    const read = queries.mock.calls.map((c) => c[0]);
+    expect(read.length).toBe(6);
+    expect(read.every((q) => q.includes('from ops.per_diem_send'))).toBe(true);
   });
 
   it('with the simulator bound and BOTH flags off, a move whose out leg was pending and now answers sent is finished: both legs settled, no ledger journal, money moved once', async () => {
@@ -221,6 +228,7 @@ describe('the overlap guard (T-1323)', () => {
       return orig(sql, params);
     }) as typeof db.query);
     const job = new PerDiemMovesJob({
+      ...sweepDeps,
       db,
       flags: new StaticFlags(undefined, {}),
       port: () => {
@@ -249,6 +257,7 @@ describe('under the scheduler (T-1323)', () => {
   it('a failed run is logged without a key or ref, and the next run still goes', async () => {
     let calls = 0;
     const job = new PerDiemMovesJob({
+      ...sweepDeps,
       db,
       flags: new StaticFlags(undefined, {}),
       port: () => {
@@ -293,5 +302,72 @@ describe('under the scheduler (T-1323)', () => {
     expect(lines[1]).toMatch(/^job_ran /);
     expect(await bal(b.recipient.account)).toBe(2_500n);
     expect(await bal(a.recipient.account)).toBe(0n);
+  });
+});
+
+describe('the send sweep in the run (T-1926)', () => {
+  /** A `started` send with no leg, long past due: the sweep ends it with no bank call, so its end shows that the sweep ran. */
+  async function lateSend() {
+    return db.transaction((tx) =>
+      insertSend(tx, mintSendIds(at(-48 * HOUR)), {
+        fromPartyId: uuidv7(NOW), idempotencyKey: `key-${uuidv7(NOW)}`, senderEnrolmentId: uuidv7(NOW), recipientEnrolmentId: uuidv7(NOW), toPartyId: uuidv7(NOW),
+        amount: usd(2_500n), market: 'IL', state: 'started', now: at(-48 * HOUR),
+      }),
+    );
+  }
+  const stateOf = async (id: string) => (await sendById(db, id))!.state;
+  const flags = () => new StaticFlags(undefined, { 'p2p.enabled': true, 'wallet.perDiem': true });
+
+  it('with no binding a late send is still ended', async () => {
+    const s = await lateSend();
+    await expect(jobOf({ bound: false }).run()).resolves.toEqual({ ...ZERO, sends: { ...NO_SENDS, ended: 1 } });
+    expect(await stateOf(s.id)).toBe('failed');
+  });
+
+  it('runs when the resume returns a fault, which is still raised, with the resume cursor kept', async () => {
+    const on = flags();
+    const a = await pendingMove(on, -2 * HOUR);
+    const b = await pendingMove(on, -HOUR);
+    const s = await lateSend();
+    const job = jobOf({ flags: on, limit: 1 });
+    sim.failStatusReads = 1;
+    await expect(job.run()).rejects.toBeInstanceOf(SimFault);
+    expect(await stateOf(s.id)).toBe('failed');
+    await expect(job.run()).resolves.toEqual({ ...ZERO, settled: 1 });
+    expect([await bal(a.recipient.account), await bal(b.recipient.account)]).toEqual([0n, 2_500n]);
+  });
+
+  it('runs when the resume selection throws, and that error is still raised', async () => {
+    const s = await lateSend();
+    const orig = db.query.bind(db);
+    const boom = new Error('boom select');
+    vi.spyOn(db, 'query').mockImplementation(((sql: string, params?: unknown[]) => (sql === MOVE_RESUME_SQL ? Promise.reject(boom) : orig(sql, params))) as typeof db.query);
+    await expect(jobOf().run()).rejects.toBe(boom);
+    expect(await stateOf(s.id)).toBe('failed');
+  });
+
+  it('an error in the sweep does not lose the resume cursor, and the sweep keeps its own', async () => {
+    for (let i = 0; i < 3; i++) await blockedMove(-i * MIN - 10 * MIN);
+    const first = await lateSend();
+    const second = await lateSend();
+    const job = jobOf({ limit: 1 });
+    const boom = new Error('boom send');
+    const orig = db.query.bind(db);
+    // The end of a send locks its row in a transaction; the first one fails.
+    const tx = db.transaction.bind(db);
+    let failed = false;
+    vi.spyOn(db, 'transaction').mockImplementation(((fn: Parameters<typeof tx>[0]) =>
+      tx((c) => fn({ query: (sql, params) => (!failed && sql.startsWith('update ops.per_diem_send') ? ((failed = true), Promise.reject(boom)) : c.query(sql, params)) }))) as typeof db.transaction);
+    const seen: unknown[] = [];
+    vi.spyOn(db, 'query').mockImplementation((async (sql: string, params?: unknown[]) => {
+      if (sql === MOVE_RESUME_SQL) seen.push(params?.[4]);
+      return orig(sql, params);
+    }) as typeof db.query);
+    await expect(job.run()).rejects.toBe(boom);
+    await expect(job.run()).resolves.toEqual({ ...ZERO, blocked: 1, sends: { ...NO_SENDS, ended: 1 } });
+    // The second resume started after the first page, and the second sweep after the row that failed.
+    expect(seen[1]).not.toBe(seen[0]);
+    const states = [await stateOf(first.id), await stateOf(second.id)].sort();
+    expect(states).toEqual(['failed', 'started']);
   });
 });
