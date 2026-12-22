@@ -14,6 +14,7 @@ import { memorySession, SessionProvider } from '../src/session.ts';
 import { RouterProvider } from '../src/navigation.ts';
 import { createIntentGate, createIntentModel } from './intent.model.ts';
 import IntentScreen, { IntentView } from './intent.tsx';
+import { SeenStoreProvider } from '../src/seen-store.ts';
 
 afterEach(cleanup);
 const ok = { capabilities: { wallet: 'ok', p2p: 'ok', fx: 'off', card: 'ok' } } as ServiceStatus;
@@ -123,5 +124,28 @@ describe('IntentScreen receive choice follows the request-link probe', () => {
     await act(async () => undefined);
     fireEvent.click(screen.getByTestId('intent-receive'));
     expect(router.current()).toBe('/pay/request-link');
+  });
+});
+
+describe('IntentScreen marks the provided seen store (T-1758)', () => {
+  it('writes only the flag for the signed-in member', async () => {
+    const items = new Map<string, string>();
+    const member = '0190aaaa-0000-7000-8000-0000000000e3';
+    const session = memorySession('view-seen');
+    session.signIn({ accessToken: `h.${btoa(JSON.stringify({ sub: member }))}.s`, refreshToken: 'r', accessExpiresAt: '2030-01-01T00:00:00Z' });
+    const api = { status: { get: async () => ok }, requestLinks: { list: async () => ({ items: [] }) } } as unknown as Api;
+    render(
+      <ApiProvider value={api}>
+        <SessionProvider value={session}>
+          <RouterProvider value={memoryRouter('/intent')}>
+            <SeenStoreProvider value={{ getItem: (k) => items.get(k) ?? null, setItem: (k, v) => void items.set(k, v) }}>
+              <IntentScreen />
+            </SeenStoreProvider>
+          </RouterProvider>
+        </SessionProvider>
+      </ApiProvider>,
+    );
+    await act(async () => undefined);
+    expect([...items]).toEqual([[`intent.seen.${member}`, '1']]);
   });
 });
