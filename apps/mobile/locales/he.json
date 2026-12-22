@@ -1,0 +1,6 @@
+{
+  "ios": {
+    "NSCameraUsageDescription": "זוז משתמשת במצלמה רק לסריקת קוד תשלום. לא מצולמת תמונה.",
+    "NSLocationWhenInUseUsageDescription": "זוז משתמשת במיקום שלכם פעם אחת, רק כשאתם מבקשים עזרה, כדי להראות היכן אתם."
+  }
+}
