@@ -4,7 +4,7 @@ import { ApiError } from '@zuz/sdk';
 import type { ClubApi, HelpApi, HelpCase, HelpCaseThread, HelpMessage } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
-import { createCaseModel, createCasesModel, helpCasesListed, messageLength, plainText, POLL_MS } from './cases.model.ts';
+import { createCaseModel, createCasesModel, helpCasesListed, messageLength, plainText, POLL_MS, REQUEST_TIMEOUT_MS, SESSION_WAIT_MS } from './cases.model.ts';
 
 const ID = '0190b1c2-0000-7000-8000-000000000001';
 const OTHER = '0190b1c2-0000-7000-8000-000000000002';
@@ -64,7 +64,7 @@ describe('starting a case', () => {
     model.setKind('travel');
     model.setText('Where do I land?');
     await model.send();
-    expect(help.open.mock.calls).toEqual([[{ kind: 'travel', message: 'Where do I land?' }, 'key-0001']]);
+    expect(help.open.mock.calls).toEqual([[{ kind: 'travel', message: 'Where do I land?' }, 'key-0001', expect.any(AbortSignal)]]);
     expect(router.current()).toBe(`/help/case?id=${ID}`);
     expect(model.store.get().text).toBe('');
   });
@@ -143,7 +143,7 @@ describe('starting a case', () => {
     const b = model.more();
     wait.resolve({ items: [kase(), kase({ id: OTHER })] });
     await Promise.all([a, b]);
-    expect(help.list.mock.calls).toEqual([[], [ID]]);
+    expect(help.list.mock.calls).toEqual([[undefined, expect.any(AbortSignal)], [ID, expect.any(AbortSignal)]]);
     expect(model.store.get().items.map((c) => c.id)).toEqual([ID, OTHER]);
     expect(model.store.get().nextCursor).toBeUndefined();
   });
@@ -199,7 +199,7 @@ describe('one case', () => {
     await model.send();
     model.setText('hi!');
     await model.send();
-    expect(help.reply.mock.calls).toEqual([[ID, 'hi', 'key-0001'], [ID, 'hi', 'key-0001'], [ID, 'hi!', 'key-0002']]);
+    expect(help.reply.mock.calls.map((c) => c.slice(0, 3))).toEqual([[ID, 'hi', 'key-0001'], [ID, 'hi', 'key-0001'], [ID, 'hi!', 'key-0002']]);
   });
 
   it('a closed case has no reply box', async () => {
@@ -231,7 +231,7 @@ describe('one case', () => {
     expect(help.get).toHaveBeenCalledTimes(2);
     model.setForeground(false);
     model.setForeground(true);
-    await vi.advanceTimersByTimeAsync(3 * POLL_MS);
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS - 1);
     expect(help.get).toHaveBeenCalledTimes(2);
     slow.resolve(thread());
     await flush();
@@ -387,5 +387,230 @@ describe('words', () => {
     const one = await opened(fakeHelp(), false);
     expect(one.model.store.get().status).toBe('ready');
     expect(one.model.canReply()).toBe(false);
+  });
+});
+
+const never = () => new Promise<never>(() => undefined);
+const signalOf = (mock: ReturnType<typeof vi.fn>, call = 0): AbortSignal => mock.mock.calls[call]!.at(-1) as AbortSignal;
+
+describe('a request with no answer', () => {
+  it('a first list read ends at 15 seconds, is aborted and offers the retry; a late answer changes nothing', async () => {
+    expect(REQUEST_TIMEOUT_MS).toBe(15_000);
+    const late = deferred<{ items: HelpCase[] }>();
+    const help = fakeHelp({ list: vi.fn(() => late.promise) });
+    const { model } = await started(help);
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS - 1);
+    expect(model.store.get().status).toBe('loading');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(model.store.get()).toMatchObject({ status: 'error', loadError: 'common.error.generic' });
+    expect(signalOf(help.list).aborted).toBe(true);
+    late.resolve({ items: [kase()] });
+    await flush();
+    expect(model.store.get().items).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('an older page that never answers frees the button', async () => {
+    const help = fakeHelp();
+    help.list.mockResolvedValueOnce({ items: [kase()], nextCursor: ID }).mockImplementationOnce(never);
+    const { model } = await started(help);
+    void model.more();
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    expect(model.store.get()).toMatchObject({ loadingMore: false, nextCursor: ID });
+    expect(signalOf(help.list, 1).aborted).toBe(true);
+  });
+
+  it('a send ends at 15 seconds as not known, keeps the text and retries with the same key', async () => {
+    const lateOpen = deferred<HelpCase>();
+    const help = fakeHelp();
+    help.open.mockImplementationOnce(() => lateOpen.promise);
+    const { model, router } = await started(help);
+    model.openForm();
+    model.setText('hello');
+    void model.send();
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    expect(model.store.get()).toMatchObject({ sending: false, text: 'hello', failed: 'hello', error: 'helpCases.error.unknown' });
+    expect(signalOf(help.open).aborted).toBe(true);
+    lateOpen.resolve(kase());
+    await flush();
+    expect(router.current()).toBe('/help/cases');
+    expect(model.store.get().text).toBe('hello');
+    await model.send();
+    expect(help.open.mock.calls.map((c) => c[1])).toEqual(['key-0001', 'key-0001']);
+  });
+
+  it('a reply ends at 15 seconds as not known; a late answer adds nothing', async () => {
+    const late = deferred<HelpMessage>();
+    const help = fakeHelp();
+    help.reply.mockImplementationOnce(() => late.promise);
+    const { model } = await opened(help);
+    model.setText('hi');
+    void model.send();
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    expect(model.store.get()).toMatchObject({ sending: false, text: 'hi', failed: 'hi', error: 'helpCases.error.unknown' });
+    expect(signalOf(help.reply).aborted).toBe(true);
+    late.resolve({ from: 'member', text: 'hi', at: AT });
+    await flush();
+    expect(model.store.get().thread?.messages).toEqual([]);
+    expect(model.store.get().text).toBe('hi');
+  });
+
+  it('a read ends at 15 seconds and the poll goes on', async () => {
+    const help = fakeHelp();
+    help.get.mockImplementationOnce(never);
+    const { model } = await opened(help);
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    expect(model.store.get()).toMatchObject({ status: 'error' });
+    expect(signalOf(help.get).aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(help.get).toHaveBeenCalledTimes(2);
+    expect(model.store.get().status).toBe('ready');
+  });
+
+  it('capabilities that never answer hold neither a screen nor the Help row', async () => {
+    const silent = { getCapabilities: vi.fn(never) } as unknown as ClubApi & { getCapabilities: ReturnType<typeof vi.fn> };
+    const model = createCaseModel({ ...deps(fakeHelp()), club: silent, id: ID });
+    model.start();
+    const listed = helpCasesListed({ help: fakeHelp(), club: silent });
+    const none = helpCasesListed({ help: fakeHelp({ list: vi.fn(never) }), club: club(false) });
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    expect(model.store.get().status).toBe('ready');
+    expect(await listed).toBe(true);
+    expect(await none).toBe(false);
+    expect(signalOf(silent.getCapabilities).aborted).toBe(true);
+  });
+});
+
+describe('another person signs in', () => {
+  it('a late read shows nothing', async () => {
+    const lateList = deferred<{ items: HelpCase[] }>();
+    const lateGet = deferred<HelpCaseThread>();
+    const list = await started(fakeHelp({ list: vi.fn(() => lateList.promise) }));
+    const one = await opened(fakeHelp({ get: vi.fn(() => lateGet.promise) }));
+    account = 'member-2';
+    lateList.resolve({ items: [kase()] });
+    lateGet.resolve(thread([{ from: 'support', text: 'private', at: AT }]));
+    await flush();
+    expect(list.model.store.get().items).toEqual([]);
+    expect(one.model.store.get().thread).toBeUndefined();
+  });
+
+  it('a late send shows nothing, and the draft goes', async () => {
+    const lateOpen = deferred<HelpCase>();
+    const lateReply = deferred<HelpMessage>();
+    const list = await started(fakeHelp({ open: vi.fn(() => lateOpen.promise) }));
+    const one = await opened(fakeHelp({ reply: vi.fn(() => lateReply.promise) }));
+    list.model.setText('first person');
+    one.model.setText('first person');
+    const sends = [list.model.send(), one.model.send()];
+    account = 'member-2';
+    lateOpen.resolve(kase());
+    lateReply.resolve({ from: 'member', text: 'first person', at: AT });
+    await Promise.all(sends);
+    expect(list.router.current()).toBe('/help/cases');
+    expect(list.model.store.get()).toMatchObject({ text: '', items: [] });
+    expect(one.model.store.get().thread).toBeUndefined();
+    expect(one.model.store.get().text).toBe('');
+  });
+
+  it('a waiting retry sends nothing and shows nothing of the first person', async () => {
+    const list = await started(fakeHelp({ open: vi.fn(async () => Promise.reject(noAnswer())) }));
+    const one = await opened(fakeHelp({ reply: vi.fn(async () => Promise.reject(noAnswer())) }));
+    list.model.setText('first person');
+    one.model.setText('first person');
+    await list.model.send();
+    await one.model.send();
+    account = 'member-2';
+    await list.model.send();
+    await one.model.send();
+    expect(list.help.open).toHaveBeenCalledTimes(1);
+    expect(one.help.reply).toHaveBeenCalledTimes(1);
+    expect(list.model.store.get()).toMatchObject({ text: '', items: [] });
+    expect(one.model.store.get().thread).toBeUndefined();
+    expect(one.model.store.get().text).toBe('');
+  });
+
+  it('a screen shown before the session is restored gets its owner when the session is there', async () => {
+    account = undefined;
+    const list = await started();
+    const one = await opened();
+    expect(list.help.list).not.toHaveBeenCalled();
+    expect(one.help.get).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3 * SESSION_WAIT_MS);
+    account = 'member-1';
+    await vi.advanceTimersByTimeAsync(SESSION_WAIT_MS);
+    expect(list.model.store.get()).toMatchObject({ status: 'ready', items: [kase()] });
+    expect(one.model.store.get().status).toBe('ready');
+    list.model.stop();
+    one.model.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a screen closed before the session is there leaves no timer', async () => {
+    account = undefined;
+    const list = await started();
+    const one = await opened();
+    list.model.stop();
+    one.model.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('what is sent and kept', () => {
+  it('the key goes with the text as it is sent: spaces around it make no new message', async () => {
+    const list = await started(fakeHelp({ open: vi.fn(async () => Promise.reject(noAnswer())) }));
+    const one = await opened(fakeHelp({ reply: vi.fn(async () => Promise.reject(noAnswer())) }));
+    for (const text of ['hi', ' hi \n']) {
+      list.model.setText(text);
+      await list.model.send();
+      one.model.setText(text);
+      await one.model.send();
+    }
+    expect(list.help.open.mock.calls.map((c) => [c[0].message, c[1]])).toEqual([['hi', 'key-0001'], ['hi', 'key-0001']]);
+    expect(one.help.reply.mock.calls.map((c) => [c[1], c[2]])).toEqual([['hi', 'key-0002'], ['hi', 'key-0002']]);
+    expect(list.model.store.get().failed).toBe('hi');
+    expect(one.model.store.get().failed).toBe('hi');
+  });
+
+  it('closing the screen forgets the keys', async () => {
+    const help = fakeHelp({ open: vi.fn(async () => Promise.reject(noAnswer())), reply: vi.fn(async () => Promise.reject(noAnswer())) });
+    const list = await started(help);
+    const one = await opened(help);
+    for (let i = 0; i < 2; i += 1) {
+      list.model.setText('hi');
+      await list.model.send();
+      one.model.setText('hi');
+      await one.model.send();
+      list.model.stop();
+      one.model.stop();
+      list.model.start();
+      one.model.start();
+      await flush();
+    }
+    expect(help.open.mock.calls.map((c) => c[1])).toEqual(['key-0001', 'key-0003']);
+    expect(help.reply.mock.calls.map((c) => c[2])).toEqual(['key-0002', 'key-0004']);
+  });
+
+  it('a reply answered after the screen closed changes nothing', async () => {
+    const late = deferred<HelpMessage>();
+    const { model } = await opened(fakeHelp({ reply: vi.fn(() => late.promise) }));
+    model.setText('hi');
+    const sending = model.send();
+    model.stop();
+    const before = model.store.get();
+    late.resolve({ from: 'member', text: 'hi', at: AT });
+    await sending;
+    expect(model.store.get()).toBe(before);
+  });
+
+  it('the text cannot change while it is being sent', async () => {
+    const list = await started(fakeHelp({ open: vi.fn(never) }));
+    const one = await opened(fakeHelp({ reply: vi.fn(never) }));
+    for (const model of [list.model, one.model]) {
+      model.setText('hi');
+      void model.send();
+      model.setText('other');
+      expect(model.store.get().text).toBe('hi');
+    }
   });
 });

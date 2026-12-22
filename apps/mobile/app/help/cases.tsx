@@ -53,7 +53,7 @@ export function CasesView({ model }: { model: CasesModel }) {
       {s.form ? (
         <Card testID="cases-form">
           <Txt>{t('helpCases.form.warning', locale)}</Txt>
-          {emergencyAvailable(support) ? <Txt>{t('helpCases.form.emergency', locale)}</Txt> : null}
+          <Txt>{t(emergencyAvailable(support) ? 'helpCases.form.emergency' : 'helpCases.form.emergencyLocal', locale)}</Txt>
           {KINDS.map((k, i) => (
             <ListRow key={k} title={t(`helpCases.kind.${k}`, locale)} trailing={s.kind === k ? '✓' : ''} accessibilityState={{ selected: s.kind === k }} onPress={() => model.setKind(k)} last={i === KINDS.length - 1} testID={`cases-kind-${k}`} />
           ))}
@@ -69,7 +69,7 @@ export function CasesView({ model }: { model: CasesModel }) {
             testID="cases-message"
           />
           <Button
-            label={t(s.failed === s.text ? 'common.retry' : 'helpCases.send', locale)}
+            label={t(s.failed === s.text.trim() ? 'common.retry' : 'helpCases.send', locale)}
             onPress={() => void model.send()}
             loading={s.sending}
             disabled={length < 1 || length > MAX_MESSAGE}

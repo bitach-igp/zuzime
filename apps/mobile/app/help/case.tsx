@@ -69,6 +69,7 @@ export function CaseView({ model }: { model: CaseModel }) {
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="case-error" /> : null}
       {model.canReply() ? (
         <Card testID="case-reply">
+          <Txt>{t('helpCases.form.warning', locale)}</Txt>
           <TextField
             label={t('helpCases.reply', locale)}
             value={s.text}
@@ -80,7 +81,7 @@ export function CaseView({ model }: { model: CaseModel }) {
             testID="case-message"
           />
           <Button
-            label={t(s.failed === s.text ? 'common.retry' : 'helpCases.send', locale)}
+            label={t(s.failed === s.text.trim() ? 'common.retry' : 'helpCases.send', locale)}
             onPress={() => void model.send()}
             loading={s.sending}
             disabled={length < 1 || length > MAX_MESSAGE}

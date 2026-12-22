@@ -176,6 +176,7 @@ const en = {
   'helpCases.state.closed': 'Closed',
   'helpCases.form.warning': 'Do not write card numbers, security codes or medical details.',
   'helpCases.form.emergency': 'In an emergency, do not write here. Use the emergency call in Help.',
+  'helpCases.form.emergencyLocal': 'This is not for emergencies. In an emergency, call the local emergency services.',
   'helpCases.form.card': 'Freeze your card on the card screen',
   'helpCases.message': 'Your message',
   'helpCases.reply': 'Your reply',
@@ -1393,6 +1394,8 @@ const he: Record<CopyKey, string> = {
   'helpCases.form.warning': 'אל תכתבו מספרי כרטיס, קודים או פרטים רפואיים.',
   // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
   'helpCases.form.emergency': 'במקרה חירום אל תכתבו כאן. השתמשו בשיחת החירום שבמסך העזרה.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.form.emergencyLocal': 'כאן לא מטפלים במקרי חירום. במקרה חירום התקשרו לשירותי החירום המקומיים.',
   // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
   'helpCases.form.card': 'הקפאת הכרטיס במסך הכרטיס',
   // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.

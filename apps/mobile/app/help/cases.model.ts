@@ -1,6 +1,8 @@
 // The member's help cases (T-1859, REQ-MKT-001, T-1858's operations): the list with a new case, and one case with its replies.
 // What is typed lives in memory only and goes when the screen closes: nothing of a draft or a message is stored or logged.
 // A send with no answer may have arrived, so the same words go again under the same Idempotency-Key. Messages are untrusted text.
+// Every request goes through `request`, which ends it after REQUEST_TIMEOUT_MS, and nothing is sent or shown for anyone but the
+// person the screen was opened for.
 import { errorIs, type ClubApi, type HelpApi, type HelpCase, type HelpCaseKind, type HelpCaseThread } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
@@ -8,6 +10,10 @@ import { href, type Router } from '../../src/navigation.ts';
 
 export const POLL_MS = 15_000;
 export const MAX_MESSAGE = 500;
+/** A request that has not answered by now counts as unanswered, as for the token refresh. */
+export const REQUEST_TIMEOUT_MS = 15_000;
+/** How often a screen shown before the session is restored looks for it. */
+export const SESSION_WAIT_MS = 250;
 export const KINDS: readonly HelpCaseKind[] = ['help', 'lost_card', 'travel'];
 const FLAG = 'concierge.partner';
 
@@ -24,14 +30,32 @@ export const plainText = (text: string): string =>
     .replace(/(\p{M}{4})\p{M}+/gu, '$1')
     .replace(/\n{3,}/g, '\n\n');
 
+/** A request is aborted at the limit and fails then; an answer that comes later is ignored. */
+const request = <T>(call: (signal: AbortSignal) => Promise<T>): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
+    const abort = new AbortController();
+    const end = (settle: () => void) => {
+      clearTimeout(timer);
+      settle();
+    };
+    const timer = setTimeout(() => {
+      abort.abort();
+      end(() => reject(new Error('No answer in time')));
+    }, REQUEST_TIMEOUT_MS);
+    void new Promise<T>((answer) => answer(call(abort.signal))).then(
+      (value) => end(() => resolve(value)),
+      (error: unknown) => end(() => reject(error)),
+    );
+  });
+
 /** Whether Help lists "Write to us": the flag is on, or the member already has a case to read. */
 export async function helpCasesListed(deps: { club: ClubApi; help: HelpApi }): Promise<boolean> {
-  const on = await deps.club.getCapabilities().then((c) => c.features[FLAG] === true, () => false);
-  return on || deps.help.list().then((p) => p.items.length > 0, () => false);
+  const on = await request((signal) => deps.club.getCapabilities(signal)).then((c) => c.features[FLAG] === true, () => false);
+  return on || request((signal) => deps.help.list(undefined, signal)).then((p) => p.items.length > 0, () => false);
 }
 
 /** Writes are offered unless the API says the flag is off; when that cannot be read, the API's own answer decides. */
-const writesOn = (club: ClubApi): Promise<boolean> => club.getCapabilities().then((c) => c.features[FLAG] === true, () => true);
+const writesOn = (club: ClubApi): Promise<boolean> => request((signal) => club.getCapabilities(signal)).then((c) => c.features[FLAG] === true, () => true);
 
 interface Deps {
   help: HelpApi;
@@ -75,19 +99,26 @@ function sendProblem(e: unknown, attempt: { unsure: boolean }, limit: CopyKey): 
 
 const loadProblem = (e: unknown): CopyKey => (errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic');
 
-/** Whose screen this is: `open` marks a new showing, and an answer for an earlier one, or for another sign-in, is dropped. */
+/**
+ * Whose screen this is: the person signed in when it was shown, or the first one after that while the launch restore is still going.
+ * `open` marks a new showing, and an answer for an earlier one, or for another sign-in, is dropped.
+ */
 function createLife(account: () => string | undefined) {
   let shown = 0;
   let owner: string | undefined;
+  const owned = () => (owner ??= account()) !== undefined;
   return {
+    owned,
     open() {
       shown += 1;
       owner = account();
     },
     close: () => void (shown += 1),
+    /** The owner is no longer the one signed in. */
+    lost: () => owner !== undefined && account() !== owner,
     mark: (): (() => boolean) => {
       const at = shown;
-      return () => at === shown && owner !== undefined && account() === owner;
+      return () => at === shown && owned() && account() === owner;
     },
   };
 }
@@ -126,14 +157,29 @@ export function createCasesModel(deps: Deps & { router: Router }): CasesModel {
   const store = createStore<CasesState>(EMPTY_CASES);
   const outbox = createOutbox(deps.newKey);
   const life = createLife(deps.account);
+  let wait: ReturnType<typeof setTimeout> | undefined;
+  /** After another sign-in nothing of the owner's stays. */
+  const drop = () => {
+    if (!life.lost()) return;
+    outbox.clear();
+    store.set(EMPTY_CASES);
+  };
 
   async function load() {
+    clearTimeout(wait);
+    if (!life.owned()) {
+      wait = setTimeout(() => void load(), SESSION_WAIT_MS);
+      return;
+    }
     const current = life.mark();
+    if (!current()) return drop();
     try {
-      const [page, writable] = await Promise.all([deps.help.list(), writesOn(deps.club)]);
-      if (current()) store.patch({ status: 'ready', items: page.items, nextCursor: page.nextCursor, writable, loadError: undefined });
+      const [page, writable] = await Promise.all([request((signal) => deps.help.list(undefined, signal)), writesOn(deps.club)]);
+      if (!current()) return drop();
+      store.patch({ status: 'ready', items: page.items, nextCursor: page.nextCursor, writable, loadError: undefined });
     } catch (e) {
-      if (current()) store.patch({ status: store.get().status === 'ready' ? 'ready' : 'error', loadError: loadProblem(e) });
+      if (!current()) return drop();
+      store.patch({ status: store.get().status === 'ready' ? 'ready' : 'error', loadError: loadProblem(e) });
     }
   }
 
@@ -146,6 +192,7 @@ export function createCasesModel(deps: Deps & { router: Router }): CasesModel {
     },
     stop() {
       life.close();
+      clearTimeout(wait);
       outbox.clear();
       store.set(EMPTY_CASES);
     },
@@ -155,12 +202,13 @@ export function createCasesModel(deps: Deps & { router: Router }): CasesModel {
       const current = life.mark();
       store.patch({ loadingMore: true, loadError: undefined });
       try {
-        const page = await deps.help.list(nextCursor);
-        if (!current()) return;
+        const page = await request((signal) => deps.help.list(nextCursor, signal));
+        if (!current()) return drop();
         const items = store.get().items;
         store.patch({ loadingMore: false, items: [...items, ...page.items.filter((c) => !items.some((x) => x.id === c.id))], nextCursor: page.nextCursor });
       } catch (e) {
-        if (current()) store.patch({ loadingMore: false, loadError: loadProblem(e) });
+        if (!current()) return drop();
+        store.patch({ loadingMore: false, loadError: loadProblem(e) });
       }
     },
     openForm() {
@@ -174,21 +222,23 @@ export function createCasesModel(deps: Deps & { router: Router }): CasesModel {
     },
     async send() {
       const { kind, text, sending, writable } = store.get();
-      if (sending || !writable || !sendable(text)) return;
+      const message = text.trim();
+      if (sending || !writable || !sendable(message)) return;
       const current = life.mark();
-      const body = JSON.stringify([kind, text]);
+      if (!current()) return drop();
+      const body = JSON.stringify([kind, message]);
       const attempt = outbox.take(body);
       store.patch({ sending: true, error: undefined });
       try {
-        const made = await deps.help.open({ kind, message: text }, attempt.key);
-        if (!current()) return;
+        const made = await request((signal) => deps.help.open({ kind, message }, attempt.key, signal));
+        if (!current()) return drop();
         outbox.done(body);
         store.patch({ sending: false, form: false, text: '', failed: undefined });
         deps.router.push(href('/help/case', { id: made.id }));
       } catch (e) {
-        if (!current()) return;
+        if (!current()) return drop();
         const error = sendProblem(e, attempt, 'helpCases.error.openLimit');
-        store.patch({ sending: false, error, failed: text, ...(error === 'helpCases.error.off' ? { writable: false, form: false } : {}) });
+        store.patch({ sending: false, error, failed: message, ...(error === 'helpCases.error.off' ? { writable: false, form: false } : {}) });
         // A case the partner did not answer for stays listed as opening.
         if (unknownOutcome(e)) void load();
       }
@@ -236,6 +286,12 @@ export function createCaseModel(deps: Deps & { id: string | undefined }): CaseMo
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const pause = () => clearTimeout(timer);
+  /** After another sign-in nothing of the owner's stays. */
+  const drop = () => {
+    if (!life.lost()) return;
+    outbox.clear();
+    store.set(EMPTY_CASE);
+  };
   const schedule = () => {
     pause();
     const { status, thread } = store.get();
@@ -244,13 +300,18 @@ export function createCaseModel(deps: Deps & { id: string | undefined }): CaseMo
   };
 
   async function load() {
-    const current = life.mark();
-    if (reading || !open || !front || !id || !current()) return;
-    reading = true;
+    if (reading || !open || !front || !id) return;
     pause();
+    if (!life.owned()) {
+      timer = setTimeout(() => void load(), SESSION_WAIT_MS);
+      return;
+    }
+    const current = life.mark();
+    if (!current()) return drop();
+    reading = true;
     const before = sent;
     try {
-      const [thread, writable] = await Promise.all([deps.help.get(id), writesOn(deps.club)]);
+      const [thread, writable] = await Promise.all([request((signal) => deps.help.get(id, signal)), writesOn(deps.club)]);
       if (current() && before === sent && thread.id === id) store.patch({ status: 'ready', thread, writable, loadError: undefined });
     } catch (e) {
       if (current()) {
@@ -259,7 +320,7 @@ export function createCaseModel(deps: Deps & { id: string | undefined }): CaseMo
       }
     }
     // A read for a screen that has since closed leaves the next showing alone.
-    if (!current()) return;
+    if (!current()) return drop();
     reading = false;
     schedule();
   }
@@ -298,22 +359,24 @@ export function createCaseModel(deps: Deps & { id: string | undefined }): CaseMo
     },
     async send() {
       const { text, sending } = store.get();
-      if (!id || sending || !canReply() || !sendable(text)) return;
+      const body = text.trim();
+      if (!id || sending || !canReply() || !sendable(body)) return;
       const current = life.mark();
-      const attempt = outbox.take(text);
+      if (!current()) return drop();
+      const attempt = outbox.take(body);
       store.patch({ sending: true, error: undefined });
       try {
-        const message = await deps.help.reply(id, text, attempt.key);
-        if (!current()) return;
+        const message = await request((signal) => deps.help.reply(id, body, attempt.key, signal));
+        if (!current()) return drop();
         sent += 1;
-        outbox.done(text);
+        outbox.done(body);
         const thread = store.get().thread!;
         const shown = thread.messages.some((m) => m.from === message.from && m.at === message.at && m.text === message.text);
         store.patch({ sending: false, text: '', failed: undefined, thread: shown ? thread : { ...thread, messages: [...thread.messages, message] } });
       } catch (e) {
-        if (!current()) return;
+        if (!current()) return drop();
         const error = sendProblem(e, attempt, 'helpCases.error.replyLimit');
-        store.patch({ sending: false, error, failed: text, ...(error === 'helpCases.error.off' ? { writable: false } : {}) });
+        store.patch({ sending: false, error, failed: body, ...(error === 'helpCases.error.off' ? { writable: false } : {}) });
         if (unknownOutcome(e) || error === 'helpCases.error.conflict') void load();
       }
     },

@@ -594,5 +594,15 @@ describe('help case binding (T-1859)', () => {
       { method: 'GET', path: `/v1/help/cases/${id}`, key: null, body: undefined },
       { method: 'POST', path: `/v1/help/cases/${id}/messages`, key: 'key-00000002', body: { message: 'again' } },
     ]);
+    const signal = new AbortController().signal;
+    const signals: unknown[] = [];
+    const spy = createClient({ baseUrl: 'http://localhost:3000/v1', fetch: (async (_url: URL, init?: RequestInit) => (signals.push(init?.signal), new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }))) as typeof globalThis.fetch });
+    const bound = sdkApi(spy, memorySession('install-7f3a'), { esim: { usage: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    await bound.help.list(undefined, signal);
+    await bound.help.open({ kind: 'help', message: 'hi' }, 'key-00000001', signal);
+    await bound.help.get(id, signal);
+    await bound.help.reply(id, 'hi', 'key-00000002', signal);
+    await bound.club.getCapabilities(signal);
+    expect(signals).toEqual(Array(5).fill(signal));
   });
 });

@@ -15,7 +15,13 @@ import CaseScreen, { CaseView } from './case.tsx';
 import type { CaseModel, CaseState } from './cases.model.ts';
 import CasesScreen from './cases.tsx';
 
-vi.mock('react-native', async (orig) => ({ ...(await orig<typeof ReactNative>()), useColorScheme: () => 'light' }));
+// react-native-web drops `dataDetectorType`, so the Text here records it on the element.
+vi.mock('react-native', async (orig) => {
+  const real = await orig<typeof ReactNative>();
+  const { createElement } = await import('react');
+  const Text = (p: ReactNative.TextProps) => createElement(real.Text, { ...p, ...(p.dataDetectorType ? { dataSet: { detector: p.dataDetectorType } } : {}) } as ReactNative.TextProps);
+  return { ...real, Text, useColorScheme: () => 'light' };
+});
 vi.mock('expo-router', () => ({ Slot: () => null, useRouter: () => ({}), useSegments: () => [], useGlobalSearchParams: () => ({}), useRootNavigationState: () => ({ key: 'root' }) }));
 
 afterEach(cleanup);
@@ -80,6 +86,7 @@ describe('help case screens (T-1859)', () => {
       expect(screen.getByTestId('case-message-1').getAttribute('aria-label')).toContain(`${COPY[locale]['helpCases.from.support']}. `);
       expect(mine.textContent).toContain(COPY[locale]['helpCases.from.member']);
       expect(screen.getByRole('textbox', { name: COPY[locale]['helpCases.reply'] })).toBeTruthy();
+      expect(screen.getByTestId('case-reply').textContent).toContain(COPY[locale]['helpCases.form.warning']);
     });
   }
 
@@ -87,6 +94,7 @@ describe('help case screens (T-1859)', () => {
     const { opener, router, container } = await mount(<CaseScreen />, 'en');
     const message = await waitFor(() => screen.getByTestId('case-message-1'));
     expect(message.textContent).toContain(LINK);
+    expect(message.querySelector('[data-detector="none"]')?.textContent).toBe(LINK);
     expect(container.querySelectorAll('a')).toHaveLength(0);
     expect(screen.queryAllByRole('link')).toHaveLength(0);
     expect(message.querySelectorAll('[role="button"], [tabindex="0"]')).toHaveLength(0);
@@ -128,9 +136,13 @@ describe('help case screens (T-1859)', () => {
     expect(calls).toEqual(['front', 'start', 'away', 'stop']);
   });
 
-  it('the form names the emergency call only where there is one', async () => {
-    const { container } = await mount(<CasesScreen />, 'en', { email: 'support@zuzime.com' });
-    fireEvent.click(await waitFor(() => screen.getByTestId('cases-new')));
-    expect(container.textContent).not.toContain(COPY.en['helpCases.form.emergency']);
-  });
+  for (const locale of ['en', 'he'] as const) {
+    it(`with no emergency number the form still says it is not for emergencies (${locale})`, async () => {
+      const { container } = await mount(<CasesScreen />, locale, { email: 'support@zuzime.com' });
+      fireEvent.click(await waitFor(() => screen.getByTestId('cases-new')));
+      expect(container.textContent).toContain(COPY[locale]['helpCases.form.emergencyLocal']);
+      expect(container.textContent).not.toContain(COPY[locale]['helpCases.form.emergency']);
+      expect(COPY[locale]['helpCases.form.emergencyLocal']).not.toMatch(/\d/);
+    });
+  }
 });
