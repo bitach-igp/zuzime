@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { MemberAccountSimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -392,5 +393,70 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
     expect(done.body).toMatchObject({ status: 'completed', failures: 0 });
     expect(done.body).not.toHaveProperty('pending');
     expect((await read(app, tokens.finance1, `/institutions/${INST}/allowance-runs`)).body).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ workflowId: workflowId(s.id, '2026-11-25'), pending: 0 })]) });
+  });
+});
+
+describe('TST-AUTH-003: the 24-hour recovery hold covers running an allowance (T-1883)', () => {
+  // The last minute of a hold: it started RECOVERY_HOLD_MS before `until`.
+  const started = NOW.getTime() + 60_000 - RECOVERY_HOLD_MS;
+  const until = new Date(started + RECOVERY_HOLD_MS);
+  const before = new Date(until.getTime() - 1);
+  const refusal = { status: 403, body: { code: 'RECOVERY_HOLD', restrictedUntil: until.toISOString() } };
+  let held = '';
+  beforeAll(async () => {
+    const s = app.services;
+    const who = await signUp(app, '+972501230021');
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [who.partyId, INST]);
+    await s.identity.setRestriction(who.partyId, until.toISOString(), 'otp_recovery');
+    held = (await s.tokens.issue({ partyId: who.partyId, deviceId: 'web-+972501230021', roles: ['org_finance'] })).accessToken;
+    const principal = await s.tokens.verifyAccess(held);
+    const su = await s.stepUp.start(principal);
+    stepUps.set(held, (await s.stepUp.complete(principal, await who.device.authenticate(su.options))).stepUpToken);
+  });
+  const heldRun = (body: unknown, now: Date) =>
+    dispatch(app, { method: 'POST', url: `/v1/institutions/${INST}/allowance-runs`, headers: { authorization: `Bearer ${held}`, 'idempotency-key': 'run-held-1', 'x-step-up': stepUps.get(held)! }, rawBody: JSON.stringify(body), now });
+  const written = async () => ({
+    runs: (await db.query('select * from org.allowance_run order by workflow_id')).rows,
+    payments: (await db.query('select count(*)::int as n from org.allowance_payment')).rows[0],
+    transfers: (await db.query('select count(*)::int as n from ops.transfer')).rows[0],
+    journals: (await db.query('select count(*)::int as n from ledger.journal')).rows[0],
+    requests: (await db.query('select * from ops.approval_request order by id')).rows,
+    decisions: (await db.query('select count(*)::int as n from ops.approval_decision')).rows[0],
+    audit: (await db.query('select count(*)::int as n from audit.entry')).rows[0],
+  });
+
+  it('a real run is refused to the last millisecond and writes nothing, a dry run stays open, it runs when the hold ends, and its replay is refused', async () => {
+    const s = await schedule(20_000n, 2);
+    const body = { scheduleId: s.id, date: '2026-11-20', dryRun: false };
+    expect((await heldRun({ ...body, dryRun: true }, NOW)).body).toMatchObject({ status: 'preview' });
+    const untouched = await written();
+    for (const now of [NOW, before]) expect(await heldRun(body, now)).toMatchObject(refusal);
+    expect(await written()).toEqual(untouched);
+    expect(await heldRun(body, until)).toMatchObject({ status: 200, body: { status: 'completed' } });
+    expect(await heldRun(body, before)).toMatchObject(refusal);
+  });
+
+  it('a new schedule is refused to the last millisecond and writes nothing, is made when the hold ends, and its replay is refused', async () => {
+    const create = (now: Date) =>
+      dispatch(app, { method: 'POST', url: `/v1/institutions/${INST}/allowance-schedules`, headers: { authorization: `Bearer ${held}`, 'idempotency-key': 'sched-held-1' }, rawBody: JSON.stringify({ name: 'Held weekly', amount: { minor: '10000', currency: 'ILS' }, cadence: 'weekly', cohort: { kind: 'all' } }), now });
+    const rows = async () => ({
+      schedules: (await db.query('select * from org.allowance_schedule order by id')).rows,
+      requests: (await db.query('select * from org.allowance_schedule_request order by idempotency_key')).rows,
+    });
+    const untouched = await rows();
+    for (const now of [NOW, before]) expect(await create(now)).toMatchObject(refusal);
+    expect(await rows()).toEqual(untouched);
+    expect(await create(until)).toMatchObject({ status: 201, body: { name: 'Held weekly' } });
+    expect(await create(before)).toMatchObject(refusal);
+  });
+
+  it('no second approval is recorded in the hold', async () => {
+    const s = await schedule(300_000n, 2);
+    const body = { scheduleId: s.id, date: '2026-11-21', dryRun: false };
+    expect((await runAs(app, tokens.finance1, INST, body)).body).toMatchObject({ status: 'awaiting_second_approval' });
+    const untouched = await written();
+    expect(await heldRun(body, NOW)).toMatchObject(refusal);
+    expect(await written()).toEqual(untouched);
+    expect(await heldRun(body, until)).toMatchObject({ status: 200, body: { status: 'completed' } });
   });
 });

@@ -2,6 +2,7 @@
 // tiers), TST-AGT-006 (T2 → pending intent, no
 // journal), TST-AGT-007 (untrusted wrapping), TST-AGT-008 (revoke → 401 within 60 s),
 // TST-AGT-009 (60/min). The port's agentGatewayContract runs first against this gateway.
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { connect as tcpConnect, type AddressInfo } from 'node:net';
@@ -143,6 +144,29 @@ describe('/mcp specifics', () => {
     expect((await gateway.call(`Bearer ${token}`, { name: 'get_balances', arguments: {} }, { now })).status).toBe(200);
     await db.query(`update agent.grant set status = 'revoked', revoked_at = now() where id = $1`, [g]);
     expect((await gateway.call(`Bearer ${token}`, { name: 'get_balances', arguments: {} }, { now: new Date(now.getTime() + 1000) })).status).toBe(401);
+  });
+
+  it('a token of a closed member answers 401 with the challenge and leaves no call and no last_used_at; other accounts answer 200 (TST-AGT-008, T-1865)', async () => {
+    const party = uuidv7();
+    const g = uuidv7();
+    await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', now())`, [g, CLIENT, party, ['balances:read']]);
+    const authorization = `Bearer ${await tokenFor(['balances:read'], { grantId: g, sub: party })}`;
+    const callAt = (at: Date) => gateway.call(authorization, { name: 'get_balances', arguments: {} }, { now: at });
+    const state = async () => ({
+      calls: (await db.query<{ n: number }>('select count(*)::int as n from agent.call where grant_id = $1', [g])).rows[0]!.n,
+      used: new Date((await db.query<{ last_used_at: string | Date }>('select last_used_at from agent.grant where id = $1', [g])).rows[0]!.last_used_at).toISOString(),
+    });
+    expect((await callAt(now)).status).toBe(200); // no account row
+    await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, 'active', $4)`, [party, randomBytes(32), randomBytes(16), now]);
+    expect((await callAt(now)).status).toBe(200);
+    await db.query(`update identity.user_account set status = 'restricted' where party_id = $1`, [party]);
+    expect((await callAt(now)).status).toBe(200);
+    const before = await state();
+    await db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [party]);
+    const r = await callAt(new Date(now.getTime() + 5_000));
+    expect(r).toMatchObject({ status: 401, body: { error: 'invalid_token', error_description: 'account closed' } });
+    expect(r.status === 401 ? r.wwwAuthenticate : undefined).toMatch(/^Bearer .*resource_metadata=/);
+    expect(await state()).toEqual(before);
   });
 
   it('a grant for one member cannot read another member', async () => {

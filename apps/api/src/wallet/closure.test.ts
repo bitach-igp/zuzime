@@ -678,3 +678,43 @@ describe('T-1261: erasure survives a crash and an audit failure', () => {
     expect(await erasedRows(partyId)).toBe(1);
   });
 });
+
+// T-1865 (REQ-AGT-008): closing an account ends its assistants.
+describe('TST-AGT-008: closing revokes the member\'s active grants (T-1865)', () => {
+  const CLIENT = 'https://assistant.example/oauth/client.json';
+  async function grants(partyId: string): Promise<void> {
+    await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', now()) on conflict do nothing`, [CLIENT]);
+    for (let i = 0; i < 2; i += 1) await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', $5)`, [uuidv7(), CLIENT, partyId, ['balances:read'], NOW]);
+  }
+  const read = async (partyId: string) => (await db.query<{ status: string; revoked_at: string | Date | null }>('select status, revoked_at from agent.grant where party_id = $1 order by id', [partyId])).rows.map((r) => [r.status, r.revoked_at === null ? null : new Date(r.revoked_at).toISOString()]);
+  const markers = async (partyId: string) => (await db.query<{ n: number }>(`select count(*)::int as n from ops.workflow_marker where kind = 'account_closed_grants' and subject_id = $1`, [partyId])).rows[0]!.n;
+  const revoked = ['revoked', NOW.toISOString()];
+  const active = ['active', null];
+
+  it('closing an empty account revokes both grants and writes one marker (mcp.enabled off); Close again writes nothing more', async () => {
+    const m = await register('+12125550501');
+    await grants(m.partyId);
+    expect((await close(m)).body).toMatchObject({ state: 'closed' });
+    expect(await read(m.partyId)).toEqual([revoked, revoked]);
+    expect(await markers(m.partyId)).toBe(1);
+    const query = vi.spyOn(db, 'query');
+    await app.services.closure.close(m.partyId, new Date(NOW.getTime() + 60_000));
+    expect(query.mock.calls.filter(([text]) => /update agent\.grant/.test(text))).toEqual([]);
+    query.mockRestore();
+    expect(await read(m.partyId)).toEqual([revoked, revoked]);
+    expect(await markers(m.partyId)).toBe(1);
+  });
+
+  it('a closure that is blocked or still refunding leaves the grants active', async () => {
+    const blocked = await register('+12125550502');
+    await load(blocked, 2_000n, 'pm_norefund');
+    const refunding = await register('+12125550503');
+    await load(refunding, 4_500n, 'pm_slowrefund');
+    for (const [m, state] of [[blocked, 'blocked'], [refunding, 'refunding']] as const) {
+      await grants(m.partyId);
+      expect((await close(m, `closure-${m.partyId}`)).body).toMatchObject({ state });
+      expect(await read(m.partyId)).toEqual([active, active]);
+      expect(await markers(m.partyId)).toBe(0);
+    }
+  });
+});

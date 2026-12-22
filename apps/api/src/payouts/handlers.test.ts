@@ -2,10 +2,11 @@
 // pay out of its own account (T-0613) and list its payouts; over ₪5,000 a second finance member approves,
 // never the requester; a rejected payout ends with no journal; replaying an approve is a no-op; another
 // institution's staff get 404; the account never goes below zero; the export reads the payout.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type PayoutSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -23,6 +24,7 @@ const NOW = new Date('2026-11-10T09:00:00Z');
 const INST = uuidv7(NOW);
 const OTHER = uuidv7(NOW);
 const IBAN = 'IL620108000000099999999';
+const devices = new Map<string, SimPasskeyDevice>();
 const staff: Record<'one' | 'two' | 'other', { partyId: string; access: string; stepUp: string }> = { one: { partyId: '', access: '', stepUp: '' }, two: { partyId: '', access: '', stepUp: '' }, other: { partyId: '', access: '', stepUp: '' } };
 let memberAccess = '';
 
@@ -48,6 +50,7 @@ async function person(phone: string, roles: string[]): Promise<{ partyId: string
   const partyId = (await s.tokens.verifyAccess(r2.tokens!.accessToken)).partyId;
   const access = (await s.tokens.issue({ partyId, deviceId: `web-${phone}`, roles })).accessToken;
   const principal = await s.tokens.verifyAccess(access);
+  devices.set(partyId, device);
   const su = await s.stepUp.start(principal);
   return { partyId, access, stepUp: (await s.stepUp.complete(principal, await device.authenticate(su.options))).stepUpToken };
 }
@@ -207,5 +210,53 @@ describe('T-0556: an institution payout is not a member\'s to cancel', () => {
     const asStaff = await call(staff.one, 'POST', `/v1/payouts/${item.id}/cancel`, undefined, 'inst-cancel-2');
     expect(asStaff.status).toBe(404);
     expect((await app.services.transfers.get(item.id))!.state).toBe(before);
+  });
+});
+
+describe('TST-AUTH-003: the 24-hour recovery hold covers approving an institution payout (T-1883)', () => {
+  // The last minute of a hold: it started RECOVERY_HOLD_MS before `until`.
+  const started = NOW.getTime() + 60_000 - RECOVERY_HOLD_MS;
+  const until = new Date(started + RECOVERY_HOLD_MS);
+  const before = new Date(until.getTime() - 1);
+  const refusal = { status: 403, body: { code: 'RECOVERY_HOLD', restrictedUntil: until.toISOString() } };
+  let held: { access: string; stepUp: string };
+  beforeAll(async () => {
+    const s = app.services;
+    const who = await person('+972501240021', ['org_finance']);
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [who.partyId, INST]);
+    await s.identity.setRestriction(who.partyId, until.toISOString(), 'otp_recovery');
+    const access = (await s.tokens.issue({ partyId: who.partyId, deviceId: 'web-+972501240021', roles: ['org_finance'] })).accessToken;
+    const principal = await s.tokens.verifyAccess(access);
+    const su = await s.stepUp.start(principal);
+    held = { access, stepUp: (await s.stepUp.complete(principal, await devices.get(who.partyId)!.authenticate(su.options))).stepUpToken };
+  });
+  const decide = (id: string, verb: 'approve' | 'reject', key: string, now: Date, body?: unknown) =>
+    dispatch(app, { method: 'POST', url: `/v1/payouts/${id}/${verb}`, headers: { authorization: `Bearer ${held.access}`, 'x-step-up': held.stepUp, 'idempotency-key': key }, rawBody: body === undefined ? '' : JSON.stringify(body), now });
+  const written = async () => ({
+    transfers: (await db.query('select * from ops.transfer order by id')).rows,
+    events: (await db.query('select * from ops.transfer_event order by id')).rows,
+    requests: (await db.query('select * from ops.approval_request order by id')).rows,
+    decisions: (await db.query('select count(*)::int as n from ops.approval_decision')).rows[0],
+    journals: (await db.query('select count(*)::int as n from ledger.journal')).rows[0],
+    audit: (await db.query('select count(*)::int as n from audit.entry')).rows[0],
+  });
+  const waiting = async (key: string) => ((await pay(staff.one, '550000', key)).body as Item).id;
+
+  it('approve is refused to the last millisecond, writes nothing and calls no provider, works when the hold ends, and its replay is refused', async () => {
+    const id = await waiting('held-po-1');
+    const provider = vi.spyOn(sim(), 'createPayout');
+    const untouched = await written();
+    for (const now of [NOW, before]) expect(await decide(id, 'approve', 'held-approve-1', now)).toMatchObject(refusal);
+    expect(provider).not.toHaveBeenCalled();
+    expect(await written()).toEqual(untouched);
+    expect(await decide(id, 'approve', 'held-approve-1', until)).toMatchObject({ status: 200, body: { state: 'processing' } });
+    expect(provider).toHaveBeenCalledTimes(1);
+    expect(await decide(id, 'approve', 'held-approve-1', before)).toMatchObject(refusal);
+    provider.mockRestore();
+  });
+
+  it('rejecting stays open in the hold', async () => {
+    const id = await waiting('held-po-2');
+    expect(await decide(id, 'reject', 'held-reject-1', NOW, { reason: 'Wrong supplier' })).toMatchObject({ status: 200, body: { state: 'rejected' } });
   });
 });
