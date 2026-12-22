@@ -1,7 +1,7 @@
 // T-1127 (REQ-AUTH-008): the durable auth-event outbox and its consumer. A `new_device_sign_in` emitted by the passkey and the social
 // sign-in reaches the member's other devices exactly once; an event written by one API instance is delivered by another (a restart
 // between emit and delivery loses nothing); a provider outage delivers after a retry, once. The SSO half is in staff-sso.test.ts.
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { Secret } from '@zuz/domain';
 import { NotifyError, SIM_OTP_CODE, SimPasskeyDevice, type Delivery, type Notification, type NotifyPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -381,6 +381,26 @@ describe('T-1917 sign_in_method_added and sign_in_method_removed', () => {
     await app.services.authEvents.emit(change('sign_in_method_added', m.partyId, 'flow-2', 'tablet-sm1'));
     await app.services.authEventDelivery.run();
     expect(alertsTo(m.token)).toHaveLength(3);
+  });
+
+  // An event sent before a deploy must answer the same key after it, or the device is alerted a second time.
+  it('the push key of an older event kind is the event and the device only, whatever token the device holds', async () => {
+    const m = await member('sm3', '+972501917003');
+    await app.services.authEvents.emit({ type: 'new_device_sign_in', partyId: m.partyId, deviceId: 'laptop-sm3', at: NOW.toISOString() });
+    await app.services.authEvents.emit({ type: 'passkey_added', partyId: m.partyId, deviceId: 'laptop-sm3', at: NOW.toISOString(), credentialId: 'cred-sm3' });
+    const keys: string[] = [];
+    const port: NotifyPort = {
+      send: async (n: Notification, k: string) => {
+        if (n.to === m.token) keys.push(k);
+        return host.simulators.notify.send(n, k);
+      },
+      getDelivery: (id) => host.simulators.notify.getDelivery(id),
+    };
+    await new AuthEventDelivery({ db, identity: app.services.identity, notify: () => port, clock: { now: () => NOW }, metrics: { put: () => undefined } }).run();
+    const ids = (await db.query<{ id: string }>('select id from ops.auth_event where party_id = $1', [m.partyId])).rows.map((r) => r.id);
+    const device = createHash('sha256').update('phone-sm3').digest('base64url').slice(0, 22);
+    expect(keys.sort()).toEqual(ids.map((id) => `auth-event:${id}:${device}`).sort());
+    expect(keys).toHaveLength(2);
   });
 
   it('the push key of these events names the token it goes to, as a hash', async () => {

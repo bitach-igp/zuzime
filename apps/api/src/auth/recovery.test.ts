@@ -497,6 +497,42 @@ describe('recovery ends the links (T-1917, TST-AUTH-013)', () => {
     revoke.mockRestore();
   });
 
+  it('a failed revoke logs no token, subject or party id', async () => {
+    const m = await member();
+    await m.link('apple-token-unlogged');
+    const written: unknown[] = [];
+    const keep = (...args: unknown[]) => void written.push(...args);
+    const spies = [
+      ...(['log', 'info', 'warn', 'error', 'debug', 'trace'] as const).map((k) => vi.spyOn(console, k).mockImplementation(keep)),
+      ...[process.stdout, process.stderr].map((out) => vi.spyOn(out, 'write').mockImplementation((chunk: unknown) => (keep(String(chunk)), true))),
+      vi.spyOn(idp(), 'revoke').mockRejectedValueOnce(new FederatedIdPError('PROVIDER_UNAVAILABLE', 'down: apple-token-unlogged')),
+    ];
+    try {
+      await m.recover();
+      expect(idp().revoke).toHaveBeenCalledTimes(1);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    const text = written.map((w) => (w instanceof Error ? `${w.message} ${w.stack}` : typeof w === 'string' ? w : JSON.stringify(w))).join('\n');
+    for (const secret of ['apple-token-unlogged', `t1917m${m.n}`, m.partyId]) expect(text).not.toContain(secret);
+  });
+
+  it.each(['in memory', 'Postgres (PGlite)'])('%s: dropping one member\'s flows leaves every other flow', async (kind) => {
+    const repo = kind === 'in memory' ? new InMemoryIdentityRepository() : new PostgresIdentityRepository(db, pii);
+    const [mine, theirs] = [randomUUID(), randomUUID()];
+    const at = NOW.toISOString();
+    const save = async (partyId?: string) => {
+      const state = `drop-${randomUUID()}`;
+      await repo.saveSocialFlow({ flowId: randomUUID(), state, mode: partyId ? 'link' : 'sign_in', provider: 'google', deviceId: 'd', challenge: 'c', nonce: 'n', ...(partyId ? { partyId, sessionId: randomUUID() } : {}) }, at);
+      return state;
+    };
+    const [own, other, signIn] = [await save(mine), await save(theirs), await save()];
+    await repo.dropSocialFlows(mine);
+    expect(await repo.takeSocialState(own, at)).toBeUndefined();
+    expect(await repo.takeSocialState(other, at)).toMatchObject({ partyId: theirs });
+    expect(await repo.takeSocialState(signIn, at)).toMatchObject({ mode: 'sign_in' });
+  });
+
   it('the links end also with no revoker wired, on the in-memory repository', async () => {
     const s = await setup();
     await s.repo.linkFederated({ partyId: s.partyId, provider: 'apple', subject: 'a', refreshTokenSealed: Uint8Array.from([1]), createdAt: 'x' });

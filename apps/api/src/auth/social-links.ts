@@ -82,7 +82,7 @@ export class SocialLinks {
 
   /**
    * The unsealed refresh token, for the revoker only (T-0692); undefined when none is stored. It reads and does not
-   * delete: the revoker calls `eraseToken` once it has tried the revoke, whatever the outcome.
+   * delete: the revoker then calls `unlink`, which ends the link and deletes its token, whatever the revoke's outcome.
    */
   async takeForRevoke(partyId: string, provider: FederatedLinkProvider): Promise<string | undefined> {
     const sealed = await this.d.identity.findFederatedToken(partyId, provider);
