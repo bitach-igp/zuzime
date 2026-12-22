@@ -117,6 +117,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'GET', path: '/per-diem', operationId: 'listMyPerDiems' },
   { method: 'GET', path: '/per-diem/{id}/card', operationId: 'getPerDiemCard' },
   { method: 'GET', path: '/per-diem/{id}/report', operationId: 'getPerDiemReport' },
+  { method: 'POST', path: '/per-diem/{id}/recipients/resolve', operationId: 'resolvePerDiemRecipient' },
   { method: 'GET', path: '/funded-per-diems', operationId: 'listFundedPerDiems' },
   { method: 'GET', path: '/per-diem/{id}/funder', operationId: 'getPerDiemFunder' },
   { method: 'POST', path: '/per-diem/{id}/funder', operationId: 'setPerDiemFunder' },
