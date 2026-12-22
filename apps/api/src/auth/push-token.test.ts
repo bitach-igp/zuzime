@@ -34,8 +34,6 @@ beforeAll(async () => {
   const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
   // The Postgres repository, so the sealed column and the same-install clearing are the real ones.
   app = createApp({ db, identity: new PostgresIdentityRepository(db, pii), registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now });
-  // A session is issued only to an account that exists (T-1889).
-  for (const [partyId, phone] of [[avi, '+972501257001'], [noa, '+972501257002']] as const) await app.services.identity.createUser({ partyId, phone, status: 'active', roles: ['member'], createdAt: now.toISOString() });
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -107,7 +105,6 @@ describe('T-1257: push token of the signed-in device', () => {
   it("(e) a shared phone: B registering on the install id clears A's token there, so A's notices cannot reach B", async () => {
     const a = mk(10);
     const b = mk(11);
-    for (const [partyId, phone] of [[a, '+972501257010'], [b, '+972501257011']] as const) await app.services.identity.createUser({ partyId, phone, status: 'active', roles: ['member'], createdAt: now.toISOString() });
     await seen(a, 'shared-install');
     await seen(a, 'a-other');
     await call('POST', await access(a, 'shared-install'), { pushToken: T1 });
