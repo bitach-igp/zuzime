@@ -733,6 +733,48 @@ describe('the camera is for reading a pay code, and nothing else (T-1922)', () =
   });
 });
 
+describe('the contact picker takes one number and no access to contacts (T-1923)', () => {
+  const modules = path.resolve(here, '../modules');
+  const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? (e.name === 'build' ? [] : files(path.join(dir, e.name))) : [path.join(dir, e.name)]));
+  const named = (pattern: RegExp) => files(modules).filter((f) => pattern.test(f));
+  const relative = (list: string[]) => list.map((f) => path.relative(modules, f).split(path.sep).join('/')).sort();
+
+  it('no contacts permission in app.json or in a manifest under modules/, which asks for no permission at all', () => {
+    expect(read('../app.json')).not.toMatch(/_CONTACTS|NSContacts/);
+    const manifests = named(/AndroidManifest\.xml$/);
+    expect(relative(manifests)).toEqual(['contact-picker/android/src/main/AndroidManifest.xml']);
+    for (const m of manifests) expect(readFileSync(m, 'utf8'), m).not.toMatch(/uses-permission|_CONTACTS/);
+  });
+
+  // Android 11 and later show an app the other apps it names here.
+  it('the manifest names the pick of a phone number among the things the app looks for', () => {
+    const manifest = read('../modules/contact-picker/android/src/main/AndroidManifest.xml');
+    expect(manifest).toMatch(/<queries>\s*<intent>\s*<action android:name="android\.intent\.action\.PICK"\s*\/>\s*<data android:mimeType="vnd\.android\.cursor\.dir\/phone_v2"\s*\/>\s*<\/intent>\s*<\/queries>/);
+  });
+
+  it('no package with access to contacts is a dependency', () => {
+    const pkg = json<{ dependencies: Record<string, string>; devDependencies: Record<string, string> }>('../package.json');
+    expect(Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).filter((d) => /contact|address-?book/i.test(d))).toEqual([]);
+  });
+
+  it('the Swift and Kotlin sources never open the address book and write no log', () => {
+    const native = named(/\.(swift|kt|java|m|mm)$/);
+    expect(relative(native)).toEqual(['contact-picker/android/src/main/java/com/zuzime/contactpicker/ContactPickerModule.kt', 'contact-picker/ios/ContactPickerModule.swift']);
+    for (const f of native) {
+      const code = readFileSync(f, 'utf8');
+      expect(code, f).not.toMatch(/CNContactStore|requestAccess|READ_CONTACTS|WRITE_CONTACTS|ContactsContract\s*\.\s*Contacts\b|Contacts\.CONTENT_URI/);
+      expect(code, f).not.toMatch(/\b(print|println|debugPrint|dump|NSLog|os_log|printStackTrace)\s*\(|\bLogger\b|\bTimber\b|\bLog\.[a-z]+\s*\(|\b(appContext\.)?log\.[a-z]+\s*\(|android\.util\.Log/);
+    }
+  });
+
+  it('section 7 says the member picks one number, what leaves the phone and when, and keeps Contacts not collected', () => {
+    const doc = read('../../../docs/setup/mobile-release.md');
+    const line = doc.split('\n').find((l) => l.startsWith('| A picked contact')) ?? '';
+    for (const said of [/chooses one number in the phone's own picker/, /no access to (the )?contacts/, /only when the member presses Continue, as a typed one does/, /lookup stores nothing/, /Contacts: not collected \(\*\*verify\*\*\)/, /`p2p\.contactPick`/]) expect(line, String(said)).toMatch(said);
+    expect(json<{ key: string; defaultProd: boolean }[]>('../../../config/flags.json').find((f) => f.key === 'p2p.contactPick')?.defaultProd).toBe(false);
+  });
+});
+
 describe('Android backup never carries a token or the install id (T-1250)', () => {
   // WHEN_UNLOCKED_THIS_DEVICE_ONLY covers iOS only. On Android the secure store's preferences sit in app storage, so Auto Backup would
   // restore them to another phone unless the build excludes them: the expo-secure-store plugin's backup rules do that.
@@ -873,7 +915,7 @@ describe('the privacy label table (mobile-release.md section 7) describes what t
     }
   });
 
-  it('a picked contact is not collected: the table says so and the app binds no contact picker', () => {
+  it('a picked contact is not collected: the table says so and nothing declares access to contacts', () => {
     expect(row('A picked contact')?.status).toBe('none');
     expect(Object.keys(expo.ios?.infoPlist ?? {})).not.toContain('NSContactsUsageDescription');
     expect(section).not.toMatch(/NSContactsUsageDescription|contacts \(one contact\)/);
