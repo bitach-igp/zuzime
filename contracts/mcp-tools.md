@@ -5,8 +5,8 @@ Mirror of Tab 3 §5 "MCP tool catalogue". `club-openapi` appends a row when a pa
 | Tool | Tier | Scope | Returns / effect | Operation |
 |---|---|---|---|---|
 | `get_balances` | T0 | `balances:read` | Purses per member the grant covers | — |
-| `list_transactions` | T0 | `transactions:read` | Last 90 days, filters; merchant text in an `untrusted` field | — |
-| `spending_summary` | T0 | `transactions:read` | Totals by category and week, in ₪ and $ | — |
+| `list_transactions` | T0 | `transactions:read` | One purse, last 90 days, newest first, at most 100 (25 by default), filters by kind and direction; merchant text, and an `mcc` or `country` not in its own shape, in an `untrusted` field | — |
+| `spending_summary` | T0 | `transactions:read` | Money out over 90 days (no reversed rows) by category and ISO week, one entry per purse in ₪ or $, one purse or all; at most 2,000 rows a purse, with `complete` and `from` | — |
 | `get_card_status` | T0 | `card:status:read` | Status, controls (no card data) | — |
 | `get_esim_usage` | T0 | `esim:read` | Data left, expiry | — |
 | `freeze_card` / `unfreeze_card` | T1 | `card:freeze` | Immediate; unfreeze requires in-app confirmation | — |
