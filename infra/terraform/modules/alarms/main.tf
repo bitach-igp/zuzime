@@ -38,6 +38,7 @@ locals {
     "p2p-expire-invites"    = { cycle_s = 900, money = false }
     "auto-reload"           = { cycle_s = 900, money = true }
     "agent-expire-intents"  = { cycle_s = 900, money = false }
+    "agent-notify-intents"  = { cycle_s = 60, money = false }
     "monitoring"            = { cycle_s = 3600, money = false }
     "card-release-holds"    = { cycle_s = 3600, money = true }
     "esim-usage"            = { cycle_s = 3600, money = false }

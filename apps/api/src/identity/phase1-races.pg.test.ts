@@ -369,12 +369,14 @@ describe('T-1204 static probes (source, everywhere)', () => {
       for (const m of readFileSync(f, 'utf8').matchAll(/hashtextextended\('([a-z-]+):'/g)) (byPrefix[m[1]!] ??= []).push(relative(join(ROOT, 'apps/api/src'), f).replaceAll('\\', '/'));
     for (const k of Object.keys(byPrefix)) byPrefix[k]!.sort();
     expect(byPrefix).toEqual({
+      'agent-notice': ['intents/notices.ts'], // one member lock around a claim, never nested (T-1872)
       'allowance-run': ['institutions/allowance/activities.ts'], // nested: always second, after institution-credit (T-1287)
       'card-hold': ['cards/settlement.ts'], // one per hold: first in the posting transaction of its clearing, release or correction, before the balance rows (T-1899)
       'fx-claim': ['fx/service.ts'],
       'funding-link-invite': ['billing/funding-link-invites.ts'], // one per sender, never nested: the only lock a free invite's send takes (T-1368)
       'help-case': ['help/cases.ts'], // one per member, never nested: the only lock its transactions take (T-1857)
       'institution-credit': ['institutions/credit.ts'],
+      'institution-staff': ['admin/institutions.ts'], // per assignment key, then per person, before any grant, staff or audit lock (T-1932)
       'invite-phone': ['p2p/recipient-invite.ts'], // nested: always second, after recipient-invite
       legal: ['legal/service.ts'],
       'legal-propose': ['legal/admin.ts'],

@@ -91,6 +91,10 @@ const thresholdMinor = () => z.string().regex(/^[1-9]\d{0,14}$/, 'must be a posi
 /** An https URL with a host. The message never quotes the value. */
 const httpsUrl = () => z.string().refine((v) => /^https:\/\/[^/\s?#]+/.test(v) && URL.canParse(v), 'must be an https URL');
 
+/** Exactly `https://<host>/auth/social/callback`: no query, fragment or credentials. The message never quotes the value. */
+const socialCallbackUrl = () =>
+  z.string().refine((v) => URL.canParse(v) && v.startsWith('https://') && v === `${new URL(v).origin}/auth/social/callback`, 'must be an https URL with the path /auth/social/callback and no query');
+
 /**
  * One or two comma-separated secrets (the current endpoint secret and, during a rotation, the previous one). The parser reports
  * only the rule that failed, never a value; a repeated secret is a rotation that rotated nothing.
@@ -197,10 +201,12 @@ export const PROVIDER_PORTS = {
     },
   },
   'org-idp': { env: 'PROVIDER_ORG_IDP', adapters: { workos: ['WORKOS_CLIENT_ID', 'WORKOS_API_KEY', 'WORKOS_WEBHOOK_SECRET'] } },
-  // Sign in with Apple and Google are offered together or not at all (auth.social.enabled, REQ-AUTH-004): one set holds both.
+  // Sign in with Apple and Google are offered together or not at all (auth.social.enabled, REQ-AUTH-004): one set holds both, and
+  // the one redirect address registered at each. The address is a plain value (`plain`, below), built by Terraform from the domain.
   'federated-idp': {
     env: 'PROVIDER_FEDERATED_IDP',
-    adapters: { oidc: ['APPLE_CLIENT_ID', 'APPLE_TEAM_ID', 'APPLE_KEY_ID', 'APPLE_PRIVATE_KEY', 'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'] },
+    adapters: { oidc: ['APPLE_CLIENT_ID', 'APPLE_TEAM_ID', 'APPLE_KEY_ID', 'APPLE_PRIVATE_KEY', 'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'SOCIAL_CALLBACK_URL'] },
+    plain: { oidc: ['SOCIAL_CALLBACK_URL'] },
   },
   // T-0041: Stripe backs funding and billing together (one key, one credential set); each notification channel is chosen on its own,
   // and a channel left on `sim` stays on the notify simulator (WhatsApp has no choice yet: notify.whatsapp is off).
@@ -228,6 +234,14 @@ export const PROVIDER_PORTS = {
  * rpId and origins are public values that Terraform passes in T-1214. Unlike a vendor set, a stray key while the port is `sim` is refused too.
  */
 export const AUTH_PASSKEY_PORT = { env: 'PROVIDER_AUTH_PASSKEY', adapters: { webauthn: ['AUTH_RP_ID', 'AUTH_ORIGINS'] } } as const;
+
+/**
+ * T-1825: who serves the `events` port (outbound webhooks). A table of its own, as `AUTH_PASSKEY_PORT` is and for the same reason: the
+ * Terraform contract test walks every `PROVIDER_PORTS` row. The adapter signs in with the task IAM role, so its key is a plain value
+ * (the name its secrets go under); it also needs AWS_REGION, which the runtime sets whatever the port runs on, so that is not part of the set.
+ */
+export const EVENTS_PORT = { env: 'PROVIDER_EVENTS', adapters: { 'in-house': ['EVENTS_SECRET_PREFIX'] } } as const;
+const EVENTS_IN_HOUSE_KEYS = ['EVENTS_SECRET_PREFIX', 'AWS_REGION'] as const;
 
 /** T-1195: how the FX providers combine. `exclusive` is exactly one provider and no standby; `primary_fallback` is two or more, the first the primary. */
 export const FX_PROVIDER_MODES = ['primary_fallback', 'exclusive'] as const;
@@ -527,6 +541,16 @@ const shared = {
   WORKOS_CLIENT_ID: secret().optional(),
   WORKOS_API_KEY: secret().optional(),
   WORKOS_WEBHOOK_SECRET: secret().optional(),
+  /** T-1825: `in-house` binds the Standard Webhooks adapter of this repo to the `events` port (see `EVENTS_PORT`). */
+  PROVIDER_EVENTS: z.enum(['sim', 'in-house']).default('sim'),
+  /** The Secrets Manager name each endpoint's signing secret goes under: `{prefix}/{endpointId}`. A name, not a secret; it is not logged. */
+  EVENTS_SECRET_PREFIX: z
+    .string()
+    .max(400, 'must be at most 400 characters')
+    .regex(/^[A-Za-z0-9_+=.@-]+(\/[A-Za-z0-9_+=.@-]+)*$/, 'must be a Secrets Manager name with no leading, trailing or double slash')
+    .optional(),
+  /** Read by the in-house events adapter only, and checked in `processRules` only then: the runtime sets it for every process. */
+  AWS_REGION: z.string().optional(),
   PROVIDER_FEDERATED_IDP: z.enum(['sim', 'oidc']).default('sim'),
   APPLE_CLIENT_ID: secret().optional(),
   APPLE_TEAM_ID: secret().optional(),
@@ -534,6 +558,8 @@ const shared = {
   APPLE_PRIVATE_KEY: applePrivateKey().optional(),
   GOOGLE_CLIENT_ID: secret().optional(),
   GOOGLE_CLIENT_SECRET: secret().optional(),
+  /** The one redirect address of Apple and Google (T-1915): `https://<host>/auth/social/callback`, registered at each. Not a secret. */
+  SOCIAL_CALLBACK_URL: socialCallbackUrl().optional(),
   /**
    * Which provider backs funding and billing (T-0041): `sim` by default; `stripe` binds both ports to the Stripe adapters and needs
    * the whole set. Only a test-mode key is accepted: going live is a provider_binding approval (T-0043), not an env switch.
@@ -743,6 +769,11 @@ const processRules = (cfg: unknown, ctx: z.RefinementCtx) => {
       for (const k of keys) if (c[k] === undefined) ctx.addIssue({ code: 'custom', path: [k], message: `required when any ${adapter} key is set or ${port.env}=${adapter}` });
     }
   }
+  if (c['PROVIDER_EVENTS'] === 'in-house') {
+    for (const k of EVENTS_IN_HOUSE_KEYS) if (c[k] === undefined) ctx.addIssue({ code: 'custom', path: [k], message: 'required when PROVIDER_EVENTS=in-house' });
+    const region = awsRegion().optional().safeParse(c['AWS_REGION']);
+    if (!region.success) ctx.addIssue({ code: 'custom', path: ['AWS_REGION'], message: region.error.issues[0]!.message });
+  }
   // T-1426: an events topic without its provider receives nothing useful, and a configuration set on another provider describes messages this process never sent.
   for (const [arn, env, provider, set] of [['SES_EVENTS_TOPIC_ARN', 'PROVIDER_NOTIFY_EMAIL', 'ses', 'SES_CONFIGURATION_SET'], ['EUM_EVENTS_TOPIC_ARN', 'PROVIDER_NOTIFY_SMS', 'eum-sms', 'EUM_CONFIGURATION_SET']] as const) {
     if (c[arn] === undefined) continue;
@@ -868,6 +899,15 @@ export function assertDocumentKek(config: { DOCUMENT_KEK?: Secret | undefined },
   if (evidenceFlagOn && config.DOCUMENT_KEK === undefined) throw new Error(`Refusing to start: ${QUALIFICATION_EVIDENCE_FLAG} is on but DOCUMENT_KEK is not set`);
 }
 
+/**
+ * Whether Sign in with Apple or Google can be used at all (T-1915): every value of the `oidc` set, or the simulator in `development`
+ * and `test`. Everything a person can reach asks this beside `auth.social.enabled`.
+ */
+export function socialConfigured(config: Pick<ApiConfig, 'APP_ENV' | 'PROVIDER_FEDERATED_IDP' | (typeof PROVIDER_PORTS)['federated-idp']['adapters']['oidc'][number]>): boolean {
+  if (config.PROVIDER_FEDERATED_IDP === 'oidc') return PROVIDER_PORTS['federated-idp'].adapters.oidc.every((k) => config[k] !== undefined);
+  return config.APP_ENV === 'development' || config.APP_ENV === 'test';
+}
+
 export const apiConfigSchema = defineConfig({
   ...shared,
   PORT: z.coerce.number().int().min(1).max(65535),
@@ -903,6 +943,7 @@ const missingProviderKeys = (env: Record<string, string | undefined>): string[] 
       if (env[port.env] === adapter || (keys as readonly string[]).some(set)) missing.push(...(keys as readonly string[]).filter((k) => !set(k)));
     }
   }
+  if (env[EVENTS_PORT.env] === 'in-house') missing.push(...EVENTS_IN_HOUSE_KEYS.filter((k) => !set(k)));
   if (env['PROVIDER_MEMBER_ACCOUNT'] === 'crowded') missing.push(...MEMBER_ACCOUNT_KEYS.filter((k) => !set(k) && !missing.includes(k)));
   if (env['PROVIDER_FUNDING'] === 'crowded' || FUNDING_ONLY_KEYS.some(set)) missing.push(...FUNDING_CROWDED_KEYS.filter((k) => !set(k) && !missing.includes(k)));
   if (env[AUTH_PASSKEY_PORT.env] === 'webauthn') missing.push(...AUTH_PASSKEY_PORT.adapters.webauthn.filter((k) => !set(k)));

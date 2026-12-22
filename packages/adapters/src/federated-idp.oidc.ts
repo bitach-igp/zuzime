@@ -2,7 +2,8 @@
 // (T-0117, REQ-AUTH-004/005). No vendor SDK: an injected `fetch` talks to the token, JWKS and revoke
 // endpoints; `jose` verifies the id_token offline against the cached JWKS. The adapter never retries;
 // the one JWKS refetch on an unknown `kid` is key rotation handling, not a retry of a failed call.
-// Tokens, codes, client secrets and emails never appear in error messages or logs.
+// The identity is the provider and the subject; other claims of the id_token are not read out. Tokens, codes, verifiers and client secrets never appear in error messages or logs.
+import { createHash } from 'node:crypto';
 import { createLocalJWKSet, errors as joseErrors, jwtVerify, type JSONWebKeySet, type JWTPayload } from 'jose';
 import { type Clock, FederatedIdPError, type FederatedAuthorization, type FederatedIdentity, type FederatedIdPPort, type FederatedProvider, IdempotencyStore } from '@zuz/ports';
 
@@ -34,11 +35,8 @@ export interface OidcAdapterOptions {
   clockToleranceSeconds?: number;
 }
 
-/** Raw id_token claims the two providers share; vendor subclasses derive the identity from them. */
-export interface VerifiedIdToken {
-  payload: JWTPayload & { email?: unknown; email_verified?: unknown; is_private_email?: unknown; nonce?: unknown };
-  refreshToken: string | undefined;
-}
+/** The id_token claims read after verification. */
+type VerifiedClaims = JWTPayload & { nonce?: unknown };
 
 export abstract class OidcFederatedIdPAdapter implements FederatedIdPPort {
   protected readonly fetch: FetchLike;
@@ -69,18 +67,25 @@ export abstract class OidcFederatedIdPAdapter implements FederatedIdPPort {
       nonce: input.nonce,
       ...this.opts.authorizeParams,
     });
+    const verifier = this.pkceVerifier(input.nonce);
+    if (verifier !== undefined) {
+      q.set('code_challenge', createHash('sha256').update(verifier).digest('base64url'));
+      q.set('code_challenge_method', 'S256');
+    }
     return { provider, url: `${this.opts.endpoints.authorize}?${q}`, state: input.state, nonce: input.nonce };
   }
 
   async exchangeCode(provider: FederatedProvider, input: { code: string; nonce: string; redirectUri: string }): Promise<FederatedIdentity> {
     this.assertProvider(provider);
     if (!input.code) throw new FederatedIdPError('INVALID_CODE', 'Authorization code required');
+    const verifier = this.pkceVerifier(input.nonce);
     const res = await this.post(this.opts.endpoints.token, {
       grant_type: 'authorization_code',
       code: input.code,
       redirect_uri: input.redirectUri,
       client_id: this.opts.clientId,
       client_secret: await this.clientSecret(),
+      ...(verifier !== undefined ? { code_verifier: verifier } : {}),
     });
     if (res.status === 429 || res.status >= 500) throw new FederatedIdPError('PROVIDER_UNAVAILABLE', `${provider} token endpoint returned ${res.status}`);
     const body = await readJson(res);
@@ -89,7 +94,7 @@ export abstract class OidcFederatedIdPAdapter implements FederatedIdPPort {
     const payload = await this.verifyIdToken(body['id_token']);
     if (typeof payload.nonce !== 'string' || payload.nonce !== input.nonce) throw new FederatedIdPError('NONCE_MISMATCH', 'id_token nonce does not match');
     const refreshToken = typeof body['refresh_token'] === 'string' ? body['refresh_token'] : undefined;
-    return this.identityFrom({ payload, refreshToken });
+    return this.identity(payload, refreshToken);
   }
 
   async verifyIdentityToken(provider: FederatedProvider, input: { idToken: string; nonce: string }): Promise<FederatedIdentity> {
@@ -98,7 +103,7 @@ export abstract class OidcFederatedIdPAdapter implements FederatedIdPPort {
     // Same checks as the code exchange: signature, issuer, audience (our client id), expiry, nonce.
     const payload = await this.verifyIdToken(input.idToken);
     if (typeof payload.nonce !== 'string' || payload.nonce !== input.nonce) throw new FederatedIdPError('NONCE_MISMATCH', 'id_token nonce does not match');
-    return this.identityFrom({ payload, refreshToken: undefined });
+    return this.identity(payload, undefined);
   }
 
   async revoke(provider: FederatedProvider, refreshToken: string, idempotencyKey: string): Promise<{ revoked: true; auditRef: string }> {
@@ -119,7 +124,14 @@ export abstract class OidcFederatedIdPAdapter implements FederatedIdPPort {
   protected abstract revokeBody(refreshToken: string): Promise<Record<string, string>>;
   /** True when a 4xx from the revoke endpoint means the token was already revoked (idempotent). */
   protected abstract alreadyRevoked(res: Response): Promise<boolean>;
-  protected abstract identityFrom(token: VerifiedIdToken): FederatedIdentity;
+  /** The PKCE verifier of the flow that carries `nonce`, or undefined where the provider takes none. */
+  protected pkceVerifier(_nonce: string): string | undefined {
+    return undefined;
+  }
+
+  private identity(payload: VerifiedClaims, refreshToken: string | undefined): FederatedIdentity {
+    return { provider: this.provider, subject: payload.sub as string, ...(refreshToken !== undefined ? { refreshToken } : {}) };
+  }
 
   protected assertProvider(provider: FederatedProvider): void {
     if (provider !== this.provider) throw new FederatedIdPError('UNSUPPORTED_PROVIDER', `This adapter serves ${this.provider}, not ${String(provider)}`);
@@ -137,15 +149,17 @@ export abstract class OidcFederatedIdPAdapter implements FederatedIdPPort {
     }
   }
 
-  private async verifyIdToken(idToken: string): Promise<VerifiedIdToken['payload']> {
+  private async verifyIdToken(idToken: string): Promise<VerifiedClaims> {
     const verify = async () => {
       const { payload } = await jwtVerify(idToken, await this.keySet(), {
         issuer: [...this.opts.issuers],
         audience: this.opts.clientId,
         algorithms: [...this.opts.algorithms],
         currentDate: this.clock.now(),
+        requiredClaims: ['sub', 'exp'],
         clockTolerance: this.opts.clockToleranceSeconds ?? 60,
       });
+      if (typeof payload.sub !== 'string' || payload.sub === '') throw new FederatedIdPError('INVALID_CODE', 'id_token has no subject');
       return payload;
     };
     try {
@@ -191,8 +205,6 @@ export async function readJson(res: Response): Promise<Record<string, unknown> |
     return undefined;
   }
 }
-
-export const truthyClaim = (v: unknown): boolean => v === true || v === 'true';
 
 /**
  * Routes each FederatedPort call to the adapter for that provider, so one registry binding offers

@@ -135,6 +135,7 @@ import { perDiemHome } from './wallet/per-diem-home.ts';
 import { PerDiemSendService } from './wallet/per-diem-send.ts';
 import { perDiemReportHandlers } from './wallet/per-diem-report-handlers.ts';
 import { perDiemRecipientHandlers } from './wallet/per-diem-recipient-handlers.ts';
+import { perDiemSendHandlers } from './wallet/per-diem-send-handlers.ts';
 import { PerDiemRecipients } from './wallet/per-diem-recipient.ts';
 import { PerDiemFunderService, perDiemFunderHandlers } from './wallet/per-diem-funder.ts';
 import { PerDiemReportService } from './wallet/per-diem-report.ts';
@@ -507,7 +508,7 @@ function buildServices(o: AppOptions) {
   const revoker = new SocialTokenRevoker({ db: o.db, links: socialLinks, port: () => o.registry.resolve<FederatedIdPPort>('federated-idp', o.market) });
   const erasure = new ErasureService({ db: o.db, pii, audit });
   const closure = new ClosureService({ db: o.db, port: o.registry.resolve<FundingPort>('funding', o.market), ledger, accounts, transfers, identity, audit, provider: o.registry.bindingFor('funding', o.market)?.provider ?? 'simulator', revoker, erasure, flags, ...(accountBinding ? { perDiem: { port: o.registry.resolve<unknown>('member-account', o.market), provider: accountBinding.provider } } : {}) });
-  const outbound = new OutboundEventsService(o.db, eventsPort);
+  const outbound = new OutboundEventsService(o.db, eventsPort, flags);
   if (o.registry.bindingFor('billing', o.market)?.mode === 'sim') webhooks.bind('simulator', { verifier: simulatorVerifier, process: async () => undefined });
   // Stripe billing webhooks (T-0794): on a real billing binding only; the verifier answers 404 while billing.stripe is off. Stored, never
   // applied here: the worker's billing-events job (T-0795) feeds DunningService from the stored rows. The processor only reports that state, so the
@@ -559,6 +560,8 @@ export function createApp(o: AppOptions): App {
     ...perDiemReportHandlers(s.flags, perDiemReport),
     // T-1732: who a per-diem can pay; `s.recipients` is the lookup of /p2p, so both lookups share one count a minute.
     ...perDiemRecipientHandlers({ flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, recipients: new PerDiemRecipients({ db: o.db, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, identity: s.identity, kyc: s.kyc }), lookup: s.recipients }),
+    // T-1735: the five send operations. Closing a key writes a marker that is kept, so new ones are counted per member.
+    ...perDiemSendHandlers({ db: o.db, flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, service: s.perDiemSends, stepUp: s.stepUp, closeRate: s.ceremonyRate }),
     // T-1525: the member's monthly fee authorization (ADR-019 decision 5); no port, no vendor.
     ...feeAuthorizationHandlers({ service: new FeeAuthorizationService({ db: o.db, flags: s.flags, appEnv: o.appEnv ?? 'test', clock: s.clock.now }), flags: s.flags, stepUp: s.stepUp }),
     // T-1362: the member confirms which funder sees a per-diem; candidates come from T-1367's one predicate.
