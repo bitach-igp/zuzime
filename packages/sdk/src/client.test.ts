@@ -167,6 +167,13 @@ describe('sdk client', () => {
     expect(h2['x-step-up']).toBeUndefined();
   });
 
+  it('a new allowance schedule carries X-Step-Up and the caller\'s Idempotency-Key (T-1886, REQ-AUTH-006)', async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 201, body: {} }));
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'tok', getStepUpToken: () => 'su' });
+    await api.post('/institutions/{id}/allowance-schedules', { path: { id: '11111111-1111-4111-8111-111111111111' }, body: { name: 'Weekly', amount: toWire(money(5000n, 'ILS')), cadence: 'weekly', cohort: { kind: 'all' } }, idempotencyKey: 'attempt-1' });
+    expect(headersOf(calls[0]!)).toMatchObject({ 'x-step-up': 'su', 'idempotency-key': 'attempt-1' });
+  });
+
   it('reuses the caller-supplied idempotency key on retry (REQ-PAY-005)', async () => {
     let n = 0;
     const { fetch, calls } = fakeFetch(() => (++n === 1 ? { status: 503, problem: true, body: { type: 'x', title: 'x', status: 503, code: 'PROVIDER_UNAVAILABLE' } } : { status: 201, body: { id: 'x', state: 'created', amount: toWire(money(1n, 'USD')) } }));

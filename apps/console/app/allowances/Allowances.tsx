@@ -5,14 +5,16 @@ import { useRouter } from 'next/navigation';
 import { useState } from 'react';
 import { createSchedule, runDates, type Cadence, type ScheduleDeps, type ScheduleDraft, type ScheduleOutcome } from '../../src/allowances.ts';
 import { t, type CopyKey, type Locale } from '../../src/i18n.ts';
+import { passkeyStepUp } from '../step-up-flow.ts';
 import * as actions from './actions.ts';
 
-const deps: ScheduleDeps = { create: actions.createSchedule, newKey: () => crypto.randomUUID() };
+const deps: ScheduleDeps = { create: actions.createSchedule, stepUp: passkeyStepUp, newKey: () => crypto.randomUUID() };
 const CADENCES: readonly Cadence[] = ['weekly', 'monthly', 'once'];
 
 function Problem({ outcome, locale }: { outcome: ScheduleOutcome | undefined; locale: Locale }) {
   if (!outcome || outcome.kind === 'done') return null;
   if (outcome.kind === 'invalid') return <>{outcome.problems.map((p) => <p key={p} role="alert" className="error" data-testid={`schedule-problem-${p}`}>{t(`allowances.form.problem.${p}`, locale)}</p>)}</>;
+  if (outcome.kind === 'cancelled') return <p role="alert" className="error" data-testid="schedule-cancelled">{t('allowances.stepUp.cancelled', locale)}</p>;
   if (outcome.kind === 'off') return <p role="alert" className="error" data-testid="schedule-off">{t('allowances.off', locale)}</p>;
   return <p role="alert" className="error" data-testid="schedule-error">{t(outcome.code === 'FORBIDDEN' || outcome.code === 'NOT_FOUND' ? 'error.forbidden' : 'error.generic', locale)}</p>;
 }
