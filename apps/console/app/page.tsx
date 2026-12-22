@@ -5,7 +5,7 @@ import { codeOf, institutionApi, memberApi } from '../src/api.ts';
 import { balances, feeLines, funnel, isEmpty, runLines, TILES, type Dashboard } from '../src/dashboard.ts';
 import { getConfig } from '../src/config.ts';
 import { fmt } from '../src/allowances.ts';
-import { t } from '../src/i18n.ts';
+import { t, type CopyKey } from '../src/i18n.ts';
 import { requestContext } from '../src/request.ts';
 import { decodeLanding, LANDING_HEADER } from '../src/session.ts';
 import { ImportLink } from './roster/ImportLink.tsx';
@@ -24,23 +24,23 @@ async function applyLink(access: string | undefined): Promise<'apply.start' | 'a
   return (await api.capabilities()).features['institutions.selfServe'] === true ? 'apply.start' : undefined;
 }
 
-const ROLE_LABEL = { staff: 'Staff', finance: 'Finance', admin: 'Institution admin' } as const;
+const ROLE_LABEL: Record<'staff' | 'finance' | 'admin', CopyKey> = { staff: 'team.role.staff', finance: 'team.role.finance', admin: 'home.role.admin' };
 
 export default async function Home() {
   const landing = decodeLanding((await headers()).get(LANDING_HEADER));
+  const { access, locale } = await requestContext();
   const leave = (
     <form action={signOut}>
-      <button type="submit" data-testid="sign-out">Sign out</button>
+      <button type="submit" data-testid="sign-out">{t('home.signOut', locale)}</button>
     </form>
   );
   if (landing.kind !== 'dashboard') {
-    const { access, locale } = await requestContext();
     const apply = await applyLink(access);
     return (
       <>
-        <h1>No institution access</h1>
+        <h1>{t('home.noAccess.title', locale)}</h1>
         <div className="card" data-testid="no-access">
-          <p>This account is not staff of an institution on Zuz. An institution admin, or Zuz support, can add you.</p>
+          <p>{t('home.noAccess.body', locale)}</p>
           {apply ? (
             <p>
               <a href="/apply" data-testid="apply-link">{t(apply, locale)}</a>
@@ -51,7 +51,6 @@ export default async function Home() {
       </>
     );
   }
-  const { access, locale } = await requestContext();
   let d: Dashboard | undefined;
   try {
     d = access ? await institutionApi(getConfig().CONSOLE_API_URL, access).dashboard(landing.institution.id) : undefined;
@@ -110,14 +109,14 @@ export default async function Home() {
       )}
       <div className="card" data-testid="dashboard">
         <dl>
-          <dt>Your role</dt>
-          <dd data-testid="institution-role">{ROLE_LABEL[landing.role]}</dd>
-          <dt>Market</dt>
+          <dt>{t('home.role', locale)}</dt>
+          <dd data-testid="institution-role">{t(ROLE_LABEL[landing.role], locale)}</dd>
+          <dt>{t('home.market', locale)}</dt>
           <dd>{landing.institution.market}</dd>
-          <dt>Payment reference</dt>
+          <dt>{t('home.paymentReference', locale)}</dt>
           <dd>
             <code data-testid="payment-reference">{landing.paymentReference}</code>
-            <span className="muted"> · quote it on every transfer into Zuz, so the money reaches your account</span>
+            <span className="muted"> · {t('home.paymentReference.hint', locale)}</span>
           </dd>
         </dl>
         <p className="row">
