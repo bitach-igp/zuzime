@@ -365,11 +365,12 @@ describe('app.json and the web site agree (T-0058, owner decision 2026-12-03)', 
     expect([...(filters[0]?.category ?? [])].sort()).toEqual(['BROWSABLE', 'DEFAULT']);
   });
 
-  it('declares the permission strings it needs and none for the camera, photos or Face ID, which no code uses (T-0059 adds Face ID only if it binds LocalAuthentication); Android has notifications and foreground location only (T-1254)', () => {
+  it('declares the permission strings it needs and none for the microphone, photos or Face ID, which no code uses (T-0059 adds Face ID only if it binds LocalAuthentication); Android has notifications, foreground location (T-1254) and the camera (T-1922) only', () => {
     const plist = app.ios?.infoPlist ?? {};
     expect(String(plist['NSLocationWhenInUseUsageDescription'] ?? ''), 'NSLocationWhenInUseUsageDescription').not.toBe('');
+    // The camera text is written by the expo-camera plugin, not here.
     expect(Object.keys(plist).filter((k) => /FaceID|Camera|PhotoLibrary|Microphone|Tracking|Bluetooth|Always/.test(k))).toEqual([]);
-    expect(app.android?.permissions).toEqual(['android.permission.POST_NOTIFICATIONS', 'android.permission.ACCESS_FINE_LOCATION', 'android.permission.ACCESS_COARSE_LOCATION']);
+    expect(app.android?.permissions).toEqual(['android.permission.POST_NOTIFICATIONS', 'android.permission.ACCESS_FINE_LOCATION', 'android.permission.ACCESS_COARSE_LOCATION', 'android.permission.CAMERA']);
   });
 
   it('the privacy manifest declares no tracking, and every collected type is linked and for app functionality only', () => {
@@ -683,6 +684,52 @@ describe('location is foreground, once, and nothing else (T-1254)', () => {
     expect(deps['expo-device']).toBe('58.0.5');
     expect(deps['expo-location']).toBe('58.0.22');
     expect(deps['expo-clipboard']).toBe('58.0.4');
+  });
+});
+
+describe('the camera is for reading a pay code, and nothing else (T-1922)', () => {
+  const app = json<{ expo: { plugins?: unknown[]; locales?: Record<string, string>; ios?: { infoPlist?: Record<string, unknown>; privacyManifests?: { NSPrivacyCollectedDataTypes?: { NSPrivacyCollectedDataType: string }[] } }; android?: { permissions?: string[]; blockedPermissions?: string[] } } }>('../app.json').expo;
+  const entry = (app.plugins ?? []).find((p): p is [string, Record<string, unknown>] => Array.isArray(p) && p[0] === 'expo-camera');
+  const english = 'Zuz uses the camera only to scan a pay code. No photo is taken.';
+  const he = () => json<{ ios: Record<string, string> }>('../locales/he.json');
+
+  it('the plugin writes the camera text, with no microphone text and no recording permission', () => {
+    expect(entry?.[1]).toEqual({ cameraPermission: english, microphonePermission: false, recordAudioAndroid: false });
+    expect(app.android?.permissions).not.toContain('android.permission.RECORD_AUDIO');
+    expect(app.android?.blockedPermissions).toEqual(['android.permission.RECORD_AUDIO']);
+  });
+
+  it('the camera and location texts are in Hebrew too, and iOS may mix the languages', () => {
+    expect(app.locales).toEqual({ he: './locales/he.json' });
+    expect(app.ios?.infoPlist?.['CFBundleAllowMixedLocalizations']).toBe(true);
+    expect(Object.keys(he())).toEqual(['ios']);
+    expect(Object.keys(he().ios).sort()).toEqual(['NSCameraUsageDescription', 'NSLocationWhenInUseUsageDescription']);
+    for (const text of Object.values(he().ios)) expect(text).toMatch(/[\u0590-\u05FF]/);
+    expect(he().ios['NSCameraUsageDescription']).toContain('קוד תשלום');
+    for (const text of [english, ...Object.values(he().ios)]) expect(text).not.toMatch(/microphone|photo library|מיקרופון/i);
+  });
+
+  it('the privacy manifest gains no type for the camera', () => {
+    expect((app.ios?.privacyManifests?.NSPrivacyCollectedDataTypes ?? []).map((t) => t.NSPrivacyCollectedDataType)).toEqual(
+      ['Name', 'PhoneNumber', 'DeviceID', 'UserID', 'OtherUserContent', 'PreciseLocation'].map((t) => `NSPrivacyCollectedDataType${t}`),
+    );
+  });
+
+  it('the camera module is pinned exactly, inside the range of the SDK in use', () => {
+    expect(json<{ dependencies: Record<string, string> }>('../package.json').dependencies['expo-camera']).toBe('58.0.14');
+    expect(json<Record<string, string>>('../node_modules/expo/bundledNativeModules.json')['expo-camera']).toMatch(/^~58\.0\./);
+  });
+
+  it('section 7 has the scanned code and the barcode library, names the camera, and ties the build to the flag', () => {
+    const doc = read('../../../docs/setup/mobile-release.md');
+    const section = doc.slice(doc.indexOf('## 7. Privacy'), doc.indexOf('## 8. '));
+    const row = (name: string) => section.split('\n').find((l) => l.startsWith(`| ${name}`)) ?? '';
+    expect(row('A scanned pay code')).toMatch(/read on the phone/i);
+    expect(row('A scanned pay code')).toMatch(/no image/i);
+    expect(row('Usage data of the barcode library')).toContain('**verify**');
+    expect(row('Usage data of the barcode library')).toMatch(/Android/);
+    expect(section).toMatch(/`CAMERA`/);
+    expect(section).toMatch(/camera permission goes to the stores only together with switching `p2p\.scanCode` on/);
   });
 });
 

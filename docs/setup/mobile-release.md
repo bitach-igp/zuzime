@@ -297,6 +297,8 @@ and Google treat that as collection by us, not as sharing (**verify** the curren
 | Network address, sent for a US bank application (the requester's address, passed to the bank partner) | An institution's application form | `NSPrivacyCollectedDataTypeOtherDataTypes` (**verify** the Apple type) | Other Data, Other Data Types (**verify**) | Device or other IDs (**verify**) | Yes | When `institutions.usBanking` is on: when staff link an institution's US bank | `apps/api/src/institutions/us-banking.ts` |
 | Precise location, once | Emergency help: shares one fix when the member turns it on | `NSPrivacyCollectedDataTypePreciseLocation` | Location, Precise Location | Location, Precise location | Yes | Only on the emergency screen, only when the member opts in | `apps/mobile/app/help/emergency.tsx`, `apps/mobile/src/native-device.ts` |
 | A picked contact (name, number) | Would choose a recipient | none | Contacts: not collected | Contacts: not collected (**verify**) | | Not collected in phase 1: the app binds no contact picker and declares no contacts permission | `apps/mobile/src/native-device.ts` |
+| A scanned pay code (the text in a QR code) | Fill in who is paid; it is read on the phone and no image is collected | none | Camera: no image collected | Photos and videos: not collected | | Not collected in phase 1: the scan button shows only while `p2p.scanCode` is on | `apps/mobile/src/scanner.ts` |
+| Usage data of the barcode library (Android) | The library that reads the code may report its own usage and diagnostics to its publisher: check the publisher's data statement for the version in the build (**verify**) | none | Android only | App info and performance; Device or other IDs (**verify**) | **verify** | When `p2p.scanCode` is on: when the member scans (**verify** against the publisher's data statement) | `apps/mobile/src/native-bindings.native.ts` |
 | Identity documents, selfie | KYC for money features | not in the app: **verify** whether the provider's flow runs in the app (T-1112) and add the type if so | (Sensitive Info, Other) | (Personal info, Other) | Yes | Not collected in phase 1 | |
 | Diagnostics, crash logs | No analytics or crash SDK is bound | none | none | none | | Not collected in phase 1 | `apps/mobile/package.json` |
 
@@ -323,13 +325,17 @@ reads the model, OS version and device type (uptime, memory and disk are exposed
 writes a string; `expo-location` reads one foreground fix. Any category the generated report shows beyond the four already in `app.json`
 is a review item before submission, not a guess made here.
 
-Permission strings in `app.json` (English only for now; localized strings are a follow-up):
-location when in use (emergency). **No contacts, camera, photo library, microphone, Bluetooth, Face ID or tracking
+Permission strings in `app.json`: location when in use (emergency) and, since T-1922, the camera (scan a pay code; the `expo-camera` plugin
+writes it). Their Hebrew text is in `apps/mobile/locales/he.json` (a draft, in the open Hebrew copy review), with
+`CFBundleAllowMixedLocalizations`; Android shows its own words. **No contacts, photo library, microphone, Bluetooth, Face ID or tracking
 string is declared**, because no code uses them (step-up is a passkey, and system passkey prompts need no Face ID string); adding
 one, or `USE_BIOMETRIC` on Android, is a decision for T-0059 only if it binds `LocalAuthentication`. Android declares
-`POST_NOTIFICATIONS`, and, since T-1254, `ACCESS_FINE_LOCATION` and `ACCESS_COARSE_LOCATION` (foreground only: no background location,
-no foreground service). T-0059 must remove any of these its bindings turn out not to use: an unused permission string is a
+`POST_NOTIFICATIONS`; since T-1254, `ACCESS_FINE_LOCATION` and `ACCESS_COARSE_LOCATION` (foreground only: no background location,
+no foreground service); and since T-1922, `CAMERA`, with `RECORD_AUDIO` blocked. The camera is asked for only when the member presses
+Scan, and no picture is taken or kept. T-0059 must remove any of these its bindings turn out not to use: an unused permission string is a
 review question.
+
+A build with the camera permission goes to the stores only together with switching `p2p.scanCode` on.
 
 A permission string and the privacy manifest are part of the native build: a change to either reaches members with a new native build and
 its store submission, not with an over-the-air update.

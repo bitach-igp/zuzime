@@ -346,6 +346,10 @@ const en = {
   'pay.recipient.cameraDenied': 'Camera access is off. Turn it on for Zuz in your phone settings, or type their phone number.',
   'pay.recipient.cameraUnavailable': 'No camera on this device. Paste a member ID instead.',
   'pay.recipient.badCode': 'That code is not a Zuz pay code.',
+  'scanner.help': 'Point the camera at a Zuz pay code.',
+  'scanner.lightOn': 'Turn the light on',
+  'scanner.lightOff': 'Turn the light off',
+  'scanner.close': 'Close',
   'pay.amount.title': 'How much?',
   'pay.amount.label': 'Amount',
   'pay.amount.note': 'Note (optional)',
@@ -1519,6 +1523,14 @@ const he: Record<CopyKey, string> = {
   'pay.recipient.cameraDenied': 'הגישה למצלמה כבויה. הפעילו אותה עבור זוז בהגדרות הטלפון, או הקלידו את מספר הטלפון.',
   'pay.recipient.cameraUnavailable': 'אין מצלמה במכשיר הזה. הדביקו מזהה חבר במקום.',
   'pay.recipient.badCode': 'הקוד הזה אינו קוד תשלום של זוז.',
+  // DRAFT, unreviewed (T-1922): joins the open Hebrew copy review.
+  'scanner.help': 'כוונו את המצלמה אל קוד תשלום של זוז.',
+  // DRAFT, unreviewed (T-1922): joins the open Hebrew copy review.
+  'scanner.lightOn': 'הדלקת התאורה',
+  // DRAFT, unreviewed (T-1922): joins the open Hebrew copy review.
+  'scanner.lightOff': 'כיבוי התאורה',
+  // DRAFT, unreviewed (T-1922): joins the open Hebrew copy review.
+  'scanner.close': 'סגירה',
   'pay.amount.title': 'כמה?',
   'pay.amount.label': 'סכום',
   'pay.amount.note': 'הערה (לא חובה)',
