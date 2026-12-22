@@ -410,7 +410,7 @@ export class IntentService {
     const key = `${intentKey(intent.id)}:${idempotencyKey}`;
     if (typeof cardId === 'string' && action === 'unfreeze') await this.money.cards.setStatus(intent.partyId, cardId, 'active', key, now);
     else if (typeof cardId === 'string' && action === 'set_daily_limit') await this.money.cards.updateControls(intent.partyId, cardId, { dailyLimit: dailyLimit as { minor: string; currency: string } }, key, now);
-    else throw new DomainError('VALIDATION_FAILED', 'The proposal does not name a card change');
+    else throw new DomainError('VALIDATION_FAILED', 'This proposal does not name a card; ask your assistant to propose it again');
   }
 
   private async grantAllows(grantId: string): Promise<void> {
