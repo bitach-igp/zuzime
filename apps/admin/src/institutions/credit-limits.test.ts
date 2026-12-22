@@ -232,9 +232,9 @@ describe('the credit limits page and its actions (T-1799)', () => {
     }
   });
 
-  it('shows the change an approval makes beside its button, from no limit and from a limit', async () => {
+  it('shows the change an approval makes beside its button, from a limit never set and from a limit', async () => {
     await waiting();
-    expect(await render()).toContain('from no limit to ₪1,250.50');
+    expect(await render()).toContain('from ₪0.00 (never set) to ₪1,250.50');
     expect(await post({ action: 'approve', requestId: (await first()).id })).toEqual(back('done=approved'));
     session.actor = { ...ADA };
     await propose({ amount: '125,050', key: 'form-key-2' });

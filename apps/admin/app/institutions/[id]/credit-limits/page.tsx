@@ -80,34 +80,34 @@ export default async function CreditLimitsPage({ params, searchParams }: { param
       {pending.map((p) => {
         const current = limits.find((l) => l.currency === p.limit.currency);
         return (
-        <div key={p.id} className="card">
-          <dl>
-            <dt>Proposed limit</dt>
-            <dd>{money$(p.limit)}</dd>
-            <dt>Reason</dt>
-            <dd>
-              <bdi>{p.reason}</bdi>
-            </dd>
-            <dt>Proposed by</dt>
-            <dd>{p.proposedBy === actor.subject ? 'you' : p.proposedBy}</dd>
-            <dt>Expires</dt>
-            <dd>{when(p.expiresAt)}</dd>
-          </dl>
-          {closed ? (
-            <p className="muted">It cannot be approved while credit is closed.</p>
-          ) : canApprove(p, actor, now) ? (
-            <form method="post" action={action} aria-label="Approve this limit">
-              <input type="hidden" name="action" value="approve" />
-              <input type="hidden" name="requestId" value={p.id} />
-              <p>{`Approving changes the ${p.limit.currency} limit from ${current?.setAt ? money$(current.limit) : 'no limit'} to ${money$(p.limit)}.`}</p>
-              <button type="submit" className="primary">
-                Approve
-              </button>
-            </form>
-          ) : (
-            <p className="muted">{p.proposedBy === actor.subject ? 'You proposed this one, so a different admin has to approve it.' : 'An admin other than the one who proposed it approves it.'}</p>
-          )}
-        </div>
+          <div key={p.id} className="card">
+            <dl>
+              <dt>Proposed limit</dt>
+              <dd>{money$(p.limit)}</dd>
+              <dt>Reason</dt>
+              <dd>
+                <bdi>{p.reason}</bdi>
+              </dd>
+              <dt>Proposed by</dt>
+              <dd>{p.proposedBy === actor.subject ? 'you' : p.proposedBy}</dd>
+              <dt>Expires</dt>
+              <dd>{when(p.expiresAt)}</dd>
+            </dl>
+            {closed ? (
+              <p className="muted">It cannot be approved while credit is closed.</p>
+            ) : canApprove(p, actor, now) ? (
+              <form method="post" action={action} aria-label="Approve this limit">
+                <input type="hidden" name="action" value="approve" />
+                <input type="hidden" name="requestId" value={p.id} />
+                <p>{`Approving changes the ${p.limit.currency} limit from ${current ? money$(current.limit) : 'one never set'}${current && !current.setAt ? ' (never set)' : ''} to ${money$(p.limit)}.`}</p>
+                <button type="submit" className="primary">
+                  Approve
+                </button>
+              </form>
+            ) : (
+              <p className="muted">{p.proposedBy === actor.subject ? 'You proposed this one, so a different admin has to approve it.' : 'An admin other than the one who proposed it approves it.'}</p>
+            )}
+          </div>
         );
       })}
 
