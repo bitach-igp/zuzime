@@ -113,6 +113,10 @@ export function memoryAdminData(): AdminData {
   const kollel: InstitutionDetail = { id: '01932e5a-0000-7000-8000-0000000000f2', name: 'Kollel Example', market: 'IL', activeStaff: 1, createdAt: T0, paymentReference: 'ZUZ-3K9PW5RT', balances: [money(0n, 'ILS'), money(0n, 'USD')], deposits: [], depositsOff: false, staff: [], pendingGrants: 0 };
   const kollelKyb: Omit<KybView, 'blocking' | 'pendingApproval'> = { decision: { status: 'approved', risk: 'low', reasons: [], decidedAt: T0 }, people: [], checks: [] };
   const recorders = new Map<string, string>();
+  // Institutions created in the console (T-1800), and the attempt key that made each.
+  const created: InstitutionDetail[] = [];
+  const createdByKey = new Map<string, InstitutionDetail>();
+  const institutionRow = ({ id, name, market, activeStaff, createdAt }: InstitutionDetail) => ({ id, name, market, activeStaff, createdAt });
   // The ops queue (T-0931): a shekel credit the bank feed could not place, and a balance break. A suspense case
   // recorded as a deposit notes it and resolves when the deposit posts, as the API does (T-0631).
   const opsCases: OpsCase[] = [
@@ -306,11 +310,25 @@ export function memoryAdminData(): AdminData {
       return structuredClone(f);
     },
     async listInstitutions() {
-      const { id, name, market, activeStaff, createdAt } = yeshiva;
-      return [{ id, name, market, activeStaff, createdAt }, { id: kollel.id, name: kollel.name, market: kollel.market, activeStaff: kollel.activeStaff, createdAt: kollel.createdAt }];
+      return [yeshiva, kollel, ...created].map(institutionRow);
+    },
+    async createInstitution(input, key, by, now) {
+      if (!by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Only admins create institutions');
+      const again = createdByKey.get(key);
+      if (again) {
+        if (again.name !== input.name || again.market !== input.market) throw new AdminDataError('CONFLICT', 'This key created a different institution');
+        return institutionRow(again);
+      }
+      const id = `01932e5a-0000-7000-8000-${(0xa00000 + created.length).toString(16).padStart(12, '0')}`;
+      const made: InstitutionDetail = { id, name: input.name, market: input.market, activeStaff: 0, createdAt: now.toISOString(), balances: [money(0n, 'ILS'), money(0n, 'USD')], deposits: [], depositsOff: false, staff: [], pendingGrants: 0 };
+      created.push(made);
+      createdByKey.set(key, made);
+      log(by, 'institution.create', id, now, input.reason);
+      return institutionRow(made);
     },
     async getInstitution(id, by) {
-      if (id === kollel.id) return structuredClone(kollel);
+      const other = [kollel, ...created].find((i) => i.id === id);
+      if (other) return structuredClone(other);
       return id === yeshiva.id ? { ...yeshiva, deposits: yeshiva.deposits.map((d) => depositView(d, by)) } : undefined;
     },
     async recordDeposit(institutionId, input, by, now) {
