@@ -15,6 +15,7 @@ import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { OutboxPublisher, enqueue, type OutboxMessage } from '../transfers/outbox.ts';
 import { OutboundEventsService, assertPublicHttpsUrl } from './outbound.ts';
 import { PostgresPreferenceStore } from '../notify/preferences.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let clock: AdvanceableClock;
@@ -156,10 +157,10 @@ describe('webhook endpoint routes (T-0688, REQ-NOT-002)', () => {
       await hdb.query('insert into org.staff (party_id, institution_id, role) values ($1, $2, $3)', [who[name], inst, role]);
       // The two apps share one signing key per app: tokens are minted per app below.
     }
-    tok['rivka'] = (await on.services.tokens.issue({ partyId: who['rivka']!, deviceId: 'web', roles: ['member', 'org_admin'] })).accessToken;
-    tok['coordinator'] = (await on.services.tokens.issue({ partyId: who['coordinator']!, deviceId: 'web', roles: ['member', 'org_staff'] })).accessToken;
-    tok['sarah'] = (await on.services.tokens.issue({ partyId: who['sarah']!, deviceId: 'web', roles: ['member', 'org_admin'] })).accessToken;
-    tok['rivkaOff'] = (await off.services.tokens.issue({ partyId: who['rivka']!, deviceId: 'web', roles: ['member', 'org_admin'] })).accessToken;
+    tok['rivka'] = (await on.services.tokens.issue({ partyId: await signedUp(on.services.identity, who['rivka']!, ['member', 'org_admin']), deviceId: 'web', roles: ['member', 'org_admin'] })).accessToken;
+    tok['coordinator'] = (await on.services.tokens.issue({ partyId: await signedUp(on.services.identity, who['coordinator']!, ['member', 'org_staff']), deviceId: 'web', roles: ['member', 'org_staff'] })).accessToken;
+    tok['sarah'] = (await on.services.tokens.issue({ partyId: await signedUp(on.services.identity, who['sarah']!, ['member', 'org_admin']), deviceId: 'web', roles: ['member', 'org_admin'] })).accessToken;
+    tok['rivkaOff'] = (await off.services.tokens.issue({ partyId: await signedUp(off.services.identity, who['rivka']!, ['member', 'org_admin']), deviceId: 'web', roles: ['member', 'org_admin'] })).accessToken;
     tok['adminOff'] = adminToken;
   }, 60_000);
   afterAll(async () => hdb.close());

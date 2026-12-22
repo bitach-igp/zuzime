@@ -11,6 +11,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { staffFor, staffOf } from '../test-staff.ts';
 import type { Complaint } from './complaints.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -69,7 +70,7 @@ describe('logging a complaint', () => {
 
   it('needs a staff token', async () => {
     expect((await call('GET', '/v1/admin/complaints')).status).toBe(401);
-    const member = await app.services.tokens.issue({ partyId: noa, roles: ['member'], deviceId: 'd1' });
+    const member = await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, noa), roles: ['member'], deviceId: 'd1' });
     expect((await call('GET', '/v1/admin/complaints', undefined, member.accessToken)).status).toBe(403);
   });
 });

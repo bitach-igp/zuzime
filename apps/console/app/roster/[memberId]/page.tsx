@@ -7,8 +7,10 @@ import { getConfig } from '../../../src/config.ts';
 import { showCard } from '../../../src/funder-link.ts';
 import { t } from '../../../src/i18n.ts';
 import { requestContext } from '../../../src/request.ts';
+import { showCard as showPerDiem } from '../../../src/per-diem.ts';
 import { owed, spendView } from '../../../src/student.ts';
 import { FunderLink } from './FunderLink.tsx';
+import { PerDiem } from './PerDiem.tsx';
 
 export default async function StudentPage({ params }: { params: Promise<{ memberId: string }> }) {
   const { landing, access, locale } = await requestContext();
@@ -22,7 +24,7 @@ export default async function StudentPage({ params }: { params: Promise<{ member
     if (!code) throw e;
     return <div className="card" role="status" data-testid="student-unavailable">{t(code === 'NOT_FOUND' ? 'student.notFound' : 'dash.unavailable', locale)}</div>;
   }
-  // A card for finance and admins while wallet.funderLink is on; a capabilities answer that fails leaves it off.
+  // Cards for finance and admins while their flag is on (wallet.funderLink, wallet.perDiem); a capabilities answer that fails leaves them off.
   let features: Record<string, boolean> = {};
   try {
     features = (await memberApi(getConfig().CONSOLE_API_URL, access).capabilities()).features;
@@ -61,6 +63,7 @@ export default async function StudentPage({ params }: { params: Promise<{ member
         )}
       </div>
       {showCard(landing.role, features) ? <FunderLink locale={locale} memberId={memberId} /> : null}
+      {showPerDiem(landing.role, features, s.member.status) ? <PerDiem key={memberId} locale={locale} memberId={memberId} /> : null}
     </>
   );
 }

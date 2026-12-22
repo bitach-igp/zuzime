@@ -13,6 +13,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { FundingLinkInvite } from './funding-link-invites.ts';
 import { FundingLinks } from './funding-links.ts';
+import { signedUp } from '../test-accounts.ts';
 
 const NOW = new Date('2026-11-10T09:00:00Z');
 const DAY = 24 * 3_600_000;
@@ -42,7 +43,7 @@ const verify = (partyId: string) =>
 async function person(who: string, o: { first?: string; last?: string; verified?: boolean } = {}): Promise<void> {
   const partyId = uuidv7(NOW);
   people[who] = { partyId };
-  for (const a of [app, off]) bearers.set(a, { ...bearers.get(a), [who]: (await a.services.tokens.issue({ partyId, deviceId: 'phone', roles: ['member'] })).accessToken });
+  for (const a of [app, off]) bearers.set(a, { ...bearers.get(a), [who]: (await a.services.tokens.issue({ partyId: await signedUp(a.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken });
   if (o.first) await app.services.displayNames.set(partyId, { firstName: o.first, lastName: o.last ?? 'Example' }, NOW);
   if (o.verified) await verify(partyId);
 }

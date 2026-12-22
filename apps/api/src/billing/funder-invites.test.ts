@@ -12,6 +12,7 @@ import { StaticFlags } from './capabilities.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { FunderInvite } from './funder-invites.ts';
+import { signedUp } from '../test-accounts.ts';
 
 // T-0736: the billing flags default off, so these suites turn on the ones they exercise.
 const BILLING_ON = { 'billing.stripe': true, 'billing.applePay': true, 'billing.googlePay': true };
@@ -37,7 +38,7 @@ beforeAll(async () => {
   app = createApp({ db, registry: sim.registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, BILLING_ON) });
   for (const who of ['ben', 'tal', 'unverified', 'nocard']) {
     const partyId = uuidv7(NOW);
-    people[who] = { partyId, token: (await app.services.tokens.issue({ partyId, deviceId: 'phone', roles: ['member'] })).accessToken };
+    people[who] = { partyId, token: (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken };
   }
   for (const who of ['ben', 'tal', 'nocard']) await verify(people[who]!.partyId);
   const v = await app.services.planCatalogue.propose({ planCode: 'demo-club-us', name: 'Demo Club US', market: 'US', priceMinor: 4_900n, currency: 'USD', termMonths: 10, entitlements: {}, fxMarkupBps: 75n, effectiveFrom: NOW, reason: 'Demo price' }, FINANCE_A, NOW);
@@ -109,7 +110,7 @@ describe('funder invites (TST-BIL-002, T-0306)', () => {
 
   it('with billing.stripe off, inviting and the setup sheet answer FEATURE_OFF', async () => {
     const off = createApp({ db, registry: sim.registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, identity: app.services.identity, flags: new StaticFlags(undefined, { 'billing.stripe': false }) });
-    const token = (await off.services.tokens.issue({ partyId: people['ben']!.partyId, deviceId: 'phone', roles: ['member'] })).accessToken;
+    const token = (await off.services.tokens.issue({ partyId: await signedUp(off.services.identity, people['ben']!.partyId), deviceId: 'phone', roles: ['member'] })).accessToken;
     const r = await dispatch(off, { method: 'POST', url: '/v1/me/billing/setup-sheet', headers: { authorization: `Bearer ${token}` }, rawBody: '', now: NOW });
     expect([r.status, (r.body as { code: string }).code]).toEqual([404, 'FEATURE_OFF']);
   });

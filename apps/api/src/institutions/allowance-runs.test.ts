@@ -17,6 +17,7 @@ import { linkRef } from '../ops/external-ref.ts';
 import { PERDIEM_ACCOUNT_REF } from '../wallet/member-accounts.ts';
 import { workflowId } from './allowance/workflow.ts';
 import { nextRunDate } from './allowance-runs.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -75,7 +76,7 @@ beforeAll(async () => {
   [F1, F2] = [one.partyId, two.partyId];
   const [f1, f2, of, st] = [F1, F2, OF, ST];
   await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $5, 'finance'), ($2, $5, 'finance'), ($3, $6, 'finance'), ($4, $5, 'staff')`, [f1, f2, of, st, INST, OTHER]);
-  const issue = async (partyId: string, role: string) => (await app.services.tokens.issue({ partyId, deviceId: 'web', roles: [role] })).accessToken;
+  const issue = async (partyId: string, role: string) => (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId, [role]), deviceId: 'web', roles: [role] })).accessToken;
   tokens.finance1 = await issue(f1, 'org_finance');
   tokens.finance2 = await issue(f2, 'org_finance');
   for (const [token, device] of [[tokens.finance1, one.device], [tokens.finance2, two.device]] as const) {
@@ -204,7 +205,7 @@ describe('GET allowance schedules and runs (T-0609, TST-INS-003, TST-INS-004)', 
       expect((await read(app, tokens.otherFinance, `/institutions/${INST}/${path}`)).status).toBe(404);
       expect((await read(off, tokens.finance1, `/institutions/${INST}/${path}`)).body).toMatchObject({ code: 'FEATURE_OFF' });
     }
-    const member = (await app.services.tokens.issue({ partyId: uuidv7(), deviceId: 'web', roles: ['member'] })).accessToken;
+    const member = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, uuidv7()), deviceId: 'web', roles: ['member'] })).accessToken;
     expect((await read(app, member, `/institutions/${INST}/allowance-runs`)).status).toBe(403);
   });
 
@@ -230,7 +231,7 @@ describe('POST /institutions/{id}/allowance-schedules (TST-INS-003 schedule rows
   };
 
   it('staff who are not finance get 403; another institution\'s finance gets 404; with institutions.money off FEATURE_OFF', async () => {
-    tokens.orgStaff ||= (await app.services.tokens.issue({ partyId: ST, deviceId: 'web', roles: ['org_staff'] })).accessToken;
+    tokens.orgStaff ||= (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, ST, ['org_staff']), deviceId: 'web', roles: ['org_staff'] })).accessToken;
     expect((await create(tokens.orgStaff, weekly('10000'))).status).toBe(403);
     expect((await create(tokens.otherFinance, weekly('10000'))).status).toBe(404);
     const offRes = await dispatch(off, { method: 'POST', url: `/v1/institutions/${INST}/allowance-schedules`, headers: { authorization: `Bearer ${tokens.finance1}`, 'idempotency-key': 'sched-off-1' }, rawBody: JSON.stringify(weekly('10000')), now: NOW });

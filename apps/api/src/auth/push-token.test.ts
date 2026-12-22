@@ -12,6 +12,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
 import { generateSigningKey } from './tokens.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -23,7 +24,7 @@ const T1 = 'ExponentPushToken[zuz-secret-token-1]';
 const T2 = 'ExpoPushToken[zuz-secret-token-2]';
 const T3 = 'ExponentPushToken[zuz-secret-token-3]';
 
-const access = async (partyId: string, deviceId: string) => (await app.services.tokens.issue({ partyId, deviceId, roles: ['member'] })).accessToken;
+const access = async (partyId: string, deviceId: string) => (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId), deviceId, roles: ['member'] })).accessToken;
 const seen = (partyId: string, deviceId: string) => app.services.identity.upsertDevice({ partyId, deviceId, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString() });
 const call = (method: string, bearer: string | undefined, body?: unknown) =>
   dispatch(app, { method, url: '/v1/me/push-token', headers: bearer ? { authorization: `Bearer ${bearer}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now });

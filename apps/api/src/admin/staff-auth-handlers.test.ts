@@ -19,6 +19,7 @@ import { CONSOLE_AUDIENCE } from './console-assertion.ts';
 import { FOUNDING_INVITE_TTL_MS, inviteHash, newInviteCode } from './staff-invites.ts';
 import { StaffRepository } from './staff-repository.ts';
 import { STAFF_AUDIENCE, STAFF_ISSUER } from './staff-token.ts';
+import { signedUp } from '../test-accounts.ts';
 
 const START = '2026-12-14T09:00:00Z';
 const PUBLIC_IP = '198.51.100.7';
@@ -107,7 +108,7 @@ describe('the console assertion on enrol and sign-in (a), (d)', () => {
   it('a console assertion on a data operation is 401, and a member access token on enrol is 401', async () => {
     expect((await asConsole('GET', '/v1/admin/customers?q=x')).status).toBe(401);
     expect((await asConsole('GET', '/v1/admin/flags')).status).toBe(401);
-    const member = (await app.services.tokens.issue({ partyId: uuidv7(), deviceId: 'phone-1', roles: ['member'] })).accessToken;
+    const member = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, uuidv7()), deviceId: 'phone-1', roles: ['member'] })).accessToken;
     expect((await call('POST', '/v1/admin/auth/enrol', { code: newInviteCode() }, { authorization: `Bearer ${member}` })).status).toBe(401);
     expect((await call('POST', '/v1/admin/auth/sign-in', { attemptId: 'attempt-0001' }, { authorization: `Bearer ${member}` })).status).toBe(401);
     expect((await call('POST', '/v1/admin/auth/enrol', { code: newInviteCode() }, { authorization: `Bearer ${await jwt(STAFF_AUDIENCE)}` })).status).toBe(401);
@@ -292,7 +293,7 @@ describe('step-up through the route (i)', () => {
     expect(await app.services.identity.findStepUp(`staff:${sid}`)).toBeDefined();
     expect(await count('identity.step_up_token')).toBe(1);
 
-    const member = (await app.services.tokens.issue({ partyId: uuidv7(), deviceId: 'phone-1', roles: ['member'] })).accessToken;
+    const member = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, uuidv7()), deviceId: 'phone-1', roles: ['member'] })).accessToken;
     expect((await stepUp({}, member)).status).toBe(403);
     expect((await call('POST', '/v1/admin/auth/step-up', {})).status).toBe(401);
     expect((await stepUp({}, await assertion())).status).toBe(401);

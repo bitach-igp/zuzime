@@ -13,6 +13,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
 import type { FeeItemView } from './collections.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -59,7 +60,7 @@ beforeAll(async () => {
   }
   const [finance, staff, otherFinance] = [uuidv7(), uuidv7(), uuidv7()];
   await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $4, 'finance'), ($2, $4, 'staff'), ($3, $5, 'finance')`, [finance, staff, otherFinance, INST, OTHER]);
-  const issue = async (partyId: string, role: string) => (await app.services.tokens.issue({ partyId, deviceId: 'web', roles: [role] })).accessToken;
+  const issue = async (partyId: string, role: string) => (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId, [role]), deviceId: 'web', roles: [role] })).accessToken;
   tokens.finance = await issue(finance, 'org_finance');
   tokens.staff = await issue(staff, 'org_staff');
   tokens.otherFinance = await issue(otherFinance, 'org_finance');

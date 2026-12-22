@@ -8,6 +8,7 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -20,7 +21,7 @@ const call = (method: string, url: string, body?: unknown, token = access) => di
 beforeAll(async () => {
   db = await createTestDatabase();
   app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW });
-  access = (await app.services.tokens.issue({ partyId: dan, deviceId: 'iphone-1', roles: ['member'] })).accessToken;
+  access = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, dan), deviceId: 'iphone-1', roles: ['member'] })).accessToken;
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -56,7 +57,7 @@ describe('TST-PAY-007: the receiving currency', () => {
 describe('TST-UX-002: the appearance preference', () => {
   const fresh = async () => {
     const id = uuidv7(NOW);
-    const token = (await app.services.tokens.issue({ partyId: id, deviceId: 'iphone-9', roles: ['member'] })).accessToken;
+    const token = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, id), deviceId: 'iphone-9', roles: ['member'] })).accessToken;
     return { id, token, patch: (body: unknown) => call('PATCH', '/v1/me/preferences', body, token), get: () => call('GET', '/v1/me/preferences', undefined, token) };
   };
   const stored = async (id: string) => (await db.query<{ theme: string; receive_currency: string }>('select theme, receive_currency from identity.member_preference where party_id = $1', [id])).rows;

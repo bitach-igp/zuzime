@@ -12,6 +12,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { InviteService } from './invites.ts';
 import { RosterService } from './roster.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let roster: RosterService;
@@ -99,7 +100,7 @@ describe('the invite link over HTTP (T-0626)', () => {
     dispatch(app, { method, url: `/v1${url}`, headers: { 'content-type': 'application/json', ...(bearer ? { authorization: `Bearer ${bearer}` } : {}), ...(key ? { 'idempotency-key': key } : {}) }, rawBody: '', now: clock.now() });
   const member = async (): Promise<{ partyId: string; token: string }> => {
     const partyId = uuidv7();
-    return { partyId, token: (await app.services.tokens.issue({ partyId, deviceId: 'phone', roles: ['member'] })).accessToken };
+    return { partyId, token: (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken };
   };
   const passKyc = async (partyId: string): Promise<void> => {
     const session = await app.services.kyc.start(partyId, 'T1', `kyc-${partyId}`, clock.now());
@@ -116,7 +117,7 @@ describe('the invite link over HTTP (T-0626)', () => {
     const finance = uuidv7();
     await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat HTTP', 'IL')`, [yeshiva]);
     await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [finance, yeshiva]);
-    const staff = (await app.services.tokens.issue({ partyId: finance, deviceId: 'web', roles: ['org_finance'] })).accessToken;
+    const staff = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, finance, ['org_finance']), deviceId: 'web', roles: ['org_finance'] })).accessToken;
     const body = JSON.stringify({ csv: ['Student,Parent email,Programme', 'Avi Example,a@example.test,Shiur Alef', 'Eli Example,e@example.test,Shiur Bet', 'Gil Example,g@example.test,'].join('\n'), mapping: { memberName: 'Student', funderEmail: 'Parent email', programme: 'Programme' }, commit: true });
     const imported = await dispatch(app, { method: 'POST', url: `/v1/institutions/${yeshiva}/rosters`, headers: { 'content-type': 'application/json', authorization: `Bearer ${staff}`, 'idempotency-key': 'http-roster-1' }, rawBody: body, now: clock.now() });
     expect(imported.body).toMatchObject({ status: 'committed', rowCount: 3 });
