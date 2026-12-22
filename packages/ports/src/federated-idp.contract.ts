@@ -9,7 +9,16 @@ export interface FederatedIdPContractOptions {
   badCode: string;
   outageCode?: string;
   /** Identity tokens for verifyIdentityToken (T-0691): a good one carrying nonce `n1` per provider, and tokens that must be rejected (wrong audience, expired, bad signature, garbage). */
-  identity?: { good: (provider: FederatedProvider) => Promise<string> | string; rejected: () => Promise<string[]> | string[] };
+  identity?: {
+    good: (provider: FederatedProvider) => Promise<string> | string;
+    rejected: () => Promise<string[]> | string[];
+    /** Good in everything but the issuer. */
+    wrongIssuer: (provider: FederatedProvider) => Promise<string> | string;
+    /** For a port that reads claims: tokens good in everything but a missing or empty `sub`, or a missing `exp`. */
+    incomplete?: (provider: FederatedProvider) => Promise<string[]>;
+    /** For a port with a clock: a token that expired `seconds` ago by that clock. */
+    expiredFor?: (provider: FederatedProvider, seconds: number) => Promise<string>;
+  };
 }
 
 export function federatedIdPContract(name: string, make: () => FederatedIdPPort, opts: FederatedIdPContractOptions): void {
@@ -112,6 +121,37 @@ export function federatedIdPContract(name: string, make: () => FederatedIdPPort,
           }
         }
       });
+    }
+
+    if (opts.identity) {
+      const identity = opts.identity;
+      const verify = (provider: FederatedProvider, idToken: string) => make().verifyIdentityToken(provider, { idToken, nonce: 'n1' });
+
+      it('rejects a token from another issuer (T-1915)', async () => {
+        for (const provider of ['apple', 'google'] as const) {
+          await expect(verify(provider, await identity.wrongIssuer(provider))).rejects.toMatchObject({ code: 'INVALID_CODE' });
+        }
+      });
+
+      const { incomplete, expiredFor } = identity;
+      if (incomplete) {
+        it('rejects a token with no subject, an empty one or no expiry (T-1915)', async () => {
+          for (const provider of ['apple', 'google'] as const) {
+            const tokens = await incomplete(provider);
+            expect(tokens.length).toBe(3);
+            for (const idToken of tokens) await expect(verify(provider, idToken)).rejects.toMatchObject({ code: 'INVALID_CODE' });
+          }
+        });
+      }
+
+      if (expiredFor) {
+        it('allows 60 seconds of clock skew on the expiry and no more (T-1915)', async () => {
+          for (const provider of ['apple', 'google'] as const) {
+            expect((await verify(provider, await expiredFor(provider, 59))).subject).toBeTruthy();
+            await expect(verify(provider, await expiredFor(provider, 61))).rejects.toMatchObject({ code: 'INVALID_CODE' });
+          }
+        });
+      }
     }
 
     if (opts.outageCode) {

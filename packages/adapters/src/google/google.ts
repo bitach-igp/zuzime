@@ -41,7 +41,11 @@ export class GoogleFederatedIdPAdapter extends OidcFederatedIdPAdapter {
     this.google = google;
   }
 
-  /** Derived from the flow's nonce under the client secret: nothing to store between the two calls, and the public nonce alone does not give it. */
+  /**
+   * HMAC of the flow's nonce under the client secret: nothing to store between the two calls, and the public nonce alone does not give it.
+   * It rests on two things. The caller mints a random nonce of at least 128 bits for each flow, so no two flows share a verifier. The
+   * client secret is the same at both calls: changing it ends the flows in progress.
+   */
   protected override pkceVerifier(nonce: string): string {
     return createHmac('sha256', this.google.clientSecret).update(`zuz:pkce:v1:${nonce}`).digest('base64url');
   }

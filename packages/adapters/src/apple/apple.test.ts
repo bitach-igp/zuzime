@@ -14,6 +14,8 @@ beforeAll(async () => {
   env = await fakedProviders(clock);
 });
 
+const fakeOf = (provider: 'apple' | 'google') => (provider === 'apple' ? env.appleFake : env.googleFake);
+
 federatedIdPContract('apple', () => env.router, {
   goodCode: 'ok:noa',
   relayCode: 'ok:noa:relay',
@@ -21,7 +23,7 @@ federatedIdPContract('apple', () => env.router, {
   outageCode: 'outage',
   identity: {
     // The router sends each provider's token to its own adapter, so a token is minted by that provider's fake IdP.
-    good: (provider) => (provider === 'apple' ? env.appleFake : env.googleFake).mintIdToken('noa'),
+    good: (provider) => fakeOf(provider).mintIdToken('noa'),
     rejected: async () => {
       const out: string[] = [];
       for (const fake of [env.appleFake, env.googleFake]) {
@@ -30,6 +32,9 @@ federatedIdPContract('apple', () => env.router, {
       }
       return [...out, 'garbage'];
     },
+    wrongIssuer: (provider) => fakeOf(provider).mintIdToken('noa', { issuer: 'https://issuer.example' }),
+    incomplete: async (provider) => Promise.all([{ sub: null }, { sub: '' }, { exp: false as const }].map((o) => fakeOf(provider).mintIdToken('noa', o))),
+    expiredFor: (provider, seconds) => fakeOf(provider).mintIdToken('noa', { ttlMs: -seconds * 1000 }),
   },
 });
 

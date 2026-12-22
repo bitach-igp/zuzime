@@ -70,8 +70,11 @@ export class FakeIdP {
     return json(404, { error: 'not_found' });
   }
 
-  /** Signs an id_token as this IdP would; `audience` and `ttlMs` let a test mint the wrong-audience and expired cases. */
-  async mintIdToken(subject: string, o: { relay?: boolean; nonce?: string; audience?: string; ttlMs?: number } = {}): Promise<string> {
+  /**
+   * Signs an id_token as this IdP would; `issuer`, `audience` and `ttlMs` let a test mint the wrong-issuer, wrong-audience and expired
+   * cases. `sub` replaces the subject claim; `sub: null` and `exp: false` leave that claim out.
+   */
+  async mintIdToken(subject: string, o: { relay?: boolean; nonce?: string; issuer?: string; audience?: string; ttlMs?: number; sub?: string | null; exp?: false } = {}): Promise<string> {
     const relay = o.relay ?? false;
     const nonce = o.nonce ?? this.nonce;
     const email = relay ? `${subject}@privaterelay.appleid.com` : `${subject}@example.com`;
@@ -80,14 +83,14 @@ export class FakeIdP {
       ? { email, email_verified: 'true', name: `${subject} Example`, nonce, ...(relay ? { is_private_email: 'true' } : {}) }
       : { email, email_verified: true, name: `${subject} Example`, given_name: subject, family_name: 'Example', nonce };
     const now = this.opts.clock.now().getTime();
-    return new SignJWT(claims)
+    const jwt = new SignJWT(claims)
       .setProtectedHeader({ alg: this.keys.jwk.alg as string, kid: this.keys.kid })
-      .setIssuer(this.opts.issuer)
+      .setIssuer(o.issuer ?? this.opts.issuer)
       .setAudience(o.audience ?? this.opts.audience)
-      .setSubject(`${this.opts.flavour}-sub-${subject}`)
-      .setIssuedAt(Math.floor(now / 1000))
-      .setExpirationTime(Math.floor((now + (o.ttlMs ?? this.idTokenTtlMs)) / 1000))
-      .sign(this.keys.privateKey);
+      .setIssuedAt(Math.floor(now / 1000));
+    if (o.sub !== null) jwt.setSubject(o.sub ?? `${this.opts.flavour}-sub-${subject}`);
+    if (o.exp !== false) jwt.setExpirationTime(Math.floor((now + (o.ttlMs ?? this.idTokenTtlMs)) / 1000));
+    return jwt.sign(this.keys.privateKey);
   }
 
   private async token(body: Record<string, string>): Promise<Response> {

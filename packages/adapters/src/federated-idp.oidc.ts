@@ -156,8 +156,10 @@ export abstract class OidcFederatedIdPAdapter implements FederatedIdPPort {
         audience: this.opts.clientId,
         algorithms: [...this.opts.algorithms],
         currentDate: this.clock.now(),
+        requiredClaims: ['sub', 'exp'],
         clockTolerance: this.opts.clockToleranceSeconds ?? 60,
       });
+      if (typeof payload.sub !== 'string' || payload.sub === '') throw new FederatedIdPError('INVALID_CODE', 'id_token has no subject');
       return payload;
     };
     try {
