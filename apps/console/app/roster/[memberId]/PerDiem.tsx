@@ -12,27 +12,28 @@ export function PerDiem({ locale, memberId }: { locale: Locale; memberId: string
   const [busy, setBusy] = useState(false);
   if (answer?.kind === 'hidden') return null;
   const line = answer ? lineOf(answer, locale) : undefined;
-  // "Try again" never replaces an unknown outcome: it stands until the API says what happened.
-  const show = (a: PerDiemAnswer) => setAnswer((last) => (a.kind === 'retry' && last?.kind === 'unknown' ? last : a));
+  // An unknown outcome stands, with its key, until the API says what happened: neither "try again" nor a refusal made here replaces it.
+  const show = (a: PerDiemAnswer, fromApi: boolean) => {
+    if (answer?.kind === 'unknown' && (!fromApi || a.kind === 'retry')) return;
+    setAnswer(a);
+    if (settled(a)) setPress(undefined);
+  };
   const open = async () => {
     setBusy(true);
     const p = pressFor(press, memberId, () => crypto.randomUUID());
     setPress(p);
     const passed = await passkeyStepUp().catch(() => false);
     if (!passed) {
-      show({ kind: 'retry' });
+      show({ kind: 'retry' }, false);
       setBusy(false);
       return;
     }
-    let a: PerDiemAnswer;
     try {
       const r = await openPerDiem(memberId, p.key);
-      a = r.ok ? r.value : { kind: r.code === 'FORBIDDEN' ? 'gone' : 'retry' };
+      show(r.ok ? r.value : { kind: r.code === 'FORBIDDEN' ? 'gone' : 'retry' }, r.ok);
     } catch {
-      a = { kind: 'unknown' };
+      show({ kind: 'unknown' }, false);
     }
-    show(a);
-    if (settled(a)) setPress(undefined);
     setBusy(false);
   };
   return (

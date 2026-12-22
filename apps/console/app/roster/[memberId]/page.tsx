@@ -63,7 +63,7 @@ export default async function StudentPage({ params }: { params: Promise<{ member
         )}
       </div>
       {showCard(landing.role, features) ? <FunderLink locale={locale} memberId={memberId} /> : null}
-      {showPerDiem(landing.role, features) ? <PerDiem locale={locale} memberId={memberId} /> : null}
+      {showPerDiem(landing.role, features, s.member.status) ? <PerDiem key={memberId} locale={locale} memberId={memberId} /> : null}
     </>
   );
 }

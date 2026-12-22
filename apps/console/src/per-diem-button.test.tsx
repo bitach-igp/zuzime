@@ -112,6 +112,19 @@ describe('PerDiem (T-1806)', () => {
     expect(line().textContent).toBe(COPY.en['perDiem.details']);
   });
 
+  it('after an unknown outcome a refusal by the action alone keeps the warning and the key', async () => {
+    open.mockRejectedValueOnce(new Error('network down'));
+    render(<PerDiem locale="en" memberId="m1" />);
+    await press();
+    open.mockResolvedValueOnce({ ok: false, code: 'FORBIDDEN' });
+    await press();
+    expect(line().textContent).toBe(COPY.en['perDiem.unknown']);
+    open.mockResolvedValueOnce(ok('already'));
+    await press();
+    expect(line().textContent).toBe(COPY.en['perDiem.already']);
+    expect(keys()).toEqual(['key-1', 'key-1', 'key-1']);
+  });
+
   it('the action refusing the role reads as no longer available', async () => {
     open.mockResolvedValueOnce({ ok: false, code: 'FORBIDDEN' });
     render(<PerDiem locale="he" memberId="m1" />);

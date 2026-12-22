@@ -43,9 +43,12 @@ beforeEach(() => {
 
 describe('showCard (T-1806)', () => {
   it.each([['finance', true], ['admin', true], ['staff', false]] as const)('%s: shown with the flag on only for finance and admins', (role, shown) => {
-    expect(showCard(role, { 'wallet.perDiem': true })).toBe(shown);
-    expect(showCard(role, { 'wallet.perDiem': false })).toBe(false);
-    expect(showCard(role, {})).toBe(false);
+    expect(showCard(role, { 'wallet.perDiem': true }, 'active')).toBe(shown);
+    expect(showCard(role, { 'wallet.perDiem': false }, 'active')).toBe(false);
+    expect(showCard(role, {}, 'active')).toBe(false);
+  });
+  it.each([['verified', true], ['active', true], ['invited', false], ['declined', false], ['removed', false]] as const)('a student who is %s: %s', (status, shown) => {
+    expect(showCard('admin', { 'wallet.perDiem': true }, status)).toBe(shown);
   });
 });
 

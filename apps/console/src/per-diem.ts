@@ -10,8 +10,9 @@ export type PerDiemAnswer = { kind: 'opened' | 'already' | 'rejected' | 'details
 
 export const FLAG = 'wallet.perDiem';
 
-/** The card shows for finance and admins (the roles that send a funder link) while the flag is on. */
-export const showCard = (role: MyInstitution['role'], features: Readonly<Record<string, boolean>>): boolean => canSend(role) && features[FLAG] === true;
+/** The card shows for finance and admins (the roles that send a funder link) while the flag is on, for a student the API opens an account for. */
+export const showCard = (role: MyInstitution['role'], features: Readonly<Record<string, boolean>>, status: string): boolean =>
+  canSend(role) && features[FLAG] === true && (status === 'verified' || status === 'active');
 
 /** What the API's 200 means for the card. */
 export const answerOfOpened = (r: { status: 'open' | 'owner_rejected'; created: boolean }): PerDiemAnswer => ({
