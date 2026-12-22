@@ -152,7 +152,8 @@ export class RiskTierChange {
         // Runs with the proposal's row locked and after the role rules, before the decision is written.
         check: async (row, t) => {
           const p = payloadOf(row);
-          // Read without a lock: a suspension holds the staff row and then takes the person's open requests, the other way round.
+          // Read without a lock: a suspension takes the person's open requests before the staff row, so it and this approval take
+          // turns on the proposal's row; a role change not yet committed counts as after it.
           if (!(await isLiveCompliance(t, row.requestedBy))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The person who proposed this no longer works in compliance: reject it and propose it again');
           await lockMemberLimit(t, partyId);
           if ((await this.d.limits.tierOf(partyId, t)) !== p.from) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The member\'s risk level changed since this was proposed');
