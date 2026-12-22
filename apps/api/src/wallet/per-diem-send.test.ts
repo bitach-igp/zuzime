@@ -1,4 +1,4 @@
-// TST-PAY-001, 002, 003, 005, 006, 010 and 012 (T-1734): `PerDiemSendService` over PGlite, the real move, outcome, store, recipient and limit code,
+// TST-PAY-001, 002, 003, 005, 006, 010 and 012 (T-1734, and T-1924: cancel, list and get): `PerDiemSendService` over PGlite, the real move, outcome, store, recipient and limit code,
 // and `MemberAccountSimulator` with a spy. Each read outside the database, the bank's balance read included, checks that no transaction is open;
 // a move (made inside the leg's own claim transaction) checks that neither send lock is held.
 // PGlite is one connection, so "two at once" interleaves between transactions; each race is forced by a hook at the named step.
@@ -23,7 +23,7 @@ import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
 import { legKey, NOT_SENT } from './per-diem-move.ts';
 import { PerDiemRecipients } from './per-diem-recipient.ts';
 import { endHeldSend, SEND_NOTICE_MARKER } from './per-diem-send-outcome.ts';
-import { claimSendKey, sendByKey } from './per-diem-send-store.ts';
+import { claimSendKey, insertSend, lockSend, mintSendIds, moveSend, sendByKey } from './per-diem-send-store.ts';
 import { PerDiemSendService, SEND_CONNECTION_COL, SEND_NAME_COL, type PerDiemSendDeps } from './per-diem-send.ts';
 
 const NOW = new Date('2026-12-22T09:00:00Z');
@@ -608,5 +608,195 @@ describe('mayStart', () => {
     expect(await may()).toBe('recovery');
     set(at(-10_000), at(5_000));
     expect(await may()).toBe('recovery');
+  });
+});
+
+/** The one answer for a send, or an enrolment, that is not the caller's to see. */
+const NO_SEND = { code: 'NOT_FOUND', message: 'Send not found', extra: {} };
+const notFound = async (p: Promise<unknown>) => {
+  const e = await p.then(() => undefined, (x: unknown) => x);
+  if (!(e instanceof DomainError)) throw new Error(`expected a refusal, got ${String(e)}`);
+  expect({ code: e.code, message: e.message, extra: e.extra }).toEqual(NO_SEND);
+};
+/** What `release` (T-1736) does before its move: `held` to `started` under the row lock. */
+const release = (sendId: string) => db.transaction(async (tx) => (await lockSend(tx, sendId))?.state === 'held' && moveSend(tx, sendId, 'held', 'started', { now: NOW }));
+const later = new Date(NOW.getTime() + 60_000);
+
+describe('TST-PAY-003: the sender cancels a held send (T-1924)', () => {
+  it('gives the limit and the plan usage back once, calls no bank, and a repeat is the same answer', async () => {
+    await member();
+    await db.query(`update ops.risk_limit set p2p_monthly_minor = 20000 where currency = 'USD'`);
+    const key = newKey();
+    const held = await send(20_000n, key, { note: 'rent' });
+    expect((await refusal(send())).code).toBe('LIMIT_EXCEEDED');
+    sim.calls = [];
+    flags.clear();
+
+    const cancelled = await service.cancel(a.party, held.id, later);
+    expect(cancelled).toEqual({ id: held.id, state: 'cancelled', amount: money(20_000n, 'USD'), createdAt: NOW, note: 'rent' });
+    expect(await row(key)).toMatchObject({ state: 'cancelled', endedAt: later });
+    expect((await row(key)).failureCode).toBeUndefined();
+    expect(await service.cancel(a.party, held.id, new Date(later.getTime() + 1_000))).toEqual(cancelled);
+    expect((await row(key)).endedAt).toEqual(later);
+    expect([await usage(key), await usage(key, ':return'), sim.calls]).toEqual([1, 1, []]);
+
+    flags.set('p2p.enabled', true);
+    flags.set('wallet.perDiem', true);
+    expect((await send(20_000n)).state).toBe('held');
+    expect((await refusal(send())).code).toBe('LIMIT_EXCEEDED');
+  });
+
+  it('a send cancelled for a recovery hold is answered as it is', async () => {
+    const key = newKey();
+    const held = await send(20_000n, key);
+    await endHeldSend(deps, held.id, 'cancelled', 'RECOVERY_HOLD', NOW);
+    expect(await service.cancel(a.party, held.id, later)).toMatchObject({ state: 'cancelled', failureCode: 'RECOVERY_HOLD' });
+  });
+
+  it('a cancel and a release at the same moment: the release gets the row first, and the cancel is 409', async () => {
+    await member();
+    const key = newKey();
+    const held = await send(20_000n, key);
+    // The cancel has read the row as `held` when the release takes it.
+    const [cancelled, released] = await Promise.all([refusal(service.cancel(a.party, held.id, later)), release(held.id)]);
+    expect([cancelled.code, released]).toEqual(['IDEMPOTENCY_CONFLICT', true]);
+    expect([(await row(key)).state, await usage(key, ':return')]).toEqual(['started', 0]);
+  });
+
+  it('a cancel and a release at the same moment: the cancel gets the row first, and nothing is released', async () => {
+    await member();
+    const key = newKey();
+    const held = await send(20_000n, key);
+    let released: Promise<boolean> | undefined;
+    deps.limits = {
+      planFor: (p) => limits.planFor(p),
+      admitPerDiem: (...args) => limits.admitPerDiem(...args),
+      giveBack: (k, tx) => {
+        // Asked for while the cancel's transaction is open.
+        released = release(held.id);
+        return limits.giveBack(k, tx);
+      },
+    };
+    expect((await service.cancel(a.party, held.id, later)).state).toBe('cancelled');
+    expect(await released).toBe(false);
+    expect([(await row(key)).state, await usage(key, ':return')]).toEqual(['cancelled', 1]);
+  });
+
+  const past: readonly (readonly [string, () => void])[] = [
+    ['pending', () => void (sim.onMove = () => new MemberAccountError('PROVIDER_UNAVAILABLE', 'down'))],
+    ['settled', () => undefined],
+    ['failed', () => void (sim.onMove = () => ({ status: 'rejected', reason: 'INSUFFICIENT_FUNDS' }) as MoveResult)],
+    ['returned', () => void (sim.onMove = (k) => (k.endsWith(':in') ? ({ status: 'rejected', reason: 'ACCOUNT_FROZEN' } as MoveResult) : undefined))],
+    ['in_review', () => void (sim.onMove = (k) => (k.endsWith(':out') ? undefined : ({ status: 'rejected', reason: 'ACCOUNT_FROZEN' } as MoveResult)))],
+  ];
+  it.each(past)('a %s send is 409 and is not changed', async (state, arrange) => {
+    await member();
+    arrange();
+    const key = newKey();
+    expect((await send(2_500n, key)).state).toBe(state);
+    const before = [await row(key), await usage(key, ':return')];
+    sim.calls = [];
+    expect((await refusal(service.cancel(a.party, (await row(key)).id, later))).code).toBe('IDEMPOTENCY_CONFLICT');
+    expect([await row(key), await usage(key, ':return')]).toEqual(before);
+    expect(sim.calls).toEqual([]);
+  });
+
+  it('a held send that was ended unsent is 409', async () => {
+    const held = await send(20_000n);
+    await endHeldSend(deps, held.id, 'failed', 'NOT_SENT', NOW);
+    expect((await refusal(service.cancel(a.party, held.id, later))).code).toBe('IDEMPOTENCY_CONFLICT');
+  });
+
+  it('a database that does not answer refuses nothing and ends nothing', async () => {
+    await member();
+    const key = newKey();
+    const held = await send(20_000n, key);
+    const lost = new DatabaseUnavailableError(new Error('lost'));
+    for (const match of ['ops.per_diem_send where id = $1', 'ops.per_diem_send where id = $1 for update']) {
+      failQuery = { match, error: lost };
+      await expect(service.cancel(a.party, held.id, later)).rejects.toBe(lost);
+    }
+    failQuery = { match: 'from org.member', error: lost };
+    await expect(service.get(a.party, a.enrolment, held.id)).rejects.toBe(lost);
+    await expect(service.list(a.party, a.enrolment)).rejects.toBe(lost);
+    failQuery = undefined;
+    expect([(await row(key)).state, await usage(key, ':return')]).toEqual(['held', 0]);
+  });
+});
+
+describe('the sender reads their own sends (T-1924)', () => {
+  it('get and list answer the views of the send, with no party, enrolment or vendor id and no bank call', async () => {
+    names.set(b.party, 'Dov L.');
+    const key = newKey();
+    const made = await send(2_500n, key, { note: 'lunch' });
+    // A settled send ends "new", so this one runs at once too.
+    const second = await send(20_000n, newKey(), {}, later);
+    sim.calls = [];
+    flags.clear();
+    expect(await service.get(a.party, a.enrolment, made.id)).toEqual(made);
+    const listed = await service.list(a.party, a.enrolment);
+    expect(listed).toEqual([second, made]);
+    expect(await service.get(a.party, a.enrolment.toUpperCase(), made.id.toUpperCase())).toEqual(made);
+    expect(sim.calls).toEqual([]);
+    const text = JSON.stringify(listed, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v));
+    const r = await row(key);
+    for (const hidden of [a.party, b.party, a.enrolment, b.enrolment, a.account, b.account, r.workflowId, key]) expect(text).not.toContain(hidden);
+  });
+
+  it('after the enrolment ended the sends are still read, and a held one cancelled', async () => {
+    const held = await send(20_000n);
+    await db.query(`update org.member set status = 'removed' where id = $1`, [a.enrolment]);
+    expect(await service.list(a.party, a.enrolment)).toEqual([held]);
+    expect(await service.get(a.party, a.enrolment, held.id)).toEqual(held);
+    expect((await service.cancel(a.party, held.id, later)).state).toBe('cancelled');
+  });
+
+  it('every 404 is the one answer: another member, the recipient, an unknown id, the wrong enrolment', async () => {
+    const key = newKey();
+    const held = await send(20_000n, key);
+    const inst = (await db.query<{ institution_id: string }>('select institution_id from org.member where id = $1', [a.enrolment])).rows[0]!.institution_id;
+    const other = await person(inst);
+    const second = uuidv7(NOW);
+    await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, 'active')`, [second, inst, a.party]);
+    for (const who of [b, other]) {
+      await notFound(service.cancel(who.party, held.id, later));
+      await notFound(service.get(who.party, who.enrolment, held.id));
+      await notFound(service.get(who.party, a.enrolment, held.id));
+      await notFound(service.list(who.party, a.enrolment));
+      expect(await service.list(who.party, who.enrolment)).toEqual([]);
+    }
+    for (const id of [uuidv7(NOW), 'not-an-id']) {
+      await notFound(service.cancel(a.party, id, later));
+      await notFound(service.get(a.party, a.enrolment, id));
+    }
+    for (const enrolment of [b.enrolment, randomUUID(), 'not-an-id']) {
+      await notFound(service.get(a.party, enrolment, held.id));
+      await notFound(service.list(a.party, enrolment));
+    }
+    // The caller's own second enrolment: its list is empty, and the send of the first is not read through it.
+    expect(await service.list(a.party, second)).toEqual([]);
+    await notFound(service.get(a.party, second, held.id));
+    expect([(await row(key)).state, await usage(key, ':return')]).toEqual(['held', 0]);
+  });
+
+  it('51 sends answer 50, newest first, with one names query', async () => {
+    names.set(b.party, 'Dov L.');
+    const ids: string[] = [];
+    for (let i = 0; i < 51; i++) {
+      const at = new Date(NOW.getTime() + i * 1_000);
+      const s = await db.transaction((tx) =>
+        insertSend(tx, mintSendIds(at), { fromPartyId: a.party, idempotencyKey: newKey(), senderEnrolmentId: a.enrolment, recipientEnrolmentId: b.enrolment, toPartyId: b.party, amount: money(100n, 'USD'), market: 'IL', state: 'started', now: at }),
+      );
+      ids.unshift(s.id);
+    }
+    const asked: (readonly string[])[] = [];
+    const getMany = deps.displayNames.getMany;
+    deps.displayNames = { getMany: (p) => (asked.push(p), getMany(p)) };
+    const listed = await service.list(a.party, a.enrolment);
+    expect(listed.map((s) => s.id)).toEqual(ids.slice(0, 50));
+    expect(listed.every((s) => s.recipientName === 'Dov L.' && s.state === 'pending')).toBe(true);
+    expect(asked).toHaveLength(1);
+    namesFail = true;
+    expect((await service.list(a.party, a.enrolment)).map((s) => s.recipientName)).toEqual(Array(50).fill(undefined));
   });
 });
