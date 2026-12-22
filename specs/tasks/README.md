@@ -1225,7 +1225,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1841](T-1841.md) | ADM | The add-on orders page of the admin app: list, one order, propose and decide (after T-1840; reviewer-money) | REQ-MKT-001, REQ-ADM-005 | later · READY 2026-12-22 (build-ready). |
 | [T-1842](T-1842.md) | NOT | A member's notice language is stored on their notification preferences, and one function answers it (after T-0801; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1262). |
 | [T-1843](T-1843.md) | NOT | The notification preferences API: language, quiet hours, time zone and what a member turned off (after T-1842; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1328). |
-| [T-1844](T-1844.md) | NOT | Settings, Notifications: language, quiet hours and what to receive (after T-1843; reviewer) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
+| [T-1844](T-1844.md) | NOT | Settings, Notifications: language, quiet hours and what to receive (after T-1843; reviewer) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1342). |
 | [T-1845](T-1845.md) | NOT | Money and service notices to a member go out in that member's language (after T-1842; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1325). |
 | [T-1846](T-1846.md) | NOT | Per-diem, card and security notices go out in the member's language (after T-1845; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1847](T-1847.md) | NOT | Invites to people without an account pick a language by one rule (after T-1845; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
@@ -1273,7 +1273,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1912](T-1912.md) | ADM | Risk level API: read, propose, approve, reject, and the list of open proposals (after T-1911; reviewer-money) | REQ-ADM-007, REQ-AUTH-006 | later · BUILT 2026-12-22 (#1317). |
 | [T-1913](T-1913.md) | ADM | Admin console: see a member's risk level, propose a change and approve one (after T-1912, T-1799; reviewer-money) | REQ-ADM-007 | later · BUILT 2026-12-22 (#1331). |
 | [T-1914](T-1914.md) | AUTH | The store of an Apple or Google sign-in: a one-time flow row, and the end of a link (after T-0694, T-1261, T-1889; reviewer-money) | REQ-AUTH-004, REQ-AUTH-013 | later · BUILT 2026-12-22 (#1305). |
-| [T-1915](T-1915.md) | AUTH | Apple and Google adapters ask for the identity only, and the feature exists only when both are configured (after T-0117, T-0691; reviewer-money) | REQ-AUTH-004 | later · READY 2026-12-22 (build-ready). |
+| [T-1915](T-1915.md) | AUTH | Apple and Google adapters ask for the identity only, and the feature exists only when both are configured (after T-0117, T-0691; reviewer-money) | REQ-AUTH-004 | later · BUILT 2026-12-22 (#1312). |
 | [T-1916](T-1916.md) | AUTH | Sign in with Apple or Google through the browser: start, callback, exchange (after T-1914, T-1915, T-1889; reviewer-money) | REQ-AUTH-004, REQ-AUTH-003 | later · READY 2026-12-22 (build-ready). |
 | [T-1917](T-1917.md) | AUTH | Recovery and closure end Apple and Google links, and a changed sign-in method is told to every device (after T-1914, T-1884, T-1889; reviewer-money) | REQ-AUTH-013, REQ-AUTH-003, REQ-AUTH-005 | later · BUILT 2026-12-22 (#1314). |
 | [T-1918](T-1918.md) | AUTH | A member links and unlinks Apple or Google: signed in, with a fresh passkey step-up (after T-1916, T-1917; reviewer-money) | REQ-AUTH-013, REQ-AUTH-006, REQ-AUTH-003 | later · READY 2026-12-22 (build-ready). |

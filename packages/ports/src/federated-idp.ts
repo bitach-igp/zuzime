@@ -1,5 +1,7 @@
 // FederatedIdPPort (REQ-AUTH-004/005): Sign in with Apple and Google, offered together or not at all.
-// Apple's private relay email is a first-class case, and account deletion revokes the Apple token.
+// Both are asked for the identity only: no address and no name is requested or returned (T-1915). Account deletion revokes the
+// Apple token. `state` and `nonce` are minted by the server, fresh and unguessable per flow; an adapter whose provider supports
+// PKCE binds the code to the flow with it, and neither the verifier nor the nonce is ever logged.
 
 export type FederatedProvider = 'apple' | 'google';
 
@@ -12,12 +14,8 @@ export interface FederatedAuthorization {
 
 export interface FederatedIdentity {
   provider: FederatedProvider;
-  /** Stable subject from the IdP; never an email. */
+  /** Stable subject from the IdP; the one thing a member is matched by. */
   subject: string;
-  email?: string;
-  emailVerified: boolean;
-  /** Apple "Hide my email" relay; must be accepted (REQ-AUTH-004). */
-  isPrivateRelay: boolean;
   /** Opaque tokens kept only for revocation; stored encrypted, never logged. */
   refreshToken?: string;
 }

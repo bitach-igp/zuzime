@@ -27,6 +27,9 @@ export type Account = Schemas['Account'];
 export type Transfer = Schemas['Transfer'];
 export type TransferPreview = Schemas['TransferPreview'];
 export type Preferences = Schemas['Preferences'];
+export type NotificationPreferences = Schemas['NotificationPreferences'];
+/** A field left out keeps its stored value; `language` null clears the choice (T-1844). */
+export type NotificationPreferencesPatch = Partial<Pick<NotificationPreferences, 'language' | 'optOut' | 'timeZone'> & { quietHours: NonNullable<NotificationPreferences['quietHours']> }>;
 export type DisplayName = Schemas['DisplayName'];
 export type ResolvedRecipient = Schemas['ResolvedRecipient'];
 export type Closure = Schemas['Closure'];
@@ -205,6 +208,12 @@ export interface PreferencesApi {
   get(): Promise<Preferences>;
   /** One PATCH carrying the fields to change (T-1020): a field left out keeps its stored value. */
   set(patch: { receiveCurrency?: ReceiveCurrency; theme?: Theme }): Promise<Preferences>;
+}
+
+/** The member's own notification choices (T-1844, REQ-NOT-001). */
+export interface NotificationPreferencesApi {
+  get(signal?: AbortSignal): Promise<NotificationPreferences>;
+  set(patch: NotificationPreferencesPatch, signal?: AbortSignal): Promise<NotificationPreferences>;
 }
 
 /** M08–M10 home, balance and transaction detail (T-0511): purses, the transaction history per purse, identity and card status. */
@@ -449,6 +458,7 @@ export interface Api {
   cards: CardsApi;
   pay: PayApi;
   preferences: PreferencesApi;
+  notificationPreferences: NotificationPreferencesApi;
   displayName: DisplayNameApi;
   status: StatusApi;
   wallet: WalletApi;
@@ -548,6 +558,10 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
     },
     status: {
       get: () => client.get('/status'),
+    },
+    notificationPreferences: {
+      get: (signal) => client.get('/me/notification-preferences', signal ? { signal } : {}),
+      set: (patch, signal) => client.patch('/me/notification-preferences', { body: patch, ...(signal ? { signal } : {}) }),
     },
     preferences: {
       get: () => client.get('/me/preferences'),

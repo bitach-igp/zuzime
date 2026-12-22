@@ -1,10 +1,10 @@
 // Sign in with Apple adapter for FederatedIdPPort (T-0117, REQ-AUTH-004/005). The client secret is
 // an ES256 JWT minted per call from the team id, key id and the .p8 private key; the id_token is
-// verified against Apple's JWKS; "Hide my email" relay addresses are accepted as first-class; account
-// deletion calls /auth/revoke. No Apple SDK; everything goes through the injected fetch.
+// verified against Apple's JWKS; no scope is asked for, so Apple answers in the query (T-1915);
+// account deletion calls /auth/revoke. No Apple SDK; everything goes through the injected fetch.
 import { importPKCS8, SignJWT, type CryptoKey } from 'jose';
-import { type Clock, type FederatedIdentity } from '@zuz/ports';
-import { type FetchLike, OidcFederatedIdPAdapter, readJson, truthyClaim, type VerifiedIdToken } from '../federated-idp.oidc.ts';
+import { type Clock } from '@zuz/ports';
+import { type FetchLike, OidcFederatedIdPAdapter, readJson } from '../federated-idp.oidc.ts';
 
 export const APPLE_ENDPOINTS = {
   authorize: 'https://appleid.apple.com/auth/authorize',
@@ -14,7 +14,6 @@ export const APPLE_ENDPOINTS = {
 } as const;
 
 const APPLE_ISSUER = 'https://appleid.apple.com';
-const PRIVATE_RELAY_SUFFIX = '@privaterelay.appleid.com';
 
 export interface AppleFederatedIdPOptions {
   /** Services ID (web) or bundle id (native) registered for Sign in with Apple. */
@@ -43,7 +42,7 @@ export class AppleFederatedIdPAdapter extends OidcFederatedIdPAdapter {
       clientId: apple.clientId,
       issuers: [APPLE_ISSUER],
       endpoints: APPLE_ENDPOINTS,
-      authorizeParams: { scope: 'name email', response_mode: 'form_post' },
+      authorizeParams: { response_mode: 'query' },
       algorithms: ['RS256'],
       ...(apple.fetch ? { fetch: apple.fetch } : {}),
       ...(apple.clock ? { clock: apple.clock } : {}),
@@ -75,19 +74,5 @@ export class AppleFederatedIdPAdapter extends OidcFederatedIdPAdapter {
     if (res.status !== 400) return false;
     const body = await readJson(res);
     return body?.['error'] === 'invalid_grant';
-  }
-
-  protected identityFrom({ payload, refreshToken }: VerifiedIdToken): FederatedIdentity {
-    const email = typeof payload.email === 'string' && payload.email ? payload.email.toLowerCase() : undefined;
-    const isPrivateRelay = truthyClaim(payload.is_private_email) || (email !== undefined && email.endsWith(PRIVATE_RELAY_SUFFIX));
-    return {
-      provider: 'apple',
-      subject: payload.sub as string,
-      ...(email !== undefined ? { email } : {}),
-      // Apple sends email_verified as the string "true" on some paths; relay addresses are always verified.
-      emailVerified: email !== undefined && (truthyClaim(payload.email_verified) || isPrivateRelay),
-      isPrivateRelay,
-      ...(refreshToken !== undefined ? { refreshToken } : {}),
-    };
   }
 }
