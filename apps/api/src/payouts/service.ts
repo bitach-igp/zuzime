@@ -302,8 +302,11 @@ export class PayoutService implements PayoutActivities {
 
   async begin(input: PayoutInput, workflowId: string, now: Date): Promise<Transfer> {
     const t = await this.d.transfers.create({ idempotencyKey: workflowId, kind: 'payout', fromPartyId: input.partyId, amount: input.amount, note: input.reference }, now);
-    if (t.kind !== 'payout') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
-    await putMarker(this.d.db, { kind: PAYEE_KIND, subjectId: t.id, seq: 0, value: input.payeeId });
+    // T-1906: the transfer answered under the key must be this payer's payout, for this amount and reference, before anything is stored
+    // beside it or driven. The first payee recorded stands.
+    if (t.kind !== 'payout' || t.fromPartyId !== input.partyId) throw keyTaken();
+    if (t.amount.minor !== input.amount.minor || t.amount.currency !== input.amount.currency || (t.note ?? '') !== input.reference) throw keyTaken();
+    if (!(await putMarker(this.d.db, { kind: PAYEE_KIND, subjectId: t.id, seq: 0, value: input.payeeId })) && (await getMarker(this.d.db, PAYEE_KIND, t.id)) !== input.payeeId) throw keyTaken();
     // An institution payout's approval is asked for now, before any cool-off, so it records who asked (T-0628):
     // the worker's sweep rebuilds the requester from it, and without it named the institution, which let the
     // person who asked approve their own withdrawal. The request counts as their approval; a cool-off still
@@ -882,6 +885,8 @@ export class PayoutService implements PayoutActivities {
     }
   }
 }
+
+const keyTaken = () => new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
 
 function mapPayoutError(e: unknown): Error {
   if (e instanceof PayoutError) {

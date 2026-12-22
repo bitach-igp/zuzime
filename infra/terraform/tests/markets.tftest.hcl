@@ -1751,3 +1751,82 @@ run "prod_refuses_a_lower_case_country_code" {
 
   expect_failures = [var.admin_allowed_countries]
 }
+
+# T-1902: enrolments named for per-diem testing are a staging setting. The default is none and passes no key at all; envs/prod has no such
+# variable (apps/api/src/infra-contract.test.ts).
+run "staging_passes_no_per_diem_test_key_by_default" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.worker, module.jit] : alltrue([for k, m in svc : !contains(keys(m.environment), "PERDIEM_TEST_ENROLMENTS")])])
+    error_message = "T-1902: with no enrolments named no service is given the key"
+  }
+}
+
+run "staging_passes_the_named_per_diem_test_enrolments_to_api_and_worker" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    perdiem_test_enrolments = ["00000000-0000-7000-8000-000000000001", "00000000-0000-7000-8000-000000000002"]
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.worker] : alltrue([for k, m in svc : m.environment["PERDIEM_TEST_ENROLMENTS"] == "00000000-0000-7000-8000-000000000001,00000000-0000-7000-8000-000000000002"])])
+    error_message = "T-1902: every staging api and worker container gets the named enrolments as one comma list"
+  }
+
+  assert {
+    condition     = alltrue([for k, m in module.jit : !contains(keys(m.environment), "PERDIEM_TEST_ENROLMENTS")])
+    error_message = "T-1902: the authorisation service is not given the key"
+  }
+}
+
+run "staging_refuses_a_malformed_per_diem_test_enrolment" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    perdiem_test_enrolments = ["not-an-id"]
+  }
+
+  expect_failures = [var.perdiem_test_enrolments]
+}
+
+run "staging_refuses_a_repeated_per_diem_test_enrolment" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    perdiem_test_enrolments = ["00000000-0000-7000-8000-000000000001", "00000000-0000-7000-8000-000000000001"]
+  }
+
+  expect_failures = [var.perdiem_test_enrolments]
+}
+
+run "staging_refuses_more_than_twenty_per_diem_test_enrolments" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    perdiem_test_enrolments = ["00000000-0000-7000-8000-000000000000", "00000000-0000-7000-8000-000000000001", "00000000-0000-7000-8000-000000000002", "00000000-0000-7000-8000-000000000003", "00000000-0000-7000-8000-000000000004", "00000000-0000-7000-8000-000000000005", "00000000-0000-7000-8000-000000000006", "00000000-0000-7000-8000-000000000007", "00000000-0000-7000-8000-000000000008", "00000000-0000-7000-8000-000000000009", "00000000-0000-7000-8000-000000000010", "00000000-0000-7000-8000-000000000011", "00000000-0000-7000-8000-000000000012", "00000000-0000-7000-8000-000000000013", "00000000-0000-7000-8000-000000000014", "00000000-0000-7000-8000-000000000015", "00000000-0000-7000-8000-000000000016", "00000000-0000-7000-8000-000000000017", "00000000-0000-7000-8000-000000000018", "00000000-0000-7000-8000-000000000019", "00000000-0000-7000-8000-000000000020"]
+  }
+
+  expect_failures = [var.perdiem_test_enrolments]
+}
