@@ -20,10 +20,11 @@
 import { DomainError, fromWire, isUuidShape, money, toWire, uuidv7, type Money } from '@zuz/domain';
 import { InstitutionBankingError, isAddenda, type AchStatus, type InstitutionBankingPort, type ProviderRegistry } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
+import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
-import { created, ok, requireIdempotencyKey, requireRole, route, type Handler, type HttpRequest } from '../http.ts';
+import { created, ok, requireIdempotencyKey, requirePrincipal, requireRole, route, type Handler, type HttpRequest } from '../http.ts';
 import { openCase } from '../ops/cases.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { DEPOSITS_FLAG, paymentReference, type InstitutionDeposits } from './deposits.ts';
@@ -518,6 +519,7 @@ export function usFundingHandlers(svc: InstitutionUsFunding, stepUp: StepUpServi
     createInstitutionUsFunding: route(async (req) => {
       const { institutionId, partyId } = await own(req);
       await requireStepUp(stepUp, req);
+      assertNotRestricted(requirePrincipal(req), 'payout', req.now);
       return created(await svc.request(institutionId, partyId, req.body, requireIdempotencyKey(req), req.now));
     }),
     listInstitutionUsFunding: route(async (req) => {
@@ -527,6 +529,7 @@ export function usFundingHandlers(svc: InstitutionUsFunding, stepUp: StepUpServi
     approveInstitutionUsFunding: route(async (req) => {
       const { institutionId, partyId } = await own(req);
       await requireStepUp(stepUp, req);
+      assertNotRestricted(requirePrincipal(req), 'payout', req.now);
       return ok(await svc.approve(institutionId, req.params['requestId'] ?? '', partyId, req.now));
     }),
     cancelInstitutionUsFunding: route(async (req) => {
