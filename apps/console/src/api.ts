@@ -58,7 +58,7 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     baseUrl,
     ...(forwarding ? { fetch: forwarding } : {}),
     getAccessToken: () => accessToken,
-    // A preview sends an empty header and the API ignores it; a run without a fresh token answers STEP_UP_REQUIRED.
+    // A preview sends an empty header and the API ignores it; a money action without a fresh token answers STEP_UP_REQUIRED.
     getStepUpToken: () => stepUpToken ?? '',
     newIdempotencyKey: () => {
       throw new Error('Every console call that takes an idempotency key names it');
