@@ -180,6 +180,8 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/institutions/{id}/allowance-runs', operationId: 'runAllowance' },
   { method: 'POST', path: '/payouts/{id}/cancel', operationId: 'cancelPayout' },
   { method: 'POST', path: '/payouts', operationId: 'createPayout' },
+  { method: 'GET', path: '/payouts', operationId: 'listPayouts' },
+  { method: 'GET', path: '/payouts/{id}', operationId: 'getPayout' },
   { method: 'GET', path: '/agent-grants', operationId: 'listAgentGrants' },
   { method: 'DELETE', path: '/agent-grants/{id}', operationId: 'revokeAgentGrant' },
   { method: 'GET', path: '/intents', operationId: 'listIntents' },

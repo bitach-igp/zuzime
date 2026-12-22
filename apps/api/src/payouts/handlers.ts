@@ -4,6 +4,7 @@
 // Institution payouts (T-0527, REQ-INS-004): the institution's finance staff pay out of its own account
 // (T-0613), list its payouts, and a second finance member approves or rejects one waiting for them.
 // Another institution's payouts are not found; staff appear by display name only.
+// A member reads their own payouts (T-1774); anyone else's is not found.
 import { DomainError, toWire } from '@zuz/domain';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
@@ -24,6 +25,7 @@ export interface InstitutionPayoutDeps {
 }
 
 const PAGE = 20;
+const MEMBER_PAGE_MAX = 50;
 
 /** Finance staff of `institutionId` (else 404); their approver identity for the approval service. */
 async function financeOf(d: InstitutionPayoutDeps, req: HttpRequest, institutionId: string | undefined): Promise<{ p: Principal; institutionId: string; approver: { partyId: string; role: 'finance' } }> {
@@ -38,7 +40,8 @@ function decodeCursor(raw: string | undefined): { at: string; id: string } | und
   if (!raw) return undefined;
   try {
     const c = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { at?: unknown; id?: unknown };
-    if (typeof c.at === 'string' && typeof c.id === 'string' && !Number.isNaN(Date.parse(c.at)) && /^[0-9a-f-]{36}$/i.test(c.id)) return { at: c.at, id: c.id };
+    // Exactly the shapes `encodeCursor` is given: an ISO instant and a uuid.
+    if (typeof c.at === 'string' && typeof c.id === 'string' && !Number.isNaN(Date.parse(c.at)) && new Date(c.at).toISOString() === c.at && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(c.id)) return { at: c.at, id: c.id };
   } catch {
     // fall through
   }
@@ -74,6 +77,19 @@ export function payoutHandlers(payouts: PayoutService, stepUp: StepUpService, d:
       const { newPayee, ...view } = await payouts.request(p.partyId, req.body, key, req.now);
       if (newPayee) assertNotRestricted(p, 'new_payee', req.now);
       return created(view);
+    }),
+
+    // A member's own payouts (T-1774): reads, so a bearer and no step-up.
+    listPayouts: route(async (req) => {
+      const p = requirePrincipal(req);
+      const limit = Math.min(MEMBER_PAGE_MAX, Math.max(1, Math.trunc(Number(req.query['limit'] ?? PAGE)) || PAGE));
+      const page = await payouts.listForMember(p.partyId, decodeCursor(req.query['cursor']), limit);
+      return ok({ items: page.items, ...(page.next ? { nextCursor: encodeCursor(page.next) } : {}) });
+    }),
+
+    getPayout: route(async (req) => {
+      const p = requirePrincipal(req);
+      return ok(await payouts.memberPayout(p.partyId, req.params['id'] ?? ''));
     }),
 
     cancelPayout: route(async (req) => {

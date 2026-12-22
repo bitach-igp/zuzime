@@ -4083,13 +4083,37 @@ export interface paths {
             readonly path?: never;
             readonly cookie?: never;
         };
-        readonly get?: never;
+        /**
+         * Your own payouts, newest first
+         * @description REQ-PO-001, REQ-PO-002 (T-1774). The signed-in member's own payouts, cursor-paged; a cursor this API did not give answers 422 VALIDATION_FAILED. Read only, no step-up. Behind payouts.nium (404 FEATURE_OFF).
+         */
+        readonly get: operations["listPayouts"];
         readonly put?: never;
         /**
          * Pay out ILS to a validated payee
          * @description REQ-PO-001/002. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). New payees over ₪2,000 cool off 24 h. Idempotent.
          */
         readonly post: operations["createPayout"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/payouts/{id}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * One of your own payouts
+         * @description REQ-PO-001, REQ-PO-002 (T-1774). The signed-in member's own payout. Another member's, an institution's, an unknown and a badly formed id all answer 404 NOT_FOUND. Read only, no step-up. Behind payouts.nium (404 FEATURE_OFF).
+         */
+        readonly get: operations["getPayout"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -6157,6 +6181,32 @@ export interface components {
         };
         readonly MemberIntentPage: {
             readonly items: readonly components["schemas"]["MemberIntent"][];
+        };
+        /** @description A member's own payout as they read it (T-1774). The full IBAN is never returned. */
+        readonly MemberPayout: {
+            readonly amount: components["schemas"]["Money"];
+            /** @description Present and true while cancelPayout would cancel it */
+            readonly cancellable?: boolean;
+            /** Format: date-time */
+            readonly createdAt: string;
+            /** @description Why it failed */
+            readonly failureCode?: string;
+            /** Format: uuid */
+            readonly id: string;
+            readonly payee: {
+                readonly ibanLast4: string;
+                /** @description Member-entered text */
+                readonly name: string;
+            };
+            /** @description Member-entered text */
+            readonly reference: string;
+            /**
+             * Format: date-time
+             * @description Set while a new payee over ₪2
+             */
+            readonly scheduledFor?: string;
+            /** @enum {string} */
+            readonly state: "cooling_off" | "awaiting_second_approval" | "submitted" | "processing" | "settled" | "failed" | "reversed" | "cancelled";
         };
         readonly Membership: {
             /**
@@ -13812,6 +13862,33 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly listPayouts: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: string;
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Payouts */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["MemberPayout"][];
+                        readonly nextCursor?: string;
+                    };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly createPayout: {
         readonly parameters: {
             readonly query?: never;
@@ -13837,6 +13914,29 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["Payout"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getPayout: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The payout */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["MemberPayout"];
                 };
             };
             readonly default: components["responses"]["Problem"];

@@ -30,6 +30,7 @@ import type { KybGate } from '../institutions/kyb-gate.ts';
 import type { PayoutAccounts } from '../institutions/payout-account.ts';
 
 export const PAYOUT_FLAG = 'payouts.nium';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** `ops.workflow_marker` kind linking a payout (the transfer) to its payee (T-0770; value = the payee id). Older payouts keep an `ops.external_ref` `payee` row (`{payeeId}:{transferId}`), still read as a fallback. */
 const PAYEE_KIND = 'payout_payee';
 export const PAYOUT_PROVIDER = 'payout';
@@ -77,6 +78,15 @@ export interface InstitutionPayoutRow {
   approvers: string[];
   required: number;
   requestedByViewer: boolean;
+}
+
+/** The OpenAPI `MemberPayout` (T-1774): a member's own payout as they read it; the payee by name and last four digits only. */
+export interface MemberPayoutView extends PayoutView {
+  payee: { name: string; ibanLast4: string };
+  reference: string;
+  createdAt: string;
+  failureCode?: string;
+  cancellable?: true;
 }
 
 export interface PayoutActivities {
@@ -206,9 +216,13 @@ export class PayoutService implements PayoutActivities {
     this.d = d;
   }
 
+  private async requireOn(): Promise<void> {
+    if (!(await this.d.flags.isOn(PAYOUT_FLAG))) throw new DomainError('FEATURE_OFF', 'Payouts are not enabled');
+  }
+
   /** POST /payouts: the flag, the payee (ours and the vendor's), the purse, then the workflow. */
   async request(partyId: string, body: unknown, key: string, now: Date, source: PayoutSource = { kind: 'member' }): Promise<PayoutView & { newPayee: boolean }> {
-    if (!(await this.d.flags.isOn(PAYOUT_FLAG))) throw new DomainError('FEATURE_OFF', 'Payouts are not enabled');
+    await this.requireOn();
     // An institution pays out only while its KYB decision opens payouts (T-0621).
     if (source.kind === 'institution') await this.d.kyb.require(partyId, 'payouts');
     const existing = await this.d.transfers.byKey(key);
@@ -597,6 +611,51 @@ export class PayoutService implements PayoutActivities {
   }
 
   private async institutionRows(institutionId: string, viewer: string, cursor: { at: string; id: string } | undefined, limit: number, only?: string): Promise<{ items: InstitutionPayoutRow[]; next?: { at: string; id: string }; available: Money }> {
+    const { rows, next } = await this.payoutRows(institutionId, cursor, limit, only);
+    const items: InstitutionPayoutRow[] = [];
+    for (const x of rows) {
+      const t = (await this.d.transfers.get(x.id))!;
+      items.push({ view: await this.view(t), transfer: t, payee: { name: x.name ?? '', ibanLast4: x.iban_last4 ?? '' }, requestedBy: x.requested_by ?? undefined, approvers: x.approvers ?? [], required: x.required ?? 0, requestedByViewer: x.requested_by === viewer });
+    }
+    return { items, ...(next ? { next } : {}), available: await this.d.accounts.institutionBalance(institutionId, 'ILS') };
+  }
+
+  // ---- a member's own payouts (T-1774) ----
+
+  /** The member's payouts, newest first, a page at a time. */
+  async listForMember(partyId: string, cursor: { at: string; id: string } | undefined, limit: number): Promise<{ items: MemberPayoutView[]; next?: { at: string; id: string } }> {
+    await this.requireOn();
+    return this.memberRows(partyId, cursor, limit);
+  }
+
+  /** One of the member's payouts; anyone else's (another member's, an institution's), an unknown or a badly formed id is not found. */
+  async memberPayout(partyId: string, id: string): Promise<MemberPayoutView> {
+    await this.requireOn();
+    const r = UUID.test(id) ? await this.memberRows(partyId, undefined, 1, id) : { items: [] };
+    if (!r.items[0]) throw new DomainError('NOT_FOUND', 'Payout not found');
+    return r.items[0];
+  }
+
+  private async memberRows(partyId: string, cursor: { at: string; id: string } | undefined, limit: number, only?: string): Promise<{ items: MemberPayoutView[]; next?: { at: string; id: string } }> {
+    const { rows, next } = await this.payoutRows(partyId, cursor, limit, only);
+    const items: MemberPayoutView[] = [];
+    for (const x of rows) {
+      const t = (await this.d.transfers.get(x.id))!;
+      items.push({
+        ...(await this.view(t)),
+        payee: { name: x.name ?? '', ibanLast4: x.iban_last4 ?? '' },
+        reference: t.note ?? '',
+        createdAt: t.createdAt,
+        ...(t.failureCode ? { failureCode: t.failureCode } : {}),
+        // The one state `cancel` moves a payout out of.
+        ...(t.state === 'pending_hold' ? { cancellable: true as const } : {}),
+      });
+    }
+    return { items, ...(next ? { next } : {}) };
+  }
+
+  /** The payouts paid from one party, newest first by `(created_at, id)`, each with its payee and approval columns. */
+  private async payoutRows(fromPartyId: string, cursor: { at: string; id: string } | undefined, limit: number, only?: string) {
     const r = await this.d.db.query<{ id: string; created_at: string | Date; requested_by: string | null; required: number | null; approvers: string[] | null; name: string | null; iban_last4: string | null }>(
       `select t.id, t.created_at, a.requested_by, a.required,
               (select array_agg(dd.decided_by order by dd.at) from ops.approval_decision dd where dd.request_id = a.id and dd.decision = 'approve') as approvers,
@@ -610,16 +669,11 @@ export class PayoutService implements PayoutActivities {
           and ($2::timestamptz is null or (t.created_at, t.id) < ($2::timestamptz, $3::uuid))
           and ($5::uuid is null or t.id = $5::uuid)
         order by t.created_at desc, t.id desc limit $4`,
-      [institutionId, cursor?.at ?? null, cursor?.id ?? null, limit + 1, only ?? null],
+      [fromPartyId, cursor?.at ?? null, cursor?.id ?? null, limit + 1, only ?? null],
     );
-    const page = r.rows.slice(0, limit);
-    const items: InstitutionPayoutRow[] = [];
-    for (const x of page) {
-      const t = (await this.d.transfers.get(x.id))!;
-      items.push({ view: await this.view(t), transfer: t, payee: { name: x.name ?? '', ibanLast4: x.iban_last4 ?? '' }, requestedBy: x.requested_by ?? undefined, approvers: x.approvers ?? [], required: x.required ?? 0, requestedByViewer: x.requested_by === viewer });
-    }
-    const last = page.at(-1);
-    return { items, ...(r.rows.length > limit && last ? { next: { at: new Date(last.created_at).toISOString(), id: last.id } } : {}), available: await this.d.accounts.institutionBalance(institutionId, 'ILS') };
+    const rows = r.rows.slice(0, limit);
+    const last = rows.at(-1);
+    return { rows, ...(r.rows.length > limit && last ? { next: { at: new Date(last.created_at).toISOString(), id: last.id } } : {}) };
   }
 
   // ---- lookups and views ----
