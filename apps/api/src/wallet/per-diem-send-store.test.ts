@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { uuidv7 } from '@zuz/domain';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { dueHeldSends, hasSettledSend, insertSend, lockSend, mintSendIds, moveSend, publicSend, sendById, sendByKey, sendsOf, type NewPerDiemSend, type SendState } from './per-diem-send-store.ts';
+import { dueHeldSends, hasSettledSend, insertSend, lockSend, mintSendIds, moveSend, publicSend, sendById, sendByKey, startedSends, sendsOf, type NewPerDiemSend, type SendState } from './per-diem-send-store.ts';
 
 let db: TestDatabase;
 beforeAll(async () => {
@@ -368,5 +368,12 @@ describe("one member's sends through one enrolment (T-1924)", () => {
     expect((await sendsOf(db, from, enrolment, 10)).map((s) => s.id)).toEqual([id(1), id(4), id(3), id(5)]);
     expect((await sendsOf(db, from, enrolment, 2)).map((s) => s.id)).toEqual([id(1), id(4)]);
     expect(await sendsOf(db, from, randomUUID(), 10)).toEqual([]);
+  });
+});
+
+describe('`startedSends` (T-1926)', () => {
+  it('the started rows of the market and no other state', async () => {
+    const mine = (await startedSends(db, 'US', { limit: 100 })).sends;
+    expect(mine.map((s) => [s.state, s.market])).toEqual([['started', 'US']]);
   });
 });
