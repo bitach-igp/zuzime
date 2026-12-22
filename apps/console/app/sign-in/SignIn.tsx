@@ -3,17 +3,16 @@
 // server actions do the rest. A local development build adds the seeded demo staff; a production build
 // drops that branch (NODE_ENV is replaced at build), so the personas never ship.
 import { useEffect, useState } from 'react';
+import { t, type Locale } from '../../src/i18n.ts';
 import { loadPersonas, personaAssert, rememberPersona, webAuthnAssert } from '../../src/passkey.ts';
 import { beginSignIn, finishSignIn } from './actions.ts';
 
 type Persona = { key: string; name: string };
 type Assert = (options: unknown) => Promise<unknown>;
 
-const MESSAGES = { rejected: 'That passkey was not accepted.', unavailable: 'Zuz is not reachable right now. Try again shortly.', cancelled: 'Sign-in was cancelled.' } as const;
-
-export function SignIn({ demo }: { demo: boolean }) {
+export function SignIn({ demo, locale }: { demo: boolean; locale: Locale }) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<keyof typeof MESSAGES | undefined>();
+  const [error, setError] = useState<'rejected' | 'unavailable' | 'cancelled' | undefined>();
   const [personas, setPersonas] = useState<Persona[]>([]);
 
   useEffect(() => {
@@ -55,17 +54,17 @@ export function SignIn({ demo }: { demo: boolean }) {
             rememberPersona(undefined);
             void run(webAuthnAssert);
           }} data-testid="sign-in-passkey">
-          Sign in with a passkey
+          {t('signin.passkey', locale)}
         </button>
       </div>
       {error ? (
         <p className="error" role="alert" data-testid="sign-in-error">
-          {MESSAGES[error]}
+          {t(`signin.error.${error}`, locale)}
         </p>
       ) : null}
       {personas.length ? (
         <>
-          <p className="muted">Local demo: sign in as seeded staff.</p>
+          <p className="muted">{t('signin.demo', locale)}</p>
           <div className="row">
             {personas.map((p) => (
               <button key={p.key} type="button" disabled={busy} onClick={() => void run(asPersona(p.key))} data-testid={`persona-${p.key}`}>

@@ -3,7 +3,7 @@
 // the send through T-0505 (limits, hold, one journal, the notification) and paying twice is one transfer;
 // declined and 14-day-old requests expire and cannot be paid; request text is untrusted data, stored and
 // returned verbatim, never interpreted, and never in the recipient's message.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice, type NotifySimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -14,7 +14,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { payKey, REQUEST_TTL_MS, splitShares, type PaymentRequestView, type SplitView } from './requests.ts';
-import { settleKey } from './send.ts';
+import { runSend, settleKey } from './send.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -194,5 +194,144 @@ describe('TST-PAY-004', () => {
     expect((await call(a, 'POST', '/v1/requests', { payerPartyId: a.partyId, amount: ils('100') }, { 'idempotency-key': 'req-self-1' })).body).toMatchObject({ code: 'VALIDATION_FAILED' });
     expect((await call(a, 'POST', '/v1/requests', { payerPartyId: b.partyId, amount: ils('0') }, { 'idempotency-key': 'req-zero-1' })).body).toMatchObject({ code: 'VALIDATION_FAILED' });
     expect((await call(a, 'POST', '/v1/requests', { payerPartyId: b.partyId, amount: ils('100') }, { 'idempotency-key': 'short' })).status).toBe(422);
+  });
+});
+
+describe('one outcome per request (T-1885, REQ-PAY-004)', () => {
+  let n = 100;
+  const next = () => register(`+972504000${++n}`);
+  async function open(minor = '5000') {
+    const [a, b] = [await next(), await next()];
+    await fund(b, 20_000n);
+    const req = await app.services.requests.create(a.partyId, { payerPartyId: b.partyId, amount: ils(minor) }, `t1885-${a.partyId}`, now);
+    return { a, b, req };
+  }
+  const pay = (b: Member, id: string, k = 'pay-t1885-1') => call(b, 'POST', `/v1/requests/${id}/pay`, undefined, { 'idempotency-key': k, 'x-step-up': b.stepUp });
+  const statusOf = async (id: string) => (await app.services.requests.get(id))!.status;
+  const journalsFor = async (id: string) => (await db.query<{ n: number }>(`select count(*)::int as n from ledger.journal j join ops.transfer t on t.id = j.transfer_id where t.idempotency_key like $1`, [`${payKey(id)}%`])).rows[0]!.n;
+  /** Runs `between` after `pay` has read the request and before the send posts. */
+  function beforePost(between: () => Promise<unknown>) {
+    const p2p = app.services.p2p;
+    const post = p2p.post.bind(p2p);
+    return vi.spyOn(p2p, 'post').mockImplementationOnce(async (...args) => {
+      await between();
+      return post(...args);
+    });
+  }
+
+  it.each([
+    ['a decline', 'declined', (a: Member, b: Member, id: string) => app.services.requests.decline(b.partyId, id, now)],
+    ['a cancel', 'cancelled', (a: Member, _b: Member, id: string) => app.services.requests.cancel(a.partyId, id, now)],
+    ['an expiry', 'expired', () => app.services.requests.expireDue(new Date(now.getTime() + REQUEST_TTL_MS))],
+  ] as const)('%s that commits between the read and the post leaves everything as if pay had not been called', async (_name, status, between) => {
+    const { a, b, req } = await open();
+    const spy = beforePost(() => between(a, b, req.id));
+    const r = await pay(b, req.id);
+    spy.mockRestore();
+    expect(r.body).toMatchObject({ status: 409, code: 'IDEMPOTENCY_CONFLICT', requestStatus: status });
+    expect(await journalsFor(req.id)).toBe(0);
+    expect(await available(a.partyId)).toBe(0n);
+    expect(await available(b.partyId)).toBe(20_000n);
+    expect(await app.services.requests.get(req.id)).toMatchObject({ status });
+    expect((await app.services.requests.get(req.id))!.transferId).toBeUndefined();
+  });
+
+  it('paid then declined or cancelled is 409 and stays paid; the same key twice posts once', async () => {
+    const { a, b, req } = await open();
+    const [x, y] = [await pay(b, req.id), await pay(b, req.id)];
+    expect(y.body).toMatchObject({ status: 'paid', transferId: (x.body as PaymentRequestView).transferId });
+    await expect(app.services.requests.decline(b.partyId, req.id, now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(app.services.requests.cancel(a.partyId, req.id, now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await statusOf(req.id)).toBe('paid');
+    expect(await journalsFor(req.id)).toBe(1);
+    expect(await available(b.partyId)).toBe(15_000n);
+  });
+
+  it.each([
+    ['decline', 'declined'],
+    ['cancel', 'cancelled'],
+  ] as const)('a %s that read an open request answers from the row it finds once paid', async (verb, _status) => {
+    const { a, b, req } = await open();
+    const stale = (await app.services.requests.get(req.id))!;
+    await pay(b, req.id);
+    const spy = vi.spyOn(app.services.requests, 'get').mockResolvedValueOnce(stale);
+    await expect(app.services.requests[verb](verb === 'decline' ? b.partyId : a.partyId, req.id, now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    spy.mockRestore();
+    expect(await statusOf(req.id)).toBe('paid');
+  });
+
+  it('a pay that read an expired open request never overwrites a paid one', async () => {
+    const { b, req } = await open();
+    const stale = (await app.services.requests.get(req.id))!;
+    await pay(b, req.id);
+    const spy = vi.spyOn(app.services.requests, 'get').mockResolvedValueOnce(stale);
+    const r = await app.services.requests.pay(b.partyId, req.id, new Date(now.getTime() + REQUEST_TTL_MS));
+    spy.mockRestore();
+    expect(r.status).toBe('paid');
+    expect(await statusOf(req.id)).toBe('paid');
+  });
+
+  it('a payment refused for funds under the lock leaves the request open; after a top-up it is paid once', async () => {
+    const { a, b, req } = await open();
+    const spy = beforePost(async () => {
+      await runSend(app.services.p2p, { fromPartyId: b.partyId, toPartyId: a.partyId, amount: money(18_000n, 'ILS') }, `drain-${b.partyId}`, now);
+    });
+    expect((await pay(b, req.id)).body).toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    spy.mockRestore();
+    expect(await statusOf(req.id)).toBe('open');
+    await fund(b, 10_000n);
+    const paid = await pay(b, req.id, 'pay-t1885-2');
+    expect(paid.body).toMatchObject({ status: 'paid', transfer: { state: 'settled' } });
+    expect((await pay(b, req.id, 'pay-t1885-3')).body).toMatchObject({ status: 'paid', transferId: (paid.body as PaymentRequestView).transferId });
+    expect(await journalsFor(req.id)).toBe(1);
+    expect(await available(b.partyId)).toBe(7_000n);
+  });
+
+  it('a send of another amount under the derived key does not pay the request; pay starts its own attempt', async () => {
+    const { a, b, req } = await open();
+    await runSend(app.services.p2p, { fromPartyId: b.partyId, toPartyId: a.partyId, amount: money(100n, 'ILS') }, payKey(req.id), now);
+    const r = await pay(b, req.id);
+    expect(r.body).toMatchObject({ status: 'paid', transfer: { state: 'settled', amount: ils('5000') } });
+    expect(await available(b.partyId)).toBe(14_900n);
+  });
+
+  it.each(['a smaller amount', 'another recipient', 'another member'] as const)('only the request\'s own payment marks it: a send of %s taking the key just before pay sends', async (which) => {
+    const { a, b, req } = await open();
+    const c = await next();
+    await fund(c, 20_000n);
+    const other = which === 'another member' ? { fromPartyId: c.partyId, toPartyId: a.partyId, amount: money(5_000n, 'ILS') } : which === 'a smaller amount' ? { fromPartyId: b.partyId, toPartyId: a.partyId, amount: money(100n, 'ILS') } : { fromPartyId: b.partyId, toPartyId: c.partyId, amount: money(5_000n, 'ILS') };
+    const p2p = app.services.p2p;
+    const byKey = p2p.transferByKey.bind(p2p);
+    let between: unknown;
+    const spy = vi.spyOn(p2p, 'transferByKey').mockImplementationOnce(async (key) => {
+      const found = await byKey(key);
+      await runSend(p2p, other, key, now);
+      between = (await app.services.requests.get(req.id))!.status;
+      return found;
+    });
+    const r = await pay(b, req.id);
+    spy.mockRestore();
+    expect(between).toBe('open');
+    const own = (await app.services.transfers.byKey(`${payKey(req.id)}:2`))!;
+    expect(r.body).toMatchObject({ status: 'paid', transferId: own.id, transfer: { id: own.id, state: 'settled', amount: ils('5000') } });
+    expect(await available(b.partyId)).toBe(20_000n - (which === 'another member' ? 0n : other.amount.minor) - 5_000n);
+  });
+
+  it('a transfer of another kind under a derived key is not the payment', async () => {
+    const { a, b, req } = await open();
+    const t = await app.services.transfers.create({ idempotencyKey: payKey(req.id), kind: 'refund', fromPartyId: b.partyId, toPartyId: a.partyId, amount: money(5_000n, 'ILS') }, now);
+    const r = await pay(b, req.id);
+    expect(r.body).toMatchObject({ status: 'paid', transfer: { state: 'settled' } });
+    expect((r.body as PaymentRequestView).transferId).not.toBe(t.id);
+    expect((await app.services.transfers.get(t.id))!.state).toBe('created');
+  });
+
+  it('a request still open beside its settled send is marked paid by the next pay, which posts nothing', async () => {
+    const { b, req } = await open();
+    const first = await pay(b, req.id);
+    await db.query(`update ops.payment_request set status = 'open', transfer_id = null where id = $1`, [req.id]);
+    const again = await pay(b, req.id, 'pay-t1885-2');
+    expect(again.body).toMatchObject({ status: 'paid', transferId: (first.body as PaymentRequestView).transferId });
+    expect(await journalsFor(req.id)).toBe(1);
   });
 });

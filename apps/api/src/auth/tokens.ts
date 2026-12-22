@@ -140,12 +140,13 @@ export class TokenService {
     return n;
   }
 
-  async revokeAll(partyId: string, reason: string): Promise<number> {
+  /** `on` is the repository to revoke through: a transaction's (T-1884, recovery), so the revocations commit with it; this service's own by default. */
+  async revokeAll(partyId: string, reason: string, on: IdentityRepository = this.repo): Promise<number> {
     const at = this.clock.now().toISOString();
     let n = 0;
-    for (const s of await this.repo.listSessions(partyId)) {
+    for (const s of await on.listSessions(partyId)) {
       if (!s.revokedAt) {
-        await this.repo.revokeSession(s.sessionId, reason, at);
+        await on.revokeSession(s.sessionId, reason, at);
         n += 1;
       }
     }
