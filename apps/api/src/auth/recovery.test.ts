@@ -1,8 +1,13 @@
 // TST-AUTH-003: recovery via OTP puts the account in a 24 h restricted state (no money out, no new
 // payees, no agent grants) and notifies all bound devices. Within the hold, P2P send is refused
 // with RECOVERY_HOLD.
-import { describe, expect, it } from 'vitest';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { Secret } from '@zuz/domain';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AuthSimulator, NotifySimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
+import { createPiiCipher } from '../crypto/pii.ts';
+import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { PostgresIdentityRepository } from './pg-repository.ts';
 import { InMemoryIdentityRepository } from './repository.ts';
 import { OtpService } from './otp.ts';
 import { PasskeyService } from './passkeys.ts';
@@ -93,4 +98,227 @@ describe('RecoveryService (REQ-AUTH-003)', () => {
     const v = await s.otp.verify({ otpId, code: SIM_OTP_CODE, purpose: 'recovery' });
     await expect(s.recovery.recover({ otpSessionToken: v.otpSessionToken!, deviceId: 'd', deviceName: 'd' })).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: expect.not.stringMatching(/not found|unknown phone/i) });
   });
+});
+
+// T-1884: the two steps of a recovery may reach two instances, and the account changes all at once or not at all.
+describe('RecoveryService completes on any instance, all or nothing (T-1884, REQ-AUTH-003)', () => {
+  let db: TestDatabase;
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  beforeAll(async () => {
+    db = await createTestDatabase();
+  });
+  afterAll(async () => {
+    await db.close();
+  });
+
+  type Repo = InMemoryIdentityRepository | PostgresIdentityRepository;
+  const kinds: [string, () => () => Repo][] = [
+    [
+      'in memory',
+      () => {
+        const shared = new InMemoryIdentityRepository();
+        return () => shared;
+      },
+    ],
+    ['Postgres (PGlite)', () => () => new PostgresIdentityRepository(db, pii)],
+  ];
+  let seq = 0;
+
+  async function stackOn(open: () => Repo) {
+    const clock = fixedClock() as AdvanceableClock;
+    const port = new AuthSimulator(clock);
+    const notify = new NotifySimulator();
+    const key = await generateSigningKey();
+    const instance = (repo: Repo = open()) => {
+      const otp = new OtpService(port, repo, clock);
+      const tokens = new TokenService(repo, key, { issuer: 'https://api.zuz.example', audience: 'https://api.zuz.example', clock });
+      const passkeys = new PasskeyService(port, repo, tokens, clock, otp);
+      return { repo, otp, tokens, passkeys, recovery: new RecoveryService(repo, otp, passkeys, tokens, notify, clock) };
+    };
+    const a = instance();
+    const phone = `+97250${String(6_000_000 + ++seq)}`;
+    const session = async (purpose: 'register' | 'recovery' = 'recovery'): Promise<string> => {
+      const { otpId } = await a.otp.start({ phone, locale: 'en' });
+      return (await a.otp.verify({ otpId, code: SIM_OTP_CODE, purpose })).otpSessionToken!;
+    };
+    const signUpToken = await session('register');
+    const base = { otpSessionToken: signUpToken, deviceId: 'iphone-1', deviceName: 'old' };
+    const s1 = await a.passkeys.register(base);
+    const oldTokens = (await a.passkeys.register({ ...base, response: await new SimPasskeyDevice().register(s1.options!) })).tokens!;
+    const partyId = (await a.repo.findUserByPhone(phone))!.partyId;
+    await a.repo.upsertDevice({ partyId, deviceId: 'iphone-1', firstSeenAt: clock.now().toISOString(), lastSeenAt: clock.now().toISOString(), pushToken: 'ExponentPushToken[old]' });
+    /** Everything a recovery may change, read through a plain repository. */
+    const account = async () => ({
+      status: (await a.repo.findUser(partyId))!.status,
+      hold: (await a.repo.getRestriction(partyId))?.until,
+      passkeys: (await a.repo.listPasskeys(partyId)).map((p) => p.deviceId).sort(),
+      devices: (await a.repo.listDevices(partyId)).map((d) => d.deviceId).sort(),
+      sessions: (await a.repo.listSessions(partyId)).map((s) => `${s.deviceId}:${s.revokedAt ? 'revoked' : 'live'}`).sort(),
+    });
+    const input = (token: string, deviceId = 'iphone-new') => ({ otpSessionToken: token, deviceId, deviceName: 'new phone' });
+    /** Options on one instance and the authenticator's answer to them. */
+    const begin = async (i: ReturnType<typeof instance>, token: string, deviceId?: string) => {
+      const step = await i.recovery.recover(input(token, deviceId));
+      return { ...input(token, deviceId), response: await new SimPasskeyDevice().register(step.options!) };
+    };
+    return { clock, port, notify, instance, a, partyId, oldTokens, session, account, input, begin };
+  }
+
+  const before = { status: 'active', hold: undefined, passkeys: ['iphone-1'], devices: ['iphone-1'], sessions: ['iphone-1:live'] };
+
+  for (const [name, make] of kinds) {
+    describe(name, () => {
+      it('options on one instance, completion on the second; the tokens carry the hold and the old refresh token is refused', async () => {
+        const s = await stackOn(make());
+        const b = s.instance();
+        const done = await b.recovery.recover(await s.begin(s.a, await s.session()));
+        const until = new Date(s.clock.now().getTime() + RECOVERY_HOLD_MS).toISOString();
+        expect(done.tokens?.restrictedUntil).toBe(until);
+        expect((await b.tokens.verifyAccess(done.tokens!.accessToken)).restrictedUntil).toBe(until);
+        await expect(s.a.tokens.refresh(s.oldTokens.refreshToken, 'iphone-1')).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+        expect(await s.account()).toEqual({ status: 'restricted', hold: until, passkeys: ['iphone-new'], devices: ['iphone-1', 'iphone-new'], sessions: ['iphone-1:revoked', 'iphone-new:live'] });
+      });
+
+      it('a response that does not verify leaves passkeys, sessions, status and hold unchanged, and the same OTP session then succeeds', async () => {
+        const s = await stackOn(make());
+        const token = await s.session();
+        const completion = await s.begin(s.a, token);
+        const verify = vi.spyOn(s.port, 'verifyRegistration').mockRejectedValueOnce(new Error('rejected'));
+        await expect(s.a.recovery.recover(completion)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+        verify.mockRestore();
+        expect(await s.account()).toEqual(before);
+        expect(s.notify.sent.filter((n) => n.channel === 'push')).toEqual([]);
+        expect((await s.a.recovery.recover(await s.begin(s.a, token))).tokens).toBeDefined();
+      });
+
+      it.each(['takeOtpSession', 'setRestriction', 'setUserStatus', 'removePasskeys', 'revokeSession', 'addPasskey', 'upsertDevice'] as const)(
+        'a failure at %s changes nothing, sends nothing, and the same OTP session then succeeds',
+        async (method) => {
+          const open = make();
+          const s = await stackOn(open);
+          const token = await s.session();
+          const flaky = s.instance(Object.assign(Object.create(open()) as Repo, { [method]: async () => Promise.reject(new Error(`injected ${method}`)) }));
+          const completion = await s.begin(flaky, token);
+          await expect(flaky.recovery.recover(completion)).rejects.toThrow(`injected ${method}`);
+          expect(await s.account()).toEqual(before);
+          expect(s.notify.sent.filter((n) => n.channel === 'push')).toEqual([]);
+          expect((await s.a.recovery.recover(await s.begin(s.a, token))).tokens).toBeDefined();
+          expect((await s.account()).passkeys).toEqual(['iphone-new']);
+        },
+      );
+
+      it('the tokens are issued after the commit: a failure there leaves the recovery in place, under the hold, the other devices told, and the OTP session spent', async () => {
+        const open = make();
+        const s = await stackOn(open);
+        const token = await s.session();
+        const i = s.instance();
+        const completion = await s.begin(i, token);
+        const seen: unknown[] = [];
+        vi.spyOn(i.tokens, 'issue').mockImplementation(async () => {
+          seen.push(await s.account());
+          throw new Error('injected issue');
+        });
+        await expect(i.recovery.recover(completion)).rejects.toThrow('injected issue');
+        const committed = { status: 'restricted', hold: new Date(s.clock.now().getTime() + RECOVERY_HOLD_MS).toISOString(), passkeys: ['iphone-new'], devices: ['iphone-1', 'iphone-new'], sessions: ['iphone-1:revoked'] };
+        expect(seen).toEqual([committed]);
+        expect(await s.account()).toEqual(committed);
+        expect(s.notify.sent.filter((n) => n.channel === 'push').map((n) => n.to)).toEqual(['ExponentPushToken[old]']);
+        await expect(s.a.recovery.recover(s.input(token))).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+      });
+
+      it.each([
+        ['one device', 'iphone-new', 'iphone-new'],
+        ['two devices', 'iphone-new', 'ipad-new'],
+      ])('two concurrent completions of one OTP session on %s: one succeeds, one answers 401, one passkey row', async (_n, first, second) => {
+        const s = await stackOn(make());
+        const b = s.instance();
+        const token = await s.session();
+        const one = await s.begin(s.a, token, first);
+        const two = first === second ? one : await s.begin(b, token, second);
+        const out = await Promise.allSettled([s.a.recovery.recover(one), b.recovery.recover(two)]);
+        expect(out.filter((o) => o.status === 'fulfilled')).toHaveLength(1);
+        expect(out.find((o): o is PromiseRejectedResult => o.status === 'rejected')!.reason).toMatchObject({ code: 'UNAUTHENTICATED' });
+        expect((await s.account()).passkeys).toHaveLength(1);
+      });
+
+      it('the OTP session is single use', async () => {
+        const s = await stackOn(make());
+        const token = await s.session();
+        await s.a.recovery.recover(await s.begin(s.a, token));
+        await expect(s.instance().recovery.recover(s.input(token))).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+      });
+
+      it('an expired OTP session is refused on both steps and changes nothing', async () => {
+        const s = await stackOn(make());
+        const token = await s.session();
+        s.clock.advance(10 * 60_000 - 1_000);
+        const completion = await s.begin(s.a, token);
+        s.clock.advance(1_001);
+        const verify = vi.spyOn(s.port, 'verifyRegistration');
+        await expect(s.a.recovery.recover(completion)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+        await expect(s.a.recovery.recover(s.input(token))).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+        expect(verify).not.toHaveBeenCalled();
+        expect(await s.account()).toEqual(before);
+      });
+
+      it('an account closed between the two steps is refused with the answer of an unknown phone', async () => {
+        const s = await stackOn(make());
+        const completion = await s.begin(s.a, await s.session());
+        await s.a.repo.setUserStatus(s.partyId, 'closed');
+        await expect(s.a.recovery.recover(completion)).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'Recovery could not be completed' });
+        expect(await s.account()).toEqual({ ...before, status: 'closed' });
+      });
+
+      it('an account closed while the credential is being verified is refused inside the transaction and nothing is written', async () => {
+        const s = await stackOn(make());
+        const token = await s.session();
+        const completion = await s.begin(s.a, token);
+        const real = s.port.verifyRegistration.bind(s.port);
+        const verify = vi.spyOn(s.port, 'verifyRegistration').mockImplementationOnce(async (o, r) => {
+          await s.a.repo.setUserStatus(s.partyId, 'closed');
+          return real(o, r);
+        });
+        await expect(s.a.recovery.recover(completion)).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'Recovery could not be completed' });
+        expect(await s.account()).toEqual({ ...before, status: 'closed' });
+        verify.mockRestore();
+      });
+
+      it('a phone that belongs to another party by the completion is refused: neither account changes and the OTP session stays unspent', async () => {
+        const open = make();
+        const s = await stackOn(open);
+        const token = await s.session();
+        const completion = await s.begin(s.a, token);
+        const other = { partyId: randomUUID(), phone: `+97250${String(7_000_000 + ++seq)}`, status: 'active' as const, roles: ['member'], createdAt: s.clock.now().toISOString() };
+        await s.a.repo.createUser(other);
+        const moved = s.instance(Object.assign(Object.create(open()) as Repo, { lockUserByPhone: async () => other }));
+        await expect(moved.recovery.recover(completion)).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'Recovery could not be completed' });
+        expect(await s.account()).toEqual(before);
+        expect((await s.a.repo.findUser(other.partyId))?.status).toBe('active');
+        expect(await s.a.repo.getRestriction(other.partyId)).toBeUndefined();
+        expect(await s.a.repo.listPasskeys(other.partyId)).toEqual([]);
+        expect((await s.a.repo.findOtpSession(token))?.purpose).toBe('recovery');
+      });
+
+      it('a ceremony started one way is not completed another way with the same device id', async () => {
+        const s = await stackOn(make());
+        const token = await s.session();
+        const principal = await s.a.tokens.verifyAccess(s.oldTokens.accessToken);
+        const refused = { code: 'UNAUTHENTICATED' };
+        const answer = async (step: { options?: Parameters<SimPasskeyDevice['register']>[0] }) => new SimPasskeyDevice().register(step.options!);
+        const device = { deviceId: 'iphone-new', deviceName: 'new phone' };
+
+        const viaRecovery = await answer(await s.a.recovery.recover(s.input(token)));
+        await expect(s.a.passkeys.register({ ...device, principal, response: viaRecovery })).rejects.toMatchObject(refused);
+        await expect(s.a.passkeys.register({ ...device, otpSessionToken: token, response: viaRecovery })).rejects.toMatchObject(refused);
+
+        const viaAccess = await answer(await s.a.passkeys.register({ ...device, principal }));
+        await expect(s.a.recovery.recover({ ...s.input(token), response: viaAccess })).rejects.toMatchObject(refused);
+
+        const other = await s.session();
+        const viaOtp = await answer(await s.a.passkeys.register({ ...device, otpSessionToken: other }));
+        await expect(s.a.recovery.recover({ ...s.input(other), response: viaOtp })).rejects.toMatchObject(refused);
+        expect(await s.account()).toEqual(before);
+      });
+    });
+  }
 });

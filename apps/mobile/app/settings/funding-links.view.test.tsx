@@ -9,7 +9,12 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { FundingLinkApi } from '../../src/api.ts';
 import { COPY, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
+import { ApiProvider, type Api } from '../../src/api.ts';
+import { RouterProvider } from '../../src/navigation.ts';
+import { createHomeModel } from '../(tabs)/home.model.ts';
+import { HomeView } from '../(tabs)/home.tsx';
 import { createFundingLinksEntryModel, createFundingLinksModel } from './funding-links.model.ts';
+import ProfileSettingsScreen from './profile.tsx';
 import { FundingLinksRow, FundingLinksView } from './funding-links.tsx';
 
 afterEach(cleanup);
@@ -164,6 +169,44 @@ describe('the Settings row', () => {
     row({ 'wallet.funderLink': true }, 'he');
     await act(async () => undefined);
     expect(screen.getByTestId('settings-funding-links').textContent).toContain(COPY.he['fundingLinks.title']);
+  });
+});
+
+describe('where the row lives (T-1758)', () => {
+  const capabilities = async () => ({ entitlements: {}, features: { 'wallet.funderLink': true } });
+
+  it('is on Home', async () => {
+    const router = memoryRouter('/(tabs)/home');
+    const model = createHomeModel({
+      wallet: { listAccounts: async () => ({ items: [] }), listTransactions: async () => ({ items: [] }) } as never,
+      kyc: { status: async () => ({ status: 'approved', approvedTier: 'T2' }) } as never,
+      cards: { listCards: async () => ({ items: [] }) } as never,
+      capabilities,
+      router,
+      now: () => new Date('2026-11-10T09:00:00Z'),
+    });
+    render(
+      <RouterProvider value={router}>
+        <HomeView model={model} />
+      </RouterProvider>,
+    );
+    await act(async () => undefined);
+    fireEvent.click(screen.getByTestId('home-funding-links'));
+    expect(router.current()).toBe('/settings/funding-links');
+  });
+
+  it('is no longer under the profile', async () => {
+    const api = { recipientProfile: { get: async () => ({ category: null, program: null, israelConnection: null, updatedAt: null }) }, club: { getCapabilities: capabilities } } as unknown as Api;
+    render(
+      <ApiProvider value={api}>
+        <RouterProvider value={memoryRouter('/settings/profile')}>
+          <ProfileSettingsScreen />
+        </RouterProvider>
+      </ApiProvider>,
+    );
+    await act(async () => undefined);
+    expect(screen.getByTestId('screen-profile-settings')).toBeTruthy();
+    expect(screen.queryByTestId('settings-funding-links')).toBeNull();
   });
 });
 

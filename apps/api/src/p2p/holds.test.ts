@@ -2,7 +2,7 @@
 // pair at ₪600 lands in pending_hold with holdReleasesAt +2 h and the money reserved; a cancel reverses
 // the hold once; the release settles an expired hold once; a second send to the same pair does not hold;
 // ₪500 exactly, or a pair that already settled, goes straight through.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { BillingSimulator, KycSimulator, NotifySimulator, fixedClock } from '@zuz/ports';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
@@ -21,6 +21,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
 import { HOLD_MS, holdKey, P2pHoldService, releaseKey } from './holds.ts';
 import { P2pLimitService } from './limits.ts';
+import { PaymentRequestService, payKey } from './requests.ts';
 import { P2pSendService, runSend, settleKey } from './send.ts';
 
 let db: TestDatabase;
@@ -31,6 +32,8 @@ let transfers: TransferService;
 let holds: P2pHoldService;
 let send: P2pSendService;
 let notify: NotifySimulator;
+let limits: P2pLimitService;
+let requests: PaymentRequestService;
 const identity = new InMemoryIdentityRepository();
 
 async function member(phone: string): Promise<string> {
@@ -58,7 +61,9 @@ beforeAll(async () => {
   holds = new P2pHoldService(db, ledger, accounts, transfers);
   const plans = new PlanService(db);
   notify = new NotifySimulator();
-  send = new P2pSendService({ db, ledger, accounts, transfers, limits: new P2pLimitService(db, new MembershipService(db, plans, new BillingSimulator()), new EntitlementService(db, plans), plans), holds, kyc: new KycService(db, new KycSimulator(fixedClock(NOW.toISOString())), 'IL'), identity, notify, preferences: new PreferenceService(db), rates: new RateService(db, new ApprovalService(db), new AuditService(db)), markups: { markupFor: async () => DEFAULT_FX_MARKUP_BPS } });
+  limits = new P2pLimitService(db, new MembershipService(db, plans, new BillingSimulator()), new EntitlementService(db, plans), plans);
+  send = new P2pSendService({ db, ledger, accounts, transfers, limits, holds, kyc: new KycService(db, new KycSimulator(fixedClock(NOW.toISOString())), 'IL'), identity, notify, preferences: new PreferenceService(db), rates: new RateService(db, new ApprovalService(db), new AuditService(db)), markups: { markupFor: async () => DEFAULT_FX_MARKUP_BPS } });
+  requests = new PaymentRequestService(db, send, identity);
   // Trusted tier so the ₪1,000 monthly cap does not get in the way of the hold cases.
 }, 60_000);
 afterAll(async () => db.close());
@@ -136,5 +141,98 @@ describe('TST-PAY-003', () => {
     expect(await holds.shouldHold(a, b, money(50_001n, 'ILS'))).toBe(true);
     expect(await holds.shouldHold(a, b, money(15_000n, 'USD'))).toBe(false);
     expect(await holds.shouldHold(a, b, money(15_001n, 'USD'))).toBe(true);
+  });
+});
+
+describe('one outcome per request: the held send (T-1885, REQ-PAY-003, REQ-PAY-004)', () => {
+  let n = 100;
+  const HELD = 60_000n;
+  async function open() {
+    const [a, b] = [await member(`+972502000${++n}`), await member(`+972502000${++n}`)];
+    await credit(b, 100_000n);
+    const req = await requests.create(a, { payerPartyId: b, amount: { minor: HELD.toString(), currency: 'ILS' } }, `t1885-held-${a}`, NOW);
+    const key = payKey(req.id);
+    const input = { fromPartyId: b, toPartyId: a, amount: money(HELD, 'ILS') };
+    return { a, b, req, key, input };
+  }
+  const rowOf = async (id: string) => (await requests.get(id))!;
+
+  it('a held send marks its request paid in the transaction that places the hold', async () => {
+    const { b, req, key, input } = await open();
+    const run = await runSend(send, input, key, NOW);
+    expect(run).toMatchObject({ held: true, transfer: { state: 'pending_hold' } });
+    expect(await rowOf(req.id)).toMatchObject({ status: 'paid', transferId: run.transfer.id });
+    expect(await purse(b)).toEqual({ available: 40_000n, holds: HELD });
+  });
+
+  it('a failure after the request update rolls back the request and the hold together', async () => {
+    const { b, req, key, input } = await open();
+    const spy = vi.spyOn(limits, 'recheck').mockRejectedValueOnce(new Error('injected'));
+    await expect(runSend(send, input, key, NOW)).rejects.toThrow('injected');
+    spy.mockRestore();
+    expect(await rowOf(req.id)).toMatchObject({ status: 'open' });
+    expect(await journals(holdKey(key))).toBe(0);
+    expect(await purse(b)).toEqual({ available: 100_000n, holds: 0n });
+  });
+
+  it('a held send interrupted before the hold and resumed after a cancel places nothing', async () => {
+    const { a, b, req, key, input } = await open();
+    const spy = vi.spyOn(send, 'hold').mockRejectedValueOnce(new Error('process died'));
+    await expect(runSend(send, input, key, NOW)).rejects.toThrow('process died');
+    spy.mockRestore();
+    await requests.cancel(a, req.id, NOW);
+    await expect(runSend(send, input, key, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await transfers.byKey(key)).toMatchObject({ state: 'failed', failureCode: 'REQUEST_CLOSED' });
+    expect(await journals(holdKey(key))).toBe(0);
+    expect(await purse(b)).toEqual({ available: 100_000n, holds: 0n });
+  });
+
+  /** The hold journal commits and the process dies before the transfer is parked; then the pair stops being new. */
+  async function interruptedAfterHold() {
+    const o = await open();
+    const apply = transfers.apply.bind(transfers);
+    const spy = vi.spyOn(transfers, 'apply').mockImplementation(async (id, event, ...rest) => {
+      if (event === 'hold') throw new Error('process died');
+      return apply(id, event, ...rest);
+    });
+    await expect(runSend(send, o.input, o.key, NOW)).rejects.toThrow('process died');
+    spy.mockRestore();
+    await runSend(send, { ...o.input, amount: money(1_000n, 'ILS') }, `small-${o.b}`, NOW);
+    expect(await holds.shouldHold(o.b, o.a, o.input.amount)).toBe(false);
+    return o;
+  }
+
+  it('a send interrupted after the hold journal and resumed when the pair is no longer new continues from that journal', async () => {
+    const { b, req, key, input } = await interruptedAfterHold();
+    const run = await runSend(send, input, key, NOW);
+    expect(run.transfer.state).toBe('pending_hold');
+    expect(await journals(holdKey(key))).toBe(1);
+    expect(await journals(settleKey(key))).toBe(0);
+    expect(await purse(b)).toEqual({ available: 39_000n, holds: HELD });
+    expect(await rowOf(req.id)).toMatchObject({ status: 'paid', transferId: run.transfer.id });
+  });
+
+  it('a send with a hold journal is never also posted, and is not failed by a refusal', async () => {
+    const { b, key } = await interruptedAfterHold();
+    const t = (await transfers.byKey(key))!;
+    // The wallet now holds less than the amount: the refusal leaves a transfer that has its journal as it is.
+    await expect(send.post(t, key, NOW)).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    expect((await transfers.byKey(key))!.state).toBe('submitted');
+    await credit(b, 70_000n);
+    await expect(send.post(t, key, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await journals(settleKey(key))).toBe(0);
+  });
+
+  it('a send with a settle journal is never also held', async () => {
+    const { a, b, input } = await open();
+    await runSend(send, { ...input, amount: money(1_000n, 'ILS') }, `small-${b}`, NOW);
+    const spy = vi.spyOn(send, 'settle').mockRejectedValueOnce(new Error('process died'));
+    const k = `posted-${a}`;
+    await expect(runSend(send, input, k, NOW)).rejects.toThrow('process died');
+    spy.mockRestore();
+    expect(await send.shouldHold((await transfers.byKey(k))!)).toBe(false);
+    await credit(b, 70_000n);
+    await expect(send.hold((await transfers.byKey(k))!, k, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await journals(holdKey(k))).toBe(0);
   });
 });

@@ -7,9 +7,9 @@ import { Banner, Button, Card, ListRow, Screen, Skeleton, TextField, Txt } from 
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
+import { useSeenStore } from '../../src/seen-store.ts';
 import { useSession } from '../../src/session.ts';
 import { createProfileGate } from '../intent.model.ts';
-import { seenStore } from '../intent.tsx';
 import { partyIdOf } from '../pay/pay.model.ts';
 import { CATEGORIES, categoryCopy, CONNECTION_MAX, createProfileModel, PROGRAM_MAX, type ProfileModel } from './profile.model.ts';
 
@@ -19,7 +19,8 @@ export default function ProfileScreen() {
   const router = useRouter();
   const returnTo = useParams()['returnTo'];
   const account = partyIdOf(useSession().accessToken());
-  const model = useMemo(() => createProfileModel({ profile: api.recipientProfile, router, context: 'onboarding', returnTo, gate: createProfileGate({ store: seenStore(), accountId: account }) }), [api, router, returnTo, account]);
+  const seen = useSeenStore();
+  const model = useMemo(() => createProfileModel({ profile: api.recipientProfile, router, context: 'onboarding', returnTo, gate: createProfileGate({ store: seen, accountId: account }) }), [api, router, returnTo, account, seen]);
   return <ProfileView model={model} context="onboarding" />;
 }
 

@@ -8,8 +8,9 @@ import type { Database, SqlClient } from '../db.ts';
 import type { AccountService } from '../ledger/accounts.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
+import { RequestClosedError } from './requests.ts';
 import { isLedgerSend } from './send.ts';
-import { holdKey, releaseKey } from '../transfers/journal-keys.ts';
+import { holdKey, releaseKey, settleKey } from '../transfers/journal-keys.ts';
 
 export const HOLD_MS = 2 * 60 * 60_000;
 /** Above this, a first send to a new counterparty holds (REQ-PAY-003: ₪500). */
@@ -66,10 +67,35 @@ export class P2pHoldService {
       }, extraGuard);
     } catch (e) {
       // Refused under the sender's wallet lock (T-0544): the hold would overdraw it. The send ends here, nothing moved.
-      if (e instanceof DomainError && (e.code === 'INSUFFICIENT_FUNDS' || e.code === 'LIMIT_EXCEEDED')) await this.transfers.apply(transfer.id, 'fail', now, { failureCode: e.code, reason: 'refused under the wallet lock' });
+      await this.endRefused(transfer, workflowId, e, now);
       throw e;
     }
     return this.transfers.apply(transfer.id, 'hold', now, { journalId: journal.id, holdReleasesAt: new Date(now.getTime() + HOLD_MS), reason: 'new counterparty' });
+  }
+
+  /** Which first journal a send has, if any: the hold, or the settle of a send that did not wait. */
+  async journalled(workflowId: string, db: SqlClient = this.db): Promise<'hold' | 'settle' | undefined> {
+    const r = await db.query<{ idempotency_key: string }>('select idempotency_key from ledger.journal where idempotency_key in ($1, $2)', [holdKey(workflowId), settleKey(workflowId)]);
+    const key = r.rows[0]?.idempotency_key;
+    return key === undefined ? undefined : key === holdKey(workflowId) ? 'hold' : 'settle';
+  }
+
+  /** After a refusal under the lock the transfer ends `failed`, only while it is `submitted` with no journal. Other errors change nothing. */
+  async endRefused(transfer: Transfer, workflowId: string, e: unknown, now: Date): Promise<void> {
+    const failureCode = e instanceof RequestClosedError ? 'REQUEST_CLOSED' : e instanceof DomainError && (e.code === 'INSUFFICIENT_FUNDS' || e.code === 'LIMIT_EXCEEDED') ? e.code : undefined;
+    if (!failureCode) return;
+    const kept = new DomainError('IDEMPOTENCY_CONFLICT', 'The transfer is kept as it is');
+    try {
+      await this.transfers.apply(transfer.id, 'fail', now, {
+        failureCode,
+        reason: 'refused under the wallet lock',
+        guard: async (tx, current) => {
+          if (current.state !== 'submitted' || (await this.journalled(workflowId, tx))) throw kept;
+        },
+      });
+    } catch (other) {
+      if (other !== kept) throw other;
+    }
   }
 
   /** True when the hold's money was already returned to the sender (a cancel that reversed it and died before the cancel was recorded). */

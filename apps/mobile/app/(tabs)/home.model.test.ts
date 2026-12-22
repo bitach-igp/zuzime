@@ -4,13 +4,15 @@
 // banner and the quick actions from the public status. T-0529 (TST-PAY-004, TST-PAY-007 screen rows): Home reaches
 // M12 and M33, and a T1 member's identity card names only the card, never payments. T-0532: the "Your name" row
 // reads the name others see, or nothing when it is unset or unknown, and the balances never wait on it.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { money } from '@zuz/domain';
 import type { Account, CapabilityState, Card, CardsApi, KycApi, KycStatus, ServiceStatus, Transaction, WalletApi } from '../../src/api.ts';
 import { t } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { createIntentGate, createIntentModel, createProfileGate, intentChoices, type IntentSeenStore } from '../intent.model.ts';
 import { createProfileModel, PROFILE_HREF } from '../(auth)/profile.model.ts';
+import { createSeenStore } from '../../src/seen-store.ts';
+import type { SecureKeyStore } from '../../src/secure-session.ts';
 import { createHomeModel, declinedCopy, filterTransactions, frozenCard, greeting, groupByDay, heroActions, heroOf, hasIntentChoices, incidentBanner, kycCard, moneyOn, purseRows, quickActions, showBalanceHero, showRecentActivity, signedAmount, walletOn } from './home.model.ts';
 
 const NOW = new Date('2026-11-10T09:00:00Z');
@@ -831,6 +833,45 @@ describe('The funded per-diem rows on Home (T-1361, TST-WAL-014)', () => {
       await m.load();
       expect(m.store.get()).toMatchObject({ mode: 'ready', fundedPerDiems: [] });
       expect(m.store.get().accounts).toHaveLength(2);
+    }
+  });
+});
+
+describe('one-time prompts are remembered on a phone (T-1758)', () => {
+  it('the profile step is offered once, and not again after a restart', async () => {
+    const items = new Map<string, string>();
+    const secure: SecureKeyStore = { WHEN_UNLOCKED_THIS_DEVICE_ONLY: 6, getItem: (k) => items.get(k) ?? null, setItem: (k, v) => void items.set(k, v), deleteItemAsync: async (k) => void items.delete(k) };
+    const launch = async () => {
+      vi.resetModules();
+      const gates = await import('../intent.model.ts');
+      const router = memoryRouter('/(tabs)/home');
+      const unset = { category: null, program: null, israelConnection: null, updatedAt: null } as never;
+      await createHomeModel({ ...fakes(), router, now: () => NOW, recipientProfile: { get: async () => unset }, profilePrompt: gates.createProfileGate({ store: createSeenStore({ secure }), accountId: 'restart-1' }) }).load();
+      return router.current();
+    };
+    expect(await launch()).toContain(PROFILE_HREF);
+    expect(await launch()).toBe('/(tabs)/home');
+  });
+});
+
+describe('the funding-links row on Home (T-1758, REQ-WAL-015)', () => {
+  const load = async (capabilities?: () => Promise<{ features: Record<string, boolean> }>) => {
+    const router = memoryRouter();
+    const m = createHomeModel({ ...fakes(), ...(capabilities ? { capabilities } : {}), router, now: () => NOW });
+    await m.load();
+    return { m, router };
+  };
+
+  it('is available with only wallet.funderLink on, with no Israel profile surface, and opens the screen', async () => {
+    const { m, router } = await load(async () => ({ features: { 'wallet.funderLink': true } }));
+    expect(m.store.get()).toMatchObject({ mode: 'ready', fundingLinksAvailable: true, funderAvailable: false, profileAvailable: false });
+    m.goFundingLinks();
+    expect(router.current()).toBe('/settings/funding-links');
+  });
+
+  it('is absent with the flag off, on a failed read, or with no probe, and Home still loads', async () => {
+    for (const probe of [async () => ({ features: { 'wallet.funderLink': false, 'billing.stripe': true } }), () => Promise.reject(new Error('offline')), undefined]) {
+      expect((await load(probe)).m.store.get()).toMatchObject({ mode: 'ready', fundingLinksAvailable: false });
     }
   });
 });

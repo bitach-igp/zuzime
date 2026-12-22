@@ -109,6 +109,11 @@ export interface IdentityRepository {
   findUserByPhone(phone: string): Promise<UserAccount | undefined>;
   findUser(partyId: string): Promise<UserAccount | undefined>;
   /**
+   * `findUserByPhone` that holds the account's row until the surrounding transaction ends (T-1884), so a closure either committed before
+   * this read or waits for the caller. Call it inside `withTransaction`. In memory it is the plain read.
+   */
+  lockUserByPhone(phone: string): Promise<UserAccount | undefined>;
+  /**
    * `findUser` for many ids in one read (T-0775): the accounts that exist keyed by party id, in the order
    * the ids were first asked. An unknown id is absent, a repeated id answers once, an empty list reads nothing.
    */
@@ -124,6 +129,8 @@ export interface IdentityRepository {
   removeOtpStart(startId: string): Promise<void>;
   countOtpStarts(phone: string, since: string): Promise<number>;
   saveOtpSession(session: OtpSession): Promise<void>;
+  /** Reads an unspent OTP session without taking it (T-1884); a taken or unknown token answers undefined. Purpose and expiry are the caller's check. */
+  findOtpSession(token: string): Promise<OtpSession | undefined>;
   takeOtpSession(token: string): Promise<OtpSession | undefined>;
 
   addPasskey(p: StoredPasskey): Promise<void>;
@@ -260,6 +267,9 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   async findUserByPhone(phone: string) {
     return [...this.users.values()].find((u) => u.phone === phone);
   }
+  async lockUserByPhone(phone: string) {
+    return this.findUserByPhone(phone);
+  }
   async findUser(partyId: string) {
     return this.users.get(partyId);
   }
@@ -300,6 +310,10 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   }
   async saveOtpSession(session: OtpSession) {
     this.put(this.otpSessions, session.token, session);
+  }
+  async findOtpSession(token: string) {
+    const s = this.otpSessions.get(token);
+    return s && !s.consumedAt ? s : undefined;
   }
   async takeOtpSession(token: string) {
     const s = this.otpSessions.get(token);
