@@ -1333,4 +1333,109 @@ describe('TST-WAL-002 return and expiry (T-1770)', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(restarted.read(SELF)?.key).toBe('key-1');
   });
+
+  /** A request held open until the test releases it, to its screen's next answer, or refuses it. */
+  function openRequest() {
+    let release!: () => void;
+    let refusal!: (e: Error) => void;
+    const request = new Promise<void>((ok, no) => {
+      release = ok;
+      refusal = no;
+    });
+    return { request, release, refusal };
+  }
+  /** A screen whose nth load request is the held one, whatever the others answer. */
+  async function screenHolding(pending: PendingLoadStore, nth: number, out: Promise<unknown>, loads: (Load | Error)[] = []) {
+    let posts = 0;
+    return screenOver(pending, { loads, onPost: () => (++posts === nth ? out : undefined) });
+  }
+  async function confirmHosted(t: Awaited<ReturnType<typeof screenOver>>) {
+    t.model.setMethod('hosted');
+    t.model.setAmount('100');
+    t.model.setConsent(true);
+    void t.model.confirm();
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  const forbidden = () => refuse(403, 'FORBIDDEN');
+
+  it('a late refusal of the first post keeps a page another screen has been answered with since the record was let go', async () => {
+    vi.useFakeTimers();
+    const pending = fresh();
+    const first = openRequest();
+    const a = await screenHolding(pending, 1, first.request, [forbidden()]);
+    await confirmHosted(a);
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    const b = await screenOver(pending, { loads: [lost(), pageLoad()] });
+    await a.model.checkPending();
+    expect(pending.read(SELF)).toBeUndefined();
+    await b.model.checkPending();
+    expect(pending.read(SELF)).toMatchObject({ key: 'key-1', answered: true });
+    first.refusal(new PasskeyCancelled());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pending.read(SELF)).toMatchObject({ key: 'key-1', answered: true });
+  });
+
+  it.each([
+    ['past the bound', REQUEST_TIMEOUT_MS],
+    ['within the bound', 0],
+  ])('a refusal of the first post %s lets nothing go while another screen is still sending the key', async (_name, wait) => {
+    vi.useFakeTimers();
+    const pending = fresh();
+    const first = openRequest();
+    const repeat = openRequest();
+    const a = await screenHolding(pending, 1, first.request);
+    await confirmHosted(a);
+    const c = await screenHolding(pending, 2, repeat.request, [lost(), pageLoad()]);
+    await screenOver(pending, { loads: [forbidden()] });
+    expect(pending.read(SELF)).toBeUndefined();
+    void c.model.checkPending();
+    await vi.advanceTimersByTimeAsync(wait);
+    first.refusal(new PasskeyCancelled());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(a.model.store.get().held).toBeDefined();
+    // The held request now ends, with the next of its screen's answers.
+    repeat.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pending.read(SELF)).toMatchObject({ key: 'key-1', answered: true });
+  });
+
+  it('a late refusal keeps a record that says the server has answered', async () => {
+    const pending = fresh();
+    const t = await pastBound(pending);
+    const record = pending.read(SELF)!;
+    pending.write(SELF, { ...record, answered: true });
+    await t.refuseLate(new PasskeyCancelled());
+    expect(pending.read(SELF)).toMatchObject({ key: 'key-1', answered: true });
+    expect(t.model.store.get().held).toBeDefined();
+  });
+
+  it('a passkey cancelled past the bound on the only post brings the form back with its words, and the member can go on', async () => {
+    const pending = fresh();
+    const t = await pastBound(pending, { loads: [new PasskeyCancelled(), done] });
+    await t.refuseLate(new PasskeyCancelled());
+    expect([pending.read(SELF), t.model.store.get().held]).toEqual([undefined, undefined]);
+    expect(t.model.store.get()).toMatchObject({ needsStepUp: true, error: undefined, busy: false });
+    // Cancelled again, on the same key: still nothing was sent, so still nothing is held.
+    await t.model.confirm();
+    expect([pending.read(SELF), t.model.store.get().held]).toEqual([undefined, undefined]);
+    await t.model.confirm();
+    expect(t.model.store.get()).toMatchObject({ needsStepUp: false, receipt: { state: 'settled' } });
+  });
+
+  it('a passkey cancelled twice in time on one key leaves nothing held either time', async () => {
+    const pending = fresh();
+    const t = await screenOver(pending, { loads: [new PasskeyCancelled(), new PasskeyCancelled()] });
+    t.model.setMethod('card');
+    t.model.setAmount('100');
+    await t.model.confirm();
+    await t.model.confirm();
+    expect(t.loads.map((l) => l.key)).toEqual(['key-1', 'key-1']);
+    expect([pending.read(SELF), t.model.store.get().held]).toEqual([undefined, undefined]);
+  });
+
+  it('a refusal past the bound shows its own words', async () => {
+    const t = await pastBound(fresh());
+    await t.refuseLate(refuse(422, 'LIMIT_EXCEEDED'));
+    expect(t.model.store.get().error).toEqual({ key: 'fund.limit' });
+  });
 });

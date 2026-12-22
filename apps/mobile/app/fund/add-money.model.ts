@@ -164,10 +164,13 @@ function lets(e: unknown, first: boolean, hosted: boolean): boolean {
   return first || (hosted && status !== 401 && status !== 429);
 }
 
-/** For each record store, for the life of the app: the keys whose first request this app made, and those whose final answer a screen has shown. */
-const notes = new WeakMap<PendingLoadStore, { made: Set<string>; shown: Set<string> }>();
+/**
+ * For each record store, for the life of the app: the keys whose first request this app made, those whose final answer a screen has shown,
+ * and how many requests every screen has sent under each key. A count goes only when the key's one request is refused with nothing sent.
+ */
+const notes = new WeakMap<PendingLoadStore, { made: Set<string>; shown: Set<string>; sent: Map<string, number> }>();
 const notesOf = (store: PendingLoadStore) => {
-  const found = notes.get(store) ?? { made: new Set<string>(), shown: new Set<string>() };
+  const found = notes.get(store) ?? { made: new Set<string>(), shown: new Set<string>(), sent: new Map<string, number>() };
   notes.set(store, found);
   return found;
 };
@@ -213,7 +216,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
   let keptSignOuts = 0;
   let checkedAt = -Infinity;
   let closed = false;
-  const { made, shown } = notesOf(pending);
+  const { made, shown, sent } = notesOf(pending);
   const take = (record: PendingLoad) => {
     kept = record;
     keptSignOuts = pending.signOuts();
@@ -306,18 +309,24 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     store.patch({ held: heldFrom(record, true), attemptKey: record.key, pending: undefined, receipt: undefined, error: undefined, notice: undefined, needsStepUp: false });
   };
 
-  /** A first post refused after its bound, in a way that shows nothing was sent, lets the record go unless its key has been posted again. */
+  /** A first post refused after its bound, showing nothing was sent, lets the record go when it is the key's only request and no load is recorded. */
   const unsent = (record: PendingLoad, e: unknown) => {
-    if (pending.posts(record.key) !== 1 || !lets(e, true, record.body.method === 'hosted')) return;
+    const stored = pending.peek();
+    if (record.answered || (stored?.key === record.key && stored.answered)) return;
+    if (sent.get(record.key) !== 1 || !lets(e, true, record.body.method === 'hosted')) return;
+    sent.delete(record.key);
     pending.done(record.key);
-    if (kept?.key === record.key) release();
+    if (kept?.key !== record.key) return;
+    release();
+    const p = problemFor(e, record.body.method);
+    if (p !== 'expired') store.patch(p === 'stepUp' ? { error: undefined, needsStepUp: true } : { error: p });
   };
 
   /** Sends `record`, the first time or again. `checking` leaves the payment page closed; `byMember` is false for the repeat on opening. */
   const post = async (record: PendingLoad, { first = false, checking = false, byMember = true } = {}): Promise<void> => {
     if (party() !== record.partyId) return;
     const { method } = record.body;
-    pending.posting(record.key);
+    sent.set(record.key, (sent.get(record.key) ?? 0) + 1);
     const signOuts = pending.signOuts();
     // False once the member has signed out, also if they are back: the answer then writes, clears and opens nothing.
     const theirs = () => party() === record.partyId && pending.signOuts() === signOuts;
@@ -358,7 +367,10 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       const stored = pending.peek();
       const answered = record.answered || (stored?.key === record.key && stored.answered);
       // After a restart a record with no answer may be one whose save failed, so a repeat then lets go only as a card payment does.
-      if (!answered && lets(e, first && pending.posts(record.key) === 1, method === 'hosted' && made.has(record.key))) {
+      const only = first && sent.get(record.key) === 1;
+      if (!answered && lets(e, only, method === 'hosted' && made.has(record.key))) {
+        // The key's only request left nothing behind, so the next one under it is a first again.
+        if (only) sent.delete(record.key);
         pending.done(record.key);
         release();
         if (!first) store.patch({ attemptKey: undefined });
