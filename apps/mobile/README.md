@@ -151,7 +151,7 @@ module, so the web build has neither the module nor the sheet.
 list and reads the one chosen row. Neither has access to the address book or asks for a permission, so there is no contacts prompt.
 
 - The answer is one number and its display name. Close, a swipe down and a row without a number answer `cancelled`; no screen or app to
-  show the picker answers `unavailable`. A second call gets the first one's answer.
+  show the picker answers `unavailable`; on Android a chosen row that cannot be read answers `cancelled`. A second call gets the first one's answer.
 - On Android, a picker that is gone without an answer is `cancelled` 3 s after the app is in front again.
 - Nothing is kept or logged. The web build has no picker, and the button shows only while `p2p.contactPick` is on.
 - `mobile-build.yml` compiles the Swift and the Kotlin; before the flag is switched on, a person checks an iPhone and an Android phone.

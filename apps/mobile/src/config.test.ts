@@ -767,6 +767,45 @@ describe('the contact picker takes one number and no access to contacts (T-1923)
     }
   });
 
+  // The code without its comment lines, so a line that is only written about does not count.
+  const codeOf = (rel: string) => readFileSync(path.join(modules, 'contact-picker', rel), 'utf8').replace(/^\s*\/\/.*$/gm, '');
+  const swift = () => codeOf('ios/ContactPickerModule.swift');
+  const kotlin = () => codeOf('android/src/main/java/com/zuzime/contactpicker/ContactPickerModule.kt');
+
+  it('on iOS a number is chosen, not a contact', () => {
+    expect(swift()).toMatch(/picker\.predicateForSelectionOfContact = NSPredicate\(value: false\)/);
+  });
+
+  // The formatter may only read a contact that carries its keys.
+  it('on iOS the name is formatted only when its keys were fetched, and the number is answered without one otherwise', () => {
+    expect(swift()).toMatch(/areKeysAvailable\(\[CNContactFormatter\.descriptorForRequiredKeys\(for: \.fullName\)\]\)\s*\?\s*CNContactFormatter\.string\(from: \w+, style: \.fullName\) \?\? ""\s*:\s*""/);
+    expect(swift().match(/CNContactFormatter\.string\(/g)).toHaveLength(1);
+  });
+
+  it('on Android exactly two columns are read, the name and the number', () => {
+    expect(kotlin().match(/\.query\(.*/g)).toEqual(['.query(uri, arrayOf(Phone.DISPLAY_NAME, Phone.NUMBER), null, null, null)?.use { cursor ->']);
+  });
+
+  it('on Android only the result of the pick that waits is taken', () => {
+    expect(kotlin()).toMatch(/if \(promise != null && payload\.requestCode == requestCode\) \{/);
+  });
+
+  it('on Android a row that cannot be read is a pick with nothing chosen; unavailable is kept for a picker that cannot open', () => {
+    expect(kotlin()).toMatch(/catch \(e: Exception\) \{\s*promise\.resolve\(null\)\s*\}/);
+    expect(kotlin().match(/promise\.reject\(UNAVAILABLE/g)).toHaveLength(3);
+  });
+
+  it('section 7 asks for no manifest change for the picker, and says a recipient number is typed or picked', () => {
+    const doc = read('../../../docs/setup/mobile-release.md');
+    const section = doc.slice(doc.indexOf('## 7. Privacy'), doc.indexOf('## 8. '));
+    const row = (name: string) => section.split('\n').find((l) => l.startsWith(`| ${name}`)) ?? '';
+    expect(section).not.toMatch(/contact picker, MUST NOT be turned on before the manifest change/);
+    expect(section).toMatch(/`p2p\.contactPick` needs no manifest change[^.]*\. It MUST NOT be turned on before a native build with the picker/);
+    expect(row('Phone number')).not.toMatch(/typed only/);
+    expect(row('Phone number')).toMatch(/typed, or picked while `p2p\.contactPick` is on, only in the send and invite screens/);
+    expect(row('A picked contact').split('|')[4]?.trim()).toBe('Contacts: not collected (**verify**)');
+  });
+
   it('section 7 says the member picks one number, what leaves the phone and when, and keeps Contacts not collected', () => {
     const doc = read('../../../docs/setup/mobile-release.md');
     const line = doc.split('\n').find((l) => l.startsWith('| A picked contact')) ?? '';

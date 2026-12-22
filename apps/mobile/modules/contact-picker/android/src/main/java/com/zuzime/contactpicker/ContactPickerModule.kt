@@ -60,8 +60,8 @@ class ContactPickerModule : Module() {
           try {
             promise.resolve(row(uri))
           } catch (e: Exception) {
-            // The exception's text could name the row, so it goes nowhere.
-            promise.reject(UNAVAILABLE, "The chosen number could not be read", null)
+            // A row that cannot be read is a pick with nothing chosen. The exception's text could name the row, so it goes nowhere.
+            promise.resolve(null)
           }
         }
       }

@@ -17,7 +17,7 @@ public class ContactPickerModule: Module {
         promise.reject("ERR_PICKER_UNAVAILABLE", "No screen can show the picker")
         return
       }
-      let delegate = PickerDelegate { row in promise.resolve(row) }
+      let delegate = PickerDelegate(PickAnswer { row in promise.resolve(row) })
       let picker = CNContactPickerViewController()
       picker.displayedPropertyKeys = [CNContactPhoneNumbersKey]
       picker.predicateForEnablingContact = NSPredicate(format: "phoneNumbers.@count > 0")
@@ -26,7 +26,7 @@ public class ContactPickerModule: Module {
       picker.delegate = delegate
       picker.modalPresentationStyle = .pageSheet
       picker.presentationController?.delegate = delegate
-      // The picker holds its delegate, so a picker that goes away with no delegate call ends the pick too (`deinit`).
+      // The picker holds its delegate, so a picker that goes away with no delegate call ends the pick too (`PickAnswer`).
       objc_setAssociatedObject(picker, &delegateKey, delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
       presenter.present(picker, animated: true)
     }
@@ -34,38 +34,52 @@ public class ContactPickerModule: Module {
   }
 }
 
-// Answers once: the first of a choice, a close, a swipe down, or the picker being released.
-private final class PickerDelegate: NSObject, CNContactPickerDelegate, UIAdaptivePresentationControllerDelegate {
-  private var answer: (([String: String]?) -> Void)?
+// Answers once: the first row given, or nothing when it is released first. It adopts no UIKit protocol, so its `deinit` is not tied
+// to the main actor.
+private final class PickAnswer {
+  private var pending: (([String: String]?) -> Void)?
 
-  init(answer: @escaping ([String: String]?) -> Void) {
-    self.answer = answer
+  init(_ pending: @escaping ([String: String]?) -> Void) {
+    self.pending = pending
   }
 
   deinit {
-    finish(nil)
+    give(nil)
   }
 
-  private func finish(_ row: [String: String]?) {
-    let pending = answer
-    answer = nil
-    pending?(row)
+  func give(_ row: [String: String]?) {
+    let answer = pending
+    pending = nil
+    answer?(row)
+  }
+}
+
+// A choice, a close and a swipe down each answer; a picker that is released releases this, and with it the answer.
+private final class PickerDelegate: NSObject, CNContactPickerDelegate, UIAdaptivePresentationControllerDelegate {
+  private let answer: PickAnswer
+
+  init(_ answer: PickAnswer) {
+    self.answer = answer
   }
 
   func contactPicker(_ picker: CNContactPickerViewController, didSelect contactProperty: CNContactProperty) {
     guard let number = contactProperty.value as? CNPhoneNumber else {
-      finish(nil)
+      answer.give(nil)
       return
     }
-    let name = CNContactFormatter.string(from: contactProperty.contact, style: .fullName) ?? ""
-    finish(["name": name, "phone": number.stringValue])
+    // The formatter raises on a contact without its name keys, which Swift cannot catch: then the number goes without a name.
+    let contact = contactProperty.contact
+    let name = contact.areKeysAvailable([CNContactFormatter.descriptorForRequiredKeys(for: .fullName)])
+      ? CNContactFormatter.string(from: contact, style: .fullName) ?? ""
+      : ""
+    answer.give(["name": name, "phone": number.stringValue])
   }
 
   func contactPickerDidCancel(_ picker: CNContactPickerViewController) {
-    finish(nil)
+    answer.give(nil)
   }
 
   func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-    finish(nil)
+    answer.give(nil)
   }
 }
