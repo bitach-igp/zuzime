@@ -12,6 +12,7 @@ export interface Customer360 {
   mode: CustomerRecord['mode'];
   memberSince: string;
   flags: string[];
+  riskTier?: CustomerRecord['riskTier'];
   kyc: CustomerRecord['kyc'];
   memberships: CustomerRecord['memberships'];
   /** Available is spendable now (the member's Home shows the same); total adds what is held. */
@@ -77,6 +78,7 @@ export function customer360(c: CustomerRecord, now: Date): Customer360 {
     mode: c.mode,
     memberSince: c.createdAt.slice(0, 10),
     flags,
+    ...(c.riskTier ? { riskTier: c.riskTier } : {}),
     kyc: c.kyc,
     memberships: c.memberships,
     balances: c.accounts.map((a) => ({ id: a.id, currency: a.currency, available: fmt(a.available), holds: fmt(a.holds), total: fmt({ minor: a.available.minor + a.holds.minor, currency: a.currency }) })),
