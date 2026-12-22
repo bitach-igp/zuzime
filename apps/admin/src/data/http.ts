@@ -442,6 +442,7 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     } catch (e) {
       if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new ComplianceOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
       if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
+      if (e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
       return mapError(e);
     }
   };

@@ -27,7 +27,7 @@ export async function POST(request: Request): Promise<Response> {
     return to('done=logged');
   } catch (e) {
     if (e instanceof ComplianceOutcomeUnknownError) return to('error=OUTCOME_UNKNOWN');
-    if (e instanceof AdminDataError) return to(`error=${e.field === 'rate' ? 'RATE_LIMITED' : e.code}`);
+    if (e instanceof AdminDataError) return to(`error=${e.field === 'rate' ? 'RATE_LIMITED' : e.field === 'session' ? 'SESSION_ENDED' : e.code}`);
     throw e;
   }
 }

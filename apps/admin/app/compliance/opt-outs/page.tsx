@@ -1,18 +1,19 @@
 // Phone opt-outs (T-1805, REQ-CMP-002): a stranger who asks not to be texted by an invite. Compliance records one number; the
 // list keeps no readable number, so there is nothing to show here. The API's role and flag checks are the gate.
 import Link from 'next/link';
+import { unstable_rethrow } from 'next/navigation';
 import { canRecordOptOut, optOutDoneWords, optOutErrorWords, PHONE_PROBLEM_WORDS } from '../../../src/compliance/forms.ts';
 import { getAdminData } from '../../../src/data/index.ts';
-import { AdminDataError } from '../../../src/data/types.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 
-/** Whether the recording route is switched off; a flag that cannot be read leaves the form, and the API answers for itself. */
+/** Whether the recording route is switched off; any failure to read the flag leaves the form, and the API answers for itself. */
 async function switchedOff(): Promise<boolean> {
   try {
     const flag = await (await getAdminData()).getFlag('phase1.phoneOptOut');
     return flag?.on === false;
   } catch (e) {
-    if (!(e instanceof AdminDataError)) throw e;
+    // Next's own redirect and not-found pass through.
+    unstable_rethrow(e);
     return false;
   }
 }

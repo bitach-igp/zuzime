@@ -1,6 +1,7 @@
 // T-1805 (REQ-CMP-002): logging a complaint and recording a phone opt-out. The forms, the two action routes and the pages,
 // against the in-memory and the API data layers. A typed phone number or complaint text travels in a request body only.
 import { exportJWK, generateKeyPair } from 'jose';
+import { notFound, redirect } from 'next/navigation';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ADMIN_ROLES_HEADER, ADMIN_SUBJECT_HEADER } from '../auth/proxy.ts';
@@ -9,7 +10,7 @@ import { httpAdminData } from '../data/http.ts';
 import { memoryAdminData } from '../data/memory.ts';
 import type { AdminData } from '../data/types.ts';
 import { gatesFor } from '../providers/release-gates.ts';
-import { parseComplaintForm, parseOptOutForm } from './forms.ts';
+import { complaintProblemWords, parseComplaintForm, parseOptOutForm } from './forms.ts';
 
 let seen = new Headers();
 let current: AdminData;
@@ -101,6 +102,19 @@ describe('complaint', () => {
     expect(problems({ receivedAt: '2026-11-10T12:01' })).toEqual(['received_future']);
     expect(problems({ receivedAt: '2026-11-10T12:00' })).toEqual([]);
     for (const receivedAt of [undefined, '', '2026-02-30T10:00', '2026-11-09T24:00', '2026-11-09', 'yesterday', '2026-11-09T08:30+02:00']) expect(problems({ receivedAt }), String(receivedAt)).toEqual(['received']);
+  });
+});
+
+describe('complaint received long ago', () => {
+  const problems = (receivedAt: string) => {
+    const r = parseComplaintForm({ ...good, receivedAt }, NOW);
+    return r.ok ? [] : r.problems;
+  };
+
+  it('refuses a received time more than 10 years back, a mistyped year included, with words of its own', () => {
+    expect(problems('2016-11-10T12:01')).toEqual([]);
+    for (const at of ['2016-11-10T11:59', '0026-11-09T08:30', '1026-11-09T08:30']) expect(problems(at), at).toEqual(['received_old']);
+    expect(complaintProblemWords('received_old')).toContain('more than 10 years ago');
   });
 });
 
@@ -262,5 +276,88 @@ describe('the opt-out route and page', () => {
 
   it('the two routes have no GET', async () => {
     for (const m of [await import('../../app/compliance/complaints/actions/route.ts'), await import('../../app/compliance/opt-outs/actions/route.ts')]) expect('GET' in m).toBe(false);
+  });
+});
+
+/** Reads that fail: no answer at all, a 5xx, too many requests. */
+const FAILING_READS: [string, () => Promise<Response>][] = [
+  ['no answer', async () => Promise.reject(new TypeError('fetch failed'))],
+  ['500', async () => new Response('<html>', { status: 500 })],
+  ['429', problem(429, 'RATE_LIMITED')],
+];
+const alertText = (html: string) => html.replace(/&#x27;/g, "'");
+
+describe('the pages when the read after a write fails', () => {
+  it('the complaints page keeps its words, says the list could not be read, and shows no empty list', async () => {
+    const cases: [Record<string, string>, string][] = [
+      [{ error: 'OUTCOME_UNKNOWN' }, 'may or may not have been saved'],
+      [{ error: 'RATE_LIMITED' }, 'Too many tries.'],
+      [{ error: 'FORBIDDEN' }, 'Your role cannot log complaints.'],
+      [{ error: 'INVALID' }, 'The API refused the entry'],
+      [{ error: 'SESSION_ENDED' }, 'Your session has expired.'],
+      [{ done: 'logged' }, 'The complaint is logged.'],
+      [{ problem: 'party' }, 'Enter the member'],
+      [{}, 'Complaints'],
+    ];
+    for (const [name, answer] of FAILING_READS) {
+      current = await apiAnswering(answer);
+      for (const [sp, words] of cases) {
+        const page = alertText(await renderComplaints(sp));
+        expect(page, `${name} ${JSON.stringify(sp)}`).toContain(words);
+        expect(page).toContain('The list of complaints could not be read. Reload the page before sending anything again.');
+        expect(page).not.toContain('<table');
+        expect(page).not.toMatch(/no complaints/i);
+        // After an unknown outcome the form waits for the list; otherwise a complaint can still be logged.
+        expect(page.includes('<form'), `${name} ${JSON.stringify(sp)}`).toBe(sp['error'] !== 'OUTCOME_UNKNOWN');
+      }
+      expect(await renderComplaints({ error: 'OUTCOME_UNKNOWN' })).toContain('The form is hidden until the list can be read, so that the same complaint is not logged twice.');
+    }
+    current = memoryAdminData();
+    const read = await renderComplaints({ error: 'OUTCOME_UNKNOWN' });
+    expect(read).toContain('<table');
+    expect(read).toContain('<form');
+    expect(read).not.toContain('could not be read');
+  });
+
+  it('the opt-outs page keeps its words and its form', async () => {
+    const cases: [Record<string, string>, string][] = [
+      [{ error: 'OUTCOME_UNKNOWN' }, 'Send it again'],
+      [{ error: 'RATE_LIMITED' }, 'Too many tries.'],
+      [{ error: 'FORBIDDEN' }, 'Only Zuz compliance records phone opt-outs.'],
+      [{ error: 'UNAVAILABLE' }, 'not available now'],
+      [{ error: 'INVALID' }, 'The API refused the number'],
+      [{ error: 'SESSION_ENDED' }, 'Your session has expired.'],
+      [{ done: 'recorded' }, 'Recorded.'],
+      [{ done: 'known' }, 'Already on the list.'],
+      [{ problem: 'phone' }, 'international form'],
+    ];
+    for (const [name, answer] of FAILING_READS) {
+      current = await apiAnswering(answer);
+      for (const [sp, words] of cases) {
+        const page = await renderOptOuts(sp);
+        expect(page, `${name} ${JSON.stringify(sp)}`).toContain(words);
+        expect(page).toContain('<form');
+      }
+    }
+  });
+
+  it('a redirect or not-found from Next passes through both pages', async () => {
+    for (const control of [() => redirect('/auth/sign-in'), () => notFound()]) {
+      current = { ...memoryAdminData(), listComplaints: async () => control(), getFlag: async () => control() };
+      await expect(renderComplaints()).rejects.toHaveProperty('digest');
+      await expect(renderOptOuts()).rejects.toHaveProperty('digest');
+    }
+  });
+});
+
+describe('an ended session', () => {
+  it('is said as such by both forms, never as a missing role', async () => {
+    current = await apiAnswering(problem(401, 'UNAUTHENTICATED'));
+    expect(location(await send('complaints', complaintFields()))).toBe('/compliance/complaints?error=SESSION_ENDED');
+    expect(location(await send('opt-outs', { action: 'record', phone: PHONE }))).toBe('/compliance/opt-outs?error=SESSION_ENDED');
+    current = memoryAdminData();
+    expect(await renderComplaints({ error: 'SESSION_ENDED' })).toContain('Your session has expired. Sign in again.');
+    await optOutsOn();
+    expect(await renderOptOuts({ error: 'SESSION_ENDED' })).toContain('Your session has expired. Sign in again.');
   });
 });
