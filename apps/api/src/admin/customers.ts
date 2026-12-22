@@ -5,10 +5,13 @@
 import { isUuidShape, toWire, type Currency } from '@zuz/domain';
 import type { AuditService } from '../audit/service.ts';
 import type { IdentityRepository, UserAccount } from '../auth/repository.ts';
+import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import { iso } from '../dates.ts';
+import type { P2pLimitService, RiskTier } from '../p2p/limits.ts';
+import { RISK_TIER_FLAG } from '../p2p/risk-tier-change.ts';
 
 export interface CustomerSummary {
   partyId: string;
@@ -40,6 +43,8 @@ export interface FeeAuthorizationView {
 
 export interface Customer360 extends CustomerSummary {
   restrictedUntil?: string;
+  /** The member's risk level (T-1912); present only while `compliance.riskTierChange` is on. */
+  riskTier?: RiskTier;
   /**
    * From identity.kyc_session (T-0925): verified at the highest approved tier, else the latest session's
    * state (review reads as pending); `none` before any session. Never a document or an image: none is stored.
@@ -62,6 +67,8 @@ export interface CustomerReadModelDeps {
   identity: IdentityRepository;
   ledger: PostgresLedger;
   audit: AuditService;
+  flags: FeatureFlags;
+  limits: Pick<P2pLimitService, 'tierOf'>;
 }
 
 const E164 = /^\+[1-9]\d{5,14}$/;
@@ -98,7 +105,8 @@ export class CustomerReadModel {
     return Promise.all(users.map((u) => this.summary(u)));
   }
 
-  async get(partyId: string): Promise<Customer360 | undefined> {
+  /** The reason of a risk level change is for the roles that read it: without `riskReasons` the audit entry stays and its reason is empty. */
+  async get(partyId: string, opts: { riskReasons?: boolean } = {}): Promise<Customer360 | undefined> {
     const user = await this.d.identity.findUser(partyId);
     if (!user) return undefined;
     const [summary, restriction, memberships, purses, kyc, cards, openCases, consents, grants, feeAuthorizations, audit] = await Promise.all([
@@ -114,8 +122,10 @@ export class CustomerReadModel {
       this.feeAuthorizations(partyId),
       this.d.audit.list(partyId, AUDIT_TAIL),
     ]);
+    const riskTier = (await this.d.flags.isOn(RISK_TIER_FLAG)) ? await this.d.limits.tierOf(partyId) : undefined;
     return {
       ...summary,
+      ...(riskTier ? { riskTier } : {}),
       ...(restriction ? { restrictedUntil: restriction.until } : {}),
       kyc,
       memberships,
@@ -125,7 +135,7 @@ export class CustomerReadModel {
       consents,
       grants,
       feeAuthorizations,
-      audit: audit.map((e) => ({ at: e.at, actorId: e.actorId, actorRole: e.actorRole, action: e.action, reason: e.reason })),
+      audit: audit.map((e) => ({ at: e.at, actorId: e.actorId, actorRole: e.actorRole, action: e.action, reason: !opts.riskReasons && e.action.startsWith('risk_tier.') ? '' : e.reason })),
     };
   }
 
