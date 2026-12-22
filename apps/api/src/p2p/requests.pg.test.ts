@@ -1,0 +1,225 @@
+// T-1885 on real Postgres (REQ-PAY-004, REQ-LED-001): `pay` against `decline`, `cancel` and a second `pay` on two connections,
+// in both orders, gives one outcome each time and a balanced ledger. PGlite is one connection and cannot overlap them. An owner
+// transaction holds the request row, the two calls are parked behind it in the order under test, then released.
+// Runs only when TEST_PG_URL (owner: seeds, the row lock, `pg_stat_activity`, the reads) and TEST_PG_URL_APP (`club_app`: the app
+// under test) both name a migrated Postgres 16. "Waiting" is observed in `pg_stat_activity` (bounded), never slept for.
+// Every party and key is random per run.
+import { randomBytes } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { money } from '@zuz/domain';
+import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
+import { SimulatorHost } from '@zuz/simulators';
+import { InMemoryIdentityRepository } from '../auth/repository.ts';
+import { generateSigningKey } from '../auth/tokens.ts';
+import { StaticFlags } from '../billing/capabilities.ts';
+import { createApp, type App } from '../app.ts';
+import { createPgDatabase, type PgDatabase } from '../pg.ts';
+import { dispatch } from '../server.ts';
+import { freshSimulatorIds } from '../test-sim-ids.ts';
+import { payKey, REQUEST_TTL_MS } from './requests.ts';
+import { runSend, settleKey } from './send.ts';
+
+const ownerUrl = process.env['TEST_PG_URL'];
+const appUrl = process.env['TEST_PG_URL_APP'];
+const run = ownerUrl && appUrl ? describe : describe.skip;
+const NOW = new Date('2026-12-10T09:00:00Z');
+const WAIT_MS = 10_000;
+const rnd = () => randomBytes(6).toString('hex');
+const phone = () => `+9725${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
+
+run('one outcome per payment request on real Postgres', () => {
+  let owner: PgDatabase;
+  let appDb: PgDatabase;
+  let seed: App;
+  let sut: App;
+
+  async function member(): Promise<string> {
+    const s = seed.services;
+    const started = await s.otp.start({ phone: phone(), locale: 'he' });
+    const verified = await s.otp.verify({ otpId: started.otpId, code: SIM_OTP_CODE, purpose: 'register' });
+    const device = new SimPasskeyDevice();
+    const deviceId = `d-${rnd()}`;
+    const r1 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId, deviceName: 'Noa' });
+    const r2 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId, deviceName: 'Noa', response: await device.register(r1.options!) });
+    const principal = await s.tokens.verifyAccess(r2.tokens!.accessToken);
+    const session = await s.kyc.start(principal.partyId, 'T1', `kyc-${principal.partyId}`, NOW);
+    await dispatch(seed, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt-${principal.partyId}`, sessionId: session.sessionId, status: 'approved' }), now: NOW });
+    return principal.partyId;
+  }
+  async function fund(partyId: string, minor: bigint, tag = 'first'): Promise<void> {
+    const wallet = await seed.services.accounts.memberAccount(partyId, 'wallet', 'ILS');
+    const partner = await seed.services.accounts.systemAccount('partner_settlement', 'ILS');
+    await seed.services.ledger.post({ idempotencyKey: `load:${partyId}:${tag}`, kind: 'load', postings: [{ accountId: partner, currency: 'ILS', amountMinor: minor }, { accountId: wallet, currency: 'ILS', amountMinor: -minor }] });
+  }
+  const available = async (partyId: string) => (await seed.services.accounts.purses(partyId)).find((p) => p.currency === 'ILS')!.available.minor;
+
+  beforeAll(async () => {
+    owner = createPgDatabase(ownerUrl!, { max: 4 });
+    appDb = createPgDatabase(appUrl!, { max: 8, statementTimeoutMs: 20_000 });
+    expect((await appDb.query<{ u: string }>('select current_user as u')).rows[0]!.u).toBe('club_app');
+    const host = new SimulatorHost();
+    freshSimulatorIds([host]);
+    const common = { identity: new InMemoryIdentityRepository(), registry: host.registry, market: 'IL' as const, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'p2p.enabled': true }) };
+    seed = createApp({ ...common, db: owner });
+    sut = createApp({ ...common, db: appDb });
+  }, 90_000);
+  afterAll(async () => { await owner.close(); await appDb.close(); });
+
+  /** Polls until at least `n` club_app backends wait on a lock. */
+  async function waitForWaiters(n: number): Promise<void> {
+    const deadline = Date.now() + WAIT_MS;
+    for (;;) {
+      const r = await owner.query<{ c: string }>(`select count(*)::text as c from pg_stat_activity where datname = current_database() and usename = 'club_app' and wait_event_type = 'Lock'`);
+      if (Number(r.rows[0]!.c) >= n) return;
+      if (Date.now() > deadline) throw new Error(`fewer than ${n} calls waiting after ${WAIT_MS} ms`);
+      await new Promise((r2) => setTimeout(r2, 25));
+    }
+  }
+
+  /** Parks `first`, then `second`, behind a held lock on the request row, releases it and returns both results. */
+  async function overlap(requestId: string, first: () => Promise<unknown>, second: () => Promise<unknown>): Promise<[PromiseSettledResult<unknown>, PromiseSettledResult<unknown>]> {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let locked!: () => void;
+    const got = new Promise<void>((r) => (locked = r));
+    const holder = owner.transaction(async (tx) => {
+      await tx.query('select 1 from ops.payment_request where id = $1 for update', [requestId]);
+      locked();
+      await gate;
+    });
+    await got;
+    const calls: Promise<unknown>[] = [];
+    try {
+      calls.push(first());
+      calls[0]!.catch(() => undefined);
+      await waitForWaiters(1);
+      calls.push(second());
+      calls[1]!.catch(() => undefined);
+      await waitForWaiters(2);
+    } finally {
+      release();
+      await holder;
+    }
+    return (await Promise.allSettled(calls)) as [PromiseSettledResult<unknown>, PromiseSettledResult<unknown>];
+  }
+
+  async function open() {
+    const [a, b] = [await member(), await member()];
+    await fund(b, 20_000n);
+    const req = await sut.services.requests.create(a, { payerPartyId: b, amount: { minor: '5000', currency: 'ILS' } }, `t1885-${rnd()}`, NOW);
+    return { a, b, id: req.id };
+  }
+  const pay = (b: string, id: string) => () => sut.services.requests.pay(b, id, NOW);
+  const journals = async (id: string) =>
+    (await owner.query<{ n: number }>(`select count(*)::int as n from ledger.journal j join ops.transfer t on t.id = j.transfer_id where t.idempotency_key like $1`, [`${payKey(id)}%`])).rows[0]!.n;
+  const unbalanced = async (id: string) =>
+    (await owner.query(`select p.currency from ledger.posting p join ledger.journal j on j.id = p.journal_id join ops.transfer t on t.id = j.transfer_id where t.idempotency_key like $1 group by p.currency having sum(p.amount_minor) <> 0`, [`${payKey(id)}%`])).rows.length;
+
+  const answers = [
+    ['decline', 'declined', (_a: string, b: string, id: string) => () => sut.services.requests.decline(b, id, NOW)],
+    ['cancel', 'cancelled', (a: string, _b: string, id: string) => () => sut.services.requests.cancel(a, id, NOW)],
+  ] as const;
+
+  it.each(answers)('%s ahead of pay: the request is %s and nothing is posted', async (_verb, status, answer) => {
+    const { a, b, id } = await open();
+    const [first, second] = await overlap(id, answer(a, b, id), pay(b, id));
+    expect(first).toMatchObject({ status: 'fulfilled', value: { status } });
+    expect(second).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT', extra: { requestStatus: status } } });
+    expect(await sut.services.requests.get(id)).toMatchObject({ status });
+    expect(await journals(id)).toBe(0);
+    expect(await available(b)).toBe(20_000n);
+    expect(await available(a)).toBe(0n);
+  });
+
+  it.each(answers)('pay ahead of %s: the request is paid once and the other answer is a conflict', async (_verb, _status, answer) => {
+    const { a, b, id } = await open();
+    const [first, second] = await overlap(id, pay(b, id), answer(a, b, id));
+    expect(first).toMatchObject({ status: 'fulfilled', value: { status: 'paid', transfer: { state: 'settled' } } });
+    expect(second).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT', extra: { requestStatus: 'paid' } } });
+    expect(await journals(id)).toBe(1);
+    expect(await unbalanced(id)).toBe(0);
+    expect(await available(b)).toBe(15_000n);
+    expect(await available(a)).toBe(5_000n);
+  });
+
+  it('pay ahead of the expiry sweep: the request stays paid', async () => {
+    const { b, id } = await open();
+    const [first] = await overlap(id, pay(b, id), () => sut.services.requests.expireDue(new Date(NOW.getTime() + REQUEST_TTL_MS)));
+    expect(first).toMatchObject({ status: 'fulfilled', value: { status: 'paid' } });
+    expect(await sut.services.requests.get(id)).toMatchObject({ status: 'paid' });
+  });
+
+  it('pay against a second pay: one transfer, one journal, and both answer it', async () => {
+    const { a, b, id } = await open();
+    const [first, second] = await overlap(id, pay(b, id), pay(b, id));
+    expect(first).toMatchObject({ status: 'fulfilled', value: { status: 'paid', transfer: { state: 'settled' } } });
+    expect(second).toMatchObject({ status: 'fulfilled', value: { status: 'paid' } });
+    const ids = [first, second].map((r) => (r as PromiseFulfilledResult<{ transferId: string }>).value.transferId);
+    expect(ids[0]).toBe(ids[1]);
+    expect(await journals(id)).toBe(1);
+    expect(await unbalanced(id)).toBe(0);
+    expect(await available(b)).toBe(15_000n);
+    expect(await available(a)).toBe(5_000n);
+  });
+
+  it('a refusal for funds and a post of the same send key give one outcome: failed with no journal, or posted with one', async () => {
+    const [a, b] = [await member(), await member()];
+    await fund(b, 1_000n);
+    const p2p = sut.services.p2p;
+    const input = { fromPartyId: b, toPartyId: a, amount: money(5_000n, 'ILS') };
+    const key = `t1885-same-${rnd()}`;
+    await p2p.submit(await p2p.begin(input, key, NOW), NOW);
+
+    // The first run is refused for funds and stops just before it ends the transfer.
+    let refused!: () => void;
+    const atFail = new Promise<void>((r) => (refused = r));
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    const transfers = sut.services.transfers;
+    const apply = transfers.apply.bind(transfers);
+    const spy = vi.spyOn(transfers, 'apply').mockImplementation(async (id, event, ...rest) => {
+      if (event === 'fail') {
+        refused();
+        await gate;
+      }
+      return apply(id, event, ...rest);
+    });
+    const first = runSend(p2p, input, key, NOW);
+    first.catch(() => undefined);
+    await atFail;
+    await fund(b, 10_000n, 'top-up');
+
+    // The second run posts, and is parked inside its posting transaction on the sender's balance row.
+    const wallet = await seed.services.accounts.memberAccount(b, 'wallet', 'ILS');
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let locked!: () => void;
+    const got = new Promise<void>((r) => (locked = r));
+    const holder = owner.transaction(async (tx) => {
+      await tx.query('select 1 from ops.account_balance where account_id = $1 for update', [wallet]);
+      locked();
+      await held;
+    });
+    await got;
+    const second = runSend(p2p, input, key, NOW);
+    second.catch(() => undefined);
+    try {
+      await waitForWaiters(1);
+      go();
+      // The first run's end of the transfer either waits behind the post or has gone through.
+      await Promise.race([first.catch(() => undefined), waitForWaiters(2)]);
+    } finally {
+      go();
+      release();
+      await holder;
+    }
+    const [r1, r2] = await Promise.allSettled([first, second]);
+    spy.mockRestore();
+    expect(r1).toMatchObject({ status: 'rejected', reason: { code: 'INSUFFICIENT_FUNDS' } });
+    expect(r2).toMatchObject({ status: 'fulfilled' });
+    expect((await sut.services.transfers.byKey(key))!.state).toBe('settled');
+    expect((await owner.query<{ n: number }>(`select count(*)::int as n from ledger.journal where idempotency_key = $1`, [settleKey(key)])).rows[0]).toEqual({ n: 1 });
+    expect(await available(b)).toBe(6_000n);
+    expect(await available(a)).toBe(5_000n);
+  });
+});

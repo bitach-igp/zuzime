@@ -4083,13 +4083,37 @@ export interface paths {
             readonly path?: never;
             readonly cookie?: never;
         };
-        readonly get?: never;
+        /**
+         * Your own payouts, newest first
+         * @description REQ-PO-001, REQ-PO-002 (T-1774). The signed-in member's own payouts, cursor-paged; a cursor this API did not give answers 422 VALIDATION_FAILED. Read only, no step-up. Behind payouts.nium (404 FEATURE_OFF).
+         */
+        readonly get: operations["listPayouts"];
         readonly put?: never;
         /**
          * Pay out ILS to a validated payee
          * @description REQ-PO-001/002. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). New payees over ₪2,000 cool off 24 h. Idempotent.
          */
         readonly post: operations["createPayout"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/payouts/{id}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * One of your own payouts
+         * @description REQ-PO-001, REQ-PO-002 (T-1774). The signed-in member's own payout. Another member's, an institution's, an unknown and a badly formed id all answer 404 NOT_FOUND. Read only, no step-up. Behind payouts.nium (404 FEATURE_OFF).
+         */
+        readonly get: operations["getPayout"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -4283,6 +4307,26 @@ export interface paths {
          * @description REQ-WAL-014. Clears the enrolment's funder. Waits for a confirm already in progress on the same enrolment. removed is true when this call cleared a funder, false when none was set (a retry after a lost answer is 200 removed false, not an error). current is absent - no funder is set at the remove's commit. candidates, with their names and verified status, are read after the commit, as getPerDiemFunder reads them. The funder's next listing or report answers as for a stranger. Needs no key and no step-up, because removing a view only protects the member. Behind wallet.perDiem.
          */
         readonly delete: operations["removePerDiemFunder"];
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/per-diem/{id}/recipients/resolve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Who the caller's per-diem can pay, by phone or member id
+         * @description REQ-PAY-001 (T-1732). Bearer, `p2p.enabled`, `wallet.perDiem` and a per-diem provider (FEATURE_OFF otherwise); nothing is created, and no Idempotency-Key or step-up is asked: it is a read. `{id}` is the caller's own enrolment, `verified` or `active`, with a per-diem account; anything else is NOT_FOUND. A recipient is another student of the same institution who can be paid now; the answer is their id and the name they set. Everyone else (no member, a member who cannot receive, a member with no per-diem, a member of another institution) is one and the same NOT_FOUND, which never says which. The caller's own number or member id is VALIDATION_FAILED. The lookups share the count of /p2p/recipients/resolve: 30 a minute per member over both; the 31st answers RATE_LIMITED.
+         */
+        readonly post: operations["resolvePerDiemRecipient"];
+        readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
         readonly patch?: never;
@@ -5936,7 +5980,7 @@ export interface components {
         readonly KybRecord: {
             /** @description What an approval would be refused for today; empty when it is supported */
             readonly blocking: readonly string[];
-            /** @description The latest check of each kind for the institution and each person */
+            /** @description The latest check of each kind for the institution and each person, then any older screening hit that still counts: one not disposed of, or a true match with no later clear from the provider */
             readonly checks: readonly components["schemas"]["KybCheck"][];
             readonly decision: components["schemas"]["KybDecision"];
             /** Format: uuid */
@@ -6157,6 +6201,32 @@ export interface components {
         };
         readonly MemberIntentPage: {
             readonly items: readonly components["schemas"]["MemberIntent"][];
+        };
+        /** @description A member's own payout as they read it (T-1774). The full IBAN is never returned. */
+        readonly MemberPayout: {
+            readonly amount: components["schemas"]["Money"];
+            /** @description Present and true while cancelPayout would cancel it */
+            readonly cancellable?: boolean;
+            /** Format: date-time */
+            readonly createdAt: string;
+            /** @description Why it failed, on a failed or reversed payout */
+            readonly failureCode?: string;
+            /** Format: uuid */
+            readonly id: string;
+            readonly payee: {
+                readonly ibanLast4: string;
+                /** @description Member-entered text */
+                readonly name: string;
+            };
+            /** @description Member-entered text */
+            readonly reference: string;
+            /**
+             * Format: date-time
+             * @description Set while a new payee over ₪2,000 cools off
+             */
+            readonly scheduledFor?: string;
+            /** @enum {string} */
+            readonly state: "cooling_off" | "awaiting_second_approval" | "submitted" | "processing" | "settled" | "failed" | "reversed" | "cancelled";
         };
         readonly Membership: {
             /**
@@ -6405,6 +6475,12 @@ export interface components {
         readonly PerDiemCard: {
             /** @enum {string} */
             readonly status: "active" | "frozen" | "closed" | "lost" | "stolen";
+        };
+        readonly PerDiemRecipient: {
+            /** @description The first name and last initial the recipient set; absent when they set none. Member text */
+            readonly displayName?: string;
+            /** Format: uuid */
+            readonly partyId: string;
         };
         readonly PerDiemReport: {
             readonly account: {
@@ -13812,6 +13888,33 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly listPayouts: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: string;
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Payouts */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["MemberPayout"][];
+                        readonly nextCursor?: string;
+                    };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly createPayout: {
         readonly parameters: {
             readonly query?: never;
@@ -13837,6 +13940,29 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["Payout"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getPayout: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The payout */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["MemberPayout"];
                 };
             };
             readonly default: components["responses"]["Problem"];
@@ -14238,6 +14364,38 @@ export interface operations {
                         };
                         readonly removed: boolean;
                     };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly resolvePerDiemRecipient: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly memberId?: string;
+                    /** @description International form */
+                    readonly phone?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The recipient */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["PerDiemRecipient"];
                 };
             };
             readonly default: components["responses"]["Problem"];
