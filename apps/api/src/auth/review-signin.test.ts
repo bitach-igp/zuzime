@@ -135,7 +135,11 @@ describe('the reviewer sign-in path on the composed auth port (T-1213)', () => {
   it('a registration response replayed, on the instance that never saw it, is refused: the ceremony table is what consumes it', async () => {
     // A signed-in member adds a second device. The ceremony starts on A and completes on B; B's adapter has the challenge in its own memory,
     // A's does not, so a replay on A is refused by the ceremony table alone (`takeCeremony`, one UPDATE ... WHERE consumed_at IS NULL).
-    const auth = { authorization: `Bearer ${bearer}` };
+    const signedIn = { authorization: `Bearer ${bearer}` };
+    // T-1740: adding a device carries a step-up of this session.
+    const { options: assertion } = asJson<{ options: PasskeyAuthenticationOptions }>(await call(apps.a, '/v1/auth/step-up', {}, signedIn));
+    const { stepUpToken } = asJson<{ stepUpToken: string }>(await call(apps.a, '/v1/auth/step-up', { response: await device.authenticate(assertion) }, signedIn));
+    const auth = { ...signedIn, 'x-step-up': stepUpToken };
     const second = new SoftwareAuthenticator(STAGING_ORIGIN);
     const body = { deviceId: 'review-tablet', deviceName: 'Tablet' };
     const { options } = asJson<{ options: PasskeyRegistrationOptions }>(await call(apps.a, '/v1/auth/passkeys/register', body, auth));
