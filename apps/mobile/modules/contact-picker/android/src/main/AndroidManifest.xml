@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- T-1923: Android 11 and later list here what the app looks for on the phone. No permission is asked for. -->
+  <queries>
+    <intent>
+      <action android:name="android.intent.action.PICK" />
+      <data android:mimeType="vnd.android.cursor.dir/phone_v2" />
+    </intent>
+  </queries>
+</manifest>
