@@ -96,4 +96,10 @@ describe('/healthz (T-0047)', () => {
     expect(re.test('/healthz-report')).toBe(true);
     expect(re.test('/roster/healthz')).toBe(true);
   });
+
+  it('the proxy matcher covers /staff-invite (T-1802)', () => {
+    const src = fs.readFileSync(path.join(APP, 'proxy.ts'), 'utf8');
+    const re = new RegExp(`^${/matcher: \['([^']+)'\]/.exec(src)![1]!}$`);
+    expect(re.test('/staff-invite')).toBe(true);
+  });
 });

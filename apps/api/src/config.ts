@@ -62,6 +62,18 @@ const sendWizardOrganizations = z.string().transform((raw, ctx): { id: string; n
   return out;
 });
 
+/** T-1902: the most enrolments `PERDIEM_TEST_ENROLMENTS` may name. */
+const PERDIEM_TEST_ENROLMENTS_MAX = 20;
+const ENROLMENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** A comma list of distinct lower-case uuids, no spaces. The message never quotes the value. */
+const perDiemTestEnrolments = z.string().transform((raw, ctx): readonly string[] => {
+  const ids = raw.split(',');
+  if (ids.length <= PERDIEM_TEST_ENROLMENTS_MAX && ids.every((id) => ENROLMENT_ID.test(id)) && new Set(ids).size === ids.length) return ids;
+  ctx.addIssue({ code: 'custom', message: `must be a comma list of 1 to ${PERDIEM_TEST_ENROLMENTS_MAX} distinct lower-case enrolment uuids, with no spaces or empty entry` });
+  return z.NEVER;
+});
+
 /** A bare lower-case host name (T-1453): no scheme, path, port, wildcard or credentials. */
 const REDIRECT_HOST = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
 
@@ -488,6 +500,8 @@ const shared = {
   /** The binding mode recorded for the port: `sandbox` (default, whatever the base URL) or `live`, only when set explicitly. Not part of the all-or-nothing set. */
   CROWDED_BINDING: z.enum(['sandbox', 'live']).default('sandbox'),
   CROWDED_API_TOKEN: secret().optional(),
+  /** T-1902: outside production, the enrolments a per-diem may be opened for. Unset or empty: none. Refused in production or with a live binding (`load`). */
+  PERDIEM_TEST_ENROLMENTS: perDiemTestEnrolments.optional(),
   /** T-1192: which provider backs the per-diem and card ports. `sim` by default; `crowded` needs CROWDED_BASE_URL, CROWDED_API_TOKEN and CROWDED_MEMBER_HMAC_KEY. */
   PROVIDER_MEMBER_ACCOUNT: z.enum(['sim', 'crowded']).default('sim'),
   /** At least 32 characters, no default: it keys the hashes the per-diem and card adapters store. */
@@ -896,16 +910,32 @@ const missingProviderKeys = (env: Record<string, string | undefined>): string[] 
   return missing;
 };
 
-/** `loadConfig`, plus the provider credential-set check reported alongside any other problem rather than behind it. */
+/**
+ * T-1902: production and a live bank binding take no test enrolments. Read from the raw env, because `loadConfig` drops an empty string and
+ * the key is refused even when present and empty.
+ */
+const testEnrolmentProblems = (env: Record<string, string | undefined>): string[] => {
+  if (env['PERDIEM_TEST_ENROLMENTS'] === undefined) return [];
+  return [
+    ...(env['APP_ENV'] === 'prod' ? ['PERDIEM_TEST_ENROLMENTS: must not be set when APP_ENV=prod'] : []),
+    ...(env['CROWDED_BINDING'] === 'live' ? ['PERDIEM_TEST_ENROLMENTS: must not be set when CROWDED_BINDING=live'] : []),
+  ];
+};
+
+/** `loadConfig`, plus the raw-env checks (provider credential sets, test enrolments) reported alongside any other problem rather than behind it. */
 const load = <S extends Parameters<typeof loadConfig>[0]>(schema: S, env: Record<string, string | undefined>): Config<S> => {
+  const refused = testEnrolmentProblems(env);
+  let config: Config<S>;
   try {
-    return loadConfig(schema, env);
+    config = loadConfig(schema, env);
   } catch (e) {
     if (!(e instanceof ConfigError)) throw e;
     const extra = missingProviderKeys(env).filter((k) => !e.missing.includes(k));
-    if (extra.length === 0) throw e;
-    throw new ConfigError([...e.missing, ...extra], e.invalid);
+    if (extra.length === 0 && refused.length === 0) throw e;
+    throw new ConfigError([...e.missing, ...extra], [...e.invalid, ...refused]);
   }
+  if (refused.length > 0) throw new ConfigError([], refused);
+  return config;
 };
 
 export const loadApiConfig = (env: Record<string, string | undefined>): ApiConfig => load(apiConfigSchema, env);
