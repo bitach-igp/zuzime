@@ -118,8 +118,8 @@ export class ApprovalService {
   }
 
   /** Marks an open request expired, once: the one place this write lives. A request already decided is left as it is. */
-  async expire(requestId: string, now: Date): Promise<void> {
-    await this.db.query(`update ops.approval_request set status = 'expired', decided_at = $2 where id = $1 and status in ('pending','awaiting_second_approval')`, [requestId, now]);
+  async expire(requestId: string, now: Date, tx: SqlClient = this.db): Promise<void> {
+    await tx.query(`update ops.approval_request set status = 'expired', decided_at = $2 where id = $1 and status in ('pending','awaiting_second_approval')`, [requestId, now]);
   }
 
   /**
