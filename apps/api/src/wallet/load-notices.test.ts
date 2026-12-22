@@ -1,12 +1,15 @@
 // TST-WAL-003, TST-NOT-001 load notices (T-1782, REQ-WAL-003, REQ-NOT-001): the member is told once when a bank or payment-page load is released, returned or
 // fails. Real loads over the funding simulator in PGlite, told by the sweep through a real NotifyService, the Postgres preference store and the NotifySimulator.
 // Each test works in its own stretch of days, so no sweep meets an earlier test's loads inside its 48 hour window.
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { money, uuidv7 } from '@zuz/domain';
+import { money, Secret, uuidv7 } from '@zuz/domain';
 import { fixedClock, NotifyError, NotifyService, NotifySimulator, type AdvanceableClock, type Delivery, type Notification } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
@@ -14,7 +17,7 @@ import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { Transfer } from '../transfers/service.ts';
 import { PAGE_EXPIRED } from './load-cases.ts';
-import { LoadNotices, noticeLocale, type LoadNoticesDeps } from './load-notices.ts';
+import { LOAD_NOTICE_MAX_PAGES, LoadNotices, noticeLocale, type LoadNoticesDeps } from './load-notices.ts';
 import type { LoadInput } from './loads.ts';
 import { MEMBER_CLOSED } from './member-closed.ts';
 
@@ -37,12 +40,17 @@ let seq = 0;
 class Channel extends NotifySimulator {
   throwNext = 0;
   failPush = false;
+  throwSms = 0;
   keys: string[] = [];
   override async send(n: Notification, key: string): Promise<Delivery> {
     this.keys.push(key);
     if (this.throwNext > 0) {
       this.throwNext -= 1;
       throw new NotifyError('PROVIDER_UNAVAILABLE', 'Simulated channel outage');
+    }
+    if (n.channel === 'sms' && this.throwSms > 0) {
+      this.throwSms -= 1;
+      throw new NotifyError('PROVIDER_UNAVAILABLE', 'Simulated SMS outage');
     }
     if (n.channel === 'push' && this.failPush) return { messageId: `msg-failed-${this.keys.length}`, channel: 'push', status: 'failed', failureCode: 'INVALID_RECIPIENT' };
     return super.send(n, key);
@@ -97,9 +105,9 @@ async function funded(): Promise<{ funder: Person; member: Person }> {
 
 const USD = (n: bigint) => money(n, 'USD');
 /** A load through the service over the funding simulator: a bank load comes back on hold, `pm_declined` fails it unheld. */
-async function load(payer: Person, member: Person = payer, o: { method?: 'ach' | 'apple_pay'; pm?: string; minor?: string } = {}): Promise<Transfer> {
+async function load(payer: Person, member: Person = payer, o: { method?: 'ach' | 'apple_pay'; pm?: string; minor?: string; purse?: 'ILS' } = {}): Promise<Transfer> {
   const key = `notice-load-${seq++}`;
-  await app.services.loads.request(payer.id, { memberPartyId: member.id, amount: { minor: o.minor ?? '10000', currency: 'USD' }, method: o.method ?? 'ach', paymentMethodId: o.pm ?? 'pm_bank' }, key, now);
+  await app.services.loads.request(payer.id, { memberPartyId: member.id, amount: { minor: o.minor ?? '10000', currency: 'USD' }, method: o.method ?? 'ach', paymentMethodId: o.pm ?? 'pm_bank', ...(o.purse ? { purseCurrency: o.purse } : {}) }, key, now);
   return (await app.services.transfers.byKey(key))!;
 }
 /** A load as the workflow leaves it before the vendor answers, for the ends the simulator's pull does not reach. */
@@ -111,7 +119,7 @@ const release = (t: Transfer) => app.services.loads.release(t, now);
 const returned = (t: Transfer, code = 'R01_INSUFFICIENT') => app.services.loads.fail(t, code, now);
 
 const marker = async (t: Transfer) => (await db.query<{ value: string }>(`select value from ops.workflow_marker where kind = 'load_notice' and subject_id = $1`, [t.id])).rows[0]?.value;
-const sms = (who: Person, template: string, t: Transfer) => ({ channel: 'sms', to: who.phone, template, locale: 'en', category: 'money', data: { amount: t.amount.minor.toString(), currency: 'USD', transferId: t.id } });
+const sms = (who: Person, template: string, t: Transfer, m = t.amount) => ({ channel: 'sms', to: who.phone, template, locale: 'en', category: 'money', data: { amount: m.minor.toString(), currency: m.currency, transferId: t.id } });
 const messages = () => port.sent.map(({ messageId: _id, ...m }) => m);
 
 describe('TST-WAL-003 load notices (T-1782)', () => {
@@ -166,6 +174,23 @@ describe('TST-WAL-003 load notices (T-1782)', () => {
     }
   });
 
+  it('a release of a converted load tells what reached the purse, and a return tells the payer what they paid', async () => {
+    await app.services.rates.publishFromPort('USD/ILS', 3_700_000n, now);
+    const own = await person();
+    const { funder, member } = await funded();
+    const mine = await load(own, own, { purse: 'ILS' });
+    const theirs = await load(funder, member, { purse: 'ILS', minor: '2500' });
+    const back = await load(funder, member, { purse: 'ILS', minor: '700' });
+    await release(mine);
+    await release(theirs);
+    await returned(back);
+    expect([mine, theirs].map((t) => t.conversion!.received.currency)).toEqual(['ILS', 'ILS']);
+
+    expect(await sweep()).toEqual(counts({ scanned: 3, sent: 3 }));
+    expect(messages()).toEqual(expect.arrayContaining([sms(own, 'wallet.load.released', mine, mine.conversion!.received), sms(member, 'wallet.load.released', theirs, theirs.conversion!.received), sms(funder, 'wallet.load.returned', back)]));
+    expect(back.amount).toEqual(USD(700n));
+  });
+
   it('a payment-page load that fails is told', async () => {
     const a = await person();
     const t = await returned(await submitted(a), 'VENDOR_FAILED');
@@ -194,6 +219,23 @@ describe('TST-WAL-003 load notices (T-1782)', () => {
     expect(port.sent).toHaveLength(0);
   });
 
+  it('is not told of a return of a load refused because the account closed, held or not', async () => {
+    const a = await person();
+    const users = new PostgresIdentityRepository(db, createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) }));
+    await users.createUser({ partyId: a.id, phone: a.phone, status: 'active', roles: [], createdAt: now.toISOString() } as unknown as Parameters<InMemoryIdentityRepository['createUser']>[0]);
+    const held = await load(a);
+    const unheld = await submitted(a, { method: 'ach' });
+    await users.setUserStatus(a.id, 'closed');
+    // The vendor still holds the money: both are booked to suspense and stay open until the bank's return.
+    const refused = await release(held);
+    const notHeld = await app.services.loads.hold(unheld, new Date(now.getTime() + 72 * HOUR).toISOString(), now);
+    expect([refused.state, notHeld.state]).toEqual(['pending_hold', 'submitted']);
+    expect((await returned(refused)).failureCode).toBe('R01_INSUFFICIENT');
+    expect((await returned(notHeld)).failureCode).toBe('R01_INSUFFICIENT');
+    expect(await sweep()).toEqual(counts());
+    expect(port.keys).toHaveLength(0);
+  });
+
   it('is not told of a change older than 48 hours', async () => {
     const a = await person();
     await load(a, a, { pm: 'pm_declined' });
@@ -201,18 +243,15 @@ describe('TST-WAL-003 load notices (T-1782)', () => {
     expect(await sweep(new Date(now.getTime() + 48 * HOUR))).toEqual(counts({ scanned: 1, sent: 1 }));
   });
 
-  it("reads only this market's loads, and at most a page a run, oldest first", async () => {
+  it("reads only this market's loads, oldest first", async () => {
     const a = await person();
     const b = await person();
     const first = await load(a, a, { pm: 'pm_declined' });
     now = new Date(now.getTime() + HOUR);
     const second = await load(b, b, { pm: 'pm_declined' });
     expect(await sweep(now, build({ market: 'IL' }))).toEqual(counts());
-    const one = build({ page: 1 });
-    expect(await sweep(now, one)).toEqual(counts({ scanned: 1, sent: 1 }));
-    expect(messages()).toEqual([sms(a, 'wallet.load.failed', first)]);
-    expect(await sweep(now, one)).toEqual(counts({ scanned: 1, sent: 1 }));
-    expect(messages()[1]).toEqual(sms(b, 'wallet.load.failed', second));
+    expect(await sweep(now, build({ page: 1 }))).toEqual(counts({ scanned: 2, sent: 2 }));
+    expect(messages()).toEqual([sms(a, 'wallet.load.failed', first), sms(b, 'wallet.load.failed', second)]);
   });
 
   it('with the flag off makes no query and no send', async () => {
@@ -299,6 +338,42 @@ describe('TST-NOT-001 load notices (T-1782)', () => {
     expect(await marker(t)).toBeUndefined();
     expect(await sweep()).toEqual(counts({ scanned: 1, sent: 1 }));
     expect(await marker(t)).toBe('failed');
+  });
+
+  it('a push answered failed whose SMS throws is sent as exactly one SMS by the next run', async () => {
+    const { a, t } = await failedLoad();
+    await device(a, 'ExponentPushToken[gone]');
+    port.failPush = true;
+    port.throwSms = 1;
+    expect(await sweep()).toEqual(counts({ scanned: 1, failed: 1 }));
+    expect(await marker(t)).toBeUndefined();
+    expect(await sweep()).toEqual(counts({ scanned: 1, sent: 1 }));
+    expect(await sweep()).toEqual(counts());
+    expect(messages()).toEqual([sms(a, 'wallet.load.failed', t)]);
+  });
+
+  /** `n` failed loads that cannot be read, each older than the good one that follows. */
+  const behind = async (n: number) => {
+    const bad = new Set<string>();
+    for (let i = 0; i < n; i += 1) {
+      bad.add((await failedLoad()).a.id);
+      now = new Date(now.getTime() + 60_000);
+    }
+    const { a, t } = await failedLoad();
+    const failing = { findUser: (id: string) => (bad.has(id) ? Promise.reject(new Error('unreadable')) : identity.findUser(id)), listDevices: identity.listDevices.bind(identity), clearPushTokenIf: identity.clearPushTokenIf.bind(identity) };
+    return { a, t, run: () => sweep(now, build({ identity: failing, page: 1 })) };
+  };
+
+  it('a run reads past pages of rows that fail to the ones behind them', async () => {
+    const { a, t, run } = await behind(3);
+    expect(await run()).toEqual(counts({ scanned: 4, sent: 1, failed: 3 }));
+    expect(messages()).toEqual([sms(a, 'wallet.load.failed', t)]);
+  });
+
+  it('a run reads no more than the ceiling of pages', async () => {
+    const { run } = await behind(LOAD_NOTICE_MAX_PAGES);
+    expect(await run()).toEqual(counts({ scanned: LOAD_NOTICE_MAX_PAGES, failed: LOAD_NOTICE_MAX_PAGES }));
+    expect(port.sent).toHaveLength(0);
   });
 
   it('a row that fails does not stop the next one', async () => {
