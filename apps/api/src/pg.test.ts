@@ -4,10 +4,14 @@
 // that keeps commit and rollback unambiguous.
 import type { PGlite } from '@electric-sql/pglite';
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
-import { uuidv7 } from '@zuz/domain';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { isPgError, PG } from './db.ts';
-import { createPgDatabase, type PgDatabase } from './pg.ts';
+import { DomainError, uuidv7 } from '@zuz/domain';
+import pg from 'pg';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { Secret } from '@zuz/domain';
+import { DatabaseUnavailableError, isPgError, PG, type SqlClient } from './db.ts';
+import { toProblem } from './http.ts';
+import { createPgDatabase, servicePoolOptions, type PgDatabase } from './pg.ts';
+import { overridesFromConfig } from './registry.ts';
 import { createMigratedPGlite } from './test-db.ts';
 
 /** Migrating a fresh PGlite takes seconds, and well over vitest's 10 s hook default when every package tests at once. */
@@ -112,5 +116,99 @@ describe('createPgDatabase (T-0020)', () => {
     };
     expect(await opened(20)).toBe(2);
     expect(await opened(0)).toBe(1);
+  });
+});
+
+// T-1905: what of the claim's connection handling one wire connection can show; leg-claim.pg.test.ts holds the rest on real Postgres.
+describe('createPgDatabase under a claim (T-1905)', () => {
+  const url = () => `postgres://postgres@${server.getServerConn()}/postgres?sslmode=disable`;
+  /** The pooled clients the next transactions check out. */
+  const checkouts = () => {
+    const seen: pg.PoolClient[] = [];
+    type Connect = (this: pg.Pool, ...args: unknown[]) => Promise<pg.PoolClient>;
+    const original = pg.Pool.prototype.connect as unknown as Connect;
+    const spy = vi.spyOn(pg.Pool.prototype, 'connect').mockImplementation(function (this: pg.Pool, ...args: unknown[]) {
+      // `pool.query` checks out with a callback; a transaction awaits the promise.
+      if (args.length) return original.apply(this, args) as never;
+      return original.call(this).then((c) => (seen.push(c), c)) as never;
+    } as never);
+    return { seen, restore: () => spy.mockRestore() };
+  };
+
+  it('listens for errors on a checked-out client only while it is out, on success and on failure', async () => {
+    const pool = createPgDatabase(url(), { max: 1 });
+    const { seen, restore } = checkouts();
+    const during: number[] = [];
+    try {
+      for (let i = 0; i < 12; i += 1) {
+        await pool
+          .transaction(async () => {
+            during.push(seen.at(-1)!.listenerCount('error'));
+            if (i % 2) throw new Error('boom');
+          })
+          .catch(() => undefined);
+      }
+    } finally {
+      restore();
+    }
+    expect(new Set(seen).size).toBe(1);
+    expect(new Set(during)).toEqual(new Set([1]));
+    // Back in the pool it has the pool's own idle listener and no other.
+    expect(seen[0]!.listenerCount('error')).toBe(1);
+    await pool.close();
+  });
+
+  it('rejects the work of a client that reported an error, even when nothing else failed, and drops that client', async () => {
+    const pool = createPgDatabase(url(), { max: 1 });
+    const { seen, restore } = checkouts();
+    try {
+      const err = await pool.transaction(async () => void seen.at(-1)!.emit('error', new Error('server closed the connection'))).catch((e: unknown) => e);
+      expect(err).toMatchObject({ name: 'DatabaseUnavailableError', code: 'DATABASE_UNAVAILABLE' });
+      await pool.transaction(async (tx) => tx.query('select 1'));
+      expect(seen[1]).not.toBe(seen[0]);
+    } finally {
+      restore();
+    }
+    await pool.close();
+  });
+
+  it('fails a wait for a connection as a database error, for a query and for a transaction', async () => {
+    const pool = createPgDatabase(url(), { max: 1, connectTimeoutMs: 100 });
+    let free!: () => void;
+    const held = pool.transaction(() => new Promise<void>((r) => (free = r)));
+    await new Promise((r) => setTimeout(r, 50));
+    await expect(pool.query('select 1')).rejects.toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
+    await expect(pool.transaction(async () => undefined)).rejects.toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
+    free();
+    await held;
+    await pool.close();
+  });
+
+  it('is never an error of the domain or of a provider, and clients are told to retry (503)', () => {
+    const e = new DatabaseUnavailableError(new Error('the cause stays off the problem body'));
+    expect(e).not.toBeInstanceOf(DomainError);
+    expect(e.code).not.toBe('PROVIDER_UNAVAILABLE');
+    expect(toProblem(e, 'trace-1')).toMatchObject({ status: 503, body: { status: 503, code: 'PROVIDER_UNAVAILABLE', detail: e.message, traceId: 'trace-1' } });
+    expect(JSON.stringify(toProblem(e, 'trace-1'))).not.toContain('the cause stays off');
+  });
+
+  it('keeps the vendor key connections inside the service pool size', () => {
+    expect(servicePoolOptions(10)).toEqual({ max: 8, vendorKeyMax: 2 });
+    expect(servicePoolOptions(1)).toEqual({ max: 1, vendorKeyMax: 2 });
+    expect(servicePoolOptions(10, 'jit')).toEqual({ max: 10 });
+  });
+
+  it('builds every Crowded key ledger on the vendor key connections, never the main pool', async () => {
+    const asked: string[] = [];
+    const client = (name: string): SqlClient => ({ query: async () => (asked.push(name), { rows: [], rowCount: 0 }) });
+    const main = { ...client('main'), vendorKeys: client('vendorKeys') };
+    const secret = new Secret('t1905-test-value-of-at-least-32-characters');
+    const out = overridesFromConfig(
+      { PROVIDER_INSTITUTION_BANKING: 'crowded', PROVIDER_MEMBER_ACCOUNT: 'crowded', PROVIDER_FUNDING: 'crowded', CROWDED_BASE_URL: 'https://sandbox.fake.invalid/api/v1', CROWDED_API_TOKEN: secret, CROWDED_WEBHOOK_SECRETS: [secret], CROWDED_MEMBER_HMAC_KEY: secret, CROWDED_FUNDING_HMAC_KEY: secret, CROWDED_ACH_HOLD_DAYS: 3, CROWDED_REDIRECT_HOSTS: ['app.example.test'] },
+      main,
+    );
+    const funding = out.funding?.provider === 'crowded' ? out.funding : undefined;
+    for (const keys of [out.institutionBanking?.keys, out.memberAccount?.keys, funding?.keys]) await keys!(() => new Date()).get('a-key');
+    expect(asked).toEqual(['vendorKeys', 'vendorKeys', 'vendorKeys']);
   });
 });

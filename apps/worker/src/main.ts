@@ -12,7 +12,7 @@ import { importSigningKey } from '@zuz/api/auth/tokens';
 import { loadWorkerConfig, wireOrgSso } from '@zuz/api/config';
 import { createLogger, stdoutMetrics, type LogFields } from '@zuz/domain';
 import { createPiiCipher } from '@zuz/api/crypto/pii';
-import { createPgDatabase } from '@zuz/api/pg';
+import { createPgDatabase, servicePoolOptions } from '@zuz/api/pg';
 import { createRegistry, crowdedWebhookSecrets, overridesFromConfig } from '@zuz/api/registry';
 import { buildJobs as defaultJobs, type JobDeps, loadCatalogueConfig, pgRunLog } from './jobs.ts';
 import { advisoryLock } from './lock.ts';
@@ -51,7 +51,7 @@ export async function main(env: Record<string, string | undefined>, opts: Worker
   const config = loadWorkerConfig(env); // throws ConfigError, naming every problem, before anything opens
   const emit = opts.log ?? sink(createLogger({ service: 'worker', market: config.MARKET }));
   const catalogue = loadCatalogueConfig(); // config/catalogue.json: missing or malformed throws here too
-  const db = createPgDatabase(config.DATABASE_URL, { max: config.DATABASE_POOL_MAX });
+  const db = createPgDatabase(config.DATABASE_URL, servicePoolOptions(config.DATABASE_POOL_MAX));
   // The locks' own session: one connection, never reaped while idle (lock.ts).
   const locks = createPgDatabase(config.DATABASE_URL, { max: 1, idleTimeoutMs: 0 });
   const closePools = () => Promise.all([db.close(), locks.close()]).then(() => undefined);
