@@ -239,7 +239,7 @@ describe('TST-PO-001: member payout reads (T-1774)', () => {
   let phone = 0;
 
   async function newMember() {
-    const m = await person(`+97250124002${phone++}`, ['member']);
+    const m = await person(`+9725012417${String(phone++).padStart(2, '0')}`, ['member']);
     await runLoad(app.services.loads, { payerPartyId: m.partyId, memberPartyId: m.partyId, method: 'card', amount: money(1_000_000n, 'ILS'), paymentMethodId: 'pm_ok' }, `fund-mine-${m.partyId}`, NOW);
     return m;
   }
@@ -378,6 +378,9 @@ describe('TST-PO-001: member payout reads (T-1774)', () => {
       expect(view).toMatchObject({ state, failureCode: 'PAYOUT_FAILED' });
       expect(view).not.toHaveProperty('cancellable');
     }
+  });
+});
+
 describe('TST-AUTH-003: the 24-hour recovery hold covers approving an institution payout (T-1883)', () => {
   // The last minute of a hold: it started RECOVERY_HOLD_MS before `until`.
   const started = NOW.getTime() + 60_000 - RECOVERY_HOLD_MS;
