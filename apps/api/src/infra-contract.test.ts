@@ -164,7 +164,8 @@ describe('marketplace and identity providers are opt-in in Terraform (T-0042)', 
       const plainEnv = block(hcl, 'notify_plain_env');
       const secretsBlock = block(hcl, 'adapter_secrets');
       const names = new Set([...(/names\s*=\s*\[([\s\S]*?)\]/.exec(hcl.slice(hcl.indexOf('module "secrets"')))?.[1] ?? '').matchAll(/"([a-z0-9-]+)"/g)].map((m) => m[1]!));
-      const wired = Object.values(PROVIDER_PORTS).flatMap((port) => Object.values((port as { plain?: Record<string, readonly string[]> }).plain ?? {}).flat());
+      // The callback address of `oidc` is plain too, but is built from the domain rather than a variable: see the T-1915 case below.
+      const wired = Object.entries(PROVIDER_PORTS).filter(([capability]) => capability !== 'federated-idp').flatMap(([, port]) => Object.values((port as { plain?: Record<string, readonly string[]> }).plain ?? {}).flat());
       expect(wired.sort()).toEqual(['EUM_CONFIGURATION_SET', 'EUM_ORIGINATION_IDENTITY', 'EUM_REGION', 'EUM_SMS_TEMPLATES', 'SES_CONFIGURATION_SET', 'SES_FROM', 'SES_REGION', 'SES_TEMPLATES']);
       for (const k of wired) {
         const variable = k.toLowerCase();
@@ -184,6 +185,19 @@ describe('marketplace and identity providers are opt-in in Terraform (T-0042)', 
       const jit = hcl.slice(hcl.indexOf('module "jit" {'), hcl.indexOf('\nmodule "', hcl.indexOf('module "jit" {') + 10));
       expect(jit).not.toMatch(/notify_plain_env/);
       for (const port of ['PROVIDER_NOTIFY_SMS', 'PROVIDER_NOTIFY_EMAIL']) expect(jit, port).toMatch(new RegExp(`${port}\\s*=\\s*"sim"`));
+    });
+
+    it(`${file}: the sign-in callback address is plain, built from the domain, for the api and worker with oidc only (T-1915)`, () => {
+      const hcl = read(file);
+      expect(PROVIDER_PORTS['federated-idp'].plain).toEqual({ oidc: ['SOCIAL_CALLBACK_URL'] });
+      expect(hcl).toContain('social_env = { for k, v in { SOCIAL_CALLBACK_URL = "https://${local.hosts.api}/auth/social/callback" } : k => v if var.provider_federated_idp == "oidc" }');
+      expect(block(hcl, 'common_env')).not.toContain('SOCIAL_CALLBACK_URL');
+      expect(block(hcl, 'adapter_secrets')).not.toContain('SOCIAL_CALLBACK_URL');
+      for (const module of ['api', 'worker', 'jit']) {
+        const body = hcl.slice(hcl.indexOf(`module "${module}" {`), hcl.indexOf('\nmodule "', hcl.indexOf(`module "${module}" {`) + 10));
+        if (module === 'jit') expect(body).not.toContain('social_env');
+        else expect(body, `module ${module}`).toMatch(/environment\s*=\s*merge\([^\n]*local\.social_env,/);
+      }
     });
 
     it(`${file}: the notify variable validations allow the AWS adapters and keep postmark and twilio`, () => {
