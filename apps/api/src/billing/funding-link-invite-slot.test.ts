@@ -15,6 +15,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { StaticFlags } from './capabilities.ts';
 import type { FundingLinkInvite } from './funding-link-invites.ts';
+import { signedUp } from '../test-accounts.ts';
 
 const NOW = new Date('2026-11-10T09:00:00Z');
 const MIN = 60_000;
@@ -57,7 +58,7 @@ beforeAll(async () => {
   blinded = createApp({ ...base, db: blind, identity: new PostgresIdentityRepository(db, pii) });
   for (const who of ['rita', 'sam', 'uma']) {
     people[who] = uuidv7(NOW);
-    for (const a of [app, blinded]) tokens.set(a, { ...tokens.get(a), [who]: (await a.services.tokens.issue({ partyId: people[who]!, deviceId: 'phone', roles: ['member'] })).accessToken });
+    for (const a of [app, blinded]) tokens.set(a, { ...tokens.get(a), [who]: (await a.services.tokens.issue({ partyId: await signedUp(a.services.identity, people[who]!), deviceId: 'phone', roles: ['member'] })).accessToken });
     await db.query(`insert into identity.kyc_session (session_id, party_id, tier, market, provider, status, started_at, expires_at, decided_at) values ($1, $2, 'T1', 'US', 'simulator', 'approved', $3, $3::timestamptz + interval '1 day', $3)`, [`kyc-${who}`, people[who], NOW]);
   }
 }, 60_000);

@@ -14,6 +14,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { PERDIEM_ACCOUNT_REF } from '../wallet/member-accounts.ts';
 import { StaticFlags } from './capabilities.ts';
 import { FundingLinks, type LinkSource } from './funding-links.ts';
+import { signedUp } from '../test-accounts.ts';
 
 const NOW = new Date('2026-12-09T09:00:00Z');
 const PROVIDER = 'sim';
@@ -38,7 +39,7 @@ const ended = async () => (await db.query<{ n: string }>(`select count(*) as n f
 async function person(who: string, first?: string, last?: string): Promise<void> {
   const partyId = uuidv7(NOW);
   people[who] = { partyId };
-  for (const a of [app, off]) bearers.set(a, { ...bearers.get(a), [who]: (await a.services.tokens.issue({ partyId, deviceId: 'phone', roles: ['member'] })).accessToken });
+  for (const a of [app, off]) bearers.set(a, { ...bearers.get(a), [who]: (await a.services.tokens.issue({ partyId: await signedUp(a.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken });
   if (first) await app.services.displayNames.set(partyId, { firstName: first, lastName: last ?? 'Example' }, NOW);
 }
 

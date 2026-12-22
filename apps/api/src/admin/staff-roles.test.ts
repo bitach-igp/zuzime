@@ -11,6 +11,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { staffFor } from '../test-staff.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -69,7 +70,7 @@ describe('(a) one row per operation: the roles in the set are served, the others
     });
 
     it(`${row.op} refuses a member token (403) and no token (401)`, async () => {
-      const member = await app.services.tokens.issue({ partyId: noa, roles: ['member'], deviceId: 'd1' });
+      const member = await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, noa), roles: ['member'], deviceId: 'd1' });
       expect((await call(row.method, row.url, row.body, member.accessToken)).status).toBe(403);
       expect((await call(row.method, row.url, row.body)).status).toBe(401);
     });
