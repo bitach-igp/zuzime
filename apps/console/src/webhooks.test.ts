@@ -104,6 +104,7 @@ describe('the webhook model and actions (T-1827)', () => {
     ['a delete with no answer', 'timeout', URL_, true],
     ['a delete answered 503', problem(503, 'PROVIDER_UNAVAILABLE'), URL_, true],
     ['a delete that was refused', problem(403, 'FORBIDDEN'), URL_, false],
+    ['a delete of an endpoint that is gone already', problem(404, 'NOT_FOUND'), URL_, true],
     ['a delete of another address', { status: 204 }, 'https://other.example.com/zuz', false],
     ['a delete of the address as the API writes it', { status: 204 }, 'https://hooks.example.com/', true],
   ] as const)('%s: the kept add key is dropped only for the deleted address', async (_n, answered, listed, dropped) => {

@@ -110,7 +110,7 @@ const written = (url: string): string => {
 
 /**
  * A kept add for the deleted address could be answered with the deleted endpoint, so it is dropped once the delete succeeded or may have.
- * A refused delete changed nothing.
+ * NOT_FOUND says the endpoint is gone already, so it counts as deleted. Any other refusal changed nothing.
  */
 export async function submitDelete(d: WebhookDeps, endpoint: Pick<Endpoint, 'endpointId' | 'url'>, kept: Kept): Promise<Answer<true>> {
   let a: Answer<true>;
@@ -119,7 +119,7 @@ export async function submitDelete(d: WebhookDeps, endpoint: Pick<Endpoint, 'end
   } catch {
     a = { kind: 'unknown' };
   }
-  if (a.kind !== 'refused') {
+  if (a.kind !== 'refused' || a.code === 'NOT_FOUND') {
     for (const what of kept.keys()) {
       if (what.startsWith('{') && written((JSON.parse(what) as Body).url) === written(endpoint.url)) kept.delete(what);
     }
