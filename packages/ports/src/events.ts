@@ -42,13 +42,30 @@ export interface DeliveryAttempt {
   nextRetryAt?: string;
 }
 
+/** The caller's open transaction: what a port writes in `send` goes through it, so it commits or rolls back with the caller. */
+export interface EventsTx {
+  query<R = Record<string, unknown>>(text: string, params?: readonly unknown[]): Promise<{ rows: R[]; rowCount: number }>;
+}
+
+export interface RotatedEndpoint extends Endpoint {
+  /** The key had already rotated: this answers that rotation and nothing changed. */
+  repeated?: boolean;
+}
+
 export interface EventsPort {
   createEndpoint(input: { institutionId: string; url: string; eventTypes: readonly OutboundEventType[] }, idempotencyKey: string): Promise<Endpoint>;
-  rotateSecret(endpointId: string, idempotencyKey: string): Promise<Endpoint>;
+  /**
+   * The replaced secret stays valid for 24 h. A rotation with another key inside that time keeps only the secret it replaces:
+   * the older one stops at once. A repeat of a key used in the last 24 h does not rotate: it is marked `repeated`.
+   */
+  rotateSecret(endpointId: string, idempotencyKey: string): Promise<RotatedEndpoint>;
   /** Deactivates the endpoint at the provider: no later `send` targets it, and `replay` and `rotateSecret` answer UNKNOWN_ENDPOINT. Idempotent. */
   deleteEndpoint(endpointId: string, idempotencyKey: string): Promise<void>;
-  /** Enqueues to every active endpoint subscribed to the type. Idempotent by key: one message id per key. */
-  send(event: OutboundEvent, idempotencyKey: string): Promise<{ messageId: string; attempts: readonly DeliveryAttempt[] }>;
+  /**
+   * Enqueues to every active endpoint subscribed to the type. Idempotent by key: one message id per key.
+   * `attempts` are those made during the call; a port that delivers later answers none, and `listAttempts` has them.
+   */
+  send(event: OutboundEvent, idempotencyKey: string, tx?: EventsTx): Promise<{ messageId: string; attempts: readonly DeliveryAttempt[] }>;
   /** Re-sends an existing message to one endpoint (replay UI). */
   replay(messageId: string, endpointId: string, idempotencyKey: string): Promise<DeliveryAttempt>;
   listAttempts(messageId: string): Promise<readonly DeliveryAttempt[]>;

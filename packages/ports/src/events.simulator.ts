@@ -3,7 +3,7 @@
 // schedule); "/outage" -> PROVIDER_UNAVAILABLE at send. Every delivered request is kept in `delivered`.
 import { createHmac, randomBytes } from 'node:crypto';
 import { addMs, type Clock, fixedClock, IdempotencyStore, Sequence } from './base.ts';
-import { EventsError, RETRY_SCHEDULE_MS, type DeliveryAttempt, type Endpoint, type EventsPort, type OutboundEvent, type OutboundEventType } from './events.ts';
+import { EventsError, RETRY_SCHEDULE_MS, type DeliveryAttempt, type Endpoint, type EventsPort, type OutboundEvent, type OutboundEventType, type RotatedEndpoint } from './events.ts';
 
 export interface SignedRequest {
   url: string;
@@ -42,14 +42,16 @@ export class EventsSimulator implements EventsPort {
     })) as Endpoint;
   }
 
-  async rotateSecret(endpointId: string, key: string): Promise<Endpoint> {
-    return (await this.idem.run(key, async () => {
+  async rotateSecret(endpointId: string, key: string): Promise<RotatedEndpoint> {
+    const repeated = this.idem.has(key);
+    const rotated = (await this.idem.run(key, async () => {
       const ep = this.mustEndpoint(endpointId);
       const next = { ...ep, previousSecret: ep.secret, secret: newSecret(), previousSecretValidUntil: addMs(this.clock.now(), 24 * 3_600_000).toISOString() };
       this.endpoints.set(endpointId, next);
       const { previousSecret: _p, ...out } = next;
       return out;
     })) as Endpoint;
+    return repeated ? { ...rotated, repeated } : rotated;
   }
 
   async deleteEndpoint(endpointId: string, key: string): Promise<void> {

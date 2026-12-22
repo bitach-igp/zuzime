@@ -2,7 +2,7 @@
 // Webhooks deliveries through the EventsPort (Svix or in-house), with the port's retry ladder
 // (5 s … 24 h, 72 h) and a replay tool for ops. Payloads are thin: ids and a type.
 import { DomainError, uuidv7 } from '@zuz/domain';
-import type { DeliveryAttempt, Endpoint, EventsPort, OutboundEventType } from '@zuz/ports';
+import { EventsError, type DeliveryAttempt, type Endpoint, type EventsPort, type OutboundEventType } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -100,12 +100,15 @@ export class OutboundEventsService implements OutboxSink {
     this.port = port;
   }
 
-  /** Console: register an endpoint. Returns the secret ONCE; it is never stored on our side. */
+  /** Console: register an endpoint. Returns the secret ONCE; it is never stored in our tables. */
   async createEndpoint(input: { institutionId: string; url: string; eventTypes: readonly OutboundEventType[]; createdBy: string; idempotencyKey?: string }, now: Date): Promise<Endpoint> {
     const url = assertPublicHttpsUrl(input.url);
     const unknown = input.eventTypes.filter((t) => !Object.values(INSTITUTION_EVENTS).includes(t));
     if (unknown.length) throw new DomainError('VALIDATION_FAILED', `Unknown event types: ${unknown.join(', ')}`);
-    const ep = await this.port.createEndpoint({ institutionId: input.institutionId, url, eventTypes: input.eventTypes }, `ep:${input.institutionId}:${input.idempotencyKey ?? url}`);
+    const ep = await this.port.createEndpoint({ institutionId: input.institutionId, url, eventTypes: input.eventTypes }, `ep:${input.institutionId}:${input.idempotencyKey ?? url}`).catch((e: unknown) => {
+      if (e instanceof EventsError && e.code === 'UNKNOWN_ENDPOINT') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key created an endpoint that was deleted');
+      throw e;
+    });
     // A reused key answers its first endpoint only for the same request.
     if (ep.url !== url || [...ep.eventTypes].sort().join() !== [...input.eventTypes].sort().join()) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key created a different endpoint');
     await this.db.query('insert into notify.outbound_endpoint (endpoint_id, institution_id, url, event_types, created_by, created_at) values ($1, $2, $3, $4, $5, $6) on conflict (endpoint_id) do nothing', [ep.endpointId, input.institutionId, url, [...input.eventTypes], input.createdBy, now]);
@@ -114,7 +117,8 @@ export class OutboundEventsService implements OutboxSink {
 
   async rotateSecret(endpointId: string, now: Date, idempotencyKey?: string): Promise<Endpoint> {
     const ep = await this.port.rotateSecret(endpointId, `rotate:${endpointId}:${idempotencyKey ?? now.getTime()}`);
-    await this.db.query('update notify.outbound_endpoint set rotated_at = $2 where endpoint_id = $1', [endpointId, now]);
+    // A repeat keeps the time the rotation was first recorded; one that was never recorded takes this time.
+    await this.db.query('update notify.outbound_endpoint set rotated_at = case when $3::boolean then coalesce(rotated_at, $2) else $2 end where endpoint_id = $1', [endpointId, now, ep.repeated === true]);
     return ep;
   }
 
@@ -123,7 +127,7 @@ export class OutboundEventsService implements OutboxSink {
     const event = m.type.startsWith('transfer.') ? await this.payoutEvent(m, tx ?? this.db) : institutionEvent(m);
     if (!event) return;
     const { type, institutionId, payload } = event;
-    const sent = await this.port.send({ type, institutionId, payload: { ...payload, aggregateId: m.aggregateId } }, `outbox:${m.id}`);
+    const sent = await this.port.send({ type, institutionId, payload: { ...payload, aggregateId: m.aggregateId } }, `outbox:${m.id}`, tx);
     await (tx ?? this.db).query('insert into notify.outbound_message (message_id, outbox_id, institution_id, event_type, sent_at) values ($1, $2, $3, $4, $5) on conflict do nothing', [sent.messageId, m.id, institutionId, type, new Date(m.createdAt)]);
   }
 

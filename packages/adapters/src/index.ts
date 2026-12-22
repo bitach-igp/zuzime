@@ -19,3 +19,4 @@ export * from './webauthn/index.ts';
 export * from './auth-otp/index.ts';
 export * from './aws-sns/index.ts';
 export { pinnedHttps, PinnedHttpsError, type PinnedDeps, type PinnedRequest, type PinnedResponse, type PinnedTarget } from './https/pinned.ts';
+export * from './webhooks/index.ts';
