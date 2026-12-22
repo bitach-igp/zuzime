@@ -3625,7 +3625,7 @@ export interface paths {
         };
         /**
          * The member's notification preferences
-         * @description REQ-NOT-001. The stored choices, or the defaults for a member who has stored none. A security alert, an emergency message and a sign-in code are sent whatever is chosen here. `quietHours` is the member's local time in `timeZone`: quiet hours hold back text messages and e-mail only; a push notification is sent at any hour. null means no quiet hours. `effectiveLanguage` is the member's notice language: `language`, else the language of their latest agreement, else `en`. Today only the per diem notices and the notices of money added to the wallet read `optOut`, `timeZone` and `quietHours`; other messages are sent without reading them. Notices are sent in English whatever the language; a help case is opened in `effectiveLanguage`.
+         * @description REQ-NOT-001. The stored choices, or the defaults for a member who has stored none. A security alert, an emergency message and a sign-in code are sent whatever is chosen here. `quietHours` is the member's local time in `timeZone`: quiet hours hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at any hour. null means no quiet hours. `effectiveLanguage` is the member's notice language: `language`, else the language of their latest agreement, else `en`. Today only the per diem notices and the notices of money added to the wallet read `optOut`, `timeZone` and `quietHours`; other messages are sent without reading them. A notice that follows the member's language is sent in `effectiveLanguage`, and any other notice in English; a help case is opened in `effectiveLanguage`.
          */
         readonly get: operations["getNotificationPreferences"];
         readonly put?: never;
@@ -3635,7 +3635,7 @@ export interface paths {
         readonly head?: never;
         /**
          * Change the member's notification preferences
-         * @description REQ-NOT-001. Send any of the fields; a field left out keeps its stored value. `language` null clears the choice. `optOut` replaces the list; it takes `money`, `service` and `marketing` only, since security alerts, emergency messages and sign-in codes always arrive. `timeZone` is a time zone name such as `Europe/London`, not an offset. `quietHours` hold back text messages and e-mail only; a push notification is sent at any hour. Equal `start` and `end` turn quiet hours off. Which messages read these choices today is stated on getNotificationPreferences. An empty body, an unknown field or a bad value answers VALIDATION_FAILED and changes nothing.
+         * @description REQ-NOT-001. Send any of the fields; a field left out keeps its stored value. `language` null clears the choice. `optOut` replaces the list; it takes `money`, `service` and `marketing` only, since security alerts, emergency messages and sign-in codes always arrive. `timeZone` is a time zone name such as `Europe/London`, not an offset. `quietHours` hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at any hour. Equal `start` and `end` turn quiet hours off. Which messages read these choices today is stated on getNotificationPreferences. An empty body, an unknown field or a bad value answers VALIDATION_FAILED and changes nothing.
          */
         readonly patch: operations["updateNotificationPreferences"];
         readonly trace?: never;

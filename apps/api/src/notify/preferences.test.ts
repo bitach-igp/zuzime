@@ -101,6 +101,7 @@ describe('PostgresPreferenceStore language (REQ-NOT-001)', () => {
 
   it('a zone only the database lists is refused', async () => {
     const p = uuidv7(NOW);
+    expect((await db.query(`select 1 from pg_timezone_names where name = 'Factory'`)).rows).toHaveLength(1);
     await expect(store.set(p, { timeZone: 'Factory' }, NOW)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
   });
 
