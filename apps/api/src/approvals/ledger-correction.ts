@@ -77,7 +77,7 @@ async function holdRule(db: SqlClient, journalId: string): Promise<HoldRule | nu
       const corrected = await at.query('select 1 from ledger.journal where reverses_id = $1', [holdId]);
       if (corrected.rows.length === 0) return;
       if (root.kind === CLEARING_JOURNAL_KIND) refuse('This hold has been corrected, so its clearing stays corrected and is not charged again');
-      refuse('This hold has been corrected, so its release stays corrected: a later claim is charged in full');
+      refuse('This hold has been corrected, so its release stays corrected: a first claim after it is charged in full');
     },
   };
 }
