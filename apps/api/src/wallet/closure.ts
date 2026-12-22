@@ -23,7 +23,8 @@ import type { PostgresLedger } from '../ledger/post.ts';
 import { PER_DIEM_NOTE, STORED_NOTE } from '../institutions/allowance/activities.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
-import { CLOSED_MARKER, eraseOnce, recordClosedOnce, revokeOnce } from './closure-audit.ts';
+import { CLOSED_MARKER, endGrantsOnce, eraseOnce, recordClosedOnce, revokeOnce } from './closure-audit.ts';
+import { endGrantsFor } from '../oauth/grants.ts';
 import type { Transfer, TransferConversion, TransferService } from '../transfers/service.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import { reopenableCase } from './load-cases.ts';
@@ -316,13 +317,13 @@ export class ClosureService {
    * outside any transaction: the gate calls the bank port, and no port call is ever made while a lock is held. Then, in one transaction:
    *  1. `select status from identity.user_account ... for update`. Already `closed`: another call closed it first; commit, then `mend()` what is
    *     missing (with an `account_closed` marker: each step under its own write-once marker; without one, a pre-T-1346 closure: the plain
-   *     idempotent revoke and erase, no audit row) and answer the closed view. Nothing is written twice.
+   *     idempotent grants end, revoke and erase, no audit row) and answer the closed view. Nothing is written twice.
    *  2. Under the lock, re-read the member's enrolments and per-diem refs on `tx`. A ref the gate did not read as `closed` (opened since the bank
    *     read) blocks with `account_open`.
    *  3. Under the lock, `unresolvedPerDiemMoney(tx, ...)`. True blocks with `money_in_flight`.
    *  4. Otherwise the `account_closed` marker (T-1346), then `status = 'closed'` on `tx`.
    * A block writes NOTHING inside the transaction: it records what it found, commits, and only then, holding no lock, writes the case. If the
-   * process dies in between, the member's next try blocks again and writes it. The audit row, the Apple revoke and the erasure also follow the commit.
+   * process dies in between, the member's next try blocks again and writes it. The audit row, the end of the assistants' grants, the Apple revoke and the erasure also follow the commit.
    *
    * Lock order (every path takes its locks left to right):
    *  - `decide` (ops queue): the `ops.case` row, then `org.member` `for update`.
@@ -500,20 +501,22 @@ export class ClosureService {
     return first ? { why: first.why, enrolmentIds: [...new Set(blocking.map((b) => b.enrolmentId))] } : undefined;
   }
 
-  /** T-1346: the three steps a closure owes after its commit, each once (its own marker), in order: the audit row, the revoke, the erasure. */
+  /** T-1346: the four steps a closure owes after its commit, each once (its own marker), in order: the audit row, the grants (T-1865), the revoke, the erasure. */
   private async afterClosed(partyId: string, refunds: readonly string[], recovered: boolean, now: Date): Promise<void> {
     await recordClosedOnce(this.d.db, this.d.audit, { partyId, refunds, recovered }, now);
+    await endGrantsOnce(this.d.db, partyId, now);
     await revokeOnce(this.d.revoker, this.d.db, partyId, now);
     await eraseOnce(this.d.erasure, this.d.flags, this.d.db, partyId, now);
   }
 
   /**
-   * A closed member (another call closed it, or a retry): with an `account_closed` marker the three steps run on their markers. Without one the
+   * A closed member (another call closed it, or a retry): with an `account_closed` marker the four steps run on their markers. Without one the
    * closure predates T-1346 and may already have its audit row, which `recordClosedOnce` cannot see (T-1350's backfill marks those): only the
-   * idempotent revoke and erasure run, as before, and no audit row or marker is written.
+   * idempotent grants end, revoke and erasure run, and no audit row or marker is written.
    */
   private async mend(partyId: string, refunds: readonly string[], now: Date): Promise<void> {
     if ((await getMarker(this.d.db, CLOSED_MARKER, partyId)) !== undefined) return this.afterClosed(partyId, refunds, true, now);
+    await endGrantsFor(this.d.db, partyId, now);
     await this.d.revoker.revokeForClosure(partyId, now);
     await this.eraseIfOn(partyId, now);
   }

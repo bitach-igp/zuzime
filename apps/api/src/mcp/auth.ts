@@ -52,14 +52,17 @@ export class McpTokenValidator {
     const clientId = typeof payload['client_id'] === 'string' ? payload['client_id'] : undefined;
     if (!grantId || !clientId || !payload.sub) return { ok: false, reason: 'token lacks grant_id, client_id or sub' };
     const scopes = String(payload['scope'] ?? '').split(/\s+/).filter(Boolean);
-    const grant = await this.db.query<{ status: string; scopes: string[]; party_id: string; client_id: string; client_status: string }>(
-      'select g.status, g.scopes, g.party_id, g.client_id, c.status as client_status from agent.grant g join agent.client c on c.client_id = g.client_id where g.id = $1',
+    const grant = await this.db.query<{ status: string; scopes: string[]; party_id: string; client_id: string; client_status: string; account_status: string | null }>(
+      `select g.status, g.scopes, g.party_id, g.client_id, c.status as client_status, u.status::text as account_status
+         from agent.grant g join agent.client c on c.client_id = g.client_id left join identity.user_account u on u.party_id = g.party_id where g.id = $1`,
       [grantId],
     );
     const g = grant.rows[0];
     if (!g || g.status !== 'active') return { ok: false, reason: 'grant revoked or unknown' };
     if (g.client_status !== 'active') return { ok: false, reason: 'client blocked' };
     if (g.client_id !== clientId || g.party_id !== payload.sub) return { ok: false, reason: 'token does not match the grant' };
+    // A closed account has no assistant (T-1865): read on every call, so it holds from the moment the closure commits.
+    if (g.account_status === 'closed') return { ok: false, reason: 'account closed' };
     // A token can never carry more than the grant allows.
     const effective = scopes.filter((s) => g.scopes.includes(s) && s in SCOPES);
     await this.db.query('update agent.grant set last_used_at = $2 where id = $1', [grantId, now]);
