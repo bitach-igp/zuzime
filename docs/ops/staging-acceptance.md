@@ -429,7 +429,7 @@ writes down the commands used. They are ordered after the restore drill only bec
   request that set them), trigger one sandbox delivery and read the API's log for it; send one request from outside the
   ranges to the same listener.
 - **Expected:** the sandbox delivery is accepted and processed once; the request from outside the ranges is refused.
-  If the route's flags (`institutions.usBanking`, `wallet.enabled`) are both off, the listener answers 503 `PROVIDER_UNAVAILABLE` and the step is `BLOCKED`.
+  If the route's flags (`institutions.usBanking`, `wallet.enabled`) are both off, the listener answers 429 `RATE_LIMITED` and the step is `BLOCKED`.
 - **Stop when:** a delivery is accepted from outside the ranges, the ranges list is empty (the listener is then closed by
   design), or any action would delete or replace a resource. No sandbox call that moves money is made for this step.
   Stop and report.

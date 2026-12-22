@@ -279,8 +279,8 @@ export function buildChecks() {
         const body = JSON.stringify({ events: [{ id: 'smoke-forged-event', type: 'smoke.invalid' }] });
         const r = await client.postInvalid(url, body, { 'x-webhook-signature': 'sha256=' + '0'.repeat(64) });
         if (r.status === 404) skip(`${webhookPath} answered 404 before checking the signature (a wrong path): a signature refusal was not proven`);
-        // The closed route (T-1928) has its own title; any other 503 is a failure.
-        if (r.status === 503 && r.json?.code === 'PROVIDER_UNAVAILABLE' && r.json?.title === 'US banking is not available') skip(`${webhookPath} answered 503 before checking the signature (flags institutions.usBanking and wallet.enabled off): a signature refusal was not proven`);
+        // The closed route (T-1928) has its own title; any other 429 is a failure.
+        if (r.status === 429 && r.json?.code === 'RATE_LIMITED' && r.json?.title === 'US banking is not available') skip(`${webhookPath} answered 429 before checking the signature (flags institutions.usBanking and wallet.enabled off): a signature refusal was not proven`);
         if (r.status >= 200 && r.status < 300) fail(`forged delivery was accepted with ${r.status}`);
         if (r.status !== 401 || r.json?.code !== 'invalid_signature') fail(`forged delivery answered ${r.status} ${r.text.slice(0, 80)}, wanted 401 with code invalid_signature`);
         return '401 invalid_signature';

@@ -4711,8 +4711,8 @@ export interface paths {
         readonly put?: never;
         /**
          * Crowded webhook batch; signature over the raw body, events stored and deduped by event id
-         * @description REQ-INS-025, behind the flags institutions.usBanking and wallet.enabled. While both are off the answer is 503
-         *     PROVIDER_UNAVAILABLE with Retry-After, whatever is sent, and nothing is stored (T-1927). Authenticated by
+         * @description REQ-INS-025, behind the flags institutions.usBanking and wallet.enabled. While both are off the answer is 429
+         *     RATE_LIMITED with Retry-After, whatever is sent, and nothing is stored (T-1928). Authenticated by
          *     `X-Webhook-Signature: sha256=<hex>`, the HMAC-SHA256 of the raw request bytes; no bearer. A bad or missing signature is
          *     401 and claims no event id. A valid delivery stores every event as (crowded, eventId), repeats are no-ops, and the answer
          *     is 200 at once: the provider's current state is re-read later by the worker, never taken from the event body.
@@ -15158,10 +15158,10 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
-            /** @description Not taking deliveries now (both flags off, or a passing failure); send it again later */
-            readonly 503: {
+            /** @description Not taking deliveries now (both flags off); send it again later */
+            readonly 429: {
                 headers: {
-                    /** @description Seconds to wait. Sent while both flags are off */
+                    /** @description Seconds to wait */
                     readonly "Retry-After"?: number;
                     readonly [name: string]: unknown;
                 };

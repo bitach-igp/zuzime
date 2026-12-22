@@ -192,7 +192,7 @@ describe('Crowded wiring (T-0659)', () => {
     };
 
     beforeAll(async () => {
-      // The receiver answers 503 until institutions.usBanking is on; the flag's approval and audit rows are not what is under test.
+      // The receiver answers 429 until institutions.usBanking is on; the flag's approval and audit rows are not what is under test.
       await lite.exec(`set session_replication_role = replica;
         insert into ops.flag_state (key, value, changed_at, approval_id, audit_id) values ('institutions.usBanking', true, now(), gen_random_uuid(), gen_random_uuid());
         reset session_replication_role;`);

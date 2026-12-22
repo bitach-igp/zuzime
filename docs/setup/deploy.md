@@ -257,7 +257,7 @@ directly with `node:tls` and does not go through an HTTP proxy.
 | `admin-public-sign-in` | resolves the admin host, then `GET /auth/sign-in` and `GET /` with no session (T-1500: the console is on the internet behind the WAF, so "closed from outside" is no longer true) | the name resolves; the sign-in page answers 200 with the security headers (`Strict-Transport-Security` of at least 180 days, `X-Content-Type-Options: nosniff`, frame protection, a `Content-Security-Policy`); and `GET /` without a session is a redirect (302, 303, 307 or 308) to this host's `/auth/sign-in`, or a 401, with a small body, never a 200 page. A 403 fails and says the WAF refused this runner (a country allow-list that omits it, or a rate rule), or the listener has no rule for the host; so does a name that does not resolve, a connection that fails or times out, a missing header, or any other status. |
 | `console-healthz` | `GET /healthz` on the console host | 200. |
 | `web-security-headers` | `GET /` on the web host | `Strict-Transport-Security` with max-age of at least 15552000 (180 days); `X-Content-Type-Options: nosniff`; frame protection (`X-Frame-Options` DENY or SAMEORIGIN, or a CSP `frame-ancestors`); a `Content-Security-Policy` header. A failure lists every missing one. The list is the floor for a site that serves pages; it does not judge the CSP's content. |
-| `webhook-bad-signature` | POSTs one forged delivery (a wrong signature) to `--webhook-path`, after checking the path stays on the API origin | exactly 401 with problem code `invalid_signature`. The closed route (flags `institutions.usBanking` and `wallet.enabled` both off, their default: 503 `PROVIDER_UNAVAILABLE`, title `US banking is not available`, before it looks at the signature) is a SKIP, and so is a 404 (a wrong path), because no refusal was proven. A 2xx or any other answer fails. That a refused delivery claims no event id (T-0207) is not visible from outside and is proved by the API's own tests, not here. |
+| `webhook-bad-signature` | POSTs one forged delivery (a wrong signature) to `--webhook-path`, after checking the path stays on the API origin | exactly 401 with problem code `invalid_signature`. The closed route (flags `institutions.usBanking` and `wallet.enabled` both off, their default: 429 `RATE_LIMITED`, title `US banking is not available`, before it looks at the signature) is a SKIP, and so is a 404 (a wrong path), because no refusal was proven. A 2xx or any other answer fails. That a refused delivery claims no event id (T-0207) is not visible from outside and is proved by the API's own tests, not here. |
 | `money-route-needs-auth` | `GET /v1/accounts` with no bearer | 401. |
 
 ### What it can and cannot do to the environment
@@ -267,7 +267,7 @@ directly with `node:tls` and does not go through an HTTP proxy.
 - It sends no credential: the client refuses an `Authorization`, `Cookie`, `X-Api-Key` or similar header, so nothing it sends can authenticate.
 - The forged webhook is the one request with a side effect, and only when the route is live (flag on): the API keeps a record of
   the refused delivery for forensics (`ops.inbound_rejected`: a hash, never the body). It is not an event and moves no money.
-  With both flags off the route answers 503 and stores nothing.
+  With both flags off the route answers 429 and stores nothing.
 
 ### Deviations from the card (T-0051)
 

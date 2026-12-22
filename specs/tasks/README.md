@@ -1282,5 +1282,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1923](T-1923.md) | APP | Pick one person to pay with the phone's own contact picker (after T-1921, T-1250; reviewer-money) | REQ-PAY-014 | later · READY 2026-12-22 (build-ready). |
 | [T-1924](T-1924.md) | PAY | The sender's own per-diem sends: cancel a held one, list them and read one (after T-1734; reviewer-money) | REQ-PAY-001, REQ-PAY-003 | later · CODED 2026-12-22 (#1318); the review is owed. Was: SLICED 2026-12-22. |
 | [T-1925](T-1925.md) | PAY | Account closure waits while a payout of the member has no final state (after T-1907; reviewer-money) | REQ-WAL-005, REQ-PO-002 | fix · SLICED 2026-12-22 |
-| [T-1928](T-1928.md) | INS | A closed or failing Crowded webhook route answers a retryable 5xx (after T-0649; reviewer-money) | REQ-INS-025 | fix · CODED 2026-12-22 (#1324) |
+| [T-1928](T-1928.md) | INS | A closed Crowded webhook route answers 429 and a failing one 5xx (after T-0649; reviewer-money) | REQ-INS-025 | fix · CODED 2026-12-22 (#1324) |
 | [T-1929](T-1929.md) | MOB | Update the Expo packages within SDK 58 and set the Android minimum to API 28 (not before 2026-12-30) | REQ-AUTH-002 | later · READY 2026-12-22 (build-ready). |

@@ -1,5 +1,5 @@
 // TST-INS-1928 (T-1928, REQ-INS-025): what the sender of a Crowded delivery hears when we cannot take it. It retries 429 and most 5xx
-// answers and does not retry 403 or 404, so a closed route and our own failures answer a retryable 5xx.
+// answers and does not retry 403 or 404: a closed route answers 429 and our own failures a 5xx.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import { computeCrowdedSignature } from '@zuz/adapters';
@@ -33,7 +33,7 @@ const post = (app: App, url: string, rawBody: string, headers: Record<string, st
 const stored = async () => Number((await db.query<{ n: string }>(`select ((select count(*) from ops.inbound_event) + (select count(*) from ops.inbound_rejected))::text as n`)).rows[0]!.n);
 const withoutTrace = (body: unknown) => ({ ...(body as Record<string, unknown>), traceId: '-' });
 
-const CLOSED_BODY = { type: 'about:blank', title: 'US banking is not available', status: 503, code: 'PROVIDER_UNAVAILABLE', traceId: '-' };
+const CLOSED_BODY = { type: 'about:blank', title: 'US banking is not available', status: 429, code: 'RATE_LIMITED', traceId: '-' };
 
 /** The receiver on its own, every dependency watched. */
 function watched(flags: FeatureFlags, over: Partial<CrowdedWebhookDeps> = {}) {
@@ -46,11 +46,11 @@ function watched(flags: FeatureFlags, over: Partial<CrowdedWebhookDeps> = {}) {
 const request = (rawBody: string, headers: Record<string, string> = signed(rawBody)): HttpRequest => ({ method: 'POST', path: '/webhooks/crowded', params: {}, query: {}, headers, body: undefined, rawBody, traceId: 't', now });
 
 describe('the closed route (both flags off)', () => {
-  it('answers a signed delivery 503 with Retry-After and a fixed body, and stores nothing', async () => {
+  it('answers a signed delivery 429 with Retry-After and a fixed body, and stores nothing', async () => {
     const before = await stored();
     const body = batch(event('closed-1', 'finance.application.approved'));
     const r = await post(off, '/v1/webhooks/crowded', body, signed(body));
-    expect(r.status).toBe(503);
+    expect(r.status).toBe(429);
     expect(r.headers).toMatchObject({ 'retry-after': '300', 'content-type': 'application/problem+json' });
     expect(withoutTrace(r.body)).toEqual(CLOSED_BODY);
     expect(await stored()).toBe(before);
@@ -72,7 +72,7 @@ describe('the closed route (both flags off)', () => {
     };
     const answers = [await handler(request(body)), await handler(request(body, { 'x-webhook-signature': 'sha256=' + '0'.repeat(64) })), await handler(request(body, {})), await handler(request('not json', {})), await handler(unreadable())];
     for (const a of answers) {
-      expect(a.status).toBe(503);
+      expect(a.status).toBe(429);
       expect(withoutTrace(a.body)).toEqual(CLOSED_BODY);
       expect(a.headers).toEqual(answers[0]!.headers);
     }
@@ -85,7 +85,7 @@ describe('the closed route (both flags off)', () => {
     await new Promise((r) => server.once('listening', r));
     try {
       const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/webhooks/crowded`, { method: 'POST', body: '{}' });
-      expect([res.status, res.headers.get('retry-after')]).toEqual([503, '300']);
+      expect([res.status, res.headers.get('retry-after')]).toEqual([429, '300']);
     } finally {
       server.close();
     }
@@ -148,7 +148,7 @@ describe('what another spelling of the path answers', () => {
       expect(r.body).toMatchObject({ code: 'NOT_FOUND' });
     }
     // Both supported spellings reach the receiver.
-    for (const url of ['/webhooks/crowded', '/v1/webhooks/crowded']) expect((await post(off, url, body, signed(body))).status).toBe(503);
+    for (const url of ['/webhooks/crowded', '/v1/webhooks/crowded']) expect((await post(off, url, body, signed(body))).status).toBe(429);
   });
 
   it('422 for the generic /hooks/crowded route, which never takes a Crowded delivery', async () => {

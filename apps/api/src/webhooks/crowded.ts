@@ -1,8 +1,8 @@
 // Crowded webhook receiver (T-0649, REQ-INS-025): POST /webhooks/crowded (also /v1/webhooks/crowded), behind
 // institutions.usBanking. Crowded sends events in batches, signed over the raw bytes, at least once and in any order.
 //
-//   flags off               -> 503 PROVIDER_UNAVAILABLE with Retry-After, nothing read or stored (T-1928: the sender retries a 503 and not a
-//                              404; the route is open when institutions.usBanking OR wallet.enabled is on)
+//   flags off               -> 429 RATE_LIMITED with Retry-After, nothing read or stored (T-1928; the route is open when
+//                              institutions.usBanking OR wallet.enabled is on)
 //   signature not valid     -> 401, one row in ops.inbound_rejected (a hash, never the body); claims no event id
 //   signature valid         -> every event in the batch is stored in ops.inbound_event as (crowded, eventId); a repeat is a
 //                              no-op; the answer is 200 straight away. Nothing is re-read here: the worker's webhook-replay
@@ -178,9 +178,9 @@ export class CrowdedWebhook {
 
   handler(): Handler {
     return route(async (req: HttpRequest) => {
-      // Closed: a retryable answer, before anything of the request is looked at (T-1928). A flag store that fails throws, a 5xx too.
+      // Closed: answered before anything of the request is looked at (T-1928). A flag store that fails throws, which is a 5xx.
       if (!(await this.d.flags.isOn(CROWDED_FLAG)) && !(await this.d.flags.isOn(CROWDED_WALLET_FLAG))) {
-        throw new HttpError(503, 'PROVIDER_UNAVAILABLE', 'US banking is not available', { 'retry-after': String(CLOSED_RETRY_AFTER_SECONDS) });
+        throw new HttpError(429, 'RATE_LIMITED', 'US banking is not available', { 'retry-after': String(CLOSED_RETRY_AFTER_SECONDS) });
       }
       // The bytes as received are what is signed (the server keeps them; a caller with only the string gets its UTF-8). A
       // re-serialised body is not them, so there is no fallback to req.body. Nothing is parsed until the signature holds.

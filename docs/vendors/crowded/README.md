@@ -168,7 +168,7 @@ mobile deposit or lockbox).
 ## Delivery, payments, limits and cards (stated by the vendor 2026-12-22, not yet observed)
 **Webhook delivery**
 - Retried for about two days: timeouts, 429 and most 5xx answers. **Not retried: 403 and 404.** A 2xx is expected within 30 seconds.
-- While both flags of our receiver are off it answers 503 with `Retry-After` and stores nothing (T-1928), so a delivery made then is retried.
+- While both flags of our receiver are off it answers 429 `RATE_LIMITED` with `Retry-After` and stores nothing (T-1928).
 - A missed event is listed with `GET /api/v1/webhooks/{webhookId}/events?filter[status]=dlq` and replayed with `POST /api/v1/webhooks/{webhookId}/events/{id}/retry`, where `id` is the `id` of the list row, not the `eventId`.
 - Several endpoints may be registered.
 
@@ -176,7 +176,7 @@ mobile deposit or lockbox).
 - A book transfer between two members of one chapter goes as two `book` payments through checking; send the second only after the first is `Sent`.
 - An originated ACH that converts to an internal transfer is final at once, and the payment then carries an `accounts` object.
 - A real return sets the payment to `returned` with a `returnReason`. The sandbox simulation only sends the webhook.
-- Transaction rows carry no payment id.
+- A transaction row for a payment we originate carries no payment id; rows of collected payments keep `collectPaymentId`.
 - Each account has its own `limits`.
 
 **Cards**

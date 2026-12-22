@@ -254,7 +254,7 @@ The release-funds, move-fees and platform-charges endpoints are the only held-fu
 | GET | /api/v1/chapters/{chapterId}/transactions | List ledger transactions across the chapter's accounts | `search` (title, type, summary, external ID), `sort[field]` (createdAt, amount, direction, type), `filter[direction]` (Credit or Debit), `filter[amount][min|max]`, `filter[createdAt][min|max]`, `filter[type]` (e.g. purchaseTransaction), `filter[accountId]`, pagination | `data[]`: `id` (number), `accountId`, `type` (purchaseTransaction, bookTransaction, achTransaction, wireTransaction, feeTransaction, and card types), `direction`, `amount`, `title`, `summary`, `createdAt`, `category`, `cardId` (card types), `transactionTags[]` (`id`, `name`), `counterparty` (book only: `accountId`, `product`, `contactName`), `collectPaymentId`, `collectRequestId`, `collectIntentId` (fund-release reconciliation) |
 | GET | /api/v1/chapters/{chapterId}/accounts/{accountId}/transactions | Same, scoped to one account | As above, without `filter[accountId]` | Same as chapter list |
 
-Stated by the vendor 2026-12-22, not yet observed: transaction rows carry no payment id.
+Stated by the vendor 2026-12-22, not yet observed: a transaction row for a payment we originate carries no payment id; rows of collected payments keep `collectPaymentId`.
 
 ### 4.13 Embedded tokens (1)
 

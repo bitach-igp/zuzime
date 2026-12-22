@@ -19,20 +19,29 @@ Related: REQ-LED-003, REQ-NOT-002; every port that sends webhooks (`/hooks/{prov
 The facts about the sender here are stated by the vendor 2026-12-22, not yet observed.
 
 The sender retries timeouts, 429 and most 5xx answers for about two days, and does not retry 403 or 404. It expects a 2xx within 30 seconds.
-While `institutions.usBanking` and `wallet.enabled` are both off, `/webhooks/crowded` answers 503 with `Retry-After` and stores nothing.
-Those answers count as API 5xx, so a registered endpoint with both flags off can raise the ALB 5xx alarm.
-A 403 comes from the edge (an address outside the allow list, or a rate limit) and a 404 from a path that is not exactly
-`/webhooks/crowded` or `/v1/webhooks/crowded`: fix that first, then replay.
+The receiver's path is exactly `/webhooks/crowded` or `/v1/webhooks/crowded`.
 
-A person runs this on the desktop, with `CROWDED_BASE_URL` (it ends in `/api/v1`) and `CROWDED_API_TOKEN` set. Never paste the token.
+A person runs this on the desktop, in bash, with `CROWDED_BASE_URL` set (it ends in `/api/v1`). The token is read without echo and goes to
+curl on stdin, never on the command line:
 
-1. Make the receiver able to take deliveries: one of the two flags on, and the cause of the miss fixed.
+    read -rsp "Crowded token: " CROWDED_API_TOKEN; echo; export CROWDED_API_TOKEN
+
+1. Turn on the flag the missed events need, before any replay:
+   - institution events (bank application, ACH, and the collections and payments of an institution's chapter): `institutions.usBanking`;
+   - wallet events (payments of a member chapter and hosted loads): `wallet.enabled`;
+   - transaction events also need `ledger.projection`, and card authorization events `ledger.projection` and `ledger.projection.cardAuthorizations`:
+     with these off the event is stored and not applied.
 2. List the registrations: `node tools/crowded-webhooks.mjs list`. Several endpoints may be registered; do steps 3 to 5 for each of ours.
 3. List what was missed (the list is paged: read every page):
-   `curl -g -H "Authorization: Bearer $CROWDED_API_TOKEN" "$CROWDED_BASE_URL/webhooks/<webhookId>/events?filter[status]=dlq"`
+
+       printf 'header = "Authorization: Bearer %s"\n' "$CROWDED_API_TOKEN" | curl -sS -g -K - "$CROWDED_BASE_URL/webhooks/<webhookId>/events?filter[status]=dlq"
+
 4. Replay each row with the row's `id`, **not** its `eventId`:
-   `curl -X POST -H "Authorization: Bearer $CROWDED_API_TOKEN" "$CROWDED_BASE_URL/webhooks/<webhookId>/events/<id>/retry"`
+
+       printf 'header = "Authorization: Bearer %s"\n' "$CROWDED_API_TOKEN" | curl -sS -K - -X POST "$CROWDED_BASE_URL/webhooks/<webhookId>/events/<id>/retry"
+
 5. List again until no `dlq` row is left, then check "Verify it is over". A repeat of an event we already hold is a no-op (`eventId`).
+   Afterwards: `unset CROWDED_API_TOKEN`.
 
 ## Member message
 — (none; delays under an hour are inside the product's promises) · Channel: none

@@ -1,5 +1,5 @@
 // TST-INS-025 (T-0649, REQ-INS-025): the Crowded webhook receiver. A signature over the raw bytes; the same payload re-serialised
-// fails; a missing or sha1= header fails; a batch of three with one duplicate stores two; flag off answers a retryable 503; an older event
+// fails; a missing or sha1= header fails; a batch of three with one duplicate stores two; flag off answers a retryable 429; an older event
 // after a newer one leaves the state the re-read returned; an unknown event type is stored and ignored; either rotation secret works.
 // TST-WAL-003 (T-0703, REQ-WAL-002, REQ-WAL-003): hosted-load payment events of the member chapter move the load, replay-safe.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -424,10 +424,10 @@ describe('member-chapter payment events move a hosted load (T-0703, TST-WAL-003)
     expect(row.error).toContain('US banking');
   });
 
-  it('with both flags off the route is closed: 503 with Retry-After', async () => {
+  it('with both flags off the route is closed: 429 with Retry-After', async () => {
     const none = createApp({ db, registry: new SimulatorHost().registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags: new StaticFlags(), crowdedWebhookSecrets: [SECRET] });
     const body = batch(event('hl-none-1', 'collect.payment.succeeded', chapter));
-    expect(await pay(none, body)).toMatchObject({ status: 503, headers: { 'retry-after': '300' } });
+    expect(await pay(none, body)).toMatchObject({ status: 429, headers: { 'retry-after': '300' } });
   });
 
   describe('sub-account chapters (T-0757, TST-WAL-003)', () => {
