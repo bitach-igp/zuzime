@@ -90,6 +90,19 @@ export interface CardIssuingPort {
   /** Countries this issuer mails a physical card to: a non-empty subset of US and IL; absent means US and IL (REQ-CRD-010). */
   readonly shipToCountries?: readonly ShipToCountry[];
   createCardholder(input: { partyId: string; kycSessionId: string }, idempotencyKey: string): Promise<{ cardholderId: string }>;
+  /**
+   * Both creating calls keep the idempotency key, and an adapter makes this true whatever its issuer does on its own:
+   * - A repeat of a key with the same input, later or while the first is still running, makes nothing new and answers what
+   *   the first made. When the issuer answers that the key is in use by a running call, the adapter waits for that call and
+   *   answers what it made, or throws `PROVIDER_UNAVAILABLE` once its own time limit passes.
+   * - A repeat of a `createCardholder` key, also with other input, answers the first cardholder.
+   * - A repeat of an `issueCard` key with other valid input makes nothing new: it answers the first card, or throws
+   *   `IDEMPOTENCY_CONFLICT`. The adapter maps its issuer's refusal to that code and keeps none of the input.
+   * - A call the issuer refused holds nothing under its key: the same key with corrected input goes through.
+   *   `PROVIDER_UNAVAILABLE` is not a refusal, since the call may have made something.
+   * - A key is held at least as long as what it made exists. Where an issuer forgets keys sooner, the adapter puts a
+   *   reference derived from the key on what it creates, looks that up before creating, and answers what it finds.
+   */
   /** Virtual cards must be active within 60 s of KYC approval (REQ-CRD-001). */
   /** `shipTo` is required for a physical card and refused for a virtual one; `CardShipTo` says how an adapter treats it. */
   issueCard(input: { cardholderId: string; type: CardType; controls: CardControls; shipTo?: CardShipTo }, idempotencyKey: string): Promise<Card>;
@@ -106,7 +119,7 @@ export interface CardIssuingPort {
   encodeDecision(decision: JitDecision): { status: number; body: unknown };
 }
 
-export type CardIssuingErrorCode = 'UNKNOWN_CARD' | 'UNKNOWN_CARDHOLDER' | 'INVALID_STATE' | 'BAD_SIGNATURE' | 'VALIDATION_FAILED' | 'PROVIDER_UNAVAILABLE';
+export type CardIssuingErrorCode = 'UNKNOWN_CARD' | 'UNKNOWN_CARDHOLDER' | 'INVALID_STATE' | 'BAD_SIGNATURE' | 'VALIDATION_FAILED' | 'PROVIDER_UNAVAILABLE' | 'IDEMPOTENCY_CONFLICT';
 
 export class CardIssuingError extends Error {
   readonly code: CardIssuingErrorCode;
