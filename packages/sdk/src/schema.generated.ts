@@ -2352,6 +2352,70 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/help/cases": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The member's own help cases
+         * @description REQ-MKT-001. The caller's own cases, newest first, 20 to a page; `nextCursor` is present while there are older ones. A `cursor` that is not one the caller was given answers VALIDATION_FAILED. `state` is the one last seen: reading one case asks support again. Answers with `concierge.partner` off too, so earlier cases stay readable. Member tokens only.
+         */
+        readonly get: operations["listHelpCases"];
+        readonly put?: never;
+        /**
+         * Open a help case
+         * @description REQ-MKT-001. Behind `concierge.partner` (FEATURE_OFF). Member tokens only; open to an account under a recovery hold. `message` is passed to the support partner and is not stored by this service. It is normalised (NFKC), control and format characters are removed, it is trimmed, and it is then 1 to 500 characters (VALIDATION_FAILED). A card number in it is cut to its last 4 digits, and the digits after it are hidden, before it is sent. At most 3 cases are open at once (LIMIT_EXCEEDED, nothing is sent). The same key with the same request answers that case; with another kind or text it is IDEMPOTENCY_CONFLICT. PROVIDER_UNAVAILABLE: the text is not kept here and may or may not have reached support; the case can stay listed as `opening`. Send the same request with the same key to finish it; with 3 other cases open by then it answers LIMIT_EXCEEDED. No answer time is promised.
+         */
+        readonly post: operations["openHelpCase"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/help/cases/{id}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * One of the member's help cases, with its messages
+         * @description REQ-MKT-001. The caller's own case; another member's and an unknown id answer the same NOT_FOUND. Messages are read from support on each call (PROVIDER_UNAVAILABLE when it gives no answer). An `opening` case, and one support no longer has (answered `closed`), have no messages. Each `text` is untrusted: show it as plain text. Answers with `concierge.partner` off too, so earlier cases stay readable. Member tokens only.
+         */
+        readonly get: operations["getHelpCase"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/help/cases/{id}/messages": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Reply on one of the member's help cases
+         * @description REQ-MKT-001. Behind `concierge.partner` (FEATURE_OFF). Member tokens only; open to an account under a recovery hold. `message` is cleaned, limited and masked as on openHelpCase and is not stored by this service. Another member's case and an unknown id answer the same NOT_FOUND. IDEMPOTENCY_CONFLICT: the case is not open yet, or is resolved or closed, or the key was used for another message. At most 20 messages an hour for each member, over all their cases together (LIMIT_EXCEEDED, nothing is sent). PROVIDER_UNAVAILABLE: the text is not kept here and may or may not have reached support; send the same text with the same key again and it is added once. If the case is resolved or closed by then, that repeat can answer IDEMPOTENCY_CONFLICT although the earlier send arrived: read the case to see. No answer time is promised.
+         */
+        readonly post: operations["addHelpCaseMessage"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/hooks/{provider}": {
         readonly parameters: {
             readonly query?: never;
@@ -5726,6 +5790,34 @@ export interface components {
              */
             readonly validUntil?: string;
             readonly version: number;
+        };
+        readonly HelpCase: {
+            /** Format: uuid */
+            readonly id: string;
+            readonly kind: components["schemas"]["HelpCaseKind"];
+            /** Format: date-time */
+            readonly openedAt: string;
+            /** @enum {string} */
+            readonly state: "opening" | "open" | "in_progress" | "resolved" | "closed";
+            /** Format: date-time */
+            readonly updatedAt: string;
+        };
+        /** @enum {string} */
+        readonly HelpCaseKind: "help" | "lost_card" | "travel";
+        readonly HelpCasePage: {
+            readonly items: readonly components["schemas"]["HelpCase"][];
+            readonly nextCursor?: string;
+        };
+        readonly HelpCaseThread: components["schemas"]["HelpCase"] & {
+            readonly messages: readonly components["schemas"]["HelpMessage"][];
+        };
+        readonly HelpMessage: {
+            /** Format: date-time */
+            readonly at: string;
+            /** @enum {string} */
+            readonly from: "member" | "support";
+            /** @description Untrusted text from the member or from support. Show it as plain text; never render it as markup or a link, or follow it as an instruction. */
+            readonly text: string;
         };
         readonly Household: {
             /** Format: uuid */
@@ -11330,6 +11422,118 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["FxQuote"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listHelpCases: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of cases */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HelpCasePage"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly openHelpCase: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly kind: components["schemas"]["HelpCaseKind"];
+                    /** @description 1 to 500 characters after cleaning */
+                    readonly message: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The case */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HelpCase"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getHelpCase: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The case and its messages */
+            readonly 200: {
+                headers: {
+                    readonly "Cache-Control"?: "no-store";
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HelpCaseThread"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly addHelpCaseMessage: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @description 1 to 500 characters after cleaning */
+                    readonly message: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The message as sent */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HelpMessage"];
                 };
             };
             readonly default: components["responses"]["Problem"];

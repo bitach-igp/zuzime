@@ -2,13 +2,16 @@
 // assistant grants and the audit trail. Everything the member or a merchant typed is text.
 import { notFound } from 'next/navigation';
 import { customer360 } from '../../../src/customers/customer360.ts';
+import { canReadRisk, TIER_WORDS } from '../../../src/customers/risk-tier.ts';
 import { getAdminData } from '../../../src/data/index.ts';
+import { currentActor } from '../../../src/ui/actor.ts';
 
 export default async function CustomerPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const record = await (await getAdminData()).getCustomer(id);
   if (!record) notFound();
   const v = customer360(record, new Date());
+  const readsRisk = v.riskTier ? canReadRisk(await currentActor()) : false;
   return (
     <>
       <h1>
@@ -37,6 +40,20 @@ export default async function CustomerPage({ params }: { params: Promise<{ id: s
             <dd>
               {v.kyc.status} {v.kyc.tier ? `· ${v.kyc.tier}` : ''} {v.kyc.provider ? `· ${v.kyc.provider}` : ''} {v.kyc.checkedAt ? `· ${v.kyc.checkedAt.slice(0, 10)}` : ''}
             </dd>
+            {v.riskTier ? (
+              <>
+                <dt>Risk level</dt>
+                <dd>
+                  {TIER_WORDS[v.riskTier]}
+                  {readsRisk ? (
+                    <>
+                      {' '}
+                      · <a href={`/customers/${encodeURIComponent(v.partyId)}/risk-tier`}>details</a>
+                    </>
+                  ) : null}
+                </dd>
+              </>
+            ) : null}
             <dt>Party id</dt>
             <dd>
               <code>{v.partyId}</code>
