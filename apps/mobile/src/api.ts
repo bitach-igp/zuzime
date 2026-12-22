@@ -212,8 +212,8 @@ export interface PreferencesApi {
 
 /** The member's own notification choices (T-1844, REQ-NOT-001). */
 export interface NotificationPreferencesApi {
-  get(): Promise<NotificationPreferences>;
-  set(patch: NotificationPreferencesPatch): Promise<NotificationPreferences>;
+  get(signal?: AbortSignal): Promise<NotificationPreferences>;
+  set(patch: NotificationPreferencesPatch, signal?: AbortSignal): Promise<NotificationPreferences>;
 }
 
 /** M08–M10 home, balance and transaction detail (T-0511): purses, the transaction history per purse, identity and card status. */
@@ -540,8 +540,8 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
       get: () => client.get('/status'),
     },
     notificationPreferences: {
-      get: () => client.get('/me/notification-preferences'),
-      set: (patch) => client.patch('/me/notification-preferences', { body: patch }),
+      get: (signal) => client.get('/me/notification-preferences', signal ? { signal } : {}),
+      set: (patch, signal) => client.patch('/me/notification-preferences', { body: patch, ...(signal ? { signal } : {}) }),
     },
     preferences: {
       get: () => client.get('/me/preferences'),

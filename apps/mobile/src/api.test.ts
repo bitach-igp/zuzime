@@ -588,3 +588,20 @@ describe('notification preferences binding (T-1844)', () => {
     ]);
   });
 });
+
+describe('notification preferences calls can be abandoned (T-1844)', () => {
+  it('passes the signal to the request of both calls', async () => {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const fetch = (async (_url: URL, init?: RequestInit) => {
+      signals.push(init?.signal);
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch });
+    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const abort = new AbortController();
+    await api.notificationPreferences.get(abort.signal);
+    await api.notificationPreferences.set({ language: 'he' }, abort.signal);
+    abort.abort();
+    expect(signals.map((s) => s?.aborted)).toEqual([true, true]);
+  });
+});

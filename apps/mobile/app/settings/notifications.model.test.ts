@@ -1,9 +1,9 @@
 // T-1844 REQ-NOT-001: the model behind Settings, Notifications. It shows only what the server has answered, sends one field per
 // control, and keeps changes in the order the member made them.
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NotificationPreferences, NotificationPreferencesApi, NotificationPreferencesPatch } from '../../src/api.ts';
 import { settled } from '../../src/model.ts';
-import { createNotificationsModel, deviceTimeZone, forgetNotificationSaves, offeredZone } from './notifications.model.ts';
+import { createNotificationsModel, deviceTimeZone, forgetNotificationSaves, NOTIFICATIONS_TIMEOUT_MS, offeredZone } from './notifications.model.ts';
 
 const STORED: NotificationPreferences = { language: null, effectiveLanguage: 'he', optOut: [], timeZone: 'Europe/London', quietHours: null, alwaysOn: ['security', 'emergency'] };
 
@@ -340,5 +340,134 @@ describe('leaving the screen during a save (T-1844)', () => {
     forgetNotificationSaves();
     await m.answer(new TypeError('offline'));
     expect(m.reads.count).toBe(1);
+  });
+});
+
+describe('a request that never answers (T-1844)', () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+  const pass = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+
+  /** Each call is held until the test answers it, and its signal is kept. */
+  function held() {
+    const gets: { signal: AbortSignal | undefined; answer: (p: NotificationPreferences) => void }[] = [];
+    const sets: { patch: NotificationPreferencesPatch; signal: AbortSignal | undefined; answer: (p: NotificationPreferences) => void }[] = [];
+    const api: NotificationPreferencesApi = {
+      get: (signal) => new Promise((answer) => void gets.push({ signal, answer })),
+      set: (patch, signal) => new Promise((answer) => void sets.push({ patch, signal, answer })),
+    };
+    const open = async () => {
+      const model = createNotificationsModel({ notificationPreferences: api });
+      const load = model.load();
+      await pass();
+      gets.at(-1)!.answer(STORED);
+      await load;
+      return model;
+    };
+    return { api, gets, sets, open };
+  }
+
+  it('waits 15 seconds', () => {
+    expect(NOTIFICATIONS_TIMEOUT_MS).toBe(15_000);
+  });
+
+  it('a save that never answers is read again, and a reopened screen loads', async () => {
+    const h = held();
+    const first = await h.open();
+    void first.setReceive('money', false);
+    const next = createNotificationsModel({ notificationPreferences: h.api });
+    void next.load();
+    await pass(NOTIFICATIONS_TIMEOUT_MS - 1);
+    expect([h.gets.length, h.sets[0]!.signal!.aborted]).toEqual([1, false]);
+    await pass(1);
+    expect(h.sets[0]!.signal!.aborted).toBe(true);
+    // The read after the unanswered save, then the reopened screen's own.
+    h.gets[1]!.answer(STORED);
+    await pass();
+    h.gets[2]!.answer(STORED);
+    await pass();
+    expect(first.store.get()).toMatchObject({ busy: [], error: 'notifications.saveFailed' });
+    expect(next.store.get()).toMatchObject({ status: 'ready', prefs: STORED });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a load that never answers offers the retry, and its late answer changes nothing', async () => {
+    const h = held();
+    const model = createNotificationsModel({ notificationPreferences: h.api });
+    void model.load();
+    await pass(NOTIFICATIONS_TIMEOUT_MS - 1);
+    expect(model.store.get().status).toBe('loading');
+    await pass(1);
+    expect(model.store.get()).toMatchObject({ status: 'error', error: 'common.error.generic' });
+    expect(h.gets[0]!.signal!.aborted).toBe(true);
+    h.gets[0]!.answer(STORED);
+    await pass();
+    expect(model.store.get().status).toBe('error');
+    expect(model.store.get().prefs).toBeUndefined();
+  });
+
+  it('a late answer to a save changes nothing', async () => {
+    const h = held();
+    const model = await h.open();
+    void model.setReceive('money', false);
+    await pass(NOTIFICATIONS_TIMEOUT_MS);
+    h.gets[1]!.answer(STORED);
+    await pass();
+    const after = model.store.get();
+    h.sets[0]!.answer({ ...STORED, optOut: ['money'] });
+    await pass();
+    expect(model.store.get()).toBe(after);
+  });
+
+  it('says the change could not be confirmed when the read after it never answers either', async () => {
+    const h = held();
+    const model = await h.open();
+    void model.setReceive('money', false);
+    await pass(2 * NOTIFICATIONS_TIMEOUT_MS);
+    expect(model.store.get()).toMatchObject({ busy: [], error: 'notifications.unconfirmed' });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ['answered', async () => STORED],
+    ['refused', () => Promise.reject(Object.assign(new Error('no'), { status: 403 }))],
+    ['thrown at once', () => { throw new Error('at once'); }],
+  ])('leaves no timer running when a call is %s', async (_name, set) => {
+    const model = createNotificationsModel({ notificationPreferences: { get: async () => STORED, set } });
+    await model.load();
+    await model.setReceive('money', false);
+    expect(model.store.get().busy).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('after a change that could not be confirmed (T-1844)', () => {
+  async function unconfirmed() {
+    const m = await loaded();
+    m.reads.fail = true;
+    void m.model.setReceive('money', false);
+    void m.model.setReceive('marketing', false);
+    await m.answer(new TypeError('offline'), true);
+    return m;
+  }
+
+  it('the next change is not sent while the server cannot be read', async () => {
+    const m = await unconfirmed();
+    await settled();
+    expect(m.sent).toHaveLength(1);
+    expect(m.model.store.get()).toMatchObject({ busy: [], error: 'notifications.unconfirmed' });
+  });
+
+  it('a change made later reads first, and keeps the unconfirmed one', async () => {
+    const m = await unconfirmed();
+    await settled();
+    m.reads.fail = false;
+    void m.model.setReceive('service', false);
+    await m.answer();
+    expect(m.sent[1]).toEqual({ optOut: ['money', 'service'] });
+    void m.model.setReceive('marketing', false);
+    await m.answer();
+    // Once read, the next one goes without another read: load, two that failed, one before sending.
+    expect(m.reads.count).toBe(4);
   });
 });

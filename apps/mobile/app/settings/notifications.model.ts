@@ -2,7 +2,8 @@
 // The state holds only what the server has answered. Each change saves by itself and sends only its own field; changes are
 // sent one at a time in the order they were made, each worked out from the latest answer. The time zone changes only when the
 // member presses for the phone's. The queue of saves belongs to the `api`, so a screen opened again waits for what is still going;
-// it ends with the sign-out. A save with no known outcome is followed by a read, so the screen shows what the server has.
+// it ends with the sign-out. A save with no known outcome is followed by a read, so the screen shows what the server has; while
+// that read is owed, nothing more is sent before one succeeds. Every request ends after NOTIFICATIONS_TIMEOUT_MS.
 import { errorIs, type NotificationPreferences, type NotificationPreferencesApi, type NotificationPreferencesPatch } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
@@ -49,6 +50,20 @@ export interface NotificationsModel {
 /** The patch that makes the change on top of what is stored; undefined when there is nothing to send. */
 type Change = (stored: NotificationPreferences) => NotificationPreferencesPatch | undefined;
 
+/** A request that has not answered by now counts as unanswered, as for the token refresh. */
+export const NOTIFICATIONS_TIMEOUT_MS = 15_000;
+
+/** Aborts the request at the limit and fails it then; an answer that comes later is ignored. */
+const limited = <T>(call: (signal: AbortSignal) => Promise<T>): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
+    const abort = new AbortController();
+    const timer = setTimeout(() => {
+      abort.abort();
+      reject(new Error('No answer in time'));
+    }, NOTIFICATIONS_TIMEOUT_MS);
+    void new Promise<T>((answer) => answer(call(abort.signal))).finally(() => clearTimeout(timer)).then(resolve, reject);
+  });
+
 /** Counts sign-outs: a queue, and whatever waits in it, belongs to the count it began in. */
 let signOuts = 0;
 interface Saves {
@@ -75,6 +90,16 @@ const refused = (e: unknown): boolean => {
 export function createNotificationsModel(deps: { notificationPreferences: NotificationPreferencesApi; phoneTimeZone?: () => string | undefined }): NotificationsModel {
   const store = createStore<NotificationsState>({ status: 'idle', busy: [] });
 
+  /** Set while a change's outcome is unknown and no read has answered since: the stored values may be old. */
+  let stale = false;
+
+  const read = async (): Promise<NotificationPreferences> => {
+    const prefs = await limited((signal) => deps.notificationPreferences.get(signal));
+    stale = false;
+    store.patch({ prefs });
+    return prefs;
+  };
+
   const phoneZone = (): string | undefined => {
     try {
       return (deps.phoneTimeZone ?? deviceTimeZone)();
@@ -84,10 +109,18 @@ export function createNotificationsModel(deps: { notificationPreferences: Notifi
   };
 
   const send = async (control: Control, change: Change, began: number): Promise<void> => {
+    if (stale) {
+      try {
+        await read();
+      } catch {
+        store.patch({ error: 'notifications.unconfirmed' });
+        return;
+      }
+    }
     const patch = change(store.get().prefs!);
     if (!patch) return;
     try {
-      store.patch({ prefs: await deps.notificationPreferences.set(patch) });
+      store.patch({ prefs: await limited((signal) => deps.notificationPreferences.set(patch, signal)) });
     } catch (e) {
       if (refused(e)) {
         store.patch({ error: control === 'zone' && errorIs(e, { code: 'VALIDATION_FAILED' }) ? 'notifications.quiet.zoneRefused' : 'notifications.saveFailed' });
@@ -95,11 +128,11 @@ export function createNotificationsModel(deps: { notificationPreferences: Notifi
       }
       if (began !== signOuts) return;
       try {
-        const prefs = await deps.notificationPreferences.get();
-        store.patch({ prefs });
+        const prefs = await read();
         // Nothing left to change: it did save.
         if (change(prefs)) store.patch({ error: 'notifications.saveFailed' });
       } catch {
+        stale = true;
         store.patch({ error: 'notifications.unconfirmed' });
       }
     }
@@ -126,7 +159,8 @@ export function createNotificationsModel(deps: { notificationPreferences: Notifi
       store.patch({ status: 'loading', error: undefined, phoneZone: phoneZone() });
       try {
         await savesOf(deps.notificationPreferences).tail;
-        store.patch({ status: 'ready', prefs: await deps.notificationPreferences.get() });
+        await read();
+        store.patch({ status: 'ready' });
       } catch {
         store.patch({ status: 'error', error: 'common.error.generic' });
       }
