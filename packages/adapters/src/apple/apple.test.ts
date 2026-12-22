@@ -40,12 +40,13 @@ describe('AppleFederatedIdPAdapter', () => {
     await expect(env.apple.revoke('google', 'rt', 'k')).rejects.toMatchObject({ code: 'UNSUPPORTED_PROVIDER' });
   });
 
-  it('builds the Apple authorize URL with form_post and the name+email scope', async () => {
+  it('builds the Apple authorize URL answering in the query, with no scope (T-1915)', async () => {
     const a = await env.apple.authorizationUrl('apple', { state: 's1', nonce: 'n1', redirectUri });
     const u = new URL(a.url);
     expect(u.origin + u.pathname).toBe('https://appleid.apple.com/auth/authorize');
-    expect(u.searchParams.get('response_mode')).toBe('form_post');
-    expect(u.searchParams.get('scope')).toBe('name email');
+    expect(u.searchParams.get('response_mode')).toBe('query');
+    expect(u.searchParams.has('scope')).toBe(false);
+    expect(u.searchParams.has('code_challenge')).toBe(false);
     expect(u.searchParams.get('client_id')).toBe('com.zuzime.app');
   });
 
@@ -59,9 +60,10 @@ describe('AppleFederatedIdPAdapter', () => {
     expect(payload.exp! - payload.iat!).toBe(600);
   });
 
-  it('maps a plain Apple identity: lower-cased email, verified, not relay, refresh token kept', async () => {
+  it('maps an Apple identity to the subject, keeping the refresh token for revocation', async () => {
     const id = await env.apple.exchangeCode('apple', { code: 'ok:Noa', nonce: 'n1', redirectUri });
-    expect(id).toMatchObject({ provider: 'apple', subject: 'apple-sub-Noa', email: 'noa@example.com', emailVerified: true, isPrivateRelay: false, refreshToken: 'rt_Noa' });
+    expect(id).toEqual({ provider: 'apple', subject: 'apple-sub-Noa', refreshToken: 'rt_Noa' });
+    expect(env.appleFake.tokenRequests.at(-1)).not.toHaveProperty('code_verifier');
   });
 
   it('rejects a nonce mismatch', async () => {

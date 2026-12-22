@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { FederatedIdPError, type FederatedIdPPort, type FederatedProvider } from './federated-idp.ts';
 
 export interface FederatedIdPContractOptions {
-  /** Codes the sandbox accepts: a plain one and an Apple private-relay one. */
+  /** Codes the sandbox accepts: a plain one and one for an Apple private-relay account. */
   goodCode: string;
   relayCode: string;
   badCode: string;
@@ -30,15 +30,14 @@ export function federatedIdPContract(name: string, make: () => FederatedIdPPort,
       const port = make();
       const id = await port.exchangeCode('google', { code: opts.goodCode, nonce: 'n1', redirectUri });
       expect(id.subject).toBeTruthy();
-      expect(id.emailVerified).toBe(true);
       const again = await port.exchangeCode('google', { code: opts.goodCode, nonce: 'n1', redirectUri });
       expect(again.subject).toBe(id.subject);
     });
 
-    it('accepts an Apple private-relay email (REQ-AUTH-004)', async () => {
+    it('accepts an Apple private-relay account like any other (REQ-AUTH-004)', async () => {
       const id = await make().exchangeCode('apple', { code: opts.relayCode, nonce: 'n1', redirectUri });
-      expect(id.isPrivateRelay).toBe(true);
-      expect(id.email).toMatch(/@privaterelay\.appleid\.com$/);
+      expect(id.provider).toBe('apple');
+      expect(id.subject).toBeTruthy();
     });
 
     it('rejects an unknown code with a typed error', async () => {
@@ -52,6 +51,40 @@ export function federatedIdPContract(name: string, make: () => FederatedIdPPort,
       const b = await port.revoke('apple', id.refreshToken!, 'rev-1');
       expect(a.revoked).toBe(true);
       expect(b.auditRef).toBe(a.auditRef);
+    });
+
+    describe('an identity is a subject and nothing else (T-1915, TST-AUTH-004)', () => {
+      // The fake providers put an address and a name in every id token; none of it may come back.
+      const assertBare = (id: object) => {
+        expect(Object.keys(id).filter((k) => !['provider', 'subject', 'refreshToken'].includes(k))).toEqual([]);
+        expect(JSON.stringify(id)).not.toMatch(/@|Example/);
+      };
+
+      it('returns no address and no name from a code exchange', async () => {
+        const port = make();
+        assertBare(await port.exchangeCode('google', { code: opts.goodCode, nonce: 'n1', redirectUri }));
+        assertBare(await port.exchangeCode('apple', { code: opts.goodCode, nonce: 'n1', redirectUri }));
+        assertBare(await port.exchangeCode('apple', { code: opts.relayCode, nonce: 'n1', redirectUri }));
+      });
+
+      if (opts.identity) {
+        const identity = opts.identity;
+        it('returns no address and no name from an identity token', async () => {
+          for (const provider of ['apple', 'google'] as const) {
+            assertBare(await make().verifyIdentityToken(provider, { idToken: await identity.good(provider), nonce: 'n1' }));
+          }
+        });
+      }
+
+      it('asks neither provider for an address or a name', async () => {
+        for (const provider of ['apple', 'google'] as const) {
+          const q = new URL((await make().authorizationUrl(provider, { state: 's1', nonce: 'n1', redirectUri })).url).searchParams;
+          const scopes = (q.get('scope') ?? '').split(' ');
+          for (const asked of ['email', 'name', 'profile']) expect(scopes).not.toContain(asked);
+          expect(q.has('claims')).toBe(false);
+          expect(q.has('login_hint')).toBe(false);
+        }
+      });
     });
 
     if (opts.identity) {

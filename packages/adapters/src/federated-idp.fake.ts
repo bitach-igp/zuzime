@@ -1,6 +1,7 @@
 // Test double for an OIDC identity provider (Apple or Google shaped), served through a fake `fetch`.
 // Holds a signing key pair, serves its JWKS, exchanges codes of the form `ok:<subject>[:relay][:nonce=<n>]`
 // for a signed id_token, answers `outage` with 503 and anything else with 400 invalid_grant. Test-only.
+import { createHash } from 'node:crypto';
 import { exportJWK, generateKeyPair, SignJWT, type CryptoKey, type JWK } from 'jose';
 import type { Clock } from '@zuz/ports';
 import type { FetchLike } from './federated-idp.oidc.ts';
@@ -19,6 +20,8 @@ export class FakeIdP {
   readonly fetch: FetchLike;
   /** Nonce the "user" sent on the authorization request; the fake binds every code to it. */
   nonce = 'n1';
+  /** S256 challenge of the authorization request; when set, the token endpoint wants the matching `code_verifier`. */
+  codeChallenge: string | undefined;
   /** id_token lifetime; negative mints an already-expired token. */
   idTokenTtlMs = 3_600_000;
   jwksFetches = 0;
@@ -74,8 +77,8 @@ export class FakeIdP {
     const email = relay ? `${subject}@privaterelay.appleid.com` : `${subject}@example.com`;
     const apple = this.opts.flavour === 'apple';
     const claims: Record<string, unknown> = apple
-      ? { email, email_verified: 'true', nonce, ...(relay ? { is_private_email: 'true' } : {}) }
-      : { email, email_verified: true, nonce };
+      ? { email, email_verified: 'true', name: `${subject} Example`, nonce, ...(relay ? { is_private_email: 'true' } : {}) }
+      : { email, email_verified: true, name: `${subject} Example`, given_name: subject, family_name: 'Example', nonce };
     const now = this.opts.clock.now().getTime();
     return new SignJWT(claims)
       .setProtectedHeader({ alg: this.keys.jwk.alg as string, kid: this.keys.kid })
@@ -91,6 +94,8 @@ export class FakeIdP {
     this.tokenRequests.push(body);
     if (body['grant_type'] !== 'authorization_code' || !body['client_id'] || !body['client_secret']) return json(400, { error: 'invalid_request' });
     const code = body['code'] ?? '';
+    const verifier = body['code_verifier'] ?? '';
+    if (this.codeChallenge !== undefined && createHash('sha256').update(verifier).digest('base64url') !== this.codeChallenge) return json(400, { error: 'invalid_grant' });
     if (code === 'outage') return json(503, { error: 'temporarily_unavailable' });
     const m = /^ok:([a-z0-9_-]+)(:relay)?(?::nonce=(\S+))?$/i.exec(code);
     if (!m) return json(400, { error: 'invalid_grant' });
