@@ -15,6 +15,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { feeKey, receiptNumber, type FeeItemView, type Receipt } from './collections.ts';
 import { sheetCells, unzipStored, type ExportFile } from './export.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -62,8 +63,8 @@ beforeAll(async () => {
   const staffA = uuidv7(NOW);
   const staffB = uuidv7(NOW);
   await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance'), ($3, $4, 'finance')`, [staffA, INST, staffB, OTHER]);
-  staffToken = (await s.tokens.issue({ partyId: staffA, deviceId: 'web', roles: ['org_finance'] })).accessToken;
-  otherStaffToken = (await s.tokens.issue({ partyId: staffB, deviceId: 'web', roles: ['org_finance'] })).accessToken;
+  staffToken = (await s.tokens.issue({ partyId: await signedUp(s.identity, staffA, ['org_finance']), deviceId: 'web', roles: ['org_finance'] })).accessToken;
+  otherStaffToken = (await s.tokens.issue({ partyId: await signedUp(s.identity, staffB, ['org_finance']), deviceId: 'web', roles: ['org_finance'] })).accessToken;
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -171,7 +172,7 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers paying a fee item (T-18
   beforeAll(async () => {
     const s = app.services;
     await s.identity.setRestriction(member, until.toISOString(), 'otp_recovery');
-    const token = (await s.tokens.issue({ partyId: member, deviceId: 'iphone-1', roles: ['member'] })).accessToken;
+    const token = (await s.tokens.issue({ partyId: await signedUp(s.identity, member), deviceId: 'iphone-1', roles: ['member'] })).accessToken;
     const principal = await s.tokens.verifyAccess(token);
     const su = await s.stepUp.start(principal);
     const stepUp = (await s.stepUp.complete(principal, await passkey.authenticate(su.options))).stepUpToken;

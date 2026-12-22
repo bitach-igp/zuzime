@@ -75,7 +75,7 @@ import { SimulatorHost, type FxSecondProvider } from '@zuz/simulators';
 import { authPasskeyConfig, parseFxProviders, staffAuthPasskeyConfig, type FxProviderChoice } from './config.ts';
 import { PostgresOtpChallengeStore } from './auth/otp-challenge-store.ts';
 import { createPiiCipher } from './crypto/pii.ts';
-import type { Database, SqlClient } from './db.ts';
+import { vendorKeyClient, type Database, type SqlClient } from './db.ts';
 import { PostgresVendorKeyLedger } from './institutions/crowded-keys.ts';
 import { DeliveryStatusStore } from './notify/delivery-status.ts';
 import { CROWDED_PROVIDER } from './webhooks/crowded.ts';
@@ -1068,7 +1068,7 @@ function crowdedOverride(config: ProviderConfig, db: SqlClient, warn?: (message:
   if (config.PROVIDER_INSTITUTION_BANKING !== 'crowded') return undefined;
   const { CROWDED_BASE_URL: baseUrl, CROWDED_API_TOKEN: token, CROWDED_WEBHOOK_SECRETS: webhookSecrets } = config;
   if (!baseUrl || !token || !webhookSecrets) throw new Error('PROVIDER_INSTITUTION_BANKING=crowded needs CROWDED_BASE_URL, CROWDED_API_TOKEN and CROWDED_WEBHOOK_SECRETS');
-  return { provider: 'crowded', baseUrl, token, webhookSecrets, binding: config.CROWDED_BINDING === 'live' ? 'live' : 'sandbox', ...(warn ? { warn } : {}), keys: (now) => new PostgresVendorKeyLedger(db, CROWDED_PROVIDER, now) };
+  return { provider: 'crowded', baseUrl, token, webhookSecrets, binding: config.CROWDED_BINDING === 'live' ? 'live' : 'sandbox', ...(warn ? { warn } : {}), keys: (now) => new PostgresVendorKeyLedger(vendorKeyClient(db), CROWDED_PROVIDER, now) };
 }
 
 /** The Crowded per-diem and card override (T-1192), or `undefined` when the config does not bind it. Fails closed on a missing URL, token or key, naming them and never a value. */
@@ -1076,7 +1076,7 @@ function memberOverride(config: ProviderConfig, db: SqlClient, warn?: (message: 
   if (config.PROVIDER_MEMBER_ACCOUNT !== 'crowded') return undefined;
   const { CROWDED_BASE_URL: baseUrl, CROWDED_API_TOKEN: token, CROWDED_MEMBER_HMAC_KEY: hmacKey } = config;
   if (!baseUrl || !token || !hmacKey) throw new Error(needs('PROVIDER_MEMBER_ACCOUNT=crowded', { CROWDED_BASE_URL: baseUrl, CROWDED_API_TOKEN: token, CROWDED_MEMBER_HMAC_KEY: hmacKey }));
-  return { provider: 'crowded', baseUrl, token, hmacKey, binding: config.CROWDED_BINDING === 'live' ? 'live' : 'sandbox', ...(warn ? { warn } : {}), ...(fetch ? { fetch } : {}), keys: (now) => new PostgresVendorKeyLedger(db, CROWDED_PROVIDER, now) };
+  return { provider: 'crowded', baseUrl, token, hmacKey, binding: config.CROWDED_BINDING === 'live' ? 'live' : 'sandbox', ...(warn ? { warn } : {}), ...(fetch ? { fetch } : {}), keys: (now) => new PostgresVendorKeyLedger(vendorKeyClient(db), CROWDED_PROVIDER, now) };
 }
 
 /** The Crowded hosted-funding override (T-1453), or `undefined` when the config does not bind it. Fails closed on a missing key, naming it and never a value. */
@@ -1084,7 +1084,7 @@ function fundingOverride(config: ProviderConfig, db: SqlClient, warn?: (message:
   if (config.PROVIDER_FUNDING !== 'crowded') return undefined;
   const { CROWDED_BASE_URL: baseUrl, CROWDED_API_TOKEN: token, CROWDED_FUNDING_HMAC_KEY: hmacKey, CROWDED_ACH_HOLD_DAYS: achHoldDays, CROWDED_REDIRECT_HOSTS: redirectHosts } = config;
   if (!baseUrl || !token || !hmacKey || achHoldDays === undefined || !redirectHosts) throw new Error(needs('PROVIDER_FUNDING=crowded', { CROWDED_BASE_URL: baseUrl, CROWDED_API_TOKEN: token, CROWDED_FUNDING_HMAC_KEY: hmacKey, CROWDED_ACH_HOLD_DAYS: achHoldDays, CROWDED_REDIRECT_HOSTS: redirectHosts }));
-  return { provider: 'crowded', baseUrl, token, hmacKey, achHoldDays, redirectHosts, ...(config.CROWDED_PAGE_TTL_MINUTES !== undefined ? { pageTtlMinutes: config.CROWDED_PAGE_TTL_MINUTES } : {}), binding: config.CROWDED_BINDING === 'live' ? 'live' : 'sandbox', ...(warn ? { warn } : {}), ...(fetch ? { fetch } : {}), keys: (now) => new PostgresVendorKeyLedger(db, CROWDED_PROVIDER, now) };
+  return { provider: 'crowded', baseUrl, token, hmacKey, achHoldDays, redirectHosts, ...(config.CROWDED_PAGE_TTL_MINUTES !== undefined ? { pageTtlMinutes: config.CROWDED_PAGE_TTL_MINUTES } : {}), binding: config.CROWDED_BINDING === 'live' ? 'live' : 'sandbox', ...(warn ? { warn } : {}), ...(fetch ? { fetch } : {}), keys: (now) => new PostgresVendorKeyLedger(vendorKeyClient(db), CROWDED_PROVIDER, now) };
 }
 
 /** The Crowded webhook secrets the receiver verifies with: what the institution-banking binding carries, none when it carries none (every delivery is refused, as before). */

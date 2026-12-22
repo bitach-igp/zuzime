@@ -12,6 +12,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { Transaction } from './transactions.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -34,7 +35,7 @@ beforeAll(async () => {
   off = createApp({ ...opts, identity: app.services.identity, flags: new StaticFlags(undefined, { 'wallet.enabled': false }) });
   for (const who of ['dana', 'avi']) {
     const partyId = uuidv7(NOW);
-    people[who] = { partyId, token: (await app.services.tokens.issue({ partyId, deviceId: 'phone', roles: ['member'] })).accessToken };
+    people[who] = { partyId, token: (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken };
   }
   const { accounts } = app.services;
   wallet = await accounts.memberAccount(people['dana']!.partyId, 'wallet', 'USD');

@@ -11,6 +11,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { formatDisplayName, parseName } from './display-name.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -24,7 +25,7 @@ const call = (who: string, method: string, body?: unknown) => dispatch(app, { me
 beforeAll(async () => {
   db = await createTestDatabase();
   app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW });
-  for (const [k, id] of [['avi', avi], ['noa', noa]] as const) tokens[k] = (await app.services.tokens.issue({ partyId: id, deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
+  for (const [k, id] of [['avi', avi], ['noa', noa]] as const) tokens[k] = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, id), deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -88,7 +89,7 @@ describe('listMemberships and getMany read funder-visible names together (T-0776
     const s = app.services;
     await s.plans.ensurePlan('club', 'Zuz');
     await s.plans.createVersion({ planCode: 'club', price: money(4_900n, 'USD'), termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
-    for (const [k, id] of [['funder', funder], ['other', other], ['memberOnly', memberOnly], ['nobody', nobody]] as const) tokens[k] = (await s.tokens.issue({ partyId: id!, deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
+    for (const [k, id] of [['funder', funder], ['other', other], ['memberOnly', memberOnly], ['nobody', nobody]] as const) tokens[k] = (await s.tokens.issue({ partyId: await signedUp(s.identity, id!), deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
     await s.displayNames.set(avi2!, { firstName: 'Avi', lastName: 'Example' }, NOW);
     await s.displayNames.set(noa2!, { firstName: 'Noa' }, NOW);
     await s.displayNames.set(hebrew!, { firstName: 'נועה', lastName: 'כ״ץ' }, NOW);

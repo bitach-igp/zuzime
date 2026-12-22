@@ -148,8 +148,9 @@ describe('T-1110: making and reading a code', () => {
   it('only an active member gets a code: a restricted or closed one is FORBIDDEN and no row is made', async () => {
     for (const status of ['restricted', 'closed', 'pending'] as const) {
       const partyId = uuidv7(T0);
-      await app.services.identity.createUser({ partyId, phone: nextPhone(), status, roles: ['member'], createdAt: T0.toISOString() });
+      await app.services.identity.createUser({ partyId, phone: nextPhone(), status: 'active', roles: ['member'], createdAt: T0.toISOString() });
       const token = (await app.services.tokens.issue({ partyId, deviceId: 'x', roles: ['member'] })).accessToken;
+      await app.services.identity.setUserStatus(partyId, status); // signed in first: a closed account gets no session
       const r = await dispatch(app, { method: 'POST', url: '/v1/me/referral/code', headers: { authorization: `Bearer ${token}` }, rawBody: '', now: T0 });
       expect([status, r.status]).toEqual([status, 403]);
       expect(await codeRows(partyId)).toEqual([]);

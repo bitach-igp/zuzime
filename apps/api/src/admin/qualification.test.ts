@@ -17,6 +17,7 @@ import { createPiiCipher } from '../crypto/pii.ts';
 import { Secret } from '@zuz/domain';
 import { randomBytes } from 'node:crypto';
 import { EVIDENCE_FLAG } from '../identity/evidence.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -72,8 +73,8 @@ beforeAll(async () => {
   appOff = createApp({ ...base, flags: new StaticFlags(undefined, { 'phase1.recipientProfile': true }), qualificationBases: BASES });
   for (const w of who) {
     ids[w] = uuidv7(T0);
-    tokens[w] = (await app.services.tokens.issue({ partyId: ids[w]!, deviceId: `phone-${w}`, roles: ['member'] })).accessToken;
-    offTokens[w] = (await appOff.services.tokens.issue({ partyId: ids[w]!, deviceId: `phone-${w}`, roles: ['member'] })).accessToken;
+    tokens[w] = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, ids[w]!), deviceId: `phone-${w}`, roles: ['member'] })).accessToken;
+    offTokens[w] = (await appOff.services.tokens.issue({ partyId: await signedUp(appOff.services.identity, ids[w]!), deviceId: `phone-${w}`, roles: ['member'] })).accessToken;
   }
 }, 60_000);
 afterAll(async () => db.close());
@@ -327,7 +328,7 @@ describe('T-1103: what the member reads', () => {
 describe('T-1103: the pending queue', () => {
   const fresh = async (key: string) => {
     ids[key] = uuidv7(T0);
-    tokens[key] = (await app.services.tokens.issue({ partyId: ids[key], deviceId: `phone-${key}`, roles: ['member'] })).accessToken;
+    tokens[key] = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, ids[key]), deviceId: `phone-${key}`, roles: ['member'] })).accessToken;
   };
 
   it('lists pending requests newest first with profile category, program and the Israel connection as plain text; decided ones drop out', async () => {
@@ -492,7 +493,7 @@ describe('T-1218: a verified decision names an uploaded evidence document', () =
   const evMember = async (w: string): Promise<{ id: string; token: string }> => {
     const id = uuidv7(T0);
     await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, 'active', $4)`, [id, randomBytes(32), randomBytes(16), T0]);
-    const token = (await appEv.services.tokens.issue({ partyId: id, deviceId: `phone-${w}`, roles: ['member'] })).accessToken;
+    const token = (await appEv.services.tokens.issue({ partyId: await signedUp(appEv.services.identity, id), deviceId: `phone-${w}`, roles: ['member'] })).accessToken;
     ev[w] = { id, token };
     expect((await send(appEv, token, 'PATCH', '/me/recipient-profile', { category: 'yeshiva_student', program: 'Mir', israelConnection: 'x' })).status).toBe(200);
     expect((await send(appEv, token, 'POST', '/me/qualification/request')).status).toBe(200);

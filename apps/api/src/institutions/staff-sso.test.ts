@@ -18,6 +18,7 @@ import { StaffIdpLinks } from './staff-idp-link.ts';
 import type { AuthEvent } from '../auth/passkeys.ts';
 import { linkLockKey, StaffSso, type StaffSsoDeps } from './staff-sso.ts';
 import { purgeSsoMarkers } from '../ops/workflow-marker.ts';
+import { signedUp } from '../test-accounts.ts';
 
 // The lifetimes are written out, not imported: a changed constant must fail here.
 const SIGN_IN_TTL_MS = 10 * 60_000;
@@ -1366,7 +1367,7 @@ describe('mutation gaps the reviewers proved survive (TST-AUTH-008, T-1124)', ()
     expect(noIdp.registry.bindingFor('org-idp', 'IL')).toBeUndefined();
     expect(host.registry.bindingFor('org-idp', 'IL')).toBeDefined();
     const bare = createApp({ db, registry: noIdp.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags, orgIdp: { orgs: ORGS, consoleUrl: CONSOLE, callbackUrl: CALLBACK, callbackFloorMs: 0 } });
-    const token = (await bare.services.tokens.issue({ partyId: people['rivka']!.partyId, deviceId: 'web-a01', roles: ['member', 'org_admin'] })).accessToken;
+    const token = (await bare.services.tokens.issue({ partyId: await signedUp(bare.services.identity, people['rivka']!.partyId, ['member', 'org_admin']), deviceId: 'web-a01', roles: ['member', 'org_admin'] })).accessToken;
     const p = pair();
     const before = await allMarkers();
     const call = (method: string, url: string, body: unknown, headers: Record<string, string> = {}) => dispatch(bare, { method, url: `/v1${url}`, headers, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
