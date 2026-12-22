@@ -729,7 +729,7 @@ describe('the camera is for reading a pay code, and nothing else (T-1922)', () =
     expect(row('Usage data of the barcode library')).toContain('**verify**');
     expect(row('Usage data of the barcode library')).toMatch(/Android/);
     expect(section).toMatch(/`CAMERA`/);
-    expect(section).toMatch(/camera permission goes to the stores only together with switching `p2p\.scanCode` on/);
+    expect(section).toMatch(/camera permission goes to the stores only for the release that switches `p2p\.scanCode` on/);
   });
 });
 

@@ -335,7 +335,8 @@ no foreground service); and since T-1922, `CAMERA`, with `RECORD_AUDIO` blocked.
 Scan, and no picture is taken or kept. T-0059 must remove any of these its bindings turn out not to use: an unused permission string is a
 review question.
 
-A build with the camera permission goes to the stores only together with switching `p2p.scanCode` on.
+A build with the camera permission goes to the stores only for the release that switches `p2p.scanCode` on; the flag is switched on once
+that build is in the stores.
 
 A permission string and the privacy manifest are part of the native build: a change to either reaches members with a new native build and
 its store submission, not with an over-the-air update.

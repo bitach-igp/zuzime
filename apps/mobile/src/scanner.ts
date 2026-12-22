@@ -16,7 +16,7 @@ export interface AppStateSource {
 
 /** How long the camera may take to report ready. */
 export const CAMERA_START_TIMEOUT_MS = 10_000;
-/** How long the permission request may take to answer once the app is in front again. */
+/** How long the permission request may take to answer while the app is in front. */
 export const PERMISSION_RETURN_GRACE_MS = 10_000;
 
 export interface ScannerState {
@@ -87,6 +87,8 @@ export function createScanner(module: CameraPermissionModule, appState: AppState
         resolve(answer);
       },
     };
+    // Held while the system's question is up (the app is then not in front).
+    limit(scan, PERMISSION_RETURN_GRACE_MS, { status: 'cancelled' });
     new Promise<{ granted: boolean }>((r) => r(module.requestCameraPermissionsAsync())).then(
       (permission) => {
         if (running?.scan !== scan) return;

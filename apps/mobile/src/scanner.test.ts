@@ -160,6 +160,17 @@ describe('one scan (T-1922, TST-PAY-013)', () => {
     expect(s.open()).toBeUndefined();
   });
 
+  it('a permission request that never answers, with the app in front all along, answers cancelled', async () => {
+    let grant!: (r: { granted: boolean }) => void;
+    const s = mounted(() => new Promise((r) => (grant = r)));
+    const p = s.press();
+    await vi.advanceTimersByTimeAsync(PERMISSION_RETURN_GRACE_MS);
+    expect(p.seen).toEqual([{ status: 'cancelled' }]);
+    grant({ granted: true });
+    await flush();
+    expect(s.open()).toBeUndefined();
+  });
+
   it('leaving again during the wait holds the answer until the app is back', async () => {
     const s = mounted(() => new Promise(() => undefined));
     const p = s.press();
