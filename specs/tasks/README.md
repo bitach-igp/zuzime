@@ -1243,3 +1243,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1741](T-1741.md) | AUTH | The 24-hour recovery hold covers an assistant grant and adding a card to a wallet (after T-0114, T-1015, T-0405; reviewer-money) | REQ-AUTH-003 | phase 1 · CODED 2026-12-22 (not yet merged). |
 | [T-1900](T-1900.md) | APP | The app remembers a per-diem send that got no answer, across a restart and a sign-out (after T-1735, T-1250; reviewer-money) | REQ-PAY-005 | later · READY 2026-12-22 (build-ready). |
 | [T-1901](T-1901.md) | NOT | The sender is told when a per-diem send came back or never left (after T-1736, T-1223; reviewer-money) | REQ-NOT-001, REQ-PAY-012 | later · READY 2026-12-22 (build-ready). |
+| [T-1902](T-1902.md) | WAL | In staging a per-diem can be opened for enrolments named in configuration; production has no such setting (after T-1162, T-1290; reviewer-money) | REQ-WAL-002 | phase 1 · CODED 2026-12-22; review owed. |

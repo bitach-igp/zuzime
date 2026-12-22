@@ -74,3 +74,18 @@ when `CROWDED_SANDBOX_TOKEN` is set, against the sandbox in the scheduled `crowd
 Amounts are integer US cents on the wire. A per-diem funding of 12.34 USD (`Money` 1234n) goes to the vendor as the JSON number `1234`: never
 `12.34` and never a string. `FakeCrowded` refuses both (a book item whose amount is not a positive integer fails with `VALIDATION_ERROR`), and
 the unit tests with an injected `fetch` assert the body.
+
+## Per-diem test enrolments (T-1902)
+
+In staging a per-diem can be opened for enrolments named in configuration; production has no such setting. A person names adult test
+members only.
+
+1. Take the enrolment id of each test member from the institution's roster (`GET /v1/institutions/{id}/members`): at most 20.
+2. Each of those members stores funding details with a `dateOfBirth` showing 18 or over (`PATCH /v1/me/funding-details`). Without one the
+   open is refused. The date is what the member typed; it does not replace choosing adults.
+3. Add `perdiem_test_enrolments = ["<enrolment id>"]` to staging's tfvars (`docs/setup/deploy.md` says where they are kept) and deploy. The
+   API and worker receive `PERDIEM_TEST_ENROLMENTS`, a comma list of lower-case ids.
+4. Every other condition stays: `wallet.perDiem` on, the member verified or active and not closed, the institution banking under its own
+   entity, and the finance staff member's step-up (`POST /v1/institutions/{id}/members/{memberId}/per-diem`).
+
+To stop, remove the variable and deploy: new opens are refused. Accounts already opened stay as they are.

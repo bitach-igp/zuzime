@@ -122,6 +122,7 @@ import { walletHandlers } from './wallet/handlers.ts';
 import { memberAccountHandlers } from './wallet/member-account-handlers.ts';
 import { funderLinkHandlers, InstitutionFunderLink } from './institutions/funder-link.ts';
 import { MemberAccountService } from './wallet/member-accounts.ts';
+import { perDiemTestRule, type PerDiemTestRuleOptions } from './wallet/per-diem-test-enrolments.ts';
 import type { OwnerDetailsReader } from './wallet/sub-accounts.ts';
 import { perDiemPayer } from './wallet/load-payer.ts';
 import { perDiemHome } from './wallet/per-diem-home.ts';
@@ -185,7 +186,9 @@ export interface AppOptions {
   issuer: string;
   identity?: IdentityRepository;
   clock?: () => Date;
-  /** Test seam (T-1290): the per-diem eligibility rule. Never set in production, where the service keeps its default refusal (open question I4). */
+  /** T-1902: enrolments named in configuration for per-diem testing, with the bank binding mode. The rule answers no in production and with a live binding. */
+  perDiemTest?: Pick<PerDiemTestRuleOptions, 'enrolments' | 'crowdedBinding'>;
+  /** Test seam (T-1290): the per-diem eligibility rule, in place of `perDiemTest`. Never set in production, where the service keeps its default refusal. */
   memberAccountEligible?: (enrolmentId: string) => Promise<boolean>;
   /** Test seam (T-1290): the owner-details reader. The real one reads through its own connection, which a single-connection PGlite cannot serve inside the service's locked transaction. */
   memberAccountOwners?: OwnerDetailsReader;
@@ -526,10 +529,10 @@ export function createApp(o: AppOptions): App {
   // T-1227: the per-diem account binding; with none bound the service gets no port and every call is FEATURE_OFF.
   const accountBinding = o.registry.bindingFor('member-account', o.market);
   const perDiemReport = new PerDiemReportService({ db: o.db, flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', displayNames: s.displayNames, ...(o.clock ? { now: o.clock } : {}) });
-  // T-1290: opens a student's per-diem. The home is built once here (T-1287 reuses it). No `eligible` rule is wired: the default refusal stands
-  // until open question I4 (minors) is answered, so the live app answers 422 eligibilityRequired. Tests inject a rule through `memberAccountEligible`.
+  // T-1290: opens a student's per-diem. The home is built once here (T-1287 reuses it). The only `eligible` rule wired is T-1902's, for
+  // enrolments named in configuration outside production; otherwise the default refusal stands (422 eligibilityRequired). Tests inject a rule through `memberAccountEligible`.
   const perDiemHomeOf = perDiemHome({ banking: s.usBanking, kyb: s.kybGate, provider: accountBinding?.provider ?? 'none' });
-  const memberAccounts = new MemberAccountService({ db: o.db, flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, owners: o.memberAccountOwners ?? s.fundingDetails, ...(o.memberAccountEligible ? { eligible: o.memberAccountEligible } : {}), clock: s.clock });
+  const memberAccounts = new MemberAccountService({ db: o.db, flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, owners: o.memberAccountOwners ?? s.fundingDetails, ...(o.memberAccountEligible ? { eligible: o.memberAccountEligible } : perDiemTestRule({ ...o.perDiemTest, appEnv: o.appEnv })), clock: s.clock });
   const handlers: HandlerTable = {
     ...authHandlers({ otp: s.otp, passkeys: s.passkeys, recovery: s.recovery, tokens: s.tokens, stepUp: s.stepUp, ceremonyRate: s.ceremonyRate }),
     ...socialHandlers(s.social),

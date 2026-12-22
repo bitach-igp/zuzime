@@ -79,6 +79,7 @@ export async function main(env: Record<string, string | undefined>): Promise<Run
       ...(config.EUM_EVENTS_TOPIC_ARN ? { eumSmsEvents: { topicArn: config.EUM_EVENTS_TOPIC_ARN } } : {}),
       authCeremonyRatePerMinute: config.AUTH_CEREMONY_RATE_PER_MINUTE,
       ...(config.REQUEST_LINK_WEB_ORIGIN ? { requestLinkWebOrigin: config.REQUEST_LINK_WEB_ORIGIN } : {}),
+      ...(config.PERDIEM_TEST_ENROLMENTS ? { perDiemTest: { enrolments: config.PERDIEM_TEST_ENROLMENTS, crowdedBinding: config.CROWDED_BINDING } } : {}),
       ...(config.IMAGE_TAG ? { imageTag: config.IMAGE_TAG } : {}),
       ...(config.MEMBER_APP_URL ? { oauth: { consentUrl: `${config.MEMBER_APP_URL.replace(/\/$/, '')}/connect` } } : {}),
     });

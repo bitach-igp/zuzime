@@ -13,7 +13,7 @@
 //   3. the stored refs: found, they are the answer and nobody is asked;
 //   4. the institution's home (`homeOf`): none is FEATURE_OFF, before the owner details are read;
 //   5. `eligible(enrolmentId)` (skipped on a replay of an unresolved attempt, which was admitted when it was made) (default: refuse, so a minor never gets an account by accident; T-0738 I4, T-0759 question 7);
-//   6. the owner details (T-0738's reader): none is 422 `detailsRequired`.
+//   6. the owner details (T-0738's reader): none is 422 `detailsRequired`; `ownerEligible`, when given (T-1902), then answers as step 5 does.
 // Then ONE port call under `perdiem-account:{enrolmentId}`. A frozen or closed answer is FEATURE_OFF naming the status and writes no refs. An
 // `owner_rejected` answer writes the owner ref only and opens ONE `perdiem_owner_rejected` case (the enrolment id, nothing personal); the
 // close-and-reissue (R5) waits on Q63/Q74 and is not built here. Vendor ids live only in ops.external_ref. The refs are the service's answer,
@@ -98,6 +98,8 @@ export interface MemberAccountServiceDeps {
   owners: OwnerDetailsReader;
   /** Default: nobody is eligible (a minor gets no account). */
   eligible?: (enrolmentId: string) => Promise<boolean>;
+  /** T-1902: a second admission check, on the owner details step 6 reads. A no is step 5's refusal; skipped on a replay, like `eligible`. Default: none. */
+  ownerEligible?: (owner: OpenMemberAccountInput['owner'], now: Date) => boolean;
   /** T-1338: read live in (A) and (B) for the call window, so a call held up between them is judged by the time it would start. Default: the request's `now`. */
   clock?: { now(): Date };
 }
@@ -117,6 +119,7 @@ export async function perDiemAccountOf(db: SqlClient, enrolmentId: string, provi
 }
 
 const NO_HOME = 'Per-diem accounts are not available for this institution';
+const notEligible = (): DomainError => new DomainError('VALIDATION_FAILED', 'This member cannot have a per-diem account', { eligibilityRequired: true });
 
 export class MemberAccountService {
   private readonly d: MemberAccountServiceDeps;
@@ -176,9 +179,10 @@ export class MemberAccountService {
       // A replay was admitted when the attempt was made: the home and the owner details are read again only because the call needs them.
       const homeRef = await this.d.homeOf(m.institution_id, tx);
       if (!homeRef) throw new DomainError('FEATURE_OFF', NO_HOME);
-      if (!replay && (!this.d.eligible || !(await this.d.eligible(enrolmentId)))) throw new DomainError('VALIDATION_FAILED', 'This member cannot have a per-diem account', { eligibilityRequired: true });
+      if (!replay && (!this.d.eligible || !(await this.d.eligible(enrolmentId)))) throw notEligible();
       const details = await this.d.owners.read(m.member_party_id);
       if (!details?.owner) throw new DomainError('VALIDATION_FAILED', 'Owner details are needed first', { detailsRequired: true });
+      if (!replay && this.d.ownerEligible && !this.d.ownerEligible(details.owner, now)) throw notEligible();
 
       if (unresolved !== undefined && !aged) {
         await putMarker(tx, { kind: PERDIEM_OPEN_REPLAY, subjectId: enrolmentId, seq: unresolved, value: 'replay' });
