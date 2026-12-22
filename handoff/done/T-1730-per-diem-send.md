@@ -36,3 +36,16 @@ Steps (from repo root, PowerShell on Windows unless stated):
 33. docker rm -f t1730-pg
 Expected: step 5 ends with `accepting connections`. Step 7 prints GRANT. Step 8 prints `ok` for every schema, ledger through 0059, and Atlas accepts atlas.sum (if it refuses the hash, report that and stop). Step 9 reports no pending migrations. Step 10 lists 22 columns; the nullable ones are note, hold_releases_at, failure_code, category, israel_connection, recipient_name, qualification_basis, organization_id and ended_at. Step 11 lists per_diem_send_from_idx, per_diem_send_open_idx (partial, on held and started), per_diem_send_to_idx, the primary key and the two unique constraints. Step 12 lists exactly five rows: ended_at, failure_code, hold_releases_at, state, updated_at. Step 13 prints `INSERT 0 1`; step 14 returns one row; step 15 prints `UPDATE 1`; step 16 prints `UPDATE 0` (the row has left `started`). Steps 17 to 24 each fail with `permission denied for table per_diem_send`. Step 25 fails with `duplicate key value violates unique constraint` on the member and key. Steps 26 to 31 each fail with `violates check constraint`. Step 32 prints one row: settled, 1.
 Report back: the console output of steps 5 and 8 to 32, and the date.
+
+## Result
+Run 2026-12-22 (Asia/Jerusalem ~13:10) on the runner worktree at 7cbe570d, fresh postgres:16 container t1730-pg (removed afterwards). All 33 steps matched Expected. (Docker Desktop was closed and was started first; step 4's fixed sleep was folded into step 5.)
+- 5: `/var/run/postgresql:5432 - accepting connections`. 7: `GRANT`.
+- 8: `ok` for ledger, identity, org, billing, legal, addons, notify, audit, agent (ledger 0059_per_diem_send.sql applied, Atlas accepted atlas.sum). 9: `No migration files to execute` for every schema, all `ok`.
+- 10: 22 columns; nullable: note, hold_releases_at, failure_code, category, israel_connection, recipient_name, qualification_basis, organization_id, ended_at.
+- 11: per_diem_send_from_idx, per_diem_send_from_party_id_idempotency_key_key, per_diem_send_open_idx, per_diem_send_pkey, per_diem_send_to_idx, per_diem_send_workflow_id_key (6 rows).
+- 12: UPDATE on exactly ended_at, failure_code, hold_releases_at, state, updated_at.
+- 13: `INSERT 0 1`. 14: one row (…aa01). 15: `UPDATE 1`. 16: `UPDATE 0`.
+- 17-24: each `ERROR: permission denied for table per_diem_send`.
+- 25: `duplicate key value violates unique constraint "per_diem_send_from_party_id_idempotency_key_key"`.
+- 26: `per_diem_send_currency_check`; 27: `per_diem_send_amount_minor_check`; 28: `per_diem_send_check3`; 29: `per_diem_send_check4`; 30: `per_diem_send_check`; 31: `per_diem_send_note_check` (all "violates check constraint").
+- 32: `settled | 1`. 33: container removed.
