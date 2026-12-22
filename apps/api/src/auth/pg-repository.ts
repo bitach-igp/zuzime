@@ -432,6 +432,10 @@ export class PostgresIdentityRepository implements IdentityRepository {
     await this.db.query(`delete from identity.social_flow where id = $1`, [flowId]);
   }
 
+  async dropSocialFlows(partyId: string): Promise<void> {
+    await this.db.query(`delete from identity.social_flow where party_id = $1`, [partyId]);
+  }
+
   async findSocialLink(provider: FederatedLinkProvider, subject: string): Promise<string | undefined> {
     return entityOf(this.db, 'member', provider, subject);
   }

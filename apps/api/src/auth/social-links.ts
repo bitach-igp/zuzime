@@ -40,6 +40,16 @@ export class SocialLinks {
     return this.d.identity.endSocialLink(partyId, provider);
   }
 
+  /** Removes the member's unfinished link flows. */
+  async dropFlows(partyId: string): Promise<void> {
+    await this.d.identity.dropSocialFlows(partyId);
+  }
+
+  /** Opens a sealed token read from the link's own row: for a caller that read it and then ended the link (T-1917). */
+  openStored(sealed: Uint8Array): string {
+    return this.d.pii.open(sealed, FEDERATED_TOKEN_COLUMN);
+  }
+
   /** Seals a refresh token for the flow row; `link` seals it again for its own column. */
   sealFlowToken(refreshToken: string): Uint8Array {
     return this.d.pii.seal(refreshToken, SOCIAL_FLOW_TOKEN_COLUMN);
@@ -72,7 +82,7 @@ export class SocialLinks {
 
   /**
    * The unsealed refresh token, for the revoker only (T-0692); undefined when none is stored. It reads and does not
-   * delete: the revoker calls `eraseToken` once it has tried the revoke, whatever the outcome.
+   * delete: the revoker then calls `unlink`, which ends the link and deletes its token, whatever the revoke's outcome.
    */
   async takeForRevoke(partyId: string, provider: FederatedLinkProvider): Promise<string | undefined> {
     const sealed = await this.d.identity.findFederatedToken(partyId, provider);
