@@ -242,7 +242,7 @@ describe('payout form (T-1775)', () => {
     if (whole !== '1234567') expect(h.state().review?.amount.minor).toBe(BigInt(whole!) * 100n + BigInt(frac.padEnd(2, '0')));
   });
 
-  it.each(['1 50', '1₪50', '1,50', '1,500 000', '1 500,000', '₪1500₪', '1500 0', '1  500', '\u0661\u0665\u0660', '\u200f1500', '1\u200e500', '1500\u2069', '1\t500'])('refuses the amount %j', async (text) => {
+  it.each(['1 50', '1₪50', '1,50', '1,500 000', '1 500,000', '₪1500₪', '1500 0', '1  500', '0,500', '0 500', '05,000', '\u0661\u0665\u0660', '\u200f1500', '1\u200e500', '1500\u2069', '1\t500'])('refuses the amount %j', async (text) => {
     const h = await setup({ form: { amount: text } });
     h.model.next();
     expect(h.state().errors.amount).toBe('payout.amount.invalid');

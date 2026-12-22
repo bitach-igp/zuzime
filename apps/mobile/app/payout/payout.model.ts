@@ -84,7 +84,7 @@ function ibanError(iban: string): CopyKey | undefined {
  */
 function parseShekels(text: string): bigint | undefined {
   const bare = text.trim().replace(/^₪ ?|[ \u00a0]?₪$/, '');
-  const m = /^(\d+|\d{1,3}([, \u00a0\u202f])\d{3}(?:\2\d{3})*)(?:\.(\d{1,2}))?$/.exec(bare);
+  const m = /^(\d+|[1-9]\d{0,2}([, \u00a0\u202f])\d{3}(?:\2\d{3})*)(?:\.(\d{1,2}))?$/.exec(bare);
   return m ? BigInt(m[1]!.replace(/\D/g, '')) * 100n + BigInt((m[3] ?? '').padEnd(2, '0')) : undefined;
 }
 
