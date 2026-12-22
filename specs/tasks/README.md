@@ -1153,7 +1153,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1773](T-1773.md) | WAL | A card purchase shows its category and country on the transaction screen (reviewer) | REQ-WAL-008 | phase 1 · READY 2026-12-22 (build-ready) |
 | [T-1774](T-1774.md) | PO | A member reads their own payouts: `GET /payouts` and `GET /payouts/{id}` (reviewer-money) | REQ-PO-001, REQ-PO-002 | phase 1 · BUILT 2026-12-22 (#1257) |
 | [T-1775](T-1775.md) | PO | The app: pay out shekels to an Israeli bank account, with a passkey step-up (after T-1774; reviewer-money) | REQ-PO-001, REQ-AUTH-006 | phase 1 · BUILT 2026-12-22 (#1287) |
-| [T-1776](T-1776.md) | PO | The app: the member's payouts, one payout with cancel, and the way there from closing an account (after T-1775; reviewer-money) | REQ-PO-001, REQ-PO-002, REQ-WAL-005 | phase 1 · READY 2026-12-22 (build-ready) |
+| [T-1776](T-1776.md) | PO | The app: the member's payouts, one payout with cancel, and the way there from closing an account (after T-1775; reviewer-money) | REQ-PO-001, REQ-PO-002, REQ-WAL-005 | phase 1 · BUILT 2026-12-22 (#1292) |
 | [T-1777](T-1777.md) | CRD | A member whose virtual card is closed gets a new one: `POST /cards/virtual` (reviewer-money) | REQ-CRD-001, REQ-CRD-004, REQ-CRD-005 | phase 1 · READY 2026-12-22 (build-ready) |
 | [T-1778](T-1778.md) | CRD | The app offers a new virtual card after one is closed (after T-1777, T-1772; reviewer-money) | REQ-CRD-001, REQ-CRD-004, REQ-CRD-011 | phase 1 · READY 2026-12-22 (build-ready) |
 | [T-1779](T-1779.md) | CRD | The full delivery address of a physical card reaches the issuing port, and nowhere else (reviewer-money) | REQ-CRD-009, REQ-CRD-010 | phase 1 · BUILT 2026-12-22 (#1255) |
