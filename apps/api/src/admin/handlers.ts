@@ -10,6 +10,7 @@ import { ok, route, type Handler } from '../http.ts';
 import type { AlertService, Disposition } from './alerts.ts';
 import type { ComplaintChannel, ComplaintService } from './complaints.ts';
 import type { CustomerReadModel } from './customers.ts';
+import { RISK_TIER_READ_ROLES } from './risk-tier-handlers.ts';
 import { requireStaff, staffActor } from './staff-token.ts';
 
 export interface AdminDeps {
@@ -94,8 +95,9 @@ export function adminHandlers(d: AdminDeps): Record<string, Handler> {
     }),
 
     getAdminCustomer: route(async (req) => {
-      requireStaff(req, ...CUSTOMER_ROLES);
-      const c = await d.customers.get(req.params['id'] ?? '');
+      const p = requireStaff(req, ...CUSTOMER_ROLES);
+      const riskReasons = RISK_TIER_READ_ROLES.some((r) => p.roles.includes(r));
+      const c = await d.customers.get(req.params['id'] ?? '', { riskReasons });
       if (!c) throw new DomainError('NOT_FOUND', 'Customer not found');
       return ok(c);
     }),

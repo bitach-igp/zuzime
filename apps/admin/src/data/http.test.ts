@@ -10,7 +10,7 @@ import { withStepUp } from '../auth/sign-in.ts';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { memoryAdminData } from './memory.ts';
-import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError } from './types.ts';
+import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -1004,5 +1004,63 @@ describe('the club FX rate calls (T-1804)', () => {
     await expect(data.proposeFxRate({ mid: '3.7', reason: 'r' }, WHO, NOW)).rejects.toBeInstanceOf(FxOutcomeUnknownError);
     next = () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
     await expect(data.rejectFxRate(ID, 'r', WHO, NOW)).rejects.toBeInstanceOf(StepUpRequiredError);
+  });
+});
+
+describe('creating an institution (T-1800)', () => {
+  const WHO = { subject: 'zvi', roles: ['admin'] };
+  const input = { name: 'Yeshivat Or', market: 'US' as const, reason: 'Pilot' };
+  const made = { id: '01932e5a-0000-7000-8000-00000000f901', name: 'Yeshivat Or', market: 'US', activeStaff: 0, createdAt: '2026-11-10T09:00:00Z' };
+
+  async function creating(answer: () => Response) {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const calls: { path: string; method: string; key: string | null; body: unknown; timed: boolean }[] = [];
+    const data = httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => WHO,
+      fetch: async (url, init) => {
+        calls.push({ path: new URL(String(url)).pathname, method: init?.method ?? 'GET', key: new Headers(init?.headers).get('idempotency-key'), body: JSON.parse(String(init?.body)), timed: init?.signal instanceof AbortSignal });
+        return answer();
+      },
+    });
+    return { create: () => data.createInstitution(input, 'attempt-key-0001', WHO, new Date()), calls };
+  }
+
+  it('posts the body with the attempt key and a time limit, and answers the new row', async () => {
+    const { create, calls } = await creating(() => Response.json(made, { status: 201 }));
+    expect(await create()).toEqual(made);
+    expect(calls).toEqual([{ path: '/v1/admin/institutions', method: 'POST', key: 'attempt-key-0001', body: input, timed: true }]);
+  });
+
+  it('maps the refusals the API states', async () => {
+    let next = () => problemOf(403, 'FORBIDDEN', 'Admin only');
+    const { create } = await creating(() => next());
+    await expect(create()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    next = () => problemOf(409, 'IDEMPOTENCY_CONFLICT', 'This key created a different institution');
+    await expect(create()).rejects.toMatchObject({ code: 'CONFLICT', field: undefined });
+    next = () => problemOf(422, 'VALIDATION_FAILED', 'name');
+    await expect(create()).rejects.toMatchObject({ code: 'INVALID' });
+    next = () => problemOf(429, 'RATE_LIMITED', 'Slow down');
+    await expect(create()).rejects.toMatchObject({ code: 'CONFLICT', field: 'rate' });
+  });
+
+  it('reads a timeout, a 5xx, an unreadable answer and a gateway page as an unknown outcome', async () => {
+    let next: () => Response = () => {
+      throw new DOMException('The operation timed out', 'TimeoutError');
+    };
+    const { create } = await creating(() => next());
+    const unknown = async () => expect(create()).rejects.toBeInstanceOf(InstitutionOutcomeUnknownError);
+    await unknown();
+    next = () => problemOf(500, 'INTERNAL', 'boom');
+    await unknown();
+    next = () => problemOf(503, 'PROVIDER_UNAVAILABLE', 'later');
+    await unknown();
+    next = () => new Response('<html>Request timeout</html>', { status: 408 });
+    await unknown();
+    next = () => new Response('<html>', { status: 201 });
+    await unknown();
+    next = () => Response.json({}, { status: 201 });
+    await unknown();
   });
 });
