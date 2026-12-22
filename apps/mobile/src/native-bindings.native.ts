@@ -10,8 +10,10 @@ import * as notifications from 'expo-notifications';
 import * as secureStore from 'expo-secure-store';
 import { AppState, Platform } from 'react-native';
 import { Passkey } from 'react-native-passkey';
+import contactPicker from '../modules/contact-picker/index.ts';
 import { ScannerSheet } from './components/ScannerSheet.tsx';
 import type { NativeBindings } from './native-bindings.ts';
+import { nativeContactPicker } from './native-contact-picker.ts';
 import { nativeDevice } from './native-device.ts';
 import { nativePush } from './native-push.ts';
 import { createScanner } from './scanner.ts';
@@ -24,7 +26,8 @@ export function nativeBindings(): NativeBindings | undefined {
   const os = Platform.OS === 'ios' ? 'ios' : 'android';
   const scanner = createScanner(Camera, AppState);
   const scanSheet = () => createElement(ScannerSheet, { scanner, CameraView });
-  const device = nativeDevice({ device: deviceFacts, location, clipboard, camera: scanner }, os);
+  const contacts = nativeContactPicker(contactPicker, os === 'android' ? AppState : undefined);
+  const device = nativeDevice({ device: deviceFacts, location, clipboard, camera: scanner, contacts }, os);
   const push = nativePush({ notifications, constants }, os);
   return { secureStore, passkey, device, push, scanSheet };
 }

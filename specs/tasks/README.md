@@ -1205,7 +1205,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1821](T-1821.md) | FEAT | One public-address guard and one pinned https transport, used by the client-metadata fetch and by webhook delivery (after T-1003, T-0803; reviewer-money) | REQ-NOT-002, REQ-AGT-003 | later · BUILT 2026-12-22 (#1245). |
 | [T-1822](T-1822.md) | FEAT | The in-house events adapter: signed webhooks, durable attempts through a store, the retry ladder and secret rotation (after T-1821; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1319). |
 | [T-1823](T-1823.md) | FEAT | Webhook endpoints, messages, deliveries and attempts are kept in Postgres (after T-1822; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1329). |
-| [T-1824](T-1824.md) | FEAT | An AWS-backed `WebhookSecretStore` for the webhook adapter (after T-1822; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
+| [T-1824](T-1824.md) | FEAT | An AWS-backed `WebhookSecretStore` for the webhook adapter (after T-1822; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1333). |
 | [T-1825](T-1825.md) | FEAT | `PROVIDER_EVENTS` binds the in-house events adapter, and nothing is sent while `webhooks.outbound` is off (after T-1820, T-1823, T-1824; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
 | [T-1826](T-1826.md) | FEAT | The worker delivers due webhooks and retries them inside its outbox cycle (after T-1825; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
 | [T-1827](T-1827.md) | FEAT | Institution console: webhook endpoints and their deliveries (after T-0803, T-0643; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1313). |
@@ -1239,7 +1239,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1855](T-1855.md) | NOT | Tapping a notice opens the screen it is about (after T-1255, T-1256, T-1837; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1856](T-1856.md) | MKT | The emergency screen offers only what works: the call, with no case, location or funder option (after T-1267; reviewer) | — | phase 1 · BUILT 2026-12-22 (#1274). |
 | [T-1857](T-1857.md) | MKT | Help cases: a member's case and its messages, kept through the concierge port on the simulator (after T-0730; reviewer-money) | REQ-MKT-001 | later · BUILT 2026-12-22 (#1283). |
-| [T-1858](T-1858.md) | MKT | The help case operations: open, list, read and reply (after T-1857; reviewer-money) | REQ-MKT-001 | later · READY 2026-12-22 (build-ready). |
+| [T-1858](T-1858.md) | MKT | The help case operations: open, list, read and reply (after T-1857; reviewer-money) | REQ-MKT-001 | later · BUILT 2026-12-22 (#1332). |
 | [T-1859](T-1859.md) | MKT | Help cases in the app: start one, read the answers, reply (after T-1856, T-1858; reviewer) | REQ-MKT-001 | later · READY 2026-12-22 (build-ready). |
 | [T-1860](T-1860.md) | ADM | The console's sign-in and home pages speak Hebrew too (after T-0678; reviewer) | — | phase 1 · BUILT 2026-12-22 (#1270). |
 | [T-1740](T-1740.md) | AUTH | Adding a passkey to a signed-in account carries a step-up (after T-0110, T-0115; reviewer-money) | REQ-AUTH-006, REQ-AUTH-002 | phase 1 · CODED 2026-12-22; not yet merged. |
@@ -1281,9 +1281,9 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1920](T-1920.md) | APP | Settings, Sign-in methods: add and remove Apple or Google (after T-1918, T-1919; reviewer-money) | REQ-AUTH-013 | later · READY 2026-12-22 (build-ready). |
 | [T-1921](T-1921.md) | PAY | Scan and contacts in the pay flow: flags, every state, and a picked number the member sees before it is looked up (after T-1753, T-0530; reviewer-money) | REQ-PAY-013, REQ-PAY-014, REQ-PAY-001 | later · BUILT 2026-12-22 (#1321). |
 | [T-1922](T-1922.md) | APP | Scan a pay code with the phone's camera (after T-1921, T-1250; reviewer-money) | REQ-PAY-013 | later · BUILT 2026-12-22 (#1330). |
-| [T-1923](T-1923.md) | APP | Pick one person to pay with the phone's own contact picker (after T-1921, T-1250; reviewer-money) | REQ-PAY-014 | later · READY 2026-12-22 (build-ready). |
+| [T-1923](T-1923.md) | APP | Pick one person to pay with the phone's own contact picker (after T-1921, T-1250; reviewer-money) | REQ-PAY-014 | later · BUILT 2026-12-22 (#1336). |
 | [T-1924](T-1924.md) | PAY | The sender's own per-diem sends: cancel a held one, list them and read one (after T-1734; reviewer-money) | REQ-PAY-001, REQ-PAY-003 | later · CODED 2026-12-22 (#1318); the review is owed. Was: SLICED 2026-12-22. |
 | [T-1925](T-1925.md) | PAY | Account closure waits while a payout of the member has no final state (after T-1907; reviewer-money) | REQ-WAL-005, REQ-PO-002 | fix · SLICED 2026-12-22 |
-| [T-1926](T-1926.md) | PAY | The worker starts a per-diem send whose caller went away, records the end, and runs the release (after T-1736, T-1323; reviewer-money) | REQ-PAY-003, REQ-PAY-012, REQ-AUTH-003 | later · SLICED 2026-12-22. |
+| [T-1926](T-1926.md) | PAY | The worker starts a per-diem send whose caller went away, records the end, and runs the release (after T-1736, T-1323; reviewer-money) | REQ-PAY-003, REQ-PAY-012, REQ-AUTH-003 | later · CODED 2026-12-22 (#1334); the review is owed. |
 | [T-1928](T-1928.md) | INS | A closed Crowded webhook route answers 429 and a failing one 5xx (after T-0649; reviewer-money) | REQ-INS-025 | fix · CODED 2026-12-22 (#1324) |
 | [T-1929](T-1929.md) | MOB | Update the Expo packages within SDK 58 and set the Android minimum to API 28 (not before 2026-12-30) | REQ-AUTH-002 | later · READY 2026-12-22 (build-ready). |

@@ -265,7 +265,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     clock,
   });
   // Per-diem move resume (T-1323): keyed on the `member-account` binding, NOT on a flag (T-1163 RESUME FIRST: a started move is finished with the flags off).
-  // The binding and its provider name are read when the run starts; no binding means zeros and no query.
+  // The binding and its provider name are read when the run starts; no binding means no move is driven. The send sweep (T-1926) runs after it either way.
   const perDiemMoves = new PerDiemMovesJob({
     db,
     flags: s.flags,
@@ -273,6 +273,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     provider: () => registry.bindingFor('member-account', market)?.provider ?? '',
     transfers: s.transfers,
     homeOf: (institutionId, client) => perDiemHome({ banking: s.usBanking, kyb: s.kybGate, provider: registry.bindingFor('member-account', market)?.provider ?? 'none' })(institutionId, client),
+    limits: s.p2pLimits,
+    sends: s.perDiemSends,
     clock,
   });
   // Card authorizations (T-1459): the last 31 days of each per-diem card re-listed, so a capture or cancel days after the authorization is recorded. The `member-card`
