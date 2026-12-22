@@ -96,6 +96,11 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     requestUsFunding: (id: string, quoteId: string, idempotencyKey: string) => c.post('/institutions/{id}/us-funding', { path: { id }, body: { quoteId }, idempotencyKey }),
     approveUsFunding: (id: string, requestId: string) => c.post('/institutions/{id}/us-funding/{requestId}/approve', { path: { id, requestId } }),
     cancelUsFunding: (id: string, requestId: string) => c.post('/institutions/{id}/us-funding/{requestId}/cancel', { path: { id, requestId } }),
+    webhookEndpoints: (id: string) => c.get('/institutions/{id}/webhook-endpoints', { path: { id } }),
+    webhookDeliveries: (id: string) => c.get('/institutions/{id}/webhook-deliveries', { path: { id } }),
+    createWebhookEndpoint: (id: string, body: { url: string; eventTypes: Schemas['WebhookEventType'][] }, idempotencyKey: string) => c.post('/institutions/{id}/webhook-endpoints', { path: { id }, body, idempotencyKey }),
+    rotateWebhookSecret: (id: string, endpointId: string, idempotencyKey: string) => c.patch('/institutions/{id}/webhook-endpoints/{endpointId}', { path: { id, endpointId }, body: { rotateSecret: true }, idempotencyKey }),
+    deleteWebhookEndpoint: (id: string, endpointId: string) => c.delete('/institutions/{id}/webhook-endpoints/{endpointId}', { path: { id, endpointId } }),
     team: (id: string) => c.get('/institutions/{id}/team', { path: { id } }),
     inviteStaff: (id: string, body: { role: 'staff' | 'finance' | 'admin'; email?: string; phone?: string }, idempotencyKey: string) =>
       c.post('/institutions/{id}/staff-invites', { path: { id }, body, idempotencyKey }),

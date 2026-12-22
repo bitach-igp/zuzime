@@ -28,6 +28,8 @@ export const AREAS: readonly Area[] = [
   { code: 'A12', label: 'Ops queue', href: '/ops' },
   // T-1496: the API's live-admin check is the gate; the entry is hidden from everyone else as a convenience.
   { code: 'A14', label: 'Team', href: '/team', roles: ['admin'] },
+  // listAdminFxRates reads for any staff member (T-1804).
+  { code: 'A15', label: 'Club FX rates', href: '/rates' },
 ];
 
 export const areaLabel = (code: string): string | undefined => AREAS.find((a) => a.code === code)?.label;

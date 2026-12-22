@@ -3,7 +3,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
+import { AdminDataError, KybChecksOffError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -350,6 +350,7 @@ export function memoryAdminData(): AdminData {
       return depositView(d, by);
     },
 
+    ...memoryFx(log),
     async listPlanVersions() {
       return structuredClone(planVersions);
     },
@@ -777,6 +778,55 @@ function memoryLegal(log: (actor: AdminActor, action: string, subject: string, n
       else inForce.push(next);
       log(by, 'legal_document.publish', `${p.docKey}:${version}`, now);
       return structuredClone(p);
+    },
+  };
+}
+
+// A15 Club FX rates (T-1804): the API's two-person rule. The proposal counts as the proposer's decision, so the proposer can
+// neither approve nor reject it; an approval puts the rate in force for 24 hours and supersedes the one before.
+function memoryFx(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listFxRates' | 'proposeFxRate' | 'approveFxRate' | 'rejectFxRate'> {
+  const day = 24 * 60 * 60_000;
+  const seeded = new Date();
+  const rates: FxRateRow[] = [
+    { id: '01932e5a-0000-7000-8000-00000000f501', pair: 'USD/ILS', version: 1, mid: '3.700000', source: 'manual', status: 'active', validFrom: seeded.toISOString(), validUntil: new Date(seeded.getTime() + day).toISOString(), proposedBy: 'staff-finance-1', reason: 'Demo seed', createdAt: seeded.toISOString() },
+  ];
+  const requireFinance = (by: AdminActor) => {
+    if (!by.roles.includes('finance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz finance changes rates');
+  };
+  const decidable = (id: string, by: AdminActor): FxRateRow => {
+    requireFinance(by);
+    const r = rates.find((x) => x.id === id);
+    if (!r) throw new AdminDataError('NOT_FOUND', 'Rate proposal not found');
+    if (r.status !== 'proposed') throw new AdminDataError('CONFLICT', `This rate is already ${r.status}`);
+    if (r.proposedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
+    return r;
+  };
+  return {
+    async listFxRates() {
+      const at = new Date().toISOString();
+      const current = rates.find((r) => r.status === 'active' && (r.validUntil ?? '') > at);
+      return structuredClone({ ...(current ? { current } : {}), items: rates });
+    },
+    async proposeFxRate(input, by, now) {
+      requireFinance(by);
+      const [whole, frac = ''] = input.mid.split('.');
+      const r: FxRateRow = { id: crypto.randomUUID(), pair: 'USD/ILS', version: rates.length + 1, mid: `${BigInt(whole!)}.${frac.padEnd(6, '0')}`, source: 'manual', status: 'proposed', proposedBy: by.subject, reason: input.reason, createdAt: now.toISOString() };
+      rates.unshift(r);
+      log(by, 'fx_rate.propose', r.pair, now, input.reason);
+      return structuredClone(r);
+    },
+    async approveFxRate(id, by, now) {
+      const r = decidable(id, by);
+      for (const x of rates) if (x.status === 'active') x.status = 'superseded';
+      Object.assign(r, { status: 'active', validFrom: now.toISOString(), validUntil: new Date(now.getTime() + day).toISOString() });
+      log(by, 'fx_rate.activate', r.pair, now);
+      return structuredClone(r);
+    },
+    async rejectFxRate(id, reason, by, now) {
+      const r = decidable(id, by);
+      r.status = 'rejected';
+      log(by, 'fx_rate.reject', r.pair, now, reason);
+      return structuredClone(r);
     },
   };
 }
