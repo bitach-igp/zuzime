@@ -18,7 +18,7 @@
 // With `notify.projectionNotices` on (T-1447) the sweep reads the projection's rows and makes no vendor call, so the job asks for no port: the
 // `member-account` binding is not resolved. It still needs `notify`, and the provider name (the projection's accounts are keyed under it).
 // NEVER call NotifyService.flush() from here: its deferred list holds duplicates and phone numbers, counts each copy as sent, and a
-// flush racing a sweep can send twice (T-1223 review notes). A quiet-hours row stays unmarked and a later sweep sends it.
+// flush racing a sweep can send twice (T-1223 review notes). A row whose SMS waits for quiet hours stays unmarked and a later sweep sends it (a push never waits, T-1910).
 import type { IdentityRepository } from '@zuz/api/auth/repository';
 import type { FeatureFlags } from '@zuz/api/billing/capabilities';
 import type { Database } from '@zuz/api/db';
@@ -38,7 +38,7 @@ export interface PerDiemNoticesJobDeps {
   /** `findUser` for the phone, `listDevices` for the push token (T-1613: told by push first, by SMS when none or when the push fails) and `clearPushTokenIf` for a token the push channel refused (T-1646). */
   identity: Pick<IdentityRepository, 'findUser' | 'listDevices' | 'clearPushTokenIf'>;
   /**
-   * Called once per run, after the flag and the port: a FRESH service each time, so its in-memory deferred list (quiet-hours rows with
+   * Called once per run, after the flag and the port: a FRESH service each time, so its in-memory deferred list (SMS held for quiet hours, with
    * phone numbers, never drained) is dropped after the sweep. `undefined` when `notify` is unbound: the run does nothing. `send` through
    * the gate, and `getDelivery` of the notify port behind it for a push receipt (T-1647): this job never flushes.
    */

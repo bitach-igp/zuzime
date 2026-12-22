@@ -1,5 +1,5 @@
-// LoadNotices (T-1782, REQ-WAL-003, REQ-NOT-001): one money notice when a bank or payment-page load is released, returned or fails. The sweep BODY only; nothing
-// calls it until the worker job (T-1783). It reads loads that have already ended, so the money steps hold no channel and a send lost in a crash is made again.
+// LoadNotices (T-1782, REQ-WAL-003, REQ-NOT-001): one money notice when a bank or payment-page load is released, returned or fails. The sweep BODY only; the
+// worker's `load-sweep` job calls it (T-1783). It reads loads that have already ended, so the money steps hold no channel and a send lost in a crash is made again.
 // It posts NO journal and writes NO ops.transfer.
 //
 // `sweep(now)`: `wallet.enabled` off answers all zeros with no query. Else this market's transfers of kind `load` whose method family is bank or hosted, changed in
@@ -10,11 +10,15 @@
 // The notice holds an amount, its currency and the transfer id (`released`: what reached the purse, so the received side of a converted load; else what was paid): no name, failure code, provider or balance.
 //
 // The channel is the per-diem notices' (T-1613, T-1646): push to the most recently seen device with a token seen within PUSH_DEVICE_MAX_AGE_DAYS, else SMS; a
-// push answered `failed` goes by SMS, and a refused token is cleared by compare-and-clear. The gate (opt-out, allowed channels, quiet hours) is NotifyService's.
-// The notify key is `load-notice:{transferId}:{event}` (the push adds `:push`, so its cached answer never meets the SMS). The write-once marker `load_notice`
-// follows an answer; a quiet-hours deferral or a throw writes none and a later run sends. Keys are deduped in one process only, so, as with the per-diem notices,
-// a crash between the send and the marker can repeat a notice from a new process. Overlapping runs are kept apart by the caller (T-1783), which also never
+// push answered `failed` goes by SMS, and a refused token is cleared by compare-and-clear. The gate (opt-out, allowed channels, quiet hours) is NotifyService's:
+// quiet hours hold back the SMS only (T-1910), so a push goes at any hour, and after a failed push at night the SMS goes when they end.
+// The notify key is `load-notice:{transferId}:{event}`; the push adds `:push:{token hash}` (T-1910), so its cached answer never meets the SMS, nor another token. The write-once marker `load_notice`
+// follows an answer; a quiet-hours deferral (of the SMS) or a throw writes none and a later run sends. Keys are deduped in one process only, so, as with the per-diem notices,
+// a crash between the send and the marker can repeat a notice from a new process (and, from the same one, a push to a token the member changed to since). Overlapping runs are kept apart by the caller (T-1783), which also never
 // `flush`es the NotifyService.
+// Limits (T-1783): `mayStart` is asked before each load, and LOAD_NOTICE_MAX_THROWS loads in a row whose send or read threw end the run; any answer starts
+// that count again. A load not reached has no marker, so a later run tells it, and the report says `stopped`.
+import { createHash } from 'node:crypto';
 import type { NotifyService, Notification } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -29,6 +33,8 @@ export const LOAD_NOTICE_MARKER_KIND = 'load_notice';
 export const LOAD_NOTICE_LOOKBACK_MS = 48 * 3_600_000;
 export const LOAD_NOTICE_PAGE = 200;
 export const LOAD_NOTICE_MAX_PAGES = 10;
+// Not small: a few loads that always throw are the oldest every run, and must not keep the loads behind them from their notice.
+export const LOAD_NOTICE_MAX_THROWS = 50;
 const DAY_MS = 86_400_000;
 
 export type LoadNoticeEvent = 'released' | 'returned' | 'failed';
@@ -54,12 +60,14 @@ export interface LoadNoticeSweep {
   scanned: number;
   /** Notices a channel took, counted by the run that wrote the marker. */
   sent: number;
-  /** Held back by quiet hours, left unmarked. */
+  /** SMS held back by quiet hours, left unmarked. */
   deferred: number;
   /** Answered with no message: opted out, no allowed channel, or nobody to reach. Marked. */
   suppressed: number;
   /** A send or read that threw (left unmarked), or a delivery answered `failed` with no other channel (marked). */
   failed: number;
+  /** Set when the run ended with loads it did not start: `mayStart` answered false, or too many throws in a row. */
+  stopped?: 'budget' | 'errors';
 }
 
 interface Row {
@@ -84,11 +92,12 @@ export class LoadNotices {
     this.d = deps;
   }
 
-  async sweep(now: Date): Promise<LoadNoticeSweep> {
+  async sweep(now: Date, limits: { mayStart?: () => boolean } = {}): Promise<LoadNoticeSweep> {
     const out: LoadNoticeSweep = { scanned: 0, sent: 0, deferred: 0, suppressed: 0, failed: 0 };
     if (!(await this.d.flags.isOn(WALLET_FLAG))) return out;
     const size = this.d.page ?? LOAD_NOTICE_PAGE;
     let after: [Date | string, string] = [new Date(now.getTime() - LOAD_NOTICE_LOOKBACK_MS), '00000000-0000-0000-0000-000000000000'];
+    let throwsInARow = 0;
     for (let page = 0; page < LOAD_NOTICE_MAX_PAGES; page += 1) {
       // A settled load with no hold owes nothing, so it is left out here and never takes a place in a page.
       const r = await this.d.db.query<Row>(
@@ -105,7 +114,11 @@ export class LoadNotices {
         [this.d.market, ...after, PAGE_EXPIRED, MEMBER_CLOSED, LOAD_NOTICE_MARKER_KIND, size],
       );
       out.scanned += r.rows.length;
-      for (const row of r.rows) await this.one(row, now, out);
+      for (const row of r.rows) {
+        if (throwsInARow >= LOAD_NOTICE_MAX_THROWS) return { ...out, stopped: 'errors' };
+        if (limits.mayStart && !limits.mayStart()) return { ...out, stopped: 'budget' };
+        throwsInARow = (await this.one(row, now, out)) ? 0 : throwsInARow + 1;
+      }
       const last = r.rows[r.rows.length - 1];
       if (r.rows.length < size || !last) break;
       after = [last.updated_at, last.id];
@@ -113,16 +126,18 @@ export class LoadNotices {
     return out;
   }
 
-  /** One row: tell, then mark. A throw is this row's alone. */
-  private async one(row: Row, now: Date, out: LoadNoticeSweep): Promise<void> {
+  /** One row: tell, then mark. A throw is this row's alone; false when there was one. */
+  private async one(row: Row, now: Date, out: LoadNoticeSweep): Promise<boolean> {
     try {
       const event: LoadNoticeEvent = row.state === 'settled' ? 'released' : row.held ? 'returned' : 'failed';
       const answer = await this.tell(row, event, now);
       if (answer === 'deferred') out.deferred += 1;
       else if (await putMarker(this.d.db, { kind: LOAD_NOTICE_MARKER_KIND, subjectId: row.id, value: event })) out[answer] += 1;
+      return true;
     } catch {
       // Unmarked, so a later run sends it. The error is not kept: it may carry a phone or a token.
       out.failed += 1;
+      return false;
     }
   }
 
@@ -146,7 +161,7 @@ export class LoadNotices {
 
     let pushFailed = false;
     if (device?.pushToken) {
-      const o = await this.d.notify.send(partyId, { channel: 'push', to: device.pushToken, ...notice }, `${key}:push`);
+      const o = await this.d.notify.send(partyId, { channel: 'push', to: device.pushToken, ...notice }, `${key}:push:${createHash('sha256').update(device.pushToken).digest('hex').slice(0, 16)}`);
       if (o.action === 'deferred') return 'deferred';
       if (o.action === 'sent') {
         if (o.delivery.status !== 'failed') return 'sent';

@@ -143,7 +143,7 @@ describe('funding the master account (TST-INS-024, T-0651)', () => {
     expect(d.quote).toHaveBeenLastCalledWith({ minor: '9007199254740993', currency: 'USD' });
     await askQuote(d, '0.30');
     expect(d.quote).toHaveBeenLastCalledWith({ minor: '30', currency: 'USD' });
-    for (const bad of ['', '0', '-5', '1.234', 'abc', '1e3']) expect((await askQuote(d, bad)).outcome, bad).toEqual({ kind: 'invalid' });
+    for (const bad of ['', '0', '-5', '1.234', 'abc', '1e3', '1,50', '1 50', '0,500', '₪100']) expect((await askQuote(d, bad)).outcome, bad).toEqual({ kind: 'invalid' });
     expect(d.quote).toHaveBeenCalledTimes(2);
   });
 

@@ -1,8 +1,9 @@
 // TST-WAL-003, TST-NOT-001 load notices (T-1782, REQ-WAL-003, REQ-NOT-001): the member is told once when a bank or payment-page load is released, returned or
 // fails. Real loads over the funding simulator in PGlite, told by the sweep through a real NotifyService, the Postgres preference store and the NotifySimulator.
 // Each test works in its own stretch of days, so no sweep meets an earlier test's loads inside its 48 hour window.
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { ExpoPushNotifyAdapter } from '@zuz/adapters';
 import { money, Secret, uuidv7 } from '@zuz/domain';
 import { fixedClock, NotifyError, NotifyService, NotifySimulator, type AdvanceableClock, type Delivery, type Notification } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -17,7 +18,7 @@ import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { Transfer } from '../transfers/service.ts';
 import { PAGE_EXPIRED } from './load-cases.ts';
-import { LOAD_NOTICE_MAX_PAGES, LoadNotices, noticeLocale, type LoadNoticesDeps } from './load-notices.ts';
+import { LOAD_NOTICE_MAX_PAGES, LOAD_NOTICE_MAX_THROWS, LoadNotices, noticeLocale, type LoadNoticesDeps } from './load-notices.ts';
 import type { LoadInput } from './loads.ts';
 import { MEMBER_CLOSED } from './member-closed.ts';
 
@@ -56,6 +57,9 @@ class Channel extends NotifySimulator {
     return super.send(n, key);
   }
 }
+
+/** The notify key of a load's push: it names the token by a hash. */
+const pushKey = (t: { id: string }, token: string) => `load-notice:${t.id}:failed:push:${createHash('sha256').update(token).digest('hex').slice(0, 16)}`;
 
 const flags = new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true });
 
@@ -304,13 +308,67 @@ describe('TST-NOT-001 load notices (T-1782)', () => {
     expect(messages()).toEqual([sms(a, 'wallet.load.failed', t)]);
   });
 
+  /** 23:30 in Jerusalem for a member with quiet hours, and a registered device. */
+  const atNight = async () => {
+    const { a, t } = await failedLoad();
+    await new PostgresPreferenceStore(db).set(a.id, { timeZone: 'Asia/Jerusalem', quietHours: { start: '23:00', end: '07:00' } }, now);
+    await device(a, 'ExponentPushToken[night]');
+    return { a, t, night: new Date(now.getTime() + 12 * HOUR + 30 * 60_000) };
+  };
+
+  it('a push at night goes at once and is marked', async () => {
+    const { a, t, night } = await atNight();
+    expect(await sweep(night)).toEqual(counts({ scanned: 1, sent: 1 }));
+    expect(messages()).toEqual([{ ...sms(a, 'wallet.load.failed', t), channel: 'push', to: 'ExponentPushToken[night]' }]);
+    expect(await marker(t)).toBe('failed');
+    expect(await sweep(new Date(night.getTime() + 9 * HOUR))).toEqual(counts());
+    expect(port.sent).toHaveLength(1);
+  });
+
+  it('a failed push at night: the SMS goes in the morning, once', async () => {
+    const { a, t, night } = await atNight();
+    port.failPush = true;
+    expect(await sweep(night)).toEqual(counts({ scanned: 1, deferred: 1 }));
+    expect(port.keys).toEqual([pushKey(t, 'ExponentPushToken[night]')]); // the push was tried at night
+    expect(port.sent).toHaveLength(0);
+    expect(await marker(t)).toBeUndefined();
+    const morning = new Date(night.getTime() + 9 * HOUR);
+    expect(await sweep(morning)).toEqual(counts({ scanned: 1, sent: 1 }));
+    expect(await sweep(morning)).toEqual(counts());
+    expect(messages()).toEqual([sms(a, 'wallet.load.failed', t)]);
+  });
+
+  it('a token refused at night is cleared, the next token gets the push on the next run and stays, and no SMS follows', async () => {
+    const { a, t, night } = await atNight();
+    // The Expo adapter over a fake transport, ONE instance for both runs: it answers a repeated key from its store.
+    const asked: string[] = [];
+    const fetch = (async (_url: unknown, init?: { body?: unknown }) => {
+      const [m] = JSON.parse(String(init?.body)) as { to: string }[];
+      asked.push(m!.to);
+      const ticket = m!.to === 'ExponentPushToken[night]' ? { status: 'error', details: { error: 'DeviceNotRegistered' } } : { status: 'ok', id: randomUUID() };
+      return new Response(JSON.stringify({ data: [ticket] }));
+    }) as typeof globalThis.fetch;
+    const expo = new ExpoPushNotifyAdapter({ templates: { 'wallet.load.failed': { title: { en: 't', he: 't' }, body: { en: 'b', he: 'b' } } }, fetch });
+    const over = build({ notify: new NotifyService({ send: (n, key) => (n.channel === 'push' ? expo.send(n, key) : port.send(n, key)), getDelivery: (id) => expo.getDelivery(id) }, new PostgresPreferenceStore(db), () => clock) });
+
+    expect(await sweep(night, over)).toEqual(counts({ scanned: 1, deferred: 1 }));
+    expect((await identity.listDevices(a.id))[0]!.pushToken).toBeUndefined();
+    await device(a, 'ExponentPushToken[next]');
+    expect(await sweep(night, over)).toEqual(counts({ scanned: 1, sent: 1 }));
+    expect((await identity.listDevices(a.id))[0]!.pushToken).toBe('ExponentPushToken[next]');
+    expect(await marker(t)).toBe('failed');
+    expect(await sweep(new Date(night.getTime() + 9 * HOUR), over)).toEqual(counts());
+    expect(asked).toEqual(['ExponentPushToken[night]', 'ExponentPushToken[next]']);
+    expect(port.sent).toHaveLength(0);
+  });
+
   it('pushes to the most recently seen device with a token, and sends no SMS', async () => {
     const { a, t } = await failedLoad();
     await device(a, 'ExponentPushToken[older]', new Date(now.getTime() - 24 * HOUR), 'phone-1');
     await device(a, 'ExponentPushToken[newer]', now, 'phone-2');
     expect(await sweep()).toEqual(counts({ scanned: 1, sent: 1 }));
     expect(messages()).toEqual([{ ...sms(a, 'wallet.load.failed', t), channel: 'push', to: 'ExponentPushToken[newer]' }]);
-    expect(port.keys).toEqual([`load-notice:${t.id}:failed:push`]);
+    expect(port.keys).toEqual([pushKey(t, 'ExponentPushToken[newer]')]);
   });
 
   it('a device unseen past the age limit is not pushed to', async () => {
@@ -385,4 +443,56 @@ describe('TST-NOT-001 load notices (T-1782)', () => {
     expect(messages()).toEqual([sms(good, 'wallet.load.failed', next)]);
     expect(await marker(t)).toBeUndefined();
   });
+});
+
+describe('TST-WAL-003 load notices limits (T-1783)', () => {
+  /** `n` failed loads, oldest first, one person each. */
+  const several = async (n: number) => {
+    const out: { a: Person; t: Transfer }[] = [];
+    for (let i = 0; i < n; i += 1) {
+      const a = await person();
+      out.push({ a, t: await load(a, a, { pm: 'pm_declined' }) });
+      now = new Date(now.getTime() + 60_000);
+    }
+    return out;
+  };
+
+  it('mayStart is asked before each load: false from the third tells two, leaves the rest unmarked, and the next sweep tells them', async () => {
+    const loads = await several(4);
+    let asked = 0;
+    clock = now;
+    expect(await notices.sweep(now, { mayStart: () => ++asked < 3 })).toEqual({ ...counts({ scanned: 4, sent: 2 }), stopped: 'budget' });
+    expect(asked).toBe(3);
+    expect(await Promise.all(loads.map((l) => marker(l.t)))).toEqual(['failed', 'failed', undefined, undefined]);
+    expect(await sweep()).toEqual(counts({ scanned: 2, sent: 2 }));
+    expect(port.sent).toHaveLength(4);
+  });
+
+  it('a few oldest loads that always throw do not stop the ones behind them, in one sweep or in the next ones', async () => {
+    const bad = new Set((await several(5)).map((l) => l.a.id));
+    const [first, second] = await several(2);
+    const failing = { findUser: (id: string) => (bad.has(id) ? Promise.reject(new Error('unreadable')) : identity.findUser(id)), listDevices: identity.listDevices.bind(identity), clearPushTokenIf: identity.clearPushTokenIf.bind(identity) };
+    const run = () => sweep(now, build({ identity: failing }));
+    expect(await run()).toEqual(counts({ scanned: 7, sent: 2, failed: 5 }));
+    const [third] = await several(1);
+    expect(await run()).toEqual(counts({ scanned: 6, sent: 1, failed: 5 }));
+    expect(await run()).toEqual(counts({ scanned: 5, failed: 5 }));
+    expect(messages()).toEqual([first!, second!, third!].map((l) => sms(l.a, 'wallet.load.failed', l.t)));
+  });
+
+  it('fifty throws in a row stop the sweep, across pages too; forty-nine and an answer do not, and the count starts again', async () => {
+    expect(LOAD_NOTICE_MAX_THROWS).toBe(50);
+    const loads = await several(51);
+    port.throwNext = 50;
+    clock = now;
+    expect(await build({ page: 20 }).sweep(now)).toEqual({ ...counts({ scanned: loads.length, failed: 50 }), stopped: 'errors' });
+    expect(port.keys).toHaveLength(50);
+    expect(await Promise.all(loads.map((l) => marker(l.t)))).toEqual(Array(51).fill(undefined));
+
+    let calls = 0;
+    const send: LoadNoticesDeps['notify']['send'] = (partyId, n, key) => (++calls === 50 ? notify.send(partyId, n, key) : Promise.reject(new Error('unreachable')));
+    const report = await build({ notify: { send } }).sweep(now);
+    expect(report).toEqual(counts({ scanned: 51, sent: 1, failed: 50 }));
+    expect(report).not.toHaveProperty('stopped');
+  }, 60_000);
 });

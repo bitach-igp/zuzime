@@ -3,6 +3,7 @@
 // apart from what the institution can spend, and says plainly when the bank returned a pull. A retry of the same
 // amount keeps its Idempotency-Key, so a pull whose answer was lost is never made twice; a new amount is a new
 // pull. IL institutions fund by recorded transfer (T-0614) and have no Deposits screen.
+import { parseMajor } from '@zuz/domain';
 import type { Schemas } from '@zuz/sdk';
 import type { Result } from './api.ts';
 import type { CopyKey } from './i18n.ts';
@@ -15,13 +16,9 @@ export type AchPullRequest = Schemas['InstitutionAchPullRequest'];
 /** Only a US institution's finance staff pull by ACH. */
 export const showsDeposits = (l: Landing): boolean => l.kind === 'dashboard' && l.institution.market === 'US' && l.role === 'finance';
 
-/** "10,000.50" → 1000050 cents; undefined when it is not an amount above zero. */
+/** "10,000.50" → 1000050 cents; undefined when it is not one dollar amount above zero. */
 export function parseDollars(text: string): bigint | undefined {
-  const cleaned = text.replace(/[,\s$]/g, '');
-  if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) return undefined;
-  const [whole, frac = ''] = cleaned.split('.');
-  const minor = BigInt(whole!) * 100n + BigInt(frac.padEnd(2, '0'));
-  return minor > 0n ? minor : undefined;
+  return parseMajor(text, 'USD') || undefined;
 }
 
 /** Where a pull stands, as a line of copy. */
