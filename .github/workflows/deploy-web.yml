@@ -14,6 +14,11 @@
 # key (legal/terms.html as legal/terms), because CloudFront has no rewrite and the apps link /legal/<docKey>?lang=<locale>. Hashed assets
 # under _next/static are immutable; HTML and .well-known are cached for five minutes. Nothing is deleted from the bucket (it is versioned,
 # and an older page may still reference an older hashed asset).
+#
+# `associations_only` (T-1903) runs the second job instead: it publishes to STAGING only the domain-association files that
+# apps/web/src/app-ids.ts can render with real ids (assetlinks.json; apple-app-site-association too once the Apple Team ID is real), with
+# the same content type and cache lifetime, and invalidates only those paths. It builds no site, so it needs neither the legal API nor the
+# values the site build refuses as placeholders. It writes no other object and deletes nothing.
 name: deploy-web
 on:
   workflow_dispatch:
@@ -24,6 +29,10 @@ on:
         required: true
         options:
           - staging
+      associations_only:
+        description: Publish only the domain-association files (.well-known), not the site. Staging only.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +51,7 @@ env:
 jobs:
   deploy:
     name: build and publish the site to ${{ inputs.environment }}
+    if: ${{ !inputs.associations_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: ${{ inputs.environment }}
@@ -224,3 +234,97 @@ jobs:
           id="$(aws cloudfront create-invalidation --profile deploy --distribution-id "$WEB_DISTRIBUTION_ID" --paths '/*' --query 'Invalidation.Id' --output text)"
           aws cloudfront wait invalidation-completed --profile deploy --distribution-id "$WEB_DISTRIBUTION_ID" --id "$id"
           echo "Invalidated ${WEB_DISTRIBUTION_ID} (${id}); the site is live on ${ENVIRONMENT}." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  associations:
+    name: publish only the association files to staging
+    if: ${{ inputs.associations_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: staging
+    env:
+      ENVIRONMENT: ${{ inputs.environment }}
+      # Secrets of the `staging` environment, not variables: a public repository prints variables in step headers
+      # (docs/setup/public-repo.md). docs/setup/mobile-release.md says how the owner adds them.
+      WEB_BUCKET: ${{ secrets.WEB_BUCKET }}
+      WEB_DISTRIBUTION_ID: ${{ secrets.WEB_DISTRIBUTION_ID }}
+      CI_ROLE: ${{ secrets.AWS_CI_ROLE_ARN }}
+      STAGING_ACCOUNT: ${{ secrets.AWS_STAGING_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that this is a staging run from main
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Run this workflow from main (Use workflow from: main)."
+            exit 1
+          fi
+          if [ "$ENVIRONMENT" != "staging" ]; then
+            echo "::error::associations_only publishes to staging only."
+            exit 1
+          fi
+          missing() { # missing <secret name>: names the secret, never a value
+            echo "::error::Set the secret $1 on the GitHub environment staging; see docs/setup/mobile-release.md."
+            exit 1
+          }
+          [ -n "${CI_ROLE:-}" ] || missing AWS_CI_ROLE_ARN
+          [ -n "${STAGING_ACCOUNT:-}" ] || missing AWS_STAGING_ACCOUNT_ID
+          [ -n "${WEB_BUCKET:-}" ] || missing WEB_BUCKET
+          [ -n "${WEB_DISTRIBUTION_ID:-}" ] || missing WEB_DISTRIBUTION_ID
+          if [ -z "${AWS_WORKLOAD_REGION:-}" ]; then
+            echo "::error::Set the repository variable AWS_WORKLOAD_REGION (staging's region) first; see docs/setup/release.md."
+            exit 1
+          fi
+          if ! [[ "$AWS_WORKLOAD_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]]; then
+            echo "::error::AWS_WORKLOAD_REGION is not an AWS region name."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          # render-associations.mjs imports .ts modules, which Node reads without a flag from 22.18.
+          node-version: ^22.18.0
+
+      - name: Render the association files
+        run: |
+          set -euo pipefail
+          node tools/release/render-associations.mjs "$RUNNER_TEMP/associations"
+          echo "ASSOCIATIONS_DIR=$RUNNER_TEMP/associations" >> "$GITHUB_ENV"
+
+      - name: Assume the CI role (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.CI_ROLE }}
+          mask-aws-account-id: true
+          role-session-name: deploy-web-associations-${{ github.run_id }}
+          aws-region: ${{ env.AWS_WORKLOAD_REGION }}
+
+      - name: Configure the deploy-role profiles
+        run: bash "$GITHUB_WORKSPACE/tools/release/deploy/configure-profiles.sh"
+
+      - name: The distribution serves the bucket
+        run: |
+          set -euo pipefail
+          origin="$(aws cloudfront get-distribution --profile deploy --id "$WEB_DISTRIBUTION_ID" --query 'Distribution.DistributionConfig.Origins.Items[0].DomainName' --output text)"
+          if [[ "$origin" != "${WEB_BUCKET}.s3."* ]]; then
+            echo "::error::The distribution does not serve the bucket. Check the secrets WEB_BUCKET and WEB_DISTRIBUTION_ID of the GitHub environment staging (terraform output web_bucket_name / web_distribution_id)."
+            exit 1
+          fi
+
+      - name: Upload only the association files
+        run: |
+          set -euo pipefail
+          if [ ! -s "$ASSOCIATIONS_DIR/assetlinks.json" ]; then
+            echo "::error::assetlinks.json was not rendered."
+            exit 1
+          fi
+          paths=()
+          for name in assetlinks.json apple-app-site-association; do
+            if [ -s "$ASSOCIATIONS_DIR/$name" ]; then
+              aws s3 cp --profile deploy --only-show-errors "$ASSOCIATIONS_DIR/$name" "s3://${WEB_BUCKET}/.well-known/$name" --content-type "application/json" --cache-control "public, max-age=300"
+              paths+=("/.well-known/$name")
+            fi
+          done
+          id="$(aws cloudfront create-invalidation --profile deploy --distribution-id "$WEB_DISTRIBUTION_ID" --paths "${paths[@]}" --query 'Invalidation.Id' --output text)"
+          aws cloudfront wait invalidation-completed --profile deploy --distribution-id "$WEB_DISTRIBUTION_ID" --id "$id"
+          echo "Published ${paths[*]} to ${ENVIRONMENT}." | tee -a "$GITHUB_STEP_SUMMARY"

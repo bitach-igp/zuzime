@@ -72,12 +72,27 @@ export type ShipToCountry = 'US' | 'IL';
 /** What an issuer that declares nothing ships to (REQ-CRD-010). */
 export const DEFAULT_SHIP_TO_COUNTRIES: readonly ShipToCountry[] = ['US', 'IL'];
 
+/**
+ * The delivery address of a physical card: personal data. An adapter sends it to its issuer and does not keep it: no
+ * database, log, metric, error message or idempotency record holds any of it (T-1779).
+ */
+export interface CardShipTo {
+  name: string;
+  line1: string;
+  line2?: string;
+  city: string;
+  region?: string;
+  postalCode: string;
+  country: ShipToCountry;
+}
+
 export interface CardIssuingPort {
   /** Countries this issuer mails a physical card to: a non-empty subset of US and IL; absent means US and IL (REQ-CRD-010). */
   readonly shipToCountries?: readonly ShipToCountry[];
   createCardholder(input: { partyId: string; kycSessionId: string }, idempotencyKey: string): Promise<{ cardholderId: string }>;
   /** Virtual cards must be active within 60 s of KYC approval (REQ-CRD-001). */
-  issueCard(input: { cardholderId: string; type: CardType; controls: CardControls; shipTo?: { country: 'US' | 'IL' } }, idempotencyKey: string): Promise<Card>;
+  /** `shipTo` is required for a physical card and refused for a virtual one; `CardShipTo` says how an adapter treats it. */
+  issueCard(input: { cardholderId: string; type: CardType; controls: CardControls; shipTo?: CardShipTo }, idempotencyKey: string): Promise<Card>;
   setStatus(cardId: string, status: Exclude<CardStatus, 'inactive'>, idempotencyKey: string): Promise<Card>;
   updateControls(cardId: string, controls: CardControls, idempotencyKey: string): Promise<Card>;
   getCard(cardId: string): Promise<Card>;

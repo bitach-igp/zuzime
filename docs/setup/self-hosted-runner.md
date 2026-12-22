@@ -67,6 +67,7 @@ Stays on `ubuntu-latest` (a fresh VM per run, never shared with pull-request cod
 | `deploy.yml:verify` | first job of the staging deploy chain; its result gates the job that assumes the staging-deploy role |
 | `deploy.yml:deploy` | assumes the staging-deploy role (OIDC subject `environment:staging`) and applies Terraform to staging |
 | `deploy-web.yml:deploy` | assumes the non-prod CI role and its staging deploy role and publishes the staging web site |
+| `deploy-web.yml:associations` | assumes the non-prod CI role and its staging deploy role and publishes the staging association files (T-1903) |
 | `release.yml:resolve` | decides which commit becomes a release image; a tampered host could hand the build a commit not on `main` |
 | `release.yml:image` | builds and pushes the images prod runs; a shared Docker daemon and layer cache could poison them |
 | `release.yml:record` | mints an AWS OIDC token (the release role) and writes the release record of digests deploys trust (T-0087) |

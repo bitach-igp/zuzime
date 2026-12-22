@@ -31,6 +31,7 @@ function mount(field: string) {
     createSplit: unused,
     payRequest: unused,
     declineRequest: unused,
+    cancelRequest: unused,
   };
   const model = createPayModel({ pay: api, router: memoryRouter('/pay'), newKey: () => 'k-1', now: () => new Date(), me: '11111111-1111-7111-8111-111111111111', capabilities: async () => ({ features: { 'phase1.recipientContext': true } }) }, { recipient: BOB, amountText: '50', currency: 'ILS' });
   render(
@@ -83,6 +84,7 @@ function wizardMount(locale: Locale, orgs: () => Promise<{ items: { id: string; 
     createSplit: unused,
     payRequest: unused,
     declineRequest: unused,
+    cancelRequest: unused,
   };
   const router = memoryRouter('/pay/who');
   const model = createPayModel({ pay: api, router, newKey: () => 'k-1', now: () => new Date(), me: ME, whoHandoff: handoff, capabilities: wizard, locale }, { recipient: BOB, ...(view === 'confirm' ? { amountText: '50', currency: 'ILS' as const } : {}) });
