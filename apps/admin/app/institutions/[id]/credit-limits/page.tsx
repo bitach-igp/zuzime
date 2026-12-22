@@ -1,0 +1,138 @@
+// An institution's credit limits (T-1799, REQ-INS-008): how far below zero an allowance run may take its balance. One admin
+// proposes a limit and a different admin approves it; everyone else reads. A proposal's reason is staff text, shown as text.
+import { randomUUID } from 'node:crypto';
+import Link from 'next/link';
+import { notFound } from 'next/navigation';
+import { getAdminData } from '../../../../src/data/index.ts';
+import { canApprove, creditDoneWords, creditErrorWords, isAdmin, limitProblem, limitProblemWords, REASON_MAX } from '../../../../src/institutions/credit-limits.ts';
+import { money$ } from '../../../../src/institutions/view.ts';
+import { currentActor } from '../../../../src/ui/actor.ts';
+
+const when = (at: string): string => at.slice(0, 16).replace('T', ' ');
+
+export default async function CreditLimitsPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> }) {
+  const { id } = await params;
+  const sp = await searchParams;
+  const actor = await currentActor();
+  const data = await getAdminData();
+  const inst = await data.getInstitution(id, actor);
+  if (!inst) notFound();
+  const { limits, pending } = await data.listCreditLimits(id, actor);
+  const one = (key: string) => (typeof sp[key] === 'string' ? sp[key] : undefined);
+  const error = creditErrorWords(one('error'));
+  const done = creditDoneWords(one('done'));
+  const problems = (one('problem') ?? '').split(',').map((p) => limitProblem(p)).filter((p) => p !== undefined);
+  const action = `/institutions/${encodeURIComponent(inst.id)}/credit-limits/actions`;
+  const now = new Date();
+  return (
+    <>
+      <p>
+        <Link href={`/institutions/${encodeURIComponent(inst.id)}`}>← {inst.name}</Link>
+      </p>
+      <h1>
+        Credit limits · {inst.name} <span className="tag">{inst.market}</span>
+      </h1>
+      <p>An allowance run may take the balance down to minus the limit. Payouts never use it.</p>
+      {error ? (
+        <p className="tag red" role="alert">
+          {error}
+        </p>
+      ) : null}
+      {done ? (
+        <p className="tag green" role="status">
+          {done}
+        </p>
+      ) : null}
+
+      <h2>In force</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Currency</th>
+            <th>Limit</th>
+            <th>Set</th>
+          </tr>
+        </thead>
+        <tbody>
+          {limits.map((l) => (
+            <tr key={l.currency}>
+              <td>{l.currency}</td>
+              <td>{money$(l.limit)}</td>
+              <td>{l.setAt ? when(l.setAt) : 'never set'}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      <h2>Proposals waiting for a second admin</h2>
+      {pending.length === 0 ? <p className="muted">None.</p> : null}
+      {pending.map((p) => (
+        <div key={p.id} className="card">
+          <dl>
+            <dt>Proposed limit</dt>
+            <dd>{money$(p.limit)}</dd>
+            <dt>Reason</dt>
+            <dd>
+              <bdi>{p.reason}</bdi>
+            </dd>
+            <dt>Proposed by</dt>
+            <dd>{p.proposedBy === actor.subject ? 'you' : p.proposedBy}</dd>
+            <dt>Expires</dt>
+            <dd>{when(p.expiresAt)}</dd>
+          </dl>
+          {canApprove(p, actor, now) ? (
+            <form method="post" action={action} aria-label="Approve this limit">
+              <input type="hidden" name="action" value="approve" />
+              <input type="hidden" name="requestId" value={p.id} />
+              <p>Approving sets the {p.limit.currency} limit to {money$(p.limit)}.</p>
+              <button type="submit" className="primary">
+                Approve
+              </button>
+            </form>
+          ) : (
+            <p className="muted">{p.proposedBy === actor.subject ? 'You proposed this one, so a different admin has to approve it.' : 'An admin other than the one who proposed it approves it.'}</p>
+          )}
+        </div>
+      ))}
+
+      {isAdmin(actor) ? (
+        <form method="post" action={action} className="card" aria-label="Propose a limit">
+          <h2>Propose a limit</h2>
+          <p className="muted">A different admin approves it. Zero closes the credit line.</p>
+          <input type="hidden" name="action" value="propose" />
+          <input type="hidden" name="key" value={randomUUID()} />
+          <label>
+            Currency
+            <br />
+            <select name="currency" defaultValue={inst.market === 'US' ? 'USD' : 'ILS'} aria-invalid={problems.includes('currency')}>
+              <option value="ILS">ILS</option>
+              <option value="USD">USD</option>
+            </select>
+          </label>
+          <label>
+            Limit
+            <br />
+            <input name="amount" required maxLength={26} inputMode="decimal" placeholder="20,000.00" autoComplete="off" aria-invalid={problems.includes('amount')} />
+          </label>
+          <label>
+            Reason
+            <br />
+            <input name="reason" required maxLength={REASON_MAX} aria-invalid={problems.some((p) => p.startsWith('reason'))} />
+          </label>
+          {problems.length ? (
+            <ul role="alert">
+              {problems.map((p) => (
+                <li key={p} className="tag red">
+                  {limitProblemWords(p)}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          <button type="submit">Propose limit</button>
+        </form>
+      ) : (
+        <p className="muted">Only Zuz admins propose and approve credit limits.</p>
+      )}
+    </>
+  );
+}

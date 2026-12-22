@@ -3,7 +3,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type Deposit, type FlagState, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
+import { AdminDataError, KybChecksOffError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
 
@@ -174,6 +174,10 @@ export function memoryAdminData(): AdminData {
   // Payout accounts (T-1798), newest first, under the API's rules; only the masked number is kept.
   const payoutAccounts: PayoutAccountRow[] = [];
   const payoutKeys = new Map<string, string>();
+  // Credit limits (T-1799), under the API's two-person rule; a limit is zero until one is approved.
+  const creditLimits: CreditLimitRow[] = [{ currency: 'ILS', limit: money(0n, 'ILS') }, { currency: 'USD', limit: money(0n, 'USD') }];
+  const creditProposals: CreditProposalRow[] = [];
+  const creditKeys = new Map<string, string>();
   const complaint = (id: string) => {
     const c = complaints.find((x) => x.id === id);
     if (!c) throw new AdminDataError('NOT_FOUND', `Unknown complaint ${id}`);
@@ -500,6 +504,37 @@ export function memoryAdminData(): AdminData {
       Object.assign(a, { approvedBy: by.subject, approvedAt: now.toISOString(), ...(a.status === 'pending' ? { status: 'active' } : {}) });
       log(by, 'institution.payout_account.approve', yeshiva.id, now, a.id);
       return structuredClone(a);
+    },
+
+    async listCreditLimits(institutionId) {
+      if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
+      return structuredClone({ limits: creditLimits, pending: creditProposals.filter((p) => p.status === 'awaiting_second_approval' && p.expiresAt > new Date().toISOString()) });
+    },
+    async proposeCreditLimit(institutionId, input, by, now) {
+      if (!by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Only Zuz admins propose a credit limit');
+      if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
+      const again = creditProposals.find((p) => p.id === creditKeys.get(input.key));
+      if (again) {
+        if (again.limit.minor !== input.limit.minor || again.limit.currency !== input.limit.currency) throw new AdminDataError('CONFLICT', 'This Idempotency-Key proposed a different limit');
+        return structuredClone(again);
+      }
+      const proposal: CreditProposalRow = { id: `credit-${creditProposals.length + 1}`, status: 'awaiting_second_approval', limit: input.limit, reason: input.reason, proposedBy: by.subject, expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString() };
+      creditProposals.push(proposal);
+      creditKeys.set(input.key, proposal.id);
+      log(by, 'institution.credit.propose', institutionId, now, proposal.id);
+      return structuredClone(proposal);
+    },
+    async approveCreditLimit(requestId, by, now) {
+      if (!by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Only Zuz admins approve a credit limit');
+      const p = creditProposals.find((x) => x.id === requestId);
+      if (!p) throw new AdminDataError('NOT_FOUND', 'Credit limit proposal not found');
+      if (p.proposedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'The proposer cannot approve their own limit');
+      if (p.status !== 'awaiting_second_approval' || p.expiresAt <= now.toISOString()) throw new AdminDataError('CONFLICT', 'This proposal is no longer open');
+      p.status = 'approved';
+      const limit = { currency: p.limit.currency, limit: p.limit, setAt: now.toISOString() };
+      Object.assign(creditLimits.find((l) => l.currency === limit.currency)!, limit);
+      log(by, 'institution.credit.set', yeshiva.id, now, p.id);
+      return structuredClone({ status: p.status, limit });
     },
 
     ...memoryTeam(log),
