@@ -4284,6 +4284,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/per-diem-sends/close": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Settle a per-diem send whose answer was lost
+         * @description REQ-PAY-005 (T-1735). The Idempotency-Key header IS the key to settle; there is no body. `closed: false` with `send` when the caller has a per-diem send under it; it is not cancelled or changed. Otherwise `closed: true`: no per-diem send exists under this key and none ever will. Needs only the bearer: no step-up, recovery hold, flag or legal acceptance, because nothing moves. A caller who never held a per-diem account, with no send under the key, is FEATURE_OFF and nothing is written. Closing a new key is limited to 10 a minute per member (RATE_LIMITED, nothing written); a found send or an already closed key never counts.
+         */
+        readonly post: operations["closePerDiemSendKey"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/per-diem/{id}/card": {
         readonly parameters: {
             readonly query?: never;
@@ -4430,6 +4450,73 @@ export interface paths {
         readonly get: operations["getPerDiemReport"];
         readonly put?: never;
         readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/per-diem/{id}/sends": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * My sends from one per-diem
+         * @description REQ-PAY-001 (T-1735). The caller's own sends through the enrolment `{id}`, in any enrolment status, newest first, 50 at most. Another member's enrolment and an unknown one are NOT_FOUND. Behind `wallet.perDiem`.
+         */
+        readonly get: operations["listPerDiemSends"];
+        readonly put?: never;
+        /**
+         * Send from my per-diem account to another member
+         * @description REQ-PAY-001, REQ-PAY-005, REQ-AUTH-003, REQ-AUTH-006 (T-1735). `{id}` is the caller's own enrolment: the money leaves that per-diem account, in USD, for the recipient's (POST /per-diem/{id}/recipients/resolve finds them). Needs an Idempotency-Key and a step-up token younger than 5 minutes. Behind `p2p.enabled`, `wallet.perDiem` and a per-diem provider (FEATURE_OFF otherwise). The operation alone chooses where the money comes from: POST /transfers takes no such field and never looks at a per-diem. No assistant scope.
+         *     Over 150 USD to someone the caller has never paid, the send is `held` for two hours. ILS is VALIDATION_FAILED; a recipient who receives in ILS is VALIDATION_FAILED with `reason: usd_only`; less available than the amount is INSUFFICIENT_FUNDS with `available`.
+         *     A repeat under a key that already has a send answers 201 with that send as it stands now, asking for no step-up and whatever the recovery hold or the flags are by then; a pending legal document still answers CONSENT_REQUIRED. Another recipient, amount, note or enrolment under it is 409.
+         *     What a client may conclude: a 4xx to the FIRST call under a key means that call recorded nothing. A 5xx, a timeout or no answer means nothing is known; after one of those, a 201 under the same key or the answer of POST /per-diem-sends/close settles it, and a 4xx to the retry (consent, for example) does not.
+         */
+        readonly post: operations["createPerDiemSend"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/per-diem/{id}/sends/{sendId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * One of my per-diem sends
+         * @description REQ-PAY-001 (T-1735). Another member's enrolment, another member's send and a send read through another enrolment are one NOT_FOUND; the recipient cannot read it. Behind `wallet.perDiem`.
+         */
+        readonly get: operations["getPerDiemSend"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/per-diem/{id}/sends/{sendId}/cancel": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Cancel a held per-diem send
+         * @description REQ-PAY-001 (T-1735). The sender, while the send is `held`; nothing has left the account. A repeat answers the cancelled send; a send past `held` is 409; the NOT_FOUND is getPerDiemSend's. Behind no flag, so a held send can always be stopped. No step-up.
+         */
+        readonly post: operations["cancelPerDiemSend"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -6638,6 +6725,37 @@ export interface components {
              * @enum {boolean}
              */
             readonly truncated?: true;
+        };
+        /** @description One send from the caller's per-diem, as it stands. `held`: waiting until holdReleasesAt, nothing has left and nothing is set aside; it can be cancelled. `pending`: recorded and on its way, or not yet known to have left; do not send it again. `in_review`: a person is checking it; do not send it again; it may follow an ended state after a later reversal. `settled`: the money is in the recipient's account. `returned`: it left and came back to the caller's account. `failed` and `cancelled`: nothing left the account. */
+        readonly PerDiemSend: {
+            readonly amount: components["schemas"]["Money"];
+            /** Format: date-time */
+            readonly createdAt: string;
+            /**
+             * @description With `failed`; RECOVERY_HOLD also with a send cancelled for an account recovery
+             * @enum {string}
+             */
+            readonly failureCode?: "INSUFFICIENT_FUNDS" | "SENDER_ACCOUNT_UNAVAILABLE" | "RECIPIENT_UNAVAILABLE" | "NOT_SENT" | "RECOVERY_HOLD";
+            /**
+             * Format: date-time
+             * @description With `held` only
+             */
+            readonly holdReleasesAt?: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @description The first name and last initial the recipient set; absent when they set none. Member text */
+            readonly recipientName?: string;
+            /**
+             * @description With `held` only; the money is not set aside while it waits
+             * @enum {boolean}
+             */
+            readonly reserved?: false;
+            /** @enum {string} */
+            readonly state: "held" | "pending" | "in_review" | "settled" | "returned" | "failed" | "cancelled";
+            readonly untrusted?: {
+                /** @description The sender's note as written; member text */
+                readonly note?: string;
+            };
         };
         readonly PhoneOptOut: {
             /** Format: uuid */
@@ -14395,6 +14513,46 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly closePerDiemSendKey: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description What the key means now */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly closed: boolean;
+                        /** @description Present exactly when closed is false */
+                        readonly send?: components["schemas"]["PerDiemSend"];
+                    };
+                };
+            };
+            /** @description IDEMPOTENCY_CONFLICT with `reason: other_operation`: another kind of transfer of the caller holds this key. No per-diem send exists under it and none can, and nothing is written; it does not say that no money moved under the key. */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @enum {string} */
+                        readonly reason?: "other_operation";
+                    };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly getPerDiemCard: {
         readonly parameters: {
             readonly query?: never;
@@ -14735,6 +14893,126 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly listPerDiemSends: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The sends */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["PerDiemSend"][];
+                    };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly createPerDiemSend: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["TransferRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description The send, as it stands */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["PerDiemSend"];
+                };
+            };
+            /** @description IDEMPOTENCY_CONFLICT. With `reason: start_new_send` the key was closed (POST /per-diem-sends/close): nothing was or will be sent under it, and a new send takes a new key. Without a `reason`, the key already names other input or another operation. */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @enum {string} */
+                        readonly reason?: "start_new_send";
+                    };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getPerDiemSend: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+                readonly sendId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The send */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["PerDiemSend"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly cancelPerDiemSend: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+                readonly sendId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The cancelled send */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["PerDiemSend"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly listPlans: {
         readonly parameters: {
             readonly query: {
@@ -15050,7 +15328,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["Transfer"];
                 };
             };
-            /** @description IDEMPOTENCY_CONFLICT. With `reason: start_new_send` (T-1283) this send can never finish under this Idempotency-Key (a stored send without the Israel connection, T-1183): the transfer under the key was closed (failed) before this answer, so the key can never finish and nothing moves under it; the app starts a new send under a new key. Every other 409 carries no `reason` and the same key may still be retried. */
+            /** @description IDEMPOTENCY_CONFLICT. With `reason: start_new_send` this send can never finish under this Idempotency-Key: either a stored send without the Israel connection (T-1283, T-1183), whose transfer was closed (failed) before this answer, or a key the member closed (POST /per-diem-sends/close, T-1731). Nothing moves under it; the app starts a new send under a new key. Every other 409 carries no `reason` and the same key may still be retried. */
             readonly 409: {
                 headers: {
                     readonly [name: string]: unknown;

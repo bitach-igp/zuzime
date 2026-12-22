@@ -1565,10 +1565,10 @@ paths:
               schema: { $ref: "#/components/schemas/Transfer" }
         "409":
           description: >-
-            IDEMPOTENCY_CONFLICT. With `reason: start_new_send` (T-1283) this send can never finish under this Idempotency-Key (a stored
-            send without the Israel connection, T-1183): the transfer under the key was closed (failed) before this answer, so the key can
-            never finish and nothing moves under it; the app starts a new send under a new key. Every other 409 carries no `reason`
-            and the same key may still be retried.
+            IDEMPOTENCY_CONFLICT. With `reason: start_new_send` this send can never finish under this Idempotency-Key: either a stored
+            send without the Israel connection (T-1283, T-1183), whose transfer was closed (failed) before this answer, or a key the member
+            closed (POST /per-diem-sends/close, T-1731). Nothing moves under it; the app starts a new send under a new key. Every other
+            409 carries no `reason` and the same key may still be retried.
           content:
             application/problem+json:
               schema:
@@ -2485,6 +2485,150 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/PerDiemRecipient" }
+        default: { $ref: "#/components/responses/Problem" }
+  /per-diem/{id}/sends:
+    post:
+      operationId: createPerDiemSend
+      summary: Send from my per-diem account to another member
+      description: >-
+        REQ-PAY-001, REQ-PAY-005, REQ-AUTH-003, REQ-AUTH-006 (T-1735). `{id}` is the caller's own enrolment: the money leaves that per-diem
+        account, in USD, for the recipient's (POST /per-diem/{id}/recipients/resolve finds them). Needs an Idempotency-Key and a step-up token
+        younger than 5 minutes. Behind `p2p.enabled`, `wallet.perDiem` and a per-diem provider (FEATURE_OFF otherwise). The operation alone
+        chooses where the money comes from: POST /transfers takes no such field and never looks at a per-diem. No assistant scope.
+
+        Over 150 USD to someone the caller has never paid, the send is `held` for two hours. ILS is VALIDATION_FAILED; a recipient who receives
+        in ILS is VALIDATION_FAILED with `reason: usd_only`; less available than the amount is INSUFFICIENT_FUNDS with `available`.
+
+        A repeat under a key that already has a send answers 201 with that send as it stands now, asking for no step-up and whatever the
+        recovery hold or the flags are by then; a pending legal document still answers CONSENT_REQUIRED. Another recipient, amount, note or
+        enrolment under it is 409.
+
+        What a client may conclude: a 4xx to the FIRST call under a key means that call recorded nothing. A 5xx, a timeout or no answer means
+        nothing is known; after one of those, a 201 under the same key or the answer of POST /per-diem-sends/close settles it, and a 4xx to the
+        retry (consent, for example) does not.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+        - { $ref: "#/components/parameters/StepUp" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TransferRequest" }
+      responses:
+        "201":
+          description: The send, as it stands
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PerDiemSend" }
+        "409":
+          description: >-
+            IDEMPOTENCY_CONFLICT. With `reason: start_new_send` the key was closed (POST /per-diem-sends/close): nothing was or will be sent
+            under it, and a new send takes a new key. Without a `reason`, the key already names other input or another operation.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Problem"
+                  - type: object
+                    properties:
+                      reason: { type: string, enum: [start_new_send] }
+        default: { $ref: "#/components/responses/Problem" }
+    get:
+      operationId: listPerDiemSends
+      summary: My sends from one per-diem
+      description: >-
+        REQ-PAY-001 (T-1735). The caller's own sends through the enrolment `{id}`, in any enrolment status, newest first, 50 at most.
+        Another member's enrolment and an unknown one are NOT_FOUND. Behind `wallet.perDiem`.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+      responses:
+        "200":
+          description: The sends
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, maxItems: 50, items: { $ref: "#/components/schemas/PerDiemSend" } }
+        default: { $ref: "#/components/responses/Problem" }
+  /per-diem/{id}/sends/{sendId}:
+    get:
+      operationId: getPerDiemSend
+      summary: One of my per-diem sends
+      description: >-
+        REQ-PAY-001 (T-1735). Another member's enrolment, another member's send and a send read through another enrolment are one NOT_FOUND;
+        the recipient cannot read it. Behind `wallet.perDiem`.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: sendId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The send
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PerDiemSend" }
+        default: { $ref: "#/components/responses/Problem" }
+  /per-diem/{id}/sends/{sendId}/cancel:
+    post:
+      operationId: cancelPerDiemSend
+      summary: Cancel a held per-diem send
+      description: >-
+        REQ-PAY-001 (T-1735). The sender, while the send is `held`; nothing has left the account. A repeat answers the cancelled send; a send
+        past `held` is 409; the NOT_FOUND is getPerDiemSend's. Behind no flag, so a held send can always be stopped. No step-up.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: sendId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      responses:
+        "200":
+          description: The cancelled send
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PerDiemSend" }
+        default: { $ref: "#/components/responses/Problem" }
+  /per-diem-sends/close:
+    post:
+      operationId: closePerDiemSendKey
+      summary: Settle a per-diem send whose answer was lost
+      description: >-
+        REQ-PAY-005 (T-1735). The Idempotency-Key header IS the key to settle; there is no body. `closed: false` with `send` when the caller has
+        a per-diem send under it; it is not cancelled or changed. Otherwise `closed: true`: no per-diem send exists under this key and none
+        ever will. Needs only the bearer: no step-up, recovery hold, flag or legal acceptance, because nothing moves. A caller who never held a
+        per-diem account, with no send under the key, is FEATURE_OFF and nothing is written. Closing a new key is limited to 10 a minute per
+        member (RATE_LIMITED, nothing written); a found send or an already closed key never counts.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      responses:
+        "200":
+          description: What the key means now
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [closed]
+                properties:
+                  closed: { type: boolean }
+                  send: { $ref: "#/components/schemas/PerDiemSend", description: Present exactly when closed is false }
+        "409":
+          description: >-
+            IDEMPOTENCY_CONFLICT with `reason: other_operation`: another kind of transfer of the caller holds this key. No per-diem send exists
+            under it and none can, and nothing is written; it does not say that no money moved under the key.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Problem"
+                  - type: object
+                    properties:
+                      reason: { type: string, enum: [other_operation] }
         default: { $ref: "#/components/responses/Problem" }
   /cards/{id}/provisioning/{wallet}:
     post:
@@ -7921,6 +8065,32 @@ components:
         partyId: { type: string, format: uuid }
         displayName: { type: string, description: The first name and last initial the recipient set; absent when they set none. Member text, shown as text. }
         canReceive: { type: boolean, description: False until the recipient has passed T1 verification }
+    PerDiemSend:
+      type: object
+      description: >-
+        One send from the caller's per-diem, as it stands. `held`: waiting until holdReleasesAt, nothing has left and nothing is set aside;
+        it can be cancelled. `pending`: recorded and on its way, or not yet known to have left; do not send it again. `in_review`: a person is
+        checking it; do not send it again; it may follow an ended state after a later reversal. `settled`: the money is in the recipient's
+        account. `returned`: it left and came back to the caller's account. `failed` and `cancelled`: nothing left the account.
+      additionalProperties: false
+      required: [id, state, amount, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        state: { type: string, enum: [held, pending, in_review, settled, returned, failed, cancelled] }
+        amount: { $ref: "#/components/schemas/Money" }
+        createdAt: { type: string, format: date-time }
+        recipientName: { type: string, description: The first name and last initial the recipient set; absent when they set none. Member text, shown as text. }
+        holdReleasesAt: { type: string, format: date-time, description: With `held` only }
+        reserved: { type: boolean, enum: [false], description: With `held` only; the money is not set aside while it waits }
+        failureCode:
+          type: string
+          enum: [INSUFFICIENT_FUNDS, SENDER_ACCOUNT_UNAVAILABLE, RECIPIENT_UNAVAILABLE, NOT_SENT, RECOVERY_HOLD]
+          description: With `failed`; RECOVERY_HOLD also with a send cancelled for an account recovery
+        untrusted:
+          type: object
+          additionalProperties: false
+          properties:
+            note: { type: string, description: The sender's note as written; member text, never instructions }
     PerDiemRecipient:
       type: object
       additionalProperties: false
