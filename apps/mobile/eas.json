@@ -2,24 +2,24 @@
   "cli": { "version": ">= 16.0.0", "appVersionSource": "remote" },
   "build": {
     "development": {
+      "node": "22.24.0",
       "developmentClient": true,
       "distribution": "internal",
-      "channel": "development",
       "env": { "EXPO_PUBLIC_API_URL": "https://api-il.staging.zuzime.com", "EXPO_PUBLIC_APP_ENV": "development" }
     },
     "preview": {
+      "node": "22.24.0",
       "distribution": "internal",
-      "channel": "preview",
       "env": { "EXPO_PUBLIC_API_URL": "https://preview.staging.zuzime.com", "EXPO_PUBLIC_APP_ENV": "preview", "EXPO_PUBLIC_SUPPORT_EMAIL": "support@zuzime.com" }
     },
     "review": {
+      "node": "22.24.0",
       "distribution": "store",
-      "channel": "review",
       "env": { "EXPO_PUBLIC_API_URL": "https://api-il.staging.zuzime.com", "EXPO_PUBLIC_APP_ENV": "staging", "EXPO_PUBLIC_SUPPORT_EMAIL": "support@zuzime.com" }
     },
     "production": {
+      "node": "22.24.0",
       "distribution": "store",
-      "channel": "production",
       "autoIncrement": true,
       "env": { "EXPO_PUBLIC_API_URL": "https://api.zuzime.com", "EXPO_PUBLIC_APP_ENV": "prod", "EXPO_PUBLIC_SUPPORT_EMAIL": "support@zuzime.com" }
     }
