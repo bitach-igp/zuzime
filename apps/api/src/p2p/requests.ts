@@ -3,10 +3,14 @@
 // runs the ordinary send (T-0505: limits, hold, journal, notification) under a key derived from the
 // request, so paying twice is one transfer; the payer may decline instead. The worker expires what is
 // left after 14 days. Request text is member text: stored and returned verbatim, never interpreted.
+//
+// One outcome per request (T-1885): a request leaves `open` for `paid` inside the transaction that posts or holds its send
+// (`claimRequest`, the send's guard), and for `declined`, `cancelled` or `expired` only while the row is still `open`.
 import { DomainError, fromWire, isUuidShape, money, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { Database, SqlClient } from '../db.ts';
-import type { P2pSendService, TransferView } from './send.ts';
+import type { Transfer } from '../transfers/service.ts';
+import { isLedgerSend, type P2pSendService, type TransferView } from './send.ts';
 
 export const REQUEST_TTL_MS = 14 * 24 * 60 * 60_000;
 export const NOTE_MAX = 140;
@@ -72,7 +76,42 @@ export function splitShares(total: Money, participants: number): Money {
   return money(total.minor / BigInt(participants), total.currency);
 }
 
+/** The key of a request's first payment attempt; a later attempt adds `:2`, `:3`, ... */
 export const payKey = (requestId: string): string => `request:${requestId}:pay`;
+const PAY_KEY = /^request:([^:]+):pay(?::[0-9]+)?$/;
+const ENDED: ReadonlySet<Transfer['state']> = new Set(['failed', 'cancelled', 'reversed']);
+
+/** The answer to a payment whose request is no longer open: 409 with the request's state. */
+export class RequestClosedError extends DomainError {
+  constructor(status: RequestStatus) {
+    super('IDEMPOTENCY_CONFLICT', status === 'expired' ? 'This request has expired' : `This request is ${status}`, { requestStatus: status });
+  }
+}
+
+/** A transfer pays a request only when it is a ledger send and its payer, recipient, amount and currency are the request's. */
+const answers = (t: Transfer, r: PaymentRequest): boolean =>
+  isLedgerSend(t) && t.fromPartyId === r.payerPartyId && t.toPartyId === r.requesterPartyId && t.amount.minor === r.amount.minor && t.amount.currency === r.amount.currency;
+
+/**
+ * The request's part of a send's posting guard: `open` becomes `paid`, with the transfer id, on the posting transaction.
+ * A transfer that does not answer a request changes nothing. A request already paid by this transfer passes; any other
+ * state that is not open throws, so nothing is posted. Lock order in the guard: the sender's wallet lock, the request row,
+ * the transfer row, then the balance rows.
+ */
+export async function claimRequest(tx: SqlClient, transfer: Transfer, key: string, now: Date): Promise<void> {
+  const id = PAY_KEY.exec(key)?.[1];
+  if (!id || !isUuidShape(id)) return;
+  const claimed = await tx.query(
+    `update ops.payment_request set status = 'paid', transfer_id = $2, updated_at = $3
+      where id = $1 and status = 'open' and expires_at > $3 and payer_party_id = $4 and requester_party_id = $5 and amount_minor = $6 and currency = $7 returning id`,
+    [id, transfer.id, now, transfer.fromPartyId, transfer.toPartyId, transfer.amount.minor.toString(), transfer.amount.currency],
+  );
+  if (claimed.rows.length > 0) return;
+  const r = await tx.query<Row>('select * from ops.payment_request where id = $1', [id]);
+  const req = r.rows[0] ? toRequest(r.rows[0]) : undefined;
+  if (!req || !answers(transfer, req) || (req.status === 'paid' && req.transferId === transfer.id)) return;
+  throw new RequestClosedError(req.status === 'open' ? 'expired' : req.status);
+}
 
 export class PaymentRequestService {
   private readonly db: Database;
@@ -151,43 +190,53 @@ export class PaymentRequestService {
 
   /** POST /requests/{id}/pay: the payer sends the amount through the ordinary send; paying twice is one transfer. */
   async pay(payerPartyId: string, requestId: string, now: Date): Promise<PaymentRequestView & { transfer: TransferView }> {
-    const req = await this.mine(requestId, payerPartyId, 'payer');
-    if (req.status === 'paid' && req.transferId) {
-      const t = await this.send.send(payerPartyId, { toPartyId: req.requesterPartyId, amount: toWire(req.amount) }, payKey(req.id), now);
-      return { ...view(req), transfer: t };
+    let req = await this.mine(requestId, payerPartyId, 'payer');
+    if (req.status === 'open' && Date.parse(req.expiresAt) <= now.getTime()) {
+      req = await this.close(req.id, 'expired', now);
     }
-    if (req.status !== 'open') throw new DomainError('IDEMPOTENCY_CONFLICT', `This request is ${req.status}`);
-    if (Date.parse(req.expiresAt) <= now.getTime()) {
-      await this.setStatus(req.id, 'expired', now);
-      throw new DomainError('IDEMPOTENCY_CONFLICT', 'This request has expired');
+    if (req.status === 'paid' && req.transferId) return this.answerPaid(req, now);
+    if (req.status !== 'open') throw new RequestClosedError(req.status);
+    // Another call can take a key between the choice and the send: a transfer that is not this payment is passed over.
+    let transfer: TransferView;
+    let t: Transfer;
+    for (;;) {
+      const key = await this.attemptKey(req);
+      try {
+        transfer = await this.sendFor(req, key, now);
+      } catch (e) {
+        // Another run of this payment may have got there first: a paid request answers its transfer.
+        const found = (await this.get(req.id))!;
+        if (e instanceof DomainError && found.status === 'paid' && found.transferId) return this.answerPaid(found, now);
+        const taken = await this.send.transferByKey(key);
+        if (taken && !answers(taken, req)) continue;
+        throw e;
+      }
+      t = (await this.send.transferById(transfer.id))!;
+      if (answers(t, req)) break;
     }
-    const transfer = await this.send.send(payerPartyId, { toPartyId: req.requesterPartyId, amount: toWire(req.amount) }, payKey(req.id), now);
-    await this.db.query(`update ops.payment_request set status = 'paid', transfer_id = $2, updated_at = $3 where id = $1 and status = 'open'`, [req.id, transfer.id, now]);
-    return { ...view((await this.get(req.id))!), transfer };
+    // A send that carries money beside a still-open request (its journal stands, so the guard did not run) marks it here.
+    if (t.state === 'settled' || t.state === 'pending' || t.state === 'pending_hold') {
+      await this.db.query(`update ops.payment_request set status = 'paid', transfer_id = $2, updated_at = $3 where id = $1 and status = 'open'`, [req.id, t.id, now]);
+    }
+    const found = (await this.get(req.id))!;
+    if (transfer.failureCode === 'REQUEST_CLOSED' && found.status !== 'open') throw new RequestClosedError(found.status);
+    return { ...view(found), transfer };
   }
 
   /** POST /requests/{id}/decline: the payer says no; the requester sees declined. Idempotent. */
   async decline(payerPartyId: string, requestId: string, now: Date): Promise<PaymentRequestView> {
-    const req = await this.mine(requestId, payerPartyId, 'payer');
-    if (req.status === 'declined') return view(req);
-    if (req.status !== 'open') throw new DomainError('IDEMPOTENCY_CONFLICT', `This request is ${req.status}`);
-    await this.setStatus(req.id, 'declined', now);
-    return view((await this.get(req.id))!);
+    return this.refuse(await this.mine(requestId, payerPartyId, 'payer'), 'declined', now);
   }
 
   /** POST /requests/{id}/cancel: the requester withdraws an open request. Idempotent. */
   async cancel(requesterPartyId: string, requestId: string, now: Date): Promise<PaymentRequestView> {
-    const req = await this.mine(requestId, requesterPartyId, 'requester');
-    if (req.status === 'cancelled') return view(req);
-    if (req.status !== 'open') throw new DomainError('IDEMPOTENCY_CONFLICT', `This request is ${req.status}`);
-    await this.setStatus(req.id, 'cancelled', now);
-    return view((await this.get(req.id))!);
+    return this.refuse(await this.mine(requestId, requesterPartyId, 'requester'), 'cancelled', now);
   }
 
   /** Open requests past their 14 days become expired. Returns how many; safe to run any time (the worker's job). */
   async expireDue(now: Date, limit = 500): Promise<number> {
     const r = await this.db.query<{ id: string }>(
-      `update ops.payment_request set status = 'expired', updated_at = $1 where id in (select id from ops.payment_request where status = 'open' and expires_at <= $1 order by expires_at limit $2) returning id`,
+      `update ops.payment_request set status = 'expired', updated_at = $1 where status = 'open' and id in (select id from ops.payment_request where status = 'open' and expires_at <= $1 order by expires_at limit $2) returning id`,
       [now, limit],
     );
     return r.rows.length;
@@ -233,8 +282,34 @@ export class PaymentRequestService {
     return r.rows.map(toRequest);
   }
 
-  private async setStatus(id: string, status: RequestStatus, now: Date): Promise<void> {
-    await this.db.query(`update ops.payment_request set status = $2, updated_at = $3 where id = $1`, [id, status, now]);
+  /** `open` to the given state, and the row as it then stands (another answer may have got there first). */
+  private async close(id: string, status: RequestStatus, now: Date): Promise<PaymentRequest> {
+    await this.db.query(`update ops.payment_request set status = $2, updated_at = $3 where id = $1 and status = 'open'`, [id, status, now]);
+    return (await this.get(id))!;
+  }
+
+  private async refuse(req: PaymentRequest, status: 'declined' | 'cancelled', now: Date): Promise<PaymentRequestView> {
+    const found = req.status === 'open' ? await this.close(req.id, status, now) : req;
+    if (found.status !== status) throw new RequestClosedError(found.status);
+    return view(found);
+  }
+
+  private sendFor(req: PaymentRequest, key: string, now: Date): Promise<TransferView> {
+    return this.send.send(req.payerPartyId, { toPartyId: req.requesterPartyId, amount: toWire(req.amount) }, key, now);
+  }
+
+  private async answerPaid(req: PaymentRequest, now: Date): Promise<PaymentRequestView & { transfer: TransferView }> {
+    const t = (await this.send.transferById(req.transferId!))!;
+    return { ...view(req), transfer: await this.sendFor(req, t.idempotencyKey, now) };
+  }
+
+  /** The first attempt key that is unused, or names a live transfer of this very payment. */
+  private async attemptKey(req: PaymentRequest): Promise<string> {
+    for (let n = 1; ; n += 1) {
+      const key = n === 1 ? payKey(req.id) : `${payKey(req.id)}:${n}`;
+      const t = await this.send.transferByKey(key);
+      if (!t || (answers(t, req) && !ENDED.has(t.state))) return key;
+    }
   }
 }
 
