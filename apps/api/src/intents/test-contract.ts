@@ -30,7 +30,7 @@ function schema(name: string): Node {
 
 /** A keyword of a schema written either in flow form (`{ type: x }`) or as a block. */
 const keyword = (n: Node, key: string): string | undefined =>
-  n.children.get(key)?.inline ?? new RegExp(`(?:^\\{|,) *${key.replace('$', '\\$')}: *("[^"]*"|\\[[^\\]]*\\]|[^,}]+)`).exec(n.inline)?.[1]?.trim();
+  n.children.get(key)?.inline ?? [...n.inline.matchAll(/(?:^\{|,) *([$\w]+): *("[^"]*"|\[[^\]]*\]|[^,}]+)/g)].find((m) => m[1] === key)?.[2]?.trim();
 const list = (v: string | undefined): string[] | undefined => v?.replace(/^\[|\]$/g, '').split(',').map((x) => x.trim());
 
 function check(value: unknown, n: Node, at: string): void {
