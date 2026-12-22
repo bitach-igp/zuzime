@@ -16,6 +16,7 @@ import type { DocumentVersion } from './service.ts';
 export const CONSENT_GATED_OPERATIONS: readonly string[] = [
   'createLoad',
   'createTransfer',
+  'createPerDiemSend',
   'setAutoReload',
   'createRequestLink',
   'claimRequestLink',
