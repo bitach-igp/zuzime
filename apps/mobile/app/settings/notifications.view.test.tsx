@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 // T-1844 REQ-NOT-001: the Notifications settings screen in English and Hebrew.
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { NotificationPreferences, NotificationPreferencesPatch } from '../../src/api.ts';
-import { COPY, isRtl, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
+import { COPY, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { createHomeModel } from '../(tabs)/home.model.ts';
 import { HomeView } from '../(tabs)/home.tsx';
@@ -14,16 +17,21 @@ afterEach(cleanup);
 
 const STORED: NotificationPreferences = { language: null, effectiveLanguage: 'he', optOut: ['marketing'], timeZone: 'America/New_York', quietHours: { start: '23:00', end: '07:00' }, alwaysOn: ['security', 'emergency'] };
 
-async function mount(locale: Locale, initial: Partial<NotificationPreferences> = {}, opts: { loadFails?: boolean; hang?: boolean; phone?: string; refuse?: boolean } = {}) {
+async function mount(locale: Locale, initial: Partial<NotificationPreferences> = {}, opts: { loadFails?: boolean; hang?: boolean; phone?: string; refuse?: boolean; lost?: boolean } = {}) {
   const sent: NotificationPreferencesPatch[] = [];
   let stored: NotificationPreferences = { ...STORED, ...initial };
+  let down = false;
   const model = createNotificationsModel({
     phoneTimeZone: () => opts.phone ?? STORED.timeZone,
     notificationPreferences: {
-      get: async () => (opts.loadFails ? Promise.reject(new TypeError('offline')) : stored),
+      get: async () => (opts.loadFails || down ? Promise.reject(new TypeError('offline')) : stored),
       set: async (patch) => {
         sent.push(patch);
         if (opts.hang) return new Promise<never>(() => undefined);
+        if (opts.lost) {
+          down = true;
+          return Promise.reject(new TypeError('offline'));
+        }
         if (opts.refuse) return Promise.reject(Object.assign(new Error('zone'), { code: 'VALIDATION_FAILED', status: 422 }));
         stored = { ...stored, ...patch };
         return stored;
@@ -36,7 +44,7 @@ async function mount(locale: Locale, initial: Partial<NotificationPreferences> =
     </LocaleProvider>,
   );
   await act(async () => undefined);
-  return { sent, model };
+  return { sent, model, reconnect: () => void (down = false) };
 }
 const press = (id: string) => act(async () => void fireEvent.click(screen.getByTestId(id)));
 const text = (id: string) => screen.getByTestId(id).textContent ?? '';
@@ -44,10 +52,9 @@ const SWITCHES = ['notifications-quiet', 'notifications-receive-money', 'notific
 
 describe('NotificationsView (T-1844)', () => {
   for (const locale of ['en', 'he'] as const) {
-    it(`renders in ${locale === 'he' ? 'Hebrew, right to left' : 'English'}`, async () => {
+    it(`renders the ${locale === 'he' ? 'Hebrew' : 'English'} copy`, async () => {
       await mount(locale);
       const c = COPY[locale];
-      expect(isRtl(locale)).toBe(locale === 'he');
       const all = text('screen-notifications');
       for (const key of ['notifications.title', 'notifications.language.title', 'notifications.language.hint', 'notifications.receive.title', 'notifications.receive.hint', 'notifications.language.en', 'notifications.language.he'] as const) expect(all, key).toContain(c[key]);
       expect(text('notifications-language-same')).toContain(t('notifications.language.sameAs', locale, { language: c['notifications.language.he'] }));
@@ -73,6 +80,56 @@ describe('NotificationsView (T-1844)', () => {
       expect(text('notifications-always-on')).toBe(c['notifications.alwaysOn']);
     });
   }
+
+  it('uses start and end edges only, so the layout mirrors right to left', () => {
+    const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'notifications.tsx'), 'utf8');
+    expect(source).not.toMatch(/\b(margin|padding|border)(Left|Right)\w*\b|[{,\s](left|right)\s*:|['"](left|right)['"]|row-reverse/);
+    expect(source).not.toMatch(/<(Text|TextInput|View)\b/);
+  });
+
+  for (const locale of ['en', 'he'] as const) {
+    it(`${locale}: an unselected choice shows no chevron, and the time rows read their label and time`, async () => {
+      await mount(locale);
+      const chevron = locale === 'he' ? '‹' : '›';
+      for (const id of ['same', 'en', 'he']) expect(text(`notifications-language-${id}`), id).not.toContain(chevron);
+      for (const [id, key, time] of [['notifications-from', 'notifications.quiet.from', /11:00\sPM|23:00/], ['notifications-to', 'notifications.quiet.to', /7:00/]] as const) {
+        const label = screen.getByTestId(id).getAttribute('aria-label') ?? '';
+        expect(label.startsWith(`${COPY[locale][key]}. `), label).toBe(true);
+        expect(label).toMatch(time);
+      }
+      await press('notifications-from');
+      expect(text('notifications-time-06:30')).not.toContain(chevron);
+    });
+  }
+
+  it('says that a choice is saved and followed as messages are connected, promising no kind', () => {
+    expect(COPY.en['notifications.receive.hint']).toBe('We save your choice. Messages will follow it as we connect them.');
+    expect(COPY.he['notifications.receive.hint']).toMatch(/נשמרת.*ככל שנחבר/);
+  });
+
+  it('marks every control busy and disabled for screen readers while it saves', async () => {
+    await mount('en', {}, { hang: true });
+    const idle = (id: string) => [screen.getByTestId(id).getAttribute('aria-busy'), screen.getByTestId(id).getAttribute('aria-disabled')];
+    const rows = ['notifications-language-same', 'notifications-language-en', 'notifications-language-he', 'notifications-from', 'notifications-to'];
+    for (const id of rows) expect(idle(id), id).not.toContain('true');
+    await press('notifications-receive-money');
+    expect(screen.getByTestId('notifications-receive-money').getAttribute('aria-disabled')).toBe('true');
+    expect(screen.getByTestId('notifications-receive-service').getAttribute('aria-disabled')).not.toBe('true');
+    await press('notifications-language-en');
+    await press('notifications-quiet');
+    for (const id of rows) expect(idle(id), id).toEqual(['true', 'true']);
+  });
+
+  it('offers a retry when a change could not be confirmed', async () => {
+    const m = await mount('en', {}, { lost: true });
+    await press('notifications-receive-money');
+    expect(text('notifications-error')).toContain(COPY.en['notifications.unconfirmed']);
+    expect(text('notifications-error')).toContain(COPY.en['common.retry']);
+    m.reconnect();
+    await act(async () => void fireEvent.click(screen.getByText(COPY.en['common.retry'])));
+    expect(screen.queryByTestId('notifications-error')).toBeNull();
+    expect(screen.getByTestId('notifications-receive-money')).toBeTruthy();
+  });
 
   it('shows times with 12 hours in English and 24 in Hebrew', async () => {
     await mount('en');

@@ -41,7 +41,7 @@ export function NotificationsView({ model }: { model: NotificationsModel }) {
     <Screen title={t('notifications.title', locale)} testID="screen-notifications">
       {s.status === 'loading' || s.status === 'idle' ? <Skeleton /> : null}
       {s.status === 'error' ? <Banner tone="danger" body={t('common.error.generic', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="notifications-load-error" /> : null}
-      {p && s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="notifications-error" /> : null}
+      {p && s.error ? <Banner tone="danger" body={t(s.error, locale)} {...(s.error === 'notifications.unconfirmed' ? { action: { label: t('common.retry', locale), onPress: () => void model.load() } } : {})} testID="notifications-error" /> : null}
       {p && s.busy.length ? (
         <Txt tone="secondary" testID="notifications-saving">
           {t('notifications.saving', locale)}
@@ -56,11 +56,9 @@ export function NotificationsView({ model }: { model: NotificationsModel }) {
               <ListRow
                 key={value ?? 'same'}
                 title={languageLabel(value)}
-                {...(p.language === value ? { trailing: '✓' } : {})}
-                accessibilityState={{ selected: p.language === value }}
-                onPress={() => {
-                  if (!busy('language')) void model.setLanguage(value);
-                }}
+                trailing={p.language === value ? '✓' : ''}
+                accessibilityState={{ selected: p.language === value, busy: busy('language'), disabled: busy('language') }}
+                onPress={() => void model.setLanguage(value)}
                 last={i === LANGUAGES.length - 1}
                 testID={`notifications-language-${value ?? 'same'}`}
               />
@@ -78,6 +76,7 @@ export function NotificationsView({ model }: { model: NotificationsModel }) {
                       title={t(label, locale)}
                       trailing={shown}
                       accessibilityLabel={`${t(label, locale)}. ${shown}`}
+                      accessibilityState={{ busy: busy('quiet'), disabled: busy('quiet') }}
                       onPress={() => setPicking(picking === end ? undefined : end)}
                       testID={testID}
                     />
@@ -89,7 +88,7 @@ export function NotificationsView({ model }: { model: NotificationsModel }) {
                   <ListRow
                     key={value}
                     title={clock(value, locale)}
-                    {...(p.quietHours![picking] === value ? { trailing: '✓' } : {})}
+                    trailing={p.quietHours![picking] === value ? '✓' : ''}
                     accessibilityState={{ selected: p.quietHours![picking] === value }}
                     onPress={() => {
                       setPicking(undefined);

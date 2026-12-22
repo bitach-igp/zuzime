@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import type { NotificationPreferences, NotificationPreferencesApi, NotificationPreferencesPatch } from '../../src/api.ts';
 import { settled } from '../../src/model.ts';
-import { createNotificationsModel, deviceTimeZone, offeredZone } from './notifications.model.ts';
+import { createNotificationsModel, deviceTimeZone, forgetNotificationSaves, offeredZone } from './notifications.model.ts';
 
 const STORED: NotificationPreferences = { language: null, effectiveLanguage: 'he', optOut: [], timeZone: 'Europe/London', quietHours: null, alwaysOn: ['security', 'emergency'] };
 
@@ -11,27 +11,34 @@ const STORED: NotificationPreferences = { language: null, effectiveLanguage: 'he
 function server(initial: Partial<NotificationPreferences> = {}) {
   let stored: NotificationPreferences = { ...STORED, ...initial };
   const sent: NotificationPreferencesPatch[] = [];
-  const waiting: ((fail?: unknown) => void)[] = [];
+  const waiting: ((fail?: unknown, applied?: boolean) => void)[] = [];
+  const reads = { count: 0, fail: false };
   const api: NotificationPreferencesApi = {
-    get: async () => stored,
+    get: async () => {
+      reads.count += 1;
+      if (reads.fail) throw new TypeError('offline');
+      return stored;
+    },
     set: (patch) => {
       sent.push(patch);
       return new Promise((resolve, reject) => {
-        waiting.push((fail) => {
-          if (fail) return reject(fail);
+        waiting.push((fail, applied) => {
+          if (fail && !applied) return reject(fail);
           const q = patch.quietHours === undefined ? stored.quietHours : patch.quietHours.start === patch.quietHours.end ? null : patch.quietHours;
           stored = { ...stored, ...patch, quietHours: q };
+          // Applied but the answer is lost on the way.
+          if (fail) return reject(fail);
           resolve(stored);
         });
       });
     },
   };
-  const answer = async (fail?: unknown) => {
+  const answer = async (fail?: unknown, applied = false) => {
     await settled();
-    waiting.shift()!(fail);
+    waiting.shift()!(fail, applied);
     await settled();
   };
-  return { api, sent, answer, waiting };
+  return { api, sent, answer, waiting, reads };
 }
 
 async function loaded(initial: Partial<NotificationPreferences> = {}, phone: () => string | undefined = () => 'Europe/London') {
@@ -241,5 +248,97 @@ describe("the phone's time zone (T-1844)", () => {
     await m.answer(failure);
     expect(m.prefs().timeZone).toBe('Europe/London');
     expect(m.model.store.get()).toMatchObject({ busy: [], error: key });
+  });
+});
+
+describe('a save whose outcome is not known (T-1844)', () => {
+  const unknown: [string, unknown][] = [
+    ['no answer', new TypeError('offline')],
+    ['a server error', Object.assign(new Error('down'), { code: 'PROVIDER_UNAVAILABLE', status: 503 })],
+    ['a request timeout', Object.assign(new Error('slow'), { status: 408 })],
+  ];
+
+  it.each(unknown)('reads again and shows what the server has, when it did save (%s)', async (_name, failure) => {
+    const m = await loaded();
+    void m.model.setReceive('money', false);
+    await m.answer(failure, true);
+    expect(m.prefs().optOut).toEqual(['money']);
+    expect(m.model.store.get()).toMatchObject({ busy: [], error: undefined });
+  });
+
+  it.each(unknown)('reads again and says it did not save, when the server has the old value (%s)', async (_name, failure) => {
+    const m = await loaded();
+    void m.model.setReceive('money', false);
+    await m.answer(failure);
+    expect(m.reads.count).toBe(2);
+    expect(m.prefs().optOut).toEqual([]);
+    expect(m.model.store.get().error).toBe('notifications.saveFailed');
+  });
+
+  it('works out the next change from what was read again', async () => {
+    const m = await loaded();
+    void m.model.setReceive('money', false);
+    void m.model.setReceive('marketing', false);
+    await m.answer(new TypeError('offline'), true);
+    await m.answer();
+    expect(m.sent[1]).toEqual({ optOut: ['money', 'marketing'] });
+  });
+
+  it('says the change could not be confirmed when the read fails too, and a retry reads again', async () => {
+    const m = await loaded();
+    m.reads.fail = true;
+    void m.model.setReceive('money', false);
+    await m.answer(new TypeError('offline'), true);
+    expect(m.model.store.get()).toMatchObject({ status: 'ready', busy: [], error: 'notifications.unconfirmed' });
+    m.reads.fail = false;
+    await m.model.load();
+    expect(m.model.store.get()).toMatchObject({ status: 'ready', error: undefined });
+    expect(m.prefs().optOut).toEqual(['money']);
+  });
+
+  it('keeps the present words for a refusal, without reading again', async () => {
+    const m = await loaded();
+    void m.model.setReceive('money', false);
+    await m.answer(Object.assign(new Error('held'), { code: 'RECOVERY_HOLD', status: 403 }));
+    expect(m.reads.count).toBe(1);
+    expect(m.model.store.get().error).toBe('notifications.saveFailed');
+  });
+});
+
+describe('leaving the screen during a save (T-1844)', () => {
+  it('the next screen reads only after the old save is answered', async () => {
+    const m = await loaded();
+    void m.model.setReceive('money', false);
+    const next = createNotificationsModel({ notificationPreferences: m.api });
+    const load = next.load();
+    await settled();
+    expect(m.reads.count).toBe(1);
+    expect(next.store.get().status).toBe('loading');
+    await m.answer();
+    await load;
+    expect(next.store.get().prefs!.optOut).toEqual(['money']);
+  });
+
+  it('a sign-out ends the queue: what waited is not sent, and the next load does not wait', async () => {
+    const m = await loaded();
+    void m.model.setReceive('money', false);
+    void m.model.setReceive('marketing', false);
+    await settled();
+    forgetNotificationSaves();
+    const next = createNotificationsModel({ notificationPreferences: m.api });
+    await next.load();
+    expect(next.store.get().status).toBe('ready');
+    await m.answer();
+    await settled();
+    expect(m.sent).toEqual([{ optOut: ['money'] }]);
+  });
+
+  it('a sign-out during a lost answer reads nothing for the old session', async () => {
+    const m = await loaded();
+    void m.model.setReceive('money', false);
+    await settled();
+    forgetNotificationSaves();
+    await m.answer(new TypeError('offline'));
+    expect(m.reads.count).toBe(1);
   });
 });

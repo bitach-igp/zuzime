@@ -787,6 +787,7 @@ const en = {
   'notifications.title': 'Notifications',
   'notifications.saving': 'Saving',
   'notifications.saveFailed': 'That did not save. Your previous choice still applies.',
+  'notifications.unconfirmed': 'We could not confirm that change.',
   'notifications.language.title': 'Language of messages',
   'notifications.language.hint': 'For messages about money and our service. Some are still sent in English. The app itself follows your phone’s language.',
   'notifications.language.same': 'Same as my agreements',
@@ -801,7 +802,7 @@ const en = {
   'notifications.quiet.useZone': 'Use this phone’s time zone ({zone})',
   'notifications.quiet.zoneRefused': 'This phone’s time zone can’t be used here. Your time zone is unchanged.',
   'notifications.receive.title': 'What you want to receive',
-  'notifications.receive.hint': 'We save your choice. Not every message follows it yet.',
+  'notifications.receive.hint': 'We save your choice. Messages will follow it as we connect them.',
   'notifications.receive.money': 'Money messages',
   'notifications.receive.service': 'Service messages',
   'notifications.receive.marketing': 'Marketing messages',
@@ -1990,6 +1991,8 @@ const he: Record<CopyKey, string> = {
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
   'notifications.saveFailed': 'השמירה לא הצליחה. הבחירה הקודמת עדיין בתוקף.',
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.unconfirmed': 'לא הצלחנו לוודא שהשינוי נשמר.',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
   'notifications.language.title': 'שפת ההודעות',
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
   'notifications.language.hint': 'להודעות על כסף ועל השירות. חלק מההודעות עדיין נשלחות באנגלית. האפליקציה עצמה מוצגת לפי שפת הטלפון.',
@@ -2018,7 +2021,7 @@ const he: Record<CopyKey, string> = {
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
   'notifications.receive.title': 'מה תרצו לקבל',
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
-  'notifications.receive.hint': 'הבחירה נשמרת. עדיין לא כל ההודעות פועלות לפיה.',
+  'notifications.receive.hint': 'הבחירה נשמרת. הודעות יפעלו לפיה ככל שנחבר אותן.',
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
   'notifications.receive.money': 'הודעות על כסף',
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
