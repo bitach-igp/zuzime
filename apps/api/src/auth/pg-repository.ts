@@ -45,6 +45,12 @@ export class PostgresIdentityRepository implements IdentityRepository {
     return r.rows[0] && this.user(r.rows[0]);
   }
 
+  async lockUserByPhone(phone: string): Promise<UserAccount | undefined> {
+    // `for update`, the lock closure and erasure take on this row first.
+    const r = await this.db.query<UserRow>(`select party_id, phone_sealed, status, roles, created_at from identity.user_account where phone_index = $1 for update`, [this.pii.index(phone, COL.userPhone)]);
+    return r.rows[0] && this.user(r.rows[0]);
+  }
+
   async findUser(partyId: string): Promise<UserAccount | undefined> {
     const r = await this.db.query<UserRow>(`select party_id, phone_sealed, status, roles, created_at from identity.user_account where party_id = $1`, [partyId]);
     return r.rows[0] && this.user(r.rows[0]);
@@ -107,6 +113,15 @@ export class PostgresIdentityRepository implements IdentityRepository {
        on conflict (token_hash) do update set phone_sealed = excluded.phone_sealed, purpose = excluded.purpose, expires_at = excluded.expires_at, consumed_at = excluded.consumed_at`,
       [sha256Url(session.token), this.pii.seal(session.phone, COL.otpSessionPhone), session.purpose, session.expiresAt, session.consumedAt ?? null],
     );
+  }
+
+  async findOtpSession(token: string): Promise<OtpSession | undefined> {
+    const r = await this.db.query<{ phone_sealed: Uint8Array; purpose: OtpSession['purpose']; expires_at: Date }>(
+      `select phone_sealed, purpose, expires_at from identity.otp_session where token_hash = $1 and consumed_at is null`,
+      [sha256Url(token)],
+    );
+    const row = r.rows[0];
+    return row && { token, phone: this.pii.open(row.phone_sealed, COL.otpSessionPhone), purpose: row.purpose, expiresAt: iso(row.expires_at) };
   }
 
   async takeOtpSession(token: string): Promise<OtpSession | undefined> {

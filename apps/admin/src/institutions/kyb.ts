@@ -2,7 +2,7 @@
 // apart from rendering. Every reason the API would refuse an approval for is put in words, naming the person
 // it is about, before anything is sent; compliance disposes of hits and decides, and a high-risk approval is
 // approved by a second compliance member, never its proposer; support reads the page and has no buttons.
-import type { AdminActor, KybCheckView, KybDecisionInput, KybStatus, KybView, Risk } from '../data/types.ts';
+import type { AdminActor, KybCheckView, KybDecisionInput, KybPersonInput, KybRole, KybStatus, KybView, Risk } from '../data/types.ts';
 
 export type Capability = 'deposits' | 'allowances' | 'credit' | 'payouts';
 export const CAPABILITIES: readonly Capability[] = ['deposits', 'allowances', 'credit', 'payouts'];
@@ -124,6 +124,36 @@ const PROBLEM_WORDS: Record<DecisionProblem, string> = {
 export const decisionProblemWords = (p: DecisionProblem): string => PROBLEM_WORDS[p];
 export const decisionProblem = (v: string): DecisionProblem | undefined => (v in PROBLEM_WORDS ? (v as DecisionProblem) : undefined);
 
+/** Compliance adds a person to the record (T-1796). */
+export const canAddPerson = (actor: AdminActor): boolean => isCompliance(actor);
+
+export const ROLE_WORDS: Record<KybRole, string> = { board: 'Board member', control: 'Control person', signatory: 'Signatory' };
+
+export type PersonProblem = 'name' | 'name_long' | 'roles' | 'role_unknown' | 'role_repeated';
+
+/** The add-a-person form, checked before the call. */
+export function parsePersonForm(f: { fullName?: string | undefined; roles: readonly string[] }): { ok: true; input: KybPersonInput } | { ok: false; problems: PersonProblem[] } {
+  const problems: PersonProblem[] = [];
+  const fullName = (f.fullName ?? '').trim();
+  if (!fullName) problems.push('name');
+  else if (fullName.length > 200) problems.push('name_long');
+  const roles = f.roles.filter((r): r is KybRole => Object.hasOwn(ROLE_WORDS, r));
+  if (!f.roles.length) problems.push('roles');
+  if (roles.length !== f.roles.length) problems.push('role_unknown');
+  if (new Set(f.roles).size !== f.roles.length) problems.push('role_repeated');
+  return problems.length ? { ok: false, problems } : { ok: true, input: { fullName, roles } };
+}
+
+const PERSON_PROBLEM_WORDS: Record<PersonProblem, string> = {
+  name: 'Give the full name.',
+  name_long: 'The full name is at most 200 characters.',
+  roles: 'Choose at least one role.',
+  role_unknown: 'A role is board member, control person or signatory.',
+  role_repeated: 'Choose each role once.',
+};
+export const personProblemWords = (p: PersonProblem): string => PERSON_PROBLEM_WORDS[p];
+export const personProblem = (v: string): PersonProblem | undefined => (Object.hasOwn(PERSON_PROBLEM_WORDS, v) ? (v as PersonProblem) : undefined);
+
 /** An API refusal on the KYB page, carried back on the redirect, in words. */
 export function kybErrorWords(code: string | undefined): string | undefined {
   switch (code) {
@@ -133,6 +163,10 @@ export function kybErrorWords(code: string | undefined): string | undefined {
       return 'The record does not support that decision yet: see what is missing above. Nothing was decided.';
     case 'CONFLICT':
       return 'That hit is already disposed of, or the decision was already made. The page shows where it stands.';
+    case 'PERSON_CONFLICT':
+      return 'This person was already added with other details; reload the page.';
+    case 'PERSON_INVALID':
+      return 'The person was not added: check the name and the roles.';
     case 'SAME_APPROVER':
       return 'You proposed this high-risk approval, so a different compliance member approves it.';
     case 'FORBIDDEN':

@@ -23,7 +23,7 @@ import { RecipientInviteService, recipientInviteHandlers } from './p2p/recipient
 import { PhoneOptOutService, phoneOptOutHandlers } from './p2p/opt-out.ts';
 import { RequestLinkService, requestLinkHandlers } from './p2p/request-link.ts';
 import { RecipientLookup } from './p2p/recipients.ts';
-import { CimdRegistry, type Fetcher, type Resolver } from './mcp/cimd.ts';
+import { CimdRegistry, cimdFetcher, type Fetcher, type Resolver } from './mcp/cimd.ts';
 import { AuthorizeService, oauthHandlers, type OAuthConfig } from './oauth/authorize.ts';
 import { ConsentService, consentHandlers } from './oauth/consent.ts';
 import { TokenEndpoint, tokenHandler } from './oauth/token.ts';
@@ -126,6 +126,8 @@ import type { OwnerDetailsReader } from './wallet/sub-accounts.ts';
 import { perDiemPayer } from './wallet/load-payer.ts';
 import { perDiemHome } from './wallet/per-diem-home.ts';
 import { perDiemReportHandlers } from './wallet/per-diem-report-handlers.ts';
+import { perDiemRecipientHandlers } from './wallet/per-diem-recipient-handlers.ts';
+import { PerDiemRecipients } from './wallet/per-diem-recipient.ts';
 import { PerDiemFunderService, perDiemFunderHandlers } from './wallet/per-diem-funder.ts';
 import { PerDiemReportService } from './wallet/per-diem-report.ts';
 import { FUNDING_PROVIDER, LoadService } from './wallet/loads.ts';
@@ -457,7 +459,8 @@ function buildServices(o: AppOptions) {
   });
   const recipients = new RecipientLookup({ identity, kyc, names: displayNames });
   const oauthConfig: OAuthConfig = { issuer: o.issuer, resource: o.oauth?.resource ?? `${o.issuer.replace(/\/$/, '')}/mcp`, consentUrl: o.oauth?.consentUrl ?? 'zuz://connect' };
-  const cimd = new CimdRegistry(o.db, o.cimd?.resolve ?? (async (host) => (await lookup(host, { all: true })).map((a) => a.address)), o.cimd?.fetch ?? ((url, init) => fetch(url, init)), clock.now);
+  const resolveHost: Resolver = o.cimd?.resolve ?? (async (host) => (await lookup(host, { all: true })).map((a) => a.address));
+  const cimd = new CimdRegistry(o.db, resolveHost, o.cimd?.fetch ?? cimdFetcher(resolveHost), clock.now);
   const authorize = new AuthorizeService(o.db, cimd, oauthConfig);
   const consent = new ConsentService(o.db, audit, oauthConfig);
   const tokenEndpoint = new TokenEndpoint(o.db, o.signingKey, oauthConfig);
@@ -539,6 +542,8 @@ export function createApp(o: AppOptions): App {
     ...cardHandlers(s.cards, s.jit, s.provisioning, s.stepUp, s.physical),
     ...perDiemCardHandlers({ db: o.db, flags: s.flags, service: perDiemCard, stepUp: s.stepUp, accountProvider: o.registry.bindingFor('member-account', o.market)?.provider, cardOf: perDiemCardOf }),
     ...perDiemReportHandlers(s.flags, perDiemReport),
+    // T-1732: who a per-diem can pay; `s.recipients` is the lookup of /p2p, so both lookups share one count a minute.
+    ...perDiemRecipientHandlers({ flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, recipients: new PerDiemRecipients({ db: o.db, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, identity: s.identity, kyc: s.kyc }), lookup: s.recipients }),
     // T-1525: the member's monthly fee authorization (ADR-019 decision 5); no port, no vendor.
     ...feeAuthorizationHandlers({ service: new FeeAuthorizationService({ db: o.db, flags: s.flags, appEnv: o.appEnv ?? 'test', clock: s.clock.now }), flags: s.flags, stepUp: s.stepUp }),
     // T-1362: the member confirms which funder sees a per-diem; candidates come from T-1367's one predicate.

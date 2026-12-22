@@ -104,6 +104,10 @@ interface EasProfile {
   developmentClient?: boolean;
   distribution?: string;
   channel?: string;
+  node?: string;
+  extends?: string;
+  android?: Record<string, unknown>;
+  ios?: Record<string, unknown>;
   env?: Record<string, string>;
 }
 interface Eas {
@@ -195,12 +199,6 @@ describe('eas.json (T-0058)', () => {
     expect(eas.build.review?.developmentClient).not.toBe(true);
   });
 
-  it('each profile has its own update channel, so a JS update never crosses environments', () => {
-    const channels = Object.values(eas.build).map((p) => p.channel);
-    expect(channels.every((c) => typeof c === 'string' && c !== '')).toBe(true);
-    expect(new Set(channels).size).toBe(4);
-  });
-
   it('holds no secret: only the EXPO_PUBLIC_ keys (the support e-mail on the three non-development profiles), no token, key, password or credentials path', () => {
     for (const [name, p] of Object.entries(eas.build)) expect(Object.keys(p.env ?? {}).sort(), name).toEqual(name === 'development' ? ['EXPO_PUBLIC_API_URL', 'EXPO_PUBLIC_APP_ENV'] : ['EXPO_PUBLIC_API_URL', 'EXPO_PUBLIC_APP_ENV', 'EXPO_PUBLIC_SUPPORT_EMAIL']);
     expect(read('../eas.json')).not.toMatch(/token|secret|password|passwd|api[_-]?key|credentialsSource|\.p8|\.p12|\.jks|keystore|serviceAccount|ascApp|appleId/i);
@@ -214,6 +212,85 @@ describe('eas.json (T-0058)', () => {
   it('pins the EAS CLI range and takes the build number from the store side, not from a file edit', () => {
     expect(String(eas.cli?.version)).toMatch(/^>= \d+\.\d+\.\d+$/);
     expect(eas.cli?.appVersionSource).toBe('remote');
+  });
+});
+
+describe('a development build works from a clean clone (T-1904)', () => {
+  const eas = json<Eas>('../eas.json');
+  const pkg = json<{ dependencies: Record<string, string>; devDependencies: Record<string, string> }>('../package.json');
+
+  it('TST-APP-1904a: expo-dev-client is a runtime dependency on the SDK 58 line, so eas-cli has nothing to install', () => {
+    expect(pkg.dependencies['expo-dev-client']).toMatch(/^~58\.0\.\d+$/);
+    expect(pkg.devDependencies['expo-dev-client']).toBeUndefined();
+  });
+
+  // The dev launcher and dev menu are compiled into Debug builds only. A profile gets a Debug build from `developmentClient`, or by
+  // naming a Debug gradle task or Xcode configuration, or by inheriting either; only `development` may.
+  it('TST-APP-1904b: no profile but development asks for a Debug build, directly or by inheritance', () => {
+    expect(eas.build.development?.developmentClient).toBe(true);
+    for (const name of ['preview', 'review', 'production']) {
+      const p = eas.build[name];
+      expect(p?.developmentClient, name).toBeUndefined();
+      expect(p?.extends, name).toBeUndefined();
+      expect(JSON.stringify([p?.android ?? {}, p?.ios ?? {}]), name).not.toMatch(/debug|developmentClient/i);
+    }
+    // The Gradle property that would compile the launcher and menu into a release build.
+    for (const file of ['../eas.json', '../app.json']) expect(read(file), file).not.toMatch(/configureInRelease/i);
+  });
+
+  // The config plugin would otherwise add the URL scheme `exp+zuz` to EVERY build, store builds included.
+  it('TST-APP-1904c: the dev client plugin adds no URL scheme of its own', () => {
+    const plugins = json<{ expo: { plugins: unknown[] } }>('../app.json').expo.plugins;
+    expect(plugins).toContainEqual(['expo-dev-client', { addGeneratedScheme: false }]);
+    expect(plugins).not.toContain('expo-dev-client');
+  });
+});
+
+describe('the runbook says how to start a development build on a phone (T-1904)', () => {
+  const doc = read('../../../docs/setup/mobile-release.md');
+
+  // The profile's `env` reaches the native build, not the bundle that the developer's machine serves to it. `--scheme zuz` because
+  // the CLI would otherwise build its link from `exp+zuz`, which the app does not register (TST-APP-1904c).
+  it('TST-APP-1904g: both shells set the two variables and start Metro with the app scheme', () => {
+    expect(doc).toContain('$env:EXPO_PUBLIC_API_URL = "https://api-il.staging.zuzime.com"');
+    expect(doc).toContain('$env:EXPO_PUBLIC_APP_ENV = "development"');
+    expect(doc).toContain('EXPO_PUBLIC_API_URL=https://api-il.staging.zuzime.com EXPO_PUBLIC_APP_ENV=development pnpm exec expo start --dev-client --scheme zuz');
+    expect(doc.match(/pnpm exec expo start --dev-client --scheme zuz/g)).toHaveLength(2);
+    expect(doc).not.toMatch(/C:\\Users/i);
+    // The staging bundle signs with real passkeys on Android only: the iOS domain is signed in at build time (app.config.ts).
+    expect(doc).toContain('To sign in on an **Android** phone with a real');
+    expect(doc).toContain('An **iPhone** cannot do this with a `development` build');
+  });
+});
+
+describe('no build can fetch an over-the-air update until a card turns it on (T-1904)', () => {
+  const eas = json<Eas>('../eas.json');
+  const pkg = json<{ dependencies: Record<string, string>; devDependencies: Record<string, string> }>('../package.json');
+
+  it('TST-APP-1904d: expo-updates is not a dependency and app.json has no updates block', () => {
+    expect({ ...pkg.dependencies, ...pkg.devDependencies }['expo-updates']).toBeUndefined();
+    expect('updates' in json<{ expo: Record<string, unknown> }>('../app.json').expo).toBe(false);
+  });
+
+  // With a channel set and no expo-updates, an interactive `eas build` offers to install and configure it, defaulting to yes.
+  it('TST-APP-1904e: no build profile names an update channel', () => {
+    for (const [name, p] of Object.entries(eas.build)) expect(p.channel, name).toBeUndefined();
+  });
+});
+
+describe('every build profile pins the Node version of the images (T-1904, T-1728)', () => {
+  const eas = json<Eas>('../eas.json');
+  const imageNode = /^FROM node:(\d+\.\d+\.\d+)-/m.exec(read('../../api/Dockerfile'))?.[1];
+
+  it('TST-APP-1904f: each profile names the Dockerfile version, which is 22.13 or later on the 22 line', () => {
+    expect(Object.keys(eas.build)).toHaveLength(4);
+    for (const [name, p] of Object.entries(eas.build)) {
+      const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(p.node ?? '');
+      expect(m, `${name} has an exact node version`).not.toBeNull();
+      expect(Number(m?.[1]), name).toBe(22);
+      expect(Number(m?.[2]), name).toBeGreaterThanOrEqual(13);
+      expect(p.node, name).toBe(imageNode);
+    }
   });
 });
 
