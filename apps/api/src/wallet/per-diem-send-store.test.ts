@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { uuidv7 } from '@zuz/domain';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { dueHeldSends, hasSettledSend, insertSend, lockSend, mintSendIds, moveSend, publicSend, sendById, sendByKey, type NewPerDiemSend, type SendState } from './per-diem-send-store.ts';
+import { dueHeldSends, hasSettledSend, insertSend, lockSend, mintSendIds, moveSend, publicSend, sendById, sendByKey, sendsOf, type NewPerDiemSend, type SendState } from './per-diem-send-store.ts';
 
 let db: TestDatabase;
 beforeAll(async () => {
@@ -350,5 +350,23 @@ describe('`dueHeldSends` (T-1736)', () => {
     expect([one.sends.map((s) => s.id), one.next]).toEqual([[first.id, tie[0]!.id], { createdAt: at(2), id: tie[0]!.id }]);
     const two = await dueHeldSends(db, 'US', at(100), { limit: 2, after: one.next });
     expect([two.sends.map((s) => s.id), two.next]).toEqual([[tie[1]!.id], undefined]);
+  });
+});
+
+describe("one member's sends through one enrolment (T-1924)", () => {
+  it('only theirs, newest first by the creation time, ties by id, at most the limit', async () => {
+    const [from, enrolment] = [randomUUID(), randomUUID()];
+    const mine = { from_party_id: from, sender_enrolment_id: enrolment };
+    // Ids chosen so that neither the id order nor the insert order is the answer: the newest row has the lowest id.
+    const id = (n: number) => `00000000-0000-7000-8000-00000000000${n}`;
+    await raw({ ...mine, id: id(3), created_at: NOW });
+    await raw({ ...mine, id: id(4), created_at: NOW });
+    await raw({ ...mine, id: id(1), created_at: LATER });
+    await raw({ ...mine, id: id(5), created_at: new Date(NOW.getTime() - 1_000) });
+    await raw({ from_party_id: from });
+    await raw({ sender_enrolment_id: enrolment });
+    expect((await sendsOf(db, from, enrolment, 10)).map((s) => s.id)).toEqual([id(1), id(4), id(3), id(5)]);
+    expect((await sendsOf(db, from, enrolment, 2)).map((s) => s.id)).toEqual([id(1), id(4)]);
+    expect(await sendsOf(db, from, randomUUID(), 10)).toEqual([]);
   });
 });
