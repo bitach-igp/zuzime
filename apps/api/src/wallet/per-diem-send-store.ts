@@ -232,16 +232,28 @@ export interface SendPage {
   next: SendCursor | undefined;
 }
 
-/** This market's `held` sends whose hold has ended by `now`, oldest first, after `after` when given. */
-export async function dueHeldSends(db: SqlClient, market: Market, now: Date, { limit, after }: { limit: number; after?: SendCursor | undefined }): Promise<SendPage> {
+export interface SendPageOptions {
+  limit: number;
+  after?: SendCursor | undefined;
+}
+
+async function page(db: SqlClient, where: string, params: readonly unknown[], { limit, after }: SendPageOptions): Promise<SendPage> {
+  const n = params.length;
   const r = await db.query<Row>(
-    `select ${COLUMNS} from ops.per_diem_send where market = $1 and state = 'held' and hold_releases_at <= $2 and (created_at, id) > ($3, $4) order by created_at, id limit $5`,
-    [market, now, after ? after.createdAt : '-infinity', after ? after.id : '00000000-0000-0000-0000-000000000000', limit],
+    `select ${COLUMNS} from ops.per_diem_send where ${where} and (created_at, id) > ($${n + 1}, $${n + 2}) order by created_at, id limit $${n + 3}`,
+    [...params, after ? after.createdAt : '-infinity', after ? after.id : '00000000-0000-0000-0000-000000000000', limit],
   );
   const sends = r.rows.map(toSend);
   const last = sends[sends.length - 1];
   return { sends, next: sends.length >= limit && last ? { createdAt: last.createdAt, id: last.id } : undefined };
 }
+
+/** This market's `held` sends whose hold has ended by `now`, oldest first, after `after` when given. */
+export const dueHeldSends = (db: SqlClient, market: Market, now: Date, opts: SendPageOptions): Promise<SendPage> =>
+  page(db, `market = $1 and state = 'held' and hold_releases_at <= $2`, [market, now], opts);
+
+/** This market's `started` sends, oldest first, after `after` when given. */
+export const startedSends = (db: SqlClient, market: Market, opts: SendPageOptions): Promise<SendPage> => page(db, `market = $1 and state = 'started'`, [market], opts);
 
 /** The row, locked until the caller's transaction ends. */
 export const lockSend = (tx: SqlClient, id: string): Promise<PerDiemSend | undefined> => one(tx, 'id = $1 for update', [id]);
