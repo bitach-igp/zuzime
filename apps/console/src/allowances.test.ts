@@ -116,12 +116,40 @@ describe('a new schedule (T-0627)', () => {
     const calls: [ScheduleRequest, string][] = [];
     const schedule = { id: 's1', name: 'Shiur Alef weekly', amount: { minor: '15000', currency: 'ILS' as const }, cadence: 'weekly' as const, cohort: { kind: 'all' as const, memberCount: 3 }, nextDate: '2026-11-10' };
     let n = 0;
-    const deps: ScheduleDeps = { create: async (body, key) => (calls.push([body, key]), { ok: true, value: schedule }), newKey: () => `key-${++n}` };
+    const deps: ScheduleDeps = { create: async (body, key) => (calls.push([body, key]), { ok: true, value: schedule }), stepUp: async () => true, newKey: () => `key-${++n}` };
     expect(await createSchedule(deps, draft(), 'IL')).toEqual({ kind: 'done', schedule });
     expect(await createSchedule(deps, draft({ amountText: '' }), 'IL')).toEqual({ kind: 'invalid', problems: ['amount'] });
     expect(calls.map(([, k]) => k)).toEqual(['key-1']);
-    expect(await createSchedule({ create: async () => ({ ok: false, code: 'FEATURE_OFF' }), newKey: () => 'k' }, draft(), 'IL')).toEqual({ kind: 'off' });
-    expect(await createSchedule({ create: async () => ({ ok: false, code: 'VALIDATION_FAILED' }), newKey: () => 'k' }, draft(), 'IL')).toEqual({ kind: 'error', code: 'VALIDATION_FAILED' });
+    expect(await createSchedule({ create: async () => ({ ok: false, code: 'FEATURE_OFF' }), stepUp: async () => true, newKey: () => 'k' }, draft(), 'IL')).toEqual({ kind: 'off' });
+    expect(await createSchedule({ create: async () => ({ ok: false, code: 'VALIDATION_FAILED' }), stepUp: async () => true, newKey: () => 'k' }, draft(), 'IL')).toEqual({ kind: 'error', code: 'VALIDATION_FAILED' });
+  });
+});
+
+describe('a new schedule takes a step-up (T-1886, REQ-AUTH-006)', () => {
+  const draft: ScheduleDraft = { name: 'Shiur Alef weekly', amountText: '150', cadence: 'weekly' };
+  const schedule = { id: 's1', name: 'Shiur Alef weekly', amount: ils('15000'), cadence: 'weekly' as const, cohort: { kind: 'all' as const, memberCount: 3 } };
+  const fake = (confirmed: boolean) => {
+    const calls = { create: [] as string[], stepUp: 0 };
+    let n = 0;
+    const deps: ScheduleDeps = {
+      create: async (_body, key) => (calls.create.push(key), calls.create.length === 1 ? { ok: false, code: 'STEP_UP_REQUIRED' } : { ok: true, value: schedule }),
+      stepUp: async () => ((calls.stepUp += 1), confirmed),
+      newKey: () => `key-${++n}`,
+    };
+    return { deps, calls };
+  };
+
+  it('STEP_UP_REQUIRED leads to one prompt and one retry with the same key', async () => {
+    const { deps, calls } = fake(true);
+    expect(await createSchedule(deps, draft, 'IL')).toEqual({ kind: 'done', schedule });
+    expect(calls).toEqual({ create: ['key-1', 'key-1'], stepUp: 1 });
+  });
+
+  it('a cancelled prompt makes no second call and is the cancelled outcome, with its message in both languages', async () => {
+    const { deps, calls } = fake(false);
+    expect(await createSchedule(deps, draft, 'IL')).toEqual({ kind: 'cancelled' });
+    expect(calls).toEqual({ create: ['key-1'], stepUp: 1 });
+    for (const l of ['en', 'he'] as const) expect(t('allowances.stepUp.cancelled', l)).toBeTruthy();
   });
 });
 

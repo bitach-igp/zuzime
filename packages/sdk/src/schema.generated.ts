@@ -2471,7 +2471,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Create an allowance schedule for every active member or a listed few
-         * @description REQ-INS-003 (T-0627). The institution's finance staff only: other staff answer 403, another institution 404. The amount is per member, in the institution's currency, above zero and at most 10,000.00; a listed cohort names active members by their roster member id, and naming anyone else answers 422. A retry with the same Idempotency-Key answers the schedule it made; the same key with a different body answers 409. Behind `institutions.money`.
+         * @description REQ-INS-003 (T-0627). The institution's finance staff only: other staff answer 403, another institution 404. The amount is per member, in the institution's currency, above zero and at most 10,000.00; a listed cohort names active members by their roster member id, and naming anyone else answers 422. A retry with the same Idempotency-Key answers the schedule it made; the same key with a different body answers 409. Requires a step-up token younger than 5 minutes (REQ-AUTH-006), on a retry too. Behind `institutions.money`.
          */
         readonly post: operations["createAllowanceSchedule"];
         readonly delete?: never;
@@ -11335,6 +11335,8 @@ export interface operations {
             readonly header: {
                 /** @description Client-generated key; replays return the original response for 24 h. */
                 readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
             };
             readonly path: {
                 readonly id: components["parameters"]["Id"];

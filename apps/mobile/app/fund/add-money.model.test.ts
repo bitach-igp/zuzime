@@ -6,7 +6,7 @@ import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { FundApi, FundMember, FxQuote, Load } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
 import { recordingOpener, type Opener } from '../../src/linking.ts';
-import { createAddMoneyModel, HOSTED_DETAILS, methodsFor, type PaymentSheet } from './add-money.model.ts';
+import { createAddMoneyModel, HOSTED_DETAILS, METHODS, methodsFor, type PaymentSheet } from './add-money.model.ts';
 
 const NOW = new Date('2026-11-01T09:00:00Z');
 const SELF = '0190a0a0-0000-7000-8000-000000000001';
@@ -23,7 +23,7 @@ class Problem extends Error {
 
 const quoteFor = (fromMinor: string, totalMinor: string, expiresInS = 30): FxQuote => ({ quoteId: 'q1', from: { minor: fromMinor, currency: 'USD' }, total: { minor: totalMinor, currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: NOW.toISOString(), expiresAt: new Date(NOW.getTime() + expiresInS * 1000).toISOString() });
 
-function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled'; now?: () => Date } = {}) {
+function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled' | 'none'; now?: () => Date } = {}) {
   const loads: { input: Parameters<FundApi['createLoad']>[0]; key: string }[] = [];
   const quotes: unknown[] = [];
   const sheets: string[] = [];
@@ -44,7 +44,7 @@ function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & 
   const paymentSheet: PaymentSheet = {
     async present(clientSecret) {
       sheets.push(clientSecret);
-      return opts.sheet ?? 'completed';
+      return opts.sheet === 'cancelled' ? 'cancelled' : 'completed';
     },
   };
   const model = createAddMoneyModel({
@@ -58,7 +58,7 @@ function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & 
       },
     },
     capabilities: async () => ({ features: { 'funding.ach': opts.ach ?? false } }),
-    paymentSheet,
+    ...(opts.sheet === 'none' ? {} : { paymentSheet }),
     opener,
     newKey: () => `key-${++n}`,
     now: opts.now ?? (() => NOW),
@@ -208,7 +208,7 @@ async function hosted(opts: Parameters<typeof setup>[0] = {}) {
 
 describe('payment page (T-1451)', () => {
   it('A1 hosted is offered only with funding.ach and a self-load', async () => {
-    expect(methodsFor(true, true)).toEqual(['card', 'apple_pay', 'google_pay', 'ach', 'hosted']);
+    expect(methodsFor(true, true, true)).toEqual(['card', 'apple_pay', 'google_pay', 'ach', 'hosted']);
     const on = setup({ ach: true, members: [{ partyId: SELF, self: true }, { partyId: OTHER, self: false }] });
     await on.model.load();
     on.model.setMethod('hosted');
@@ -359,6 +359,7 @@ describe('payment page (T-1451)', () => {
   it('A8 pins: a client secret still goes to the sheet, neither is still generic', async () => {
     const sheet = setup({ ach: true, loads: [{ id: 'l1', amount: AMOUNT, state: 'requires_action', clientSecret: 's1' }] });
     await sheet.model.load();
+    sheet.model.setMethod('card');
     sheet.model.setAmount('100');
     await sheet.model.confirm();
     expect(sheet.sheets).toEqual(['s1']);
@@ -449,5 +450,77 @@ describe('payment page (T-1451)', () => {
     for (const d of [HOSTED_DETAILS.address, ...HOSTED_DETAILS.off, HOSTED_DETAILS.accountPrefix, HOSTED_DETAILS.pageUnusable]) expect(src).toContain(d);
     expect(src).toContain('detailsRequired: true');
     expect(src).toContain("field: 'consent'");
+  });
+});
+
+describe('TST-WAL-002 card and wallet loads (REQ-WAL-002, REQ-WAL-003)', () => {
+  describe('methods that can complete (T-1768)', () => {
+    const BOTH: FundMember[] = [{ partyId: SELF, self: true }, { partyId: OTHER, self: false }];
+    const table: [sheet: boolean, ach: boolean, self: boolean, offered: string[], fallback: string | undefined][] = [
+      [true, true, true, ['card', 'apple_pay', 'google_pay', 'ach', 'hosted'], 'hosted'],
+      [true, true, false, ['card', 'apple_pay', 'google_pay', 'ach'], 'card'],
+      [true, false, true, ['card', 'apple_pay', 'google_pay'], 'card'],
+      [true, false, false, ['card', 'apple_pay', 'google_pay'], 'card'],
+      [false, true, true, ['hosted'], 'hosted'],
+      [false, true, false, [], undefined],
+      [false, false, true, [], undefined],
+      [false, false, false, [], undefined],
+    ];
+
+    it.each(table)('sheet %s, funding.ach %s, self %s', async (sheet, ach, self, offered, fallback) => {
+      expect(methodsFor(ach, self, sheet)).toEqual(offered);
+      const { model } = setup({ ach, members: [{ partyId: self ? SELF : OTHER, self }], ...(sheet ? {} : { sheet: 'none' as const }) });
+      await model.load();
+      expect(model.store.get().method).toBe(fallback);
+      for (const m of METHODS.filter((x) => !offered.includes(x))) {
+        model.setMethod(m);
+        expect(model.store.get().method).toBe(fallback);
+      }
+    });
+
+    it('a chosen method that is still offered stays chosen across a reload and a change of member', async () => {
+      const { model } = setup({ ach: true, members: BOTH });
+      await model.load();
+      model.setMethod('ach');
+      await model.load();
+      expect(model.store.get().method).toBe('ach');
+      model.setMember(OTHER);
+      expect(model.store.get().method).toBe('ach');
+    });
+
+    it('with no sheet and ACH on, a self load is on the payment page at once and is sent as hosted', async () => {
+      const { model, loads } = setup({ ach: true, sheet: 'none' });
+      await model.load();
+      expect(model.store.get().method).toBe('hosted');
+      model.setAmount('100');
+      model.setConsent(true);
+      await model.confirm();
+      expect(loads).toEqual([{ input: HOSTED_BODY, key: 'key-1' }]);
+    });
+
+    it('with no sheet, another member leaves no method and submit sends nothing; changing back selects the page again', async () => {
+      const { model, loads, quotes } = setup({ ach: true, sheet: 'none', members: BOTH });
+      await model.load();
+      model.setAmount('100');
+      model.setMember(OTHER);
+      expect(model.store.get().method).toBeUndefined();
+      await model.confirm();
+      expect(loads).toEqual([]);
+      await model.setPurse('ILS');
+      await model.confirm();
+      await model.requote();
+      expect([loads, quotes]).toEqual([[], []]);
+      model.setMember(SELF);
+      expect(model.store.get().method).toBe('hosted');
+    });
+
+    it('with no sheet bound, a load that answers with a client secret reads as a generic error and keeps the attempt', async () => {
+      const { model } = setup({ ach: true, sheet: 'none', loads: [{ id: 'l1', amount: AMOUNT, state: 'requires_action', clientSecret: 's1' }] });
+      await model.load();
+      model.setAmount('100');
+      model.setConsent(true);
+      await model.confirm();
+      expect(model.store.get()).toMatchObject({ error: { key: 'common.error.generic' }, attemptKey: 'key-1', busy: false, receipt: undefined });
+    });
   });
 });
