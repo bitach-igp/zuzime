@@ -1,12 +1,15 @@
 // A purse's transactions (T-0536, REQ-WAL-008): the member's own wallet account, read from the ledger's journals
 // that post to it, newest first, 50 a page with a cursor. The ledger is the record, so there is no second table to
-// drift from it. Each row is one journal: its kind in the contract's words, the direction from this purse's side
-// (a credit-normal wallet: a positive posting is money out), the amount always positive, and when. A card
-// authorisation is one row whose state follows the card's life: pending while held, settled once a clearing names the
-// same authorisation, reversed once a release does; the clearing and the release are not rows of their own. A card
-// spend carries its merchant category and country; the ledger keeps no merchant text, so there is nothing untrusted.
+// drift from it. A journal that posts to this wallet is a row (T-1891): its kind in the contract's words, the direction
+// from this purse's side (a credit-normal wallet: a positive posting is money out), the amount always positive, and
+// when. The exception is a card authorisation, which is one row together with the journals that end it: its amount is
+// what the purse gave in the end (the amount held until then, or when nothing cleared), and its state follows the
+// card's life: pending while held, settled once cleared, reversed once released and not cleared. So rows in less rows
+// out, without the reversed card spends, is the wallet's balance. A card spend carries its merchant category and
+// country; the ledger keeps no merchant text, so there is nothing untrusted.
 import { DomainError, isUuidShape, money, toWire, type Currency } from '@zuz/domain';
 import type { FeatureFlags } from '../billing/capabilities.ts';
+import { CLEARING_JOURNAL_KIND, RELEASE_JOURNAL_KIND } from '../cards/settlement.ts';
 import type { Database } from '../db.ts';
 import { ok, requirePrincipal, route, type Handler } from '../http.ts';
 import { requireWalletOn } from './flag.ts';
@@ -15,12 +18,14 @@ export const PAGE = 50;
 
 export type TransactionKind = 'load' | 'p2p' | 'card' | 'fee' | 'fx' | 'payout' | 'addon' | 'allowance' | 'reversal';
 
-/** Journal kinds as the member reads them. Releases and clearings are folded into the authorisation they settle. */
-const KIND: Record<string, TransactionKind> = {
+/** Journal kinds as the member reads them. */
+export const KIND: Record<string, TransactionKind> = {
   load: 'load',
+  load_release: 'load',
   auth_hold: 'card',
   p2p: 'p2p',
   p2p_hold: 'p2p',
+  p2p_release: 'p2p',
   fx: 'fx',
   payout: 'payout',
   refund: 'payout',
@@ -28,9 +33,27 @@ const KIND: Record<string, TransactionKind> = {
   esim: 'addon',
   allowance: 'allowance',
   fee: 'fee',
+  reversal: 'reversal',
 };
-/** Journals that settle or undo another row rather than being one. */
-const FOLDED = ['card_clearing', 'auth_release', 'p2p_release', 'load_release', 'load_hold'];
+/** Journals that are part of a card authorisation's row rather than rows of their own. */
+export const FOLDED: readonly string[] = [CLEARING_JOURNAL_KIND, RELEASE_JOURNAL_KIND];
+/** Journals that never post to a member's wallet: a load on hold, a refused load, an institution's deposit. */
+export const OFF_WALLET: readonly string[] = ['load_hold', 'load_member_closed', 'deposit'];
+
+/**
+ * What ended the card authorisation whose hold is the journal `hold`, as `s`: whether it cleared, whether it was
+ * released, and what those journals posted to the account `wallet` (both are SQL from the caller's own query). They are
+ * the journals settlement keys `{hold key}:end` and `{hold key}:late`, so each is found by the unique index on the key.
+ * A ledger correction has its own key and stays its own row.
+ */
+export const cardEnd = (hold: string, wallet: string): string => `left join lateral (
+  select coalesce(bool_or(e.kind = '${CLEARING_JOURNAL_KIND}'), false) as cleared, coalesce(bool_or(e.kind = '${RELEASE_JOURNAL_KIND}'), false) as released,
+         coalesce(sum(q.amount_minor), 0) as moved
+    from ledger.journal e left join ledger.posting q on q.journal_id = e.id and q.account_id = ${wallet}
+   where ${hold}.kind = 'auth_hold' and e.idempotency_key in (${hold}.idempotency_key || ':end', ${hold}.idempotency_key || ':late')
+) s on true`;
+/** A row's amount beside `cardEnd`, `p` its own posting: a cleared card spend's is everything its journals posted. */
+export const CHARGED = 'p.amount_minor + case when s.cleared then s.moved else 0 end';
 
 export interface Transaction {
   id: string;
@@ -74,7 +97,8 @@ export function toTransaction(r: Row): Transaction {
   return {
     id: r.id,
     kind,
-    direction: signed > 0n ? 'out' : 'in',
+    // Nothing is zero but a card spend that cleared for nothing from this purse, which is money out.
+    direction: signed < 0n ? 'in' : 'out',
     amount: toWire(money(signed < 0n ? -signed : signed, r.currency)),
     at: new Date(r.effective_at).toISOString(),
     state,
@@ -108,16 +132,18 @@ export class TransactionService {
   /** One wallet account's rows, for the member or for their funder (T-0537), who has already been checked. */
   async forAccount(accountId: string, cursor: string | undefined, limit = PAGE, since?: Date): Promise<{ items: Transaction[]; nextCursor?: string }> {
     const after = decodeCursor(cursor);
+    // One query whatever the page holds: the page's rows first, then the card lookups for those rows alone.
     const r = await this.db.query<Row>(
-      `select j.id, j.kind, j.reverses_id, j.effective_at, j.metadata, p.amount_minor::text as amount_minor, p.currency,
-              exists (select 1 from ledger.journal c where c.kind = 'card_clearing' and c.metadata->>'authId' = j.metadata->>'authId') as cleared,
-              exists (select 1 from ledger.journal x where x.kind = 'auth_release' and x.metadata->>'authId' = j.metadata->>'authId') as released
-         from ledger.journal j join ledger.posting p on p.journal_id = j.id
-        where p.account_id = $1 and j.kind <> all($2::text[])
-          and ($3::timestamptz is null or (j.effective_at, j.id) < ($3::timestamptz, $4::uuid))
-          and ($6::timestamptz is null or j.effective_at >= $6::timestamptz)
-        order by j.effective_at desc, j.id desc
-        limit $5`,
+      `select p.id, p.kind, p.reverses_id, p.effective_at, p.metadata, (${CHARGED})::text as amount_minor, p.currency, s.cleared, s.released
+         from (select j.id, j.idempotency_key, j.kind, j.reverses_id, j.effective_at, j.metadata, p.amount_minor, p.currency
+                 from ledger.journal j join ledger.posting p on p.journal_id = j.id
+                where p.account_id = $1 and j.kind <> all($2::text[])
+                  and ($3::timestamptz is null or (j.effective_at, j.id) < ($3::timestamptz, $4::uuid))
+                  and ($6::timestamptz is null or j.effective_at >= $6::timestamptz)
+                order by j.effective_at desc, j.id desc
+                limit $5) p
+         ${cardEnd('p', '$1')}
+        order by p.effective_at desc, p.id desc`,
       [accountId, FOLDED, after?.at ?? null, after?.id ?? null, limit + 1, since ?? null],
     );
     const rows = r.rows.slice(0, limit);
