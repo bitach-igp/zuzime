@@ -77,6 +77,7 @@ beforeAll(async () => {
   const [f1, f2, of, st] = [F1, F2, OF, ST];
   await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $5, 'finance'), ($2, $5, 'finance'), ($3, $6, 'finance'), ($4, $5, 'staff')`, [f1, f2, of, st, INST, OTHER]);
   const issue = async (partyId: string, role: string) => (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId, [role]), deviceId: 'web', roles: [role] })).accessToken;
+  for (const party of [f1, f2]) await app.services.identity.setUserRoles(party, ['member', 'org_finance']);
   tokens.finance1 = await issue(f1, 'org_finance');
   tokens.finance2 = await issue(f2, 'org_finance');
   for (const [token, device] of [[tokens.finance1, one.device], [tokens.finance2, two.device]] as const) {
@@ -384,6 +385,7 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
     pd = createApp({ db, registry: pdHost.registry, market: 'IL', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'institutions.money': true, 'wallet.perDiem': true, 'institutions.usBanking': true }) });
     const one = await signUp(pd, '+972501230091');
     pdFinanceParty = one.partyId;
+    await pd.services.identity.setUserRoles(pdFinanceParty, ['member', 'org_finance']);
     pdFinance = (await pd.services.tokens.issue({ partyId: pdFinanceParty, deviceId: 'web', roles: ['org_finance'] })).accessToken;
     const principal = await pd.services.tokens.verifyAccess(pdFinance);
     const su = await pd.services.stepUp.start(principal);
@@ -457,6 +459,7 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers running an allowance (T
     const who = await signUp(app, '+972501230021');
     await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [who.partyId, INST]);
     await s.identity.setRestriction(who.partyId, until.toISOString(), 'otp_recovery');
+    await s.identity.setUserRoles(who.partyId, ['member', 'org_finance']);
     held = (await s.tokens.issue({ partyId: who.partyId, deviceId: 'web-+972501230021', roles: ['org_finance'] })).accessToken;
     const principal = await s.tokens.verifyAccess(held);
     const su = await s.stepUp.start(principal);

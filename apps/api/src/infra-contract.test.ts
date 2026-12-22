@@ -872,3 +872,22 @@ describe('the public ALB protects the admin host and pins X-Forwarded-For (T-150
     expect(read('infra/terraform/modules/alb/variables.tf')).toMatch(/variable "admin_host_rules"[\s\S]*countries\s*=\s*optional\(list\(string\),\s*\[\]\)/);
   });
 });
+
+// T-1902: enrolments named for per-diem testing are a staging setting only.
+describe('only staging can name per-diem test enrolments (T-1902)', () => {
+  const staging = read('infra/terraform/envs/staging/main.tf');
+  const moduleBody = (name: string) => staging.slice(staging.indexOf(`module "${name}" {`), staging.indexOf('\nmodule "', staging.indexOf(`module "${name}" {`) + 10));
+
+  it('maps the variable to the key for the api and worker only, and only when non-empty', () => {
+    expect(staging).toMatch(/perdiem_test_env\s*=\s*length\(var\.perdiem_test_enrolments\) == 0 \? tomap\(\{\}\) : tomap\(\{ PERDIEM_TEST_ENROLMENTS = join\(",", var\.perdiem_test_enrolments\) \}\)/);
+    for (const name of ['api', 'worker']) expect(moduleBody(name), name).toMatch(/environment\s*=\s*merge\([^\n]*local\.perdiem_test_env/);
+    expect(moduleBody('jit')).not.toMatch(/perdiem_test|PERDIEM_TEST/);
+    expect(read('infra/terraform/envs/staging/variables.tf')).toMatch(/variable "perdiem_test_enrolments" \{[\s\S]*?default\s*=\s*\[\]/);
+  });
+
+  it('gives the prod and preview roots no such setting', () => {
+    for (const file of ['infra/terraform/envs/prod/main.tf', 'infra/terraform/envs/prod/variables.tf', 'infra/terraform/envs/prod/outputs.tf', 'infra/preview/main.tf']) {
+      expect(read(file), file).not.toMatch(/perdiem_test|PERDIEM_TEST/);
+    }
+  });
+});

@@ -74,6 +74,8 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
 
   const parsed = parseAmount(s.amountText, s.currency);
   const amount = 'amount' in parsed ? fmt(parsed.amount, locale) : '';
+  // Confirm is greyed out without an amount, so the field says why.
+  const amountProblem = s.amountText.trim() && 'problem' in parsed ? parsed.problem : undefined;
   const needsQuote = crossCurrency(s) && !s.quote;
   const offered = offeredMethods(s);
   const footer = s.pending ? (
@@ -122,7 +124,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
           ) : (
             <>
               <Card>
-                <TextField label={t('fund.amount.label', locale)} value={s.amountText} onChangeText={model.setAmount} keyboardType="decimal-pad" testID="fund-amount" />
+                <TextField label={t('fund.amount.label', locale)} value={s.amountText} onChangeText={model.setAmount} keyboardType="decimal-pad" testID="fund-amount" {...(amountProblem ? { error: t(amountProblem, locale) } : {})} />
                 <Txt variant="caption" tone="secondary">{t('fund.currency.label', locale)}</Txt>
                 <Choice options={CURRENCIES} value={s.currency} label={(c) => c} onChoose={(c) => void model.setCurrency(c)} testID="fund-currency" />
                 <Txt variant="caption" tone="secondary">{t('fund.purse.label', locale)}</Txt>

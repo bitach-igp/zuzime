@@ -300,3 +300,15 @@ describe('telling payouts apart, and a cancel in flight (T-1776)', () => {
     expect(screen.queryByTestId('payout-retry')).toBeNull();
   });
 });
+
+describe('the payout amount (T-1892, TST-PAY-001)', () => {
+  it.each(['en', 'he'] as const)('"1,50" shows the field words and no review (%s)', async (locale) => {
+    await mount(locale);
+    await fill();
+    await press('payout-edit');
+    await type('amount', '1,50');
+    await press('payout-next');
+    expect(shown()).toContain(t('payout.amount.invalid', locale));
+    expect(screen.queryByTestId('payout-review')).toBeNull();
+  });
+});
