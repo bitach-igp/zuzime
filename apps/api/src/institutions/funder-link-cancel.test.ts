@@ -11,6 +11,7 @@ import { createApp, type App } from '../app.ts';
 import type { Database } from '../db.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { signedUp } from '../test-accounts.ts';
 
 const NOW = new Date('2026-12-10T09:00:00Z');
 const HOUR = 3_600_000;
@@ -51,7 +52,7 @@ const verify = (partyId: string) =>
 async function person(who: string, o: { staff?: [string, 'finance' | 'admin' | 'staff']; verified?: boolean } = {}): Promise<void> {
   const partyId = uuidv7(NOW);
   people[who] = partyId;
-  for (const a of [...apps.values(), off]) bearers.set(a, { ...bearers.get(a), [who]: (await a.services.tokens.issue({ partyId, deviceId: 'phone', roles: ['member'] })).accessToken });
+  for (const a of [...apps.values(), off]) bearers.set(a, { ...bearers.get(a), [who]: (await a.services.tokens.issue({ partyId: await signedUp(a.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken });
   if (o.staff) await db.query('insert into org.staff (party_id, institution_id, role) values ($1, $2, $3)', [partyId, o.staff[0], o.staff[1]]);
   if (o.verified) await verify(partyId);
 }
@@ -267,7 +268,7 @@ describe('staff cancel the open sign-up link, then send again (TST-INS-030, T-13
       transaction: (fn) => db.transaction(fn),
     };
     const at3 = createApp({ ...shared, db: hiding, clock: () => at(3 * HOUR), flags: new StaticFlags(undefined, { 'wallet.funderLink': true }) });
-    const bearer = (await at3.services.tokens.issue({ partyId: people['fin']!, deviceId: 'phone', roles: ['member'] })).accessToken;
+    const bearer = (await at3.services.tokens.issue({ partyId: await signedUp(at3.services.identity, people['fin']!), deviceId: 'phone', roles: ['member'] })).accessToken;
     const replay = await dispatch(at3, { method: 'POST', url: `/v1/institutions/${inst}/members/${dana.id}/funder-link`, headers: { authorization: `Bearer ${bearer}`, 'idempotency-key': 'lock-dana-send-03' }, rawBody: '', now: at(3 * HOUR) });
     expect(hidden).toBe(1);
     expect([replay.status, replay.body]).toEqual([201, third.body]);

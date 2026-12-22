@@ -22,6 +22,7 @@ import { StaffRepository } from './staff-repository.ts';
 import { STAFF_STEP_UP_OPS } from './staff-step-up-ops.ts';
 import { staffStepUpKey } from './staff-step-up.ts';
 import { STAFF_ISSUER } from './staff-token.ts';
+import { signedUp } from '../test-accounts.ts';
 
 const START = new Date('2026-12-15T09:00:00Z');
 const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
@@ -277,7 +278,7 @@ describe('(d) the list is the caller\'s own, with no full credential id', () => 
     const extra = await addPasskey(rae);
     await withStepUp(rae, 'DELETE', `/admin/auth/passkeys/${credentialIdHint(extra.device.credentialId)}`);
     expect(await list(rae)).toHaveLength(1);
-    const member = (await app.services.tokens.issue({ partyId: uuidv7(), deviceId: 'phone-1', roles: ['member'] })).accessToken;
+    const member = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, uuidv7()), deviceId: 'phone-1', roles: ['member'] })).accessToken;
     for (const [method, url] of [['GET', '/v1/admin/auth/passkeys'], ['POST', '/v1/admin/auth/passkeys'], ['DELETE', '/v1/admin/auth/passkeys/abcdef']] as const) {
       expect((await dispatch(app, { method, url, headers: { authorization: `Bearer ${member}` }, rawBody: '', now: clock.now() })).status).toBe(403);
       expect((await dispatch(app, { method, url, headers: {}, rawBody: '', now: clock.now() })).status).toBe(401);

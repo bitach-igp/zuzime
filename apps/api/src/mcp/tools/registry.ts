@@ -158,10 +158,10 @@ export const TOOLS: readonly ToolDefinition[] = [
     tier: 'T1',
     scope: 'limits:propose',
     operationId: 'updateCardControls',
-    description: 'Propose a spending limit change; the funder approves in-app.',
+    description: 'Propose a new daily spending limit; the member approves in the app. A limit the funder set stays the funder\'s.',
     inputSchema: { type: 'object', required: ['dailyLimit'], properties: { memberPartyId: uuid, dailyLimit: moneySchema }, additionalProperties: false },
     async run(p, args, ctx) {
-      const r = await ctx.proposeIntent('limit_change', { memberPartyId: member(p, args), dailyLimit: args['dailyLimit'] }, p);
+      const r = await ctx.proposeIntent('limit_change', { action: 'set_daily_limit', memberPartyId: member(p, args), dailyLimit: args['dailyLimit'] }, p);
       return { data: { status: 'pending_human_approval', expiresAt: r.expiresAt }, pendingIntentId: r.intentId };
     },
   },

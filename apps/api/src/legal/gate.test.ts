@@ -12,6 +12,7 @@ import { ROUTES } from '../routes.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { CONSENT_GATED_OPERATIONS, withConsentGate } from './gate.ts';
 import { LegalService } from './service.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let emptyDb: TestDatabase;
@@ -43,7 +44,7 @@ beforeAll(async () => {
   legal = new LegalService(db);
   for (const k of ['ava', 'ben', 'cy']) {
     const id = uuidv7(t0);
-    const issue = async (app: App) => (await app.services.tokens.issue({ partyId: id, deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
+    const issue = async (app: App) => (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, id), deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
     members[k] = { id, token: await issue(on), offToken: await issue(off), noDocsToken: await issue(noDocs) };
   }
 }, 60_000);
