@@ -120,11 +120,8 @@ export interface PayoutActivities {
   atRail(transfer: Transfer): Promise<boolean>;
   /** True when the payout is held for a person: the rail is not asked again. */
   isHeld(transfer: Transfer): Promise<boolean>;
-  /**
-   * After a failed attempt: a payout the rail may have, with no reference recorded, is held once 30 minutes have passed since its first
-   * attempt: its money stays where it is, one case is opened and the payer told. Undefined when it is not due.
-   */
-  holdIfUnknown(transfer: Transfer, now: Date): Promise<Transfer | undefined>;
+  /** The payout's transfer as it stands now. */
+  current(transfer: Transfer): Promise<Transfer | undefined>;
   /** A final status the rail sent for this payout before its reference was recorded. */
   keptOutcome(transfer: Transfer, payoutId: string): Promise<{ status: 'settled' | 'failed'; failureReason?: string } | undefined>;
   /** The journal (from the reserve, or the wallet when nothing was reserved → partner_settlement) and the vendor pull, both keyed by the workflow id. */
@@ -183,10 +180,8 @@ export async function runPayout(a: PayoutActivities, input: PayoutInput, workflo
   try {
     r = await a.submit(t, input, workflowId, now);
   } catch (e) {
-    // The attempt has no usable answer. The vendor has been asked once more first (it may have taken the payout and lost its answer, or be
-    // back), and only then is a payout it may have handed to a person. It is never reversed here (T-1907).
-    const held = await a.holdIfUnknown(t, now);
-    if (held) return { workflowId, transfer: held, waiting: 'review', replayed };
+    // `submit` holds a payout whose rail call has had no usable answer for long enough; it is never reversed here (T-1907).
+    if (await a.isHeld(t).catch(() => false)) return { workflowId, transfer: (await a.current(t)) ?? t, waiting: 'review', replayed };
     throw e;
   }
   t = r.transfer;
@@ -345,16 +340,22 @@ export class PayoutService implements PayoutActivities {
     return (await getMarker(this.d.db, HELD_KIND, transfer.id)) !== undefined;
   }
 
-  async holdIfUnknown(transfer: Transfer, now: Date): Promise<Transfer | undefined> {
+  current(transfer: Transfer): Promise<Transfer | undefined> {
+    return this.d.transfers.get(transfer.id);
+  }
+
+  /**
+   * After a rail call with no usable answer: the rail has been asked once more (it may have taken the payout and lost its answer, or be
+   * back), and a payout with no reference recorded is held once 30 minutes have passed since its first attempt.
+   */
+  private async holdIfUnknown(transfer: Transfer, now: Date): Promise<void> {
     const t = await this.d.transfers.get(transfer.id);
-    if (!t || this.d.transfers.isTerminal(t)) return undefined;
-    if (await this.isHeld(t)) return t;
-    if (await this.atRail(t)) return undefined;
+    if (!t || this.d.transfers.isTerminal(t) || (await this.isHeld(t)) || (await this.atRail(t))) return;
     // The payout journal is posted before the rail is first asked: without it the rail cannot have the payout. Its time is the first
     // attempt's (the transfer's own age would count a cool-off or an approval wait).
     const first = await this.d.db.query<{ effective_at: string | Date }>(`select effective_at from ledger.journal where idempotency_key = $1`, [settleKey(t.idempotencyKey)]);
-    if (!first.rows[0] || now.getTime() - new Date(first.rows[0].effective_at).getTime() < STRANDED_AFTER_MS) return undefined;
-    return this.hold(t, now);
+    if (!first.rows[0] || now.getTime() - new Date(first.rows[0].effective_at).getTime() < STRANDED_AFTER_MS) return;
+    await this.hold(t, now);
   }
 
   /**
@@ -536,6 +537,7 @@ export class PayoutService implements PayoutActivities {
         // The rail is down: the money is reserved on the journal and the same key retries the pull.
         // Past a cool-off (`pending`) the journal is not recorded on the transfer, which is what keeps the sweep asking.
         if (t.state === 'created') await this.markSent(t, journal.id, now, 'vendor unavailable; retry');
+        await this.holdIfUnknown(t, now);
         throw mapPayoutError(e);
       }
       if (e instanceof PayoutError && e.code === 'INVALID_PAYEE') {
@@ -550,6 +552,7 @@ export class PayoutService implements PayoutActivities {
         await this.d.transfers.apply(t.id, 'fail', now, { failureCode: 'INVALID_PAYEE', reason: e.message.slice(0, 200) });
         throw mapPayoutError(e);
       }
+      await this.holdIfUnknown(t, now);
       throw mapPayoutError(e);
     }
     await linkRef(this.d.db, { entityType: 'transfer', entityId: t.id, provider: this.d.provider, externalId: payout.payoutId });

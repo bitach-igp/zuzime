@@ -262,7 +262,7 @@ describe('TST-PO-002: cooling off, approval, settlement and reversal', () => {
     expect((await app.services.transfers.get(t.id))!.state).toBe('submitted');
     expect(await available()).toBe(before);
     expect(await journals(`${settleKey('po-db-fail')}:reversal`)).toBe(0);
-    expect((await db.query<{ n: number }>(`select count(*)::int as n from ops.case where kind = 'payout_stranded' and payload->>'transferId' = $1`, [t.id])).rows[0]!.n).toBe(0);
+    expect((await db.query<{ n: number }>(`select count(*)::int as n from ops.case where kind = 'payout_outcome_unknown' and payload->>'transferId' = $1`, [t.id])).rows[0]!.n).toBe(0);
   });
 
   it('a payout the old rail took is at a rail whatever the current provider: it is not sent again, and the sweep does not list it', async () => {
