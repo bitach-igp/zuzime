@@ -50,7 +50,7 @@ const off = () =>
     }),
   );
 
-async function mount(locale: Locale, opts: { features?: Record<string, boolean>; statusFails?: boolean; capsOff?: boolean; perDiems?: string[]; funded?: { institutionName: string; memberName?: string }[] } = {}) {
+async function mount(locale: Locale, opts: { features?: Record<string, boolean>; statusFails?: boolean; capsOff?: boolean; perDiems?: string[]; funded?: { institutionName: string; memberName?: string }[]; qualification?: 'on' | 'off' } = {}) {
   const router = memoryRouter();
   const status = opts.statusFails ? ({ get: () => Promise.reject(new Error('down')) } as unknown as StatusApi) : undefined;
   const model = createHomeModel({
@@ -58,6 +58,7 @@ async function mount(locale: Locale, opts: { features?: Record<string, boolean>;
     kyc,
     cards,
     ...(status ? { status } : {}),
+    ...(opts.qualification ? { qualification: { mine: opts.qualification === 'on' ? async () => ({ status: null, reasonCategory: null, updatedAt: null }) : off } } : {}),
     ...(opts.perDiems || opts.funded
       ? { perDiem: { list: async () => ({ items: (opts.perDiems ?? []).map((n, i) => ({ enrolmentId: `e${i}`, institutionId: `i${i}`, institutionName: n, hasCard: false })) }), funded: async () => ({ items: (opts.funded ?? []).map((f, i) => ({ enrolmentId: `f${i}`, ...f })) }) } }
       : {}),
@@ -304,5 +305,42 @@ describe('the Home screen reads the provided seen store (T-1758)', () => {
     cleanup();
     const seen = '0190aaaa-0000-7000-8000-0000000000e2';
     expect(await launch(seen, new Map([[`profile.prompted.${seen}`, '1'], [`intent.seen.${seen}`, '1']]))).toBe('/(tabs)/home');
+  });
+});
+
+describe('Home qualification row (T-1756)', () => {
+  for (const locale of ['en', 'he'] as const) {
+    it(`${locale}: the row is in the settings card while the read answers, Close account stays last, and it opens the screen`, async () => {
+      const router = await mount(locale, { qualification: 'on' });
+      expect(screen.getByTestId('home-qualification').textContent).toContain(COPY[locale]['qualification.entry']);
+      const ids = rows();
+      expect(ids).toContain('home-qualification');
+      expect(ids[ids.length - 1]).toBe('home-close');
+      fireEvent.click(screen.getByTestId('home-qualification'));
+      expect(router.current()).toBe('/settings/qualification');
+    });
+
+    it(`${locale}: a refused read leaves no row and Home loads`, async () => {
+      await mount(locale, { qualification: 'off' });
+      expect(screen.queryByTestId('home-qualification')).toBeNull();
+      expect(screen.getByTestId('home-close')).toBeTruthy();
+    });
+  }
+
+  it('the screen the app mounts asks the API for the row', async () => {
+    const api = { wallet, kyc, cards, qualification: { mine: async () => ({ status: null, reasonCategory: null, updatedAt: null }) }, club: { getCapabilities: off } } as unknown as Api;
+    render(
+      <RouterProvider value={memoryRouter()}>
+        <SessionProvider value={memorySession('install-1')}>
+          <SeenStoreProvider value={{ getItem: () => null, setItem: () => undefined }}>
+            <ApiProvider value={api}>
+              <HomeScreen />
+            </ApiProvider>
+          </SeenStoreProvider>
+        </SessionProvider>
+      </RouterProvider>,
+    );
+    await act(async () => undefined);
+    expect(screen.getByTestId('home-qualification')).toBeTruthy();
   });
 });
