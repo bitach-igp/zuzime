@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { uuidv7 } from '@zuz/domain';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { insertSend, lockSend, moveSend, publicSend, sendById, sendByKey, type NewPerDiemSend, type SendState } from './per-diem-send-store.ts';
+import { insertSend, lockSend, mintSendIds, moveSend, publicSend, sendById, sendByKey, type NewPerDiemSend, type SendState } from './per-diem-send-store.ts';
 
 let db: TestDatabase;
 beforeAll(async () => {
@@ -33,7 +33,7 @@ const input = (over: Partial<NewPerDiemSend> = {}): NewPerDiemSend => ({
   ...over,
 });
 const heldInput = (over: Partial<NewPerDiemSend> = {}): NewPerDiemSend => input({ state: 'held', holdReleasesAt: LATER, ...over });
-const insert = (i: NewPerDiemSend) => db.transaction((tx) => insertSend(tx, i));
+const insert = (i: NewPerDiemSend) => db.transaction((tx) => insertSend(tx, mintSendIds(i.now), i));
 const move = (id: string, from: SendState, to: SendState, extra: Parameters<typeof moveSend>[4] = { now: LATER }) =>
   db.transaction((tx) => moveSend(tx, id, from, to, extra));
 const rows = async (partyId: string): Promise<number> =>
@@ -116,10 +116,12 @@ describe('ids and keys (TST-PAY-005)', () => {
     expect((await sendByKey(db, b.fromPartyId, 'shared-key-1'))?.id).toBe(b.id);
   });
 
-  it('mints two different ids, neither made from the key', async () => {
+  it('mints two different ids, neither made from the key, and inserts under them', async () => {
     const i = input();
-    const a = await insert(i);
+    const ids = mintSendIds(NOW);
+    const a = await db.transaction((tx) => insertSend(tx, ids, i));
     const b = await insert(input());
+    expect({ id: a.id, workflowId: a.workflowId }).toEqual(ids);
     expect(a.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7/); // UUIDv7: the public id
     expect(a.workflowId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4/); // random, not derived from time or the key
     expect(a.workflowId).not.toBe(a.id);
@@ -146,6 +148,9 @@ describe('checks', () => {
     ['held with no release time', { state: 'held' }, /check/],
     ['equal ids', { id: same, workflow_id: same }, /check/],
     ['a 141-character note', { note: 'x'.repeat(141) }, /note/],
+    ['an unknown market', { market: 'UK' }, /market/],
+    ['an empty sealed connection', { israel_connection: new Uint8Array() }, /israel_connection/],
+    ['an empty sealed name', { recipient_name: new Uint8Array() }, /recipient_name/],
     ['an unknown state', { state: 'pending' }, /check/],
     ['an end time on a started row', { ended_at: NOW }, /check/],
     ['an end time on a held row', { state: 'held', hold_releases_at: LATER, ended_at: NOW }, /check/],
@@ -159,12 +164,13 @@ describe('checks', () => {
     for (const state of ENDED) await expect(raw({ state, ended_at: NOW })).resolves.toBeDefined();
   });
 
-  it('has the three indexes', async () => {
+  it('has the four indexes', async () => {
     const r = await db.query<{ indexdef: string }>(`select indexdef from pg_indexes where schemaname = 'ops' and tablename = 'per_diem_send'`);
     const defs = r.rows.map((row) => row.indexdef).join('\n');
     expect(defs).toContain('(from_party_id, created_at DESC)');
     expect(defs).toContain('(to_party_id, created_at DESC)');
     expect(defs).toContain("(market, created_at, id) WHERE (state = ANY (ARRAY['held'::text, 'started'::text]))");
+    expect(defs).toContain("(market, ended_at, id) WHERE (state = ANY (ARRAY['returned'::text, 'failed'::text, 'cancelled'::text]))");
   });
 });
 
@@ -198,18 +204,52 @@ describe('grants (club_app)', () => {
     'qualification_basis',
     'organization_id',
     'created_at',
+    'hold_releases_at',
   ])('may not change %s', async (column) => {
     await expect(db.asRole('club_app', (c) => c.query(`update ops.per_diem_send set ${column} = ${column}`))).rejects.toThrow(/permission denied/);
   });
 
-  it('may change the state and the four columns that go with it', async () => {
-    await expect(
-      db.asRole('club_app', (c) => c.query('update ops.per_diem_send set state = state, hold_releases_at = hold_releases_at, failure_code = failure_code, updated_at = updated_at, ended_at = ended_at')),
-    ).resolves.toBeDefined();
+  it('may change the state and the three columns that go with it', async () => {
+    const id = await sendIn('held');
+    const r = await db.asRole('club_app', (c) =>
+      c.query('update ops.per_diem_send set state = state, failure_code = failure_code, updated_at = updated_at, ended_at = ended_at where id = $1', [id]),
+    );
+    expect(r.rowCount).toBe(1);
   });
 
   it.each(['delete from ops.per_diem_send', 'truncate ops.per_diem_send'])('may not %s', async (sql) => {
     await expect(db.asRole('club_app', (c) => c.query(sql))).rejects.toThrow(/permission denied/);
+  });
+});
+
+describe('the guard, by direct SQL as club_app (TST-PAY-005)', () => {
+  /** The row in `state`; a started one went through a hold, so it has a release time and no table check can stand in for the guard. */
+  async function released(state: SendState): Promise<string> {
+    if (state !== 'started') return sendIn(state);
+    const id = await sendIn('held');
+    await move(id, 'held', 'started');
+    return id;
+  }
+  const set = (id: string, to: SendState) =>
+    db.asRole('club_app', (c) => c.query('update ops.per_diem_send set state = $2, ended_at = $3 where id = $1', [id, to, ENDED.includes(to) ? LATER : null]));
+
+  it.each(STATES.flatMap((from) => STATES.map((to) => [from, to] as const)))('%s to %s', async (from, to) => {
+    const id = await released(from);
+    const before = await sendById(db, id);
+    if (ALLOWED.includes(`${from}>${to}`) || (from === to && !ENDED.includes(from))) {
+      expect((await set(id, to)).rowCount).toBe(1);
+      expect((await sendById(db, id))?.state).toBe(to);
+      return;
+    }
+    await expect(set(id, to)).rejects.toThrow(ENDED.includes(from) ? /has ended and never changes/ : /cannot go from/);
+    expect(await sendById(db, id)).toEqual(before);
+  });
+
+  it.each(ENDED)('changes no other column of a %s send', async (state) => {
+    const id = await sendIn(state);
+    for (const column of ['failure_code', 'updated_at', 'ended_at']) {
+      await expect(db.asRole('club_app', (c) => c.query(`update ops.per_diem_send set ${column} = ${column} where id = $1`, [id]))).rejects.toThrow(/has ended and never changes/);
+    }
   });
 });
 

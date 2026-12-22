@@ -1,6 +1,7 @@
 // The record of a member's per-diem send, `ops.per_diem_send` (T-1730, REQ-PAY-001, REQ-PAY-005). This module is the only writer of the table.
 // The row says what the member asked for; the bank legs in `ops.transfer` stay the only record of money. `id` is the public send id. `workflowId`
-// is the id the move runs under, so the prefix of the leg keys: it is minted here, never taken from a caller, and goes into no answer (`publicSend`).
+// is the id the move runs under, so the prefix of the leg keys: it is minted here (`mintSendIds`), never taken from a request, and goes into no
+// answer (`publicSend`). The table's guard trigger enforces the same moves as `MOVES`.
 import { randomUUID } from 'node:crypto';
 import { uuidv7, type Money } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
@@ -16,6 +17,20 @@ const MOVES: Readonly<Record<SendState, readonly SendState[]>> = {
   failed: [],
   cancelled: [],
 };
+
+declare const minted: unique symbol;
+
+/** The two ids of a send that is about to be recorded. Only `mintSendIds` makes one, so no request value can stand in. */
+export interface SendIds {
+  readonly id: string;
+  readonly workflowId: string;
+  readonly [minted]: true;
+}
+
+/** Before the insert, so that a caller can name what the send consumes under its workflow id. `id` is a UUIDv7, `workflowId` is random. */
+export function mintSendIds(now: Date): SendIds {
+  return { id: uuidv7(now), workflowId: randomUUID() } as SendIds;
+}
 
 /** What the sender says about the recipient. The two byte values arrive sealed and nothing here opens them. */
 export interface SendRecipientContext {
@@ -132,16 +147,16 @@ async function one(db: SqlClient, where: string, params: readonly unknown[]): Pr
   return r.rows[0] ? toSend(r.rows[0]) : undefined;
 }
 
-/** Inserts the send and mints both ids. A second row under the member's key violates the unique constraint: read `sendByKey` first. */
-export async function insertSend(tx: SqlClient, input: NewPerDiemSend): Promise<PerDiemSend> {
+/** Inserts the send under ids from `mintSendIds`. A second row under the member's key violates the unique constraint: read `sendByKey` first. */
+export async function insertSend(tx: SqlClient, ids: SendIds, input: NewPerDiemSend): Promise<PerDiemSend> {
   const r = await tx.query<Row>(
     `insert into ops.per_diem_send (id, workflow_id, from_party_id, idempotency_key, sender_enrolment_id, recipient_enrolment_id, to_party_id, amount_minor, currency,
        note, market, state, hold_releases_at, category, israel_connection, recipient_name, qualification_basis, organization_id, created_at, updated_at)
      values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $19)
      returning ${COLUMNS}`,
     [
-      uuidv7(input.now),
-      randomUUID(),
+      ids.id,
+      ids.workflowId,
       input.fromPartyId,
       input.idempotencyKey,
       input.senderEnrolmentId,
