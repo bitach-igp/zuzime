@@ -38,6 +38,7 @@ import { claimSendKey } from '../wallet/per-diem-send-store.ts';
 import { RELEASE_JOURNAL_KIND, releaseKey, type P2pHoldService } from './holds.ts';
 import type { P2pLimitService } from './limits.ts';
 import { claimRequest } from './requests.ts';
+import { memberLanguage } from '../notify/language.ts';
 
 export const P2P_JOURNAL_KIND = 'p2p';
 export const RECEIVED_TEMPLATE = 'money.p2p_received';
@@ -565,8 +566,9 @@ export class P2pSendService implements SendActivities {
     if (!recipient) return;
     // The amount received and the transfer id only: the sender's name and the note are not for an SMS.
     const received = transfer.conversion?.received ?? transfer.amount;
+    const locale = await memberLanguage(this.d.db, transfer.toPartyId!);
     await this.d.notify.send(
-      { channel: 'sms', to: recipient.phone, template: RECEIVED_TEMPLATE, locale: 'en', data: { amount: received.minor.toString(), currency: received.currency, transferId: transfer.id }, category: 'money' },
+      { channel: 'sms', to: recipient.phone, template: RECEIVED_TEMPLATE, locale, data: { amount: received.minor.toString(), currency: received.currency, transferId: transfer.id }, category: 'money' },
       `${workflowId}:notify`,
     );
   }
