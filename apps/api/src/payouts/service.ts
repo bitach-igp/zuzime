@@ -216,7 +216,7 @@ export class PayoutService implements PayoutActivities {
     this.d = d;
   }
 
-  private async requireOn(): Promise<void> {
+  async requireOn(): Promise<void> {
     if (!(await this.d.flags.isOn(PAYOUT_FLAG))) throw new DomainError('FEATURE_OFF', 'Payouts are not enabled');
   }
 
@@ -622,9 +622,8 @@ export class PayoutService implements PayoutActivities {
 
   // ---- a member's own payouts (T-1774) ----
 
-  /** The member's payouts, newest first, a page at a time. */
+  /** The member's payouts, newest first, a page at a time. The caller asks `requireOn` first, before it reads the cursor. */
   async listForMember(partyId: string, cursor: { at: string; id: string } | undefined, limit: number): Promise<{ items: MemberPayoutView[]; next?: { at: string; id: string } }> {
-    await this.requireOn();
     return this.memberRows(partyId, cursor, limit);
   }
 

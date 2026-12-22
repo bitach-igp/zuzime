@@ -8359,8 +8359,8 @@ components:
             ibanLast4: { type: string }
         reference: { type: string, description: Member-entered text }
         createdAt: { type: string, format: date-time }
-        scheduledFor: { type: string, format: date-time, description: Set while a new payee over ₪2,000 cools off }
-        failureCode: { type: string, description: Why it failed, on a failed or reversed payout }
+        scheduledFor: { type: string, format: date-time, description: "Set while a new payee over ₪2,000 cools off" }
+        failureCode: { type: string, description: "Why it failed, on a failed or reversed payout" }
         cancellable: { type: boolean, description: Present and true while cancelPayout would cancel it }
     InstitutionPayout:
       type: object

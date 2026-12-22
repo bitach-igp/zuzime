@@ -40,8 +40,8 @@ function decodeCursor(raw: string | undefined): { at: string; id: string } | und
   if (!raw) return undefined;
   try {
     const c = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { at?: unknown; id?: unknown };
-    // Exactly the shapes `encodeCursor` is given: an ISO instant and a uuid.
-    if (typeof c.at === 'string' && typeof c.id === 'string' && !Number.isNaN(Date.parse(c.at)) && new Date(c.at).toISOString() === c.at && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(c.id)) return { at: c.at, id: c.id };
+    // Exactly the shapes `encodeCursor` is given: an ISO instant in the years 1000 to 9999 and a uuid.
+    if (typeof c.at === 'string' && typeof c.id === 'string' && /^[1-9]\d{3}-/.test(c.at) && !Number.isNaN(Date.parse(c.at)) && new Date(c.at).toISOString() === c.at && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(c.id)) return { at: c.at, id: c.id };
   } catch {
     // fall through
   }
@@ -83,6 +83,8 @@ export function payoutHandlers(payouts: PayoutService, stepUp: StepUpService, d:
     listPayouts: route(async (req) => {
       const p = requirePrincipal(req);
       const limit = Math.min(MEMBER_PAGE_MAX, Math.max(1, Math.trunc(Number(req.query['limit'] ?? PAGE)) || PAGE));
+      // The flag before the cursor: with payouts off every request answers FEATURE_OFF.
+      await payouts.requireOn();
       const page = await payouts.listForMember(p.partyId, decodeCursor(req.query['cursor']), limit);
       return ok({ items: page.items, ...(page.next ? { nextCursor: encodeCursor(page.next) } : {}) });
     }),

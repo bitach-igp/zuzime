@@ -2,6 +2,7 @@
 // pay out of its own account (T-0613) and list its payouts; over ₪5,000 a second finance member approves,
 // never the requester; a rejected payout ends with no journal; replaying an approve is a no-op; another
 // institution's staff get 404; the account never goes below zero; the export reads the payout.
+import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
@@ -11,6 +12,7 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { monthlyExport } from '../institutions/export.ts';
+import { McpTokenValidator } from '../mcp/auth.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
@@ -25,6 +27,9 @@ const NOW = new Date('2026-11-10T09:00:00Z');
 const INST = uuidv7(NOW);
 const OTHER = uuidv7(NOW);
 const IBAN = 'IL620108000000099999999';
+const ISSUER = 'https://api.zuz.example';
+const CLIENT = 'https://assistant.example/oauth/client.json';
+const REDIRECT = 'https://assistant.example/oauth/callback';
 const staff: Record<'one' | 'two' | 'other', { partyId: string; access: string; stepUp: string }> = { one: { partyId: '', access: '', stepUp: '' }, two: { partyId: '', access: '', stepUp: '' }, other: { partyId: '', access: '', stepUp: '' } };
 let memberAccess = '';
 let appOff: App;
@@ -61,8 +66,11 @@ beforeAll(async () => {
   host = new SimulatorHost(fixedClock(NOW.toISOString()) as AdvanceableClock);
   const keys = await generateKeyPair('ES256');
   const jwk = { ...(await exportJWK(keys.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
-  const base = { db, registry: host.registry, market: 'IL' as const, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, staffJwks: [jwk] };
-  app = createApp({ ...base, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'payouts.nium': true, 'institutions.money': true }) });
+  const base = { db, registry: host.registry, market: 'IL' as const, signingKey: await generateSigningKey(), issuer: ISSUER, clock: () => NOW, staffJwks: [jwk], oauth: { consentUrl: 'https://app.zuz.example/connect' }, cimd: {
+    resolve: async () => ['93.184.216.34'],
+    fetch: async (url: string) => ({ status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ client_id: url, client_name: 'Trip Planner', redirect_uris: [REDIRECT] }) }),
+  } };
+  app = createApp({ ...base, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'payouts.nium': true, 'institutions.money': true, 'mcp.enabled': true }) });
   // The sessions are the first app's, so a bearer signed in there is good here too.
   appOff = createApp({ ...base, identity: app.services.identity, flags: new StaticFlags(undefined, { 'wallet.enabled': true }) });
   staffBearer = await (await staffFor(db, 'ada', ['admin'], { key: keys.privateKey, now: NOW })).token(NOW);
@@ -234,6 +242,19 @@ describe('TST-PO-001: member payout reads (T-1774)', () => {
   }
   const ask = (party: string, minor: bigint, at = NOW) =>
     app.services.payouts.request(party, { payee: { iban: MEMBER_IBAN, name: 'Noa Example' }, amount: { minor: minor.toString(), currency: 'ILS' }, reference: 'rent' }, `mine-po-${++seq}-${party}`, at);
+  /** The assistant's request, the member's approval and the code trade, through the API. */
+  async function assistantToken(m: { access: string; stepUp: string }): Promise<string> {
+    const verifier = randomBytes(32).toString('base64url');
+    const scopes = ['balances:read', 'transactions:read'];
+    const q = new URLSearchParams({ response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT, state: 's', scope: scopes.join(' '), code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', resource: `${ISSUER}/mcp` });
+    const asked = await dispatch(app, { method: 'GET', url: `/oauth/authorize?${q}`, headers: {}, rawBody: '', now: NOW });
+    const request = new URL(asked.headers!['location']!).pathname.split('/').pop()!;
+    const approved = await call(m, 'POST', `/oauth/requests/${request}/approve`, { scopes });
+    const code = new URL((approved.body as { redirect: string }).redirect).searchParams.get('code')!;
+    const trade = new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: CLIENT, redirect_uri: REDIRECT });
+    const r = await dispatch(app, { method: 'POST', url: '/oauth/token', headers: { 'content-type': 'application/x-www-form-urlencoded' }, rawBody: trade.toString(), now: NOW });
+    return (r.body as { access_token: string }).access_token;
+  }
   const get = (who: { access: string }, path = '') => call(who, 'GET', `/v1/payouts${path}`);
   const page = async (who: { access: string }, query = '') => (await get(who, query)).body as Page;
   const one = async (who: { access: string }, id: string) => (await get(who, `/${id}`)).body as Mine;
@@ -281,9 +302,12 @@ describe('TST-PO-001: member payout reads (T-1774)', () => {
   it('a cursor this API did not give is a 422', async () => {
     const m = await newMember();
     const forged = (c: unknown) => Buffer.from(JSON.stringify(c)).toString('base64url');
-    for (const c of ['nope', forged({ at: NOW.toISOString(), id: '-'.repeat(36) }), forged({ at: '1', id: uuidv7(NOW) })]) {
-      const r = await get(m, `?cursor=${c}`);
-      expect([r.status, (r.body as { code: string }).code]).toEqual([422, 'VALIDATION_FAILED']);
+    const id = uuidv7(NOW);
+    const bad = ['nope', forged({ at: NOW.toISOString(), id: '-'.repeat(36) }), ...['1', '0000-01-01T00:00:00.000Z', '0999-12-31T23:59:59.999Z', '+010000-01-01T00:00:00.000Z', '-000001-01-01T00:00:00.000Z'].map((at) => forged({ at, id }))];
+    for (const c of bad) {
+      for (const r of [await get(m, `?cursor=${c}`), await call(staff.one, 'GET', `/v1/institutions/${INST}/payouts?cursor=${c}`)]) {
+        expect([r.status, (r.body as { code: string }).code]).toEqual([422, 'VALIDATION_FAILED']);
+      }
     }
   });
 
@@ -308,13 +332,21 @@ describe('TST-PO-001: member payout reads (T-1774)', () => {
     const m = await newMember();
     const id = (await ask(m.partyId, 1_000n)).id;
     const send = (target: App, url: string, headers: Record<string, string>) => dispatch(target, { method: 'GET', url, headers, rawBody: '', now: NOW });
-    for (const url of ['/v1/payouts', `/v1/payouts/${id}`, `/v1/payouts/${uuidv7(NOW)}`]) {
+    for (const url of ['/v1/payouts', '/v1/payouts?cursor=nope', `/v1/payouts/${id}`, `/v1/payouts/${uuidv7(NOW)}`]) {
       const off = await send(appOff, url, { authorization: `Bearer ${m.access}` });
       expect([off.status, (off.body as { code: string }).code]).toEqual([404, 'FEATURE_OFF']);
       expect((await send(app, url, {})).status).toBe(401);
       const asStaff = await send(app, url, { authorization: `Bearer ${staffBearer}` });
       expect([asStaff.status, (asStaff.body as { code: string }).code]).toEqual([403, 'FORBIDDEN']);
     }
+  });
+
+  it('an assistant token, good on /mcp, is refused on both reads', async () => {
+    const m = await newMember();
+    const id = (await ask(m.partyId, 1_000n)).id;
+    const assistant = await assistantToken(m);
+    expect(await new McpTokenValidator(db, { jwks: (await app.services.tokens.jwks()) as never, issuer: ISSUER }, `${ISSUER}/mcp`).validate(`Bearer ${assistant}`, NOW)).toMatchObject({ ok: true, principal: { partyId: m.partyId } });
+    for (const path of ['', `/${id}`]) expect((await get({ access: assistant }, path)).status).toBe(401);
   });
 
   it('TST-PO-002: a cooling-off payout shows when it is due and can be cancelled; a submitted one cannot; cancelPayout agrees', async () => {

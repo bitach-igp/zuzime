@@ -6189,7 +6189,7 @@ export interface components {
             readonly cancellable?: boolean;
             /** Format: date-time */
             readonly createdAt: string;
-            /** @description Why it failed */
+            /** @description Why it failed, on a failed or reversed payout */
             readonly failureCode?: string;
             /** Format: uuid */
             readonly id: string;
@@ -6202,7 +6202,7 @@ export interface components {
             readonly reference: string;
             /**
              * Format: date-time
-             * @description Set while a new payee over ₪2
+             * @description Set while a new payee over ₪2,000 cools off
              */
             readonly scheduledFor?: string;
             /** @enum {string} */
