@@ -11,7 +11,11 @@ import type { RecipientProfileApi } from '../../src/api.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { createProfileModel } from './profile.model.ts';
-import { ProfileView } from './profile.tsx';
+import ProfileScreen, { ProfileView } from './profile.tsx';
+import { ApiProvider, type Api } from '../../src/api.ts';
+import { RouterProvider } from '../../src/navigation.ts';
+import { SeenStoreProvider } from '../../src/seen-store.ts';
+import { memorySession, SessionProvider } from '../../src/session.ts';
 
 afterEach(cleanup);
 const UNSET = { category: null, program: null, israelConnection: null, updatedAt: null } as const;
@@ -65,6 +69,28 @@ describe('ProfileView', () => {
     await act(async () => undefined);
     expect(screen.getByTestId('profile-category-rabbi').textContent).toContain(COPY.he['profile.category.rabbi']);
     expect(screen.getByTestId('profile-count').textContent).toBe('0 מתוך 280');
+  });
+});
+
+describe('ProfileScreen marks the provided seen store (T-1758)', () => {
+  it('writes only the flag for the signed-in member', async () => {
+    const items = new Map<string, string>();
+    const member = '0190aaaa-0000-7000-8000-0000000000e4';
+    const session = memorySession('view-seen');
+    session.signIn({ accessToken: `h.${btoa(JSON.stringify({ sub: member }))}.s`, refreshToken: 'r', accessExpiresAt: '2030-01-01T00:00:00Z' });
+    render(
+      <ApiProvider value={{ recipientProfile: { get: async () => UNSET } } as unknown as Api}>
+        <SessionProvider value={session}>
+          <RouterProvider value={memoryRouter('/(auth)/profile')}>
+            <SeenStoreProvider value={{ getItem: (k) => items.get(k) ?? null, setItem: (k, v) => void items.set(k, v) }}>
+              <ProfileScreen />
+            </SeenStoreProvider>
+          </RouterProvider>
+        </SessionProvider>
+      </ApiProvider>,
+    );
+    await act(async () => undefined);
+    expect([...items]).toEqual([[`profile.prompted.${member}`, '1']]);
   });
 });
 

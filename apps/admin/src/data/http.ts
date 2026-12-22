@@ -456,6 +456,10 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
         return mapError(e);
       }
     },
+    async addKybPerson(institutionId, input, key) {
+      const body = { fullName: input.fullName, roles: input.roles };
+      await run(() => client.post('/admin/institutions/{id}/kyb/people', { path: { id: institutionId }, body, idempotencyKey: key }));
+    },
     async disposeKybCheck(checkId, outcome, note) {
       await run(() => client.post('/admin/kyb/checks/{id}/dispose', { path: { id: checkId }, body: { outcome, note } }));
     },
