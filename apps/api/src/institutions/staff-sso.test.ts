@@ -415,6 +415,16 @@ describe('exchange', () => {
     expect(JSON.stringify(res.body)).not.toContain('tokens');
   });
 
+  it('the session carries the roles the account holds when it is written (T-1889)', async () => {
+    const party = await staffer('tal', OHR, 'staff', 'idp-tal');
+    const svc = mk({ tokens: { issue: async (i) => { await app.services.identity.setUserRoles(party, ['member', 'org_finance']); return app.services.tokens.issue(i); } } });
+    const p = pair();
+    const s = await svc.startSignIn(OHR, { deviceId: 'd', challenge: p.challenge }, NOW);
+    const out = await svc.callback({ code: idp('idp-tal'), state: s.body.state }, s.setCookie.split(';')[0], NOW);
+    const { tokens } = await svc.exchange({ code: out.location.split('#code=')[1]!, verifier: p.verifier }, NOW);
+    expect((await app.services.tokens.verifyAccess(tokens.accessToken)).roles).toEqual(['member', 'org_finance']);
+  });
+
   it('a failed token issue leaves no replayable code: it releases the claim, the retry redeems once, then the code is dead', async () => {
     await staffer('opal', OHR, 'staff', 'idp-opal');
     let fail = true;
