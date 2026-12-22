@@ -142,6 +142,20 @@ describe('routing on the session', () => {
     expect(guard(true, ['(auth)', 'sign-in'])).toBe('/(tabs)/home');
   });
 
+  it('signing out forgets an unanswered payout (T-1775)', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { unanswered } = await import('./payout/payout.model.ts');
+    const deps = createRootDeps(config);
+    const router = memoryRouter('/');
+    deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+    const { rerender } = render(<RootLayoutView deps={deps} router={router} segments={['(tabs)', 'home']} />);
+    unanswered.set({ items: [{ id: 'k', amount: { minor: 100n, currency: 'ILS' }, outcome: 'unknown' }] });
+    expect(unanswered.get().items).toHaveLength(1);
+    deps.session.signOut();
+    rerender(<RootLayoutView deps={deps} router={router} segments={['(auth)', 'sign-in']} />);
+    expect(unanswered.get().items).toEqual([]);
+  });
+
   it('an assistant\'s consent request survives sign-in; nothing else does (T-1017)', async () => {
     const { RootLayoutView, createRootDeps, resumable } = await layoutFor('preview');
     expect([resumable(['connect', '[id]'], { id: 'req 1' }), resumable(['pay'], { id: 'x' }), resumable(['connect', '[id]'], {})]).toEqual(['/connect/req%201', undefined, undefined]);
