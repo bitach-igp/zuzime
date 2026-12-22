@@ -1,8 +1,9 @@
 // P2P limits (T-0505, REQ-PAY-002): a send is allowed up to the lower of two monthly caps, the plan's
 // `p2p.monthlySendMinor` entitlement (when the plan names one, on an active membership) and the member's
 // risk tier (ops.risk_tier, 'new' when unset, with limits per tier and currency in ops.risk_limit).
-// Risk usage is the sum of this month's P2P sends that did not fail, read from ops.transfer, so nothing
-// drifts. LIMIT_EXCEEDED carries the remaining amount and which cap bound it.
+// Risk usage is the sum of this month's sends on both rails that did not fail, so nothing drifts: ledger sends
+// (`p2p` transfers with both parties) and per-diem sends (`ops.per_diem_send`, T-1731). LIMIT_EXCEEDED carries
+// the remaining amount and which cap bound it.
 import { DomainError, money, type Currency, type Money } from '@zuz/domain';
 import type { EntitlementService, MembershipRef } from '../billing/entitlements.ts';
 import type { MembershipService } from '../billing/memberships.ts';
@@ -12,6 +13,38 @@ import type { Database, SqlClient } from '../db.ts';
 export const P2P_ENTITLEMENT = 'p2p.monthlySendMinor';
 export type RiskTier = 'new' | 'standard' | 'trusted';
 export const DEFAULT_TIER: RiskTier = 'new';
+
+/**
+ * A member's use of the month, one number for both rails ($1 party, $2 currency, $3 the month's start). A send counts once: the ledger's by its
+ * two-party transfer, a per-diem send by its own row while it is held, started or settled. A per-diem move's legs have one party and are left out.
+ * `upTo` narrows the ledger part only.
+ */
+const usedSql = (upTo = ''): string =>
+  `select (
+     coalesce((select sum(amount_minor) from ops.transfer
+                where kind = 'p2p' and from_party_id = $1 and to_party_id is not null and currency = $2 and created_at >= $3 and state not in ('failed','cancelled','reversed')${upTo}), 0)
+   + coalesce((select sum(amount_minor) from ops.per_diem_send
+                where from_party_id = $1 and currency = $2::text and created_at >= $3 and state in ('held','started','settled')), 0)
+   )::text as used`;
+
+const monthStart = (now: Date): Date => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+
+/**
+ * Held to the end of the caller's transaction: a member's two rails are judged one after the other, so each sees what the other recorded. Taken
+ * after the wallet lock on the ledger and after the key lock on the per-diem rail, always before the plan's usage row (the order: per-diem-send-store.ts).
+ */
+const lockMemberLimit = async (tx: SqlClient, partyId: string): Promise<void> => {
+  await tx.query(`select pg_advisory_xact_lock(hashtextextended('member-send-limit:' || $1::text, 0))`, [partyId]);
+};
+
+/** The plan counter's refusal in the shape of a send's refusal. */
+function asSendRefusal(e: unknown, currency: Currency): unknown {
+  if (!(e instanceof DomainError && e.code === 'LIMIT_EXCEEDED')) return e;
+  return new DomainError('LIMIT_EXCEEDED', `Only ${String(e.extra['remaining'])} ${currency} minor units may be sent this month`, { remaining: e.extra['remaining'], currency, limitedBy: 'entitlement' });
+}
+
+const refusal = (remaining: bigint, currency: Currency, limitedBy: LimitDecision['limitedBy']): DomainError =>
+  new DomainError('LIMIT_EXCEEDED', `Only ${remaining} ${currency} minor units may be sent this month`, { remaining: remaining.toString(), currency, limitedBy });
 
 export interface LimitDecision {
   allowed: boolean;
@@ -40,8 +73,8 @@ export class P2pLimitService {
     this.plans = plans;
   }
 
-  async tierOf(partyId: string): Promise<RiskTier> {
-    const r = await this.db.query<{ tier: RiskTier }>('select tier from ops.risk_tier where party_id = $1', [partyId]);
+  async tierOf(partyId: string, db: SqlClient = this.db): Promise<RiskTier> {
+    const r = await db.query<{ tier: RiskTier }>('select tier from ops.risk_tier where party_id = $1', [partyId]);
     return r.rows[0]?.tier ?? DEFAULT_TIER;
   }
 
@@ -55,11 +88,15 @@ export class P2pLimitService {
     );
   }
 
+  private async riskLimitOf(db: SqlClient, tier: RiskTier, currency: Currency): Promise<bigint> {
+    const r = await db.query<{ p2p_monthly_minor: string }>('select p2p_monthly_minor::text from ops.risk_limit where tier = $1 and currency = $2', [tier, currency]);
+    return BigInt(r.rows[0]?.p2p_monthly_minor ?? '0');
+  }
+
   async decide(partyId: string, amount: Money, now: Date): Promise<LimitDecision> {
     const tier = await this.tierOf(partyId);
-    const limitRow = await this.db.query<{ p2p_monthly_minor: string }>('select p2p_monthly_minor::text from ops.risk_limit where tier = $1 and currency = $2', [tier, amount.currency]);
-    const riskLimit = BigInt(limitRow.rows[0]?.p2p_monthly_minor ?? '0');
-    const used = await this.usedThisMonth(partyId, amount.currency, now);
+    const riskLimit = await this.riskLimitOf(this.db, tier, amount.currency);
+    const used = await this.usedThisMonth(this.db, partyId, amount.currency, now);
     const riskRemaining = riskLimit - used < 0n ? 0n : riskLimit - used;
     let remaining = riskRemaining;
     let limitedBy: LimitDecision['limitedBy'] = 'risk';
@@ -87,28 +124,45 @@ export class P2pLimitService {
   }
 
   /**
-   * The monthly risk limit once more, under the sender's wallet lock (T-0544): this month's sends counted in creation order up to and
+   * The monthly risk limit once more, under the sender's wallet lock (T-0544): this month's ledger sends counted in creation order up to and
    * including this one. Two sends begun in parallel both passed the first check; counted in order, the later one sees the earlier one
    * and is refused when together they exceed the limit, whichever posts first. The plan's counter is consumed in the same transaction by `recheck` (T-1431).
+   * Under the member's limit lock, every live per-diem send of the month counts too, whenever it was recorded (T-1731).
    */
   async recheckRisk(tx: SqlClient, partyId: string, transfer: { id: string; createdAt: string; amount: Money }, now: Date): Promise<void> {
+    await lockMemberLimit(tx, partyId);
     // Every read goes through the posting transaction's own connection (the caller holds it open).
-    const tierRow = await tx.query<{ tier: RiskTier }>('select tier from ops.risk_tier where party_id = $1', [partyId]);
-    const tier = tierRow.rows[0]?.tier ?? DEFAULT_TIER;
-    const limitRow = await tx.query<{ p2p_monthly_minor: string }>('select p2p_monthly_minor::text from ops.risk_limit where tier = $1 and currency = $2', [tier, transfer.amount.currency]);
-    const riskLimit = BigInt(limitRow.rows[0]?.p2p_monthly_minor ?? '0');
-    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-    const r = await tx.query<{ used: string }>(
-      `select coalesce(sum(amount_minor), 0)::text as used from ops.transfer
-        where kind = 'p2p' and from_party_id = $1 and currency = $2 and created_at >= $3 and state not in ('failed','cancelled','reversed')
-          and (created_at, id) <= ($4::timestamptz, $5::uuid)`,
-      [partyId, transfer.amount.currency, start, transfer.createdAt, transfer.id],
-    );
+    const { currency } = transfer.amount;
+    const riskLimit = await this.riskLimitOf(tx, await this.tierOf(partyId, tx), currency);
+    const r = await tx.query<{ used: string }>(usedSql(' and (created_at, id) <= ($4::timestamptz, $5::uuid)'), [partyId, currency, monthStart(now), transfer.createdAt, transfer.id]);
     const used = BigInt(r.rows[0]?.used ?? '0');
     if (used > riskLimit) {
       const before = used - transfer.amount.minor;
-      const remaining = riskLimit - before < 0n ? 0n : riskLimit - before;
-      throw new DomainError('LIMIT_EXCEEDED', `Only ${remaining} ${transfer.amount.currency} minor units may be sent this month`, { remaining: remaining.toString(), currency: transfer.amount.currency, limitedBy: 'risk' });
+      throw refusal(riskLimit - before < 0n ? 0n : riskLimit - before, currency, 'risk');
+    }
+  }
+
+  /**
+   * The monthly limit of a per-diem send, inside the transaction that inserts it (T-1731): the limit lock, then the tier, the limit and the month's
+   * use read on that transaction, then the plan's usage consumed there under `usageKey`. Refuses as the ledger does: with the lower of the two caps'
+   * remaining and which one it is. `plan` comes from `planFor`, read before the transaction. A refusal must roll the transaction back.
+   */
+  async admitPerDiem(tx: SqlClient, partyId: string, amount: Money, plan: MembershipRef | undefined, usageKey: string, now: Date): Promise<void> {
+    await lockMemberLimit(tx, partyId);
+    const { currency } = amount;
+    const riskLimit = await this.riskLimitOf(tx, await this.tierOf(partyId, tx), currency);
+    const used = await this.usedThisMonth(tx, partyId, currency, now);
+    const riskRemaining = riskLimit - used < 0n ? 0n : riskLimit - used;
+    if (amount.minor > riskRemaining) {
+      const planned = plan ? await this.entitlements.can(plan, P2P_ENTITLEMENT, amount.minor, now, tx) : undefined;
+      if (planned && planned.remaining < riskRemaining) throw refusal(planned.remaining, currency, 'entitlement');
+      throw refusal(riskRemaining, currency, 'risk');
+    }
+    if (!plan) return;
+    try {
+      await this.entitlements.consume(plan, P2P_ENTITLEMENT, amount.minor, usageKey, now, tx);
+    } catch (e) {
+      throw asSendRefusal(e, currency);
     }
   }
 
@@ -138,25 +192,17 @@ export class P2pLimitService {
     try {
       await this.entitlements.consume(plan, P2P_ENTITLEMENT, transfer.amount.minor, usageKey, now, tx);
     } catch (e) {
-      if (e instanceof DomainError && e.code === 'LIMIT_EXCEEDED') {
-        throw new DomainError('LIMIT_EXCEEDED', `Only ${String(e.extra['remaining'])} ${transfer.amount.currency} minor units may be sent this month`, { remaining: e.extra['remaining'], currency: transfer.amount.currency, limitedBy: 'entitlement' });
-      }
-      throw e;
+      throw asSendRefusal(e, transfer.amount.currency);
     }
   }
 
-  /** A cancelled hold hands its usage back once (`{usageKey}:return`); a send that consumed nothing is a no-op. */
-  giveBack(usageKey: string): Promise<void> {
-    return this.entitlements.giveBack(usageKey, `${usageKey}:return`);
+  /** A cancelled hold hands its usage back once (`{usageKey}:return`); a send that consumed nothing is a no-op. With `tx`, on the caller's transaction. */
+  giveBack(usageKey: string, tx?: SqlClient): Promise<void> {
+    return this.entitlements.giveBack(usageKey, `${usageKey}:return`, tx);
   }
 
-  private async usedThisMonth(partyId: string, currency: Currency, now: Date): Promise<bigint> {
-    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-    const r = await this.db.query<{ used: string }>(
-      `select coalesce(sum(amount_minor), 0)::text as used from ops.transfer
-        where kind = 'p2p' and from_party_id = $1 and currency = $2 and created_at >= $3 and state not in ('failed','cancelled','reversed')`,
-      [partyId, currency, start],
-    );
+  private async usedThisMonth(db: SqlClient, partyId: string, currency: Currency, now: Date): Promise<bigint> {
+    const r = await db.query<{ used: string }>(usedSql(), [partyId, currency, monthStart(now)]);
     return BigInt(r.rows[0]?.used ?? '0');
   }
 }

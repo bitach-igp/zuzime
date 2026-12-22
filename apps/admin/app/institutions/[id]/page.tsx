@@ -51,6 +51,12 @@ export default async function InstitutionPage({ params, searchParams }: { params
               </Fragment>
             ))}
           </dl>
+          <p>
+            <Link href={`${base}/payout-accounts`}>Payout accounts →</Link>
+          </p>
+          <p>
+            <Link href={`${base}/credit-limits`}>Credit limits →</Link>
+          </p>
         </div>
         {kyb ? (
           <div className="card" data-testid="institution-kyb">

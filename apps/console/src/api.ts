@@ -105,6 +105,8 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     sendMemberFunderLink: (id: string, memberId: string, idempotencyKey: string) => c.post('/institutions/{id}/members/{memberId}/funder-link', { path: { id, memberId }, idempotencyKey }),
     /** T-1807: no key and no step-up; a second cancel answers 409 `no_open_link`. */
     cancelMemberFunderLink: (id: string, memberId: string) => c.post('/institutions/{id}/members/{memberId}/funder-link/cancel', { path: { id, memberId } }),
+    /** T-1806: no body; the step-up token goes with it. */
+    openMemberPerDiem: (id: string, memberId: string, idempotencyKey: string) => c.post('/institutions/{id}/members/{memberId}/per-diem', { path: { id, memberId }, idempotencyKey }),
     approveStaffGrant: (id: string, grantId: string) => c.post('/institutions/{id}/staff-grants/{grantId}/approve', { path: { id, grantId } }),
   };
 }

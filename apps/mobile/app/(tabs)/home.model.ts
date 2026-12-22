@@ -199,7 +199,7 @@ export const hasIntentChoices = (status: ServiceStatus | undefined): boolean => 
 
 export const frozenCard = (cards: readonly Card[]): Card | undefined => cards.find((c) => c.status === 'frozen');
 
-export type QuickAction = 'add' | 'send' | 'requests' | 'convert' | 'card';
+export type QuickAction = 'add' | 'send' | 'requests' | 'convert' | 'card' | 'payout';
 export const QUICK_ACTIONS: readonly { action: QuickAction; capability: keyof ServiceStatus['capabilities']; label: CopyKey; href: string }[] = [
   { action: 'add', capability: 'wallet', label: 'home.quick.add', href: '/fund/add-money' },
   { action: 'send', capability: 'p2p', label: 'home.quick.send', href: '/pay/recipient' },
@@ -207,6 +207,7 @@ export const QUICK_ACTIONS: readonly { action: QuickAction; capability: keyof Se
   { action: 'requests', capability: 'p2p', label: 'home.quick.requests', href: '/pay' },
   { action: 'convert', capability: 'fx', label: 'home.quick.convert', href: '/convert' },
   { action: 'card', capability: 'card', label: 'home.quick.card', href: '/card' },
+  { action: 'payout', capability: 'payouts', label: 'home.quick.payout', href: '/payout/new' },
 ];
 
 /** The quick actions whose capability is ok; none while the status is unknown. */

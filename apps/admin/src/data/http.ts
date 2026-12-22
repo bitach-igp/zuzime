@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -179,6 +179,42 @@ export const planVersion = (v: Schemas['PlanVersion']): PlanVersionRow => ({
   decidedAt: v.decidedAt,
 });
 
+export const payoutAccount = (a: Schemas['PayoutAccount']): PayoutAccountRow => ({
+  id: a.id,
+  currency: a.currency,
+  ibanMasked: a.ibanMasked,
+  holderName: a.holderName,
+  evidenceRef: a.evidenceRef,
+  status: a.status,
+  recordedBy: a.recordedBy,
+  recordedAt: a.recordedAt,
+  ...(a.approvedBy ? { approvedBy: a.approvedBy } : {}),
+  ...(a.approvedAt ? { approvedAt: a.approvedAt } : {}),
+});
+
+export const creditLimit = (l: Schemas['CreditLimit']): CreditLimitRow => ({ currency: l.currency, limit: fromWire(l.limit), ...(l.setAt ? { setAt: l.setAt } : {}) });
+/** A proposal's amount and reason are in the approval's payload, as the API wrote them. */
+export const creditProposal = (r: Schemas['ApprovalRequest']): CreditProposalRow => {
+  const p = r.payload as { limitMinor: string; currency: string; reason: string };
+  return { id: r.id, status: r.status, limit: fromWire({ minor: p.limitMinor, currency: p.currency }), reason: p.reason, proposedBy: r.requestedBy, expiresAt: r.expiresAt };
+};
+
+/** A refused credit limit write the console has to tell apart from a conflict: KYB keeps credit closed, or too many requests. */
+const creditRefusal = (e: ApiError): AdminDataError | undefined => {
+  if (e.problem.code === 'FEATURE_OFF') return new AdminDataError('CONFLICT', e.message, 'kyb');
+  return e.problem.code === 'RATE_LIMITED' ? new AdminDataError('CONFLICT', e.message, 'rate') : undefined;
+};
+
+/** The form field a refused payout account is about, read off the API's reason or payee problems. */
+const payoutField = (problem: object): string | undefined => {
+  const { reason, problems } = problem as { reason?: unknown; problems?: unknown };
+  if (reason === 'holder_not_registered_name') return 'holderName';
+  if (reason === 'no_registered_name') return 'registeredName';
+  const list = Array.isArray(problems) ? problems.map(String) : [];
+  if (list.some((p) => p.startsWith('IBAN') || p === 'NOT_ISRAELI')) return 'iban';
+  return list.some((p) => p.startsWith('NAME')) ? 'holderName' : undefined;
+};
+
 /** The queue reads at most this many pages of 50: a longer queue is narrowed with the filters. */
 const CASE_PAGES = 4;
 
@@ -297,6 +333,30 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       if (!(e instanceof ApiError)) throw new KybOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
       if (e.status >= 500 && !(e.problem.title !== 'Unexpected response' && said.includes(e.problem.code))) throw new KybOutcomeUnknownError(e.message);
       mapError(e);
+    }
+  };
+
+  /** A payout account write. No answer, or any 5xx, leaves the outcome unknown; `said` reads a refusal more closely. */
+  const payoutWrite = async <T>(write: () => Promise<T>, said: (e: ApiError) => AdminDataError | undefined): Promise<T> => {
+    try {
+      return await write();
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.status >= 500) throw new PayoutOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+      const closer = said(e);
+      if (closer) throw closer;
+      return mapError(e);
+    }
+  };
+
+  /** A credit limit write. No answer, or any 5xx, leaves the outcome unknown. */
+  const creditWrite = async <T>(write: () => Promise<T>): Promise<T> => {
+    try {
+      return await write();
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.status >= 500) throw new CreditLimitOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+      const closer = creditRefusal(e);
+      if (closer) throw closer;
+      return mapError(e);
     }
   };
 
@@ -501,6 +561,41 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     },
     async approveKybDecision(approvalId) {
       await run(() => client.post('/admin/kyb/decisions/{id}/approve', { path: { id: approvalId } }));
+    },
+
+    async listPayoutAccounts(institutionId) {
+      return (await run(() => client.get('/admin/institutions/{id}/payout-accounts', { path: { id: institutionId } }))).items.map(payoutAccount);
+    },
+    async recordPayoutAccount(institutionId, input) {
+      const body = { iban: input.iban, holderName: input.holderName, evidenceRef: input.evidenceRef };
+      return payoutAccount(
+        await payoutWrite(
+          () => client.post('/admin/institutions/{id}/payout-accounts', { path: { id: institutionId }, body, idempotencyKey: input.key }),
+          (e) => (e.problem.code === 'VALIDATION_FAILED' ? new AdminDataError('INVALID', e.message, payoutField(e.problem)) : undefined),
+        ),
+      );
+    },
+    async approvePayoutAccount(accountId) {
+      // The one conflict this operation answers is the recorder approving their own record.
+      return payoutAccount(
+        await payoutWrite(
+          () => client.post('/admin/payout-accounts/{id}/approve', { path: { id: accountId } }),
+          (e) => (e.problem.code === 'IDEMPOTENCY_CONFLICT' ? new AdminDataError('SAME_APPROVER', e.message) : undefined),
+        ),
+      );
+    },
+
+    async listCreditLimits(institutionId) {
+      const r = await run(() => client.get('/admin/institutions/{id}/credit-limits', { path: { id: institutionId } }));
+      return { limits: r.items.map(creditLimit), pending: r.pending.map(creditProposal) };
+    },
+    async proposeCreditLimit(institutionId, input) {
+      const body = { limit: { minor: input.limit.minor.toString(), currency: input.limit.currency }, reason: input.reason };
+      return creditProposal((await creditWrite(() => client.post('/admin/institutions/{id}/credit-limits', { path: { id: institutionId }, body, idempotencyKey: input.key }))).request);
+    },
+    async approveCreditLimit(requestId) {
+      const r = await creditWrite(() => client.post('/admin/credit-limits/{id}/approve', { path: { id: requestId } }));
+      return { status: r.request.status, ...(r.limit ? { limit: creditLimit(r.limit) } : {}) };
     },
 
     async listTeam() {

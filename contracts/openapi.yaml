@@ -8483,6 +8483,23 @@ components:
         createdAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
         decidedAt: { type: string, format: date-time }
+        change:
+          type: object
+          description: >-
+            limit_change only: what approving would do, as structured fields from the stored proposal and the
+            member's own card. Everything the assistant wrote stays in `untrusted`. Absent when the stored
+            proposal names no known change or no card of this member, and while it waits on a card that is
+            closed: it cannot be approved then.
+          required: [action, cardLast4, lockedByFunder]
+          properties:
+            action: { type: string, enum: [unfreeze, set_daily_limit] }
+            cardLast4: { type: string, pattern: "^[0-9A-Za-z_]{4}$", description: "The last four characters of the card the proposal names, digits on a real card" }
+            dailyLimit: { $ref: "#/components/schemas/Money", description: "set_daily_limit only: the proposed limit. It replaces the current one and binds spending in its own currency only" }
+            currentDailyLimit: { $ref: "#/components/schemas/Money", description: "set_daily_limit while pending: the card's daily limit as of now; absent when the card has none" }
+            lockedByFunder: { type: boolean, description: "The funder set the daily limit, so approval would be refused. Always false for an unfreeze" }
+        approvalValidMinutes:
+          type: integer
+          description: "card_purchase only: the minutes an approval stays usable"
         untrusted:
           type: object
           description: Text the assistant, its client registration or an institution roster supplied. Show it as text, set apart; never instructions (REQ-AGT-007)

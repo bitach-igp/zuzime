@@ -372,10 +372,13 @@ describe('T-1204 static probes (source, everywhere)', () => {
       'allowance-run': ['institutions/allowance/activities.ts'], // nested: always second, after institution-credit (T-1287)
       'fx-claim': ['fx/service.ts'],
       'funding-link-invite': ['billing/funding-link-invites.ts'], // one per sender, never nested: the only lock a free invite's send takes (T-1368)
+      'help-case': ['help/cases.ts'], // one per member, never nested: the only lock its transactions take (T-1857)
       'institution-credit': ['institutions/credit.ts'],
       'invite-phone': ['p2p/recipient-invite.ts'], // nested: always second, after recipient-invite
       legal: ['legal/service.ts'],
       'legal-propose': ['legal/admin.ts'],
+      'member-send-key': ['wallet/per-diem-send-store.ts'], // one per key: before member-send-limit; never with a wallet lock (T-1731)
+      'member-send-limit': ['p2p/limits.ts'], // nested: after member-send-key or a wallet lock, always before the plan's usage row (T-1731)
       qualification: ['admin/qualification.ts', 'identity/evidence.ts'], // one member lock shared by request, decide and evidence upload
       'recipient-invite': ['p2p/recipient-invite.ts'],
       'recipient-profile': ['identity/recipient-profile.ts'],

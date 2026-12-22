@@ -18,7 +18,7 @@ import type { AuditService } from '../audit/service.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
-import type { Database, SqlClient } from '../db.ts';
+import { allowBankCall, type Database, type SqlClient } from '../db.ts';
 import { clientIp } from '../client-ip.ts';
 import { created, ok, requireIdempotencyKey, requirePrincipal, requireRole, route, type Handler, type HttpRequest } from '../http.ts';
 import { linkRef } from '../ops/external-ref.ts';
@@ -95,6 +95,7 @@ export class InstitutionUsBanking {
     const hash = sha256(JSON.stringify(body));
     const ledgerKey = `link:${institutionId}:${key}`;
     const link = await this.d.db.transaction(async (tx) => {
+      await allowBankCall(tx);
       const inst = (await tx.query<{ market: 'IL' | 'US' }>('select market from org.institution where id = $1 for update', [institutionId])).rows[0];
       if (!inst) throw new DomainError('NOT_FOUND', 'Institution not found');
       const port = this.d.registry.resolve<InstitutionBankingPort>('institution-banking', inst.market);

@@ -7,6 +7,7 @@
 // - `mcp.money.propose` for T2 tools.
 // A switched-off tool is neither listed nor callable. A missing or bad token answers 401, and a missing scope
 // answers 403; both carry the WWW-Authenticate challenge naming the metadata, as MCP's authorization spec asks.
+import { DatabaseUnavailableError } from '../db.ts';
 import { DomainError, fromWire, uuidv7, type Money } from '@zuz/domain';
 import type { ToolCall } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -17,16 +18,18 @@ import type { AccountService } from '../ledger/accounts.ts';
 import { hasScope, type McpTokenValidator } from './auth.ts';
 import type { McpGateway } from './gateway.ts';
 import { metadataUrl, protectedResourceMetadata, unauthorizedChallenge, type McpConfig } from './metadata.ts';
-import { listTools, type ToolContext } from './tools/registry.ts';
+import type { TransactionService } from '../wallet/transactions.ts';
+import { listTools, type ToolContext, type ToolTransaction } from './tools/registry.ts';
 
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
 const FLAG_FOR_TIER = { T0: 'mcp.enabled', T1: 'mcp.write.enabled', T2: 'mcp.money.propose' } as const;
 
 /**
- * The gateway's tools over the app's services. The API has no transaction feed or eSIM usage endpoint yet, so those
- * two answer "not available" rather than an empty list an assistant would read as "nothing happened".
+ * The gateway's tools over the app's services. Transactions are read as the member reads them, through the purse's own
+ * ownership check and the wallet flag. The API has no eSIM usage endpoint yet, so that tool answers "not available"
+ * rather than an empty list an assistant would read as "nothing happened".
  */
-export function toolContext(d: { accounts: Pick<AccountService, 'listAccountsBody'>; cards: Pick<CardService, 'forParty' | 'setStatus'>; intents: Pick<IntentService, 'propose'> }, now: Date): ToolContext {
+export function toolContext(d: { accounts: Pick<AccountService, 'listAccountsBody'>; cards: Pick<CardService, 'forParty' | 'setStatus'>; intents: Pick<IntentService, 'propose'>; transactions: Pick<TransactionService, 'page' | 'reversedAmong'> }, now: Date): ToolContext {
   const unavailable = (what: string): never => {
     throw new DomainError('PROVIDER_UNAVAILABLE', `${what} is not available to assistants`);
   };
@@ -35,7 +38,18 @@ export function toolContext(d: { accounts: Pick<AccountService, 'listAccountsBod
     now,
     accounts: async (partyId) =>
       (await d.accounts.listAccountsBody(partyId)).items.map((a) => ({ id: a.id, currency: a.currency, settled: fromWire(a.settled) as Money, holds: fromWire(a.holds) as Money, available: fromWire(a.available) as Money })),
-    transactions: async () => unavailable('The transaction feed'),
+    transactions: async (accountId, partyId, since, limit, match) => {
+      const rows: ToolTransaction[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await d.transactions.page(accountId, partyId, cursor, 100, since);
+        const reversed = await d.transactions.reversedAmong(page.items.map((t) => t.id));
+        rows.push(...page.items.map((t) => ({ ...t, amount: fromWire(t.amount) as Money, hasReversal: reversed.has(t.id) })).filter(match ?? (() => true)));
+        cursor = page.nextCursor;
+        // With a filter, only a further match says one was left out: read on to it or to the end of the feed.
+      } while (cursor && (match ? rows.length <= limit : rows.length < limit));
+      return { rows: rows.slice(0, limit), more: cursor !== undefined || rows.length > limit };
+    },
     card: async (partyId) => {
       const c = await liveCard(partyId);
       return c ? { id: c.id, status: c.status, controls: c.controls as unknown as Record<string, unknown>, last4: c.last4 } : undefined;
@@ -119,7 +133,7 @@ export class McpHttp {
           r = await this.gateway.call(authorization, call, { now: input.now });
         } catch (e) {
           // A tool that cannot answer says so to the model, as MCP asks of tool errors.
-          if (e instanceof DomainError) return rpc(msg.id, { isError: true, content: [{ type: 'text', text: e.message }] });
+          if (e instanceof DomainError || e instanceof DatabaseUnavailableError) return rpc(msg.id, { isError: true, content: [{ type: 'text', text: e.message }] });
           throw e;
         }
         if (r.status === 200) return rpc(msg.id, { content: [{ type: 'text', text: JSON.stringify(r.body) }], structuredContent: r.body });

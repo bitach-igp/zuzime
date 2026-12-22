@@ -717,7 +717,7 @@ export function createApp(o: AppOptions): App {
   // The MCP resource server (T-1013): the gateway checks tokens this API's authorization server issued (ADR-009).
   const mcpConfig = { resource: s.oauthConfig.resource, authorizationServers: [s.oauthConfig.issuer.replace(/\/$/, '')] };
   const mcpValidator = new McpTokenValidator(o.db, { key: o.signingKey.publicKey, issuer: mcpConfig.authorizationServers[0]! }, mcpConfig.resource);
-  const gateway = new McpGateway(mcpConfig, o.db, mcpValidator, (now) => toolContext({ accounts: s.accounts, cards: s.cards, intents: s.intents }, now));
+  const gateway = new McpGateway(mcpConfig, o.db, mcpValidator, (now) => toolContext({ accounts: s.accounts, cards: s.cards, intents: s.intents, transactions: s.transactions }, now));
   const mcp = new McpHttp(mcpConfig, gateway, mcpValidator, s.flags);
   return { handlers, authenticate, services: s, mcp, appEnv: o.appEnv ?? 'test' };
 }
