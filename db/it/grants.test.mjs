@@ -192,6 +192,35 @@ describe('ledger grants and PUBLIC (real Postgres)', { skip: SKIP_REASON }, () =
     }
   });
 
+  test('identity.social_flow: club_app may select, insert, delete and update only what the flow changes; no other service role reaches it (T-1914)', async () => {
+    for (const [role, want] of Object.entries({ club_app: ['DELETE', 'INSERT', 'SELECT'], club_jit: [], club_readonly: [] })) {
+      const held = [];
+      for (const p of ['DELETE', 'INSERT', 'SELECT', 'TRUNCATE', 'UPDATE']) {
+        if ((await admin.query(`select has_table_privilege($1, 'identity.social_flow', $2) as ok`, [role, p])).rows[0].ok) held.push(p);
+      }
+      assert.deepEqual(held, want, `${role} on identity.social_flow`);
+    }
+    const updatable = (await admin.query(
+      `select column_name from information_schema.column_privileges where table_schema = 'identity' and table_name = 'social_flow' and grantee = 'club_app' and privilege_type = 'UPDATE' order by 1`,
+    )).rows.map((x) => x.column_name);
+    assert.deepEqual(updatable, ['code_expires_at', 'code_hash', 'refresh_token_sealed', 'state_taken_at', 'subject', 'wrong_verifiers']);
+  });
+
+  test('identity.end_social_link is SECURITY DEFINER with a pinned search_path, executable by club_app only, and ops.external_ref gives no DELETE (T-1914)', async () => {
+    const fn = 'identity.end_social_link(uuid, text, bytea, boolean)';
+    for (const [role, want] of Object.entries({ club_app: true, club_jit: false, club_readonly: false, public: false })) {
+      const ok = (await admin.query(`select has_function_privilege($1, $2, 'EXECUTE') as ok`, [role, fn])).rows[0].ok;
+      assert.equal(ok, want, `${role} EXECUTE on ${fn}`);
+    }
+    const p = (await admin.query(`select prosecdef, proconfig from pg_proc where oid = $1::regprocedure`, [fn])).rows[0];
+    assert.equal(p.prosecdef, true);
+    assert.deepEqual(p.proconfig, ['search_path=pg_catalog, pg_temp']);
+    for (const role of ['club_app', 'club_jit', 'club_readonly']) {
+      const ok = (await admin.query(`select has_table_privilege($1, 'ops.external_ref', 'DELETE') as ok`, [role])).rows[0].ok;
+      assert.equal(ok, false, `${role} has no DELETE on ops.external_ref`);
+    }
+  });
+
   test('trigger functions still fire with EXECUTE revoked: an unbalanced journal is refused as club_app', async () => {
     const app = await connect('club_app');
     await app.query('begin');

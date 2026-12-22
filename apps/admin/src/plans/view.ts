@@ -3,7 +3,7 @@
 // worked monthly price is shown in both the English and the Hebrew format, the way members will read it. The proposer
 // of a version is never offered Approve or Reject; support reads and changes nothing. Versions are never edited: a
 // newer one supersedes the older for new members, so the screen groups them by plan, newest first.
-import { format, money, type Currency, type Money } from '@zuz/domain';
+import { format, money, parseMajor, type Currency, type Money } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
 import type { AdminActor, PlanEntitlement, PlanVersionInput, PlanVersionRow } from '../data/types.ts';
 
@@ -29,13 +29,10 @@ const PROBLEM_WORDS: Record<PlanProblem, string> = {
 export const problemWords = (p: PlanProblem): string => PROBLEM_WORDS[p];
 export const planProblem = (v: string | undefined): PlanProblem | undefined => (v && v in PROBLEM_WORDS ? (v as PlanProblem) : undefined);
 
-/** "180" or "1,800.50" → 18000n or 180050n; undefined unless above zero and at most 100,000.00 with two decimals. */
-export function priceMinor(text: string): bigint | undefined {
-  const t = text.replace(/[,\s₪$]/g, '');
-  if (!/^\d+(\.\d{1,2})?$/.test(t)) return undefined;
-  const [whole, frac = ''] = t.split('.');
-  const minor = BigInt(whole!) * 100n + BigInt(frac.padEnd(2, '0'));
-  return minor > 0n && minor <= 10_000_000n ? minor : undefined;
+/** "180" or "1,800.50" → 18000n or 180050n; undefined unless one amount above zero and at most 100,000.00. */
+export function priceMinor(text: string, currency: Currency = 'ILS'): bigint | undefined {
+  const minor = parseMajor(text, currency);
+  return minor && minor <= 10_000_000n ? minor : undefined;
 }
 
 /** "0.75" percent → 75 basis points; undefined outside 0–100%. */
@@ -65,7 +62,7 @@ export function parsePlanForm(f: Partial<Record<FormField, string | undefined>>)
   if (!name || name.length > 80) problems.push('name');
   const market = MARKETS.find((m) => m.market === f.market);
   if (!market) problems.push('market');
-  const minor = priceMinor(f.price ?? '');
+  const minor = priceMinor(f.price ?? '', market?.currency);
   if (minor === undefined) problems.push('price');
   const termMonths = Number(f.termMonths ?? '');
   if (!Number.isInteger(termMonths) || termMonths < 1 || termMonths > 12) problems.push('term');
