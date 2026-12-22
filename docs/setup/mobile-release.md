@@ -112,16 +112,16 @@ filter in `app.json`; iOS in the AASA `components` (`apps/web/src/well-known.ts`
 
 ## 3. Build profiles (`apps/mobile/eas.json`)
 
-Each profile sets exactly two build-time values; there are no secrets in the file (a test checks). The app refuses a bad pair at
+Each profile sets its build-time values (the API and the environment, and outside `development` the support e-mail) and pins `node`; there are no secrets in the file (a test checks). The app refuses a bad pair at
 start (`apps/mobile/src/config.ts`): a `prod` build takes `https://api.zuzime.com` only, no other environment may use that host,
 and `staging` and `preview` take an https host under `zuzime.com`.
 
-| Profile | For | Distribution | `EXPO_PUBLIC_APP_ENV` | API | Update channel |
-|---|---|---|---|---|---|
-| `development` | Dev client for the team (T-0059 passkeys need one) | internal | `development` | staging | `development` |
-| `preview` | Internal testers, ad hoc iOS and APK | internal | `preview` | the standing preview API, `https://preview.staging.zuzime.com` (T-1482) | `preview` |
-| `review` | **The build App Review and Play review get (D4, section 8)** | store | `staging` | staging | `review` |
-| `production` | The release to the closed cohort and after; submitted for its own store review after the `review` build is approved (section 8) | store | `prod` | `api.zuzime.com` | `production` |
+| Profile | For | Distribution | `EXPO_PUBLIC_APP_ENV` | API |
+|---|---|---|---|---|
+| `development` | Dev client for the team (T-0059 passkeys need one) | internal | `development` | staging |
+| `preview` | Internal testers, ad hoc iOS and APK | internal | `preview` | the standing preview API, `https://preview.staging.zuzime.com` (T-1482) |
+| `review` | **The build App Review and Play review get (D4, section 8)** | store | `staging` | staging |
+| `production` | The release to the closed cohort and after; submitted for its own store review after the `review` build is approved (section 8) | store | `prod` | `api.zuzime.com` |
 
 `review` is a fourth profile beyond the card's three: an internal-distribution build cannot be submitted to App Review, and the
 `production` profile is (by the config rule) bound to the production API. The staging API URL `https://api-il.staging.zuzime.com`
@@ -144,14 +144,60 @@ and DNS then needs a few minutes; the prod deploy's smoke suite checks `https://
 release `production` before then. The staging twin is `api.staging.zuzime.com`, which staging builds still do not use (they use `api-il.staging.zuzime.com`).
 The WAF's large-body exemption for roster imports names `api-il.<domain>` only, so an import over 8 KB through `api.<domain>` is refused; mobile and web do not import rosters.
 
-**Over-the-air updates.** `expo.runtimeVersion` is `{ "policy": "appVersion" }`, so an update can only reach a binary with the same
-app version, and each profile has its own channel, so a `preview` update never reaches `production`. Only JavaScript and assets may
-go by update; a native change (a new module, a permission, an entitlement, an id) needs a new build and a new app version. The
-`expo-updates` package is **not installed** by this card (it adds a native module, which is T-0059's side) and `eas update:configure`
-has not been run, so no update can reach a build yet. Decide with T-0059 whether phase 1 ships updates at all; the store rules on
-downloaded code (**verify**) allow JavaScript updates that do not change the app's purpose.
+**Node version (T-1904).** Every profile sets `node` to the version the repository's Dockerfiles use, so the EAS builder does not
+pick its own: the iOS prebuild loads `plist` 5, an ES module, with `require` (T-1728), which needs Node 22.12 or later. A test
+compares the pin with `apps/api/Dockerfile`; bump them together.
+
+**The development client (T-1904).** `expo-dev-client` is a dependency of `apps/mobile`, so a `development` build from a clean clone
+needs no install step. Its launcher and menu are compiled into Debug builds only, and only `developmentClient: true` (the
+`development` profile) makes EAS build Debug (`:app:assembleDebug` on Android, the `Debug` configuration on iOS); `preview`, `review`
+and `production` are release builds. The plugin's own `exp+zuz` URL scheme is switched off (`addGeneratedScheme: false`), because it
+would be added to store builds too.
+
+**Over-the-air updates: none.** `expo-updates` is **not installed**, `app.json` has no `updates` block and no profile names a
+`channel`, so no build can fetch or run an update (tests pin all three). `expo.runtimeVersion` stays `{ "policy": "appVersion" }`
+for the day it is used. Turning updates on is its own card: it adds a native module, changes what runs on a member's phone without a
+store review or this repository's release gate, and needs a new build of every profile it covers. Do not run `eas update:configure`,
+and answer **no** if `eas build` offers to install `expo-updates` (it asks, with yes as the default, when a profile names a channel
+and the package is missing). If `eas` leaves edits in `apps/mobile`, do not commit them; say what it asked for in a card.
 
 What to do about a serious problem in a build members already have (no update can reach it; halt the rollout, switch the surface off by flag, ship a fixed build) is `docs/runbooks/RUN-15-mobile-release-halt.md`.
+
+### Starting a development build on a phone
+
+1. Build it: `mobile-build` with the `development` profile (section 6), or from `apps/mobile`
+   `eas build --profile development --platform android` (**H**). Install it from the build's page on expo.dev: open the page or scan
+   its QR code on the phone. Android asks you to allow installs from the browser. An iPhone must be registered before the build
+   (`eas device:create`, **verify**).
+2. On your computer, from a checkout of the repository, run `pnpm install --frozen-lockfile`, then from `apps/mobile` set the two
+   variables and start the bundler. The `env` of the build profile is **not** carried into the bundle your computer serves.
+
+   PowerShell:
+
+   ```powershell
+   $env:EXPO_PUBLIC_API_URL = "https://api-il.staging.zuzime.com"
+   $env:EXPO_PUBLIC_APP_ENV = "development"
+   pnpm exec expo start --dev-client --scheme zuz
+   ```
+
+   bash:
+
+   ```bash
+   EXPO_PUBLIC_API_URL=https://api-il.staging.zuzime.com EXPO_PUBLIC_APP_ENV=development pnpm exec expo start --dev-client --scheme zuz
+   ```
+
+3. Put the phone and the computer on the same network, open the installed app and pick the server it lists, or scan the QR code the
+   bundler prints.
+
+A `development` bundle signs in as a seeded demo person (`apps/mobile/app/_layout.tsx`, `chooseAuthenticator`), not with the phone's
+passkey. Those people exist on the local demo stack (`docs/setup/demo.md`), so against the staging API the app starts and sign-in does
+not complete. To sign in on an **Android** phone with a real
+passkey, start the same installed build with a staging bundle: set `EXPO_PUBLIC_APP_ENV=staging` and
+`EXPO_PUBLIC_SUPPORT_EMAIL` (required outside `development`) beside the staging API address, and run the same start command.
+The app then uses the phone's passkeys on `staging.zuzime.com`, which needs that host to serve `assetlinks.json` with the build's
+signing certificate and staging's `auth_android_apk_key_hashes` to hold the same certificate's hash. Not run on a phone yet.
+An **iPhone** cannot do this with a `development` build: the domain `webcredentials:staging.zuzime.com` is signed into the app when
+it is built (`apps/mobile/app.config.ts`, only with `EXPO_PUBLIC_APP_ENV=staging`), so it needs a native build that carries it.
 
 ## 4. Apple: H items
 

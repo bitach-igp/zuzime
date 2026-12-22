@@ -13,6 +13,7 @@ import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import type { NotifyPort } from '@zuz/ports';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
+import { assertNotRestricted } from '../auth/recovery.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { Database } from '../db.ts';
@@ -336,6 +337,7 @@ export function teamHandlers(team: InstitutionTeam, stepUp: StepUpService, staff
     }),
     createStaffInvite: route(async (req) => {
       const { institutionId, partyId } = await own(req, true);
+      assertNotRestricted(requirePrincipal(req), 'new_payee', req.now);
       return created(await team.invite(institutionId, partyId, req.body, requireIdempotencyKey(req), req.now));
     }),
     acceptStaffInvite: route(async (req) => {
@@ -345,12 +347,16 @@ export function teamHandlers(team: InstitutionTeam, stepUp: StepUpService, staff
     }),
     updateInstitutionStaff: route(async (req) => {
       const { institutionId, partyId } = await own(req, true);
+      // Raising a member to finance or admin waits for the end of a recovery hold; removing one or moving one to staff does not.
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      if (b['active'] !== false && (b['role'] === 'finance' || b['role'] === 'admin')) assertNotRestricted(requirePrincipal(req), 'new_payee', req.now);
       const r = await team.change(institutionId, partyId, req.params['partyId'] ?? '', req.body, requireIdempotencyKey(req), req.now);
       return ok({ staff: r.staff, ...grantBody(r.grant) });
     }),
     approveStaffGrant: route(async (req) => {
       const { institutionId, partyId } = await own(req, true);
       await requireStepUp(stepUp, req);
+      assertNotRestricted(requirePrincipal(req), 'new_payee', req.now);
       const r = await team.approve(institutionId, partyId, req.params['grantId'] ?? '', req.now);
       return ok({ grant: approvalBody(r.grant), ...(r.staff ? { staff: r.staff } : {}) });
     }),
