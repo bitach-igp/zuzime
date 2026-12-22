@@ -1,14 +1,19 @@
 // @vitest-environment jsdom
 // T-1775 (TST-PO-001): the review shows what will be sent, in both languages; with payouts off there is no field.
 import { afterEach, describe, expect, it } from 'vitest';
+import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { ApiError } from '@zuz/sdk';
 import { ApiProvider, type Api } from '../../src/api.ts';
 import { LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { PasskeyCancelled } from '../../src/passkeys.ts';
 import NewPayoutScreen, { NewPayoutView } from './new.tsx';
-import { createPayoutModel } from './payout.model.ts';
+import { createPayoutModel, forgetUnanswered } from './payout.model.ts';
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  forgetUnanswered();
+});
 
 async function mount(locale: Locale, payouts = 'ok', failures: Error[] = []) {
   const api = {
@@ -22,14 +27,18 @@ async function mount(locale: Locale, payouts = 'ok', failures: Error[] = []) {
       },
     },
   } as unknown as Api;
-  render(
+  const router = memoryRouter('/payout/new');
+  const view = render(
     <LocaleProvider value={locale}>
       <ApiProvider value={api}>
-        <NewPayoutScreen />
+        <RouterProvider value={router}>
+          <NewPayoutScreen />
+        </RouterProvider>
       </ApiProvider>
     </LocaleProvider>,
   );
   await act(async () => undefined);
+  return { router, view };
 }
 const type = (field: string, value: string) => act(async () => void fireEvent.change(screen.getByTestId(`payout-${field}`), { target: { value } }));
 const press = (id: string) => act(async () => void fireEvent.click(screen.getByTestId(id)));
@@ -64,11 +73,39 @@ describe('payout screen (T-1775)', () => {
     expect(shown()).not.toMatch(/nothing (is|was|has been) sent|not (been )?sent yet/i);
   });
 
+  it.each(['en', 'he'] as const)('for an edited payout, and after reopening, says Confirm sends another one (%s)', async (locale) => {
+    const earlier = t('payout.earlier', locale, { amount: locale === 'en' ? '₪1,250.50' : '1,250.50 ₪' });
+    const { view } = await mount(locale, 'ok', [new TypeError('network')]);
+    await fill();
+    await press('payout-confirm');
+    expect(shown()).toContain(t('payout.unknown', locale));
+    await press('payout-edit');
+    await type('amount', '20');
+    await press('payout-next');
+    expect(shown()).toContain(earlier);
+    expect(shown()).not.toContain(t('payout.unknown', locale));
+    view.unmount();
+    await mount(locale);
+    expect(shown()).toContain(earlier);
+    expect(shown()).not.toContain('Dana Levi');
+  });
+
+  it('CONSENT_REQUIRED offers the documents and comes back to the form', async () => {
+    const { router } = await mount('en', 'ok', [new ApiError(422, { type: 'about:blank', title: 'x', status: 422, code: 'CONSENT_REQUIRED' } as ApiError['problem'])]);
+    await fill();
+    await press('payout-confirm');
+    expect(shown()).toContain(t('payout.error.consent', 'en'));
+    await press('payout-consent');
+    expect(router.current()).toBe('/(auth)/consent?returnTo=%2Fpayout%2Fnew');
+  });
+
   it('closing the screen drops what was typed', async () => {
     const model = createPayoutModel({ payouts: { create: async () => ({}) as never }, status: { get: async () => ({ capabilities: { payouts: 'ok' } }) as never }, wallet: { listAccounts: async () => ({ items: [] }) }, newKey: () => 'key-00000000' });
     const view = render(
       <LocaleProvider value="en">
-        <NewPayoutView model={model} />
+        <RouterProvider value={memoryRouter()}>
+          <NewPayoutView model={model} />
+        </RouterProvider>
       </LocaleProvider>,
     );
     await act(async () => undefined);

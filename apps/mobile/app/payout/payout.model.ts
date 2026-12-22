@@ -16,6 +16,26 @@ export interface Review {
   amount: Money;
   reference: string;
 }
+export interface Line {
+  key: CopyKey;
+  vars?: Record<string, string>;
+}
+
+/** A payout that may still go through. It outlives the screen, so it holds nothing personal: its key, amount and what is known. */
+export interface Earlier {
+  id: string;
+  amount: Money;
+  outcome: 'sending' | 'unknown' | 'unavailable';
+}
+export const unanswered = createStore<{ items: readonly Earlier[] }>({ items: [] });
+/** Called on sign-out: the next account hears nothing about this one's payouts. */
+export const forgetUnanswered = (): void => unanswered.set({ items: [] });
+const drop = (id: string) => unanswered.set({ items: unanswered.get().items.filter((e) => e.id !== id) });
+/** Records what a request came to. An unknown outcome is never weakened to "unavailable". */
+const outcomeIs = (id: string, outcome: 'unknown' | 'unavailable') =>
+  unanswered.set({ items: unanswered.get().items.map((e) => (e.id === id && (e.outcome === 'sending' || outcome === 'unknown') ? { ...e, outcome } : e)) });
+const SAME = { sending: 'payout.unknown', unknown: 'payout.unknown', unavailable: 'payout.unavailable' } as const;
+
 export interface PayoutState {
   mode: 'loading' | 'ready' | 'off' | 'error';
   form: PayoutForm;
@@ -25,9 +45,7 @@ export interface PayoutState {
   review?: Review | undefined;
   busy: boolean;
   needsStepUp: boolean;
-  /** A Confirm with no known outcome; only a payout that is then made clears it. */
-  unanswered?: 'payout.unknown' | 'payout.unavailable' | undefined;
-  problem?: { key: CopyKey; vars?: Record<string, string> } | undefined;
+  problem?: Line | undefined;
   receipt?: Payout | undefined;
 }
 
@@ -60,17 +78,28 @@ function ibanError(iban: string): CopyKey | undefined {
   return BigInt(`${iban.slice(4)}1821${iban.slice(2, 4)}`) % 97n === 1n ? undefined : 'payout.iban.checksum';
 }
 
-/** Shekels as typed, in agorot. A comma only groups thousands, so "1,50" is refused rather than read as 150. */
+/**
+ * Shekels as typed, in agorot. A comma or a space only groups thousands, one kind per amount, and the shekel sign only leads or
+ * trails, so "1,50" or "1 50" is refused rather than read as 150. Other digits and direction marks are refused too.
+ */
 function parseShekels(text: string): bigint | undefined {
-  const m = /^(\d+|\d{1,3}(?:,\d{3})+)(?:\.(\d{1,2}))?$/.exec(text.replace(/[\s₪]/g, ''));
-  return m ? BigInt(m[1]!.replace(/,/g, '')) * 100n + BigInt((m[2] ?? '').padEnd(2, '0')) : undefined;
+  const bare = text.trim().replace(/^₪ ?|[ \u00a0]?₪$/, '');
+  const m = /^(\d+|\d{1,3}([, \u00a0\u202f])\d{3}(?:\2\d{3})*)(?:\.(\d{1,2}))?$/.exec(bare);
+  return m ? BigInt(m[1]!.replace(/\D/g, '')) * 100n + BigInt((m[3] ?? '').padEnd(2, '0')) : undefined;
 }
 
+/** The form as it would be sent, before any check. */
+const read = (form: PayoutForm) => ({
+  name: form.name.replace(/\s+/g, ' ').trim(),
+  iban: form.iban.replace(/\s+/g, '').toUpperCase(),
+  reference: form.reference.trim(),
+  minor: parseShekels(form.amount),
+});
+
+const requestBody = ({ name, iban, amount, reference }: Review) => ({ payee: { iban, name }, amount: toWire(amount), reference });
+
 export function checkForm(form: PayoutForm, available: Money): { errors: PayoutState['errors']; review?: Review } {
-  const name = form.name.replace(/\s+/g, ' ').trim();
-  const iban = form.iban.replace(/\s+/g, '').toUpperCase();
-  const reference = form.reference.trim();
-  const minor = parseShekels(form.amount);
+  const { name, iban, reference, minor } = read(form);
   const errors: PayoutState['errors'] = {};
   if (!name) errors.name = 'payout.name.required';
   const bad = ibanError(iban);
@@ -92,6 +121,8 @@ export interface PayoutModel {
   confirm(): Promise<void>;
   /** The screen closed: the name, the IBAN and the keys are dropped. */
   close(): void;
+  /** One line for each earlier payout that may still go through, worded by whether Confirm would repeat it. */
+  warnings(): Line[];
 }
 
 export function createPayoutModel(deps: PayoutDeps): PayoutModel {
@@ -103,18 +134,24 @@ export function createPayoutModel(deps: PayoutDeps): PayoutModel {
     store.patch({ form: EMPTY, review: undefined, errors: {} });
   };
   const amountText = (m: Money) => format(m, intlLocale(locale));
+  /** The key of the request this screen is waiting for. */
+  let sending: string | undefined;
+  let closed = false;
   const off = () => {
     forget();
     store.patch({ mode: 'off', busy: false, problem: undefined });
   };
 
-  const refused = (e: unknown) => {
+  const refused = (e: unknown, key: string) => {
     store.patch({ busy: false });
-    if (needsPasskey(e)) return store.patch({ needsStepUp: true });
-    if (errorIs(e, { code: 'FEATURE_OFF' })) return off();
-    if (errorIs(e, { code: 'PROVIDER_UNAVAILABLE' })) return store.patch({ unanswered: 'payout.unavailable' });
+    const passkey = needsPasskey(e);
+    if (!passkey && errorIs(e, { code: 'PROVIDER_UNAVAILABLE' })) return outcomeIs(key, 'unavailable');
     // No answer, a server error or a state conflict: the payout may have been made.
-    if (!(e instanceof ApiError) || e.status >= 500 || e.status === 409) return store.patch({ unanswered: 'payout.unknown' });
+    if (!passkey && !errorIs(e, { code: 'FEATURE_OFF' }) && (!(e instanceof ApiError) || e.status >= 500 || e.status === 409)) return outcomeIs(key, 'unknown');
+    // A refusal says nothing about an earlier attempt under the same key.
+    if (unanswered.get().items.some((x) => x.id === key && x.outcome === 'sending')) drop(key);
+    if (passkey) return store.patch({ needsStepUp: true });
+    if (errorIs(e, { code: 'FEATURE_OFF' })) return off();
 
     const body = problemOf(e)!;
     const toForm = (problem: NonNullable<PayoutState['problem']> | undefined, errors: PayoutState['errors'] = {}) => store.patch({ review: undefined, errors, problem });
@@ -126,7 +163,7 @@ export function createPayoutModel(deps: PayoutDeps): PayoutModel {
         if (at) errors[at[0]] = at[1];
         else unplaced = true;
       }
-      return toForm(unplaced ? { key: 'payout.error.refused' } : undefined, errors);
+      return toForm(unplaced || !Object.keys(errors).length ? { key: 'payout.error.refused' } : undefined, errors);
     }
     const available = errorIs(e, { code: 'INSUFFICIENT_FUNDS' }) ? problemMoney(e, 'available') : undefined;
     if (available) {
@@ -136,6 +173,7 @@ export function createPayoutModel(deps: PayoutDeps): PayoutModel {
     const limit = body['limit'] as { minor?: unknown } | undefined;
     if (typeof limit?.minor === 'string' && /^\d+$/.test(limit.minor)) return toForm({ key: 'payout.error.limit', vars: { amount: amountText(money(BigInt(limit.minor), 'ILS')) } });
     if (errorIs(e, { code: 'LIMIT_EXCEEDED' })) return toForm({ key: 'payout.error.limitNoAmount' });
+    if (errorIs(e, { code: 'CONSENT_REQUIRED' })) return store.patch({ problem: { key: 'payout.error.consent' } });
     if (errorIs(e, { code: 'RECOVERY_HOLD' })) return store.patch({ problem: { key: 'payout.error.recovery' } });
     if (errorIs(e, { code: 'VALIDATION_FAILED' })) return toForm({ key: 'payout.error.refused' });
     store.patch({ problem: { key: 'common.error.generic' } });
@@ -145,6 +183,7 @@ export function createPayoutModel(deps: PayoutDeps): PayoutModel {
     store,
 
     async load() {
+      closed = false;
       store.patch({ mode: 'loading' });
       try {
         const [status, accounts] = await Promise.all([deps.status.get(), deps.wallet.listAccounts()]);
@@ -175,21 +214,40 @@ export function createPayoutModel(deps: PayoutDeps): PayoutModel {
     async confirm() {
       const s = store.get();
       if (s.busy || !s.review) return;
-      const { name, iban, amount, reference } = s.review;
-      const body = { payee: { iban, name }, amount: toWire(amount), reference };
+      const body = requestBody(s.review);
       const content = JSON.stringify(body);
       const key = keys.get(content) ?? deps.newKey();
       keys.set(content, key);
+      sending = key;
+      if (!unanswered.get().items.some((e) => e.id === key)) unanswered.set({ items: [...unanswered.get().items, { id: key, amount: s.review.amount, outcome: 'sending' }] });
       store.patch({ busy: true, needsStepUp: false, problem: undefined });
       try {
         const receipt = await deps.payouts.create(body, key);
+        // A receipt nobody saw is not news to the member yet: a form opened again keeps saying it may have gone through.
+        if (closed) outcomeIs(key, 'unknown');
+        else drop(key);
         forget();
-        store.patch({ busy: false, unanswered: undefined, receipt });
+        store.patch({ busy: false, receipt });
       } catch (e) {
-        refused(e);
+        refused(e, key);
+      } finally {
+        sending = undefined;
       }
     },
 
-    close: forget,
+    close() {
+      closed = true;
+      forget();
+    },
+
+    warnings() {
+      // The review is made from the form, so the form says what Confirm would send.
+      const typed = read(store.get().form);
+      const same = typed.minor === undefined ? undefined : keys.get(JSON.stringify(requestBody({ ...typed, amount: money(typed.minor, 'ILS') })));
+      return unanswered
+        .get()
+        .items.filter((e) => e.outcome !== 'sending' || e.id !== sending)
+        .map((e) => (e.id === same ? { key: SAME[e.outcome] } : { key: 'payout.earlier', vars: { amount: amountText(e.amount) } }));
+    },
   };
 }

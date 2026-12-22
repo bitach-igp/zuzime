@@ -6,7 +6,9 @@ import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
 import { intlLocale, t, useLocale, type CopyKey } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
-import { createPayoutModel, type Field, type PayoutModel } from './payout.model.ts';
+import { CONSENT_HREF } from '../../src/consent.ts';
+import { href, useRouter } from '../../src/navigation.ts';
+import { createPayoutModel, unanswered, type Field, type PayoutModel } from './payout.model.ts';
 
 export default function NewPayoutScreen() {
   const api = useApi();
@@ -21,7 +23,9 @@ const FIELDS: readonly Field[] = ['name', 'iban', 'amount', 'reference'];
 
 export function NewPayoutView({ model }: { model: PayoutModel }) {
   const s = useStore(model.store);
+  useStore(unanswered);
   const locale = useLocale();
+  const router = useRouter();
   useEffect(() => {
     void model.load();
     return () => model.close();
@@ -50,8 +54,13 @@ export function NewPayoutView({ model }: { model: PayoutModel }) {
 
   return (
     <Screen title={say('payout.title')} testID="screen-payout-new" footer={footer}>
-      {s.unanswered ? <Banner tone="warning" body={say(s.unanswered)} testID="payout-unanswered" /> : null}
+      {model.warnings().map((w, i) => (
+        <Banner key={i} tone="warning" body={say(w.key, w.vars)} testID={`payout-warning-${i}`} />
+      ))}
       {s.problem ? <Banner tone="danger" body={say(s.problem.key, s.problem.vars)} testID="payout-problem" /> : null}
+      {s.problem?.key === 'payout.error.consent' ? (
+        <Button label={say('payout.consent.review')} variant="secondary" onPress={() => router.push(href(CONSENT_HREF, { returnTo: '/payout/new' }))} testID="payout-consent" />
+      ) : null}
       {s.needsStepUp ? <Banner tone="info" body={say('payout.stepUp')} testID="payout-stepup" /> : null}
       {s.mode === 'loading' ? <Skeleton /> : null}
       {s.mode === 'off' ? <Txt>{say('payout.off')}</Txt> : null}

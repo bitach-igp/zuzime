@@ -1,10 +1,10 @@
 // T-1775 (TST-PO-001): the payout form sends exactly what the member reviewed, once, under one key per content.
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { ApiError } from '@zuz/sdk';
 import type { Account, Payout, PayoutRequest } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
 import { PasskeyCancelled } from '../../src/passkeys.ts';
-import { createPayoutModel, type Field, type PayoutForm } from './payout.model.ts';
+import { createPayoutModel, forgetUnanswered, unanswered, type Field, type PayoutForm } from './payout.model.ts';
 
 const IBAN = 'IL620108000000099999999';
 const FORM: PayoutForm = { name: 'Dana  Levi ', iban: 'il62 0108 0000 0009 9999 999', amount: '1,250.50', reference: ' Rent ' };
@@ -13,26 +13,28 @@ const account = { id: 'a', currency: 'ILS', settled: ils('900000'), holds: ils('
 const paid: Payout = { id: 'p1', state: 'cooling_off', amount: ils('125050'), scheduledFor: '2026-12-23T10:00:00Z' };
 const problem = (status: number, code: string, extra: Record<string, unknown> = {}) => new ApiError(status, { type: 'about:blank', title: code, status, code, ...extra } as ApiError['problem']);
 
+// One counter for every screen in a test, as real keys never repeat.
+let minted = 0;
+
 async function setup(opts: { answers?: unknown[]; payouts?: string; form?: Partial<PayoutForm> } = {}) {
   const sent: { body: PayoutRequest; key: string }[] = [];
   const answers = [...(opts.answers ?? [])];
-  let keys = 0;
   const model = createPayoutModel({
     status: { get: async () => ({ capabilities: { wallet: 'ok', p2p: 'off', fx: 'off', card: 'off', payouts: (opts.payouts ?? 'ok') as 'ok' } }) as never },
     wallet: { listAccounts: async () => ({ items: [account] }) },
     payouts: {
       create: async (body, key) => {
         sent.push({ body, key });
-        const a = answers.shift();
+        const a = await answers.shift();
         if (a instanceof Error) throw a;
         return paid;
       },
     },
-    newKey: () => `key-${++keys}-000000`,
+    newKey: () => `key-${++minted}-000000`,
   });
   await model.load();
   for (const [k, v] of Object.entries({ ...FORM, ...opts.form })) model.set(k as Field, v);
-  return { model, sent, state: () => model.store.get(), keys: () => sent.map((s) => s.key) };
+  return { model, sent, state: () => model.store.get(), keys: () => sent.map((s) => s.key), warnings: () => model.warnings().map((w) => w.key) };
 }
 const confirmed = async (opts: Parameters<typeof setup>[0] = {}) => {
   const h = await setup(opts);
@@ -40,6 +42,18 @@ const confirmed = async (opts: Parameters<typeof setup>[0] = {}) => {
   await h.model.confirm();
   return h;
 };
+
+/** An answer that has not come yet. */
+function pending() {
+  let answer!: (a?: Error) => void;
+  const promise = new Promise<Error | undefined>((resolve) => (answer = resolve));
+  return { promise, answer };
+}
+
+beforeEach(() => {
+  minted = 0;
+  forgetUnanswered();
+});
 
 describe('payout form (T-1775)', () => {
   it.each([
@@ -116,17 +130,44 @@ describe('payout form (T-1775)', () => {
     ['a server error', problem(500, 'INTERNAL'), 'payout.unknown'],
     ['a state conflict', problem(409, 'IDEMPOTENCY_CONFLICT'), 'payout.unknown'],
     ['PROVIDER_UNAVAILABLE', problem(503, 'PROVIDER_UNAVAILABLE'), 'payout.unavailable'],
-  ])('%s is an unknown outcome and Confirm again sends the same key', async (_, error, copy) => {
+  ])('%s may have been made and Confirm again sends the same key', async (_, error, copy) => {
     const h = await confirmed({ answers: [error] });
-    expect(h.state().unanswered).toBe(copy);
+    expect(h.warnings()).toEqual([copy]);
     expect(h.state().review).toBeDefined();
     h.model.edit();
-    expect(h.state().unanswered).toBe(copy);
+    expect(h.warnings()).toEqual([copy]);
     h.model.set('name', 'Dana Levi');
     h.model.next();
     await h.model.confirm();
     expect(h.keys()).toEqual(['key-1-000000', 'key-1-000000']);
-    expect(h.state().unanswered).toBeUndefined();
+    expect(h.warnings()).toEqual([]);
+  });
+
+  it.each([
+    ['amount', '1300'],
+    ['iban', 'IL89 0108 0000 0009 9999 998'],
+    ['name', 'Dana Cohen'],
+    ['reference', 'Deposit'],
+    ['amount', 'abc'],
+  ] as const)('once the %s differs (%s) the warning says Confirm sends another payout, and names the earlier amount', async (field, value) => {
+    const h = await confirmed({ answers: [new TypeError('network')] });
+    h.model.edit();
+    h.model.set(field, value);
+    expect(h.model.warnings()).toEqual([{ key: 'payout.earlier', vars: { amount: '₪1,250.50' } }]);
+    h.model.next();
+    expect(h.warnings()).toEqual(['payout.earlier']);
+    h.model.set(field, FORM[field]);
+    h.model.edit();
+    expect(h.warnings()).toEqual(['payout.unknown']);
+  });
+
+  it.each([
+    ['unknown then unavailable', [new TypeError('network'), problem(503, 'PROVIDER_UNAVAILABLE')], 'payout.unknown'],
+    ['unavailable then unknown', [problem(503, 'PROVIDER_UNAVAILABLE'), new TypeError('network')], 'payout.unknown'],
+  ])('%s stays unknown', async (_, answers, copy) => {
+    const h = await confirmed({ answers });
+    await h.model.confirm();
+    expect(h.warnings()).toEqual([copy]);
   });
 
   it.each([
@@ -134,11 +175,89 @@ describe('payout form (T-1775)', () => {
     ['a field problem', problem(422, 'VALIDATION_FAILED', { problems: ['NAME_MISMATCH'] })],
     ['a cancelled passkey', new PasskeyCancelled()],
     ['FEATURE_OFF', problem(404, 'FEATURE_OFF')],
-  ])('the unknown warning stays through %s', async (_, error) => {
+    ['CONSENT_REQUIRED', problem(422, 'CONSENT_REQUIRED')],
+  ])('the warning stays through %s, and is not raised by it alone', async (_, error) => {
+    expect((await confirmed({ answers: [error] })).warnings()).toEqual([]);
     const h = await confirmed({ answers: [new TypeError('network'), error] });
     await h.model.confirm();
     expect(h.sent).toHaveLength(2);
-    expect(h.state().unanswered).toBe('payout.unknown');
+    expect(h.model.warnings()).toHaveLength(1);
+  });
+
+  it('the success of another payout keeps the warning about an earlier one', async () => {
+    const h = await confirmed({ answers: [new TypeError('network')] });
+    h.model.edit();
+    h.model.set('amount', '20');
+    h.model.next();
+    await h.model.confirm();
+    expect(h.state().receipt).toBeDefined();
+    expect(h.model.warnings()).toEqual([{ key: 'payout.earlier', vars: { amount: '₪1,250.50' } }]);
+  });
+
+  it('keeps one line for each unanswered payout, and a success clears only its own', async () => {
+    const h = await confirmed({ answers: [new TypeError('network'), new TypeError('network')] });
+    h.model.edit();
+    h.model.set('amount', '20');
+    h.model.next();
+    await h.model.confirm();
+    expect(h.warnings()).toEqual(['payout.earlier', 'payout.unknown']);
+    await h.model.confirm();
+    expect(h.model.warnings()).toEqual([{ key: 'payout.earlier', vars: { amount: '₪1,250.50' } }]);
+  });
+
+  it.each([
+    ['is made', undefined, 1],
+    ['gets no answer', new TypeError('network'), 1],
+    ['is refused', problem(403, 'RECOVERY_HOLD'), 0],
+  ])('a screen left while a request runs that then %s', async (_, answer, lines) => {
+    const request = pending();
+    const h = await setup({ answers: [request.promise] });
+    h.model.next();
+    const confirming = h.model.confirm();
+    expect(h.warnings()).toEqual([]);
+    h.model.close();
+    const reopened = await setup({ form: { name: '', iban: '', amount: '', reference: '' } });
+    expect(reopened.warnings()).toEqual(['payout.earlier']);
+    request.answer(answer);
+    await confirming;
+    expect(reopened.warnings()).toHaveLength(lines);
+  });
+
+  it('a reopened form still says an earlier payout may have been made, and holds only its amount', async () => {
+    const h = await confirmed({ answers: [new TypeError('network')] });
+    h.model.close();
+    const reopened = await setup();
+    expect(reopened.model.warnings()).toEqual([{ key: 'payout.earlier', vars: { amount: '₪1,250.50' } }]);
+    expect(unanswered.get().items.map((e) => Object.keys(e).sort())).toEqual([['amount', 'id', 'outcome']]);
+    reopened.model.next();
+    await reopened.model.confirm();
+    expect(reopened.warnings()).toEqual(['payout.earlier']);
+  });
+
+  it.each(['1 500', '₪1,500.50', '1500 ₪', '₪ 1500', '1\u00a0500', '1,234,567', '12'])('reads the amount %j', async (text) => {
+    const h = await setup({ form: { amount: text } });
+    h.model.next();
+    const [whole, frac = ''] = text.replace(/[^\d.]/g, '').split('.');
+    expect(h.state().errors.amount).toBe(whole === '1234567' ? 'payout.amount.over' : undefined);
+    if (whole !== '1234567') expect(h.state().review?.amount.minor).toBe(BigInt(whole!) * 100n + BigInt(frac.padEnd(2, '0')));
+  });
+
+  it.each(['1 50', '1₪50', '1,50', '1,500 000', '1 500,000', '₪1500₪', '1500 0', '1  500', '\u0661\u0665\u0660', '\u200f1500', '1\u200e500', '1500\u2069', '1\t500'])('refuses the amount %j', async (text) => {
+    const h = await setup({ form: { amount: text } });
+    h.model.next();
+    expect(h.state().errors.amount).toBe('payout.amount.invalid');
+    expect(h.state().review).toBeUndefined();
+  });
+
+  it('CONSENT_REQUIRED has its own words and keeps the review', async () => {
+    const h = await confirmed({ answers: [problem(422, 'CONSENT_REQUIRED')] });
+    expect(h.state().problem).toEqual({ key: 'payout.error.consent' });
+    expect(h.state().review).toBeDefined();
+  });
+
+  it.each([[[]], [['SOMETHING']]])('problems %j still says the details were not accepted', async (problems) => {
+    const h = await confirmed({ answers: [problem(422, 'VALIDATION_FAILED', { problems })] });
+    expect(h.state().problem?.key).toBe('payout.error.refused');
   });
 
   it.each([
@@ -172,7 +291,7 @@ describe('payout form (T-1775)', () => {
   it('a cancelled passkey keeps the review and sends nothing further', async () => {
     const h = await confirmed({ answers: [new PasskeyCancelled()] });
     expect(h.state()).toMatchObject({ needsStepUp: true, busy: false, review: { iban: IBAN } });
-    expect(h.state().unanswered).toBeUndefined();
+    expect(h.warnings()).toEqual([]);
     expect(h.sent).toHaveLength(1);
     await h.model.confirm();
     expect(h.keys()).toEqual(['key-1-000000', 'key-1-000000']);
@@ -201,7 +320,7 @@ describe('payout form (T-1775)', () => {
   ])('%o is said in plain words', async (error, key, vars) => {
     const h = await confirmed({ answers: [error] });
     expect(h.state().problem).toEqual({ key, ...(vars ? { vars } : {}) });
-    expect(h.state().unanswered).toBeUndefined();
+    expect(h.warnings()).toEqual([]);
     expect(COPY.en[h.state().problem!.key]).toBeDefined();
   });
 
