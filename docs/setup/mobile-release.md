@@ -145,11 +145,13 @@ What to do about a serious problem in a build members already have (no update ca
 
 A `development` bundle signs in as a seeded demo person (`apps/mobile/app/_layout.tsx`, `chooseAuthenticator`), not with the phone's
 passkey. Those people exist on the local demo stack (`docs/setup/demo.md`), so against the staging API the app starts and sign-in does
-not complete. To sign in on a phone with a real
+not complete. To sign in on an **Android** phone with a real
 passkey, start the same installed build with a staging bundle: set `EXPO_PUBLIC_APP_ENV=staging` and
 `EXPO_PUBLIC_SUPPORT_EMAIL` (required outside `development`) beside the staging API address, and run the same start command.
 The app then uses the phone's passkeys on `staging.zuzime.com`, which needs that host to serve `assetlinks.json` with the build's
 signing certificate and staging's `auth_android_apk_key_hashes` to hold the same certificate's hash. Not run on a phone yet.
+An **iPhone** cannot do this with a `development` build: the domain `webcredentials:staging.zuzime.com` is signed into the app when
+it is built (`apps/mobile/app.config.ts`, only with `EXPO_PUBLIC_APP_ENV=staging`), so it needs a native build that carries it.
 
 ## 4. Apple: H items
 

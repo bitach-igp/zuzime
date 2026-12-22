@@ -257,6 +257,9 @@ describe('the runbook says how to start a development build on a phone (T-1904)'
     expect(doc).toContain('EXPO_PUBLIC_API_URL=https://api-il.staging.zuzime.com EXPO_PUBLIC_APP_ENV=development pnpm exec expo start --dev-client --scheme zuz');
     expect(doc.match(/pnpm exec expo start --dev-client --scheme zuz/g)).toHaveLength(2);
     expect(doc).not.toMatch(/C:\\Users/i);
+    // The staging bundle signs with real passkeys on Android only: the iOS domain is signed in at build time (app.config.ts).
+    expect(doc).toContain('To sign in on an **Android** phone with a real');
+    expect(doc).toContain('An **iPhone** cannot do this with a `development` build');
   });
 });
 
