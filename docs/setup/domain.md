@@ -142,8 +142,10 @@ a redirect. The entitlements and the Android filter name the apex `zuzime.com`, 
   SPF, CAA and any other records; an alias A/AAAA beside them is fine, but the apex must not hold a CNAME.
 - **No redirect.** There is no apex-to-`app.` redirect and no CloudFront function on `/.well-known/*`. The only redirect is CloudFront's
   `http` to `https` (port 80), which Apple and Google do not use. `deploy-web.yml` uploads the AASA file as `application/json` and `assetlinks.json` as `application/json`.
-- **Not yet real.** The Apple Team ID and the Android fingerprint in `apps/web/src/app-ids.ts` are still placeholders (a `production` or `staging`
-  site build refuses them), so the files themselves do not exist on the site until a person fills them in and runs `deploy-web`.
+- **Not yet real.** The Apple Team ID in `apps/web/src/app-ids.ts` is still a placeholder (a `production` or `staging` site build
+  refuses it), so no full site deploy can put the files there. The Android fingerprint is the upload key's (T-1903), and on staging only
+  `assetlinks.json` can be published alone with `deploy-web`'s `associations_only` input (`docs/setup/mobile-release.md`, section 2).
+  The Play App Signing certificate still has to be added when Google issues it.
   Note that the distribution answers a missing path with `index.html` and status 200 (single-page fallback): check the body and the content type, not only the status.
 
 ### Owner steps
@@ -154,7 +156,7 @@ a redirect. The entitlements and the Android filter name the apex `zuzime.com`, 
 2. Apply order: `envs/shared` (zone, if not yet), then `envs/staging`, then `envs/prod`. Each apply updates the distribution's aliases in place
    (CloudFront takes some minutes), then writes the two apex records. CloudFront refuses an alias that another distribution in any account already
    holds; if the apply says so, remove the old alias first. Do not apply before the zone is delegated: the certificate would not validate.
-3. Deploy the site (`deploy-web`) once `app-ids.ts` holds the real Team ID and fingerprint (`docs/setup/mobile-release.md`).
+3. Deploy the site (`deploy-web`) once `app-ids.ts` holds the real Team ID (`docs/setup/mobile-release.md`). Before that, staging can take `assetlinks.json` alone (`associations_only`).
 4. Verify with no redirect followed (`curl` does not follow without `-L`; do not add it):
 
    ```

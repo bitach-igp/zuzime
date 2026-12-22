@@ -5,11 +5,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GET, generateStaticParams } from '../app/.well-known/[file]/route.ts';
 import { APP_IDS, appIdProblems, type AppIds } from './app-ids.ts';
 import { JOIN_APP_URL, loadBuildConfig, SiteConfigError, SUPPORT_EMAIL } from './site-config.ts';
-import { renderAppleAppSiteAssociation, renderAssetLinks } from './well-known.ts';
+import { apkKeyHash, renderAppleAppSiteAssociation, renderAssetLinks } from './well-known.ts';
 
 // Fixture values for the format checks only; they are not the app's ids (T-0058 owns those).
 const FINGERPRINT = Array.from({ length: 32 }, (_, i) => i.toString(16).toUpperCase().padStart(2, '0')).join(':');
 const REAL_LOOKING: AppIds = { iosBundleId: 'test.fixture.club', appleTeamId: 'ABCDE12345', androidPackage: 'test.fixture.club', androidCertSha256: [FINGERPRINT] };
+// The upload-key certificate of the EAS default keystore (T-1903): public, it is what assetlinks.json publishes.
+const UPLOAD_CERT = 'E9:59:74:26:D4:0C:E3:98:66:6C:63:63:00:9D:95:61:A2:4C:9A:01:8D:8C:9F:15:D2:7B:C6:27:EC:3D:77:D8';
 const GOOD = { WEB_ENV: 'production', LEGAL_API_URL: 'https://api.example.test/v1' };
 
 describe('the domain-association files come from the one ids module (T-0048)', () => {
@@ -41,11 +43,19 @@ describe('the domain-association files come from the one ids module (T-0048)', (
     expect(parsed[0]?.target).toEqual({ namespace: 'android_app', package_name: APP_IDS.androidPackage, sha256_cert_fingerprints: [...APP_IDS.androidCertSha256] });
   });
 
-  it('the team id and the signing fingerprint stay placeholders until a person supplies them (T-0058 set the bundle id and package)', () => {
+  it('only the Apple team id is still a placeholder: the Android fingerprint is the upload key certificate (T-1903)', () => {
     expect(APP_IDS.iosBundleId).toBe('com.zuzime.app');
     expect(APP_IDS.androidPackage).toBe('com.zuzime.app');
-    expect(appIdProblems(APP_IDS).sort()).toEqual(['androidCertSha256', 'appleTeamId']);
+    expect(APP_IDS.androidCertSha256).toEqual([UPLOAD_CERT]);
+    expect(APP_IDS.appleTeamId).toContain('PLACEHOLDER');
+    expect(appIdProblems(APP_IDS)).toEqual(['appleTeamId']);
     expect(appIdProblems(REAL_LOOKING)).toEqual([]);
+  });
+
+  it('derives the android:apk-key-hash value of auth_android_apk_key_hashes from the same certificate (T-1903)', () => {
+    expect(apkKeyHash(APP_IDS.androidCertSha256[0] ?? '')).toBe('6Vl0JtQM45hmbGNjAJ2VYaJMmgGNjJ8V0nvGJ-w9d9g');
+    expect(() => apkKeyHash('AB:CD')).toThrow(/SHA-256/);
+    expect(() => apkKeyHash('PLACEHOLDER_T0058_ANDROID_CERT_SHA256')).toThrow(/SHA-256/);
   });
 
   it('flags a malformed team id or fingerprint, not only a placeholder', () => {
@@ -71,8 +81,8 @@ describe('build configuration (T-0048)', () => {
       run();
     } catch (e) {
       const text = (e as SiteConfigError).problems.join('\n');
-      for (const field of ['appleTeamId', 'androidCertSha256']) expect(text).toContain(field);
-      for (const field of ['iosBundleId', 'androidPackage']) expect(text).not.toContain(field);
+      expect(text).toContain('appleTeamId');
+      for (const field of ['iosBundleId', 'androidPackage', 'androidCertSha256']) expect(text).not.toContain(field);
       expect(text).toContain('SUPPORT_EMAIL');
       expect(text).not.toContain('T0058_APPLE_TEAM_ID');
     }

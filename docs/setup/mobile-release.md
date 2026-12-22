@@ -10,7 +10,7 @@ Nothing here was run: no build has been made, no store was contacted, no device 
 | Blocker | What it stops | Card |
 |---|---|---|
 | `https://api.zuzime.com` is created by Terraform since T-1174 (an alias of the IL API for phase 1, the member token issuer's name) but the record exists only after the owner's next apply of `envs/prod` | **A `production` build is BLOCKED** until that apply has run and the smoke suite has passed against `https://api.zuzime.com` (it would otherwise point at a host that does not resolve). The owner confirmed `api.zuzime.com`; the mobile config enforces it | T-1174 (built; apply is the owner's) |
-| The apex `zuzime.com` serves the site and the `.well-known` files since T-1178, but only after the owner's apply of `envs/staging` and `envs/prod`, a deploy of the web site with the real Apple Team ID and Android fingerprint in `apps/web/src/app-ids.ts` (placeholders today), and no other CloudFront distribution holding the alias | **Blocks T-0059**: passkeys and universal links cannot be verified on a device until then | owner apply + `app-ids.ts` (T-1178 built) |
+| The apex `zuzime.com` serves the site and the `.well-known` files since T-1178, but only after the owner's apply of `envs/staging` and `envs/prod`, a deploy of the web site with the real Apple Team ID in `apps/web/src/app-ids.ts` (a placeholder today; the Android upload-key fingerprint is set, T-1903, and can be published to staging alone, section 2), and no other CloudFront distribution holding the alias | **Blocks T-0059**: passkeys and universal links cannot be verified on a device until then | owner apply + `app-ids.ts` (T-1178 built) |
 | The staging apex `staging.zuzime.com` needs the same apply and the same `app-ids.ts` values for the `review` build | The review build's passkeys and links | owner apply (T-1178 built) |
 | The reviewer's sign-in needs a real passkey ceremony on staging: the API side is built (staging runs the WebAuthn leg on `staging.zuzime.com`), but the app cannot create a passkey until native passkeys exist, and staging needs its first apply and the real ids (section 8) | **Blocks the store submission** | T-1175 (design), T-1210 to T-1214 (built), T-0059, T-0060, T-0058 ids |
 | Before any process binds a non-simulated sign-in code leg, the End User Messaging protect configuration's country rule set and the account's monthly text message spend limit must be set, and the sender registered for every country a member's number is in where that country requires it (setting names: `docs/setup/notify-aws.md`, "Sign-in codes"). The `production` build binds `PROVIDER_AUTH_OTP=eum-sms` with the real passkey leg (the T-1176 guard accepts no simulated `auth` port there); staging keeps `PROVIDER_AUTH_OTP=sim` for the store reviewer (R2). Migrations `identity/0019` and `identity/0020` are applied and verified on a fresh Postgres | Any process that binds `eum-sms`, so any `production` build | T-1176, T-1692 (#1194), T-1700 (#1200) |
@@ -39,8 +39,10 @@ choose, and it cannot change once `eas init` has run).
 ## 2. What the web site still needs from a person
 
 `apps/web` renders `/.well-known/apple-app-site-association` and `/.well-known/assetlinks.json` from `apps/web/src/app-ids.ts`. After
-this card two of its four fields are real. The other two are **placeholders on purpose** (an invented value would break passkeys and
-universal links silently) and a staging or production site build refuses them until they are set:
+T-1903 three of its four fields are real. `appleTeamId` is a **placeholder on purpose** (an invented value would break passkeys and
+universal links silently) and a staging or production site build refuses it until it is set. `androidCertSha256` holds the upload key
+certificate of the EAS default keystore; when Google issues the Play App Signing key, its certificate must be added as a second entry
+(apps installed from Play are signed with that key, so without it their passkeys and links fail):
 
 | Field | Input | Where a person gets it |
 |---|---|---|
@@ -48,9 +50,38 @@ universal links silently) and a staging or production site build refuses them un
 | `androidCertSha256` | SHA-256 fingerprint(s) of the signing certificate, 32 colon-separated hex bytes each | Play Console, the app, Setup, App signing: "App signing key certificate" SHA-256 (the key Google signs releases with). Add the "Upload key certificate" too while testing from an uploaded build. `eas credentials` shows the upload key's fingerprint (**H**) |
 
 Change only those two fields in `apps/web/src/app-ids.ts` (and remove `PLACEHOLDER` from them), run `node --test tools/release/*.test.mjs`
-and the web tests (`pnpm --filter @zuz/web test`; the test that says the two stay placeholders must then be updated honestly),
+and the web tests (`pnpm --filter @zuz/web test`; the tests that pin today's values must then be updated honestly),
 and redeploy the site with `deploy-web`. `mobile-build.yml` refuses a `production` build while `app-ids.ts` still contains
 `PLACEHOLDER`.
+
+### Publishing only the Android file to staging (T-1903)
+
+The staging site cannot be built yet (Apple Team ID, support address and join link are placeholders, and the legal pages come from the
+API). `assetlinks.json` can go out alone. A person with the right to dispatch runs, after the change is on `main`:
+
+```
+gh workflow run deploy-web.yml --ref main -f environment=staging -f associations_only=true
+```
+
+It writes `.well-known/assetlinks.json` (and `apple-app-site-association` only once the Apple Team ID is real) with the content type and
+cache lifetime of a full deploy, invalidates those paths only, and touches no other object. A later full deploy writes the same bytes. It
+needs the staging web bucket and distribution to exist. Then check `https://staging.zuzime.com/.well-known/assetlinks.json` as in
+`docs/setup/domain.md`: the body, not only the status, because a missing path answers with the landing page.
+
+The API needs the matching origin: the staging Terraform variable, applied by the owner, takes the base64url SHA-256 of the same
+certificate. For the certificate in `app-ids.ts` today:
+
+```
+auth_android_apk_key_hashes = ["6Vl0JtQM45hmbGNjAJ2VYaJMmgGNjJ8V0nvGJ-w9d9g"]
+```
+
+To derive it for another certificate (`apkKeyHash` in `apps/web/src/well-known.ts` does the same):
+
+```
+node -e "console.log(Buffer.from(process.argv[1].replaceAll(':',''),'hex').toString('base64url'))" AA:BB:...
+```
+
+The Play App Signing certificate, once issued, is added to both `androidCertSha256` and this list.
 
 **The files must be served at `https://zuzime.com/.well-known/...`** (the apex), because that is the domain in the entitlements.
 Since T-1178 the Terraform serves the apex as an alias of the web distribution, with no redirect, in both environments (`docs/setup/domain.md`, section on the apex). **Until the owner applies it** (and deploys the site with the real ids), the apex serves nothing and passkeys and links on a device do not work. The `review` build needs the real ids on the **staging** site too (`staging.zuzime.com`), so staging needs the same apply and the same `app-ids.ts` values. Apple also requires the AASA file over HTTPS with no redirect, as
@@ -273,11 +304,12 @@ What the reviewer sees:
   - **T-0059**, native passkeys in the app: until they exist the app cannot show the system sheet.
   - **T-0060**, staging's first deploy, with `var.domain` = `staging.zuzime.com` (any other domain fails the API's rpId rule at boot,
     on purpose), and the owner's apply of `envs/staging`; no `terraform apply` runs from a session.
-  - **The two person-held ids** (T-0058): the Apple Team ID and the Android signing fingerprint, in `apps/web/src/app-ids.ts`, so the
-    staging apex serves real `apple-app-site-association` and `assetlinks.json` files (T-1178).
+  - **The person-held ids** (T-0058): the Apple Team ID in `apps/web/src/app-ids.ts`, so the staging apex serves a real
+    `apple-app-site-association` (T-1178). `assetlinks.json` can be published alone before that (section 2, T-1903).
   - **The Android hash list**: `auth_android_apk_key_hashes` (a staging Terraform variable, default empty) takes the base64url
     SHA-256 of each signing certificate, 43 characters, one `android:apk-key-hash:` origin each. While it is empty only the https
-    origin is allowed and **Android cannot complete a passkey yet**; iOS is not affected. The Play app-signing key hash is a person's to supply.
+    origin is allowed and **Android cannot complete a passkey yet**; iOS is not affected. The upload key's value is in section 2
+    (T-1903); the Play app-signing key hash is a person's to supply.
   **Store-policy risks, not verified** (design doc `docs/ops/t-1175-review-signin-design.md` section 6; check the current text per
   section 9): whether App Review accepts a passkey-only sign-in as the "demo account", a reviewer device or Apple ID with no passkey
   support, an Android emulator or a device with no screen lock (passkey creation can fail there), and the same for Play's "App

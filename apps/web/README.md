@@ -44,7 +44,7 @@ WEB_ENV=local LEGAL_API_URL=http://localhost:3000/v1 pnpm --filter @zuz/web dev
 
 ## Placeholders a person must set
 
-`src/app-ids.ts` holds `iosBundleId` and `androidPackage` (`com.zuzime.app`, T-0058) and, as PLACEHOLDERS (none is invented), `appleTeamId` and `androidCertSha256`; see `docs/setup/mobile-release.md` for where each comes from. `src/site-config.ts` holds `SUPPORT_EMAIL` as a placeholder. A `staging` or `production` build fails naming each field until they are real
+`src/app-ids.ts` holds `iosBundleId` and `androidPackage` (`com.zuzime.app`, T-0058) and `androidCertSha256` (the upload key certificate, T-1903; add the Play App Signing certificate when Google issues it), and, as a PLACEHOLDER (not invented), `appleTeamId`; see `docs/setup/mobile-release.md` for where each comes from. `src/site-config.ts` holds `SUPPORT_EMAIL` as a placeholder. A `staging` or `production` build fails naming each placeholder field until it is real
 (Team ID: 10 upper-case alphanumerics; fingerprint: 32 colon-separated hex bytes). The ids must equal `apps/mobile/app.json` (a mobile test checks it).
 
 ## Deploy
@@ -53,6 +53,7 @@ WEB_ENV=local LEGAL_API_URL=http://localhost:3000/v1 pnpm --filter @zuz/web dev
 content types and cache control, invalidates CloudFront. GitHub environment variables: `LEGAL_API_URL`, `WEB_BUCKET`,
 `WEB_DISTRIBUTION_ID` (from `terraform output web_bucket_name` / `web_distribution_id`), and optionally `STRIPE_APPLE_PAY_DOMAIN_FILE_CONTENT` (optional in every environment, T-1166; unset, the file is not published).
 `apple-app-site-association` has no extension and is uploaded as `application/json`.
+With `associations_only` (staging only, T-1903) it publishes just the `.well-known` association files that have real ids, without building the site.
 
 The product origin, the origin of `marketingUrl` in `apps/mobile/store/listing.json`, MUST be served from the bucket this workflow publishes to (`WEB_BUCKET`, behind `WEB_DISTRIBUTION_ID`): every other address in the listing on that origin is a route of this site, and `src/build.test.ts` checks them against the build, not against the host.
 
