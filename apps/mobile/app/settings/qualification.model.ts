@@ -33,6 +33,9 @@ export const reasonKey = (reason: string | null): CopyKey => `qualification.reas
 /** A review can be asked for when there is no record, or the reviewer needs more. */
 export const canAsk = (standing: MyQualification | undefined): boolean => standing !== undefined && (standing.status === null || standing.status === 'needs_more');
 
+/** Whether this build has a sentence for the status; a newer one reads as not available, never as an empty card. */
+export const knownStatus = (standing: MyQualification): boolean => standing.status === null || ['pending', 'verified', 'needs_more', 'rejected'].includes(standing.status);
+
 export function createQualificationModel(deps: { qualification: QualificationApi; router: Router }): QualificationModel {
   const store = createStore<QualificationState>({ phase: 'loading', busy: false, needsProfile: false, failed: false });
   return {
@@ -61,6 +64,7 @@ export function createQualificationModel(deps: { qualification: QualificationApi
     },
 
     goProfile() {
+      store.patch({ needsProfile: false });
       deps.router.push(PROFILE_SETTINGS_HREF);
     },
   };

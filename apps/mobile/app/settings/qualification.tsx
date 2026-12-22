@@ -6,7 +6,7 @@ import { Banner, Button, Card, Screen, Skeleton, Txt } from '../../src/component
 import { intlLocale, t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
-import { canAsk, createQualificationModel, reasonKey, type QualificationModel } from './qualification.model.ts';
+import { canAsk, createQualificationModel, knownStatus, reasonKey, type QualificationModel } from './qualification.model.ts';
 
 export default function QualificationScreen() {
   const api = useApi();
@@ -30,6 +30,7 @@ export function QualificationView({ model }: { model: QualificationModel }) {
       {q ? (
         <Card testID="qualification-status">
           {q.status === null ? <Txt>{t('qualification.none', locale)}</Txt> : null}
+          {knownStatus(q) ? null : <Txt>{t('qualification.unavailable', locale)}</Txt>}
           {q.status === 'pending' ? <Txt>{q.updatedAt ? t('qualification.pending.since', locale, { date: day(q.updatedAt, locale) }) : t('qualification.pending', locale)}</Txt> : null}
           {q.status === 'verified' ? <Txt>{t('qualification.verified', locale)}</Txt> : null}
           {q.status === 'needs_more' || q.status === 'rejected' ? (

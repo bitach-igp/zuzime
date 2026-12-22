@@ -93,6 +93,23 @@ describe('QualificationView', () => {
     });
   }
 
+  for (const locale of ['en', 'he'] as const) {
+    it(`${locale}: a status this build does not know reads as not available, with no button and no code`, async () => {
+      await mount(locale, { mine: async () => q('on_hold' as MyQualification['status']) });
+      expect(screen.getByTestId('qualification-status').textContent).toBe(COPY[locale]['qualification.unavailable']);
+      expect(screen.queryByTestId('qualification-ask')).toBeNull();
+    });
+  }
+
+  it('opening the profile takes the "fill in your profile" line away, and the button is there on the way back', async () => {
+    const router = await mount('en', { mine: async () => q(null), request: () => Promise.reject(refusal(422, 'VALIDATION_FAILED', { field: 'profile' })) });
+    await act(async () => void fireEvent.click(screen.getByTestId('qualification-ask')));
+    await act(async () => void fireEvent.click(screen.getByText(COPY.en['qualification.needsProfile.open'])));
+    expect(router.current()).toBe('/settings/profile');
+    expect(screen.queryByTestId('qualification-needs-profile')).toBeNull();
+    expect(screen.getByTestId('qualification-ask')).toBeTruthy();
+  });
+
   it('shows no text the server adds beyond the status, the reason and the date', async () => {
     await mount('en', { mine: async () => ({ ...q('rejected', 'other'), reviewer: 'staff-7', note: 'internal words' }) as MyQualification });
     expect(text()).not.toContain('staff-7');
