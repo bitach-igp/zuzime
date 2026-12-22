@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -214,6 +214,9 @@ const payoutField = (problem: object): string | undefined => {
   if (list.some((p) => p.startsWith('IBAN') || p === 'NOT_ISRAELI')) return 'iban';
   return list.some((p) => p.startsWith('NAME')) ? 'holderName' : undefined;
 };
+
+/** How long a create is waited for before its outcome counts as unknown (T-1800): well inside the load balancer's own limit. */
+const CREATE_TIMEOUT_MS = 20_000;
 
 /** The queue reads at most this many pages of 50: a longer queue is narrowed with the filters. */
 const CASE_PAGES = 4;
@@ -458,6 +461,19 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     },
     async listInstitutions() {
       return (await run(() => client.get('/admin/institutions'))).items.map(institutionRow);
+    },
+    async createInstitution(input, key) {
+      try {
+        const body = { name: input.name, market: input.market, reason: input.reason };
+        const made = await client.post('/admin/institutions', { body, idempotencyKey: key, signal: AbortSignal.timeout(CREATE_TIMEOUT_MS) });
+        if (typeof made?.id !== 'string') throw new Error('The answer named no institution');
+        return institutionRow(made);
+      } catch (e) {
+        // Only the API's own refusal says nothing was created: no answer, a 5xx, or a page from something in between does not.
+        if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new InstitutionOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+        if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
+        return mapError(e);
+      }
     },
     async getInstitution(id) {
       const row = (await data.listInstitutions()).find((i) => i.id === id);

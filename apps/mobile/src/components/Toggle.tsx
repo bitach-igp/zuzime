@@ -8,13 +8,14 @@ export interface ToggleProps {
   hint?: string;
   value: boolean;
   onChange(next: boolean): void;
+  disabled?: boolean;
   testID?: string;
 }
 
-export function Toggle({ label, hint, value, onChange, testID }: ToggleProps) {
+export function Toggle({ label, hint, value, onChange, disabled = false, testID }: ToggleProps) {
   const th = useTheme();
   return (
-    <Pressable accessibilityRole="switch" accessibilityLabel={label} {...(hint !== undefined ? { accessibilityHint: hint } : {})} accessibilityState={{ checked: value }} onPress={() => onChange(!value)} testID={testID} style={[styles.row, { gap: th.space[3], minHeight: 44 }]}>
+    <Pressable accessibilityRole="switch" accessibilityLabel={label} {...(hint !== undefined ? { accessibilityHint: hint } : {})} accessibilityState={{ checked: value, disabled }} disabled={disabled} onPress={() => onChange(!value)} testID={testID} style={[styles.row, { gap: th.space[3], minHeight: 44, opacity: disabled ? 0.4 : 1 }]}>
       <View style={styles.text}>
         <Txt variant="body">{label}</Txt>
         {hint ? (
@@ -23,7 +24,7 @@ export function Toggle({ label, hint, value, onChange, testID }: ToggleProps) {
           </Txt>
         ) : null}
       </View>
-      <Switch value={value} onValueChange={onChange} trackColor={{ true: th.color.action.primary, false: th.color.border.strong }} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" />
+      <Switch value={value} disabled={disabled} onValueChange={onChange} trackColor={{ true: th.color.action.primary, false: th.color.border.strong }} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" />
     </Pressable>
   );
 }
