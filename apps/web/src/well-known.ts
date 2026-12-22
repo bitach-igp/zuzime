@@ -38,3 +38,17 @@ export function renderAssetLinks(ids: AppIds): unknown {
     },
   ];
 }
+
+/** The bytes of a published JSON association file: one serialisation for the site build and the association-only publish (T-1903). */
+export function associationFileBody(value: unknown): string {
+  return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+/**
+ * A certificate's SHA-256 fingerprint as Android sends it in a passkey origin (`android:apk-key-hash:<this>`): base64url, no padding.
+ * The staging Terraform variable `auth_android_apk_key_hashes` takes these values.
+ */
+export function apkKeyHash(fingerprint: string): string {
+  if (!/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(fingerprint)) throw new Error('not a SHA-256 certificate fingerprint');
+  return Buffer.from(fingerprint.replaceAll(':', ''), 'hex').toString('base64url');
+}

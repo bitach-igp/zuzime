@@ -142,9 +142,31 @@ a redirect. The entitlements and the Android filter name the apex `zuzime.com`, 
   SPF, CAA and any other records; an alias A/AAAA beside them is fine, but the apex must not hold a CNAME.
 - **No redirect.** There is no apex-to-`app.` redirect and no CloudFront function on `/.well-known/*`. The only redirect is CloudFront's
   `http` to `https` (port 80), which Apple and Google do not use. `deploy-web.yml` uploads the AASA file as `application/json` and `assetlinks.json` as `application/json`.
-- **Not yet real.** The Apple Team ID and the Android fingerprint in `apps/web/src/app-ids.ts` are still placeholders (a `production` or `staging`
-  site build refuses them), so the files themselves do not exist on the site until a person fills them in and runs `deploy-web`.
+- **Not yet real.** The Apple Team ID in `apps/web/src/app-ids.ts` is still a placeholder (a `production` or `staging` site build
+  refuses it), so no full site deploy can put the files there. The Android fingerprint is the upload key's (T-1903), and on staging only
+  `assetlinks.json` can be published alone with `deploy-web`'s `associations_only` input (`docs/setup/mobile-release.md`, section 2).
+  The Play App Signing certificate still has to be added when Google issues it.
   Note that the distribution answers a missing path with `index.html` and status 200 (single-page fallback): check the body and the content type, not only the status.
+
+### Publishing `assetlinks.json` to staging by hand (T-1903)
+
+For staging only, when the `deploy-web` run with `associations_only` cannot be used. Never for prod. On a machine with Node 22.18 or
+later, in a checkout of `main`, render the file (in PowerShell set `$env:ENVIRONMENT = 'staging'` first and drop the prefix):
+
+```
+ENVIRONMENT=staging node tools/release/render-associations.mjs out-associations
+```
+
+In AWS CloudShell, signed in to the staging account in the staging region, upload `out-associations/assetlinks.json` (Actions, Upload
+file), then write that one object and invalidate only its path. The bucket and distribution are the `terraform output` values
+`web_bucket_name` and `web_distribution_id` of `envs/staging`; do not paste them into the repository, an issue or a pull request.
+
+```
+aws s3 cp assetlinks.json "s3://<WEB_BUCKET>/.well-known/assetlinks.json" --content-type "application/json" --cache-control "public, max-age=300"
+aws cloudfront create-invalidation --distribution-id "<WEB_DISTRIBUTION_ID>" --paths "/.well-known/assetlinks.json"
+```
+
+Upload nothing else from the output folder and never use `aws s3 sync`. Then check the body as in step 4 below.
 
 ### Owner steps
 
@@ -154,7 +176,7 @@ a redirect. The entitlements and the Android filter name the apex `zuzime.com`, 
 2. Apply order: `envs/shared` (zone, if not yet), then `envs/staging`, then `envs/prod`. Each apply updates the distribution's aliases in place
    (CloudFront takes some minutes), then writes the two apex records. CloudFront refuses an alias that another distribution in any account already
    holds; if the apply says so, remove the old alias first. Do not apply before the zone is delegated: the certificate would not validate.
-3. Deploy the site (`deploy-web`) once `app-ids.ts` holds the real Team ID and fingerprint (`docs/setup/mobile-release.md`).
+3. Deploy the site (`deploy-web`) once `app-ids.ts` holds the real Team ID (`docs/setup/mobile-release.md`). Before that, staging can take `assetlinks.json` alone (`associations_only`).
 4. Verify with no redirect followed (`curl` does not follow without `-L`; do not add it):
 
    ```

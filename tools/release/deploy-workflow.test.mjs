@@ -1493,7 +1493,7 @@ test('T-1309: club-shared calls run in AWS_REGION, staging calls in AWS_WORKLOAD
   assert.doesNotMatch(deploy.lines.join('\n'), /--region "\$AWS_REGION"/, 'the deploy job names no club-shared call');
   // deploy-web and preview.
   const web = wf('deploy-web.yml');
-  assert.deepEqual([...web.matchAll(/aws-region: (.*)$/gm)].map((m) => m[1]), ['${{ env.AWS_WORKLOAD_REGION }}']);
+  assert.deepEqual([...web.matchAll(/aws-region: (.*)$/gm)].map((m) => m[1]), ['${{ env.AWS_WORKLOAD_REGION }}', '${{ env.AWS_WORKLOAD_REGION }}']); // the site job and the association job (T-1903)
   const preview = wf('preview.yml');
   assert.deepEqual([...preview.matchAll(/aws-region: (.*)$/gm)].map((m) => m[1]), ['${{ env.AWS_REGION }}', '${{ env.AWS_REGION }}'], 'ECR and the state are club-shared\'s');
   assert.match(preview, /describe-images [^\n]*--region "\$AWS_REGION"/);
