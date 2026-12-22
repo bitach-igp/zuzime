@@ -21,11 +21,12 @@ export function Accept({ locale, waiting, institution }: { locale: Locale; waiti
     <div className="card">
       {outcome ? (
         <p role="status" data-testid="invite-message">{t(messageKeyOf(outcome), locale)}</p>
-      ) : (
-        <p>{t(waiting ? 'invite.intro' : 'invite.none', locale)}</p>
+      ) : waiting ? null : (
+        <p>{t('invite.none', locale)}</p>
       )}
       {open ? (
         <>
+          <p>{t('invite.intro', locale)}</p>
           {institution ? <p className="muted">{t('invite.signedInAt', locale, { institution })}</p> : null}
           <div className="row">
             <button className="primary" type="button" disabled={busy} onClick={() => void accept()} data-testid="invite-accept">{t('invite.accept', locale)}</button>

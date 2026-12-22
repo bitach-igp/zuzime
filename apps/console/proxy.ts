@@ -13,14 +13,17 @@ const api = consoleApi(cfg.CONSOLE_API_URL);
 
 /**
  * The invite link's first answer (T-1802): the token goes into its cookie and a page of our own moves on to the path without
- * the query. A page, not a redirect: the link is opened from a mail or a message, and a browser holds strict cookies back
- * through the redirects of a navigation another site started. The next request is our own page's, so they are all sent.
+ * the query. A page, not a redirect: the link is opened from a mail or a message, and strict cookies go only with a request
+ * that starts on our own site, as the one this page makes does.
  */
 function keepInvite(request: NextRequest): NextResponse {
   const token = request.nextUrl.searchParams.get('token') ?? '';
   const res = new NextResponse(continuePage(localeFrom(request.headers.get('accept-language'))), { headers: { 'content-type': 'text/html; charset=utf-8' } });
   const c = inviteCookie(isInviteToken(token) ? token : 'clear', cfg.CONSOLE_ENVIRONMENT);
   res.cookies.set(c.name, c.value, c.options);
+  // The page is text and one link: it loads nothing and no page frames it.
+  res.headers.set('content-security-policy', "default-src 'none'; frame-ancestors 'none'");
+  res.headers.set('x-content-type-options', 'nosniff');
   return guarded(res);
 }
 

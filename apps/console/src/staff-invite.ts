@@ -17,8 +17,11 @@ export const continuePage = (locale: Locale): string =>
   `<meta http-equiv="refresh" content="0;url=${STAFF_INVITE_PATH}"><title>${t('app.title', locale)}</title></head>` +
   `<body><p><a href="${STAFF_INVITE_PATH}">${t('invite.continue', locale)}</a></p></body></html>`;
 
+/** Where a joined person's role stands: given with the join, waiting for the second approver, confirmed, or one to ask about. */
+export type JoinedRole = 'plain' | 'waiting' | 'confirmed' | 'ask';
+
 export type Outcome =
-  | { kind: 'joined'; pending: boolean }
+  | { kind: 'joined'; role: JoinedRole }
   | { kind: 'gone' | 'expired' | 'used' | 'elsewhere' | 'refused' | 'not_now' | 'unknown' | 'signed_out' | 'none' };
 
 /** The answers that settle this invite for this person: its cookie goes. */
@@ -31,11 +34,19 @@ function conflictOf(detail: unknown): 'expired' | 'used' | 'elsewhere' | 'refuse
   return detail === 'Already staff of another institution' ? 'elsewhere' : 'refused';
 }
 
-/** One accept call, read. Nothing is thrown or logged: a failure's text can hold the request's address. */
-export async function acceptInvite(call: () => Promise<Schemas['StaffChange']>): Promise<Outcome> {
+/** A grant is waiting only while its status says so and its expiry is ahead. */
+function roleOf(grant: Schemas['StaffChange']['grant'], now: Date): JoinedRole {
+  if (!grant) return 'plain';
+  if (grant.status === 'approved') return 'confirmed';
+  const open = grant.status === 'pending' || grant.status === 'awaiting_second_approval';
+  return open && Date.parse(grant.expiresAt) > now.getTime() ? 'waiting' : 'ask';
+}
+
+/** One accept call, read. Every failure becomes an outcome here and stays here: none is thrown or logged. */
+export async function acceptInvite(call: () => Promise<Schemas['StaffChange']>, now: Date = new Date()): Promise<Outcome> {
   try {
     const r = await call();
-    return { kind: 'joined', pending: !!r.grant };
+    return { kind: 'joined', role: roleOf(r.grant, now) };
   } catch (e) {
     const status = statusOf(e);
     if (status === undefined || status >= 500) return { kind: 'unknown' };
@@ -49,13 +60,15 @@ export async function acceptInvite(call: () => Promise<Schemas['StaffChange']>):
 /** One press: with nothing left to confirm the person goes on to sign-in; anything else is shown. An action that never answers is unknown. */
 export async function pressAccept(action: () => Promise<Outcome>): Promise<{ go: '/sign-in' } | { show: Outcome }> {
   const o = await action().catch((): Outcome => ({ kind: 'unknown' }));
-  return o.kind === 'joined' && !o.pending ? { go: '/sign-in' } : { show: o };
+  return o.kind === 'joined' && o.role === 'plain' ? { go: '/sign-in' } : { show: o };
 }
 
 /** The button stands while this invite can still be accepted. */
 export const canAccept = (o: Outcome | undefined, waiting: boolean): boolean => (o ? o.kind === 'unknown' || o.kind === 'not_now' : waiting);
 
+const JOINED_KEY: Record<JoinedRole, CopyKey> = { plain: 'invite.joined', waiting: 'invite.joined.pending', confirmed: 'invite.joined.confirmed', ask: 'invite.joined.ask' };
+
 export function messageKeyOf(o: Outcome): CopyKey {
-  if (o.kind === 'joined') return o.pending ? 'invite.joined.pending' : 'invite.joined';
+  if (o.kind === 'joined') return JOINED_KEY[o.role];
   return `invite.${o.kind}`;
 }

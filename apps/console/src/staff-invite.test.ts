@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { NextRequest } from 'next/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Schemas } from '@zuz/sdk';
 
 const state = vi.hoisted(() => {
   // The proxy reads its configuration when it is imported.
@@ -60,7 +61,22 @@ const fakeFetch = (async (input: unknown, init?: RequestInit) => {
 
 const ME = '/v1/me/institution';
 const ACCEPT = `/v1/staff-invites/${TOKEN}/accept`;
-const staffChange = { staff: { partyId: 'p', role: 'staff', active: true, since: '2026-12-22T00:00:00Z' } };
+const PARTY = '0190a0a0-0000-7000-8000-00000000beef';
+const staffChange: Schemas['StaffChange'] = { staff: { partyId: PARTY, role: 'staff', active: true, since: '2026-12-22T00:00:00Z' } };
+/** A finance invite's answer, with its grant in one status. */
+const withGrant = (status: Schemas['ApprovalRequest']['status'], expiresAt = '2099-01-01T00:00:00Z'): Schemas['StaffChange'] => ({
+  ...staffChange,
+  grant: {
+    id: '0190a0a0-0000-7000-8000-00000000a001',
+    kind: 'staff_grant',
+    subject: `staff:${institution.id}:${PARTY}:finance:invite`,
+    payload: { institutionId: institution.id, partyId: PARTY, role: 'finance' },
+    requestedBy: '0190a0a0-0000-7000-8000-00000000ad01',
+    status,
+    approvals: status === 'approved' ? 2 : 1,
+    expiresAt,
+  },
+});
 
 beforeEach(() => {
   seen.length = 0;
@@ -106,6 +122,12 @@ describe('the invite link (T-1802)', () => {
     expect(seen).toEqual([]);
   });
 
+  it('the first answer loads nothing, is framed by nobody and keeps its declared type', async () => {
+    const res = await proxy(request(`/staff-invite?token=${TOKEN}`));
+    expect(res.headers.get('content-security-policy')).toBe("default-src 'none'; frame-ancestors 'none'");
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+  });
+
   it('the continuing page is right to left for a Hebrew browser', async () => {
     const res = await proxy(request(`/staff-invite?token=${TOKEN}`, {}, { headers: { 'accept-language': 'he-IL' } }));
     const html = await res.text();
@@ -144,7 +166,7 @@ describe('the invite link (T-1802)', () => {
     expect(setCookies(res).some((c) => c.startsWith('zuz_console_access=at2;'))).toBe(true);
   });
 
-  it('other pages are left alone, so the person is not held on the invite', async () => {
+  it('other pages are left alone, only the landing goes on to the invite', async () => {
     answers = { [ME]: { status: 200, body: mine } };
     for (const url of ['/staff-invite', '/team', '/apply', '/appearance']) {
       const res = await proxy(request(url, { zuz_console_access: 'at', zuz_console_invite: TOKEN }));
@@ -193,18 +215,34 @@ describe('accept (T-1802)', () => {
   it('one call with the person\'s own bearer; joined clears the invite and the pair', async () => {
     signedIn();
     answers = { [ACCEPT]: { status: 200, body: staffChange } };
-    expect(await acceptStaffInvite()).toEqual({ kind: 'joined', pending: false });
+    expect(await acceptStaffInvite()).toEqual({ kind: 'joined', role: 'plain' });
     expect(seen.map((s) => [s.method, s.url, s.headers['authorization']])).toEqual([['POST', `https://api.example${ACCEPT}`, 'Bearer person-token']]);
     expect(cleared()).toEqual([...PAIR, 'zuz_console_invite'].sort());
   });
 
-  it('joined with a grant says a second approver confirms the role', async () => {
-    signedIn('staff');
-    answers = { [ACCEPT]: { status: 200, body: { ...staffChange, grant: { id: 'g' } } } };
-    const o = await acceptStaffInvite();
-    expect(o).toEqual({ kind: 'joined', pending: true });
-    expect(COPY.en[messageKeyOf(o)]).toContain('second approver');
-    expect(cleared()).toEqual([...PAIR, 'zuz_console_invite'].sort());
+  const grants = [
+    ['awaiting a second approval', withGrant('awaiting_second_approval'), 'waiting', 'second approver still has to confirm'],
+    ['pending', withGrant('pending'), 'waiting', 'second approver still has to confirm'],
+    ['approved', withGrant('approved'), 'confirmed', 'your role is confirmed'],
+    ['approved, past its expiry date', withGrant('approved', '2000-01-01T00:00:00Z'), 'confirmed', 'your role is confirmed'],
+    ['rejected', withGrant('rejected'), 'ask', 'Ask your institution about your role'],
+    ['expired', withGrant('expired'), 'ask', 'Ask your institution about your role'],
+    ['waiting past its expiry date', withGrant('awaiting_second_approval', '2000-01-01T00:00:00Z'), 'ask', 'Ask your institution about your role'],
+    ['of a status this console does not know', withGrant('withdrawn' as never), 'ask', 'Ask your institution about your role'],
+  ] as const;
+  for (const [name, body, role, words] of grants) {
+    it(`joined with a grant ${name}: the words say where the role stands`, async () => {
+      signedIn('staff');
+      answers = { [ACCEPT]: { status: 200, body } };
+      const o = await acceptStaffInvite();
+      expect(o).toEqual({ kind: 'joined', role });
+      expect(COPY.en[messageKeyOf(o)]).toContain(words);
+      expect(cleared()).toEqual([...PAIR, 'zuz_console_invite'].sort());
+    });
+  }
+
+  it('after a plain join the words name no institution: the answer names none', () => {
+    for (const locale of ['en', 'he'] as const) expect(COPY[locale][messageKeyOf({ kind: 'joined', role: 'plain' })]).not.toMatch(/institution|מוסד|\{/);
   });
 
   const refusals = [
@@ -252,7 +290,7 @@ describe('accept (T-1802)', () => {
       spy.mockRestore();
     }
     answers = { [ACCEPT]: { status: 200, body: staffChange } };
-    expect(await acceptStaffInvite()).toEqual({ kind: 'joined', pending: false });
+    expect(await acceptStaffInvite()).toEqual({ kind: 'joined', role: 'plain' });
   });
 
   it('a session the API refuses, or a passing refusal, keeps the invite and the session', async () => {
@@ -289,9 +327,9 @@ describe('accept (T-1802)', () => {
 });
 
 describe('the button (T-1802)', () => {
-  it('a plain join leaves for sign-in at once; a role still waiting is said first; a dropped action reads as unknown', async () => {
-    expect(await pressAccept(async () => ({ kind: 'joined', pending: false }))).toEqual({ go: '/sign-in' });
-    expect(await pressAccept(async () => ({ kind: 'joined', pending: true }))).toEqual({ show: { kind: 'joined', pending: true } });
+  it('a plain join leaves for sign-in at once; where a grant stands is said first; a dropped action reads as unknown', async () => {
+    expect(await pressAccept(async () => ({ kind: 'joined', role: 'plain' }))).toEqual({ go: '/sign-in' });
+    for (const role of ['waiting', 'confirmed', 'ask'] as const) expect(await pressAccept(async () => ({ kind: 'joined', role }))).toEqual({ show: { kind: 'joined', role } });
     expect(await pressAccept(async () => ({ kind: 'used' }))).toEqual({ show: { kind: 'used' } });
     expect(await pressAccept(async () => Promise.reject(new Error(`no answer ${TOKEN}`)))).toEqual({ show: { kind: 'unknown' } });
   });
@@ -301,7 +339,7 @@ describe('the button (T-1802)', () => {
     expect(canAccept(undefined, false)).toBe(false);
     for (const kind of ['unknown', 'not_now'] as const) expect(canAccept({ kind }, true)).toBe(true);
     for (const kind of ['gone', 'expired', 'used', 'elsewhere', 'refused', 'signed_out', 'none'] as const) expect(canAccept({ kind }, true), kind).toBe(false);
-    expect(canAccept({ kind: 'joined', pending: true }, true)).toBe(false);
+    expect(canAccept({ kind: 'joined', role: 'waiting' }, true)).toBe(false);
   });
 });
 
@@ -317,6 +355,19 @@ describe('the invite page (T-1802)', () => {
     expect(out).not.toContain('person-token');
     expect(seen).toEqual([]);
     expect(state.sets).toEqual([]);
+  });
+
+  it('before the button it says which link it accepts and when to press, in both languages', async () => {
+    expect(COPY.en['invite.intro']).toContain('the last invite link you opened');
+    expect(COPY.en['invite.intro']).toContain('only if you expected an invite from the institution named in your message');
+    for (const locale of ['en', 'he'] as const) {
+      signedIn();
+      if (locale === 'he') state.headers.set('accept-language', 'he-IL');
+      const out = await html();
+      const said = out.indexOf(COPY[locale]['invite.intro']);
+      expect(said).toBeGreaterThan(-1);
+      expect(said).toBeLessThan(out.indexOf('data-testid="invite-accept"'));
+    }
   });
 
   it('staff of an institution are told which one they are signed in to', async () => {
