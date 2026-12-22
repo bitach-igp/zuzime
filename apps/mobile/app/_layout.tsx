@@ -28,6 +28,7 @@ import { AuthenticatorProvider, seededAuthenticator, webAuthnAuthenticator, type
 // No extension on this one: Metro then picks native-bindings.native.ts on iOS and Android and native-bindings.ts on web and in Vitest.
 import { nativeBindings, type NativeBindings } from '../src/native-bindings';
 import { expectedRpId, nativeAuthenticator } from '../src/native-passkeys.ts';
+import { pendingLoad } from '../src/pending-load.ts';
 import { secureInstallIdStore, secureSession } from '../src/secure-session.ts';
 import { createSeenStore, SeenStoreProvider } from '../src/seen-store.ts';
 import type { IntentSeenStore } from './intent.model.ts';
@@ -138,7 +139,11 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
   // Signing out of a signed-in session clears any held link and its notices; one held while signed out waits for the sign-in.
   const wasSignedIn = useRef(signedIn);
   useEffect(() => {
-    if (wasSignedIn.current && !signedIn) entry?.dismiss();
+    if (wasSignedIn.current && !signedIn) {
+      entry?.dismiss();
+      // Only on leaving a signed-in session (T-1769): a launch that is still restoring keeps the pending payment.
+      pendingLoad.clear();
+    }
     wasSignedIn.current = signedIn;
   }, [signedIn, entry]);
   // A request link (T-1136): held in memory when the app opens on one, claimed once the member is signed in, owes no consent and
@@ -440,6 +445,8 @@ export interface Platform {
 export function createRootDeps(config: MobileConfig, platform: Platform = {}): RootDeps {
   // On a phone the tokens and the install id live in the secure store; on web and in tests (no native bindings) it is memory plus localStorage.
   const secure = platform.native?.secureStore;
+  // A store failure is reported in fixed words that hold nothing of the record.
+  pendingLoad.bind(secure, (e) => console.warn(e.message));
   const stored = secure ? secureSession(secure, installId(secureInstallIdStore(secure), () => uuidv7())) : memorySession(installId(platform.storage, () => uuidv7()));
   // Not available in this build yet (the eSIM usage has no operation in the contract). Same pattern as `extras` below.
   const unbound = () => Promise.reject(new Error('Not available in this build yet'));
