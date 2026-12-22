@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -291,6 +291,21 @@ const mapError = (e: unknown): never => {
   throw e;
 };
 
+/** A club rate (T-1804) as A15 reads it: `mid` stays the API's string; the approval request stays behind. */
+const fxRate = (r: Schemas['FxRate']): FxRateRow => ({ id: r.id, pair: r.pair, version: r.version, mid: r.mid, source: r.source, status: r.status, ...(r.validFrom ? { validFrom: r.validFrom } : {}), ...(r.validUntil ? { validUntil: r.validUntil } : {}), proposedBy: r.proposedBy, ...(r.reason ? { reason: r.reason } : {}), createdAt: r.createdAt });
+
+/** A club rate write. No answer, or any 5xx, leaves the outcome unknown; the approvals' "already decided" answer is the second-person rule. */
+const fxWrite = async (write: () => Promise<Schemas['FxRate']>): Promise<FxRateRow> => {
+  try {
+    return fxRate(await write());
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status >= 500) throw new FxOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+    if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
+    if (e.problem.code === 'IDEMPOTENCY_CONFLICT' && e.problem.detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
+    return mapError(e);
+  }
+};
+
 const restrictedLogs = new WeakSet<object>();
 const restricted = <T extends object>(log: T): T => (restrictedLogs.add(log), log);
 /** True when `auditLog()` came back empty because the API answered 403: the log is "not shown to your role", not "nothing happened". */
@@ -512,6 +527,22 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       const path = { code: planCode, version };
       if (decision === 'approve') return planVersion(await run(() => client.post('/admin/plans/{code}/versions/{version}/approve', { path })));
       return planVersion(await run(() => client.post('/admin/plans/{code}/versions/{version}/reject', { path, body: { reason: reason ?? '' } })));
+    },
+    async listFxRates() {
+      // No answer at all is "not available" too, so the page keeps the message about the write before it.
+      const r = await run(() => client.get('/admin/fx/rates', { query: { pair: 'USD/ILS' } })).catch((e: unknown) => {
+        throw e instanceof AdminDataError ? e : new AdminDataError('UNAVAILABLE', e instanceof Error ? e.message : 'No answer');
+      });
+      return { ...(r.current ? { current: fxRate(r.current) } : {}), items: r.items.map(fxRate) };
+    },
+    async proposeFxRate(input) {
+      return fxWrite(() => client.post('/admin/fx/rates', { body: { pair: 'USD/ILS', mid: input.mid, reason: input.reason } }));
+    },
+    async approveFxRate(id) {
+      return fxWrite(() => client.post('/admin/fx/rates/{id}/approve', { path: { id } }));
+    },
+    async rejectFxRate(id, reason) {
+      return fxWrite(() => client.post('/admin/fx/rates/{id}/reject', { path: { id }, body: { reason } }));
     },
     async listPriceRules() {
       return (await run(() => client.get('/admin/price-rules'))).items.map(priceRule);
