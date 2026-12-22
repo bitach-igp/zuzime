@@ -1240,7 +1240,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1856](T-1856.md) | MKT | The emergency screen offers only what works: the call, with no case, location or funder option (after T-1267; reviewer) | — | phase 1 · BUILT 2026-12-22 (#1274). |
 | [T-1857](T-1857.md) | MKT | Help cases: a member's case and its messages, kept through the concierge port on the simulator (after T-0730; reviewer-money) | REQ-MKT-001 | later · BUILT 2026-12-22 (#1283). |
 | [T-1858](T-1858.md) | MKT | The help case operations: open, list, read and reply (after T-1857; reviewer-money) | REQ-MKT-001 | later · BUILT 2026-12-22 (#1332). |
-| [T-1859](T-1859.md) | MKT | Help cases in the app: start one, read the answers, reply (after T-1856, T-1858; reviewer) | REQ-MKT-001 | later · READY 2026-12-22 (build-ready). |
+| [T-1859](T-1859.md) | MKT | Help cases in the app: start one, read the answers, reply (after T-1856, T-1858; reviewer) | REQ-MKT-001 | later · BUILT 2026-12-22 (#1343). |
 | [T-1860](T-1860.md) | ADM | The console's sign-in and home pages speak Hebrew too (after T-0678; reviewer) | — | phase 1 · BUILT 2026-12-22 (#1270). |
 | [T-1740](T-1740.md) | AUTH | Adding a passkey to a signed-in account carries a step-up (after T-0110, T-0115; reviewer-money) | REQ-AUTH-006, REQ-AUTH-002 | phase 1 · CODED 2026-12-22; not yet merged. |
 | [T-1741](T-1741.md) | AUTH | The 24-hour recovery hold covers an assistant grant and adding a card to a wallet (after T-0114, T-1015, T-0405; reviewer-money) | REQ-AUTH-003 | phase 1 · CODED 2026-12-22 (not yet merged). |
