@@ -1,8 +1,9 @@
 // Google Identity adapter for FederatedIdPPort (T-0117, REQ-AUTH-004). OAuth 2.0 authorization code
-// with a static client secret; the id_token is verified against Google's JWKS; revocation hits
+// with a static client secret and PKCE (T-1915); the id_token is verified against Google's JWKS; revocation hits
 // oauth2.googleapis.com/revoke. No Google SDK; everything goes through the injected fetch.
-import { type Clock, type FederatedIdentity } from '@zuz/ports';
-import { type FetchLike, OidcFederatedIdPAdapter, readJson, truthyClaim, type VerifiedIdToken } from '../federated-idp.oidc.ts';
+import { createHmac } from 'node:crypto';
+import { type Clock } from '@zuz/ports';
+import { type FetchLike, OidcFederatedIdPAdapter, readJson } from '../federated-idp.oidc.ts';
 
 export const GOOGLE_ENDPOINTS = {
   authorize: 'https://accounts.google.com/o/oauth2/v2/auth',
@@ -30,14 +31,23 @@ export class GoogleFederatedIdPAdapter extends OidcFederatedIdPAdapter {
       clientId: google.clientId,
       issuers: GOOGLE_ISSUERS,
       endpoints: GOOGLE_ENDPOINTS,
-      // access_type=offline + prompt=consent yields the refresh token we keep (encrypted) for revocation.
-      authorizeParams: { scope: 'openid email profile', access_type: 'offline', prompt: 'consent' },
+      // The identity only: `openid` alone, and the member picks which Google account.
+      authorizeParams: { scope: 'openid', prompt: 'select_account' },
       algorithms: ['RS256'],
       ...(google.fetch ? { fetch: google.fetch } : {}),
       ...(google.clock ? { clock: google.clock } : {}),
       ...(google.jwksMaxAgeMs !== undefined ? { jwksMaxAgeMs: google.jwksMaxAgeMs } : {}),
     });
     this.google = google;
+  }
+
+  /**
+   * HMAC of the flow's nonce under the client secret: nothing to store between the two calls, and the public nonce alone does not give it.
+   * It rests on two things. The caller mints a random nonce of at least 128 bits for each flow, so no two flows share a verifier. The
+   * client secret is the same at both calls: changing it ends the flows in progress.
+   */
+  protected override pkceVerifier(nonce: string): string {
+    return createHmac('sha256', this.google.clientSecret).update(`zuz:pkce:v1:${nonce}`).digest('base64url');
   }
 
   protected async clientSecret(): Promise<string> {
@@ -53,17 +63,5 @@ export class GoogleFederatedIdPAdapter extends OidcFederatedIdPAdapter {
     if (res.status !== 400) return false;
     const body = await readJson(res);
     return body?.['error'] === 'invalid_token';
-  }
-
-  protected identityFrom({ payload, refreshToken }: VerifiedIdToken): FederatedIdentity {
-    const email = typeof payload.email === 'string' && payload.email ? payload.email.toLowerCase() : undefined;
-    return {
-      provider: 'google',
-      subject: payload.sub as string,
-      ...(email !== undefined ? { email } : {}),
-      emailVerified: email !== undefined && truthyClaim(payload.email_verified),
-      isPrivateRelay: false,
-      ...(refreshToken !== undefined ? { refreshToken } : {}),
-    };
   }
 }

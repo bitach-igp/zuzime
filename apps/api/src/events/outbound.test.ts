@@ -1,20 +1,24 @@
 // TST-NOT-002: outbound webhooks use Standard Webhooks signing with retries (exponential backoff,
 // 72 h) and a replay UI. Given a 500 from the receiver, retries at 5 s, 5 m, 30 m, 2 h, 8 h, 24 h.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { money, uuidv7 } from '@zuz/domain';
+import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { EventsError, EventsSimulator, RETRY_SCHEDULE_MS, fixedClock, type AdvanceableClock, type DeliveryAttempt, type EventsPort } from '@zuz/ports';
 import { exportJWK, generateKeyPair } from 'jose';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
+import type { FlagService } from '../flags/service.ts';
 import { dispatch } from '../server.ts';
 import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { OutboxPublisher, enqueue, type OutboxMessage } from '../transfers/outbox.ts';
 import { OutboundEventsService, assertPublicHttpsUrl } from './outbound.ts';
+import { PostgresWebhookStore } from './store.ts';
 import { PostgresPreferenceStore } from '../notify/preferences.ts';
+import { MemoryWebhookSecrets } from '@zuz/adapters';
+import { createRegistry, systemClock } from '../registry.ts';
 import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
@@ -23,12 +27,13 @@ let sim: EventsSimulator;
 let svc: OutboundEventsService;
 let institutionId: string;
 const staff = uuidv7();
+const ON = new StaticFlags(undefined, { 'webhooks.outbound': true });
 
 beforeAll(async () => {
   db = await createTestDatabase();
   clock = fixedClock('2026-11-01T10:00:00Z') as AdvanceableClock;
   sim = new EventsSimulator(clock);
-  svc = new OutboundEventsService(db, sim);
+  svc = new OutboundEventsService(db, sim, ON);
   institutionId = uuidv7();
   await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshiva', 'IL')`, [institutionId]);
 }, 60_000);
@@ -119,7 +124,7 @@ describe('outbound webhooks (REQ-NOT-002)', () => {
   it('rotatedAt only moves forward when an earlier rotation is written last', async () => {
     const ep = await svc.createEndpoint({ institutionId, url: 'https://console.yeshiva.example/hooks/v6', eventTypes: ['collection.paid'], createdBy: staff }, clock.now());
     const port = { rotateSecret: async (_id: string, key: string) => ({ ...ep, rotatedAt: key.endsWith(':earlier') ? '2026-11-07T10:00:00.000Z' : '2026-11-07T11:00:00.000Z' }) } as unknown as EventsPort;
-    const both = new OutboundEventsService(db, port);
+    const both = new OutboundEventsService(db, port, ON);
     await both.rotateSecret(ep.endpointId, clock.now(), 'later');
     await both.rotateSecret(ep.endpointId, clock.now(), 'earlier');
     expect((await both.endpoints(institutionId)).find((e) => e.endpointId === ep.endpointId)!.rotatedAt).toBe('2026-11-07T11:00:00.000Z');
@@ -129,13 +134,13 @@ describe('outbound webhooks (REQ-NOT-002)', () => {
     const seen: unknown[] = [];
     const port = { send: async (_e: unknown, _k: string, tx?: unknown) => (seen.push(tx), { messageId: `msg_tx_${seen.length}`, attempts: [] }) } as unknown as EventsPort;
     const tx = { query: db.query.bind(db) };
-    await new OutboundEventsService(db, port).publish({ id: '910001', aggregate: 'collection', aggregateId: uuidv7(), type: 'collection.paid', payload: { institutionId }, createdAt: clock.now().toISOString() }, tx);
+    await new OutboundEventsService(db, port, ON).publish({ id: '910001', aggregate: 'collection', aggregateId: uuidv7(), type: 'collection.paid', payload: { institutionId }, createdAt: clock.now().toISOString() }, tx);
     expect(seen).toEqual([tx]);
   });
 
   it('a create whose endpoint the port no longer has is a 409', async () => {
     const port = { createEndpoint: async () => Promise.reject(new EventsError('UNKNOWN_ENDPOINT', 'gone')) } as unknown as EventsPort;
-    await expect(new OutboundEventsService(db, port).createEndpoint({ institutionId, url: 'https://console.yeshiva.example/hooks/v5', eventTypes: ['collection.paid'], createdBy: staff }, clock.now())).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(new OutboundEventsService(db, port, ON).createEndpoint({ institutionId, url: 'https://console.yeshiva.example/hooks/v5', eventTypes: ['collection.paid'], createdBy: staff }, clock.now())).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
   });
 });
 
@@ -372,7 +377,7 @@ describe('messages() reads attempts concurrently (T-0777)', () => {
     const byId = new Map(ids.map((id, i) => [id, attemptsFor(id, i)]));
     // Resolve in reverse of list order so a result built in completion order would be wrong.
     const port = portOf(async (id) => { await delay((ids.length - ids.indexOf(id)) * 3); return byId.get(id)!; });
-    const got = await new OutboundEventsService(db, port).messages(inst);
+    const got = await new OutboundEventsService(db, port, ON).messages(inst);
     expect(got.map((m) => m.messageId)).toEqual(ids);
     expect(got.map((m) => m.attempts.length)).toEqual([0, 1, 3, 0, 1, 3, 0]);
     expect(got.map((m) => m.attempts)).toEqual(ids.map((id) => byId.get(id)));
@@ -383,7 +388,7 @@ describe('messages() reads attempts concurrently (T-0777)', () => {
     const { inst, ids } = await seed(5);
     const asked: string[] = [];
     const port = portOf(async (id) => { asked.push(id); return []; });
-    const svc2 = new OutboundEventsService(db, port);
+    const svc2 = new OutboundEventsService(db, port, ON);
     expect((await svc2.messages(inst, 3)).map((m) => m.messageId)).toEqual(ids.slice(0, 3));
     expect([...asked].sort()).toEqual(ids.slice(0, 3).sort());
     asked.length = 0;
@@ -395,7 +400,7 @@ describe('messages() reads attempts concurrently (T-0777)', () => {
     const { inst, ids } = await seed(4);
     const boom = new Error('port down');
     const port = portOf(async (id) => { if (id === ids[2]) throw boom; return []; });
-    await expect(new OutboundEventsService(db, port).messages(inst)).rejects.toBe(boom);
+    await expect(new OutboundEventsService(db, port, ON).messages(inst)).rejects.toBe(boom);
   });
 
   it('with two failing reads the first in list order surfaces, even when the later one fails first, and a synchronous throw counts the same', async () => {
@@ -407,10 +412,10 @@ describe('messages() reads attempts concurrently (T-0777)', () => {
       if (id === ids[3]) throw fastLate;
       return [];
     });
-    await expect(new OutboundEventsService(db, slow).messages(inst)).rejects.toBe(slowEarly);
+    await expect(new OutboundEventsService(db, slow, ON).messages(inst)).rejects.toBe(slowEarly);
     const syncEarly = new Error('index 0, sync');
     const sync = portOf((id) => { if (id === ids[0]) throw syncEarly; if (id === ids[4]) return Promise.reject(new Error('index 4')); return Promise.resolve([]); });
-    await expect(new OutboundEventsService(db, sync).messages(inst)).rejects.toBe(syncEarly);
+    await expect(new OutboundEventsService(db, sync, ON).messages(inst)).rejects.toBe(syncEarly);
   });
 
   it('an earlier slow async rejection beats a later synchronous throw', async () => {
@@ -421,7 +426,7 @@ describe('messages() reads attempts concurrently (T-0777)', () => {
       if (id === ids[3]) throw new Error('index 3, sync');
       return Promise.resolve([]);
     });
-    await expect(new OutboundEventsService(db, port).messages(inst)).rejects.toBe(early);
+    await expect(new OutboundEventsService(db, port, ON).messages(inst)).rejects.toBe(early);
     const was = await settle(oldMessages(port, inst));
     expect(was).toEqual({ err: early });
   });
@@ -431,7 +436,7 @@ describe('messages() reads attempts concurrently (T-0777)', () => {
     const started: string[] = [];
     const gates: (() => void)[] = [];
     const port = portOf((id) => new Promise<readonly DeliveryAttempt[]>((resolve) => { started.push(id); gates.push(() => resolve([attempt(id, 1)])); }));
-    const pending = new OutboundEventsService(db, port).messages(inst);
+    const pending = new OutboundEventsService(db, port, ON).messages(inst);
     try {
       await delay(30);
       expect(started.length).toBe(50);
@@ -456,7 +461,7 @@ describe('messages() reads attempts concurrently (T-0777)', () => {
     for (const { name, port } of scenarios) {
       for (const limit of [50, 4]) {
         const was = await settle(oldMessages(port, inst, limit));
-        const now = await settle(new OutboundEventsService(db, port).messages(inst, limit));
+        const now = await settle(new OutboundEventsService(db, port, ON).messages(inst, limit));
         if ('err' in was) expect(now, `${name} limit ${limit}`).toEqual({ err: was.err });
         else expect(JSON.stringify(now), `${name} limit ${limit}`).toBe(JSON.stringify(was));
       }
@@ -476,7 +481,7 @@ describe('payout.status_changed for an institution\'s own payouts (T-1819, REQ-N
   beforeAll(async () => {
     pdb = await createTestDatabase();
     host = new SimulatorHost();
-    app = createApp({ db: pdb, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'payouts.nium': true }) });
+    app = createApp({ db: pdb, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'payouts.nium': true, 'webhooks.outbound': true }) });
   }, 60_000);
   afterAll(async () => pdb.close());
 
@@ -588,5 +593,197 @@ describe('payout.status_changed for an institution\'s own payouts (T-1819, REQ-N
     await app.services.outbound.publish(m);
     expect(received(url).length).toBe(1);
     expect((await app.services.outbound.messages(inst)).length).toBe(1);
+  });
+});
+
+// T-1825: with webhooks.outbound off nothing is written or sent, and each outbox row is decided once. The events port here is the in-house
+// adapter on its Postgres records, so "nothing" is read from the tables.
+describe('publish while webhooks.outbound is off (T-1825, REQ-NOT-002)', () => {
+  const NOW = new Date('2026-11-10T09:00:00Z');
+  let fdb: TestDatabase;
+  let app: App;
+  let stored: App;
+  let posted = 0;
+  let enabled = false;
+  let failAfterSend = false;
+  const inst = uuidv7(NOW);
+  const flags = { isOn: (key: string) => key === 'webhooks.outbound' && enabled, keys: () => ['webhooks.outbound'] };
+
+  beforeAll(async () => {
+    fdb = await createTestDatabase();
+    const { registry } = createRegistry('sandbox', systemClock(), {
+      events: { provider: 'in-house', store: new PostgresWebhookStore(fdb), secrets: () => new MemoryWebhookSecrets(), transport: async () => { posted += 1; throw new Error('no request is made here'); } },
+    });
+    const base = { db: fdb, registry, market: 'IL' as const, issuer: 'https://api.zuz.example', clock: () => NOW };
+    app = createApp({ ...base, signingKey: await generateSigningKey(), flags });
+    stored = createApp({ ...base, signingKey: await generateSigningKey() }); // the stored flags, as a process has them
+    await fdb.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Ohr', 'IL')`, [inst]);
+    await app.services.outbound.createEndpoint({ institutionId: inst, url: 'https://hooks.ohr.example/zuz', eventTypes: ['collection.paid'], createdBy: staff }, NOW);
+  }, 60_000);
+  afterAll(async () => fdb.close());
+
+  const event = async (): Promise<string> => {
+    const ci = uuidv7(NOW);
+    await fdb.transaction((tx) => enqueue(tx, 'collection', ci, 'collection.paid', { institutionId: inst, collectionItemId: ci }));
+    return ci;
+  };
+  const row = async (ci: string) => (await fdb.query<{ published: boolean; attempts: number }>('select published_at is not null as published, attempts from ops.outbox where aggregate_id = $1', [ci])).rows[0]!;
+  const written = async () => {
+    const n = async (table: string) => (await fdb.query<{ n: number }>(`select count(*)::int as n from ${table}`)).rows[0]!.n;
+    return { listed: await n('notify.outbound_message'), messages: await n('notify.webhook_message'), deliveries: await n('notify.webhook_delivery') };
+  };
+  const NOTHING = { listed: 0, messages: 0, deliveries: 0 };
+  const drain = (a: App = app) => new OutboxPublisher(fdb, a.services.outbound).publishBatch();
+
+  it('flag off: a drain writes nothing, sends nothing and marks the row published', async () => {
+    const ci = await event();
+    expect(await drain()).toEqual({ published: 1, failed: 0 });
+    expect(await row(ci)).toEqual({ published: true, attempts: 0 });
+    expect(await written()).toEqual(NOTHING);
+    expect(posted).toBe(0);
+  });
+
+  it('a row that failed with the flag on leaves nothing behind, and with the flag off then is published with nothing', async () => {
+    const service = app.services.outbound as unknown as { port: EventsPort };
+    const real = service.port;
+    service.port = new Proxy(real, { get: (t, k) => (k === 'send' ? async (...a: Parameters<EventsPort['send']>) => { const sent = await t.send(...a); if (failAfterSend) throw new EventsError('PROVIDER_UNAVAILABLE', 'down'); return sent; } : (Reflect.get(t, k) as unknown)) });
+    try {
+      enabled = true;
+      failAfterSend = true;
+      const ci = await event();
+      expect(await drain()).toEqual({ published: 0, failed: 1 });
+      expect(await written()).toEqual(NOTHING);
+      enabled = false;
+      expect(await drain()).toEqual({ published: 1, failed: 0 });
+      expect(await row(ci)).toEqual({ published: true, attempts: 1 });
+      expect(await written()).toEqual(NOTHING);
+    } finally {
+      service.port = real;
+      failAfterSend = false;
+      enabled = false;
+    }
+  });
+
+  it('a flag that cannot be read keeps the row for the next run', async () => {
+    const read = flags.isOn;
+    const before = await written();
+    const ci = await event();
+    try {
+      flags.isOn = () => {
+        throw new Error('flag store unavailable');
+      };
+      expect(await drain()).toEqual({ published: 0, failed: 1 });
+      expect(await row(ci)).toEqual({ published: false, attempts: 1 });
+    } finally {
+      flags.isOn = read;
+    }
+    enabled = true;
+    expect(await drain()).toEqual({ published: 1, failed: 0 });
+    expect((await written()).messages).toBe(before.messages + 1);
+    enabled = false;
+  });
+
+  it('flag on: one message for a new event, and none for those from the time it was off', async () => {
+    await event();
+    await drain();
+    const before = await written();
+    enabled = true;
+    const ci = await event();
+    expect(await drain()).toEqual({ published: 1, failed: 0 });
+    expect(await drain()).toEqual({ published: 0, failed: 0 });
+    expect((await row(ci)).published).toBe(true);
+    expect(await written()).toEqual({ listed: before.listed + 1, messages: before.messages + 1, deliveries: before.deliveries + 1 });
+    enabled = false;
+  });
+
+  it('with the stored flags a drain reads the flag in its own transaction, off and then on', async () => {
+    const before = await written();
+    const off = await event();
+    expect(await drain(stored)).toEqual({ published: 1, failed: 0 });
+    expect((await row(off)).published).toBe(true);
+    expect(await written()).toEqual(before);
+    const service = stored.services.flags as FlagService;
+    const request = await service.propose('webhooks.outbound', true, { partyId: uuidv7(NOW), role: 'admin' }, 'Integration starts', NOW);
+    await service.approve(request.id, { partyId: uuidv7(NOW), role: 'admin' }, NOW);
+    expect(await service.isOn('webhooks.outbound')).toBe(true);
+    await event();
+    expect(await drain(stored)).toEqual({ published: 1, failed: 0 });
+    expect(await written()).toEqual({ listed: before.listed + 1, messages: before.messages + 1, deliveries: before.deliveries + 1 });
+  }, 20_000);
+});
+
+// T-1825: what the events port refuses or cannot do reaches a caller as one of the API's codes, in a fixed text.
+describe('the events port\'s errors at the service (T-1825, REQ-NOT-002)', () => {
+  const PORT_TEXT = 'port-text-not-for-callers';
+  const fails = (code: ConstructorParameters<typeof EventsError>[0]) => async () => {
+    throw new EventsError(code, PORT_TEXT);
+  };
+  const failing = (code: ConstructorParameters<typeof EventsError>[0]) =>
+    new OutboundEventsService(db, { createEndpoint: fails(code), rotateSecret: fails(code), deleteEndpoint: fails(code), replay: fails(code), listAttempts: fails(code), send: fails(code) } as unknown as EventsPort, ON);
+  const seeded = async () => {
+    const inst = uuidv7();
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Errors', 'IL')`, [inst]);
+    const ep = await svc.createEndpoint({ institutionId: inst, url: `https://hooks.${inst}.example/e`, eventTypes: ['collection.paid'], createdBy: staff }, clock.now());
+    const messageId = `msg_err_${inst}`;
+    await db.query('insert into notify.outbound_message (message_id, outbox_id, institution_id, event_type, sent_at) values ($1, $2, $3, $4, $5)', [messageId, Number.parseInt(inst.slice(-10), 16), inst, 'collection.paid', clock.now()]);
+    return { inst, endpointId: ep.endpointId, messageId };
+  };
+  type Seeded = Awaited<ReturnType<typeof seeded>>;
+  const calls: Record<string, (s: OutboundEventsService, x: Seeded) => Promise<unknown>> = {
+    create: (s, x) => s.createEndpoint({ institutionId: x.inst, url: 'https://hooks.example/new', eventTypes: ['collection.paid'], createdBy: staff }, clock.now()),
+    rotate: (s, x) => s.rotateSecret(x.endpointId, clock.now()),
+    delete: (s, x) => s.deleteEndpoint(x.inst, x.endpointId),
+    replay: (s, x) => s.replay(x.messageId, x.endpointId, staff, clock.now()),
+    list: (s, x) => s.messages(x.inst),
+  };
+  const refusal = async (p: Promise<unknown>) => {
+    const e = await p.then(() => undefined, (err: unknown) => err);
+    expect(e).toBeInstanceOf(DomainError);
+    expect((e as DomainError).message).not.toContain(PORT_TEXT);
+    return (e as DomainError).code;
+  };
+
+  it.each(['create', 'rotate', 'delete', 'replay', 'list'])('%s: an unavailable port is PROVIDER_UNAVAILABLE', async (op) => {
+    expect(await refusal(calls[op]!(failing('PROVIDER_UNAVAILABLE'), await seeded()))).toBe('PROVIDER_UNAVAILABLE');
+  });
+
+  it.each(['create', 'rotate', 'delete', 'replay'])('%s: a request the port does not accept is VALIDATION_FAILED', async (op) => {
+    expect(await refusal(calls[op]!(failing('VALIDATION_FAILED'), await seeded()))).toBe('VALIDATION_FAILED');
+  });
+
+  it.each([['create', 'IDEMPOTENCY_CONFLICT'], ['rotate', 'NOT_FOUND'], ['replay', 'NOT_FOUND']])('%s: an endpoint the port does not have is %s', async (op, code) => {
+    expect(await refusal(calls[op]!(failing('UNKNOWN_ENDPOINT'), await seeded()))).toBe(code);
+  });
+
+  it('replay: a message the port does not have is NOT_FOUND', async () => {
+    expect(await refusal(calls['replay']!(failing('UNKNOWN_MESSAGE'), await seeded()))).toBe('NOT_FOUND');
+  });
+
+  it('delete: an endpoint the port does not have leaves our list and the call succeeds', async () => {
+    const x = await seeded();
+    const s = failing('UNKNOWN_ENDPOINT');
+    expect(await s.deleteEndpoint(x.inst, x.endpointId)).toBe(true);
+    expect(await s.endpoints(x.inst)).toEqual([]);
+  });
+
+  it('delete: while the port is unavailable the endpoint stays in our list', async () => {
+    const x = await seeded();
+    await expect(failing('PROVIDER_UNAVAILABLE').deleteEndpoint(x.inst, x.endpointId)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect((await svc.endpoints(x.inst)).map((e) => e.endpointId)).toEqual([x.endpointId]);
+  });
+
+  it('list: a message the port does not know has no attempts, and the others keep theirs', async () => {
+    const x = await seeded();
+    const other = `msg_known_${x.inst}`;
+    await db.query('insert into notify.outbound_message (message_id, outbox_id, institution_id, event_type, sent_at) values ($1, $2, $3, $4, $5)', [other, Number.parseInt(x.inst.slice(-10), 16) + 1, x.inst, 'collection.paid', new Date(clock.now().getTime() - 1000)]);
+    const attempt = { attemptId: 'att_1', messageId: other, endpointId: x.endpointId, attemptNumber: 1, status: 'succeeded', at: clock.now().toISOString() } as const;
+    const port = { listAttempts: async (id: string) => (id === other ? [attempt] : fails('UNKNOWN_MESSAGE')()) } as unknown as EventsPort;
+    const listed = await new OutboundEventsService(db, port, ON).messages(x.inst);
+    expect(listed.map((m) => [m.messageId, m.attempts])).toEqual([[x.messageId, []], [other, [attempt]]]);
+  });
+
+  it('publish passes the port\'s own error to the publisher', async () => {
+    const m: OutboxMessage = { id: '920001', aggregate: 'collection', aggregateId: uuidv7(), type: 'collection.paid', payload: { institutionId }, createdAt: clock.now().toISOString() };
+    await expect(failing('PROVIDER_UNAVAILABLE').publish(m)).rejects.toBeInstanceOf(EventsError);
   });
 });

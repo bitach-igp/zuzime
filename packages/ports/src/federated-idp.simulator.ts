@@ -1,5 +1,5 @@
 // FederatedIdPPort simulator. Fixtures: a code of the form `ok:<subject>[:relay]` succeeds
-// (`:relay` yields an Apple private-relay address); `outage` -> PROVIDER_UNAVAILABLE; anything else -> INVALID_CODE.
+// (`:relay` stands for an Apple private-relay account, which reads like any other); `outage` -> PROVIDER_UNAVAILABLE; anything else -> INVALID_CODE.
 import { IdempotencyStore, Sequence } from './base.ts';
 import { FederatedIdPError, type FederatedAuthorization, type FederatedIdentity, type FederatedIdPPort, type FederatedProvider } from './federated-idp.ts';
 
@@ -18,7 +18,7 @@ export class FederatedIdPSimulator implements FederatedIdPPort {
   async authorizationUrl(provider: FederatedProvider, input: { state: string; nonce: string; redirectUri: string }): Promise<FederatedAuthorization> {
     if (!(provider in ENDPOINTS)) throw new FederatedIdPError('UNSUPPORTED_PROVIDER', provider);
     this.pendingNonces.set(input.state, input.nonce);
-    const q = new URLSearchParams({ response_type: 'code', state: input.state, nonce: input.nonce, redirect_uri: input.redirectUri, scope: 'openid email name' });
+    const q = new URLSearchParams({ response_type: 'code', state: input.state, nonce: input.nonce, redirect_uri: input.redirectUri, ...(provider === 'google' ? { scope: 'openid' } : {}) });
     return { provider, url: `${ENDPOINTS[provider]}?${q}`, state: input.state, nonce: input.nonce };
   }
 
@@ -28,16 +28,7 @@ export class FederatedIdPSimulator implements FederatedIdPPort {
     if (!m) throw new FederatedIdPError('INVALID_CODE', 'Code not recognised');
     const tokenNonce = m[4] ?? input.nonce;
     if (tokenNonce !== input.nonce) throw new FederatedIdPError('NONCE_MISMATCH', 'id_token nonce does not match');
-    const subject = `${provider}:${m[1]}`;
-    const relay = provider === 'apple' && Boolean(m[2]);
-    return {
-      provider,
-      subject,
-      email: relay ? `${m[1]}@privaterelay.appleid.com` : `${m[1]}@example.com`,
-      emailVerified: true,
-      isPrivateRelay: relay,
-      refreshToken: `rt_${provider}_${m[1]}`,
-    };
+    return { provider, subject: `${provider}:${m[1]}`, refreshToken: `rt_${provider}_${m[1]}` };
   }
 
   /** Identity tokens use the code grammar `ok:<subject>[:relay][:nonce=<n>]`; `badaud`, `expired` and `badsig` are rejected like the real checks. */

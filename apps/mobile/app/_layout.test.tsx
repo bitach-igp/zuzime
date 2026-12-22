@@ -201,6 +201,39 @@ describe('routing on the session', () => {
     expect(unsettledOrder.get().key).toBeUndefined();
   });
 
+  it('signing out ends the waiting notification saves (T-1844)', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { createNotificationsModel } = await import('./settings/notifications.model.ts');
+    const deps = createRootDeps(config);
+    const router = memoryRouter('/');
+    deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+    const { rerender } = render(<RootLayoutView deps={deps} router={router} segments={['(tabs)', 'home']} />);
+    const stored = { language: null, effectiveLanguage: 'en' as const, optOut: [], timeZone: 'Asia/Jerusalem', quietHours: null, alwaysOn: [] };
+    const sent: unknown[] = [];
+    let answer = (): void => undefined;
+    const model = createNotificationsModel({ notificationPreferences: { get: async () => stored, set: (patch) => (sent.push(patch), new Promise((resolve) => (answer = () => resolve(stored)))) } });
+    await model.load();
+    void model.setReceive('money', false);
+    void model.setReceive('service', false);
+    await act(async () => undefined);
+    deps.session.signOut();
+    rerender(<RootLayoutView deps={deps} router={router} segments={['(auth)', 'sign-in']} />);
+    await act(async () => answer());
+    expect(sent).toEqual([{ optOut: ['money'] }]);
+  });
+
+  it('a launch that is still signed out leaves a load of the notification settings alone (T-1844)', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { createNotificationsModel } = await import('./settings/notifications.model.ts');
+    const stored = { language: null, effectiveLanguage: 'en' as const, optOut: [], timeZone: 'Asia/Jerusalem', quietHours: null, alwaysOn: [] };
+    const model = createNotificationsModel({ notificationPreferences: { get: async () => stored, set: async () => stored } });
+    // A screen below the layout runs its effects first, so its load has begun when the layout's run.
+    void model.load();
+    render(<RootLayoutView deps={createRootDeps(config)} router={memoryRouter('/')} segments={['settings', 'notifications']} />);
+    await act(async () => undefined);
+    expect(model.store.get().status).toBe('ready');
+  });
+
   it('an assistant\'s consent request survives sign-in; nothing else does (T-1017)', async () => {
     const { RootLayoutView, createRootDeps, resumable } = await layoutFor('preview');
     expect([resumable(['connect', '[id]'], { id: 'req 1' }), resumable(['pay'], { id: 'x' }), resumable(['connect', '[id]'], {})]).toEqual(['/connect/req%201', undefined, undefined]);
