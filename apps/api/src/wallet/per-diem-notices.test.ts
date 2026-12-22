@@ -1571,6 +1571,48 @@ describe('T-1846: a per-diem notice is in the member\'s language (REQ-NOT-001)',
     });
   });
 
+  // No plan is stored for a row left unmarked, so the run that sends it reads the language again; the key does not name the language.
+  describe.each([{ source: 'the bank listing', projection: false }, { source: 'the projection', projection: true }])('a row left unmarked, on $source', ({ projection }) => {
+    const oneRow = async (notifyAt?: () => Date) => {
+      const w = world({ projection, ...(notifyAt ? { notifyAt } : {}) });
+      const s = await w.student();
+      await chose(s.party, 'en');
+      w.bank.credit(s.accountRef, USD(100n));
+      if (projection) await w.ingest(s);
+      return { w, s };
+    };
+    /** The key of the row's SMS, as the bank path or the projection path names it. */
+    const keyOf = async (w: ReturnType<typeof world>, s: { accountRef: string; enrolment: string }) => {
+      if (!projection) return noticeKey(noticeHash(w.provider, (await collect(w.bank, s.accountRef))[0]!.transactionRef));
+      const r = await db.query<{ id: string }>('select e.id from ledger.projection_entry e join ledger.projection_account a on a.id = e.account_id where a.subject_id = $1', [s.enrolment]);
+      return noticeKey(entryNoticeHash(r.rows[0]!.id));
+    };
+
+    it('a notice whose send threw is sent once by a later run, in the language of that moment, under the same key', async () => {
+      const { w, s } = await oneRow();
+      w.sms.failNext = 1;
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, failed: 1 });
+      await chose(s.party, 'he');
+      expect((await w.sweeper().sweep(later(5))).sent).toBe(1);
+      expect((await w.sweeper().sweep(later(10))).sent).toBe(0);
+      expect(told(w, s.phone!)).toEqual([[CREDIT_TEMPLATE, 'he']]);
+      const key = await keyOf(w, s);
+      expect(w.sms.smsKeys).toEqual([key, key]);
+    });
+
+    it('a deferred notice is sent once by a later run, in the language of that moment, under the same key', async () => {
+      let at = new Date('2026-12-07T21:30:00Z'); // 23:30 in Asia/Jerusalem
+      const { w, s } = await oneRow(() => at);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, deferred: 1 });
+      await chose(s.party, 'he');
+      at = new Date('2026-12-08T06:00:00Z'); // 08:00, quiet hours over
+      expect((await w.sweeper().sweep(NOW)).sent).toBe(1);
+      expect((await w.sweeper().sweep(NOW)).sent).toBe(0);
+      expect(told(w, s.phone!)).toEqual([[CREDIT_TEMPLATE, 'he']]);
+      expect(w.sms.smsKeys).toEqual([await keyOf(w, s)]);
+    });
+  });
+
   it('a retried notice keeps its text', async () => {
     const w = world();
     w.sms.queuePush = true;
@@ -1592,6 +1634,18 @@ describe('T-1846: a per-diem notice is in the member\'s language (REQ-NOT-001)',
     const r = await db.query<{ created_at: string | Date }>('select created_at from ops.workflow_marker where kind = $1 and value like $2', [RECEIPT_MARKER_KIND, `%${party}%`]);
     return new Date(new Date(r.rows[0]!.created_at).getTime() + RECEIPT_MIN_AGE_MS + 1000);
   };
+
+  it('a receipt that holds an unknown language is told in the member\'s current language', async () => {
+    const w = world();
+    const s = await w.student();
+    await chose(s.party, 'he');
+    const h = noticeHash(w.provider, 'unknown-language');
+    const value = JSON.stringify({ messageId: 'm-unknown', deviceId: 'dev-0', partyId: s.party, tokenHash: 'x', amount: '100', currency: 'USD', template: CREDIT_TEMPLATE, locale: 'fr' });
+    await putMarker(db, { kind: RECEIPT_MARKER_KIND, subjectId: noticeSubjectId(h), value, claim: h });
+    await putMarker(db, { kind: RECEIPT_FAILED_KIND, subjectId: noticeSubjectId(h), value: 'PROVIDER_UNAVAILABLE' });
+    expect((await w.sweeper().sweep(NOW)).receiptFallbacks).toBe(1);
+    expect(told(w, s.phone!)).toEqual([[CREDIT_TEMPLATE, 'he']]);
+  });
 
   it('a receipt that holds no language is told in the member\'s language of that moment, read once for all of them', async () => {
     const w = world();
