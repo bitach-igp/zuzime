@@ -3,7 +3,7 @@
 // The app checks only the shape of what was typed; the server decides.
 import { format, money, toWire, type Money } from '@zuz/domain';
 import { ApiError } from '@zuz/sdk';
-import { errorIs, problemMoney, problemOf, type Payout, type PayoutsApi, type StatusApi, type WalletApi } from '../../src/api.ts';
+import { errorIs, problemMoney, problemOf, type MemberPayout, type Payout, type PayoutsApi, type StatusApi, type WalletApi } from '../../src/api.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { needsPasskey } from '../card/card.model.ts';
@@ -50,7 +50,7 @@ export interface PayoutState {
 }
 
 export interface PayoutDeps {
-  payouts: PayoutsApi;
+  payouts: Pick<PayoutsApi, 'create'>;
   status: StatusApi;
   wallet: Pick<WalletApi, 'listAccounts'>;
   newKey: () => string;
@@ -251,3 +251,120 @@ export function createPayoutModel(deps: PayoutDeps): PayoutModel {
     },
   };
 }
+
+// The member's payouts, and one of them with its cancel (T-1776, REQ-PO-001, REQ-PO-002). What a screen says about a payout is what
+// the server last answered; a cancel with no answer is unknown until a read says otherwise.
+
+const STATES = ['cooling_off', 'awaiting_second_approval', 'submitted', 'processing', 'settled', 'failed', 'reversed', 'cancelled'] as const;
+/** 'rejected' is not in the member's contract; an approval that was turned down reads as failed. A state this app does not know gets general words. */
+export const stateKey = (state: string): CopyKey => {
+  const known = state === 'rejected' ? 'failed' : STATES.find((x) => x === state);
+  return known ? `payout.state.${known}` : 'payout.state.other';
+};
+
+const FAILURES = ['INVALID_PAYEE', 'ACCOUNT_CLOSED', 'INSUFFICIENT_FUNDS', 'PROVIDER_UNAVAILABLE', 'APPROVAL_EXPIRED', 'REJECTED'] as const;
+/** The server's code only picks one of our lines: it is never shown. */
+export const failureKey = (code: string | undefined): CopyKey => {
+  const known = FAILURES.find((f) => f === code);
+  return known ? `payout.failure.${known}` : 'payout.failure.other';
+};
+
+export interface PayoutListState {
+  mode: 'loading' | 'ready' | 'off' | 'error';
+  items: readonly MemberPayout[];
+  next?: string | undefined;
+  busy: boolean;
+  moreFailed: boolean;
+}
+
+export function createPayoutListModel(deps: { payouts: Pick<PayoutsApi, 'list'> }) {
+  const store = createStore<PayoutListState>({ mode: 'loading', items: [], busy: false, moreFailed: false });
+  const failed = (e: unknown, otherwise: Partial<PayoutListState>) => store.patch(errorIs(e, { code: 'FEATURE_OFF' }) ? { mode: 'off', items: [], next: undefined, busy: false } : { ...otherwise, busy: false });
+  return {
+    store,
+    async load() {
+      store.patch({ mode: 'loading', moreFailed: false });
+      try {
+        const page = await deps.payouts.list();
+        store.patch({ mode: 'ready', items: page.items, next: page.nextCursor });
+      } catch (e) {
+        failed(e, { mode: 'error' });
+      }
+    },
+    async more() {
+      const s = store.get();
+      if (s.busy || !s.next) return;
+      store.patch({ busy: true, moreFailed: false });
+      try {
+        const page = await deps.payouts.list(s.next);
+        store.patch({ items: [...s.items, ...page.items], next: page.nextCursor, busy: false });
+      } catch (e) {
+        failed(e, { moreFailed: true });
+      }
+    },
+  };
+}
+export type PayoutListModel = ReturnType<typeof createPayoutListModel>;
+
+export interface PayoutDetailState {
+  mode: 'loading' | 'ready' | 'off' | 'missing' | 'error';
+  payout?: MemberPayout | undefined;
+  /** The member pressed Cancel and is being asked once more. */
+  asking: boolean;
+  busy: boolean;
+  problem?: CopyKey | undefined;
+  /** The read after a cancel failed, so what is shown may be behind. */
+  stale: boolean;
+}
+
+export function createPayoutDetailModel(deps: { payouts: Pick<PayoutsApi, 'get' | 'cancel'>; id: string; newKey: () => string }) {
+  const store = createStore<PayoutDetailState>({ mode: 'loading', asking: false, busy: false, stale: false });
+  /** One key for this payout's cancel, however often it is pressed. */
+  let key: string | undefined;
+
+  const gone = (e: unknown): 'off' | 'missing' | undefined => (errorIs(e, { code: 'FEATURE_OFF' }) ? 'off' : errorIs(e, { code: 'NOT_FOUND' }) ? 'missing' : undefined);
+
+  const readAgain = async (problem: CopyKey) => {
+    try {
+      const payout = await deps.payouts.get(deps.id);
+      // A payout the server calls cancelled leaves nothing to explain.
+      store.patch({ payout, problem: payout.state === 'cancelled' ? undefined : problem, stale: false, busy: false });
+    } catch (e) {
+      const mode = gone(e);
+      store.patch(mode ? { mode, payout: undefined, busy: false } : { problem, stale: true, busy: false });
+    }
+  };
+
+  return {
+    store,
+    async load() {
+      store.patch({ mode: 'loading', asking: false });
+      try {
+        store.patch({ mode: 'ready', payout: await deps.payouts.get(deps.id), problem: undefined, stale: false });
+      } catch (e) {
+        store.patch({ mode: gone(e) ?? 'error' });
+      }
+    },
+    ask() {
+      const s = store.get();
+      if (!s.busy && s.payout?.cancellable) store.patch({ asking: true });
+    },
+    keep: () => store.patch({ asking: false }),
+    async cancel() {
+      const s = store.get();
+      // `asking` is only ever set by `ask`, which needs `cancellable`.
+      if (s.busy || !s.asking || !s.payout) return;
+      key ??= deps.newKey();
+      store.patch({ asking: false, busy: true, problem: undefined });
+      try {
+        const answer = await deps.payouts.cancel(deps.id, key);
+        const { cancellable: _, scheduledFor: __, ...kept } = s.payout;
+        store.patch({ payout: { ...kept, state: answer.state, ...(answer.scheduledFor ? { scheduledFor: answer.scheduledFor } : {}) }, stale: false, busy: false });
+      } catch (e) {
+        const unknown = !(e instanceof ApiError) || e.status >= 500;
+        await readAgain(unknown ? 'payout.cancel.unknown' : errorIs(e, { status: 409 }) ? 'payout.cancel.moved' : 'common.error.generic');
+      }
+    },
+  };
+}
+export type PayoutDetailModel = ReturnType<typeof createPayoutDetailModel>;

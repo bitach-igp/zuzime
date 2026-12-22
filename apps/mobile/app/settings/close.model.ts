@@ -4,7 +4,7 @@
 // once. Holds, an overdrawn purse or a failed refund block the close and say why. The close takes a
 // passkey step-up and runs once per attempt key; "already closing" is progress, not an error.
 import { format, fromWire, type Money } from '@zuz/domain';
-import { errorIs, type Closure, type ClosureApi } from '../../src/api.ts';
+import { errorIs, type Closure, type ClosureApi, type StatusApi } from '../../src/api.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 
@@ -24,6 +24,8 @@ export interface CloseState {
   attemptKey?: string | undefined;
   error?: Problem | undefined;
   notice?: Problem | undefined;
+  /** Payouts answered ok; unread counts as not. */
+  payoutsOn?: boolean | undefined;
 }
 
 /** One copy key per blocked reason the SDK knows: a reason added to the contract without copy fails typecheck. */
@@ -49,6 +51,13 @@ export function phaseOf(c: Closure): Phase {
   return refundPlan(c).length > 0 ? 'refund_first' : 'empty';
 }
 
+/** Shekels with no load behind them can leave as a payout (T-1776): the one block with a way on besides support. */
+export const offersPayout = (c: Closure, payoutsOn: boolean): boolean =>
+  payoutsOn && c.state === 'blocked' && c.blockedReason === 'NO_REFUND_SOURCE' && refundPlan(c).some((m) => m.currency === 'ILS');
+
+/** The blocked words: where the payout button shows they name it first, otherwise support is the way on. */
+export const blockedBody = (reason: NonNullable<Closure['blockedReason']>, payout: boolean): CopyKey => (payout ? 'close.blocked.NO_REFUND_SOURCE.payout' : blockedCopy(reason));
+
 /** "$30.00 and ₪120.00": the plan, in the member's words. */
 export const amountsText = (amounts: readonly Money[], locale: Locale): string => amounts.map((m) => fmt(m, locale)).join(locale === 'he' ? ' ו־' : ' and ');
 
@@ -58,7 +67,7 @@ export interface CloseModel {
   close(): Promise<void>;
 }
 
-export function createCloseModel(deps: { closure: ClosureApi; newKey: () => string }): CloseModel {
+export function createCloseModel(deps: { closure: ClosureApi; status?: StatusApi; newKey: () => string }): CloseModel {
   const store = createStore<CloseState>({ mode: 'loading', busy: false, needsStepUp: false });
 
   const load = async (notice?: Problem) => {
@@ -73,7 +82,8 @@ export function createCloseModel(deps: { closure: ClosureApi; newKey: () => stri
     store,
     async load() {
       store.patch({ error: undefined });
-      await load();
+      const payoutsOn = deps.status?.get().then((s) => s.capabilities.payouts === 'ok', () => false) ?? false;
+      await Promise.all([load(), Promise.resolve(payoutsOn).then((on) => store.patch({ payoutsOn: on }))]);
     },
 
     async close() {

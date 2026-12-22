@@ -5,7 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Closure, ClosureApi } from '../../src/api.ts';
 import { t } from '../../src/i18n.ts';
-import { amountsText, BLOCKED_COPY, blockedCopy, createCloseModel, phaseOf, refundPlan } from './close.model.ts';
+import { amountsText, BLOCKED_COPY, blockedBody, blockedCopy, createCloseModel, offersPayout, phaseOf, refundPlan } from './close.model.ts';
 
 class Problem extends Error {
   readonly code: string;
@@ -125,5 +125,38 @@ describe('blocked copy (T-1334, TST-WAL-010, TST-WAL-011)', () => {
   it('a blocked closure with PER_DIEM_OPEN and empty purses is blocked, not empty: no Close button', () => {
     const empty = [{ currency: 'USD' as const, available: usd('0'), holds: usd('0') }, { currency: 'ILS' as const, available: ils('0'), holds: ils('0') }];
     expect(phaseOf(closure({ state: 'blocked', blockedReason: 'PER_DIEM_OPEN', balances: empty }))).toBe('blocked');
+  });
+});
+
+describe('pay out before closing (T-1776, TST-WAL-005)', () => {
+  const purses = (shekels: string) => [{ currency: 'USD' as const, available: usd('3000'), holds: usd('0') }, { currency: 'ILS' as const, available: ils(shekels), holds: ils('0') }];
+  const blocked = (blockedReason: keyof typeof BLOCKED_COPY, shekels: string) => closure({ state: 'blocked', blockedReason, balances: purses(shekels) });
+
+  it('the button shows for one case only: no refund source, shekels available, payouts on', () => {
+    for (const reason of Object.keys(BLOCKED_COPY) as (keyof typeof BLOCKED_COPY)[]) {
+      for (const shekels of ['12000', '0', '-5']) {
+        for (const on of [true, false]) expect(offersPayout(blocked(reason, shekels), on), `${reason} ${shekels} ${on}`).toBe(reason === 'NO_REFUND_SOURCE' && shekels === '12000' && on);
+      }
+    }
+    expect(offersPayout(closure({ balances: purses('12000') }), true)).toBe(false);
+  });
+
+  it('the words name the payout exactly where the button shows, and point at support everywhere else', () => {
+    for (const reason of Object.keys(BLOCKED_COPY) as (keyof typeof BLOCKED_COPY)[]) {
+      for (const shekels of ['12000', '0']) {
+        for (const on of [true, false]) {
+          const c = blocked(reason, shekels);
+          expect(blockedBody(reason, offersPayout(c, on)), `${reason} ${shekels} ${on}`).toBe(offersPayout(c, on) ? 'close.blocked.NO_REFUND_SOURCE.payout' : blockedCopy(reason));
+        }
+      }
+    }
+    expect(t('close.blocked.NO_REFUND_SOURCE.payout', 'en')).toMatch(/pay out your shekels to a bank account first/);
+    expect(t('close.blocked.NO_REFUND_SOURCE.payout', 'he')).toContain('לחשבון בנק');
+  });
+
+  it.each([['ok', true], ['degraded', false], ['off', false], ['unread', false]] as const)('payouts %s: the model says on=%s, and the closure still shows', async (payouts, on) => {
+    const model = createCloseModel({ closure: { get: async () => blocked('NO_REFUND_SOURCE', '12000'), close: async () => closure() }, status: { get: async () => (payouts === 'unread' ? Promise.reject(new TypeError('network')) : ({ capabilities: { payouts } }) as never) }, newKey: () => 'key-00000000' });
+    await model.load();
+    expect(model.store.get()).toMatchObject({ mode: 'ready', payoutsOn: on });
   });
 });
