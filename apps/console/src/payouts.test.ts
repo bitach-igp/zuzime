@@ -4,6 +4,7 @@
 // a step-up keeps the attempt key; more than the account holds is caught before the call.
 import { describe, expect, it } from 'vitest';
 import type { Result } from './api.ts';
+import { COPY } from './i18n.ts';
 import { approvePayout, canDecide, checkDraft, destination, parseShekels, rejectPayout, submitPayout, type InstitutionPayout, type PayoutDeps, type PayoutRequest } from './payouts.ts';
 import { withStepUp } from './step-up.ts';
 
@@ -48,6 +49,16 @@ describe('I09 payouts (T-0612)', () => {
     expect(checkDraft({ amountText: '6,000.50', reference: ' roof ' }, 1_000_000n)).toEqual({ ok: true, body: { amount: { minor: '600050', currency: 'ILS' }, reference: 'roof' } });
     expect(checkDraft({ amountText: '10000.01', reference: 'r' }, 1_000_000n)).toEqual({ ok: false, problems: ['over_balance'] });
     expect([parseShekels('0'), parseShekels('1.234'), parseShekels('12.5')]).toEqual([undefined, undefined, 1_250n]);
+  });
+
+  it('an amount that is not one shekel amount is refused and never sent (TST-PO-001)', async () => {
+    for (const amountText of ['1,50', '1 50', '0,500', '1,0,00', '$100']) {
+      const { deps, calls } = fake([]);
+      expect(await submitPayout(deps, { amountText, reference: 'r' }, 10_000_000n), amountText).toEqual({ kind: 'invalid', problems: ['amount'] });
+      expect(calls.create).toEqual([]);
+    }
+    expect([parseShekels('20,000.50'), parseShekels('₪250'), parseShekels('90,071,992,547,409.93')]).toEqual([2_000_050n, 25_000n, 9_007_199_254_740_993n]);
+    expect([COPY.en['payouts.form.problem.amount'], COPY.he['payouts.form.problem.amount']]).toEqual(['Enter an amount above zero, like 1,250.00.', 'הזינו סכום גדול מאפס, למשל 1,250.00.']);
   });
 
   it('a new payee over ₪2,000 comes back cooling off with its end time; the step-up keeps the attempt key', async () => {
