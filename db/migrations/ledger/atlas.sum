@@ -1,4 +1,4 @@
-h1:SZhwOUIDtWmx5bNsNi9B0ysBle5w3JP6onYuXOk/rss=
+h1:XKT7Njjqs9gN8N9NLd4MLmOzo9yoDowEHY4VvysEB4s=
 0001_init.sql h1:ZrrdW7mXkbbIJynu5sFLd2v9tyEB7eNKAr5IFKdeREU=
 0002_ops_cases.sql h1:bRigLmpekJbcbckrtq4u+CpvpxE74ykwBAn5BYDGWXA=
 0003_transfers.sql h1:bJpjeMI+oWyJCk+436SDn0P19BEr8y5kUFEbdFsYWiU=
@@ -57,3 +57,4 @@ h1:SZhwOUIDtWmx5bNsNi9B0ysBle5w3JP6onYuXOk/rss=
 0056_staff_change_approval_kind.sql h1:qe/3GLocJZhcJsGdvmTHklvO9iVa/GUetO2WAC1N9xA=
 0057_staff_cutover_expiry.sql h1:K8Dh8em3is1eF+e7WQVV32rtiECDjmWPE46FZ2EgfWg=
 0058_staff_cutover_expiry_repeat.sql h1:wCRNm4O7+A3KNww/t2yikyYnIMPXH5wbk40iZFyLITE=
+0059_per_diem_send.sql h1:DbkjFz8OkypUPOQSVHGKTfmECy6uj1OIX0e9ipfPK3M=

@@ -1,0 +1,275 @@
+// TST-PAY-005 and TST-PAY-001 (T-1730, REQ-PAY-001, REQ-PAY-005): the record of a member's per-diem send, over every migration in PGlite.
+// PGlite runs one transaction at a time, so the two-callers case proves the `where state = from` guard, not a lock between two connections.
+import { randomUUID } from 'node:crypto';
+import { uuidv7 } from '@zuz/domain';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { insertSend, lockSend, moveSend, publicSend, sendById, sendByKey, type NewPerDiemSend, type SendState } from './per-diem-send-store.ts';
+
+let db: TestDatabase;
+beforeAll(async () => {
+  db = await createTestDatabase();
+}, 60_000);
+afterAll(async () => {
+  await db.close();
+});
+
+const NOW = new Date('2026-12-22T12:00:00Z');
+const LATER = new Date('2026-12-22T14:00:00Z');
+const STATES: readonly SendState[] = ['held', 'started', 'settled', 'returned', 'failed', 'cancelled'];
+const ENDED: readonly SendState[] = ['settled', 'returned', 'failed', 'cancelled'];
+const ALLOWED: readonly string[] = ['held>started', 'held>cancelled', 'held>failed', 'started>settled', 'started>returned', 'started>failed'];
+
+const input = (over: Partial<NewPerDiemSend> = {}): NewPerDiemSend => ({
+  fromPartyId: randomUUID(),
+  idempotencyKey: `key-${randomUUID()}`,
+  senderEnrolmentId: randomUUID(),
+  recipientEnrolmentId: randomUUID(),
+  toPartyId: randomUUID(),
+  amount: { minor: 2_500n, currency: 'USD' },
+  market: 'IL',
+  state: 'started',
+  now: NOW,
+  ...over,
+});
+const heldInput = (over: Partial<NewPerDiemSend> = {}): NewPerDiemSend => input({ state: 'held', holdReleasesAt: LATER, ...over });
+const insert = (i: NewPerDiemSend) => db.transaction((tx) => insertSend(tx, i));
+const move = (id: string, from: SendState, to: SendState, extra: Parameters<typeof moveSend>[4] = { now: LATER }) =>
+  db.transaction((tx) => moveSend(tx, id, from, to, extra));
+const rows = async (partyId: string): Promise<number> =>
+  (await db.query<{ n: number }>('select count(*)::int as n from ops.per_diem_send where from_party_id = $1', [partyId])).rows[0]!.n;
+
+/** A send in the given state, reached only through the allowed moves. */
+async function sendIn(state: SendState): Promise<string> {
+  const s = await insert(state === 'held' || state === 'cancelled' ? heldInput() : input());
+  if (state !== s.state) expect(await move(s.id, s.state, state)).toBe(true);
+  return s.id;
+}
+
+/** A raw insert that goes around the store, so that each check is seen to refuse on its own. */
+function raw(over: Record<string, unknown>): Promise<unknown> {
+  const row: Record<string, unknown> = {
+    id: uuidv7(NOW),
+    workflow_id: randomUUID(),
+    from_party_id: randomUUID(),
+    idempotency_key: `key-${randomUUID()}`,
+    sender_enrolment_id: randomUUID(),
+    recipient_enrolment_id: randomUUID(),
+    to_party_id: randomUUID(),
+    amount_minor: '100',
+    currency: 'USD',
+    market: 'IL',
+    state: 'started',
+    created_at: NOW,
+    updated_at: NOW,
+    ...over,
+  };
+  const cols = Object.keys(row);
+  return db.query(`insert into ops.per_diem_send (${cols.join(', ')}) values (${cols.map((_, i) => `$${i + 1}`).join(', ')})`, Object.values(row));
+}
+
+describe('the record (TST-PAY-001)', () => {
+  it('reads back every field by id and by the member key', async () => {
+    const i = heldInput({
+      note: 'lunch',
+      category: 'soldier',
+      israelConnection: new Uint8Array([1, 2, 3]),
+      recipientName: new Uint8Array([4, 5]),
+      qualificationBasis: 'military_service',
+      organizationId: 'org-1',
+      amount: { minor: 9_007_199_254_740_993n, currency: 'USD' },
+    });
+    const s = await insert(i);
+    const { now, ...asked } = i;
+    expect(s).toEqual({ ...asked, id: s.id, workflowId: s.workflowId, createdAt: now, updatedAt: now });
+    expect(await sendById(db, s.id)).toEqual(s);
+    expect(await sendByKey(db, i.fromPartyId, i.idempotencyKey)).toEqual(s);
+    expect(await db.transaction((tx) => lockSend(tx, s.id))).toEqual(s);
+  });
+
+  it('leaves out what was not given, and answers nothing for an unknown id, key or member', async () => {
+    const s = await insert(input());
+    for (const absent of ['note', 'holdReleasesAt', 'failureCode', 'endedAt', 'category', 'israelConnection', 'recipientName', 'qualificationBasis', 'organizationId']) {
+      expect(s).not.toHaveProperty(absent);
+    }
+    expect(await sendById(db, uuidv7(NOW))).toBeUndefined();
+    expect(await sendByKey(db, s.fromPartyId, 'another-key')).toBeUndefined();
+    expect(await sendByKey(db, randomUUID(), s.idempotencyKey)).toBeUndefined();
+    expect(await db.transaction((tx) => lockSend(tx, uuidv7(NOW)))).toBeUndefined();
+  });
+});
+
+describe('ids and keys (TST-PAY-005)', () => {
+  it('one key used twice by one member is one row', async () => {
+    const first = input();
+    const s = await insert(first);
+    await expect(insert(input({ fromPartyId: first.fromPartyId, idempotencyKey: first.idempotencyKey }))).rejects.toThrow(/duplicate key/);
+    expect(await rows(first.fromPartyId)).toBe(1);
+    expect((await sendByKey(db, first.fromPartyId, first.idempotencyKey))?.id).toBe(s.id);
+  });
+
+  it('the same key from two members is two rows', async () => {
+    const a = await insert(input({ idempotencyKey: 'shared-key-1' }));
+    const b = await insert(input({ idempotencyKey: 'shared-key-1' }));
+    expect(b.id).not.toBe(a.id);
+    expect((await sendByKey(db, a.fromPartyId, 'shared-key-1'))?.id).toBe(a.id);
+    expect((await sendByKey(db, b.fromPartyId, 'shared-key-1'))?.id).toBe(b.id);
+  });
+
+  it('mints two different ids, neither made from the key', async () => {
+    const i = input();
+    const a = await insert(i);
+    const b = await insert(input());
+    expect(a.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7/); // UUIDv7: the public id
+    expect(a.workflowId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4/); // random, not derived from time or the key
+    expect(a.workflowId).not.toBe(a.id);
+    expect(b.workflowId).not.toBe(a.workflowId);
+    for (const id of [a.id, a.workflowId]) expect(id).not.toContain(i.idempotencyKey);
+  });
+
+  it('refuses a second row under one workflow id', async () => {
+    const s = await insert(input());
+    await expect(raw({ workflow_id: s.workflowId })).rejects.toThrow(/unique/);
+  });
+});
+
+describe('checks', () => {
+  const party = randomUUID();
+  const enrolment = randomUUID();
+  const same = randomUUID();
+  it.each([
+    ['ILS', { currency: 'ILS' }, /currency/],
+    ['zero', { amount_minor: '0' }, /amount_minor/],
+    ['a negative amount', { amount_minor: '-1' }, /amount_minor/],
+    ['a self-send by party', { from_party_id: party, to_party_id: party }, /check/],
+    ['a self-send by enrolment', { sender_enrolment_id: enrolment, recipient_enrolment_id: enrolment }, /check/],
+    ['held with no release time', { state: 'held' }, /check/],
+    ['equal ids', { id: same, workflow_id: same }, /check/],
+    ['a 141-character note', { note: 'x'.repeat(141) }, /note/],
+    ['an unknown state', { state: 'pending' }, /check/],
+    ['an end time on a started row', { ended_at: NOW }, /check/],
+    ['an end time on a held row', { state: 'held', hold_releases_at: LATER, ended_at: NOW }, /check/],
+    ...ENDED.map((state) => [`${state} with no end time`, { state }, /check/] as [string, Record<string, unknown>, RegExp]),
+  ] as [string, Record<string, unknown>, RegExp][])('refuses %s', async (_name, over, why) => {
+    await expect(raw(over)).rejects.toThrow(why);
+  });
+
+  it('takes a good row, with a note of 140 characters', async () => {
+    await expect(raw({ note: 'x'.repeat(140) })).resolves.toBeDefined();
+    for (const state of ENDED) await expect(raw({ state, ended_at: NOW })).resolves.toBeDefined();
+  });
+
+  it('has the three indexes', async () => {
+    const r = await db.query<{ indexdef: string }>(`select indexdef from pg_indexes where schemaname = 'ops' and tablename = 'per_diem_send'`);
+    const defs = r.rows.map((row) => row.indexdef).join('\n');
+    expect(defs).toContain('(from_party_id, created_at DESC)');
+    expect(defs).toContain('(to_party_id, created_at DESC)');
+    expect(defs).toContain("(market, created_at, id) WHERE (state = ANY (ARRAY['held'::text, 'started'::text]))");
+  });
+});
+
+describe('grants (club_app)', () => {
+  it('inserts, reads, locks and moves a send', async () => {
+    const i = heldInput();
+    const end = await db.asRole('club_app', async () => {
+      const s = await insert(i);
+      expect((await db.transaction((tx) => lockSend(tx, s.id)))?.state).toBe('held');
+      expect(await move(s.id, 'held', 'failed', { now: LATER, failureCode: 'NOT_SENT' })).toBe(true);
+      return sendById(db, s.id);
+    });
+    expect(end).toMatchObject({ state: 'failed', failureCode: 'NOT_SENT', updatedAt: LATER, endedAt: LATER });
+  });
+
+  it.each([
+    'id',
+    'workflow_id',
+    'from_party_id',
+    'idempotency_key',
+    'sender_enrolment_id',
+    'recipient_enrolment_id',
+    'to_party_id',
+    'amount_minor',
+    'currency',
+    'note',
+    'market',
+    'category',
+    'israel_connection',
+    'recipient_name',
+    'qualification_basis',
+    'organization_id',
+    'created_at',
+  ])('may not change %s', async (column) => {
+    await expect(db.asRole('club_app', (c) => c.query(`update ops.per_diem_send set ${column} = ${column}`))).rejects.toThrow(/permission denied/);
+  });
+
+  it('may change the state and the four columns that go with it', async () => {
+    await expect(
+      db.asRole('club_app', (c) => c.query('update ops.per_diem_send set state = state, hold_releases_at = hold_releases_at, failure_code = failure_code, updated_at = updated_at, ended_at = ended_at')),
+    ).resolves.toBeDefined();
+  });
+
+  it.each(['delete from ops.per_diem_send', 'truncate ops.per_diem_send'])('may not %s', async (sql) => {
+    await expect(db.asRole('club_app', (c) => c.query(sql))).rejects.toThrow(/permission denied/);
+  });
+});
+
+describe('moveSend (TST-PAY-005)', () => {
+  it.each(STATES.flatMap((from) => STATES.map((to) => [from, to] as const)))('%s to %s', async (from, to) => {
+    const id = await sendIn(from);
+    const before = await sendById(db, id);
+    if (!ALLOWED.includes(`${from}>${to}`)) {
+      // Refused before the SQL: the client is never asked anything.
+      let queries = 0;
+      const spy = { query: () => ((queries += 1), Promise.reject(new Error('queried'))) };
+      await expect(moveSend(spy, id, from, to, { now: LATER })).rejects.toThrow(/not an allowed move/);
+      expect(queries).toBe(0);
+      expect(await sendById(db, id)).toEqual(before);
+      return;
+    }
+    expect(await move(id, from, to)).toBe(true);
+    const after = await sendById(db, id);
+    expect(after).toEqual({ ...before, state: to, updatedAt: LATER, ...(ENDED.includes(to) ? { endedAt: LATER } : {}) });
+  });
+
+  it('keeps the release time after the release', async () => {
+    const id = await sendIn('held');
+    await move(id, 'held', 'started');
+    expect((await sendById(db, id))?.holdReleasesAt).toEqual(LATER);
+  });
+
+  it('changes nothing when the row is not in the state the caller named', async () => {
+    const id = await sendIn('cancelled');
+    const before = await sendById(db, id);
+    expect(await move(id, 'held', 'started')).toBe(false);
+    expect(await move(uuidv7(NOW), 'held', 'started')).toBe(false);
+    expect(await sendById(db, id)).toEqual(before);
+  });
+
+  it('two callers from held, one to started and one to cancelled: exactly one wins', async () => {
+    const id = await sendIn('held');
+    const won = await Promise.all([move(id, 'held', 'started'), move(id, 'held', 'cancelled')]);
+    expect(won.filter(Boolean)).toHaveLength(1);
+    expect((await sendById(db, id))?.state).toBe(won[0] ? 'started' : 'cancelled');
+  });
+});
+
+describe('PublicSend (TST-PAY-005)', () => {
+  it('serialised, holds neither the workflow id, the key nor the recipient context', async () => {
+    const s = await insert(
+      heldInput({ note: 'rent', category: 'other', israelConnection: new Uint8Array([9]), recipientName: new Uint8Array([8]), qualificationBasis: 'other', organizationId: 'org-9' }),
+    );
+    const out = publicSend(s);
+    const text = JSON.stringify(out, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v));
+    expect(text).not.toContain(s.workflowId);
+    expect(text).not.toContain(s.idempotencyKey);
+    expect(Object.keys(out).sort()).toEqual(
+      ['amount', 'createdAt', 'fromPartyId', 'holdReleasesAt', 'id', 'market', 'note', 'recipientEnrolmentId', 'senderEnrolmentId', 'state', 'toPartyId', 'updatedAt'],
+    );
+  });
+
+  it('carries the end of an ended send', async () => {
+    const id = await sendIn('held');
+    await move(id, 'held', 'cancelled', { now: LATER, failureCode: 'RECOVERY_HOLD' });
+    expect(publicSend((await sendById(db, id))!)).toMatchObject({ state: 'cancelled', failureCode: 'RECOVERY_HOLD', endedAt: LATER });
+  });
+});
