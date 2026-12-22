@@ -3,7 +3,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type Deposit, type FlagState, type InstitutionDetail, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
+import { AdminDataError, KybChecksOffError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type Deposit, type FlagState, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
 
@@ -147,8 +147,20 @@ export function memoryAdminData(): AdminData {
     ...kyb.checks.filter((c) => c.result === 'hit' && !c.disposition).map((c) => `${c.kind}_hit_undisposed:${c.id}`),
     ...kyb.checks.filter((c) => c.kind === 'sanctions' && c.disposition?.outcome === 'true_match').map((c) => `sanctions_true_match:${c.id}`),
     ...kyb.people.filter((p) => p.roles.includes('control') && p.kycTier !== 'T2').map((p) => `control_person_not_t2:${p.id}`),
-    ...kyb.people.flatMap((p) => (['sanctions', 'pep'] as const).filter((kind) => !kyb.checks.some((c) => c.kind === kind && c.personId === p.id)).map((kind) => `${kind}_not_screened:${p.id}`)),
+    // Screening is never excepted: a missing or excepted latest check is not a screening.
+    ...[undefined, ...kyb.people.map((p) => p.id)].flatMap((personId) =>
+      (['sanctions', 'pep'] as const)
+        .filter((kind) => ['missing', 'excepted', undefined].includes(kyb.checks.find((c) => c.kind === kind && c.personId === personId)?.result))
+        .map((kind) => `${kind}_not_screened:${personId ?? 'institution'}`),
+    ),
   ];
+  /** The latest check of a kind and subject goes first; behind it stay only the screening hits that still count. */
+  let recorded = 0;
+  const addCheck = (check: Omit<KybCheckView, 'id' | 'checkedAt'>, now: Date) => {
+    const counts = (c: KybCheckView) =>
+      c.result === 'hit' && (c.kind === 'sanctions' || c.kind === 'pep') && (!c.disposition || (c.disposition.outcome === 'true_match' && !(check.result === 'clear' && check.provider !== 'compliance')));
+    kyb.checks = [{ ...check, id: `kyb-c-new-${++recorded}`, checkedAt: now.toISOString() }, ...kyb.checks.filter((c) => c.kind !== check.kind || c.personId !== check.personId || counts(c))];
+  };
   /** The people added from the form, by its key, as the API answers a retry (T-1796). */
   const addedPeople = new Map<string, { institutionId: string; fullName: string }>();
   const requireCompliance = (by: AdminActor) => {
@@ -398,6 +410,23 @@ export function memoryAdminData(): AdminData {
       const id = `kyb-p-${kyb.people.length + 1}`;
       kyb.people.push({ id, fullName, roles: [...new Set(input.roles)] });
       log(by, 'institution.kyb.person.add', yeshiva.id, now, id);
+    },
+    async recordKybCheck(institutionId, input, by, now) {
+      requireCompliance(by);
+      if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
+      if (input.personId && !kyb.people.some((p) => p.id === input.personId)) throw new AdminDataError('NOT_FOUND', 'No such person in this institution\'s record');
+      if (input.result === 'excepted' && !input.reason?.trim()) throw new AdminDataError('INVALID', 'An exception needs a reason');
+      addCheck({ kind: input.kind, personId: input.personId, result: input.result, provider: 'compliance', evidenceRef: input.evidenceRef }, now);
+      log(by, 'institution.kyb.check.record', yeshiva.id, now, input.kind);
+    },
+    async runKybChecks(institutionId, _input, by, now) {
+      requireCompliance(by);
+      if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
+      if (!flag('institutions.kyb.checks').on) throw new KybChecksOffError('Automated KYB checks are off; record checks by hand');
+      const simulated = (kind: KybCheckView['kind'], personId?: string) => addCheck({ kind, personId, result: 'clear', provider: 'simulator', evidenceRef: `sim:${kind}` }, now);
+      for (const kind of ['registry', 'identifier', 'exempt_status'] as const) simulated(kind);
+      for (const personId of [undefined, ...kyb.people.map((p) => p.id)]) for (const kind of ['sanctions', 'pep'] as const) simulated(kind, personId);
+      log(by, 'institution.kyb.checks.run', yeshiva.id, now);
     },
     async disposeKybCheck(checkId, outcome, note, by, now) {
       requireCompliance(by);

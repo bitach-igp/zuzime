@@ -2,6 +2,7 @@
 // - the decision and what each money capability does under it;
 // - the people, with their KYC tier, and for compliance a form that adds one (T-1796);
 // - every check, with its result and evidence reference;
+// - for compliance, a form that records a check by hand and one that runs the provider checks (T-1797);
 // - Dispose on each open hit;
 // - Decide, with every blocking reason in words before anything is sent;
 // - Approve for the second reviewer of a high-risk approval, never its proposer.
@@ -11,11 +12,13 @@ import { randomUUID } from 'node:crypto';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../../src/data/index.ts';
-import { blockingWords, canAddPerson, canApprove, canDispose, capabilities, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, personProblem, personProblemWords, ROLE_WORDS, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
+import { blockingWords, canAddPerson, canApprove, canDispose, canRecordCheck, capabilities, CHECK_KINDS, checkProblem, checkProblemWords, hitsInTheWay, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, personProblem, personProblemWords, RESULT_WORDS, ROLE_WORDS, runProblem, runProblemWords, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 
 const DONE: Record<string, string> = {
   person_added: 'Added. The record below lists the person.',
+  check_recorded: 'Recorded. The checks below show it.',
+  checks_run: 'The provider checks ran. The checks below show what was answered.',
   disposed: 'Disposed of. The record below shows the outcome.',
   decided: 'Decided. The institution’s capabilities below follow the new decision.',
   awaiting_second_approval: 'Proposed. A high-risk approval waits for a second compliance member.',
@@ -33,6 +36,10 @@ export default async function KybPage({ params, searchParams }: { params: Promis
   const error = kybErrorWords(one('error'));
   const problems = (one('problem') ?? '').split(',').map((p) => decisionProblem(p)).filter((p) => p !== undefined);
   const personProblems = (one('person') ?? '').split(',').map((p) => personProblem(p)).filter((p) => p !== undefined);
+  const checkProblems = (one('check') ?? '').split(',').map((p) => checkProblem(p)).filter((p) => p !== undefined);
+  const runProblems = (one('run') ?? '').split(',').map((p) => runProblem(p)).filter((p) => p !== undefined);
+  const hits = hitsInTheWay(k);
+  const subjects = [undefined, ...k.people.map((p) => p.id)];
   const done = DONE[one('done') ?? ''];
   const action = `/institutions/${encodeURIComponent(inst.id)}/kyb/actions`;
   const compliance = isCompliance(actor);
@@ -133,7 +140,7 @@ export default async function KybPage({ params, searchParams }: { params: Promis
         </thead>
         <tbody>
           {k.checks.map((c) => (
-            <tr key={c.id}>
+            <tr key={c.id} id={`check-${c.id}`}>
               <td>{kindWords(c.kind)}</td>
               <td>{subjectOf(k, c.personId)}</td>
               <td>
@@ -170,6 +177,97 @@ export default async function KybPage({ params, searchParams }: { params: Promis
           ))}
         </tbody>
       </table>
+
+      {canRecordCheck(actor) ? (
+        <div className="grid">
+          <form method="post" action={action} className="card" aria-label="Record a check">
+            <h3>Record a check</h3>
+            <input type="hidden" name="action" value="record-check" />
+            <label>
+              Check and who it is about
+              <br />
+              <select name="check" required defaultValue="" aria-invalid={checkProblems.some((p) => p === 'kind' || p === 'about' || p === 'hit')}>
+                <option value="">—</option>
+                {subjects.map((personId) => (
+                  <optgroup key={personId ?? 'institution'} label={subjectOf(k, personId)}>
+                    {CHECK_KINDS.filter((kind) => !hits.some((c) => c.kind === kind && c.personId === personId)).map((kind) => (
+                      <option key={kind} value={`${kind}:${personId ?? 'institution'}`}>
+                        {kindWords(kind)}: {subjectOf(k, personId)}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </label>
+            {hits.length ? (
+              <ul>
+                {hits.map((c) => (
+                  <li key={c.id}>
+                    The {kindWords(c.kind)} of {subjectOf(k, c.personId)} is a hit, so no new result is offered. <a href={`#check-${c.id}`}>Go to its disposition</a>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            <label>
+              Result
+              <br />
+              <select name="result" required defaultValue="" aria-invalid={checkProblems.includes('result')}>
+                <option value="">—</option>
+                {Object.entries(RESULT_WORDS).map(([value, words]) => (
+                  <option key={value} value={value}>
+                    {words}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="muted">Excepted needs a reason. An excepted screening still does not open an approval.</p>
+            <label>
+              Evidence reference (where it is kept)
+              <br />
+              <input name="evidenceRef" required maxLength={500} aria-invalid={checkProblems.some((p) => p.startsWith('evidence'))} />
+            </label>
+            <label>
+              Reason
+              <br />
+              <textarea name="reason" rows={2} maxLength={1000} aria-invalid={checkProblems.some((p) => p.startsWith('reason'))} />
+            </label>
+            {checkProblems.length ? (
+              <ul role="alert">
+                {checkProblems.map((p) => (
+                  <li key={p} className="tag red">
+                    {checkProblemWords(p)}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            <button type="submit">Record check</button>
+          </form>
+          <form method="post" action={action} className="card" aria-label="Run the provider checks">
+            <h3>Run the provider checks</h3>
+            <input type="hidden" name="action" value="run-checks" />
+            <label>
+              Registry number
+              <br />
+              <input name="identifier" required maxLength={20} aria-invalid={runProblems.some((p) => p.startsWith('identifier'))} />
+            </label>
+            <label>
+              Registered name
+              <br />
+              <input name="legalName" required maxLength={200} aria-invalid={runProblems.some((p) => p.startsWith('name'))} />
+            </label>
+            {runProblems.length ? (
+              <ul role="alert">
+                {runProblems.map((p) => (
+                  <li key={p} className="tag red">
+                    {runProblemWords(p)}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            <button type="submit">Run checks</button>
+          </form>
+        </div>
+      ) : null}
 
       {k.pendingApproval ? (
         <div className="card" data-testid="kyb-pending">

@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, KybChecksOffError, type AdminActor, type AdminData, type Alert, type Complaint, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type InstitutionDetail, type InstitutionRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -459,6 +459,19 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     async addKybPerson(institutionId, input, key) {
       const body = { fullName: input.fullName, roles: input.roles };
       await run(() => client.post('/admin/institutions/{id}/kyb/people', { path: { id: institutionId }, body, idempotencyKey: key }));
+    },
+    async recordKybCheck(institutionId, input) {
+      const body = { kind: input.kind, ...(input.personId ? { personId: input.personId } : {}), result: input.result, evidenceRef: input.evidenceRef, ...(input.reason ? { reason: input.reason } : {}) };
+      await run(() => client.post('/admin/institutions/{id}/kyb/checks', { path: { id: institutionId }, body }));
+    },
+    async runKybChecks(institutionId, input) {
+      const body = { identifier: input.identifier, legalName: input.legalName };
+      try {
+        await client.post('/admin/institutions/{id}/kyb/run', { path: { id: institutionId }, body });
+      } catch (e) {
+        if (e instanceof ApiError && e.problem.code === 'FEATURE_OFF') throw new KybChecksOffError(e.message);
+        mapError(e);
+      }
     },
     async disposeKybCheck(checkId, outcome, note) {
       await run(() => client.post('/admin/kyb/checks/{id}/dispose', { path: { id: checkId }, body: { outcome, note } }));

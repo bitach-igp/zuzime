@@ -2,7 +2,7 @@
 // apart from rendering. Every reason the API would refuse an approval for is put in words, naming the person
 // it is about, before anything is sent; compliance disposes of hits and decides, and a high-risk approval is
 // approved by a second compliance member, never its proposer; support reads the page and has no buttons.
-import type { AdminActor, KybCheckView, KybDecisionInput, KybPersonInput, KybRole, KybStatus, KybView, Risk } from '../data/types.ts';
+import type { AdminActor, KybCheckInput, KybCheckView, KybDecisionInput, KybPersonInput, KybRole, KybRunInput, KybStatus, KybView, Risk } from '../data/types.ts';
 
 export type Capability = 'deposits' | 'allowances' | 'credit' | 'payouts';
 export const CAPABILITIES: readonly Capability[] = ['deposits', 'allowances', 'credit', 'payouts'];
@@ -24,7 +24,7 @@ export const STATUS_WORDS: Record<KybStatus, string> = {
   rejected: 'Rejected',
 };
 
-/** A subject's latest sanctions check that is a hit not yet disposed of, or a true match. */
+/** Every sanctions hit in the record not yet disposed of, or a true match: the latest checks and any older hit that still counts. */
 export const openSanctionsMatches = (k: Pick<KybView, 'checks'>): KybCheckView[] =>
   k.checks.filter((c) => c.kind === 'sanctions' && c.result === 'hit' && (!c.disposition || c.disposition.outcome === 'true_match'));
 
@@ -154,6 +154,81 @@ const PERSON_PROBLEM_WORDS: Record<PersonProblem, string> = {
 export const personProblemWords = (p: PersonProblem): string => PERSON_PROBLEM_WORDS[p];
 export const personProblem = (v: string): PersonProblem | undefined => (Object.hasOwn(PERSON_PROBLEM_WORDS, v) ? (v as PersonProblem) : undefined);
 
+/** Compliance records a check by hand and starts the provider checks (T-1797). */
+export const canRecordCheck = (actor: AdminActor): boolean => isCompliance(actor);
+
+export const CHECK_KINDS = Object.keys(KIND_WORDS) as KybCheckView['kind'][];
+export const RESULT_WORDS: Record<KybCheckView['result'], string> = { clear: 'Clear', hit: 'Hit', missing: 'Missing', excepted: 'Excepted' };
+
+/**
+ * The subjects' latest sanctions and PEP checks that are a hit: no new result is offered for them. The record
+ * lists the latest check of a kind and subject before any older hit that still counts.
+ */
+export const hitsInTheWay = (k: Pick<KybView, 'checks'>): KybCheckView[] =>
+  k.checks.filter((c, i) => (c.kind === 'sanctions' || c.kind === 'pep') && c.result === 'hit' && k.checks.findIndex((x) => x.kind === c.kind && x.personId === c.personId) === i);
+
+export type CheckProblem = 'kind' | 'about' | 'result' | 'hit' | 'evidence' | 'evidence_long' | 'reason' | 'reason_long';
+
+/** The record-a-check form, checked before the call. `about` is `institution` or a listed person's id. */
+export function parseCheckForm(
+  f: { kind?: string | undefined; about?: string | undefined; result?: string | undefined; evidenceRef?: string | undefined; reason?: string | undefined },
+  k: Pick<KybView, 'people' | 'checks'>,
+): { ok: true; input: KybCheckInput } | { ok: false; problems: CheckProblem[] } {
+  const problems: CheckProblem[] = [];
+  const kind = CHECK_KINDS.find((x) => x === f.kind);
+  if (!kind) problems.push('kind');
+  const personId = k.people.find((p) => p.id === f.about)?.id;
+  if (!personId && f.about !== 'institution') problems.push('about');
+  const result = (Object.keys(RESULT_WORDS) as KybCheckView['result'][]).find((r) => r === f.result);
+  if (!result) problems.push('result');
+  if (!problems.length && hitsInTheWay(k).some((c) => c.kind === kind && c.personId === personId)) problems.push('hit');
+  const evidenceRef = (f.evidenceRef ?? '').trim();
+  if (!evidenceRef) problems.push('evidence');
+  else if (evidenceRef.length > 500) problems.push('evidence_long');
+  // A line break is posted as two characters and counted as one, as in the decide form.
+  const reason = (f.reason ?? '').replace(/\r\n/g, '\n').trim();
+  if (result === 'excepted' && !reason) problems.push('reason');
+  else if (reason.length > 1000) problems.push('reason_long');
+  if (problems.length || !kind || !result) return { ok: false, problems };
+  return { ok: true, input: { kind, ...(personId ? { personId } : {}), result, evidenceRef, ...(reason ? { reason } : {}) } };
+}
+
+const CHECK_PROBLEM_WORDS: Record<CheckProblem, string> = {
+  kind: 'Choose the check and who it is about.',
+  about: 'A check is about the institution or a person on the record.',
+  result: 'Choose a result.',
+  hit: 'The latest check there is a hit: see its disposition instead.',
+  evidence: 'Say where the evidence is kept.',
+  evidence_long: 'The evidence reference is at most 500 characters.',
+  reason: 'An exception needs a reason.',
+  reason_long: 'The reason is at most 1 000 characters.',
+};
+export const checkProblemWords = (p: CheckProblem): string => CHECK_PROBLEM_WORDS[p];
+export const checkProblem = (v: string): CheckProblem | undefined => (Object.hasOwn(CHECK_PROBLEM_WORDS, v) ? (v as CheckProblem) : undefined);
+
+export type RunProblem = 'identifier' | 'identifier_long' | 'name' | 'name_long';
+
+/** The run-the-provider-checks form, checked before the call. */
+export function parseRunForm(f: { identifier?: string | undefined; legalName?: string | undefined }): { ok: true; input: KybRunInput } | { ok: false; problems: RunProblem[] } {
+  const problems: RunProblem[] = [];
+  const identifier = (f.identifier ?? '').trim();
+  const legalName = (f.legalName ?? '').trim();
+  if (!identifier) problems.push('identifier');
+  else if (identifier.length > 20) problems.push('identifier_long');
+  if (!legalName) problems.push('name');
+  else if (legalName.length > 200) problems.push('name_long');
+  return problems.length ? { ok: false, problems } : { ok: true, input: { identifier, legalName } };
+}
+
+const RUN_PROBLEM_WORDS: Record<RunProblem, string> = {
+  identifier: 'Give the registry number.',
+  identifier_long: 'The registry number is at most 20 characters.',
+  name: 'Give the registered name.',
+  name_long: 'The registered name is at most 200 characters.',
+};
+export const runProblemWords = (p: RunProblem): string => RUN_PROBLEM_WORDS[p];
+export const runProblem = (v: string): RunProblem | undefined => (Object.hasOwn(RUN_PROBLEM_WORDS, v) ? (v as RunProblem) : undefined);
+
 /** An API refusal on the KYB page, carried back on the redirect, in words. */
 export function kybErrorWords(code: string | undefined): string | undefined {
   switch (code) {
@@ -165,6 +240,16 @@ export function kybErrorWords(code: string | undefined): string | undefined {
       return 'That hit is already disposed of, or the decision was already made. The page shows where it stands.';
     case 'PERSON_CONFLICT':
       return 'This person was already added with other details; reload the page.';
+    case 'CHECK_INVALID':
+      return 'The check was not recorded: check the fields.';
+    case 'RUN_OFF':
+      return 'The provider checks are off. Record checks by hand.';
+    case 'RUN_UNAVAILABLE':
+      return 'The KYB provider is unavailable. Nothing was recorded; try again.';
+    case 'RUN_INVALID':
+      return 'The checks were not run: check the registry number and the registered name. Nothing was recorded.';
+    case 'RUN_FAILED':
+      return 'The checks did not finish. The record below shows what is recorded.';
     case 'PERSON_INVALID':
       return 'The person was not added: check the name and the roles.';
     case 'SAME_APPROVER':
