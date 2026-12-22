@@ -9,7 +9,6 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { parseFundingDetails } from './funding-details.ts';
-import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -32,12 +31,12 @@ const bytes = (row: Record<string, Uint8Array | null>) => Object.values(row).map
 beforeAll(async () => {
   db = await createTestDatabase();
   app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW });
-  // `lone` gets no session, so has no account row: the case below reads owner details for a member whose row is gone.
-  for (const [k, id] of [['sarah', sarah], ['dana', dana]] as const) {
-    tokens[k] = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, id), deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
-  }
   await app.services.identity.createUser({ partyId: sarah, phone: MOBILE, status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
   await app.services.identity.createUser({ partyId: dana, phone: '+14155550124', status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
+  // `lone` gets no session, so has no account row: the case below reads owner details for a member whose row is gone.
+  for (const [k, id] of [['sarah', sarah], ['dana', dana]] as const) {
+    tokens[k] = (await app.services.tokens.issue({ partyId: id, deviceId: `phone-${k}`, roles: ['member'] })).accessToken;
+  }
 }, 60_000);
 afterAll(async () => db.close());
 
