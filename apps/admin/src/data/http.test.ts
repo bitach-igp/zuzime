@@ -10,7 +10,7 @@ import { withStepUp } from '../auth/sign-in.ts';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { memoryAdminData } from './memory.ts';
-import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError } from './types.ts';
+import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -333,7 +333,7 @@ describe('httpAdminData', () => {
     const { data, calls, depositsOff } = await setup();
     const zvi = { subject: 'zvi', roles: ['finance'] };
     const detail = (await data.getInstitution(YESHIVA, zvi))!;
-    expect(detail).toMatchObject({ name: 'Yeshivat Example', paymentReference: 'ZUZ-7M4QX2HD', balances: [money(2_000_000n, 'ILS')], depositsOff: false, staff: [{ partyId: NOA, role: 'finance', active: true }], pendingGrants: 0 });
+    expect(detail).toMatchObject({ name: 'Yeshivat Example', paymentReference: 'ZUZ-7M4QX2HD', balances: [money(2_000_000n, 'ILS')], depositsOff: false, staff: [{ partyId: NOA, role: 'finance', active: true }], pendingGrants: [] });
     expect(detail.deposits[0]).toMatchObject({ amount: money(9_007_199_254_740_993n, 'ILS'), status: 'pending', recordedByMe: true });
     expect(await data.getInstitution('nope', zvi)).toBeUndefined();
 
@@ -1062,5 +1062,97 @@ describe('creating an institution (T-1800)', () => {
     await unknown();
     next = () => Response.json({}, { status: 201 });
     await unknown();
+  });
+});
+
+describe('an institution’s staff (T-1801)', () => {
+  const WHO = { subject: 'zvi', roles: ['admin'] };
+  const NOW = new Date('2026-11-10T09:00:00Z');
+  const PARTY = '01932e5a-0000-7000-8000-000000000001';
+  const GRANT = '01932e5a-0000-7000-8000-00000000b001';
+  const member = { partyId: PARTY, institutionId: YESHIVA, role: 'staff', active: true, createdAt: '2026-11-01T09:00:00Z', phoneMasked: '•••• 4567' };
+  const wire = { id: GRANT, kind: 'staff_grant', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'ada', expiresAt: '2026-11-17T09:00:00Z', payload: { institutionId: YESHIVA, partyId: PARTY, role: 'admin', reason: 'Runs the office' } };
+  const row = { id: GRANT, partyId: PARTY, role: 'admin', reason: 'Runs the office', requestedBy: 'ada', status: 'awaiting_second_approval', expiresAt: '2026-11-17T09:00:00Z' };
+
+  async function staff(answer: (path: string) => Response) {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const calls: { path: string; method: string; key: string | null; stepUp: string | null; body: unknown; timed: boolean }[] = [];
+    const data = httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => WHO,
+      stepUpToken: async () => 'su',
+      fetch: async (url, init) => {
+        const path = new URL(String(url)).pathname.replace('/v1', '');
+        const h = new Headers(init?.headers);
+        calls.push({ path, method: init?.method ?? 'GET', key: h.get('idempotency-key'), stepUp: h.get('x-step-up'), body: init?.body ? JSON.parse(String(init.body)) : undefined, timed: init?.signal instanceof AbortSignal });
+        return answer(path);
+      },
+    });
+    return { data, calls };
+  }
+  const assign = (d: ReturnType<typeof httpAdminData>) => d.assignInstitutionStaff(YESHIVA, { partyId: PARTY, role: 'admin', reason: 'r' }, 'attempt-key-0001', WHO, NOW);
+  const remove = (d: ReturnType<typeof httpAdminData>) => d.removeInstitutionStaff(YESHIVA, PARTY, 'Left', WHO, NOW);
+  const approve = (d: ReturnType<typeof httpAdminData>) => d.approveStaffGrant(GRANT, WHO, NOW);
+
+  it('reads the open grants with what their payload holds', async () => {
+    const { data } = await staff((path) => {
+      if (path === '/admin/institutions') return Response.json({ items: [{ id: YESHIVA, name: 'Y', market: 'IL', activeStaff: 1, createdAt: '2026-11-01T09:00:00Z' }] });
+      if (path.endsWith('/staff')) return Response.json({ items: [member], pendingGrants: [wire] });
+      return problemOf(404, 'FEATURE_OFF', 'off');
+    });
+    expect((await data.getInstitution(YESHIVA, WHO))!.pendingGrants).toEqual([row]);
+  });
+
+  it('sends path, body, the attempt key on assign only, and the step-up', async () => {
+    const { data, calls } = await staff((path) => (path.endsWith('/remove') ? Response.json({ ...member, active: false }) : path.endsWith('/approve') ? Response.json({ grant: { ...wire, status: 'approved' }, staff: member }) : Response.json({ grant: wire }, { status: 201 })));
+    expect(await assign(data)).toEqual({ grant: row });
+    await remove(data);
+    expect(await approve(data)).toEqual({ applied: true });
+    expect(calls).toEqual([
+      { path: `/admin/institutions/${YESHIVA}/staff`, method: 'POST', key: 'attempt-key-0001', stepUp: 'su', body: { partyId: PARTY, role: 'admin', reason: 'r' }, timed: true },
+      { path: `/admin/institutions/${YESHIVA}/staff/${PARTY}/remove`, method: 'POST', key: null, stepUp: 'su', body: { reason: 'Left' }, timed: true },
+      { path: `/admin/staff-grants/${GRANT}/approve`, method: 'POST', key: null, stepUp: 'su', body: undefined, timed: true },
+    ]);
+    const applied = await staff(() => Response.json({ staff: member }, { status: 201 }));
+    expect(await assign(applied.data)).toEqual({ staff: { partyId: PARTY, role: 'staff', active: true, phoneMasked: '•••• 4567' } });
+    const waiting = await staff(() => Response.json({ grant: wire }));
+    expect(await approve(waiting.data)).toEqual({ applied: false });
+  });
+
+  it('maps the refusals the API states, SAME_APPROVER and the closed reasons among them', async () => {
+    let next = () => problemOf(409, 'IDEMPOTENCY_CONFLICT', 'This person already decided');
+    const { data } = await staff(() => next());
+    await expect(approve(data)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    for (const [detail, field] of [['Request already approved', 'decided'], ['Request already rejected', 'decided'], ['Request expired', 'expired'], ['Already staff of another institution', 'elsewhere'], ['The member\u0027s account is closed', 'account'], ['something else', undefined]]) {
+      next = () => problemOf(409, 'IDEMPOTENCY_CONFLICT', detail!);
+      await expect(approve(data), detail).rejects.toMatchObject({ code: 'CONFLICT', field });
+    }
+    next = () => problemOf(403, 'FORBIDDEN', 'Admin only');
+    await expect(remove(data)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    next = () => problemOf(404, 'NOT_FOUND', 'No member');
+    await expect(assign(data)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    next = () => problemOf(422, 'VALIDATION_FAILED', 'role');
+    await expect(assign(data)).rejects.toMatchObject({ code: 'INVALID' });
+    next = () => problemOf(429, 'RATE_LIMITED', 'Slow down');
+    await expect(remove(data)).rejects.toMatchObject({ code: 'CONFLICT', field: 'rate' });
+    next = () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
+    for (const write of [assign, remove, approve]) await expect(write(data)).rejects.toBeInstanceOf(StepUpRequiredError);
+  });
+
+  it('reads no answer, a 5xx, a gateway page and an unreadable answer as an unknown outcome on all three writes', async () => {
+    const answers: (() => Response)[] = [
+      () => {
+        throw new DOMException('The operation timed out', 'TimeoutError');
+      },
+      () => problemOf(500, 'INTERNAL', 'boom'),
+      () => new Response('<html>Request timeout</html>', { status: 408 }),
+      () => new Response('<html>', { status: 200 }),
+      () => Response.json({}),
+    ];
+    for (const answer of answers) {
+      const { data } = await staff(answer);
+      for (const write of [assign, remove, approve]) await expect(write(data)).rejects.toBeInstanceOf(StaffOutcomeUnknownError);
+    }
   });
 });
