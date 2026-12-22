@@ -28,6 +28,7 @@ import { AuthenticatorProvider, seededAuthenticator, webAuthnAuthenticator, type
 // No extension on this one: Metro then picks native-bindings.native.ts on iOS and Android and native-bindings.ts on web and in Vitest.
 import { nativeBindings, type NativeBindings } from '../src/native-bindings';
 import { expectedRpId, nativeAuthenticator } from '../src/native-passkeys.ts';
+import { createOpenSends, OpenSendsProvider, type OpenSends } from '../src/open-send.ts';
 import { pendingLoad } from '../src/pending-load.ts';
 import { secureInstallIdStore, secureSession } from '../src/secure-session.ts';
 import { createSeenStore, SeenStoreProvider } from '../src/seen-store.ts';
@@ -59,6 +60,8 @@ export interface PersonaPicker {
 export interface RootDeps {
   api: Api;
   session: Session;
+  /** The key of a per-diem send that got no answer, for each member (T-1900). Kept through sign-out. */
+  openSends: OpenSends;
   authenticator: Authenticator;
   opener: Opener;
   locale: Locale;
@@ -218,6 +221,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
           <SharedAppearanceProvider value={shared}>
             <ConsentGateProvider value={deps.consent}>
               <SessionProvider value={deps.session}>
+               <OpenSendsProvider value={deps.openSends}>
                <SeenStoreProvider value={deps.seenStore}>
                 <AuthenticatorProvider value={deps.authenticator}>
                   <OpenerProvider value={deps.opener}>
@@ -249,6 +253,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                   </OpenerProvider>
                 </AuthenticatorProvider>
                </SeenStoreProvider>
+               </OpenSendsProvider>
               </SessionProvider>
             </ConsentGateProvider>
           </SharedAppearanceProvider>
@@ -492,6 +497,8 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   return {
     api,
     session,
+    // This device only, as the install id; the browser's storage on web (T-1900).
+    openSends: createOpenSends(secure ? secureInstallIdStore(secure) : platform.storage),
     authenticator,
     opener,
     locale: platform.language?.startsWith('he') ? 'he' : 'en',

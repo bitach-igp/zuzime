@@ -570,3 +570,83 @@ describe('member payout binding (T-1776)', () => {
     ]);
   });
 });
+
+// T-1900 (REQ-PAY-005): settling the key of a per-diem send that got no answer.
+describe('closeSendKey binding (T-1900)', () => {
+  const SEND = { id: 's1', state: 'pending', amount: { minor: '100', currency: 'USD' }, createdAt: '2026-12-23T10:00:00.000Z' };
+  function wire(respond: () => Response = () => new Response('{"closed":true}', { status: 200 })) {
+    const calls: { method: string; path: string; search: string; headers: Record<string, string>; body: unknown }[] = [];
+    let minted = 0;
+    let stepUps = 0;
+    const fetch = (async (url: URL, init: RequestInit) => {
+      calls.push({ method: String(init.method), path: url.pathname, search: url.search, headers: init.headers as Record<string, string>, body: init.body });
+      return respond();
+    }) as unknown as typeof globalThis.fetch;
+    const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken: () => 'tok', getStepUpToken: () => `su-${++stepUps}`, newIdempotencyKey: () => `minted-key-${++minted}` });
+    const api = sdkApi(client, memorySession('device-7'), { esim: { getUsage: unused }, clientFor: () => client });
+    return { api, calls, counts: () => [minted, stepUps] };
+  }
+  const json = (status: number, body: unknown) => () => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const problem = (status: number, code: string, extra: object = {}) => json(status, { type: 'about:blank', title: code, status, code, ...extra });
+
+  it('posts once with exactly the key passed, no body, no step-up and no key of its own', async () => {
+    const w = wire();
+    expect(await w.api.perDiem.closeSendKey('stored-key-1')).toEqual({ closed: true });
+    expect(w.calls).toEqual([{ method: 'POST', path: '/v1/per-diem-sends/close', search: '', headers: expect.objectContaining({ 'idempotency-key': 'stored-key-1' }) as never, body: undefined }]);
+    expect(w.calls[0]!.headers['x-step-up']).toBeUndefined();
+    expect(w.counts()).toEqual([0, 0]);
+  });
+
+  it('with no key nothing is sent', async () => {
+    const w = wire();
+    await expect(w.api.perDiem.closeSendKey('')).rejects.toThrow("needs the caller's Idempotency-Key");
+    expect([w.calls.length, ...w.counts()]).toEqual([0, 0, 0]);
+  });
+
+  it('answers the send that is under the key', async () => {
+    const w = wire(json(200, { closed: false, send: SEND }));
+    expect(await w.api.perDiem.closeSendKey('stored-key-1')).toEqual({ closed: false, send: SEND });
+  });
+
+  it.each([
+    [429, 'RATE_LIMITED', {}],
+    [404, 'FEATURE_OFF', {}],
+    [409, 'IDEMPOTENCY_CONFLICT', { reason: 'other_operation' }],
+    [500, 'INTERNAL', {}],
+    [503, 'PROVIDER_UNAVAILABLE', {}],
+  ])('a %s %s is thrown as it came, after one call', async (status, code, extra) => {
+    const w = wire(problem(status, code, extra));
+    const e = await w.api.perDiem.closeSendKey('stored-key-1').catch((x: unknown) => x);
+    expect(problemOf(e)).toMatchObject({ status, code, ...extra });
+    expect(w.calls).toHaveLength(1);
+  });
+
+  it('a lost connection or a timeout is thrown, after one call', async () => {
+    for (const failure of [new TypeError('Network request failed'), Object.assign(new Error('timed out'), { name: 'AbortError' })]) {
+      const w = wire(() => {
+        throw failure;
+      });
+      await expect(w.api.perDiem.closeSendKey('stored-key-1')).rejects.toBe(failure);
+      expect(w.calls).toHaveLength(1);
+    }
+  });
+
+  it.each([
+    ['not JSON', json(200, '<html>gateway</html>')],
+    ['an empty body', json(200, '')],
+    ['no content', () => new Response(null, { status: 204 })],
+    ['null', json(200, 'null')],
+    ['an empty object', json(200, {})],
+    ['a text for closed', json(200, { closed: 'true' })],
+    ['not closed and no send', json(200, { closed: false })],
+    ['not closed and a send with no state', json(200, { closed: false, send: { id: 's1' } })],
+    ['not closed and a send with no id', json(200, { closed: false, send: { state: 'pending' } })],
+    ['closed with a send', json(200, { closed: true, send: SEND })],
+  ])('an answer that is %s is no answer: it throws, without the key', async (_name, respond) => {
+    const w = wire(respond);
+    const e = await w.api.perDiem.closeSendKey('stored-key-1').then(() => undefined, (x: unknown) => x);
+    expect(e).toBeInstanceOf(Error);
+    expect(String(e)).not.toContain('stored-key-1');
+    expect(w.calls).toHaveLength(1);
+  });
+});

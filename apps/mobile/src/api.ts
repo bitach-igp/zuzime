@@ -402,6 +402,26 @@ export interface PerDiemApi {
   removeFunder(enrolmentId: string): Promise<PerDiemFunderView & { removed: boolean }>;
 }
 
+/** What `closeSendKey` learned: the send under the key, or that no per-diem send exists under it and none ever will. */
+export type ClosedSendKey = { closed: true } | { closed: false; send: Schemas['PerDiemSend'] };
+
+/** T-1900 (REQ-PAY-005). */
+export interface PerDiemSendApi {
+  /**
+   * Settles the key of a send that got no answer: one POST under exactly this key, no body, no step-up. It resolves only with a
+   * well-formed answer; a refusal, a lost connection or anything else throws, and the key stays open.
+   */
+  closeSendKey(key: string): Promise<ClosedSendKey>;
+}
+
+/** An answer counts only in one of the two shapes of the contract. */
+function closedSendKey(answer: unknown): ClosedSendKey {
+  const a = answer as { closed?: unknown; send?: { id?: unknown; state?: unknown } | null } | null | undefined;
+  if (a?.closed === true && a.send === undefined) return a as ClosedSendKey;
+  if (a?.closed === false && typeof a.send?.id === 'string' && typeof a.send.state === 'string') return a as ClosedSendKey;
+  throw new Error('The answer could not be read');
+}
+
 /** T-1528 (ADR-019 decision 5, owner decision F8): the monthly fee agreement in force and the member's own live authorization for one enrolment. */
 export type FeeAuthorizationState = Schemas['FeeAuthorizationState'];
 export type FeeAuthorizationWithdrawOnly = Schemas['FeeAuthorizationWithdrawOnly'];
@@ -448,7 +468,7 @@ export interface Api {
   qualification: QualificationApi;
   requestLinks: RequestLinkApi;
   recipientInvites: RecipientInvitesApi;
-  perDiem: PerDiemApi;
+  perDiem: PerDiemApi & PerDiemSendApi;
   feeAuthorization: FeeAuthorizationApi;
   fundingLinks: FundingLinkApi;
   /** The push token's server side (T-1258): register with the current access token, remove with the one held before sign-out. */
@@ -652,6 +672,7 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
       funder: (id) => client.get('/per-diem/{id}/funder', { path: { id } }),
       setFunder: (id, funderId, idempotencyKey) => client.post('/per-diem/{id}/funder', { path: { id }, body: { funderId }, idempotencyKey }),
       removeFunder: (id) => client.delete('/per-diem/{id}/funder', { path: { id } }),
+      closeSendKey: async (key) => closedSendKey(await client.post('/per-diem-sends/close', { idempotencyKey: key })),
     },
     feeAuthorization: {
       get: (id) => client.get('/per-diem/{id}/fee-authorization', { path: { id } }),
