@@ -159,6 +159,40 @@ const en = {
   'help.faq.sub': 'Cards and transfers',
   'help.emergency': 'Emergency',
   'help.emergency.sub': 'Call our emergency line',
+  // T-1859: help cases.
+  'help.write': 'Write to us',
+  'help.write.sub': 'Your messages with our support',
+  'helpCases.title': 'Write to us',
+  'helpCases.new': 'New request',
+  'helpCases.empty': 'You have no requests yet.',
+  'helpCases.more': 'Show older requests',
+  'helpCases.kind.help': 'General help',
+  'helpCases.kind.lost_card': 'A lost card',
+  'helpCases.kind.travel': 'Travel',
+  'helpCases.state.opening': 'Not confirmed yet',
+  'helpCases.state.open': 'Open',
+  'helpCases.state.in_progress': 'In progress',
+  'helpCases.state.resolved': 'Resolved',
+  'helpCases.state.closed': 'Closed',
+  'helpCases.form.warning': 'Do not write card numbers, security codes or medical details.',
+  'helpCases.form.emergency': 'In an emergency, do not write here. Use the emergency call in Help.',
+  'helpCases.form.emergencyLocal': 'This is not for emergencies. In an emergency, call the local emergency services.',
+  'helpCases.form.card': 'Freeze your card on the card screen',
+  'helpCases.message': 'Your message',
+  'helpCases.reply': 'Your reply',
+  'helpCases.count': '{count} of {max} characters',
+  'helpCases.send': 'Send',
+  'helpCases.from.member': 'You',
+  'helpCases.from.support': 'Support',
+  'helpCases.closed': 'This request is closed. Start a new one if you need more help.',
+  'helpCases.notFound': 'This request was not found.',
+  'helpCases.error.unknown': 'We could not confirm that this reached support. Try again: it will not be added twice.',
+  'helpCases.error.notSent': 'This was not sent. Please try again.',
+  'helpCases.error.openLimit': 'You already have 3 open requests. Write in one of them.',
+  'helpCases.error.replyLimit': 'You have sent many messages in the last hour. Try again later.',
+  'helpCases.error.invalid': 'Write a message of up to 500 characters.',
+  'helpCases.error.off': 'New messages cannot be sent from the app now. You can still read your earlier ones.',
+  'helpCases.error.conflict': 'This request cannot take this message now. Check its messages to see what arrived.',
 
   'emergency.title': 'Emergency',
   'emergency.subtitle': 'One tap calls our emergency line.',
@@ -788,6 +822,29 @@ const en = {
   'home.kyc.t1': 'You can pay and get paid. Verify further to get a card.',
   'home.receiveIn': 'Receive money in',
   'home.appearance': 'Appearance',
+  'notifications.title': 'Notifications',
+  'notifications.saving': 'Saving',
+  'notifications.saveFailed': 'That did not save. Your previous choice still applies.',
+  'notifications.unconfirmed': 'We could not confirm your choice. Check it and try again.',
+  'notifications.language.title': 'Language of messages',
+  'notifications.language.hint': 'For messages about money and our service. Some are still sent in English. The app itself follows your phone’s language.',
+  'notifications.language.same': 'Same as my agreements',
+  'notifications.language.sameAs': 'Same as my agreements ({language})',
+  'notifications.language.en': 'English',
+  'notifications.language.he': 'Hebrew',
+  'notifications.quiet.title': 'Quiet hours',
+  'notifications.quiet.hint': 'Holds back some text messages during these hours. Notifications in the app arrive at any hour. For no notification at night, use your phone’s silent mode.',
+  'notifications.quiet.from': 'From',
+  'notifications.quiet.to': 'To',
+  'notifications.quiet.zone': 'Times are in this time zone: {zone}',
+  'notifications.quiet.useZone': 'Use this phone’s time zone ({zone})',
+  'notifications.quiet.zoneRefused': 'This phone’s time zone can’t be used here. Your time zone is unchanged.',
+  'notifications.receive.title': 'What you want to receive',
+  'notifications.receive.hint': 'We save your choice. Messages will follow it as we connect them.',
+  'notifications.receive.money': 'Money messages',
+  'notifications.receive.service': 'Service messages',
+  'notifications.receive.marketing': 'Marketing messages',
+  'notifications.alwaysOn': 'Security alerts, emergencies and sign-in codes always arrive.',
   'connect.title': 'Connect an assistant',
   'connect.asks': '{name} is asking to connect to your Zuz account.',
   'connect.tier.read': 'See',
@@ -1328,6 +1385,72 @@ const he: Record<CopyKey, string> = {
   'help.emergency': 'חירום',
   // DRAFT, unreviewed (T-1856): joins the open Hebrew copy review.
   'help.emergency.sub': 'שיחה לקו החירום',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'help.write': 'כתבו לנו',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'help.write.sub': 'ההודעות שלכם עם התמיכה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.title': 'כתבו לנו',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.new': 'פנייה חדשה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.empty': 'עדיין אין לכם פניות.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.more': 'הצגת פניות ישנות יותר',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.kind.help': 'עזרה כללית',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.kind.lost_card': 'כרטיס שאבד',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.kind.travel': 'נסיעות',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.state.opening': 'עדיין לא אושרה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.state.open': 'פתוחה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.state.in_progress': 'בטיפול',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.state.resolved': 'טופלה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.state.closed': 'סגורה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.form.warning': 'אל תכתבו מספרי כרטיס, קודים או פרטים רפואיים.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.form.emergency': 'במקרה חירום אל תכתבו כאן. השתמשו בשיחת החירום שבמסך העזרה.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.form.emergencyLocal': 'כאן לא מטפלים במקרי חירום. במקרה חירום התקשרו לשירותי החירום המקומיים.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.form.card': 'הקפאת הכרטיס במסך הכרטיס',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.message': 'ההודעה שלכם',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.reply': 'התשובה שלכם',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.count': '{count} מתוך {max} תווים',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.send': 'שליחה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.from.member': 'אתם',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.from.support': 'התמיכה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.closed': 'הפנייה סגורה. אם אתם צריכים עוד עזרה, פתחו פנייה חדשה.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.notFound': 'הפנייה לא נמצאה.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.unknown': 'לא הצלחנו לוודא שההודעה הגיעה לתמיכה. נסו שוב: היא לא תתווסף פעמיים.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.notSent': 'ההודעה לא נשלחה. נסו שוב.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.openLimit': 'כבר יש לכם 3 פניות פתוחות. כתבו באחת מהן.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.replyLimit': 'שלחתם הרבה הודעות בשעה האחרונה. נסו שוב מאוחר יותר.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.invalid': 'כתבו הודעה של עד 500 תווים.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.off': 'כרגע אי אפשר לשלוח הודעות חדשות מהאפליקציה. אפשר עדיין לקרוא את ההודעות הקודמות.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.conflict': 'אי אפשר להוסיף כרגע את ההודעה לפנייה. בדקו בהודעות מה הגיע.',
 
   'emergency.title': 'חירום',
   // DRAFT, unreviewed (T-1856): joins the open Hebrew copy review.
@@ -1973,6 +2096,52 @@ const he: Record<CopyKey, string> = {
   'home.kyc.t1': 'אפשר כבר לשלם ולקבל תשלומים. השלימו אימות כדי לקבל כרטיס.',
   'home.receiveIn': 'קבלת כסף במטבע',
   'home.appearance': 'מראה',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.title': 'התראות',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.saving': 'שומר',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.saveFailed': 'השמירה לא הצליחה. הבחירה הקודמת עדיין בתוקף.',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.unconfirmed': 'לא הצלחנו לוודא את הבחירה שלכם. בדקו אותה ונסו שוב.',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.language.title': 'שפת ההודעות',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.language.hint': 'להודעות על כסף ועל השירות. חלק מההודעות עדיין נשלחות באנגלית. האפליקציה עצמה מוצגת לפי שפת הטלפון.',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.language.same': 'כמו בהסכמים שלי',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.language.sameAs': 'כמו בהסכמים שלי ({language})',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.language.en': 'אנגלית',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.language.he': 'עברית',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.title': 'שעות שקט',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.hint': 'חלק מהודעות הטקסט מעוכבות בשעות האלה. התראות באפליקציה מגיעות בכל שעה. כדי לא לקבל התראות בלילה, הפעילו את המצב השקט בטלפון.',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.from': 'משעה',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.to': 'עד שעה',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.zone': 'השעות לפי אזור הזמן: {zone}',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.useZone': 'להשתמש באזור הזמן של הטלפון ({zone})',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.zoneRefused': 'אי אפשר להשתמש כאן באזור הזמן של הטלפון. אזור הזמן שלכם לא השתנה.',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.receive.title': 'מה תרצו לקבל',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.receive.hint': 'הבחירה נשמרת. הודעות יפעלו לפיה ככל שנחבר אותן.',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.receive.money': 'הודעות על כסף',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.receive.service': 'הודעות שירות',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.receive.marketing': 'הודעות שיווקיות',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.alwaysOn': 'התראות אבטחה, הודעות חירום וקודי כניסה מגיעים תמיד.',
   'connect.title': 'חיבור עוזר',
   'connect.asks': '{name} מבקש להתחבר לחשבון זוז שלכם.',
   'connect.tier.read': 'לראות',

@@ -3,13 +3,15 @@
 // two-person-approved store from T-0905 later). Unknown flag → off (fail secure).
 import fs from 'node:fs';
 import path from 'node:path';
+import type { SqlClient } from '../db.ts';
 import { ok, requirePrincipal, route, type Handler } from '../http.ts';
 import type { EntitlementService } from './entitlements.ts';
 import type { MembershipService } from './memberships.ts';
 import { fileURLToPath } from 'node:url';
 
 export interface FeatureFlags {
-  isOn(key: string, context?: { partyId?: string }): boolean | Promise<boolean>;
+  /** `db`: the caller's open transaction, which a stored flag is then read through. */
+  isOn(key: string, context?: { partyId?: string; db?: SqlClient }): boolean | Promise<boolean>;
   keys(): readonly string[];
 }
 

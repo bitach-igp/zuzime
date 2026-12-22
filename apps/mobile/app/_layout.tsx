@@ -20,6 +20,7 @@ import { LocaleProvider, t, useLocale, type Locale } from '../src/i18n.ts';
 import { OpenerProvider, type Opener } from '../src/linking.ts';
 import { forgetUnsettledOrder } from './card/card.model.ts';
 import { forgetUnanswered } from './payout/payout.model.ts';
+import { forgetNotificationSaves } from './settings/notifications.model.ts';
 import { CONSENT_HREF, ConsentGateProvider, createConsentGate, legalBuild, type ConsentGate } from '../src/consent.ts';
 import { useStore } from '../src/model.ts';
 import { NO_SUPPORT, SupportProvider, type SupportContacts } from '../src/support.ts';
@@ -145,6 +146,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
       entry?.dismiss();
       // Only on leaving a signed-in session (T-1769): a launch that is still restoring keeps the pending payment.
       pendingLoad.clear();
+      forgetNotificationSaves();
     }
     wasSignedIn.current = signedIn;
   }, [signedIn, entry]);

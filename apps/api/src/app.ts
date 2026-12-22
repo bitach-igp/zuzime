@@ -511,7 +511,7 @@ function buildServices(o: AppOptions) {
   const revoker = new SocialTokenRevoker({ db: o.db, links: socialLinks, port: () => o.registry.resolve<FederatedIdPPort>('federated-idp', o.market) });
   const erasure = new ErasureService({ db: o.db, pii, audit });
   const closure = new ClosureService({ db: o.db, port: o.registry.resolve<FundingPort>('funding', o.market), ledger, accounts, transfers, identity, audit, provider: o.registry.bindingFor('funding', o.market)?.provider ?? 'simulator', revoker, erasure, flags, ...(accountBinding ? { perDiem: { port: o.registry.resolve<unknown>('member-account', o.market), provider: accountBinding.provider } } : {}) });
-  const outbound = new OutboundEventsService(o.db, eventsPort);
+  const outbound = new OutboundEventsService(o.db, eventsPort, flags);
   if (o.registry.bindingFor('billing', o.market)?.mode === 'sim') webhooks.bind('simulator', { verifier: simulatorVerifier, process: async () => undefined });
   // Stripe billing webhooks (T-0794): on a real billing binding only; the verifier answers 404 while billing.stripe is off. Stored, never
   // applied here: the worker's billing-events job (T-0795) feeds DunningService from the stored rows. The processor only reports that state, so the
