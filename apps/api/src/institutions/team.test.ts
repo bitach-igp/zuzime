@@ -4,10 +4,11 @@
 // a step-up and Dov is finance. Staff answer 403 on every team change. Rivka removes Dov: his next call is refused.
 // The last admin cannot be demoted; a single-admin institution's grant waits in the admin console's queue.
 import { createHash } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import type { Database } from '../db.ts';
@@ -23,15 +24,16 @@ const OHR = uuidv7(NOW);
 const SOLO = uuidv7(NOW);
 type Who = { partyId: string; access: string; stepUp: string };
 const people: Record<string, Who> = {};
+const devices = new Map<string, SimPasskeyDevice>();
 type Change = { staff?: { partyId: string; role: string; active: boolean }; grant?: { id: string; status: string; approvals: number } };
 
-const call = (who: string, method: string, url: string, body?: unknown, opts: { key?: string; stepUp?: boolean } = {}) =>
+const call = (who: string, method: string, url: string, body?: unknown, opts: { key?: string; stepUp?: boolean; at?: Date } = {}) =>
   dispatch(app, {
     method,
     url: `/v1${url}`,
     headers: { authorization: `Bearer ${people[who]!.access}`, ...(opts.key ? { 'idempotency-key': opts.key } : {}), ...(opts.stepUp ? { 'x-step-up': people[who]!.stepUp } : {}) },
     rawBody: body === undefined ? '' : JSON.stringify(body),
-    now: NOW,
+    now: opts.at ?? NOW,
   });
 
 /** Signs a person up with OTP and a passkey; their token carries `roles`, and they hold a fresh step-up. */
@@ -45,6 +47,7 @@ async function person(name: string, phone: string, roles: string[]): Promise<voi
   const partyId = (await s.tokens.verifyAccess(r2.tokens!.accessToken)).partyId;
   const access = (await s.tokens.issue({ partyId, deviceId: `web-${phone}`, roles })).accessToken;
   const principal = await s.tokens.verifyAccess(access);
+  devices.set(name, device);
   const su = await s.stepUp.start(principal);
   people[name] = { partyId, access, stepUp: (await s.stepUp.complete(principal, await device.authenticate(su.options))).stepUpToken };
 }
@@ -425,5 +428,96 @@ describe('apply re-checks removal before the role stays written (TST-AUTH-008, T
     }
     expect(w.writes).toEqual([['member', 'org_staff']]);
     expect(await orgRoles(p1)).toEqual(['org_staff']);
+  });
+});
+
+describe('TST-AUTH-003: the 24-hour recovery hold covers who may move an institution\'s money (T-1887)', () => {
+  // The last minute of a hold: it started RECOVERY_HOLD_MS before `until`.
+  const started = NOW.getTime() + 60_000 - RECOVERY_HOLD_MS;
+  const until = new Date(started + RECOVERY_HOLD_MS);
+  const before = new Date(until.getTime() - 1);
+  const refusal = { status: 403, body: { code: 'RECOVERY_HOLD', restrictedUntil: until.toISOString() } };
+
+  /** Puts a signed-up person into the hold, with a token and a step-up issued inside it. */
+  async function hold(name: string, roles: string[]): Promise<void> {
+    const s = app.services;
+    const { partyId } = people[name]!;
+    await s.identity.setRestriction(partyId, until.toISOString(), 'otp_recovery');
+    const access = (await s.tokens.issue({ partyId, deviceId: `web-${name}`, roles })).accessToken;
+    const principal = await s.tokens.verifyAccess(access);
+    const su = await s.stepUp.start(principal);
+    people[name] = { partyId, access, stepUp: (await s.stepUp.complete(principal, await devices.get(name)!.authenticate(su.options))).stepUpToken };
+  }
+  /** A signed-up person who is staff of Ohr with `role`. */
+  async function member(name: string, phone: string, role: 'staff' | 'finance' | 'admin'): Promise<string> {
+    await person(name, phone, ['member', `org_${role}`]);
+    await db.query('insert into org.staff (party_id, institution_id, role) values ($1, $2, $3)', [people[name]!.partyId, OHR, role]);
+    return people[name]!.partyId;
+  }
+  const written = async () => ({
+    staff: (await db.query('select * from org.staff order by party_id')).rows,
+    invites: (await db.query('select * from org.staff_invite order by id')).rows,
+    acceptances: (await db.query('select * from org.staff_invite_acceptance order by invite_id')).rows,
+    requests: (await db.query('select * from ops.approval_request order by id')).rows,
+    decisions: (await db.query('select count(*)::int as n from ops.approval_decision')).rows[0],
+    audit: (await db.query('select count(*)::int as n from audit.entry')).rows[0],
+    messages: host.simulators.notify.sent.length,
+  });
+  const change = (party: string, body: unknown, key: string, at: Date) => call('held', 'PATCH', `/institutions/${OHR}/team/${party}`, body, { key, at });
+
+  beforeAll(async () => {
+    await member('held', '+972501232001', 'admin');
+    await hold('held', ['member', 'org_admin']);
+  });
+
+  it.each(['staff', 'finance', 'admin'])('a %s invite is refused to the last millisecond, writes and sends nothing, and goes out when the hold ends', async (role) => {
+    const invite = (at: Date) => call('held', 'POST', `/institutions/${OHR}/staff-invites`, { email: `held-${role}@example.com`, role }, { key: `held-invite-${role}`, at });
+    const untouched = await written();
+    for (const at of [NOW, before]) expect(await invite(at)).toMatchObject(refusal);
+    expect(await written()).toEqual(untouched);
+    expect(await invite(until)).toMatchObject({ status: 201, body: { role } });
+    expect(host.simulators.notify.sent.length).toBe(untouched.messages + 1);
+  });
+
+  it.each([['finance', '+972501232002'], ['admin', '+972501232003']] as const)('raising a member to %s is refused to the last millisecond, writes nothing, and opens its grant when the hold ends', async (role, phone) => {
+    const party = await member(`raised-${role}`, phone, 'staff');
+    const raise = (at: Date) => change(party, { role }, `held-raise-${role}`, at);
+    const roles = vi.spyOn(app.services.identity, 'setUserRoles');
+    const untouched = await written();
+    for (const at of [NOW, before]) expect(await raise(at)).toMatchObject(refusal);
+    expect(await written()).toEqual(untouched);
+    expect(roles).not.toHaveBeenCalled();
+    roles.mockRestore();
+    expect(await raise(until)).toMatchObject({ status: 200, body: { grant: { status: 'awaiting_second_approval' } } });
+  });
+
+  it('approving a grant is refused to the last millisecond, writes nothing, and grants the role when the hold ends', async () => {
+    const party = await member('granted', '+972501232004', 'staff');
+    const gid = ((await call('rivka', 'PATCH', `/institutions/${OHR}/team/${party}`, { role: 'finance' }, { key: 'held-grant-1' })).body as Change).grant!.id;
+    const approve = (at: Date) => call('held', 'POST', `/institutions/${OHR}/staff-grants/${gid}/approve`, undefined, { stepUp: true, at });
+    const roles = vi.spyOn(app.services.identity, 'setUserRoles');
+    const untouched = await written();
+    for (const at of [NOW, before]) expect(await approve(at)).toMatchObject(refusal);
+    expect(await written()).toEqual(untouched);
+    expect(roles).not.toHaveBeenCalled();
+    roles.mockRestore();
+    expect(await approve(until)).toMatchObject({ status: 200, body: { grant: { status: 'approved' }, staff: { role: 'finance' } } });
+  });
+
+  it('moving a member to staff, removing one and reading the team stay open in the hold', async () => {
+    const lowered = await member('lowered', '+972501232005', 'finance');
+    const removed = await member('removed', '+972501232006', 'finance');
+    expect(await change(lowered, { role: 'staff' }, 'held-lower-1', NOW)).toMatchObject({ status: 200, body: { staff: { role: 'staff', active: true } } });
+    // a removal stays a removal whatever role the body also names
+    expect(await change(removed, { active: false, role: 'admin' }, 'held-remove-1', NOW)).toMatchObject({ status: 200, body: { staff: { active: false } } });
+    expect((await call('held', 'GET', `/institutions/${OHR}/team`)).status).toBe(200);
+    expect((await call('held', 'GET', '/me/institution')).status).toBe(200);
+  });
+
+  it('accepting an invite stays open in the hold', async () => {
+    await person('held-invitee', '+972501232007', ['member']);
+    await hold('held-invitee', ['member']);
+    await call('rivka', 'POST', `/institutions/${OHR}/staff-invites`, { phone: '+972501232007', role: 'staff' }, { key: 'held-accept-1' });
+    expect(await call('held-invitee', 'POST', `/staff-invites/${tokenOf('+972501232007')}/accept`)).toMatchObject({ status: 200, body: { staff: { role: 'staff', active: true } } });
   });
 });

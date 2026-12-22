@@ -8,8 +8,9 @@
 // schedules with their cohort and next date, and the run history with who asked and who approved, by
 // display name only. Both answer 404 to anyone but the institution's own staff.
 // POST /institutions/{id}/allowance-schedules (T-0627) is how finance makes a schedule: an amount per member in
-// the institution's currency, a cadence, and every active member or a listed few. Its Idempotency-Key is kept
-// in org.allowance_schedule_request with the body's fingerprint, so a retry answers the schedule it made.
+// the institution's currency, a cadence, and every active member or a listed few. It takes a passkey step-up
+// (REQ-AUTH-006). Its Idempotency-Key is kept in org.allowance_schedule_request with the body's fingerprint, so
+// a retry answers the schedule it made.
 import { DomainError, isUuidShape, toWire, uuidv7, type Currency } from '@zuz/domain';
 import type { IdentityRepository } from '../auth/repository.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
@@ -57,7 +58,7 @@ export interface AllowanceRunDeps {
   staffInstitution(partyId: string): Promise<string | undefined>;
   db: Database;
   identity: Pick<IdentityRepository, 'findUsers'>;
-  /** A run that moves money takes a passkey step-up younger than 5 minutes (REQ-AUTH-006); a preview does not. */
+  /** A run that moves money and a new schedule take a passkey step-up younger than 5 minutes (REQ-AUTH-006); a preview does not. */
   stepUp: StepUpService;
 }
 
@@ -184,6 +185,8 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
       const institutionId = req.params['id'] ?? '';
       if ((await d.staffInstitution(p.partyId)) !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
       if (!(await d.flags.isOn(INSTITUTIONS_MONEY_FLAG))) throw new DomainError('FEATURE_OFF', 'Institution money is not enabled');
+      // A schedule is a standing order to pay: making one, or replaying the request, takes a fresh passkey.
+      await requireStepUp(d.stepUp, req);
       assertNotRestricted(p, 'payout', req.now);
       const market = (await d.db.query<{ market: string }>('select market from org.institution where id = $1', [institutionId])).rows[0]?.market ?? '';
       const body = parseSchedule(req.body, MARKET_CURRENCY[market] ?? 'ILS');
