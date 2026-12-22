@@ -18,7 +18,7 @@ import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { Transfer } from '../transfers/service.ts';
 import { PAGE_EXPIRED } from './load-cases.ts';
-import { LOAD_NOTICE_MAX_PAGES, LOAD_NOTICE_MAX_THROWS, LoadNotices, noticeLocale, type LoadNoticesDeps } from './load-notices.ts';
+import { LOAD_NOTICE_MAX_PAGES, LOAD_NOTICE_MAX_THROWS, LoadNotices, type LoadNoticesDeps } from './load-notices.ts';
 import type { LoadInput } from './loads.ts';
 import { MEMBER_CLOSED } from './member-closed.ts';
 
@@ -266,10 +266,6 @@ describe('TST-WAL-003 load notices (T-1782)', () => {
     expect(queries).toBe(0);
     expect(port.keys).toHaveLength(0);
   });
-
-  it('answers the locale en', () => {
-    expect(noticeLocale(uuidv7(now))).toBe('en');
-  });
 });
 
 describe('TST-NOT-001 load notices (T-1782)', () => {
@@ -495,4 +491,55 @@ describe('TST-WAL-003 load notices limits (T-1783)', () => {
     expect(report).toEqual(counts({ scanned: 51, sent: 1, failed: 50 }));
     expect(report).not.toHaveProperty('stopped');
   }, 60_000);
+});
+
+describe('T-1845: a load notice is in the language of the person it goes to (REQ-NOT-001)', () => {
+  const chose = (partyId: string, language: 'en' | 'he') => new PostgresPreferenceStore(db).set(partyId, { language }, new Date());
+  async function consented(partyId: string, locale: 'en' | 'he') {
+    await db.query(`insert into legal.document_version (doc_key, version, title_en, title_he, body_en, body_he, hash, material, published_by, effective_at, published_at) values ('terms', 1, 'T', 'T', 'b', 'b', 'h', true, $1, $2, $2) on conflict do nothing`, [uuidv7(), new Date('2026-10-01T00:00:00Z')]);
+    await db.query(`insert into legal.consent (id, party_id, doc_key, version, hash, device_id, ip, locale, accepted_at) values ($1, $2, 'terms', 1, 'h', 'd1', null, $3, $4)`, [uuidv7(), partyId, locale, new Date('2026-10-02T00:00:00Z')]);
+  }
+  async function told(prepare: (partyId: string) => Promise<unknown>) {
+    const a = await person();
+    await prepare(a.id);
+    const t = await load(a, a, { pm: 'pm_declined' });
+    await sweep();
+    return port.sent.filter((n) => n.data['transferId'] === t.id).map((n) => n.locale);
+  }
+
+  it('a member who chose Hebrew gets Hebrew', async () => {
+    expect(await told((id) => chose(id, 'he'))).toEqual(['he']);
+  });
+
+  it('a member with a Hebrew consent and no choice gets Hebrew', async () => {
+    expect(await told((id) => consented(id, 'he'))).toEqual(['he']);
+  });
+
+  it('a member with neither gets English', async () => {
+    expect(await told(async () => undefined)).toEqual(['en']);
+  });
+
+  /** A funder pays for another member and the two read different languages: each load's notice, by its event, and who it went to. */
+  async function between(funderReads: 'en' | 'he', memberReads: 'en' | 'he') {
+    const { funder, member } = await funded();
+    await chose(funder.id, funderReads);
+    await chose(member.id, memberReads);
+    const paid = await load(funder, member);
+    await release(paid);
+    const back = await load(funder, member);
+    await returned(back);
+    const declined = await load(funder, member, { pm: 'pm_declined' });
+    await sweep();
+    const notice = (t: Transfer) => port.sent.filter((n) => n.data['transferId'] === t.id).map((n) => ({ to: n.to, template: n.template, locale: n.locale }));
+    return { funder, member, released: notice(paid), returned: notice(back), failed: notice(declined) };
+  }
+
+  it('a funder pays for a member: each notice is in the language of the party it goes to', async () => {
+    for (const [funderReads, memberReads] of [['he', 'en'], ['en', 'he']] as const) {
+      const r = await between(funderReads, memberReads);
+      expect(r.released).toEqual([{ to: r.member.phone, template: 'wallet.load.released', locale: memberReads }]);
+      expect(r.returned).toEqual([{ to: r.funder.phone, template: 'wallet.load.returned', locale: funderReads }]);
+      expect(r.failed).toEqual([{ to: r.funder.phone, template: 'wallet.load.failed', locale: funderReads }]);
+    }
+  });
 });

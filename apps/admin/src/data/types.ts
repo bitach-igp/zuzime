@@ -128,9 +128,33 @@ export interface InstitutionDetail extends InstitutionRow {
   deposits: Deposit[];
   /** `institutions.deposits` is off: there is nothing to record yet. */
   depositsOff: boolean;
-  staff: { partyId: string; role: 'staff' | 'finance' | 'admin'; active: boolean; phoneMasked?: string | undefined }[];
+  staff: InstitutionStaffRow[];
   /** Finance or admin grants waiting for a second admin (T-0924). */
-  pendingGrants: number;
+  pendingGrants: StaffGrantRow[];
+}
+
+export type InstitutionStaffRole = 'staff' | 'finance' | 'admin';
+export interface InstitutionStaffRow {
+  partyId: string;
+  role: InstitutionStaffRole;
+  active: boolean;
+  phoneMasked?: string | undefined;
+}
+export interface StaffGrantRow {
+  id: string;
+  partyId: string;
+  role: InstitutionStaffRole;
+  /** Staff text. */
+  reason: string;
+  /** A Zuz staff id, or the party id of the institution's own admin who asked. */
+  requestedBy: string;
+  status: 'pending' | 'awaiting_second_approval' | 'approved' | 'rejected' | 'expired';
+  expiresAt: string;
+}
+export interface AddStaffInput {
+  partyId: string;
+  role: InstitutionStaffRole;
+  reason: string;
 }
 
 export interface DepositInput {
@@ -425,6 +449,12 @@ export interface AdminData {
   createInstitution(input: NewInstitutionInput, key: string, by: AdminActor, now: Date): Promise<InstitutionRow>;
   /** `by` decides `recordedByMe` on each deposit. */
   getInstitution(id: string, by: AdminActor): Promise<InstitutionDetail | undefined>;
+  /** Zuz admins (T-1801): `staff` applies at once and `finance` or `admin` answers a grant; the same key answers the same grant. */
+  assignInstitutionStaff(institutionId: string, input: AddStaffInput, key: string, by: AdminActor, now: Date): Promise<{ staff?: InstitutionStaffRow; grant?: StaffGrantRow }>;
+  /** Removing someone already removed succeeds. */
+  removeInstitutionStaff(institutionId: string, partyId: string, reason: string, by: AdminActor, now: Date): Promise<void>;
+  /** An admin other than the asker; `applied` is false while the grant still needs another approval. */
+  approveStaffGrant(grantId: string, by: AdminActor, now: Date): Promise<{ applied: boolean }>;
   /** Zuz finance records a statement line; it is the first of two approvals (REQ-INS-007). */
   recordDeposit(institutionId: string, input: DepositInput, by: AdminActor, now: Date): Promise<Deposit>;
   /** A different finance member approves (it posts) or rejects (with a reason). */
@@ -692,6 +722,12 @@ export interface NewInstitutionInput {
 }
 /** A create the API gave no clear answer to (T-1800): the institution may or may not exist. */
 export class InstitutionOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+/** A staff change the API gave no clear answer to (T-1801): it may or may not have been made. */
+export class StaffOutcomeUnknownError extends AdminDataError {
   constructor(message: string) {
     super('UNAVAILABLE', message);
   }
