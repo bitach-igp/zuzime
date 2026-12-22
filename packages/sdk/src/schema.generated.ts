@@ -1671,7 +1671,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Enrol a passkey (two-step; omit `response` to get options)
-         * @description REQ-AUTH-001. Authenticated by the otp-session token from verifyOtp, or an access token when adding a device. Both steps send the same `deviceId`; the ceremony, the stored passkey and the device row are keyed by it, and refresh later names it. A per-minute limit per source address is shared by the three ceremony routes (`AUTH_CEREMONY_RATE_PER_MINUTE`, 30 by default); past it 429 RATE_LIMITED with `retryAfterSeconds`.
+         * @description REQ-AUTH-001. Authenticated by the otp-session token from verifyOtp, or an access token when adding a device. Adding a device also needs a step-up token younger than 5 minutes in X-Step-Up on both steps, else 401 STEP_UP_REQUIRED (REQ-AUTH-006); sign-up and recovery send none. Both steps send the same `deviceId`; the ceremony, the stored passkey and the device row are keyed by it, and refresh later names it. A per-minute limit per source address is shared by the three ceremony routes (`AUTH_CEREMONY_RATE_PER_MINUTE`, 30 by default); past it 429 RATE_LIMITED with `retryAfterSeconds`.
          */
         readonly post: operations["registerPasskey"];
         readonly delete?: never;
@@ -10039,7 +10039,10 @@ export interface operations {
     readonly registerPasskey: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header?: {
+                /** @description Required when adding a device with an access token. */
+                readonly "X-Step-Up"?: string;
+            };
             readonly path?: never;
             readonly cookie?: never;
         };

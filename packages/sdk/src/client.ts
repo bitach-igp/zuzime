@@ -79,6 +79,7 @@ export interface ClientOptions {
 const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when-asked'; staffSession?: true }> = {
   'get /admin/auth/session': { idempotency: false, stepUp: false, staffSession: true },
   'delete /admin/auth/session': { idempotency: false, stepUp: false, staffSession: true },
+  'post /auth/passkeys/register': { idempotency: false, stepUp: 'when-asked' },
   'post /memberships': { idempotency: true, stepUp: true },
   'post /memberships/{id}/cancel': { idempotency: true, stepUp: false },
   'post /me/qualification/evidence': { idempotency: true, stepUp: false },
