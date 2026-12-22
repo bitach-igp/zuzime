@@ -153,17 +153,27 @@ export function noteOf(act: Act, a: Refused | { kind: 'unknown' }): Note {
 
 export type AttemptLine = { attempt: DeliveryAttempt; key: CopyKey; retryAt?: string };
 
-/** An attempt that a later one to the same endpoint followed just failed (or was sent); only the last one says what happens next. */
-export function attemptLines(attempts: readonly DeliveryAttempt[], endpoints?: readonly Endpoint[]): AttemptLine[] {
+/** A `pending` attempt older than this has no outcome to wait for. */
+const PENDING_FOR_MS = 10 * 60_000;
+
+/**
+ * An attempt that a later one to the same endpoint followed just failed (or was sent); only the last one says what happens next. A
+ * `pending` one records no outcome, so it never reads as failed.
+ */
+export function attemptLines(attempts: readonly DeliveryAttempt[], endpoints?: readonly Endpoint[], now: number = Date.now()): AttemptLine[] {
   return attempts.map((attempt) => {
     const followed = attempts.some((o) => o.endpointId === attempt.endpointId && o.attemptNumber > attempt.attemptNumber);
     if (attempt.status === 'succeeded') return { attempt, key: 'webhooks.attempt.sent' };
-    if (followed) return { attempt, key: 'webhooks.attempt.failed' };
     // Nothing more goes to an endpoint that has left the list; with no list read, that cannot be told.
     const removed = endpoints !== undefined && !endpoints.some((e) => e.endpointId === attempt.endpointId);
-    if (removed && (attempt.nextRetryAt || attempt.status === 'pending')) return { attempt, key: 'webhooks.attempt.removed' };
+    if (attempt.status === 'pending') {
+      const unknown = followed || removed || now - Date.parse(attempt.at) > PENDING_FOR_MS;
+      return { attempt, key: unknown ? 'webhooks.attempt.unknown' : 'webhooks.attempt.pending' };
+    }
+    if (followed) return { attempt, key: 'webhooks.attempt.failed' };
+    if (removed && attempt.nextRetryAt) return { attempt, key: 'webhooks.attempt.removed' };
     if (attempt.nextRetryAt) return { attempt, key: 'webhooks.attempt.retrying', retryAt: attempt.nextRetryAt };
     if (attempt.status === 'exhausted') return { attempt, key: 'webhooks.attempt.givenUp' };
-    return { attempt, key: attempt.status === 'pending' ? 'webhooks.attempt.pending' : 'webhooks.attempt.failed' };
+    return { attempt, key: 'webhooks.attempt.failed' };
   });
 }

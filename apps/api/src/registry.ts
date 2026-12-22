@@ -34,6 +34,13 @@ import {
   signStripePayload,
   StripeBillingAdapter,
   StripeFundingAdapter,
+  InHouseEvents,
+  SecretsManagerWebhookSecrets,
+  createSecretsManagerClient,
+  pinnedHttps,
+  type WebhookSecretStore,
+  type WebhookStore,
+  type WebhookTransport,
   TwilioNotifyAdapter,
   SmsOtpLeg,
   WebAuthnPasskeyAdapter,
@@ -44,7 +51,8 @@ import {
   type SesClientLike,
   type SesTemplates,
 } from '@zuz/adapters';
-import { guarded, type Metrics, type Secret } from '@zuz/domain';
+import { lookup } from 'node:dns/promises';
+import { guarded, isPublicAddress, type Metrics, type Secret } from '@zuz/domain';
 import {
   type AdvanceableClock,
   type AuthPort,
@@ -77,6 +85,7 @@ import { PostgresOtpChallengeStore } from './auth/otp-challenge-store.ts';
 import { createPiiCipher } from './crypto/pii.ts';
 import { vendorKeyClient, type Database, type SqlClient } from './db.ts';
 import { PostgresVendorKeyLedger } from './institutions/crowded-keys.ts';
+import { PostgresWebhookStore } from './events/store.ts';
 import { DeliveryStatusStore } from './notify/delivery-status.ts';
 import { CROWDED_PROVIDER } from './webhooks/crowded.ts';
 
@@ -329,6 +338,15 @@ const AUTH_RP_NAME = 'Zuz';
 /** The relying-party name the staff passkey prompt shows (T-1506). */
 const STAFF_AUTH_RP_NAME = 'Zuz staff';
 
+/** T-1825: binds `events` to the in-house Standard Webhooks adapter. */
+export interface InHouseEventsOverride {
+  provider: 'in-house';
+  store: WebhookStore;
+  /** Built on the registry's clock. */
+  secrets: (clock: Clock) => WebhookSecretStore;
+  transport: WebhookTransport;
+}
+
 export interface RegistryOverrides {
   /** The process's `APP_ENV` (`overridesFromConfig` copies it). In `prod`, `createRegistry` refuses a retired binding (T-1149). */
   appEnv?: string;
@@ -337,6 +355,7 @@ export interface RegistryOverrides {
   notifyEmail?: PostmarkEmailOverride | SesEmailOverride;
   notifyPush?: ExpoPushOverride;
   institutionBanking?: CrowdedBankingOverride;
+  events?: InHouseEventsOverride;
   memberAccount?: CrowdedMemberOverride;
   esim?: AiraloEsimOverride;
   insurance?: CoverGeniusInsuranceOverride;
@@ -367,6 +386,8 @@ export type ProviderSummary = {
   'notify-sms': 'sim' | 'twilio' | 'eum-sms';
   'notify-email': 'sim' | 'postmark' | 'ses';
   'notify-push': 'sim' | 'expo';
+  /** Present (as `in-house`) only when the `events` port is the in-house adapter (T-1825); absent while it is the simulator. */
+  events?: 'in-house';
   /** Present (as `webauthn`) only when the passkey leg of `auth` is the WebAuthn adapter (T-1213); absent while it is the simulator. */
   'auth-passkey'?: 'webauthn';
   'staff-auth-passkey'?: 'webauthn';
@@ -561,6 +582,11 @@ export function createRegistry(
     simulators.registry.register(capability, provider, () => adapter);
     for (const market of ['US', 'IL'] as const) simulators.registry.bind({ capability, market, provider, mode: 'sandbox', ...(webhook ? { webhook: Object.freeze({ secrets: webhook.secrets }) } : {}) });
   };
+  const events = overrides.events;
+  if (events) {
+    bindBoth('events', events.provider, new InHouseEvents({ store: events.store, secrets: events.secrets(clock), transport: events.transport, clock }));
+    providers.events = events.provider;
+  }
   const esim = overrides.esim;
   if (esim) {
     const adapter: EsimPort = new AiraloEsimAdapter({
@@ -823,6 +849,9 @@ export function assertMemberCardBindings(registry: Pick<ProviderRegistry, 'bindi
 export interface ProviderConfig {
   /** Only read to arm the retired-binding check (T-1149); the real config always has it. */
   APP_ENV?: string | undefined;
+  PROVIDER_EVENTS?: 'sim' | 'in-house' | undefined;
+  EVENTS_SECRET_PREFIX?: string | undefined;
+  AWS_REGION?: string | undefined;
   PROVIDER_INSTITUTION_BANKING: 'sim' | 'crowded';
   CROWDED_BASE_URL?: string | undefined;
   CROWDED_API_TOKEN?: Secret | undefined;
@@ -1046,6 +1075,8 @@ export function overridesFromConfig(config: ProviderConfig, db: SqlClient, warn?
     ...(passkey ? { authPasskey: { provider: 'webauthn', rpId: passkey.rpId, origins: passkey.origins } } : {}),
     ...(staffPasskey ? { staffAuthPasskey: { provider: 'webauthn', rpId: staffPasskey.rpId, origins: staffPasskey.origins } } : {}),
   };
+  const events = eventsOverride(config, db);
+  if (events) marketplace.events = events;
   const institutionBanking = crowdedOverride(config, db, warn);
   const memberAccount = memberOverride(config, db, institutionBanking !== undefined ? undefined : warn, fetch);
   const crowdedFunding = fundingOverride(config, db, institutionBanking !== undefined || memberAccount !== undefined ? undefined : warn, fetch);
@@ -1061,6 +1092,23 @@ export function overridesFromConfig(config: ProviderConfig, db: SqlClient, warn?
     return { ...marketplace, ...crowded, ...fx, ...appEnv };
   }
   return { ...marketplace, institutionBanking, ...crowded, ...fx, ...appEnv };
+}
+
+/**
+ * The in-house events override (T-1825) for `PROVIDER_EVENTS=in-house`: records in Postgres, signing secrets in Secrets Manager, and a
+ * transport that connects to public addresses only. The API and the worker build it from the same keys. Names keys, never a value.
+ */
+function eventsOverride(config: ProviderConfig, db: SqlClient): InHouseEventsOverride | undefined {
+  if (config.PROVIDER_EVENTS !== 'in-house') return undefined;
+  const { EVENTS_SECRET_PREFIX: prefix, AWS_REGION: region } = config;
+  if (!prefix || !region) throw new Error(needs('PROVIDER_EVENTS=in-house', { EVENTS_SECRET_PREFIX: prefix, AWS_REGION: region }));
+  if (!('transaction' in db)) throw new Error('PROVIDER_EVENTS=in-house needs a Database to keep its records in');
+  return {
+    provider: 'in-house',
+    store: new PostgresWebhookStore(db as Database),
+    secrets: (clock) => new SecretsManagerWebhookSecrets({ client: createSecretsManagerClient({ region }), prefix, clock }),
+    transport: pinnedHttps({ resolve: async (host) => (await lookup(host, { all: true })).map((a) => a.address), isPublic: isPublicAddress }),
+  };
 }
 
 /** The Crowded banking override, or `undefined` when the config does not bind Crowded (the one place the choice is read). */

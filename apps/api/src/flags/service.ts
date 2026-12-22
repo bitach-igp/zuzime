@@ -4,7 +4,7 @@
 // transaction. Unknown flag → off. Reads are cached per request, not across requests. A flip to off
 // may carry an incident (T-0911): member-facing copy that GET /status shows while the kill switch holds.
 import { DomainError } from '@zuz/domain';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import type { ApprovalRequest, ApprovalService } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { Market, ProviderRegistry } from '@zuz/ports';
@@ -92,10 +92,10 @@ export class FlagService implements FeatureFlags {
     return [...this.registry.keys()];
   }
 
-  async isOn(key: string): Promise<boolean> {
+  async isOn(key: string, context?: { db?: SqlClient }): Promise<boolean> {
     const reg = this.registry.get(key);
     if (!reg) return false;
-    const r = await this.db.query<{ value: boolean }>('select value from ops.flag_state where key = $1', [key]);
+    const r = await (context?.db ?? this.db).query<{ value: boolean }>('select value from ops.flag_state where key = $1', [key]);
     return r.rows[0]?.value ?? reg.defaultProd;
   }
 
