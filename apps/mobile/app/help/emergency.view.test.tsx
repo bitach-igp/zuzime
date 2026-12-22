@@ -41,6 +41,14 @@ describe('M32 emergency screen (T-1856)', () => {
       expect(container.textContent).not.toMatch(/\bcase\b|location|funder|family|minute|פנייה|מיקום|מממן|משפחה|דקות/i);
     });
 
+    it(`before a tap the number to dial is shown and nothing says a call is starting (${locale})`, () => {
+      const opener = recordingOpener();
+      const { container } = mount(locale, opener);
+      expect(container.textContent).toContain('+97239999999');
+      expect(container.textContent).not.toMatch(/opening the call|calling now|פותחים את השיחה|מתקשרים/i);
+      expect(opener.opened).toEqual([]);
+    });
+
     it(`the button is labelled for screen readers and one tap calls (${locale})`, () => {
       const opener = recordingOpener();
       mount(locale, opener);

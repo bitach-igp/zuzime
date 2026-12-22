@@ -165,7 +165,7 @@ const en = {
   'emergency.button': 'Call for help now',
   'emergency.unavailable': 'Emergency calling is not available in this version of Zuz. If you are in danger, call your local emergency number.',
   'emergency.dialFailed': 'The call did not start. Dial {phone} from your phone.',
-  'emergency.notReady': 'Opening the call. You can also dial {phone} directly.',
+  'emergency.notReady': 'You can also dial {phone} directly.',
 
   'grants.title': 'Assistants',
   'home.quick.title': 'Quick actions',
@@ -1205,7 +1205,7 @@ const he: Record<CopyKey, string> = {
   'emergency.unavailable': 'חיוג חירום אינו זמין בגרסה הזו של זוז. אם אתם בסכנה, חייגו למספר החירום המקומי.',
   // DRAFT, unreviewed (T-1856): joins the open Hebrew copy review.
   'emergency.dialFailed': 'השיחה לא התחילה. חייגו {phone} מהטלפון.',
-  'emergency.notReady': 'פותחים את השיחה. אפשר גם לחייג ישירות {phone}.',
+  'emergency.notReady': 'אפשר גם לחייג ישירות {phone}.',
 
   'grants.title': 'עוזרים',
   'home.quick.title': 'פעולות מהירות',
