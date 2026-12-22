@@ -7,7 +7,7 @@
 // that lock is held. A refusal before the transaction is answered only after the key is read once more under its lock, so the loser of a same-key
 // race gets the send. After the insert no error reads as "nothing happened": a refusal of the move ends the send, a bank that does not answer
 // leaves it `pending`, and a database that does not answer is thrown as it is.
-import { DomainError, type Money } from '@zuz/domain';
+import { DomainError, isUuidShape, type Money } from '@zuz/domain';
 import { isMemberAccountPort, type Market, type MemberAccountPort, type MemberAccountView } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -23,12 +23,16 @@ import type { TransferService } from '../transfers/service.ts';
 import { PER_DIEM_FLAG } from './member-accounts.ts';
 import { MOVE_FLAG, refuseUnsentMove, runPerDiemMove } from './per-diem-move.ts';
 import type { PerDiemEnrolment, PerDiemRecipients, SenderEnrolment } from './per-diem-recipient.ts';
-import { finishSend, readSend, type SendStandingState } from './per-diem-send-outcome.ts';
-import { claimSendKey, closeSendKey, hasSettledSend, insertSend, isClosed, mintSendIds, sendByKey, type PerDiemSend, type SendRecipientContext } from './per-diem-send-store.ts';
+import { endHeldSend, finishSend, readSend, type SendStandingState } from './per-diem-send-outcome.ts';
+import { claimSendKey, closeSendKey, hasSettledSend, insertSend, isClosed, mintSendIds, sendById, sendByKey, sendsOf, type PerDiemSend, type SendRecipientContext } from './per-diem-send-store.ts';
 
 /** The names the two sealed columns of a send are sealed under. */
 export const SEND_CONNECTION_COL = 'ops.per_diem_send.israel_connection';
 export const SEND_NAME_COL = 'ops.per_diem_send.recipient_name';
+/** The most sends one `list` answers. */
+const LIST_LIMIT = 50;
+/** The one 404 of `cancel`, `list` and `get`: it never says whether the send or the enrolment exists. */
+const noSend = (): DomainError => new DomainError('NOT_FOUND', 'Send not found');
 
 export interface PerDiemSendDeps {
   db: Database;
@@ -161,6 +165,49 @@ export class PerDiemSendService {
   }
 
   /**
+   * The sender's own cancel of a `held` send (T-1924). A repeat answers the cancelled send; a send past `held` is 409; anyone else's, or an
+   * unknown id, is 404. No flag and no bank call: nothing has left.
+   */
+  async cancel(partyId: string, sendId: string, now: Date): Promise<SendView> {
+    const send = await this.ownSend(partyId, sendId);
+    await endHeldSend(this.d, send.id, 'cancelled', undefined, now);
+    // Read again: a release, another cancel or the worker may have got the row first.
+    const after = await this.ownSend(partyId, send.id);
+    if (after.state !== 'cancelled') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This send can no longer be cancelled');
+    return this.view(after);
+  }
+
+  /** The sender's own sends through this enrolment (T-1924), newest first, `LIST_LIMIT` at most. It only reads. */
+  async list(partyId: string, enrolmentId: string): Promise<SendView[]> {
+    await this.ownEnrolment(partyId, enrolmentId);
+    const sends = await sendsOf(this.d.db, partyId, enrolmentId, LIST_LIMIT);
+    const names = await this.namesOf(sends.map((s) => s.toPartyId));
+    const views: SendView[] = [];
+    for (const send of sends) views.push(await this.view(send, names));
+    return views;
+  }
+
+  /** One of them (T-1924); a send of another enrolment is 404. */
+  async get(partyId: string, enrolmentId: string, sendId: string): Promise<SendView> {
+    await this.ownEnrolment(partyId, enrolmentId);
+    const send = await this.ownSend(partyId, sendId);
+    if (send.senderEnrolmentId !== enrolmentId.toLowerCase()) throw noSend();
+    return this.view(send);
+  }
+
+  private async ownSend(partyId: string, sendId: string): Promise<PerDiemSend> {
+    const send = isUuidShape(sendId) ? await sendById(this.d.db, sendId) : undefined;
+    if (!send || send.fromPartyId !== partyId) throw noSend();
+    return send;
+  }
+
+  /** The caller's enrolment, in any status: what was sent stays readable after an enrolment ends. */
+  private async ownEnrolment(partyId: string, enrolmentId: string): Promise<void> {
+    const mine = isUuidShape(enrolmentId) && (await this.d.db.query('select 1 from org.member where id = $1 and member_party_id = $2', [enrolmentId, partyId])).rows.length > 0;
+    if (!mine) throw noSend();
+  }
+
+  /**
    * Whether this send may still go to the bank, read just before a move: both accounts open and both people T1 (`refused`), and no recovery of
    * the sender's account made since the send or still in its hold (`recovery`).
    */
@@ -261,13 +308,9 @@ export class PerDiemSendService {
     }
   }
 
-  private async view(send: PerDiemSend): Promise<SendView> {
+  private async view(send: PerDiemSend, names?: Awaited<ReturnType<DisplayNameService['getMany']>>): Promise<SendView> {
     const standing = await readSend(this.d.db, send);
-    // A name that cannot be read must not turn the answer about a payment into an error.
-    const name = await this.d.displayNames.getMany([send.toPartyId]).then(
-      (m) => m.get(send.toPartyId)?.displayName,
-      () => undefined,
-    );
+    const name = (names ?? (await this.namesOf([send.toPartyId]))).get(send.toPartyId)?.displayName;
     const failureCode = standing.state === 'cancelled' ? send.failureCode : standing.failureCode;
     return {
       id: send.id,
@@ -279,5 +322,10 @@ export class PerDiemSendService {
       ...(standing.state === 'held' && send.holdReleasesAt ? { holdReleasesAt: send.holdReleasesAt, reserved: false as const } : {}),
       ...(failureCode !== undefined ? { failureCode } : {}),
     };
+  }
+
+  /** A name that cannot be read must not turn the answer about a payment into an error. */
+  private async namesOf(partyIds: readonly string[]): ReturnType<DisplayNameService['getMany']> {
+    return this.d.displayNames.getMany(partyIds).catch(() => new Map());
   }
 }
