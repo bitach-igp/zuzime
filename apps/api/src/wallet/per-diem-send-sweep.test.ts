@@ -1,4 +1,4 @@
-// TST-PAY-003 and TST-AUTH-003 (T-1736): `sweepPerDiemSends`, the release of held sends, over PGlite with the real service, move, outcome, store,
+// TST-PAY-003, TST-PAY-012 and TST-AUTH-003 (T-1736, T-1926): `sweepPerDiemSends`, the held and the `started` sends nobody is waiting on, over PGlite with the real service, move, outcome, store,
 // recipient and limit code, and `MemberAccountSimulator`. Every send is made by `PerDiemSendService.start`. The bank calls and every read of the
 // member or the recovery check that no transaction is open (a move's bank call runs inside the leg's own claim, so there it checks only the send's
 // row and limit locks). PGlite is one connection, so "two at once" interleaves between transactions; each race is forced by a hook at the named step.
@@ -16,7 +16,8 @@ import { P2P_ENTITLEMENT, P2pLimitService } from '../p2p/limits.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
-import { NOT_SENT } from './per-diem-move.ts';
+import { resumePerDiemMoves, RESUME_BLOCKED_CASE } from './per-diem-move-resume.ts';
+import { legKey, NOT_SENT, refuseUnsentMove } from './per-diem-move.ts';
 import { PerDiemRecipients } from './per-diem-recipient.ts';
 import { endHeldSend } from './per-diem-send-outcome.ts';
 import { sendById, sendByKey, type PerDiemSend } from './per-diem-send-store.ts';
@@ -28,7 +29,7 @@ const PROVIDER = 'crowded';
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const at = (ms: number) => new Date(NOW.getTime() + ms);
-const ZERO = { released: 0, started: 0, ended: 0, finished: 0, errors: 0 };
+const ZERO = { released: 0, started: 0, ended: 0, finished: 0, blocked: 0, errors: 0 };
 /** Over the threshold, so a send to a new person is held. */
 const BIG = 20_000n;
 
@@ -126,7 +127,7 @@ async function person(inst: string, funds = 0n): Promise<Person> {
 
 beforeEach(async () => {
   // Every case starts with no held send of an earlier one to read.
-  await db.query(`update ops.per_diem_send set state = 'cancelled', ended_at = $1 where state = 'held'`, [NOW]);
+  await db.query(`update ops.per_diem_send set state = 'failed', ended_at = $1 where state in ('held', 'started')`, [NOW]);
   casesBefore = await count('ops.case');
   sim = new SpySim();
   home = `h:chap${++n}`;
@@ -191,6 +192,23 @@ const send = async (minor: bigint, now = NOW): Promise<PerDiemSend> => {
   return (await sendByKey(db, a.party, key))!;
 };
 const held = (now = NOW) => send(BIG, now);
+/** A `started` send with no leg: the service stopped between the insert and the move. */
+const crashed = async (now = NOW): Promise<PerDiemSend> => {
+  onMayStart = () => {
+    throw new Error('the process died');
+  };
+  const s = await send(2_500n, now);
+  onMayStart = undefined;
+  return s;
+};
+/** The same, with a `created` `out` leg: the service stopped between create and submit. */
+const createdLeg = async (): Promise<PerDiemSend> => {
+  failQuery = { match: 'update ops.transfer set state', error: new Error('the process died') };
+  const s = await send(2_500n);
+  failQuery = undefined;
+  expect(await legs(s)).toEqual([['out', 'created']]);
+  return s;
+};
 const sweep = async (now: Date, over: Partial<PerDiemSendSweepDeps> = {}, opts: Parameters<typeof sweepPerDiemSends>[2] = {}): Promise<Omit<SendSweepResult, 'next'>> => {
   const { next: _next, ...rest } = await sweepPerDiemSends({ ...deps, ...over }, now, opts);
   return rest;
@@ -278,6 +296,16 @@ describe('checked fresh before every release and start', () => {
     expect([await end(s), sim.calls, await givenBack(s), await legs(s)]).toEqual([['cancelled', 'RECOVERY_HOLD'], [], 1, []]);
   });
 
+  const unsent = [['no leg', () => crashed()], ['a `created` leg', () => createdLeg()]] as const;
+  describe.each(unsent)('a `started` send with %s', (_n, make) => {
+    it.each<readonly [string, () => unknown]>([['after a recovery', () => recovery(a.party)], ...lost])('%s: no port call, failed, no case', async (_m, happen) => {
+      const s = await make();
+      happen();
+      await sweep(at(2 * MIN));
+      expect([await end(s), sim.calls, await givenBack(s), await cases()]).toEqual([['failed', NOT_SENT], [], 1, 0]);
+    });
+  });
+
   /** What only the move's own admission sees. */
   const admission: readonly (readonly [string, () => unknown])[] = [
     ['the enrolment ended', () => db.query(`update org.member set status = 'removed' where id = $1`, [a.enrolment])],
@@ -286,11 +314,17 @@ describe('checked fresh before every release and start', () => {
     ['a member is closed', () => db.query(`insert into identity.user_account (party_id, status, phone_index, phone_sealed, created_at) values ($1, 'closed', $2, $2, $3)`, [b.party, Buffer.from(b.party), NOW])],
     ['a flag is turned off after the check', () => (onMayStart = () => void flags.set('wallet.perDiem', false))],
   ];
-  it.each(admission)('the move refuses after the release, %s: the row ends in the same run, with no case', async (_n, happen) => {
-    const s = await held();
-    await happen();
-    await sweep(at(2 * HOUR));
-    expect([await end(s), sim.calls, await givenBack(s), await cases()]).toEqual([['failed', NOT_SENT], [], 1, 0]);
+  const paths = [
+    ['a release', () => held()],
+    ['a start', () => crashed()],
+  ] as const;
+  describe.each(paths)('the move refuses after %s', (_n, make) => {
+    it.each(admission)('%s: the row ends in the same run, with no case', async (_m, happen) => {
+      const s = await make();
+      await happen();
+      await sweep(at(2 * HOUR));
+      expect([await end(s), sim.calls, await givenBack(s), await cases()]).toEqual([['failed', NOT_SENT], [], 1, 0]);
+    });
   });
 
   it('a recovery made between the release and the move: nothing sent, the send ends', async () => {
@@ -336,42 +370,143 @@ describe('checked fresh before every release and start', () => {
   });
 });
 
-describe('never late', () => {
-  const DUE = 2 * HOUR;
-  const DAY = 24 * HOUR;
-  it('24 hours and one minute after it was due it is not sent, and the usage is back once', async () => {
-    const s = await held();
-    expect(await sweep(at(DUE + DAY + MIN))).toEqual({ ...ZERO, ended: 1 });
-    expect(await sweep(at(DUE + DAY + 2 * MIN))).toEqual(ZERO);
-    expect([await end(s), sim.calls, await givenBack(s), await legs(s)]).toEqual([['failed', NOT_SENT], [], 1, []]);
+describe('TST-PAY-012: a caller that went away', () => {
+  it('a `started` send is run again only once it has not changed for more than a minute', async () => {
+    await crashed();
+    expect(await sweep(at(MIN))).toEqual(ZERO);
+    expect(await sweep(at(MIN + 1))).toEqual({ ...ZERO, started: 1, finished: 1 });
   });
-  it('at exactly 24 hours it is still sent', async () => {
+
+  it('a crash after the release, before the move: started again a minute later, paid once', async () => {
     const s = await held();
-    await sweep(at(DUE + DAY));
+    let checks = 0;
+    onMayStart = () => {
+      if (++checks === 2) throw new Error('the process died');
+    };
+    expect((await sweep(at(2 * HOUR))).errors).toBe(1);
+    onMayStart = undefined;
+    expect([(await row(s)).state, await legs(s), sim.calls]).toEqual(['started', [], []]);
+    expect(await sweep(at(2 * HOUR + MIN))).toEqual(ZERO);
+    expect(await sweep(at(2 * HOUR + MIN + 1))).toEqual({ ...ZERO, started: 1, finished: 1 });
+    expect([await end(s), sim.calls, await balance(b)]).toEqual([['settled', undefined], ['out', 'in'], BIG]);
+  });
+
+  it.each([
+    ['after the insert', () => crashed()],
+    ['after `out` was created', () => createdLeg()],
+    [
+      'after the bank took `out`',
+      async () => {
+        sim.lose = true;
+        const s = await send(2_500n);
+        sim.lose = false;
+        return s;
+      },
+    ],
+    [
+      'after both legs, before the end was recorded',
+      async () => {
+        failQuery = { match: 'update ops.per_diem_send', error: new Error('the process died') };
+        const s = await send(2_500n);
+        failQuery = undefined;
+        return s;
+      },
+    ],
+  ])('a crash %s: ended once, one payment for each leg', async (_n, make) => {
+    const s = await make();
+    await resumePerDiemMoves(deps, at(10 * MIN), {});
+    await sweep(at(10 * MIN));
+    await sweep(at(20 * MIN));
+    expect([await end(s), await legs(s)]).toEqual([['settled', undefined], [['out', 'settled'], ['in', 'settled']]]);
+    expect([await balance(a), await balance(b)]).toEqual([97_500n, 2_500n]);
+  });
+
+  it('a leg left by an interrupted closing is never sent: the send is closed', async () => {
+    const s = await crashed();
+    failQuery = { match: 'update ops.transfer set state', error: new Error('the process died') };
+    await expect(refuseUnsentMove(deps, s, NOW)).rejects.toThrow('died');
+    failQuery = undefined;
+    await sweep(at(2 * MIN));
+    expect([await end(s), sim.calls, await cases()]).toEqual([['failed', NOT_SENT], [], 0]);
+  });
+
+  it.each(['cancelled', 'reversed'])('an `out` leg %s by staff opens one case and the send is not ended', async (state) => {
+    sim.onMove = () => new MemberAccountError('PROVIDER_UNAVAILABLE', 'down');
+    const s = await send(2_500n);
+    await db.query('update ops.transfer set state = $2 where idempotency_key = $1', [legKey(s.workflowId, 'out'), state]);
+    expect(await sweep(at(2 * MIN))).toEqual({ ...ZERO, blocked: 1 });
+    expect(await sweep(at(3 * MIN))).toEqual(ZERO);
+    expect([(await row(s)).state, await count('ops.case where kind = $1 and payload->>\'reason\' = $2', [RESUME_BLOCKED_CASE, `out_${state}`])]).toEqual(['started', 1]);
+  });
+});
+
+describe('the hold changes nothing that was taken when the send was recorded', () => {
+  const taken = (s: PerDiemSend) => count('billing.entitlement_consumption where idempotency_key like $1', [`${s.workflowId}:usage%`]);
+  it('a monthly limit lowered and a month that turned during the hold: released, and counted once', async () => {
+    const recorded = new Date('2026-12-31T23:00:00Z');
+    const s = await held(recorded);
+    await db.query(`update ops.risk_limit set p2p_monthly_minor = 1 where currency = 'USD'`);
+    try {
+      expect(await sweep(new Date('2027-01-01T01:00:00Z'))).toEqual({ ...ZERO, released: 1, started: 1, finished: 1 });
+    } finally {
+      await db.query(`update ops.risk_limit set p2p_monthly_minor = 1000000 where currency = 'USD'`);
+    }
+    expect([await end(s), (await row(s)).createdAt, await taken(s), await givenBack(s)]).toEqual([['settled', undefined], recorded, 1, 0]);
+  });
+});
+
+describe('never late', () => {
+  const DAY = 24 * HOUR;
+  const froms = [
+    ['held', () => held(), 2 * HOUR],
+    ['started', () => crashed(), 0],
+  ] as const;
+  it.each(froms)('from `%s`: 24 hours and one minute after it was due it is not sent, and the usage is back once', async (_n, make, due) => {
+    const s = await make();
+    expect(await sweep(at(due + DAY + MIN))).toEqual({ ...ZERO, ended: 1 });
+    expect(await sweep(at(due + DAY + 2 * MIN))).toEqual(ZERO);
+    expect([await end(s), sim.calls, await givenBack(s), await cases()]).toEqual([['failed', NOT_SENT], [], 1, 0]);
+    expect(await legs(s)).toEqual(due ? [] : [['out', 'failed']]);
+  });
+  it.each(froms)('from `%s`: at exactly 24 hours it is still sent', async (_n, make, due) => {
+    const s = await make();
+    await sweep(at(due + DAY));
     expect((await row(s)).state).toBe('settled');
   });
   it('late beats a recovery: the send fails as not sent', async () => {
     const s = await held();
     recovery(a.party);
-    await sweep(at(DUE + DAY + MIN));
+    await sweep(at(2 * HOUR + DAY + MIN));
     expect(await end(s)).toEqual(['failed', NOT_SENT]);
   });
 });
 
 describe('the flags off', () => {
-  it.each([['p2p.enabled'], ['wallet.perDiem']])('%s off: nothing is released, and a late send is still ended', async (flag) => {
-    const s = await held();
+  it.each([['p2p.enabled'], ['wallet.perDiem']])('%s off: nothing released or started, a finished move is recorded, a late one is ended', async (flag) => {
+    failQuery = { match: 'update ops.per_diem_send', error: new Error('the process died') };
+    const done = await send(2_500n);
+    failQuery = undefined;
+    const waiting = await held();
+    const unstarted = await crashed();
+    sim.calls = [];
     flags.set(flag, false);
     recovery(a.party);
-    expect(await sweep(at(3 * HOUR))).toEqual(ZERO);
-    expect([(await row(s)).state, sim.calls]).toEqual(['held', []]);
-    expect(await sweep(at(27 * HOUR))).toEqual({ ...ZERO, ended: 1 });
+    expect(await sweep(at(3 * HOUR))).toEqual({ ...ZERO, finished: 1 });
+    expect([(await row(done)).state, (await row(waiting)).state, (await row(unstarted)).state, sim.calls]).toEqual(['settled', 'held', 'started', []]);
+    expect(await sweep(at(27 * HOUR))).toEqual({ ...ZERO, ended: 2 });
   });
 
-  it('a binding that is not a per-diem one releases nothing', async () => {
-    const s = await held();
-    expect(await sweep(at(3 * HOUR), { port: undefined })).toEqual(ZERO);
-    expect((await row(s)).state).toBe('held');
+  it('with no binding nothing goes to the bank; ends are recorded, and late sends are ended with the usage back', async () => {
+    failQuery = { match: 'update ops.per_diem_send', error: new Error('the process died') };
+    const done = await send(2_500n);
+    failQuery = undefined;
+    const waiting = await held();
+    const unstarted = await crashed();
+    sim.calls = [];
+    expect(await sweep(at(3 * HOUR), { port: undefined })).toEqual({ ...ZERO, finished: 1 });
+    expect([(await row(done)).state, (await row(waiting)).state, (await row(unstarted)).state]).toEqual(['settled', 'held', 'started']);
+    expect(await sweep(at(27 * HOUR), { port: undefined })).toEqual({ ...ZERO, ended: 2 });
+    expect([await end(waiting), await end(unstarted), await givenBack(waiting), await givenBack(unstarted), sim.calls]).toEqual([['failed', NOT_SENT], ['failed', NOT_SENT], 1, 1, []]);
   });
 });
 
@@ -386,7 +521,32 @@ describe('the batch', () => {
     const one = await sweepPerDiemSends({ ...deps, sends }, at(3 * HOUR), { limit: 2 });
     expect([one.errors, one.released, (one.fault as Error).message]).toEqual([1, 1, 'bad row']);
     const two = await sweepPerDiemSends({ ...deps, sends }, at(3 * HOUR), { limit: 2, after: one.next });
-    expect([two.released, two.next]).toEqual([1, undefined]);
+    expect([two.released, two.next.held]).toEqual([1, undefined]);
     expect([(await row(bad)).state, (await row(good)).state, (await row(later)).state]).toEqual(['held', 'settled', 'settled']);
+  });
+
+  it('long-pending `started` sends do not hide a finished one', async () => {
+    sim.onMove = () => ({ status: 'pending', paymentRef: `p:chap:${++n}` }) as MoveResult;
+    await send(2_500n);
+    await send(2_500n);
+    sim.onMove = undefined;
+    failQuery = { match: 'update ops.per_diem_send', error: new Error('the process died') };
+    const done = await send(2_500n, at(1000));
+    failQuery = undefined;
+    const one = await sweepPerDiemSends(deps, at(2 * MIN), { limit: 2 });
+    expect((await row(done)).state).toBe('started');
+    await sweepPerDiemSends(deps, at(2 * MIN), { limit: 2, after: one.next });
+    expect((await row(done)).state).toBe('settled');
+  });
+
+  it.each(['held', 'started'] as const)('a failed read of the `%s` page keeps its cursor, and the other page is still worked', async (page) => {
+    const waiting = await held();
+    const unstarted = await crashed();
+    const down = new Error('read failed');
+    failQuery = { match: `state = '${page}'`, error: down };
+    const after = { [page]: { createdAt: at(-MIN), id: waiting.id } };
+    const r = await sweepPerDiemSends(deps, at(2 * HOUR), { after });
+    expect([r.fault, r.errors, r.next[page], r.released, r.started]).toEqual([down, 1, after[page], page === 'held' ? 0 : 1, 1]);
+    expect((await row(page === 'held' ? unstarted : waiting)).state).toBe('settled');
   });
 });
