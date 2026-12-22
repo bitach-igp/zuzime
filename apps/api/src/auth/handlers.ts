@@ -9,7 +9,7 @@ import type { CeremonyRateLimiter } from './rate-limit.ts';
 import type { OtpService } from './otp.ts';
 import type { PasskeyService } from './passkeys.ts';
 import type { RecoveryService } from './recovery.ts';
-import type { StepUpService } from './step-up.ts';
+import { requireStepUp, type StepUpService } from './step-up.ts';
 import type { TokenService } from './tokens.ts';
 
 /** The per-address bucket and limit of `startOtp` (T-1692). */
@@ -70,13 +70,16 @@ export function authHandlers(deps: AuthDeps): Record<string, Handler> {
   const verifyOtp: Handler<{ otpId: string; code: string; purpose?: 'register' | 'recovery' }> = async (req) =>
     ok(await deps.otp.verify({ otpId: req.body.otpId, code: req.body.code, purpose: req.body.purpose ?? 'register' }));
 
-  /** otp-session bearer for a new account; access bearer for adding a device; purpose=recovery runs recovery. */
+  /** otp-session bearer for a new account; access bearer plus a fresh step-up for adding a device; purpose=recovery runs recovery. */
   const registerPasskey: Handler<{ deviceId: string; deviceName?: string; response?: PasskeyRegistrationResponse; purpose?: 'register' | 'recovery'; referralCode?: unknown }> = async (req) => {
     await deps.ceremonyRate.check(req);
     const deviceId = deviceIdOf(req.body);
     const deviceName = req.body.deviceName ?? 'This device';
     if (req.principal) {
-      return ok(await deps.passkeys.register({ principal: req.principal, deviceId, deviceName, ...(req.body.response ? { response: req.body.response } : {}) }));
+      // T-1740: adding a device, on both ceremony steps, needs a step-up of this session (REQ-AUTH-006).
+      const principal = requirePrincipal(req);
+      await requireStepUp(deps.stepUp, req);
+      return ok(await deps.passkeys.register({ principal, deviceId, deviceName, ...(req.body.response ? { response: req.body.response } : {}) }));
     }
     const otpSessionToken = bearerToken(req);
     if (req.body.purpose === 'recovery') {

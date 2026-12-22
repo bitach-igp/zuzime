@@ -1,6 +1,6 @@
 // End-to-end over the HTTP handlers: TST-AUTH-001 sign-up, TST-AUTH-002 sign-in, TST-AUTH-007
 // refresh, TST-AUTH-006 step-up, TST-AUTH-003 recovery, all through the operationId handlers.
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Secret, createLogger } from '@zuz/domain';
@@ -384,5 +384,158 @@ describe('passkey ceremony rate limit (T-1229)', () => {
       const columns = (await db.query<{ column_name: string }>(`select column_name from information_schema.columns where table_schema = 'identity' and table_name = 'auth_rate_bucket' order by 1`)).rows.map((r) => r.column_name);
       expect(columns).toEqual(['address_index', 'hits', 'window_start']);
     });
+  });
+});
+
+describe('adding a passkey to a signed-in account carries a step-up (T-1740, REQ-AUTH-006, REQ-AUTH-002)', () => {
+  const NOW = new Date('2026-12-07T10:00:10.000Z');
+  const PATH = '/auth/passkeys/register';
+  const DEVICE = 'second-device';
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  let db: TestDatabase;
+  let app: App;
+  let now = NOW;
+  let phoneSeq = 0;
+
+  beforeAll(async () => {
+    db = await createTestDatabase();
+    app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, pii, identity: new PostgresIdentityRepository(db, pii) });
+  }, 60_000);
+  afterAll(async () => db.close());
+
+  const post = (path: string, body: unknown, bearer?: string, headers: Record<string, string> = {}) =>
+    dispatch(app, { method: 'POST', url: path, headers: { 'content-type': 'application/json', ...(bearer !== undefined ? { authorization: `Bearer ${bearer}` } : {}), ...headers }, rawBody: JSON.stringify(body), now });
+  const optionsOf = (r: HttpResponse) => (r.body as { options: PasskeyRegistrationOptions }).options;
+  const tokensOf = (r: HttpResponse) => (r.body as { tokens: { accessToken: string } }).tokens.accessToken;
+
+  async function otpSession(purpose: 'register' | 'recovery', phone: string): Promise<string> {
+    const { otpId } = (await post('/auth/otp', { phone })).body as { otpId: string };
+    return ((await post('/auth/otp/verify', { otpId, code: SIM_OTP_CODE, purpose })).body as { otpSessionToken: string }).otpSessionToken;
+  }
+
+  /** A new member signed up over the public route, with no step-up header. */
+  async function signUp() {
+    const phone = `+97250174${String(1000 + ++phoneSeq)}`;
+    const session = await otpSession('register', phone);
+    const device = new SimPasskeyDevice();
+    const r1 = await post(PATH, { deviceId: 'first-device' }, session);
+    const r2 = await post(PATH, { deviceId: 'first-device', response: await device.register(optionsOf(r1)) }, session);
+    expect([r1.status, r2.status]).toEqual([200, 200]);
+    const access = tokensOf(r2);
+    const { partyId } = await app.services.tokens.verifyAccess(access);
+    return { phone, device, access, partyId };
+  }
+
+  async function stepUp(access: string, device: SimPasskeyDevice): Promise<string> {
+    const s1 = await post('/auth/step-up', {}, access);
+    const s2 = await post('/auth/step-up', { response: await device.authenticate((s1.body as { options: PasskeyAuthenticationOptions }).options) }, access);
+    expect(s2.status).toBe(200);
+    return (s2.body as { stepUpToken: string }).stepUpToken;
+  }
+
+  const count = async (sql: string): Promise<number> => Number((await db.query<{ n: string }>(sql)).rows[0]!.n);
+  const written = async () => ({
+    ceremonies: await count('select count(*) as n from identity.passkey_ceremony'),
+    live: await count('select count(*) as n from identity.passkey_ceremony where consumed_at is null'),
+    passkeys: await count('select count(*) as n from identity.passkey'),
+    devices: await count('select count(*) as n from identity.device'),
+    events: await count('select count(*) as n from ops.auth_event'),
+  });
+  const added = (partyId: string) => db.query<{ type: string }>("select type from ops.auth_event where party_id = $1 and type = 'passkey_added'", [partyId]).then((r) => r.rows.length);
+
+  /** The refusal, and that the call left every identity table as it was. */
+  async function expectStepUpRequired(call: () => Promise<HttpResponse>) {
+    const before = await written();
+    const res = await call();
+    expect(res.status).toBe(401);
+    expect(res.body).toMatchObject({ code: 'STEP_UP_REQUIRED', stepUpPath: '/auth/step-up' });
+    expect(await written()).toEqual(before);
+  }
+
+  it('the options step with an access token and no step-up is refused and saves no ceremony', async () => {
+    const m = await signUp();
+    await expectStepUpRequired(() => post(PATH, { deviceId: DEVICE }, m.access));
+  });
+
+  it('the completion step with an access token and no step-up is refused; the pending ceremony survives and no event is emitted', async () => {
+    const m = await signUp();
+    const token = await stepUp(m.access, m.device);
+    const r1 = await post(PATH, { deviceId: DEVICE }, m.access, { 'x-step-up': token });
+    const response = await new SimPasskeyDevice().register(optionsOf(r1));
+    await expectStepUpRequired(() => post(PATH, { deviceId: DEVICE, response }, m.access));
+    expect(await added(m.partyId)).toBe(0);
+  });
+
+  it.each([
+    ['purpose register', { purpose: 'register' }, {}],
+    ['purpose recovery', { purpose: 'recovery' }, {}],
+    ['an extra otp header', {}, { 'x-otp-session': 'otps_extra' }],
+  ] as const)('%s does not change the rule for an access token', async (_name, body, headers) => {
+    const m = await signUp();
+    await expectStepUpRequired(() => post(PATH, { deviceId: DEVICE, ...body }, m.access, headers));
+  });
+
+  it.each(['options', 'completion'] as const)('a step-up older than 5 minutes is refused on the %s step', async (step) => {
+    const m = await signUp();
+    const token = await stepUp(m.access, m.device);
+    const r1 = await post(PATH, { deviceId: DEVICE }, m.access, { 'x-step-up': token });
+    const response = await new SimPasskeyDevice().register(optionsOf(r1));
+    now = new Date(now.getTime() + 5 * 60_000 + 1);
+    // One call per member: a refused stale step-up is removed, so a second call would only show that none is stored.
+    await expectStepUpRequired(() => post(PATH, { deviceId: DEVICE, ...(step === 'completion' ? { response } : {}) }, m.access, { 'x-step-up': token }));
+  });
+
+  it("another member's step-up, and another session's step-up of the same member, are refused on both steps", async () => {
+    const m = await signUp();
+    const other = await signUp();
+    const a1 = await post('/auth/passkeys/authenticate', { deviceId: 'first-device' });
+    const a2 = await post('/auth/passkeys/authenticate', { deviceId: 'first-device', response: await m.device.authenticate((a1.body as { options: PasskeyAuthenticationOptions }).options) });
+    const secondSession = tokensOf(a2);
+    for (const token of [await stepUp(other.access, other.device), await stepUp(secondSession, m.device)]) {
+      await expectStepUpRequired(() => post(PATH, { deviceId: DEVICE }, m.access, { 'x-step-up': token }));
+      const mine = await stepUp(m.access, m.device);
+      const r1 = await post(PATH, { deviceId: DEVICE }, m.access, { 'x-step-up': mine });
+      const response = await new SimPasskeyDevice().register(optionsOf(r1));
+      await expectStepUpRequired(() => post(PATH, { deviceId: DEVICE, response }, m.access, { 'x-step-up': token }));
+    }
+  });
+
+  it('a fresh step-up adds the passkey end to end and passkey_added fires once', async () => {
+    const m = await signUp();
+    const headers = { 'x-step-up': await stepUp(m.access, m.device) };
+    const r1 = await post(PATH, { deviceId: DEVICE }, m.access, headers);
+    expect(r1.status).toBe(200);
+    const device = new SimPasskeyDevice();
+    const r2 = await post(PATH, { deviceId: DEVICE, response: await device.register(optionsOf(r1)) }, m.access, headers);
+    expect(r2.status).toBe(200);
+    expect(r2.body).toEqual({ credentialId: device.credentialId });
+    expect(await added(m.partyId)).toBe(1);
+  });
+
+  it('sign-up and recovery need no step-up', async () => {
+    const m = await signUp();
+    const session = await otpSession('recovery', m.phone);
+    const r1 = await post(PATH, { deviceId: 'recovered-device', purpose: 'recovery' }, session);
+    const r2 = await post(PATH, { deviceId: 'recovered-device', purpose: 'recovery', response: await new SimPasskeyDevice().register(optionsOf(r1)) }, session);
+    expect([r1.status, r2.status]).toEqual([200, 200]);
+    expect(tokensOf(r2)).toBeTruthy();
+  });
+
+  it('a bearer that does not verify, or has expired, is UNAUTHENTICATED and writes nothing', async () => {
+    const m = await signUp();
+    const before = await written();
+    for (const bearer of ['aaa.bbb.ccc', m.access]) {
+      if (bearer === m.access) now = new Date(now.getTime() + 60 * 60_000);
+      const res = await post(PATH, { deviceId: DEVICE }, bearer);
+      expect([res.status, (res.body as { code: string }).code]).toEqual([401, 'UNAUTHENTICATED']);
+    }
+    expect(await written()).toEqual(before);
+  });
+
+  it('a staff principal is FORBIDDEN here, as on other member operations', async () => {
+    const before = await written();
+    const res = await app.handlers['registerPasskey']!(makeRequest({ method: 'POST', path: PATH, body: { deviceId: DEVICE }, principal: { kind: 'staff', partyId: randomUUID(), roles: ['admin'], sessionId: 's', deviceId: 'admin-console' }, now }));
+    expect(res.status).toBe(403);
+    expect(await written()).toEqual(before);
   });
 });
