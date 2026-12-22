@@ -96,6 +96,6 @@ describe('T-1422 freshSimulatorIds', () => {
         expect(src, `${f} calls freshSimulatorIds`).toContain('freshSimulatorIds(');
       }
     }
-    expect(withSim).toEqual(['auth/repository.pg.test.ts', 'billing/memberships.pg.test.ts', 'cards/jit.pg.test.ts', 'help/cases.pg.test.ts', 'p2p/plan-usage.pg.test.ts', 'p2p/requests.pg.test.ts', 'p2p/send-rail.pg.test.ts', 'transfers/replay-owner.pg.test.ts', 'wallet/closure-lock.pg.test.ts', 'wallet/leg-claim.pg.test.ts', 'wallet/load-closed-return.pg.test.ts', 'wallet/per-diem-send-outcome.pg.test.ts', 'wallet/per-diem-send.pg.test.ts']);
+    expect(withSim).toEqual(['auth/repository.pg.test.ts', 'billing/memberships.pg.test.ts', 'cards/jit.pg.test.ts', 'help/cases.pg.test.ts', 'p2p/plan-usage.pg.test.ts', 'p2p/requests.pg.test.ts', 'p2p/risk-tier-change.pg.test.ts', 'p2p/send-rail.pg.test.ts', 'transfers/replay-owner.pg.test.ts', 'wallet/closure-lock.pg.test.ts', 'wallet/leg-claim.pg.test.ts', 'wallet/load-closed-return.pg.test.ts', 'wallet/per-diem-send-outcome.pg.test.ts', 'wallet/per-diem-send.pg.test.ts']);
   });
 });
