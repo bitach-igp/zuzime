@@ -7,6 +7,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -111,5 +112,31 @@ describe('self-serve institution applications (TST-INS-016, T-0632)', () => {
     expect(abaOk('021000022')).toBe(false);
     expect(parseAccount('US', 'Day School Inc.', { holderName: 'Day School', routingNumber: '021000021', accountNumber: '000123456789' }).view).toEqual({ currency: 'USD', holderName: 'Day School', masked: '•••• 6789' });
     expect(() => parseAccount('US', 'Day School', { holderName: 'Day School', routingNumber: '021000022', accountNumber: '1234' })).toThrow(/routing/);
+  });
+});
+
+describe('TST-AUTH-003: the 24-hour recovery hold covers proposing the payout account (T-1883)', () => {
+  // The last minute of a hold: it started RECOVERY_HOLD_MS before `until`.
+  const started = NOW.getTime() + 60_000 - RECOVERY_HOLD_MS;
+  const until = new Date(started + RECOVERY_HOLD_MS);
+  const before = new Date(until.getTime() - 1);
+  const refusal = { status: 403, body: { code: 'RECOVERY_HOLD', restrictedUntil: until.toISOString() } };
+  let id = '';
+  beforeAll(async () => {
+    const partyId = uuidv7(NOW);
+    await app.services.identity.createUser({ partyId, phone: '+972502220021', status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
+    await app.services.identity.setRestriction(partyId, until.toISOString(), 'otp_recovery');
+    people['held'] = { partyId, token: (await app.services.tokens.issue({ partyId, deviceId: 'phone', roles: ['member'] })).accessToken };
+    ({ id } = asApp(await call('held', 'POST', '/institution-applications', { ...OHR, legalName: 'Yeshivat Held', registrationNumber: '580123457' }, 'held-apply-1')));
+  });
+  const written = async () => (await db.query('select * from org.institution_application_event order by seq')).rows;
+  const propose = (now: Date) => call('held', 'POST', `/institution-applications/${id}/account`, { holderName: 'Yeshivat Held', iban: OWN_IBAN }, undefined, app, now);
+
+  it('is refused to the last millisecond and writes nothing, viewing stays open, and it works when the hold ends', async () => {
+    const untouched = await written();
+    for (const now of [NOW, before]) expect(await propose(now)).toMatchObject(refusal);
+    expect(await written()).toEqual(untouched);
+    expect((await call('held', 'GET', '/me/institution-application')).status).toBe(200);
+    expect(await propose(until)).toMatchObject({ status: 200, body: { account: { holderName: 'Yeshivat Held' } } });
   });
 });
