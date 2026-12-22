@@ -15,12 +15,12 @@ import type { Database } from '../db.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { CLOSED_AUDIT_MARKER, CLOSED_ERASE_MARKER, CLOSED_MARKER, CLOSED_REVOKE_MARKER } from './closure-audit.ts';
+import { CLOSED_AUDIT_MARKER, CLOSED_ERASE_MARKER, CLOSED_GRANTS_MARKER, CLOSED_MARKER, CLOSED_REVOKE_MARKER } from './closure-audit.ts';
 import { BACKFILL_SUBJECT, CLOSED_BACKFILL_MARKER, mendClosures, type MendCursor, type MendDeps } from './closure-mend.ts';
 
 const NOW = new Date('2026-12-09T09:00:00Z');
 const later = (min: number) => new Date(NOW.getTime() + min * 60_000);
-const KINDS = [CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_REVOKE_MARKER, CLOSED_ERASE_MARKER] as const;
+const KINDS = [CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_GRANTS_MARKER, CLOSED_REVOKE_MARKER, CLOSED_ERASE_MARKER] as const;
 
 let db: TestDatabase;
 let app: App;
@@ -96,12 +96,12 @@ describe('TST-WAL-005, TST-ADM-001: the sweep finishes a closure whose audit wri
     vi.restoreAllMocks();
     const revoke = vi.fn(async () => undefined);
     const d = deps({ revoker: { revokeForClosure: revoke } });
-    expect(await mendClosures(d, later(6), 50)).toEqual({ marked: 0, audited: 1, revoked: 1, erased: 1, errors: 0 });
+    expect(await mendClosures(d, later(6), 50)).toEqual({ marked: 0, audited: 1, grantsEnded: 1, revoked: 1, erased: 1, errors: 0 });
     expect(await rows(m.partyId)).toBe(1);
     expect(await payloadOf(m.partyId)).toMatchObject({ recovered: true });
     expect(await markers(m.partyId)).toEqual([...KINDS]);
     expect(revoke).toHaveBeenCalledTimes(1);
-    expect(await mendClosures(d, later(7), 50)).toEqual({ marked: 0, audited: 0, revoked: 0, erased: 0, errors: 0 });
+    expect(await mendClosures(d, later(7), 50)).toEqual({ marked: 0, audited: 0, grantsEnded: 0, revoked: 0, erased: 0, errors: 0 });
     expect(await rows(m.partyId)).toBe(1);
     expect(revoke).toHaveBeenCalledTimes(1);
     expect(await app.services.audit.verify()).toMatchObject({ ok: true });
@@ -113,7 +113,7 @@ describe('TST-WAL-005, TST-ADM-001: the sweep finishes a closure whose audit wri
     failAuditOnce();
     await closeReq(m);
     vi.restoreAllMocks();
-    expect(await mendClosures(deps(), later(4), 50)).toEqual({ marked: 0, audited: 0, revoked: 0, erased: 0, errors: 0 });
+    expect(await mendClosures(deps(), later(4), 50)).toEqual({ marked: 0, audited: 0, grantsEnded: 0, revoked: 0, erased: 0, errors: 0 });
     expect(await markers(m.partyId)).toEqual([CLOSED_MARKER]);
     // exactly 5 minutes is not "more than 5 minutes"
     expect((await mendClosures(deps(), later(5), 50)).audited).toBe(0);
@@ -125,9 +125,9 @@ describe('TST-WAL-005, TST-ADM-001: the sweep finishes a closure whose audit wri
     const m = await member();
     vi.spyOn(SocialTokenRevoker.prototype, 'revokeForClosure').mockRejectedValueOnce(new Error('connection lost'));
     expect((await closeReq(m)).status).toBeGreaterThanOrEqual(500);
-    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER]);
+    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_GRANTS_MARKER]);
     const revoke = vi.fn(async () => undefined);
-    expect(await mendClosures(deps({ revoker: { revokeForClosure: revoke } }), later(6), 50)).toEqual({ marked: 0, audited: 0, revoked: 1, erased: 1, errors: 0 });
+    expect(await mendClosures(deps({ revoker: { revokeForClosure: revoke } }), later(6), 50)).toEqual({ marked: 0, audited: 0, grantsEnded: 0, revoked: 1, erased: 1, errors: 0 });
     expect(await rows(m.partyId)).toBe(1);
     expect(await markers(m.partyId)).toEqual([...KINDS]);
     expect(revoke).toHaveBeenCalledTimes(1);
@@ -146,6 +146,50 @@ describe('TST-WAL-005, TST-ADM-001: the sweep finishes a closure whose audit wri
   });
 });
 
+describe('TST-AGT-008: the sweep ends a closed member\'s grants (T-1865)', () => {
+  const CLIENT = 'https://assistant.example/oauth/client.json';
+  const grant = async (partyId: string) => {
+    await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', now()) on conflict do nothing`, [CLIENT]);
+    await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', $5)`, [uuidv7(), CLIENT, partyId, ['balances:read'], NOW]);
+  };
+  const statuses = async (partyId: string) => (await db.query<{ status: string }>('select status from agent.grant where party_id = $1', [partyId])).rows.map((r) => r.status);
+
+  it('a grants step that fails leaves the audit marker and no grants marker, and a later run finishes it once', async () => {
+    await markBackfilled();
+    const m = await member();
+    await grant(m.partyId);
+    let armed = true;
+    const flaky: Database = {
+      query: (t, p) => (armed && /update agent\.grant/.test(t) ? Promise.reject(new Error('connection lost')) : db.query(t, p)),
+      transaction: (fn) => db.transaction(fn),
+    };
+    failAuditOnce();
+    await closeReq(m);
+    vi.restoreAllMocks();
+    expect(await mendClosures(deps({ db: flaky }), later(6), 50)).toEqual({ marked: 0, audited: 1, grantsEnded: 0, revoked: 0, erased: 0, errors: 1 });
+    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER]);
+    expect(await statuses(m.partyId)).toEqual(['active']);
+    armed = false;
+    expect(await mendClosures(deps({ db: flaky }), later(7), 50)).toEqual({ marked: 0, audited: 0, grantsEnded: 1, revoked: 1, erased: 1, errors: 0 });
+    expect(await markers(m.partyId)).toEqual([...KINDS]);
+    expect(await statuses(m.partyId)).toEqual(['revoked']);
+  });
+
+  it('a member closed with every other marker present is picked up once and never selected again', async () => {
+    await markBackfilled();
+    const m = await member();
+    await grant(m.partyId);
+    for (const kind of [CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_REVOKE_MARKER, CLOSED_ERASE_MARKER]) await putMarker(db, { kind, subjectId: m.partyId, value: NOW.toISOString() });
+    await db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [m.partyId]);
+    const cursor: MendCursor = { after: undefined };
+    expect(await mendClosures(deps(), later(6), 1, cursor)).toEqual({ marked: 0, audited: 0, grantsEnded: 1, revoked: 0, erased: 0, errors: 0 });
+    expect(await statuses(m.partyId)).toEqual(['revoked']);
+    cursor.after = undefined;
+    expect(await mendClosures(deps(), later(7), 1, cursor)).toEqual({ marked: 0, audited: 0, grantsEnded: 0, revoked: 0, erased: 0, errors: 0 });
+    expect(cursor.after).toBeUndefined();
+  });
+});
+
 describe('TST-AUTH-005: the erasure flag is decided per party', () => {
   it('flag off: audit and revoke are marked, nobody is erased, no error; flag on: the next lap erases and marks', async () => {
     await markBackfilled();
@@ -154,10 +198,10 @@ describe('TST-AUTH-005: the erasure flag is decided per party', () => {
     await closeReq(m);
     vi.restoreAllMocks();
     const off = new StaticFlags(undefined, { 'wallet.enabled': true });
-    expect(await mendClosures(deps({ flags: off }), later(6), 50)).toEqual({ marked: 0, audited: 1, revoked: 1, erased: 0, errors: 0 });
-    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_REVOKE_MARKER]);
-    expect(await mendClosures(deps({ flags: off }), later(7), 50)).toEqual({ marked: 0, audited: 0, revoked: 0, erased: 0, errors: 0 });
-    expect(await mendClosures(deps(), later(8), 50)).toEqual({ marked: 0, audited: 0, revoked: 0, erased: 1, errors: 0 });
+    expect(await mendClosures(deps({ flags: off }), later(6), 50)).toEqual({ marked: 0, audited: 1, grantsEnded: 1, revoked: 1, erased: 0, errors: 0 });
+    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_GRANTS_MARKER, CLOSED_REVOKE_MARKER]);
+    expect(await mendClosures(deps({ flags: off }), later(7), 50)).toEqual({ marked: 0, audited: 0, grantsEnded: 0, revoked: 0, erased: 0, errors: 0 });
+    expect(await mendClosures(deps(), later(8), 50)).toEqual({ marked: 0, audited: 0, grantsEnded: 0, revoked: 0, erased: 1, errors: 0 });
     expect(await markers(m.partyId)).toEqual([...KINDS]);
   });
 
@@ -168,6 +212,7 @@ describe('TST-AUTH-005: the erasure flag is decided per party', () => {
     for (const m of [a, b]) {
       await putMarker(db, { kind: CLOSED_MARKER, subjectId: m.partyId, value: NOW.toISOString() });
       await putMarker(db, { kind: CLOSED_AUDIT_MARKER, subjectId: m.partyId, value: NOW.toISOString() });
+      await putMarker(db, { kind: CLOSED_GRANTS_MARKER, subjectId: m.partyId, value: NOW.toISOString() });
       await putMarker(db, { kind: CLOSED_REVOKE_MARKER, subjectId: m.partyId, value: NOW.toISOString() });
       await db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [m.partyId]);
     }
@@ -176,9 +221,9 @@ describe('TST-AUTH-005: the erasure flag is decided per party', () => {
     const cursor: MendCursor = { after: undefined };
     const d = deps({ flags: perParty });
     // limit 1: the first run meets the skipped party, passes it by the cursor, and the second run reaches the other member
-    expect(await mendClosures(d, later(6), 1, cursor)).toEqual({ marked: 0, audited: 0, revoked: 0, erased: 0, errors: 0 });
+    expect(await mendClosures(d, later(6), 1, cursor)).toEqual({ marked: 0, audited: 0, grantsEnded: 0, revoked: 0, erased: 0, errors: 0 });
     expect(cursor.after).toBe(skipped);
-    expect(await mendClosures(d, later(6), 1, cursor)).toEqual({ marked: 0, audited: 0, revoked: 0, erased: 1, errors: 0 });
+    expect(await mendClosures(d, later(6), 1, cursor)).toEqual({ marked: 0, audited: 0, grantsEnded: 0, revoked: 0, erased: 1, errors: 0 });
     expect(await markers(skipped!)).not.toContain(CLOSED_ERASE_MARKER);
     expect(await markers(erased!)).toContain(CLOSED_ERASE_MARKER);
   });
@@ -191,15 +236,15 @@ describe('the backfill marks closures made before T-1346', () => {
     const seen: string[] = [];
     const spyDb: Database = { query: (t, p) => (seen.push(t), db.query(t, p)), transaction: (fn) => db.transaction(fn) };
     const d = deps({ db: spyDb });
-    expect(await mendClosures(d, NOW, 2)).toEqual({ marked: 2, audited: 0, revoked: 0, erased: 0, errors: 0 });
+    expect(await mendClosures(d, NOW, 2)).toEqual({ marked: 2, audited: 0, grantsEnded: 0, revoked: 0, erased: 0, errors: 0 });
     expect(await getMarker(db, CLOSED_BACKFILL_MARKER, BACKFILL_SUBJECT)).toBeUndefined();
-    expect(await mendClosures(d, NOW, 2)).toEqual({ marked: 1, audited: 0, revoked: 0, erased: 0, errors: 0 });
+    expect(await mendClosures(d, NOW, 2)).toEqual({ marked: 1, audited: 0, grantsEnded: 0, revoked: 0, erased: 0, errors: 0 });
     expect(await getMarker(db, CLOSED_BACKFILL_MARKER, BACKFILL_SUBJECT)).toBe(NOW.toISOString());
     for (const id of [...withRow, without]) expect(await getMarker(db, CLOSED_MARKER, id)).toBe(NOW.toISOString());
     for (const id of withRow) expect(await getMarker(db, CLOSED_AUDIT_MARKER, id)).toBeDefined();
     expect(await getMarker(db, CLOSED_AUDIT_MARKER, without)).toBeUndefined();
     seen.length = 0;
-    expect(await mendClosures(d, later(6), 50)).toEqual({ marked: 0, audited: 1, revoked: 3, erased: 3, errors: 0 });
+    expect(await mendClosures(d, later(6), 50)).toEqual({ marked: 0, audited: 1, grantsEnded: 3, revoked: 3, erased: 3, errors: 0 });
     expect(seen.some((t) => /identity\.user_account/.test(t))).toBe(false);
     for (const id of withRow) {
       expect(await rows(id)).toBe(1);
@@ -256,7 +301,7 @@ describe('no stall, and the age cast', () => {
     const m = await member();
     await putMarker(db, { kind: CLOSED_MARKER, subjectId: m.partyId, value: 'not-a-time' });
     await putMarker(db, { kind: 'credit_outcome', subjectId: uuidv7(), value: 'not-a-time' });
-    expect(await mendClosures(deps(), later(60), 50)).toEqual({ marked: 0, audited: 0, revoked: 0, erased: 0, errors: 1 });
+    expect(await mendClosures(deps(), later(60), 50)).toEqual({ marked: 0, audited: 0, grantsEnded: 0, revoked: 0, erased: 0, errors: 1 });
     expect(await markers(m.partyId)).toEqual([CLOSED_MARKER]);
   });
 });
