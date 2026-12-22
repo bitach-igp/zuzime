@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 // T-1753 (REQ-PAY-001): the scan and contacts buttons on pay home and the recipient screen follow what the
 // device offers, in English and Hebrew; typing a phone number or a member id works either way.
+// T-1921 (REQ-PAY-013, REQ-PAY-014): each button also needs its flag; each state has its words in both languages.
 import { afterEach, describe, expect, it } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { PayApi } from '../../src/api.ts';
-import type { Camera, Contacts } from '../../src/device.ts';
+import type { Camera, Contacts, ContactsResult, ScanResult } from '../../src/device.ts';
+import { OpenerProvider, recordingOpener } from '../../src/linking.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { PayHomeView } from './index.tsx';
@@ -16,6 +18,9 @@ const ME = '11111111-1111-7111-8111-111111111111';
 const BOB = '22222222-2222-7222-8222-222222222222';
 const CAMERA: Camera = { scanOnce: async () => ({ status: 'denied' }) };
 const CONTACTS: Contacts = { pickOne: async () => ({ status: 'denied' }) };
+const ON = { 'p2p.scanCode': true, 'p2p.contactPick': true };
+const scanning = (r: ScanResult): Camera => ({ scanOnce: async () => r });
+const picking = (r: ContactsResult): Contacts => ({ pickOne: async () => r });
 
 type Offered = { camera?: Camera; contacts?: Contacts };
 const DEVICES: [string, Offered][] = [
@@ -25,7 +30,7 @@ const DEVICES: [string, Offered][] = [
   ['both', { camera: CAMERA, contacts: CONTACTS }],
 ];
 
-function mount(locale: Locale, view: 'home' | 'recipient', offered: Offered) {
+function mount(locale: Locale, view: 'home' | 'recipient', offered: Offered, features: Record<string, boolean> = ON, opener = recordingOpener()) {
   const unused = async () => {
     throw new Error('not used');
   };
@@ -45,10 +50,12 @@ function mount(locale: Locale, view: 'home' | 'recipient', offered: Offered) {
     cancelRequest: unused,
   };
   const router = memoryRouter('/pay');
-  const model = createPayModel({ pay: api, router, newKey: () => 'k', now: () => new Date(), me: ME, locale, ...offered });
+  const model = createPayModel({ pay: api, router, newKey: () => 'k', now: () => new Date(), me: ME, locale, capabilities: async () => ({ features }), ...offered });
   render(
     <RouterProvider value={router}>
-      <LocaleProvider value={locale}>{view === 'home' ? <PayHomeView model={model} me={ME} /> : <RecipientView model={model} />}</LocaleProvider>
+      <OpenerProvider value={opener}>
+        <LocaleProvider value={locale}>{view === 'home' ? <PayHomeView model={model} me={ME} /> : <RecipientView model={model} />}</LocaleProvider>
+      </OpenerProvider>
     </RouterProvider>,
   );
   return router;
@@ -82,6 +89,7 @@ describe.each(['en', 'he'] as const)('scan and contacts follow the device (T-175
 
   it('a denied permission shows its sentence', async () => {
     mount(locale, 'recipient', { camera: CAMERA, contacts: CONTACTS });
+    await act(async () => undefined);
     await tap('recipient-scan');
     expect(screen.getByTestId('recipient-error').textContent).toContain(COPY[locale]['pay.recipient.cameraDenied']);
     await tap('recipient-contacts');
@@ -91,5 +99,60 @@ describe.each(['en', 'he'] as const)('scan and contacts follow the device (T-175
     await act(async () => undefined);
     await tap('pay-scan');
     expect(screen.getByTestId('pay-error').textContent).toContain(COPY[locale]['pay.recipient.cameraDenied']);
+  });
+
+  it('with both flags off neither screen shows a button, whatever the device offers', async () => {
+    for (const view of ['home', 'recipient'] as const) {
+      mount(locale, view, { camera: CAMERA, contacts: CONTACTS }, { 'p2p.scanCode': false, 'p2p.contactPick': false });
+      await act(async () => undefined);
+      for (const id of ['pay-scan', 'recipient-scan', 'recipient-contacts']) expect(screen.queryByTestId(id)).toBeNull();
+      cleanup();
+    }
+  });
+
+  it('the buttons are named for a screen reader', async () => {
+    mount(locale, 'recipient', { camera: CAMERA, contacts: CONTACTS });
+    await act(async () => undefined);
+    expect(screen.getByRole('button', { name: COPY[locale]['pay.recipient.scan'] })).toBe(screen.getByTestId('recipient-scan'));
+    expect(screen.getByRole('button', { name: COPY[locale]['pay.recipient.contacts'] })).toBe(screen.getByTestId('recipient-contacts'));
+  });
+
+  it.each([
+    ['the camera', 'recipient', 'recipient-scan', { camera: scanning({ status: 'denied' }) }],
+    ['contacts', 'recipient', 'recipient-contacts', { contacts: picking({ status: 'denied' }) }],
+    ['the camera, from pay home', 'home', 'pay-scan', { camera: scanning({ status: 'denied' }) }],
+  ] as const)('access off for %s has a button that opens the settings', async (_n, view, button, offered) => {
+    const opener = recordingOpener();
+    mount(locale, view, offered, ON, opener);
+    await act(async () => undefined);
+    await tap(button);
+    expect(opener.settingsOpened).toBe(0);
+    await act(async () => void fireEvent.click(screen.getByRole('button', { name: COPY[locale]['pay.recipient.openSettings'] })));
+    expect(opener.settingsOpened).toBe(1);
+    expect(opener.opened).toEqual([]);
+  });
+
+  it.each([
+    ['no camera', 'recipient-scan', { camera: scanning({ status: 'unavailable' }) }, 'pay.recipient.cameraUnavailable'],
+    ['no picker', 'recipient-contacts', { contacts: picking({ status: 'unavailable' }) }, 'pay.recipient.contactsUnavailable'],
+    ['a number with no country code', 'recipient-contacts', { contacts: picking({ status: 'granted', contact: { name: 'Bob', phone: '*100' } }) }, 'pay.recipient.needsCountryCode'],
+    ['a code that is not a pay code', 'recipient-scan', { camera: scanning({ status: 'granted', payload: 'https://phish.example' }) }, 'pay.recipient.badCode'],
+  ] as const)('%s has its own words and no settings button', async (_n, button, offered, key) => {
+    mount(locale, 'recipient', offered);
+    await act(async () => undefined);
+    await tap(button);
+    expect(screen.getByTestId('recipient-error').textContent).toContain(COPY[locale][key]);
+    expect(screen.queryByRole('button', { name: COPY[locale]['pay.recipient.openSettings'] })).toBeNull();
+  });
+
+  it('a picked number is in the field to be read, and Continue is what looks it up', async () => {
+    const router = mount(locale, 'recipient', { contacts: picking({ status: 'granted', contact: { name: 'Zeev Contactname', phone: '050-000 0002' } }) });
+    await act(async () => undefined);
+    await tap('recipient-contacts');
+    expect((screen.getByTestId('recipient-input') as HTMLInputElement).value).toBe('+972500000002');
+    expect(document.body.textContent).not.toContain('Zeev');
+    expect(router.current()).toBe('/pay');
+    await tap('recipient-continue');
+    expect(router.current()).toBe(`/pay/amount?to=${BOB}&amount=&currency=ILS`);
   });
 });

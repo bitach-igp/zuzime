@@ -1,5 +1,6 @@
 // Pay view model for M12 pay home, M13 recipient, M14 amount, M15 confirm, M16 request, M17 split,
-// M18 request inbox and M19 QR (T-0508). Screens pass the flow's state through route params, so each
+// M18 request inbox and M19 QR (T-0508). T-1921: a picked contact only fills the recipient field, and
+// the scan and contacts buttons need both the device and their flag. Screens pass the flow's state through route params, so each
 // screen builds its own model; the confirm sheet mints its Idempotency-Key once and keeps it through a
 // step-up and a retry, so a double tap or a flaky network is one transfer (REQ-PAY-005). Server
 // refusals become copy with the server's own numbers (the remaining amount, the available balance);
@@ -13,6 +14,7 @@ import type { Camera, Contacts } from '../../src/device.ts';
 import { intlLocale, t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { href, type Router } from '../../src/navigation.ts';
+import { toE164 } from '../../src/phone.ts';
 
 export type PayMode = 'loading' | 'ready' | 'error';
 export interface Problem {
@@ -26,6 +28,10 @@ export const CONTEXT_CONNECTION_MAX = 280;
 /** The flag that shows the step (the API reports it under `features`). */
 export const CONTEXT_FLAG = 'phase1.recipientContext';
 export type ContextField = 'category' | 'israelConnection';
+
+/** T-1921: the flags of the scan and contacts buttons (the API reports them under `features`). */
+export const SCAN_FLAG = 'p2p.scanCode';
+export const PICK_FLAG = 'p2p.contactPick';
 
 /**
  * T-1185: the send wizard's steps 1 to 3 (who the money is for). The `who` step shows only while BOTH this flag and the context flag
@@ -143,6 +149,10 @@ export interface PayState {
   amountText: string;
   note: string;
   busy: boolean;
+  /** T-1921: the scan button is shown: the device offers a camera and `p2p.scanCode` was read as on. */
+  canScan: boolean;
+  /** T-1921: the same for the contacts button, the contact picker and `p2p.contactPick`. */
+  canPickContact: boolean;
   needsStepUp: boolean;
   /** Fixed for the life of one confirm sheet; cleared when the sheet closes or the send completes. */
   confirmKey?: string | undefined;
@@ -175,9 +185,7 @@ export interface PayDeps {
   inviteRecipient?: ((input: { phone: string }) => Promise<unknown>) | undefined;
   /** Whether the invite surface answers for this member (`phase1.recipientInvite` on). Asked once, after "not a member"; false or a failure keeps the button hidden. Absent: offered whenever `inviteRecipient` is given. */
   inviteAvailable?: (() => Promise<boolean>) | undefined;
-  /** Resolves a picked contact to a member id; defaults to the API's lookup (T-0530). None → unresolved. */
-  resolveContact?: (phone: string) => Promise<string | undefined>;
-  /** The member's capabilities; the context step shows only when `phase1.recipientContext` is on. Absent or failing: no step (the send is never blocked by it). */
+  /** The member's capabilities; the context step shows only when `phase1.recipientContext` is on. Absent or failing: no step (the send is never blocked by it), and no scan or contacts button. */
   capabilities?: (() => Promise<{ features: Readonly<Record<string, boolean>> }>) | undefined;
   /** Where the `who` step's answers wait for the next screen; defaults to the app's one in-memory entry. */
   whoHandoff?: WhoHandoff | undefined;
@@ -361,11 +369,9 @@ export interface PayModel {
   setContextConnection(v: string): void;
   /** Characters used in the statement, as the API counts them (code points). */
   contextCount(): number;
-  /** The device offers a camera: the scan button is shown (T-1753). */
-  readonly canScan: boolean;
-  /** The device offers contacts: the contacts button is shown (T-1753). */
-  readonly canPickContact: boolean;
-  /** M13: a contact from the phone book, resolved to a member by the API. */
+  /** T-1921: reads the capabilities for the scan and contacts buttons. Never throws; a failed read shows neither. */
+  loadOffers(): Promise<void>;
+  /** M13 (T-1921): a number from the phone's picker into the recipient field. Looks nothing up: Continue does. */
   pickContact(): Promise<void>;
   /** M19 (scanner side): a code with the recipient and maybe an amount. */
   scan(): Promise<void>;
@@ -415,6 +421,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     amountText: initial.amountText ?? '',
     note: initial.note ?? '',
     busy: false,
+    canScan: false,
+    canPickContact: false,
     needsStepUp: false,
     previewing: false,
     canInvite: false,
@@ -526,8 +534,6 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     const s = store.get();
     return { to: s.recipient.trim(), amount: s.amountText, currency: s.currency, ...(s.note ? { note: s.note } : {}) };
   };
-  /** A phone book number to a member id through the API's lookup; anything but a member → undefined. */
-  const byPhone = (phone: string): Promise<string | undefined> => deps.pay.resolveRecipient({ phone: phone.replace(/[\s()-]/g, '') }).then((r) => r.partyId, () => undefined);
   /** Where M13 goes on: the `who` step while the wizard is on (asked once), else M14 as ever. */
   const afterRecipient = async (): Promise<'/pay/who' | '/pay/amount'> => {
     if (!store.get().who.loaded) await model.loadContext();
@@ -543,10 +549,26 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   /** An open request the member asked for: the only kind they can cancel. */
   const cancellable = (id: string) => store.get().requests.some((r) => r.id === id && r.requesterPartyId === deps.me && r.status === 'open');
 
+  /** One scan or pick at a time: a press while either is open starts nothing. */
+  let opened = false;
+  const oneAtATime = async (run: () => Promise<void>): Promise<void> => {
+    if (opened) return;
+    opened = true;
+    try {
+      await run();
+    } finally {
+      opened = false;
+    }
+  };
+
   const model: PayModel = {
     store,
-    canScan: deps.camera !== undefined,
-    canPickContact: deps.contacts !== undefined,
+    async loadOffers() {
+      if (!deps.capabilities || (!deps.camera && !deps.contacts)) return;
+      // A read that fails answers no features: neither button.
+      const features: Readonly<Record<string, boolean>> = await deps.capabilities().then((c) => c.features, () => ({}));
+      store.patch({ canScan: deps.camera !== undefined && features[SCAN_FLAG] === true, canPickContact: deps.contacts !== undefined && features[PICK_FLAG] === true });
+    },
     async load() {
       store.patch({ mode: 'loading', error: undefined });
       try {
@@ -664,29 +686,35 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       edited('connection');
     },
     contextCount: () => chars(store.get().context.israelConnection),
-    async pickContact() {
-      clear();
-      if (!deps.contacts) return store.patch({ error: { key: 'pay.recipient.contactsDenied' } });
-      const r = await deps.contacts.pickOne();
-      if (r.status === 'denied') return store.patch({ error: { key: 'pay.recipient.contactsDenied' } });
-      if (r.status === 'cancelled') return;
-      const id = await (deps.resolveContact ?? byPhone)(r.contact.phone);
-      if (!id) return store.patch({ error: { key: 'pay.recipient.contactUnresolved' } });
-      store.patch({ recipient: id });
-    },
-    async scan() {
-      clear();
-      if (!deps.camera) return store.patch({ error: { key: 'pay.recipient.cameraUnavailable' } });
-      const r = await deps.camera.scanOnce();
-      if (r.status === 'denied') return store.patch({ error: { key: 'pay.recipient.cameraDenied' } });
-      if (r.status === 'unavailable') return store.patch({ error: { key: 'pay.recipient.cameraUnavailable' } });
-      if (r.status === 'cancelled') return;
-      const parsed = parseQr(r.payload);
-      if (!parsed) return store.patch({ error: { key: 'pay.recipient.badCode' } });
-      if (parsed.to === deps.me) return store.patch({ error: { key: 'pay.recipient.self' } });
-      store.patch({ recipient: parsed.to, ...(parsed.amount ? { amountText: toDecimal(parsed.amount.minor), currency: parsed.amount.currency } : {}) });
-      deps.router.push(href(await afterRecipient(), flowParams()));
-    },
+    pickContact: () =>
+      oneAtATime(async () => {
+        clear();
+        const picker = deps.contacts;
+        const unavailable = { status: 'unavailable' as const };
+        const r = picker ? await picker.pickOne().catch(() => unavailable) : unavailable;
+        if (r.status === 'denied') return store.patch({ error: { key: 'pay.recipient.contactsDenied' } });
+        if (r.status === 'unavailable') return store.patch({ error: { key: 'pay.recipient.contactsUnavailable' } });
+        if (r.status === 'cancelled') return;
+        // The number only: the contact's name is read nowhere, and nothing is looked up before Continue.
+        const phone = toE164(r.contact.phone);
+        if (!phone) return store.patch({ error: { key: 'pay.recipient.needsCountryCode' } });
+        model.setRecipient(phone);
+      }),
+    scan: () =>
+      oneAtATime(async () => {
+        clear();
+        const camera = deps.camera;
+        const unavailable = { status: 'unavailable' as const };
+        const r = camera ? await camera.scanOnce().catch(() => unavailable) : unavailable;
+        if (r.status === 'denied') return store.patch({ error: { key: 'pay.recipient.cameraDenied' } });
+        if (r.status === 'unavailable') return store.patch({ error: { key: 'pay.recipient.cameraUnavailable' } });
+        if (r.status === 'cancelled') return;
+        const parsed = parseQr(r.payload);
+        if (!parsed) return store.patch({ error: { key: 'pay.recipient.badCode' } });
+        if (parsed.to === deps.me) return store.patch({ error: { key: 'pay.recipient.self' } });
+        store.patch({ recipient: parsed.to, ...(parsed.amount ? { amountText: toDecimal(parsed.amount.minor), currency: parsed.amount.currency } : {}) });
+        deps.router.push(href(await afterRecipient(), flowParams()));
+      }),
     async goAmount() {
       clear();
       const typed = store.get().recipient.trim();

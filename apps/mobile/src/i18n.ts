@@ -331,10 +331,12 @@ const en = {
   'pay.recipient.invalid': 'That is not a Zuz member ID.',
   'pay.recipient.self': 'You cannot pay yourself.',
   'pay.recipient.contacts': 'Pick from contacts',
-  'pay.recipient.contactsDenied': 'Contacts access is off. Allow it in Settings, or paste a member ID.',
-  'pay.recipient.contactUnresolved': 'We could not match that contact to a member. Ask them for their code.',
+  'pay.recipient.contactsDenied': 'Contacts access is off. Turn it on for Zuz in your phone settings, or type their phone number.',
+  'pay.recipient.contactsUnavailable': 'This phone has no contact picker to open. Type their phone number instead.',
+  'pay.recipient.needsCountryCode': 'That number needs its country code. Type it starting with + and the country code.',
+  'pay.recipient.openSettings': 'Open settings',
   'pay.recipient.scan': 'Scan a code',
-  'pay.recipient.cameraDenied': 'Camera access is off. Allow it in Settings, or paste a member ID.',
+  'pay.recipient.cameraDenied': 'Camera access is off. Turn it on for Zuz in your phone settings, or type their phone number.',
   'pay.recipient.cameraUnavailable': 'No camera on this device. Paste a member ID instead.',
   'pay.recipient.badCode': 'That code is not a Zuz pay code.',
   'pay.amount.title': 'How much?',
@@ -1486,10 +1488,17 @@ const he: Record<CopyKey, string> = {
   'pay.recipient.invalid': 'זה לא מזהה חבר של זוז.',
   'pay.recipient.self': 'אי אפשר לשלם לעצמכם.',
   'pay.recipient.contacts': 'בחירה מאנשי הקשר',
-  'pay.recipient.contactsDenied': 'הגישה לאנשי הקשר כבויה. אפשרו אותה בהגדרות, או הדביקו מזהה חבר.',
-  'pay.recipient.contactUnresolved': 'לא מצאנו חבר שמתאים לאיש הקשר. בקשו ממנו את הקוד שלו.',
+  // DRAFT, unreviewed (T-1921): joins the open Hebrew copy review.
+  'pay.recipient.contactsDenied': 'הגישה לאנשי הקשר כבויה. הפעילו אותה עבור זוז בהגדרות הטלפון, או הקלידו את מספר הטלפון.',
+  // DRAFT, unreviewed (T-1921): joins the open Hebrew copy review.
+  'pay.recipient.contactsUnavailable': 'בטלפון הזה אין בורר אנשי קשר לפתוח. הקלידו את מספר הטלפון.',
+  // DRAFT, unreviewed (T-1921): joins the open Hebrew copy review.
+  'pay.recipient.needsCountryCode': 'למספר הזה חסרה קידומת מדינה. הקלידו אותו עם + וקידומת המדינה.',
+  // DRAFT, unreviewed (T-1921): joins the open Hebrew copy review.
+  'pay.recipient.openSettings': 'פתיחת ההגדרות',
   'pay.recipient.scan': 'סריקת קוד',
-  'pay.recipient.cameraDenied': 'הגישה למצלמה כבויה. אפשרו אותה בהגדרות, או הדביקו מזהה חבר.',
+  // DRAFT, unreviewed (T-1921): joins the open Hebrew copy review.
+  'pay.recipient.cameraDenied': 'הגישה למצלמה כבויה. הפעילו אותה עבור זוז בהגדרות הטלפון, או הקלידו את מספר הטלפון.',
   'pay.recipient.cameraUnavailable': 'אין מצלמה במכשיר הזה. הדביקו מזהה חבר במקום.',
   'pay.recipient.badCode': 'הקוד הזה אינו קוד תשלום של זוז.',
   'pay.amount.title': 'כמה?',

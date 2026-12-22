@@ -1,13 +1,13 @@
 // Pay view model (T-0508): over-limit copy with the server's remaining amount, insufficient funds with
 // the available balance, step-up required keeping the same key, the idempotency key fixed per confirm
 // sheet, the hold banner with cancel, split maths, the request inbox's pay or decline, and camera or
-// contacts denied. Request notes are data: shown as written, never parsed. T-0516: the purses offered
+// contacts denied. T-1921: a pick fills the field and Continue looks it up. Request notes are data: shown as written, never parsed. T-0516: the purses offered
 // with their balances and the default; the server's preview of a converted send; both amounts once sent;
 // rates unavailable reads as such. T-0530 (TST-PAY-001 recipient rows): a typed phone resolves to the member
-// before M14; a contact resolves through the same lookup; the confirm sheet names "Bob E." or "a Zuz member"
+// before M14; a picked contact's number is looked up the same way, on Continue; the confirm sheet names "Bob E." or "a Zuz member"
 // and never renders a uuid; a recipient who cannot receive, or is gone, says so on the sheet.
 import fs from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { money } from '@zuz/domain';
 import { ApiError, createClient, type ApiProblem } from '@zuz/sdk';
 import type { Account, LastRecipientAnswer, MoneyWire, PaidPaymentRequest, PayApi, PaymentRequest, Split, Transfer, TransferPreview } from '../../src/api.ts';
@@ -394,20 +394,14 @@ describe('currencies (T-0516, REQ-PAY-006)', () => {
 });
 
 describe('recipient from a contact or a code (M13, M19)', () => {
-  it('contacts denied, unresolved and resolved; a scan denied, unavailable, bad, self, and good with an amount', async () => {
+  it('contacts denied and absent; a scan denied, unavailable, bad, self, and good with an amount', async () => {
     const { api } = fakePay();
     const denied = model(api, { contacts: { pickOne: async () => ({ status: 'denied' }) } });
     await denied.m.pickContact();
     expect(denied.m.store.get().error).toEqual({ key: 'pay.recipient.contactsDenied' });
     const none = model(api);
     await none.m.pickContact();
-    expect(none.m.store.get().error).toEqual({ key: 'pay.recipient.contactsDenied' });
-    const unresolved = model(api, { contacts: { pickOne: async () => ({ status: 'granted', contact: { name: 'Bob', phone: '+972500000002' } }) }, resolveContact: async () => undefined });
-    await unresolved.m.pickContact();
-    expect(unresolved.m.store.get().error).toEqual({ key: 'pay.recipient.contactUnresolved' });
-    const resolved = model(api, { contacts: { pickOne: async () => ({ status: 'granted', contact: { name: 'Bob', phone: '+972500000002' } }) }, resolveContact: async (phone) => (phone === '+972500000002' ? BOB : undefined) });
-    await resolved.m.pickContact();
-    expect(resolved.m.store.get()).toMatchObject({ recipient: BOB, error: undefined });
+    expect(none.m.store.get().error).toEqual({ key: 'pay.recipient.contactsUnavailable' });
 
     const camDenied = model(api, { camera: { scanOnce: async () => ({ status: 'denied' }) } });
     await camDenied.m.scan();
@@ -433,19 +427,219 @@ describe('recipient from a contact or a code (M13, M19)', () => {
   });
 });
 
-describe('what the device offers (T-1753)', () => {
-  it('canScan follows the camera and canPickContact follows the contacts', () => {
+describe('what the device offers and what the flags allow (T-1753, T-1921)', () => {
+  const camera = { scanOnce: async () => ({ status: 'cancelled' as const }) };
+  const contacts = { pickOne: async () => ({ status: 'cancelled' as const }) };
+  const flags = (scan: boolean, pick: boolean) => async () => ({ features: { 'p2p.scanCode': scan, 'p2p.contactPick': pick } });
+
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])('camera offered: %s, its flag on: %s', async (offered, on) => {
+    const { m } = model(fakePay().api, { ...(offered ? { camera } : {}), contacts, capabilities: flags(on, false) });
+    await m.loadOffers();
+    expect(m.store.get().canScan).toBe(offered && on);
+    expect(m.store.get().canPickContact).toBe(false);
+  });
+
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])('contacts offered: %s, its flag on: %s', async (offered, on) => {
+    const { m } = model(fakePay().api, { camera, ...(offered ? { contacts } : {}), capabilities: flags(false, on) });
+    await m.loadOffers();
+    expect(m.store.get().canPickContact).toBe(offered && on);
+    expect(m.store.get().canScan).toBe(false);
+  });
+
+  it('shows neither before the capabilities are read, with no way to read them, or when the read fails', async () => {
     const { api } = fakePay();
-    const camera = { scanOnce: async () => ({ status: 'cancelled' as const }) };
-    const contacts = { pickOne: async () => ({ status: 'cancelled' as const }) };
-    const offered = (over: Partial<PayDeps>) => {
-      const { m } = model(api, over);
-      return { canScan: m.canScan, canPickContact: m.canPickContact };
-    };
-    expect(offered({})).toEqual({ canScan: false, canPickContact: false });
-    expect(offered({ camera })).toEqual({ canScan: true, canPickContact: false });
-    expect(offered({ contacts })).toEqual({ canScan: false, canPickContact: true });
-    expect(offered({ camera, contacts })).toEqual({ canScan: true, canPickContact: true });
+    const both = { camera, contacts };
+    const unread = model(api, { ...both, capabilities: flags(true, true) });
+    expect(unread.m.store.get()).toMatchObject({ canScan: false, canPickContact: false });
+    for (const capabilities of [undefined, async () => Promise.reject(new Error('offline'))]) {
+      const { m } = model(api, { ...both, ...(capabilities ? { capabilities } : {}) });
+      await m.loadOffers();
+      expect(m.store.get()).toMatchObject({ canScan: false, canPickContact: false });
+    }
+  });
+
+  it('a later read that fails takes the buttons away', async () => {
+    let fails = false;
+    const { m } = model(fakePay().api, { camera, contacts, capabilities: async () => (fails ? Promise.reject(new Error('offline')) : flags(true, true)()) });
+    await m.loadOffers();
+    fails = true;
+    await m.loadOffers();
+    expect(m.store.get()).toMatchObject({ canScan: false, canPickContact: false });
+  });
+});
+
+describe('pick and scan (T-1921, TST-PAY-013, TST-PAY-014)', () => {
+  const NAME = 'Zeev Contactname';
+  const picks = (phone: string) => ({ pickOne: async () => ({ status: 'granted' as const, contact: { name: NAME, phone } }) });
+  const scans = (payload: string) => ({ scanOnce: async () => ({ status: 'granted' as const, payload }) });
+
+  it('a pick fills the field with the normalised number and calls nothing; Continue makes the one lookup', async () => {
+    const x = fakePay();
+    const invites: unknown[] = [];
+    let caps = 0;
+    const { m, router } = model(x.api, { contacts: picks('050-000 0002'), inviteRecipient: async (i) => void invites.push(i), capabilities: async () => (caps++, { features: {} }) });
+    await m.pickContact();
+    expect(m.store.get()).toMatchObject({ recipient: '+972500000002', error: undefined, canInvite: false });
+    expect([x.lookups.length, x.lastCalls.length, x.orgCalls.length, x.previews.length, x.sends.length, x.created.length, invites.length, caps]).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(router.current()).toBe('/pay');
+    await m.goAmount();
+    expect(x.lookups).toEqual([{ phone: '+972500000002' }]);
+    expect(x.sends).toEqual([]);
+    expect(router.current()).toBe(`/pay/amount?to=${BOB}&amount=&currency=ILS`);
+  });
+
+  it('a picked number goes on with the same answers as a typed one', async () => {
+    const x = fakePay();
+    const stranger = model(x.api, { contacts: picks('050 999 9999') });
+    await stranger.m.pickContact();
+    await stranger.m.goAmount();
+    expect(stranger.m.store.get().error).toEqual({ key: 'pay.recipient.notMember' });
+    for (const [code, status, key] of [['RATE_LIMITED', 429, 'pay.recipient.tooMany'], ['PROVIDER_UNAVAILABLE', 503, 'common.error.generic']] as const) {
+      const down = model({ ...x.api, resolveRecipient: async () => Promise.reject(problem(code, status)) }, { contacts: picks('050-000 0002') });
+      await down.m.pickContact();
+      await down.m.goAmount();
+      expect(down.m.store.get().error).toEqual({ key });
+    }
+  });
+
+  it('a number that is not in a known form is refused and the field keeps what it had', async () => {
+    const x = fakePay();
+    const { m } = model(x.api, { contacts: picks('*100') });
+    m.setRecipient('+97250');
+    await m.pickContact();
+    expect(m.store.get()).toMatchObject({ recipient: '+97250', error: { key: 'pay.recipient.needsCountryCode' } });
+    expect(x.lookups).toEqual([]);
+  });
+
+  it('each state has its words; cancelled says nothing and clears the last words', async () => {
+    const { api } = fakePay();
+    const contactWords = [
+      ['denied', 'pay.recipient.contactsDenied'],
+      ['unavailable', 'pay.recipient.contactsUnavailable'],
+    ] as const;
+    for (const [status, key] of contactWords) {
+      const { m } = model(api, { contacts: { pickOne: async () => ({ status }) } });
+      await m.pickContact();
+      expect(m.store.get().error).toEqual({ key });
+    }
+    const cameraWords = [
+      ['denied', 'pay.recipient.cameraDenied'],
+      ['unavailable', 'pay.recipient.cameraUnavailable'],
+    ] as const;
+    for (const [status, key] of cameraWords) {
+      const { m } = model(api, { camera: { scanOnce: async () => ({ status }) } });
+      await m.scan();
+      expect(m.store.get().error).toEqual({ key });
+    }
+    const cancelled = model(api, { camera: { scanOnce: async () => ({ status: 'cancelled' }) }, contacts: { pickOne: async () => ({ status: 'cancelled' }) } });
+    for (const press of [cancelled.m.scan, cancelled.m.pickContact]) {
+      cancelled.m.store.patch({ error: { key: 'pay.recipient.badCode' } });
+      await press();
+      expect(cancelled.m.store.get().error).toBeUndefined();
+    }
+    expect(cancelled.router.current()).toBe('/pay');
+  });
+
+  it('a scanner or a picker that fails reads as unavailable, and the next press works', async () => {
+    const { api } = fakePay();
+    let n = 0;
+    const { m } = model(api, {
+      camera: { scanOnce: async () => Promise.reject(new Error('camera')) },
+      contacts: { pickOne: async () => (n++ === 0 ? Promise.reject(new Error('picker')) : { status: 'granted', contact: { name: NAME, phone: '0500000002' } }) },
+    });
+    await m.scan();
+    expect(m.store.get().error).toEqual({ key: 'pay.recipient.cameraUnavailable' });
+    await m.pickContact();
+    expect(m.store.get().error).toEqual({ key: 'pay.recipient.contactsUnavailable' });
+    await m.pickContact();
+    expect(m.store.get().recipient).toBe('+972500000002');
+  });
+
+  it('the name of the contact is in no stored value, no call and no log', async () => {
+    const x = fakePay();
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((k) => vi.spyOn(console, k));
+    const handoff = createWhoHandoff();
+    const written: unknown[] = [];
+    const routes: string[] = [];
+    const { m, router } = model(x.api, { contacts: picks('050-000 0002'), whoHandoff: { ...handoff, write: (e) => void written.push(e) } });
+    router.push = ((to: string) => void routes.push(to)) as typeof router.push;
+    const seen: string[] = [];
+    m.store.subscribe(() => void seen.push(JSON.stringify(m.store.get(), (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v))));
+    await m.pickContact();
+    await m.goAmount();
+    const all = JSON.stringify([seen, x.lookups, written, routes, spies.map((s) => s.mock.calls)]);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(all).not.toContain('Zeev');
+    expect(all).not.toContain('Contactname');
+    for (const s of spies) s.mockRestore();
+  });
+
+  it.each([
+    ['with an amount', buildQr(BOB, money(4_990n, 'ILS')), '49.90'],
+    ['without one', buildQr(BOB), ''],
+  ])('a pay code %s fills in the member and goes to the amount step with nothing sent', async (_n, payload, amountText) => {
+    const x = fakePay();
+    const { m, router } = model(x.api, { camera: scans(payload) });
+    await m.scan();
+    expect(m.store.get()).toMatchObject({ recipient: BOB, amountText, error: undefined });
+    expect(router.current()).toBe(`/pay/amount?to=${BOB}&amount=${amountText}&currency=ILS`);
+    expect([x.lookups.length, x.sends.length, x.previews.length]).toEqual([0, 0, 0]);
+  });
+
+  it.each([
+    ['of the member themself', buildQr(ME), 'pay.recipient.self'],
+    ['that is a web address', `https://phish.example/pay?to=${BOB}`, 'pay.recipient.badCode'],
+    ['with a bad id', 'zuz://pay?to=not-a-uuid', 'pay.recipient.badCode'],
+  ])('a code %s is refused and nothing is opened', async (_n, payload, key) => {
+    const x = fakePay();
+    const { m, router } = model(x.api, { camera: scans(payload) });
+    await m.scan();
+    expect(m.store.get()).toMatchObject({ recipient: '', amountText: '', error: { key } });
+    expect(router.current()).toBe('/pay');
+    expect(x.lookups).toEqual([]);
+  });
+
+  it('a press while a scan or a pick is open starts nothing', async () => {
+    let scansOpened = 0;
+    let picksOpened = 0;
+    let close!: () => void;
+    const open = new Promise<void>((r) => (close = r));
+    const { m } = model(fakePay().api, {
+      camera: { scanOnce: async () => (scansOpened++, await open, { status: 'cancelled' }) },
+      contacts: { pickOne: async () => (picksOpened++, await open, { status: 'cancelled' }) },
+    });
+    const first = m.scan();
+    const rest = [m.scan(), m.pickContact()];
+    close();
+    await Promise.all([first, ...rest]);
+    expect([scansOpened, picksOpened]).toEqual([1, 0]);
+    await m.pickContact();
+    expect(picksOpened).toBe(1);
+  });
+
+  it('a press while a pick is open starts no scan', async () => {
+    let scansOpened = 0;
+    let close!: () => void;
+    const open = new Promise<void>((r) => (close = r));
+    const { m } = model(fakePay().api, {
+      camera: { scanOnce: async () => (scansOpened++, { status: 'cancelled' }) },
+      contacts: { pickOne: async () => (await open, { status: 'cancelled' }) },
+    });
+    const first = m.pickContact();
+    const second = m.scan();
+    close();
+    await Promise.all([first, second]);
+    expect(scansOpened).toBe(0);
   });
 });
 
@@ -719,13 +913,6 @@ describe('the recipient, resolved (T-0530)', () => {
     await stranger.m.goAmount();
     expect(stranger.m.store.get().error).toEqual({ key: 'pay.recipient.notMember' });
     expect(stranger.router.current()).toBe('/pay');
-  });
-
-  it('a picked contact resolves through the same lookup when the screen passes no resolver of its own', async () => {
-    const { api } = fakePay();
-    const { m } = model(api, { contacts: { pickOne: async () => ({ status: 'granted', contact: { name: 'Bob', phone: '+972 500 000 002' } }) } });
-    await m.pickContact();
-    expect(m.store.get().recipient).toBe(BOB);
   });
 
   it('the confirm sheet names "Bob E." or "a Zuz member", and never renders a uuid', async () => {

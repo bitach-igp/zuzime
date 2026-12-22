@@ -133,6 +133,20 @@
     "turnOnTrigger": "Bank approves book transfers"
   },
   {
+    "key": "p2p.scanCode",
+    "defaultProd": false,
+    "owner": "Zvi",
+    "gates": "Scan a Zuz pay code with the camera to fill in who is paid (REQ-PAY-013); the send still goes through review and the passkey",
+    "turnOnTrigger": "p2p.enabled is on; T-1922 is merged and an app build with the camera permission is in the stores"
+  },
+  {
+    "key": "p2p.contactPick",
+    "defaultProd": false,
+    "owner": "Zvi",
+    "gates": "Choose one number to pay with the phone's contact picker (REQ-PAY-014); looked up only when the member presses Continue",
+    "turnOnTrigger": "p2p.enabled is on; T-1923 is merged, both platforms are built by mobile-build.yml and checked on a phone"
+  },
+  {
     "key": "fx.enabled",
     "defaultProd": false,
     "owner": "Ezra",
