@@ -1,13 +1,14 @@
 // T-1127 (REQ-AUTH-008): the durable auth-event outbox and its consumer. A `new_device_sign_in` emitted by the passkey and the social
 // sign-in reaches the member's other devices exactly once; an event written by one API instance is delivered by another (a restart
 // between emit and delivery loses nothing); a provider outage delivers after a retry, once. The SSO half is in staff-sso.test.ts.
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { Secret } from '@zuz/domain';
 import { NotifyError, SIM_OTP_CODE, SimPasskeyDevice, type Delivery, type Notification, type NotifyPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp, type App } from '../app.ts';
 import { StaticFlags, type FeatureFlags } from '../billing/capabilities.ts';
+import { sha256Url } from '../crypto/hash.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
@@ -339,14 +340,14 @@ describe('T-1127 passkey_added is keyed on the credential id', () => {
     const m = await member('pa3', '+972501127008');
     const principal = await app.services.tokens.verifyAccess((await app.services.tokens.issue({ partyId: m.partyId, deviceId: 'phone-pa3', roles: ['member'] })).accessToken);
     const identity = app.services.identity;
-    const add = identity.addPasskey.bind(identity);
     identity.addPasskey = async () => { throw new Error('passkey store down'); };
     const device = new SimPasskeyDevice();
     try {
       const step1 = await app.services.passkeys.register({ principal, deviceId: 'pixel-pa3', deviceName: 'Pixel' });
       await expect(app.services.passkeys.register({ principal, deviceId: 'pixel-pa3', deviceName: 'Pixel', response: await device.register(step1.options!) })).rejects.toThrow('passkey store down');
     } finally {
-      identity.addPasskey = add;
+      // Removed, not reassigned: an own property bound to this object would be inherited by a transaction's repository (T-1917).
+      Reflect.deleteProperty(identity, 'addPasskey');
     }
     const events = (await app.services.authEvents.list(m.partyId)).filter((e) => e.type === 'passkey_added');
     expect(events).toHaveLength(1);
@@ -354,3 +355,68 @@ describe('T-1127 passkey_added is keyed on the credential id', () => {
   });
 });
 
+// T-1917: a changed sign-in method is told to every device.
+describe('T-1917 sign_in_method_added and sign_in_method_removed', () => {
+  const change = (type: 'sign_in_method_added' | 'sign_in_method_removed', partyId: string, changeId: string, deviceId: string): AuthEvent => ({ type, partyId, provider: 'apple', changeId, deviceId, at: NOW.toISOString() });
+
+  it('each event reaches every device once, the one that made the change too; a replay adds nothing; the message holds no subject, address or party id', async () => {
+    const m = await member('sm1', '+972501917001');
+    await app.services.identity.upsertDevice({ partyId: m.partyId, deviceId: 'tablet-sm1', firstSeenAt: NOW.toISOString(), lastSeenAt: NOW.toISOString(), pushToken: 'ExponentPushToken[sm1-b]' });
+    await app.services.authEvents.emit(change('sign_in_method_added', m.partyId, 'flow-1', 'tablet-sm1'));
+    await app.services.authEvents.emit(change('sign_in_method_added', m.partyId, 'flow-1', 'tablet-sm1'));
+    await app.services.authEvents.emit(change('sign_in_method_removed', m.partyId, 'removal-1', 'tablet-sm1'));
+    expect((await app.services.authEvents.list(m.partyId)).map((e) => e.type).sort()).toEqual(['sign_in_method_added', 'sign_in_method_removed']);
+    expect(await app.services.authEvents.list(m.partyId)).toContainEqual(change('sign_in_method_added', m.partyId, 'flow-1', 'tablet-sm1'));
+    await app.services.authEventDelivery.run();
+    await app.services.authEventDelivery.run();
+    for (const token of [m.token, 'ExponentPushToken[sm1-b]']) {
+      const got = alertsTo(token).map((n) => [n.template, n.category, n.channel, n.data]).sort();
+      expect(got).toEqual([
+        ['security.sign_in_method_added', 'security', 'push', { provider: 'apple', at: NOW.toISOString() }],
+        ['security.sign_in_method_removed', 'security', 'push', { provider: 'apple', at: NOW.toISOString() }],
+      ]);
+      expect(JSON.stringify(alertsTo(token))).not.toContain(m.partyId);
+    }
+    // A later change of the same provider is its own event.
+    await app.services.authEvents.emit(change('sign_in_method_added', m.partyId, 'flow-2', 'tablet-sm1'));
+    await app.services.authEventDelivery.run();
+    expect(alertsTo(m.token)).toHaveLength(3);
+  });
+
+  // An event sent before a deploy must answer the same key after it, or the device is alerted a second time.
+  it('the push key of an older event kind is the event and the device only, whatever token the device holds', async () => {
+    const m = await member('sm3', '+972501917003');
+    await app.services.authEvents.emit({ type: 'new_device_sign_in', partyId: m.partyId, deviceId: 'laptop-sm3', at: NOW.toISOString() });
+    await app.services.authEvents.emit({ type: 'passkey_added', partyId: m.partyId, deviceId: 'laptop-sm3', at: NOW.toISOString(), credentialId: 'cred-sm3' });
+    const keys: string[] = [];
+    const port: NotifyPort = {
+      send: async (n: Notification, k: string) => {
+        if (n.to === m.token) keys.push(k);
+        return host.simulators.notify.send(n, k);
+      },
+      getDelivery: (id) => host.simulators.notify.getDelivery(id),
+    };
+    await new AuthEventDelivery({ db, identity: app.services.identity, notify: () => port, clock: { now: () => NOW }, metrics: { put: () => undefined } }).run();
+    const ids = (await db.query<{ id: string }>('select id from ops.auth_event where party_id = $1', [m.partyId])).rows.map((r) => r.id);
+    const device = createHash('sha256').update('phone-sm3').digest('base64url').slice(0, 22);
+    expect(keys.sort()).toEqual(ids.map((id) => `auth-event:${id}:${device}`).sort());
+    expect(keys).toHaveLength(2);
+  });
+
+  it('the push key of these events names the token it goes to, as a hash', async () => {
+    const m = await member('sm2', '+972501917002');
+    await app.services.authEvents.emit(change('sign_in_method_removed', m.partyId, 'removal-2', 'phone-sm2'));
+    const keys: string[] = [];
+    const port: NotifyPort = {
+      send: async (n: Notification, k: string) => {
+        if (n.to === m.token) keys.push(k);
+        return host.simulators.notify.send(n, k);
+      },
+      getDelivery: (id) => host.simulators.notify.getDelivery(id),
+    };
+    await new AuthEventDelivery({ db, identity: app.services.identity, notify: () => port, clock: { now: () => NOW }, metrics: { put: () => undefined } }).run();
+    expect(keys).toEqual([expect.stringContaining(`:${sha256Url(m.token).slice(0, 16)}`)]);
+    expect(keys[0]).not.toContain(m.token);
+    expect(keys[0]!.length).toBeLessThanOrEqual(128);
+  });
+});
