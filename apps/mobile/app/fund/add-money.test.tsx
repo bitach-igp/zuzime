@@ -175,3 +175,23 @@ describe('methods that can complete (T-1768)', () => {
     expect(screen.getByTestId('screen-add-money').textContent).toContain(COPY.he['fund.unavailable']);
   });
 });
+
+describe('the typed amount on the screen (T-1892, TST-WAL-002)', () => {
+  const load: Load = { id: 'l1', amount: { minor: '5000', currency: 'USD' }, state: 'settled' };
+  const type = (value: string) => act(async () => void fireEvent.change(screen.getByTestId('fund-amount'), { target: { value } }));
+  const words = (locale: Locale) => [COPY[locale]['fund.amount.invalid'], COPY[locale]['fund.amount.zero']].map((w) => screen.queryByText(w) !== null);
+
+  it.each(['en', 'he'] as const)('says under the field why an amount cannot be used, and nothing for an empty or a good one (%s)', async (locale) => {
+    mount(load, { locale });
+    await screen.findByTestId('fund-amount');
+    expect(words(locale)).toEqual([false, false]);
+    await type('1,50');
+    expect(words(locale)).toEqual([true, false]);
+    await type('0');
+    expect(words(locale)).toEqual([false, true]);
+    for (const good of ['', '  ', '1,500', '49.90']) {
+      await type(good);
+      expect(words(locale), good).toEqual([false, false]);
+    }
+  });
+});

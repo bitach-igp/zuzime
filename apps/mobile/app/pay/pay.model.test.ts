@@ -1674,3 +1674,40 @@ describe('send wizard, send again prefill (T-1392)', () => {
     expect(pick('he')).toEqual(pick('en'));
   });
 });
+
+describe('TST-PAY-001 the typed amount (T-1892)', () => {
+  it.each(['1,50', '1 50', '12,5'])('%j shows the invalid words on send, request and split, asks the server nothing, and is in no code', async (text) => {
+    const { api, sends, created, previews } = fakePay();
+    const { m, router } = model(api, {}, { recipient: BOB, amountText: text });
+    await m.load();
+    const invalid = async (act: () => unknown) => {
+      m.setRecipient(BOB);
+      await act();
+      expect(m.store.get().error).toEqual({ key: 'pay.amount.invalid' });
+    };
+    const before = router.current();
+    await invalid(() => m.goConfirm());
+    await invalid(() => m.previewSend().then(() => m.send()));
+    await invalid(() => m.request());
+    m.addParticipant(CAL);
+    m.setSplitTotal(text);
+    await invalid(() => m.createSplit());
+    m.setQrAmount(text);
+    expect(m.qrPayload()).toBe(buildQr(ME));
+    expect([sends, created, previews, router.current()]).toEqual([[], [], [], before]);
+  });
+
+  it('zero has its own words; grouped and decimal amounts read as written', () => {
+    expect(parseAmount('0.00', 'ILS')).toEqual({ problem: 'pay.amount.zero' });
+    expect(parseAmount('1,500', 'ILS')).toEqual({ amount: money(150_000n, 'ILS') });
+    expect(parseAmount('1500.5', 'USD')).toEqual({ amount: money(150_050n, 'USD') });
+  });
+
+  it('a scanned amount is put in the field exactly, and reads back', async () => {
+    const amount = money(900_719_925_474_099_301n, 'ILS');
+    const { api } = fakePay();
+    const { m } = model(api, { camera: { scanOnce: async () => ({ status: 'granted', payload: buildQr(BOB, amount) }) } });
+    await m.scan();
+    expect(parseAmount(m.store.get().amountText, 'ILS')).toEqual({ amount });
+  });
+});

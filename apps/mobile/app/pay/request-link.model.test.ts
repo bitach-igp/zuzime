@@ -419,3 +419,22 @@ describe('T-1394 TST-PAY-004 the model knows when the first read has answered', 
     expect(down.store.get()).toMatchObject({ loaded: true, off: false, error: { key: 'common.error.generic' } });
   });
 });
+
+describe('TST-PAY-001 the typed amount (T-1892)', () => {
+  it.each(['1,50', '1 50', '12,5'])('%j shows the invalid words and makes no link', async (text) => {
+    const f = fake();
+    f.model.setAmount(text);
+    await f.model.create();
+    expect(f.model.store.get().error).toEqual({ key: 'pay.amount.invalid' });
+    expect([f.created, f.shared]).toEqual([[], []]);
+  });
+
+  it('grouped and decimal amounts read as written', async () => {
+    const f = fake();
+    for (const text of ['1,500', '1500.5']) {
+      f.model.setAmount(text);
+      await f.model.create();
+    }
+    expect(f.created.map((c) => c.amount)).toEqual([{ minor: '150000', currency: 'ILS' }, { minor: '150050', currency: 'ILS' }]);
+  });
+});

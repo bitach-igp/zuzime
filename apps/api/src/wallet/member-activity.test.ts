@@ -48,7 +48,7 @@ beforeAll(async () => {
   await post('auth_hold', 'dana-cafe', [[wallet, 1_200n], [pending, -1_200n]], NOW, { authId: 'cafe', mcc: '5814', country: 'IL' });
   await post('auth_hold', 'dana-grocer', [[wallet, 3_000n], [pending, -3_000n]], NOW, { authId: 'grocer', mcc: '5411', country: 'IL' });
   await post('auth_hold', 'dana-released', [[wallet, 800n], [pending, -800n]], NOW, { authId: 'gone', mcc: '5812', country: 'IL' });
-  await post('auth_release', 'dana-released-back', [[pending, 800n], [wallet, -800n]], NOW, { authId: 'gone' });
+  await post('auth_release', 'dana-released:end', [[pending, 800n], [wallet, -800n]], NOW, { authId: 'gone' });
   await post('p2p', 'dana-to-avi', [[wallet, 2_000n], [aviWallet, -2_000n]], NOW, { note: 'Pizza money', toPartyId: party('avi') });
 }, 60_000);
 afterAll(async () => db.close());

@@ -13,10 +13,11 @@ import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import { SCOPES, type ScopeTier } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
+import type { IdentityRepository } from '../auth/repository.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
-import type { Database } from '../db.ts';
-import { ok, requirePrincipal, route, type Handler } from '../http.ts';
+import type { Database, SqlClient } from '../db.ts';
+import { ok, requirePrincipal, route, type Handler, type Principal } from '../http.ts';
 import { MCP_FLAG, type OAuthConfig } from './authorize.ts';
 
 export const CODE_TTL_MS = 60_000;
@@ -48,7 +49,10 @@ export class ConsentService {
   private readonly db: Database;
   private readonly audit: AuditService;
   private readonly cfg: Pick<OAuthConfig, 'issuer'>;
-  constructor(db: Database, audit: AuditService, cfg: Pick<OAuthConfig, 'issuer'>) {
+  private readonly identity: Pick<IdentityRepository, 'withTransaction'>;
+  /** `identity` keeps its tables in `db`: an approval is one transaction over both. */
+  constructor(db: Database, audit: AuditService, cfg: Pick<OAuthConfig, 'issuer'>, identity: Pick<IdentityRepository, 'withTransaction'>) {
+    this.identity = identity;
     this.db = db;
     this.audit = audit;
     this.cfg = cfg;
@@ -59,12 +63,13 @@ export class ConsentService {
     return { id: r.id, client: { id: r.client_id, name: r.client_name, ...(r.client_uri ? { uri: r.client_uri } : {}) }, scopes: r.scopes.map((scope) => ({ scope, tier: SCOPES[scope]! })), expiresAt: new Date(r.expires_at).toISOString() };
   }
 
-  async approve(id: string, partyId: string, kept: unknown, now: Date): Promise<{ redirect: string }> {
+  async approve(id: string, member: Pick<Principal, 'partyId' | 'sessionId'>, kept: unknown, now: Date): Promise<{ redirect: string }> {
+    const { partyId, sessionId } = member;
     const r = await this.open(id, partyId, now);
     const scopes = Array.isArray(kept) ? [...new Set(kept.filter((s): s is string => typeof s === 'string'))] : [];
     if (!scopes.length || !scopes.every((s) => r.scopes.includes(s))) throw new DomainError('VALIDATION_FAILED', 'Keep one or more of the scopes the assistant asked for', { asked: r.scopes });
     const code = randomBytes(32).toString('base64url');
-    const grantId = await this.db.transaction(async (tx) => {
+    const write = async (tx: SqlClient): Promise<string> => {
       const existing = await tx.query<{ id: string }>(`select id from agent.grant where party_id = $1 and client_id = $2 and status = 'active' order by created_at desc limit 1 for update`, [partyId, r.client_id]);
       const gid = existing.rows[0]?.id ?? uuidv7(now);
       if (existing.rows[0]) await tx.query('update agent.grant set scopes = $2 where id = $1', [gid, scopes]);
@@ -76,6 +81,18 @@ export class ConsentService {
       );
       if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This request was already decided');
       return gid;
+    };
+    // The account row first, shared until the commit (T-1889): a closure or a recovery commits either before these reads or after the
+    // grant. What the handler checked is read again under it, with the handler's answers.
+    const grantId = await this.identity.withTransaction(async (account, sql) => {
+      const user = await account.shareUser(partyId);
+      if (!user || user.status === 'closed') throw new DomainError('UNAUTHENTICATED', 'Account unavailable');
+      const session = await account.findSession(sessionId);
+      if (!session || session.revokedAt) throw new DomainError('UNAUTHENTICATED', 'Session ended');
+      const hold = await account.getRestriction(partyId);
+      assertNotRestricted(hold ? { restrictedUntil: hold.until } : {}, 'agent_grant', now);
+      // In memory the identity repository has no SQL client, so the grant takes a transaction of its own.
+      return sql ? write(sql) : this.db.transaction(write);
     });
     await this.audit.record({ actorId: partyId, actorRole: 'member', action: 'agent.grant.approve', subject: partyId, reason: r.client_name, payload: { grantId, clientId: r.client_id, scopes } }, now);
     return { redirect: this.back(r, { code }) };
@@ -131,7 +148,7 @@ export function consentHandlers(d: { consent: ConsentService; stepUp: StepUpServ
       await requireStepUp(d.stepUp, req);
       assertNotRestricted(p, 'agent_grant', req.now);
       const b = (req.body ?? {}) as { scopes?: unknown };
-      return ok(await d.consent.approve(req.params['id'] ?? '', p.partyId, b.scopes, req.now));
+      return ok(await d.consent.approve(req.params['id'] ?? '', p, b.scopes, req.now));
     }),
     denyAgentConsent: route(async (req) => {
       const p = requirePrincipal(req);

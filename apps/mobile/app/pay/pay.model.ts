@@ -7,7 +7,7 @@
 // Currencies (T-0516, REQ-PAY-006/007): M14 offers the purses the member holds and opens on one with
 // money in it; M15 shows what the recipient receives from the server's preview (T-0518), which prices
 // exactly as the send does, and the sent sheet shows both amounts from the transfer itself.
-import { format, fromWire, isUuidShape, money, toWire, type Currency, type Money } from '@zuz/domain';
+import { format, fromWire, isUuidShape, money, parseMajor, toDecimal, toWire, type Currency, type Money } from '@zuz/domain';
 import { errorIs, problemMoney, problemOf, type Account, type LastRecipientAnswer, type LastRecipientContext, type MoneyWire, type PayApi, type PaymentRequest, type QualificationBasis, type RecipientCategory, type SendOrganization, type Split, type Transfer, type TransferPreview } from '../../src/api.ts';
 import type { Camera, Contacts } from '../../src/device.ts';
 import { intlLocale, t, type CopyKey, type Locale } from '../../src/i18n.ts';
@@ -189,13 +189,11 @@ export const NOTE_MAX = 140;
 
 // ---- pure helpers -----------------------------------------------------------------------------
 
-/** "50", "49.90", "1,200.5" → minor units; anything else is a problem key. */
+/** "50", "49.90", "1,200.5" → minor units (`parseMajor`); anything else, or zero, is a problem key. */
 export function parseAmount(text: string, currency: Currency): { amount: Money } | { problem: CopyKey } {
-  const cleaned = text.replace(/[,\s₪$]/g, '');
-  if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) return { problem: 'pay.amount.invalid' };
-  const [whole, frac = ''] = cleaned.split('.');
-  const minor = BigInt(whole!) * 100n + BigInt(frac.padEnd(2, '0'));
-  if (minor <= 0n) return { problem: 'pay.amount.zero' };
+  const minor = parseMajor(text, currency);
+  if (minor === undefined) return { problem: 'pay.amount.invalid' };
+  if (minor === 0n) return { problem: 'pay.amount.zero' };
   return { amount: money(minor, currency) };
 }
 
@@ -686,7 +684,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       const parsed = parseQr(r.payload);
       if (!parsed) return store.patch({ error: { key: 'pay.recipient.badCode' } });
       if (parsed.to === deps.me) return store.patch({ error: { key: 'pay.recipient.self' } });
-      store.patch({ recipient: parsed.to, ...(parsed.amount ? { amountText: (Number(parsed.amount.minor) / 100).toFixed(2), currency: parsed.amount.currency } : {}) });
+      store.patch({ recipient: parsed.to, ...(parsed.amount ? { amountText: toDecimal(parsed.amount.minor), currency: parsed.amount.currency } : {}) });
       deps.router.push(href(await afterRecipient(), flowParams()));
     },
     async goAmount() {

@@ -62,9 +62,9 @@ async function staffer(name: string, institution: string): Promise<string> {
   const r1 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: `web-${p}`, deviceName: 'Console' });
   const r2 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: `web-${p}`, deviceName: 'Console', response: await device.register(r1.options!) });
   const partyId = (await s.tokens.verifyAccess(r2.tokens!.accessToken)).partyId;
+  await s.identity.setUserRoles(partyId, ['member', 'org_staff']);
   people[name] = { partyId, access: (await s.tokens.issue({ partyId, deviceId: `web-${p}`, roles: ['member', 'org_staff'] })).accessToken };
   await db.query('insert into org.staff (party_id, institution_id, role, active) values ($1, $2, $3, true)', [partyId, institution, 'staff']);
-  await s.identity.setUserRoles(partyId, ['member', 'org_staff']);
   return partyId;
 }
 const mine = (name: string) => dispatch(app, { method: 'GET', url: '/v1/me/institution', headers: { authorization: `Bearer ${people[name]!.access}` }, rawBody: '', now: NOW });
@@ -748,6 +748,7 @@ describe('mutation gaps the reviewers proved survive (TST-AUTH-008, T-1124: D24,
     const later = new TokenService(app.services.identity, key, { issuer: 'https://api.zuz.example', audience: 'https://api.zuz.example', clock: fixedClock(new Date(now.getTime() + 60_000).toISOString()) });
     await later.issue({ partyId: party, deviceId: 'phone-after-removal', roles: ['member'] });
     // ...and one opened after the removal that still carries an institution role (the role strip kept failing): it must go
+    await app.services.identity.setUserRoles(party, ['member', 'org_staff']);
     await later.issue({ partyId: party, deviceId: 'console-after-removal', roles: ['member', 'org_staff'] });
     const sessions = async () => app.services.identity.listSessions(party);
     const older = (await sessions()).filter((s) => !s.revokedAt && !s.deviceId.endsWith('-after-removal')).length;
@@ -824,6 +825,7 @@ describe('mutation gaps the reviewers proved survive (TST-AUTH-008, T-1124: D24,
     // re-added (org.staff is one row per party: the institution admin re-invited them, so the row is active again)
     await db.query('update org.staff set active = true where party_id = $1', [party]);
     const later = new TokenService(app.services.identity, key, { issuer: 'https://api.zuz.example', audience: 'https://api.zuz.example', clock: fixedClock(new Date(now.getTime() + 60_000).toISOString()) });
+    await app.services.identity.setUserRoles(party, ['member', 'org_staff']);
     await later.issue({ partyId: party, deviceId: 'console-new-job', roles: ['member', 'org_staff'] });
     const live = (await app.services.identity.listSessions(party)).filter((s) => !s.revokedAt).length;
     expect(await job([I]).redrive({ institutionId: I, eventId, actor: { actorId: uuidv7(NOW), actorRole: 'admin' }, reason: 'RUN-10' })).toEqual({ outcome: 'redriven', revoked: 0 });
