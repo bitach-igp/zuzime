@@ -8,7 +8,7 @@ export function asLanguage(value: unknown): NoticeLanguage | undefined {
   return value === 'en' || value === 'he' ? value : undefined;
 }
 
-/** Every id asked for is in the answer. A failed read answers English, so a send goes ahead. */
+/** Every id asked for is in the answer. A failed read answers English, so a send goes ahead. Never call it inside a transaction: a failed read would abort that. */
 export async function memberLanguages(db: Database, partyIds: readonly string[]): Promise<Map<string, NoticeLanguage>> {
   const out = new Map<string, NoticeLanguage>(partyIds.map((id) => [id, 'en']));
   if (partyIds.length === 0) return out;
