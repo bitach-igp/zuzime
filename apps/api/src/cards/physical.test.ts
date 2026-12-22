@@ -311,8 +311,8 @@ describe('one order at a time (T-1927)', () => {
       this.take('before-card');
       const details = JSON.stringify(input);
       if (this.strict && (this.details.get(key) ?? details) !== details) throw new CardIssuingError('IDEMPOTENCY_CONFLICT', 'the key is held with other details');
-      this.details.set(key, details);
       const card = await super.issueCard(input, key);
+      this.details.set(key, details);
       this.cards4.set(input.cardholderId, (this.cards4.get(input.cardholderId) ?? new Set()).add(card.cardId));
       this.take('after-card');
       return card;
@@ -434,7 +434,8 @@ describe('one order at a time (T-1927)', () => {
     await expect(m.place('other-key-1', HOME)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
     const refused = await m.place('other-key-2', AWAY).then(() => undefined, (e: unknown) => e);
     expect(refused).toBeInstanceOf(DomainError);
-    expect(refused).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    // The text holds when no card is listed yet, and says how the earlier order completes.
+    expect(refused).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'An earlier card order is still being settled; order again with the same address to complete it' });
     expect(await m.rows()).toEqual([]);
     const card = await m.place('other-key-3', HOME);
     expect((await m.rows()).map((r) => r.id)).toEqual([card.id]);
@@ -464,6 +465,19 @@ describe('one order at a time (T-1927)', () => {
     await m.place('older-key-2');
     expect((await m.rows()).map((r) => r.workflow_id)).toContain(`card-physical:${m.member}:2`);
     expect(m.issued()).toBe(2);
+  });
+
+  it('a card the issuer answers that no place can record is an error of the closed set that names no id', async () => {
+    const m = await setup();
+    const issue = vi.spyOn(m.issuer, 'issueCard');
+    const first = await m.place('record-key-1');
+    const made = await (issue.mock.results[0]!.value as Promise<Card>);
+    await m.service.close(m.member, first.id, 'lost', 'close-key-3', NOW);
+    issue.mockResolvedValueOnce(made);
+    const failed = await m.place('record-key-2').then(() => undefined, (e: unknown) => e);
+    expect(failed).toBeInstanceOf(DomainError);
+    expect(failed).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'The card order could not be recorded; check your cards' });
+    expect((await m.rows()).map((r) => r.id)).toEqual([first.id]);
   });
 
   it('keeps the address in no row and no log line', async () => {

@@ -131,7 +131,8 @@ export class PhysicalCardService {
     );
     // The row of this place: ours, or the one a request running beside this one wrote.
     const r = await this.db.query<Row>(`select * from cards.card where workflow_id = $1`, [wf]);
-    return this.view(r.rows[0]!.id, partyId, card);
+    if (!r.rows[0]) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The card order could not be recorded; check your cards');
+    return this.view(r.rows[0].id, partyId, card);
   }
 
   /** Activation on delivery: owner only, the last four digits must match, a fresh step-up is the handler's check. */
@@ -182,7 +183,7 @@ export class PhysicalCardService {
       if (e instanceof CardIssuingError) {
         if (e.code === 'PROVIDER_UNAVAILABLE') throw new DomainError('PROVIDER_UNAVAILABLE', 'The card processor is unavailable right now');
         // Our own words: an issuer's message about a repeated key is not passed on.
-        if (e.code === 'IDEMPOTENCY_CONFLICT') throw new DomainError('IDEMPOTENCY_CONFLICT', 'A card order with other details is already held; check your cards');
+        if (e.code === 'IDEMPOTENCY_CONFLICT') throw new DomainError('IDEMPOTENCY_CONFLICT', 'An earlier card order is still being settled; order again with the same address to complete it');
         if (e.code === 'VALIDATION_FAILED' || e.code === 'INVALID_STATE') throw new DomainError('VALIDATION_FAILED', e.message);
         if (e.code === 'UNKNOWN_CARD' || e.code === 'UNKNOWN_CARDHOLDER') throw new DomainError('NOT_FOUND', 'Card not found at the processor');
       }
