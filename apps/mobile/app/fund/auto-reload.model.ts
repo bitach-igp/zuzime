@@ -2,7 +2,7 @@
 // saved payment method, at most once in 24 h) read and set. The worker already runs it; this shows and
 // edits it. Saving takes a passkey step-up because it authorises money to move later. A target at or
 // below the threshold is refused before any call; turning the rule off keeps its amounts for next time.
-import { money, toDecimal, toWire, type Currency, type Money } from '@zuz/domain';
+import { money, parseMajor, toDecimal, toWire, type Currency } from '@zuz/domain';
 import { errorIs, type Account, type AutoReloadApi, type AutoReloadRule, type SavedPaymentMethod } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
@@ -39,14 +39,6 @@ export interface AutoReloadDeps {
   reload: AutoReloadApi;
   accounts: () => Promise<{ items: readonly Account[] }>;
   newKey: () => string;
-}
-
-/** Major units as typed ("50", "49.50") to minor units; zero is a valid threshold. */
-export function parseMajor(text: string, currency: Currency): Money | undefined {
-  const cleaned = text.replace(/[,\s₪$]/g, '');
-  if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) return undefined;
-  const [whole, frac = ''] = cleaned.split('.');
-  return money(BigInt(whole!) * 100n + BigInt(frac.padEnd(2, '0')), currency);
 }
 
 export function problemFor(e: unknown): Problem | 'stepUp' | 'off' | 'none' {
@@ -108,9 +100,12 @@ export function createAutoReloadModel(deps: AutoReloadDeps): AutoReloadModel {
   const submit = async (enabled: boolean): Promise<void> => {
     const s = store.get();
     if (s.busy) return;
-    const threshold = parseMajor(s.thresholdText, s.purse);
-    const target = parseMajor(s.targetText, s.purse);
-    if (!threshold || !target) return store.patch({ error: { key: 'reload.amount.invalid' } });
+    const low = parseMajor(s.thresholdText, s.purse);
+    const high = parseMajor(s.targetText, s.purse);
+    // Zero is a valid threshold.
+    if (low === undefined || high === undefined) return store.patch({ error: { key: 'reload.amount.invalid' } });
+    const threshold = money(low, s.purse);
+    const target = money(high, s.purse);
     if (target.minor <= threshold.minor) return store.patch({ error: { key: 'reload.target.aboveThreshold' } });
     if (!s.paymentMethodId) return store.patch({ error: { key: 'reload.method.none' } });
     const account = accountFor(s.purse);
