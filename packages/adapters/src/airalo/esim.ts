@@ -6,9 +6,9 @@
 // Airalo has no idempotency header, so mutating calls are guarded by a local IdempotencyStore keyed
 // by the workflow's key (also sent as the order `description` for reconciliation). No retries here.
 import type { Currency } from '@zuz/domain';
-import { type Clock, EsimError, type EsimOrder, type EsimPackage, type EsimPort, type EsimUsage, IdempotencyStore } from '@zuz/ports';
+import { type Clock, EsimError, type EsimOrder, type EsimOutcome, type EsimPackage, type EsimPort, type EsimUsage, IdempotencyStore } from '@zuz/ports';
 import { isRecord, str } from '../json.ts';
-import { AiraloApiError, AiraloClient, AiraloTransportError, num } from './client.ts';
+import { AiraloApiError, AiraloClient, AiraloTransportError, num, wasNotSent } from './client.ts';
 import { decimalToMinor } from './money.ts';
 
 export interface AiraloEsimOptions {
@@ -22,6 +22,9 @@ export interface AiraloEsimOptions {
 }
 
 const MB_PER_GB = 1024;
+
+/** Statuses that, answering the order request, say Airalo bought nothing. Any other is unknown. */
+const REFUSED_ORDER_STATUSES: ReadonlySet<number> = new Set([400, 401, 403, 404, 422, 429]);
 
 /** iOS 17.4+ one-tap install (REQ-ESIM-001); Android reads the QR derived from the same LPA string. */
 export const appleInstallUrl = (lpa: string): string => `https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=${encodeURIComponent(lpa)}`;
@@ -55,8 +58,9 @@ export class AiraloEsimAdapter implements EsimPort {
 
   async order(sku: string, idempotencyKey: string): Promise<EsimOrder> {
     return this.orders.run(idempotencyKey, async () => {
-      const body = await this.call(() => this.client.post('/v2/orders', { package_id: sku, quantity: '1', type: 'sim', description: idempotencyKey }), {
+      const body = await this.call(() => this.client.post('/v2/orders', { package_id: sku, quantity: '1', type: 'sim', description: idempotencyKey }, { redirect: 'manual' }), {
         unknownSku: sku,
+        purchase: true,
       });
       const data = isRecord(body['data']) ? body['data'] : undefined;
       const sim = data ? listOf(data['sims'])[0] : undefined;
@@ -99,22 +103,24 @@ export class AiraloEsimAdapter implements EsimPort {
     return { sku, country, dataGb: amountMb / MB_PER_GB, days, cost };
   }
 
-  /** Runs one vendor call and maps vendor failures to EsimError. Never retries. */
-  private async call(fn: () => Promise<Record<string, unknown>>, map: { unknownSku?: string; unknownIccid?: string } = {}): Promise<Record<string, unknown>> {
+  /** Runs one vendor call and maps vendor failures to EsimError. Never retries. Only a purchase is ever `refused`. */
+  private async call(fn: () => Promise<Record<string, unknown>>, map: { unknownSku?: string; unknownIccid?: string; purchase?: boolean } = {}): Promise<Record<string, unknown>> {
     try {
       return await fn();
     } catch (e) {
       if (e instanceof EsimError) throw e;
-      if (e instanceof AiraloTransportError) throw new EsimError('PROVIDER_UNAVAILABLE', e.message);
+      const refused = map.purchase === true && (wasNotSent(e) || (e instanceof AiraloApiError && REFUSED_ORDER_STATUSES.has(e.status)));
+      const outcome: EsimOutcome = refused ? 'refused' : 'unknown';
+      if (e instanceof AiraloTransportError) throw new EsimError('PROVIDER_UNAVAILABLE', e.message, outcome);
       if (e instanceof AiraloApiError) {
-        if (e.isOutage) throw new EsimError('PROVIDER_UNAVAILABLE', `Airalo ${e.status}`);
-        if (map.unknownSku && e.hasFieldError('package_id')) throw new EsimError('UNKNOWN_SKU', `Unknown SKU ${map.unknownSku}`);
-        if (map.unknownIccid && (e.status === 404 || e.hasFieldError('iccid'))) throw new EsimError('UNKNOWN_ICCID', `Unknown ICCID ${map.unknownIccid}`);
-        if (map.unknownSku && e.status === 404) throw new EsimError('UNKNOWN_SKU', `Unknown SKU ${map.unknownSku}`);
-        // 401/403/422 we did not anticipate: refuse rather than guess (constitution art. 6).
-        throw new EsimError('PROVIDER_UNAVAILABLE', `Airalo refused the request (${e.status})`);
+        if (e.isOutage) throw new EsimError('PROVIDER_UNAVAILABLE', `Airalo ${e.status}`, outcome);
+        if (map.unknownSku && e.hasFieldError('package_id')) throw new EsimError('UNKNOWN_SKU', `Unknown SKU ${map.unknownSku}`, outcome);
+        if (map.unknownIccid && (e.status === 404 || e.hasFieldError('iccid'))) throw new EsimError('UNKNOWN_ICCID', `Unknown ICCID ${map.unknownIccid}`, outcome);
+        if (map.unknownSku && e.status === 404) throw new EsimError('UNKNOWN_SKU', `Unknown SKU ${map.unknownSku}`, outcome);
+        // Any other status (401, 403, an unanticipated 422): fail the call rather than guess (constitution art. 6).
+        throw new EsimError('PROVIDER_UNAVAILABLE', `Airalo refused the request (${e.status})`, outcome);
       }
-      throw new EsimError('PROVIDER_UNAVAILABLE', 'Unexpected failure talking to Airalo');
+      throw new EsimError('PROVIDER_UNAVAILABLE', 'Unexpected failure talking to Airalo', outcome);
     }
   }
 }

@@ -35,11 +35,17 @@ export interface EsimPort {
   getUsage(iccid: string): Promise<EsimUsage>;
 }
 
+/** `refused`: the vendor bought nothing. `unknown`: it may have. */
+export type EsimOutcome = 'refused' | 'unknown';
+
 export class EsimError extends Error {
   readonly code: 'UNKNOWN_SKU' | 'UNKNOWN_ICCID' | 'PROVIDER_UNAVAILABLE';
-  constructor(code: 'UNKNOWN_SKU' | 'UNKNOWN_ICCID' | 'PROVIDER_UNAVAILABLE', msg: string) {
+  /** An error that does not say is never read as a refusal. */
+  readonly outcome: EsimOutcome;
+  constructor(code: 'UNKNOWN_SKU' | 'UNKNOWN_ICCID' | 'PROVIDER_UNAVAILABLE', msg: string, outcome: EsimOutcome = 'unknown') {
     super(msg);
     this.code = code;
+    this.outcome = outcome;
     this.name = 'EsimError';
   }
 }

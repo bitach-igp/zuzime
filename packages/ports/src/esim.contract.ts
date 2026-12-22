@@ -4,7 +4,15 @@
 import { describe, expect, it } from 'vitest';
 import { EsimError, type EsimPort } from './esim.ts';
 
-export function esimContract(name: string, make: () => EsimPort, opts: { failingSku?: string } = {}): void {
+export interface EsimContractOptions {
+  failingSku?: string;
+  /** A SKU the vendor refuses: nothing is bought. */
+  refusedSku?: string;
+  /** How many purchases the vendor behind this port has recorded. */
+  purchases?: (port: EsimPort) => number;
+}
+
+export function esimContract(name: string, make: () => EsimPort, opts: EsimContractOptions = {}): void {
   describe(`EsimPort contract: ${name}`, () => {
     it('lists Israel packages with positive data and cost', async () => {
       const pkgs = await make().listPackages('IL');
@@ -48,6 +56,25 @@ export function esimContract(name: string, make: () => EsimPort, opts: { failing
       await expect(port.order('NOPE', 'idem-4')).rejects.toBeInstanceOf(EsimError);
       await expect(port.getUsage('000')).rejects.toBeInstanceOf(EsimError);
     });
+
+    const { refusedSku, purchases } = opts;
+    if (refusedSku) {
+      it('a refused order says the vendor bought nothing', async () => {
+        const port = make();
+        await expect(port.order(refusedSku, 'idem-6')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', outcome: 'refused' });
+        if (purchases) expect(purchases(port)).toBe(0);
+      });
+    }
+
+    if (purchases) {
+      it('a repeated idempotency key records one purchase', async () => {
+        const port = make();
+        const [pkg] = await port.listPackages('IL');
+        await port.order(pkg!.sku, 'idem-7');
+        await port.order(pkg!.sku, 'idem-7');
+        expect(purchases(port)).toBe(1);
+      });
+    }
 
     if (opts.failingSku) {
       it('surfaces provider outages as PROVIDER_UNAVAILABLE', async () => {
