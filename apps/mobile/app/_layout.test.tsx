@@ -156,6 +156,19 @@ describe('routing on the session', () => {
     expect(unanswered.get().items).toEqual([]);
   });
 
+  it('signing out forgets an unconfirmed card order (T-1772)', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { unsettledOrder } = await import('./card/card.model.ts');
+    const deps = createRootDeps(config);
+    const router = memoryRouter('/');
+    deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+    const { rerender } = render(<RootLayoutView deps={deps} router={router} segments={['(tabs)', 'home']} />);
+    unsettledOrder.set({ key: 'key-00000001' });
+    deps.session.signOut();
+    rerender(<RootLayoutView deps={deps} router={router} segments={['(auth)', 'sign-in']} />);
+    expect(unsettledOrder.get().key).toBeUndefined();
+  });
+
   it('an assistant\'s consent request survives sign-in; nothing else does (T-1017)', async () => {
     const { RootLayoutView, createRootDeps, resumable } = await layoutFor('preview');
     expect([resumable(['connect', '[id]'], { id: 'req 1' }), resumable(['pay'], { id: 'x' }), resumable(['connect', '[id]'], {})]).toEqual(['/connect/req%201', undefined, undefined]);
