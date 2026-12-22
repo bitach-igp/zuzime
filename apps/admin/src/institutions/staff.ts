@@ -1,0 +1,123 @@
+// An institution's staff (T-1801, REQ-ADM-004): what the staff page and its route decide, apart from rendering. The API holds every
+// rule; the role and asker checks here only choose which forms to show. Lengths are counted as the API counts them: trimmed, in UTF-16 units.
+import { isUuidShape } from '@zuz/domain';
+import type { AddStaffInput, AdminActor, AdminDataError, InstitutionStaffRole, InstitutionStaffRow, StaffGrantRow } from '../data/types.ts';
+
+export const STAFF_ROLES: readonly InstitutionStaffRole[] = ['staff', 'finance', 'admin'];
+
+export const canManageStaff = (actor: AdminActor): boolean => actor.roles.includes('admin');
+
+const sameId = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
+
+/** Approve is for an admin who did not ask, on a grant still open. */
+export const canApprove = (g: StaffGrantRow, actor: AdminActor, now: Date): boolean =>
+  canManageStaff(actor) && !sameId(g.requestedBy, actor.subject) && g.status === 'awaiting_second_approval' && Date.parse(g.expiresAt) > now.getTime();
+
+/** Who asked: you, the institution's own admin on its staff list, or an id this list does not have. */
+export function askedBy(g: StaffGrantRow, staff: readonly InstitutionStaffRow[], actor: AdminActor): string {
+  if (sameId(g.requestedBy, actor.subject)) return 'you';
+  const own = staff.find((s) => sameId(s.partyId, g.requestedBy));
+  return own ? `the institution’s admin ${own.phoneMasked ?? own.partyId}` : `${g.requestedBy}, who is not on this staff list`;
+}
+
+export const isOnlyActiveAdmin = (m: InstitutionStaffRow, staff: readonly InstitutionStaffRow[]): boolean =>
+  m.active && m.role === 'admin' && !staff.some((s) => s.active && s.role === 'admin' && s.partyId !== m.partyId);
+
+export type StaffProblem = 'party' | 'role' | 'reason' | 'key';
+export interface AddStaffTyped {
+  partyId?: string | undefined;
+  role?: string | undefined;
+  reason?: string | undefined;
+  key?: string | undefined;
+}
+
+const partyOf = (v: string | undefined): string | undefined => {
+  const id = (v ?? '').trim().toLowerCase();
+  return isUuidShape(id) ? id : undefined;
+};
+const reasonOf = (v: string | undefined): string | undefined => {
+  const r = (v ?? '').trim();
+  return r && r.length <= 500 ? r : undefined;
+};
+
+export function parseAddStaff(f: AddStaffTyped): { ok: true; input: AddStaffInput; key: string } | { ok: false; problems: StaffProblem[] } {
+  const partyId = partyOf(f.partyId);
+  const role = STAFF_ROLES.find((r) => r === f.role);
+  const reason = reasonOf(f.reason);
+  const problems: StaffProblem[] = [];
+  if (!partyId) problems.push('party');
+  if (!role) problems.push('role');
+  if (!reason) problems.push('reason');
+  if (!f.key) problems.push('key');
+  return partyId && role && reason && f.key ? { ok: true, input: { partyId, role, reason }, key: f.key } : { ok: false, problems };
+}
+
+export function parseRemoveStaff(f: { partyId?: string | undefined; reason?: string | undefined }): { ok: true; partyId: string; reason: string } | { ok: false; problems: StaffProblem[] } {
+  const partyId = partyOf(f.partyId);
+  const reason = reasonOf(f.reason);
+  if (partyId && reason) return { ok: true, partyId, reason };
+  return { ok: false, problems: [...(partyId ? [] : ['party' as const]), ...(reason ? [] : ['reason' as const])] };
+}
+
+const PROBLEM_WORDS: Record<StaffProblem, string> = {
+  party: 'Enter the member’s party id, as Customer 360 shows it.',
+  role: 'Choose the role: staff, finance or admin.',
+  reason: 'Say why, up to 500 characters: the audit log keeps it.',
+  key: 'The form was incomplete. Open it again.',
+};
+export const staffProblemWords = (p: StaffProblem): string => PROBLEM_WORDS[p];
+export const staffProblem = (v: string): StaffProblem | undefined => (Object.hasOwn(PROBLEM_WORDS, v) ? (v as StaffProblem) : undefined);
+
+const DONE_WORDS: Record<string, string> = {
+  added: 'Added. The role applies now; it reaches their sign-in at the next one.',
+  grant_opened: 'Asked. A different admin must approve it before the role applies.',
+  grant_already_approved: 'This request was already approved. Look at the staff list for the role they hold now.',
+  removed: 'They are not active staff of this institution: their actions for it are refused from now. The role leaves their sign-in at the next one.',
+  approved: 'Approved. The role applies now; it reaches their sign-in at the next one.',
+  approval_recorded: 'Your approval is recorded. The grant still needs another admin.',
+};
+export const staffDoneWords = (code: string | undefined): string | undefined => (code && Object.hasOwn(DONE_WORDS, code) ? DONE_WORDS[code] : undefined);
+
+export const ADD_UNKNOWN_WORDS =
+  'No clear answer came back, so this person may or may not have been added or the approval asked for. Press Add staff again without changing anything: the same press cannot ask twice. Or look at the staff list and the open grants first.';
+
+const ERROR_WORDS: Record<string, string> = {
+  REMOVE_UNKNOWN: 'No clear answer came back, so they may or may not have been removed. Look at the staff list below: if they still show as active, press Remove again.',
+  APPROVE_UNKNOWN: 'No clear answer came back, so the grant may or may not have been approved. Look at the staff list and the open grants below. If the grant is still open, press Approve again. If it is gone and they do not hold the role, add them again.',
+  SAME_APPROVER: 'You already decided on this grant, so a different admin approves it.',
+  GRANT_DECIDED: 'That grant was already decided. Look at the staff list for the role they hold now.',
+  GRANT_EXPIRED: 'That grant expired before it was approved. Add the person again to ask anew.',
+  GRANT_CLOSED: 'That earlier request is closed without the role being given. Open the page again and add the person anew.',
+  ELSEWHERE: 'That member is active staff of another institution. They must be removed there first.',
+  ACCOUNT: 'That member’s account is not active, so they cannot be given a role.',
+  FORBIDDEN: 'Only admins add, remove and approve institution staff. This press changed nothing.',
+  NOT_FOUND: 'The API knows no such member, staff entry or grant here. This press changed nothing.',
+  INVALID: 'The API refused the entry: check the party id, the role and the reason.',
+  RATE: 'Too many tries. Wait a little, then try again.',
+  CONFLICT: 'The API refused the change. Look at the staff list and the open grants before trying again.',
+  UNAVAILABLE: 'The API is unavailable. Try again.',
+  STEP_UP_REQUIRED: 'Confirm with your passkey, then press the button again.',
+};
+export const staffErrorWords = (code: string | undefined): string | undefined =>
+  code === undefined ? undefined : Object.hasOwn(ERROR_WORDS, code) ? ERROR_WORDS[code] : 'Something went wrong. Look at the staff list before trying again.';
+
+/** The closed code an API refusal travels as. */
+export function staffRefusal(code: AdminDataError['code'], field: string | undefined): string {
+  if (code !== 'CONFLICT') return code;
+  const reasons: Record<string, string> = { rate: 'RATE', decided: 'GRANT_DECIDED', expired: 'GRANT_EXPIRED', elsewhere: 'ELSEWHERE', account: 'ACCOUNT' };
+  return (field && Object.hasOwn(reasons, field) ? reasons[field] : undefined) ?? 'CONFLICT';
+}
+export const STAFF_REFUSAL_STATUS: Record<AdminDataError['code'], number> = { NOT_FOUND: 404, CONFLICT: 409, FORBIDDEN: 403, GATES_INCOMPLETE: 422, SAME_APPROVER: 422, UNAVAILABLE: 503, INVALID: 422 };
+
+const HTML_ENTITIES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const escapeHtml = (text: string): string => text.replace(/[&<>"']/g, (c) => HTML_ENTITIES[c]!);
+
+/**
+ * The add form given back to a plain post that did not add: the same attempt key and what was typed, in the answer's body and never
+ * in an address. `back` is the staff page's path.
+ */
+export function addStaffRetryPage(back: string, typed: AddStaffTyped, words: string): string {
+  const v = (s: string | undefined) => escapeHtml(s ?? '');
+  const options = STAFF_ROLES.map((r) => `<option value="${r}"${typed.role === r ? ' selected' : ''}>${r}</option>`).join('');
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Add staff</title></head><body><main><h1>Add staff</h1><p role="alert">${escapeHtml(words)}</p><form method="post" action="${v(back)}/actions"><input type="hidden" name="action" value="add"><input type="hidden" name="key" value="${v(typed.key)}"><p><label>Party id<br><input name="partyId" maxlength="36" required value="${v(typed.partyId)}"></label></p><p><label>Role<br><select name="role">${options}</select></label></p><p><label>Reason<br><input name="reason" dir="auto" maxlength="500" required value="${v(typed.reason)}"></label></p><p><button type="submit">Add staff</button></p></form><p><a href="${v(back)}">Back to staff</a></p></main></body></html>`;
+}
