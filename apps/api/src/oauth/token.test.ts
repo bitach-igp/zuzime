@@ -131,6 +131,30 @@ describe('TST-AGT-011: the token endpoint (T-1016)', () => {
     expect((await form({ grant_type: 'refresh_token', refresh_token: t.refresh_token, client_id: CLIENT })).body).toMatchObject({ error: 'invalid_grant' });
   });
 
+  it('a closed member\'s code and refresh token answer invalid_grant and issue nothing (TST-AGT-011, T-1865)', async () => {
+    const pending = await approvedCode();
+    const t = (await trade(await approvedCode())).body as { refresh_token: string };
+    const tokens = async () => (await db.query<{ n: number }>('select count(*)::int as n from agent.refresh_token')).rows[0]!.n;
+    const refresh = (token: string) => form({ grant_type: 'refresh_token', refresh_token: token, client_id: CLIENT });
+    await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, 'closed', $4)`, [member.partyId, randomBytes(32), randomBytes(16), NOW]);
+    try {
+      const before = await tokens();
+      const code = await trade(pending);
+      expect(code.body).toEqual((await trade({ code: 'unknown', verifier: pending.verifier })).body);
+      expect(code).toMatchObject({ status: 400, body: { error: 'invalid_grant' } });
+      const refreshed = await refresh(t.refresh_token);
+      expect(refreshed.body).toEqual((await refresh(randomBytes(32).toString('base64url'))).body);
+      expect(refreshed).toMatchObject({ status: 400, body: { error: 'invalid_grant' } });
+      expect(await tokens()).toBe(before);
+      const row = await db.query<{ rotated_at: unknown }>('select rotated_at from agent.refresh_token where token_hash = $1', [createHash('sha256').update(t.refresh_token).digest()]);
+      expect(row.rows).toEqual([{ rotated_at: null }]);
+    } finally {
+      await db.query('delete from identity.user_account where party_id = $1', [member.partyId]);
+    }
+    // The attempt used the code up, whatever the account reads afterwards.
+    expect((await trade(pending)).body).toMatchObject({ error: 'invalid_grant' });
+  });
+
   it('answers OAuth errors for a bad request, and 404 with the flag off', async () => {
     expect(await form({ grant_type: 'password', username: 'x' })).toMatchObject({ status: 400, body: { error: 'unsupported_grant_type' } });
     expect((await form({ grant_type: 'authorization_code', code: 'x' })).body).toMatchObject({ error: 'invalid_request' });

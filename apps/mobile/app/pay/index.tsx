@@ -66,7 +66,7 @@ export function PayHomeView({ model, me }: { model: PayModel; me: string }) {
       <Card>
         <ListRow title={t('pay.home.request', locale)} onPress={() => router.push('/pay/request')} testID="pay-request" />
         <ListRow title={t('pay.home.split', locale)} onPress={() => router.push('/pay/split')} testID="pay-split" />
-        <ListRow title={t('pay.home.scan', locale)} onPress={() => void model.scan()} testID="pay-scan" />
+        {model.canScan ? <ListRow title={t('pay.home.scan', locale)} onPress={() => void model.scan()} testID="pay-scan" /> : null}
         <ListRow title={t('pay.home.myCode', locale)} onPress={() => router.push('/pay/qr')} testID="pay-qr" />
         <ListRow title={t('pay.home.inbox', locale)} {...(owed ? { trailing: t('pay.home.inboxOwed', locale, { n: owed }) } : {})} onPress={() => router.push('/pay/inbox')} testID="pay-inbox" last />
       </Card>
