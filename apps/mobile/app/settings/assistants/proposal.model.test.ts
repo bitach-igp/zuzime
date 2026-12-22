@@ -3,7 +3,8 @@
 // assistant's note and name stay text, never parsed.
 import { describe, expect, it } from 'vitest';
 import type { ApprovedIntent, MemberIntent, ProposalsApi } from '../../../src/api.ts';
-import { actionable, createProposalModel, recipientText, sentence, timeLeft } from './proposal.model.ts';
+import { t } from '../../../src/i18n.ts';
+import { actionable, canApprove, createProposalModel, limitNow, recipientText, sentence, stateLine, timeLeft } from './proposal.model.ts';
 
 const NOW = new Date('2026-11-01T09:00:00Z');
 const at = (ms: number) => new Date(NOW.getTime() + ms).toISOString();
@@ -131,5 +132,308 @@ describe('M35 assistant proposal (T-1012)', () => {
     await model.approve();
     expect(approvals[0]!.funding).toEqual({ method: 'card' });
     expect(model.store.get().error).toEqual({ key: 'proposal.revoked' });
+  });
+});
+
+type Change = NonNullable<MemberIntent['change']>;
+const usd = (minor: string) => ({ minor, currency: 'USD' as const });
+const cardChange = (change?: Partial<Change>): MemberIntent => {
+  const { amount: _amount, recipient: _recipient, ...rest } = send({ id: 'i-card', kind: 'limit_change', untrusted: {} });
+  return change ? { ...rest, change: { action: 'set_daily_limit', cardLast4: '0001', dailyLimit: usd('20000'), lockedByFunder: false, ...change } } : rest;
+};
+/** A card change with one field of `change` left out. */
+const without = (p: MemberIntent, field: 'dailyLimit'): MemberIntent => {
+  const { [field]: _left, ...change } = p.change!;
+  return { ...p, change };
+};
+const unfreeze = (): MemberIntent => without(cardChange({ action: 'unfreeze' }), 'dailyLimit');
+const words = (w: { key: Parameters<typeof t>[0]; vars: Record<string, string> } | undefined, locale: 'en' | 'he') => (w ? t(w.key, locale, w.vars) : undefined);
+
+describe('M35 card proposals (T-1868, TST-AGT-006)', () => {
+  it('says each action in both locales', () => {
+    expect(words(sentence(send(), 'en'), 'en')).toBe('Send $50.00 to Dana');
+    expect(words(sentence(noRecipient(send({ kind: 'load' })), 'en'), 'en')).toBe('Add $50.00 to your purse');
+    expect(words(sentence(noRecipient(send({ kind: 'card_purchase' })), 'en'), 'en')).toBe("Let your assistant's card buy something for $50.00");
+    expect(words(sentence(unfreeze(), 'en'), 'en')).toBe('Unfreeze your card ending 0001');
+    expect(words(sentence(cardChange({}), 'en'), 'en')).toBe('Set the daily limit on your card ending 0001 to $200.00');
+    expect(words(sentence(unfreeze(), 'he'), 'he')).toContain('0001');
+    const he = words(sentence(cardChange({}), 'he'), 'he')!;
+    expect(he).toContain('0001');
+    expect(he).toContain('200.00');
+    expect(he).not.toContain('daily limit');
+    expect(sentence(cardChange(), 'en').key).toBe('proposal.limitChange');
+  });
+
+  it('shows the limit now, or says there is none; an unfreeze has no limit line', () => {
+    expect(words(limitNow(cardChange({ currentDailyLimit: usd('5000') }), 'en'), 'en')).toBe('Now: $50.00');
+    expect(words(limitNow(cardChange({}), 'en'), 'en')).toBe('Your card has no daily limit now');
+    expect(limitNow(unfreeze(), 'en')).toBeUndefined();
+    expect(limitNow(cardChange(), 'en')).toBeUndefined();
+    expect(limitNow({ ...cardChange({}), status: 'approved' }, 'en')).toBeUndefined();
+  });
+
+  it('a limit in another currency shows both currencies and says the new one replaces the old', () => {
+    const p = cardChange({ dailyLimit: { minor: '30000', currency: 'ILS' }, currentDailyLimit: usd('5000') });
+    const line = words(limitNow(p, 'en'), 'en')!;
+    expect(line).toContain('$50.00 (USD)');
+    expect(line).toContain('(ILS)');
+    expect(line).toContain('300.00');
+    expect(line).toContain('replaces');
+    const he = words(limitNow(p, 'he'), 'he')!;
+    expect(he).toContain('(USD)');
+    expect(he).toContain('(ILS)');
+  });
+
+  it('takes the money from bigint: an amount past a number\'s precision is said exactly', () => {
+    const big = usd('900719925474099301');
+    expect(sentence(cardChange({ dailyLimit: big }), 'en').vars['amount']).toBe('$9,007,199,254,740,993.01');
+    expect(limitNow(cardChange({ currentDailyLimit: big }), 'en')!.vars['amount']).toBe('$9,007,199,254,740,993.01');
+  });
+
+  it.each([
+    ['a funder\'s lock', cardChange({ lockedByFunder: true })],
+    ['no change to name', cardChange()],
+    ['a limit with no amount', without(cardChange({}), 'dailyLimit')],
+    ['an action this app does not know', cardChange({ action: 'close' as Change['action'] })],
+  ])('with %s, approval is not offered and approve() makes no call; decline works', async (_name, p) => {
+    const { model, approvals, declines } = setup([p]);
+    await model.load();
+    await model.open('i-card');
+    expect(canApprove(model.store.get().current, NOW)).toBe(false);
+    await model.approve();
+    expect(approvals).toEqual([]);
+    await model.decline();
+    expect(declines).toEqual(['i-card']);
+  });
+
+  it('FORBIDDEN on a limit reads as the funder\'s lock and keeps the proposal, open to decline', async () => {
+    const { model, approvals, declines } = setup([cardChange({})], { approveErrors: [new Problem('FORBIDDEN', 403)] });
+    await model.load();
+    await model.open('i-card');
+    await model.approve();
+    expect(model.store.get().current).toMatchObject({ id: 'i-card', status: 'pending', change: { lockedByFunder: true } });
+    expect(model.store.get().error).toBeUndefined();
+    await model.approve();
+    expect(approvals).toHaveLength(1);
+    await model.decline();
+    expect(declines).toEqual(['i-card']);
+  });
+
+  it('FORBIDDEN on a send says nothing about a funder', async () => {
+    const { model } = setup([send()], { approveErrors: [new Problem('FORBIDDEN', 403)] });
+    await model.load();
+    await model.open('i-send');
+    await model.approve();
+    expect(model.store.get().error).toEqual({ key: 'common.error.generic' });
+  });
+
+  it.each([
+    ['no answer', new TypeError('Network request failed')],
+    ['a 500', new Problem('INTERNAL', 500)],
+    ['a 503', new Problem('PROVIDER_UNAVAILABLE', 503)],
+  ])('an approval with %s reads as unknown and the retry carries the same key', async (_name, failure) => {
+    const { model, approvals } = setup([cardChange({})], { approveErrors: [failure] });
+    await model.load();
+    await model.open('i-card');
+    await model.approve();
+    expect(model.store.get()).toMatchObject({ error: { key: 'proposal.unknown' }, attemptKey: 'key-1' });
+    expect(model.store.get().approved).toBeUndefined();
+    await model.approve();
+    expect(approvals.map((a) => a.key)).toEqual(['key-1', 'key-1']);
+  });
+});
+
+/** A model over a server whose reads the test answers one by one. */
+function scripted(first: MemberIntent, opts: { approve?: Error[]; decline?: Error } = {}) {
+  const reads: (() => Promise<MemberIntent>)[] = [async () => first];
+  const approvals: string[] = [];
+  const errors = [...(opts.approve ?? [])];
+  let got = 0;
+  const proposals: ProposalsApi = {
+    list: async () => ({ items: [first] }),
+    get: async () => {
+      got += 1;
+      return (reads.shift() ?? (async () => first))();
+    },
+    async approve(id, key) {
+      approvals.push(key);
+      const e = errors.shift();
+      if (e) throw e;
+      return { id, kind: 'p2p', status: 'approved', expiresAt: first.expiresAt, summary: '' } as ApprovedIntent;
+    },
+    async decline(id) {
+      if (opts.decline) throw opts.decline;
+      return { ...first, id, status: 'rejected' };
+    },
+  };
+  let n = 0;
+  const model = createProposalModel({ proposals, newKey: () => `key-${++n}`, now: () => NOW });
+  return { model, reads, approvals, gets: () => got };
+}
+const held = () => {
+  let release!: (p: MemberIntent) => void;
+  const promise = new Promise<MemberIntent>((r) => (release = r));
+  return { read: () => promise, release };
+};
+const noAnswer = () => new TypeError('Network request failed');
+const failedRead = async (): Promise<MemberIntent> => {
+  throw noAnswer();
+};
+const decided = (status: MemberIntent['status']): MemberIntent => send({ status, decidedAt: at(-60_000) });
+
+describe('M35 the state of an opened proposal (T-1868, TST-AGT-006)', () => {
+  it('says what the status says, and expired only for expired', () => {
+    expect(stateLine(send(), NOW, 'en')).toBeUndefined();
+    expect(words(stateLine(send({ status: 'approved' }), NOW, 'en'), 'en')).toBe('This proposal was approved.');
+    const timed = words(stateLine(decided('approved'), NOW, 'en'), 'en')!;
+    expect(timed).toContain('This proposal was approved on ');
+    expect(timed).toContain('2026');
+    expect(words(stateLine(decided('rejected'), NOW, 'en'), 'en')).toBe('This proposal was declined.');
+    expect(words(stateLine(decided('expired'), NOW, 'en'), 'en')).toBe('This proposal expired.');
+    expect(words(stateLine(send({ expiresAt: at(-1) }), NOW, 'en'), 'en')).toBe('The time to decide has passed.');
+  });
+
+  it.each([
+    ['no answer', noAnswer()],
+    ['a 500', new Problem('INTERNAL', 500)],
+  ])('after %s the proposal is read once: approved ends the attempt', async (_name, failure) => {
+    const t1 = scripted(send(), { approve: [failure] });
+    await t1.model.open('i-send');
+    t1.reads.push(async () => decided('approved'));
+    await t1.model.approve();
+    expect(t1.gets()).toBe(2);
+    expect(t1.model.store.get()).toMatchObject({ current: { status: 'approved' }, busy: false });
+    expect(t1.model.store.get().error).toBeUndefined();
+    expect(t1.model.store.get().attemptKey).toBeUndefined();
+    expect(t1.model.store.get().approved).toBeUndefined();
+    await t1.model.approve();
+    expect(t1.approvals).toHaveLength(1);
+  });
+
+  it.each([
+    ['still pending', async () => send()],
+    ['a failed read', failedRead],
+  ])('after no answer, %s keeps the unknown words and the key', async (_name, read) => {
+    const t1 = scripted(send(), { approve: [noAnswer()] });
+    await t1.model.open('i-send');
+    t1.reads.push(read);
+    await t1.model.approve();
+    expect(t1.gets()).toBe(2);
+    expect(t1.model.store.get()).toMatchObject({ current: { status: 'pending' }, error: { key: 'proposal.unknown' }, attemptKey: 'key-1' });
+    await t1.model.approve();
+    expect(t1.approvals).toEqual(['key-1', 'key-1']);
+  });
+
+  it('a slow read never overwrites a newer answer to the approval', async () => {
+    const t1 = scripted(send(), { approve: [noAnswer()] });
+    await t1.model.open('i-send');
+    const slow = held();
+    t1.reads.push(slow.read);
+    const first = t1.model.approve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await t1.model.approve();
+    slow.release(send());
+    await first;
+    expect(t1.model.store.get()).toMatchObject({ current: { status: 'approved' }, approved: { status: 'approved' } });
+  });
+
+  it('a read older than a later attempt never undoes what that attempt was told', async () => {
+    const locked = cardChange({ lockedByFunder: false });
+    const t1 = scripted(locked, { approve: [noAnswer(), new Problem('FORBIDDEN', 403)] });
+    await t1.model.open('i-card');
+    const slow = held();
+    t1.reads.push(slow.read);
+    const first = t1.model.approve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await t1.model.approve();
+    slow.release(locked);
+    await first;
+    expect(t1.model.store.get().current?.change?.lockedByFunder).toBe(true);
+  });
+
+  it.each(['approve', 'decline'] as const)('a read made while %s is out never overwrites its answer', async (act) => {
+    const t1 = scripted(send());
+    await t1.model.open('i-send');
+    const slow = held();
+    t1.reads.push(slow.read);
+    const deciding = t1.model[act]();
+    const reading = t1.model.refresh();
+    await deciding;
+    slow.release(send());
+    await reading;
+    expect(t1.model.store.get().current?.status).toBe(act === 'approve' ? 'approved' : 'rejected');
+  });
+
+  it('a slow read never overwrites a newer read', async () => {
+    const t1 = scripted(send());
+    await t1.model.open('i-send');
+    const slow = held();
+    t1.reads.push(slow.read, async () => decided('approved'));
+    const older = t1.model.refresh();
+    await t1.model.refresh();
+    slow.release(send());
+    await older;
+    expect(t1.model.store.get().current?.status).toBe('approved');
+  });
+
+  it('a slow open never overwrites the proposal opened after it', async () => {
+    const t1 = scripted(send());
+    const slow = held();
+    t1.reads.length = 0;
+    t1.reads.push(slow.read, async () => send({ id: 'i-two' }));
+    const older = t1.model.open('i-send');
+    await t1.model.open('i-two');
+    slow.release(send());
+    await older;
+    expect(t1.model.store.get().current?.id).toBe('i-two');
+  });
+
+  it('an approval still unanswered after the proposal reads as approved leaves no unknown words', async () => {
+    let fail!: (e: Error) => void;
+    const current = [send(), decided('approved')];
+    let reads = 0;
+    const proposals: ProposalsApi = {
+      list: async () => ({ items: [] }),
+      get: async () => {
+        const p = current[reads++];
+        if (!p) throw noAnswer();
+        return p;
+      },
+      approve: () => new Promise((_r, reject) => (fail = reject)),
+      decline: async () => send(),
+    };
+    const model = createProposalModel({ proposals, newKey: () => 'key-1', now: () => NOW });
+    await model.open('i-send');
+    const approving = model.approve();
+    await model.refresh();
+    fail(noAnswer());
+    await approving;
+    expect(model.store.get().current?.status).toBe('approved');
+    expect(model.store.get().error).toBeUndefined();
+  });
+
+  const conflict = () => new Problem('IDEMPOTENCY_CONFLICT', 409);
+  it.each(['approve', 'decline'] as const)('a conflict on %s reads once and shows the state the server gives', async (act) => {
+    const t1 = scripted(send(), { approve: [conflict()], decline: conflict() });
+    await t1.model.open('i-send');
+    t1.reads.push(async () => decided('rejected'));
+    await t1.model[act]();
+    expect(t1.gets()).toBe(2);
+    expect(t1.model.store.get().current?.status).toBe('rejected');
+    expect(t1.model.store.get().error).toBeUndefined();
+  });
+
+  it.each(['approve', 'decline'] as const)('a conflict on %s with a failed read says it was already decided; still pending does not', async (act) => {
+    const t1 = scripted(send(), { approve: [conflict(), conflict()], decline: conflict() });
+    await t1.model.open('i-send');
+    t1.reads.push(failedRead);
+    await t1.model[act]();
+    expect(t1.model.store.get().error).toEqual({ key: 'proposal.decided' });
+    t1.reads.push(async () => send());
+    await t1.model[act]();
+    expect(t1.model.store.get().error).toEqual({ key: 'common.error.generic' });
+    expect(t1.model.store.get().current?.status).toBe('pending');
   });
 });
