@@ -437,7 +437,7 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   // On a phone the tokens and the install id live in the secure store; on web and in tests (no native bindings) it is memory plus localStorage.
   const secure = platform.native?.secureStore;
   const stored = secure ? secureSession(secure, installId(secureInstallIdStore(secure), () => uuidv7())) : memorySession(installId(platform.storage, () => uuidv7()));
-  // Not available in this build yet (the eSIM usage and the concierge have no operation in the contract). Same pattern as `extras` below.
+  // Not available in this build yet (the eSIM usage has no operation in the contract). Same pattern as `extras` below.
   const unbound = () => Promise.reject(new Error('Not available in this build yet'));
   // On a phone the push token follows the session (T-1255): registered after sign-in and a restored session, removed on sign-out. Never on web.
   // The wrapper is the session everything else sees (the refresh, the client, the screens), so no sign-in or sign-out goes around it.
@@ -471,7 +471,7 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
     ...(platform.fetch ? { fetch: platform.fetch } : {}),
   });
   const clientFor = (accessToken: string) => createClient({ baseUrl: config.apiUrl, getAccessToken: () => accessToken, ...(platform.fetch ? { fetch: platform.fetch } : {}) });
-  const api = sdkApi(client, session, { esim: { usage: unbound }, concierge: { start: unbound }, clientFor, ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
+  const api = sdkApi(client, session, { esim: { usage: unbound }, clientFor, ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
   const opener: Opener = { openURL: (url) => Linking.openURL(url).then(() => undefined), openSettings: () => Linking.openSettings() };
   return {
     api,

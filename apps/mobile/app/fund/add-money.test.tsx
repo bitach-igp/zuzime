@@ -4,9 +4,9 @@
 // Behaviour lives in add-money.model.test.ts.
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { FundApi, Load } from '../../src/api.ts';
+import type { FundApi, FundMember, Load } from '../../src/api.ts';
 import { recordingOpener } from '../../src/linking.ts';
-import { LocaleProvider, type Locale } from '../../src/i18n.ts';
+import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { createAddMoneyModel } from './add-money.model.ts';
 import { AddMoneyView } from './add-money.tsx';
@@ -15,13 +15,13 @@ const NOW = new Date('2026-11-01T09:00:00Z');
 
 const router = memoryRouter('/fund/add-money');
 
-function mount(load: Load | (() => Load), opts: { ach?: boolean; locale?: Locale } = {}) {
-  const fund: FundApi = { members: async () => [{ partyId: 'p1', self: true }], createLoad: async () => (typeof load === 'function' ? load() : load) };
+function mount(load: Load | (() => Load), opts: { ach?: boolean; locale?: Locale; sheet?: false; members?: FundMember[] } = {}) {
+  const fund: FundApi = { members: async () => opts.members ?? [{ partyId: 'p1', self: true }], createLoad: async () => (typeof load === 'function' ? load() : load) };
   const model = createAddMoneyModel({
     fund,
     fx: { quote: async (i) => ({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: NOW.toISOString(), expiresAt: new Date(NOW.getTime() + 30_000).toISOString() }) },
     capabilities: async () => ({ features: { 'funding.ach': opts.ach ?? false } }),
-    paymentSheet: { present: async () => 'completed' },
+    ...(opts.sheet === false ? {} : { paymentSheet: { present: async () => 'completed' as const } }),
     opener: recordingOpener(),
     newKey: () => 'k',
     now: () => NOW,
@@ -130,5 +130,48 @@ describe('P07 add money screen (T-0524)', () => {
     await act(async () => m.setConsent(true));
     await act(async () => m.confirm());
     expect(screen.getByTestId('fund-hosted-pending').textContent).toContain('ממתינים לתשלום בדף התשלום');
+  });
+});
+
+describe('methods that can complete (T-1768)', () => {
+  const load: Load = { id: 'l1', amount: { minor: '5000', currency: 'USD' }, state: 'settled' };
+  const BOTH: FundMember[] = [{ partyId: 'p1', self: true }, { partyId: 'p2', self: false, name: 'Dana' }];
+
+  it('the payment page is selected on first paint: its consent toggle shows, the one method is named and no chooser is drawn', async () => {
+    mount(load, { ach: true, sheet: false });
+    await screen.findByTestId('fund-hosted-consent');
+    expect(screen.getByTestId('fund-method-only').textContent).toBe(COPY.en['fund.method.hosted']);
+    expect(screen.queryByTestId('fund-method-hosted')).toBeNull();
+  });
+
+  it('with no method the screen says adding money is not available here, with no form and no confirm', async () => {
+    const model = mount(load, { ach: true, sheet: false, members: BOTH });
+    await screen.findByTestId('fund-amount');
+    await act(async () => model.setMember('p2'));
+    expect(screen.getByTestId('fund-unavailable').textContent).toBe(COPY.en['fund.unavailable']);
+    for (const id of ['fund-amount', 'fund-confirm', 'fund-quote', 'fund-method-only', 'fund-hosted-consent']) expect(screen.queryByTestId(id)).toBeNull();
+    await act(async () => void fireEvent.click(screen.getByTestId('fund-member-p1')));
+    expect(screen.getByTestId('fund-amount')).toBeTruthy();
+    expect(screen.queryByTestId('fund-unavailable')).toBeNull();
+  });
+
+  it('with no one to add for and no method, one line shows', async () => {
+    mount(load, { sheet: false, members: [] });
+    await screen.findByTestId('fund-no-member');
+    expect(screen.queryByTestId('fund-unavailable')).toBeNull();
+    expect(screen.queryByTestId('fund-amount')).toBeNull();
+    expect(screen.queryByTestId('fund-confirm')).toBeNull();
+  });
+
+  it('the subtitle and the new line are in both languages', async () => {
+    for (const locale of ['en', 'he'] as const) {
+      for (const key of ['fund.subtitle', 'fund.unavailable'] as const) {
+        expect(COPY[locale][key]).toBeTruthy();
+        expect(COPY[locale][key]).not.toMatch(/top[- ]?up|wallet|soon|stripe|ארנק|בקרוב/i);
+      }
+    }
+    mount(load, { sheet: false, locale: 'he' });
+    await screen.findByTestId('fund-unavailable');
+    expect(screen.getByTestId('screen-add-money').textContent).toContain(COPY.he['fund.unavailable']);
   });
 });

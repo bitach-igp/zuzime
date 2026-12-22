@@ -13,6 +13,7 @@
     "plugins": [
       "expo-router",
       "expo-notifications",
+      ["expo-dev-client", { "addGeneratedScheme": false }],
       ["expo-secure-store", { "configureAndroidBackup": true, "faceIDPermission": false }],
       ["expo-location", { "locationWhenInUsePermission": "Zuz uses your location once, only when you ask for help, to show where you are.", "locationAlwaysAndWhenInUsePermission": false, "locationAlwaysPermission": false, "motionUsagePermission": false, "locationFullAccuracyPermission": false, "isAndroidBackgroundLocationEnabled": false, "isIosBackgroundLocationEnabled": false, "isAndroidForegroundServiceEnabled": false }]
     ],
