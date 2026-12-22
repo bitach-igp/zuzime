@@ -1,8 +1,8 @@
 // Delivers due outbound webhooks (T-1826, REQ-NOT-002): the step the `outbox-publish` job runs after its publish. It never throws, so the
 // publish result stands whatever happens here. A run is one claim of WEBHOOK_DELIVERY_BATCH, posted ten at a time by the adapter with
-// three seconds for each request: six seconds, inside the job's cycle. A signing secret that is not cached is read first, and a slow
-// secret store can add up to six seconds to each of the two rounds: 18 seconds, inside the worker's drain and a delivery's 60-second
-// lease. The scheduler starts the next run only when this one has ended.
+// three seconds for each request: six seconds. Reading signing secrets that are not cached can add up to six seconds to each of the two
+// rounds, 18 seconds with the posts; the publish and the database come on top. The scheduler starts the next run only when this one has
+// ended, and a delivery's lease lasts 60 seconds.
 import type { FeatureFlags } from '@zuz/api/billing/capabilities';
 import { WEBHOOKS_FLAG } from '@zuz/api/events/outbound';
 import { errorClassOf, loggedClass } from '@zuz/api/events/store';
@@ -23,7 +23,7 @@ export interface WebhookDeliveryRun {
   retried: number;
   /** Not delivered, and not sent again. */
   exhausted: number;
-  /** Posted, with no outcome written. */
+  /** With no outcome written, posted or not. */
   unrecorded: number;
   /** The class of the error that ended the run; absent when it ran to its end. */
   deliveryError?: string;
@@ -54,7 +54,7 @@ export class WebhookDelivery {
       }
       return { delivered: succeeded, retried: failed, exhausted, unrecorded };
     } catch (e) {
-      // The port answers a failed request with a count, so what arrives here is the flag read or the claim of the batch.
+      // The port answers a failed request with a count, so what arrives here is the flag read or the claim of the batch: both count as a failed claim.
       this.d.metrics.put({ 'webhook.claim_failed': 1 });
       return { ...nothing, deliveryError: loggedClass(errorClassOf(e)) };
     }

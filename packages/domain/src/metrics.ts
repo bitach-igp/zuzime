@@ -73,7 +73,7 @@ export const METRIC_DEFS = {
   // Five failed passkey sign-ins in a row on one Zuz staff account (T-1627, RUN-14): one count at the fifth, no dimension (a staff id is never a dimension). Pages.
   'zuz_staff.sign_in_failures': { unit: 'Count', dimensions: [] },
   // Outbound webhooks (T-1826), counted by the worker: what a delivery run did, one line for a run that did something, and each claim of a
-  // delivery (or of a whole batch) that failed. No dimensions (an institution or endpoint id is never a dimension). Read on the dashboard, no alarm.
+  // delivery (or of a whole batch) that failed. No dimensions (an institution or endpoint id is never a dimension). No alarm.
   'webhook.delivery_succeeded': { unit: 'Count', dimensions: [] },
   'webhook.delivery_failed': { unit: 'Count', dimensions: [] },
   'webhook.delivery_exhausted': { unit: 'Count', dimensions: [] },
