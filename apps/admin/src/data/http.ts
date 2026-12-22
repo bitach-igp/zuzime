@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type Risk, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -100,6 +100,7 @@ export const customerRecord = (c: Schemas['AdminCustomer']): CustomerRecord => (
   feeAuthorizations: c.feeAuthorizations.map((a) => ({ id: a.id, holderKind: a.holderKind, institutionName: a.institutionName, signerRole: a.signerRole, agreementVersion: a.agreementVersion, fee: fromWire(a.fee), grantedAt: a.grantedAt, revokedAt: a.revokedAt, revocationReason: a.revocationReason })),
   audit: c.audit.map((e) => ({ at: e.at, actor: e.actorId, action: e.action, detail: e.reason })),
   restrictedUntil: c.restrictedUntil,
+  ...(c.riskTier ? { riskTier: c.riskTier } : {}),
 });
 
 export const complaint = (c: Schemas['AdminComplaint']): Complaint => ({
@@ -197,6 +198,34 @@ export const creditLimit = (l: Schemas['CreditLimit']): CreditLimitRow => ({ cur
 export const creditProposal = (r: Schemas['ApprovalRequest']): CreditProposalRow => {
   const p = r.payload as { limitMinor: string; currency: string; reason: string };
   return { id: r.id, status: r.status, limit: fromWire({ minor: p.limitMinor, currency: p.currency }), reason: p.reason, proposedBy: r.requestedBy, expiresAt: r.expiresAt };
+};
+
+export const riskProposal = (p: Schemas['RiskTierProposal']): RiskTierProposalRow => ({ id: p.id, partyId: p.partyId, from: p.from, to: p.to, reason: p.reason, proposedBy: p.proposedBy, status: p.status, expiresAt: p.expiresAt });
+const riskLimits = (l: Schemas['RiskTierLimit']) => ({ ILS: fromWire(l.ILS), USD: fromWire(l.USD) });
+const riskRecord = (v: Schemas['AdminRiskTier']): RiskTierRecord => ({
+  tier: v.tier,
+  ...(v.setBy ? { setBy: v.setBy } : {}),
+  ...(v.reason ? { reason: v.reason } : {}),
+  ...(v.setAt ? { setAt: v.setAt } : {}),
+  limits: { new: riskLimits(v.limits.new), standard: riskLimits(v.limits.standard), trusted: riskLimits(v.limits.trusted) },
+  raiseBlockedBy: [...v.raiseBlockedBy],
+  ...(v.open ? { open: riskProposal(v.open) } : {}),
+});
+const RAISE_BLOCKS: readonly RaiseBlock[] = ['account_closed', 'recovery_hold', 'open_alert', 'kyc_level'];
+/** The API's refusals of the proposer deciding their own proposal. */
+const RISK_SAME_PERSON = ['A different compliance person decides a risk level change', 'This person already decided'];
+/**
+ * A risk level read: undefined while the changes are off, or there is no such member. Whatever else goes wrong, a lost
+ * connection or an answer that cannot be read included, is an AdminDataError, so a caller can say that nothing was read.
+ */
+const unlessOff = async <T>(read: () => Promise<T>): Promise<T | undefined> => {
+  try {
+    return await read();
+  } catch (e) {
+    if (e instanceof ApiError && (e.problem.code === 'FEATURE_OFF' || e.problem.code === 'NOT_FOUND')) return undefined;
+    if (!(e instanceof ApiError)) throw new AdminDataError('UNAVAILABLE', 'The risk level could not be read');
+    return mapError(e);
+  }
 };
 
 /** A refused credit limit write the console has to tell apart from a conflict: KYB keeps credit closed, or too many requests. */
@@ -397,6 +426,23 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
         if (detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
         throw new AdminDataError('CONFLICT', e.message, staffConflict(detail));
       }
+      return mapError(e);
+    }
+  };
+
+  /** A risk level write (T-1913). Only the API's own refusal says nothing changed. */
+  const riskWrite = async (write: (signal: AbortSignal) => Promise<Schemas['RiskTierProposal']>): Promise<RiskTierProposalRow> => {
+    try {
+      const answered = await write(AbortSignal.timeout(CREATE_TIMEOUT_MS));
+      if (!answered?.id || !answered.status) throw new Error('The answer was not the one asked for');
+      return riskProposal(answered);
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new RiskTierOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+      if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
+      if (e.problem.code === 'FEATURE_OFF') throw new AdminDataError('CONFLICT', e.message, 'off');
+      if (RISK_SAME_PERSON.includes(e.problem.detail ?? '')) throw new AdminDataError('SAME_APPROVER', e.message);
+      const { blockedBy } = e.problem as { blockedBy?: unknown };
+      if (Array.isArray(blockedBy)) throw new RiskTierBlockedError(RAISE_BLOCKS.filter((b) => blockedBy.includes(b)), e.message);
       return mapError(e);
     }
   };
@@ -684,6 +730,22 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
           (e) => (e.problem.code === 'IDEMPOTENCY_CONFLICT' ? new AdminDataError('SAME_APPROVER', e.message) : undefined),
         ),
       );
+    },
+
+    async getRiskTier(partyId) {
+      return unlessOff(async () => riskRecord(await client.get('/admin/customers/{id}/risk-tier', { path: { id: partyId } })));
+    },
+    async listRiskTierProposals() {
+      return unlessOff(async () => (await client.get('/admin/risk-tiers')).items.map(riskProposal));
+    },
+    async proposeRiskTier(partyId, input) {
+      return riskWrite((signal) => client.post('/admin/customers/{id}/risk-tier', { path: { id: partyId }, body: { tier: input.tier, reason: input.reason }, idempotencyKey: input.key, signal }));
+    },
+    async approveRiskTier(id) {
+      return riskWrite((signal) => client.post('/admin/risk-tiers/{id}/approve', { path: { id }, signal }));
+    },
+    async rejectRiskTier(id, reason) {
+      return riskWrite((signal) => client.post('/admin/risk-tiers/{id}/reject', { path: { id }, body: { reason }, signal }));
     },
 
     async listCreditLimits(institutionId) {

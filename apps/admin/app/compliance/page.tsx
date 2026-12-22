@@ -1,10 +1,23 @@
 // A02 Compliance alerts queue (T-0904): severity first, then age; decide with a note.
 import { ageHours, ALERT_LABEL, queue } from '../../src/compliance/alerts.ts';
+import { TIER_WORDS } from '../../src/customers/risk-tier.ts';
 import { getAdminData } from '../../src/data/index.ts';
+import { AdminDataError } from '../../src/data/types.ts';
+import { currentActor } from '../../src/ui/actor.ts';
 
 export default async function CompliancePage() {
   const now = new Date();
-  const alerts = queue(await (await getAdminData()).listAlerts());
+  const data = await getAdminData();
+  const alerts = queue(await data.listAlerts());
+  // Undefined while the changes are off; a list that cannot be read leaves the alerts queue usable.
+  let proposals;
+  let unread = false;
+  try {
+    proposals = await data.listRiskTierProposals(await currentActor());
+  } catch (e) {
+    if (!(e instanceof AdminDataError)) throw e;
+    unread = true;
+  }
   return (
     <>
       <h1>Compliance alerts</h1>
@@ -60,6 +73,19 @@ export default async function CompliancePage() {
           ) : null}
         </tbody>
       </table>
+      {unread ? <p className="tag amber">The open risk level proposals could not be read.</p> : null}
+      {proposals ? (
+        <>
+          <h2>Risk level proposals</h2>
+          {proposals.length === 0 ? <p className="muted">None waiting.</p> : null}
+          {proposals.map((p) => (
+            <p key={p.id}>
+              {TIER_WORDS[p.from]} to {TIER_WORDS[p.to]} · <bdi>{p.reason}</bdi> · expires {p.expiresAt.slice(0, 16).replace('T', ' ')} UTC ·{' '}
+              <a href={`/customers/${encodeURIComponent(p.partyId)}/risk-tier`}>open</a>
+            </p>
+          ))}
+        </>
+      ) : null}
     </>
   );
 }

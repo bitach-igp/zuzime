@@ -10,7 +10,8 @@ import { withStepUp } from '../auth/sign-in.ts';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { memoryAdminData } from './memory.ts';
-import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError } from './types.ts';
+import { gatesFor } from '../providers/release-gates.ts';
+import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -1154,5 +1155,120 @@ describe('an institution’s staff (T-1801)', () => {
       const { data } = await staff(answer);
       for (const write of [assign, remove, approve]) await expect(write(data)).rejects.toBeInstanceOf(StaffOutcomeUnknownError);
     }
+  });
+});
+
+describe('the risk level calls (T-1913)', () => {
+  const MEMBER = '01932e5a-0000-7000-8000-000000000001';
+  const ID = '01932e5a-0000-7000-8000-00000000ab01';
+  const WHO = { subject: 'cmp-1', roles: ['compliance' as const] };
+  const NOW = new Date('2026-12-22T09:00:00Z');
+  const proposal = { id: ID, partyId: MEMBER, from: 'standard', to: 'trusted', reason: 'Clean terms', proposedBy: 'cmp-1', status: 'awaiting_second_approval', expiresAt: '2026-12-29T09:00:00.000Z' };
+  const wire = { minor: '9007199254740993', currency: 'ILS' };
+  const limits = { ILS: wire, USD: { minor: '100', currency: 'USD' } };
+  const input = { tier: 'trusted' as const, reason: 'Clean terms', key: 'form-key-1' };
+  const calls: { method: string; path: string; body: unknown; idem: string | null; stepUp: string | null }[] = [];
+  let answer: () => Promise<Response> = async () => Response.json(proposal);
+
+  const make = async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const h = new Headers(init?.headers);
+      calls.push({ method: init?.method ?? 'GET', path: new URL(String(url)).pathname.replace(/^\/v1/, ''), body: init?.body ? JSON.parse(String(init.body)) : undefined, idem: h.get('idempotency-key'), stepUp: h.get('x-step-up') });
+      return answer();
+    };
+    return httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl, stepUpToken: async () => 'su' });
+  };
+  const refusal = (status: number, code: string, extra: object = {}, detail: string = code) => async () => Response.json({ type: 'about:blank', title: code, status, code, detail, ...extra }, { status, headers: { 'content-type': 'application/problem+json' } });
+  const writes = (data: Awaited<ReturnType<typeof make>>) => [() => data.proposeRiskTier(MEMBER, input, WHO, NOW), () => data.approveRiskTier(ID, WHO, NOW), () => data.rejectRiskTier(ID, 'No', WHO, NOW)];
+
+  it('reads, lists, proposes, approves and rejects with the path, body, key and step-up', async () => {
+    const data = await make();
+    calls.length = 0;
+    answer = async () => Response.json({ tier: 'standard', setBy: 'system', setAt: '2026-12-01T09:00:00.000Z', reason: 'r', limits: { new: limits, standard: limits, trusted: limits }, raiseBlockedBy: ['kyc_level'], open: proposal });
+    const l = { ILS: money(9_007_199_254_740_993n, 'ILS'), USD: money(100n, 'USD') };
+    expect(await data.getRiskTier(MEMBER, WHO)).toEqual({ tier: 'standard', setBy: 'system', setAt: '2026-12-01T09:00:00.000Z', reason: 'r', limits: { new: l, standard: l, trusted: l }, raiseBlockedBy: ['kyc_level'], open: proposal });
+    answer = async () => Response.json({ items: [proposal] });
+    expect(await data.listRiskTierProposals(WHO)).toEqual([proposal]);
+    answer = async () => Response.json(proposal, { status: 201 });
+    expect(await data.proposeRiskTier(MEMBER, input, WHO, NOW)).toEqual(proposal);
+    answer = async () => Response.json({ ...proposal, status: 'approved' });
+    expect((await data.approveRiskTier(ID, WHO, NOW)).status).toBe('approved');
+    answer = async () => Response.json({ ...proposal, status: 'rejected' });
+    expect((await data.rejectRiskTier(ID, 'Not yet', WHO, NOW)).status).toBe('rejected');
+    expect(calls.map((c) => [c.method, c.path, c.body, c.idem, c.stepUp])).toEqual([
+      ['GET', `/admin/customers/${MEMBER}/risk-tier`, undefined, null, null],
+      ['GET', '/admin/risk-tiers', undefined, null, null],
+      ['POST', `/admin/customers/${MEMBER}/risk-tier`, { tier: 'trusted', reason: 'Clean terms' }, 'form-key-1', 'su'],
+      ['POST', `/admin/risk-tiers/${ID}/approve`, undefined, null, 'su'],
+      ['POST', `/admin/risk-tiers/${ID}/reject`, { reason: 'Not yet' }, null, 'su'],
+    ]);
+  });
+
+  it('a 409 with blockedBy names what stops it, and a refusal of the same person is told as that', async () => {
+    const data = await make();
+    for (const write of writes(data)) {
+      answer = refusal(409, 'IDEMPOTENCY_CONFLICT', { blockedBy: ['recovery_hold', 'open_alert', 'something_else'] });
+      const blocked = await write().catch((x: unknown) => x);
+      expect(blocked).toBeInstanceOf(RiskTierBlockedError);
+      expect(blocked).toMatchObject({ code: 'CONFLICT', blockedBy: ['recovery_hold', 'open_alert'] });
+      for (const [status, code, detail, mapped] of [
+        [403, 'FORBIDDEN', 'A different compliance person decides a risk level change', { code: 'SAME_APPROVER' }],
+        [409, 'IDEMPOTENCY_CONFLICT', 'This person already decided', { code: 'SAME_APPROVER' }],
+        [403, 'FORBIDDEN', 'Not permitted', { code: 'FORBIDDEN' }],
+        [409, 'IDEMPOTENCY_CONFLICT', 'Request already approved', { code: 'CONFLICT', field: undefined }],
+        [404, 'FEATURE_OFF', 'off', { code: 'CONFLICT', field: 'off' }],
+        [429, 'RATE_LIMITED', 'slow', { code: 'CONFLICT', field: 'rate' }],
+        [422, 'VALIDATION_FAILED', 'bad', { code: 'INVALID' }],
+      ] as const) {
+        answer = refusal(status, code, {}, detail);
+        const e = await write().catch((x: unknown) => x);
+        expect(e, detail).toMatchObject(mapped);
+        expect(e, detail).not.toBeInstanceOf(RiskTierOutcomeUnknownError);
+        expect(e, detail).not.toBeInstanceOf(RiskTierBlockedError);
+      }
+      answer = refusal(401, 'STEP_UP_REQUIRED');
+      await expect(write()).rejects.toBeInstanceOf(StepUpRequiredError);
+    }
+  });
+
+  it('a write with no clear answer has an unknown outcome', async () => {
+    const data = await make();
+    for (const a of [async () => Promise.reject(new TypeError('fetch failed')), refusal(500, 'INTERNAL'), async () => new Response('<html></html>', { status: 504 }), async () => new Response('<html></html>', { status: 403 }), async () => Response.json({})]) {
+      answer = a;
+      for (const write of writes(data)) await expect(write()).rejects.toBeInstanceOf(RiskTierOutcomeUnknownError);
+    }
+  });
+
+  it('with the flag off the customer carries no level, the page reads nothing and the list is absent', async () => {
+    const data = await make();
+    answer = refusal(404, 'FEATURE_OFF');
+    expect(await data.getRiskTier(MEMBER, WHO)).toBeUndefined();
+    expect(await data.listRiskTierProposals(WHO)).toBeUndefined();
+    const mem = memoryAdminData();
+    expect((await mem.getCustomer(MEMBER))!.riskTier).toBeUndefined();
+    expect(await mem.getRiskTier(MEMBER, WHO)).toBeUndefined();
+    expect(await mem.listRiskTierProposals(WHO)).toBeUndefined();
+    await expect(mem.proposeRiskTier(MEMBER, input, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: 'off' });
+  });
+
+  it('the memory binding holds the two-person rule once the flag is on', async () => {
+    const mem = memoryAdminData();
+    const key = 'compliance.riskTierChange';
+    const [a, b] = [{ subject: 'adm-1', roles: ['admin'] }, { subject: 'adm-2', roles: ['admin'] }];
+    for (const g of gatesFor(key)) await mem.tickGate(key, g.id, true, a, NOW);
+    await mem.proposeFlip(key, true, a, NOW);
+    await mem.approveFlip(key, b, NOW);
+    expect((await mem.getCustomer(MEMBER))!.riskTier).toBe('new');
+    const later = new Date('2099-01-01T00:00:00Z');
+    const p = await mem.proposeRiskTier(MEMBER, { ...input, tier: 'standard' }, WHO, later);
+    expect((await mem.proposeRiskTier(MEMBER, { ...input, tier: 'standard' }, WHO, later)).id).toBe(p.id);
+    await expect(mem.proposeRiskTier(MEMBER, { ...input, key: 'form-key-2' }, WHO, later)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(mem.approveRiskTier(p.id, WHO, later)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    const other = { subject: 'cmp-2', roles: ['compliance'] };
+    expect((await mem.approveRiskTier(p.id, other, later)).status).toBe('approved');
+    await expect(mem.approveRiskTier(p.id, other, later)).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect((await mem.getRiskTier(MEMBER, WHO))!.tier).toBe('standard');
   });
 });
