@@ -363,6 +363,38 @@ describe('the native bindings choose the session store (T-1250, TST-AUTH-002)', 
   });
 });
 
+describe('the layout provides the seen store (T-1758)', () => {
+  async function provided(platform: Parameters<Awaited<ReturnType<typeof layoutFor>>['createRootDeps']>[1]) {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { useSeenStore } = await import('../src/seen-store.ts');
+    let seen: ReturnType<typeof useSeenStore>;
+    function Probe() {
+      seen = useSeenStore();
+      return null;
+    }
+    render(
+      <RootLayoutView deps={createRootDeps(config, platform)} router={memoryRouter('/')} segments={[]}>
+        <Probe />
+      </RootLayoutView>,
+    );
+    return seen;
+  }
+
+  it('on a phone it is the native secure store', async () => {
+    const native = { ...fakeNativeStore(), passkey: fakePasskey().passkey };
+    const storage = new MemoryStorage();
+    const store = await provided({ native, storage: storage as unknown as Storage });
+    store!.setItem('intent.seen.m1', '1');
+    expect(native.secureStore.getItem('intent.seen.m1')).toBe('1');
+    expect(storage.getItem('intent.seen.m1')).toBeNull();
+  });
+
+  it('on the web it is localStorage', async () => {
+    const storage = new MemoryStorage();
+    expect(await provided({ storage: storage as unknown as Storage })).toBe(storage);
+  });
+});
+
 describe('launch restores the stored session (T-1251, TST-AUTH-007)', () => {
   const START = Date.parse('2026-12-08T09:00:00.000Z');
   const now = () => new Date(START);

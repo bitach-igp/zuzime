@@ -3,7 +3,7 @@
 // that builds a signed request for a card, so the API's JIT handler can be driven in tests.
 import { toWire, fromWire } from '@zuz/domain';
 import { addMs, type Clock, fixedClock, IdempotencyStore, Sequence } from './base.ts';
-import { CardIssuingError, type ShipToCountry, type Card, type CardControls, type CardIssuingPort, type CardStatus, type CardType, type JitAuthorizationRequest, type JitDecision } from './card-issuing.ts';
+import { CardIssuingError, type ShipToCountry, type Card, type CardControls, type CardIssuingPort, type CardShipTo, type CardStatus, type CardType, type JitAuthorizationRequest, type JitDecision } from './card-issuing.ts';
 
 export class CardIssuingSimulator implements CardIssuingPort {
   private readonly cardholders = new Set<string>();
@@ -12,6 +12,7 @@ export class CardIssuingSimulator implements CardIssuingPort {
   private readonly ids = new Sequence('card');
   private readonly chIds = new Sequence('ch');
   private readonly authIds = new Sequence('auth');
+  private shippedTo: CardShipTo | undefined;
 
   readonly clock: Clock;
   /** Declared only when the option is given, so a test can model a US-only issuer (REQ-CRD-010). */
@@ -30,9 +31,16 @@ export class CardIssuingSimulator implements CardIssuingPort {
     })) as { cardholderId: string };
   }
 
-  async issueCard(input: { cardholderId: string; type: CardType; controls: CardControls; shipTo?: { country: 'US' | 'IL' } }, key: string): Promise<Card> {
+  async issueCard(input: { cardholderId: string; type: CardType; controls: CardControls; shipTo?: CardShipTo }, key: string): Promise<Card> {
     if (!this.cardholders.has(input.cardholderId)) throw new CardIssuingError('UNKNOWN_CARDHOLDER', input.cardholderId);
-    if (input.type === 'physical' && !input.shipTo) throw new CardIssuingError('VALIDATION_FAILED', 'Physical cards need a shipping country');
+    if (input.type === 'virtual' && input.shipTo) throw new CardIssuingError('VALIDATION_FAILED', 'A virtual card takes no shipTo');
+    if (input.type === 'physical') {
+      const to = input.shipTo;
+      if (!to) throw new CardIssuingError('VALIDATION_FAILED', 'Physical cards need a shipTo address');
+      // The message names the field and never holds a value of the address.
+      const required = ['name', 'line1', 'city', 'postalCode', ...(to.country === 'US' ? (['region'] as const) : [])] as const;
+      for (const field of required) if (!to[field]?.trim()) throw new CardIssuingError('VALIDATION_FAILED', `shipTo.${field} is required`);
+    }
     if (input.type === 'physical' && this.shipToCountries && input.shipTo && !this.shipToCountries.includes(input.shipTo.country)) throw new CardIssuingError('VALIDATION_FAILED', `Cannot ship to ${input.shipTo.country}`);
     return (await this.idem.run(key, async () => {
       const cardId = this.ids.next();
@@ -47,8 +55,14 @@ export class CardIssuingSimulator implements CardIssuingPort {
         ...(input.type === 'physical' ? { shipping: { trackingUrl: `https://track.sim.zuz.example/${cardId}` } } : {}),
       };
       this.cards.set(cardId, card);
+      if (input.shipTo) this.shippedTo = { ...input.shipTo };
       return { ...card };
     })) as Card;
+  }
+
+  /** Test hook, not part of the port: the address of the last physical card issued. */
+  lastShipTo(): CardShipTo | undefined {
+    return this.shippedTo ? { ...this.shippedTo } : undefined;
   }
 
   async setStatus(cardId: string, status: Exclude<CardStatus, 'inactive'>, key: string): Promise<Card> {

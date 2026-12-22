@@ -6231,7 +6231,7 @@ components:
         institutionId: { type: string, format: uuid }
         decision: { $ref: "#/components/schemas/KybDecision" }
         people: { type: array, items: { $ref: "#/components/schemas/KybPerson" } }
-        checks: { type: array, items: { $ref: "#/components/schemas/KybCheck" }, description: The latest check of each kind for the institution and each person }
+        checks: { type: array, items: { $ref: "#/components/schemas/KybCheck" }, description: "The latest check of each kind for the institution and each person, then any older screening hit that still counts: one not disposed of, or a true match with no later clear from the provider" }
         blocking: { type: array, items: { type: string }, description: What an approval would be refused for today; empty when it is supported }
         pendingApproval: { $ref: "#/components/schemas/ApprovalRequest" }
         proposedByMe: { type: boolean, description: With pendingApproval, true for the compliance member who proposed it, who cannot approve it (T-0926) }
