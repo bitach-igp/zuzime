@@ -360,7 +360,7 @@ async function stoppedAfterReturn(party: string, key: string, minor = 30_000n) {
     return apply(id, event, at, extra);
   });
   if (minor > 200_000n) {
-    await ask(party, key, Number(minor));
+    await ask(party, key, minor);
     advance(COOL_OFF_MS);
     vi.spyOn(sim(), 'createPayout').mockRejectedValueOnce(refusal());
     await expect(resume(key)).rejects.toThrow('stopped');
@@ -497,7 +497,7 @@ describe('T-1907: a hold that stopped part way is taken up again', () => {
     const key = fresh();
     railDown();
     if (minor > 200_000) {
-      await ask(a, key, minor);
+      await ask(a, key, BigInt(minor));
       advance(COOL_OFF_MS);
       await expect(resume(key)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
     } else await expect(ask(a, key)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
