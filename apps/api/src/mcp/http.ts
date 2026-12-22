@@ -7,6 +7,7 @@
 // - `mcp.money.propose` for T2 tools.
 // A switched-off tool is neither listed nor callable. A missing or bad token answers 401, and a missing scope
 // answers 403; both carry the WWW-Authenticate challenge naming the metadata, as MCP's authorization spec asks.
+import { DatabaseUnavailableError } from '../db.ts';
 import { DomainError, fromWire, uuidv7, type Money } from '@zuz/domain';
 import type { ToolCall } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -119,7 +120,7 @@ export class McpHttp {
           r = await this.gateway.call(authorization, call, { now: input.now });
         } catch (e) {
           // A tool that cannot answer says so to the model, as MCP asks of tool errors.
-          if (e instanceof DomainError) return rpc(msg.id, { isError: true, content: [{ type: 'text', text: e.message }] });
+          if (e instanceof DomainError || e instanceof DatabaseUnavailableError) return rpc(msg.id, { isError: true, content: [{ type: 'text', text: e.message }] });
           throw e;
         }
         if (r.status === 200) return rpc(msg.id, { content: [{ type: 'text', text: JSON.stringify(r.body) }], structuredContent: r.body });
