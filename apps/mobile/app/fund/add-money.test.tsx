@@ -3,7 +3,7 @@
 // quote, ACH with its notice, the receipt settled, held and processing, an error), in English and Hebrew.
 // Behaviour lives in add-money.model.test.ts.
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FundApi, FundMember, Load } from '../../src/api.ts';
 import { recordingOpener } from '../../src/linking.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
@@ -11,6 +11,7 @@ import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { ApiProvider, type Api } from '../../src/api.ts';
 import { OpenerProvider } from '../../src/linking.ts';
 import { SessionProvider, memorySession } from '../../src/session.ts';
+import { NowProvider } from '../../src/clock.ts';
 import { pendingLoad } from '../../src/pending-load.ts';
 import { createPendingLoadStore, type PendingLoadStore } from '../../src/pending-load.ts';
 import { createAddMoneyModel } from './add-money.model.ts';
@@ -20,7 +21,7 @@ const NOW = new Date('2026-11-01T09:00:00Z');
 
 const router = memoryRouter('/fund/add-money');
 
-function mount(load: Load | (() => Load), opts: { ach?: boolean; locale?: Locale; sheet?: false; members?: FundMember[]; pending?: PendingLoadStore } = {}) {
+function mount(load: Load | (() => Load), opts: { ach?: boolean; locale?: Locale; sheet?: false; members?: FundMember[]; pending?: PendingLoadStore; now?: () => Date } = {}) {
   const fund: FundApi = { members: async () => opts.members ?? [{ partyId: 'p1', self: true }], createLoad: async () => (typeof load === 'function' ? load() : load) };
   const model = createAddMoneyModel({
     fund,
@@ -29,7 +30,7 @@ function mount(load: Load | (() => Load), opts: { ach?: boolean; locale?: Locale
     ...(opts.sheet === false ? {} : { paymentSheet: { present: async () => 'completed' as const } }),
     opener: recordingOpener(),
     newKey: () => 'k',
-    now: () => NOW,
+    now: opts.now ?? (() => NOW),
     ...(opts.pending ? { pending: opts.pending, partyId: () => 'p1' } : {}),
   });
   render(
@@ -243,5 +244,95 @@ describe('TST-WAL-002 a payment being continued (T-1769)', () => {
     expect(COPY.en['fund.continuing']).toContain('do not pay again');
     expect(COPY.en['fund.continuing']).not.toMatch(/charged|twice/i);
     expect(COPY.he['fund.continuing']).not.toContain('תחויבו');
+  });
+});
+
+describe('TST-WAL-002 return and expiry on the screen (T-1770)', () => {
+  const page: Load = { id: 'l1', amount: { minor: '10000', currency: 'USD' }, state: 'requires_action', action: { type: 'payment_page', url: 'https://pay.simulator.invalid/l1', expiresAt: '2026-11-01T10:00:00Z' } };
+  afterEach(() => vi.useRealTimers());
+
+  async function paying(locale: Locale, now: () => Date = () => NOW) {
+    const m = mount(page, { ach: true, locale, now });
+    await screen.findByTestId('fund-method-hosted');
+    await act(async () => m.setMethod('hosted'));
+    await act(async () => m.setAmount('100'));
+    await act(async () => m.setConsent(true));
+    await act(async () => m.confirm());
+    return m;
+  }
+
+  it.each(['en', 'he'] as const)('the screen that made the payment says not to pay again while it is open (%s)', async (locale) => {
+    await paying(locale);
+    expect(screen.getByTestId('fund-continuing').textContent).toContain(COPY[locale]['fund.continuing'].split('{amount}')[1]);
+  });
+
+  it.each(['en', 'he'] as const)('an expired page shows Check and not Reopen (%s)', async (locale) => {
+    let at = NOW;
+    await paying(locale, () => at);
+    expect(screen.getByTestId('fund-hosted-reopen')).toBeTruthy();
+    vi.useFakeTimers();
+    cleanup();
+    const m = mount(page, { ach: true, locale, now: () => at });
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    await act(async () => m.setMethod('hosted'));
+    await act(async () => m.setAmount('100'));
+    await act(async () => m.setConsent(true));
+    await act(async () => m.confirm());
+    at = new Date('2026-11-01T10:00:01Z');
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    const card = screen.getByTestId('fund-hosted-pending').textContent!;
+    expect(card).toContain(COPY[locale]['fund.hosted.expired.title']);
+    expect(card).toContain(COPY[locale]['fund.hosted.expired.body']);
+    expect(card).not.toContain(COPY[locale]['fund.hosted.pending.body']);
+    expect(screen.getByTestId('fund-hosted-check')).toBeTruthy();
+    expect(screen.queryByTestId('fund-hosted-reopen')).toBeNull();
+  });
+
+  it('the expired words name the payment page, say not to pay again and promise nothing', () => {
+    for (const k of ['fund.hosted.expired.title', 'fund.hosted.expired.body'] as const) {
+      expect(COPY.en[k]).not.toMatch(/top[- ]?up|wallet|soon|stripe|crowded/i);
+      expect(COPY.he[k]).not.toMatch(/ארנק|בקרוב|טעינה/);
+    }
+    expect(COPY.en['fund.hosted.expired.title']).toContain('payment page');
+    expect(COPY.en['fund.hosted.expired.body']).toContain('do not pay again');
+    expect(COPY.he['fund.hosted.expired.title']).toContain('דף התשלום');
+  });
+
+  it('the app screen checks on coming back to the front, and stops once it is gone', async () => {
+    let visibility = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+    const to = (state: string) => act(async () => { visibility = state; document.dispatchEvent(new Event('visibilitychange')); });
+    pendingLoad.bind(undefined);
+    pendingLoad.write('p1', { partyId: 'p1', key: 'key-0001', body: { memberPartyId: 'p1', amount: page.amount, method: 'hosted', purseCurrency: 'USD', consent: true } });
+    const session = memorySession('device-1');
+    session.signIn({ accessToken: `h.${btoa(JSON.stringify({ sub: 'p1' }))}.s`, refreshToken: 'r', accessExpiresAt: '2026-11-01T10:00:00Z' });
+    const keys: string[] = [];
+    const api = { fund: { members: async () => [{ partyId: 'p1', self: true }], createLoad: async (_b: unknown, key: string) => (keys.push(key), page) }, fx: {}, club: { getCapabilities: async () => ({ features: { 'funding.ach': true } }) } } as unknown as Api;
+    let at = NOW.getTime();
+    const view = render(
+      <ApiProvider value={api}>
+        <SessionProvider value={session}>
+          <OpenerProvider value={recordingOpener()}>
+            <RouterProvider value={router}>
+              <NowProvider value={() => new Date(at)}>
+                <AddMoneyScreen />
+              </NowProvider>
+            </RouterProvider>
+          </OpenerProvider>
+        </SessionProvider>
+      </ApiProvider>,
+    );
+    await screen.findByTestId('fund-hosted-pending');
+    expect(keys).toEqual(['key-0001']);
+    at += 60_000;
+    await to('hidden');
+    await to('visible');
+    expect(keys).toEqual(['key-0001', 'key-0001']);
+    view.unmount();
+    at += 60_000;
+    await to('hidden');
+    await to('visible');
+    expect(keys).toHaveLength(2);
+    pendingLoad.clear();
   });
 });
