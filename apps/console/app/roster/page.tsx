@@ -6,6 +6,7 @@ import { getConfig } from '../../src/config.ts';
 import { t } from '../../src/i18n.ts';
 import { requestContext } from '../../src/request.ts';
 import { filterFrom, nextHref, STATUSES, toQuery } from '../../src/roster.ts';
+import { ImportLink } from './ImportLink.tsx';
 import { RosterTable } from './Roster.tsx';
 
 export default async function RosterPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
@@ -25,6 +26,9 @@ export default async function RosterPage({ searchParams }: { searchParams: Promi
   return (
     <>
       <h1>{t('roster.title', locale)}</h1>
+      <p>
+        <ImportLink locale={locale} />
+      </p>
       <form method="get" className="row card">
         <label>
           {t('roster.filter.status', locale)}
@@ -44,7 +48,7 @@ export default async function RosterPage({ searchParams }: { searchParams: Promi
         </label>
         <button type="submit" data-testid="roster-filter">{t('roster.filter.apply', locale)}</button>
       </form>
-      {page.items.length === 0 ? <p className="muted">{t('roster.none', locale)}</p> : <RosterTable locale={locale} rows={page.items} cohorts={cohorts.items.map((c) => ({ id: c.id, name: c.name }))} />}
+      {page.items.length === 0 ? <p className="muted">{t('roster.none', locale)} <ImportLink locale={locale} /></p> : <RosterTable locale={locale} rows={page.items} cohorts={cohorts.items.map((c) => ({ id: c.id, name: c.name }))} />}
       {next ? <p><a href={next} data-testid="roster-next">{t('roster.next', locale)}</a></p> : null}
     </>
   );
