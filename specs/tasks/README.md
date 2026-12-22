@@ -1136,7 +1136,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1753](T-1753.md) | FIX | The scan and contacts buttons show only where the device offers them (reviewer) | REQ-PAY-001 | phase 1 · BUILT 2026-12-22 (#1253). |
 | [T-1754](T-1754.md) | FEAT | One helper turns `CONSENT_REQUIRED` and `RECOVERY_HOLD` into a next step, and the pay screens use it (after T-1751, T-1753; reviewer-money) | REQ-AUTH-003, REQ-PAY-001 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1755](T-1755.md) | FEAT | The same handling on adding money, converting, the card, the add-on order and assistants (after T-1754, T-1741; reviewer-money) | REQ-AUTH-003 | phase 1 · READY 2026-12-22 (build-ready). |
-| [T-1756](T-1756.md) | FEAT | Settings, "Your qualification": see the status and ask for a review (reviewer-money) | — | phase 1 · READY 2026-12-22 (build-ready). |
+| [T-1756](T-1756.md) | FEAT | Settings, "Your qualification": see the status and ask for a review (reviewer-money) | — | phase 1 · BUILT 2026-12-22 (#1276). |
 | [T-1757](T-1757.md) | FEAT | The invites a member sent: a list with their state, and "Send now" for someone who joined (after T-1754; reviewer-money) | REQ-PAY-001 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1758](T-1758.md) | FIX | One-time prompts are remembered on phones, and "Funding links" has its own row in Settings (reviewer) | REQ-WAL-015 | phase 1 · BUILT 2026-12-22 (#1272). |
 | [T-1759](T-1759.md) | FEAT | Settings, "Funding details": the form for the member's own contact details (reviewer-money) | REQ-WAL-002 | phase 1 · READY 2026-12-22 (build-ready). |
