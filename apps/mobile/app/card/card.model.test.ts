@@ -782,6 +782,16 @@ describe('an order left unconfirmed (T-1772, TST-CRD-009)', () => {
     expect(unsettledOrder.get().key).toBe(sent[1]!.key);
   });
 
+  it('an answer lost after a sign-out keeps no key, also while the screen is still open', async () => {
+    let finish!: () => void;
+    const { open } = visits((land) => new Promise((resolve, reject) => (finish = () => void lose(land).then(resolve, reject))));
+    const pending = (await open()).orderPhysical();
+    forgetUnsettledOrder();
+    finish();
+    await pending;
+    expect(unsettledOrder.get().key).toBeUndefined();
+  });
+
   it('reading the cards again after a lost answer, and finding the card, clears the key', async () => {
     const { open } = visits(async (land) => {
       land();
@@ -811,7 +821,7 @@ describe('an order left unconfirmed (T-1772, TST-CRD-009)', () => {
     land();
     await model.checkCards();
     expect(orderRowShown(model.store.get())).toBe(false);
-    expect(model.store.get().error).toBe('card.physical.exists');
+    expect(model.store.get()).toMatchObject({ error: 'card.physical.exists', earlier: false });
     expect(unsettledOrder.get().key).toBeUndefined();
     expect(sent).toHaveLength(answers.length);
   });

@@ -78,9 +78,15 @@ export const EMPTY_ADDRESS: AddressForm = { name: '', line1: '', line2: '', city
  * key and nothing else; cleared when the order is settled and on sign-out.
  */
 export const unsettledOrder = createStore<{ key?: string | undefined }>({});
-export const forgetUnsettledOrder = (): void => unsettledOrder.set({ key: undefined });
+const clearKey = (): void => unsettledOrder.set({ key: undefined });
+let signOuts = 0;
+/** For a sign-out: an answer that arrives after it stores no key. */
+export const forgetUnsettledOrder = (): void => {
+  signOuts += 1;
+  clearKey();
+};
 const dropKey = (key: string) => {
-  if (unsettledOrder.get().key === key) forgetUnsettledOrder();
+  if (unsettledOrder.get().key === key) clearKey();
 };
 
 // ---- pure views -------------------------------------------------------------------------------
@@ -247,7 +253,7 @@ export function createCardModel(deps: CardDeps): CardModel {
       const { items } = await deps.cards.listCards();
       if (asked !== screen) return undefined;
       store.patch({ cards: [...items], mode: items.some((c) => c.status !== 'closed') ? 'ready' : 'none', selectedId: primaryCard(items)?.id });
-      if (holdsPhysical(items)) forgetUnsettledOrder();
+      if (holdsPhysical(items)) clearKey();
       return holdsPhysical(items);
     } catch {
       return undefined;
@@ -273,7 +279,7 @@ export function createCardModel(deps: CardDeps): CardModel {
         if (asked !== screen) return;
         const open = items.filter((c) => c.status !== 'closed');
         // A physical card that is there ends any order still waiting.
-        if (holdsPhysical(items)) forgetUnsettledOrder();
+        if (holdsPhysical(items)) clearKey();
         const earlier = unsettledOrder.get().key !== undefined && store.get().orderKey === undefined;
         store.patch({ mode: open.length ? 'ready' : 'none', cards: [...items], selectedId: primaryCard(open)?.id, physicalOn, earlier });
       } catch (e) {
@@ -327,6 +333,7 @@ export function createCardModel(deps: CardDeps): CardModel {
       const repeat = orderKey !== undefined || kept !== undefined;
       const earlier = store.get().earlier || (orderKey === undefined && kept !== undefined);
       const asked = screen;
+      const signedIn = signOuts;
       unsettledOrder.set({ key });
       store.patch({ busy: true, error: undefined, notice: undefined, orderKey: key });
       try {
@@ -344,7 +351,7 @@ export function createCardModel(deps: CardDeps): CardModel {
         if (outcome === 'settled' && !(exists && repeat)) dropKey(key);
         if (asked !== screen) return;
         // Stored again: a late answer to an earlier send under this key may have dropped it.
-        if (outcome !== 'settled' || (exists && repeat)) unsettledOrder.set({ key });
+        if (signedIn === signOuts && (outcome !== 'settled' || (exists && repeat))) unsettledOrder.set({ key });
         // Before anything is said about an order that may have landed, the cards are read again.
         const held = outcome !== 'settled' || exists || repeat ? await reread(asked) : false;
         if (asked !== screen) return;
@@ -365,7 +372,7 @@ export function createCardModel(deps: CardDeps): CardModel {
       store.patch({ busy: true });
       const held = await reread(asked);
       if (asked !== screen) return;
-      store.patch({ busy: false, error: conflict(held) });
+      store.patch({ busy: false, error: conflict(held), ...(held ? { earlier: false } : {}) });
     },
     close() {
       screen += 1;
