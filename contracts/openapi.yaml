@@ -5798,7 +5798,8 @@ paths:
       description: >-
         REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5
         minutes (REQ-AUTH-006); audited. A raise that cannot be made now is 409 IDEMPOTENCY_CONFLICT with `blockedBy`.
-        Behind `compliance.riskTierChange` (FEATURE_OFF).
+        A repeated decision (the proposal is already decided or past its time) is 409 IDEMPOTENCY_CONFLICT without
+        `blockedBy`: nothing changes; read the level again. Behind `compliance.riskTierChange` (FEATURE_OFF).
       security: [{ staff: [] }]
       parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }]
       responses:
@@ -5816,7 +5817,8 @@ paths:
       summary: Turn a risk level proposal down
       description: >-
         REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5
-        minutes (REQ-AUTH-006) and a reason; audited. The level stays. Behind `compliance.riskTierChange` (FEATURE_OFF).
+        minutes (REQ-AUTH-006) and a reason; audited. The level stays. A repeated decision (the proposal is already decided
+        or past its time) is 409 IDEMPOTENCY_CONFLICT without `blockedBy`: nothing changes; read the level again. Behind `compliance.riskTierChange` (FEATURE_OFF).
       security: [{ staff: [] }]
       parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }]
       requestBody:
@@ -6479,7 +6481,7 @@ components:
       required: [tier, limits, raiseBlockedBy]
       properties:
         tier: { $ref: "#/components/schemas/RiskTierName" }
-        setBy: { type: string, description: The staff account that approved it, or `system`; absent while no level was ever set }
+        setBy: { type: string, description: "The staff account that approved it, or `system`; absent while no level was ever set" }
         reason: { type: string, description: Staff-entered text }
         setAt: { type: string, format: date-time }
         limits:
@@ -6624,7 +6626,7 @@ components:
                   actorId: { type: string }
                   actorRole: { type: string }
                   action: { type: string }
-                  reason: { type: string }
+                  reason: { type: string, description: "Empty on a risk level change for staff whose role does not read the risk level (finance, compliance and admin do)" }
     AdminComplaint:
       type: object
       required: [id, partyId, channel, category, summary, status, openedAt, loggedBy, escalatedToBank]

@@ -1,6 +1,7 @@
 // T-1912 (TST-ADM-007, REQ-ADM-007, REQ-AUTH-006): the risk level operations through dispatch(app) on PGlite with the real
 // migrations. Read and list are for the roles that read the compliance alerts; every write is compliance with a staff step-up.
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { money, Secret, uuidv7 } from '@zuz/domain';
@@ -112,7 +113,11 @@ describe('risk level operations (T-1912, TST-ADM-007)', () => {
     const after = await read(others.finance, m);
     expect(after.body).toMatchObject({ tier: 'standard', setBy: bruno.staffId, reason: 'verified in person', setAt: clock.now().toISOString() });
     expect(after.body).not.toHaveProperty('open');
-    expect((await approve(bruno, p.body['id'])).body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    for (const r of [await approve(bruno, p.body['id']), await reject(bruno, p.body['id'])]) {
+      expect([r.status, r.body['code']]).toEqual([409, 'IDEMPOTENCY_CONFLICT']);
+      expect(r.body).not.toHaveProperty('blockedBy');
+    }
+    expect((await read(alice, m)).body).toMatchObject({ tier: 'standard', setBy: bruno.staffId });
   });
 
   it('a second compliance person rejects with a reason and the tier stays', async () => {
@@ -210,6 +215,46 @@ describe('risk level operations (T-1912, TST-ADM-007)', () => {
     expect(p.status).toBe(201);
     expect((await reject(bruno, p.body['id'], 'a\u0000b')).body).toMatchObject({ code: 'VALIDATION_FAILED' });
     expect((await reject(bruno, p.body['id'], 'line one\nline two')).status).toBe(200);
+  });
+
+  it.each([
+    ['a right-to-left override', 'a\u202Eb'],
+    ['a direction isolate', 'a\u2067b'],
+    ['a right-to-left mark', 'a\u200Fb'],
+    ['a zero-width space', 'a\u200Bb'],
+    ['a zero-width joiner', 'a\u200Db'],
+    ['a byte order mark', 'why\uFEFF'],
+    ['a line separator', 'a\u2028b'],
+    ['a lone high surrogate', 'a\uD800b'],
+    ['a lone low surrogate', 'a\uDC00b'],
+  ])('a reason with %s is refused on a proposal and a rejection', async (_name, reason) => {
+    const m = await member();
+    expect((await propose(alice, m, 'standard', reason)).body).toMatchObject({ code: 'VALIDATION_FAILED' });
+    const p = await propose(alice, m, 'standard', 'אושר \u{1F600}');
+    expect(p.status).toBe(201);
+    expect((await reject(bruno, p.body['id'], reason)).body).toMatchObject({ code: 'VALIDATION_FAILED' });
+  });
+
+  it('with the flag off, the answer is FEATURE_OFF whatever the key or the body holds', async () => {
+    const off = { app: offApp };
+    const url = tierUrl(await member());
+    for (const r of [
+      await call(alice, 'POST', url, { ...off, body: { tier: 'standard', reason: 'a\u200Bb' } }),
+      await call(alice, 'POST', url, { ...off, body: { tier: 'standard', reason: 'why' }, key: 'short' }),
+      await call(alice, 'POST', url, off),
+      await call(bruno, 'POST', `/admin/risk-tiers/${uuidv7()}/reject`, { ...off, body: { reason: 'a\u200Bb' } }),
+      await call(bruno, 'POST', `/admin/risk-tiers/${uuidv7()}/approve`, { ...off, body: { reason: 'a\u200Bb' } }),
+    ]) {
+      expect([r.status, r.body['code']]).toEqual([404, 'FEATURE_OFF']);
+    }
+  });
+
+  it('every described property of the risk level schemas is one whole description in the contract', () => {
+    const yaml = readFileSync(new URL('../../../../contracts/openapi.yaml', import.meta.url), 'utf8');
+    const schemas = yaml.slice(yaml.indexOf('    RiskTierName:\n'), yaml.indexOf('    AdminCustomerSummary:\n'));
+    expect(schemas).toContain('setBy:');
+    // In a `{ ... }` mapping a comma ends an unquoted value.
+    expect(schemas.split('\n').filter((l) => /\{.*description: [^"'{}]*,.*\}/.test(l))).toEqual([]);
   });
 
   it('the reason is written to no log', async () => {

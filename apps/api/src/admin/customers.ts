@@ -105,7 +105,8 @@ export class CustomerReadModel {
     return Promise.all(users.map((u) => this.summary(u)));
   }
 
-  async get(partyId: string): Promise<Customer360 | undefined> {
+  /** The reason of a risk level change is for the roles that read it: without `riskReasons` the audit entry stays and its reason is empty. */
+  async get(partyId: string, opts: { riskReasons?: boolean } = {}): Promise<Customer360 | undefined> {
     const user = await this.d.identity.findUser(partyId);
     if (!user) return undefined;
     const [summary, restriction, memberships, purses, kyc, cards, openCases, consents, grants, feeAuthorizations, audit] = await Promise.all([
@@ -134,7 +135,7 @@ export class CustomerReadModel {
       consents,
       grants,
       feeAuthorizations,
-      audit: audit.map((e) => ({ at: e.at, actorId: e.actorId, actorRole: e.actorRole, action: e.action, reason: e.reason })),
+      audit: audit.map((e) => ({ at: e.at, actorId: e.actorId, actorRole: e.actorRole, action: e.action, reason: !opts.riskReasons && e.action.startsWith('risk_tier.') ? '' : e.reason })),
     };
   }
 

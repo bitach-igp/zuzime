@@ -1411,7 +1411,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Second compliance approval of a risk level proposal; the level and the limit change then
-         * @description REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5 minutes (REQ-AUTH-006); audited. A raise that cannot be made now is 409 IDEMPOTENCY_CONFLICT with `blockedBy`. Behind `compliance.riskTierChange` (FEATURE_OFF).
+         * @description REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5 minutes (REQ-AUTH-006); audited. A raise that cannot be made now is 409 IDEMPOTENCY_CONFLICT with `blockedBy`. A repeated decision (the proposal is already decided or past its time) is 409 IDEMPOTENCY_CONFLICT without `blockedBy`: nothing changes; read the level again. Behind `compliance.riskTierChange` (FEATURE_OFF).
          */
         readonly post: operations["approveAdminRiskTier"];
         readonly delete?: never;
@@ -1431,7 +1431,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Turn a risk level proposal down
-         * @description REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5 minutes (REQ-AUTH-006) and a reason; audited. The level stays. Behind `compliance.riskTierChange` (FEATURE_OFF).
+         * @description REQ-ADM-007 (T-1912). Compliance, a different person from the proposer, with a step-up token younger than 5 minutes (REQ-AUTH-006) and a reason; audited. The level stays. A repeated decision (the proposal is already decided or past its time) is 409 IDEMPOTENCY_CONFLICT without `blockedBy`: nothing changes; read the level again. Behind `compliance.riskTierChange` (FEATURE_OFF).
          */
         readonly post: operations["rejectAdminRiskTier"];
         readonly delete?: never;
@@ -4825,6 +4825,7 @@ export interface components {
                 readonly actorRole: string;
                 /** Format: date-time */
                 readonly at: string;
+                /** @description Empty on a risk level change for staff whose role does not read the risk level (finance, compliance and admin do) */
                 readonly reason: string;
             }[];
             readonly cards: readonly {
@@ -5032,7 +5033,7 @@ export interface components {
             readonly reason?: string;
             /** Format: date-time */
             readonly setAt?: string;
-            /** @description The staff account that approved it */
+            /** @description The staff account that approved it, or `system`; absent while no level was ever set */
             readonly setBy?: string;
             readonly tier: components["schemas"]["RiskTierName"];
         };

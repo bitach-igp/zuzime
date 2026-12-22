@@ -115,6 +115,24 @@ describe('GET /admin/customers (search)', () => {
 });
 
 describe('GET /admin/customers/{id} (Customer 360)', () => {
+  it.each([
+    ['finance', true],
+    ['compliance', true],
+    ['admin', true],
+    ['support', false],
+    ['ops', false],
+  ] as const)('the reason of a risk level change in the audit tail, as %s (T-1912)', async (role, reads) => {
+    const party = uuidv7(T0);
+    await identity.createUser({ partyId: party, phone: `+1212555${1000 + ['finance', 'compliance', 'admin', 'support', 'ops'].indexOf(role)}`, status: 'active', roles: ['member'], createdAt: T0.toISOString() });
+    const actions = ['risk_tier.proposed', 'risk_tier.approved', 'risk_tier.rejected', 'risk_tier.set', 'card.frozen'];
+    for (const action of actions) await app.services.audit.record({ actorId: dana, actorRole: 'compliance', action, subject: party, reason: `typed for ${action}`, payload: { from: 'new' } }, NOW);
+    const body = (await call(`/v1/admin/customers/${party}`, await staffToken(`risk-${role}`, [role]))).body as Customer360;
+    const tail = [...body.audit].reverse();
+    expect(tail.map((e) => e.action)).toEqual(actions);
+    expect(tail.map((e) => e.reason)).toEqual(actions.map((a) => (reads || !a.startsWith('risk_tier.') ? `typed for ${a}` : '')));
+    expect(tail.every((e) => !('payload' in e))).toBe(true);
+  });
+
   it('carries the risk level only while its flag is on (T-1912, TST-ADM-007)', async () => {
     const read = async () => (await call(`/v1/admin/customers/${noa}`, await staffToken('ops-1'))).body as Customer360;
     expect(await read()).not.toHaveProperty('riskTier');
