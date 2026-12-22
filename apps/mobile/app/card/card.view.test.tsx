@@ -11,6 +11,8 @@ import ActivateCardScreen from './activate.tsx';
 import CardControlsScreen from './controls.tsx';
 import CardHomeScreen from './index.tsx';
 import LostCardScreen from './lost.tsx';
+import PhysicalCardScreen, { PhysicalCardView } from './physical.tsx';
+import { createCardModel, EMPTY_ADDRESS } from './card.model.ts';
 
 afterEach(cleanup);
 
@@ -18,7 +20,7 @@ const controls: Card['controls'] = { blockedMccs: [], atm: false, online: true, 
 const virtual: Card = { id: 'card-virtual', type: 'virtual', status: 'active', last4: '1111', controls, lockedByFunder: [], tokens: [] };
 const physical: Card = { id: 'card-physical', type: 'physical', status: 'inactive', last4: '2222', controls, lockedByFunder: [], tokens: [] };
 
-function mount(Screen: ComponentType, params: Record<string, string> = {}, listCards: CardsApi['listCards'] = async () => ({ items: [virtual, physical] })) {
+function mount(Screen: ComponentType, params: Record<string, string> = {}, listCards: CardsApi['listCards'] = async () => ({ items: [virtual, physical] }), { flag = true, orderPhysical }: { flag?: boolean; orderPhysical?: CardsApi['orderPhysical'] } = {}) {
   const router = memoryRouter('/card');
   const activated: string[] = [];
   const activate = async (id: string) => {
@@ -30,10 +32,11 @@ function mount(Screen: ComponentType, params: Record<string, string> = {}, listC
     statuses.push(`${id}:${status}`);
     return { ...(id === physical.id ? physical : virtual), status };
   };
-  const cards = { listCards, activate, setStatus } as unknown as CardsApi;
+  const cards = { listCards, activate, setStatus, orderPhysical } as unknown as CardsApi;
+  const club = { getCapabilities: async () => ({ features: { 'card.physical': flag } }) };
   const view = render(
     <LocaleProvider value="en">
-      <ApiProvider value={{ cards } as unknown as Api}>
+      <ApiProvider value={{ cards, club } as unknown as Api}>
         <DeviceProvider value={fakeDevice()}>
           <RouterProvider value={router}>
             <ParamsProvider value={params}>
@@ -148,5 +151,113 @@ describe('card home rows (T-1771)', () => {
     expect(opened.activated).toEqual([]);
     await act(async () => arrive({ items: [virtual, physical] }));
     await expectCard(path, physical.id, opened.activated);
+  });
+});
+
+describe('first physical card (T-1772, TST-CRD-009)', () => {
+  const virtualOnly: CardsApi['listCards'] = async () => ({ items: [virtual] });
+  const row = () => screen.queryByRole('button', { name: t('card.physical.title', 'en') });
+  const fields = () => screen.queryAllByRole('textbox');
+  const type = (field: string, value: string) => act(async () => void fireEvent.change(screen.getByTestId(`physical-${field}`), { target: { value } }));
+  const fill = async () => {
+    await type('name', 'Noa');
+    await type('line1', 'Herzl 12');
+    await type('city', 'Jerusalem');
+    await type('postalCode', '9100000');
+  };
+  const order = () => act(async () => void fireEvent.click(screen.getByTestId('physical-order')));
+  const back = () => press(t('common.back', 'en'));
+
+  it('the card home row opens the order screen', async () => {
+    const { router } = mount(CardHomeScreen, {}, virtualOnly);
+    await settle();
+    await press(t('card.physical.title', 'en'));
+    expect(router.current()).toBe('/card/physical');
+  });
+
+  it.each([
+    ['the flag off', virtualOnly, false],
+    ['a physical card held', undefined, true],
+    ['an unread card list', async () => Promise.reject(new Error('down')), true],
+  ] as [string, CardsApi['listCards'] | undefined, boolean][])('card home has no order row with %s', async (_name, list, flag) => {
+    mount(CardHomeScreen, {}, list, { flag });
+    await settle();
+    expect(row()).toBeNull();
+  });
+
+  it('with the flag off the order screen says it is not available, with a way back and no form', async () => {
+    const { router } = mount(PhysicalCardScreen, {}, virtualOnly, { flag: false });
+    await settle();
+    expect(shown()).toContain(t('card.physical.unavailable', 'en'));
+    expect(fields()).toEqual([]);
+    expect(screen.queryByTestId('physical-order')).toBeNull();
+    await back();
+    expect(router.current()).toBe('/card');
+  });
+
+  it('with a physical card already held the order screen says so, with a way back and no form', async () => {
+    const { router } = mount(PhysicalCardScreen);
+    await settle();
+    expect(shown()).toContain(t('card.physical.exists', 'en'));
+    expect(fields()).toEqual([]);
+    expect(screen.queryByTestId('physical-order')).toBeNull();
+    await back();
+    expect(router.current()).toBe('/card');
+  });
+
+  it('an unread card list gives the error and a way back, with no claim about cards and no form', async () => {
+    mount(PhysicalCardScreen, {}, async () => Promise.reject(new Error('down')));
+    await settle();
+    expect(shown()).toContain(t('common.error.generic', 'en'));
+    expect(shown()).not.toContain(t('card.physical.exists', 'en'));
+    expect(shown()).not.toContain(t('card.physical.unavailable', 'en'));
+    expect(fields()).toEqual([]);
+    expect(screen.getByRole('button', { name: t('common.back', 'en') })).toBeTruthy();
+  });
+
+  it('after an order the screen says the card is on its way, with no form', async () => {
+    const { router } = mount(PhysicalCardScreen, {}, virtualOnly, { orderPhysical: async () => physical });
+    await settle();
+    await fill();
+    await order();
+    expect(shown()).toContain(t('card.physical.ordered', 'en'));
+    expect(shown()).not.toContain(t('card.physical.exists', 'en'));
+    expect(fields()).toEqual([]);
+    expect(router.current()).toBe('/card');
+  });
+
+  it('the address fields ask the keyboard to learn and fill nothing', async () => {
+    mount(PhysicalCardScreen, {}, virtualOnly);
+    await settle();
+    for (const field of fields()) {
+      expect(field.getAttribute('autocomplete')).toBe('off');
+      expect(field.getAttribute('autocorrect')).toBe('off');
+    }
+    expect(fields().length).toBeGreaterThan(3);
+  });
+
+  it('an unconfirmed order says so and holds the fields as they were sent', async () => {
+    mount(PhysicalCardScreen, {}, virtualOnly, { orderPhysical: async () => Promise.reject(new TypeError('Network request failed')) });
+    await settle();
+    await fill();
+    await order();
+    expect(shown()).toContain(t('card.physical.unconfirmed', 'en'));
+    for (const field of fields()) expect(field.hasAttribute('readonly')).toBe(true);
+  });
+
+  it('closing the screen empties the address', async () => {
+    const model = createCardModel({ cards: { listCards: virtualOnly } as unknown as CardsApi, router: memoryRouter('/card'), newKey: () => 'key-00000001', deviceId: () => 'd', capabilities: async () => ({ features: { 'card.physical': true } }) });
+    const view = render(
+      <LocaleProvider value="en">
+        <RouterProvider value={memoryRouter('/card/physical')}>
+          <PhysicalCardView model={model} />
+        </RouterProvider>
+      </LocaleProvider>,
+    );
+    await settle();
+    await fill();
+    expect(model.store.get().address.line1).toBe('Herzl 12');
+    view.unmount();
+    expect(model.store.get().address).toEqual(EMPTY_ADDRESS);
   });
 });

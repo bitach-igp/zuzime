@@ -11,13 +11,13 @@ import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { href, useRouter } from '../../src/navigation.ts';
 import { useTheme } from '../../src/theme.ts';
-import { cardArt, createCardModel, shippingView, statusBanner, type CardModel } from './card.model.ts';
+import { cardArt, createCardModel, orderRowShown, shippingView, statusBanner, type CardModel } from './card.model.ts';
 
 export function useCardModel(): CardModel {
   const api = useApi();
   const router = useRouter();
   const device = useDevice();
-  return useMemo(() => createCardModel({ cards: api.cards, router, newKey: uuidv7, deviceId: () => `${device.info.platform}:${device.info.osVersion}` }), [api, router, device]);
+  return useMemo(() => createCardModel({ cards: api.cards, capabilities: () => api.club.getCapabilities(), router, newKey: uuidv7, deviceId: () => `${device.info.platform}:${device.info.osVersion}` }), [api, router, device]);
 }
 
 /** Selects the card named by the `card` route param once the cards have loaded; any other value leaves the default. */
@@ -79,6 +79,7 @@ export function CardHomeView({ model }: { model: CardModel }) {
         <ListRow title={t(`card.status.${card.status}`, locale)} trailing={card.last4} />
         {shipping?.shipped && !shipping.activated ? <ListRow title={t('card.physical.ordered', locale)} {...(shipping.trackingUrl ? { subtitle: shipping.trackingUrl } : {})} /> : null}
         {shipping && !shipping.activated ? <ListRow title={t('card.activate.title', locale)} onPress={() => router.push(href('/card/activate', { card: card.id }))} /> : null}
+        {orderRowShown(s) ? <ListRow title={t('card.physical.title', locale)} onPress={() => router.push('/card/physical')} /> : null}
         <ListRow title={t('card.controls', locale)} onPress={() => router.push(href('/card/controls', { card: card.id }))} />
         <ListRow title={t('card.details', locale)} onPress={() => void model.showDetails()} />
         <ListRow title={t('card.lost', locale)} onPress={() => router.push(href('/card/lost', { card: card.id }))} last />

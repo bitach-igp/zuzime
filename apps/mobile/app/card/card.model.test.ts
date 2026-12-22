@@ -6,7 +6,7 @@ import type { Card, CardsApi, ShipTo } from '../../src/api.ts';
 import { t } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
-import { EMPTY_ADDRESS, addressProblem, cardArt, controlRows, createCardModel, lockedReasons, primaryCard, shippingView, statusBanner } from './card.model.ts';
+import { EMPTY_ADDRESS, addressProblem, cardArt, controlRows, createCardModel, lockedReasons, orderRowShown, primaryCard, shippingView, statusBanner } from './card.model.ts';
 
 const problem = (code: string, status: number, extra: Record<string, unknown> = {}) => Object.assign(new Error(code), { code, status, ...extra });
 const controls = (over: Partial<Card['controls']> = {}): Card['controls'] => ({ blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' }, ...over });
@@ -71,11 +71,12 @@ function fakeCards(initial: Card[], opts: { stepUpFor?: Set<string>; wrongLast4?
   };
   return { api, calls, cards };
 }
-const make = (initial: Card[], opts: Parameters<typeof fakeCards>[1] = {}, deviceId = 'iphone-1') => {
+const flagOn = async () => ({ features: { 'card.physical': true } });
+const make = (initial: Card[], opts: Parameters<typeof fakeCards>[1] = {}, deviceId = 'iphone-1', capabilities: () => Promise<{ features: Record<string, boolean> }> = flagOn) => {
   const f = fakeCards(initial, opts);
   const router = memoryRouter('/card');
   let n = 0;
-  const model = createCardModel({ cards: f.api, router, newKey: () => `k${++n}`, deviceId: () => deviceId });
+  const model = createCardModel({ cards: f.api, router, newKey: () => `k${++n}`, deviceId: () => deviceId, capabilities });
   return { ...f, router, model };
 };
 
@@ -369,5 +370,219 @@ describe('card branding (T-1191)', () => {
       expect(art.brand).toBe('Zuz');
       expect(JSON.stringify(art)).not.toMatch(/crowded|issuer|provider|bank/i);
     }
+  });
+});
+
+describe('first physical card (T-1772, TST-CRD-009)', () => {
+  const address = { name: 'Noa', line1: 'Herzl 12', city: 'Jerusalem', postalCode: '9100000', country: 'IL' as const };
+  const off = async () => ({ features: { 'card.physical': false } });
+  const lostAnswer = () => new TypeError('Network request failed');
+
+  /** A member with a virtual card on the order screen; `answer` decides what each order call comes to, `land` issues the card. */
+  async function ordering(answer: (n: number, land: () => Card) => Promise<Card>) {
+    const f = make([virtual()]);
+    const sent: { key: string; shipTo: ShipTo }[] = [];
+    const land = () => {
+      const c = physical();
+      f.cards.set(c.id, c);
+      return c;
+    };
+    f.api.orderPhysical = (shipTo, key) => {
+      sent.push({ key, shipTo });
+      return answer(sent.length, land);
+    };
+    await f.model.load();
+    f.calls.length = 0;
+    f.model.setAddress(address);
+    return { ...f, sent, land };
+  }
+
+  it.each([
+    [true, true, undefined, true],
+    [true, true, 'closed', true],
+    [true, true, 'inactive', false],
+    [true, true, 'active', false],
+    [true, true, 'frozen', false],
+    [true, false, undefined, false],
+    [true, false, 'closed', false],
+    [false, true, undefined, false],
+    [false, true, 'closed', false],
+  ] as const)('flag %s, card held %s, physical card %s: row shown %s', async (flag, held, status, shown) => {
+    const cards = [...(held ? [virtual()] : []), ...(status ? [physical({ status })] : [])];
+    const { model } = make(cards, {}, 'iphone-1', flag ? flagOn : off);
+    await model.load();
+    expect(orderRowShown(model.store.get())).toBe(shown);
+  });
+
+  it('a capabilities read that fails counts as off, and the cards still show', async () => {
+    const { model } = make([virtual()], {}, 'iphone-1', async () => Promise.reject(new Error('down')));
+    await model.load();
+    expect(model.store.get()).toMatchObject({ mode: 'ready', physicalOn: false });
+    expect(orderRowShown(model.store.get())).toBe(false);
+  });
+
+  it('a card list that could not be read shows no row', async () => {
+    const { model, api } = make([virtual()]);
+    api.listCards = async () => Promise.reject(new Error('down'));
+    await model.load();
+    expect(orderRowShown(model.store.get())).toBe(false);
+  });
+
+  it('with the flag off a lost physical card is closed without going to the order screen', async () => {
+    const { model, router } = make([physical({ status: 'active' }), virtual()], {}, 'iphone-1', off);
+    await model.load();
+    await model.reportLost('lost');
+    expect(model.store.get().notice).toBe('card.lost.done');
+    expect(router.current()).toBe('/card');
+  });
+
+  it('after a successful order the address is empty and the row is gone', async () => {
+    const { model } = await ordering(async (_n, land) => land());
+    await model.orderPhysical();
+    expect(model.store.get()).toMatchObject({ address: EMPTY_ADDRESS, notice: 'card.physical.ordered', orderKey: undefined, busy: false });
+    expect(orderRowShown(model.store.get())).toBe(false);
+  });
+
+  it('a second press while the order is in flight sends nothing', async () => {
+    const { model, sent } = await ordering(async (_n, land) => land());
+    await Promise.all([model.orderPhysical(), model.orderPhysical()]);
+    expect(sent).toHaveLength(1);
+  });
+
+  it.each([
+    ['no answer', lostAnswer()],
+    ['a 500', problem('INTERNAL', 500)],
+    ['a 503', problem('PROVIDER_UNAVAILABLE', 503)],
+    ['a 408', problem('TIMEOUT', 408)],
+  ])('after %s for an order that landed, the cards are read and the card is on its way', async (_name, error) => {
+    const { model, sent, calls } = await ordering(async (_n, land) => {
+      land();
+      throw error;
+    });
+    await model.orderPhysical();
+    expect(calls).toEqual(['list']);
+    expect(model.store.get()).toMatchObject({ notice: 'card.physical.ordered', error: undefined, address: EMPTY_ADDRESS, orderKey: undefined, busy: false });
+    expect(sent).toHaveLength(1);
+  });
+
+  it('an unconfirmed order is not told as failed, keeps its details, and the next press sends the same order with the same key', async () => {
+    const { model, sent, calls } = await ordering(async (n, land) => {
+      if (n < 3) throw lostAnswer();
+      return land();
+    });
+    await model.orderPhysical();
+    expect(calls).toEqual(['list']);
+    expect(model.store.get()).toMatchObject({ error: 'card.physical.unconfirmed', notice: undefined, busy: false });
+    model.setAddress({ line1: 'Another 1', country: 'US' });
+    expect(model.store.get().address).toMatchObject(address);
+    expect(model.store.get().error).toBe('card.physical.unconfirmed');
+    await model.orderPhysical();
+    await model.orderPhysical();
+    expect(sent.map((s) => s.key)).toEqual([sent[0]!.key, sent[0]!.key, sent[0]!.key]);
+    expect(sent[1]!.shipTo).toEqual(sent[0]!.shipTo);
+    expect(sent[2]!.shipTo).toEqual(sent[0]!.shipTo);
+    expect(model.store.get()).toMatchObject({ notice: 'card.physical.ordered', address: EMPTY_ADDRESS, orderKey: undefined });
+  });
+
+  it('when the cards cannot be read either, the order stays unconfirmed with its key', async () => {
+    const { model, api, sent } = await ordering(async () => Promise.reject(lostAnswer()));
+    api.listCards = async () => Promise.reject(lostAnswer());
+    await model.orderPhysical();
+    expect(model.store.get()).toMatchObject({ error: 'card.physical.unconfirmed', busy: false, orderKey: sent[0]!.key });
+  });
+
+  it.each([401, 408, 429])('a %s on the repeat leaves the earlier order unconfirmed, with its key', async (status) => {
+    const { model, sent } = await ordering(async (n) => Promise.reject(n === 1 ? lostAnswer() : problem('REFUSED', status)));
+    await model.orderPhysical();
+    await model.orderPhysical();
+    expect(model.store.get()).toMatchObject({ error: 'card.physical.unconfirmed', orderKey: sent[0]!.key });
+  });
+
+  it('a refusal of the repeat unlocks the form and the next order takes a new key', async () => {
+    const { model, sent, calls } = await ordering(async (n) => Promise.reject(n === 1 ? lostAnswer() : problem('VALIDATION_FAILED', 422)));
+    await model.orderPhysical();
+    await model.orderPhysical();
+    expect(calls).toEqual(['list', 'list']);
+    expect(model.store.get()).toMatchObject({ error: 'common.error.generic', orderKey: undefined });
+    model.setAddress({ line1: 'Another 1' });
+    await model.orderPhysical();
+    expect(sent[2]!.key).not.toBe(sent[0]!.key);
+    expect(sent[2]!.shipTo.line1).toBe('Another 1');
+  });
+
+  it('a refused repeat for a card that is there by then shows it on its way', async () => {
+    const { model, land } = await ordering(async (n) => Promise.reject(n === 1 ? lostAnswer() : problem('FEATURE_OFF', 404)));
+    await model.orderPhysical();
+    land();
+    await model.orderPhysical();
+    expect(model.store.get()).toMatchObject({ notice: 'card.physical.ordered', error: undefined, address: EMPTY_ADDRESS });
+  });
+
+  it('a conflict on the repeat is told as a card already held, not as this order', async () => {
+    const { model, land } = await ordering(async (n) => Promise.reject(n === 1 ? lostAnswer() : problem('IDEMPOTENCY_CONFLICT', 409)));
+    await model.orderPhysical();
+    land();
+    await model.orderPhysical();
+    expect(model.store.get()).toMatchObject({ error: 'card.physical.exists', notice: undefined, orderKey: undefined });
+  });
+
+  it('an order refused because a physical card exists reads the cards again', async () => {
+    const { model, calls, land } = await ordering(async () => Promise.reject(problem('IDEMPOTENCY_CONFLICT', 409)));
+    land();
+    await model.orderPhysical();
+    expect(calls).toEqual(['list']);
+    expect(model.store.get()).toMatchObject({ error: 'card.physical.exists', notice: undefined, orderKey: undefined });
+    expect(orderRowShown(model.store.get())).toBe(false);
+  });
+
+  it('an order refused because physical cards are off says so through the flag', async () => {
+    const { model } = await ordering(async () => Promise.reject(problem('FEATURE_OFF', 404)));
+    await model.orderPhysical();
+    expect(model.store.get()).toMatchObject({ physicalOn: false, orderKey: undefined });
+  });
+
+  it.each([
+    ['a card', undefined],
+    ['no answer', lostAnswer()],
+    ['a KYC refusal', problem('FORBIDDEN', 403)],
+  ])('%s arriving after the screen closed writes nothing and moves nowhere', async (_name, error) => {
+    let finish!: () => void;
+    const { model, router, calls } = await ordering(
+      (_n, land) =>
+        new Promise((resolve, reject) => {
+          finish = () => (error ? reject(error) : resolve(land()));
+        }),
+    );
+    const pending = model.orderPhysical();
+    model.close();
+    const closed = model.store.get();
+    expect(closed).toMatchObject({ address: EMPTY_ADDRESS, busy: false, orderKey: undefined });
+    finish();
+    await pending;
+    expect(model.store.get()).toBe(closed);
+    expect(router.current()).toBe('/card');
+    expect(calls).toEqual([]);
+  });
+
+  it('a cards read that arrives after the screen closed writes nothing', async () => {
+    const { model, api } = await ordering(async () => Promise.reject(lostAnswer()));
+    let arrive!: (v: { items: Card[] }) => void;
+    api.listCards = () => new Promise((resolve) => (arrive = resolve));
+    const pending = model.orderPhysical();
+    await new Promise((r) => setTimeout(r, 0));
+    model.close();
+    const closed = model.store.get();
+    arrive({ items: [physical()] });
+    await pending;
+    expect(model.store.get()).toBe(closed);
+  });
+
+  it('a first load that arrives after the screen closed writes nothing', async () => {
+    const { model } = make([virtual()]);
+    const pending = model.load();
+    model.close();
+    const closed = model.store.get();
+    await pending;
+    expect(model.store.get()).toBe(closed);
   });
 });

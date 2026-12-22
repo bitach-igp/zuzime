@@ -295,6 +295,8 @@ const en = {
   'card.physical.ordered': 'Your card is on its way',
   'card.physical.tracking': 'Track the shipment',
   'card.physical.required': 'Please fill in {field}.',
+  'card.physical.unavailable': 'Physical cards are not available right now.',
+  'card.physical.unconfirmed': 'We could not confirm your order yet. Press Order card to send the same order again. The address stays as you sent it until we know.',
   'card.physical.exists': 'A physical card is already on its way or in use. Report it lost to order a replacement.',
   'card.activate.title': 'Activate your card',
   'card.activate.body': 'Enter the last four digits printed on the card. You will set your PIN in the next step with our card partner.',
@@ -1450,6 +1452,9 @@ const he: Record<CopyKey, string> = {
   'card.physical.ordered': 'הכרטיס בדרך',
   'card.physical.tracking': 'מעקב משלוח',
   'card.physical.required': 'נא למלא {field}.',
+  // DRAFT, unreviewed (T-1772): joins the open Hebrew copy review.
+  'card.physical.unavailable': 'כרטיס פיזי לא זמין כרגע.',
+  'card.physical.unconfirmed': 'עדיין לא הצלחנו לאשר את ההזמנה. לחצו על ״הזמנת כרטיס״ כדי לשלוח את אותה הזמנה שוב. הכתובת נשארת כפי ששלחתם עד שנדע.',
   'card.physical.exists': 'כרטיס פיזי כבר בדרך או בשימוש. דווחו עליו כאבוד כדי להזמין חלופה.',
   'card.activate.title': 'הפעלת הכרטיס',
   'card.activate.body': 'הקלידו את ארבע הספרות האחרונות המודפסות על הכרטיס. את הקוד הסודי תקבעו בשלב הבא מול שותף הכרטיסים.',

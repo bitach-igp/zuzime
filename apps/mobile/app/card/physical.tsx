@@ -1,10 +1,12 @@
 // M22 physical card order: a US or Israeli address, validated field by field, sent to the processor
-// once and never kept on the phone or the API. After the order the card shows as on its way.
+// once and never kept on the phone or the API: it lives in the form's state until the order lands or the
+// screen closes. The form shows only while physical cards are on and none is held.
 import { useEffect } from 'react';
-import { Banner, Button, Screen, TextField, Toggle } from '../../src/components/index.ts';
+import { Banner, Button, Screen, Skeleton, TextField, Toggle } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
-import type { AddressForm, CardModel } from './card.model.ts';
+import { useRouter } from '../../src/navigation.ts';
+import { holdsPhysical, type AddressForm, type CardModel } from './card.model.ts';
 import { useCardModel } from './index.tsx';
 
 export default function PhysicalCardScreen() {
@@ -23,15 +25,35 @@ const FIELDS: { key: keyof AddressForm; label: 'card.physical.name' | 'card.phys
 export function PhysicalCardView({ model }: { model: CardModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
+  const router = useRouter();
+  useEffect(() => () => model.close(), [model]);
   useEffect(() => void (s.mode === 'loading' && model.load()), [model, s.mode]);
   const a = s.address;
+  const done = s.notice === 'card.physical.ordered';
+  const held = holdsPhysical(s.cards);
+  if (s.mode === 'loading' || s.mode === 'error' || done || !s.physicalOn || held) {
+    return (
+      <Screen title={t('card.physical.title', locale)} testID="screen-card-physical" footer={<Button label={t('common.back', locale)} variant="secondary" onPress={() => router.replace('/card')} testID="physical-back" />}>
+        {s.mode === 'loading' ? (
+          <Skeleton />
+        ) : s.mode === 'error' ? (
+          s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="physical-error" /> : null
+        ) : done ? (
+          <Banner tone="success" body={t('card.physical.ordered', locale)} testID="physical-notice" />
+        ) : !s.physicalOn ? (
+          <Banner tone="info" body={t('card.physical.unavailable', locale)} testID="physical-unavailable" />
+        ) : (
+          <Banner tone="info" body={t('card.physical.exists', locale)} testID="physical-exists" />
+        )}
+      </Screen>
+    );
+  }
   return (
     <Screen title={t('card.physical.title', locale)} subtitle={t('card.physical.subtitle', locale)} testID="screen-card-physical" footer={<Button label={t('card.physical.order', locale)} onPress={() => void model.orderPhysical()} loading={s.busy} testID="physical-order" />}>
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="physical-error" /> : null}
-      {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="physical-notice" /> : null}
       <Toggle label={t('card.physical.country.US', locale)} hint={t('card.physical.country', locale)} value={a.country === 'US'} onChange={(v) => model.setAddress({ country: v ? 'US' : 'IL' })} testID="physical-country" />
       {FIELDS.filter((f) => f.key !== 'region' || a.country === 'US').map((f) => (
-        <TextField key={f.key} label={t(f.label, locale)} value={a[f.key]} onChangeText={(v) => model.setAddress({ [f.key]: v })} {...(s.fieldError?.field === f.key ? { error: t(s.fieldError.key, locale, { field: t(f.label, locale) }) } : {})} autoCapitalize={f.key === 'postalCode' ? 'characters' : 'words'} testID={`physical-${f.key}`} />
+        <TextField key={f.key} label={t(f.label, locale)} value={a[f.key]} onChangeText={(v) => model.setAddress({ [f.key]: v })} {...(s.fieldError?.field === f.key ? { error: t(s.fieldError.key, locale, { field: t(f.label, locale) }) } : {})} autoCapitalize={f.key === 'postalCode' ? 'characters' : 'words'} autoCorrect={false} autoComplete="off" editable={!s.orderKey} testID={`physical-${f.key}`} />
       ))}
     </Screen>
   );

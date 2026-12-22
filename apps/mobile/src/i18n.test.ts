@@ -60,3 +60,11 @@ describe('branding guard (T-1191)', () => {
     for (const key of keys) for (const lang of ['en', 'he'] as const) expect(COPY[lang][key], `${lang}:${key}`).not.toMatch(/zuz|זוז/i);
   });
 });
+
+describe('physical card order copy (T-1772, REQ-CRD-011)', () => {
+  it('has the two new lines in both languages, naming no provider or issuer', () => {
+    for (const key of ['card.physical.unavailable', 'card.physical.unconfirmed'] as const) {
+      for (const locale of ['en', 'he'] as const) expect(COPY[locale][key], `${locale} ${key}`).not.toMatch(/crowded|issuer|provider|processor|bank/i);
+    }
+  });
+});
