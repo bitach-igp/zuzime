@@ -3,7 +3,7 @@
 // ₪5,000 it waits for a second finance member, and the requester is never offered Approve on their own run;
 // a run that already happened shows its result instead of a Run button; FEATURE_OFF is the off state.
 // A new schedule (T-0627) is checked before the call (a name, an amount above zero and at most 10,000.00 a
-// member) and shows the dates it would run; it pays every active member.
+// member) and shows the dates it would run; it pays every active member, and takes a step-up as a run does.
 import { format, fromWire, type Money } from '@zuz/domain';
 import type { Schemas } from '@zuz/sdk';
 import type { Result } from './api.ts';
@@ -110,19 +110,23 @@ export function runDates(cadence: Cadence, today: string): string[] {
   return [today, isoDate(new Date(Date.UTC(y, m, Math.min(d, last))))];
 }
 
-export type ScheduleOutcome = { kind: 'done'; schedule: Schedule } | { kind: 'invalid'; problems: ScheduleProblem[] } | { kind: 'off' } | { kind: 'error'; code: string };
+export type ScheduleOutcome = { kind: 'done'; schedule: Schedule } | { kind: 'invalid'; problems: ScheduleProblem[] } | { kind: 'cancelled' } | { kind: 'off' } | { kind: 'error'; code: string };
 
 export interface ScheduleDeps {
   create(body: ScheduleRequest, idempotencyKey: string): Promise<Result<Schedule>>;
+  /** The passkey step-up ceremony; false when the person cancelled or it failed. */
+  stepUp(): Promise<boolean>;
   newKey(): string;
 }
 
-/** Checks the draft, then creates the schedule once per attempt key. */
+/** Checks the draft, then creates the schedule once per attempt key; one step-up and one retry when the API asks. */
 export async function createSchedule(d: ScheduleDeps, draft: ScheduleDraft, market: 'IL' | 'US'): Promise<ScheduleOutcome> {
   const checked = checkSchedule(draft, market);
   if (!checked.ok) return { kind: 'invalid', problems: checked.problems };
-  const r = await d.create(checked.body, d.newKey());
+  const key = d.newKey();
+  const r = await withStepUp(() => d.create(checked.body, key), d.stepUp);
   if (r.ok) return { kind: 'done', schedule: r.value };
+  if (r.code === 'STEP_UP_CANCELLED') return { kind: 'cancelled' };
   return r.code === 'FEATURE_OFF' ? { kind: 'off' } : { kind: 'error', code: r.code };
 }
 

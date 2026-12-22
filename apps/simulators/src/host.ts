@@ -176,6 +176,7 @@ export class SimulatorHost {
       },
       esim: {
         setUsage: { describe: 'Push usage (MB) on an ICCID to trigger low-data alerts', args: ['iccid', 'usedMb'], run: (iccid, used) => s.esim.setUsage(iccid, Number(used)) },
+        loseNextAnswer: { describe: 'The next eSIM purchase is recorded and answers PROVIDER_UNAVAILABLE with an unknown outcome', args: [], run: () => s.esim.loseNextAnswer() },
       },
       'document-store': {
         fail: { describe: 'Make the next get or put fail (method: get | put, code: NOT_FOUND | CONFLICT | INVALID | TOO_LARGE | PROVIDER_UNAVAILABLE)', args: ['method', 'code'], run: (method, code) => s['document-store'].fail(method === 'get' ? 'get' : 'put', (code || 'PROVIDER_UNAVAILABLE') as DocumentStoreErrorCode) },

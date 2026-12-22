@@ -2,6 +2,7 @@
 // T2 and the flag; a shipped card carries tracking; activation with the last four digits under a fresh
 // step-up makes it active and records the PIN as set, never the PIN. Also the card list and the
 // details token under step-up (REQ-CRD-002).
+import { inspect } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { CardIssuingSimulator, SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
@@ -198,5 +199,80 @@ describe('ship-to countries come from the issuer (TST-CRD-010, REQ-CRD-010)', ()
     expect(issueCard).toHaveBeenCalledTimes(1);
     expect(await physicalRows()).toBe('1');
     expect(JSON.stringify((await db2.query(`select * from cards.card where party_id = $1`, [member2])).rows)).not.toContain('Brooklyn');
+  });
+});
+
+describe('the address reaches the issuer (T-1779)', () => {
+  // Its own database, host, app and member. The values are unlike anything else in the database, so a search for them is exact.
+  const WITH_ALL = { name: 'Zelphine Quorrow', line1: '48 Vantablack Terrace', line2: 'Flat Kumquat', city: 'Ostrelby', region: 'Wexmoor', postalCode: 'QX-77321', country: 'US' };
+  const WITHOUT = { name: 'Zelphine Quorrow', line1: '48 Vantablack Terrace', city: 'Ostrelby', postalCode: 'QX-77321', country: 'IL' };
+  const PRIVATE = ['Zelphine', 'Quorrow', 'Vantablack', 'Kumquat', 'Ostrelby', 'Wexmoor', 'QX-77321'];
+  let db3: TestDatabase;
+  let app3: App;
+  let sim: CardIssuingSimulator;
+  let access3 = '';
+  const lines: string[] = [];
+  const post = (shipTo: unknown, key: string) => dispatch(app3, { method: 'POST', url: '/v1/cards/physical', headers: { authorization: `Bearer ${access3}`, 'idempotency-key': key }, rawBody: JSON.stringify({ shipTo }), now: NOW });
+  /** How many rows of any table hold `needle` in any column. */
+  const rowsHolding = async (needle: string): Promise<number> => {
+    const tables = await db3.query<{ name: string }>(`select format('%I.%I', table_schema, table_name) as name from information_schema.tables where table_type = 'BASE TABLE' and table_schema not in ('pg_catalog', 'information_schema')`);
+    let n = 0;
+    for (const { name } of tables.rows) n += Number((await db3.query<{ n: string }>(`select count(*)::text as n from ${name} t where strpos(t::text, $1) > 0`, [needle])).rows[0]!.n);
+    return n;
+  };
+  const expectNowhere = async () => {
+    for (const needle of PRIVATE) {
+      expect(await rowsHolding(needle), needle).toBe(0);
+      expect(lines.join('\n')).not.toContain(needle);
+    }
+  };
+
+  beforeAll(async () => {
+    for (const k of ['log', 'info', 'warn', 'error', 'debug'] as const) vi.spyOn(console, k).mockImplementation((...a: unknown[]) => void lines.push(a.map((x) => (typeof x === 'string' ? x : inspect(x))).join(' ')));
+    for (const stream of [process.stdout, process.stderr]) vi.spyOn(stream, 'write').mockImplementation((c: unknown) => (lines.push(String(c)), true));
+    db3 = await createTestDatabase();
+    const host3 = new SimulatorHost();
+    sim = host3.simulators['card-issuing'];
+    app3 = createApp({ db: db3, registry: host3.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'card.virtual': true, 'card.physical': true }) });
+    const s = app3.services;
+    const started = await s.otp.start({ phone: '+972501112233', locale: 'en' });
+    const verified = await s.otp.verify({ otpId: started.otpId, code: SIM_OTP_CODE, purpose: 'register' });
+    const device = new SimPasskeyDevice();
+    const r1 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: 'iphone-3', deviceName: 'Phone' });
+    const r2 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: 'iphone-3', deviceName: 'Phone', response: await device.register(r1.options!) });
+    access3 = r2.tokens!.accessToken;
+    const member3 = (await s.tokens.verifyAccess(access3)).partyId;
+    const kyc = await s.kyc.start(member3, 'T2', 'kyc-three', NOW);
+    await dispatch(app3, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: 'evt-kyc-3', sessionId: kyc.sessionId, status: 'approved' }), now: NOW });
+  }, 60_000);
+
+  afterAll(async () => {
+    vi.restoreAllMocks();
+    await db3.close();
+  });
+
+  it('gives the issuer exactly the posted values, line2 and region included, and keeps none of them', async () => {
+    const placed = await post(WITH_ALL, 'address-us-1');
+    expect(placed.status).toBe(201);
+    expect(sim.lastShipTo()).toStrictEqual(WITH_ALL);
+    // The search does find what is stored.
+    expect(await rowsHolding((placed.body as CardBody).last4)).toBeGreaterThan(0);
+    for (const needle of PRIVATE) expect(JSON.stringify(placed.body)).not.toContain(needle);
+    await expectNowhere();
+  });
+
+  it('leaves line2 and region out when the member gave none', async () => {
+    await db3.query(`update cards.card set status = 'closed' where type = 'physical'`);
+    expect((await post(WITHOUT, 'address-il-1')).status).toBe(201);
+    expect(sim.lastShipTo()).toStrictEqual(WITHOUT);
+    await expectNowhere();
+  });
+
+  it('keeps none of the address of a refused order, in storage, logs or the answer', async () => {
+    const open = await post(WITH_ALL, 'address-us-2');
+    const invalid = await post({ ...WITH_ALL, postalCode: `${WITH_ALL.postalCode}-${'9'.repeat(16)}` }, 'address-us-3');
+    expect([open.status, invalid.status]).toEqual([409, 422]);
+    for (const needle of PRIVATE) expect(JSON.stringify([open.body, invalid.body])).not.toContain(needle);
+    await expectNowhere();
   });
 });
