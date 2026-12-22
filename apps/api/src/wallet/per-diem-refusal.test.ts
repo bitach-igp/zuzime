@@ -191,5 +191,44 @@ describe('a refused per-diem leg is final only when no earlier request can still
     expect(await w.state(leg)).toBe('submitted');
     expect(await w.state('undo')).toBeUndefined();
   });
+
+  const DAY = 24 * 60 * 60_000;
+  const bookPosts = (w: World) => w.fake.calls.filter((c) => c.method === 'POST' && c.path.endsWith('/payments')).length;
+
+  it('M8 a second leg first sent days after its move started is sent', async () => {
+    const w = await world();
+    w.loseNext('out');
+    await expect(w.move()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await w.land();
+    w.after(3 * DAY);
+    expect((await finish(w)).status).toBe('settled');
+    expect(await w.balance(w.recipient.account)).toBe(2_500n);
+  });
+
+  it('M9 an allowance leg run again days later is sent when nothing had been sent under its key', async () => {
+    const w = await world();
+    const key = `allow-${uuidv7(NOW)}:in`;
+    const leg = () =>
+      new PerDiemLeg({ db, transfers: w.transfers, provider: w.provider, port: async () => w.port, key, kind: 'allowance', memo: key, note: 'leg-test', amount: usd(500n), toPartyId: w.recipient.party, refs: async () => ({ fromRef: w.home, toRef: w.recipient.account }), stuck: async () => undefined, now: NOW }).run();
+    w.fake.setSubAccountStatus(w.chapter, 'Closed');
+    await expect(leg()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(bookPosts(w)).toBe(0);
+    w.fake.setSubAccountStatus(w.chapter, 'Open');
+    w.after(3 * DAY);
+    expect(await leg()).toMatchObject({ state: 'settled' });
+  });
+
+  it('M10 a leg whose first request is a day old is not sent again, and reaches a person', async () => {
+    const w = await world();
+    w.loseNext('in');
+    await expect(w.move()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const posts = bookPosts(w);
+    w.after(DAY);
+    await expect(runPerDiemMove(w.deps, w.input, new Date(NOW.getTime() + DAY + 60_000))).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(bookPosts(w)).toBe(posts);
+    expect(await w.cases()).toEqual([{ kind: 'per_diem_move_stuck' }]);
+    expect(await w.state('in')).toBe('submitted');
+    expect(await w.state('undo')).toBeUndefined();
+  });
 });
 

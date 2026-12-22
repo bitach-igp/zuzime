@@ -8,7 +8,7 @@ import { bookWireKey } from './book.ts';
 import { CrowdedClient } from './client.ts';
 import { FakeCrowded } from './fake-crowded.ts';
 import { InMemoryKeyLedger, type KeyLedger } from './institution-banking.ts';
-import { CrowdedPerDiemAccounts, LATE_REQUEST_MS, SEND_WITHIN_MS } from './per-diem-accounts.ts';
+import { CrowdedPerDiemAccounts, LATE_REQUEST_MS, RESEND_LIMIT_MS, SEND_WITHIN_MS } from './per-diem-accounts.ts';
 
 const TOKEN = 'crowded_test_token_not_a_secret';
 const BASE = 'https://sandbox.fake.invalid/api/v1';
@@ -438,6 +438,119 @@ describe.each([
     w.after(5 * MINUTE);
     w.fake.refuseBook(WIRE, 'ACCOUNT_FROZEN');
     expect(await w.move(a)).toEqual({ status: 'rejected', reason: 'ACCOUNT_FROZEN' });
+  });
+
+  /** The next book request is answered with this status and error code, and never reaches the vendor. */
+  const answering = (real: Fetch, status: number, code: string): Fetch => {
+    let armed = true;
+    return async (input, init) => {
+      if (armed && isBookPost(input, init)) {
+        armed = false;
+        return new Response(JSON.stringify({ message: 'refused', code }), { status });
+      }
+      return real(input, init);
+    };
+  };
+
+  describe.each(['DUPLICATE_REQUEST', 'DUPLICATE_PAYMENT'])('a whole request answered with %s', (code) => {
+    it.each([400, 401, 403, 404, 422, 429, 500])('R23 with status %i marks the key as used', async (status) => {
+      const w = await world(ledger());
+      await expect(w.move(w.adapter(late(w.fake.fetch).fetch))).rejects.toMatchObject(UNSURE);
+      await expect(w.move(w.adapter(answering(w.fake.fetch, status, code)))).rejects.toMatchObject(UNSURE);
+      w.after(10 * MINUTE);
+      w.fake.refuseBook(WIRE, 'ACCOUNT_FROZEN');
+      await expect(w.move(w.adapter())).rejects.toMatchObject(UNSURE);
+    });
+  });
+
+  it('R24 nothing is sent under a key once its first request is 24 hours old; the list is still read', async () => {
+    const w = await world(ledger());
+    await expect(w.move(w.adapter(late(w.fake.fetch).fetch))).rejects.toMatchObject(UNSURE);
+    for (const step of [RESEND_LIMIT_MS, 30 * RESEND_LIMIT_MS]) {
+      w.after(step);
+      const lists = w.lists();
+      await expect(w.move(w.adapter())).rejects.toMatchObject(UNSURE);
+      expect(w.lists()).toBeGreaterThan(lists);
+    }
+    expect(w.posts()).toBe(0);
+  });
+
+  it('R25 just under 24 hours the key is still sent', async () => {
+    const w = await world(ledger());
+    await expect(w.move(w.adapter(late(w.fake.fetch).fetch))).rejects.toMatchObject(UNSURE);
+    w.after(RESEND_LIMIT_MS - 1);
+    expect(await w.move(w.adapter())).toMatchObject({ status: 'sent' });
+  });
+
+  it('R26 past 24 hours a payment on the list is the answer', async () => {
+    const w = await world(ledger());
+    const l = late(w.fake.fetch);
+    await expect(w.move(w.adapter(l.fetch))).rejects.toMatchObject(UNSURE);
+    await l.land();
+    w.after(3 * RESEND_LIMIT_MS);
+    expect(await w.move(w.adapter())).toMatchObject({ status: 'pending' });
+  });
+
+  it('R27 a record without the count is not sent once it is 24 hours old', async () => {
+    const source = ledger();
+    const w = await world(source);
+    await expect(w.move(w.adapter(late(w.fake.fetch).fetch))).rejects.toMatchObject(UNSURE);
+    const record = (await source.get(`perdiem:move:${KEY}`))!;
+    const target = ledger();
+    await target.put(`perdiem:move:${KEY}`, { body: record.body, result: { at: (record.result as { at: string }).at } });
+    w.after(RESEND_LIMIT_MS);
+    const posts = w.posts();
+    await expect(w.move(w.adapter(w.fake.fetch, { ledger: target }))).rejects.toMatchObject(UNSURE);
+    expect(w.posts()).toBe(posts);
+    expect(await target.get(`perdiem:send:${KEY}:0`)).toBeUndefined();
+  });
+
+  it('R28 a key with a record but no request counted may be sent days later', async () => {
+    const inner = ledger();
+    const w = await world(inner);
+    let fail = true;
+    const broken: KeyLedger = {
+      get: (k) => inner.get(k),
+      put: (k, e) => inner.put(k, e),
+      putIfAbsent: async (k, e) => {
+        if (fail && k.startsWith('perdiem:send:')) {
+          fail = false;
+          throw new Error('the ledger is away');
+        }
+        return inner.putIfAbsent!(k, e);
+      },
+    };
+    await expect(w.move(w.adapter(w.fake.fetch, { ledger: broken }))).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    w.after(3 * RESEND_LIMIT_MS);
+    expect(await w.move(w.adapter())).toMatchObject({ status: 'sent' });
+  });
+
+  it('R29 a request counted inside the 24 hours is not sent once they have passed', async () => {
+    const source = ledger();
+    const w = await world(source);
+    await expect(w.move(w.adapter(late(w.fake.fetch).fetch))).rejects.toMatchObject(UNSURE);
+    w.after(RESEND_LIMIT_MS - 1);
+    const stall = stalled(source);
+    const second = w.move(w.adapter(w.fake.fetch, { ledger: stall.ledger }));
+    await stall.counted;
+    w.after(1);
+    const refused = expect(second).rejects.toMatchObject(UNSURE);
+    stall.resume();
+    await refused;
+    expect(w.posts()).toBe(0);
+  });
+
+  it('R30 the resend limit is above the wait for an earlier request and at most 24 hours', () => {
+    expect(RESEND_LIMIT_MS).toBeGreaterThan(LATE_REQUEST_MS);
+    expect(RESEND_LIMIT_MS).toBeLessThanOrEqual(24 * 60 * MINUTE);
+  });
+
+  it('R31 a key closed as rejected still answers so after 24 hours', async () => {
+    const w = await world(ledger());
+    w.fake.refuseBook(WIRE, 'ACCOUNT_FROZEN');
+    await w.move(w.adapter());
+    w.after(3 * RESEND_LIMIT_MS);
+    expect(await w.move(w.adapter())).toEqual({ status: 'rejected', reason: 'ACCOUNT_FROZEN' });
   });
 });
 
