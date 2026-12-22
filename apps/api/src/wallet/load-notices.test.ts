@@ -17,7 +17,7 @@ import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { Transfer } from '../transfers/service.ts';
 import { PAGE_EXPIRED } from './load-cases.ts';
-import { LOAD_NOTICE_MAX_PAGES, LoadNotices, noticeLocale, type LoadNoticesDeps } from './load-notices.ts';
+import { LOAD_NOTICE_MAX_PAGES, LOAD_NOTICE_MAX_THROWS, LoadNotices, noticeLocale, type LoadNoticesDeps } from './load-notices.ts';
 import type { LoadInput } from './loads.ts';
 import { MEMBER_CLOSED } from './member-closed.ts';
 
@@ -385,4 +385,56 @@ describe('TST-NOT-001 load notices (T-1782)', () => {
     expect(messages()).toEqual([sms(good, 'wallet.load.failed', next)]);
     expect(await marker(t)).toBeUndefined();
   });
+});
+
+describe('TST-WAL-003 load notices limits (T-1783)', () => {
+  /** `n` failed loads, oldest first, one person each. */
+  const several = async (n: number) => {
+    const out: { a: Person; t: Transfer }[] = [];
+    for (let i = 0; i < n; i += 1) {
+      const a = await person();
+      out.push({ a, t: await load(a, a, { pm: 'pm_declined' }) });
+      now = new Date(now.getTime() + 60_000);
+    }
+    return out;
+  };
+
+  it('mayStart is asked before each load: false from the third tells two, leaves the rest unmarked, and the next sweep tells them', async () => {
+    const loads = await several(4);
+    let asked = 0;
+    clock = now;
+    expect(await notices.sweep(now, { mayStart: () => ++asked < 3 })).toEqual({ ...counts({ scanned: 4, sent: 2 }), stopped: 'budget' });
+    expect(asked).toBe(3);
+    expect(await Promise.all(loads.map((l) => marker(l.t)))).toEqual(['failed', 'failed', undefined, undefined]);
+    expect(await sweep()).toEqual(counts({ scanned: 2, sent: 2 }));
+    expect(port.sent).toHaveLength(4);
+  });
+
+  it('a few oldest loads that always throw do not stop the ones behind them, in one sweep or in the next ones', async () => {
+    const bad = new Set((await several(5)).map((l) => l.a.id));
+    const [first, second] = await several(2);
+    const failing = { findUser: (id: string) => (bad.has(id) ? Promise.reject(new Error('unreadable')) : identity.findUser(id)), listDevices: identity.listDevices.bind(identity), clearPushTokenIf: identity.clearPushTokenIf.bind(identity) };
+    const run = () => sweep(now, build({ identity: failing }));
+    expect(await run()).toEqual(counts({ scanned: 7, sent: 2, failed: 5 }));
+    const [third] = await several(1);
+    expect(await run()).toEqual(counts({ scanned: 6, sent: 1, failed: 5 }));
+    expect(await run()).toEqual(counts({ scanned: 5, failed: 5 }));
+    expect(messages()).toEqual([first!, second!, third!].map((l) => sms(l.a, 'wallet.load.failed', l.t)));
+  });
+
+  it('fifty throws in a row stop the sweep, across pages too; forty-nine and an answer do not, and the count starts again', async () => {
+    expect(LOAD_NOTICE_MAX_THROWS).toBe(50);
+    const loads = await several(51);
+    port.throwNext = 50;
+    clock = now;
+    expect(await build({ page: 20 }).sweep(now)).toEqual({ ...counts({ scanned: loads.length, failed: 50 }), stopped: 'errors' });
+    expect(port.keys).toHaveLength(50);
+    expect(await Promise.all(loads.map((l) => marker(l.t)))).toEqual(Array(51).fill(undefined));
+
+    let calls = 0;
+    const send: LoadNoticesDeps['notify']['send'] = (partyId, n, key) => (++calls === 50 ? notify.send(partyId, n, key) : Promise.reject(new Error('unreachable')));
+    const report = await build({ notify: { send } }).sweep(now);
+    expect(report).toEqual(counts({ scanned: 51, sent: 1, failed: 50 }));
+    expect(report).not.toHaveProperty('stopped');
+  }, 60_000);
 });
