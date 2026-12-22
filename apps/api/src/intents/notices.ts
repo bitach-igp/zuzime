@@ -3,7 +3,7 @@
 // assistant or a merchant wrote, no amount, no name, no link.
 //
 // In the member's quiet hours a push goes at once and no SMS goes. A member with no usable push waits for the end of them,
-// and so does a proposal that was already tried: only a never tried one is covered in the night.
+// and so does a member with a waiting proposal whose attempt failed, with every other proposal waiting for them.
 //
 // The notice belongs to the member: one notice covers every proposal waiting when it is sent. Records, all write-once
 // `ops.workflow_marker` rows whose times come from the job's clock:
@@ -174,23 +174,25 @@ export class NotifyIntentsJob {
         }
       };
       let delivered = push ? await send('push', push) : false;
-      if (!delivered && phone) {
-        if (await this.claimSms(party, slot, now)) delivered = await send('sms', phone);
+      // The clock is read again: the push may have run into quiet hours, and then no SMS goes, as after one refused at night.
+      const sms = phone && !quietWindow(this.clock(), prefs).quiet ? phone : undefined;
+      if (!delivered && sms) {
+        if (await this.claimSms(party, slot, now)) delivered = await send('sms', sms);
         else if (!push) {
-          await this.finish(claim.covered, 'sms_limit');
+          await this.finish(claim, 'sms_limit');
           out.limited += 1;
           return 'finished';
         }
       }
       if (delivered) {
-        await this.finish(claim.waiting, 'told');
+        await this.finish(claim, 'told');
         out.sent += 1;
       } else {
         await putMarker(this.d.db, { kind: 'agent_notice_failed', subjectId: party, seq: slot, value: String(now.getTime()) });
         out.failed += 1;
-        out.gaveUp += claim.covered.filter((i) => i.tries + 1 >= ATTEMPTS_PER_PROPOSAL).length;
+        out.gaveUp += claim.filter((i) => i.tries + 1 >= ATTEMPTS_PER_PROPOSAL).length;
       }
-      return push || phone ? 'answered' : 'finished';
+      return push || sms ? 'answered' : 'finished';
     } catch {
       out.failed += 1;
       return 'unknown';
@@ -210,19 +212,18 @@ export class NotifyIntentsJob {
   }
 
   /**
-   * Claims the attempt and the proposals it covers, unless a limit stands or another run took them. In quiet hours it covers
-   * only the never tried ones, so a failed one keeps its other attempts for later; a notice that is taken finishes all that wait.
+   * Claims the attempt and every proposal waiting, unless a limit stands or another run took them. In quiet hours nothing is
+   * claimed while one of them was already tried (that attempt failed): a failed one ends the night for the member.
    */
-  private claim(party: string, slot: number, now: Date, quiet: boolean): Promise<{ covered: Waiting[]; waiting: Waiting[] } | 'limited' | 'none'> {
+  private claim(party: string, slot: number, now: Date, quiet: boolean): Promise<Waiting[] | 'limited' | 'none'> {
     return this.locked(party, async (tx) => {
-      const waiting = await this.waiting(tx, party, now);
-      const covered = quiet ? waiting.filter((i) => i.tries === 0) : waiting;
-      if (covered.length === 0) return 'none';
+      const covered = await this.waiting(tx, party, now);
+      if (covered.length === 0 || (quiet && covered.some((i) => i.tries > 0))) return 'none';
       const recent = await this.times(tx, 'agent_notice_try', party, now);
       if (recent.count >= ATTEMPTS_PER_DAY || (recent.last !== undefined && now.getTime() - recent.last < SLOT_MS)) return 'limited';
       if (!(await putMarker(tx, { kind: 'agent_notice_try', subjectId: party, seq: slot, value: String(now.getTime()) }))) return 'none';
       for (const i of covered) await putMarker(tx, { kind: 'agent_intent_notice_try', subjectId: i.id, seq: slot, value: party });
-      return { covered, waiting };
+      return covered;
     });
   }
 

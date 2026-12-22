@@ -183,6 +183,9 @@ describe('the proposal notice job (TST-AGT-006, TST-NOT-001)', () => {
   const NIGHT = new Date('2026-11-10T21:30:00Z');
   const MORNING = new Date('2026-11-11T05:00:00Z');
   const failed = async (n: Notification) => ({ messageId: 'x', channel: n.channel, status: 'failed' as const });
+  const down = async (): Promise<never> => {
+    throw new NotifyError('PROVIDER_UNAVAILABLE', 'down');
+  };
   const pushFails = async (n: Notification) => (n.channel === 'push' ? failed(n) : undefined);
 
   it('sends the push at once in quiet hours', async () => {
@@ -242,24 +245,140 @@ describe('the proposal notice job (TST-AGT-006, TST-NOT-001)', () => {
     expect(calls).toHaveLength(3);
   });
 
-  it('tries only the new proposal in quiet hours, and its push covers the one that failed before', async () => {
+  /** A first push refused at 23:30, then a second proposal at 23:41. */
+  const refusedThenAnother = async (): Promise<string> => {
     now = NIGHT;
     const m = await member({ phone: '' });
     await propose(m);
     answer = failed;
-    await job().run();
+    expect(await job().run()).toEqual({ ...zero, failed: 1 });
+    answer = undefined;
     now = new Date(NIGHT.getTime() + 11 * MIN);
     await propose(m);
-    expect(await job().run()).toEqual({ ...zero, failed: 1 });
-    expect(await markers('agent_intent_notice_try')).toBe(2); // one each
-    now = new Date(NIGHT.getTime() + 22 * MIN);
-    await propose(m);
-    answer = undefined;
-    expect(await job().run()).toEqual({ ...zero, sent: 1 });
-    expect(await markers('agent_intent_notice')).toBe(3);
+    return m;
+  };
+  const oneMessageCoversBoth = async (): Promise<void> => {
     now = MORNING;
+    expect(await job().run()).toEqual({ ...zero, sent: 1 });
+    expect(await markers('agent_intent_notice')).toBe(2);
+    now = new Date(MORNING.getTime() + HOUR);
     expect(await job().run()).toEqual(zero);
     expect(sim.sent).toHaveLength(1);
+  };
+
+  it('holds a later proposal after a refused push at night, though the channel would now not answer, and sends one message for both', async () => {
+    await refusedThenAnother();
+    answer = down;
+    expect(await job().run()).toEqual(zero);
+    expect(calls).toHaveLength(1);
+    expect(await markers('agent_notice_try')).toBe(1);
+    answer = undefined;
+    await oneMessageCoversBoth();
+  });
+
+  it('holds a later proposal after a refused push at night, so a stopped run cannot part the two', async () => {
+    await refusedThenAnother();
+    const crashing = hooked((_t, params) => {
+      if (params[0] === 'agent_intent_notice') throw new Error('crash');
+    });
+    expect(await job({ db: crashing }).run()).toEqual(zero);
+    expect(calls).toHaveLength(1);
+    await oneMessageCoversBoth();
+  });
+
+  it('makes no more attempts that night after a refused push, however many proposals arrive, then sends one message', async () => {
+    const m = await refusedThenAnother();
+    for (let i = 0; i < 3; i += 1) {
+      now = new Date(NIGHT.getTime() + (i + 2) * 11 * MIN);
+      await propose(m);
+      expect(await job().run()).toEqual(zero);
+    }
+    expect(await markers('agent_notice_try')).toBe(1);
+    now = MORNING;
+    expect(await job().run()).toEqual({ ...zero, sent: 1 });
+    expect(await markers('agent_intent_notice')).toBe(5);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('gives a proposal that arrives after an unknown outcome at night its own push, and never repeats the first', async () => {
+    now = NIGHT;
+    const m = await member();
+    await propose(m);
+    answer = down;
+    expect(await job().run()).toEqual({ ...zero, failed: 1 });
+    answer = undefined;
+    now = new Date(NIGHT.getTime() + 11 * MIN);
+    await propose(m);
+    expect(await job().run()).toEqual({ ...zero, sent: 1 });
+    expect(await markers('agent_intent_notice')).toBe(1);
+    now = MORNING;
+    expect(await job().run()).toEqual(zero);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('sends an SMS at 22:59 and at 07:00, and none at 23:00 or 06:59', async () => {
+    for (const [time, sent] of [['2026-11-10T20:59:00Z', 1], ['2026-11-10T21:00:00Z', 0], ['2026-11-11T04:59:00Z', 0], ['2026-11-11T05:00:00Z', 1]] as const) {
+      await db.query('truncate agent.pending_intent, ops.workflow_marker cascade');
+      now = new Date(time);
+      await propose(await member({ token: null }));
+      expect((await job().run()).sent, time).toBe(sent);
+    }
+  });
+
+  it('tries a refused proposal again at 22:59 and at 07:00, and not at 23:00 or 06:59', async () => {
+    for (const [time, tried] of [['2026-11-10T20:59:00Z', 1], ['2026-11-10T21:00:00Z', 0], ['2026-11-11T04:59:00Z', 0], ['2026-11-11T05:00:00Z', 1]] as const) {
+      await db.query('truncate agent.pending_intent, ops.workflow_marker cascade');
+      now = new Date('2026-11-10T20:40:00Z'); // 22:40
+      await propose(await member({ phone: '' }));
+      answer = failed;
+      await job().run();
+      answer = undefined;
+      now = new Date(time);
+      expect((await job().run()).sent, time).toBe(tried);
+    }
+  });
+
+  it('sends no SMS when quiet hours begin while the push is being refused, and sends it when they end', async () => {
+    now = new Date('2026-11-10T20:59:00Z'); // 22:59
+    await propose(await member());
+    answer = async (n) => {
+      now = new Date('2026-11-10T21:00:01Z');
+      return pushFails(n);
+    };
+    expect(await job().run()).toEqual({ ...zero, failed: 1 });
+    expect(await markers('agent_notice_sms')).toBe(0);
+    expect(sim.sent).toEqual([]);
+    answer = pushFails;
+    now = MORNING;
+    expect(await job().run()).toEqual({ ...zero, sent: 1 });
+    expect(sentTo()).toEqual(['sms']);
+  });
+
+  it('leaves the SMS to a later run when quiet hours end while a night push is being refused', async () => {
+    now = new Date('2026-11-11T04:59:00Z'); // 06:59
+    await propose(await member());
+    answer = async (n) => {
+      now = new Date('2026-11-11T05:00:01Z');
+      return pushFails(n);
+    };
+    expect(await job().run()).toEqual({ ...zero, failed: 1 });
+    expect(await markers('agent_notice_sms')).toBe(0);
+    answer = pushFails;
+    now = new Date('2026-11-11T05:10:00Z');
+    expect(await job().run()).toEqual({ ...zero, sent: 1 });
+    expect(sentTo()).toEqual(['sms']);
+  });
+
+  it('asks for no SMS when quiet hours begin before a member with no push is reached', async () => {
+    now = new Date('2026-11-10T20:59:00Z');
+    await propose(await member({ token: null }));
+    const slow = hooked((_t, params) => {
+      if (params[0] === 'agent_intent_notice_try') now = new Date('2026-11-10T21:00:01Z');
+    });
+    expect(await job({ db: slow }).run()).toEqual({ ...zero, failed: 1 });
+    expect(calls).toEqual([]);
+    now = MORNING;
+    expect(await job().run()).toEqual({ ...zero, sent: 1 });
   });
 
   it('marks the waiting proposals finished for a member who turned money messages off', async () => {
@@ -499,10 +618,6 @@ describe('the proposal notice job (TST-AGT-006, TST-NOT-001)', () => {
     expect(await job().run()).toEqual(zero);
     expect(calls).toHaveLength(1);
   });
-
-  const down = async (): Promise<never> => {
-    throw new NotifyError('PROVIDER_UNAVAILABLE', 'down');
-  };
 
   it('stops a run after 5 unknown outcomes in a row and leaves the rest for the next one', async () => {
     for (let i = 0; i < 7; i += 1) await propose(await member());
