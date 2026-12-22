@@ -115,6 +115,14 @@ describe('a route handler that calls a guarded operation', () => {
     expect(location(await approve(form({}), ctx))).toBe('/legal?done=approved');
   });
 
+  it('the payout accounts route (T-1798) asks for the step-up on both actions', async () => {
+    const POST = await load('institutions/[id]/payout-accounts/actions/route.ts');
+    const ctx = params({ id: YESHIVA });
+    const record = { action: 'record', iban: 'IL620108000000099999999', holderName: 'Yeshivat Example', evidenceRef: 'e', key: 'form-key-1' };
+    expect(location(await POST(form(record), ctx))).toBe(`/institutions/${YESHIVA}/payout-accounts?error=STEP_UP_REQUIRED`);
+    expect((await POST(form(record, { [STEP_UP_PROMPT_HEADER]: '1' }), ctx)).status).toBe(401);
+  });
+
   it('every other API refusal maps exactly as before (a conflict is still error=CONFLICT)', async () => {
     const POST = await load('institutions/[id]/deposits/route.ts');
     cookie = FRESH;
@@ -184,14 +192,14 @@ describe('every route handler that reaches a guarded operation goes through with
 
   it('derives the guarded data methods from the SDK header table (positive control)', () => {
     expect(stepUpRows.size).toBeGreaterThanOrEqual(39);
-    expect([...guarded].sort()).toEqual(['approveFlip', 'approveKybDecision', 'approveLegalDocument', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeFlip', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeTeamChange', 'recordDeposit', 'suspendStaff']);
+    expect([...guarded].sort()).toEqual(['approveFlip', 'approveKybDecision', 'approveLegalDocument', 'approvePayoutAccount', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeFlip', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeTeamChange', 'recordDeposit', 'recordPayoutAccount', 'suspendStaff']);
   });
 
-  it('no route handler under app/ calls one without the wrapper, and the walk finds the fifteen that do', () => {
+  it('no route handler under app/ calls one without the wrapper, and the walk finds the sixteen that do', () => {
     const problems = routes.map((f) => [path.relative(ADMIN, f), stepUpRouteProblems(fs.readFileSync(f, 'utf8'), guarded)] as const).filter(([, p]) => p.length > 0);
     expect(problems).toEqual([]);
     const wrapped = routes.filter((f) => /withStepUpRoute\(/.test(fs.readFileSync(f, 'utf8')));
-    expect(wrapped.length).toBe(15); // the eleven data-layer writes, the team route (T-1496), the passkey removal (T-1501, which calls the passkey API, not AdminData) and the two legal routes (T-1622)
+    expect(wrapped.length).toBe(16); // the payout accounts route (T-1798), the eleven data-layer writes, the team route (T-1496), the passkey removal (T-1501, which calls the passkey API, not AdminData) and the two legal routes (T-1622)
   });
 
   it('negative controls: a planted handler without the wrapper, or with a non-exported one, is caught; an unrelated handler is not', () => {
