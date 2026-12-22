@@ -596,7 +596,7 @@ describe('CrowdedPerDiemAccounts over the fake (T-1161)', () => {
     expect(json([...entries])).not.toContain('1234');
     // what is stored are keyed hashes (hex) and the vendor's ids
     for (const [k, v] of entries) {
-      expect(k, k).toMatch(/^perdiem:(key|subject|mobile|move):/);
+      expect(k, k).toMatch(/^perdiem:(key|subject|mobile|move|send|answered|used):/);
       expect(v.body).toMatch(/^([0-9a-f]{64})?$/);
     }
   });

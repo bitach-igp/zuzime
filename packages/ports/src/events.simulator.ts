@@ -3,7 +3,7 @@
 // schedule); "/outage" -> PROVIDER_UNAVAILABLE at send. Every delivered request is kept in `delivered`.
 import { createHmac, randomBytes } from 'node:crypto';
 import { addMs, type Clock, fixedClock, IdempotencyStore, Sequence } from './base.ts';
-import { EventsError, RETRY_SCHEDULE_MS, type DeliveryAttempt, type Endpoint, type EventsPort, type OutboundEvent, type OutboundEventType } from './events.ts';
+import { EventsError, RETRY_SCHEDULE_MS, type DeliveryAttempt, type Endpoint, type EventsPort, type OutboundEvent, type OutboundEventType, type RotatedEndpoint } from './events.ts';
 
 export interface SignedRequest {
   url: string;
@@ -18,7 +18,7 @@ export function signStandardWebhook(secret: string, id: string, timestampSec: nu
 }
 
 export class EventsSimulator implements EventsPort {
-  private readonly endpoints = new Map<string, Endpoint & { previousSecret?: string }>();
+  private readonly endpoints = new Map<string, Endpoint & { previousSecret?: string; rotatedAt?: string }>();
   private readonly messages = new Map<string, { event: OutboundEvent; body: string }>();
   private readonly attempts = new Map<string, DeliveryAttempt[]>();
   private readonly idem = new IdempotencyStore<unknown>();
@@ -42,14 +42,16 @@ export class EventsSimulator implements EventsPort {
     })) as Endpoint;
   }
 
-  async rotateSecret(endpointId: string, key: string): Promise<Endpoint> {
-    return (await this.idem.run(key, async () => {
+  async rotateSecret(endpointId: string, key: string): Promise<RotatedEndpoint> {
+    await this.idem.run(key, async () => {
       const ep = this.mustEndpoint(endpointId);
-      const next = { ...ep, previousSecret: ep.secret, secret: newSecret(), previousSecretValidUntil: addMs(this.clock.now(), 24 * 3_600_000).toISOString() };
-      this.endpoints.set(endpointId, next);
-      const { previousSecret: _p, ...out } = next;
-      return out;
-    })) as Endpoint;
+      const now = this.clock.now();
+      this.endpoints.set(endpointId, { ...ep, previousSecret: ep.secret, secret: newSecret(), rotatedAt: now.toISOString(), previousSecretValidUntil: addMs(now, 24 * 3_600_000).toISOString() });
+      return true;
+    });
+    // A repeated key answers the endpoint as it is now.
+    const { previousSecret: _p, ...current } = this.mustEndpoint(endpointId);
+    return current as RotatedEndpoint;
   }
 
   async deleteEndpoint(endpointId: string, key: string): Promise<void> {
