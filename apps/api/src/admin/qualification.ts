@@ -51,7 +51,7 @@ const DIGIT_RUN = /[0-9]{7,}/;
 /** More digits than this in all, however split, looks like an ID or card number (an Israeli ID has 9, an IDF number 7). */
 const MAX_DIGITS = 6;
 /** Control (newline aside), format (bidi, zero-width) and separator characters. */
-const BAD_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+export const BAD_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const DECISION_KEYS = new Set(['revision', 'status', 'basis', 'evidenceRef', 'evidenceDocumentId', 'reasonCode', 'note']);
 const PAGE_DEFAULT = 25;
 const PAGE_MAX = 100;

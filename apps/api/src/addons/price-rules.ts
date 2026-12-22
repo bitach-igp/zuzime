@@ -151,25 +151,44 @@ export class PriceRules {
     return { rule: (await this.get(id))!, approval };
   }
 
-  /** The second finance approver; activation is audited. The proposer approving again is refused by the approvals service. */
+  /**
+   * The second finance approver. The decision, the activation and its audit entry are one transaction. Lock order: the request's
+   * row, the rule's row, the audit chain. The proposer approving again is refused by the approvals service.
+   */
   async approve(id: string, by: Approver, now: Date): Promise<{ rule: PriceRuleView; approval: ApprovalRequest }> {
     const { rule, req } = await this.proposal(id);
-    const approval = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'price_rule' });
-    if (approval.status !== 'approved') return { rule, approval };
-    await this.db.transaction(async (tx) => {
+    await this.refuseExpired(req, now);
+    const approval = await this.db.transaction(async (tx) => {
       const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
-      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'price_rule.activate', subject: `${rule.kind}:${rule.provider}`, reason: rule.reason ?? 'approved', before: null, after: { skuPattern: rule.skuPattern, marginBps: rule.marginBps, floor: rule.floor, roundTo99: rule.roundTo99, priority: rule.priority }, payload: { approvalId: approval.id, ruleId: rule.id } }, now, txDb);
-      await tx.query('update addons.price_rule set active = true, activated_at = $2 where id = $1 and not active and rejected_at is null', [id, now]);
+      const decided = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'price_rule', tx });
+      if (decided.status !== 'approved') return decided;
+      const done = await tx.query('update addons.price_rule set active = true, activated_at = $2 where id = $1 and not active and rejected_at is null', [id, now]);
+      if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This rule is no longer proposed');
+      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'price_rule.activate', subject: `${rule.kind}:${rule.provider}`, reason: rule.reason ?? 'approved', before: null, after: { skuPattern: rule.skuPattern, marginBps: rule.marginBps, floor: rule.floor, roundTo99: rule.roundTo99, priority: rule.priority }, payload: { approvalId: decided.id, ruleId: rule.id } }, now, txDb);
+      return decided;
     });
     return { rule: (await this.get(id))!, approval };
   }
 
-  /** Either finance member withdraws or refuses a proposal, with a reason; it never activates. */
+  /** Either finance member withdraws or refuses a proposal, with a reason; it never activates. The decision and the rule's state are one transaction. */
   async reject(id: string, by: Approver, reason: string, now: Date): Promise<{ rule: PriceRuleView; approval: ApprovalRequest }> {
     const { req } = await this.proposal(id);
-    const approval = await this.approvals.decide(req.id, by, 'reject', now, { expectedKind: 'price_rule', reason });
-    await this.db.query('update addons.price_rule set rejected_at = $2 where id = $1 and not active and rejected_at is null', [id, now]);
+    await this.refuseExpired(req, now);
+    const approval = await this.db.transaction(async (tx) => {
+      const decided = await this.approvals.decide(req.id, by, 'reject', now, { expectedKind: 'price_rule', reason, tx });
+      const done = await tx.query('update addons.price_rule set rejected_at = $2 where id = $1 and not active and rejected_at is null', [id, now]);
+      if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This rule is no longer proposed');
+      return decided;
+    });
     return { rule: (await this.get(id))!, approval };
+  }
+
+  /** A request past its time is marked expired on the service's own connection, so the mark stays when the refusal is answered. */
+  private async refuseExpired(req: ApprovalRequest, now: Date): Promise<void> {
+    if ((req.status === 'pending' || req.status === 'awaiting_second_approval') && Date.parse(req.expiresAt) <= now.getTime()) {
+      await this.approvals.expire(req.id, now);
+      throw new DomainError('IDEMPOTENCY_CONFLICT', 'Request expired');
+    }
   }
 
   private async proposal(id: string): Promise<{ rule: PriceRuleView; req: ApprovalRequest }> {

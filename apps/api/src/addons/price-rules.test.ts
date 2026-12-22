@@ -2,9 +2,9 @@
 // member activates it; until then it prices nothing. Support cannot propose; the proposer cannot approve; a bad
 // pattern, margin, floor, kind or missing reason answers 422; a rejected rule never activates. Once active, the
 // rule prices the eSIM vendor's plans the way the catalogue sync reads it.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
-import { money, type Currency } from '@zuz/domain';
+import { money, uuidv7, type Currency } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -12,7 +12,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { priceFor, type PriceRule } from './pricing.ts';
-import type { PriceRuleView } from './price-rules.ts';
+import { approvalSubject, parseRule, PriceRules, type PriceRuleView } from './price-rules.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -84,5 +84,79 @@ describe('add-on price rules (TST-MKT-002, T-0928)', () => {
     expect((await call(B, 'POST', `/admin/price-rules/${r.id}/approve`)).status).toBe(409);
     expect((await activeRules()).map((x) => x.id)).toEqual([proposed.id]);
     expect((await call(B, 'POST', '/admin/price-rules/not-a-rule/approve')).status).toBe(404);
+  });
+});
+
+describe('the approval and its effect are one (T-1894)', () => {
+  const finance = () => ({ partyId: uuidv7(NOW), role: 'finance', subject: `auth0|${uuidv7(NOW)}` });
+  const rules = () => new PriceRules(db, app.services.approvals, app.services.audit);
+  const propose = async () => (await rules().propose(parseRule(esimRule({ reason: 'T-1894' })), finance(), NOW)).rule.id;
+  const state = async (id: string) => {
+    const req = (await app.services.approvals.find('price_rule', approvalSubject(id)))!;
+    return {
+      rule: (await rules().get(id))!.state,
+      request: req.status,
+      decisions: (await db.query('select 1 from ops.approval_decision where request_id = $1', [req.id])).rows.length,
+      audit: (await db.query(`select 1 from audit.entry where action = 'price_rule.activate' and payload->>'ruleId' = $1`, [id])).rows.length,
+    };
+  };
+  const open = { rule: 'proposed', request: 'awaiting_second_approval', decisions: 1, audit: 0 };
+  const done = { rule: 'active', request: 'approved', decisions: 2, audit: 1 };
+  async function failing(event: 'insert' | 'update', table: string, work: () => Promise<void>): Promise<void> {
+    await db.query(`create or replace function public.t1894_fail() returns trigger language plpgsql as $$ begin raise exception 't1894 injected'; end $$`);
+    await db.query(`create trigger t1894_fail before ${event} on ${table} for each row execute function public.t1894_fail()`);
+    try {
+      await work();
+    } finally {
+      await db.query(`drop trigger t1894_fail on ${table}`);
+    }
+  }
+
+  it.each([['insert', 'audit.entry'], ['update', 'addons.price_rule']] as const)('a failing %s on %s leaves the proposal open; the same approver then activates it once', async (event, table) => {
+    const id = await propose();
+    const by = finance();
+    await failing(event, table, async () => expect(rules().approve(id, by, NOW)).rejects.toThrow('t1894 injected'));
+    expect(await state(id)).toEqual(open);
+    await rules().approve(id, by, NOW);
+    expect(await state(id)).toEqual(done);
+    await expect(rules().approve(id, by, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await state(id)).toEqual(done);
+  });
+
+  it('a failed rejection leaves the proposal open; the same person then rejects it', async () => {
+    const id = await propose();
+    const by = finance();
+    await failing('update', 'addons.price_rule', async () => expect(rules().reject(id, by, 'No', NOW)).rejects.toThrow('t1894 injected'));
+    expect(await state(id)).toEqual(open);
+    await rules().reject(id, by, 'No', NOW);
+    expect(await state(id)).toEqual({ rule: 'rejected', request: 'rejected', decisions: 2, audit: 0 });
+  });
+
+  it.each(['approve', 'reject'] as const)('%s of a request past its time is refused and it reads as expired', async (what) => {
+    const id = await propose();
+    const later = new Date(NOW.getTime() + 8 * 86_400_000);
+    await expect(what === 'approve' ? rules().approve(id, finance(), later) : rules().reject(id, finance(), 'No', later)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await state(id)).toEqual({ ...open, request: 'expired' });
+  });
+
+  it.each(['approve', 'reject'] as const)('%s of a rule that stopped being the one proposed leaves the request open', async (what) => {
+    const id = await propose();
+    const find = app.services.approvals.find.bind(app.services.approvals);
+    const spy = vi.spyOn(app.services.approvals, 'find').mockImplementationOnce(async (kind, subject) => {
+      await db.query('update addons.price_rule set rejected_at = $2 where id = $1', [id, NOW]);
+      return find(kind, subject);
+    });
+    await expect(what === 'approve' ? rules().approve(id, finance(), NOW) : rules().reject(id, finance(), 'No', NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    spy.mockRestore();
+    expect(await state(id)).toEqual({ ...open, rule: 'rejected' });
+  });
+
+  it('a first approval of a request that holds no decision does not complete it, and activates nothing', async () => {
+    const skip = vi.spyOn(app.services.approvals, 'decide').mockImplementationOnce(async (id) => (await app.services.approvals.get(id))!);
+    const id = await propose();
+    skip.mockRestore();
+    expect(await state(id)).toEqual({ ...open, decisions: 0 });
+    expect(await rules().approve(id, finance(), NOW)).toMatchObject({ rule: { state: 'proposed' }, approval: { status: 'awaiting_second_approval' } });
+    expect(await state(id)).toEqual(open);
   });
 });

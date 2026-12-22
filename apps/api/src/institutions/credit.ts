@@ -51,6 +51,9 @@ export async function owedByRun(client: SqlClient, run: { workflowId: string; me
   return money(unpaid * (run.total.minor / BigInt(run.memberCount)), run.total.currency);
 }
 
+/** The institution's credit lock, held to the end of the transaction: a run's start and a change of the limit take turns. */
+const lockCredit = (tx: SqlClient, institutionId: string) => tx.query(`select pg_advisory_xact_lock(hashtextextended('institution-credit:' || $1, 0))`, [institutionId]);
+
 export class InstitutionCredit {
   private readonly db: Database;
   private readonly approvals: ApprovalService;
@@ -109,7 +112,7 @@ export class InstitutionCredit {
   /** Runs `fn` in one transaction holding the institution's credit lock; the lock ends with the transaction. */
   withLock<T>(institutionId: string, fn: (tx: SqlClient) => Promise<T>): Promise<T> {
     return this.db.transaction(async (tx) => {
-      await tx.query(`select pg_advisory_xact_lock(hashtextextended('institution-credit:' || $1, 0))`, [institutionId]);
+      await lockCredit(tx, institutionId);
       return fn(tx);
     });
   }
@@ -152,25 +155,38 @@ export class InstitutionCredit {
     return req;
   }
 
-  /** The second admin's approval sets the limit; the proposer's own approval is refused (one decision per person). */
+  /**
+   * The second admin's approval sets the limit; the proposer's own approval is refused (one decision per person). The decision, the
+   * limit and its audit entry are one transaction. Lock order: the request's row, the institution's credit lock, the audit chain.
+   */
   async approve(requestId: string, actor: Approver, now: Date): Promise<{ request: ApprovalRequest; limit?: CreditLimit }> {
     const pre = isUuidShape(requestId) ? await this.approvals.get(requestId) : undefined;
     if (!pre || pre.kind !== 'credit_limit') throw new DomainError('NOT_FOUND', 'Credit limit proposal not found');
-    // The decision may have changed since the proposal.
-    if (pre.status === 'awaiting_second_approval') await this.kyb.require((pre.payload as unknown as LimitPayload).institutionId, 'credit');
-    const request = await this.approvals.decide(requestId, actor, 'approve', now, { expectedKind: 'credit_limit' });
-    if (request.status !== 'approved') return { request };
-    const p = request.payload as unknown as LimitPayload;
-    // Keyed by the approval: a replay after a crash writes the row once.
-    const r = await this.db.query('insert into ops.institution_credit_limit (id, institution_id, currency, limit_minor, approval_id, set_at) values ($1, $2, $3, $4, $5, $6) on conflict (approval_id) do nothing', [uuidv7(now), p.institutionId, p.currency, p.limitMinor, requestId, now]);
-    const before = await this.limitBefore(p.institutionId, p.currency, requestId);
-    if (r.rowCount) await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.credit.set', subject: p.institutionId, reason: p.reason, before: { currency: p.currency, limitMinor: before }, after: { currency: p.currency, limitMinor: p.limitMinor }, payload: { currency: p.currency, fromMinor: before, toMinor: p.limitMinor, requestId, proposedBy: pre.requestedBy, approvedBy: actor.partyId } }, now);
-    return { request, limit: { currency: p.currency, limit: { minor: p.limitMinor, currency: p.currency }, setAt: now.toISOString() } };
+    await this.refuseExpired(pre, now);
+    return this.db.transaction(async (tx) => {
+      const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
+      const request = await this.approvals.decide(requestId, actor, 'approve', now, { expectedKind: 'credit_limit', tx });
+      if (request.status !== 'approved') return { request };
+      const p = request.payload as unknown as LimitPayload;
+      await lockCredit(tx, p.institutionId);
+      // The decision may have changed since the proposal.
+      await this.kyb.require(p.institutionId, 'credit', tx);
+      const last = (await tx.query<{ limit_minor: string; set_at: string | Date }>('select limit_minor::text, set_at from ops.institution_credit_limit where institution_id = $1 and currency = $2 order by set_at desc, id desc limit 1', [p.institutionId, p.currency])).rows[0];
+      const before = last?.limit_minor ?? '0';
+      // The limit in force is the latest by set_at, so the one applied later is stamped later, whatever the callers' clocks read.
+      const setAt = last ? new Date(Math.max(now.getTime(), new Date(last.set_at).getTime() + 1)) : now;
+      await tx.query('insert into ops.institution_credit_limit (id, institution_id, currency, limit_minor, approval_id, set_at) values ($1, $2, $3, $4, $5, $6)', [uuidv7(now), p.institutionId, p.currency, p.limitMinor, requestId, setAt]);
+      await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.credit.set', subject: p.institutionId, reason: p.reason, before: { currency: p.currency, limitMinor: before }, after: { currency: p.currency, limitMinor: p.limitMinor }, payload: { currency: p.currency, fromMinor: before, toMinor: p.limitMinor, requestId, proposedBy: pre.requestedBy, approvedBy: actor.partyId } }, now, txDb);
+      return { request, limit: { currency: p.currency, limit: { minor: p.limitMinor, currency: p.currency }, setAt: setAt.toISOString() } };
+    });
   }
 
-  private async limitBefore(institutionId: string, currency: Currency, requestId: string): Promise<string> {
-    const r = await this.db.query<{ limit_minor: string }>('select limit_minor::text from ops.institution_credit_limit where institution_id = $1 and currency = $2 and approval_id <> $3 order by set_at desc, id desc limit 1', [institutionId, currency, requestId]);
-    return r.rows[0]?.limit_minor ?? '0';
+  /** A request past its time is marked expired on the service's own connection, so the mark stays when the refusal is answered. */
+  private async refuseExpired(req: ApprovalRequest, now: Date): Promise<void> {
+    if ((req.status === 'pending' || req.status === 'awaiting_second_approval') && Date.parse(req.expiresAt) <= now.getTime()) {
+      await this.approvals.expire(req.id, now);
+      throw new DomainError('IDEMPOTENCY_CONFLICT', 'Request expired');
+    }
   }
 
   private async requireInstitution(id: string): Promise<void> {
