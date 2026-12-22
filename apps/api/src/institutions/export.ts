@@ -8,7 +8,8 @@ import { format, money, toWire, type Currency, type Money } from '@zuz/domain';
 import { DomainError } from '@zuz/domain';
 import type { Database } from '../db.ts';
 import { SYSTEM_OWNER } from '../ledger/accounts.ts';
-import { ok, requireRole, route, type Handler } from '../http.ts';
+import { ok, route, type Handler } from '../http.ts';
+import { institutionStaff, type StaffOf } from './staff-role.ts';
 
 export type ExportKind = 'allowance' | 'fee' | 'payout' | 'deposit' | 'reversal';
 
@@ -335,11 +336,11 @@ export function exportFile(e: MonthlyExport, fmt: 'csv' | 'xlsx'): ExportFile {
 }
 
 /** GET /institutions/{id}/collections/export?month=YYYY-MM&format=csv|xlsx[&currency=ILS] for the institution's staff. */
-export function exportHandler(db: Database, staffInstitution: (partyId: string) => Promise<string | undefined>): Handler {
+export function exportHandler(db: Database, staffOf: StaffOf): Handler {
   return route(async (req) => {
-    const principal = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
+    const { staff } = await institutionStaff(req, staffOf);
     const institutionId = req.params['id'] ?? '';
-    if ((await staffInstitution(principal.partyId)) !== institutionId) throw new DomainError('FORBIDDEN', 'Not staff of this institution');
+    if (staff?.institutionId !== institutionId) throw new DomainError('FORBIDDEN', 'Not staff of this institution');
     const month = String(req.query['month'] ?? '');
     if (!MONTH.test(month)) throw new DomainError('VALIDATION_FAILED', 'month must be YYYY-MM');
     const fmt = req.query['format'];
