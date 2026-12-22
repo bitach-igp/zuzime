@@ -200,6 +200,14 @@ export interface KybView {
   pendingApproval?: { id: string; status: string; outcome: KybStatus; risk?: Risk | undefined; proposedByMe: boolean } | undefined;
 }
 
+export type KybRole = 'board' | 'control' | 'signatory';
+
+/** A person compliance adds to an institution's KYB record (T-1796). The name is staff text. */
+export interface KybPersonInput {
+  fullName: string;
+  roles: KybRole[];
+}
+
 export interface KybDecisionInput {
   status: KybStatus;
   risk?: Risk | undefined;
@@ -414,6 +422,8 @@ export interface AdminData {
 
   /** An institution's KYB record (T-0926); `by` decides whether they proposed the pending high-risk approval. */
   getKyb(institutionId: string, by: AdminActor): Promise<KybView | undefined>;
+  /** Compliance adds a person (T-1796); a retry with the same key and name adds no second one. */
+  addKybPerson(institutionId: string, input: KybPersonInput, key: string, by: AdminActor, now: Date): Promise<void>;
   /** Compliance disposes of a screening hit once, as a false positive or a true match, with a note. */
   disposeKybCheck(checkId: string, outcome: 'false_positive' | 'true_match', note: string, by: AdminActor, now: Date): Promise<void>;
   /** Compliance decides; a high-risk approval waits for a second compliance member instead. */

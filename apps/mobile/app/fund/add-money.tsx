@@ -11,18 +11,15 @@ import { t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useOpener } from '../../src/linking.ts';
 import { useTheme } from '../../src/theme.ts';
-import { createAddMoneyModel, crossCurrency, fmt, methodsFor, parseAmount, type AddMoneyModel, type PaymentSheet } from './add-money.model.ts';
+import { createAddMoneyModel, crossCurrency, fmt, offeredMethods, parseAmount, type AddMoneyModel } from './add-money.model.ts';
 
 const CURRENCIES: readonly Currency[] = ['USD', 'ILS'];
-
-/** No provider sheet is bound yet: a load that needs the payer stops here and says so (live adapters add it). */
-export const noPaymentSheet: PaymentSheet = { present: async () => 'cancelled' };
 
 export function useAddMoneyModel(): AddMoneyModel {
   const api = useApi();
   const now = useNow();
   const opener = useOpener();
-  return useMemo(() => createAddMoneyModel({ fund: api.fund, fx: api.fx, capabilities: () => api.club.getCapabilities(), paymentSheet: noPaymentSheet, opener, newKey: uuidv7, now }), [api, now, opener]);
+  return useMemo(() => createAddMoneyModel({ fund: api.fund, fx: api.fx, capabilities: () => api.club.getCapabilities(), opener, newKey: uuidv7, now }), [api, now, opener]);
 }
 
 export default function AddMoneyScreen() {
@@ -78,11 +75,12 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
   const parsed = parseAmount(s.amountText, s.currency);
   const amount = 'amount' in parsed ? fmt(parsed.amount, locale) : '';
   const needsQuote = crossCurrency(s) && !s.quote;
+  const offered = offeredMethods(s);
   const footer = s.pending ? (
     <Button label={t('fund.hosted.check', locale)} onPress={() => void model.checkPending()} loading={s.busy} testID="fund-hosted-check" />
   ) : s.receipt ? (
     <Button label={t('fund.again', locale)} variant="secondary" onPress={model.startOver} testID="fund-again" />
-  ) : needsQuote ? (
+  ) : !s.method ? undefined : needsQuote ? (
     <Button label={t('fund.quote.get', locale)} onPress={() => void model.requote()} loading={s.busy} disabled={!s.amountText.trim()} testID="fund-quote" />
   ) : (
     <Button label={t('fund.confirm', locale, { amount })} onPress={() => void model.confirm()} loading={s.busy} disabled={!amount || !s.memberPartyId || (s.method === 'hosted' && !s.consent)} testID="fund-confirm" />
@@ -119,31 +117,41 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
           ) : s.members.length === 0 ? (
             <Banner tone="info" body={t('fund.member.none', locale)} testID="fund-no-member" />
           ) : null}
-          <Card>
-            <TextField label={t('fund.amount.label', locale)} value={s.amountText} onChangeText={model.setAmount} keyboardType="decimal-pad" testID="fund-amount" />
-            <Txt variant="caption" tone="secondary">{t('fund.currency.label', locale)}</Txt>
-            <Choice options={CURRENCIES} value={s.currency} label={(c) => c} onChoose={(c) => void model.setCurrency(c)} testID="fund-currency" />
-            <Txt variant="caption" tone="secondary">{t('fund.purse.label', locale)}</Txt>
-            <Choice options={CURRENCIES} value={s.purse} label={(c) => t(`fund.purse.${c}`, locale)} onChoose={(c) => void model.setPurse(c)} testID="fund-purse" />
-          </Card>
-          {s.quote ? (
-            <Card testID="fund-quote-card">
-              <Txt variant="title2">{t('fund.quote.lands', locale, { credited: fmt({ minor: BigInt(s.quote.total.minor), currency: s.quote.total.currency }, locale) })}</Txt>
-              <Txt tone="secondary">{t('fund.quote.rate', locale, { rate: s.quote.rate, version: s.quote.rateVersion ?? '—' })}</Txt>
-              <Txt variant="caption" tone="secondary" testID="fund-countdown">{t('fund.quote.countdown', locale, { s: s.secondsLeft })}</Txt>
-            </Card>
-          ) : null}
-          <Card>
-            <Txt variant="caption" tone="secondary">{t('fund.method.label', locale)}</Txt>
-            <Choice options={methodsFor(s.achEnabled, s.members.find((m) => m.partyId === s.memberPartyId)?.self === true)} value={s.method} label={(m) => t(`fund.method.${m}`, locale)} onChoose={model.setMethod} testID="fund-method" />
-            {s.method === 'ach' ? <Banner tone="warning" body={t('fund.ach.notice', locale)} testID="fund-ach-notice" /> : null}
-            {s.method === 'hosted' ? (
-              <>
-                <Banner tone="info" body={t('fund.hosted.notice', locale)} testID="fund-hosted-notice" />
-                <Toggle label={t('fund.hosted.consent', locale)} hint={t('fund.hosted.consent.hint', locale)} value={s.consent} onChange={model.setConsent} testID="fund-hosted-consent" />
-              </>
-            ) : null}
-          </Card>
+          {!s.method ? (
+            s.members.length > 0 ? <Banner tone="info" body={t('fund.unavailable', locale)} testID="fund-unavailable" /> : null
+          ) : (
+            <>
+              <Card>
+                <TextField label={t('fund.amount.label', locale)} value={s.amountText} onChangeText={model.setAmount} keyboardType="decimal-pad" testID="fund-amount" />
+                <Txt variant="caption" tone="secondary">{t('fund.currency.label', locale)}</Txt>
+                <Choice options={CURRENCIES} value={s.currency} label={(c) => c} onChoose={(c) => void model.setCurrency(c)} testID="fund-currency" />
+                <Txt variant="caption" tone="secondary">{t('fund.purse.label', locale)}</Txt>
+                <Choice options={CURRENCIES} value={s.purse} label={(c) => t(`fund.purse.${c}`, locale)} onChoose={(c) => void model.setPurse(c)} testID="fund-purse" />
+              </Card>
+              {s.quote ? (
+                <Card testID="fund-quote-card">
+                  <Txt variant="title2">{t('fund.quote.lands', locale, { credited: fmt({ minor: BigInt(s.quote.total.minor), currency: s.quote.total.currency }, locale) })}</Txt>
+                  <Txt tone="secondary">{t('fund.quote.rate', locale, { rate: s.quote.rate, version: s.quote.rateVersion ?? '—' })}</Txt>
+                  <Txt variant="caption" tone="secondary" testID="fund-countdown">{t('fund.quote.countdown', locale, { s: s.secondsLeft })}</Txt>
+                </Card>
+              ) : null}
+              <Card>
+                <Txt variant="caption" tone="secondary">{t('fund.method.label', locale)}</Txt>
+                {offered.length === 1 ? (
+                  <Txt testID="fund-method-only">{t(`fund.method.${s.method}`, locale)}</Txt>
+                ) : (
+                  <Choice options={offered} value={s.method} label={(m) => t(`fund.method.${m}`, locale)} onChoose={model.setMethod} testID="fund-method" />
+                )}
+                {s.method === 'ach' ? <Banner tone="warning" body={t('fund.ach.notice', locale)} testID="fund-ach-notice" /> : null}
+                {s.method === 'hosted' ? (
+                  <>
+                    <Banner tone="info" body={t('fund.hosted.notice', locale)} testID="fund-hosted-notice" />
+                    <Toggle label={t('fund.hosted.consent', locale)} hint={t('fund.hosted.consent.hint', locale)} value={s.consent} onChange={model.setConsent} testID="fund-hosted-consent" />
+                  </>
+                ) : null}
+              </Card>
+            </>
+          )}
           <Button label={t('fund.autoReload.link', locale)} variant="tertiary" onPress={() => router.push('/fund/auto-reload')} testID="fund-auto-reload" />
         </>
       )}

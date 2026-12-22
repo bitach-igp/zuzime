@@ -27,6 +27,8 @@ import { AuthenticatorProvider, seededAuthenticator, webAuthnAuthenticator, type
 import { nativeBindings, type NativeBindings } from '../src/native-bindings';
 import { expectedRpId, nativeAuthenticator } from '../src/native-passkeys.ts';
 import { secureInstallIdStore, secureSession } from '../src/secure-session.ts';
+import { createSeenStore, SeenStoreProvider } from '../src/seen-store.ts';
+import type { IntentSeenStore } from './intent.model.ts';
 import { withPush, type PushRegistrar } from '../src/push.ts';
 import { createSessionRefresher, sdkRefresh } from '../src/session-refresh.ts';
 import { installId, memorySession, SessionProvider, type Session } from '../src/session.ts';
@@ -58,6 +60,8 @@ export interface RootDeps {
   opener: Opener;
   locale: Locale;
   device: Device;
+  /** Where the one-time prompts are remembered (T-1758); absent: in memory for the run. */
+  seenStore?: IntentSeenStore | undefined;
   /** Held while the member owes a consent (T-0062). */
   consent: ConsentGate;
   personas?: PersonaPicker | undefined;
@@ -202,6 +206,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
           <SharedAppearanceProvider value={shared}>
             <ConsentGateProvider value={deps.consent}>
               <SessionProvider value={deps.session}>
+               <SeenStoreProvider value={deps.seenStore}>
                 <AuthenticatorProvider value={deps.authenticator}>
                   <OpenerProvider value={deps.opener}>
                     <DeviceProvider value={deps.device}>
@@ -229,6 +234,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                     </DeviceProvider>
                   </OpenerProvider>
                 </AuthenticatorProvider>
+               </SeenStoreProvider>
               </SessionProvider>
             </ConsentGateProvider>
           </SharedAppearanceProvider>
@@ -475,6 +481,7 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
     locale: platform.language?.startsWith('he') ? 'he' : 'en',
     // A phone answers from its own modules (T-1254); web and tests keep the browser's.
     device: platform.native?.device ?? webDevice(platform.navigator),
+    seenStore: createSeenStore({ secure, storage: platform.storage }),
     consent: createConsentGate(),
     appearance: createSharedAppearance(),
     ...(restore ? { restore } : {}),
