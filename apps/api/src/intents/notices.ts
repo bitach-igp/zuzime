@@ -74,7 +74,7 @@ interface Waiting {
   tries: number;
 }
 
-/** `skipped`: nothing for this member. `finished`: closed with no send. `answered`: the port said. `unknown`: a claimed attempt did not end. */
+/** `skipped`: nothing for this member. `finished`: ended without asking the port. `answered`: the port said. `unknown`: a claimed attempt did not end. */
 type Handled = 'skipped' | 'finished' | 'answered' | 'unknown';
 
 export class NotifyIntentsJob {
@@ -186,7 +186,7 @@ export class NotifyIntentsJob {
         out.failed += 1;
         out.gaveUp += claim.filter((i) => i.tries + 1 >= ATTEMPTS_PER_PROPOSAL).length;
       }
-      return 'answered';
+      return push || phone ? 'answered' : 'finished';
     } catch {
       out.failed += 1;
       return 'unknown';

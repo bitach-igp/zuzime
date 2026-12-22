@@ -451,6 +451,13 @@ describe('the proposal notice job (TST-AGT-006, TST-NOT-001)', () => {
     expect(calls).toHaveLength(9);
   });
 
+  it('a member the port was never asked about does not start that count again', async () => {
+    for (let i = 0; i < 8; i += 1) await propose(await member(i === 2 ? { token: null, phone: '' } : {}), { expiresAt: at((i + 1) * HOUR) });
+    answer = down;
+    expect(await job().run()).toEqual({ ...zero, failed: 6 });
+    expect(calls).toHaveLength(5);
+  });
+
   it('counts an attempt that did not end towards the run cap', async () => {
     for (let i = 0; i < 3; i += 1) await propose(await member());
     answer = down;
