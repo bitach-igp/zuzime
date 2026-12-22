@@ -10,7 +10,8 @@ import { DomainError, money, toWire, type Currency } from '@zuz/domain';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
-import { ok, requireIdempotencyKey, requirePrincipal, requireRole, route, type Handler } from '../http.ts';
+import { ok, requireIdempotencyKey, requirePrincipal, route, type Handler } from '../http.ts';
+import { institutionStaff, type StaffOf } from './staff-role.ts';
 import type { Database } from '../db.ts';
 import type { AccountService } from '../ledger/accounts.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
@@ -221,7 +222,7 @@ export class CollectionsService {
 }
 
 /** /fee-items for members; /institutions/{id}/collections for the institution's staff. */
-export function collectionsHandlers(collections: CollectionsService, stepUp: StepUpService, staffInstitution: (partyId: string) => Promise<string | undefined>): Record<string, Handler> {
+export function collectionsHandlers(collections: CollectionsService, stepUp: StepUpService, staffOf: StaffOf): Record<string, Handler> {
   return {
     listFeeItems: route(async (req) => ok(await collections.listForMember(requirePrincipal(req).partyId))),
     payFeeItem: route(async (req) => {
@@ -232,9 +233,9 @@ export function collectionsHandlers(collections: CollectionsService, stepUp: Ste
       return ok(await collections.pay(p.partyId, req.params['id'] ?? '', req.now));
     }),
     listCollections: route(async (req) => {
-      const principal = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
+      const { staff } = await institutionStaff(req, staffOf);
       const institutionId = req.params['id'] ?? '';
-      if ((await staffInstitution(principal.partyId)) !== institutionId) throw new DomainError('FORBIDDEN', 'Not staff of this institution');
+      if (staff?.institutionId !== institutionId) throw new DomainError('FORBIDDEN', 'Not staff of this institution');
       const month = String(req.query['month'] ?? '');
       if (!MONTH.test(month)) throw new DomainError('VALIDATION_FAILED', 'month must be YYYY-MM');
       return ok(await collections.listForInstitution(institutionId, month));
