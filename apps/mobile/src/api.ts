@@ -148,6 +148,18 @@ export interface GrantsApi {
   revokeAgentGrant(id: string): Promise<void>;
 }
 
+export type HelpCase = Schemas['HelpCase'];
+export type HelpCaseKind = Schemas['HelpCaseKind'];
+export type HelpCaseThread = Schemas['HelpCaseThread'];
+export type HelpMessage = Schemas['HelpMessage'];
+/** T-1859 (REQ-MKT-001): the member's own help cases. The two writes need `concierge.partner` (FEATURE_OFF) and a key; reads stay with it off. */
+export interface HelpApi {
+  list(cursor?: string): Promise<{ items: readonly HelpCase[]; nextCursor?: string }>;
+  open(input: { kind: HelpCaseKind; message: string }, idempotencyKey: string): Promise<HelpCase>;
+  get(id: string): Promise<HelpCaseThread>;
+  reply(id: string, message: string, idempotencyKey: string): Promise<HelpMessage>;
+}
+
 /** M06 identity verification (T-0408): start a T2 session and poll where it stands. */
 export interface KycApi {
   status(): Promise<KycStatus>;
@@ -425,6 +437,7 @@ export interface Api {
   agent: AgentApi;
   auth: AuthApi;
   club: ClubApi;
+  help: HelpApi;
   kyc: KycApi;
   cards: CardsApi;
   pay: PayApi;
@@ -493,6 +506,12 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
       listCatalogue: () => client.get('/catalogue'),
       createAddonOrder: ({ sku }, idempotencyKey) => client.post('/addon-orders', { body: { sku, quantity: 1 }, idempotencyKey }),
       getCapabilities: () => client.get('/me/capabilities'),
+    },
+    help: {
+      list: (cursor) => client.get('/help/cases', cursor ? { query: { cursor } } : {}),
+      open: (input, idempotencyKey) => client.post('/help/cases', { body: input, idempotencyKey }),
+      get: (id) => client.get('/help/cases/{id}', { path: { id } }),
+      reply: (id, message, idempotencyKey) => client.post('/help/cases/{id}/messages', { path: { id }, body: { message }, idempotencyKey }),
     },
     kyc: {
       status: () => client.get('/kyc/status'),

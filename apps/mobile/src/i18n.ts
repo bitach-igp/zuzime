@@ -159,6 +159,39 @@ const en = {
   'help.faq.sub': 'Cards and transfers',
   'help.emergency': 'Emergency',
   'help.emergency.sub': 'Call our emergency line',
+  // T-1859: help cases.
+  'help.write': 'Write to us',
+  'help.write.sub': 'Your messages with our support',
+  'helpCases.title': 'Write to us',
+  'helpCases.new': 'New request',
+  'helpCases.empty': 'You have no requests yet.',
+  'helpCases.more': 'Show older requests',
+  'helpCases.kind.help': 'General help',
+  'helpCases.kind.lost_card': 'A lost card',
+  'helpCases.kind.travel': 'Travel',
+  'helpCases.state.opening': 'Not confirmed yet',
+  'helpCases.state.open': 'Open',
+  'helpCases.state.in_progress': 'In progress',
+  'helpCases.state.resolved': 'Resolved',
+  'helpCases.state.closed': 'Closed',
+  'helpCases.form.warning': 'Do not write card numbers, security codes or medical details.',
+  'helpCases.form.emergency': 'In an emergency, do not write here. Use the emergency call in Help.',
+  'helpCases.form.card': 'Freeze your card on the card screen',
+  'helpCases.message': 'Your message',
+  'helpCases.reply': 'Your reply',
+  'helpCases.count': '{count} of {max} characters',
+  'helpCases.send': 'Send',
+  'helpCases.from.member': 'You',
+  'helpCases.from.support': 'Support',
+  'helpCases.closed': 'This request is closed. Start a new one if you need more help.',
+  'helpCases.notFound': 'This request was not found.',
+  'helpCases.error.unknown': 'We could not confirm that this reached support. Try again: it will not be added twice.',
+  'helpCases.error.notSent': 'This was not sent. Please try again.',
+  'helpCases.error.openLimit': 'You already have 3 open requests. Write in one of them.',
+  'helpCases.error.replyLimit': 'You have sent many messages in the last hour. Try again later.',
+  'helpCases.error.invalid': 'Write a message of up to 500 characters.',
+  'helpCases.error.off': 'New messages cannot be sent from the app now. You can still read your earlier ones.',
+  'helpCases.error.conflict': 'This request cannot take this message now. Check its messages to see what arrived.',
 
   'emergency.title': 'Emergency',
   'emergency.subtitle': 'One tap calls our emergency line.',
@@ -1328,6 +1361,70 @@ const he: Record<CopyKey, string> = {
   'help.emergency': 'חירום',
   // DRAFT, unreviewed (T-1856): joins the open Hebrew copy review.
   'help.emergency.sub': 'שיחה לקו החירום',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'help.write': 'כתבו לנו',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'help.write.sub': 'ההודעות שלכם עם התמיכה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.title': 'כתבו לנו',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.new': 'פנייה חדשה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.empty': 'עדיין אין לכם פניות.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.more': 'הצגת פניות ישנות יותר',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.kind.help': 'עזרה כללית',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.kind.lost_card': 'כרטיס שאבד',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.kind.travel': 'נסיעות',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.state.opening': 'עדיין לא אושרה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.state.open': 'פתוחה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.state.in_progress': 'בטיפול',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.state.resolved': 'טופלה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.state.closed': 'סגורה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.form.warning': 'אל תכתבו מספרי כרטיס, קודים או פרטים רפואיים.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.form.emergency': 'במקרה חירום אל תכתבו כאן. השתמשו בשיחת החירום שבמסך העזרה.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.form.card': 'הקפאת הכרטיס במסך הכרטיס',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.message': 'ההודעה שלכם',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.reply': 'התשובה שלכם',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.count': '{count} מתוך {max} תווים',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.send': 'שליחה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.from.member': 'אתם',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.from.support': 'התמיכה',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.closed': 'הפנייה סגורה. אם אתם צריכים עוד עזרה, פתחו פנייה חדשה.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.notFound': 'הפנייה לא נמצאה.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.unknown': 'לא הצלחנו לוודא שההודעה הגיעה לתמיכה. נסו שוב: היא לא תתווסף פעמיים.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.notSent': 'ההודעה לא נשלחה. נסו שוב.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.openLimit': 'כבר יש לכם 3 פניות פתוחות. כתבו באחת מהן.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.replyLimit': 'שלחתם הרבה הודעות בשעה האחרונה. נסו שוב מאוחר יותר.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.invalid': 'כתבו הודעה של עד 500 תווים.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.off': 'כרגע אי אפשר לשלוח הודעות חדשות מהאפליקציה. אפשר עדיין לקרוא את ההודעות הקודמות.',
+  // DRAFT, unreviewed (T-1859): joins the open Hebrew copy review.
+  'helpCases.error.conflict': 'אי אפשר להוסיף כרגע את ההודעה לפנייה. בדקו בהודעות מה הגיע.',
 
   'emergency.title': 'חירום',
   // DRAFT, unreviewed (T-1856): joins the open Hebrew copy review.
