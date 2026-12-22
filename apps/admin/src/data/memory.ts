@@ -147,7 +147,10 @@ export function memoryAdminData(): AdminData {
     ...kyb.checks.filter((c) => c.result === 'hit' && !c.disposition).map((c) => `${c.kind}_hit_undisposed:${c.id}`),
     ...kyb.checks.filter((c) => c.kind === 'sanctions' && c.disposition?.outcome === 'true_match').map((c) => `sanctions_true_match:${c.id}`),
     ...kyb.people.filter((p) => p.roles.includes('control') && p.kycTier !== 'T2').map((p) => `control_person_not_t2:${p.id}`),
+    ...kyb.people.flatMap((p) => (['sanctions', 'pep'] as const).filter((kind) => !kyb.checks.some((c) => c.kind === kind && c.personId === p.id)).map((kind) => `${kind}_not_screened:${p.id}`)),
   ];
+  /** The people added from the form, by its key, as the API answers a retry (T-1796). */
+  const addedPeople = new Map<string, { institutionId: string; fullName: string }>();
   const requireCompliance = (by: AdminActor) => {
     if (!by.roles.includes('compliance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz compliance decides KYB');
   };
@@ -379,6 +382,22 @@ export function memoryAdminData(): AdminData {
     async getKyb(id, by) {
       if (id !== yeshiva.id) return undefined;
       return structuredClone({ ...kyb, blocking: blocking(), ...(pending ? { pendingApproval: { id: pending.id, status: pending.status, outcome: pending.outcome, risk: pending.risk, proposedByMe: pending.proposer === by.subject } } : {}) });
+    },
+    async addKybPerson(institutionId, input, key, by, now) {
+      requireCompliance(by);
+      if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
+      const fullName = input.fullName.trim();
+      if (!fullName || fullName.length > 200 || !input.roles.length) throw new AdminDataError('INVALID', 'A person has a name of 1 to 200 characters and a role');
+      if (key.length < 8 || key.length > 128) throw new AdminDataError('INVALID', 'The idempotency key must be 8 to 128 characters');
+      const again = addedPeople.get(key);
+      if (again) {
+        if (again.institutionId !== institutionId || again.fullName !== fullName) throw new AdminDataError('CONFLICT', 'This Idempotency-Key added a different person');
+        return;
+      }
+      addedPeople.set(key, { institutionId, fullName });
+      const id = `kyb-p-${kyb.people.length + 1}`;
+      kyb.people.push({ id, fullName, roles: [...new Set(input.roles)] });
+      log(by, 'institution.kyb.person.add', yeshiva.id, now, id);
     },
     async disposeKybCheck(checkId, outcome, note, by, now) {
       requireCompliance(by);

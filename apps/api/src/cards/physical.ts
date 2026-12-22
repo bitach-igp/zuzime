@@ -4,7 +4,7 @@
 // shipment or the PIN: the address goes to the processor once, tracking and the activation stamp are
 // read back from it, and the PIN is set inside the processor's SDK so it never reaches this API.
 import { DomainError, uuidv7 } from '@zuz/domain';
-import { CardIssuingError, DEFAULT_SHIP_TO_COUNTRIES, type Card, type CardIssuingPort } from '@zuz/ports';
+import { CardIssuingError, DEFAULT_SHIP_TO_COUNTRIES, type Card, type CardIssuingPort, type CardShipTo } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import type { KycService } from '../kyc/service.ts';
@@ -17,15 +17,7 @@ export const CLOSE_MARKER = 'card.closed';
 export type CloseReason = 'lost' | 'stolen' | 'damaged' | 'other';
 export const physicalWorkflowId = (partyId: string, idempotencyKey: string): string => `card-physical:${partyId}:${idempotencyKey}`;
 
-export interface ShipTo {
-  name: string;
-  line1: string;
-  line2?: string;
-  city: string;
-  region?: string;
-  postalCode: string;
-  country: 'US' | 'IL';
-}
+export type ShipTo = CardShipTo;
 
 export interface Shipping {
   trackingUrl?: string;
@@ -114,8 +106,8 @@ export class PhysicalCardService {
     const cardholder = await this.db.query<{ cardholder_id: string }>(`select cardholder_id from cards.card where party_id = $1 order by issued_at desc limit 1`, [partyId]);
     const approved = await this.db.query<{ session_id: string }>(`select session_id from identity.kyc_session where party_id = $1 and tier = 'T2' and status = 'approved' order by decided_at desc limit 1`, [partyId]);
     const cardholderId = cardholder.rows[0]?.cardholder_id ?? (await this.provider(() => this.port.createCardholder({ partyId, kycSessionId: approved.rows[0]!.session_id }, `${wf}:cardholder`))).cardholderId;
-    // The port carries the shipping country today; the processor adapter takes the full address alongside it.
-    const card = await this.provider(() => this.port.issueCard({ cardholderId, type: 'physical', controls: DEFAULT_VIRTUAL_CONTROLS, shipTo: { country: shipTo.country } }, `${wf}:card`));
+    // The address goes to the issuing port and nowhere else.
+    const card = await this.provider(() => this.port.issueCard({ cardholderId, type: 'physical', controls: DEFAULT_VIRTUAL_CONTROLS, shipTo }, `${wf}:card`));
     await provisionPendingAccounts(this.db, partyId); // T-0413: the authorisation path only reads accounts
     const r = await this.db.query<Row>(
       `insert into cards.card (id, party_id, processor, processor_card_id, cardholder_id, type, status, last4, currency, controls, locked_by_funder, workflow_id, issued_at, updated_at)
