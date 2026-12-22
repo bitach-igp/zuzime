@@ -23,6 +23,10 @@ export const ACCESS_HEADER = 'x-zuz-console-access';
 /** A step-up token (5 minutes, REQ-AUTH-006) for the next money action; httpOnly like the pair. */
 export const STEP_UP_COOKIE = 'zuz_console_stepup';
 
+/** A staff invite's token, kept from the link until it is accepted or set aside (T-1802). */
+export const INVITE_COOKIE = 'zuz_console_invite';
+const INVITE_COOKIE_SECONDS = 30 * 60;
+
 export interface SessionCookies {
   access?: string | undefined;
   refresh?: string | undefined;
@@ -106,6 +110,12 @@ export function cookieWrites(write: TokenPair | 'clear' | undefined, environment
     { name: REFRESH_COOKIE, value: write.refreshToken, options: cookieOptions(environment, REFRESH_COOKIE_SECONDS) },
   ];
 }
+
+/** Keeps the invite token for 30 minutes, or ends it. Apart from the pair: it has to outlast a sign-in. */
+export const inviteCookie = (token: string, environment: string): CookieWrite =>
+  token === 'clear'
+    ? { name: INVITE_COOKIE, value: '', options: cookieOptions(environment, 0) }
+    : { name: INVITE_COOKIE, value: token, options: cookieOptions(environment, INVITE_COOKIE_SECONDS) };
 
 /** The landing travels to the pages URI-encoded: institution names are not ASCII, header values must be. */
 export const encodeLanding = (l: Landing): string => encodeURIComponent(JSON.stringify(l));

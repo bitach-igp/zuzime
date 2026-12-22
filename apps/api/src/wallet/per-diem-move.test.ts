@@ -5,12 +5,13 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { MemberAccountError, MemberAccountSimulator, type MoveInput, type MoveResult, type MoveStatusView } from '@zuz/ports';
 import { StaticFlags } from '../billing/capabilities.ts';
+import { DatabaseUnavailableError } from '../db.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
 import type { TransferEvent } from '../transfers/state-machine.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
-import { legKey, legMemo, runPerDiemMove, stuckCaseKey, type PerDiemMoveDeps } from './per-diem-move.ts';
+import { legKey, legMemo, NOT_SENT, parseMoveNote, refuseUnsentMove, runPerDiemMove, stuckCaseKey, type PerDiemMoveDeps } from './per-diem-move.ts';
 
 const NOW = new Date('2026-12-07T09:00:00Z');
 const PROVIDER = 'crowded';
@@ -578,5 +579,150 @@ describe('the per-diem move workflow (T-1163)', () => {
       expect(sim.moves).toHaveLength(calls);
       expect(await casesOf(w.wf)).toHaveLength(1);
     });
+  });
+});
+
+describe('refuseUnsentMove: a move that sent nothing is closed so it can never leave later (T-1733, TST-PAY-012)', () => {
+  const unsent = (w: World) => ({ workflowId: w.wf, fromPartyId: w.senderParty, senderEnrolmentId: w.sender, recipientEnrolmentId: w.recipient, amount: w.input.amount });
+  const refuse = (w: World) => refuseUnsentMove(w.deps, unsent(w), NOW);
+  const legsOf = async (w: World) => (await transfersOf(w.wf)).map((x) => [legName(x.idempotency_key), x.state, x.failure_code]);
+  const anyCase = async (w: World) => (await db.query(`select 1 from ops.case where payload->>'workflowId' = $1 or dedupe_key like '%' || $1`, [w.wf])).rows.length;
+  const CLOSED = 'This move was closed before it was sent';
+  /** The `out` leg as a run writes it, left `created` (a run that died between create and submit). */
+  const createdOut = async (w: World) => {
+    class Dies extends TransferService {
+      override async apply(..._a: Parameters<TransferService['apply']>): Promise<never> {
+        throw new Error('process died');
+      }
+    }
+    await expect(runPerDiemMove({ ...w.deps, transfers: new Dies(db) }, w.input, NOW)).rejects.toThrow('process died');
+    expect(await legsOf(w)).toEqual([['out', 'created', null]]);
+  };
+
+  it('with no leg it makes the `out` leg and fails it NOT_SENT; a run afterwards asks the bank nothing', async () => {
+    const w = await world();
+    expect(NOT_SENT).toBe('NOT_SENT');
+    expect(await refuse(w)).toBe(true);
+    expect(await legsOf(w)).toEqual([['out', 'failed', 'NOT_SENT']]);
+    const row = (await db.query<{ from_party_id: string; to_party_id: string | null; amount_minor: string; note: string }>('select from_party_id, to_party_id, amount_minor, note from ops.transfer where idempotency_key = $1', [legKey(w.wf, 'out')])).rows[0]!;
+    expect(row).toMatchObject({ from_party_id: w.senderParty, to_party_id: null });
+    expect(BigInt(row.amount_minor)).toBe(2_500n);
+    expect(parseMoveNote(row.note)).toMatchObject({ senderEnrolmentId: w.sender, recipientEnrolmentId: w.recipient });
+    const e = await code(outcome(w));
+    expect([e.code, e.message]).toEqual(['IDEMPOTENCY_CONFLICT', CLOSED]);
+    expect(sim.moves).toHaveLength(0);
+    expect(await anyCase(w)).toBe(0);
+    // A second refusal changes nothing.
+    expect(await refuse(w)).toBe(false);
+    expect(await legsOf(w)).toEqual([['out', 'failed', 'NOT_SENT']]);
+  });
+
+  it('with a `created` leg it fails that leg, and a run afterwards asks the bank nothing', async () => {
+    const w = await world();
+    await createdOut(w);
+    expect(await refuse(w)).toBe(true);
+    expect(await legsOf(w)).toEqual([['out', 'failed', 'NOT_SENT']]);
+    expect((await code(outcome(w))).message).toBe(CLOSED);
+    expect(sim.moves).toHaveLength(0);
+    expect(await anyCase(w)).toBe(0);
+  });
+
+  it('with a leg already past `created` it answers false and changes nothing', async () => {
+    const submitted = await world();
+    sim.pendingPayment(legKey(submitted.wf, 'out'));
+    expect((await outcome(submitted)).status).toBe('pending');
+    const settled = await world();
+    expect((await outcome(settled)).status).toBe('settled');
+    const held = await world();
+    await createdOut(held);
+    const id = (await held.deps.transfers.byKey(legKey(held.wf, 'out')))!.id;
+    await held.deps.transfers.apply(id, 'submit', NOW);
+    await held.deps.transfers.apply(id, 'hold', NOW, { reason: 'staff' });
+    for (const [w, state] of [[submitted, 'submitted'], [settled, 'settled'], [held, 'pending_hold']] as const) {
+      const before = await transfersOf(w.wf);
+      expect(await refuse(w)).toBe(false);
+      expect(await transfersOf(w.wf)).toEqual(before);
+      expect(before.find((x) => x.idempotency_key.endsWith(':out'))!.state).toBe(state);
+    }
+    // A leg the bank refused keeps its own code.
+    const refused = await world({ funds: 100n });
+    expect((await code(outcome(refused))).code).toBe('INSUFFICIENT_FUNDS');
+    expect(await refuse(refused)).toBe(false);
+    expect(await legsOf(refused)).toEqual([['out', 'failed', 'INSUFFICIENT_FUNDS']]);
+  });
+
+  /** The race: `run` is stopped at one point, the refusal runs to its end, then `run` goes on. */
+  const race = async (point: 'after the first read' | 'between create and submit' | 'after its submit was refused') => {
+    const w = await world();
+    let fired = false;
+    const fire = async () => {
+      if (fired) return;
+      fired = true;
+      expect(await refuse(w)).toBe(true);
+    };
+    class Paused extends TransferService {
+      override async byKey(key: string) {
+        const t = await super.byKey(key);
+        if (point === 'after the first read' && key === legKey(w.wf, 'out') && !fired) await fire();
+        return t;
+      }
+      override async create(...a: Parameters<TransferService['create']>) {
+        const t = await super.create(...a);
+        if (point === 'between create and submit' && t.state === 'created') await fire();
+        return t;
+      }
+      override async apply(...a: Parameters<TransferService['apply']>) {
+        if (point === 'after its submit was refused' && a[1] === 'submit' && !fired) {
+          // The refusal wins between the run's create and its submit; the submit is then refused, and the run stops there once more.
+          await fire();
+          return super.apply(...a).catch(async (e: unknown) => {
+            expect(await refuse(w)).toBe(false);
+            throw e;
+          });
+        }
+        return super.apply(...a);
+      }
+    }
+    const e = await code(runPerDiemMove({ ...w.deps, transfers: new Paused(db) }, w.input, NOW));
+    expect(fired).toBe(true);
+    expect(e.code).toBe('IDEMPOTENCY_CONFLICT');
+    expect(sim.moves).toHaveLength(0);
+    expect(await legsOf(w)).toEqual([['out', 'failed', 'NOT_SENT']]);
+    expect(await anyCase(w)).toBe(0);
+    return { w, e };
+  };
+  it('the race: a run paused after its first read makes zero port calls, IDEMPOTENCY_CONFLICT and no case', async () => {
+    await race('after the first read');
+  });
+
+  it('the race: a run paused between create and submit is refused by the leg itself, with no case', async () => {
+    const { e } = await race('between create and submit');
+    expect(e.message).toBe(CLOSED);
+  });
+
+  it('the race: a run paused after its submit was refused goes on to the same refusal', async () => {
+    const { e } = await race('after its submit was refused');
+    expect(e.message).toBe(CLOSED);
+  });
+
+  it('the race, a replay whose enrolment row is gone: answered before the sides are read, no case', async () => {
+    for (const gone of ['sender', 'recipient'] as const) {
+      const w = await world();
+      await createdOut(w);
+      await db.query('delete from org.member where id = $1', [w[gone]]);
+      expect(await refuse(w)).toBe(true);
+      const e = await code(outcome(w));
+      expect([e.code, e.message]).toEqual(['IDEMPOTENCY_CONFLICT', CLOSED]);
+      expect(sim.moves).toHaveLength(0);
+      expect(await anyCase(w)).toBe(0);
+    }
+  });
+
+  it('ends nothing on a database that is unavailable', async () => {
+    const w = await world();
+    await createdOut(w);
+    const down = new TransferService({ query: (t, p) => db.query(t, p), transaction: async () => Promise.reject(new DatabaseUnavailableError(new Error('lost'))) });
+    await expect(refuseUnsentMove({ transfers: down }, unsent(w), NOW)).rejects.toBeInstanceOf(DatabaseUnavailableError);
+    expect(await legsOf(w)).toEqual([['out', 'created', null]]);
   });
 });
