@@ -1231,3 +1231,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1860](T-1860.md) | ADM | The console's sign-in and home pages speak Hebrew too (after T-0678; reviewer) | — | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1740](T-1740.md) | AUTH | Adding a passkey to a signed-in account carries a step-up (after T-0110, T-0115; reviewer-money) | REQ-AUTH-006, REQ-AUTH-002 | phase 1 · CODED 2026-12-22; not yet merged. |
 | [T-1741](T-1741.md) | AUTH | The 24-hour recovery hold covers an assistant grant and adding a card to a wallet (after T-0114, T-1015, T-0405; reviewer-money) | REQ-AUTH-003 | phase 1 · CODED 2026-12-22 (not yet merged). |
+| [T-1885](T-1885.md) | P2P | A payment request and the payment that answers it change in one transaction (reviewer-money) | REQ-PAY-004, REQ-PAY-003, REQ-LED-001 | phase 1 · READY 2026-12-22 (build-ready). |
