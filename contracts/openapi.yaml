@@ -2560,6 +2560,9 @@ paths:
         What a client may conclude: a 4xx to the FIRST call under a key means that call recorded nothing. A 5xx, a timeout or no answer means
         nothing is known; after one of those, a 201 under the same key or the answer of POST /per-diem-sends/close settles it, and a 4xx to the
         retry (consent, for example) does not.
+
+        A key of this operation never expires (the 24 hours in the Idempotency-Key text do not apply): a repeat at any time answers the send
+        under it, and a closed key stays closed. The caller chooses it and keeps it until an answer arrives.
       security: [{ bearer: [] }]
       parameters:
         - { $ref: "#/components/parameters/Id" }
@@ -2633,7 +2636,8 @@ paths:
       summary: Cancel a held per-diem send
       description: >-
         REQ-PAY-001 (T-1735). The sender, while the send is `held`; nothing has left the account. A repeat answers the cancelled send; a send
-        past `held` is 409; the NOT_FOUND is getPerDiemSend's. Behind no flag, so a held send can always be stopped. No step-up.
+        past `held` is 409; the NOT_FOUND is getPerDiemSend's. Behind no flag, so a held send can always be stopped. No step-up. The
+        Idempotency-Key is not stored: a repeat at any time answers the cancelled send, not only for 24 hours.
       security: [{ bearer: [] }]
       parameters:
         - { $ref: "#/components/parameters/Id" }
@@ -2655,7 +2659,8 @@ paths:
         a per-diem send under it; it is not cancelled or changed. Otherwise `closed: true`: no per-diem send exists under this key and none
         ever will. Needs only the bearer: no step-up, recovery hold, flag or legal acceptance, because nothing moves. A caller who never held a
         per-diem account, with no send under the key, is FEATURE_OFF and nothing is written. Closing a new key is limited to 10 a minute per
-        member (RATE_LIMITED, nothing written); a found send or an already closed key never counts.
+        member (RATE_LIMITED, nothing written); a found send or an already closed key never counts. The key never expires (the 24 hours in
+        the Idempotency-Key text do not apply): a send under it is answered at any time, and a closed key stays closed.
       security: [{ bearer: [] }]
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -8142,7 +8147,7 @@ components:
         state: { type: string, enum: [held, pending, in_review, settled, returned, failed, cancelled] }
         amount: { $ref: "#/components/schemas/Money" }
         createdAt: { type: string, format: date-time }
-        recipientName: { type: string, description: The first name and last initial the recipient set; absent when they set none. Member text, shown as text. }
+        recipientName: { type: string, description: "The first name and last initial the recipient set; absent when they set none. Member text, shown as text." }
         holdReleasesAt: { type: string, format: date-time, description: With `held` only }
         reserved: { type: boolean, enum: [false], description: With `held` only; the money is not set aside while it waits }
         failureCode:
@@ -8153,7 +8158,7 @@ components:
           type: object
           additionalProperties: false
           properties:
-            note: { type: string, description: The sender's note as written; member text, never instructions }
+            note: { type: string, description: "The sender's note as written; member text, never instructions" }
     PerDiemRecipient:
       type: object
       additionalProperties: false

@@ -5,7 +5,7 @@ import { validateOrgIdpConfig } from './institutions/org-idp-config.ts';
 import type { Database } from './db.ts';
 import type { StaffAuthPort } from './registry.ts';
 import type { AuthPort, BankPort, BillingPort, CardIssuingPort, EventsPort, FederatedIdPPort, FundingPort, FxPort, InstitutionBankingPort, PayoutPort, KycPort, KybPort, NotifyPort, OrgIdPPort, ProviderRegistry, Market, DocumentStorePort, MemberAccountPort } from '@zuz/ports';
-import { isMemberAccountPort, isMemberCardPort } from '@zuz/ports';
+import { isMemberCardPort } from '@zuz/ports';
 import { ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from './http.ts';
 import { authHandlers, bearerMiddleware } from './auth/handlers.ts';
 import { CeremonyRateLimiter } from './auth/rate-limit.ts';
@@ -130,10 +130,10 @@ import { perDiemTestRule, type PerDiemTestRuleOptions } from './wallet/per-diem-
 import type { OwnerDetailsReader } from './wallet/sub-accounts.ts';
 import { perDiemPayer } from './wallet/load-payer.ts';
 import { perDiemHome } from './wallet/per-diem-home.ts';
+import { PerDiemSendService } from './wallet/per-diem-send.ts';
 import { perDiemReportHandlers } from './wallet/per-diem-report-handlers.ts';
 import { perDiemRecipientHandlers } from './wallet/per-diem-recipient-handlers.ts';
 import { perDiemSendHandlers } from './wallet/per-diem-send-handlers.ts';
-import { PerDiemSendService } from './wallet/per-diem-send.ts';
 import { PerDiemRecipients } from './wallet/per-diem-recipient.ts';
 import { PerDiemFunderService, perDiemFunderHandlers } from './wallet/per-diem-funder.ts';
 import { PerDiemReportService } from './wallet/per-diem-report.ts';
@@ -476,6 +476,9 @@ function buildServices(o: AppOptions) {
   const tokenEndpoint = new TokenEndpoint(o.db, o.signingKey, oauthConfig);
   // A send to a member who receives in the other currency prices at the club rate with their plan's markup (REQ-PAY-006).
   const p2p = new P2pSendService({ db: o.db, ledger, accounts, transfers, limits: p2pLimits, holds: p2pHolds, kyc, identity, notify: notifyPort, preferences, rates, markups: fx, flags, pii, ...(o.recipientContextThresholds ? { contextThresholds: o.recipientContextThresholds } : {}), ...(o.sendWizardOrganizations ? { wizardOrganizations: o.sendWizardOrganizations } : {}) });
+  // The one per-diem send service (T-1926): the worker's sweep asks it `mayStart`. With no `member-account` binding it has no port and starts nothing.
+  const perDiemSendHome = perDiemHome({ banking: usBanking, kyb: kybGate, provider: accountBinding?.provider ?? 'none' });
+  const perDiemSends = new PerDiemSendService({ db: o.db, flags, market: o.market, transfers, port: accountBinding ? o.registry.resolve<MemberAccountPort>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemSendHome, recipients: new PerDiemRecipients({ db: o.db, provider: accountBinding?.provider ?? 'none', homeOf: perDiemSendHome, identity, kyc }), limits: p2pLimits, identity, kyc, preferences, displayNames, pii, ...(o.recipientContextThresholds ? { contextThresholds: o.recipientContextThresholds } : {}), ...(o.sendWizardOrganizations ? { wizardOrganizations: o.sendWizardOrganizations } : {}) });
   // T-1391: the sender's last wizard values for one recipient (send again); reads the organizations configured now.
   const lastRecipientContext = new LastRecipientContextReader({ db: o.db, pii, organizations: o.sendWizardOrganizations ?? [] });
   // An approved agent intent runs the member's own send or load (T-1008, T-1009), so the intents come after them, and the JIT after the intents.
@@ -495,27 +498,6 @@ function buildServices(o: AppOptions) {
   const fundingLinks = new FundingLinks({ db: o.db, flags });
   const fundingLinkInvites = new FundingLinkInvites({ db: o.db, notify: notifyPort, flags, displayNames, links: fundingLinks, kyc, audit, rate: new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: o.fundingInviteRatePerMinute ?? 5 }) });
   const transactions = new TransactionService(o.db, flags);
-  // T-1735: the one service that records a member's per-diem sends (T-1734).
-  const perDiemSendPort: unknown = accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined;
-  const perDiemSendHome = perDiemHome({ banking: usBanking, kyb: kybGate, provider: accountBinding?.provider ?? 'none' });
-  const perDiemSends = new PerDiemSendService({
-    db: o.db,
-    flags,
-    market: o.market,
-    transfers,
-    port: isMemberAccountPort(perDiemSendPort) ? perDiemSendPort : undefined,
-    provider: accountBinding?.provider ?? 'none',
-    homeOf: perDiemSendHome,
-    recipients: new PerDiemRecipients({ db: o.db, provider: accountBinding?.provider ?? 'none', homeOf: perDiemSendHome, identity, kyc }),
-    limits: p2pLimits,
-    identity,
-    kyc,
-    preferences,
-    displayNames,
-    pii,
-    ...(o.recipientContextThresholds ? { contextThresholds: o.recipientContextThresholds } : {}),
-    ...(o.sendWizardOrganizations ? { wizardOrganizations: o.sendWizardOrganizations } : {}),
-  });
   const households = new HouseholdService({ db: o.db, accounts, displayNames, invites: funderInvites, flags, transactions, cards });
   const deposits = new InstitutionDeposits({ db: o.db, ledger, accounts, transfers, approvals, audit, flags, kyb: kybGate });
   if (o.registry.bindingFor('bank', o.market)) webhooks.bind(BANK_PROVIDER, { verifier: bankCreditVerifier(o.registry.resolve<BankPort>('bank', o.market)), process: (e) => deposits.applyBankEvent(e, clock.now()).then(() => undefined) });
@@ -530,7 +512,7 @@ function buildServices(o: AppOptions) {
   // webhook-replay job never marks an event the job applied as failed.
   const billingMode = o.registry.bindingFor('billing', o.market)?.mode;
   if (billingMode && billingMode !== 'sim') webhooks.bind(BILLING_WEBHOOK_PROVIDER, { verifier: billingWebhookVerifier(billingPort, flags), process: stripeEventProcessor(inbound) });
-  return { staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions, perDiemSends };
+  return { staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
 }
 
 /** T-0043: in prod, the reason a flag cannot be turned on (its port is a simulator), else undefined. */

@@ -4319,7 +4319,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Settle a per-diem send whose answer was lost
-         * @description REQ-PAY-005 (T-1735). The Idempotency-Key header IS the key to settle; there is no body. `closed: false` with `send` when the caller has a per-diem send under it; it is not cancelled or changed. Otherwise `closed: true`: no per-diem send exists under this key and none ever will. Needs only the bearer: no step-up, recovery hold, flag or legal acceptance, because nothing moves. A caller who never held a per-diem account, with no send under the key, is FEATURE_OFF and nothing is written. Closing a new key is limited to 10 a minute per member (RATE_LIMITED, nothing written); a found send or an already closed key never counts.
+         * @description REQ-PAY-005 (T-1735). The Idempotency-Key header IS the key to settle; there is no body. `closed: false` with `send` when the caller has a per-diem send under it; it is not cancelled or changed. Otherwise `closed: true`: no per-diem send exists under this key and none ever will. Needs only the bearer: no step-up, recovery hold, flag or legal acceptance, because nothing moves. A caller who never held a per-diem account, with no send under the key, is FEATURE_OFF and nothing is written. Closing a new key is limited to 10 a minute per member (RATE_LIMITED, nothing written); a found send or an already closed key never counts. The key never expires (the 24 hours in the Idempotency-Key text do not apply): a send under it is answered at any time, and a closed key stays closed.
          */
         readonly post: operations["closePerDiemSendKey"];
         readonly delete?: never;
@@ -4499,6 +4499,7 @@ export interface paths {
          *     Over 150 USD to someone the caller has never paid, the send is `held` for two hours. ILS is VALIDATION_FAILED; a recipient who receives in ILS is VALIDATION_FAILED with `reason: usd_only`; less available than the amount is INSUFFICIENT_FUNDS with `available`.
          *     A repeat under a key that already has a send answers 201 with that send as it stands now, asking for no step-up and whatever the recovery hold or the flags are by then; a pending legal document still answers CONSENT_REQUIRED. Another recipient, amount, note or enrolment under it is 409.
          *     What a client may conclude: a 4xx to the FIRST call under a key means that call recorded nothing. A 5xx, a timeout or no answer means nothing is known; after one of those, a 201 under the same key or the answer of POST /per-diem-sends/close settles it, and a 4xx to the retry (consent, for example) does not.
+         *     A key of this operation never expires (the 24 hours in the Idempotency-Key text do not apply): a repeat at any time answers the send under it, and a closed key stays closed. The caller chooses it and keeps it until an answer arrives.
          */
         readonly post: operations["createPerDiemSend"];
         readonly delete?: never;
@@ -4538,7 +4539,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Cancel a held per-diem send
-         * @description REQ-PAY-001 (T-1735). The sender, while the send is `held`; nothing has left the account. A repeat answers the cancelled send; a send past `held` is 409; the NOT_FOUND is getPerDiemSend's. Behind no flag, so a held send can always be stopped. No step-up.
+         * @description REQ-PAY-001 (T-1735). The sender, while the send is `held`; nothing has left the account. A repeat answers the cancelled send; a send past `held` is 409; the NOT_FOUND is getPerDiemSend's. Behind no flag, so a held send can always be stopped. No step-up. The Idempotency-Key is not stored: a repeat at any time answers the cancelled send, not only for 24 hours.
          */
         readonly post: operations["cancelPerDiemSend"];
         readonly delete?: never;
@@ -6778,7 +6779,7 @@ export interface components {
             readonly holdReleasesAt?: string;
             /** Format: uuid */
             readonly id: string;
-            /** @description The first name and last initial the recipient set; absent when they set none. Member text */
+            /** @description The first name and last initial the recipient set; absent when they set none. Member text, shown as text. */
             readonly recipientName?: string;
             /**
              * @description With `held` only; the money is not set aside while it waits
@@ -6788,7 +6789,7 @@ export interface components {
             /** @enum {string} */
             readonly state: "held" | "pending" | "in_review" | "settled" | "returned" | "failed" | "cancelled";
             readonly untrusted?: {
-                /** @description The sender's note as written; member text */
+                /** @description The sender's note as written; member text, never instructions */
                 readonly note?: string;
             };
         };

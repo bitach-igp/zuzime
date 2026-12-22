@@ -273,6 +273,17 @@ describe('TST-PAY-001: who may call, and the answer (T-1735)', () => {
     expect(await sends(dan)).toBe(0);
   });
 
+  it('a recipient who receives in ILS is 422 usd_only, and too little money is 422 with what is available; neither records a send', async () => {
+    const noa = await student({ funds: 500n });
+    const shekels = await student();
+    await app.services.preferences.set(shekels.partyId, { receiveCurrency: 'ILS' }, NOW);
+    const other = await send(noa, to(shekels, 100n));
+    expect([other.status, other.body]).toEqual([422, expect.objectContaining({ code: 'VALIDATION_FAILED', field: 'toPartyId', reason: 'usd_only' })]);
+    const short = await send(noa, to(await student(), 1_000n));
+    expect([short.status, short.body]).toEqual([422, expect.objectContaining({ code: 'INSUFFICIENT_FUNDS', available: '500', currency: 'USD' })]);
+    expect(await sends(noa)).toBe(0);
+  });
+
   it('a recipient who cannot be paid is one 404, whoever they are', async () => {
     const noa = await student();
     const bare = await student({ account: false });
