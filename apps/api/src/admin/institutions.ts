@@ -128,7 +128,7 @@ const MAX_ROLE_WRITES = 3;
 /**
  * The token role follows the active staff row, after the commit that changed it. The row is read again after each write, until the row the
  * write followed is unchanged. True when the person is still active staff. A row still changing after `MAX_ROLE_WRITES` writes leaves no
- * institution role (the next sign-in heals it) and answers 409: the same request sent again completes it.
+ * institution role (the next SSO sign-in heals it) and answers 409: the same request sent again completes it.
  */
 export async function followStaffRole(db: SqlClient, identity: Pick<IdentityRepository, 'findUser' | 'setUserRoles'>, partyId: string): Promise<boolean> {
   const held = async () => (await db.query<{ role: StaffRole }>('select role from org.staff where party_id = $1 and active', [partyId])).rows[0]?.role;
