@@ -43,6 +43,11 @@ export class AiraloTransportError extends Error {
 
 const TOKEN_MARGIN_MS = 60_000;
 
+const unsent = new WeakSet<object>();
+
+/** True when the call failed while getting a token, so its own request was never sent. */
+export const wasNotSent = (e: unknown): boolean => typeof e === 'object' && e !== null && unsent.has(e);
+
 export class AiraloClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
@@ -65,15 +70,22 @@ export class AiraloClient {
     return this.request('GET', qs ? `${path}?${qs}` : path);
   }
 
-  async post(path: string, form: Record<string, string>): Promise<Record<string, unknown>> {
-    return this.request('POST', path, new URLSearchParams(form).toString());
+  /** `redirect: 'manual'` makes a 3xx the answer to this request instead of following it. */
+  async post(path: string, form: Record<string, string>, opts: { redirect?: 'manual' } = {}): Promise<Record<string, unknown>> {
+    return this.request('POST', path, new URLSearchParams(form).toString(), opts.redirect);
   }
 
-  private async request(method: 'GET' | 'POST', path: string, body?: string): Promise<Record<string, unknown>> {
-    const token = await this.accessToken();
+  private async request(method: 'GET' | 'POST', path: string, body?: string, redirect?: 'manual'): Promise<Record<string, unknown>> {
+    let token: string;
+    try {
+      token = await this.accessToken();
+    } catch (e) {
+      if (typeof e === 'object' && e !== null) unsent.add(e);
+      throw e;
+    }
     const headers: Record<string, string> = { accept: 'application/json', authorization: `Bearer ${token}` };
     if (body !== undefined) headers['content-type'] = 'application/x-www-form-urlencoded';
-    const res = await this.send(method, path, headers, body);
+    const res = await this.send(method, path, headers, body, redirect);
     if (res.status === 401) this.token = undefined; // next call re-authenticates; this one fails
     return res.body;
   }
@@ -95,10 +107,10 @@ export class AiraloClient {
     return value;
   }
 
-  private async send(method: 'GET' | 'POST', path: string, headers: Record<string, string>, body?: string): Promise<{ status: number; body: Record<string, unknown> }> {
+  private async send(method: 'GET' | 'POST', path: string, headers: Record<string, string>, body?: string, redirect?: 'manual'): Promise<{ status: number; body: Record<string, unknown> }> {
     let res: Response;
     try {
-      res = await this.fetchImpl(`${this.baseUrl}${path}`, { method, headers, ...(body !== undefined ? { body } : {}) });
+      res = await this.fetchImpl(`${this.baseUrl}${path}`, { method, headers, ...(body !== undefined ? { body } : {}), ...(redirect ? { redirect } : {}) });
     } catch {
       throw new AiraloTransportError(`Airalo unreachable (${method} ${path.split('?')[0]})`);
     }
