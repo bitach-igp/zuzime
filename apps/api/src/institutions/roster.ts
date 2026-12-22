@@ -3,7 +3,8 @@
 // whole file is clean and commit=true. Idempotent by key.
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
-import { ok, requireIdempotencyKey, requireRole, route, type Handler } from '../http.ts';
+import { ok, requireIdempotencyKey, route, type Handler } from '../http.ts';
+import { institutionStaff, type StaffOf } from './staff-role.ts';
 
 export interface Mapping {
   memberName: string;
@@ -167,11 +168,11 @@ function validateRows(rows: string[][], col: Record<keyof Mapping, number | unde
 
 /** POST /institutions/{id}/rosters */
 /** `onCommitted` runs after a committed import, and again on its replay; the invite fan-out it drives is idempotent (T-0626). */
-export function importRosterHandler(deps: { roster: RosterService; staffInstitution: (partyId: string) => Promise<string | undefined>; onCommitted?: (importId: string, now: Date) => Promise<unknown> }): Handler {
+export function importRosterHandler(deps: { roster: RosterService; staffOf: StaffOf; onCommitted?: (importId: string, now: Date) => Promise<unknown> }): Handler {
   return route(async (req) => {
-    const principal = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
+    const { principal, staff } = await institutionStaff(req, deps.staffOf);
     const institutionId = req.params['id'] ?? '';
-    if ((await deps.staffInstitution(principal.partyId)) !== institutionId) throw new DomainError('FORBIDDEN', 'Not staff of this institution');
+    if (staff?.institutionId !== institutionId) throw new DomainError('FORBIDDEN', 'Not staff of this institution');
     const key = requireIdempotencyKey(req);
     const body = req.body as { csv: string; mapping: Mapping; commit: boolean };
     const result = await deps.roster.import({ idempotencyKey: key, institutionId, csv: body.csv, mapping: body.mapping, commit: Boolean(body.commit), createdBy: principal.partyId }, req.now);
