@@ -1,7 +1,7 @@
 // Pay out shekels to an Israeli bank account (T-1775, REQ-PO-001). The member reviews what will be sent, then confirms with a
 // passkey step-up. One Idempotency-Key belongs to one request body, so Confirm again after a lost answer is the same payout.
 // The app checks only the shape of what was typed; the server decides.
-import { format, money, toWire, type Money } from '@zuz/domain';
+import { format, money, parseMajor, toWire, type Money } from '@zuz/domain';
 import { ApiError } from '@zuz/sdk';
 import { errorIs, problemMoney, problemOf, type MemberPayout, type Payout, type PayoutsApi, type StatusApi, type WalletApi } from '../../src/api.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
@@ -78,22 +78,12 @@ function ibanError(iban: string): CopyKey | undefined {
   return BigInt(`${iban.slice(4)}1821${iban.slice(2, 4)}`) % 97n === 1n ? undefined : 'payout.iban.checksum';
 }
 
-/**
- * Shekels as typed, in agorot. A comma or a space only groups thousands, one kind per amount, and the shekel sign only leads or
- * trails, so "1,50" or "1 50" is refused rather than read as 150. Other digits and direction marks are refused too.
- */
-function parseShekels(text: string): bigint | undefined {
-  const bare = text.trim().replace(/^₪ ?|[ \u00a0]?₪$/, '');
-  const m = /^(\d+|[1-9]\d{0,2}([, \u00a0\u202f])\d{3}(?:\2\d{3})*)(?:\.(\d{1,2}))?$/.exec(bare);
-  return m ? BigInt(m[1]!.replace(/\D/g, '')) * 100n + BigInt((m[3] ?? '').padEnd(2, '0')) : undefined;
-}
-
 /** The form as it would be sent, before any check. */
 const read = (form: PayoutForm) => ({
   name: form.name.replace(/\s+/g, ' ').trim(),
   iban: form.iban.replace(/\s+/g, '').toUpperCase(),
   reference: form.reference.trim(),
-  minor: parseShekels(form.amount),
+  minor: parseMajor(form.amount, 'ILS'),
 });
 
 const requestBody = ({ name, iban, amount, reference }: Review) => ({ payee: { iban, name }, amount: toWire(amount), reference });

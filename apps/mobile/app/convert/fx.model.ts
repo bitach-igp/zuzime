@@ -2,7 +2,7 @@
 // and counts down its 30 seconds; confirming an expired quote answers QUOTE_EXPIRED and the screen
 // fetches a fresh one on its own. The convert key is minted per quote, so a retry at the same quote is
 // one conversion and a fresh quote is a fresh key.
-import { format, fromWire, money, toWire, type Currency, type Money } from '@zuz/domain';
+import { format, fromWire, money, parseMajor, toWire, type Currency, type Money } from '@zuz/domain';
 import { errorIs, problemMoney, type Account, type FxApi, type FxConversion } from '../../src/api.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
@@ -40,11 +40,9 @@ export interface FxDeps {
 export const other = (c: Currency): Currency => (c === 'USD' ? 'ILS' : 'USD');
 
 export function parseAmount(text: string, currency: Currency): { amount: Money } | { problem: CopyKey } {
-  const cleaned = text.replace(/[,\s₪$]/g, '');
-  if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) return { problem: 'fx.amount.invalid' };
-  const [whole, frac = ''] = cleaned.split('.');
-  const minor = BigInt(whole!) * 100n + BigInt(frac.padEnd(2, '0'));
-  if (minor <= 0n) return { problem: 'fx.amount.zero' };
+  const minor = parseMajor(text, currency);
+  if (minor === undefined) return { problem: 'fx.amount.invalid' };
+  if (minor === 0n) return { problem: 'fx.amount.zero' };
   return { amount: money(minor, currency) };
 }
 

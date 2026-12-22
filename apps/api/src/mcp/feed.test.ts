@@ -5,7 +5,9 @@
 // - another member's purse and an unknown id answer the same tool error, and with wallet.enabled off a tool error;
 // - the summary counts money out only, never a released or reversed row, per purse and never across currencies;
 // - a purse read stops at 2,000 rows and says so, and a list that leaves matching rows out says so;
-// - card spend counts at the amount authorised, weeks are ISO weeks in UTC, and both texts say so;
+// - card spend counts at the amount charged once cleared (at the amount held until then), weeks are ISO weeks in
+//   UTC, and both texts say so;
+// - a released bank load and a released held send are `load` and `p2p` rows of the purse credited (T-1891);
 // - `mcc` and `country` are data only in their own shapes; any other value is under `untrusted`.
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -225,15 +227,33 @@ describe('spending_summary from the ledger feed (TST-AGT-007, T-1869)', () => {
     expect(await summary(noa, { accountId: noa.wallet.USD })).toEqual([dollars]);
   });
 
-  it('counts a card spend at the amount authorised, spends still on hold included', async () => {
+  it('lists a released bank load and a released held send under their kinds', async () => {
+    const from = await person('bank');
+    const to = await person('receiver');
+    now = new Date(ASK.getTime() - 5 * DAY);
+    await runLoad(app.services.loads, { payerPartyId: from.partyId, memberPartyId: from.partyId, method: 'ach', amount: money(90_000n, 'ILS'), paymentMethodId: 'pm_bank' }, 'bank-load', now);
+    expect(await items(from, { accountId: from.wallet.ILS, kind: 'load' })).toEqual([]);
+    now = new Date(ASK.getTime() - 2 * DAY);
+    await app.services.loads.release((await app.services.transfers.byKey('bank-load'))!, now);
+    expect((await send(from, to, 60_000n, 'ILS', 'held-send')).held).toBe(true);
+    expect(await items(to, { accountId: to.wallet.ILS, kind: 'p2p' })).toEqual([]);
+    now = new Date(ASK.getTime() - DAY);
+    expect((await send(from, to, 60_000n, 'ILS', 'held-send')).transfer.state).toBe('settled');
+    now = ASK;
+    expect((await items(from, { accountId: from.wallet.ILS, kind: 'load' })).map((t) => [t.direction, t.amount.minor, t.state])).toEqual([['in', '90000', 'settled']]);
+    expect((await items(to, { accountId: to.wallet.ILS, kind: 'p2p' })).map((t) => [t.direction, t.amount.minor, t.state])).toEqual([['in', '60000', 'settled']]);
+    expect((await summary(to, { accountId: to.wallet.ILS }))[0]!.byCategory).toEqual({});
+  });
+
+  it('counts a card spend at the amount charged once cleared, and at the amount held until then', async () => {
     const tip = await person('tip');
     await load(tip, 10_000n, 'ILS', 'tip-load');
     const cleared = await authorize(tip, 500n);
     await clear(cleared, 120n);
     const accountId = tip.wallet.ILS;
-    expect((await summary(tip, { accountId }))[0]!.byCategory).toEqual({ '5912': '500' });
+    expect((await summary(tip, { accountId }))[0]!.byCategory).toEqual({ '5912': '120' });
     await authorize(tip, 70n); // still on hold
-    expect((await summary(tip, { accountId }))[0]!.byCategory).toEqual({ '5912': '570' });
+    expect((await summary(tip, { accountId }))[0]!.byCategory).toEqual({ '5912': '190' });
   });
 
   it('puts a row in its ISO week in UTC: just after Sunday midnight in Israel is still the week before', async () => {
@@ -247,7 +267,8 @@ describe('spending_summary from the ledger feed (TST-AGT-007, T-1869)', () => {
     const catalogue = readFileSync(new URL('../../../../contracts/mcp-tools.md', import.meta.url), 'utf8').split('\n');
     const texts = (name: string) => [toolByName(name)!.description, catalogue.find((l) => l.startsWith(`| \`${name}\``))!];
     for (const text of texts('spending_summary')) {
-      expect(text).toMatch(/amount authorised, spends still on hold included, which can differ from the amount finally charged/);
+      expect(text).toMatch(/amount charged once cleared, and at the amount held while still on hold/);
+      expect(text).not.toMatch(/amount authorised/);
       expect(text).toMatch(/correction that takes money out of the purse counts under `?reversal/);
       expect(text).toMatch(/ISO weeks? in UTC/);
     }

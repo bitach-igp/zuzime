@@ -61,6 +61,7 @@ async function person(name: string, roles: string[]): Promise<void> {
   const r1 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: `web-${p}`, deviceName: 'Console' });
   const r2 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: `web-${p}`, deviceName: 'Console', response: await device.register(r1.options!) });
   const partyId = (await s.tokens.verifyAccess(r2.tokens!.accessToken)).partyId;
+  await s.identity.setUserRoles(partyId, roles);
   const access = (await s.tokens.issue({ partyId, deviceId: `web-${p}`, roles })).accessToken;
   const principal = await s.tokens.verifyAccess(access);
   const su = await s.stepUp.start(principal);
@@ -69,7 +70,6 @@ async function person(name: string, roles: string[]): Promise<void> {
 async function staffer(name: string, inst: string, role: 'admin' | 'staff' = 'staff', linkedAs?: string): Promise<string> {
   await person(name, ['member', `org_${role}`]);
   await db.query('insert into org.staff (party_id, institution_id, role, active) values ($1, $2, $3, true)', [people[name]!.partyId, inst, role]);
-  await app.services.identity.setUserRoles(people[name]!.partyId, ['member', `org_${role}`]);
   if (linkedAs) await links.link(inst, linkedAs, people[name]!.partyId, SYSTEM, NOW);
   return people[name]!.partyId;
 }
@@ -413,6 +413,16 @@ describe('exchange', () => {
     const res = await ex(r.f.slice(5), r.p.verifier);
     expect(res.status).toBe(401);
     expect(JSON.stringify(res.body)).not.toContain('tokens');
+  });
+
+  it('the session carries the roles the account holds when it is written (T-1889)', async () => {
+    const party = await staffer('tal', OHR, 'staff', 'idp-tal');
+    const svc = mk({ tokens: { issue: async (i) => { await app.services.identity.setUserRoles(party, ['member', 'org_finance']); return app.services.tokens.issue(i); } } });
+    const p = pair();
+    const s = await svc.startSignIn(OHR, { deviceId: 'd', challenge: p.challenge }, NOW);
+    const out = await svc.callback({ code: idp('idp-tal'), state: s.body.state }, s.setCookie.split(';')[0], NOW);
+    const { tokens } = await svc.exchange({ code: out.location.split('#code=')[1]!, verifier: p.verifier }, NOW);
+    expect((await app.services.tokens.verifyAccess(tokens.accessToken)).roles).toEqual(['member', 'org_finance']);
   });
 
   it('a failed token issue leaves no replayable code: it releases the claim, the retry redeems once, then the code is dead', async () => {
