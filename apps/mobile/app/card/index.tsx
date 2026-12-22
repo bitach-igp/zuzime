@@ -100,7 +100,7 @@ export function CardHomeView({ model }: { model: CardModel }) {
       {s.cards.length > 1 ? (
         <Card>
           {s.cards.map((c, i) => (
-            <ListRow key={c.id} title={t(`card.type.${c.type}`, locale)} subtitle={t(`card.status.${c.status}`, locale)} {...(c.id === card.id ? { trailing: '•' } : {})} onPress={() => model.select(c.id)} last={i === s.cards.length - 1} />
+            <ListRow key={c.id} title={t(`card.type.${c.type}`, locale)} subtitle={t(c.type === 'physical' && c.status === 'inactive' ? 'card.physical.ordered' : `card.status.${c.status}`, locale)} {...(c.id === card.id ? { trailing: '•' } : {})} onPress={() => model.select(c.id)} last={i === s.cards.length - 1} />
           ))}
         </Card>
       ) : null}

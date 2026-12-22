@@ -1,12 +1,12 @@
 // Card view model (T-0408): not yet issued, the frozen banner, locked-by-funder reasons, a shipped
 // physical card with tracking, activation, and freeze-and-replace for a lost card. KYC paths live in
 // (auth)/kyc.model.test.ts.
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import type { Card, CardsApi, ShipTo } from '../../src/api.ts';
 import { t } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
-import { EMPTY_ADDRESS, addressProblem, cardArt, controlRows, createCardModel, lockedReasons, orderRowShown, primaryCard, shippingView, statusBanner } from './card.model.ts';
+import { EMPTY_ADDRESS, addressProblem, cardArt, controlRows, createCardModel, forgetUnsettledOrder, lockedReasons, orderRowShown, primaryCard, shippingView, statusBanner, unsettledOrder } from './card.model.ts';
 
 const problem = (code: string, status: number, extra: Record<string, unknown> = {}) => Object.assign(new Error(code), { code, status, ...extra });
 const controls = (over: Partial<Card['controls']> = {}): Card['controls'] => ({ blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' }, ...over });
@@ -71,13 +71,15 @@ function fakeCards(initial: Card[], opts: { stepUpFor?: Set<string>; wrongLast4?
   };
   return { api, calls, cards };
 }
+// Keys never repeat, across screens too.
+let minted = 0;
+beforeEach(() => forgetUnsettledOrder());
 const flagOn = async () => ({ features: { 'card.physical': true } });
 const make = (initial: Card[], opts: Parameters<typeof fakeCards>[1] = {}, deviceId = 'iphone-1', capabilities: () => Promise<{ features: Record<string, boolean> }> = flagOn) => {
   const f = fakeCards(initial, opts);
   const router = memoryRouter('/card');
-  let n = 0;
-  const model = createCardModel({ cards: f.api, router, newKey: () => `k${++n}`, deviceId: () => deviceId, capabilities });
-  return { ...f, router, model };
+  const screen = () => createCardModel({ cards: f.api, router, newKey: () => `k${++minted}`, deviceId: () => deviceId, capabilities });
+  return { ...f, router, screen, model: screen() };
 };
 
 describe('card home (M20)', () => {
@@ -584,5 +586,166 @@ describe('first physical card (T-1772, TST-CRD-009)', () => {
     const closed = model.store.get();
     await pending;
     expect(model.store.get()).toBe(closed);
+  });
+});
+
+describe('an order left unconfirmed (T-1772, TST-CRD-009)', () => {
+  const address = { name: 'Noa', line1: 'Herzl 12', city: 'Jerusalem', postalCode: '9100000', country: 'IL' as const };
+  const lostAnswer = () => new TypeError('Network request failed');
+  type Answer = (land: () => Card) => Promise<Card>;
+  const lose: Answer = async () => Promise.reject(lostAnswer());
+  const landed: Answer = async (land) => land();
+  const refuse = (code: string, status: number): Answer => async () => Promise.reject(problem(code, status));
+
+  /** One member, and as many visits to the order screen as a test needs; each order call takes the next answer. */
+  function visits(...answers: Answer[]) {
+    const f = make([virtual()]);
+    const sent: { key: string; line1: string }[] = [];
+    const land = () => {
+      const c = physical();
+      f.cards.set(c.id, c);
+      return c;
+    };
+    f.api.orderPhysical = (shipTo, key) => {
+      sent.push({ key, line1: shipTo.line1 });
+      return answers[sent.length - 1]!(land);
+    };
+    const open = async (over: Partial<typeof address> = {}) => {
+      const model = f.screen();
+      await model.load();
+      model.setAddress({ ...address, ...over });
+      return model;
+    };
+    return { ...f, sent, land, open };
+  }
+
+  it('is repeated under its key after the member leaves and returns, and the screen says an earlier one was not confirmed', async () => {
+    const { open, sent } = visits(lose, landed);
+    const first = await open();
+    expect(first.store.get().earlier).toBe(false);
+    await first.orderPhysical();
+    first.close();
+    expect(unsettledOrder.get()).toEqual({ key: sent[0]!.key });
+    const second = await open({ line1: 'Another 1' });
+    expect(second.store.get().earlier).toBe(true);
+    expect(second.store.get().orderKey).toBeUndefined();
+    await second.orderPhysical();
+    expect(sent[1]).toEqual({ key: sent[0]!.key, line1: 'Another 1' });
+    expect(second.store.get()).toMatchObject({ notice: 'card.physical.ordered', earlier: true });
+    expect(unsettledOrder.get().key).toBeUndefined();
+  });
+
+  it.each([
+    ['a card', landed],
+    ['a KYC refusal', refuse('FORBIDDEN', 403)],
+    ['a first refusal for consent', refuse('CONSENT_REQUIRED', 422)],
+    ['a first refusal for the flag', refuse('FEATURE_OFF', 404)],
+    ['a first refusal of the address', refuse('VALIDATION_FAILED', 422)],
+    ['a first conflict', refuse('IDEMPOTENCY_CONFLICT', 409)],
+  ] as [string, Answer][])('%s settles the order and leaves nothing', async (_name, answer) => {
+    const { open } = visits(answer);
+    await (await open()).orderPhysical();
+    expect(unsettledOrder.get()).toEqual({ key: undefined });
+  });
+
+  it.each([
+    ['CONSENT_REQUIRED', 422],
+    ['FEATURE_OFF', 404],
+  ])('%s on a repeat keeps the key, on this screen and on the next', async (code, status) => {
+    const { open, sent } = visits(lose, refuse(code, status), refuse(code, status), landed);
+    const first = await open();
+    await first.orderPhysical();
+    await first.orderPhysical();
+    expect(first.store.get()).toMatchObject({ orderKey: undefined, earlier: true });
+    expect(unsettledOrder.get().key).toBe(sent[0]!.key);
+    first.close();
+    const second = await open();
+    await second.orderPhysical();
+    const third = await open();
+    await third.orderPhysical();
+    expect(new Set(sent.map((s) => s.key))).toEqual(new Set([sent[0]!.key]));
+    expect(sent).toHaveLength(4);
+  });
+
+  it('a consent refusal is told in the consent words', async () => {
+    const { open } = visits(refuse('CONSENT_REQUIRED', 422));
+    const model = await open();
+    await model.orderPhysical();
+    expect(model.store.get().error).toBe('payout.error.consent');
+  });
+
+  it('an address refused on a later visit keeps the key and lets the member correct it', async () => {
+    const { open, sent } = visits(lose, refuse('VALIDATION_FAILED', 422), landed);
+    await (await open()).orderPhysical();
+    const model = await open({ line1: 'Too long' });
+    await model.orderPhysical();
+    expect(model.store.get()).toMatchObject({ error: 'common.error.generic', orderKey: undefined });
+    model.setAddress({ line1: 'Another 1' });
+    await model.orderPhysical();
+    expect(sent[2]).toEqual({ key: sent[0]!.key, line1: 'Another 1' });
+  });
+
+  it('a card that is there on return ends the unconfirmed order', async () => {
+    const { open, land } = visits(lose);
+    await (await open()).orderPhysical();
+    land();
+    const model = await open();
+    expect(model.store.get().earlier).toBe(false);
+    expect(unsettledOrder.get().key).toBeUndefined();
+  });
+
+  it('a conflict with no card to show says an earlier order is being settled, and keeps the key', async () => {
+    const { open, sent } = visits(lose, refuse('IDEMPOTENCY_CONFLICT', 409), refuse('IDEMPOTENCY_CONFLICT', 409));
+    await (await open()).orderPhysical();
+    const model = await open({ line1: 'Another 1' });
+    await model.orderPhysical();
+    expect(model.store.get()).toMatchObject({ error: 'card.physical.settling', notice: undefined, orderKey: undefined });
+    await model.orderPhysical();
+    expect(sent[2]!.key).toBe(sent[0]!.key);
+  });
+
+  it('a first conflict with no card to show says the same', async () => {
+    const { open } = visits(refuse('IDEMPOTENCY_CONFLICT', 409));
+    const model = await open();
+    await model.orderPhysical();
+    expect(model.store.get().error).toBe('card.physical.settling');
+  });
+
+  it('a key that answers with a closed card is not told as an order, and the next order takes a new key', async () => {
+    const { open, sent } = visits(lose, async () => physical({ status: 'closed' }), landed);
+    await (await open()).orderPhysical();
+    const model = await open();
+    await model.orderPhysical();
+    expect(model.store.get()).toMatchObject({ error: 'card.banner.closed', notice: undefined, orderKey: undefined, earlier: false, busy: false });
+    await model.orderPhysical();
+    expect(sent[2]!.key).not.toBe(sent[0]!.key);
+  });
+
+  it.each([
+    ['a card', landed, true],
+    ['a KYC refusal', refuse('FORBIDDEN', 403), true],
+    ['no answer', lose, false],
+  ] as [string, Answer, boolean][])('%s arriving after the screen closed: the key is dropped only if that settles it', async (_name, answer, dropped) => {
+    let finish!: () => void;
+    const { open, sent } = visits((land) => new Promise((resolve, reject) => (finish = () => void answer(land).then(resolve, reject))));
+    const model = await open();
+    const pending = model.orderPhysical();
+    model.close();
+    expect(unsettledOrder.get().key).toBe(sent[0]!.key);
+    finish();
+    await pending;
+    expect(unsettledOrder.get().key).toBe(dropped ? undefined : sent[0]!.key);
+  });
+
+  it('a lost answer arriving after sign-out keeps nothing', async () => {
+    let finish!: () => void;
+    const { open } = visits(() => new Promise((_resolve, reject) => (finish = () => reject(lostAnswer()))));
+    const model = await open();
+    const pending = model.orderPhysical();
+    model.close();
+    forgetUnsettledOrder();
+    finish();
+    await pending;
+    expect(unsettledOrder.get().key).toBeUndefined();
   });
 });

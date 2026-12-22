@@ -62,8 +62,8 @@ describe('branding guard (T-1191)', () => {
 });
 
 describe('physical card order copy (T-1772, REQ-CRD-011)', () => {
-  it('has the two new lines in both languages, naming no provider or issuer', () => {
-    for (const key of ['card.physical.unavailable', 'card.physical.unconfirmed'] as const) {
+  it('has the new lines in both languages, naming no provider or issuer', () => {
+    for (const key of ['card.physical.unavailable', 'card.physical.unconfirmed', 'card.physical.earlier', 'card.physical.settling', 'card.lost.body.noReplacement'] as const) {
       for (const locale of ['en', 'he'] as const) expect(COPY[locale][key], `${locale} ${key}`).not.toMatch(/crowded|issuer|provider|processor|bank/i);
     }
   });

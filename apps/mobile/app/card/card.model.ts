@@ -54,6 +54,8 @@ export interface CardState {
   physicalOn: boolean;
   /** The key of an order that is on its way or whose answer was lost: the address stays as sent until it is settled. */
   orderKey?: string | undefined;
+  /** An order sent before this form was filled is not confirmed: its key is used again, and the card may go to the address given then. */
+  earlier: boolean;
   last4: string;
   payload?: ProvisioningPayload | undefined;
 }
@@ -70,6 +72,16 @@ export interface CardDeps {
 }
 
 export const EMPTY_ADDRESS: AddressForm = { name: '', line1: '', line2: '', city: '', region: '', postalCode: '', country: 'IL' };
+
+/**
+ * The key of an order not known to be settled, kept past the screen that sent it so the next press repeats that order. The
+ * key and nothing else; cleared when the order is settled and on sign-out.
+ */
+export const unsettledOrder = createStore<{ key?: string | undefined }>({});
+export const forgetUnsettledOrder = (): void => unsettledOrder.set({ key: undefined });
+const dropKey = (key: string) => {
+  if (unsettledOrder.get().key === key) forgetUnsettledOrder();
+};
 
 // ---- pure views -------------------------------------------------------------------------------
 
@@ -121,12 +133,15 @@ export const holdsPhysical = (cards: readonly Card[]): boolean => cards.some((c)
 export const orderRowShown = (s: CardState): boolean => s.physicalOn && s.mode === 'ready' && !holdsPhysical(s.cards);
 
 /**
- * Whether an order's answer settles it. No answer, a timeout or a server error does not; neither does a sign-in or rate
- * refusal of a repeat, which says nothing about the order sent before it.
+ * What a refused or unanswered order says about the order under its key. `unknown`: it may have landed. `kept`: refused before
+ * the server looked at the key, so an order sent before stays open. `settled`: no order is waiting under this key.
+ * `repeat`: the key was sent before; `earlier`: with details this form may not hold.
  */
-function settlesOrder(e: unknown, repeat: boolean): boolean {
+function orderOutcome(e: unknown, repeat: boolean, earlier: boolean): 'unknown' | 'kept' | 'settled' {
   const status = (e as { status?: unknown } | null)?.status;
-  return typeof status === 'number' && status < 500 && status !== 408 && !(repeat && (status === 401 || status === 429));
+  if (typeof status !== 'number' || status >= 500 || status === 408 || (repeat && (status === 401 || status === 429))) return 'unknown';
+  if (repeat && (errorIs(e, { code: 'CONSENT_REQUIRED' }) || errorIs(e, { code: 'FEATURE_OFF' }))) return 'kept';
+  return earlier && errorIs(e, { code: 'VALIDATION_FAILED' }) ? 'kept' : 'settled';
 }
 
 /** Every control as a row, with the funder's lock and a display value. */
@@ -188,7 +203,7 @@ export interface CardModel {
 }
 
 export function createCardModel(deps: CardDeps): CardModel {
-  const store = createStore<CardState>({ mode: 'loading', cards: [], busy: false, needsStepUp: false, address: EMPTY_ADDRESS, physicalOn: false, last4: '' });
+  const store = createStore<CardState>({ mode: 'loading', cards: [], busy: false, needsStepUp: false, address: EMPTY_ADDRESS, physicalOn: false, earlier: false, last4: '' });
   /** Moves on each close: an answer asked for before it is dropped. */
   let screen = 0;
   const replace = (card: Card) => store.set((s) => ({ ...s, cards: s.cards.some((c) => c.id === card.id) ? s.cards.map((c) => (c.id === card.id ? card : c)) : [card, ...s.cards], selectedId: card.id, mode: 'ready' }));
@@ -230,6 +245,7 @@ export function createCardModel(deps: CardDeps): CardModel {
       const { items } = await deps.cards.listCards();
       if (asked !== screen) return false;
       store.patch({ cards: [...items], mode: items.some((c) => c.status !== 'closed') ? 'ready' : 'none', selectedId: primaryCard(items)?.id });
+      if (holdsPhysical(items)) forgetUnsettledOrder();
       return holdsPhysical(items);
     } catch {
       return false;
@@ -252,7 +268,10 @@ export function createCardModel(deps: CardDeps): CardModel {
         ]);
         if (asked !== screen) return;
         const open = items.filter((c) => c.status !== 'closed');
-        store.patch({ mode: open.length ? 'ready' : 'none', cards: [...items], selectedId: primaryCard(open)?.id, physicalOn });
+        // A physical card that is there ends any order still waiting.
+        if (holdsPhysical(items)) forgetUnsettledOrder();
+        const earlier = unsettledOrder.get().key !== undefined && store.get().orderKey === undefined;
+        store.patch({ mode: open.length ? 'ready' : 'none', cards: [...items], selectedId: primaryCard(open)?.id, physicalOn, earlier });
       } catch (e) {
         if (asked !== screen) return;
         store.patch({ mode: 'error', error: errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic' });
@@ -298,38 +317,45 @@ export function createCardModel(deps: CardDeps): CardModel {
       if (busy) return;
       const problem = addressProblem(address);
       if (problem) return store.patch({ fieldError: problem });
-      // An unsettled order is repeated as it was: the server answers a known key with the first card, whatever address comes with it.
-      const key = orderKey ?? deps.newKey();
+      // An unsettled order is repeated under its key: the server answers a known key with the first card, whatever address comes with it.
+      const kept = unsettledOrder.get().key;
+      const key = orderKey ?? kept ?? deps.newKey();
+      const repeat = orderKey !== undefined || kept !== undefined;
+      const earlier = store.get().earlier || (orderKey === undefined && kept !== undefined);
       const asked = screen;
+      unsettledOrder.set({ key });
       store.patch({ busy: true, error: undefined, notice: undefined, orderKey: key });
       try {
         const card = await deps.cards.orderPhysical(toShipTo(address), key);
+        dropKey(key);
         if (asked !== screen) return;
+        // An old key can answer with a card closed since: that is no order on its way.
+        if (card.status === 'closed') return store.patch({ busy: false, orderKey: undefined, earlier: false, error: 'card.banner.closed' });
         replace(card);
         ordered();
       } catch (e) {
-        if (asked !== screen) return;
-        const settled = settlesOrder(e, orderKey !== undefined);
+        const outcome = orderOutcome(e, repeat, earlier);
         const exists = errorIs(e, { status: 409 }) || errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' });
-        // Before anything is said about an order that may have landed, the cards are read again.
-        const held = !settled || exists || orderKey !== undefined ? await reread(asked) : false;
+        // A conflict on a repeat can be the earlier order still being settled, so its key is not dropped for it.
+        if (outcome === 'settled' && !(exists && repeat)) dropKey(key);
         if (asked !== screen) return;
-        if (!settled) return held ? ordered() : store.patch({ busy: false, error: 'card.physical.unconfirmed' });
+        // Before anything is said about an order that may have landed, the cards are read again.
+        const held = outcome !== 'settled' || exists || repeat ? await reread(asked) : false;
+        if (asked !== screen) return;
+        if (outcome === 'unknown') return held ? ordered() : store.patch({ busy: false, error: 'card.physical.unconfirmed' });
         // A conflict on a repeat is a card ordered under another key, so it is not this order.
-        if (held && orderKey !== undefined && !exists) return ordered();
-        store.patch({ orderKey: undefined });
-        if (exists) return store.patch({ busy: false, error: 'card.physical.exists' });
-        if (errorIs(e, { code: 'FORBIDDEN' })) {
-          store.patch({ busy: false });
-          return deps.router.push(deps.kycHref ?? '/kyc');
-        }
+        if (held && repeat && !exists) return ordered();
+        store.patch({ busy: false, orderKey: undefined, earlier: outcome === 'kept' || (exists && repeat && !held) });
+        if (exists) return store.patch({ error: held ? 'card.physical.exists' : 'card.physical.settling' });
+        if (errorIs(e, { code: 'FORBIDDEN' })) return deps.router.push(deps.kycHref ?? '/kyc');
+        if (errorIs(e, { code: 'CONSENT_REQUIRED' })) return store.patch({ error: 'payout.error.consent' });
         if (errorIs(e, { code: 'FEATURE_OFF' })) store.patch({ physicalOn: false });
         fail(e);
       }
     },
     close() {
       screen += 1;
-      store.patch({ busy: false, address: EMPTY_ADDRESS, orderKey: undefined, fieldError: undefined, error: undefined, notice: undefined });
+      store.patch({ busy: false, address: EMPTY_ADDRESS, orderKey: undefined, earlier: false, fieldError: undefined, error: undefined, notice: undefined });
     },
     setLast4(v) {
       store.patch({ last4: v.replace(/\D/g, '').slice(0, 4), error: undefined });

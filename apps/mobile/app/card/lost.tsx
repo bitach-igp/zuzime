@@ -28,7 +28,7 @@ export function LostCardView({ model }: { model: CardModel }) {
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="lost-done" /> : null}
       {card && card.status !== 'closed' ? (
         <>
-          <Txt>{t('card.lost.body', locale)}</Txt>
+          <Txt>{t(s.physicalOn ? 'card.lost.body' : 'card.lost.body.noReplacement', locale)}</Txt>
           <Card>
             {REASONS.map((r, i) => (
               <ListRow key={r} title={t(`card.lost.reason.${r}`, locale)} onPress={() => void model.reportLost(r)} last={i === REASONS.length - 1} testID={`lost-${r}`} />
