@@ -7228,7 +7228,7 @@ export interface components {
          *     - `payoutId` and `aggregateId` (uuid): the `id` of the `InstitutionPayout`.
          *     - `status`: a value of `InstitutionPayout.state`: `awaiting_second_approval` (sent when the payout is created), `cooling_off`, `processing`, `settled`, `rejected`, `reversed` or `failed`.
          *
-         *     The status is the one at the time of the change, which may be earlier than the current state; read the payout for that. Deliveries can be retried out of order. A payout that moves to `processing` after a cooling-off without a new transition sends no `processing` event; the read shows it.
+         *     The status is the one at the time of the change, which may be earlier than the current state; read the payout for that. Deliveries can be retried out of order. A payout that moves to `processing` after a cooling-off without a new transition sends no `processing` event, and one that returns to `awaiting_second_approval` after it sends no second event; the read shows both.
          * @enum {string}
          */
         readonly WebhookEventType: "member.onboarded" | "membership.status_changed" | "allowance.run.completed" | "collection.paid" | "payout.status_changed" | "roster.import.completed";
