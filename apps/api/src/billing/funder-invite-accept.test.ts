@@ -12,6 +12,7 @@ import { StaticFlags } from './capabilities.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { FunderInvite } from './funder-invites.ts';
+import { signedUp } from '../test-accounts.ts';
 
 // T-0736: the billing flags default off, so these suites turn on the ones they exercise.
 const BILLING_ON = { 'billing.stripe': true, 'billing.applePay': true, 'billing.googlePay': true };
@@ -42,7 +43,7 @@ beforeAll(async () => {
   app = createApp({ db, registry: sim.registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, BILLING_ON) });
   for (const who of ['ben', 'tal', 'dana', 'avi', 'eli']) {
     const partyId = uuidv7(NOW);
-    people[who] = { partyId, token: (await app.services.tokens.issue({ partyId, deviceId: 'phone', roles: ['member'] })).accessToken };
+    people[who] = { partyId, token: (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken };
   }
   for (const who of ['ben', 'tal']) {
     await db.query(`insert into identity.kyc_session (session_id, party_id, tier, market, provider, status, started_at, expires_at, decided_at) values ($1, $2, 'T1', 'US', 'simulator', 'approved', $3, $3::timestamptz + interval '1 day', $3)`, [`kyc-${who}`, people[who]!.partyId, NOW]);

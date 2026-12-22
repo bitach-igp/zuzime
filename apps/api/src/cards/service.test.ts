@@ -11,6 +11,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { CardService, controlsFromWire, controlsToWire, DEFAULT_VIRTUAL_CONTROLS, FREEZE_MARKER, ISSUE_SLA_MS, issueWorkflowId, UNFREEZE_MARKER } from './service.ts';
+import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -153,8 +154,8 @@ describe('freeze cascades to tokens (TST-CRD-004) and funder controls override (
     member = uuidv7(NOW);
     await approveT2(member);
     cardId = (await app.services.cards.forParty(member))[0]!.id;
-    memberToken = (await app.services.tokens.issue({ partyId: member, roles: ['member'], deviceId: 'd1' })).accessToken;
-    funderToken = (await app.services.tokens.issue({ partyId: funder, roles: ['member'], deviceId: 'd2' })).accessToken;
+    memberToken = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, member), roles: ['member'], deviceId: 'd1' })).accessToken;
+    funderToken = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, funder), roles: ['member'], deviceId: 'd2' })).accessToken;
     await app.services.plans.ensurePlan('club', 'Zuz');
     await app.services.plans.createVersion({ planCode: 'club', price: { minor: 4_900n, currency: 'USD' }, termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') }).catch(() => undefined);
     await app.services.memberships.create({ idempotencyKey: `m:${member}`, memberPartyId: member, funderPartyId: funder, funderEmail: 'f@example.com', planCode: 'club' }, NOW);
@@ -209,6 +210,6 @@ describe('freeze cascades to tokens (TST-CRD-004) and funder controls override (
     expect((await patch(memberToken, { blockedMccs: ['7995', '5912'] }, 'controls-m-5')).status).toBe(403); // still locked
     expect((await patch(memberToken, { atm: 'yes' }, 'controls-m-6')).status).toBe(422);
     expect((await dispatch(app, { method: 'PATCH', url: `/v1/cards/${cardId}/controls`, headers: { authorization: `Bearer ${memberToken}` }, rawBody: JSON.stringify({ atm: true }), now: NOW })).status).toBe(422);
-    expect((await dispatch(app, { method: 'PATCH', url: `/v1/cards/${cardId}/controls`, headers: { authorization: `Bearer ${(await app.services.tokens.issue({ partyId: uuidv7(NOW), roles: ['member'], deviceId: 'd9' })).accessToken}`, 'idempotency-key': 'controls-x-1' }, rawBody: JSON.stringify({ atm: true }), now: NOW })).status).toBe(404);
+    expect((await dispatch(app, { method: 'PATCH', url: `/v1/cards/${cardId}/controls`, headers: { authorization: `Bearer ${(await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, uuidv7(NOW)), roles: ['member'], deviceId: 'd9' })).accessToken}`, 'idempotency-key': 'controls-x-1' }, rawBody: JSON.stringify({ atm: true }), now: NOW })).status).toBe(404);
   });
 });
