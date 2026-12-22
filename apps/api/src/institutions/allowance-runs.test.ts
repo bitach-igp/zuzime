@@ -314,7 +314,7 @@ describe('a schedule carries a step-up (T-1886, REQ-AUTH-006)', () => {
     expect(await rows()).toEqual(after);
   });
 
-  it('the role, institution and flag answers come first, with or without a step-up', async () => {
+  it('the role, institution and flag answers come before the step-up's', async () => {
     tokens.orgStaff ||= (await app.services.tokens.issue({ partyId: ST, deviceId: 'web', roles: ['org_staff'] })).accessToken;
     expect((await create({ token: tokens.orgStaff })).status).toBe(403);
     expect((await create({ institution: OTHER })).status).toBe(404);
