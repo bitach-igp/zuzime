@@ -45,6 +45,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
             <a href="/payouts">{t('nav.payouts', locale)}</a>
             {showsDeposits(landing) ? <a href="/deposits">{t('nav.deposits', locale)}</a> : null}
             {showsUsBanking(landing) ? <a href="/us-banking">{t('nav.usbank', locale)}</a> : null}
+            <a href="/webhooks">{t('nav.webhooks', locale)}</a>
             <a href="/team">{t('nav.team', locale)}</a>
             {landing.kind === 'dashboard' && showsAccount(landing.role) ? <a href="/account">{t('nav.account', locale)}</a> : null}
             <a href="/appearance">{t('nav.appearance', locale)}</a>
