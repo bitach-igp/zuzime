@@ -9,5 +9,5 @@
     "lib": ["ES2023", "DOM"],
     "types": ["node"]
   },
-  "include": ["app", "src", "vitest.config.ts"]
+  "include": ["entry.ts", "app", "src", "vitest.config.ts"]
 }

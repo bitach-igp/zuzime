@@ -570,3 +570,38 @@ describe('member payout binding (T-1776)', () => {
     ]);
   });
 });
+
+describe('notification preferences binding (T-1844)', () => {
+  it('uses the contract paths, and sends the patch as given', async () => {
+    const seen: { method: string; path: string; body: unknown }[] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      seen.push({ method: init?.method ?? 'GET', path: new URL(url).pathname, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch });
+    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    await api.notificationPreferences.get();
+    await api.notificationPreferences.set({ language: null });
+    expect(seen).toEqual([
+      { method: 'GET', path: '/v1/me/notification-preferences', body: undefined },
+      { method: 'PATCH', path: '/v1/me/notification-preferences', body: { language: null } },
+    ]);
+  });
+});
+
+describe('notification preferences calls can be abandoned (T-1844)', () => {
+  it('passes the signal to the request of both calls', async () => {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const fetch = (async (_url: URL, init?: RequestInit) => {
+      signals.push(init?.signal);
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch });
+    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const abort = new AbortController();
+    await api.notificationPreferences.get(abort.signal);
+    await api.notificationPreferences.set({ language: 'he' }, abort.signal);
+    abort.abort();
+    expect(signals.map((s) => s?.aborted)).toEqual([true, true]);
+  });
+});

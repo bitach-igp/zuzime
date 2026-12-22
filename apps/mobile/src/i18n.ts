@@ -788,6 +788,29 @@ const en = {
   'home.kyc.t1': 'You can pay and get paid. Verify further to get a card.',
   'home.receiveIn': 'Receive money in',
   'home.appearance': 'Appearance',
+  'notifications.title': 'Notifications',
+  'notifications.saving': 'Saving',
+  'notifications.saveFailed': 'That did not save. Your previous choice still applies.',
+  'notifications.unconfirmed': 'We could not confirm your choice. Check it and try again.',
+  'notifications.language.title': 'Language of messages',
+  'notifications.language.hint': 'For messages about money and our service. Some are still sent in English. The app itself follows your phone’s language.',
+  'notifications.language.same': 'Same as my agreements',
+  'notifications.language.sameAs': 'Same as my agreements ({language})',
+  'notifications.language.en': 'English',
+  'notifications.language.he': 'Hebrew',
+  'notifications.quiet.title': 'Quiet hours',
+  'notifications.quiet.hint': 'Holds back some text messages during these hours. Notifications in the app arrive at any hour. For no notification at night, use your phone’s silent mode.',
+  'notifications.quiet.from': 'From',
+  'notifications.quiet.to': 'To',
+  'notifications.quiet.zone': 'Times are in this time zone: {zone}',
+  'notifications.quiet.useZone': 'Use this phone’s time zone ({zone})',
+  'notifications.quiet.zoneRefused': 'This phone’s time zone can’t be used here. Your time zone is unchanged.',
+  'notifications.receive.title': 'What you want to receive',
+  'notifications.receive.hint': 'We save your choice. Messages will follow it as we connect them.',
+  'notifications.receive.money': 'Money messages',
+  'notifications.receive.service': 'Service messages',
+  'notifications.receive.marketing': 'Marketing messages',
+  'notifications.alwaysOn': 'Security alerts, emergencies and sign-in codes always arrive.',
   'connect.title': 'Connect an assistant',
   'connect.asks': '{name} is asking to connect to your Zuz account.',
   'connect.tier.read': 'See',
@@ -1973,6 +1996,52 @@ const he: Record<CopyKey, string> = {
   'home.kyc.t1': 'אפשר כבר לשלם ולקבל תשלומים. השלימו אימות כדי לקבל כרטיס.',
   'home.receiveIn': 'קבלת כסף במטבע',
   'home.appearance': 'מראה',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.title': 'התראות',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.saving': 'שומר',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.saveFailed': 'השמירה לא הצליחה. הבחירה הקודמת עדיין בתוקף.',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.unconfirmed': 'לא הצלחנו לוודא את הבחירה שלכם. בדקו אותה ונסו שוב.',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.language.title': 'שפת ההודעות',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.language.hint': 'להודעות על כסף ועל השירות. חלק מההודעות עדיין נשלחות באנגלית. האפליקציה עצמה מוצגת לפי שפת הטלפון.',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.language.same': 'כמו בהסכמים שלי',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.language.sameAs': 'כמו בהסכמים שלי ({language})',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.language.en': 'אנגלית',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.language.he': 'עברית',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.title': 'שעות שקט',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.hint': 'חלק מהודעות הטקסט מעוכבות בשעות האלה. התראות באפליקציה מגיעות בכל שעה. כדי לא לקבל התראות בלילה, הפעילו את המצב השקט בטלפון.',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.from': 'משעה',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.to': 'עד שעה',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.zone': 'השעות לפי אזור הזמן: {zone}',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.useZone': 'להשתמש באזור הזמן של הטלפון ({zone})',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.zoneRefused': 'אי אפשר להשתמש כאן באזור הזמן של הטלפון. אזור הזמן שלכם לא השתנה.',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.receive.title': 'מה תרצו לקבל',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.receive.hint': 'הבחירה נשמרת. הודעות יפעלו לפיה ככל שנחבר אותן.',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.receive.money': 'הודעות על כסף',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.receive.service': 'הודעות שירות',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.receive.marketing': 'הודעות שיווקיות',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.alwaysOn': 'התראות אבטחה, הודעות חירום וקודי כניסה מגיעים תמיד.',
   'connect.title': 'חיבור עוזר',
   'connect.asks': '{name} מבקש להתחבר לחשבון זוז שלכם.',
   'connect.tier.read': 'לראות',

@@ -12,7 +12,8 @@ export interface ListRowProps {
   onPress?: () => void;
   accessibilityLabel?: string;
   accessibilityHint?: string;
-  accessibilityState?: { selected?: boolean };
+  /** `disabled` also stops the press. */
+  accessibilityState?: { selected?: boolean; busy?: boolean; disabled?: boolean };
   testID?: string;
   last?: boolean;
 }
@@ -59,6 +60,8 @@ export function ListRow({ title, subtitle, trailing, onPress, accessibilityLabel
         {...(accessibilityHint !== undefined ? { accessibilityHint } : {})}
         {...(accessibilityState ? { accessibilityState } : {})}
         {...(accessibilityState?.selected !== undefined ? { 'aria-pressed': accessibilityState.selected } : {})}
+        {...(accessibilityState?.busy !== undefined ? { 'aria-busy': accessibilityState.busy } : {})}
+        {...(accessibilityState?.disabled !== undefined ? { 'aria-disabled': accessibilityState.disabled, disabled: accessibilityState.disabled } : {})}
         onPress={onPress}
         testID={testID}
         style={({ pressed }) => (pressed ? { backgroundColor: th.color.bg.sunken } : null)}

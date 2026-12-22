@@ -1,6 +1,7 @@
 // Test double for an OIDC identity provider (Apple or Google shaped), served through a fake `fetch`.
 // Holds a signing key pair, serves its JWKS, exchanges codes of the form `ok:<subject>[:relay][:nonce=<n>]`
 // for a signed id_token, answers `outage` with 503 and anything else with 400 invalid_grant. Test-only.
+import { createHash } from 'node:crypto';
 import { exportJWK, generateKeyPair, SignJWT, type CryptoKey, type JWK } from 'jose';
 import type { Clock } from '@zuz/ports';
 import type { FetchLike } from './federated-idp.oidc.ts';
@@ -19,6 +20,8 @@ export class FakeIdP {
   readonly fetch: FetchLike;
   /** Nonce the "user" sent on the authorization request; the fake binds every code to it. */
   nonce = 'n1';
+  /** S256 challenge of the authorization request; when set, the token endpoint wants the matching `code_verifier`. */
+  codeChallenge: string | undefined;
   /** id_token lifetime; negative mints an already-expired token. */
   idTokenTtlMs = 3_600_000;
   jwksFetches = 0;
@@ -67,30 +70,35 @@ export class FakeIdP {
     return json(404, { error: 'not_found' });
   }
 
-  /** Signs an id_token as this IdP would; `audience` and `ttlMs` let a test mint the wrong-audience and expired cases. */
-  async mintIdToken(subject: string, o: { relay?: boolean; nonce?: string; audience?: string; ttlMs?: number } = {}): Promise<string> {
+  /**
+   * Signs an id_token as this IdP would; `issuer`, `audience` and `ttlMs` let a test mint the wrong-issuer, wrong-audience and expired
+   * cases. `sub` replaces the subject claim; `sub: null` and `exp: false` leave that claim out.
+   */
+  async mintIdToken(subject: string, o: { relay?: boolean; nonce?: string; issuer?: string; audience?: string; ttlMs?: number; sub?: string | null; exp?: false } = {}): Promise<string> {
     const relay = o.relay ?? false;
     const nonce = o.nonce ?? this.nonce;
     const email = relay ? `${subject}@privaterelay.appleid.com` : `${subject}@example.com`;
     const apple = this.opts.flavour === 'apple';
     const claims: Record<string, unknown> = apple
-      ? { email, email_verified: 'true', nonce, ...(relay ? { is_private_email: 'true' } : {}) }
-      : { email, email_verified: true, nonce };
+      ? { email, email_verified: 'true', name: `${subject} Example`, nonce, ...(relay ? { is_private_email: 'true' } : {}) }
+      : { email, email_verified: true, name: `${subject} Example`, given_name: subject, family_name: 'Example', nonce };
     const now = this.opts.clock.now().getTime();
-    return new SignJWT(claims)
+    const jwt = new SignJWT(claims)
       .setProtectedHeader({ alg: this.keys.jwk.alg as string, kid: this.keys.kid })
-      .setIssuer(this.opts.issuer)
+      .setIssuer(o.issuer ?? this.opts.issuer)
       .setAudience(o.audience ?? this.opts.audience)
-      .setSubject(`${this.opts.flavour}-sub-${subject}`)
-      .setIssuedAt(Math.floor(now / 1000))
-      .setExpirationTime(Math.floor((now + (o.ttlMs ?? this.idTokenTtlMs)) / 1000))
-      .sign(this.keys.privateKey);
+      .setIssuedAt(Math.floor(now / 1000));
+    if (o.sub !== null) jwt.setSubject(o.sub ?? `${this.opts.flavour}-sub-${subject}`);
+    if (o.exp !== false) jwt.setExpirationTime(Math.floor((now + (o.ttlMs ?? this.idTokenTtlMs)) / 1000));
+    return jwt.sign(this.keys.privateKey);
   }
 
   private async token(body: Record<string, string>): Promise<Response> {
     this.tokenRequests.push(body);
     if (body['grant_type'] !== 'authorization_code' || !body['client_id'] || !body['client_secret']) return json(400, { error: 'invalid_request' });
     const code = body['code'] ?? '';
+    const verifier = body['code_verifier'] ?? '';
+    if (this.codeChallenge !== undefined && createHash('sha256').update(verifier).digest('base64url') !== this.codeChallenge) return json(400, { error: 'invalid_grant' });
     if (code === 'outage') return json(503, { error: 'temporarily_unavailable' });
     const m = /^ok:([a-z0-9_-]+)(:relay)?(?::nonce=(\S+))?$/i.exec(code);
     if (!m) return json(400, { error: 'invalid_grant' });
