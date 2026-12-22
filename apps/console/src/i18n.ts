@@ -435,6 +435,23 @@ const en = {
   'usbank.error.quote_expired': 'The quote lapsed. Get a new one.',
   'usbank.error.invalid': 'The bank or Zuz could not accept that. Check the details.',
   'usbank.error.conflict': 'That can no longer be done.',
+  'app.title': 'Zuz institution console',
+  'nav.label': 'Console',
+  'signin.title': 'Sign in',
+  'signin.intro': 'Use the passkey of your Zuz account. Your phone can sign in for this computer.',
+  'signin.passkey': 'Sign in with a passkey',
+  'signin.error.rejected': 'That passkey was not accepted.',
+  'signin.error.unavailable': 'Zuz is not reachable right now. Try again shortly.',
+  'signin.error.cancelled': 'Sign-in was cancelled.',
+  'signin.demo': 'Local demo: sign in as seeded staff.',
+  'home.signOut': 'Sign out',
+  'home.noAccess.title': 'No institution access',
+  'home.noAccess.body': 'This account is not staff of an institution on Zuz. An institution admin, or Zuz support, can add you.',
+  'home.role': 'Your role',
+  'home.role.admin': 'Institution admin',
+  'home.market': 'Market',
+  'home.paymentReference': 'Payment reference',
+  'home.paymentReference.hint': 'quote it on every transfer into Zuz, so the money reaches your account',
 } as const;
 
 export type CopyKey = keyof typeof en;
@@ -872,6 +889,24 @@ const he: Record<CopyKey, string> = {
   'usbank.error.quote_expired': 'ההצעה פגה. יש לקבל חדשה.',
   'usbank.error.invalid': 'הבנק או זוז לא יכלו לקבל זאת. יש לבדוק את הפרטים.',
   'usbank.error.conflict': 'כבר אי אפשר לעשות זאת.',
+  // DRAFT, unreviewed (T-1860): joins the open Hebrew copy review.
+  'app.title': 'קונסולת המוסד של זוז',
+  'nav.label': 'קונסולה',
+  'signin.title': 'כניסה',
+  'signin.intro': 'השתמשו במפתח הגישה של חשבון זוז שלכם. אפשר להיכנס למחשב הזה בעזרת הטלפון.',
+  'signin.passkey': 'כניסה עם מפתח גישה',
+  'signin.error.rejected': 'מפתח הגישה הזה לא התקבל.',
+  'signin.error.unavailable': 'אי אפשר להגיע לזוז כרגע. נסו שוב בעוד זמן קצר.',
+  'signin.error.cancelled': 'הכניסה בוטלה.',
+  'signin.demo': 'הדגמה מקומית: כניסה בתור אנשי צוות לדוגמה.',
+  'home.signOut': 'יציאה',
+  'home.noAccess.title': 'אין גישה למוסד',
+  'home.noAccess.body': 'החשבון הזה אינו חלק מצוות של מוסד בזוז. מנהל המוסד או התמיכה של זוז יכולים להוסיף אתכם.',
+  'home.role': 'התפקיד שלכם',
+  'home.role.admin': 'מנהל המוסד',
+  'home.market': 'שוק',
+  'home.paymentReference': 'אסמכתא לתשלום',
+  'home.paymentReference.hint': 'ציינו אותה בכל העברה לזוז, כדי שהכסף יגיע לחשבון שלכם',
 };
 
 export const COPY: Record<Locale, Record<CopyKey, string>> = { en, he };
