@@ -1236,7 +1236,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1853](T-1853.md) | NOT | The payment, payout and invite-ready notices go through the gate (after T-1852; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1854](T-1854.md) | NOT | The eSIM usage and billing notices go through the gate, and a scan keeps every member notice behind it (after T-1853; reviewer-money) | REQ-NOT-001, REQ-ESIM-003 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1855](T-1855.md) | NOT | Tapping a notice opens the screen it is about (after T-1255, T-1256, T-1837; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
-| [T-1856](T-1856.md) | MKT | The emergency screen offers only what works: the call, with no case, location or funder option (after T-1267; reviewer) | — | phase 1 · READY 2026-12-22 (build-ready). |
+| [T-1856](T-1856.md) | MKT | The emergency screen offers only what works: the call, with no case, location or funder option (after T-1267; reviewer) | — | phase 1 · BUILT 2026-12-22 (#1274). |
 | [T-1857](T-1857.md) | MKT | Help cases: a member's case and its messages, kept through the concierge port on the simulator (after T-0730; reviewer-money) | REQ-MKT-001 | later · READY 2026-12-22 (build-ready). |
 | [T-1858](T-1858.md) | MKT | The help case operations: open, list, read and reply (after T-1857; reviewer-money) | REQ-MKT-001 | later · READY 2026-12-22 (build-ready). |
 | [T-1859](T-1859.md) | MKT | Help cases in the app: start one, read the answers, reply (after T-1856, T-1858; reviewer) | REQ-MKT-001 | later · READY 2026-12-22 (build-ready). |
