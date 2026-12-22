@@ -144,6 +144,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
       entry?.dismiss();
       // Only on leaving a signed-in session (T-1769): a launch that is still restoring keeps the pending payment.
       pendingLoad.clear();
+      forgetNotificationSaves();
     }
     wasSignedIn.current = signedIn;
   }, [signedIn, entry]);
@@ -166,7 +167,6 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
       resetSharedAppearance(shared);
       forgetUnanswered();
       forgetUnsettledOrder();
-      forgetNotificationSaves();
       setReleased(false);
       return;
     }
