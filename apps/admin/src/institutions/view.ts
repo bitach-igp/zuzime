@@ -2,7 +2,7 @@
 // rendering. Finance types an amount in major units and it leaves as minor units (bigint); Masav carries
 // shekels and ACH dollars; the recorder of a deposit is never offered Approve or Reject; support sees the
 // area but records nothing; an API refusal reaches the screen as words, not as a problem body.
-import { format, money, type Currency, type Money } from '@zuz/domain';
+import { format, money, parseMajor, type Currency, type Money } from '@zuz/domain';
 import type { AdminActor, DepositInput, DepositRail, Deposit } from '../data/types.ts';
 
 export const RAILS: readonly { rail: DepositRail; label: string; currencies: readonly Currency[] }[] = [
@@ -13,15 +13,6 @@ export const RAILS: readonly { rail: DepositRail; label: string; currencies: rea
 
 export type FormProblem = 'amount' | 'currency' | 'rail' | 'reference' | 'date';
 
-/** "20,000.50" → 2000050n; undefined unless it is an amount above zero with at most two decimals. */
-export function majorToMinor(text: string): bigint | undefined {
-  const cleaned = text.replace(/[,\s₪$]/g, '');
-  if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) return undefined;
-  const [whole, frac = ''] = cleaned.split('.');
-  const minor = BigInt(whole!) * 100n + BigInt(frac.padEnd(2, '0'));
-  return minor > 0n ? minor : undefined;
-}
-
 /** The record form, checked before any call: everything the API would refuse for shape is refused here first. */
 export function parseDepositForm(f: { amount?: string | undefined; currency?: string | undefined; rail?: string | undefined; bankReference?: string | undefined; valueDate?: string | undefined; note?: string | undefined; key?: string | undefined }, now: Date): { ok: true; input: DepositInput } | { ok: false; problems: FormProblem[] } {
   const problems: FormProblem[] = [];
@@ -29,14 +20,14 @@ export function parseDepositForm(f: { amount?: string | undefined; currency?: st
   if (!rail) problems.push('rail');
   const currency = f.currency === 'ILS' || f.currency === 'USD' ? f.currency : undefined;
   if (!currency || (rail && !rail.currencies.includes(currency))) problems.push('currency');
-  const minor = majorToMinor(f.amount ?? '');
-  if (minor === undefined) problems.push('amount');
+  const minor = parseMajor(f.amount ?? '', currency ?? 'ILS');
+  if (!minor) problems.push('amount');
   const bankReference = (f.bankReference ?? '').replace(/\s+/g, '').toUpperCase();
   if (!bankReference || bankReference.length > 64) problems.push('reference');
   const valueDate = f.valueDate ?? '';
   const real = /^\d{4}-\d{2}-\d{2}$/.test(valueDate) && new Date(`${valueDate}T00:00:00Z`).toISOString().slice(0, 10) === valueDate;
   if (!real || valueDate > now.toISOString().slice(0, 10)) problems.push('date');
-  if (problems.length || !rail || !currency || minor === undefined || !f.key) return { ok: false, problems: problems.length ? problems : ['amount'] };
+  if (problems.length || !rail || !currency || !minor || !f.key) return { ok: false, problems: problems.length ? problems : ['amount'] };
   return { ok: true, input: { amount: money(minor, currency), rail: rail.rail, bankReference, valueDate, ...(f.note ? { note: f.note.slice(0, 500) } : {}), key: f.key } };
 }
 

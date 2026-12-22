@@ -1,15 +1,9 @@
 // An institution's credit limits in the console (T-1799, REQ-INS-008): what the screen decides, apart from rendering. One
 // admin proposes a limit and a different admin approves it. A refusal travels back to the page as a code.
-import { money } from '@zuz/domain';
+import { money, parseMajor } from '@zuz/domain';
 import type { AdminActor, CreditProposalInput, CreditProposalRow } from '../data/types.ts';
-import { majorToMinor } from './view.ts';
 
 export const REASON_MAX = 500;
-/** The largest limit the store holds (a signed 64-bit count of minor units). */
-const MINOR_MAX = 9_223_372_036_854_775_807n;
-/** Digits, grouped in threes by commas or not at all (a grouped amount does not start with zero), with up to two decimals. */
-const AMOUNT = /^(\d+|[1-9]\d{0,2}(,\d{3})+)(\.\d{1,2})?$/;
-
 export const isAdmin = (actor: AdminActor): boolean => actor.roles.includes('admin');
 
 export const isOpen = (p: Pick<CreditProposalRow, 'status' | 'expiresAt'>, now: Date): boolean => p.status === 'awaiting_second_approval' && Date.parse(p.expiresAt) > now.getTime();
@@ -17,21 +11,14 @@ export const isOpen = (p: Pick<CreditProposalRow, 'status' | 'expiresAt'>, now: 
 /** The second approval is an admin's, on an open proposal, and never its proposer's. */
 export const canApprove = (p: CreditProposalRow, actor: AdminActor, now: Date): boolean => isAdmin(actor) && isOpen(p, now) && p.proposedBy !== actor.subject;
 
-/** Major units as typed into minor units, zero allowed. Any other shape is refused: "1,50" and "0,500" are not read as grouped amounts. */
-export function parseLimitAmount(text: string): bigint | undefined {
-  const typed = text.trim();
-  if (!AMOUNT.test(typed)) return undefined;
-  const minor = /^[0.,]+$/.test(typed) ? 0n : majorToMinor(typed);
-  return minor !== undefined && minor <= MINOR_MAX ? minor : undefined;
-}
-
 export type LimitProblem = 'currency' | 'amount' | 'reason' | 'reason_long';
 
 export function parseLimitForm(f: { currency?: string | undefined; amount?: string | undefined; reason?: string | undefined; key?: string | undefined }): { ok: true; input: CreditProposalInput } | { ok: false; problems: LimitProblem[] } {
   const problems: LimitProblem[] = [];
   const currency = f.currency === 'ILS' || f.currency === 'USD' ? f.currency : undefined;
   if (!currency) problems.push('currency');
-  const minor = parseLimitAmount(f.amount ?? '');
+  // Zero is a limit too.
+  const minor = parseMajor(f.amount ?? '', currency ?? 'ILS');
   if (minor === undefined) problems.push('amount');
   const reason = (f.reason ?? '').trim();
   if (!reason) problems.push('reason');
