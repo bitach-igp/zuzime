@@ -32,7 +32,7 @@ export default async function WebhooksPage() {
         <div className="card" key={d.messageId} data-testid={`delivery-${d.messageId}`}>
           <strong><bdi dir="ltr">{d.eventType}</bdi></strong> <span className="muted">{when(d.sentAt)}</span>
           {d.attempts.length === 0 ? <div className="muted">{t('webhooks.attempts.none', locale)}</div> : null}
-          {attemptLines(d.attempts).map(({ attempt, key, retryAt }) => {
+          {attemptLines(d.attempts, endpoints).map(({ attempt, key, retryAt }) => {
             const url = endpoints?.find((e) => e.endpointId === attempt.endpointId)?.url;
             return (
               <div key={attempt.attemptId}>

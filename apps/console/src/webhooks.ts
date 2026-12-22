@@ -47,6 +47,20 @@ export function answerOfError(e: unknown): Refused | { kind: 'unknown' } {
   return { kind: 'refused', code, ...(reason ? { reason } : {}) };
 }
 
+/** The previous secret verifies for this long after a rotation (the contract of the rotate operation). */
+export const PREVIOUS_SECRET_MS = 24 * 3_600_000;
+/** How far the API's and the delivery provider's stamps of one rotation may sit apart. */
+const SAME_ROTATION_MS = 10_000;
+
+/**
+ * A repeated rotate is answered with the secret of the rotation it first made. `previousUntil` dates that rotation; a last rotation read
+ * before the call that is later than it was made by someone else since, and the answer is no longer the current secret.
+ */
+export function superseded(lastRotatedAt: string | undefined, previousUntil: string | undefined): boolean {
+  if (!lastRotatedAt || !previousUntil) return false;
+  return Date.parse(lastRotatedAt) - (Date.parse(previousUntil) - PREVIOUS_SECRET_MS) > SAME_ROTATION_MS;
+}
+
 export interface WebhookDeps {
   create(body: Body, idempotencyKey: string): Promise<Answer<Issued>>;
   rotate(endpointId: string, idempotencyKey: string): Promise<Answer<Issued>>;
@@ -66,8 +80,8 @@ async function keyed(d: WebhookDeps, kept: Kept, what: string, call: (key: strin
   const key = keyFor(kept, what, d.newKey);
   try {
     const a = await call(key);
-    // Done, or a key the API holds for something else: the next press is a new request.
-    if (a.kind === 'done' || (a.kind === 'refused' && a.code === 'IDEMPOTENCY_CONFLICT')) kept.delete(what);
+    // Done, a key the API holds for something else, or one whose secret has been replaced since: the next press is a new request.
+    if (a.kind === 'done' || (a.kind === 'refused' && (a.code === 'IDEMPOTENCY_CONFLICT' || a.code === 'SUPERSEDED'))) kept.delete(what);
     return a;
   } catch {
     return { kind: 'unknown' };
@@ -80,9 +94,12 @@ export async function submitCreate(d: WebhookDeps, draft: Draft, kept: Kept): Pr
   return keyed(d, kept, JSON.stringify(checked.body), (key) => d.create(checked.body, key));
 }
 
-export const submitRotate = (d: WebhookDeps, endpointId: string, kept: Kept): Promise<Answer<Issued>> => keyed(d, kept, `rotate:${endpointId}`, (key) => d.rotate(endpointId, key));
+const ROTATE = 'rotate:';
+export const submitRotate = (d: WebhookDeps, endpointId: string, kept: Kept): Promise<Answer<Issued>> => keyed(d, kept, `${ROTATE}${endpointId}`, (key) => d.rotate(endpointId, key));
 
-export async function submitDelete(d: WebhookDeps, endpointId: string): Promise<Answer<true>> {
+/** A kept add could be answered with the endpoint being deleted, so every delete drops them: adding again is a new request. */
+export async function submitDelete(d: WebhookDeps, endpointId: string, kept: Kept): Promise<Answer<true>> {
+  for (const what of kept.keys()) if (!what.startsWith(ROTATE)) kept.delete(what);
   try {
     return await d.remove(endpointId);
   } catch {
@@ -101,6 +118,8 @@ export function noteOf(act: Act, a: Refused | { kind: 'unknown' }): Note {
       return { key: 'webhooks.invalid', ...(a.reason ? { reason: a.reason } : {}) };
     case 'IDEMPOTENCY_CONFLICT':
       return { key: 'webhooks.conflict' };
+    case 'SUPERSEDED':
+      return { key: 'webhooks.superseded' };
     case 'FORBIDDEN':
       return { key: 'webhooks.forbidden' };
     case 'NOT_FOUND':
@@ -117,11 +136,14 @@ export function noteOf(act: Act, a: Refused | { kind: 'unknown' }): Note {
 export type AttemptLine = { attempt: DeliveryAttempt; key: CopyKey; retryAt?: string };
 
 /** An attempt that a later one to the same endpoint followed just failed (or was sent); only the last one says what happens next. */
-export function attemptLines(attempts: readonly DeliveryAttempt[]): AttemptLine[] {
+export function attemptLines(attempts: readonly DeliveryAttempt[], endpoints?: readonly Endpoint[]): AttemptLine[] {
   return attempts.map((attempt) => {
     const followed = attempts.some((o) => o.endpointId === attempt.endpointId && o.attemptNumber > attempt.attemptNumber);
     if (attempt.status === 'succeeded') return { attempt, key: 'webhooks.attempt.sent' };
     if (followed) return { attempt, key: 'webhooks.attempt.failed' };
+    // Nothing more goes to an endpoint that has left the list; with no list read, that cannot be told.
+    const removed = endpoints !== undefined && !endpoints.some((e) => e.endpointId === attempt.endpointId);
+    if (removed && (attempt.nextRetryAt || attempt.status === 'pending')) return { attempt, key: 'webhooks.attempt.removed' };
     if (attempt.nextRetryAt) return { attempt, key: 'webhooks.attempt.retrying', retryAt: attempt.nextRetryAt };
     if (attempt.status === 'exhausted') return { attempt, key: 'webhooks.attempt.givenUp' };
     return { attempt, key: attempt.status === 'pending' ? 'webhooks.attempt.pending' : 'webhooks.attempt.failed' };

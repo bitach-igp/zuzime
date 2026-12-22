@@ -4,7 +4,7 @@
 import type { Schemas } from '@zuz/sdk';
 import type { institutionApi } from '../../src/api.ts';
 import { asStaff } from '../../src/request.ts';
-import { answerOfError, type Answer, type Body, type Issued } from '../../src/webhooks.ts';
+import { answerOfError, superseded, type Answer, type Body, type Issued } from '../../src/webhooks.ts';
 
 async function answer<T>(call: (api: ReturnType<typeof institutionApi>, id: string) => Promise<T>): Promise<Answer<T>> {
   const r = await asStaff(async (api, id): Promise<Answer<T>> => {
@@ -22,8 +22,14 @@ const issued = (e: Schemas['WebhookEndpointSecret']): Issued => ({ secret: e.sec
 export async function createWebhook(body: Body, idempotencyKey: string): Promise<Answer<Issued>> {
   return answer(async (api, id) => issued(await api.createWebhookEndpoint(id, body, idempotencyKey)));
 }
+/** The list is read before the call, since the call itself moves the last rotation. A superseded secret stays on the server. */
 export async function rotateWebhook(endpointId: string, idempotencyKey: string): Promise<Answer<Issued>> {
-  return answer(async (api, id) => issued(await api.rotateWebhookSecret(id, endpointId, idempotencyKey)));
+  const r = await answer(async (api, id) => {
+    const before = (await api.webhookEndpoints(id)).items.find((e) => e.endpointId === endpointId)?.rotatedAt;
+    return { before, value: issued(await api.rotateWebhookSecret(id, endpointId, idempotencyKey)) };
+  });
+  if (r.kind !== 'done') return r;
+  return superseded(r.value.before, r.value.value.previousUntil) ? { kind: 'refused', code: 'SUPERSEDED' } : { kind: 'done', value: r.value.value };
 }
 export async function deleteWebhook(endpointId: string): Promise<Answer<true>> {
   return answer(async (api, id) => {

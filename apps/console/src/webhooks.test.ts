@@ -17,7 +17,7 @@ vi.mock('next/navigation', () => ({ useRouter: () => ({ refresh: state.refresh }
 import { createWebhook, deleteWebhook, rotateWebhook } from '../app/webhooks/actions.ts';
 import WebhooksPage from '../app/webhooks/page.tsx';
 import { Endpoints } from '../app/webhooks/Webhooks.tsx';
-import { COPY } from './i18n.ts';
+import { COPY, t } from './i18n.ts';
 import { encodeLanding } from './session.ts';
 import { attemptLines, checkEndpoint, keyFor, noteOf, submitCreate, submitDelete, submitRotate, type Delivery, type Endpoint, type WebhookDeps } from './webhooks.ts';
 
@@ -55,6 +55,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+const patches = () => seen.filter((s) => s.method === 'PATCH');
 const deps = (over: Partial<WebhookDeps> = {}): WebhookDeps => ({ create: createWebhook, rotate: rotateWebhook, remove: deleteWebhook, newKey: () => crypto.randomUUID(), ...over });
 const draft = { url: URL_, eventTypes: ['collection.paid' as const] };
 
@@ -89,13 +90,66 @@ describe('the webhook model and actions (T-1827)', () => {
     expect(seen.map((s) => s.headers.get('idempotency-key'))).toEqual(['key-0000001', 'key-0000002']);
   });
 
+  it('a changed form is a new request with its own key', async () => {
+    const kept = new Map<string, string>();
+    reply = () => 'timeout';
+    await submitCreate(deps(), draft, kept);
+    await submitCreate(deps(), { url: URL_, eventTypes: ['member.onboarded'] }, kept);
+    await submitCreate(deps(), { url: `${URL_}/two`, eventTypes: ['collection.paid'] }, kept);
+    expect(new Set(seen.map((s) => s.headers.get('idempotency-key'))).size).toBe(3);
+  });
+
+  it('after a delete a kept create key is dropped, so the same address is a new endpoint; a rotate key stays', async () => {
+    const kept = new Map<string, string>();
+    reply = (_u, m) => (m === 'GET' ? { status: 200, body: { items: [endpoint] } } : m === 'DELETE' ? { status: 204 } : 'timeout');
+    await submitCreate(deps(), draft, kept);
+    await submitRotate(deps(), 'ep_2', kept);
+    await submitDelete(deps(), 'ep_1', kept);
+    await submitCreate(deps(), draft, kept);
+    await submitRotate(deps(), 'ep_2', kept);
+    expect(seen.filter((s) => s.method !== 'GET' && s.method !== 'DELETE').map((s) => s.headers.get('idempotency-key'))).toEqual(['key-0000001', 'key-0000002', 'key-0000003', 'key-0000002']);
+  });
+
+  it.each([
+    ['later than the answer\'s rotation', '2026-12-22T09:00:30Z', 'refused'],
+    ['the answer\'s own, within the clocks\' margin', '2026-12-22T09:00:05Z', 'done'],
+    ['earlier', '2026-12-02T09:00:00Z', 'done'],
+  ])('a rotate whose endpoint shows a last rotation: %s', async (_n, rotatedAt, kind) => {
+    reply = (_u, m) => (m === 'GET' ? { status: 200, body: { items: [{ ...endpoint, rotatedAt }] } } : { status: 200, body: { ...created, previousSecretValidUntil: '2026-12-23T09:00:00Z' } });
+    const got = await rotateWebhook('ep_1', 'key-abcdef-1');
+    expect(got.kind).toBe(kind);
+    expect(JSON.stringify(got).includes(SECRET)).toBe(kind === 'done');
+    // The list is read before the call: the call itself moves the last rotation.
+    expect(seen.map((s) => s.method)).toEqual(['GET', 'PATCH']);
+  });
+
+  it('a superseded rotate says to rotate again, and the next press is a new request', async () => {
+    const kept = new Map<string, string>();
+    reply = (_u, m) => (m === 'GET' ? { status: 200, body: { items: [{ ...endpoint, rotatedAt: '2026-12-22T10:00:00Z' }] } } : { status: 200, body: { ...created, previousSecretValidUntil: '2026-12-23T09:00:00Z' } });
+    const got = await submitRotate(deps(), 'ep_1', kept);
+    expect(noteOf('rotate', got as { kind: 'refused'; code: string }).key).toBe('webhooks.superseded');
+    await submitRotate(deps(), 'ep_1', kept);
+    expect(patches().map((s) => s.headers.get('idempotency-key'))).toEqual(['key-0000001', 'key-0000002']);
+  });
+
+  it('a delivery to an endpoint no longer listed does not promise a retry', () => {
+    const a = (endpointId: string, status: 'failed' | 'succeeded' | 'pending', nextRetryAt?: string) => ({ attemptId: endpointId, messageId: 'm', endpointId, attemptNumber: 1, status, at: '2026-12-01T09:00:00Z', ...(nextRetryAt ? { nextRetryAt } : {}) });
+    const lines = attemptLines([a('gone', 'failed', '2026-12-01T09:05:00Z'), a('gone2', 'pending'), a('gone3', 'succeeded'), a('ep_1', 'failed', '2026-12-01T09:05:00Z')], [endpoint]);
+    expect(lines.map((l) => [l.key, l.retryAt])).toEqual([
+      ['webhooks.attempt.removed', undefined],
+      ['webhooks.attempt.removed', undefined],
+      ['webhooks.attempt.sent', undefined],
+      ['webhooks.attempt.retrying', '2026-12-01T09:05:00Z'],
+    ]);
+  });
+
   it('an unconfirmed rotate keeps its key while another endpoint is rotated', async () => {
     const kept = new Map<string, string>();
-    reply = (url) => (url.endsWith('ep_1') ? 'timeout' : { status: 200, body: created });
+    reply = (url, m) => (m === 'GET' ? { status: 200, body: { items: [endpoint] } } : url.endsWith('ep_1') ? 'timeout' : { status: 200, body: created });
     await submitRotate(deps(), 'ep_1', kept);
     await submitRotate(deps(), 'ep_2', kept);
     await submitRotate(deps(), 'ep_1', kept);
-    expect(seen.map((s) => [s.method, s.headers.get('idempotency-key'), s.body])).toEqual([
+    expect(patches().map((s) => [s.method, s.headers.get('idempotency-key'), s.body])).toEqual([
       ['PATCH', 'key-0000001', '{"rotateSecret":true}'],
       ['PATCH', 'key-0000002', '{"rotateSecret":true}'],
       ['PATCH', 'key-0000001', '{"rotateSecret":true}'],
@@ -125,14 +179,14 @@ describe('the webhook model and actions (T-1827)', () => {
     const d = deps({ create: lost, rotate: lost, remove: lost });
     expect((await submitCreate(d, draft, new Map())).kind).toBe('unknown');
     expect((await submitRotate(d, 'ep_1', new Map())).kind).toBe('unknown');
-    expect((await submitDelete(d, 'ep_1')).kind).toBe('unknown');
+    expect((await submitDelete(d, 'ep_1', new Map())).kind).toBe('unknown');
   });
 
   it('rotate answers the secret and how long the previous one verifies; delete answers without one', async () => {
-    reply = (_u, m) => (m === 'DELETE' ? { status: 204 } : { status: 200, body: { ...created, previousSecretValidUntil: '2026-12-23T09:00:00Z' } });
+    reply = (_u, m) => (m === 'DELETE' ? { status: 204 } : m === 'GET' ? { status: 200, body: { items: [endpoint] } } : { status: 200, body: { ...created, previousSecretValidUntil: '2026-12-23T09:00:00Z' } });
     expect(await rotateWebhook('ep_1', 'key-abcdef-1')).toEqual({ kind: 'done', value: { secret: SECRET, url: URL_, previousUntil: '2026-12-23T09:00:00Z' } });
     expect(await deleteWebhook('ep_1')).toEqual({ kind: 'done', value: true });
-    expect(seen[1]!.url).toBe('http://api.example/v1/institutions/i1/webhook-endpoints/ep_1');
+    expect(seen.at(-1)!.url).toBe('http://api.example/v1/institutions/i1/webhook-endpoints/ep_1');
     reply = () => problem(404, 'NOT_FOUND');
     expect(noteOf('delete', (await deleteWebhook('ep_1')) as { kind: 'refused'; code: string }).key).toBe('webhooks.gone');
   });
@@ -223,8 +277,9 @@ describe('the webhook page (T-1827)', () => {
     expect(state.refresh).toHaveBeenCalledTimes(1);
 
     r.rerender(view());
-    reply = () => ({ status: 200, body: { ...created, previousSecretValidUntil: '2026-12-23T09:00:00Z' } });
+    reply = (_u, m) => (m === 'GET' ? { status: 200, body: { items: [endpoint] } } : { status: 200, body: { ...created, previousSecretValidUntil: '2026-12-23T09:00:00Z' } });
     await click('webhook-rotate-ep_1');
+    await click('webhook-rotate-yes-ep_1');
     expect(screen.getByTestId('webhook-secret').textContent).toBe(SECRET);
     expect(screen.getByTestId('webhook-previous')).toBeTruthy();
     await act(async () => {
@@ -250,6 +305,55 @@ describe('the webhook page (T-1827)', () => {
     expect(screen.getByTestId('webhook-add-note').textContent).toBe(COPY.en['webhooks.unknown.create']);
     expect(screen.queryByTestId('webhook-url-problem')).toBeNull();
     expect(state.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('rotate calls nothing before it is confirmed, and says how long the current secret verifies', async () => {
+    reply = (_u, m) => (m === 'GET' ? { status: 200, body: { items: [endpoint] } } : { status: 200, body: created });
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-22T09:00:00Z'));
+    render(view());
+    await click('webhook-rotate-ep_1');
+    const asked = screen.getByTestId('webhook-rotate-ask-ep_1').textContent!;
+    expect(asked).toContain('Dec 23, 2026');
+    expect(asked).toBe(t('webhooks.rotate.confirm', 'en', { time: new Date('2026-12-23T09:00:00Z').toLocaleString('en-US', { timeZone: 'Asia/Jerusalem', dateStyle: 'medium', timeStyle: 'short' }) }));
+    await click('webhook-rotate-no-ep_1');
+    expect(screen.queryByTestId('webhook-rotate-ask-ep_1')).toBeNull();
+    expect(seen).toEqual([]);
+    await click('webhook-rotate-ep_1');
+    await click('webhook-rotate-yes-ep_1');
+    expect(patches()).toHaveLength(1);
+    vi.restoreAllMocks();
+  });
+
+  it('a copy that fails says so', async () => {
+    vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn().mockRejectedValue(new Error('denied')) } });
+    render(view());
+    await add();
+    await click('webhook-copy');
+    expect(document.body.textContent).toContain(COPY.en['webhooks.secret.copyFailed']);
+    expect(document.body.textContent).not.toContain(COPY.en['webhooks.secret.copied']);
+  });
+
+  it('unmounting alone drops the secret', async () => {
+    const first = render(view());
+    await add();
+    expect(screen.getByTestId('webhook-secret')).toBeTruthy();
+    first.unmount();
+    render(view());
+    expect(screen.queryByTestId('webhook-secret')).toBeNull();
+    expect(document.body.innerHTML).not.toContain(SECRET);
+  });
+
+  it('the form and the row buttons are locked while a call is out', async () => {
+    let answer!: (r: Response) => void;
+    vi.stubGlobal('fetch', () => new Promise<Response>((r) => (answer = r)));
+    render(view());
+    await add();
+    for (const id of ['webhook-url', 'webhook-add', 'webhook-rotate-ep_1', 'webhook-delete-ep_1']) expect((screen.getByTestId(id) as HTMLButtonElement).disabled, id).toBe(true);
+    expect((screen.getByTestId('webhook-type-collection.paid').closest('fieldset') as HTMLFieldSetElement).disabled).toBe(true);
+    await act(async () => {
+      answer(new Response('{}', { status: 503 }));
+    });
+    expect((screen.getByTestId('webhook-add') as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('delete calls nothing before it is confirmed', async () => {
