@@ -6,7 +6,8 @@ import type { DeliveryAttempt, Endpoint, EventsPort, OutboundEventType } from '@
 import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
-import { created, noContent, ok, requireIdempotencyKey, requireRole, route, type Handler, type HttpRequest } from '../http.ts';
+import { created, noContent, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
+import { institutionStaff, type StaffOf } from '../institutions/staff-role.ts';
 import { requireStaff, staffActor } from '../admin/staff-token.ts';
 import { REJECTED, type PayoutState } from '../payouts/service.ts';
 import type { OutboxMessage, OutboxSink } from '../transfers/outbox.ts';
@@ -176,13 +177,11 @@ export class OutboundEventsService implements OutboxSink {
   }
 }
 
-type StaffOfFn = (partyId: string) => Promise<{ institutionId: string; role: 'staff' | 'finance' | 'admin' } | undefined>;
-
 export interface WebhookHandlerDeps {
   svc: OutboundEventsService;
   flags: FeatureFlags;
   audit: AuditService;
-  staffOf: StaffOfFn;
+  staffOf: StaffOf;
 }
 
 const strings = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every((x) => typeof x === 'string') ? (v as string[]) : undefined);
@@ -193,10 +192,9 @@ export function webhookHandlers(d: WebhookHandlerDeps): Record<string, Handler> 
   };
   /** Active staff of this institution; `admin` only when asked. Another institution reads as not found. */
   const own = async (req: HttpRequest, admin: boolean) => {
-    const p = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
+    const { principal: p, staff } = await institutionStaff(req, d.staffOf);
     await flagOn();
     const institutionId = req.params['id'] ?? '';
-    const staff = await d.staffOf(p.partyId);
     if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
     if (admin && staff.role !== 'admin') throw new DomainError('FORBIDDEN', 'Only institution admins manage webhook endpoints');
     return { institutionId, partyId: p.partyId };

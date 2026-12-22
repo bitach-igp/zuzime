@@ -20,7 +20,8 @@ import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import { allowBankCall, type Database, type SqlClient } from '../db.ts';
 import { clientIp } from '../client-ip.ts';
-import { created, ok, requireIdempotencyKey, requirePrincipal, requireRole, route, type Handler, type HttpRequest } from '../http.ts';
+import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from '../http.ts';
+import { institutionStaff, type StaffOf } from './staff-role.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import type { KybGate } from './kyb-gate.ts';
 
@@ -274,14 +275,11 @@ function parseLink(raw: unknown): { holder: UsBankingHolder; usEntity?: { legalN
   return { holder: b['holder'], usEntity: { legalName, ein: normaliseEin(u['ein']) } };
 }
 
-type StaffOfFn = (partyId: string) => Promise<{ institutionId: string; role: 'staff' | 'finance' | 'admin' } | undefined>;
-
-export function usBankingHandlers(svc: InstitutionUsBanking, stepUp: StepUpService, staffOf: StaffOfFn): Record<string, Handler> {
+export function usBankingHandlers(svc: InstitutionUsBanking, stepUp: StepUpService, staffOf: StaffOf): Record<string, Handler> {
   /** Active staff of this institution with one of the roles. Another institution reads as not found. */
   const own = async (req: HttpRequest, roles: readonly ('admin' | 'finance')[]) => {
-    const p = requireRole(req, 'org_staff', 'org_admin', 'org_finance');
+    const { principal: p, staff } = await institutionStaff(req, staffOf);
     const institutionId = req.params['id'] ?? '';
-    const staff = await staffOf(p.partyId);
     if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
     if (!(roles as readonly string[]).includes(staff.role)) throw new DomainError('FORBIDDEN', roles.length === 1 ? 'Only institution admins link the US account' : 'Only finance staff and admins read the US account');
     return { institutionId, partyId: p.partyId };
