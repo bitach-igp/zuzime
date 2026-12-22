@@ -10,6 +10,8 @@ import { createApp, type App } from '../app.ts';
 import { StaticFlags, type FeatureFlags } from '../billing/capabilities.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
+import type { Database } from '../db.ts';
+import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { AUTH_EVENT_MAX_ATTEMPTS, AUTH_EVENT_WINDOW_MS, AuthEventDelivery, MemoryAuthEvents, authEventBackoffMs, type AuthEvent } from './auth-events.ts';
@@ -418,5 +420,35 @@ describe('T-1917 sign_in_method_added and sign_in_method_removed', () => {
     expect(keys).toEqual([expect.stringContaining(`:${sha256Url(m.token).slice(0, 16)}`)]);
     expect(keys[0]).not.toContain(m.token);
     expect(keys[0]!.length).toBeLessThanOrEqual(128);
+  });
+});
+
+describe('T-1846: a security alert is in the member\'s language (REQ-NOT-001)', () => {
+  const chose = (partyId: string) => new PostgresPreferenceStore(db).set(partyId, { language: 'he' }, NOW);
+  const newDevice = (partyId: string, deviceId: string): AuthEvent => ({ type: 'new_device_sign_in', partyId, deviceId, at: NOW.toISOString() });
+  const languageRead = (answer: () => Promise<never>): Database => ({
+    transaction: (fn) => db.transaction(fn),
+    query: <R>(text: string, params?: readonly unknown[]) => (text.includes('legal.consent') ? answer() : db.query<R>(text, params)),
+  });
+
+  it('Hebrew for a member who chose it', async () => {
+    const m = await member('he1', '+972501846001');
+    await chose(m.partyId);
+    await app.services.authEvents.emit(newDevice(m.partyId, 'tablet-he1'));
+    await app.services.authEventDelivery.run();
+    expect(alertsTo(m.token).map((n) => [n.template, n.locale])).toEqual([['security.new_device_sign_in', 'he']]);
+  });
+
+  it.each([
+    ['fails', 'he2', '+972501846002', () => Promise.reject(new Error('connection lost'))],
+    ['does not answer', 'he3', '+972501846003', () => new Promise<never>(() => undefined)],
+  ] as const)('English when the read fails, and the alert still goes out in the same run (the read %s)', async (_name, tag, phone, answer) => {
+    await app.services.authEventDelivery.run();
+    const m = await member(tag, phone);
+    await chose(m.partyId);
+    await app.services.authEvents.emit(newDevice(m.partyId, `tablet-${tag}`));
+    const consumer = new AuthEventDelivery({ db: languageRead(answer), identity: app.services.identity, notify: () => host.simulators.notify, clock: { now: () => NOW }, metrics: { put: () => undefined } });
+    expect(await consumer.run()).toMatchObject({ delivered: 1, failed: 0 });
+    expect(alertsTo(m.token).map((n) => [n.template, n.category, n.locale])).toEqual([['security.new_device_sign_in', 'security', 'en']]);
   });
 });
