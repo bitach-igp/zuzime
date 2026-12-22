@@ -307,6 +307,7 @@ describe('a route for one kind given a request of another is refused with nothin
     const r1 = await sv.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: 'web-1502', deviceName: 'Console' });
     const r2 = await sv.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: 'web-1502', deviceName: 'Console', response: await device.register(r1.options!) });
     const partyId = (await sv.tokens.verifyAccess(r2.tokens!.accessToken)).partyId;
+    await sv.identity.setUserRoles(partyId, ['member', 'org_admin']);
     const access = (await sv.tokens.issue({ partyId, deviceId: 'web-1502', roles: ['member', 'org_admin'] })).accessToken;
     const principal = await sv.tokens.verifyAccess(access);
     const su = await sv.stepUp.start(principal);

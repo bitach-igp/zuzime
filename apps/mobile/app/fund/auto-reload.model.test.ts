@@ -115,3 +115,28 @@ describe('P07 auto-reload (T-0525)', () => {
     expect(none.model.store.get().error).toEqual({ key: 'reload.method.none' });
   });
 });
+
+describe('TST-WAL-004 the typed amounts (T-1892)', () => {
+  it.each([['1,50', '2000'], ['10', '1 50'], ['10', '12,5']])('threshold %j and target %j show the invalid words and save nothing', async (threshold, target) => {
+    const { model, sets } = setup();
+    await model.load();
+    model.setThreshold(threshold);
+    model.setTarget(target);
+    await model.save();
+    await model.turnOff();
+    expect(model.store.get().error).toEqual({ key: 'reload.amount.invalid' });
+    expect(sets).toEqual([]);
+  });
+
+  it('a zero threshold is saved; grouped and decimal amounts read as written', async () => {
+    const { model, sets } = setup();
+    await model.load();
+    model.setThreshold('0');
+    model.setTarget('1,500');
+    await model.save();
+    model.setThreshold('1500.5');
+    model.setTarget('2,000');
+    await model.save();
+    expect(sets.map((s) => [s.rule.threshold.minor, s.rule.target.minor])).toEqual([['0', '150000'], ['150050', '200000']]);
+  });
+});

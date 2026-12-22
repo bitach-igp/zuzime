@@ -128,7 +128,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     tier: 'T0',
     scope: 'transactions:read',
     operationId: 'listTransactions',
-    description: 'Money out over the last 90 days, by category (the card MCC, or the kind of a row without one) and ISO week; weeks are ISO weeks in UTC. A card spend counts at the amount authorised, spends still on hold included, which can differ from the amount finally charged; a correction that takes money out of the purse counts under reversal. One entry per purse in its own currency, for one purse or for all of them. Reversed rows are not counted. At most 2,000 rows are read per purse: complete says whether that was all, from says since when.',
+    description: 'Money out over the last 90 days, by category (the card MCC, or the kind of a row without one) and ISO week; weeks are ISO weeks in UTC. A card spend counts at the amount charged once cleared, and at the amount held while still on hold; a correction that takes money out of the purse counts under reversal. One entry per purse in its own currency, for one purse or for all of them. Reversed rows are not counted. At most 2,000 rows are read per purse: complete says whether that was all, from says since when.',
     inputSchema: { type: 'object', properties: { accountId: uuid, memberPartyId: uuid }, additionalProperties: false },
     async run(p, args, ctx) {
       const m = member(p, args);

@@ -1456,3 +1456,57 @@ describe('PROVIDER_AUTH_OTP, the one-time-code leg (T-1692)', () => {
     expect(() => assertAuthNotSimulated(authMode({ ...prod, ...otp, PROVIDER_AUTH_PASSKEY: undefined, AUTH_RP_ID: undefined, AUTH_ORIGINS: undefined }).modeOf, 'IL')).toThrow(/port auth \(IL\)/);
   });
 });
+
+// T-1902: enrolments named for per-diem testing outside production.
+describe('PERDIEM_TEST_ENROLMENTS (T-1902)', () => {
+  const KEY = 'PERDIEM_TEST_ENROLMENTS';
+  const id = (i: number) => `00000000-0000-7000-8000-${String(i).padStart(12, '0')}`;
+  const staging = { ...env, APP_ENV: 'staging' };
+  const loaders = [
+    ['api', loadApiConfig],
+    ['worker', loadWorkerConfig],
+  ] as const;
+
+  it.each(loaders)('%s: unset or empty is no list', (_n, load) => {
+    expect(load(staging).PERDIEM_TEST_ENROLMENTS).toBeUndefined();
+    expect(load({ ...staging, [KEY]: '' }).PERDIEM_TEST_ENROLMENTS).toBeUndefined();
+  });
+
+  it.each(loaders)('%s: a comma list of lower-case uuids, up to 20', (_n, load) => {
+    expect(load({ ...staging, [KEY]: `${id(1)},${id(2)}` }).PERDIEM_TEST_ENROLMENTS).toEqual([id(1), id(2)]);
+    const twenty = Array.from({ length: 20 }, (_, i) => id(i));
+    expect(load({ ...staging, [KEY]: twenty.join(',') }).PERDIEM_TEST_ENROLMENTS).toEqual(twenty);
+  });
+
+  it.each([
+    ['not a uuid', 'sentinel-value'],
+    ['a space', `${id(1)}, ${id(2)}`],
+    ['an empty entry', `${id(1)},`],
+    ['upper case', 'ABCDEF00-0000-7000-8000-000000000001'],
+    ['a duplicate', `${id(1)},${id(1)}`],
+    ['21 entries', Array.from({ length: 21 }, (_, i) => id(i)).join(',')],
+    ['a wildcard', '*'],
+  ])('refuses %s, naming the key and never the value', (_n, value) => {
+    const err = thrown(() => loadApiConfig({ ...staging, [KEY]: value }));
+    expect(err.invalid.join(' ')).toContain(KEY);
+    for (const part of value.split(',').map((p) => p.trim()).filter((p) => p.length > 1)) expect(err.message).not.toContain(part);
+  });
+
+  it.each(loaders)('%s: production refuses the key at all, even empty', (_n, load) => {
+    for (const value of [id(1), '', 'sentinel-value']) {
+      const err = thrown(() => load({ ...env, APP_ENV: 'prod', [KEY]: value }));
+      expect(err.invalid.join(' '), value).toContain(`${KEY}: must not be set when APP_ENV=prod`);
+      expect(err.message).not.toContain('sentinel-value');
+      expect(err.message).not.toContain(id(1));
+    }
+    // Still named when something else is wrong too: it is not hidden behind another problem.
+    expect(thrown(() => load({ ...env, APP_ENV: 'prod', MARKET: 'XX', [KEY]: id(1) })).invalid.join(' ')).toContain(KEY);
+  });
+
+  it.each(loaders)('%s: a live bank binding refuses the key at all, even empty', (_n, load) => {
+    for (const value of [id(1), '']) {
+      expect(thrown(() => load({ ...staging, CROWDED_BINDING: 'live', [KEY]: value })).invalid.join(' ')).toContain(`${KEY}: must not be set when CROWDED_BINDING=live`);
+    }
+    expect(load({ ...staging, CROWDED_BINDING: 'sandbox', [KEY]: id(1) }).PERDIEM_TEST_ENROLMENTS).toEqual([id(1)]);
+  });
+});
