@@ -224,6 +224,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const autoReload = new AutoReloadJob(s.autoReload, clock);
   const intents = new ExpireIntentsJob(s.intents, clock);
   // Proposal notices (T-1872): one notice per member for the assistant proposals waiting on them, inside per-member limits.
+  // In quiet hours a push goes at once; an SMS, and another try of a failed one, wait for the end of them.
   const intentNotices = new NotifyIntentsJob({ db, flags: s.flags, identity: s.identity, port: () => (registry.bindingFor('notify', market) ? registry.resolve<NotifyPort>('notify', market) : undefined), clock });
   // Founding-code alert (T-1503): one mail to STAFF_ALERT_EMAIL per founding invite the bootstrap issued, then `announced_at`.
   const foundingAlert = new FoundingAlertJob({ db, notify: registry.resolve<NotifyPort>('notify', market), alertTo: () => staffAlertEmail?.trim() || undefined, clock });

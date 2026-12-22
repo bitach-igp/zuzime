@@ -179,14 +179,87 @@ describe('the proposal notice job (TST-AGT-006, TST-NOT-001)', () => {
     expect(await markers('agent_notice_try')).toBe(3);
   });
 
-  it('claims nothing in quiet hours and sends one notice when they end', async () => {
-    now = new Date('2026-11-10T21:30:00Z'); // 23:30 in Israel
+  /** 23:30 and 07:00 in Israel, inside and at the end of the default quiet hours. */
+  const NIGHT = new Date('2026-11-10T21:30:00Z');
+  const MORNING = new Date('2026-11-11T05:00:00Z');
+  const failed = async (n: Notification) => ({ messageId: 'x', channel: n.channel, status: 'failed' as const });
+  const pushFails = async (n: Notification) => (n.channel === 'push' ? failed(n) : undefined);
+
+  it('sends the push at once in quiet hours', async () => {
+    now = NIGHT;
     await propose(await member());
-    expect(await job().run()).toEqual(zero);
-    expect(await markers('agent_notice_try')).toBe(0);
-    now = new Date('2026-11-11T05:00:00Z'); // 07:00
     expect(await job().run()).toEqual({ ...zero, sent: 1 });
+    expect(calls.map((c) => c.n.channel)).toEqual(['push']);
+    now = MORNING;
+    expect(await job().run()).toEqual(zero);
     expect(calls).toHaveLength(1);
+  });
+
+  it('claims nothing in quiet hours for a member with no usable push, and sends one SMS when they end', async () => {
+    now = NIGHT;
+    const smsOnly = await member();
+    await new PostgresPreferenceStore(db).set(smsOnly, { channels: { money: ['sms'] } }, NOW);
+    for (const m of [await member({ token: null }), await member({ seen: new Date(NIGHT.getTime() - 91 * DAY) }), smsOnly]) await propose(m);
+    expect(await job().run()).toEqual(zero);
+    expect(calls).toEqual([]);
+    expect(await markers('agent_notice_try')).toBe(0);
+    now = MORNING;
+    expect(await job().run()).toEqual({ ...zero, sent: 3 });
+    expect(sentTo()).toEqual(['sms', 'sms', 'sms']);
+  });
+
+  it('sends no SMS after a push refused in quiet hours, tries no more that night, and sends one message when they end', async () => {
+    now = NIGHT;
+    await propose(await member());
+    answer = pushFails;
+    expect(await job().run()).toEqual({ ...zero, failed: 1 });
+    expect(await markers('agent_notice_sms')).toBe(0);
+    for (let t = NIGHT.getTime() + 10 * MIN; t < MORNING.getTime(); t += 10 * MIN) {
+      now = new Date(t);
+      expect(await job().run()).toEqual(zero);
+    }
+    expect(calls.map((c) => c.n.channel)).toEqual(['push']);
+    now = MORNING;
+    expect(await job().run()).toEqual({ ...zero, sent: 1 });
+    expect(sentTo()).toEqual(['sms']);
+    now = new Date(MORNING.getTime() + HOUR);
+    expect(await job().run()).toEqual(zero);
+  });
+
+  it('keeps the other two attempts for the morning after a night of failed runs', async () => {
+    now = NIGHT;
+    await propose(await member({ phone: '' }));
+    answer = failed;
+    for (let t = NIGHT.getTime(); t < MORNING.getTime(); t += 10 * MIN) {
+      now = new Date(t);
+      await job().run();
+    }
+    expect(calls).toHaveLength(1);
+    for (const [i, gaveUp] of [[0, 0], [1, 1]] as const) {
+      now = new Date(MORNING.getTime() + i * 11 * MIN);
+      expect(await job().run()).toEqual({ ...zero, failed: 1, gaveUp });
+    }
+    expect(calls).toHaveLength(3);
+  });
+
+  it('tries only the new proposal in quiet hours, and its push covers the one that failed before', async () => {
+    now = NIGHT;
+    const m = await member({ phone: '' });
+    await propose(m);
+    answer = failed;
+    await job().run();
+    now = new Date(NIGHT.getTime() + 11 * MIN);
+    await propose(m);
+    expect(await job().run()).toEqual({ ...zero, failed: 1 });
+    expect(await markers('agent_intent_notice_try')).toBe(2); // one each
+    now = new Date(NIGHT.getTime() + 22 * MIN);
+    await propose(m);
+    answer = undefined;
+    expect(await job().run()).toEqual({ ...zero, sent: 1 });
+    expect(await markers('agent_intent_notice')).toBe(3);
+    now = MORNING;
+    expect(await job().run()).toEqual(zero);
+    expect(sim.sent).toHaveLength(1);
   });
 
   it('marks the waiting proposals finished for a member who turned money messages off', async () => {
@@ -312,16 +385,14 @@ describe('the proposal notice job (TST-AGT-006, TST-NOT-001)', () => {
     expect(calls.map((c) => c.n.to)).toEqual(['ExponentPushToken[sooner]']);
   });
 
-  it('is not held up by 200 members in quiet hours', async () => {
+  it('is not held up by 200 members with no usable push in quiet hours', async () => {
     now = new Date('2026-11-10T21:30:00Z');
     await db.query(
       `insert into agent.pending_intent (id, grant_id, party_id, kind, payload, status, expires_at)
        select gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'limit_change', '{"action":"agent_purchase"}', 'pending', $1::timestamptz from generate_series(1, 200)`,
       [new Date(now.getTime() + HOUR)],
     );
-    const awake = await member();
-    await new PostgresPreferenceStore(db).set(awake, { quietHours: { start: '00:00', end: '00:00' } }, NOW);
-    await propose(awake);
+    await propose(await member());
     expect(await job().run()).toEqual({ ...zero, sent: 1 });
   }, 60_000);
 

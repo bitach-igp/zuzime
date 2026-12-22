@@ -49,7 +49,7 @@ their own flag checks.
 | `p2p-expire-invites` | `p2p/expire-invites` (recipient invites and request links, T-1135) | 15 min |
 | `auto-reload` | `wallet/auto-reload-job` | 15 min |
 | `agent-expire-intents` | `agent/expire-intents` | 15 min |
-| `agent-notify-intents` | `apps/api` `intents/notices` (tells a member that assistant proposals are waiting: template `agent.intent`, push, else SMS; per member at most one attempt per 10 min, 10 attempts and 3 SMS per 24 h; T-1872) | 1 min |
+| `agent-notify-intents` | `apps/api` `intents/notices` (tells a member that assistant proposals are waiting: template `agent.intent`, push, else SMS; in quiet hours a push goes at once, while an SMS, and another try of a failed one, wait for the end of them; per member at most one attempt per 10 min, 10 attempts and 3 SMS per 24 h; T-1872) | 1 min |
 | `monitoring` | `monitoring/job` | 1 h |
 | `card-release-holds` | `cards/release-holds` | 1 h |
 | `esim-usage` | `esim/usage` | 1 h |
