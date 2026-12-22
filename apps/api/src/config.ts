@@ -229,6 +229,14 @@ export const PROVIDER_PORTS = {
  */
 export const AUTH_PASSKEY_PORT = { env: 'PROVIDER_AUTH_PASSKEY', adapters: { webauthn: ['AUTH_RP_ID', 'AUTH_ORIGINS'] } } as const;
 
+/**
+ * T-1825: who serves the `events` port (outbound webhooks). A table of its own, as `AUTH_PASSKEY_PORT` is and for the same reason: the
+ * Terraform contract test walks every `PROVIDER_PORTS` row. The adapter signs in with the task IAM role, so its key is a plain value
+ * (the name its secrets go under); it also needs AWS_REGION, which the runtime sets whatever the port runs on, so that is not part of the set.
+ */
+export const EVENTS_PORT = { env: 'PROVIDER_EVENTS', adapters: { 'in-house': ['EVENTS_SECRET_PREFIX'] } } as const;
+const EVENTS_IN_HOUSE_KEYS = ['EVENTS_SECRET_PREFIX', 'AWS_REGION'] as const;
+
 /** T-1195: how the FX providers combine. `exclusive` is exactly one provider and no standby; `primary_fallback` is two or more, the first the primary. */
 export const FX_PROVIDER_MODES = ['primary_fallback', 'exclusive'] as const;
 export type FxProviderMode = (typeof FX_PROVIDER_MODES)[number];
@@ -527,6 +535,15 @@ const shared = {
   WORKOS_CLIENT_ID: secret().optional(),
   WORKOS_API_KEY: secret().optional(),
   WORKOS_WEBHOOK_SECRET: secret().optional(),
+  /** T-1825: `in-house` binds the Standard Webhooks adapter of this repo to the `events` port (see `EVENTS_PORT`). */
+  PROVIDER_EVENTS: z.enum(['sim', 'in-house']).default('sim'),
+  /** The Secrets Manager name each endpoint's signing secret goes under: `{prefix}/{endpointId}`. A name, not a secret; it is not logged. */
+  EVENTS_SECRET_PREFIX: z
+    .string()
+    .max(400, 'must be at most 400 characters')
+    .regex(/^[A-Za-z0-9_+=.@-]+(\/[A-Za-z0-9_+=.@-]+)*$/, 'must be a Secrets Manager name with no leading, trailing or double slash')
+    .optional(),
+  AWS_REGION: awsRegion().optional(),
   PROVIDER_FEDERATED_IDP: z.enum(['sim', 'oidc']).default('sim'),
   APPLE_CLIENT_ID: secret().optional(),
   APPLE_TEAM_ID: secret().optional(),
@@ -743,6 +760,9 @@ const processRules = (cfg: unknown, ctx: z.RefinementCtx) => {
       for (const k of keys) if (c[k] === undefined) ctx.addIssue({ code: 'custom', path: [k], message: `required when any ${adapter} key is set or ${port.env}=${adapter}` });
     }
   }
+  if (c['PROVIDER_EVENTS'] === 'in-house') {
+    for (const k of EVENTS_IN_HOUSE_KEYS) if (c[k] === undefined) ctx.addIssue({ code: 'custom', path: [k], message: 'required when PROVIDER_EVENTS=in-house' });
+  }
   // T-1426: an events topic without its provider receives nothing useful, and a configuration set on another provider describes messages this process never sent.
   for (const [arn, env, provider, set] of [['SES_EVENTS_TOPIC_ARN', 'PROVIDER_NOTIFY_EMAIL', 'ses', 'SES_CONFIGURATION_SET'], ['EUM_EVENTS_TOPIC_ARN', 'PROVIDER_NOTIFY_SMS', 'eum-sms', 'EUM_CONFIGURATION_SET']] as const) {
     if (c[arn] === undefined) continue;
@@ -903,6 +923,7 @@ const missingProviderKeys = (env: Record<string, string | undefined>): string[] 
       if (env[port.env] === adapter || (keys as readonly string[]).some(set)) missing.push(...(keys as readonly string[]).filter((k) => !set(k)));
     }
   }
+  if (env[EVENTS_PORT.env] === 'in-house') missing.push(...EVENTS_IN_HOUSE_KEYS.filter((k) => !set(k)));
   if (env['PROVIDER_MEMBER_ACCOUNT'] === 'crowded') missing.push(...MEMBER_ACCOUNT_KEYS.filter((k) => !set(k) && !missing.includes(k)));
   if (env['PROVIDER_FUNDING'] === 'crowded' || FUNDING_ONLY_KEYS.some(set)) missing.push(...FUNDING_CROWDED_KEYS.filter((k) => !set(k) && !missing.includes(k)));
   if (env[AUTH_PASSKEY_PORT.env] === 'webauthn') missing.push(...AUTH_PASSKEY_PORT.adapters.webauthn.filter((k) => !set(k)));

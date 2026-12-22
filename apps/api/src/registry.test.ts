@@ -1,6 +1,6 @@
 // T-0659 (REQ-INS-022, REQ-INS-025): the provider registry a process runs on. `sim` binds every port to the
 // simulators; a per-port override binds `institution-banking` to the Crowded adapter and nothing else.
-import { AiraloEsimAdapter, WebAuthnPasskeyAdapter, FakeStripe, StripeBillingAdapter, StripeFundingAdapter, FederatedIdPRouter, AppleFederatedIdPAdapter, CoverGeniusInsuranceAdapter, GoogleFederatedIdPAdapter, WorkOsOrgIdPAdapter, computeCrowdedSignature, CrowdedClient, CrowdedInstitutionBankingAdapter, CrowdedMemberAccounts, CrowdedMemberCards, CrowdedHostedFunding, CrowdedMemberSubAccounts, CrowdedPerDiemAccounts, CrowdedMirror, EumSmsNotifyAdapter, SesNotifyAdapter, type EumSmsClientLike, type SesClientLike, FakeCrowded, InMemoryKeyLedger, SANDBOX_BASE_URL, type KeyLedger } from '@zuz/adapters';
+import { InHouseEvents, PinnedHttpsError, SecretsManagerWebhookSecrets, AiraloEsimAdapter, WebAuthnPasskeyAdapter, FakeStripe, StripeBillingAdapter, StripeFundingAdapter, FederatedIdPRouter, AppleFederatedIdPAdapter, CoverGeniusInsuranceAdapter, GoogleFederatedIdPAdapter, WorkOsOrgIdPAdapter, computeCrowdedSignature, CrowdedClient, CrowdedInstitutionBankingAdapter, CrowdedMemberAccounts, CrowdedMemberCards, CrowdedHostedFunding, CrowdedMemberSubAccounts, CrowdedPerDiemAccounts, CrowdedMirror, EumSmsNotifyAdapter, SesNotifyAdapter, type EumSmsClientLike, type SesClientLike, FakeCrowded, InMemoryKeyLedger, SANDBOX_BASE_URL, type KeyLedger } from '@zuz/adapters';
 import { generateKeyPairSync } from 'node:crypto';
 import { createMetrics, money, Secret } from '@zuz/domain';
 import { AuthSimulator, CompositeAuthPort, SimPasskeyDevice, FxError, FxRouter, fixedClock, isFundingCreditPort, MemberAccountSimulator, MemberCardSimulator, NotifyError, ProviderRegistry, type AdvanceableClock, type AuthPort, type BillingPort, type EsimPort, type FederatedIdPPort, type FundingPort, type InstitutionBankingPort, type MemberAccountPort, type InsurancePort, type NotifyPort, type OrgIdPPort } from '@zuz/ports';
@@ -12,6 +12,7 @@ import type { SqlClient } from './db.ts';
 import { loadRegistry } from './billing/capabilities.ts';
 import { assertProdSimulatorsSafe } from './flags/service.ts';
 import { PostgresVendorKeyLedger } from './institutions/crowded-keys.ts';
+import { PostgresWebhookStore } from './events/store.ts';
 import { createTestDatabase, type TestDatabase } from './test-db.ts';
 import { assertMemberCardBindings, assertStaffAuthNotSimulated, assertNoRetiredBindings, createRegistry, crowdedWebhookSecrets, IGNORED_LIVE_BINDING_WARNING, LIVE_BINDING_WARNING, overridesFromConfig, RETIRED_BINDINGS, systemClock, type CrowdedBankingOverride, type CrowdedMemberOverride, type RegistryOverrides, type StripeOverride } from './registry.ts';
 
@@ -1912,5 +1913,49 @@ describe('assertMemberCardBindings (T-1475, TST-CRD-005)', () => {
       const config = { provider: 'crowded' as const, baseUrl: BASE, token: new Secret('wiring-token-do-not-print'), hmacKey: new Secret('wiring-hmac-key-do-not-print-0123456789') };
       expect(() => createRegistry('sim', systemClock(), { memberAccount: config })).not.toThrow();
     });
+  });
+});
+
+describe('the events port (T-1825, REQ-NOT-002)', () => {
+  const none = { query: async () => ({ rows: [], rowCount: 0 }) };
+  const database = { ...none, transaction: async <T>(fn: (tx: SqlClient) => Promise<T>) => fn(none) };
+  const inHouse = { PROVIDER_INSTITUTION_BANKING: 'sim', PROVIDER_EVENTS: 'in-house', EVENTS_SECRET_PREFIX: 'zuz/webhooks', AWS_REGION: 'il-central-1' } as const;
+
+  it('by default, and on sim, it is the simulator', () => {
+    for (const config of [{ PROVIDER_INSTITUTION_BANKING: 'sim' }, { ...inHouse, PROVIDER_EVENTS: 'sim' }] as const) {
+      const { registry, simulators, providers } = createRegistry('sandbox', systemClock(), overridesFromConfig(config, database));
+      for (const market of MARKETS) {
+        expect(registry.resolve('events', market)).toBe(simulators.simulators.events);
+        expect(registry.bindingFor('events', market)).toMatchObject({ provider: 'simulator', mode: 'sim' });
+      }
+      expect(providers).toEqual(ALL_SIM);
+    }
+  });
+
+  it('in-house binds one adapter for both markets, under a mode the production guard accepts', () => {
+    const { registry, providers } = createRegistry('sandbox', systemClock(), overridesFromConfig(inHouse, database));
+    const bound = registry.resolve('events', 'IL');
+    expect(bound).toBeInstanceOf(InHouseEvents);
+    expect(registry.resolve('events', 'US')).toBe(bound);
+    for (const market of MARKETS) {
+      expect(registry.bindingFor('events', market)).toMatchObject({ provider: 'in-house', mode: 'sandbox' });
+      expect(simulatorFlagViolations((port) => registry.bindingFor(port, market)?.mode, (flag) => flag === 'webhooks.outbound')).toEqual([]);
+    }
+    expect(providers).toEqual({ ...ALL_SIM, events: 'in-house' });
+  });
+
+  it('its records are in Postgres, its secrets in Secrets Manager, and its requests go to public addresses only', async () => {
+    const events = overridesFromConfig(inHouse, database).events!;
+    expect(events.store).toBeInstanceOf(PostgresWebhookStore);
+    expect(events.secrets(systemClock())).toBeInstanceOf(SecretsManagerWebhookSecrets);
+    const refused = await events.transport('https://localhost/hook', { method: 'POST', deadlineMs: 2_000, maxBytes: 1 }).then(() => undefined, (e: unknown) => e);
+    expect(refused).toBeInstanceOf(PinnedHttpsError);
+    expect(refused).toMatchObject({ reason: 'address' });
+  });
+
+  it('fails closed on a missing key or a client that is not a Database, naming them and never a value', () => {
+    expect(() => overridesFromConfig({ ...inHouse, EVENTS_SECRET_PREFIX: undefined }, database)).toThrow('PROVIDER_EVENTS=in-house needs EVENTS_SECRET_PREFIX');
+    expect(() => overridesFromConfig({ ...inHouse, AWS_REGION: undefined }, database)).toThrow('PROVIDER_EVENTS=in-house needs AWS_REGION');
+    expect(() => overridesFromConfig(inHouse, none)).toThrow(/Database/);
   });
 });

@@ -92,12 +92,15 @@ function institutionEvent(m: OutboxMessage): { type: OutboundEventType; institut
 export class OutboundEventsService implements OutboxSink {
   private readonly db: Database;
   private readonly port: EventsPort;
+  private readonly flags: FeatureFlags;
   constructor(
     db: Database,
     port: EventsPort,
+    flags: FeatureFlags,
   ) {
     this.db = db;
     this.port = port;
+    this.flags = flags;
   }
 
   /** Console: register an endpoint. Returns the secret ONCE; it is never stored in our tables. */
@@ -123,8 +126,13 @@ export class OutboundEventsService implements OutboxSink {
     return ep;
   }
 
-  /** OutboxSink: called by the OutboxPublisher for every message; non-institution messages are ignored. */
+  /**
+   * OutboxSink: called by the OutboxPublisher for every message; non-institution messages are ignored. With webhooks.outbound off
+   * nothing is written or sent, and the publisher marks the row published: the event is not sent later. The flag is read through `tx`,
+   * so the drain never waits on its own claim's connection.
+   */
   async publish(m: OutboxMessage, tx?: SqlClient): Promise<void> {
+    if (!(await this.flags.isOn(WEBHOOKS_FLAG, tx ? { db: tx } : {}))) return;
     const event = m.type.startsWith('transfer.') ? await this.payoutEvent(m, tx ?? this.db) : institutionEvent(m);
     if (!event) return;
     const { type, institutionId, payload } = event;
