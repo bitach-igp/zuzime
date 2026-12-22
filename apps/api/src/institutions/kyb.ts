@@ -10,6 +10,7 @@
 // - the registry and identifier checks are clear;
 // - exempt status is clear or excepted;
 // - the institution and each person are screened, with every hit disposed of and none a true sanctions match;
+//   a hit counts however many checks follow it (T-1888, `countingHits`);
 // - there is a control person, and each one has passed T2 KYC.
 // A true PEP match is not a bar, but it makes the institution high risk. A high-risk approval waits for a second, different compliance reviewer (approval kind `kyb_decision`).
 // Nothing here stores a document or an image, only a reference to where the evidence is kept.
@@ -66,7 +67,7 @@ export interface KybRecord {
   institutionId: string;
   decision: KybDecision;
   people: KybPerson[];
-  /** The latest check of each kind for the institution and for each person. */
+  /** The latest check of each kind for the institution and for each person, then any older hit that still counts. */
   checks: KybCheck[];
   /** What an approval would be refused for today, as reason codes; empty when it could be approved. */
   blocking: string[];
@@ -110,18 +111,12 @@ export class InstitutionKyb {
   }
 
   /**
-   * The open sanctions matches: each subject's latest sanctions check, when it is a hit not yet disposed of
-   * or a true match. While there is one, the gate suspends payouts and credit (T-0624, REQ-INS-013).
+   * The open sanctions matches: every sanctions hit that still counts (`countingHits`). While there is one, the
+   * gate suspends payouts and credit (T-0624, REQ-INS-013).
    */
   async openSanctionsMatches(institutionId: string, client: SqlClient = this.db): Promise<string[]> {
-    const r = await client.query<{ id: string }>(
-      `select c.id from (select distinct on (person_id) id, result from org.kyb_check where institution_id = $1 and kind = 'sanctions' order by person_id, seq desc) c
-         left join org.kyb_disposition d on d.check_id = c.id
-        where c.result = 'hit' and (d.outcome is null or d.outcome = 'true_match')
-        order by c.id`,
-      [institutionId],
-    );
-    return r.rows.map((x) => x.id);
+    const hits = await this.countingHits(institutionId, client);
+    return hits.filter((c) => c.kind === 'sanctions').map((c) => c.id).sort();
   }
 
   /**
@@ -143,10 +138,11 @@ export class InstitutionKyb {
 
   async record(institutionId: string): Promise<KybRecord> {
     await this.requireInstitution(institutionId);
-    const [decision, people, checks] = await Promise.all([this.current(institutionId), this.people(institutionId), this.latestChecks(institutionId)]);
+    const [decision, people, latest, hits] = await Promise.all([this.current(institutionId), this.people(institutionId), this.latestChecks(institutionId), this.countingHits(institutionId)]);
     const open = await this.db.query<{ id: string }>(`select id from ops.approval_request where kind = 'kyb_decision' and status = 'awaiting_second_approval' and payload->>'institutionId' = $1 order by created_at desc limit 1`, [institutionId]);
     const pendingApproval = open.rows[0] ? await this.approvals.get(open.rows[0].id) : undefined;
-    return { institutionId, decision, people, checks, blocking: await this.blocking(people, checks), ...(pendingApproval ? { pendingApproval } : {}) };
+    const checks = [...latest, ...hits.filter((h) => !latest.some((c) => c.id === h.id))];
+    return { institutionId, decision, people, checks, blocking: await this.blocking(people, latest, hits), ...(pendingApproval ? { pendingApproval } : {}) };
   }
 
   /** The people and their latest checks, nothing else: what the rescreen sweep reads (`record` without the decision, blocking and approval). */
@@ -230,10 +226,10 @@ export class InstitutionKyb {
       return { decision: await this.write(institutionId, { status, ...(risk ? { risk } : {}), reasons }, key, actor, now) };
     }
     if (!risk) throw new DomainError('VALIDATION_FAILED', 'An approval names its risk rating');
-    const checks = await this.latestChecks(institutionId);
-    const blocking = await this.blocking(await this.people(institutionId), checks);
+    const hits = await this.countingHits(institutionId);
+    const blocking = await this.blocking(await this.people(institutionId), await this.latestChecks(institutionId), hits);
     // A politically exposed person is not a bar, but the institution is then high risk: two reviewers.
-    if (risk !== 'high' && checks.some((c) => c.kind === 'pep' && c.disposition?.outcome === 'true_match')) blocking.push('pep_requires_high_risk');
+    if (risk !== 'high' && hits.some((c) => c.kind === 'pep' && c.disposition?.outcome === 'true_match')) blocking.push('pep_requires_high_risk');
     if (blocking.length) throw new DomainError('VALIDATION_FAILED', 'The KYB record does not support an approval yet', { blocking });
     if (risk !== 'high') return { decision: await this.write(institutionId, { status, risk, reasons }, key, actor, now) };
 
@@ -252,7 +248,7 @@ export class InstitutionKyb {
     if (!pre || pre.kind !== 'kyb_decision') throw new DomainError('NOT_FOUND', 'KYB approval not found');
     const p = pre.payload as unknown as PendingDecision;
     if (pre.status === 'awaiting_second_approval') {
-      const blocking = await this.blocking(await this.people(p.institutionId), await this.latestChecks(p.institutionId));
+      const blocking = await this.blocking(await this.people(p.institutionId), await this.latestChecks(p.institutionId), await this.countingHits(p.institutionId));
       if (blocking.length) throw new DomainError('VALIDATION_FAILED', 'The KYB record no longer supports this approval', { blocking });
     }
     const approval = await this.approvals.decide(approvalId, actor, 'approve', now, { expectedKind: 'kyb_decision' });
@@ -261,7 +257,7 @@ export class InstitutionKyb {
   }
 
   /** Every reason an approval would be refused today, as stable codes the console puts in words (T-0926). */
-  private async blocking(people: KybPerson[], checks: KybCheck[]): Promise<string[]> {
+  private async blocking(people: KybPerson[], checks: KybCheck[], hits: KybCheck[]): Promise<string[]> {
     const out: string[] = [];
     const own = (kind: CheckKind) => checks.find((c) => c.kind === kind && !c.personId);
     for (const kind of ['registry', 'identifier'] as const) if (own(kind)?.result !== 'clear') out.push(`${kind}_not_clear`);
@@ -274,8 +270,10 @@ export class InstitutionKyb {
         const who = subject ?? 'institution';
         // Screening is never excepted: compliance may except exempt status, not a sanctions or PEP check.
         if (!c || c.result === 'missing' || c.result === 'excepted') out.push(`${kind}_not_screened:${who}`);
-        else if (c.result === 'hit' && !c.disposition) out.push(`${kind}_hit_undisposed:${c.id}`);
-        else if (c.result === 'hit' && c.disposition?.outcome === 'true_match' && kind === 'sanctions') out.push(`sanctions_true_match:${c.id}`);
+        for (const h of hits.filter((x) => x.kind === kind && x.personId === subject)) {
+          if (!h.disposition) out.push(`${kind}_hit_undisposed:${h.id}`);
+          else if (kind === 'sanctions') out.push(`sanctions_true_match:${h.id}`);
+        }
       }
     }
     const control = people.filter((p) => p.roles.includes('control'));
@@ -329,17 +327,27 @@ export class InstitutionKyb {
         order by c.kind, c.person_id nulls first`,
       [institutionId, checkId ?? null],
     );
-    return r.rows.map((c) => ({
-      id: c.id,
-      kind: c.kind,
-      ...(c.person_id ? { personId: c.person_id } : {}),
-      result: c.result,
-      provider: c.provider,
-      ...(c.evidence_ref ? { evidenceRef: c.evidence_ref } : {}),
-      detail: c.detail,
-      checkedAt: iso(c.checked_at),
-      ...(c.outcome ? { disposition: { outcome: c.outcome, note: c.note!, decidedBy: c.decided_by!, decidedAt: iso(c.decided_at!) } } : {}),
-    }));
+    return r.rows.map(toCheck);
+  }
+
+  /**
+   * Every screening hit that still counts, oldest first within a subject and kind: one not disposed of, or a true
+   * match with no later clear of the same subject and kind from the provider (a hand-recorded one is `compliance`).
+   */
+  private async countingHits(institutionId: string, client: SqlClient = this.db): Promise<KybCheck[]> {
+    const r = await client.query<CheckRow>(
+      `select c.id, c.kind, c.person_id, c.result, c.provider, c.evidence_ref, c.detail, c.checked_at, d.outcome, d.note, d.decided_by, d.decided_at
+         from org.kyb_check c
+         left join org.kyb_disposition d on d.check_id = c.id
+        where c.institution_id = $1 and c.kind = any($2::text[]) and c.result = 'hit'
+          and (d.outcome is null or (d.outcome = 'true_match' and not exists (
+                select 1 from org.kyb_check l
+                 where l.institution_id = c.institution_id and l.kind = c.kind and l.person_id is not distinct from c.person_id
+                   and l.seq > c.seq and l.result = 'clear' and l.provider <> 'compliance')))
+        order by c.kind, c.person_id nulls first, c.seq`,
+      [institutionId, [...SCREENING]],
+    );
+    return r.rows.map(toCheck);
   }
 
   private async requireInstitution(id: string): Promise<void> {
@@ -373,3 +381,15 @@ interface CheckRow {
 }
 
 const toPerson = (r: PersonRow): KybPerson => ({ id: r.id, fullName: r.full_name, roles: r.roles, ...(r.party_id ? { partyId: r.party_id } : {}), ...(r.kyc_tier ? { kycTier: r.kyc_tier } : {}) });
+
+const toCheck = (c: CheckRow): KybCheck => ({
+  id: c.id,
+  kind: c.kind,
+  ...(c.person_id ? { personId: c.person_id } : {}),
+  result: c.result,
+  provider: c.provider,
+  ...(c.evidence_ref ? { evidenceRef: c.evidence_ref } : {}),
+  detail: c.detail,
+  checkedAt: iso(c.checked_at),
+  ...(c.outcome ? { disposition: { outcome: c.outcome, note: c.note!, decidedBy: c.decided_by!, decidedAt: iso(c.decided_at!) } } : {}),
+});
