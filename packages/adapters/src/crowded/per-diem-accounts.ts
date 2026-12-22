@@ -32,6 +32,11 @@
 //   caller asks again. The final refusal takes the next number, in one step: nothing more is sent under the key, and the answer is
 //   kept in an entry of its own. A rejected PAYMENT the vendor holds for the key needs none of this: a repeat of the wire key
 //   answers that payment.
+// - A vendor answer that the key was already used (`DUPLICATE_PAYMENT`, `DUPLICATE_REQUEST`, a 409) is kept under `perdiem:used:<key>`.
+//   Such a key is rejected only by a payment of this move that is itself failed, canceled, returned or rejected; else PROVIDER_UNAVAILABLE.
+// - A counted request is sent within `SEND_WITHIN_MS`, far inside `LATE_REQUEST_MS`, and only while the key is open; otherwise nothing is
+//   sent and it is marked answered.
+// - A record with no request count waits for its own age AND for the age of the first counted request.
 // - An outcome we cannot tell (a transport error, a 5xx, a shape we do not know, `DUPLICATE_PAYMENT`, an item with no payment id) is READ BACK:
 //   the chapter's book payments are listed and one is matched by description, both accounts, the amount and a creation time no earlier than
 //   the key's start (less a clock-skew margin). Exactly one hit answers `pending` with its `paymentRef` (never `sent`: we cannot prove it is ours
@@ -97,11 +102,12 @@ interface Send {
   final?: Final;
 }
 
-/** The request being made: its move key, that key's input hash and its number under the key. */
+/** The request being made: its move key, that key's input hash, its number under the key and when it was counted. */
 interface SendSlot {
   key: string;
   body: string;
   n: number;
+  at: string;
 }
 
 type Side = { home: string } | { chapter: string; account: string };
@@ -149,7 +155,11 @@ const SKEW_MS = 120_000;
  * The age past which an unanswered request is taken to have landed or died: well over the client's request timeout (15 s) plus a whole
  * read-back walk (`READBACK_MAX_PAGES` requests of that timeout each).
  */
-const LATE_REQUEST_MS = 600_000;
+export const LATE_REQUEST_MS = 600_000;
+/** How long after it was counted a request may still be sent. It must stay far under `LATE_REQUEST_MS`, which is measured from the count. */
+export const SEND_WITHIN_MS = 60_000;
+/** The codes by which the vendor says it has seen the key. */
+const KEY_USED = new Set(['duplicatepayment', 'duplicaterequest']);
 /** Rows of one `transactions` window read at most; a longer window fails whole rather than hand back a part. */
 const MAX_ROWS = 10_000;
 const UNAVAILABLE = 'The funding provider is not available';
@@ -163,14 +173,18 @@ const ERRORS: ContactErrors = {
   make: (code, message) => new MemberAccountError(code, message),
 };
 
+const words = (code: string | undefined): string => (code ?? '').toLowerCase().replace(/[^a-z]/g, '');
+
 /** The vendor's reason code as one lower-case word run: `InsufficientFunds`, `INSUFFICIENT_FUNDS` and `insufficient-funds` are one code. */
 const reasonOf = (code: string | undefined): MoveRejection | undefined => {
-  const c = (code ?? '').toLowerCase().replace(/[^a-z]/g, '');
+  const c = words(code);
   return c === 'insufficientfunds' ? 'INSUFFICIENT_FUNDS' : c === 'accountfrozen' ? 'ACCOUNT_FROZEN' : c === 'accountclosed' ? 'ACCOUNT_CLOSED' : undefined;
 };
 
 const sendKey = (key: string, n: number): string => `perdiem:send:${key}:${n}`;
 const answeredKey = (key: string, n: number): string => `perdiem:answered:${key}:${n}`;
+
+const usedKey = (key: string): string => `perdiem:used:${key}`;
 
 const FAILED_ROW = new Set(['failed', 'canceled', 'cancelled', 'returned', 'rejected']);
 
@@ -419,13 +433,19 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
     for (;;) {
       const { count, final } = await this.sends(key);
       if (final) return { final };
-      if (await this.claim(sendKey(key, count), { body, result: { at: this.now().toISOString() } satisfies Send })) return { key, body, n: count };
+      const at = this.now().toISOString();
+      if (await this.claim(sendKey(key, count), { body, result: { at } satisfies Send })) return { key, body, n: count, at };
     }
   }
 
   /** The request is known to book nothing: it is not waited for. */
   private answered(slot: SendSlot): Promise<void> {
     return this.ledger.put(answeredKey(slot.key, slot.n), { body: slot.body, result: null });
+  }
+
+  /** The vendor has seen this key: kept for good, before the request that learnt it counts as answered. */
+  private keyUsed(slot: SendSlot): Promise<void> {
+    return this.ledger.put(usedKey(slot.key), { body: slot.body, result: null });
   }
 
   /** True unless `at` is a time at least `LATE_REQUEST_MS` ago (an unreadable time is not). */
@@ -435,7 +455,11 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
 
   /** Whether a request sent before this one may still land. */
   private async earlierMayLand(slot: SendSlot, s: MoveState): Promise<boolean> {
-    if (!s.counted && this.recent(s.at)) return true;
+    // Requests with no count are older than the first counted one, so both ages are waited for.
+    if (!s.counted) {
+      const first = (await this.ledger.get(sendKey(slot.key, 0)))?.result as Send;
+      if (this.recent(s.at) || this.recent(first.at)) return true;
+    }
     for (let n = slot.n - 1; n >= 0; n--) {
       const earlier = (await this.ledger.get(sendKey(slot.key, n)))?.result as Send;
       // Entries are made in time order: nothing before an old one is recent.
@@ -447,12 +471,16 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
 
   /** The vendor refused this request and holds no payment for it: the answer for the key only if nothing earlier can still pay. */
   private async refused(ctx: MoveCtx, slot: SendSlot, reason: MoveRejection, s: MoveState, save: (s: MoveState) => Promise<void>): Promise<MoveResult> {
-    if (slot.n > 0 || !s.counted) {
-      // Asked before the list is read, so a request that stops counting in between is still seen by the read.
-      const open = await this.earlierMayLand(slot, s);
+    const first = slot.n === 0 && s.counted === true;
+    // Asked before the list is read, so a request that stops counting in between is still seen by the read; and before the used mark,
+    // which is written before its request counts as answered.
+    const open = first ? false : await this.earlierMayLand(slot, s);
+    // A first request has no earlier one to have marked the key, and a later one stops the closing step below.
+    if (!first) {
+      const used = (await this.ledger.get(usedKey(slot.key))) !== undefined;
       const hit = await this.readBack(ctx, s.at);
       if (hit) return this.found(ctx, hit, s, save);
-      if (open) return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
+      if (open || used) return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
     }
     const final: Final = { status: 'rejected', reason };
     // Taking the next number closes the key; if it is taken, a later request is on its way.
@@ -475,6 +503,17 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
   private async post(ctx: MoveCtx, key: string, body: string, s: MoveState, save: (s: MoveState) => Promise<void>): Promise<MoveResult> {
     const slot = await this.countSend(key, body);
     if ('final' in slot) return this.answer(ctx.chapter, slot.final);
+    // Looked at again just before sending. On either refusal below nothing has been sent, so the request is certainly answered.
+    const closed = (await this.sends(key)).final;
+    if (closed) {
+      await this.answered(slot);
+      return this.answer(ctx.chapter, closed);
+    }
+    // Last, with nothing awaited between this and the send.
+    if (!(this.now().getTime() - Date.parse(slot.at) < SEND_WITHIN_MS)) {
+      await this.answered(slot);
+      return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
+    }
     let answer: BookAnswer | undefined;
     try {
       answer = (await postBookPayments(this.c, ctx.chapter, [this.item(ctx, key)])).get(0);
@@ -484,13 +523,16 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
         await this.answered(slot);
         return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
       }
+      if (e instanceof CrowdedApiError && (e.status === 409 || KEY_USED.has(words(e.code)))) await this.keyUsed(slot);
       // Anything else after the write may have landed (a timeout, a 5xx, a reset connection, a body we cannot read): read it back.
       return this.unknown(ctx, s, save);
     }
     if (!answer) return this.unknown(ctx, s, save);
     if (answer.status === 'failed') {
+      const used = KEY_USED.has(words(answer.errorCode)) || KEY_USED.has(words(answer.reasonCode));
+      if (used) await this.keyUsed(slot);
       await this.answered(slot);
-      if (answer.errorCode?.toUpperCase() === 'DUPLICATE_PAYMENT') return this.unknown(ctx, s, save);
+      if (used) return this.unknown(ctx, s, save);
       const reason = reasonOf(answer.errorCode ?? answer.reasonCode);
       if (reason) return this.refused(ctx, slot, reason, s, save);
       // The vendor does not know the account (it was read a moment ago) or says something we do not map: never guessed.

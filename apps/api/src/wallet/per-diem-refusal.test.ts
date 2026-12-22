@@ -70,7 +70,7 @@ async function world() {
   const deps: PerDiemMoveDeps = { db, flags: new StaticFlags(undefined, { 'p2p.enabled': true, 'wallet.perDiem': true }), transfers, port, provider, homeOf: async () => home };
   const input = { workflowId, senderEnrolmentId: sender.id, recipientEnrolmentId: recipient.id, amount: usd(2_500n) };
   return {
-    ...{ fake, chapter, provider, port, home, sender, recipient, workflowId, transfers, deps },
+    ...{ fake, chapter, provider, port, home, sender, recipient, workflowId, transfers, deps, input },
     move: () => runPerDiemMove(deps, input, NOW),
     loseNext: (leg: MoveLeg) => void (lose = legMemo(legKey(workflowId, leg))),
     land: async () => void (await fake.fetch(...lost!)),
@@ -174,4 +174,22 @@ describe('a refused per-diem leg is final only when no earlier request can still
     expect(t.state).toBe('failed');
     expect(await getMarker(db, REJECTION_MARKER, t.id)).toBe('ACCOUNT_FROZEN');
   });
+
+  it.each(['out', 'in'] as const)('M7 a used key on the %s leg opens the stuck case and is never failed or compensated', async (leg) => {
+    const w = await world();
+    w.loseNext(leg);
+    await expect(w.move()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    w.refuse(leg, 'DUPLICATE_PAYMENT');
+    await unsure(w, leg);
+    w.after(WINDOW);
+    w.refuse(leg, 'ACCOUNT_FROZEN');
+    await unsure(w, leg);
+    // A day on, the same answer asks a person.
+    w.refuse(leg, 'ACCOUNT_FROZEN');
+    await expect(runPerDiemMove(w.deps, w.input, new Date(NOW.getTime() + 25 * 60 * 60_000))).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await w.cases()).toEqual([{ kind: 'per_diem_move_stuck' }]);
+    expect(await w.state(leg)).toBe('submitted');
+    expect(await w.state('undo')).toBeUndefined();
+  });
 });
+

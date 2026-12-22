@@ -8,7 +8,7 @@ import { bookWireKey } from './book.ts';
 import { CrowdedClient } from './client.ts';
 import { FakeCrowded } from './fake-crowded.ts';
 import { InMemoryKeyLedger, type KeyLedger } from './institution-banking.ts';
-import { CrowdedPerDiemAccounts } from './per-diem-accounts.ts';
+import { CrowdedPerDiemAccounts, LATE_REQUEST_MS, SEND_WITHIN_MS } from './per-diem-accounts.ts';
 
 const TOKEN = 'crowded_test_token_not_a_secret';
 const BASE = 'https://sandbox.fake.invalid/api/v1';
@@ -66,11 +66,33 @@ function late(real: Fetch) {
   return { fetch, land: async () => void (await real(...request!)) };
 }
 
+/** The same ledger, pausing its caller once, right after it counted a request and before it sends it. */
+function stalled(inner: KeyLedger) {
+  const counted = signal();
+  const gate = signal();
+  let armed = true;
+  const ledger: KeyLedger = {
+    get: (k) => inner.get(k),
+    put: (k, e) => inner.put(k, e),
+    putIfAbsent: async (k, e) => {
+      const stored = await inner.putIfAbsent!(k, e);
+      if (armed && k.startsWith('perdiem:send:')) {
+        armed = false;
+        counted.fire();
+        await gate.fired;
+      }
+      return stored;
+    },
+  };
+  return { ledger, counted: counted.fired, resume: gate.fire };
+}
+
 async function world(ledger: KeyLedger) {
   const clock = { t: new Date('2026-11-03T09:00:00Z') };
   const fake = new FakeCrowded({ token: TOKEN, now: () => clock.t });
   const chapter = fake.seedChapter('Home');
-  const adapter = (fetch: Fetch = fake.fetch) => new CrowdedPerDiemAccounts({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch }), hmacKey: MAC_KEY, ledger, now: () => clock.t });
+  const adapter = (fetch: Fetch = fake.fetch, over: { ledger?: KeyLedger; now?: () => Date } = {}) =>
+    new CrowdedPerDiemAccounts({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch }), hmacKey: MAC_KEY, ledger: over.ledger ?? ledger, now: over.now ?? (() => clock.t) });
   const opened = await adapter().openAccount({ subjectId: 'enrol-1', homeRef: `h:${chapter}`, owner: { firstName: 'Dovid', lastName: 'Levi', email: 's1@example.test', mobile: '+14155551001' } }, 'open-key-0001');
   if (!('accountRef' in opened)) throw new Error('no account');
   fake.fund(chapter, 10_000n);
@@ -263,4 +285,159 @@ describe.each([
     w.fake.refuseBook(WIRE, 'ACCOUNT_FROZEN');
     expect(await w.move(old)).toEqual({ status: 'rejected', reason: 'ACCOUNT_FROZEN' });
   });
+
+  /** A first request given up on (it never arrives), then a repeat of the key answered as `code`. */
+  async function usedKey(w: Awaited<ReturnType<typeof world>>, code: string) {
+    const a = w.adapter(late(w.fake.fetch).fetch);
+    await expect(w.move(a)).rejects.toMatchObject(UNSURE);
+    w.fake.refuseBook(WIRE, code);
+    await expect(w.move(a)).rejects.toMatchObject(UNSURE);
+    return a;
+  }
+
+  it.each(REASONS)('R12 once the vendor said the key was used, a later %s with no payment on the list never closes it', async (reason) => {
+    const w = await world(ledger());
+    const a = await usedKey(w, 'DUPLICATE_PAYMENT');
+    for (const step of [10 * MINUTE, 24 * 60 * MINUTE]) {
+      w.after(step);
+      w.fake.refuseBook(WIRE, reason);
+      await expect(w.move(a)).rejects.toMatchObject(UNSURE);
+    }
+  });
+
+  it('R13 the same when the first request itself is told the key was used', async () => {
+    const w = await world(ledger());
+    w.fake.refuseBook(WIRE, 'DUPLICATE_PAYMENT');
+    await expect(w.move(w.adapter())).rejects.toMatchObject(UNSURE);
+    w.after(10 * MINUTE);
+    w.fake.refuseBook(WIRE, 'ACCOUNT_FROZEN');
+    await expect(w.move(w.adapter())).rejects.toMatchObject(UNSURE);
+  });
+
+  it('R14 a whole request answered 409 says the same', async () => {
+    const w = await world(ledger());
+    let conflict = true;
+    const a = w.adapter(async (input, init) => {
+      if (conflict && isBookPost(input, init)) {
+        conflict = false;
+        return new Response('{"message":"Duplicate request","code":"DUPLICATE_REQUEST"}', { status: 409 });
+      }
+      return w.fake.fetch(input, init);
+    });
+    await expect(w.move(a)).rejects.toMatchObject(UNSURE);
+    w.after(10 * MINUTE);
+    w.fake.refuseBook(WIRE, 'ACCOUNT_FROZEN');
+    await expect(w.move(a)).rejects.toMatchObject(UNSURE);
+  });
+
+  it('R15 a used key is rejected only by a payment on the list that is itself failed', async () => {
+    const w = await world(ledger());
+    const l = late(w.fake.fetch);
+    const a = w.adapter(l.fetch);
+    await expect(w.move(a)).rejects.toMatchObject(UNSURE);
+    w.fake.refuseBook(WIRE, 'DUPLICATE_PAYMENT');
+    await expect(w.move(a)).rejects.toMatchObject(UNSURE);
+    w.fake.bookStatus(WIRE, 'Rejected');
+    await l.land();
+    expect(await w.move(a)).toEqual({ status: 'rejected', reason: 'INSUFFICIENT_FUNDS' });
+  });
+
+  it('R16 a request stalled between being counted and being sent is not sent once the key was closed', async () => {
+    const source = ledger();
+    const w = await world(source);
+    const stall = stalled(source);
+    const first = w.move(w.adapter(w.fake.fetch, { ledger: stall.ledger }));
+    await stall.counted;
+    w.after(10 * MINUTE);
+    w.fake.refuseBook(WIRE, 'ACCOUNT_FROZEN');
+    expect(await w.move(w.adapter())).toEqual({ status: 'rejected', reason: 'ACCOUNT_FROZEN' });
+    stall.resume();
+    expect(await first).toEqual({ status: 'rejected', reason: 'ACCOUNT_FROZEN' });
+    expect(w.posts()).toBe(1);
+    expect(w.paid()).toHaveLength(0);
+  });
+
+  it('R17 the closing entry is read again before sending, whatever the age by the own clock', async () => {
+    const source = ledger();
+    const w = await world(source);
+    const stall = stalled(source);
+    const first = w.move(w.adapter(w.fake.fetch, { ledger: stall.ledger }));
+    await stall.counted;
+    w.fake.refuseBook(WIRE, 'ACCOUNT_FROZEN');
+    // Another process whose clock is ahead sees the counted request as old.
+    expect(await w.move(w.adapter(w.fake.fetch, { now: () => new Date(w.clock.t.getTime() + 11 * MINUTE) }))).toEqual({ status: 'rejected', reason: 'ACCOUNT_FROZEN' });
+    stall.resume();
+    expect(await first).toEqual({ status: 'rejected', reason: 'ACCOUNT_FROZEN' });
+    expect(w.posts()).toBe(1);
+  });
+
+  it('R18 a request counted too long ago is not sent, and is not waited for', async () => {
+    const source = ledger();
+    const w = await world(source);
+    const stall = stalled(source);
+    const first = w.move(w.adapter(w.fake.fetch, { ledger: stall.ledger }));
+    await stall.counted;
+    w.after(SEND_WITHIN_MS);
+    const refused = expect(first).rejects.toMatchObject(UNSURE);
+    stall.resume();
+    await refused;
+    expect(w.posts()).toBe(0);
+    w.fake.refuseBook(WIRE, 'ACCOUNT_FROZEN');
+    expect(await w.move(w.adapter())).toEqual({ status: 'rejected', reason: 'ACCOUNT_FROZEN' });
+  });
+
+  it('R19 a request counted just inside the limit is sent', async () => {
+    const source = ledger();
+    const w = await world(source);
+    const stall = stalled(source);
+    const first = w.move(w.adapter(w.fake.fetch, { ledger: stall.ledger }));
+    await stall.counted;
+    w.after(SEND_WITHIN_MS - 1);
+    stall.resume();
+    expect(await first).toMatchObject({ status: 'sent' });
+  });
+
+  it('R20 the limit to send by stays far inside the wait for an earlier request', () => {
+    expect(LATE_REQUEST_MS).toBe(10 * MINUTE);
+    expect(SEND_WITHIN_MS).toBeLessThanOrEqual(LATE_REQUEST_MS / 10);
+    expect(SEND_WITHIN_MS).toBeGreaterThan(0);
+  });
+
+  it('R21 a record without the count waits for its own age and for the first counted request', async () => {
+    const source = ledger();
+    const w = await world(source);
+    await expect(w.move(w.adapter(late(w.fake.fetch).fetch))).rejects.toMatchObject(UNSURE);
+    const record = (await source.get(`perdiem:move:${KEY}`))!;
+    const target = ledger();
+    await target.put(`perdiem:move:${KEY}`, { body: record.body, result: { at: (record.result as { at: string }).at } });
+    const a = w.adapter(w.fake.fetch, { ledger: target });
+    w.after(60 * MINUTE); // the record is old; nothing has been counted yet
+    for (const step of [0, 10 * MINUTE - 1]) {
+      w.after(step);
+      w.fake.refuseBook(WIRE, 'ACCOUNT_FROZEN');
+      await expect(w.move(a)).rejects.toMatchObject(UNSURE);
+    }
+    w.after(1);
+    w.fake.refuseBook(WIRE, 'ACCOUNT_FROZEN');
+    expect(await w.move(a)).toEqual({ status: 'rejected', reason: 'ACCOUNT_FROZEN' });
+  });
+
+  it('R22 a record without the count stamped ahead of the first counted request waits for its own time too', async () => {
+    const source = ledger();
+    const w = await world(source);
+    await expect(w.move(w.adapter(late(w.fake.fetch).fetch))).rejects.toMatchObject(UNSURE);
+    const record = (await source.get(`perdiem:move:${KEY}`))!;
+    const target = ledger();
+    await target.put(`perdiem:move:${KEY}`, { body: record.body, result: { at: new Date(w.clock.t.getTime() + 5 * MINUTE).toISOString() } });
+    const a = w.adapter(w.fake.fetch, { ledger: target });
+    for (const step of [0, 10 * MINUTE]) {
+      w.after(step);
+      w.fake.refuseBook(WIRE, 'ACCOUNT_FROZEN');
+      await expect(w.move(a)).rejects.toMatchObject(UNSURE);
+    }
+    w.after(5 * MINUTE);
+    w.fake.refuseBook(WIRE, 'ACCOUNT_FROZEN');
+    expect(await w.move(a)).toEqual({ status: 'rejected', reason: 'ACCOUNT_FROZEN' });
+  });
 });
+
