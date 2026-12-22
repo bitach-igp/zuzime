@@ -3,7 +3,7 @@
 // identity token for a linked member signing in like a passkey does (same token pair, new-device event), NOT_FOUND with no
 // member created for an unknown identity, and every rejected token. The audience, expiry and signature checks themselves
 // are the adapters' and run in the FederatedIdPPort contract suite; here the simulator's fixtures stand in for them.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
@@ -79,6 +79,20 @@ describe('T-0691: Sign in with Apple and Google', () => {
     // The same device again is not new.
     expect((await signIn({ provider: 'apple', idToken: 'ok:dana:nonce=n1', nonce: 'n1', deviceId: 'ipad-1' })).status).toBe(200);
     expect((await events()).length).toBe(before + 1);
+  });
+
+  it('the session carries the roles the account holds when it is written (T-1889)', async () => {
+    social = true;
+    const partyId = await member('+972501260019');
+    await link(partyId, 'apple', 'apple:tal');
+    const { identity, tokens } = app.services;
+    const issue = vi.spyOn(tokens, 'issue').mockImplementationOnce(async (i) => {
+      await identity.setUserRoles(partyId, ['member', 'org_finance']);
+      return tokens.issue(i);
+    });
+    const r = await signIn({ provider: 'apple', idToken: 'ok:tal:nonce=n1', nonce: 'n1', deviceId: 'ipad-9' });
+    issue.mockRestore();
+    expect((await tokens.verifyAccess((r.body as { tokens: { accessToken: string } }).tokens.accessToken)).roles).toEqual(['member', 'org_finance']);
   });
 
   it('keeps the two providers apart: a Google identity with the same name is not the Apple link', async () => {

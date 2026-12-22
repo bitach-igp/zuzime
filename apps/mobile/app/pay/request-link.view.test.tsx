@@ -201,3 +201,14 @@ describe('the link screen follows the component rules', () => {
     expect(text).not.toMatch(/<(Text|TextInput)\b/);
   });
 });
+
+describe('the request link amount (T-1892, TST-PAY-001)', () => {
+  it.each(['en', 'he'] as const)('"1,50" shows the field words and makes no link (%s)', async (locale) => {
+    const f = mountLinks(locale);
+    await act(async () => undefined);
+    fireEvent.change(screen.getByTestId('request-link-amount'), { target: { value: '1,50' } });
+    await act(async () => void fireEvent.click(screen.getByTestId('request-link-create')));
+    expect(screen.getByText(COPY[locale]['pay.amount.invalid'])).toBeTruthy();
+    expect(f.made).toEqual([]);
+  });
+});

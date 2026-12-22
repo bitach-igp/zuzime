@@ -18,11 +18,13 @@ export function SplitView({ model }: { model: PayModel }) {
   const parsed = parseAmount(s.split.totalText, s.currency);
   const preview = 'amount' in parsed ? splitPreview(parsed.amount, s.split.participants.length) : undefined;
   const n = s.split.participants.length;
+  // The button is greyed out without a total, so the field says why.
+  const totalProblem = s.split.totalText.trim() && 'problem' in parsed ? parsed.problem : undefined;
   return (
     <Screen title={t('pay.split.title', locale)} testID="screen-pay-split" footer={<Button label={t('pay.split.action', locale, { n })} onPress={() => void model.createSplit()} loading={s.busy} disabled={!preview} testID="split-create" />}>
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="split-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="split-notice" /> : null}
-      <TextField label={t('pay.split.total', locale)} value={s.split.totalText} onChangeText={model.setSplitTotal} keyboardType="decimal-pad" testID="split-total" />
+      <TextField label={t('pay.split.total', locale)} value={s.split.totalText} onChangeText={model.setSplitTotal} keyboardType="decimal-pad" testID="split-total" {...(totalProblem ? { error: t(totalProblem, locale) } : {})} />
       <Card>
         <Txt variant="headline">{t('pay.split.participants', locale)}</Txt>
         {s.split.participants.map((p, i) => (

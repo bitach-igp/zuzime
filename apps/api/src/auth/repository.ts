@@ -114,6 +114,12 @@ export interface IdentityRepository {
    */
   lockUserByPhone(phone: string): Promise<UserAccount | undefined>;
   /**
+   * `findUser` with a shared lock on the account's row until the surrounding transaction ends (T-1889): a recovery and a closure take the
+   * row exclusively, so each commits either before this read or after the caller. Call it inside `withTransaction`, before any other row
+   * the caller locks. In memory it is the plain read.
+   */
+  shareUser(partyId: string): Promise<UserAccount | undefined>;
+  /**
    * `findUser` for many ids in one read (T-0775): the accounts that exist keyed by party id, in the order
    * the ids were first asked. An unknown id is absent, a repeated id answers once, an empty list reads nothing.
    */
@@ -158,7 +164,11 @@ export interface IdentityRepository {
   createSession(s: SessionFamily): Promise<void>;
   findSession(sessionId: string): Promise<SessionFamily | undefined>;
   findSessionByRefreshHash(hash: string): Promise<{ session: SessionFamily; isCurrent: boolean } | undefined>;
-  rotateSession(sessionId: string, newHash: string, previousHash: string): Promise<void>;
+  /**
+   * Makes `newHash` current and `previousHash` rotated out, only while the session is not revoked and `previousHash` is its current hash
+   * (T-1889). `true` when it did; otherwise nothing is written.
+   */
+  rotateSession(sessionId: string, newHash: string, previousHash: string): Promise<boolean>;
   revokeSession(sessionId: string, reason: string, at: string): Promise<void>;
   listSessions(partyId: string): Promise<readonly SessionFamily[]>;
 
@@ -273,6 +283,9 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   async findUser(partyId: string) {
     return this.users.get(partyId);
   }
+  async shareUser(partyId: string) {
+    return this.findUser(partyId);
+  }
   async findUsers(partyIds: readonly string[]) {
     const found = new Map<string, UserAccount>();
     for (const id of partyIds) {
@@ -380,7 +393,9 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   }
   async rotateSession(sessionId: string, newHash: string, previousHash: string) {
     const s = this.sessions.get(sessionId);
-    if (s) this.put(this.sessions, sessionId, { ...s, currentRefreshHash: newHash, rotatedHashes: [...s.rotatedHashes, previousHash] });
+    if (!s || s.revokedAt || s.currentRefreshHash !== previousHash) return false;
+    this.put(this.sessions, sessionId, { ...s, currentRefreshHash: newHash, rotatedHashes: [...s.rotatedHashes, previousHash] });
+    return true;
   }
   async revokeSession(sessionId: string, reason: string, at: string) {
     const s = this.sessions.get(sessionId);
