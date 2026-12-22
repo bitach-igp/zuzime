@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import type { NotificationPreferences, NotificationPreferencesApi, NotificationPreferencesPatch } from '../../src/api.ts';
 import { settled } from '../../src/model.ts';
-import { createNotificationsModel } from './notifications.model.ts';
+import { createNotificationsModel, deviceTimeZone, offeredZone } from './notifications.model.ts';
 
 const STORED: NotificationPreferences = { language: null, effectiveLanguage: 'he', optOut: [], timeZone: 'Europe/London', quietHours: null, alwaysOn: ['security', 'emergency'] };
 
@@ -34,9 +34,9 @@ function server(initial: Partial<NotificationPreferences> = {}) {
   return { api, sent, answer, waiting };
 }
 
-async function loaded(initial: Partial<NotificationPreferences> = {}) {
+async function loaded(initial: Partial<NotificationPreferences> = {}, phone: () => string | undefined = () => 'Europe/London') {
   const s = server(initial);
-  const model = createNotificationsModel({ notificationPreferences: s.api });
+  const model = createNotificationsModel({ notificationPreferences: s.api, phoneTimeZone: phone });
   await model.load();
   return { ...s, model, prefs: () => model.store.get().prefs! };
 }
@@ -177,5 +177,69 @@ describe('notification settings model (T-1844)', () => {
     fail = false;
     await model.load();
     expect(model.store.get()).toMatchObject({ status: 'ready', prefs: STORED });
+  });
+});
+
+describe("the phone's time zone (T-1844)", () => {
+  it("the phone's time zone is offered only when it differs and is stored only on the press", async () => {
+    const same = await loaded({}, () => 'Europe/London');
+    expect(offeredZone(same.model.store.get())).toBeUndefined();
+    await same.model.useZone();
+    expect(same.sent).toEqual([]);
+
+    const m = await loaded({ quietHours: { start: '22:00', end: '06:00' } }, () => 'Asia/Tokyo');
+    expect(offeredZone(m.model.store.get())).toBe('Asia/Tokyo');
+    expect(m.sent).toEqual([]);
+    void m.model.useZone();
+    await settled();
+    expect(m.prefs().timeZone).toBe('Europe/London');
+    expect(m.model.store.get().busy).toEqual(['zone']);
+    await m.answer();
+    expect(m.sent).toEqual([{ timeZone: 'Asia/Tokyo' }]);
+    expect(m.prefs().timeZone).toBe('Asia/Tokyo');
+    expect(offeredZone(m.model.store.get())).toBeUndefined();
+  });
+
+  it('compares zones as names, so another name for the same place is offered', async () => {
+    const m = await loaded({ timeZone: 'Asia/Kolkata' }, () => 'Asia/Calcutta');
+    expect(offeredZone(m.model.store.get())).toBe('Asia/Calcutta');
+  });
+
+  it.each([
+    ['empty', () => ''],
+    ['missing', () => undefined],
+    ['unreadable', () => { throw new RangeError('no zone'); }],
+  ])('offers nothing when the phone answer is %s', async (_name, phone) => {
+    const m = await loaded({}, phone);
+    expect(m.model.store.get().status).toBe('ready');
+    expect(offeredZone(m.model.store.get())).toBeUndefined();
+    await m.model.useZone();
+    expect(m.sent).toEqual([]);
+  });
+
+  it("reads the phone's zone from the runtime", () => {
+    expect(deviceTimeZone()).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  });
+
+  it('waits its turn behind an earlier save', async () => {
+    const m = await loaded({}, () => 'Asia/Tokyo');
+    void m.model.setReceive('money', false);
+    void m.model.useZone();
+    await settled();
+    expect(m.sent).toEqual([{ optOut: ['money'] }]);
+    await m.answer();
+    await m.answer();
+    expect(m.sent).toEqual([{ optOut: ['money'] }, { timeZone: 'Asia/Tokyo' }]);
+  });
+
+  it.each([
+    [Object.assign(new Error('zone'), { code: 'VALIDATION_FAILED', status: 422 }), 'notifications.quiet.zoneRefused'],
+    [new TypeError('offline'), 'notifications.saveFailed'],
+  ])('tells a refused zone apart from a save that did not get through', async (failure, key) => {
+    const m = await loaded({}, () => 'Asia/Tokyo');
+    void m.model.useZone();
+    await m.answer(failure);
+    expect(m.prefs().timeZone).toBe('Europe/London');
+    expect(m.model.store.get()).toMatchObject({ busy: [], error: key });
   });
 });

@@ -798,6 +798,8 @@ const en = {
   'notifications.quiet.from': 'From',
   'notifications.quiet.to': 'To',
   'notifications.quiet.zone': 'Times are in this time zone: {zone}',
+  'notifications.quiet.useZone': 'Use this phone’s time zone ({zone})',
+  'notifications.quiet.zoneRefused': 'This phone’s time zone can’t be used here. Your time zone is unchanged.',
   'notifications.receive.title': 'What you want to receive',
   'notifications.receive.hint': 'We save your choice. Not every message follows it yet.',
   'notifications.receive.money': 'Money messages',
@@ -2009,6 +2011,10 @@ const he: Record<CopyKey, string> = {
   'notifications.quiet.to': 'עד שעה',
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
   'notifications.quiet.zone': 'השעות לפי אזור הזמן: {zone}',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.useZone': 'להשתמש באזור הזמן של הטלפון ({zone})',
+  // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
+  'notifications.quiet.zoneRefused': 'אי אפשר להשתמש כאן באזור הזמן של הטלפון. אזור הזמן שלכם לא השתנה.',
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
   'notifications.receive.title': 'מה תרצו לקבל',
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.

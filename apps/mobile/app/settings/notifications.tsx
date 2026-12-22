@@ -1,10 +1,10 @@
 // Settings, Notifications (T-1844): see notifications.model.ts. The view takes a model so tests drive it without the app.
 import { useEffect, useMemo, useState } from 'react';
 import { useApi, type NotificationPreferences } from '../../src/api.ts';
-import { Banner, Card, ListRow, Screen, Skeleton, Toggle, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, ListRow, Screen, Skeleton, Toggle, Txt } from '../../src/components/index.ts';
 import { intlLocale, t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
-import { createNotificationsModel, RECEIVE, timeOptions, type NotificationsModel } from './notifications.model.ts';
+import { createNotificationsModel, offeredZone, RECEIVE, timeOptions, type NotificationsModel } from './notifications.model.ts';
 
 export default function NotificationsScreen() {
   const api = useApi();
@@ -27,6 +27,7 @@ export function NotificationsView({ model }: { model: NotificationsModel }) {
   const [picking, setPicking] = useState<'start' | 'end'>();
   useEffect(() => void model.load(), [model]);
   const p = s.status === 'ready' ? s.prefs : undefined;
+  const zone = offeredZone(s);
   const busy = (control: (typeof s.busy)[number]) => s.busy.includes(control);
 
   const languageLabel = (value: NotificationPreferences['language']): string => {
@@ -103,6 +104,7 @@ export function NotificationsView({ model }: { model: NotificationsModel }) {
                 {t('notifications.quiet.zone', locale, { zone: p.timeZone })}
               </Txt>
             ) : null}
+            {p.quietHours && zone ? <Button variant="tertiary" label={t('notifications.quiet.useZone', locale, { zone })} loading={busy('zone')} onPress={() => void model.useZone()} testID="notifications-use-zone" /> : null}
           </Card>
           <Card>
             <Txt variant="headline">{t('notifications.receive.title', locale)}</Txt>

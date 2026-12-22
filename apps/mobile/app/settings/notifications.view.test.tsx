@@ -14,15 +14,17 @@ afterEach(cleanup);
 
 const STORED: NotificationPreferences = { language: null, effectiveLanguage: 'he', optOut: ['marketing'], timeZone: 'America/New_York', quietHours: { start: '23:00', end: '07:00' }, alwaysOn: ['security', 'emergency'] };
 
-async function mount(locale: Locale, initial: Partial<NotificationPreferences> = {}, opts: { loadFails?: boolean; hang?: boolean } = {}) {
+async function mount(locale: Locale, initial: Partial<NotificationPreferences> = {}, opts: { loadFails?: boolean; hang?: boolean; phone?: string; refuse?: boolean } = {}) {
   const sent: NotificationPreferencesPatch[] = [];
   let stored: NotificationPreferences = { ...STORED, ...initial };
   const model = createNotificationsModel({
+    phoneTimeZone: () => opts.phone ?? STORED.timeZone,
     notificationPreferences: {
       get: async () => (opts.loadFails ? Promise.reject(new TypeError('offline')) : stored),
       set: async (patch) => {
         sent.push(patch);
         if (opts.hang) return new Promise<never>(() => undefined);
+        if (opts.refuse) return Promise.reject(Object.assign(new Error('zone'), { code: 'VALIDATION_FAILED', status: 422 }));
         stored = { ...stored, ...patch };
         return stored;
       },
@@ -137,6 +139,44 @@ describe('NotificationsView (T-1844)', () => {
     expect(text('notifications-load-error')).toContain(COPY.en['common.error.generic']);
     expect(text('notifications-load-error')).toContain(COPY.en['common.retry']);
     for (const id of [...SWITCHES, 'notifications-language-same']) expect(screen.queryByTestId(id)).toBeNull();
+  });
+});
+
+describe("NotificationsView, the phone's time zone (T-1844)", () => {
+  for (const locale of ['en', 'he'] as const) {
+    it(`${locale}: offers the phone's zone under the stored one and stores it on the press`, async () => {
+      const m = await mount(locale, {}, { phone: 'Asia/Tokyo' });
+      expect(text('notifications-use-zone')).toBe(t('notifications.quiet.useZone', locale, { zone: 'Asia/Tokyo' }));
+      expect(m.sent).toEqual([]);
+      await press('notifications-use-zone');
+      expect(m.sent).toEqual([{ timeZone: 'Asia/Tokyo' }]);
+      expect(text('notifications-zone')).toContain('Asia/Tokyo');
+      expect(screen.queryByTestId('notifications-use-zone')).toBeNull();
+    });
+
+    it(`${locale}: tells a refused zone in plain words`, async () => {
+      await mount(locale, {}, { phone: 'Asia/Tokyo', refuse: true });
+      await press('notifications-use-zone');
+      expect(text('notifications-error')).toBe(COPY[locale]['notifications.quiet.zoneRefused']);
+      expect(text('notifications-zone')).toContain('America/New_York');
+    });
+  }
+
+  it('has no button when the zones match, or while the zone is not shown', async () => {
+    await mount('en');
+    expect(screen.queryByTestId('notifications-use-zone')).toBeNull();
+    cleanup();
+    await mount('en', { quietHours: null }, { phone: 'Asia/Tokyo' });
+    expect(screen.queryByTestId('notifications-use-zone')).toBeNull();
+  });
+
+  it('is busy while the zone saves', async () => {
+    const m = await mount('en', {}, { phone: 'Asia/Tokyo', hang: true });
+    await press('notifications-use-zone');
+    await press('notifications-use-zone');
+    expect(screen.getByTestId('notifications-use-zone').getAttribute('aria-disabled')).toBe('true');
+    expect(m.sent).toHaveLength(1);
+    expect(m.model.store.get().busy).toEqual(['zone']);
   });
 });
 
