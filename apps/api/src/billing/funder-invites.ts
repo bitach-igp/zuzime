@@ -21,6 +21,7 @@ import type { DisplayNameService } from '../me/display-name.ts';
 import type { MembershipService } from './memberships.ts';
 import type { PlanService } from './plans.ts';
 import { iso } from '../dates.ts';
+import { contactLanguage } from '../notify/language.ts';
 
 export const INVITE_TTL_MS = 7 * 86_400_000;
 /** The member app's M04 reads the token from the query (T-0309); institution invites keep `invite?token=`. */
@@ -220,7 +221,7 @@ export class FunderInvites {
 
   private async send(id: string, input: InviteInput, token: string, attempt: number): Promise<void> {
     await this.d.notify.send(
-      { channel: input.contactKind === 'phone' ? 'sms' : 'email', to: input.contact, template: 'funder.invite', locale: 'en', data: { memberName: input.memberName, inviteUrl: `${JOIN_BASE_URL}${token}` }, category: 'service' },
+      { channel: input.contactKind === 'phone' ? 'sms' : 'email', to: input.contact, template: 'funder.invite', locale: contactLanguage(input.contact), data: { memberName: input.memberName, inviteUrl: `${JOIN_BASE_URL}${token}` }, category: 'service' },
       `funder-invite:${id}:${attempt}`,
     );
   }

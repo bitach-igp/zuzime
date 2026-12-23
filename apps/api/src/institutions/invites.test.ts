@@ -2,7 +2,7 @@
 // invited → verified → active. Given 120 invited, the counts add up to 120.
 // Activation rows (T-0626): the student accepts from the link signed in; a T1 member is active at once, one
 // without KYC is verified until the approval lands; an expired, used or unknown link answers 404.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { NotifySimulator, fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -171,5 +171,49 @@ describe('the invite link over HTTP (T-0626)', () => {
 
   it('the funnel counts still add up', async () => {
     expect(await app.services.invites.funnel(yeshiva)).toEqual({ invited: 1, verified: 0, active: 2, declined: 0, total: 3 });
+  });
+});
+
+describe('REQ-NOT-001: the language of a roster invite follows the address it goes to (T-1847)', () => {
+  const outbox = new NotifySimulator();
+  const queries: string[] = [];
+  let school: string;
+  let importId: string;
+  let service: InviteService;
+  const isApproved = vi.fn(async () => false);
+  const sentTo = (to: string) => outbox.sent.filter((n) => n.to === to);
+
+  beforeAll(async () => {
+    school = uuidv7();
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Language', 'IL')`, [school]);
+    const rows = ['Student,Student mobile,Parent email,Parent mobile', 'A,,a@lang.test,+972501110001', 'B,,b@lang.test,+972501110002', 'C,,c@lang.test,+15555550177'];
+    importId = (await roster.import({ idempotencyKey: 'imp-lang', institutionId: school, csv: rows.join('\n'), mapping, commit: true, createdBy: uuidv7() }, now)).importId;
+    // Rows 2 and 3 have a phone only, so their invite goes by SMS; row 1 keeps both and goes by email.
+    await db.query('update org.roster_row set funder_email = null where import_id = $1 and row_number > 1', [importId]);
+    service = new InviteService({ query: (sql, args) => (queries.push(sql), db.query(sql, args)), transaction: (fn) => db.transaction(fn) }, outbox, { isApproved });
+    await service.fanOut(importId, now);
+  });
+
+  it('a +972 phone gets Hebrew', () => {
+    expect(sentTo('+972501110002').map((n) => [n.channel, n.locale])).toEqual([['sms', 'he']]);
+  });
+
+  it('a +1 phone and an email get English', () => {
+    expect(sentTo('+15555550177').map((n) => [n.channel, n.locale])).toEqual([['sms', 'en']]);
+    // The email is the chosen address, though the row also has a +972 phone.
+    expect(sentTo('a@lang.test').map((n) => [n.channel, n.locale])).toEqual([['email', 'en']]);
+  });
+
+  it('an invite and its reminder have the same language', async () => {
+    await service.remind(school, new Date(now.getTime() + 86_400_000));
+    for (const [to, locale] of [['+972501110002', 'he'], ['+15555550177', 'en'], ['a@lang.test', 'en']] as const) {
+      expect(sentTo(to).map((n) => [n.template, n.locale]), to).toEqual([['institution.invite', locale], ['institution.invite_reminder', locale]]);
+    }
+  });
+
+  it('the send makes no lookup of an account by contact', () => {
+    expect(queries.length).toBeGreaterThan(0);
+    expect(queries.filter((sql) => /identity\.|notify\.preference|legal\.consent/.test(sql))).toEqual([]);
+    expect(isApproved).not.toHaveBeenCalled();
   });
 });
