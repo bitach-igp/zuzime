@@ -185,6 +185,26 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers an assistant grant (T-1
   });
 });
 
+describe('a grant outlives the rules on what a new request may show (T-1971)', () => {
+  it('a grant whose stored name fails the rule is still listed with its host, and can be revoked', async () => {
+    const who = await person('+972501250009');
+    const id = await requested();
+    expect((await call(who, 'GET', `/oauth/requests/${id}`)).status).toBe(200);
+    expect((await call(who, 'POST', `/oauth/requests/${id}/approve`, { scopes: ['balances:read'] })).status).toBe(200);
+    const name = (await db.query<{ name: string }>('select name from agent.client where client_id = $1', [CLIENT])).rows[0]!.name;
+    const bad = 'Trip\u202EPlanner';
+    await db.query('update agent.client set name = $2 where client_id = $1', [CLIENT, bad]);
+    try {
+      const listed = (await call(who, 'GET', '/agent-grants')).body as { items: { id: string }[] };
+      expect(listed).toMatchObject({ items: [{ clientName: bad, clientHost: 'assistant.example' }] });
+      expect((await call(who, 'DELETE', `/agent-grants/${listed.items[0]!.id}`)).status).toBe(204);
+      expect((await db.query('select status from agent.grant where party_id = $1', [who.partyId])).rows).toEqual([{ status: 'revoked' }]);
+    } finally {
+      await db.query('update agent.client set name = $2 where client_id = $1', [CLIENT, name]);
+    }
+  });
+});
+
 describe('an approval is decided against the account and the session as they are (T-1889, REQ-AGT-010, REQ-AUTH-003)', () => {
   /** A member as the handler saw them, and a request of theirs: what follows happens between the handler's checks and the write. */
   async function passedTheHandler(phone: string) {

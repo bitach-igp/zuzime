@@ -62,6 +62,49 @@ describe.each(['en', 'he'] as const)('the consent screen (T-1951) (%s)', (locale
     expect(card.startsWith(copy['connect.host'].replace('{host}', '\u2066id.helper.test\u2069'))).toBe(true);
   });
 
+  it('T-1971: Connect stands in the scrolled content after the host and the card; Not now stays outside it', async () => {
+    await mount(locale);
+    // The header stands in a block with the subtitle; that block's parent is what scrolls.
+    const scrolled = screen.getByTestId('screen-header').parentElement!.parentElement!;
+    expect(scrolled.contains(screen.getByTestId('connect-who'))).toBe(true);
+    const approve = screen.getByTestId('connect-approve');
+    expect(scrolled.contains(approve)).toBe(true);
+    expect(scrolled.contains(screen.getByTestId('connect-decline'))).toBe(false);
+    for (const before of ['connect-host', 'connect-who', 'connect-tier-T2']) {
+      expect(screen.getByTestId(before).compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING, before).toBeTruthy();
+    }
+    expect(screen.getByTestId('connect-who').contains(approve)).toBe(false);
+  });
+
+  it('T-1971: a request that cannot be shown says so in its own words and offers Not now, which denies it', async () => {
+    const calls: unknown[] = [];
+    const agent = {
+      consent: async () => Promise.reject({ status: 403, code: 'AGENT_NOT_ALLOWED' }),
+      denyConsent: async () => (calls.push('no'), { redirect: 'x' }),
+    } as unknown as AgentApi;
+    render(
+      <LocaleProvider value={locale}>
+        <ConnectView model={createConnectModel({ agent, id: 'r', open: (url) => calls.push(url) })} />
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    expect(screen.getByTestId('connect-unshowable').textContent).toContain(copy['connect.unshowable']);
+    expect(screen.queryByTestId('connect-approve')).toBeNull();
+    expect(screen.queryByTestId('connect-error')).toBeNull();
+    expect(screen.queryByTestId('connect-who')).toBeNull();
+    await act(async () => void fireEvent.click(screen.getByTestId('connect-decline')));
+    expect(calls).toEqual(['no', 'x']);
+  });
+
+  it('T-1971: what Connect answers stands beside it, not at the top of the screen', async () => {
+    await mount(locale);
+    for (const scope of ['balances:read', 'card:freeze']) await act(async () => void fireEvent.click(screen.getByTestId(`connect-scope-${scope}`)));
+    await act(async () => void fireEvent.click(screen.getByTestId('connect-approve')));
+    const error = screen.getByTestId('connect-error');
+    expect(screen.getByTestId('connect-tier-T2').compareDocumentPosition(error) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(error.compareDocumentPosition(screen.getByTestId('connect-approve')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it('T-1971: a server that gives no host offers no Connect', async () => {
     const calls = await mount(locale, { name: 'Helper' });
     expect(screen.queryByTestId('connect-approve')).toBeNull();

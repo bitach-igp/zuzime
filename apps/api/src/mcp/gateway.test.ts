@@ -213,7 +213,7 @@ describe('CIMD registration with SSRF guard (TST-AGT-003)', () => {
 
   it('T-1971: refuses a name that is not one bounded line of visible text', async () => {
     await fresh();
-    const names = ['', '   ', '\u200B\u200D', '\u3164', '\u2800', '\uFFF9', '\uFFFA\uFFFB', 'a\u2800', 'Bank\uFFF9', '...', '\u{1F389}', 'a\u0301\u0301\u0301', 'a\u0301\u034F\u0301\u0301', 'a'.repeat(81), 'two\nlines', 'two\rlines', 'a\tb', 'a\u0000b', 'a\u007Fb', 'a\u0085b', 'a\u2028b', 'a\u2029b', 'a\u202Eb', 'a\u2066b', 'a\u200Fb', 'a\u061Cb', 'a\uD800b', 42, null, ['x']];
+    const names = ['', '   ', '\u200B\u200D', '\u3164', '\u2800', '\uFFF9', '\uFFFA\uFFFB', 'a\u2800', 'Bank\uFFF9', '...', '\u{1F389}', 'a\u0301\u0301\u0301', 'a\u0301\u034F\u0301\u0301', 'a\u0301\u0301\u0600\u0301\u0301', 'a'.repeat(81), 'two\nlines', 'two\rlines', 'a\tb', 'a\u0000b', 'a\u007Fb', 'a\u0085b', 'a\u2028b', 'a\u2029b', 'a\u202Eb', 'a\u2066b', 'a\u200Fb', 'a\u061Cb', 'a\uD800b', 42, null, ['x']];
     for (const client_name of names) await expect(served({ client_name }).register(client), JSON.stringify(client_name)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
   });
 
@@ -250,6 +250,16 @@ describe('CIMD registration with SSRF guard (TST-AGT-003)', () => {
       await fresh();
       await served({}).register(client);
     }
+  });
+
+  it('T-1971: refuses a client id whose host is longer than 100 characters, before it is fetched', async () => {
+    const at = (length: number) => `https://${'a'.repeat(63)}.${'b'.repeat(length - 72)}.example/client`;
+    const reg = (url: string) => new CimdRegistry(db, async () => ['93.184.216.34'], fetcher({ [url]: { body: JSON.stringify({ client_id: url, client_name: 'Assistant', redirect_uris: ['https://named.example/cb'] }) } }), () => now);
+    expect(new URL(at(100)).host).toHaveLength(100);
+    expect(new URL(at(101)).host).toHaveLength(101);
+    expect((await reg(at(100)).register(at(100))).client_id).toBe(at(100));
+    await expect(reg(at(101)).register(at(101))).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+    expect((await db.query('select 1 from agent.client where client_id = $1', [at(101)])).rows).toEqual([]);
   });
 
   it('accepts https and loopback http redirect URIs, as native clients use (RFC 8252, T-1017), and nothing else', () => {

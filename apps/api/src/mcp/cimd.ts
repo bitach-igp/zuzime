@@ -10,6 +10,7 @@ export const CIMD_TIMEOUT_MS = 1000;
 export const CIMD_CACHE_MS = 24 * 3_600_000;
 export const CLIENT_NAME_MAX = 80;
 export const CLIENT_URI_MAX = 200;
+const CLIENT_HOST_MAX = 100;
 
 export interface ClientMetadata {
   client_id: string;
@@ -104,6 +105,8 @@ export class CimdRegistry {
     if (url.username || url.password) throw new DomainError('AGENT_NOT_ALLOWED', 'client_id must not carry credentials');
     if (url.port && url.port !== '443') throw new DomainError('AGENT_NOT_ALLOWED', 'client_id must use port 443');
     if (url.hash) throw new DomainError('AGENT_NOT_ALLOWED', 'client_id must not have a fragment');
+    // T-1971: the member reads the whole host before connecting.
+    if (url.hostname.length > CLIENT_HOST_MAX) throw new DomainError('AGENT_NOT_ALLOWED', 'client_id host is too long');
     if (/^(\d+\.){3}\d+$/.test(url.hostname) || url.hostname.startsWith('[')) throw new DomainError('AGENT_NOT_ALLOWED', 'client_id must be a hostname, not an IP');
     if (url.hostname === 'localhost' || url.hostname.endsWith('.local') || url.hostname.endsWith('.internal')) throw new DomainError('AGENT_NOT_ALLOWED', 'client_id host not allowed');
     return url;
@@ -135,7 +138,7 @@ function allowedClientName(v: unknown): v is string {
   // U+2800 and U+FFF9 to U+FFFB look blank without being spaces.
   if (/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}\u2800\uFFF9-\uFFFB]/u.test(v)) return false;
   // Judged without the characters that are never drawn: something to read, and no pile of marks on one character.
-  const seen = v.replace(/\p{Default_Ignorable_Code_Point}/gu, '');
+  const seen = v.replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu, '');
   return /[\p{L}\p{N}]/u.test(seen) && !/\p{M}{3}/u.test(seen);
 }
 

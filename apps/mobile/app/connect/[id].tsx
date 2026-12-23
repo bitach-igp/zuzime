@@ -30,25 +30,28 @@ export function ConnectView({ model }: { model: ConnectModel }) {
   const th = useTheme();
   useEffect(() => void model.load(), [model]);
   const r = s.request;
+  // What a press of Connect or Not now answers. When the request is shown they stand beside Connect, at the end of the screen.
+  const answers = (
+    <>
+      {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="connect-error" /> : null}
+      {s.needsStepUp ? <Banner tone="info" body={t('connect.stepUp', locale)} testID="connect-stepup" /> : null}
+    </>
+  );
   return (
     <Screen
       writing={s.busy}
       title={t('connect.title', locale)}
       testID="screen-connect"
       footer={
-        s.mode === 'ready' ? (
-          <>
-            {/* T-1971: without the host there is no telling where the assistant comes from, so there is nothing to approve. */}
-            {r?.client.host ? <Button label={t('connect.connect', locale)} onPress={() => void model.connect()} loading={s.busy} testID="connect-approve" /> : null}
-            <Button label={t('connect.decline', locale)} variant="tertiary" onPress={() => void model.decline()} disabled={s.busy} testID="connect-decline" />
-          </>
+        s.mode === 'ready' || s.mode === 'unshowable' ? (
+          <Button label={t('connect.decline', locale)} variant="tertiary" onPress={() => void model.decline()} disabled={s.busy} testID="connect-decline" />
         ) : undefined
       }
     >
       {s.mode === 'loading' ? <Skeleton /> : null}
       {s.mode === 'gone' ? <Banner tone="warning" body={t('connect.gone', locale)} testID="connect-gone" /> : null}
-      {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="connect-error" /> : null}
-      {s.needsStepUp ? <Banner tone="info" body={t('connect.stepUp', locale)} testID="connect-stepup" /> : null}
+      {s.mode === 'unshowable' ? <Banner tone="warning" body={t('connect.unshowable', locale)} testID="connect-unshowable" /> : null}
+      {s.mode !== 'ready' ? answers : null}
       {s.mode === 'ready' && r && !r.client.host ? <Banner tone="warning" body={t('connect.noHost', locale)} testID="connect-no-host" /> : null}
       {s.mode === 'ready' && r ? (
         <>
@@ -92,6 +95,10 @@ export function ConnectView({ model }: { model: ConnectModel }) {
             </View>
           ))}
           <Txt tone="secondary">{t('connect.revokeLater', locale)}</Txt>
+          {answers}
+          {/* T-1971: here and not in the pinned footer, so that nobody reaches it without passing the whole host. Without the host there is
+              no telling where the assistant comes from, so there is nothing to approve. */}
+          {r.client.host ? <Button label={t('connect.connect', locale)} onPress={() => void model.connect()} loading={s.busy} testID="connect-approve" /> : null}
         </>
       ) : null}
     </Screen>
