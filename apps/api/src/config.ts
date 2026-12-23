@@ -15,6 +15,7 @@ import { FX_SECOND_PROVIDERS } from '@zuz/simulators';
 import { createPrivateKey } from 'node:crypto';
 import type { JWK } from 'jose';
 import { z } from 'zod';
+import { isHttpsOrigin } from './web-links.ts';
 
 const jwksJson = z.string().transform((raw, ctx): JWK[] => {
   try {
@@ -87,6 +88,9 @@ const key32 = () =>
 
 /** A positive whole number of minor units (at most 15 digits, so it is exact as a bigint and never a float). The message never quotes the value. */
 const thresholdMinor = () => z.string().regex(/^[1-9]\d{0,14}$/, 'must be a positive whole number of minor units, with no sign, space or decimal point');
+
+/** One web origin, by the rule of `isHttpsOrigin`. The message never quotes the value. */
+const webOrigin = () => z.string().refine(isHttpsOrigin, 'must be an https origin such as https://app.example.com, with no path, trailing slash or wildcard');
 
 /** An https URL with a host. The message never quotes the value. */
 const httpsUrl = () => z.string().refine((v) => /^https:\/\/[^/\s?#]+/.test(v) && URL.canParse(v), 'must be an https URL');
@@ -676,21 +680,15 @@ const shared = {
   JWT_SIGNING_KID: z.string().min(1),
   TOKEN_ISSUER: z.string().url(),
   /** Where the member app is served on the web (T-1014): an assistant's consent request opens {MEMBER_APP_URL}/connect/{id}.
-   *  Unset, it opens the native app's zuz://connect link. */
+   *  Unset, it opens the native app's zuz://connect link. The student, funder and sign-up links are built on it too (T-1803): in production
+   *  they are sent only when it is a bare https origin (one trailing slash allowed). */
   MEMBER_APP_URL: z.string().url().optional(),
   /** The one web origin allowed to read the public request-link preview from a browser (T-1109): an https origin with no path, query,
    *  credentials or wildcard, spelled exactly as a browser sends it in `Origin`. Unset, the preview sends no CORS header at all. */
-  REQUEST_LINK_WEB_ORIGIN: z
-    .string()
-    .refine((v) => {
-      try {
-        const u = new URL(v);
-        return u.protocol === 'https:' && u.origin === v && !v.includes('*');
-      } catch {
-        return false;
-      }
-    }, 'must be an https origin such as https://app.example.com, with no path, trailing slash or wildcard')
-    .optional(),
+  REQUEST_LINK_WEB_ORIGIN: webOrigin().optional(),
+  /** Where the institution console is served (T-1803): a staff invite's link opens {CONSOLE_WEB_ORIGIN}/staff-invite. Unset, production sends no
+   *  staff invite (PROVIDER_UNAVAILABLE); elsewhere the example host stands in. */
+  CONSOLE_WEB_ORIGIN: webOrigin().optional(),
   /** From what send amount, in minor units, `recipientContext` is required while `phase1.recipientContext` is on (T-1105): one key per currency,
    *  a positive whole number. Unset: the context is always optional in that currency. The owner sets them with the flag (T-1106). */
   RECIPIENT_CONTEXT_THRESHOLD_ILS_MINOR: thresholdMinor().optional(),
