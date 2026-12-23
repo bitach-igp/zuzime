@@ -195,8 +195,11 @@ export class TransactionService {
     await this.requireOwn(accountId, ownerPartyId);
     const { items, ...rest } = await this.read<MemberRow>(accountId, cursor, limit, undefined, MEMBER_COLUMNS);
     const others = items.map((r) => (r.from_party_id === ownerPartyId ? r.to_party_id : r.to_party_id === ownerPartyId ? r.from_party_id : null));
-    // A name that cannot be read is left out: the member still sees their money.
-    const names = await this.namesOf(others.filter((id) => id !== null)).catch(() => undefined);
+    // If names cannot be read, the page answers without them: the member still sees their money. The error's text is never written, it can hold a phone.
+    const names = await this.namesOf(others.filter((id) => id !== null)).catch((e: unknown) => {
+      console.warn(JSON.stringify({ level: 'warn', event: 'activity_names_unread', error: e instanceof Error ? e.name : 'unknown' }));
+      return undefined;
+    });
     return { items: items.map((r, i) => toMemberTransaction(r, names?.get(others[i] ?? '')?.displayName)), ...rest };
   }
 
