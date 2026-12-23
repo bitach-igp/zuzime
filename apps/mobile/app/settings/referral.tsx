@@ -2,11 +2,13 @@
 // step. See referral.model.ts. The share sheet is injected here (React Native `Share`); the view takes a model so tests drive it
 // without it. While the flag is off the screen shows one notice and no control.
 import { useEffect, useMemo } from 'react';
-import { Share } from 'react-native';
+import { Share, useWindowDimensions, View } from 'react-native';
 import { useApi } from '../../src/api.ts';
-import { Banner, Button, Card, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, ListRow, Screen, SectionTitle, Skeleton, Txt } from '../../src/components/index.ts';
+import { Words } from '../../src/components/ListRow.tsx';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { useTheme } from '../../src/theme.ts';
 import { createReferralModel, type ReferralModel } from './referral.model.ts';
 
 export default function ReferralScreen() {
@@ -19,6 +21,8 @@ export default function ReferralScreen() {
 export function ReferralView({ model }: { model: ReferralModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
+  const th = useTheme();
+  const { width } = useWindowDimensions();
   useEffect(() => void model.load(), [model]);
   if (s.status === 'off') {
     return (
@@ -39,20 +43,20 @@ export function ReferralView({ model }: { model: ReferralModel }) {
             <Txt variant="caption" tone="secondary">
               {t('referral.code.label', locale)}
             </Txt>
-            <Txt variant="title1" tabular selectable testID="referral-code">
-              {s.code}
-            </Txt>
+            <Words text={s.code} room={width - 2 * th.layout.gutter.mobile - 2 * th.space[4]} whole variant="title1" tabular selectable testID="referral-code" />
             <Button label={t('referral.share', locale)} onPress={() => void model.shareCode()} testID="referral-share" />
           </Card>
-          <Card testID="referral-counts">
-            <Txt variant="headline">{t('referral.counts.title', locale)}</Txt>
-            <ListRow title={t('referral.counts.signUps', locale)} trailing={String(s.signUps)} testID="referral-count-signups" />
-            <ListRow title={t('referral.counts.verified', locale)} trailing={String(s.verified)} testID="referral-count-verified" />
-            <ListRow title={t('referral.counts.firstTransfer', locale)} trailing={String(s.firstTransfer)} last testID="referral-count-first" />
-            <Txt variant="caption" tone="secondary">
-              {t('referral.counts.note', locale)}
-            </Txt>
-          </Card>
+          <View style={{ gap: th.space[2] }}>
+            <SectionTitle title={t('referral.counts.title', locale)} small />
+            <Card testID="referral-counts">
+              <ListRow title={t('referral.counts.signUps', locale)} trailing={String(s.signUps)} testID="referral-count-signups" />
+              <ListRow title={t('referral.counts.verified', locale)} trailing={String(s.verified)} testID="referral-count-verified" />
+              <ListRow title={t('referral.counts.firstTransfer', locale)} trailing={String(s.firstTransfer)} last testID="referral-count-first" />
+              <Txt variant="caption" tone="secondary">
+                {t('referral.counts.note', locale)}
+              </Txt>
+            </Card>
+          </View>
           {s.confirming ? (
             <Card testID="referral-confirm">
               <Txt variant="headline">{t('referral.rotate.title', locale)}</Txt>

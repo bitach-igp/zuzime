@@ -9,7 +9,7 @@ import { sha256Url } from '../crypto/hash.ts';
 import type { PiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { entityOf, linkRef, refOf } from '../ops/external-ref.ts';
-import { judgePasskeyRemoval, SOCIAL_CODE_TTL_MS, SOCIAL_FLOW_KEEP_MS, SOCIAL_MAX_WRONG_VERIFIERS, SOCIAL_STATE_TTL_MS } from './repository.ts';
+import { judgePasskeyRemoval, passkeyStored, SOCIAL_CODE_TTL_MS, SOCIAL_FLOW_KEEP_MS, SOCIAL_MAX_WRONG_VERIFIERS, SOCIAL_STATE_TTL_MS } from './repository.ts';
 import type { Ceremony, CeremonyKind, Device, FederatedLinkInput, FederatedLinkProvider, FederatedLinkResult, FlowToken, IdentityRepository, OtpRecord, OtpSession, PasskeyRemoval, Restriction, SessionFamily, SocialCodeClaim, SocialCodeInput, SocialCodeTaken, SocialFlow, SocialFlowInput, SocialFlowMode, StepUpRecord, StoredPasskey, UserAccount, UserStatus } from './repository.ts';
 
 /** Column names double as the cipher's context, so a sealed value only opens where it was written. */
@@ -143,12 +143,12 @@ export class PostgresIdentityRepository implements IdentityRepository {
   // ---- passkeys ----
 
   async addPasskey(p: StoredPasskey): Promise<void> {
-    await this.db.query(
+    const r = await this.db.query(
       `insert into identity.passkey (credential_id, party_id, public_key, counter, device_id, device_name_sealed, created_at, last_used_at) values ($1, $2, $3, $4, $5, $6, $7, $8)
-       on conflict (credential_id) do update set party_id = excluded.party_id, public_key = excluded.public_key, counter = excluded.counter, device_id = excluded.device_id,
-         device_name_sealed = excluded.device_name_sealed, created_at = excluded.created_at, last_used_at = excluded.last_used_at`,
+       on conflict (credential_id) do nothing returning credential_id`,
       [p.credentialId, p.partyId, p.publicKey, p.counter, p.deviceId, this.pii.seal(p.deviceName, COL.passkeyDeviceName), p.createdAt, p.lastUsedAt ?? null],
     );
+    if (r.rows.length === 0) throw passkeyStored();
   }
 
   async listPasskeys(partyId: string): Promise<readonly StoredPasskey[]> {

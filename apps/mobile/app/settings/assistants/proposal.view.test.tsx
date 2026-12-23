@@ -2,6 +2,7 @@
 // T-1868 TST-AGT-006 (REQ-AGT-006, REQ-AGT-007): the screen names the exact change and its values, offers
 // Approve only for what it can name, sets the shop apart as unchecked text, and says how long an approval lasts.
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type * as ReactNative from 'react-native';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { ApprovedIntent, MemberIntent, ProposalsApi } from '../../../src/api.ts';
 import { NowProvider } from '../../../src/clock.ts';
@@ -9,7 +10,16 @@ import { LocaleProvider, t, type Locale } from '../../../src/i18n.ts';
 import { createProposalModel } from './proposal.model.ts';
 import { ProposalView } from './proposal.tsx';
 
-afterEach(cleanup);
+const phone = vi.hoisted(() => ({ fontScale: 1 }));
+vi.mock('react-native', async (orig) => {
+  const real = await orig<typeof ReactNative>();
+  return { ...real, useWindowDimensions: () => ({ width: 320, height: 640, scale: 2, fontScale: phone.fontScale }) };
+});
+
+afterEach(() => {
+  cleanup();
+  phone.fontScale = 1;
+});
 
 const NOW = new Date('2026-11-01T09:00:00Z');
 const usd = (minor: string) => ({ minor, currency: 'USD' as const });
@@ -296,5 +306,17 @@ describe('what an answer may say on the screen (T-1868, TST-AGT-006)', () => {
     await press('proposal-decline');
     expect(text('proposal-notice')).toBe('Declined.');
     expect(shown()).not.toContain('Nothing was sent');
+  });
+});
+
+describe('proposal screen in the app\u2019s look (T-1954)', () => {
+  it('with large text a long amount in the sentence gets smaller, so it stays whole', async () => {
+    const size = () => parseFloat(getComputedStyle(screen.getByTestId('proposal-sentence')).fontSize);
+    await mount(limit({ dailyLimit: usd('9999999999') }));
+    const usual = size();
+    cleanup();
+    phone.fontScale = 2;
+    await mount(limit({ dailyLimit: usd('9999999999') }));
+    expect(size()).toBeLessThan(usual);
   });
 });
