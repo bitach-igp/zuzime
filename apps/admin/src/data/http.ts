@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -358,10 +358,10 @@ const restricted = <T extends object>(log: T): T => (restrictedLogs.add(log), lo
 export const auditRestricted = (log: readonly unknown[]): boolean => restrictedLogs.has(log);
 
 export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(market: Market): Client; markets: readonly Market[] } {
-  const clientFor = (baseUrl: string): Client =>
+  const clientFor = (baseUrl: string, fetchImpl: typeof fetch | undefined = o.fetch): Client =>
     createClient({
       baseUrl,
-      ...(o.fetch ? { fetch: o.fetch } : {}),
+      ...(fetchImpl ? { fetch: fetchImpl } : {}),
       getAccessToken: async () => o.signer.sign(await o.actor(), o.clock ? await o.clock() : undefined),
       // The SDK asks only for the operations that declare X-Step-Up; no cookie sends an empty header, which the API refuses with STEP_UP_REQUIRED.
       getStepUpToken: async () => (await o.stepUpToken?.()) ?? '',
@@ -426,6 +426,23 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
         if (detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
         throw new AdminDataError('CONFLICT', e.message, staffConflict(detail));
       }
+      return mapError(e);
+    }
+  };
+
+  /**
+   * A complaint or phone opt-out write (T-1805). Only the API's own refusal says nothing was recorded: no answer, a 5xx, a page
+   * from something in between, or an answer without what was asked for (`read` answers undefined) does not.
+   */
+  const complianceWrite = async <T, R>(write: (signal: AbortSignal) => Promise<T>, read: (answer: T) => R | undefined): Promise<R> => {
+    try {
+      const out = read(await write(AbortSignal.timeout(CREATE_TIMEOUT_MS)));
+      if (out === undefined) throw new Error('The answer was not the one asked for');
+      return out;
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new ComplianceOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+      if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
+      if (e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
       return mapError(e);
     }
   };
@@ -507,6 +524,27 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     },
     async resolveComplaint(id) {
       return complaint(await run(() => client.post('/admin/complaints/{id}/resolve', { path: { id } })));
+    },
+
+    async openComplaint(input) {
+      return complianceWrite(
+        (signal) => client.post('/admin/complaints', { body: { ...input }, signal }),
+        (c) => (c?.id ? complaint(c) : undefined),
+      );
+    },
+    async recordPhoneOptOut(phone) {
+      // 201 is a new number, 200 one already on the list: the two bodies read the same, so this call keeps the status.
+      let status = 0;
+      const send = o.fetch ?? globalThis.fetch;
+      const own = clientFor(o.apis[HOME_MARKET]!, async (url, init) => {
+        const res = await send(url, init);
+        status = res.status;
+        return res;
+      });
+      return complianceWrite(
+        (signal) => own.post('/admin/phone-opt-outs', { body: { phone }, signal }),
+        (r) => (r?.id && (status === 201 || status === 200) ? { recorded: status === 201 } : undefined),
+      );
     },
 
     async listBindings(): Promise<ProviderBinding[]> {

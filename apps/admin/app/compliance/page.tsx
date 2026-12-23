@@ -1,6 +1,7 @@
 // A02 Compliance alerts queue (T-0904): severity first, then age; decide with a note.
 import { ageHours, ALERT_LABEL, queue } from '../../src/compliance/alerts.ts';
 import { TIER_WORDS } from '../../src/customers/risk-tier.ts';
+import { canRecordOptOut } from '../../src/compliance/forms.ts';
 import { getAdminData } from '../../src/data/index.ts';
 import { AdminDataError } from '../../src/data/types.ts';
 import { currentActor } from '../../src/ui/actor.ts';
@@ -9,11 +10,12 @@ export default async function CompliancePage() {
   const now = new Date();
   const data = await getAdminData();
   const alerts = queue(await data.listAlerts());
+  const actor = await currentActor();
   // Undefined while the changes are off; a list that cannot be read leaves the alerts queue usable.
   let proposals;
   let unread = false;
   try {
-    proposals = await data.listRiskTierProposals(await currentActor());
+    proposals = await data.listRiskTierProposals(actor);
   } catch (e) {
     if (!(e instanceof AdminDataError)) throw e;
     unread = true;
@@ -23,6 +25,12 @@ export default async function CompliancePage() {
       <h1>Compliance alerts</h1>
       <p>
         <a href="/compliance/complaints">Complaints and SLA board</a>
+        {canRecordOptOut(actor) ? (
+          <>
+            {' · '}
+            <a href="/compliance/opt-outs">Phone opt-outs</a>
+          </>
+        ) : null}
       </p>
       <table>
         <thead>
