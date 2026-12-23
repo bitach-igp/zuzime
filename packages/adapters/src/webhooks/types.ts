@@ -23,10 +23,9 @@ export interface StoredMessage {
 export interface ClaimedDelivery {
   messageId: string;
   endpointId: string;
-  /**
-   * The delivery's place on the retry ladder, written by this claim; only the latest claim may write an outcome. It is not
-   * the listed `attemptNumber`, which replays share.
-   */
+  /** Of the attempt this claim lists. It tells claims apart: after a hand-back the next claim has the same `position`. */
+  attemptId: string;
+  /** The delivery's place on the retry ladder, written by this claim. It is not the listed `attemptNumber`, which replays share. */
   position: number;
   /** Set by the first claim: no attempt is scheduled at or after it. */
   giveUpAt: string;
@@ -40,6 +39,9 @@ export interface Ladder {
   giveUpAfterMs: number;
 }
 
+/** Names one claim of one delivery. */
+export type ClaimRef = Pick<ClaimedDelivery, 'messageId' | 'endpointId' | 'attemptId'>;
+
 /** An outcome, without the number the list gives it. */
 export type NewAttempt = Omit<DeliveryAttempt, 'attemptNumber'>;
 
@@ -47,7 +49,10 @@ export interface WebhookStore {
   /** Put-if-absent by endpoint id; answers what is stored. */
   addEndpoint(endpoint: StoredEndpoint): Promise<StoredEndpoint>;
   endpoint(endpointId: string): Promise<StoredEndpoint | undefined>;
-  /** False when there is no such endpoint. An inactive endpoint's deliveries are never claimed. */
+  /**
+   * False when there is no such endpoint. An inactive endpoint's deliveries are never claimed, and its open ones end with it:
+   * none is due again, whatever a claim of theirs writes later.
+   */
   deactivateEndpoint(endpointId: string): Promise<boolean>;
   /**
    * Put-if-absent by key: the message, and one delivery due at `createdAt` for each active endpoint of its institution
@@ -63,15 +68,21 @@ export interface WebhookStore {
    */
   claimDue(limit: number, now: Date, ladder: Ladder): Promise<ClaimedDelivery[]>;
   /**
-   * In one step, only while `claim.position` is still the delivery's latest: the claim's pending attempt takes this outcome,
-   * keeping its number, and the delivery moves on (`failed` is due again at `nextRetryAt`; any other status ends it).
+   * In one step, only while `claim` is the delivery's latest and has no outcome: its pending attempt takes this one, keeping
+   * its number, and the delivery moves on (`failed` is due again at `nextRetryAt`; any other status ends it).
    * Otherwise writes nothing and answers undefined.
    */
-  recordDelivery(claim: Pick<ClaimedDelivery, 'messageId' | 'endpointId' | 'position'>, attempt: NewAttempt): Promise<DeliveryAttempt | undefined>;
+  recordDelivery(claim: ClaimRef, attempt: NewAttempt): Promise<DeliveryAttempt | undefined>;
+  /**
+   * For a claim that made no request. In one step, only while `claim` is the delivery's latest, has no outcome and its
+   * endpoint is active: the delivery goes back to the place before the claim, without a give-up time when that was the first,
+   * and is due at `dueAt`. The attempt leaves the list; its number is not given again. Otherwise writes nothing and answers false.
+   */
+  giveBack(claim: ClaimRef, dueAt: Date): Promise<boolean>;
   replayed(key: string): Promise<DeliveryAttempt | undefined>;
   /** Put-if-absent by key, under the next number of its message and endpoint; leaves the delivery as it is. */
   recordReplay(key: string, attempt: NewAttempt): Promise<DeliveryAttempt>;
-  /** In the order the numbers were given. */
+  /** In the order the numbers were given, without the claims that were handed back. */
   attempts(messageId: string): Promise<DeliveryAttempt[]>;
 }
 
@@ -91,6 +102,7 @@ export const ROTATION_KEY_MEMORY_MS = 24 * 3_600_000;
 export const ROTATION_KEYS_KEPT = 100;
 
 export interface WebhookSecretStore {
+  /** Undefined when there is no secret; throws when that cannot be told or the secret cannot be read. */
   get(endpointId: string): Promise<WebhookSecret | undefined>;
   /**
    * Put-if-absent: never overwrites; answers the stored secret. A store that removes a secret by scheduling its deletion

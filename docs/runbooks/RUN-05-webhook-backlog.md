@@ -15,6 +15,16 @@ Related: REQ-LED-003, REQ-NOT-002; every port that sends webhooks (`/hooks/{prov
 - If a provider's signature verification is what failed (a rotated secret), rotate ours in the secrets manager and replay; the stored body is intact for forensics.
 - A lag that grows without a worker crash can mean a workflow body is looping: find the looping transfer by its idempotency key and read its row in `ops.transfer`; the sweep picks it up by its key.
 
+## Outbound: deliveries are deferred
+`webhook.delivery_deferred` (and `deferred` on the `outbox-publish` line) counts outbound deliveries handed back because the endpoint's signing
+secret could not be read. No request was made and nothing is lost: each keeps its place on the retry ladder and is due again after one minute.
+
+- One count now and then can be a single slow or refused read. A count that rises run after run means the secret store does not answer the worker: check its status, and
+  the worker role's permission to read the webhook secrets.
+- A small steady count while other deliveries go out means one endpoint's stored secret cannot be read. It is tried every minute until it can.
+- A staff replay answers 503 meanwhile and records nothing: repeat it once the count is back at zero.
+- When reads work again the deferred deliveries go out by themselves, at most 20 a run. There is nothing to replay.
+
 ## Crowded: events we missed
 The facts about the sender here are stated by the vendor 2026-12-22, not yet observed.
 
