@@ -174,6 +174,17 @@ describe('step-up when asked (TST-AUTH-006)', () => {
     expect(operationHeaders).not.toHaveProperty('get /me/devices');
   });
 
+  it('ending a staff IdP link always steps up and sends the reason with no idempotency key (T-1816)', async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 200, body: { unlinked: true, sessionsRevoked: 2 } }));
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'tok', getStepUpToken: () => 'su-secret-1', newIdempotencyKey: () => 'generated-key' });
+    const r = await api.post('/admin/institutions/{id}/staff/{partyId}/sso-unlink', { path: { id: ID, partyId: 'p-1' }, body: { reason: 'Not expected' } });
+    expect([r.unlinked, r.sessionsRevoked]).toEqual([true, 2]);
+    expect(calls[0]!.url).toBe(`https://api.zuz.example/v1/admin/institutions/${ID}/staff/p-1/sso-unlink`);
+    expect(headersOf(calls[0]!)).toMatchObject({ 'x-step-up': 'su-secret-1' });
+    expect(headersOf(calls[0]!)).not.toHaveProperty('idempotency-key');
+    expect(operationHeaders['post /admin/institutions/{id}/staff/{partyId}/sso-unlink']).toEqual({ idempotency: false, stepUp: true });
+  });
+
   it('stepUp: true with no getStepUpToken on a when-asked operation rejects before any fetch', async () => {
     const { api, calls } = setup({ withToken: false });
     await expect(api.post('/cards/{id}/status', { path: { id: ID }, body: { status: 'active' }, stepUp: true })).rejects.toThrow(/step-up/);
