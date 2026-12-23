@@ -1087,9 +1087,83 @@ describe('the unit of a data allowance (T-1950)', () => {
   });
 
   it('the plans say GB for the credit that is left', async () => {
-    const club = { listCatalogue: async () => ({ items: [plan] }), getCapabilities: async () => ({ features: {}, entitlements: { 'esim.data': entitlements['esim.dataGb'] } }) } as unknown as ClubApi;
+    const club = { listCatalogue: async () => ({ items: [plan] }), getCapabilities: async () => ({ features: {}, entitlements }) } as unknown as ClubApi;
     const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(0), newKey: () => 'key-1' });
     render(<EsimPlansView model={model} />);
     await waitFor(() => expect(document.body.textContent).toContain(t('esim.credit.left', 'en', { n: 5, unit: 'GB' })));
+  });
+});
+
+describe('the Hebrew club names every unit in Hebrew (T-1972)', () => {
+  it('calls are named in Hebrew', async () => {
+    const club = { getCapabilities: async () => ({ features: {}, entitlements: { 'concierge.calls': { remaining: '3', limit: '3', unit: 'calls' } } }) } as unknown as ClubApi;
+    render(
+      <LocaleProvider value="he">
+        <RouterProvider value={memoryRouter('/club')}>
+          <ClubHubView model={createHubModel({ club, router: memoryRouter('/club') })} />
+        </RouterProvider>
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    expect(document.body.textContent).toContain('שיחות');
+    expect(document.body.textContent).not.toContain('calls');
+  });
+});
+
+describe('what the plans and the checkout say of the credit (T-1972, REQ-ESIM-002)', () => {
+  async function plans(remaining: string, item: CatalogueItem, locale: Locale = 'en') {
+    const club = { listCatalogue: async () => ({ items: [item] }), getCapabilities: async () => ({ features: {}, entitlements: { 'esim.dataGb': { remaining, limit: '20', unit: 'gb' } } }) } as unknown as ClubApi;
+    const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(0), newKey: () => 'key-1' });
+    render(
+      <LocaleProvider value={locale}>
+        <EsimPlansView model={model} />
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    return async () => act(async () => void fireEvent.click(screen.getByTestId(`plan-${item.sku}`)));
+  }
+  const text = () => document.body.textContent ?? '';
+  const covered: CatalogueItem = { ...plan, creditApplies: true };
+
+  it('a plan covered in part is not called covered or free', async () => {
+    const open = await plans('2', covered);
+    expect(text()).toContain(t('esim.credit.part', 'en'));
+    expect(text()).not.toContain(t('esim.credit.badge', 'en'));
+    expect(text()).not.toContain(t('checkout.buyFree', 'en'));
+    await open();
+    expect(text()).toContain(t('checkout.credit', 'en', { n: 2, unit: 'GB' }));
+    expect(text()).toContain('-$6.00');
+    expect(text()).toContain('$9.00');
+    expect(screen.getByTestId('esim-buy').textContent).toBe(t('checkout.buy', 'en'));
+  });
+
+  it('a plan covered in whole is free', async () => {
+    const open = await plans('5', covered);
+    expect(text()).toContain(t('esim.credit.badge', 'en'));
+    // The row ends in one short word: the button's phrase squeezes the plan's name with large text.
+    const row = screen.getByTestId(`plan-${covered.sku}`).textContent ?? '';
+    expect(row).toContain(t('esim.row.free', 'en'));
+    expect(row).not.toContain(t('checkout.buyFree', 'en'));
+    await open();
+    expect(screen.getByTestId('esim-buy').textContent).toBe(t('checkout.buyFree', 'en'));
+  });
+
+  it('a Hebrew plan row keeps the data figure with its unit, apart from the days', async () => {
+    await plans('0', plan, 'he');
+    // Without the isolate a right-to-left line draws the two figures together, before the unit.
+    expect(text()).toContain('\u20685 GB\u2069 · 30');
+  });
+
+  it('with no credit left a plan is not called covered', async () => {
+    await plans('0', covered);
+    expect(text()).not.toContain(t('esim.credit.badge', 'en'));
+    expect(text()).not.toContain(t('esim.credit.part', 'en'));
+  });
+
+  it.each(['en', 'he'] as const)('when the catalogue does not say, the checkout says the charge may be lower (%s)', async (locale) => {
+    const open = await plans('5', plan, locale);
+    await open();
+    expect(screen.getByTestId('checkout-credit-unstated').textContent).toContain(t('checkout.credit.unstated', locale, { n: 5, unit: 'GB' }));
+    expect(screen.getByTestId('esim-buy').textContent).toBe(t('checkout.buy', locale));
   });
 });

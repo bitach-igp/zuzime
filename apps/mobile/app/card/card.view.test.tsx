@@ -550,7 +550,8 @@ describe('the ends of the card flows (T-1958)', () => {
     expect(it.end.get()).toBeUndefined();
     expect(await pressPhoneBack()).toBe(false);
     await tap('physical-back');
-    expect(it.router.history).toEqual(['/card', '/card']);
+    // T-1972: Back goes to the card screen behind, not to a second one.
+    expect(it.router.history).toEqual(['/card']);
   });
 });
 
@@ -640,7 +641,7 @@ describe('a report and the way back while it is out (T-1958)', () => {
     await cardScreen(api);
     if (!first) await api.answer(true);
     expect(said('card.lost.done')).toBe(true);
-    expect(shown()).toContain(t('card.none.title', 'en'));
+    expect(shown()).toContain(t('card.onlyClosed.title', 'en'));
     expect(screen.queryByRole('button', { name: t('card.lost.replace', 'en') })).toBeNull();
   });
 
@@ -680,7 +681,7 @@ describe('a report and the way back while it is out (T-1958)', () => {
     await settle();
     await api.answer(true);
     await act(async () => stale());
-    expect(shown()).toContain(t('card.none.title', 'en'));
+    expect(shown()).toContain(t('card.onlyClosed.title', 'en'));
   });
 
   it('a sign-out drops what the report answered, before or after', async () => {
@@ -805,10 +806,7 @@ describe('TST-CRD-001 get a new card (T-1778)', () => {
     expect(shown()).toContain(t('card.ending', 'en', { last4: fresh.last4 }));
   });
 
-  it.each([
-    ['no card at all', [], true],
-    ['the flag off', [closedCard], false],
-  ] as [string, Card[], boolean][])('card home with %s shows the identity step', async (_name, cards, virtualFlag) => {
+  it.each([['no card at all', [], true]] as [string, Card[], boolean][])('card home with %s shows the identity step', async (_name, cards, virtualFlag) => {
     const { router } = mount(CardHomeScreen, {}, async () => ({ items: cards }), { virtualFlag });
     await settle();
     expect(button()).toBeNull();
@@ -1097,5 +1095,37 @@ describe('the look of the card screens (T-1950)', () => {
     await settle();
     await act(async () => void fireEvent.click(screen.getByTestId('controls-back')));
     expect(router.history).toEqual(['/card']);
+  });
+});
+
+describe('TST-CRD-004 two card paths and only closed cards (T-1972)', () => {
+  const closedVirtual: Card = { ...virtual, status: 'closed' };
+
+  it.each(['en', 'he'] as const)('card home with only closed cards and no new one on offer has its own words, and asks for no identity check (%s)', async (locale) => {
+    mount(CardHomeScreen, {}, async () => ({ items: [closedVirtual] }), { locale });
+    await settle();
+    expect(shown()).toContain(t('card.onlyClosed.title', locale));
+    expect(shown()).toContain(t('card.onlyClosed.body', locale));
+    expect(shown()).not.toContain(t('card.none.title', locale));
+    expect(screen.queryByTestId('card-verify')).toBeNull();
+    expect(screen.queryByTestId('card-new')).toBeNull();
+  });
+
+  it('Back on the physical card screen leaves one card screen in history', async () => {
+    const { router } = mount(PhysicalCardScreen, {}, undefined, { flag: false });
+    router.push('/card/physical');
+    await settle();
+    await act(async () => void fireEvent.click(screen.getByTestId('physical-back')));
+    expect(router.history).toEqual(['/card']);
+  });
+
+  it('a closed card chosen beside an open one has no toggle on controls, and a way to the card screen', async () => {
+    const { router } = mount(CardControlsScreen, { card: virtual.id }, async () => ({ items: [closedVirtual, physical] }), { at: '/card/controls' });
+    await settle();
+    expect(shown()).toContain(t('card.controls.closed.title', 'en'));
+    expect(screen.queryByTestId('control-atm')).toBeNull();
+    expect(screen.queryByTestId('control-online')).toBeNull();
+    await act(async () => void fireEvent.click(screen.getByTestId('controls-back')));
+    expect(router.current()).toBe('/card');
   });
 });
