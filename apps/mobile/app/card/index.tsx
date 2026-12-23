@@ -99,6 +99,15 @@ export function CardHomeView({ model }: { model: CardModel }) {
       </Screen>
     );
   }
+  // Cards that are all closed, with no new one on offer, are not a member who never had one (T-1972).
+  if (s.mode === 'none' && !offered && s.cards.length > 0) {
+    return (
+      <Screen title={t('card.title', locale)} testID="screen-card-none">
+        {said}
+        <EmptyState title={t('card.onlyClosed.title', locale)} body={t('card.onlyClosed.body', locale)} />
+      </Screen>
+    );
+  }
   if (s.mode === 'none' || !card) {
     return (
       <Screen title={t('card.title', locale)} testID="screen-card-none" footer={offered ? <NewCardOffer model={model} /> : <Button label={t('card.none.action', locale)} onPress={model.goVerify} testID="card-verify" />}>

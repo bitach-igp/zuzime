@@ -45,7 +45,7 @@ export function ClubHubView({ model }: { model: HubModel }) {
           <SectionTitle title={t('hub.entitlements', locale)} />
           <Card>
             {s.entitlements.map((e, i) => (
-              <ListRow key={e.key} title={t(e.copyKey, locale)} icon={TILES[e.key.split('.')[0]!] ?? OTHER} {...(e.resetsAt ? { subtitle: t('hub.entitlement.resets', locale, { date: e.resetsAt.slice(0, 10) }) } : {})} trailing={t('hub.entitlement.left', locale, { n: e.remaining, unit: unitName(e.unit) })} last={i === s.entitlements.length - 1} />
+              <ListRow key={e.key} title={t(e.copyKey, locale)} icon={TILES[e.key.split('.')[0]!] ?? OTHER} {...(e.resetsAt ? { subtitle: t('hub.entitlement.resets', locale, { date: e.resetsAt.slice(0, 10) }) } : {})} trailing={t('hub.entitlement.left', locale, { n: e.remaining, unit: unitName(e.unit, locale) })} last={i === s.entitlements.length - 1} />
             ))}
           </Card>
         </View>

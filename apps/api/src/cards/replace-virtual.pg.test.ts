@@ -8,16 +8,18 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
+import { provisionPendingAccounts } from '../ledger/accounts.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { dispatch } from '../server.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { firstSpendLimitHit, replacedCards } from './jit.ts';
-import { CardService } from './service.ts';
+import { CardService, DEFAULT_VIRTUAL_CONTROLS } from './service.ts';
 
 const ownerUrl = process.env['TEST_PG_URL'];
 const appUrl = process.env['TEST_PG_URL_APP'];
 const run = ownerUrl && appUrl ? describe : describe.skip;
 const NOW = new Date('2026-11-01T09:00:00Z');
+const template = { type: 'virtual', status: 'active', last4: '4242', currency: 'USD', controls: DEFAULT_VIRTUAL_CONTROLS } as const;
 
 /** Once `meet` is called, holds each issue call until two have arrived. */
 class Meeting extends CardIssuingSimulator {
@@ -89,5 +91,33 @@ run('replacing a closed virtual card on real Postgres', () => {
     expect(before).toEqual([first.id]);
     const hit = (minor: bigint) => firstSpendLimitHit(sides[0]!, { cardId: a.id, replaced: before, pendingAccount: pending, now: later, amount: money(minor, 'ILS'), dailyLimit: money(1_000n, 'ILS') });
     expect([await hit(100n), await hit(101n)]).toEqual([undefined, 'daily']);
+  }, 60_000);
+
+  // T-2021: one card of the issuer and one workflow meet two unique constraints, and either can be the one that sees the other row first.
+  it('300 cards, each recorded by two connections at once: every pair answers one row', async () => {
+    const services = sides.map((side) => new CardService(side, sim, app.services.kyc, flags));
+    const members = await Promise.all(Array.from({ length: 300 }, async () => {
+      const member = uuidv7(NOW);
+      await provisionPendingAccounts(owner, member);
+      return { member, card: { ...template, cardId: `card_race_${member}`, cardholderId: `holder_${member}` } };
+    }));
+    for (const { member, card } of members) {
+      const [a, b] = await Promise.all(services.map((s) => s.recordCard(member, card, `card-issue:${member}`, NOW)));
+      expect(b).toEqual(a);
+    }
+    const stored = await owner.query<{ n: number }>(`select count(*)::int as n from cards.card where party_id = any($1::uuid[])`, [members.map((m) => m.member)]);
+    expect(stored.rows[0]!.n).toBe(300);
+  }, 60_000);
+
+  it("a card of the issuer that is already another workflow's is refused, and its row is unchanged", async () => {
+    const [service] = sides.map((side) => new CardService(side, sim, app.services.kyc, flags));
+    const [one, two] = [uuidv7(NOW), uuidv7(NOW)];
+    const card = { ...template, cardId: `card_taken_${one}`, cardholderId: `holder_${one}` };
+    const row = async () => (await owner.query<Record<string, unknown>>(`select * from cards.card where processor_card_id = $1`, [card.cardId])).rows;
+    await service!.recordCard(one, card, `card-issue:${one}`, NOW);
+    const before = await row();
+    await expect(service!.recordCard(two, card, `card-issue:${two}`, new Date(NOW.getTime() + 60_000))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(before).toMatchObject([{ party_id: one }]);
+    expect(await row()).toEqual(before);
   }, 60_000);
 });
