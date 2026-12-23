@@ -1,6 +1,7 @@
-// Text field from the component library: label above, 52 min height, error below (announced).
+// Text field from the component library (T-1941): label above, at least 56 high, error below (announced).
 // The entry follows the locale's writing direction instead of a physical left or right alignment.
-import { StyleSheet, TextInput, View, type TextInputProps } from 'react-native';
+import { useState } from 'react';
+import { TextInput, View, type TextInputProps } from 'react-native';
 import { useTheme } from '../theme.ts';
 import { isRtl, useLocale } from '../i18n.ts';
 import { Txt } from './Txt.tsx';
@@ -12,37 +13,50 @@ export interface TextFieldProps extends Omit<TextInputProps, 'style'> {
   testID?: string;
 }
 
-export function TextField({ label, helper, error, testID, ...input }: TextFieldProps) {
+/** The resting border. The border tokens are whole points (1, or 2 for focus and error). */
+const REST_BORDER = 1.5;
+
+export function TextField({ label, helper, error, testID, onFocus, onBlur, ...input }: TextFieldProps) {
   const th = useTheme();
   const locale = useLocale();
-  const borderColor = error ? th.color.status.danger : th.color.border.strong;
-  const borderWidth = error ? th.borderWidth.error : th.borderWidth.input;
+  const [focused, setFocused] = useState(false);
+  const borderColor = error ? th.color.status.danger : focused ? th.color.border.focus : th.color.border.strong;
+  const borderWidth = error ? th.borderWidth.error : focused ? th.borderWidth.focus : REST_BORDER;
   return (
-    <View style={{ gap: th.space[1] }}>
-      <Txt variant="caption" tone="secondary" nativeID={`${testID ?? label}-label`}>
+    <View style={{ gap: th.space[2] }}>
+      <Txt variant="label" nativeID={`${testID ?? label}-label`} style={{ paddingStart: th.space[1] }}>
         {label}
       </Txt>
       <TextInput
         accessibilityLabel={label}
         accessibilityLabelledBy={`${testID ?? label}-label`}
         allowFontScaling
-        placeholderTextColor={th.color.text.disabled}
+        placeholderTextColor={th.color.text.secondary}
         testID={testID}
-        style={[
-          styles.input,
-          {
-            minHeight: 52,
-            borderRadius: th.radius.md,
-            backgroundColor: th.color.bg.sunken,
-            borderColor,
-            borderWidth,
-            padding: th.space[4],
-            color: th.color.text.primary,
-            fontSize: th.typography.body.fontSize,
-            fontFamily: locale === 'he' ? th.font.family.hebrew : th.typography.body.fontFamily,
-            writingDirection: isRtl(locale) ? 'rtl' : 'ltr',
-          },
-        ]}
+        onFocus={(e) => {
+          setFocused(true);
+          onFocus?.(e);
+        }}
+        onBlur={(e) => {
+          setFocused(false);
+          onBlur?.(e);
+        }}
+        style={{
+          minHeight: th.size.field,
+          borderRadius: th.radius.md,
+          backgroundColor: th.color.bg.surface,
+          borderColor,
+          borderWidth,
+          // The border above is the focus mark; on the web the browser's own ring would cover its colour.
+          outlineStyle: 'solid',
+          outlineWidth: 0,
+          // A thicker border takes its extra points from the padding, so the text does not move on focus.
+          padding: th.space[4] - (borderWidth - REST_BORDER),
+          color: th.color.text.primary,
+          fontSize: th.typography.body.fontSize,
+          fontFamily: locale === 'he' ? th.font.family.hebrew : th.typography.body.fontFamily,
+          writingDirection: isRtl(locale) ? 'rtl' : 'ltr',
+        }}
         {...input}
       />
       {error ? (
@@ -57,5 +71,3 @@ export function TextField({ label, helper, error, testID, ...input }: TextFieldP
     </View>
   );
 }
-
-const styles = StyleSheet.create({ input: {} });
