@@ -12,3 +12,6 @@ Expected: nothing is cut or overlaps and the last button can be reached; Hebrew 
 the confirm sheet is on one line; Pay and Decline say who asks and how much; the Requests row says how many wait; the grouped amount is
 under the input.
 Report back: the pictures and one line per point that differs. The pictures show the seeded persona only.
+
+## Blocked
+Not run (2026-12-23, desktop checker): the steps need a physical iPhone and Android phone with a development build, plus VoiceOver and TalkBack, and screenshots from them. The desktop checker has only a Windows PC and cannot do this, so the request stays for Zvi to do by hand.
