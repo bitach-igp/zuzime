@@ -2240,7 +2240,7 @@ describe('a finished flow has one way out: Done and the header back are the same
     }],
     ['request, sent', [HOME, '/pay', '/pay/request'], 'flow-done', HOME, async () => {
       const { RequestView } = await import('./pay/request.tsx');
-      const model = await still({ recipient: 'r', amountText: '50', note: '', busy: false, sent: true }, await asked());
+      const model = await still({ recipient: 'r', amountText: '50', note: '', busy: false, sent: true, accounts: [] }, await asked());
       return () => <RequestView model={model} />;
     }],
     ['split, made', [HOME, '/pay', '/pay/split'], 'flow-done', HOME, async () => {
@@ -2363,7 +2363,7 @@ const card = { id: 'c', type: 'virtual', status: 'active', last4: '0003', contro
 const cardModel = { selected: () => card };
 const inviteForm = { memberName: '', kind: 'phone', contact: '+972' };
 const view = <T,>(load: () => Promise<T>, name: keyof T) => async () => (await load())[name] as ComponentType<{ model: never }>;
-const payForm = { currency: 'ILS', amountText: '50', recipient: 'r', note: '', busy: false };
+const payForm = { currency: 'ILS', amountText: '50', recipient: 'r', note: '', busy: false, accounts: [] };
 
 const HELD: [route: string, at: string, screen: Held][] = [
   ['pay/confirm', '/pay/confirm', { view: view(() => import('./pay/confirm.tsx'), 'ConfirmView'), ready: sheet({}), extra: () => ({ loadContext: async () => undefined }), writes: { 'a send': { busy: true } } }],

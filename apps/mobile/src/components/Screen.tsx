@@ -55,6 +55,8 @@ export interface ScreenProps {
   children: ReactNode;
   footer?: ReactNode;
   testID?: string;
+  /** The content is at least as high as the room it has, so that a child with `flexGrow` pushes what follows it to the bottom. */
+  fill?: boolean;
   /**
    * A write this screen made is out: the header's back waits for its answer. A writing screen says so from the state of its write,
    * never of a read (`flow-ends.test.ts` asks each one).
@@ -62,7 +64,7 @@ export interface ScreenProps {
   writing?: boolean;
 }
 
-export function Screen({ title, subtitle, headerEnd, children, footer, testID, writing = false }: ScreenProps) {
+export function Screen({ title, subtitle, headerEnd, children, footer, testID, writing = false, fill = false }: ScreenProps) {
   const th = useTheme();
   const locale = useLocale();
   const back = useBack();
@@ -85,7 +87,7 @@ export function Screen({ title, subtitle, headerEnd, children, footer, testID, w
   return (
     // Android draws edge to edge and no longer shrinks the window for the keyboard, so it pads as iOS does; a browser does neither.
     <KeyboardAvoidingView style={[styles.fill, canvas]} behavior={Platform.OS === 'web' ? undefined : 'padding'} keyboardVerticalOffset={above} testID={testID}>
-      <ScrollView contentContainerStyle={{ padding: gutter, paddingTop: gutter + top, paddingBottom: gutter + (footer ? 0 : bottom), gap: th.layout.sectionGap }} keyboardShouldPersistTaps="handled">
+      <ScrollView contentContainerStyle={{ padding: gutter, paddingTop: gutter + top, paddingBottom: gutter + (footer ? 0 : bottom), gap: th.layout.sectionGap, ...(fill ? { flexGrow: 1 } : {}) }} keyboardShouldPersistTaps="handled">
         <View style={{ gap: th.space[2] }}>
           <View testID="screen-header" {...webDirection} style={[styles.header, { gap: th.space[2] }]}>
             {back ? (

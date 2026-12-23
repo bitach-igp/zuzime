@@ -302,6 +302,17 @@ describe('TST-UX-001 SegmentedControl', () => {
     expect(key('Tab')).toBe(true);
   });
 
+  // The browser's own shortcuts (back, forward, a tab) keep these keys.
+  it.each(['altKey', 'ctrlKey', 'metaKey'] as const)('leaves the arrows and Space alone while %s is held', (held) => {
+    show(<Three start="b" />);
+    screen.getByTestId('b').focus();
+    for (const name of ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' ']) {
+      expect(fireEvent.keyDown(document.activeElement!, { key: name, [held]: true }), name).toBe(true);
+      expect(checked(), name).toEqual([false, true, false]);
+      expect(document.activeElement, name).toBe(radios()[1]);
+    }
+  });
+
   it('turns left and right round in Hebrew, where the row runs the other way', () => {
     show(<Three start="a" />, 'light', 'he');
     screen.getByTestId('a').focus();

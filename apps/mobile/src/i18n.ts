@@ -1316,6 +1316,7 @@ const en = {
   'pay.amount.member': 'Zuz member',
   'pay.amount.change': 'Change',
   'pay.amount.requestInstead': 'Request it instead',
+  'pay.request.currency': 'Currency',
 } as const;
 
 export type CopyKey = keyof typeof en;
@@ -2744,6 +2745,8 @@ const he: Record<CopyKey, string> = {
   'pay.amount.member': 'חבר בזוז',
   'pay.amount.change': 'שינוי',
   'pay.amount.requestInstead': 'לבקש במקום זאת',
+  // DRAFT, unreviewed (T-1948): joins the open Hebrew copy review.
+  'pay.request.currency': 'מטבע',
 };
 
 const maps: Record<Locale, Record<CopyKey, string>> = { en, he };

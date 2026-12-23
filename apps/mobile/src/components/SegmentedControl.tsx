@@ -26,6 +26,9 @@ export interface SegmentedControlProps<V extends string> {
 /** What react-native-web hands `onKeyDown`, which React Native's own types do not have. */
 interface WebKey {
   key: string;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
   preventDefault(): void;
   currentTarget: { parentElement: { querySelectorAll(selector: string): ArrayLike<{ focus(): void }> } | null };
 }
@@ -37,6 +40,8 @@ export function SegmentedControl<V extends string>({ options, value, onChange, l
   const webDirection = web ? { direction: isRtl(locale) ? ('rtl' as const) : ('ltr' as const) } : null;
   const tabStop = options.some((o) => o.value === value) ? value : options[0]?.value;
   const onKey = (from: number) => (e: WebKey) => {
+    // With one of these held the key is the browser's: back, forward, a tab.
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
     const onward = isRtl(locale) ? 'ArrowLeft' : 'ArrowRight';
     const back = isRtl(locale) ? 'ArrowRight' : 'ArrowLeft';
     const step = e.key === onward || e.key === 'ArrowDown' ? 1 : e.key === back || e.key === 'ArrowUp' ? -1 : 0;
