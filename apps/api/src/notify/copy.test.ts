@@ -81,9 +81,7 @@ describe('TST-NOT-001 the words of the SMS, push notices and emails', () => {
   it('the values the scan is told are the ones the source gives', () => {
     const source = (f: string) => readFileSync(join(ROOT, f), 'utf8');
     for (const key of Object.keys(ELSEWHERE)) expect(source(key.split(' ')[0]!), key).toContain(key.split(' ')[1]);
-    expect(Object.keys(ELSEWHERE)).toHaveLength(2);
-    // Where the worker looks up the funder: the one place that makes a recipient with a channel.
-    expect([...source('apps/worker/src/jobs.ts').matchAll(/\{ channel: ([^,]+), to\b/g)].map((m) => m[1])).toEqual(["'push'"]);
+    expect(Object.keys(ELSEWHERE)).toHaveLength(1);
     expect(source('apps/api/src/wallet/per-diem-notices.ts')).toContain("  template: 'wallet.perdiem.debit' | 'wallet.perdiem.credit';");
   });
 

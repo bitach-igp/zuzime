@@ -112,3 +112,45 @@ describe('PostgresPreferenceStore language (REQ-NOT-001)', () => {
     expect((await store.get(p))?.quietHours).toBeUndefined();
   });
 });
+
+describe('whether a time zone was chosen (T-2010, REQ-NOT-001)', () => {
+  it.each<[string, Partial<Preferences>]>([
+    ['a language', { language: 'he' }],
+    ['quiet hours', { quietHours: { start: '22:00', end: '06:00' } }],
+    ['an opt-out', { optOut: ['marketing'] }],
+  ])('a save of %s leaves the zone not chosen, on a first save and on a later one', async (_what, patch) => {
+    const p = uuidv7(NOW);
+    for (let i = 0; i < 2; i += 1) {
+      expect(await store.set(p, patch, NOW)).toMatchObject({ timeZone: 'Asia/Jerusalem', timeZoneChosen: false });
+      expect((await store.get(p))?.timeZoneChosen).toBe(false);
+    }
+  });
+
+  it.each(['Asia/Jerusalem', 'America/New_York'])('a save of %s makes it chosen, and a later save of another field keeps it', async (timeZone) => {
+    const [first, later] = [uuidv7(NOW), uuidv7(NOW)];
+    await store.set(later, { language: 'en' }, NOW);
+    for (const p of [first, later]) {
+      expect(await store.set(p, { timeZone }, NOW)).toMatchObject({ timeZone, timeZoneChosen: true });
+      for (const patch of [{ language: 'he' }, { optOut: ['marketing'] }, { quietHours: { start: '22:00', end: '06:00' } }] satisfies Partial<Preferences>[]) {
+        expect(await store.set(p, patch, NOW)).toMatchObject({ timeZone, timeZoneChosen: true });
+      }
+      expect((await db.query('select time_zone, time_zone_chosen from notify.preference where party_id = $1', [p])).rows).toEqual([{ time_zone: timeZone, time_zone_chosen: true }]);
+    }
+  });
+
+  it('two saves at once of a zone and of a language keep both', async () => {
+    for (const [first, second] of [[{ timeZone: 'Asia/Jerusalem' }, { language: 'he' }], [{ language: 'he' }, { timeZone: 'Asia/Jerusalem' }]] satisfies Partial<Preferences>[][]) {
+      const p = uuidv7(NOW);
+      // The second save lands just before the first one writes.
+      const interleaved: Database = {
+        transaction: (fn) => db.transaction(fn),
+        query: async (text, params) => {
+          if (text.startsWith('insert')) await store.set(p, second!, NOW);
+          return db.query<never>(text, params);
+        },
+      };
+      await new PostgresPreferenceStore(interleaved).set(p, first!, NOW);
+      expect(await store.get(p)).toMatchObject({ language: 'he', timeZone: 'Asia/Jerusalem', timeZoneChosen: true });
+    }
+  });
+});

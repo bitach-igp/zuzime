@@ -686,7 +686,7 @@ export function createApp(o: AppOptions): App {
     ...depositHandlers(s.deposits),
     ...caseHandlers(new OpsCases(o.db, s.audit, o.registry.bindingFor('funding', o.market)?.provider ?? 'simulator')),
     ...preferenceHandlers(s.preferences),
-    ...notificationPreferenceHandlers({ store: new PostgresPreferenceStore(o.db), db: o.db }),
+    ...notificationPreferenceHandlers({ store: new PostgresPreferenceStore(o.db), identity: s.identity, db: o.db }),
     ...helpCaseHandlers({ cases: s.helpCases, flags: s.flags }),
     ...displayNameHandlers(s.displayNames),
     ...pushTokenHandlers(s.identity),
