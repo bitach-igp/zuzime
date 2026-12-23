@@ -149,3 +149,28 @@ describe('M28 usage', () => {
     expect(router.current()).toBe('/club/esim?iccid=8997200000012345678');
   });
 });
+
+describe('TST-ESIM-001 Installed leaves the purchase behind (T-1958)', () => {
+  const bought = async (fulfil: 'now' | 'later') => {
+    const s = setup({ fulfil });
+    await s.model.loadPlans();
+    s.model.select('esim-il-5gb-30d');
+    await s.model.buy();
+    return s;
+  };
+
+  it('with an ICCID: the usage screen with the club behind it', async () => {
+    const { model, router, orders } = await bought('now');
+    model.installed();
+    expect(router.history).toEqual(['/club', '/club/esim/usage?iccid=8997200000012345678']);
+    router.back();
+    expect(router.history).toEqual(['/club']);
+    expect(orders.size).toBe(1);
+  });
+
+  it('without one: the club, with nothing behind', async () => {
+    const { model, router } = await bought('later');
+    model.installed();
+    expect(router.history).toEqual(['/club']);
+  });
+});

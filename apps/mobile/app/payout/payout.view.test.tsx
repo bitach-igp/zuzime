@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 // T-1775 (TST-PO-001): the review shows what will be sent, in both languages; with payouts off there is no field.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type * as ReactNative from 'react-native';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { FlowEndContext, type FlowEnd } from '../../src/flow-end.ts';
+import { createStore } from '../../src/model.ts';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ApiError } from '@zuz/sdk';
 import { ApiProvider, type Api } from '../../src/api.ts';
@@ -18,7 +21,35 @@ import { ParamsProvider } from '../../src/navigation.ts';
 afterEach(() => {
   cleanup();
   forgetUnanswered();
+  phone.os = 'web';
+  phone.listeners.length = 0;
 });
+
+// The phone's own back, which react-native-web does not have. The platform is the web's until a test says otherwise.
+const phone = vi.hoisted(() => ({ os: 'web', listeners: [] as (() => boolean | null | undefined)[] }));
+vi.mock('react-native', async (orig) => {
+  const real = await orig<typeof ReactNative>();
+  return {
+    ...real,
+    Platform: {
+      ...real.Platform,
+      get OS() {
+        return phone.os;
+      },
+    },
+    BackHandler: {
+      addEventListener: (_: string, l: () => boolean) => {
+        phone.listeners.push(l);
+        return { remove: () => void phone.listeners.splice(phone.listeners.indexOf(l), 1) };
+      },
+    },
+  };
+});
+const pressPhoneBack = async () => {
+  let taken = false;
+  await act(async () => void (taken = [...phone.listeners].reverse().some((l) => l() === true)));
+  return taken;
+};
 
 async function mount(locale: Locale, payouts = 'ok', failures: Error[] = []) {
   const api = {
@@ -63,7 +94,7 @@ describe('payout screen (T-1775)', () => {
     for (const value of ['Dana Levi', 'IL620108000000099999999', locale === 'en' ? '₪1,250.50' : '1,250.50 ₪', 'Rent', t('payout.review.wait', locale)]) expect(shown()).toContain(value);
     expect(getComputedStyle(screen.getByTestId('payout-review-iban')).direction).toBe('ltr');
     await press('payout-confirm');
-    expect(router.current()).toBe('/payout/p1');
+    expect(router.current()).toBe('/payout/p1?from=new');
     expect(shown()).not.toContain('IL620108000000099999999');
     expect(shown()).not.toContain('Dana Levi');
   });
@@ -322,5 +353,113 @@ describe('the payout amount (T-1892, TST-PAY-001)', () => {
     await press('payout-next');
     expect(shown()).toContain(t('payout.amount.invalid', locale));
     expect(screen.queryByTestId('payout-review')).toBeNull();
+  });
+});
+
+describe('the end of a payout just asked for (T-1958)', () => {
+  const HOME = '/(tabs)/home';
+
+  /** The detail screen at an address, with the list and the form behind it, as expo-router's params give it. */
+  async function detail(address: string, get: () => Promise<unknown>, locale: Locale = 'en') {
+    const [path, query] = address.split('?') as [string, string | undefined];
+    const router = memoryRouter('/payout');
+    router.push(address);
+    const end = createStore<FlowEnd | undefined>(undefined);
+    render(
+      <LocaleProvider value={locale}>
+        <ApiProvider value={{ payouts: { get, cancel: async () => ({ id: 'p1', state: 'cancelled' }) } } as unknown as Api}>
+          <RouterProvider value={router}>
+            <FlowEndContext.Provider value={end}>
+              <ParamsProvider value={{ id: path.split('/').pop()!, ...Object.fromEntries(new URLSearchParams(query ?? '')) }}>
+                <PayoutDetailScreen />
+              </ParamsProvider>
+            </FlowEndContext.Provider>
+          </RouterProvider>
+        </ApiProvider>
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    return { router, end };
+  }
+  const problem = (status: number, code: string) => async () => Promise.reject(new ApiError(status, { type: 'about:blank', title: 'x', status, code } as ApiError['problem']));
+  const STATES: [string, () => Promise<unknown>][] = [
+    ['loading', () => new Promise(() => undefined)],
+    ['off', problem(404, 'FEATURE_OFF')],
+    ['missing', problem(404, 'NOT_FOUND')],
+    ['not loaded', async () => Promise.reject(new TypeError('network'))],
+    ['cooling off', async () => mine()],
+    ['settled', async () => mine({ state: 'settled', cancellable: false })],
+  ];
+
+  it('the form is left behind: the payout opens with from=new, Done goes to Home, and coming back sends nothing', async () => {
+    let creates = 0;
+    const api = { status: { get: async () => ({ capabilities: { payouts: 'ok' } }) }, wallet: { listAccounts: async () => ({ items: [{ currency: 'ILS', available: { minor: '800000', currency: 'ILS' } }] }) }, payouts: { create: async () => (creates++, { id: 'p1', state: 'cooling_off', amount: { minor: '125050', currency: 'ILS' } }) } } as unknown as Api;
+    const form = () => {
+      const router = memoryRouter('/payout/new');
+      const view = render(
+        <LocaleProvider value="en">
+          <ApiProvider value={api}>
+            <RouterProvider value={router}>
+              <NewPayoutScreen />
+            </RouterProvider>
+          </ApiProvider>
+        </LocaleProvider>,
+      );
+      return { router, view };
+    };
+    const first = form();
+    await act(async () => undefined);
+    await fill();
+    await press('payout-confirm');
+    expect(first.router.history).toEqual(['/payout/p1?from=new']);
+    first.view.unmount();
+    const { router } = await detail(first.router.current(), async () => mine());
+    await press('flow-done');
+    expect(router.history).toEqual([HOME]);
+    cleanup();
+    form();
+    await act(async () => undefined);
+    expect((screen.getByTestId('payout-name') as HTMLInputElement).value).toBe('');
+    expect(screen.queryByTestId('payout-confirm')).toBeNull();
+    expect(creates).toBe(1);
+  });
+
+  it.each(STATES)('%s: Done, the context and the phone back all say Home', async (_name, get) => {
+    for (const locale of ['en', 'he'] as const) {
+      phone.os = 'web';
+      const by = await detail('/payout/p1?from=new', get, locale);
+      expect(screen.getByTestId('flow-done').textContent).toBe(t('common.done', locale));
+      expect(by.end.get()).toEqual({ href: HOME, blocked: false });
+      await press('flow-done');
+      expect(by.router.history).toEqual([HOME]);
+      cleanup();
+      phone.os = 'android';
+      const back = await detail('/payout/p1?from=new', get, locale);
+      expect(await pressPhoneBack()).toBe(true);
+      expect(back.router.history).toEqual([HOME]);
+      cleanup();
+    }
+  });
+
+  it('cancelling keeps Done in every step', async () => {
+    await detail('/payout/p1?from=new', async () => mine());
+    await press('payout-cancel');
+    expect(screen.getByTestId('flow-done')).toBeTruthy();
+    await press('payout-cancel-yes');
+    expect(screen.getByTestId('flow-done')).toBeTruthy();
+    expect(screen.queryByTestId('payout-cancel')).toBeNull();
+  });
+
+  it.each(['/payout/p1', '/payout/p1?from=list', '/payout/p1?from=NEW', '/payout/p1?from='])('%s is the list detail: no Done, and ordinary back', async (address) => {
+    phone.os = 'android';
+    for (const [, get] of STATES) {
+      const it = await detail(address, get);
+      expect(screen.queryByTestId('flow-done')).toBeNull();
+      expect(it.end.get()).toBeUndefined();
+      expect(await pressPhoneBack()).toBe(false);
+      it.router.back();
+      expect(it.router.history).toEqual(['/payout']);
+      cleanup();
+    }
   });
 });

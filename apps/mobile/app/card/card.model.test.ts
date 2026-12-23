@@ -839,3 +839,30 @@ describe('an order left unconfirmed (T-1772, TST-CRD-009)', () => {
     expect(model.store.get()).toBe(closed);
   });
 });
+
+describe('after a report, the order screen takes the report\'s place (T-1958)', () => {
+  const reported = async (card: Card, capabilities = flagOn) => {
+    const s = make([card], {}, 'iphone-1', capabilities);
+    await s.model.load();
+    s.router.push('/card/lost');
+    await s.model.reportLost('lost');
+    return s.router.history;
+  };
+
+  it('a physical card: the history is the card screen and the order screen', async () => {
+    expect(await reported(physical({ status: 'active' }))).toEqual(['/card', '/card/physical']);
+  });
+
+  it('a virtual card, or physical cards off: the history does not move', async () => {
+    expect(await reported(virtual())).toEqual(['/card', '/card/lost']);
+    expect(await reported(physical({ status: 'active' }), async () => ({ features: { 'card.physical': false } }))).toEqual(['/card', '/card/lost']);
+  });
+
+  it('a report that asks for the passkey does not move', async () => {
+    const s = make([physical({ status: 'active' })], { stepUpFor: new Set(['status']) });
+    await s.model.load();
+    s.router.push('/card/lost');
+    await s.model.reportLost('lost');
+    expect(s.router.history).toEqual(['/card', '/card/lost']);
+  });
+});
