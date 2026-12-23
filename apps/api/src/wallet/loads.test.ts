@@ -1338,7 +1338,7 @@ describe('a card load credits the vendor wallet before its journal (T-0705, TST-
         expect(await journals(key)).toBe(1);
       });
 
-      it('maybe-moved reads the NEXT attempt only: refused attempt 1 with its case resolved is no money moved; a begun attempt 2 is', async () => {
+      it('maybe-moved reads each attempt: refused attempt 1 with its case resolved is no money moved; a begun attempt 2 is', async () => {
         const t = await build();
         const key = 'char-retry-0002';
         t.sim.failNext('ACCOUNT_UNAVAILABLE');
@@ -1679,8 +1679,10 @@ describe('the typed credit-marker functions (T-0761)', () => {
     await recordCreditBegan(db, { ...a, attempt: 1 });
     expect(await read(a)).toEqual({ began: true });
     expect(await stored(a.transferId)).toEqual([{ kind: 'credit_began', seq: 1, value: `${a.workflowId}:credit:1` }]);
-    await recordCreditBegan(db, { ...a, attempt: 1 });
-    expect(await stored(a.transferId)).toHaveLength(1);
+    // A second and a third call under the key leave the one `credit_repeat` marker beside it (T-1999).
+    for (let i = 0; i < 2; i += 1) await recordCreditBegan(db, { ...a, attempt: 1 });
+    expect(await stored(a.transferId)).toEqual(['credit_began', 'credit_repeat'].map((kind) => ({ kind, seq: 1, value: `${a.workflowId}:credit:1` })));
+    expect(await read(a)).toEqual({ began: true });
   });
 
   it.each(['credited', 'pending', 'refused'] as const satisfies readonly CreditOutcome[])('began plus %s reads back typed and stores the same bytes', async (outcome) => {
@@ -2025,6 +2027,8 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
     accountStatus?: string;
     /** How many `credit_flap:1` rows (seqs 1..n) are already on record (T-0786). */
     flaps?: number;
+    /** The attempt's `began` marker is already there: the key was sent before (T-1999). */
+    asked?: boolean;
   }
   const run = async (w: World, o: { port?: boolean; kind?: string; vendor?: Partial<VendorLoad> | null; result?: { status: string; reasonCode?: string }; error?: unknown; turn?: Error } = {}) => {
     const trace: string[] = [];
@@ -2049,7 +2053,9 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
         } else if (text.startsWith('insert into ops.workflow_marker') && String(params[0]).startsWith('credit_flap')) {
           trace.push(`flap-write:${String(params[0])}:${String(params[2])}=${String(params[3])}`);
         } else if (text.startsWith('insert into ops.workflow_marker')) {
-          trace.push(params[0] === 'credit_final' ? `final:${String(params[2])}=${String(params[3])}` : params[0] === 'credit_outcome' ? `outcome:${String(params[0])}:${String(params[2])}=${String(params[3])}` : `began:${String(params[0])}:${String(params[2])}=${String(params[3])}`);
+          const fresh = !(w.asked && params[0] === 'credit_began');
+          trace.push(params[0] === 'credit_repeat' ? `repeat:${String(params[2])}` : params[0] === 'credit_final' ? `final:${String(params[2])}=${String(params[3])}` : params[0] === 'credit_outcome' ? `outcome:${String(params[0])}:${String(params[2])}=${String(params[3])}` : `began:${String(params[0])}:${String(params[2])}=${String(params[3])}`);
+          return { rows, rowCount: fresh ? 1 : 0 };
         } else {
           trace.push(`unexpected: ${text}`);
         }
@@ -2168,6 +2174,18 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
     expect(r.svc.refusedCount).toBe(1);
   });
 
+  it('a key sent before leaves its repeat marker with the turn, and when it is turned down the case opens with no final marker', async () => {
+    const r = await run({ asked: true }, { error: new FundingError('UNKNOWN_LOAD', 'no') });
+    expect(r.proceed).toBe(false);
+    expect(r.trace.slice(4)).toEqual(['begin', 'turn', 'began:credit_began:1=order-key-0001:credit:1', 'repeat:1', 'commit', 'vendor-call:order-key-0001:credit:1', 'credit-case-open:load_credit_refused:load-credit:tr_1:UNKNOWN_LOAD:1']);
+    expect(r.svc.refusedCount).toBe(1);
+  });
+
+  it('a key sent before and refused writes the final marker: a refusal is the key\'s answer to every call', async () => {
+    const r = await run({ asked: true }, { result: { status: 'refused', reasonCode: 'PAYMENT_FAILED' } });
+    expect(r.trace.slice(-4)).toEqual(['begin', 'final:1=refused', 'credit-case-open:load_credit_refused:load-credit:tr_1:PAYMENT_FAILED:1', 'commit']);
+  });
+
   it('a `pending` vendor answer writes its outcome, opens no case and moves neither counter', async () => {
     const r = await run({}, { result: { status: 'pending' } });
     expect(r.proceed).toBe(false);
@@ -2211,16 +2229,22 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
 });
 
 describe('creditMayHaveMoved reads every attempt on record, and no case (T-1999)', () => {
-  const ANSWERS = { nothing: {}, credited: { outcome: 'credited' }, pending: { outcome: 'pending' }, refused: { outcome: 'refused' }, 'pending, then refused': { outcome: 'pending', final: 'refused' }, 'turned down': { final: 'rejected' }, 'pending, then turned down': { outcome: 'pending', final: 'rejected' }, 'credited beside a refusal': { outcome: 'credited', final: 'refused' }, 'credited beside a turned down request': { outcome: 'credited', final: 'rejected' } } as const;
-  const MOVED = new Set<string>(['nothing', 'credited', 'pending', 'pending, then turned down', 'credited beside a refusal', 'credited beside a turned down request']);
+  const ANSWERS = {
+    nothing: {}, credited: { outcomes: ['credited'] }, pending: { outcomes: ['pending'] }, refused: { outcomes: ['refused'] }, 'pending, then refused': { outcomes: ['pending', 'refused'], final: 'refused' },
+    'turned down': { final: 'rejected' }, 'turned down, the key sent more than once': { repeat: true, final: 'rejected' }, 'refused, the key sent more than once': { repeat: true, outcomes: ['refused'], final: 'refused' },
+    'pending, then turned down': { outcomes: ['pending'], final: 'rejected' }, 'credited beside a refusal': { outcomes: ['credited'], final: 'refused' }, 'credited beside a turned down request': { outcomes: ['credited'], final: 'rejected' },
+    'refused, then credited': { outcomes: ['refused', 'credited'] }, 'pending, refused, then credited': { outcomes: ['pending', 'credited'], final: 'refused' }, 'refused for good, then credited': { outcomes: ['refused', 'credited'], final: 'refused' },
+  } as const satisfies Record<string, { repeat?: true; outcomes?: readonly CreditOutcome[]; final?: CreditFinal }>;
+  const MOVED = new Set<string>(['nothing', 'credited', 'pending', 'pending, then turned down', 'credited beside a refusal', 'credited beside a turned down request', 'turned down, the key sent more than once', 'refused, then credited', 'pending, refused, then credited', 'refused for good, then credited']);
   type Answer = keyof typeof ANSWERS;
   const read = async (attempts: readonly Answer[], caseOf?: { status: string; attempt: number }) => {
     const id = uuidv7();
     const a = { transferId: id, workflowId: `moved-${id}`, provider: 'p' };
     for (const [i, name] of attempts.entries()) {
-      const how: { outcome?: CreditOutcome; final?: CreditFinal } = ANSWERS[name];
-      await recordCreditBegan(db, { ...a, attempt: i + 1 });
-      if (how.outcome) await recordCreditOutcome(db, { ...a, attempt: i + 1, outcome: how.outcome });
+      const how: { repeat?: true; outcomes?: readonly CreditOutcome[]; final?: CreditFinal } = ANSWERS[name];
+      expect(await recordCreditBegan(db, { ...a, attempt: i + 1 })).toBe(true);
+      if (how.repeat) expect(await recordCreditBegan(db, { ...a, attempt: i + 1 })).toBe(false);
+      for (const outcome of how.outcomes ?? []) await recordCreditOutcome(db, { ...a, attempt: i + 1, outcome });
       if (how.final) await recordCreditFinal(db, { ...a, attempt: i + 1, final: how.final });
     }
     if (caseOf) await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'load_credit_refused', $2, 'high', $3, $4, $5)`, [uuidv7(NOW), `load-credit:${id}`, caseOf.status, { attempt: caseOf.attempt }, NOW]);

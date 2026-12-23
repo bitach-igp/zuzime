@@ -665,7 +665,7 @@ describe('TST-WAL-002, TST-WAL-003: a closed member\'s load is refunded or left 
     };
     if (!o.open) await close();
     const a = { transferId: p.transfer.id, workflowId: p.key, provider, attempt: 1 };
-    const began = (attempt = 1) => recordCreditBegan(db, { ...a, attempt });
+    const began = async (attempt = 1) => { await recordCreditBegan(db, { ...a, attempt }); };
     const answered = (outcome: CreditOutcome, attempt = 1) => recordCreditOutcome(db, { ...a, attempt, outcome });
     const apply = (s = svc()) => s.applyVendorLoad(p.vendorLoadId, NOW);
     const closedCases = async () => (await cases('load_member_closed')).filter((c) => c.dedupe_key === `load-member-closed:${p.transfer.id}`);
@@ -826,9 +826,67 @@ describe('TST-WAL-002, TST-WAL-003: a closed member\'s load is refunded or left 
     await w.sweep();
     vi.spyOn(w.vendor, 'creditWallet').mockRejectedValueOnce(new FundingError('UNKNOWN_LOAD', 'no'));
     await w.sweep();
-    expect(await w.finals()).toEqual([{ seq: 1, value: 'rejected' }]);
+    expect(await w.finals()).toEqual([]);
     await w.close();
     await w.sweep();
+    await w.expectEnd('after_credit');
+  });
+
+  /** The process is over just before it records what the vendor answered. */
+  const losesAnswer: Database = {
+    query: async (t, p) => {
+      if (p?.[0] === 'credit_outcome') throw new Error(STOP);
+      return db.query(t, p);
+    },
+    transaction: (fn) => db.transaction(fn),
+  };
+
+  it.each([
+    ['answered pending, which was never recorded', 'pending', losesAnswer, { message: STOP }], ['lost in an outage', 'outage', undefined, { code: 'PROVIDER_UNAVAILABLE' }],
+  ] as const)('a first call %s, then the same key turned down: the case opens, the attempt stays unanswered, after_credit', async (_name, first, on, error) => {
+    const w = await live();
+    w.vendor.script.push(first);
+    await expect(w.sweep(on)).rejects.toMatchObject(error);
+    vi.spyOn(w.vendor, 'creditWallet').mockRejectedValueOnce(new FundingError('UNKNOWN_LOAD', 'no'));
+    await w.sweep();
+    expect(await w.creditCase()).toEqual([{ status: 'open', attempt: 1, reasonCode: 'UNKNOWN_LOAD' }]);
+    expect(await w.finals()).toEqual([]);
+    await w.close();
+    await w.sweep();
+    await w.expectEnd('after_credit');
+  });
+
+  it('a first call turned down while a second one under the same key is answered pending, which was never recorded: after_credit', async () => {
+    const w = await live();
+    const ask = w.vendor.creditWallet.bind(w.vendor);
+    w.vendor.script.push('pending');
+    vi.spyOn(w.vendor, 'creditWallet').mockImplementationOnce(async () => {
+      vi.mocked(w.vendor.creditWallet).mockImplementation(ask);
+      await expect(w.sweep(losesAnswer)).rejects.toThrow(STOP);
+      throw new FundingError('UNKNOWN_LOAD', 'no');
+    });
+    await w.sweep();
+    expect(w.vendor.answers).toEqual([`${w.k(1)}:pending`]);
+    expect(await w.creditCase()).toEqual([{ status: 'open', attempt: 1, reasonCode: 'UNKNOWN_LOAD' }]);
+    await w.close();
+    await w.sweep();
+    await w.expectEnd('after_credit');
+  });
+
+  it.each(['refused', 'pending'] as const)('credited after a recorded %s of the same key, the member closing before the journal: after_credit', async (first) => {
+    const w = await live();
+    const ask = w.vendor.creditWallet.bind(w.vendor);
+    vi.spyOn(w.vendor, 'creditWallet')
+      .mockResolvedValueOnce(first === 'refused' ? { status: 'refused', reasonCode: 'NOT_SUCCEEDED' } : { status: 'pending' })
+      .mockImplementationOnce(async (i, k) => {
+        const r = await ask(i, k);
+        await w.close();
+        return r;
+      });
+    await w.sweep();
+    expect(await w.creditCase()).toEqual([]);
+    await w.sweep();
+    expect(w.sim.creditCount(w.vendorLoadId)).toBe(1);
     await w.expectEnd('after_credit');
   });
 
