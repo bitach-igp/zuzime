@@ -130,7 +130,7 @@
     "defaultProd": false,
     "owner": "Ezra",
     "gates": "Member transfers",
-    "turnOnTrigger": "Bank approves book transfers"
+    "turnOnTrigger": "Bank approves book transfers; T-1998 is merged"
   },
   {
     "key": "p2p.scanCode",
@@ -151,14 +151,14 @@
     "defaultProd": false,
     "owner": "Ezra",
     "gates": "USD/ILS conversion",
-    "turnOnTrigger": "ILS purse or Nium FX live; T-1965, T-1962, T-1966 and T-1968 are merged and the API with T-1965 is deployed first"
+    "turnOnTrigger": "ILS purse or Nium FX live; T-1965, T-1962, T-1966, T-1968 and T-1970 are merged and the API with T-1965 is deployed first"
   },
   {
     "key": "payouts.nium",
     "defaultProd": false,
     "owner": "Ezra",
     "gates": "ILS payouts",
-    "turnOnTrigger": "Nium contract + KYB"
+    "turnOnTrigger": "Nium contract + KYB; T-1998 is merged"
   },
   {
     "key": "institutions.money",
@@ -228,7 +228,7 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "Remote MCP, read-only",
-    "turnOnTrigger": "Pentest of /mcp passed"
+    "turnOnTrigger": "Pentest of /mcp passed; T-1971 is merged"
   },
   {
     "key": "mcp.write.enabled",

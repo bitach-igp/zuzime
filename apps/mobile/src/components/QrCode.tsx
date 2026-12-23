@@ -74,7 +74,7 @@ export function QrCode({ payload, label, copy = false, testID = 'qr' }: { payloa
   // The largest version still fits the narrowest screen at the least size.
   const point = Math.max(POINTS_MIN, Math.min(POINTS_MAX, Math.floor(room / side)));
   return (
-    <View testID={testID} style={{ alignSelf: 'center', alignItems: 'center', maxWidth: '100%', gap: th.space[2] }}>
+    <View testID={testID} style={{ alignSelf: 'center', maxWidth: '100%', gap: th.space[2] }}>
       {code ? (
         <View
           accessible

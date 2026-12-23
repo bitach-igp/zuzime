@@ -6,6 +6,7 @@ import { sha256Url } from '../crypto/hash.ts';
 import { DomainError } from '@zuz/domain';
 import { fixedClock, type Clock } from '@zuz/ports';
 import { SignJWT, exportJWK, generateKeyPair, importJWK, jwtVerify, type CryptoKey, type JWK } from 'jose';
+import type { SqlClient } from '../db.ts';
 import type { Principal } from '../http.ts';
 import type { IdentityRepository, Restriction, SessionFamily } from './repository.ts';
 
@@ -68,17 +69,17 @@ export class TokenService {
 
   /**
    * Writes the session in one transaction (T-1889): the account row shared first, so a recovery or a closure commits either before it or
-   * after the session; then `confirm`, the caller's own check on the same transaction (it throws to refuse); then the hold read and the
-   * session written. The token is signed after the commit, with the hold that was read.
+   * after the session; then `confirm`, the caller's own check on the same transaction (it throws to refuse; `sql` is the transaction's
+   * client, none in memory); then the hold read and the session written. The token is signed after the commit, with the hold that was read.
    * The session's roles are the ones on the row read here. `roles` can only narrow them: a role the account no longer holds is left out.
    */
-  async issue(input: { partyId: string; deviceId: string; roles?: readonly string[] }, confirm?: (tx: IdentityRepository) => Promise<void>): Promise<TokenPair> {
+  async issue(input: { partyId: string; deviceId: string; roles?: readonly string[] }, confirm?: (tx: IdentityRepository, sql: SqlClient | undefined) => Promise<void>): Promise<TokenPair> {
     const now = this.clock.now();
     const refresh = newRefreshToken();
-    const { session, restriction } = await this.repo.withTransaction(async (tx) => {
+    const { session, restriction } = await this.repo.withTransaction(async (tx, sql) => {
       const user = await tx.shareUser(input.partyId);
       if (!user || user.status === 'closed') throw new DomainError('UNAUTHENTICATED', 'Account unavailable');
-      await confirm?.(tx);
+      await confirm?.(tx, sql);
       const restriction = await tx.getRestriction(input.partyId);
       const session: SessionFamily = {
         sessionId: randomUUID(),
