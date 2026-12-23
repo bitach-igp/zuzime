@@ -2,7 +2,7 @@
 // one settled transfer of kind fee (paid twice is the same receipt); a journal left without its row by a
 // crash is caught up on the next read and the next pay; the institution's month lists it with the roster
 // name as data; the export over HTTP carries the same totals; staff of another institution are refused.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -160,6 +160,109 @@ describe('TST-INS-006', () => {
     expect(sheet).toHaveLength(7);
     expect((await dispatch(app, { method: 'GET', url: `/v1/institutions/${INST}/collections/export?month=2026-11&format=pdf`, headers: { authorization: `Bearer ${staffToken}` }, rawBody: '', now: NOW })).body).toMatchObject({ code: 'VALIDATION_FAILED' });
     expect((await dispatch(app, { method: 'GET', url: `/v1/institutions/${INST}/collections/export?month=2026-11&format=csv`, headers: { authorization: `Bearer ${otherStaffToken}` }, rawBody: '', now: NOW })).body).toMatchObject({ code: 'FORBIDDEN' });
+  });
+});
+
+describe('TST-INS-006: a fee is paid only from what the purse holds (T-2012)', () => {
+  const T = new Date('2027-03-10T09:00:00Z');
+  const inst = uuidv7(T);
+  beforeAll(() => db.query(`insert into org.institution (id, name, market) values ($1, 'Seminar Example', 'IL')`, [inst]));
+  afterEach(() => vi.restoreAllMocks());
+
+  /** A member holding exactly their one fee of 50 shekels. */
+  async function round() {
+    const s = app.services;
+    const [party, fee] = [uuidv7(T), uuidv7(T)];
+    await s.accounts.provisionMember(party);
+    await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at) values ($1, $2, $3, 'Trip', 5000, 'ILS', 'due', '2027-03-31')`, [fee, inst, party]);
+    const wallet = await s.accounts.memberAccount(party, 'wallet', 'ILS');
+    const partner = await s.accounts.systemAccount('partner_settlement', 'ILS');
+    let moves = 0;
+    /** Into the purse, or out of it when negative. */
+    const move = (amount: bigint) => s.ledger.post({ idempotencyKey: `t2012:${fee}:${(moves += 1)}`, kind: 'load', postings: [{ accountId: partner, currency: 'ILS', amountMinor: amount }, { accountId: wallet, currency: 'ILS', amountMinor: -amount }] });
+    await move(5_000n);
+    const read = async () => ({
+      fee: (await db.query<{ status: string }>('select status from org.fee_item where id = $1', [fee])).rows[0]!.status,
+      transfer: (await s.transfers.byKey(feeKey(fee)))?.state,
+      journals: (await db.query('select 1 from ledger.journal where idempotency_key = $1', [feeKey(fee)])).rows.length,
+      purse: -(await s.ledger.balance(wallet, 'ILS')),
+    });
+    return { party, fee, move, read, pay: () => s.collections.pay(party, fee, T) };
+  }
+  /** Runs `then` where the payment finds the institution's account: past the check of the purse, before the journal. */
+  function beforeJournal(then: () => Promise<unknown>) {
+    const { accounts } = app.services;
+    const real = accounts.institutionAccount.bind(accounts);
+    vi.spyOn(accounts, 'institutionAccount').mockImplementationOnce(async (id, currency) => {
+      await then();
+      return real(id, currency);
+    });
+  }
+
+  it('money that leaves between the check and the journal: 422, no journal, the fee due; paid later, one journal and one receipt, which an empty purse answers too', async () => {
+    const r = await round();
+    beforeJournal(() => r.move(-1n));
+    await expect(r.pay()).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS', message: 'Not enough in the purse for this fee', extra: { available: '4999', currency: 'ILS' } });
+    expect(await r.read()).toEqual({ fee: 'due', transfer: 'submitted', journals: 0, purse: 4_999n });
+    await expect(r.pay()).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    await r.move(1n);
+    const receipt = await r.pay();
+    const paid = { fee: 'paid', transfer: 'settled', journals: 1, purse: 0n };
+    expect(await r.read()).toEqual(paid);
+    expect(await r.pay()).toEqual(receipt);
+    expect(await r.read()).toEqual(paid);
+  });
+
+  it.each(['submitted', 'settled', 'failed'] as const)('a payment whose transfer another request has %s before this one submits it goes on, unless the transfer ended unpaid', async (how) => {
+    const r = await round();
+    const { transfers } = app.services;
+    const real = transfers.apply.bind(transfers);
+    let first: unknown;
+    vi.spyOn(transfers, 'apply').mockImplementationOnce(async (id, event, when, extra) => {
+      expect(event).toBe('submit');
+      if (how === 'submitted') await real(id, 'submit', when);
+      else if (how === 'settled') first = await r.pay();
+      else await real(id, 'fail', when, { failureCode: 'STOPPED', reason: 'ended by another' });
+      return real(id, event, when, extra);
+    });
+    if (how === 'failed') {
+      await expect(r.pay()).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await r.read()).toEqual({ fee: 'due', transfer: 'failed', journals: 0, purse: 5_000n });
+      return;
+    }
+    const receipt = await r.pay();
+    if (how === 'settled') expect(receipt).toEqual(first);
+    expect(await r.read()).toEqual({ fee: 'paid', transfer: 'settled', journals: 1, purse: 0n });
+  });
+
+  it('a payment that another request settles first answers the same receipt', async () => {
+    const r = await round();
+    const { transfers } = app.services;
+    const real = transfers.apply.bind(transfers);
+    let first: unknown;
+    let raced = false;
+    vi.spyOn(transfers, 'apply').mockImplementation(async (id, event, when, extra) => {
+      if (event === 'settle' && !raced) {
+        raced = true;
+        first = await r.pay();
+      }
+      return real(id, event, when, extra);
+    });
+    expect(await r.pay()).toEqual(first);
+    expect(await r.read()).toEqual({ fee: 'paid', transfer: 'settled', journals: 1, purse: 0n });
+  });
+
+  it('a purse emptied by this fee answers its receipt, not a shortage', async () => {
+    const r = await round();
+    const { accounts } = app.services;
+    const real = accounts.purses.bind(accounts);
+    let first: unknown;
+    vi.spyOn(accounts, 'purses').mockImplementationOnce(async (party) => {
+      first = await r.pay();
+      return real(party);
+    });
+    expect(await r.pay()).toEqual(first);
+    expect(await r.read()).toMatchObject({ transfer: 'settled', journals: 1, purse: 0n });
   });
 });
 
