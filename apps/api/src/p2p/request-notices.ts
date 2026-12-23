@@ -2,25 +2,24 @@
 // declined. A paid request is told by the send's own `money.p2p_received`, so nothing here speaks of a payment.
 //
 // Each goes out after the change it tells of is committed and outside any transaction, and nothing here throws: a text that fails is one
-// line with the event and the request id, and is not sent again once its marker is taken. As with `money.p2p_received` it goes at once, at any hour, without
-// reading the member's quiet hours or categories (T-1853 moves these senders behind the gate that does). A closed account gets none.
+// line with the event and the request id, and is not asked for again once its marker is taken. As with `money.p2p_received` it goes through `NoticeGate` (T-1853):
+// a member who turned money messages off gets none, and in quiet hours it waits for their end, then goes whatever became of the request meanwhile. So does a
+// text the provider did not take at first. An account that is closed when the request is made or declined gets none.
 //
-// The payer is a person another member chose, so the arrival text has two more rules. A number on the opt-out list (opt-out.ts) gets
-// none. A requester's requests send at most REQUEST_TEXTS_PER_DAY in any 24 hours: every request takes a marker, whoever is asked,
+// The payer is a person another member chose, so the arrival text has two more rules. A number on the opt-out list (opt-out.ts) when the
+// request is made gets none. A requester's requests send at most REQUEST_TEXTS_PER_DAY in any 24 hours: every request takes a marker, whoever is asked,
 // counted under the requester's lock before anything else is read. A marker is kept whatever becomes of the text or the request, so a
 // decline, a cancel or a failure gives none back, and one request never takes two.
 //
 // A run that ended before the marker was taken is finished by a retry of the call: its replay hands the stored requests over again, and
-// each one that is open and has no marker is told. What remains: a text whose marker was taken and whose send failed, or whose process
-// ended before the send, is not sent again. A request past the limit is made as usual and shows in the inbox; its marker says so and
+// each one that is open and has no marker is told. What remains: a text whose marker was taken and that the gate did not take, or whose
+// process ended before it was asked, is not sent. A request past the limit is made as usual and shows in the inbox; its marker says so and
 // counts for nothing, so it is never told, by a later replay either.
 //
 // The data is the amount and the request id: never a name, a note or a link.
-import type { NotifyPort } from '@zuz/ports';
 import type { IdentityRepository, UserAccount } from '../auth/repository.ts';
 import type { Database } from '../db.ts';
-import { noticeAmount } from '../notify/amount.ts';
-import { memberLanguage } from '../notify/language.ts';
+import type { NoticeGate } from '../notify/gate.ts';
 import { putMarker } from '../ops/workflow-marker.ts';
 import type { PhoneOptOutService } from './opt-out.ts';
 import { MAX_PARTICIPANTS, type PaymentRequest } from './requests.ts';
@@ -37,7 +36,7 @@ const PAST_LIMIT = '0';
 
 interface Deps {
   db: Database;
-  notify: NotifyPort;
+  noticeGate: Pick<NoticeGate, 'send'>;
   identity: Pick<IdentityRepository, 'findUser'>;
   optOuts: Pick<PhoneOptOutService, 'isOptedOut'>;
 }
@@ -60,14 +59,14 @@ export class PaymentRequestNotices {
         if (payer && !(await this.d.optOuts.isOptedOut(payer.phone))) due.push({ payer, request });
       });
     }
-    await Promise.all(due.map(({ payer, request }) => this.quietly(event, request, () => this.text(payer, REQUEST_RECEIVED_TEMPLATE, request, `request:${request.id}:received`))));
+    await Promise.all(due.map(({ payer, request }) => this.quietly(event, request, () => this.text(payer, REQUEST_RECEIVED_TEMPLATE, request, `request:${request.id}:received`, now))));
   }
 
   /** Tells the requester that the payer said no. Never throws. */
-  async declined(request: PaymentRequest): Promise<void> {
+  async declined(request: PaymentRequest, now: Date): Promise<void> {
     await this.quietly('payment_request.declined_text_failed', request, async () => {
       const requester = await this.open(request.requesterPartyId);
-      if (requester) await this.text(requester, REQUEST_DECLINED_TEMPLATE, request, `request:${request.id}:declined`);
+      if (requester) await this.text(requester, REQUEST_DECLINED_TEMPLATE, request, `request:${request.id}:declined`, now);
     });
   }
 
@@ -91,10 +90,9 @@ export class PaymentRequestNotices {
     });
   }
 
-  private async text(to: UserAccount, template: string, request: PaymentRequest, key: string): Promise<void> {
-    const locale = await memberLanguage(this.d.db, to.partyId);
-    const sent = await this.d.notify.send({ channel: 'sms', to: to.phone, template, locale, data: { amount: noticeAmount(request.amount, locale), requestId: request.id }, category: 'money' }, key);
-    if (sent.status === 'failed') throw new Error('the text was refused');
+  private async text(to: UserAccount, template: string, request: PaymentRequest, key: string, now: Date): Promise<void> {
+    const told = await this.d.noticeGate.send(to.partyId, { channel: 'sms', template, data: { requestId: request.id }, amount: request.amount, category: 'money' }, key, now);
+    if (told.action === 'dropped') throw new Error('the text was refused');
   }
 
   /** The error itself is never written: its text can hold the phone. */
