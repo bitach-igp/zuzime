@@ -23,6 +23,8 @@ export interface FxState {
   convertKey?: string | undefined;
   secondsLeft: number;
   busy: boolean;
+  /** The conversion itself is on its way, not only a quote: the screen holds back while it is (T-1958). */
+  converting?: boolean;
   needsStepUp: boolean;
   result?: FxConversion | undefined;
   error?: Problem | undefined;
@@ -154,13 +156,14 @@ export function createFxModel(deps: FxDeps): FxModel {
         await fetchQuote();
         return;
       }
-      store.patch({ busy: true, error: undefined, notice: undefined });
+      store.patch({ busy: true, converting: true, error: undefined, notice: undefined });
       try {
         const result = await deps.fx.convert(s.quote.quoteId, s.convertKey);
-        store.patch({ busy: false, result, needsStepUp: false, quote: undefined, convertKey: undefined, secondsLeft: 0, notice: { key: 'fx.done', vars: { total: fmt(result.total, locale) } } });
+        store.patch({ busy: false, converting: false, result, needsStepUp: false, quote: undefined, convertKey: undefined, secondsLeft: 0, notice: { key: 'fx.done', vars: { total: fmt(result.total, locale) } } });
         await this.load().catch(() => undefined);
       } catch (e) {
         const p = problemFor(e, locale);
+        store.patch({ converting: false });
         if (p === 'stepUp') return store.patch({ busy: false, needsStepUp: true });
         if (p === 'expired') {
           store.patch({ busy: false, notice: { key: 'fx.expired' } });

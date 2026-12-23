@@ -1,4 +1,4 @@
-// /cards/* (T-0402, T-0404, T-0405, T-0407) and the processor's JIT call (T-0403). A member reads their own card:
+// /cards/* (T-0402, T-0404, T-0405, T-0407, T-1777) and the processor's JIT call (T-0403). A member reads their own card:
 // status, controls and wallet tokens only, never PAN, CVV or expiry. Controls are patched by the
 // member or the funder; a funder-set key is locked for the member (REQ-CRD-005). The authorisation path is public to the
 // bearer middleware and authenticated by the processor's signature inside the port.
@@ -36,6 +36,12 @@ export function cardHandlers(cards: CardService, jit: JitService, provisioning: 
       const key = requireIdempotencyKey(req);
       const b = (req.body ?? {}) as { shipTo?: unknown };
       return { status: 201, body: await physical.order(p.partyId, parseShipTo(b.shipTo), key, req.now) };
+    }),
+    replaceVirtualCard: route(async (req) => {
+      const p = requirePrincipal(req);
+      const key = requireIdempotencyKey(req);
+      await requireStepUp(stepUp, req);
+      return { status: 201, body: await cards.replaceVirtual(p.partyId, key, req.now) };
     }),
     activateCard: route(async (req) => {
       const p = requirePrincipal(req);

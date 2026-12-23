@@ -907,6 +907,57 @@ describe('The qualification row on Home (T-1756)', () => {
   });
 });
 
+describe('the Sign-in methods row on Home (T-1920, TST-AUTH-013)', () => {
+  const answer = (canLink: boolean, linked: boolean) => async () => ({ canLink, methods: [{ provider: 'apple' as const, linked }, { provider: 'google' as const, linked: false }] });
+  const home = (list: () => Promise<Awaited<ReturnType<ReturnType<typeof answer>>>>) => createHomeModel({ ...fakes(), signInMethods: { list }, router: memoryRouter(), now: () => NOW });
+
+  it('shows while the read answers: with canLink true, and with canLink false for a member who has a link', async () => {
+    for (const list of [answer(true, false), answer(false, true)]) {
+      const m = home(list);
+      await m.load();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(m.store.get()).toMatchObject({ mode: 'ready', signInMethodsAvailable: true });
+    }
+  });
+
+  it('is absent for FEATURE_OFF, a failed read or no read, and Home still loads', async () => {
+    for (const failure of [problem('FEATURE_OFF', 404), problem('INTERNAL', 500), new TypeError('offline')]) {
+      const m = home(() => Promise.reject(failure));
+      await m.load();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(m.store.get()).toMatchObject({ mode: 'ready', signInMethodsAvailable: false });
+    }
+    const none = createHomeModel({ ...fakes(), router: memoryRouter(), now: () => NOW });
+    await none.load();
+    expect(none.store.get().signInMethodsAvailable).toBe(false);
+  });
+
+  it('a read still running holds Home up for nothing and shows no row; a later load drops its late answer', async () => {
+    const waiting: ((ok: boolean) => void)[] = [];
+    const m = home(() => new Promise((resolve, reject) => void waiting.push((ok) => (ok ? void answer(true, false)().then(resolve) : reject(problem('FEATURE_OFF', 404))))));
+    await m.load();
+    expect(m.store.get()).toMatchObject({ mode: 'ready', signInMethodsAvailable: false });
+    await m.load();
+    waiting[1]!(false);
+    waiting[0]!(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(m.store.get().signInMethodsAvailable).toBe(false);
+    await m.load();
+    waiting[2]!(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(m.store.get().signInMethodsAvailable).toBe(true);
+    const again = m.load();
+    expect(m.store.get().signInMethodsAvailable).toBe(false);
+    await again;
+  });
+
+  it('opens /settings/sign-in-methods', () => {
+    const router = memoryRouter('/(tabs)/home');
+    createHomeModel({ ...fakes(), router, now: () => NOW }).goSignInMethods();
+    expect(router.current()).toBe('/settings/sign-in-methods');
+  });
+});
+
 describe('the Notifications row (T-1844)', () => {
   it('the row opens the route', () => {
     const router = memoryRouter('/(tabs)/home');

@@ -2364,6 +2364,21 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Card" }
         default: { $ref: "#/components/responses/Problem" }
+  /cards/virtual:
+    post:
+      operationId: replaceVirtualCard
+      summary: Replace the member's closed virtual card with a new one
+      description: REQ-CRD-001/004/005. No body. Requires a step-up token younger than 5 minutes (REQ-AUTH-006), T2 identity verification and the card.virtual flag. The card closed last is replaced, once. The new card has its controls and the funder's locks, and what was spent today and this month on the cards it replaces counts toward its limits. Answers 409 IDEMPOTENCY_CONFLICT when no virtual card is closed or one is not. Idempotent by key.
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+        - { $ref: "#/components/parameters/StepUp" }
+      responses:
+        "201":
+          description: The new card
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Card" }
+        default: { $ref: "#/components/responses/Problem" }
   /cards/{id}/activate:
     post:
       operationId: activateCard

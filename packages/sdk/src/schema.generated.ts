@@ -2044,6 +2044,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/cards/virtual": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Replace the member's closed virtual card with a new one
+         * @description REQ-CRD-001/004/005. No body. Requires a step-up token younger than 5 minutes (REQ-AUTH-006), T2 identity verification and the card.virtual flag. The card closed last is replaced, once. The new card has its controls and the funder's locks, and what was spent today and this month on the cards it replaces counts toward its limits. Answers 409 IDEMPOTENCY_CONFLICT when no virtual card is closed or one is not. Idempotent by key.
+         */
+        readonly post: operations["replaceVirtualCard"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/catalogue": {
         readonly parameters: {
             readonly query?: never;
@@ -11242,6 +11262,32 @@ export interface operations {
         };
         readonly responses: {
             /** @description The ordered card, inactive until activation */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Card"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly replaceVirtualCard: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The new card */
             readonly 201: {
                 headers: {
                     readonly [name: string]: unknown;
