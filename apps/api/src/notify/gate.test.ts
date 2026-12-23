@@ -8,6 +8,7 @@ import { NotifyError, type Channel, type Delivery, type Notification, type Notif
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { noticeAmount } from './amount.ts';
 import { MAX_TRIES, NoticeGate, type GateDeps, type GateNotice } from './gate.ts';
 import { PostgresPreferenceStore } from './preferences.ts';
 
@@ -16,6 +17,8 @@ const NIGHT = new Date('2026-11-01T21:30:00Z'); // 23:30
 const THREE = new Date('2026-11-02T01:00:00Z'); // 03:00
 const MORNING = new Date('2026-11-02T05:00:00Z'); // 07:00
 const MIN = 60_000;
+/** Behind every `now` of a test, so the `now` it gives counts. */
+const LONG_AGO = () => new Date(0);
 const later = (d: Date, ms: number) => new Date(d.getTime() + ms);
 
 class Recorder implements NotifyPort {
@@ -40,7 +43,7 @@ let prefs: PostgresPreferenceStore;
 let port: Recorder;
 let gate: NoticeGate;
 const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
-const newGate = (extra: Partial<GateDeps> = {}) => new NoticeGate({ db, identity, port, ...extra });
+const newGate = (extra: Partial<GateDeps> = {}) => new NoticeGate({ db, identity, port, clock: LONG_AGO, ...extra });
 
 beforeAll(async () => {
   db = await createTestDatabase();
@@ -138,6 +141,50 @@ describe('NoticeGate.send (REQ-NOT-001)', () => {
     expect(await rows()).toEqual([]);
   });
 
+  it('a refusal for good is `dropped`, for a security message too: told from a send, and not an error, which asks for another try', async () => {
+    const p = await member({ devices: 1 });
+    const final: (() => Partial<Delivery> | Error)[] = [
+      () => new NotifyError('VALIDATION_FAILED', 'no such template'),
+      () => new NotifyError('UNSUPPORTED_CHANNEL', 'no such channel'),
+      () => ({ status: 'failed', failureCode: 'INVALID_RECIPIENT' }),
+      () => ({ status: 'failed', failureCode: 'UNSUBSCRIBED' }),
+    ];
+    for (const answer of final) for (const category of ['security', 'emergency'] as const) for (const channel of ['sms', 'push'] as const) {
+      port.answer = answer;
+      expect(await gate.send(p, { channel, category, template: 'a.b', data: {} }, newKey(), THREE)).toEqual({ action: 'dropped' });
+    }
+    // A failure that can pass is the error.
+    port.answer = () => ({ status: 'failed', failureCode: 'RATE_LIMITED' });
+    await expect(gate.send(p, { channel: 'sms', category: 'security', template: 'a.b', data: {} }, newKey(), THREE)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+  });
+
+  it('a `now` that is behind the clock is not used: the row is not due while its own send runs, and quiet hours are those of the present', async () => {
+    const p = await member();
+    const present = later(DAY, 30 * MIN);
+    const late = newGate({ clock: () => present });
+    // Another worker looks for due notices while the provider is asked.
+    const meanwhile: unknown[] = [];
+    port.answer = async () => {
+      meanwhile.push(...(await db.query('select 1 from notify.queued_notice where state = $1 and release_at <= $2', ['queued', present])).rows);
+      return { status: 'sent' };
+    };
+    expect(await late.send(p, text(), newKey(), DAY)).toEqual({ action: 'sent' });
+    const answer = port.answer;
+    port.answer = () => new NotifyError('PROVIDER_UNAVAILABLE', 'down');
+    await gate.send(p, text(), newKey(), DAY);
+    port.answer = answer;
+    expect((await late.release(later(DAY, 5 * MIN), 10)).map((r) => r.outcome)).toEqual(['sent']);
+    expect(port.asked).toHaveLength(3);
+    expect(meanwhile).toEqual([]);
+    expect(await newGate({ clock: () => NIGHT }).send(p, text(), newKey(), DAY)).toEqual({ action: 'queued', releaseAt: MORNING.toISOString() });
+  });
+
+  it('a closed member who is not erased still gets a text', async () => {
+    const p = await member();
+    await identity.setUserStatus(p, 'closed');
+    expect(await gate.send(p, text(), newKey(), DAY)).toEqual({ action: 'sent' });
+  });
+
   it('a member with two devices gets one push each', async () => {
     const p = await member({ devices: 2 });
     await identity.upsertDevice({ partyId: p, deviceId: 'no-token', firstSeenAt: DAY.toISOString(), lastSeenAt: DAY.toISOString() });
@@ -223,9 +270,27 @@ describe('NoticeGate.send (REQ-NOT-001)', () => {
     expect(port.asked).toEqual([]);
   });
 
+  it('money written as text is refused under any name, in both languages and both orders', async () => {
+    const p = await member();
+    const usd = money(123_450n, 'USD');
+    const ils = money(5_000n, 'ILS');
+    const written = [
+      noticeAmount(usd, 'en'), noticeAmount(usd, 'he'), noticeAmount(ils, 'en'), noticeAmount(ils, 'he'), `You got ${noticeAmount(ils, 'he')} today`,
+      '$5', '5$', '$ 5', '-$5', '$-5', '\u20ac20', 'US$20', '50 USD', 'USD 50', 'usd50', '50.00 ILS', 'NIS 50', '\u206650\u2069 \u20aa', '\u20aa\u00a050', '50 dollars', '50 shekels',
+      '50 \u05e9\u05f4\u05d7', '50 \u05e9"\u05d7', '50 \u05e9\u05e7\u05dc', '50 \u05d3\u05d5\u05dc\u05e8',
+    ];
+    for (const total of written) for (const at of [DAY, NIGHT]) {
+      const e = await gate.send(p, text({ data: { total } }), newKey(), at).catch((x: unknown) => x);
+      expect(e, total).toMatchObject({ code: 'VALIDATION_FAILED' });
+      expect(String(e)).not.toContain(total);
+    }
+    expect(await rows()).toEqual([]);
+    expect(port.asked).toEqual([]);
+  });
+
   it('the data of the notices sent today passes', async () => {
     const p = await member();
-    for (const data of [{ transferId: uuidv7(), reason: 'account_closed' }, { membershipId: uuidv7(), retryDays: '1, 3, 5, 7', termEnd: '2027-08-31' }, { at: NIGHT.toISOString() }, { inviteId: uuidv7() }, { name: 'רבקה' }]) {
+    for (const data of [{ transferId: uuidv7(), reason: 'account_closed' }, { membershipId: uuidv7(), retryDays: '1, 3, 5, 7', termEnd: '2027-08-31' }, { at: NIGHT.toISOString() }, { inviteId: uuidv7() }, { name: 'רבקה' }, { leftPct: '12', iccidLast4: '4821' }, { reason: 'CURRENCY_UNSUPPORTED' }, { days: '3', count: '1,200' }, { note: 'usdc_2 tails 5' }, { note: '15 Nisan' }, { note: '\u05de\u05e9\u05e7\u05dc 5' }, {}]) {
       expect(await gate.send(p, text({ data }), newKey(), NIGHT)).toMatchObject({ action: 'queued' });
     }
   });
@@ -367,11 +432,28 @@ describe('NoticeGate.release (REQ-NOT-001)', () => {
     };
     await queue(await member());
     port.answer = during({ status: 'failed', failureCode: 'UNSUBSCRIBED' });
-    await gate.release(MORNING, 1);
+    // The answer is what the row says: another claim holds it, so it is still queued.
+    expect(await outcomes(MORNING, 1)).toEqual(['failed']);
     expect(await rows()).toMatchObject([{ state: 'queued', attempts: 2 }]);
     port.answer = during({ status: 'sent' });
-    await gate.release(later(MORNING, 5 * MIN), 1);
+    expect(await outcomes(later(MORNING, 5 * MIN), 1)).toEqual(['sent']);
     expect(await rows()).toMatchObject([{ state: 'sent' }]);
+    // Ended by the other worker while this one was refused.
+    await queue(await member());
+    port.answer = async () => {
+      await db.query(`update notify.queued_notice set state = 'sent', data = '{}', amount_minor = null, currency = null, done_at = $1 where state = 'queued'`, [MORNING]);
+      return { status: 'failed', failureCode: 'UNSUBSCRIBED' };
+    };
+    expect(await outcomes(MORNING, 1)).toEqual(['sent']);
+  });
+
+  it('a move written late does not undo a later claim, and is not told as a move', async () => {
+    const p = await member();
+    await queue(p);
+    await prefs.set(p, { quietHours: { start: '22:00', end: '09:30' } }, THREE);
+    const raced = newGate({ identity: { listDevices: (id) => identity.listDevices(id), findUser: async (id) => (await db.query('update notify.queued_notice set attempts = attempts + 1'), identity.findUser(id)) } });
+    expect((await raced.release(MORNING, 1)).map((r) => r.outcome)).toEqual(['failed']);
+    expect(await rows()).toMatchObject([{ attempts: 2, release_at: later(MORNING, 5 * MIN) }]);
   });
 
   it('a run takes no more than its limit, oldest first, and starts no new notice after a minute', async () => {

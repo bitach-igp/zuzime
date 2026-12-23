@@ -35,7 +35,7 @@ run('T-1851 NoticeGate on real Postgres as club_app', () => {
     findUser: async (partyId: string) => ({ partyId, phone: '+972501234567', status: 'active' as const, roles: [], createdAt: NIGHT.toISOString() }),
     listDevices: async () => [],
   };
-  const gate = (db: Database = app) => new NoticeGate({ db, identity, port });
+  const gate = (db: Database = app) => new NoticeGate({ db, identity, port, clock: () => new Date(0) });
   const notice: GateNotice = { channel: 'sms', template: 'money.p2p_received', category: 'money', data: { transferId: uuidv7() }, amount: money(500n, 'USD') };
   const queue = async (n: number): Promise<string[]> => {
     const keys = Array.from({ length: n }, () => `pg-${uuidv7()}`);

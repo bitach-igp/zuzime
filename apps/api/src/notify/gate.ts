@@ -1,14 +1,22 @@
 // NoticeGate (T-1851, REQ-NOT-001): the one way a notice goes to a member. It applies the member's preferences by the rule of `NotifyService` (`judgeNotice`),
 // keeps a text of the night in `notify.queued_notice` until quiet hours end, and finds the address, the language and the amount's text when it sends.
 //
-// `send`: a push, and a security or emergency message on any channel, goes at once and is never stored; its sender hears of a provider failure as an error.
-// Every other text is written to the table first. In quiet hours it stays there; else the same call sends it, and the row then answers the key: whatever
-// the hour and the process, the same key gets the first outcome. A text the provider did not take stays queued and goes by `release`.
+// `send`: a push, and a security or emergency message on any channel, goes at once and is never stored. Every other text is written to the table first. In quiet
+// hours it stays there; else the same call sends it, and a text the provider did not take stays queued and goes by `release`. For a stored text the same key
+// gets the first outcome, whatever the hour and the process. For what is not stored the key is only passed on, and an adapter may or may not remember it.
+//
+// The sender can tell three ends apart. `sent`: an address took it. `dropped`: it will not go, because the member has no address or the provider refused it for
+// good (VALIDATION_FAILED, UNSUPPORTED_CHANNEL, INVALID_RECIPIENT, UNSUBSCRIBED); this is so for a security message too, and it is an answer and not an error,
+// because an error from here asks for another try. A push or a security message that failed in a way that can pass is that error, PROVIDER_UNAVAILABLE.
 //
 // `release`: one statement claims one due notice (`for update skip locked`), counts the try and moves `release_at` forward by the wait before the next; no
-// transaction is open while the provider is asked. The outcome is written after. So one worker holds a notice while that wait runs. A process that stops
-// between the claim and the outcome leaves the row queued: it is due again after that wait and is asked under the same key. An adapter that remembers the
-// key answers its first delivery; the adapters remember keys for as long as their process lives, so in another process such a notice can go a second time.
+// transaction is open while the provider is asked. The outcome is written after. So one worker holds a notice while that wait runs.
+//
+// A stored text can go twice in these cases:
+//  - the provider accepted it and its answer was lost: an adapter forgets the key on any error, so the next try sends again, in the same process too;
+//  - the process stopped after the send and before the outcome was written: the row is due again after its wait, and an adapter remembers keys only for as long
+//    as its process lives;
+//  - the send took longer than its wait (five minutes at the first try): another worker claims the row meanwhile, and its process does not know the key.
 //
 // The scan of `amount-scan.test.ts` judges the notices of the gate's callers. What the gate is given it checks here, when it runs: no address, no token and
 // no money in `data`, and `amount` becomes text by `noticeAmount` only.
@@ -25,7 +33,7 @@ export const MAX_TRIES = 8;
 /** After the first try; it doubles with each, and it is also the time one send may take before another worker may claim the notice. */
 export const FIRST_WAIT_MS = 5 * 60_000;
 const GIVE_UP_MS = 48 * 3_600_000;
-/** A run starts no notice after this long, so the waits it writes, counted from its `now`, stay well ahead of the clock. */
+/** A run starts no notice after this long. */
 const RUN_MS = 60_000;
 const MAX_DATA_BYTES = 2_048;
 const MAX_KEY = 300;
@@ -53,6 +61,8 @@ export interface GateDeps {
   db: Database;
   identity: Pick<IdentityRepository, 'findUser' | 'listDevices'>;
   port: NotifyPort;
+  /** The present time. A `now` behind it is not used, see `present`. */
+  clock: () => Date;
   /** A clock that only runs forward, for the length of a run. */
   elapsedMs?: () => number;
 }
@@ -83,17 +93,21 @@ const ADDRESS = /\S@\S|\+\d{7}|PushToken\[|\beyJ[\w-]+\./i;
 const PLAIN = /\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b\d{4}-\d\d-\d\d(?:T[\d:.]+(?:Z|[+-]\d\d:\d\d))?/gi;
 const LOOSE = /(?<!\w)\d(?:[\s().-]*\d){8,}(?!\w)|[\w-]{32,}|:\/\//;
 const MONEY = /minor|amount|currency/i;
+/** Money written out: a currency sign, code or word beside a number, in either order, with what `noticeAmount` and a person put between them. */
+const UNIT = String.raw`(?:\p{Sc}|(?<!\p{L})(?:USD|ILS|NIS|EUR|GBP|dollars?|shekels?|\u05e9\u05e7\u05dc(?:\u05d9\u05dd)?|\u05d3\u05d5\u05dc\u05e8(?:\u05d9\u05dd)?)(?!\p{L})|\u05e9(?:["\u05f4\u201d]|''|\u05f3\u05f3)\u05d7)`;
+const BESIDE = String.raw`[\s\p{Cf}.,'+\-\u2212]*`;
+const PRICE = new RegExp(`${UNIT}${BESIDE}\\p{Nd}|\\p{Nd}${BESIDE}${UNIT}`, 'iu');
 
 /** Throws on what a row must never hold. The error names the field, never its value. */
 function check(n: GateNotice, key: string): void {
   if (n.amount && isNegative(n.amount)) refuse('its amount is negative');
   if (!/^[\w.-]{1,80}$/.test(n.template)) refuse('its template is not a name');
   if (key.length === 0 || key.length > MAX_KEY || ADDRESS.test(key)) refuse('its key');
+  if (Buffer.byteLength(JSON.stringify(n.data)) > MAX_DATA_BYTES) refuse('its data is too long');
   for (const [name, value] of Object.entries(n.data)) {
-    if (MONEY.test(name)) refuse('money in its data');
+    if (MONEY.test(name) || PRICE.test(value)) refuse('money in its data');
     for (const s of [name, value]) if (ADDRESS.test(s) || LOOSE.test(s.replace(PLAIN, ' '))) refuse('its data looks like an address or a token');
   }
-  if (Buffer.byteLength(JSON.stringify(n.data)) > MAX_DATA_BYTES) refuse('its data is too long');
 }
 
 const TRANSIENT: readonly (string | undefined)[] = ['RATE_LIMITED', 'PROVIDER_UNAVAILABLE'];
@@ -108,9 +122,16 @@ export class NoticeGate {
     this.elapsedMs = deps.elapsedMs ?? (() => performance.now());
   }
 
-  /** Not inside a transaction: it asks the provider. */
-  async send(partyId: string, n: GateNotice, key: string, now: Date): Promise<GateOutcome> {
+  /** The later of `now` and the clock. The waits are counted from it, so a caller's old `now` never leaves a row due while its own send runs. */
+  private present(now: Date): Date {
+    const clock = this.d.clock();
+    return clock > now ? clock : now;
+  }
+
+  /** `asOf` is the present time. Not inside a transaction: it asks the provider. */
+  async send(partyId: string, n: GateNotice, key: string, asOf: Date): Promise<GateOutcome> {
     check(n, key);
+    const now = this.present(asOf);
     const stored = n.channel !== 'push' && !BYPASS_QUIET.has(n.category);
     const first = stored ? await this.answered(key) : undefined;
     if (first) return first;
@@ -135,11 +156,12 @@ export class NoticeGate {
     return (await this.answered(key))!;
   }
 
-  /** Sends what is due at `now`, at most `limit` notices, oldest first. */
-  async release(now: Date, limit: number): Promise<Released[]> {
+  /** Sends what is due at `asOf`, the present time: at most `limit` notices, oldest first. */
+  async release(asOf: Date, limit: number): Promise<Released[]> {
     const out: Released[] = [];
     const started = this.elapsedMs();
     while (out.length < limit && this.elapsedMs() - started < RUN_MS) {
+      const now = this.present(asOf);
       const row = await this.claim(now);
       if (!row) break;
       out.push({ id: row.id, template: row.template, outcome: await this.attempt(row, now, true) });
@@ -150,8 +172,8 @@ export class NoticeGate {
   private async claim(now: Date): Promise<Row | undefined> {
     const r = await this.d.db.query<Row>(
       `update notify.queued_notice q set attempts = q.attempts + 1, release_at = $1::timestamptz + $2::int * power(2, q.attempts) * interval '1 millisecond'
-         from (select id from notify.queued_notice where state = 'queued' and release_at <= $1 order by release_at, id limit 1 for update skip locked) due
-        where q.id = due.id returning ${ROW}`,
+        where q.id = (select id from notify.queued_notice where state = 'queued' and release_at <= $1 order by release_at, id limit 1 for update skip locked)
+        returning ${ROW}`,
       [now, FIRST_WAIT_MS],
     );
     return r.rows[0];
@@ -166,8 +188,8 @@ export class NoticeGate {
         if (verdict.action === 'suppress') return await this.settle(row, 'dropped', now);
         // A member with no address is dropped before any move, so an erased member's notice ends at its first release.
         if (verdict.action === 'wait' && (await this.addresses(row.party_id, row.channel)).length > 0) {
-          await this.d.db.query(`update notify.queued_notice set release_at = $3, attempts = attempts - 1 where id = $1 and state = 'queued' and attempts = $2`, [row.id, row.attempts, verdict.releaseAt]);
-          return 'moved';
+          const moved = await this.d.db.query(`update notify.queued_notice set release_at = $3, attempts = attempts - 1 where id = $1 and state = 'queued' and attempts = $2`, [row.id, row.attempts, verdict.releaseAt]);
+          return moved.rowCount > 0 ? 'moved' : await this.stands(row);
         }
       }
       const notice = { ...row, ...(row.amount_minor !== null && row.currency !== null ? { amount: money(BigInt(row.amount_minor), row.currency) } : {}) };
@@ -180,13 +202,20 @@ export class NoticeGate {
   }
 
   /** Ends the notice and clears what it held. A send is recorded whoever claimed the row since; a drop only by the claim that decided it. */
-  private async settle(row: Row, state: 'sent' | 'dropped', now: Date): Promise<'sent' | 'dropped'> {
-    await this.d.db.query(
+  private async settle(row: Row, state: 'sent' | 'dropped', now: Date): Promise<Released['outcome']> {
+    const ended = await this.d.db.query(
       `update notify.queued_notice set state = $3::notify.notice_state, data = '{}', amount_minor = null, currency = null, done_at = $4
         where id = $1 and state = 'queued' and ($3 = 'sent' or attempts = $2)`,
       [row.id, row.attempts, state, now],
     );
-    return state;
+    return ended.rowCount > 0 ? state : await this.stands(row);
+  }
+
+  /** What the row says when a later claim has taken it: how that one ended it, or `failed` while it is still queued. */
+  private async stands(row: Row): Promise<Released['outcome']> {
+    const r = await this.d.db.query<{ state: 'queued' | 'sent' | 'dropped' }>('select state from notify.queued_notice where id = $1', [row.id]);
+    const state = r.rows[0]?.state ?? 'queued';
+    return state === 'queued' ? 'failed' : state;
   }
 
   /** What the key was answered first, if it was. */
@@ -201,7 +230,10 @@ export class NoticeGate {
     return judgeNotice(n.channel, n.category, now, (await this.preferences.get(partyId)) ?? DEFAULT_PREFERENCES);
   }
 
-  /** Where a member is reached now: every device with a token, each with its id for the key, or the phone. No e-mail address is kept for a member. */
+  /**
+   * Where a member is reached now: every device with a token, each with its id for the key, or the phone. No e-mail address is kept for a member.
+   * A closed member who is not erased still gets a text: a refund after the closure is such a case.
+   */
   private async addresses(partyId: string, channel: Channel): Promise<{ to: string; suffix: string }[]> {
     if (channel === 'push') return (await this.d.identity.listDevices(partyId)).flatMap((d) => (d.pushToken ? [{ to: d.pushToken, suffix: `:${d.deviceId}` }] : []));
     const phone = channel === 'email' ? undefined : (await this.d.identity.findUser(partyId))?.phone;
