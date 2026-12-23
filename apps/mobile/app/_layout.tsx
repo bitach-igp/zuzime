@@ -15,7 +15,7 @@ import { ApiProvider, SEND_CALL_TIMEOUT_MS, sdkApi, subjectOf, surfaceOn, type A
 import { Banner, Skeleton, TabBar, Txt } from '../src/components/index.ts';
 import { BottomTakenContext, AboveContext, TopTakenContext } from '../src/components/Screen.tsx';
 import { FlowEndContext } from '../src/flow-end.ts';
-import { DeclineLinkContext, FinishingSignInContext } from '../src/held-link.ts';
+import { declineLink, DeclineLinkContext, FinishingSignInContext, isTokenLink, NO_LINK, seeLink, type HeldLink } from '../src/held-link.ts';
 import { BrowserSignInProvider, type BrowserSignIn } from '../src/browser-sign-in.ts';
 import { type Now } from '../src/clock.ts';
 import { buildEnv, parseMobileConfig, type AppEnv, type MobileConfig } from '../src/config.ts';
@@ -126,7 +126,8 @@ export function guard(signedIn: boolean, segments: readonly string[], resume?: s
   // (a deep link, the URL bar, a push); they come back to where they were headed once they have accepted.
   if (consentPending) {
     if (inAuth && segments[1] === 'consent') return undefined;
-    const here = segments.length === 0 || inAuth || segments.some((x) => x.startsWith('+') || x.startsWith('[')) ? (resume ?? '/') : `/${segments.join('/')}`;
+    // A held token link is not put in an address: it is held, and "/" leads to it (T-1975).
+    const here = segments.length === 0 || inAuth || segments.some((x) => x.startsWith('+') || x.startsWith('[')) ? (resume !== undefined && !isTokenLink(resume) ? resume : '/') : `/${segments.join('/')}`;
     return `${CONSENT_HREF}?returnTo=${encodeURIComponent(here)}`;
   }
   // An invite link is read signed out and accepted signed in (T-0626), and a funder's invite (T-0309) and a funding link (T-1373) are read and
@@ -151,50 +152,24 @@ export function resumable(segments: readonly string[], params: Readonly<Record<s
 
 export function RootLayoutView({ deps, router, segments, params = {}, ready = true, restoring = false, children }: { deps: RootDeps; router: Router; segments: readonly string[]; params?: Readonly<Record<string, string | undefined>>; ready?: boolean; /** True while the launch restores the stored session (T-1251): the screen stays mounted but covered, and no redirect is made. */ restoring?: boolean; children?: ReactNode }) {
   const signedIn = deps.session.accessToken() !== undefined;
-  const subject = subjectOf(deps.session.accessToken());
-  const lastSubject = useRef(subject);
-  if (signedIn) lastSubject.current = subject;
-  // Where the member goes once signed in and past every step owed: remembered while signed out, used once.
-  const resume = useRef<string | undefined>(undefined);
-  // Set after a session expired: the one member the held address still waits for (T-1975).
-  const resumeFor = useRef<string | undefined>(undefined);
-  // A link that was declined, or whose session ended on it (T-1949): not taken up again for as long as its screen is still there.
-  const offered = resumable(segments, params);
-  const declined = useRef<string | undefined>(undefined);
-  if (offered !== declined.current) declined.current = undefined;
-  const wasSignedIn = useRef(signedIn);
-  if (wasSignedIn.current && !signedIn) {
-    // What was held for the session goes with it, and only the token links are kept from being held anew. A session that
-    // expired is the exception: its link, unless declined, waits for that member and no other.
-    const link = offered?.startsWith('/(auth)/') ? offered : undefined;
-    const kept = deps.sessionExpired?.() && lastSubject.current ? (resume.current ?? (link === declined.current ? undefined : link)) : undefined;
-    resume.current = kept;
-    resumeFor.current = kept === undefined ? undefined : lastSubject.current;
-    declined.current = kept === undefined ? link : undefined;
-  }
-  if (!signedIn && declined.current === undefined && offered !== undefined) {
-    // Another link opened while signed out is for whoever signs in next.
-    if (offered !== resume.current) resumeFor.current = undefined;
-    resume.current = offered;
-  }
-  if (signedIn && resumeFor.current !== undefined) {
-    if (resumeFor.current !== subject) resume.current = undefined;
-    resumeFor.current = undefined;
-  }
-  const decline = useCallback(() => {
-    declined.current = offeredNow.current;
-    resume.current = undefined;
+  const pendingConsent = useStore(deps.consent).pending;
+  // The sign-in screen is finishing a sign-in (T-1975): it walks the steps owed itself, and nothing moves it meanwhile. It is
+  // over once the screen has sent the member on and they are seen off the sign-in screen, wherever they went from it before.
+  const finishing = useRef<'walking' | 'sent' | undefined>(undefined);
+  const onSignIn = segments[0] === '(auth)' && segments[1] === 'sign-in';
+  if (!signedIn || (finishing.current === 'sent' && !onSignIn)) finishing.current = undefined;
+  const finishingSignIn = useCallback(() => {
+    finishing.current = 'walking';
+    return () => void (finishing.current = 'sent');
   }, []);
+  // The link held for after sign-in (T-1949, T-1975): every change to it is in `src/held-link.ts`.
+  const offered = resumable(segments, params);
+  const link = useRef<HeldLink>(NO_LINK);
+  link.current = seeLink(link.current, { screen: offered, signedIn, member: subjectOf(deps.session.accessToken()), expired: deps.sessionExpired?.() ?? false, waiting: pendingConsent || finishing.current !== undefined });
   const offeredNow = useRef(offered);
   offeredNow.current = offered;
-  const pendingConsent = useStore(deps.consent).pending;
-  // Used once the member is on that screen, and not before: a render that comes ahead of the move asks for the same move.
-  if (signedIn && !pendingConsent && offered !== undefined && offered === resume.current) resume.current = undefined;
-  // The sign-in screen is finishing a sign-in (T-1975): it walks the steps owed itself, and nothing moves it meanwhile.
-  const onSignIn = segments[0] === '(auth)' && segments[1] === 'sign-in';
-  const finishing = useRef(false);
-  if (!onSignIn) finishing.current = false;
-  const finishingSignIn = useCallback(() => void (finishing.current = true), []);
+  const decline = useCallback(() => void (link.current = declineLink(link.current, offeredNow.current)), []);
+  const wasSignedIn = useRef(signedIn);
   const [received, setReceived] = useState(0);
   // Who is signed in, for the request-link entry: a link never passes from one account to another (see `createLinkEntry`).
   const account = signedIn ? (subjectOf(deps.session.accessToken()) ?? 'signed-in') : undefined;
@@ -222,7 +197,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
   useEffect(() => {
     if (entry && settled && account) void entry.settle(account);
   }, [entry, settled, account, received, segments.join('/')]);
-  const target = signedIn && finishing.current ? undefined : guard(signedIn, segments, resume.current, pendingConsent);
+  const target = signedIn && finishing.current ? undefined : guard(signedIn, segments, link.current.held, pendingConsent);
   // The stored appearance (T-1021): read once per sign-in, held back for at most APPEARANCE_HOLD_MS behind a neutral
   // system-themed frame, and written to the shared store even when it arrives later (the mode then switches once).
   // Signed out there is no account, so the system decides and the store goes back to `system`.

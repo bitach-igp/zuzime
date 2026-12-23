@@ -42,6 +42,8 @@ interface Owes {
   profile?: boolean;
   /** Accepting finds the session expired: the refresh is refused and the request fails. */
   onAccept?: () => void;
+  /** Holds back the read of what is owed. */
+  consentRead?: Promise<void>;
 }
 
 /** The server as these flows read it. Anything not named never answers. */
@@ -73,7 +75,10 @@ function fakeApi(owes: Owes, member: () => string) {
     social: { providers: async () => ({ providers: [] }) },
     legal: {
       documents: async () => ({ items: [doc] }),
-      mine: async () => ({ accepted: [], pending: owed.consent ? [doc] : [] }),
+      mine: async () => {
+        await owes.consentRead;
+        return { accepted: [], pending: owed.consent ? [doc] : [] };
+      },
       record: async () => {
         owed.consent = false;
         return { accepted: [] };
@@ -92,12 +97,16 @@ function fakeApi(owes: Owes, member: () => string) {
 
 const parse = (path: string) => {
   const [route = '', query = ''] = path.split('?');
-  return { segments: route.split('/').filter(Boolean), params: Object.fromEntries(new URLSearchParams(query)) };
+  const segments = route.split('/').filter(Boolean);
+  if (segments[0] === 'connect' && segments[1]) return { segments: ['connect', '[id]'], params: { id: segments[1] } };
+  return { segments, params: Object.fromEntries(new URLSearchParams(query)) };
 };
 
-async function open(name: Link, owes: Owes = {}, opts: { signedInAs?: string; platform?: object } = {}) {
+async function open(name: Link, owes: Owes = {}, opts: { signedInAs?: string; platform?: object; at?: string } = {}) {
   const { RootLayoutView, createRootDeps } = await layout();
   const deps = createRootDeps(config, opts.platform ?? {});
+  /** The app's own client, for a request that goes through the real refresh. */
+  const client = deps.api;
   let member = opts.signedInAs ?? 'member-a';
   deps.api = fakeApi(owes, () => member) as typeof deps.api;
   deps.authenticator = { create: async () => ({}), get: async () => ({}) } as unknown as typeof deps.authenticator;
@@ -106,7 +115,7 @@ async function open(name: Link, owes: Owes = {}, opts: { signedInAs?: string; pl
   for (const n of [...LINKS, 'sign-in', 'consent', 'profile']) {
     pages.set(n, ((await import(/* @vite-ignore */ `./(auth)/${n}.tsx`)) as { default: ComponentType }).default);
   }
-  const router = memoryRouter(linkOf(name));
+  const router = memoryRouter(opts.at ?? linkOf(name));
   const visited: string[] = [router.current()];
   const parsed = new Map<string, ReturnType<typeof parse>>();
   const at = () => {
@@ -155,10 +164,22 @@ async function open(name: Link, owes: Owes = {}, opts: { signedInAs?: string; pl
   await settle();
   return {
     deps,
+    client,
     router,
+    /** A link tapped outside the app: it comes on top of what is there. */
+    tap: async (to: string) => {
+      router.push(to);
+      await settle();
+    },
+    /** The phone's back. */
+    back: async () => {
+      router.back();
+      await settle();
+    },
     visited,
     settle,
     press,
+    type,
     go,
     becomes: (sub: string) => void (member = sub),
     signIn: async () => press('signin-passkey'),
@@ -241,6 +262,7 @@ describe.each(LINKS)('a signed-out person opens (auth)/%s', (name) => {
     await act(async () => t.deps.consent.set({ pending: true }));
     t.deps.session.signIn(pair('member-a'));
     await t.settle();
+    expect(t.router.current()).toBe('/(auth)/consent?returnTo=%2F');
     await t.press('consent-accept-terms');
     await t.press('consent-continue');
     expect(t.router.current()).toBe(linkOf(name));
@@ -315,5 +337,133 @@ describe('which sessions count as expired', () => {
     expect(deps.sessionExpired?.()).toBe(false);
     deps.session.signOut();
     expect(deps.sessionExpired?.()).toBe(false);
+  });
+});
+
+const OTHER = 'tok-second-0987654321';
+const otherOf = (name: Link) => `/(auth)/${name}?token=${OTHER}`;
+const pairs = LINKS.flatMap((a) => LINKS.map((b) => [a, b] as const));
+
+describe.each(pairs)('two links, (auth)/%s then (auth)/%s', (first, second) => {
+  it('both opened signed out: the later one, and the earlier never after it', async () => {
+    const t = await open(first);
+    await t.tap(otherOf(second));
+    await t.press(START[second]);
+    await t.signIn();
+    expect(t.router.current()).toBe(otherOf(second));
+    await t.go('/');
+    expect(t.router.current()).toBe(HOME);
+  });
+
+  it('the second tapped on the profile step is opened, and the first is not after it', async () => {
+    const t = await open(first, { profile: true });
+    await t.press(START[first]);
+    await t.signIn();
+    await t.tap(otherOf(second));
+    expect(t.router.current()).toBe(otherOf(second));
+    await t.go('/');
+    expect(t.router.current()).toBe(HOME);
+  });
+
+  it('the second tapped on the consent screen is landed on, and is in no address on the way', async () => {
+    const t = await open(first, { consent: true });
+    await t.press(START[first]);
+    await t.signIn();
+    const from = t.visited.length;
+    await t.tap(otherOf(second));
+    expect(t.router.current()).toBe('/(auth)/consent?returnTo=%2F');
+    await t.clearSteps();
+    expect(t.router.current()).toBe(otherOf(second));
+    expect(t.visited.slice(from).filter((p) => p.includes('tok-'))).toEqual([otherOf(second), otherOf(second)]);
+    await t.go('/');
+    expect(t.router.current()).toBe(HOME);
+  });
+});
+
+describe.each(LINKS)('the phone’s back on the way, (auth)/%s', (name) => {
+  it('back before signing in keeps the link', async () => {
+    const t = await open(name);
+    await t.press(START[name]);
+    await t.back();
+    await t.press(START[name]);
+    await t.signIn();
+    expect(t.router.current()).toBe(linkOf(name));
+  });
+
+  it('a code step given up keeps the link', async () => {
+    const t = await open(name);
+    await t.press(START[name]);
+    await t.press('signin-to-signup');
+    await t.type('signin-phone', '+972500000000');
+    await t.press('signin-send-code');
+    await t.back();
+    expect(t.router.current()).toBe(linkOf(name));
+    await t.press(START[name]);
+    await t.signIn();
+    expect(t.router.current()).toBe(linkOf(name));
+  });
+
+  it.each([
+    { consent: false, profile: false },
+    { consent: true, profile: false },
+    { consent: false, profile: true },
+  ])('back to the link while what is owed is being read (consent $consent, profile $profile): not used up', async (owes) => {
+    let release = () => undefined as void;
+    const consentRead = new Promise<void>((r) => (release = () => r()));
+    const t = await open(name, { ...owes, consentRead });
+    await t.press(START[name]);
+    await t.signIn();
+    await t.back();
+    expect(t.router.current()).toBe(linkOf(name));
+    release();
+    await t.settle();
+    await t.clearSteps();
+    expect(t.router.current()).toBe(linkOf(name));
+    await t.go('/');
+    expect(t.router.current()).toBe(HOME);
+  });
+});
+
+describe('an assistant’s request is as it was', () => {
+  it.each([false, true])('it comes back after sign-in (consent owed: %s)', async (consent) => {
+    const t = await open('invite', { consent }, { at: '/connect/req-1' });
+    expect(t.router.current()).toBe('/(auth)/sign-in');
+    await t.signIn();
+    await t.clearSteps();
+    expect(t.router.current()).toBe('/connect/req-1');
+    await t.go('/');
+    expect(t.router.current()).toBe(HOME);
+  });
+});
+
+describe('a refresh the server refuses, on the link screen', () => {
+  const START_AT = Date.parse('2026-11-01T09:00:00.000Z');
+  function phone() {
+    const items = new Map<string, string>();
+    const secureStore: SecureKeyStore = { WHEN_UNLOCKED_THIS_DEVICE_ONLY: 6, getItem: (k) => items.get(k) ?? null, setItem: (k, v) => void items.set(k, v), deleteItemAsync: async (k) => void items.delete(k) };
+    const native = { secureStore, passkey: {}, device: { info: {} }, push: { token: async () => undefined, onTokenChange: () => () => undefined } } as unknown as NativeBindings;
+    const clock = { at: START_AT };
+    const refused = (async () => new Response(JSON.stringify({ type: 'about:blank', title: 'UNAUTHENTICATED', status: 401, code: 'UNAUTHENTICATED' }), { status: 401 })) as typeof globalThis.fetch;
+    return { clock, platform: { native, fetch: refused, now: () => new Date(clock.at) } };
+  }
+
+  async function refusedOn(next: string) {
+    const p = phone();
+    const t = await open('invite', {}, { signedInAs: 'member-a', platform: p.platform });
+    p.clock.at += 3_600_000;
+    await t.client.status.get().catch(() => undefined);
+    await t.settle();
+    expect(t.deps.session.accessToken()).toBeUndefined();
+    t.becomes(next);
+    await t.go('/(auth)/sign-in');
+    await t.signIn();
+    return t.router.current();
+  }
+
+  it('keeps the link for the same member', async () => {
+    expect(await refusedOn('member-a')).toBe(linkOf('invite'));
+  });
+  it('gives it to no other', async () => {
+    expect(await refusedOn('member-b')).toBe(HOME);
   });
 });

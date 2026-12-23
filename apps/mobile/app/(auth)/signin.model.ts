@@ -43,8 +43,9 @@ export interface SignInDeps {
   locale: Locale;
   deviceName?: string | undefined;
   homeHref?: string | undefined;
-  /** Called as a sign-in succeeds, before the session changes (T-1975): the layout waits while this model walks the steps owed. */
-  finishing?: (() => void) | undefined;
+  /** Called as a sign-in succeeds, before the session changes (T-1975): the layout waits while this model walks the steps
+   * owed. What it answers is called once the member has been sent on. */
+  finishing?: (() => () => void) | undefined;
   /** The terms check after sign-in (T-0062): a member owing a consent goes to the consent screen first, then on to `homeHref`. */
   legal?: Pick<LegalApi, 'mine'> | undefined;
   /** Held while a consent is owed, so the route guard keeps the member on the consent screen. */
@@ -160,7 +161,7 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
   };
 
   const finish = (tokens: { accessToken: string; refreshToken: string; accessExpiresAt: string; restrictedUntil?: string }) => {
-    deps.finishing?.();
+    const done = deps.finishing?.();
     deps.session.signIn(tokens);
     store.patch({ mode: 'done', busy: false, socialRunning: undefined, error: undefined, recoveryHold: tokens.restrictedUntil !== undefined, code: '' });
     // Signed in either way (a restricted recovery included). The order is consent (if owed), then the profile (if unset and
@@ -168,8 +169,12 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
     // when there is nothing to ask; no step sends the member back to an earlier one. "Home" here is "/": the root layout
     // decides where that leads (T-1975).
     const profile = deps.profile;
-    const next = (): void => void (profile ? routeIfProfileUnset({ profile, router: deps.router }, home).then((routed) => (routed ? undefined : deps.router.replace(home))) : deps.router.replace(home));
-    if (deps.legal && deps.gate) void routeIfPending({ legal: deps.legal, router: deps.router, gate: deps.gate }, profile ? href(PROFILE_HREF, { returnTo: home }) : home).then((routed) => (routed ? undefined : next()));
+    const goHome = () => {
+      deps.router.replace(home);
+      done?.();
+    };
+    const next = (): void => void (profile ? routeIfProfileUnset({ profile, router: deps.router }, home).then((routed) => (routed ? done?.() : goHome())) : goHome());
+    if (deps.legal && deps.gate) void routeIfPending({ legal: deps.legal, router: deps.router, gate: deps.gate }, profile ? href(PROFILE_HREF, { returnTo: home }) : home).then((routed) => (routed ? done?.() : next()));
     else next();
   };
 
