@@ -562,10 +562,19 @@ describe('TST-PAY-005 one key for one intent (T-1937)', () => {
 
   it('after "closed" the next send has a new key', async () => {
     const { w, t, key } = await lostSend();
-    expect(await t.sends.checkAndStop()).toEqual({ kind: 'nothing_sent' });
+    // On web another tab may have been at this key, so the member is asked to look first (T-1974).
+    expect(await t.sends.checkAndStop()).toEqual({ kind: 'nothing_sent', lookFirst: true });
     await seen(t);
     await t.sends.send(A());
     expect(w.moneyCalls().at(-1)!.key).not.toBe(key);
+  });
+
+  it('a phone has no other tab: "Check and stop" says plainly that nothing was sent', async () => {
+    const w = world();
+    const t = w.tab({ locks: 'phone' });
+    w.answer.send = 'lost';
+    await t.sends.send(A());
+    expect(await t.sends.checkAndStop()).toEqual({ kind: 'nothing_sent' });
   });
 
   it('a failed, refused or lost "Check and stop" can be pressed again', async () => {
@@ -1202,6 +1211,63 @@ describe('TST-PAY-005 I: two tabs on web', () => {
   });
 });
 
+describe('TST-PAY-005 I: the purse and the browser lock (T-1974)', () => {
+  const run = async () => 'paid';
+
+  it('a purse payment is told "busy" while another tab has a send out, also when it cannot read the record', async () => {
+    const w = world();
+    const a = w.tab();
+    const b = w.tab();
+    w.answer.send = 'hang';
+    void a.sends.send(A());
+    await tick();
+    w.d.fault.read = true;
+    await expect(b.sends.pass(run)).rejects.toMatchObject({ why: 'busy' });
+  });
+
+  it('and no send starts in another tab while a purse payment is out', async () => {
+    const w = world();
+    const a = w.tab();
+    const b = w.tab();
+    let done!: () => void;
+    const paying = a.sends.pass(() => new Promise<void>((r) => (done = r)));
+    await tick();
+    expect((await b.sends.send(A())).kind).toBe('busy');
+    done();
+    await paying;
+    expect((await b.sends.send(A())).kind).toBe('sent');
+  });
+
+  it('a store that stays broken does not keep the member from the purse', async () => {
+    const w = world();
+    w.d.fault.read = w.d.fault.write = true;
+    await expect(w.tab().sends.pass(run)).resolves.toBe('paid');
+    await expect(w.tab({ locks: 'none' }).sends.pass(run)).resolves.toBe('paid');
+  });
+
+  it('a lock request that throws does not keep the member from the purse, and a purse call that fails is made once', async () => {
+    const w = world();
+    const session = memorySession('device-1');
+    session.signIn(tokens(MEMBER));
+    const sends = createPerDiemSends({ api: w.api, openSends: createOpenSends(w.d.store), session, locks: { request: () => Promise.reject(new Error('SecurityError')) } });
+    await expect(sends.pass(run)).resolves.toBe('paid');
+    const fails = vi.fn(async () => Promise.reject(lost()));
+    await expect(w.tab().sends.pass(fails)).rejects.toThrow('the connection was lost');
+    expect(fails).toHaveBeenCalledTimes(1);
+  });
+
+  it('a key written while the lock was being granted stops the purse payment', async () => {
+    const w = world();
+    const session = memorySession('device-1');
+    session.signIn(tokens(MEMBER));
+    const late: WebLocks = { request: async (name, _o, callback) => (w.d.items.set(RECORD, 'key-of-another-tab'), callback({ name })) };
+    const sends = createPerDiemSends({ api: w.api, openSends: createOpenSends(w.d.store), session, locks: late });
+    const paid = vi.fn(run);
+    await expect(sends.pass(paid)).rejects.toMatchObject({ why: 'locked' });
+    expect(paid).not.toHaveBeenCalled();
+  });
+});
+
 // ------------------------------------------------------------------ random orders of events against a server that counts payments
 
 type How = 'answer' | 'refuse' | 'passkey' | 'answer lost' | 'request late' | 'request lost';
@@ -1450,9 +1516,60 @@ async function play(steps: readonly Step[]) {
   expect(['free', 'unreadable']).toContain(last.sends.refresh().state);
 }
 
+/** Orders of events that once broke the rule, each run as it is and as the start of a search around it. */
+const UNWRITTEN: Step[] = [
+  { do: 'send', tab: 0, intent: 1, how: 'request late', dismiss: false },
+  { do: 'fault', fault: 'write', on: true },
+  { do: 'stop', tab: 1, how: 'answer', dismiss: true },
+  { do: 'purse', tab: 1, intent: 1 },
+];
+const ASK: Step = { do: 'stop', tab: 0, how: 'answer', dismiss: false };
+const FIXED: readonly (readonly [string, readonly Step[]])[] = [
+  ['a key another tab stopped and could not write off: the first tab is not told plainly that nothing was sent (T-1974)', [...UNWRITTEN, ASK]],
+  ['nor once the store takes writes again, when nothing on the record says another tab was there (T-1974)', [...UNWRITTEN, { do: 'fault', fault: 'write', on: false }, ASK]],
+  [
+    'no purse payment runs while another tab waits on its passkey, the record unread (T-1974)',
+    [
+      { do: 'send', tab: 1, intent: 1, how: undefined, dismiss: false },
+      { do: 'fault', fault: 'read', on: true },
+      { do: 'purse', tab: 0, intent: 1 },
+      { do: 'fault', fault: 'read', on: false },
+      { do: 'deliver', how: 'passkey' },
+    ],
+  ],
+  [
+    'a paid send nobody saw, stopped by the other tab, which then loses a send of its own (T-1974)',
+    [
+      { do: 'send', tab: 1, intent: 0, how: undefined, dismiss: false },
+      { do: 'close', tab: 1 },
+      { do: 'deliver', how: 'answer' },
+      { do: 'stop', tab: 0, how: 'answer', dismiss: true },
+      { do: 'send', tab: 0, intent: 0, how: 'request lost', dismiss: false },
+      { do: 'stop', tab: 1, how: 'answer', dismiss: false },
+    ],
+  ],
+];
+
+type Edit = { kind: 'insert' | 'replace' | 'remove'; at: number; step: Step };
+const edit: fc.Arbitrary<Edit> = fc.record({ kind: fc.constantFrom<Edit['kind']>('insert', 'replace', 'remove'), at: fc.nat(1000), step });
+/** A fixed case with up to three steps of it added, changed or taken out. */
+const nearFixed = fc.tuple(fc.constantFrom(...FIXED.map(([, steps]) => steps)), fc.array(edit, { minLength: 1, maxLength: 3 })).map(([base, edits]) => {
+  const steps = [...base];
+  for (const e of edits) steps.splice(e.at % (steps.length + (e.kind === 'insert' ? 1 : 0) || 1), e.kind === 'insert' ? 0 : 1, ...(e.kind === 'remove' ? [] : [e.step]));
+  return steps;
+});
+
 describe('TST-PAY-005 any order of taps, answers, closed screens, restarts, sign-outs, tabs and store faults (T-1937)', () => {
   it('never starts an unwarned second payment, and never leaves the member without a way out', { timeout: 240_000 }, async () => {
     await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 30, size: 'max' }), play), { numRuns: 4000 });
+  });
+
+  it.each(FIXED)('%s', async (_, steps) => {
+    await play(steps);
+  });
+
+  it('nor in any order a few steps away from those', { timeout: 240_000 }, async () => {
+    await fc.assert(fc.asyncProperty(nearFixed, play), { numRuns: 5000 });
   });
 
   it('nor when two tabs take turns closing and sending', { timeout: 240_000 }, async () => {
