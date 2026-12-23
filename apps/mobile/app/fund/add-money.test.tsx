@@ -566,6 +566,18 @@ describe('P07 the look of adding money (T-1953, TST-UX-001)', () => {
     expect(chosen()).toEqual(['ach']);
   });
 
+  it('on a phone too, each segment keeps the name its button had', async () => {
+    phone.os = 'android';
+    try {
+      mount(settled);
+      await screen.findByTestId('fund-method-card');
+      const name = (id: string) => screen.getByTestId(id).getAttribute('aria-label');
+      expect(['fund-currency-USD', 'fund-purse-ILS', 'fund-method-card'].map(name)).toEqual(['USD', COPY.en['fund.purse.ILS'], COPY.en['fund.method.card']]);
+    } finally {
+      phone.os = 'web';
+    }
+  });
+
   it('the member is chosen on rows, spoken as selected', async () => {
     mount(settled, { members: [{ partyId: 'p1', self: true }, { partyId: 'p2', self: false, name: 'Noa' }] });
     const row = (id: string) => screen.getByTestId(`fund-member-${id}`).getAttribute('aria-pressed');

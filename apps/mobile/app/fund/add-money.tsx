@@ -48,7 +48,7 @@ const dateText = (iso: string, locale: Locale): string => new Date(iso).toLocale
 
 /** Two or three choices side by side; more are rows, the chosen one spoken as selected. */
 function Choice<T extends string>({ name, options, value, label, onChoose, testID }: { name: string; options: readonly T[]; value: T; label: (o: T) => string; onChoose: (o: T) => void; testID: string }) {
-  if (options.length <= 3) return <SegmentedControl label={name} value={value} onChange={onChoose} options={options.map((o) => ({ value: o, label: label(o), testID: `${testID}-${o}` }))} />;
+  if (options.length <= 3) return <SegmentedControl plainNames label={name} value={value} onChange={onChoose} options={options.map((o) => ({ value: o, label: label(o), testID: `${testID}-${o}` }))} />;
   return (
     <View>
       {options.map((o) => (

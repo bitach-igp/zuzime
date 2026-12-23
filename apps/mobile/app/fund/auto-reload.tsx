@@ -60,7 +60,7 @@ export function AutoReloadView({ model }: { model: AutoReloadModel }) {
       {s.needsStepUp ? <Banner tone="info" body={t('reload.stepUp', locale)} testID="reload-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="reload-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="reload-notice" /> : null}
-      <SegmentedControl label={t('fund.purse.label', locale)} value={s.purse} onChange={(c) => void model.setPurse(c)} options={CURRENCIES.map((c) => ({ value: c, label: t(`fund.purse.${c}`, locale), testID: `reload-purse-${c}` }))} />
+      <SegmentedControl plainNames label={t('fund.purse.label', locale)} value={s.purse} onChange={(c) => void model.setPurse(c)} options={CURRENCIES.map((c) => ({ value: c, label: t(`fund.purse.${c}`, locale), testID: `reload-purse-${c}` }))} />
       <Card testID="reload-rule">
         <Row>
           <Badge label={t(s.rule?.enabled ? 'reload.status.on' : 'reload.status.off', locale)} tone={s.rule?.enabled ? 'success' : 'neutral'} testID="reload-status" />
@@ -75,7 +75,7 @@ export function AutoReloadView({ model }: { model: AutoReloadModel }) {
       </Card>
       <Card>
         <Txt variant="caption" tone="secondary">{t('reload.method.label', locale)}</Txt>
-        <SegmentedControl label={t('reload.method.label', locale)} value={s.method} onChange={model.setMethod} options={RELOAD_METHODS.map((m) => ({ value: m, label: t(`fund.method.${m}`, locale), testID: `reload-method-${m}` }))} />
+        <SegmentedControl plainNames label={t('reload.method.label', locale)} value={s.method} onChange={model.setMethod} options={RELOAD_METHODS.map((m) => ({ value: m, label: t(`fund.method.${m}`, locale), testID: `reload-method-${m}` }))} />
         {s.savedMethods.length === 0 && !s.paymentMethodId ? (
           <Banner tone="warning" body={t('reload.method.none', locale)} testID="reload-no-method" />
         ) : (
