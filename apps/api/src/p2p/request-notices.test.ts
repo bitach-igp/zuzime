@@ -16,8 +16,8 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { HOLD_MS } from './holds.ts';
 import { SYSTEM_ACTOR } from './opt-out.ts';
-import { REQUEST_DECLINED_TEMPLATE, REQUEST_RECEIVED_TEMPLATE, REQUEST_TEXTS_PER_DAY } from './request-notices.ts';
-import { MAX_PARTICIPANTS, payKey, type PaymentRequestView, type SplitView } from './requests.ts';
+import { PaymentRequestNotices, REQUEST_DECLINED_TEMPLATE, REQUEST_RECEIVED_TEMPLATE, REQUEST_TEXTS_PER_DAY } from './request-notices.ts';
+import { MAX_PARTICIPANTS, payKey, REQUEST_TTL_MS, type PaymentRequestView, type SplitView } from './requests.ts';
 import { RECEIVED_TEMPLATE, runSend } from './send.ts';
 
 let db: TestDatabase;
@@ -154,7 +154,8 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
       });
       const r = await ask(a, b);
       await decline(b, r.id);
-      expect(seen).toEqual([[0, 'open'], [0, 'declined']]);
+      expect((await call(a, 'POST', '/v1/splits', { total: ils('9000'), participants: [b.id] })).status).toBe(201);
+      expect(seen).toEqual([[0, 'open'], [0, 'declined'], [0, 'open']]);
     });
 
     it('goes at once in quiet hours and to a member who turned money messages off, as the text of a received payment does', async () => {
@@ -166,8 +167,99 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
     });
   });
 
+  describe('a run that stopped before the texts', () => {
+    /** The next run ends once its requests are stored, before it tells anybody. */
+    const stopsBeforeTexts = () => vi.spyOn(PaymentRequestNotices.prototype, 'received').mockRejectedValueOnce(new Error('stopped'));
+    const post = (who: Member, to: Member, k: string) => call(who, 'POST', '/v1/requests', { payerPartyId: to.id, amount: ils('5000') }, k);
+
+    it('a create: the retry tells the payer, and a second retry does not', async () => {
+      const [a, b] = await pair();
+      const k = key();
+      stopsBeforeTexts();
+      expect((await post(a, b, k)).status).toBeGreaterThanOrEqual(500);
+      expect(await count(a)).toBe(1);
+      expect(texts(b)).toEqual([]);
+      const send = vi.spyOn(sim(), 'send');
+      const r = await post(a, b, k);
+      expect(r.status).toBe(201);
+      expect(texts(b)).toMatchObject([{ template: REQUEST_RECEIVED_TEMPLATE, data: { requestId: (r.body as PaymentRequestView).id } }]);
+      await post(a, b, k);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(await count(a)).toBe(1);
+    });
+
+    it('a split: the retry tells each payer once, and a second retry nobody', async () => {
+      const [a, b, c] = [await member(), await member(), await member()];
+      const k = key();
+      const split = () => call(a, 'POST', '/v1/splits', { total: ils('9000'), participants: [b.id, c.id] }, k);
+      stopsBeforeTexts();
+      expect((await split()).status).toBeGreaterThanOrEqual(500);
+      const send = vi.spyOn(sim(), 'send');
+      for (let i = 0; i < 2; i += 1) expect((await split()).status).toBe(201);
+      expect([texts(b).length, texts(c).length]).toEqual([1, 1]);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(await count(a)).toBe(2);
+    });
+
+    it('a split that fails at the third insert leaves none, and the retry makes and tells all three once', async () => {
+      const [a, b, c, d] = [await member(), await member(), await member(), await member()];
+      const k = key();
+      const split = () => call(a, 'POST', '/v1/splits', { total: ils('20000'), participants: [b.id, c.id, d.id] }, k);
+      let inserts = 0;
+      const failing = (query: typeof db.query): typeof db.query => async (sql, params) => {
+        if (sql.includes('insert into ops.payment_request') && (inserts += 1) === 3) throw new Error('down');
+        return query(sql, params);
+      };
+      const [query, transaction] = [db.query.bind(db), db.transaction.bind(db)];
+      vi.spyOn(db, 'query').mockImplementation(failing(query) as never);
+      vi.spyOn(db, 'transaction').mockImplementation((fn) => transaction((tx) => fn({ query: failing(tx.query.bind(tx)) })));
+      expect((await split()).status).toBeGreaterThanOrEqual(500);
+      vi.restoreAllMocks();
+      expect(inserts).toBe(3);
+      expect(await count(a)).toBe(0);
+      expect([b, c, d].flatMap((m) => texts(m))).toEqual([]);
+      const r = await split();
+      expect(r.status).toBe(201);
+      expect((r.body as SplitView).requests).toHaveLength(3);
+      await split();
+      expect(await count(a)).toBe(3);
+      for (const m of [b, c, d]) expect(texts(m)).toHaveLength(1);
+    });
+
+    it('another member with the same key is refused and nobody is told; the requester\'s own retry still tells', async () => {
+      const [a, b] = await pair();
+      const other = await member();
+      const [k, s] = [key(), key()];
+      const split = (who: Member) => call(who, 'POST', '/v1/splits', { total: ils('9000'), participants: [b.id] }, s);
+      stopsBeforeTexts();
+      await post(a, b, k);
+      stopsBeforeTexts();
+      await split(a);
+      for (const r of [await post(other, b, k), await split(other)]) expect(r.body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(texts(b)).toEqual([]);
+      await post(a, b, k);
+      await split(a);
+      expect(texts(b)).toHaveLength(2);
+    });
+
+    it('a request that is no longer open, or past its 14 days, is not told on a retry', async () => {
+      const [a, b] = await pair();
+      const [k, old] = [key(), key()];
+      stopsBeforeTexts();
+      await post(a, b, k);
+      stopsBeforeTexts();
+      await post(a, b, old);
+      const { id } = (await db.query<{ id: string }>('select id from ops.payment_request where idempotency_key = $1', [k])).rows[0]!;
+      await decline(b, id);
+      expect((await post(a, b, k)).body).toMatchObject({ status: 'declined' });
+      now = new Date(T0.getTime() + REQUEST_TTL_MS);
+      expect((await post(a, b, old)).status).toBe(201);
+      expect(texts(b)).toEqual([]);
+    });
+  });
+
   describe('who gets no text', () => {
-    it('a payer whose number is on the opt-out list: the request is made as usual, and it takes none of the day\'s texts', async () => {
+    it('a payer whose number is on the opt-out list: the request is made as usual and counts as any other', async () => {
       const [a, off, b] = [await member(), await member(), await member()];
       await app.services.phoneOptOuts.record(off.phone, SYSTEM_ACTOR, now);
       const ids: string[] = [];
@@ -175,10 +267,10 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
       expect(texts(off)).toEqual([]);
       expect(((await call(off, 'GET', '/v1/requests')).body as { items: PaymentRequestView[] }).items.map((x) => x.id).sort()).toEqual(ids.sort());
       for (let i = 0; i < REQUEST_TEXTS_PER_DAY; i += 1) await ask(a, b);
-      expect(texts(b)).toHaveLength(REQUEST_TEXTS_PER_DAY);
+      expect(texts(b)).toHaveLength(REQUEST_TEXTS_PER_DAY - 3);
     });
 
-    it('a payer whose account closed while the request was being made', async () => {
+    it('a payer whose account closed while the request was being made; it counts as any other', async () => {
       const [a, b] = await pair();
       const query = db.query.bind(db);
       vi.spyOn(db, 'query').mockImplementation(async (sql, params) => {
@@ -188,6 +280,10 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
       });
       await ask(a, b);
       expect(texts(b)).toEqual([]);
+      vi.restoreAllMocks();
+      const c = await member();
+      for (let i = 0; i < REQUEST_TEXTS_PER_DAY; i += 1) await ask(a, c);
+      expect(texts(c)).toHaveLength(REQUEST_TEXTS_PER_DAY - 1);
     });
 
     it('a requester whose account is closed, on a decline and on the release of a held payment', async () => {
@@ -293,6 +389,20 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
       now = new Date(T0.getTime() + DAY);
       await ask(a, c);
       expect(texts(c)).toHaveLength(1);
+    });
+
+    it('a request made past the limit is never told: a retry after the window sends none, and a new request does', async () => {
+      const [a, b, c] = [await member(), await member(), await member()];
+      for (let i = 0; i < REQUEST_TEXTS_PER_DAY; i += 1) await ask(a, b);
+      const k = key();
+      now = new Date(T0.getTime() + DAY / 2);
+      const r = await ask(a, c, '5000', k);
+      now = new Date(T0.getTime() + DAY);
+      expect((await ask(a, c, '5000', k)).id).toBe(r.id);
+      expect(texts(c)).toEqual([]);
+      // It took none of the new day's texts.
+      for (let i = 0; i <= REQUEST_TEXTS_PER_DAY; i += 1) await ask(a, c);
+      expect(texts(c)).toHaveLength(REQUEST_TEXTS_PER_DAY);
     });
 
     it('a split that passes the limit makes every request and sends the texts that are left', async () => {

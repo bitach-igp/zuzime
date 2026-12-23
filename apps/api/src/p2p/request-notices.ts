@@ -6,9 +6,14 @@
 // reading the member's quiet hours or categories (T-1853 moves these senders behind the gate that does). A closed account gets none.
 //
 // The payer is a person another member chose, so the arrival text has two more rules. A number on the opt-out list (opt-out.ts) gets
-// none. A requester's requests send at most REQUEST_TEXTS_PER_DAY in any 24 hours, whoever they ask: each text takes a marker before it
-// is sent, counted under the requester's lock. A marker is kept whatever becomes of the text or the request, so a decline, a cancel or
-// a failure gives none back, and one request never takes two. A request past the limit is made as usual and shows in the inbox.
+// none. A requester's requests send at most REQUEST_TEXTS_PER_DAY in any 24 hours: every request takes a marker, whoever is asked,
+// counted under the requester's lock before anything else is read. A marker is kept whatever becomes of the text or the request, so a
+// decline, a cancel or a failure gives none back, and one request never takes two.
+//
+// A run that ended before the marker was taken is finished by a retry of the call: its replay hands the stored requests over again, and
+// each one that is open and has no marker is told. What remains: a text whose marker was taken and whose send failed, or whose process
+// ended before the send, is not sent again. A request past the limit is made as usual and shows in the inbox; its marker says so and
+// counts for nothing, so it is never told, by a later replay either.
 //
 // The data is the amount and the request id: never a name, a note or a link.
 import type { NotifyPort } from '@zuz/ports';
@@ -25,8 +30,10 @@ export const REQUEST_DECLINED_TEMPLATE = 'p2p.request_declined';
 /** Arrival texts the requests of one member may send in any 24 hours: the largest split tells everyone in it. */
 export const REQUEST_TEXTS_PER_DAY = MAX_PARTICIPANTS;
 const DAY_MS = 24 * 60 * 60_000;
-/** One row per arrival text: the requester, a running number, when (ms), and the request as the claim. */
+/** One row per request: the requester, a running number, when (ms), and the request as the claim. */
 const MARKER_KIND = 'request_text';
+/** The time in the marker of a request past the limit: outside every window. */
+const PAST_LIMIT = '0';
 
 interface Deps {
   db: Database;
@@ -41,15 +48,16 @@ export class PaymentRequestNotices {
     this.d = d;
   }
 
-  /** Tells each payer of these requests, which one call of one requester made. Never throws. */
+  /** Tells each payer of these requests of one requester, new or replayed: the open ones that have no marker yet. Never throws. */
   async received(requests: readonly PaymentRequest[], now: Date): Promise<void> {
     const event = 'payment_request.received_text_failed';
     const due: { payer: UserAccount; request: PaymentRequest }[] = [];
     // One at a time: they all wait for the same lock.
-    for (const request of requests) {
+    for (const request of requests.filter((r) => r.status === 'open' && Date.parse(r.expiresAt) > now.getTime())) {
       await this.quietly(event, request, async () => {
+        if (!(await this.claim(request, now))) return;
         const payer = await this.open(request.payerPartyId);
-        if (payer && !(await this.d.optOuts.isOptedOut(payer.phone)) && (await this.claim(request, now))) due.push({ payer, request });
+        if (payer && !(await this.d.optOuts.isOptedOut(payer.phone))) due.push({ payer, request });
       });
     }
     await Promise.all(due.map(({ payer, request }) => this.quietly(event, request, () => this.text(payer, REQUEST_RECEIVED_TEMPLATE, request, `request:${request.id}:received`))));
@@ -68,7 +76,7 @@ export class PaymentRequestNotices {
     return user?.status === 'closed' ? undefined : user;
   }
 
-  /** Takes one of the requester's texts for this request, or answers false. The count is read after the lock is granted. */
+  /** Takes the request's marker. True when this call took it and the requester is within the limit. The count is read after the lock is granted. */
   private claim(request: PaymentRequest, now: Date): Promise<boolean> {
     return this.d.db.transaction(async (tx) => {
       await tx.query(`select pg_advisory_xact_lock(hashtextextended('request-text:' || $1::text, 0))`, [request.requesterPartyId]);
@@ -77,8 +85,9 @@ export class PaymentRequestNotices {
         [MARKER_KIND, request.requesterPartyId, now.getTime() - DAY_MS],
       );
       const { recent, last } = r.rows[0]!;
-      if (recent >= REQUEST_TEXTS_PER_DAY) return false;
-      return putMarker(tx, { kind: MARKER_KIND, subjectId: request.requesterPartyId, seq: (last ?? 0) + 1, value: String(now.getTime()), claim: request.id });
+      const within = recent < REQUEST_TEXTS_PER_DAY;
+      const taken = await putMarker(tx, { kind: MARKER_KIND, subjectId: request.requesterPartyId, seq: (last ?? 0) + 1, value: within ? String(now.getTime()) : PAST_LIMIT, claim: request.id });
+      return taken && within;
     });
   }
 
