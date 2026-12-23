@@ -1,6 +1,6 @@
 // M27 eSIM install: one tap (iOS 17.4+ / Android), QR for another device, manual activation code.
 // Edge: install failed → help; still provisioning → preparing.
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Banner, Button, Card, QrCode, Screen, Skeleton, Txt } from '../../../src/components/index.ts';
 import { t, useLocale } from '../../../src/i18n.ts';
 import { useStore } from '../../../src/model.ts';
@@ -17,6 +17,7 @@ export function EsimInstallView({ model }: { model: EsimModel }) {
   const locale = useLocale();
   const [help, setHelp] = useState(false);
   const i = s.install;
+  useEffect(() => model.shown(), [model]);
   // The plan is bought by the time this screen shows, so every way out leads to the club (T-1958).
   const leave = useFlowEnd({ href: '/club' });
   return (
@@ -31,11 +32,17 @@ export function EsimInstallView({ model }: { model: EsimModel }) {
             <Button label={t('install.failed.link', locale)} variant="tertiary" onPress={() => setHelp(true)} testID="install-failed-link" />
           </>
         ) : (
-          <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" />
+          <>
+            <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" />
+            {s.order ? null : <Button label={t('install.failed.help', locale)} variant="tertiary" onPress={model.installFailed} testID="install-none-help" />}
+          </>
         )
       }
     >
-      {!i ? (
+      {!s.order && !i ? (
+        // Nothing is held, as after the app was closed or the page loaded again: no order can be read back, so nothing is waited for.
+        <Banner tone="info" title={t('install.none.title', locale)} body={t('install.none.body', locale)} testID="install-none" />
+      ) : !i ? (
         <>
           <Txt tone="secondary">{t('install.preparing', locale)}</Txt>
           <Skeleton />
