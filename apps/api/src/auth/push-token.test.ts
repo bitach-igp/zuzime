@@ -9,8 +9,10 @@ import { SimulatorHost } from '@zuz/simulators';
 import { createPiiCipher } from '../crypto/pii.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
+import { makeRequest } from '../test-http.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
+import { pushTokenHandlers } from './push-token.ts';
 import { generateSigningKey } from './tokens.ts';
 import { signedUp } from '../test-accounts.ts';
 
@@ -117,5 +119,46 @@ describe('T-1257: push token of the signed-in device', () => {
     expect(await tokenOf(a, 'shared-install')).toBeUndefined();
     expect(await tokenOf(a, 'a-other')).toBe(T2);
     expect((await app.services.identity.listDevices(a)).find((d) => d.deviceId === 'shared-install')).toBeDefined();
+  });
+});
+
+// The bearer is checked before the handler runs, so each request here is one that was authenticated while its session was live.
+describe('T-2009: with the session as it is (TST-AUTH-007)', () => {
+  let seq = 100;
+  async function world() {
+    const { tokens, identity } = app.services;
+    const partyId = await signedUp(identity, mk(++seq));
+    const deviceId = `install-${seq}`;
+    await seen(partyId, deviceId);
+    const pair = await tokens.issue({ partyId, deviceId });
+    const principal = await tokens.verifyAccess(pair.accessToken);
+    const send = (op: 'registerPushToken' | 'removePushToken') => pushTokenHandlers(identity)[op]!(makeRequest({ method: op === 'registerPushToken' ? 'POST' : 'DELETE', path: '/me/push-token', principal, body: { pushToken: T1 }, now }));
+    return { partyId, deviceId, pair, send, identity, tokens };
+  }
+
+  it('after a sign-out, a revoked session and a closure, neither request writes: 401, and the row keeps what it holds', async () => {
+    const changes: [string, (w: Awaited<ReturnType<typeof world>>) => Promise<unknown>][] = [
+      ['sign-out', (w) => w.tokens.signOut(w.pair.refreshToken)],
+      ['every session ended, as a recovery does', (w) => w.tokens.revokeAll(w.partyId, 'otp_recovery')],
+      ['closure', (w) => w.identity.setUserStatus(w.partyId, 'closed')],
+    ];
+    for (const [name, change] of changes) {
+      const w = await world();
+      await change(w);
+      expect(await w.send('registerPushToken'), name).toMatchObject({ status: 401, body: { code: 'UNAUTHENTICATED' } });
+      expect(await tokenOf(w.partyId, w.deviceId), name).toBeUndefined();
+      // What a later session on the device registered stays.
+      await w.identity.setPushToken(w.partyId, w.deviceId, T2);
+      for (const op of ['registerPushToken', 'removePushToken'] as const) expect(await w.send(op), `${name} ${op}`).toMatchObject({ status: 401 });
+      expect(await tokenOf(w.partyId, w.deviceId), name).toBe(T2);
+    }
+  });
+
+  it('a live session writes', async () => {
+    const w = await world();
+    expect(await w.send('registerPushToken')).toMatchObject({ status: 204 });
+    expect(await tokenOf(w.partyId, w.deviceId)).toBe(T1);
+    expect(await w.send('removePushToken')).toMatchObject({ status: 204 });
+    expect(await tokenOf(w.partyId, w.deviceId)).toBeUndefined();
   });
 });
