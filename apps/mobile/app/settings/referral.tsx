@@ -28,7 +28,7 @@ export function ReferralView({ model }: { model: ReferralModel }) {
     );
   }
   return (
-    <Screen title={t('referral.title', locale)} subtitle={t('referral.subtitle', locale)} testID="screen-referral">
+    <Screen writing={s.busy} title={t('referral.title', locale)} subtitle={t('referral.subtitle', locale)} testID="screen-referral">
       {s.status === 'loading' ? <Skeleton /> : null}
       {s.status === 'error' ? <Banner tone="danger" body={t(s.error ?? 'common.error.generic', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="referral-load-error" /> : null}
       {s.status === 'ready' && s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="referral-error" /> : null}

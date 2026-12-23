@@ -13,7 +13,7 @@ import { uuidv7 } from '@zuz/domain';
 import { createClient } from '@zuz/sdk';
 import { ApiProvider, SEND_CALL_TIMEOUT_MS, sdkApi, subjectOf, surfaceOn, type Api, type Capabilities, type SavedPaymentMethod, type ServiceStatus } from '../src/api.ts';
 import { Banner, Skeleton, TabBar, Txt } from '../src/components/index.ts';
-import { BottomTakenContext, TopTakenContext } from '../src/components/Screen.tsx';
+import { BottomTakenContext, AboveContext, TopTakenContext } from '../src/components/Screen.tsx';
 import { FlowEndContext } from '../src/flow-end.ts';
 import { BrowserSignInProvider, type BrowserSignIn } from '../src/browser-sign-in.ts';
 import { type Now } from '../src/clock.ts';
@@ -338,7 +338,6 @@ function useHeaderBack(router: Router, parent: Href | undefined) {
   if (parent === undefined) return undefined;
   return {
     off: end?.blocked === true,
-    ended: end !== undefined,
     press: () => {
       const now = flow.get();
       if (now) {
@@ -362,14 +361,18 @@ function TopOfScreen({ entry, personas, children }: { entry: LinkEntry | undefin
   const s = useStore(entry?.store ?? NO_ENTRY);
   const text = s.waiting ? t('pay.link.waitingVerify', locale) : s.message ? t(s.message.key, locale, s.message.vars) : undefined;
   const taken = !!text || personas !== undefined;
+  // The keyboard code measures the screen from its parent, so it is told how much of the window is above it.
+  const [above, setAbove] = useState(0);
   const tone = s.waiting ? 'info' : s.message?.key === 'pay.link.claimed' ? 'success' : 'warning';
   return (
     <>
-      <View style={{ paddingTop: taken ? insets.top : 0 }}>
+      <View testID="screen-top" style={{ paddingTop: taken ? insets.top : 0 }} onLayout={(e) => setAbove(e.nativeEvent.layout.height)}>
         {entry && text ? <Banner tone={tone} body={text} action={{ label: t('pay.link.dismiss', locale), onPress: entry.dismiss }} testID="link-notice" /> : null}
         {personas ? <PersonaBar picker={personas} /> : null}
       </View>
-      <TopTakenContext.Provider value={taken}>{children}</TopTakenContext.Provider>
+      <TopTakenContext.Provider value={taken}>
+        <AboveContext.Provider value={taken ? above : 0}>{children}</AboveContext.Provider>
+      </TopTakenContext.Provider>
     </>
   );
 }

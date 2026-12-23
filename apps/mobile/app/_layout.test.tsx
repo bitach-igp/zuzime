@@ -22,7 +22,20 @@ import type { SecureKeyStore } from '../src/secure-session.ts';
 
 // The phone's light or dark setting, which react-native-web reads once at load: a test sets it here instead.
 const phone = vi.hoisted(() => ({ scheme: 'light' as 'light' | 'dark' }));
-vi.mock('react-native', async (orig) => ({ ...(await orig<typeof ReactNative>()), useColorScheme: () => phone.scheme }));
+/** How far down the screen the keyboard code is told the screen starts (T-1943). */
+const keyboard = vi.hoisted(() => ({ offset: undefined as number | undefined }));
+vi.mock('react-native', async (orig) => {
+  const real = await orig<typeof ReactNative>();
+  const { createElement } = await import('react');
+  return {
+    ...real,
+    useColorScheme: () => phone.scheme,
+    KeyboardAvoidingView: ({ behavior: _behavior, keyboardVerticalOffset, ...rest }: ReactNative.KeyboardAvoidingViewProps) => {
+      keyboard.offset = keyboardVerticalOffset;
+      return createElement(real.View, rest);
+    },
+  };
+});
 /** A stand-in for the native passkey module: records the calls, answers a canned credential. */
 function fakePasskey() {
   const calls: { method: string; arg: unknown }[] = [];
@@ -2320,36 +2333,6 @@ describe('a finished flow has one way out: Done and the header back are the same
     expect(router.history).toEqual(['/pay', '/pay/amount', '/pay/confirm']);
   });
 
-  // The other calls a screen says to hold back for (T-1958), and one it says nothing about: the busy button holds then.
-  it.each([
-    ['a conversion', '/convert', async () => {
-      const { ConvertView } = await import('./convert/index.tsx');
-      const model = await still({ mode: 'ready', from: 'USD', amountText: '1', accounts: [], busy: true, converting: true });
-      return () => <ConvertView model={model} />;
-    }],
-    ['an eSIM purchase', '/club/esim', async () => {
-      const { EsimPlansView } = await import('./club/esim.tsx');
-      const model = await still({ status: 'ready', plans: [], busy: true, checkout: { plan: { sku: 's', title: 'p', price: money(100n, 'USD') }, total: money(100n, 'USD'), creditApplied: false } });
-      return () => <EsimPlansView model={model} />;
-    }],
-    ['a card report', '/card/lost', async () => {
-      const { LostCardView } = await import('./card/lost.tsx');
-      const model = await still({ mode: 'ready', busy: true }, { selected: () => undefined });
-      return () => <LostCardView model={model} />;
-    }],
-    ['adding money', '/fund/add-money', async () => {
-      const { AddMoneyView } = await import('./fund/add-money.tsx');
-      const model = await still({ mode: 'ready', currency: 'USD', purse: 'USD', amountText: '1', members: [], busy: true, method: 'card', methods: ['card'] });
-      return () => <AddMoneyView model={model} />;
-    }],
-  ])('%s on its way turns the header back off', async (_name, at, page) => {
-    const { router } = await stack(['/(tabs)/home', at], async () => ({ [at]: await page() }));
-    const back = screen.getByTestId('screen-back');
-    expect(back.getAttribute('aria-disabled')).toBe('true');
-    fireEvent.click(back);
-    expect(router.history).toEqual(['/(tabs)/home', at]);
-  });
-
   it('leaving the confirm sheet with the header back goes one step back and closes the sheet, as the phone\'s back does', async () => {
     const closeConfirm = vi.fn();
     const { router } = await stack(['/pay', '/pay/amount', '/pay/confirm'], async () => {
@@ -2361,6 +2344,151 @@ describe('a finished flow has one way out: Done and the header back are the same
     await act(async () => void fireEvent.click(screen.getByTestId('screen-back')));
     expect(router.history).toEqual(['/pay', '/pay/amount']);
     expect(closeConfirm).toHaveBeenCalledTimes(1);
+  });
+});
+
+// T-1943: back waits while a write is out, and only then. Every writing screen with a back button is mounted as it stands when ready
+// (and empty, where it has such a state), then in each of its writes, then in each read behind a button that also waits.
+type Patch = Record<string, unknown>;
+interface Held {
+  view: () => Promise<ComponentType<{ model: never }>>;
+  ready: Patch;
+  empty?: Patch;
+  extra?: () => Promise<object> | object;
+  writes: Record<string, Patch>;
+  reads?: Record<string, Patch>;
+  props?: Record<string, unknown>;
+}
+const card = { id: 'c', type: 'virtual', status: 'active', last4: '0003', controls: { atm: true, online: true, agentPurchases: { mode: 'off' }, blockedMccs: [] }, lockedByFunder: [], tokens: [] };
+const cardModel = { selected: () => card };
+const inviteForm = { memberName: '', kind: 'phone', contact: '+972' };
+const view = <T,>(load: () => Promise<T>, name: keyof T) => async () => (await load())[name] as ComponentType<{ model: never }>;
+const payForm = { currency: 'ILS', amountText: '50', recipient: 'r', note: '', busy: false };
+
+const HELD: [route: string, at: string, screen: Held][] = [
+  ['pay/confirm', '/pay/confirm', { view: view(() => import('./pay/confirm.tsx'), 'ConfirmView'), ready: sheet({}), extra: () => ({ loadContext: async () => undefined }), writes: { 'a send': { busy: true } } }],
+  ['pay/recipient', '/pay/recipient', { view: view(() => import('./pay/recipient.tsx'), 'RecipientView'), ready: { ...payForm, canInvite: true }, writes: { 'an invite': { busy: true } } }],
+  ['pay/request', '/pay/request', { view: view(() => import('./pay/request.tsx'), 'RequestView'), ready: payForm, extra: asked, writes: { 'a request': { busy: true } } }],
+  ['pay/split', '/pay/split', { view: view(() => import('./pay/split.tsx'), 'SplitView'), ready: { ...payForm, split: { totalText: '10', participants: ['p'] } }, extra: asked, writes: { 'a split': { busy: true } } }],
+  ['pay/inbox', '/pay/inbox', { view: view(() => import('./pay/inbox.tsx'), 'InboxView'), ready: { mode: 'ready', busy: false, requests: [{ id: 'q', status: 'open', payerPartyId: 'm', requesterPartyId: 'o', amount: wire('100'), expiresAt: '2026-11-02T00:00:00Z' }] }, empty: { requests: [] }, props: { me: 'm' }, writes: { 'paying, declining or cancelling a request': { busy: true } } }],
+  ['pay/request-link', '/pay/request-link', { view: view(() => import('./pay/request-link.tsx'), 'RequestLinkView'), ready: { loaded: true, off: false, links: [], currency: 'ILS', amountText: '1', note: '', busy: false }, writes: { 'making or cancelling a link': { busy: true } } }],
+  ['fund/add-money', '/fund/add-money', {
+    view: view(() => import('./fund/add-money.tsx'), 'AddMoneyView'),
+    ready: { mode: 'ready', currency: 'USD', purse: 'USD', amountText: '1', members: [], busy: false, sending: false, method: 'card', methods: ['card'] },
+    writes: { 'a load on its way': { busy: true, sending: true } },
+    reads: { 'a quote': { busy: true }, 'a pending payment being checked': { busy: true, pending: { url: 'https://pay.example' } }, 'a held payment being checked': { busy: true, held: { amount: money(100n, 'USD'), restored: true } } },
+  }],
+  ['fund/auto-reload', '/fund/auto-reload', { view: view(() => import('./fund/auto-reload.tsx'), 'AutoReloadView'), ready: { mode: 'ready', purse: 'USD', accounts: [], thresholdText: '', targetText: '', method: 'card', savedMethods: [], enabled: false, busy: false }, writes: { 'saving the rule': { busy: true } } }],
+  ['convert/index', '/convert', { view: view(() => import('./convert/index.tsx'), 'ConvertView'), ready: { mode: 'ready', from: 'USD', amountText: '1', accounts: [], busy: false }, writes: { 'a conversion': { busy: true, converting: true } }, reads: { 'a quote': { busy: true } } }],
+  ['payout/new', '/payout/new', { view: view(() => import('./payout/new.tsx'), 'NewPayoutView'), ready: { mode: 'ready', form: { holderName: '', iban: '', amountText: '', reference: '' }, errors: {}, busy: false, review: { holderName: 'n', iban: 'i', reference: 'r', amount: money(100n) } }, extra: () => ({ warnings: () => [] }), writes: { 'a payout': { busy: true } } }],
+  ['card/activate', '/card/activate', { view: view(() => import('./card/activate.tsx'), 'ActivateCardView'), ready: { mode: 'ready', cards: [card], last4: '0003', busy: false }, extra: () => cardModel, writes: { 'an activation': { busy: true } } }],
+  ['card/controls', '/card/controls', { view: view(() => import('./card/controls.tsx'), 'CardControlsView'), ready: { mode: 'ready', cards: [card], busy: false }, extra: () => cardModel, writes: { 'a control': { busy: true } } }],
+  ['card/lost', '/card/lost', { view: view(() => import('./card/lost.tsx'), 'LostCardView'), ready: { mode: 'ready', cards: [card], busy: false }, extra: () => cardModel, writes: { 'a report or a freeze': { busy: true } } }],
+  ['card/physical', '/card/physical', {
+    view: view(() => import('./card/physical.tsx'), 'PhysicalCardView'),
+    ready: { mode: 'ready', physicalOn: true, cards: [], busy: false, address: { name: '', line1: '', line2: '', city: '', region: '', postalCode: '', country: 'IL' } },
+    writes: { 'an order': { busy: true, orderKey: 'k' } },
+    reads: { 'the cards read again': { busy: true, error: 'card.physical.unread' } },
+  }],
+  ['club/esim', '/club/esim', { view: view(() => import('./club/esim.tsx'), 'EsimPlansView'), ready: { status: 'ready', plans: [], busy: false, checkout: { plan: { sku: 's', title: 'p', price: money(100n, 'USD') }, total: money(100n, 'USD'), creditApplied: false } }, writes: { 'a purchase': { busy: true } } }],
+  ['funder/billing', '/funder/billing', { view: view(() => import('./funder/billing.tsx'), 'BillingView'), ready: { mode: 'ready', rows: [], busy: false }, empty: { mode: 'empty' }, writes: { 'a cancellation': { busy: true } } }],
+  ['funder/controls', '/funder/controls', { view: view(() => import('./funder/controls.tsx'), 'FunderControlsView'), ready: { mode: 'ready', card, busy: false }, writes: { 'a control': { busy: true } } }],
+  ['funder/family', '/funder/family', { view: view(() => import('./funder/family.tsx'), 'FamilyView'), ready: { mode: 'ready', shown: 'USD', members: [], invited: [{ inviteId: 'i', name: 'n' }], busy: false }, empty: { mode: 'empty' }, writes: { 'a resend': { busy: true } } }],
+  ['funder/invite', '/funder/invite', { view: view(() => import('./funder/invite.tsx'), 'FunderInviteView'), ready: { mode: 'ready', form: inviteForm, sent: [], busy: false, problems: [] }, writes: { 'an invite sent, resent or cancelled': { busy: true } } }],
+  ['funder/link-invite', '/funder/link-invite', { view: view(() => import('./funder/link-invite.tsx'), 'LinkInviteView'), ready: { mode: 'ready', form: inviteForm, open: [], busy: false, problems: [], needsVerify: false }, writes: { 'an invite sent or cancelled': { busy: true } } }],
+  ['funder/plans', '/funder/plans', { view: view(() => import('./funder/plans.tsx'), 'FunderPlansView'), ready: { mode: 'ready', market: 'US', plans: [], verified: true, cardSaved: false, busy: false, savingCard: false }, writes: { 'saving a card': { busy: true, savingCard: true } }, reads: { 'another market being read': { busy: true } } }],
+  ['help/case', '/help/case', { view: view(() => import('./help/case.tsx'), 'CaseView'), ready: { status: 'ready', thread: { kind: 'help', state: 'open', messages: [] }, writable: true, text: 'a', sending: false }, extra: () => ({ canReply: () => true }), writes: { 'a reply': { sending: true } } }],
+  ['help/cases', '/help/cases', { view: view(() => import('./help/cases.tsx'), 'CasesView'), ready: { status: 'ready', items: [], writable: true, form: true, kind: 'help', text: 'a', sending: false, loadingMore: false }, empty: { form: false }, writes: { 'a new request': { sending: true } }, reads: { 'load more': { form: false, nextCursor: 'n', loadingMore: true } } }],
+  ['per-diem/index', '/per-diem', {
+    view: view(() => import('./per-diem/index.tsx'), 'PerDiemView'),
+    ready: { mode: 'ready', month: '2026-11', canNext: false, truncated: false, card: 'active', rows: [], busy: false, needsStepUp: false, funderBusy: false, funderNeedsStepUp: false, account: { balance: money(0n), available: money(0n) }, totals: { in: money(0n), out: money(0n) } },
+    writes: { 'freezing the card': { busy: true }, 'naming or removing the funder': { funderBusy: true } },
+  }],
+  ['per-diem/fee-authorization', '/per-diem/fee-authorization', { view: view(() => import('./per-diem/fee-authorization.tsx'), 'FeeAuthorizationView'), ready: { mode: 'ready', shown: 'en', agreed: false, busy: false, placeholder: false, canAuthorize: false, confirmingRevoke: false, changed: false }, writes: { 'a grant or a revocation': { busy: true } } }],
+  ['settings/appearance', '/settings/appearance', { view: view(() => import('./settings/appearance.tsx'), 'AppearanceView'), ready: { status: 'ready', theme: 'system', saving: false }, writes: { 'saving the choice': { saving: true } } }],
+  ['settings/currency', '/settings/currency', { view: view(() => import('./settings/currency.tsx'), 'CurrencyView'), ready: { status: 'ready', receiveCurrency: 'as_sent', saving: false }, writes: { 'saving the choice': { saving: true } } }],
+  ['settings/name', '/settings/name', { view: view(() => import('./settings/name.tsx'), 'NameView'), ready: { status: 'ready', firstName: 'A', lastName: 'B', saving: false, problems: [] }, writes: { 'saving the name': { saving: true } } }],
+  ['settings/notifications', '/settings/notifications', { view: view(() => import('./settings/notifications.tsx'), 'NotificationsView'), ready: { status: 'ready', busy: [], prefs: { effectiveLanguage: 'en', quietHours: null, optOut: [] } }, writes: { 'saving a choice': { busy: ['quiet'] } } }],
+  ['settings/qualification', '/settings/qualification', { view: view(() => import('./settings/qualification.tsx'), 'QualificationView'), ready: { phase: 'ready', standing: { status: null }, busy: false, needsProfile: false, failed: false }, writes: { 'asking for a review': { busy: true } } }],
+  ['settings/referral', '/settings/referral', { view: view(() => import('./settings/referral.tsx'), 'ReferralView'), ready: { status: 'ready', code: null, signUps: 0, verified: 0, firstTransfer: 0, confirming: false, busy: false }, writes: { 'making or replacing a code': { busy: true } } }],
+  ['settings/profile', '/settings/profile', { view: view(() => import('./(auth)/profile.tsx'), 'ProfileView'), ready: { mode: 'ready', program: '', israelConnection: '', busy: false, canSkip: false }, extra: () => ({ canContinue: () => true }), props: { context: 'settings' }, writes: { 'saving the profile': { busy: true } } }],
+  ['settings/close', '/settings/close', { view: view(() => import('./settings/close.tsx'), 'CloseView'), ready: { mode: 'ready', busy: false, needsStepUp: false, closure: { state: 'open', balances: [], refunds: [] } }, writes: { 'closing the account': { busy: true } } }],
+  ['settings/funding-links', '/settings/funding-links', { view: view(() => import('./settings/funding-links.tsx'), 'FundingLinksView'), ready: { mode: 'ready', funders: [], funded: [] }, writes: { 'ending a link': { busy: 'l' } } }],
+  ['settings/sign-in-methods', '/settings/sign-in-methods', { view: view(() => import('./settings/sign-in-methods.tsx'), 'SignInMethodsView'), ready: { mode: 'ready', methods: [], busy: false, hasBrowser: true }, writes: { 'adding or removing a method': { busy: true } }, reads: { 'the provider\'s page open, which leaving ends': { adding: 'google', methods: [{ provider: 'google', linked: false }] } } }],
+  ['settings/assistants/index', '/settings/assistants', { view: view(() => import('./settings/assistants/index.tsx'), 'AssistantsView'), ready: { status: 'ready', grants: [] }, writes: { 'revoking a grant': { grants: [{ id: 'g', clientName: 'c', clientId: 'x', scopes: [], createdAt: '2026-11-01T00:00:00Z', revoking: true }] } } }],
+  ['settings/assistants/proposal', '/settings/assistants/proposal', { view: view(() => import('./settings/assistants/proposal.tsx'), 'ProposalView'), ready: { mode: 'ready', items: [], busy: false, needsStepUp: false }, extra: () => ({ load: async () => undefined }), writes: { 'approving or declining': { busy: true } } }],
+  ['connect/[id]', '/connect/x', { view: view(() => import('./connect/[id].tsx'), 'ConnectView'), ready: { mode: 'ready', busy: false, needsStepUp: false, kept: [], request: { client: { name: 'n' }, scopes: [] } }, writes: { 'connecting or declining': { busy: true } } }],
+];
+
+async function mountHeld(at: string, held: Held, patch: Patch) {
+  let model: never;
+  const out = await stack(['/(tabs)/home', at], async () => {
+    const View = await held.view();
+    model = await still({ ...held.ready, ...patch }, (await held.extra?.()) ?? {});
+    return { [at]: () => <View model={model} {...held.props} /> };
+  });
+  return out.router;
+}
+const off = () => screen.getByTestId('screen-back').getAttribute('aria-disabled') === 'true';
+
+describe('back waits while a write is out, and only then (T-1943)', () => {
+  it.each(HELD)('%s: on when ready, off during each write, on during each read', async (_route, at, held) => {
+    for (const [name, patch] of [['ready', {}], ...(held.empty ? [['empty', held.empty] as const] : []), ...Object.entries(held.reads ?? {})] as const) {
+      await mountHeld(at, held, patch);
+      expect(off(), name).toBe(false);
+      cleanup();
+    }
+    for (const [name, patch] of Object.entries(held.writes)) {
+      const router = await mountHeld(at, held, patch);
+      expect(off(), name).toBe(true);
+      fireEvent.click(screen.getByTestId('screen-back'));
+      expect(router.history, name).toEqual(['/(tabs)/home', at]);
+      cleanup();
+    }
+  });
+
+  /** The real screen over an API that answers these reads and leaves the rest out. */
+  async function mountData(route: string, groups: Record<string, unknown>, params: Record<string, string> = {}) {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const deps = withTabReads(withStoredAppearance(createRootDeps(config)), { card: 'ok', p2p: 'ok', features: {} }).deps;
+    deps.api = { ...deps.api, ...groups } as typeof deps.api;
+    deps.session.signIn(session);
+    const Page = ((await import(/* @vite-ignore */ join(APP, `${route}.tsx`))) as { default: ComponentType }).default;
+    const segments = segmentsOf(route);
+    render(
+      <RootLayoutView deps={deps} router={memoryRouter(`/${segments.join('/')}`)} segments={segments} params={params}>
+        <Page />
+      </RootLayoutView>,
+    );
+    await act(async () => undefined);
+  }
+  const payout = { id: 'p', amount: wire('100'), state: 'scheduled', cancellable: true, createdAt: '2026-11-01T00:00:00Z', payee: { name: 'n', ibanLast4: '0000' }, reference: 'r' };
+  const never = () => new Promise(() => undefined);
+
+  it('payout/[id]: a cancel on its way holds back', async () => {
+    await mountData('payout/[id]', { payouts: { get: async () => payout, cancel: never } }, { id: 'p' });
+    expect(off()).toBe(false);
+    await act(async () => void fireEvent.click(screen.getByTestId('payout-cancel')));
+    expect(off()).toBe(false);
+    await act(async () => void fireEvent.click(screen.getByTestId('payout-cancel-yes')));
+    expect(off()).toBe(true);
+  });
+
+  it('payout/index and wallet: load more holds nothing, and an empty list has its way out', async () => {
+    let calls = 0;
+    await mountData('payout/index', { payouts: { list: () => (calls++ ? never() : Promise.resolve({ items: [payout], nextCursor: 'n' })) } });
+    await act(async () => void fireEvent.click(screen.getByTestId('payout-more')));
+    expect([calls, off()]).toEqual([2, false]);
+    cleanup();
+    await mountData('payout/index', { payouts: { list: async () => ({ items: [] }) } });
+    expect(off()).toBe(false);
+    cleanup();
+    await stack(['/(tabs)/home', '/wallet'], async () => {
+      const { WalletView } = await import('./wallet/index.tsx');
+      const model = await still({ mode: 'ready', accounts: [], transactions: {}, cursors: { a: 'n' }, busy: true, query: '', filter: 'all' }, { load: async () => undefined, groups: () => [] });
+      return { '/wallet': () => <WalletView model={model} accountId="a" /> };
+    });
+    expect(off()).toBe(false);
   });
 });
 
@@ -2389,6 +2517,35 @@ describe('the back button and the phone (T-1943)', () => {
     await mountRoute('help/index', 'loading');
     expect(getComputedStyle(screen.getByTestId('tab-bar')).paddingBottom).toBe('34px');
     expect(Array.from(document.body.querySelectorAll('div')).filter((el) => parseFloat(getComputedStyle(el).paddingBottom) >= 34)).toEqual([screen.getByTestId('tab-bar')]);
+  });
+
+  it('under a notice the keyboard is measured from the screen\'s own top', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { Screen } = await import('../src/components/Screen.tsx');
+    const deps = withStoredAppearance(createRootDeps(config));
+    deps.session.signIn(session);
+    let receive: (url: string) => void = () => undefined;
+    deps.linkBase = 'https://links.example';
+    deps.urls = { initial: async () => undefined, subscribe: (l) => ((receive = l), () => undefined) };
+    deps.scrubUrl = () => undefined;
+    deps.api = { ...deps.api, kyc: { ...deps.api.kyc, status: async () => ({ tier: 'T1', status: 'pending' }) } } as typeof deps.api;
+    render(
+      <RootLayoutView deps={deps} router={memoryRouter('/')} segments={['help', 'cases']}>
+        <Screen title="t">x</Screen>
+      </RootLayoutView>,
+    );
+    await act(async () => undefined);
+    const layout = (height: number) => {
+      const top = screen.getByTestId('screen-top') as HTMLElement & { __reactLayoutHandler: (e: unknown) => void };
+      act(() => top.__reactLayoutHandler({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height } } }));
+    };
+    layout(0);
+    expect(keyboard.offset).toBe(0);
+    await act(async () => receive(`https://links.example/r#${'a'.repeat(43)}`));
+    layout(61);
+    expect(keyboard.offset).toBe(61);
+    await act(async () => void fireEvent.click(screen.getByText(COPY_EN['pay.link.dismiss'])));
+    expect(keyboard.offset).toBe(0);
   });
 
   it('the link notice and the held frame sit under the top inset, and the screen under a notice does not add it again', async () => {

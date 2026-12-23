@@ -76,6 +76,8 @@ export interface AddMoneyState {
   /** A payment not yet finished (T-1769), shown instead of the form; `restored` when this screen found it rather than made it. */
   held?: { amount: Money; restored: boolean; unknown?: boolean } | undefined;
   busy: boolean;
+  /** T-1943: a load is being sent for the first time. A quote or a check of a pending payment is `busy` without it. */
+  sending?: boolean;
   needsStepUp: boolean;
   receipt?: Receipt | undefined;
   error?: Problem | undefined;
@@ -379,7 +381,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       if (p === 'expired') {
         // A payment still held shows no form and a closed screen none either, so no fresh quote is made or spoken of.
         const again = !store.get().held && !closed;
-        store.patch({ busy: false, ...(again ? { notice: { key: 'fund.quote.expired' } } : {}) });
+        store.patch({ busy: false, sending: false, ...(again ? { notice: { key: 'fund.quote.expired' } } : {}) });
         if (again) await requote();
         return;
       }
@@ -506,7 +508,12 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       made.add(key);
       // Recorded before it is sent, with no await between, so another screen or the next launch finds it.
       if (me) pending.write(me, record);
-      await post(record, { first: true });
+      store.patch({ sending: true });
+      try {
+        await post(record, { first: true });
+      } finally {
+        store.patch({ sending: false });
+      }
     },
 
     stepUpDone() {

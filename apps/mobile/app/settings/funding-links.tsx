@@ -74,7 +74,7 @@ export function FundingLinksView({ model }: { model: FundingLinksModel }) {
     );
 
   return (
-    <Screen title={title} testID="screen-funding-links" footer={<Button label={t('fundingLinks.invite', locale)} onPress={model.invite} testID="funding-links-invite" />}>
+    <Screen writing={s.busy !== undefined} title={title} testID="screen-funding-links" footer={<Button label={t('fundingLinks.invite', locale)} onPress={model.invite} testID="funding-links-invite" />}>
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="funding-links-error" /> : null}
       {s.confirming ? (
         <Card testID="funding-links-confirm">

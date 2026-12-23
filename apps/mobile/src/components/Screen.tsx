@@ -1,7 +1,7 @@
 // Screen scaffold: canvas background, 20 gutters, scrolls, keyboard-safe, optional pinned footer, inside the phone's safe areas. The
 // header (T-1943) is a back button when the layout gives one (`useBack`), the title beside it and an optional `headerEnd` at the far side.
 import { Children, createContext, isValidElement, useContext, useEffect, useState, type ReactNode } from 'react';
-import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, useWindowDimensions, View, type ViewStyle } from 'react-native';
+import { Keyboard, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, useWindowDimensions, View, type ViewStyle } from 'react-native';
 import { BLOCK_MS } from '../flow-end.ts';
 import { t, useLocale } from '../i18n.ts';
 import { useInsets } from '../insets';
@@ -14,23 +14,37 @@ import { scaledLineHeight, Txt } from './Txt.tsx';
 /** True where something above the screen, or below it (the tab bar), already keeps clear of that edge: the screen then does not. */
 export const TopTakenContext = createContext(false);
 export const BottomTakenContext = createContext(false);
+/** How far down the window the screen starts, under a notice or the persona bar: the keyboard is measured from there. */
+export const AboveContext = createContext(0);
 
-/** Whether a button written into the screen is waiting for its call. */
-const working = (node: ReactNode): boolean =>
-  Children.toArray(node).some((child) => isValidElement<{ loading?: boolean; children?: ReactNode }>(child) && (child.props.loading === true || working(child.props.children)));
-
-/** `busy`, for `BLOCK_MS` at most: a call that never answers does not hold the member, as for a send (T-1957). */
-function useHeld(busy: boolean): boolean {
+/** `writing`, for `BLOCK_MS` at most: a call that never answers does not hold the member, as for a send (T-1957). */
+function useHeld(writing: boolean): boolean {
   const [waited, setWaited] = useState(false);
   useEffect(() => {
-    if (!busy) return;
+    if (!writing) return;
     const timer = setTimeout(() => setWaited(true), BLOCK_MS);
     return () => {
       clearTimeout(timer);
       setWaited(false);
     };
-  }, [busy]);
-  return busy && !waited;
+  }, [writing]);
+  return writing && !waited;
+}
+
+/** Whether the phone's keyboard is up: it covers the home bar, so the footer then keeps no room for it. A browser says nothing. */
+function useKeyboardOpen(): boolean {
+  const [open, setOpen] = useState(() => Keyboard.isVisible?.() ?? false);
+  useEffect(() => {
+    // Android has no `will` events.
+    const when = Platform.OS === 'ios' ? 'Will' : 'Did';
+    const shown = Keyboard.addListener(`keyboard${when}Show`, () => setOpen(true));
+    const hidden = Keyboard.addListener(`keyboard${when}Hide`, () => setOpen(false));
+    return () => {
+      shown.remove();
+      hidden.remove();
+    };
+  }, []);
+  return open;
 }
 
 export interface ScreenProps {
@@ -41,18 +55,26 @@ export interface ScreenProps {
   children: ReactNode;
   footer?: ReactNode;
   testID?: string;
+  /**
+   * A write this screen made is out: the header's back waits for its answer. A writing screen says so from the state of its write,
+   * never of a read (`flow-ends.test.ts` asks each one).
+   */
+  writing?: boolean;
 }
 
-export function Screen({ title, subtitle, headerEnd, children, footer, testID }: ScreenProps) {
+export function Screen({ title, subtitle, headerEnd, children, footer, testID, writing = false }: ScreenProps) {
   const th = useTheme();
   const locale = useLocale();
   const back = useBack();
   const insets = useInsets();
   const top = useContext(TopTakenContext) ? 0 : insets.top;
-  const bottom = useContext(BottomTakenContext) ? 0 : insets.bottom;
+  const above = useContext(AboveContext);
+  const taken = useContext(BottomTakenContext);
+  const keyboard = useKeyboardOpen();
+  const bottom = taken || keyboard ? 0 : insets.bottom;
   const { fontScale } = useWindowDimensions();
-  const busy = useHeld(back !== undefined && !back.ended && (working(children) || working(footer)));
-  const off = back !== undefined && (back.off || busy);
+  const held = useHeld(writing);
+  const off = back !== undefined && (back.off || held);
   const gutter = th.layout.gutter.mobile;
   // The title's first line and the 44-point button share a middle, whichever is the higher with the text size.
   const line = scaledLineHeight(th.typography.title1.lineHeight, fontScale);
@@ -62,7 +84,7 @@ export function Screen({ title, subtitle, headerEnd, children, footer, testID }:
   const canvas: ViewStyle = { backgroundColor: th.color.bg.canvas };
   return (
     // Android draws edge to edge and no longer shrinks the window for the keyboard, so it pads as iOS does; a browser does neither.
-    <KeyboardAvoidingView style={[styles.fill, canvas]} behavior={Platform.OS === 'web' ? undefined : 'padding'} testID={testID}>
+    <KeyboardAvoidingView style={[styles.fill, canvas]} behavior={Platform.OS === 'web' ? undefined : 'padding'} keyboardVerticalOffset={above} testID={testID}>
       <ScrollView contentContainerStyle={{ padding: gutter, paddingTop: gutter + top, paddingBottom: gutter + (footer ? 0 : bottom), gap: th.layout.sectionGap }} keyboardShouldPersistTaps="handled">
         <View style={{ gap: th.space[2] }}>
           <View testID="screen-header" {...webDirection} style={[styles.header, { gap: th.space[2] }]}>

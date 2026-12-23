@@ -57,7 +57,7 @@ export function NewPayoutView({ model }: { model: PayoutModel }) {
     );
 
   return (
-    <Screen title={say('payout.title')} testID="screen-payout-new" footer={footer}>
+    <Screen writing={s.busy} title={say('payout.title')} testID="screen-payout-new" footer={footer}>
       {model.warnings().map((w, i) => (
         <Banner key={i} tone="warning" body={say(w.key, w.vars)} testID={`payout-warning-${i}`} />
       ))}

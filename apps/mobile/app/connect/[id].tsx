@@ -27,6 +27,7 @@ export function ConnectView({ model }: { model: ConnectModel }) {
   const r = s.request;
   return (
     <Screen
+      writing={s.busy}
       title={t('connect.title', locale)}
       testID="screen-connect"
       footer={
