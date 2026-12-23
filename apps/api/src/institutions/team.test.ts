@@ -14,7 +14,6 @@ import { createApp, type App } from '../app.ts';
 import type { Database } from '../db.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { STAFF_INVITE_BASE_URL } from './team.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -67,7 +66,7 @@ afterAll(async () => db.close());
 
 const tokenOf = (to: string) => {
   const sent = host.simulators.notify.sent.filter((n) => n.to === to).at(-1)!;
-  return String(sent.data['inviteUrl']).slice(STAFF_INVITE_BASE_URL.length);
+  return new URL(String(sent.data['inviteUrl'])).searchParams.get('token')!;
 };
 
 describe('team and roles (TST-INS-020, T-0643)', () => {
@@ -723,5 +722,49 @@ describe('REQ-NOT-001: the language of a staff invite follows the address it goe
     const audit = (await db.query('select * from audit.entry')).rows;
     expect(JSON.stringify([r.body, audit, logs.flatMap((l) => l.mock.calls)])).not.toMatch(/locale|language|"he"|"en"|hebrew|english/i);
     vi.restoreAllMocks();
+  });
+});
+
+describe('REQ-INS-020: a staff invite is built on the configured console origin (T-1803)', () => {
+  const MEMBER_APP = 'https://app.example.com';
+  const CONSOLE = 'https://console.example.com';
+  const TO = 'origin@example.com';
+  let key: Awaited<ReturnType<typeof generateSigningKey>>;
+  let bearer: string;
+  const prod = (webOrigins?: { memberApp?: string; console?: string }) =>
+    createApp({ db, registry: host.registry, market: 'IL', signingKey: key, issuer: 'https://api.zuz.example', clock: () => NOW, identity: app.services.identity, appEnv: 'prod', ...(webOrigins ? { webOrigins } : {}) });
+  const send = (a: App, idem: string, email = TO) =>
+    dispatch(a, { method: 'POST', url: `/v1/institutions/${OHR}/staff-invites`, headers: { authorization: `Bearer ${bearer}`, 'idempotency-key': idem }, rawBody: JSON.stringify({ email, role: 'staff' }), now: NOW });
+  const mails = (to = TO) => host.simulators.notify.sent.filter((n) => n.to === to);
+  const written = async () => (await db.query<{ invites: number; audits: number }>(`select (select count(*)::int from org.staff_invite) as invites, (select count(*)::int from audit.entry) as audits`)).rows[0]!;
+
+  beforeAll(async () => {
+    key = await generateSigningKey();
+    bearer = (await prod().services.tokens.issue({ partyId: people['rivka']!.partyId, deviceId: 'web-origin', roles: ['member', 'org_admin'] })).accessToken;
+  });
+
+  it('in production with no console origin it answers 503 with no invite, no audit row and no message; once it is set the same request sends once', async () => {
+    const before = await written();
+    const sent = host.simulators.notify.sent.length;
+    for (const a of [prod(), prod({ memberApp: MEMBER_APP })]) {
+      const r = await send(a, 'origin-staff-01');
+      expect([r.status, (r.body as { code: string }).code]).toEqual([503, 'PROVIDER_UNAVAILABLE']);
+      expect(JSON.stringify(r.body)).not.toMatch(/CONSOLE_WEB_ORIGIN|MEMBER_APP_URL|console/i);
+    }
+    expect(await written()).toEqual(before);
+    expect(host.simulators.notify.sent).toHaveLength(sent);
+
+    // The console origin alone is enough: the member app's is not asked for.
+    const set = prod({ console: CONSOLE });
+    const first = await send(set, 'origin-staff-01');
+    expect(first.status).toBe(201);
+    expect((await send(set, 'origin-staff-01')).body).toEqual(first.body);
+    expect(mails().map((n) => n.data['inviteUrl'])).toEqual([expect.stringMatching(/^https:\/\/console\.example\.com\/staff-invite\?token=[\w-]{32}$/)]);
+    expect(await written()).toEqual({ invites: before.invites + 1, audits: before.audits + 1 });
+
+    // A key that already sent its invite answers it, origin or no origin; a body that is wrong is still the 422 it was.
+    expect(await send(prod(), 'origin-staff-01')).toMatchObject({ status: 201, body: first.body });
+    expect((await send(prod(), 'origin-staff-02', 'not-an-address')).status).toBe(422);
+    expect(mails()).toHaveLength(1);
   });
 });
