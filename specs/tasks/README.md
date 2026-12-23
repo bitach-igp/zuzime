@@ -1192,7 +1192,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1808](T-1808.md) | API | Finance reads ledger journals by id, transfer, party or account, and lists the ledger corrections (after T-0685; reviewer-money) | REQ-LED-001, REQ-ADM-002 | later · BUILT 2026-12-23 (#1408). |
 | [T-1809](T-1809.md) | FEAT | Admin console: the ledger explorer finds a journal and shows its postings (after T-1808, T-0926; reviewer-money) | REQ-LED-001 | later · BUILT 2026-12-23 (#1418). |
 | [T-1810](T-1810.md) | FEAT | Admin console: a ledger correction is proposed, approved by two others and followed to its reversal (after T-1809, T-1495; reviewer-money) | REQ-LED-001, REQ-ADM-002 | later · BUILT 2026-12-23 (#1433). |
-| [T-1811](T-1811.md) | API | Finance stops an allowance schedule (after T-0627; reviewer-money) | REQ-INS-003 | later · READY 2026-12-22 (build-ready). |
+| [T-1811](T-1811.md) | API | Finance stops an allowance schedule (after T-0627; reviewer-money) | REQ-INS-003 | later · BUILT 2026-12-23 (#1437). |
 | [T-1812](T-1812.md) | FEAT | Institution console: finance stops an allowance schedule from its page (after T-1811, T-0610; reviewer) | REQ-INS-003 | later · READY 2026-12-22 (build-ready). |
 | [T-1813](T-1813.md) | FEAT | Institution console: "Collect in the US" for a USD fee batch, with one payment page for each funder (after T-0652, T-0629; reviewer-money) | REQ-INS-023, REQ-INS-006 | later · BUILT 2026-12-23 (#1407). |
 | [T-1814](T-1814.md) | FEAT | Institution console: staff sign in through their institution's IdP, with the console relaying the browser binding (after T-0792, T-1123, T-1803; reviewer-money) | REQ-AUTH-008 | later · READY 2026-12-22 (build-ready). |
@@ -1349,6 +1349,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2016](T-2016.md) | AUTH | The options for a further passkey list the account's passkeys and carry a readable name (after T-1740, T-1744; before T-1747; reviewer-money) | REQ-AUTH-006 | phase 1 · BUILT 2026-12-23 (#1428). |
 | [T-2017](T-2017.md) | AUTH | A stored passkey keeps its account (after T-2016; reviewer-money) | REQ-AUTH-001, REQ-AUTH-003, REQ-AUTH-006 | phase 1 · BUILT 2026-12-23 (#1432). |
 | [T-1968](T-1968.md) | FX | A conversion's reserve that a ledger correction returned counts as returned everywhere (after T-1966; reviewer-money) | REQ-FX-001, REQ-LED-001 | phase 1 · CODED 2026-12-23 (#1414); the review is owed. Was: READY |
+| [T-2021](T-2021.md) | CRD | Two runs that record one virtual card at once answer the same row (after T-1777; reviewer-money) | REQ-CRD-001 | phase 1 · BUILT 2026-12-23 (#1436). |
 | [T-1972](T-1972.md) | UX | The eSIM usage read and two card paths: what is shown, and where Back leads (after T-1950; reviewer-money) | REQ-ESIM-001, REQ-CRD-001, REQ-CRD-005, REQ-UX-001 | phase 1 · READY 2026-12-23 (build-ready). |
 | [T-2022](T-2022.md) | OPS | The worker's app seals, opens and indexes personal data under the configured keys (after T-0022, T-0024; reviewer-money) | — | phase 1 · BUILT 2026-12-23 (#1438). |
 | [T-2023](T-2023.md) | UX | The code boxes draw a real, scannable code (reviewer-money) | REQ-ESIM-001, REQ-UX-001 | phase 1 · CODED 2026-12-23; the review is owed. |
