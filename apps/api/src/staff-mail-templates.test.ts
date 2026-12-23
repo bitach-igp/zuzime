@@ -4,11 +4,10 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { loadApiConfig, loadWorkerConfig, STAFF_MAIL_TEMPLATES } from './config.ts';
+import { ROOT, sends } from './notify/copy-scan.ts';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const read = (p: string): string => fs.readFileSync(path.join(ROOT, p), 'utf8');
 
 /** The one fenced JSON block of the "Zuz staff mails" section. */
@@ -20,76 +19,11 @@ function docBlock(): string {
   return blocks[0]!;
 }
 
-/** Non-test sources of the API and the worker. */
-function sources(): { file: string; text: string }[] {
-  const out: { file: string; text: string }[] = [];
-  const walk = (dir: string): void => {
-    for (const e of fs.readdirSync(path.join(ROOT, dir), { withFileTypes: true })) {
-      const rel = `${dir}/${e.name}`;
-      if (e.isDirectory()) {
-        if (e.name !== 'node_modules') walk(rel);
-      } else if (e.name.endsWith('.ts') && !e.name.endsWith('.test.ts')) out.push({ file: rel, text: read(rel) });
-    }
-  };
-  walk('apps/api/src');
-  walk('apps/worker/src');
-  return out;
-}
-
-/** The text of the `{ ... }` that opens at `from` (the index of its `{`). */
-function braced(text: string, from: number): string {
-  let depth = 0;
-  for (let i = from; i < text.length; i++) {
-    if (text[i] === '{') depth++;
-    else if (text[i] === '}' && --depth === 0) return text.slice(from, i + 1);
-  }
-  throw new Error('unbalanced braces');
-}
-
-/** The top-level keys of an object literal: `{ a, b: x, c: { d } }` gives a, b, c. */
-function topKeys(literal: string): string[] {
-  const keys: string[] = [];
-  let depth = 0;
-  let token = '';
-  let inValue = false;
-  const flush = (): void => {
-    const m = /^\s*(\w+)\s*$/.exec(token);
-    if (m) keys.push(m[1]!);
-    token = '';
-    inValue = false;
-  };
-  for (const ch of literal) {
-    if ('{(['.includes(ch)) depth++;
-    else if ('})]'.includes(ch)) {
-      depth--;
-      if (depth === 0) flush();
-    } else if (depth === 1 && ch === ',') flush();
-    else if (depth === 1 && ch === ':' && !inValue) {
-      flush();
-      inValue = true;
-      token = '';
-    }
-    if (depth >= 1 && !inValue && !'{'.includes(ch) && !(depth === 1 && ch === ',')) token += ch;
-  }
-  return keys;
-}
-
 /** Every `zuz_staff.*` mail a source sends: template name to the data keys of its send. */
 function sentStaffMails(): Map<string, string[]> {
-  const found = new Map<string, string[]>();
-  for (const { text } of sources()) {
-    const consts = new Map([...text.matchAll(/const (\w+)\s*=\s*'(zuz_staff\.\w+)'/g)].map((m) => [m[1]!, m[2]!] as const));
-    for (const m of text.matchAll(/template:\s*('zuz_staff\.\w+'|\w+)/g)) {
-      const raw = m[1]!;
-      const name = raw.startsWith("'") ? raw.slice(1, -1) : consts.get(raw);
-      if (!name?.startsWith('zuz_staff.')) continue;
-      const rest = text.slice(m.index!);
-      const at = rest.search(/data:\s*\{/);
-      if (at < 0) throw new Error(`${name} is sent with no data literal this scan can read`);
-      found.set(name, topKeys(braced(rest, rest.indexOf('{', at))));
-    }
-  }
-  return found;
+  const { sent, unread } = sends();
+  if (unread.length > 0) throw new Error(`a send this scan cannot read: ${unread.join('; ')}`);
+  return new Map(sent.filter((s) => s.template.startsWith('zuz_staff.')).map((s) => [s.template, [...s.keys]]));
 }
 
 const env = {
