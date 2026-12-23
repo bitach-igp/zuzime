@@ -7,14 +7,14 @@
 //
 // The sender can tell three ends apart. `sent`: an address took it. `dropped`: it will not go, because the member has no address or the provider refused it for
 // good (VALIDATION_FAILED, UNSUPPORTED_CHANNEL, INVALID_RECIPIENT, UNSUBSCRIBED); this is so for a security message too, and it is an answer and not an error,
-// because an error from here asks for another try. A push or a security message that failed in a way that can pass is that error, PROVIDER_UNAVAILABLE.
+// because an error of the provider from here asks for another try. A push or a security message that failed in a way that can pass is that error, PROVIDER_UNAVAILABLE.
 //
 // `release`: one statement claims one due notice (`for update skip locked`), counts the try and moves `release_at` forward by the wait before the next; no
 // transaction is open while the provider is asked. The outcome is written after. So one worker holds a notice while that wait runs.
 //
 // A stored text can go twice in these cases:
 //  - the provider accepted it and its answer was lost: an adapter forgets the key on any error, so the next try sends again, in the same process too;
-//  - the process stopped after the send and before the outcome was written: the row is due again after its wait, and an adapter remembers keys only for as long
+//  - the process stopped after the send, or could not write the outcome: the row is due again after its wait, and an adapter remembers keys only for as long
 //    as its process lives;
 //  - the send took longer than its wait (five minutes at the first try): another worker claims the row meanwhile, and its process does not know the key.
 //
