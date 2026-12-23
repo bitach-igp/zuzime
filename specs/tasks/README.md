@@ -1209,7 +1209,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1825](T-1825.md) | FEAT | `PROVIDER_EVENTS` binds the in-house events adapter, and nothing is sent while `webhooks.outbound` is off (after T-1820, T-1823, T-1824; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1339). |
 | [T-1826](T-1826.md) | FEAT | The worker delivers due webhooks and retries them inside its outbox cycle (after T-1825; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1348). |
 | [T-1827](T-1827.md) | FEAT | Institution console: webhook endpoints and their deliveries (after T-0803, T-0643; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-22 (#1313). |
-| [T-1828](T-1828.md) | API | Admins list outbound webhook deliveries across institutions (after T-0803; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
+| [T-1828](T-1828.md) | API | Admins list outbound webhook deliveries across institutions (after T-0803; reviewer-money) | REQ-NOT-002 | later · BUILT 2026-12-23 (#1462). |
 | [T-1829](T-1829.md) | FEAT | Admin console: webhook deliveries, and replaying one to one endpoint (after T-1828, T-1495, T-0926; reviewer-money) | REQ-NOT-002 | later · READY 2026-12-22 (build-ready). |
 | [T-1830](T-1830.md) | MKT | The catalogue and new add-on orders follow the flag of the item's provider, and an eSIM order is for one eSIM (after T-0710, T-0711; reviewer-money) | REQ-MKT-001, REQ-ESIM-001 | later · READY 2026-12-22 (build-ready). |
 | [T-1831](T-1831.md) | ESIM | An eSIM port error says whether the vendor refused the purchase or its outcome is unknown (after T-0701; reviewer-money) | REQ-ESIM-001 | later · BUILT 2026-12-22 (#1256). |
