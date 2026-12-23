@@ -2,9 +2,10 @@
 // never the last. The list and the path name a passkey by its hint only; the id, the public key and the counter never leave the server.
 //
 // Lock order of a removal, that of closure.ts: `identity.user_account` `for update`, the member's passkey rows (both in `removePasskey`), then
-// the session rows and the row of the passkey's device, and the audit chain last. A sign-out, a recovery, a closure and an erasure take the
-// account row `for update` first too; a session issue or refresh, adding a passkey and linking Apple or Google share it first. The counter
-// write of a sign-in or a step-up locks one passkey row and nothing after it: behind a removal it finds no row, and the ceremony is refused.
+// the session rows, the step-up rows of the member's other sessions, the row of the passkey's device, and the audit chain last. A sign-out, a
+// recovery, a closure and an erasure take the account row `for update` first too; a session issue or refresh, adding a passkey and linking
+// Apple or Google share it first. The counter write of a sign-in or a step-up locks one passkey row and nothing after it: behind a removal it
+// finds no row, and the ceremony is refused. Whatever else writes a member's step-up row does so in a statement of its own.
 import { DomainError } from '@zuz/domain';
 import { credentialIdHint } from '../admin/staff-passkeys.ts';
 import type { AuditService } from '../audit/service.ts';
@@ -54,8 +55,8 @@ export class MemberPasskeys {
 
   /**
    * The caller has checked the step-up. One transaction: the passkey, the sessions of the device it was registered on but the caller's own,
-   * that device's push token unless the caller is on it, and the audit row. The account and the caller's session are read under the account
-   * lock, so a sign-out, a recovery or a closure that committed first refuses the removal.
+   * the step-ups of all the member's other sessions, that device's push token unless the caller is on it, and the audit row. The account and
+   * the caller's session are read under the account lock, so a sign-out, a recovery or a closure that committed first refuses the removal.
    */
   async remove(p: Principal, hint: string, now: Date): Promise<void> {
     const { partyId, sessionId } = p;
@@ -68,6 +69,7 @@ export class MemberPasskeys {
       for (const s of await tx.listSessions(partyId)) {
         if (s.deviceId === deviceId && s.sessionId !== sessionId && !s.revokedAt) await tx.revokeSession(s.sessionId, 'passkey_removed', now.toISOString());
       }
+      await tx.deleteOtherStepUps(partyId, sessionId, now.toISOString());
       if (deviceId !== p.deviceId) {
         const pushToken = (await tx.listDevices(partyId)).find((d) => d.deviceId === deviceId)?.pushToken;
         if (pushToken) await tx.clearPushTokenIf(partyId, deviceId, pushToken);

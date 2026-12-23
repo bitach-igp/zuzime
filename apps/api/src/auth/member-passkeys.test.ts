@@ -63,6 +63,9 @@ const stepUpOptions = async (s: { bearer: string }) => ((await send('POST', '/v1
 const stepUpWith = async (s: { bearer: string }, passkey: SimPasskeyDevice, given?: PasskeyAuthenticationOptions) =>
   send('POST', '/v1/auth/step-up', auth(s), { response: await passkey.authenticate(given ?? (await stepUpOptions(s))) });
 
+/** The first step of adding a passkey, an operation that needs the session's step-up. */
+const protectedStep = (s: PhoneSession) => send('POST', '/v1/auth/passkeys/register', { ...auth(s), 'x-step-up': s.stepUp }, { deviceId: 'new-device' });
+
 /** The session of a sign-in on `deviceId` with `passkey`, with a step-up of its own. */
 async function signedIn(of: PhoneSession, passkey: SimPasskeyDevice, deviceId: string): Promise<PhoneSession> {
   const { tokens } = (await signInWith(passkey, deviceId)).body as { tokens: { accessToken: string } };
@@ -195,6 +198,21 @@ describe("a member's passkeys (T-1744, REQ-AUTH-006)", () => {
       expect(reasons).toEqual({ [m.tablet.deviceId]: 'passkey_removed' });
     });
 
+    it("ends the step-ups of the member's other sessions, which stay signed in and confirm again; the caller's own and another member's stay", async () => {
+      const [m, stranger] = [await member(), await member()];
+      const laptop = await addDevice(m.phone, `laptop-${seq}`);
+      const again = await signedIn(m.phone, m.phone.passkey, m.phone.deviceId);
+      for (const s of [m.phone, laptop, again, stranger.phone]) expect((await protectedStep(s)).status).toBe(200);
+      expect((await remove(m.phone, hintOf(m.tablet))).status).toBe(204);
+      for (const s of [laptop, again]) {
+        expect(await protectedStep(s)).toMatchObject(answer(401, 'STEP_UP_REQUIRED'));
+        expect(await alive(s)).toBe(true);
+      }
+      for (const s of [m.phone, stranger.phone]) expect((await protectedStep(s)).status).toBe(200);
+      const { stepUpToken } = (await stepUpWith(laptop, laptop.passkey)).body as { stepUpToken: string };
+      expect((await protectedStep({ ...laptop, stepUp: stepUpToken })).status).toBe(200);
+    });
+
     it("of the passkey of the caller's own device keeps the caller's session and the push token, and ends the other sessions of the device", async () => {
       const m = await member();
       const again = await signedIn(m.phone, m.phone.passkey, m.phone.deviceId);
@@ -221,12 +239,13 @@ describe("a member's passkeys (T-1744, REQ-AUTH-006)", () => {
       expect(JSON.stringify(rows.rows)).not.toContain(m.tablet.passkey.credentialId);
     });
 
-    it('leaves the passkey, the sessions and the push token in place when the audit row cannot be written', async () => {
+    it('leaves the passkey, the sessions, their step-ups and the push token in place when the audit row cannot be written', async () => {
       const m = await member();
       refuse = 'insert into audit.entry';
       expect((await remove(m.phone, hintOf(m.tablet))).status).toBe(500);
       refuse = undefined;
       await untouched(m);
+      for (const s of [m.phone, m.tablet]) expect((await protectedStep(s)).status).toBe(200);
       expect((await remove(m.phone, hintOf(m.tablet))).status).toBe(204);
     });
   });

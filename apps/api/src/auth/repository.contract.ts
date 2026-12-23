@@ -269,6 +269,24 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       });
     });
 
+    it("deleteOtherStepUps ends the member's step-ups but one session's, and nobody else's (T-1744, TST-AUTH-006)", async () => {
+      const repo = await make();
+      const [partyId, stranger] = [randomUUID(), randomUUID()];
+      const stepUpOf = async (owner: string, revoked = false) => {
+        const sessionId = randomUUID();
+        await repo.createSession({ sessionId, partyId: owner, deviceId: 'dev', roles: ['member'], currentRefreshHash: randomUUID(), rotatedHashes: [], createdAt: T0, refreshExpiresAt: at(60), ...(revoked ? { revokedAt: at(1), revokedReason: 'signed_out' } : {}) });
+        const r = { sessionId, tokenHash: `hash-${sessionId}`, expiresAt: at(5) };
+        await repo.putStepUp(r, T0);
+        return r;
+      };
+      const [mine, other, ended, theirs] = [await stepUpOf(partyId), await stepUpOf(partyId), await stepUpOf(partyId, true), await stepUpOf(stranger)];
+      const found = async () => Promise.all([mine, other, ended, theirs].map((r) => repo.findStepUp(r.sessionId)));
+      await expect(repo.withTransaction(async (tx) => (await tx.deleteOtherStepUps(partyId, mine.sessionId, at(5)), Promise.reject(new Error('undone'))))).rejects.toThrow('undone');
+      expect(await found()).toEqual([mine, other, ended, theirs]);
+      await repo.deleteOtherStepUps(partyId, mine.sessionId, at(5));
+      expect(await found()).toEqual([mine, undefined, undefined, theirs]);
+    });
+
     // T-1230: the counter write is a compare-and-set, so a cloned authenticator's second assertion loses.
     describe('updatePasskeyCounter compare-and-set (T-1230)', () => {
       const seedKey = async (repo: IdentityRepository, counter: number) => {

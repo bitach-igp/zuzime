@@ -338,7 +338,7 @@ export class ClosureService {
    *    The one-time code is taken in a statement of its own before, and the provider is asked before or after, never inside.
    *    A link start clears stale flows on its own: the flow rows (`skip locked`), then the `ops.case` rows of their revokes, nothing else.
    *  - removing a passkey (`auth/member-passkeys.ts`, T-1744): `identity.user_account` `for update`, the member's passkey rows, then the session
-   *    rows and the one device row, and the audit chain last.
+   *    rows, the step-up rows of the member's other sessions, the one device row, and the audit chain last.
    *  - a session issue, a session refresh, adding a device (`auth/tokens.ts`, `auth/passkeys.ts`) and an assistant approval
    *    (`oauth/consent.ts`): `identity.user_account` `for share` first, then the session, passkey and device rows, or the `agent.grant` row and
    *    then the authorization request (the approval also reads the session and the recovery hold). None of them takes the user row again in a stronger mode.

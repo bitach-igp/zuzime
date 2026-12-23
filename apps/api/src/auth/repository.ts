@@ -277,6 +277,11 @@ export interface IdentityRepository {
   putStepUp(r: StepUpRecord, now: string): Promise<void>;
   findStepUp(sessionId: string): Promise<StepUpRecord | undefined>;
   deleteStepUp(sessionId: string): Promise<void>;
+  /**
+   * Ends the step-ups of every session of the member but `sessionId` (T-1744). One that expired before `now` counts for nothing and is left
+   * to the sweep of `putStepUp`, so the two never wait for each other's rows.
+   */
+  deleteOtherStepUps(partyId: string, sessionId: string, now: string): Promise<void>;
 
   /**
    * Links a member to an IdP subject (the ops.external_ref row, entity_type 'member') and stores the sealed token, if any,
@@ -562,6 +567,9 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   }
   async deleteStepUp(sessionId: string) {
     this.del(this.stepUps, sessionId);
+  }
+  async deleteOtherStepUps(partyId: string, sessionId: string, now: string) {
+    for (const [id, r] of this.stepUps) if (id !== sessionId && r.expiresAt >= now && this.sessions.get(id)?.partyId === partyId) this.del(this.stepUps, id);
   }
 
   async linkFederated(l: FederatedLinkInput): Promise<FederatedLinkResult> {

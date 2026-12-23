@@ -346,6 +346,11 @@ export class PostgresIdentityRepository implements IdentityRepository {
     await this.db.query(`delete from identity.step_up_token where session_id = $1`, [sessionId]);
   }
 
+  async deleteOtherStepUps(partyId: string, sessionId: string, now: string): Promise<void> {
+    // The key is text (staff sessions share the table), a member's session id a uuid.
+    await this.db.query(`delete from identity.step_up_token t using identity.session s where s.party_id = $1 and t.session_id = s.session_id::text and t.session_id <> $2 and t.expires_at >= $3`, [partyId, sessionId, now]);
+  }
+
   // ---- Apple and Google links (T-0694) ----
 
   async linkFederated(l: FederatedLinkInput): Promise<FederatedLinkResult> {
