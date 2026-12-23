@@ -19,6 +19,26 @@ function real(p) {
   return path.join(real(path.dirname(abs)), path.basename(abs));
 }
 
+const packageName = (dir) => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).name;
+  } catch {
+    return undefined;
+  }
+};
+
+/** Is `dir` in a checkout of the repository at `root`, this one or another? */
+function inCheckout(dir, root) {
+  const inside = path.relative(real(root), dir);
+  if (inside !== '..' && !inside.startsWith(`..${path.sep}`) && !path.isAbsolute(inside)) return true;
+  const name = packageName(root);
+  for (let at = dir; name; at = path.dirname(at)) {
+    if (packageName(at) === name) return true;
+    if (path.dirname(at) === at) break;
+  }
+  return false;
+}
+
 export function parseArgs(argv, { keys, root }) {
   const got = { screens: keys, modes: CHOICES.modes, locales: CHOICES.locales, widths: [390, 320], texts: [1, 2], out: undefined, attach: false, full: false };
   const numbers = (name, list, ok, what) => list.map((v) => { const n = Number(v); if (!ok(n)) throw new Error(`${name} takes ${what}, not ${v}`); return n; });
@@ -46,8 +66,7 @@ export function parseArgs(argv, { keys, root }) {
     }
   }
   if (!got.out) throw new Error('--out <dir> is required');
-  const inside = path.relative(real(root), real(got.out));
-  if (inside !== '..' && !inside.startsWith(`..${path.sep}`) && !path.isAbsolute(inside)) throw new Error('--out must be outside the repository: these pictures are not committed');
+  if (inCheckout(real(got.out), root)) throw new Error('--out must be outside the repository: these pictures are not committed');
   return got;
 }
 
@@ -75,6 +94,12 @@ export async function busyPorts(ports) {
   return ports.filter((_, i) => busy[i]);
 }
 
+/**
+ * A test id of an error or off state. A screen that shows one fails, unless its entry waits for that id or names it in
+ * "shows". An error banner with no test id is not seen.
+ */
+export const badState = (id) => /(-error|-unavailable|-gone|-not-found|-problem)$|^screen-.*-off$|^(reload|funding-links)-off$/.test(id);
+
 // ---------------------------------------------------------------- the list of screens
 
 export const loadScreens = (file = SCREENS_PATH) => JSON.parse(fs.readFileSync(file, 'utf8')).screens;
@@ -93,7 +118,7 @@ export function routeFiles(appDir) {
   return out;
 }
 
-const hasFile = (files, route) => {
+export const hasRoute = (files, route) => {
   const at = route.split('?')[0];
   return [...files.keys()].some((r) => new RegExp(`^${r.replace(/\[\w+\]/g, '[^/]+')}$`).test(at));
 };
@@ -109,8 +134,9 @@ export function screenProblems(screens, { personas, files }) {
     if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(e.key ?? '')) out.push(`${e.key}: the key is lower case words joined by -`);
     if (!personas.includes(e.persona)) out.push(`${e.key}: no persona ${e.persona}`);
     if (e.from !== undefined && !/^T-\d{4}$/.test(e.from)) out.push(`${e.key}: "from" is a card, T-NNNN`);
-    if (e.from === undefined && !hasFile(files, e.route ?? '')) out.push(`${e.key}: no file under apps/mobile/app for ${e.route}, and no "from" card`);
+    if (e.from === undefined && !hasRoute(files, e.route ?? '')) out.push(`${e.key}: no file under apps/mobile/app for ${e.route}, and no "from" card`);
     if (e.skip !== undefined && !(typeof e.skip === 'string' && e.skip)) out.push(`${e.key}: "skip" says why the seeded data cannot show the screen`);
+    if (e.shows !== undefined && !(Array.isArray(e.shows) && e.shows.every((id) => typeof id === 'string'))) out.push(`${e.key}: "shows" lists test ids`);
     if (!e.wait) out.push(`${e.key}: wait names a test id`);
     if (!(e.steps ?? []).every(step)) out.push(`${e.key}: a step is a fill with a value, or a click`);
   }
@@ -140,6 +166,8 @@ export const openRoute = (page, route) =>
     history.pushState({}, '', to);
     dispatchEvent(new PopStateEvent('popstate', { state: {} }));
   }, route);
+
+export const testIds = (page) => page.evaluate(() => [...document.querySelectorAll('[data-testid]')].map((el) => el.getAttribute('data-testid')));
 
 export async function runSteps(page, steps = []) {
   for (const s of steps) {
@@ -177,3 +205,4 @@ export const scrollBoxes = (page) =>
       hidden: el.scrollHeight - el.clientHeight,
     })),
   );
+

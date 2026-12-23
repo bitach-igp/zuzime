@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ROOT } from './lib.mjs';
-import { busyPorts, fileName, leaks, loadScreens, parseArgs, personaKeys, routeFiles, screenProblems, scrollsSideways, selectorOf } from './look-lib.mjs';
+import { badState, busyPorts, fileName, leaks, loadScreens, parseArgs, personaKeys, routeFiles, screenProblems, scrollsSideways, selectorOf } from './look-lib.mjs';
 
 const KEYS = ['home', 'settings', 'amount'];
 const OUT = path.join(os.tmpdir(), 'look-out');
@@ -65,6 +65,18 @@ test('a token or a card number on the page is a leak; an amount and a phone are 
   assert.equal(leaks('$500.00 and +15555550102, 12 items'), false);
 });
 
+test('a test id of an error or off state is told from a control that only sounds like one', () => {
+  for (const id of ['screen-family-off', 'screen-link-error', 'screen-per-diem-unavailable', 'connect-gone', 'case-not-found', 'case-load-error', 'payout-problem', 'request-link-unavailable', 'fund-error', 'reload-off', 'funding-links-off']) assert.equal(badState(id), true, id);
+  for (const id of ['reload-turn-off', 'screen-home', 'screen-join-signin', 'who-problem-name', 'errors-help', 'esim-not-capable']) assert.equal(badState(id), false, id);
+});
+
+test('--out in another checkout of this repository is refused too', () => {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'look-other-'));
+  fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(other, 'package.json'));
+  assert.throws(() => parse('--out', path.join(other, 'shots')), /outside the repository/);
+  fs.rmSync(other, { recursive: true, force: true });
+});
+
 test('a test id ending in * matches its start', () => {
   assert.equal(selectorOf('screen-home'), '[data-testid="screen-home"]');
   assert.equal(selectorOf('wallet-tx-*'), '[data-testid^="wallet-tx-"]');
@@ -89,6 +101,18 @@ test('every entry of look-screens.json has a unique key, a known persona and a r
   for (const k of ['home', 'sign-in', 'name', 'amount', 'confirm', 'appearance', 'notifications', 'wallet', 'pay', 'settings', 'card-controls', 'help', 'request', 'transaction', 'consent', 'profile-step', 'intent']) assert.ok(keys.includes(k), k);
 });
 
+test('each entry waits for one named state, not for whichever the screen is in', () => {
+  assert.deepEqual(loadScreens().filter((s) => s.wait.includes('*')).map((s) => s.key), []);
+});
+
+test('every screen under apps/mobile/app has an entry', () => {
+  const screens = loadScreens();
+  // "/" only redirects. A screen opened by a tap from another route names itself in "opens".
+  const opened = screens.flatMap((s) => [s.route.split('?')[0], ...(s.opens ? [s.opens] : [])]);
+  const missing = [...files.keys()].filter((route) => route !== '/' && !opened.some((o) => new RegExp(`^${route.replace(/\[\w+\]/g, '[^/]+')}$`).test(o)));
+  assert.deepEqual(missing, []);
+});
+
 test('a broken entry is reported', () => {
   const good = { key: 'a', persona: 'dana', route: '/home', wait: 'screen-home' };
   const found = (entry) => screenProblems([good, { ...good, key: 'b', ...entry }], { personas, files });
@@ -106,6 +130,8 @@ test('a broken entry is reported', () => {
   assert.deepEqual(found({ steps: [{ fill: 'x', value: '1' }, { click: 'y' }] }), []);
   assert.deepEqual(found({ skip: 'every seeded persona has answered it' }), []);
   assert.deepEqual(found({ skip: true }), ['b: "skip" says why the seeded data cannot show the screen']);
+  assert.deepEqual(found({ wait: 'screen-*' }), []);
+  assert.deepEqual(found({ shows: 'x-error' }), ['b: "shows" lists test ids']);
 });
 
 test('a port that something answers on is busy, so a second stack is not pictured by mistake', async (t) => {
