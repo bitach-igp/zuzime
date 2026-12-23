@@ -22,6 +22,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService, type Transfer } from '../transfers/service.ts';
 import { PERDIEM_ACCOUNT_REF } from '../wallet/member-accounts.ts';
 import { legKey, runPerDiemMove, type PerDiemMoveDeps } from '../wallet/per-diem-move.ts';
+import { NoticeGate } from '../notify/gate.ts';
 import { P2pHoldService } from './holds.ts';
 import { P2pLimitService } from './limits.ts';
 import { P2pSendService, isLedgerSend, runSend, settleKey } from './send.ts';
@@ -57,7 +58,7 @@ beforeAll(async () => {
     holds,
     kyc: new KycService(db, new KycSimulator(fixedClock(NOW.toISOString())), 'IL'),
     identity,
-    notify: new NotifySimulator(),
+    noticeGate: new NoticeGate({ db, identity, port: new NotifySimulator(), clock: () => NOW }),
     preferences: new PreferenceService(db),
     rates: new RateService(db, new ApprovalService(db), new AuditService(db)),
     markups: { markupFor: async () => DEFAULT_FX_MARKUP_BPS },

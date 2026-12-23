@@ -1,5 +1,6 @@
 // T-1848 (REQ-NOT-001): a notice turns money into text in one place, `noticeAmount`, in the notice's language. This reads the sources of the API and the
-// worker and judges the `data` of every notice: each object literal that has `data` beside a `template` or a `locale`, and each message given to `notify.send(`.
+// worker and judges the `data` of every notice: each object literal that has `data` beside a `template` or a `locale`, and each message given to `notify.send(` or
+// `noticeGate.send(`. A notice for the gate gives its amount as `Money` beside the data; the gate makes the text (T-1853).
 // The data is refused when it holds a `currency` key; an amount key that is not a `noticeAmount(` call in the notice's own `locale`; or, under any other key,
 // a value that names minor units, an amount or a currency, or that calls the money format. How the data is read, and what cannot be seen: `copy-scan.ts`.
 import { readFileSync } from 'node:fs';
@@ -82,6 +83,20 @@ describe('REQ-NOT-001: no notice carries raw money', () => {
       `class S { run(m) { return this.tell(m, String(m.sum.minor)); }\n private tell(m, text: string) { ${send('{ text }')} } }`,
     ];
     for (const source of planted) expect(refused(IMPORTS + source), source).toHaveLength(1);
+  });
+
+  it('the amount a sender gives the notice gate beside the data is read as the key the gate makes of it (T-1853)', () => {
+    const gate = (rest: string) => `this.d.noticeGate.send(partyId, { channel: 'sms', template: 'a.b', category: 'money', ${rest} }, key, now);`;
+    const read = (source: string) => notices('x.ts', source).map(({ keys, problems, sends }) => ({ keys, problems, sent: sends.map((s) => s.keys) }));
+    expect(read(gate('data: { id }, amount: t.amount'))).toEqual([{ keys: ['id', 'amount'], problems: [], sent: [['id', 'amount']] }]);
+    expect(read(gate('data: { id }'))).toEqual([{ keys: ['id'], problems: [], sent: [['id']] }]);
+    // In the data it is money as anywhere else, and a text made there has no language of the notice's.
+    expect(refused(gate('data: { id, amount: t.amount }'))).toEqual(['amount is not a noticeAmount( call']);
+    expect(refused(IMPORTS + gate('data: { amount: noticeAmount(m, locale) }'))).toEqual(["amount is not in the notice's locale"]);
+    expect(refused(gate('data: { id, total: t.amount.minor.toString() }, amount: t.amount'))).toEqual(['money under the key total']);
+    // A message for the port has a language, and nothing makes a text of an amount beside its data.
+    expect(read(gate("locale, data: { id }, amount: t.amount")).map((n) => n.keys)).toEqual([['id']]);
+    expect(refused('this.d.noticeGate.send(partyId, noticeFor(t), key, now);')).toHaveLength(1);
   });
 
   it('data the scan cannot read fails', () => {
