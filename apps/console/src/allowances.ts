@@ -4,10 +4,11 @@
 // a run that already happened shows its result instead of a Run button; FEATURE_OFF is the off state.
 // A new schedule (T-0627) is checked before the call (a name, an amount above zero and at most 10,000.00 a
 // member) and shows the dates it would run; it pays every active member, and takes a step-up as a run does.
+// Finance stops a schedule from its page (T-1812): asked once to confirm, and an answer that did not arrive is said as such.
 import { format, fromWire, type Money } from '@zuz/domain';
-import type { Schemas } from '@zuz/sdk';
+import { ApiError, type components, type Schemas } from '@zuz/sdk';
 import type { Result } from './api.ts';
-import { intlLocale, t, type Locale } from './i18n.ts';
+import { intlLocale, t, type CopyKey, type Locale } from './i18n.ts';
 import { parseShekels } from './payouts.ts';
 import { withStepUp } from './step-up.ts';
 
@@ -131,3 +132,32 @@ export async function createSchedule(d: ScheduleDeps, draft: ScheduleDraft, mark
   return r.code === 'FEATURE_OFF' ? { kind: 'off' } : { kind: 'error', code: r.code };
 }
 
+/** Finance stops a schedule (T-1812); the console offers it to nobody else, and the API decides. */
+export const canStop = (role: Role): boolean => role === 'finance';
+
+export type StopOutcome = { kind: 'stopped' | 'running' | 'forbidden' | 'off' | 'refused' | 'unknown' };
+
+const RUN_IN_PROGRESS: NonNullable<components['responses']['AllowanceStopRefused']['content']['application/problem+json']['reason']> = 'run_in_progress';
+
+/** Only the API's own reason reads as a run that is paying. No answer, a time-out and a 5xx leave open whether the schedule was stopped. */
+export function stopRefusal(e: unknown): StopOutcome {
+  if (!(e instanceof ApiError) || e.status >= 500 || e.status === 408) return { kind: 'unknown' };
+  if (e.code === 'FEATURE_OFF') return { kind: 'off' };
+  if (e.code === 'FORBIDDEN' || e.code === 'NOT_FOUND') return { kind: 'forbidden' };
+  return { kind: e.status === 409 && e.problem['reason'] === RUN_IN_PROGRESS ? 'running' : 'refused' };
+}
+
+export const STOP_PROBLEM: Record<Exclude<StopOutcome['kind'], 'stopped'>, CopyKey> = {
+  running: 'allowances.stop.running',
+  forbidden: 'error.forbidden',
+  off: 'allowances.off',
+  refused: 'allowances.stop.refused',
+  unknown: 'allowances.stop.unknown',
+};
+
+export interface StopDeps {
+  stop(scheduleId: string): Promise<StopOutcome>;
+}
+
+/** One request. It takes no key and no step-up: stopping a stopped schedule answers the same. */
+export const stopSchedule = (d: StopDeps, scheduleId: string): Promise<StopOutcome> => d.stop(scheduleId).catch(() => ({ kind: 'unknown' as const }));
