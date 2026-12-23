@@ -26,6 +26,8 @@ const ORDINARY_BACK = [
   // Switches, buttons in place and lists.
   'card/index', 'card/controls', 'funder/controls', 'funder/billing', 'funder/family', 'per-diem/index', 'settings/assistants/index',
   'settings/funding-links', 'settings/sign-in-methods', 'settings/qualification', 'settings/referral', 'settings/profile', 'help/cases', 'funder/plans',
+  // A held payment is cancelled in place (T-1749).
+  'wallet/transaction',
   // Signing in and what is owed before the app: the guard moves the member on.
   '(auth)/sign-in', '(auth)/consent', '(auth)/profile',
 ];
@@ -33,7 +35,7 @@ const ORDINARY_BACK = [
 /** No writing button of its own: it reaches a write only through a module it shares with a screen above. */
 const SHARED_MODULE_ONLY = [
   '(tabs)/home', 'club/esim/usage', 'funder/member', 'help/index', 'intent', 'pay/qr', 'pay/who', 'payout/index', 'settings/legal',
-  'wallet/index', 'wallet/transaction',
+  'wallet/index',
 ];
 
 /**
