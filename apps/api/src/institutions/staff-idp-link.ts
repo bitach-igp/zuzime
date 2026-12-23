@@ -6,7 +6,8 @@
 //   sit in two institutions. A repeat of the same link is a no-op.
 // - Insert-only: unlink sets `unlinked_at`; a later link is a new row. The grants allow nothing else.
 // - Every link and unlink writes an audit row. The subject is not copied into it, only the party and institution.
-import { DomainError, uuidv7 } from '@zuz/domain';
+import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
+import { inTx } from '../admin/institutions.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { Database } from '../db.ts';
 import { iso } from '../dates.ts';
@@ -48,6 +49,8 @@ export const checkedSubject = (subject: string): string => {
   if (!isValidSubject(subject)) throw new DomainError('VALIDATION_FAILED', 'The IdP subject must be 1 to 255 characters, without control characters');
   return subject;
 };
+
+const notLinkedHere = (): DomainError => new DomainError('NOT_FOUND', 'No IdP link of this person at this institution');
 
 export interface StaffIdpLinksDeps {
   db: Database;
@@ -93,5 +96,23 @@ export class StaffIdpLinks {
     if (!row) return false;
     await this.d.audit.record({ actorId: actor.actorId, actorRole: actor.actorRole, action: 'institution.staff.idp_unlink', subject: row.party_id, reason: 'Unlinked a staff member from an IdP identity', payload: { institutionId, linkId: row.id } }, now);
     return true;
+  }
+
+  /**
+   * Ends the party's live link in this institution, whatever its subject, with its audit row in one transaction (T-1816). False when the link
+   * was ended before, and then nothing is written; NOT_FOUND when the party never had one here. The link ends no earlier than it began.
+   */
+  async unlinkParty(institutionId: string, partyId: string, actor: LinkActor, now: Date, reason: string): Promise<boolean> {
+    if (!isUuidShape(institutionId) || !isUuidShape(partyId)) throw notLinkedHere();
+    const [inst, party] = [institutionId.toLowerCase(), partyId.toLowerCase()];
+    return this.d.db.transaction(async (tx) => {
+      const ended = (await tx.query<{ id: string }>('update org.staff_idp_link set unlinked_at = greatest(linked_at, $3) where institution_id = $1 and party_id = $2 and unlinked_at is null returning id', [inst, party, now])).rows[0];
+      if (ended) {
+        await this.d.audit.record({ actorId: actor.actorId, actorRole: actor.actorRole, action: 'institution.staff.idp_unlink', subject: party, reason, payload: { institutionId: inst, linkId: ended.id } }, now, inTx(tx));
+        return true;
+      }
+      if (!(await tx.query('select 1 from org.staff_idp_link where institution_id = $1 and party_id = $2 limit 1', [inst, party])).rowCount) throw notLinkedHere();
+      return false;
+    });
   }
 }

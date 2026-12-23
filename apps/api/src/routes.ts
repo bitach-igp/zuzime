@@ -252,6 +252,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'GET', path: '/admin/institutions/{id}/staff', operationId: 'listAdminInstitutionStaff' },
   { method: 'POST', path: '/admin/institutions/{id}/staff', operationId: 'assignAdminInstitutionStaff' },
   { method: 'POST', path: '/admin/institutions/{id}/staff/{partyId}/remove', operationId: 'removeAdminInstitutionStaff' },
+  { method: 'POST', path: '/admin/institutions/{id}/staff/{partyId}/sso-unlink', operationId: 'unlinkAdminInstitutionStaffSso' },
   { method: 'POST', path: '/admin/staff-grants/{id}/approve', operationId: 'approveAdminStaffGrant' },
   { method: 'GET', path: '/admin/institutions/{id}/credit-limits', operationId: 'listAdminCreditLimits' },
   { method: 'POST', path: '/admin/institutions/{id}/credit-limits', operationId: 'proposeAdminCreditLimit' },

@@ -415,6 +415,22 @@ describe('exchange', () => {
     expect(JSON.stringify(res.body)).not.toContain('tokens');
   });
 
+  it('a link ended while the exchange runs gives no session: the link is read again where the session is written (T-1816)', async () => {
+    const party = await staffer('uri', OHR, 'staff', 'idp-uri');
+    const sessions = async () => (await app.services.identity.listSessions(party)).length;
+    const before = await sessions();
+    const svc = mk({ tokens: { issue: async (i, confirm) => { await links.unlinkParty(OHR, party, SYSTEM, NOW, 'test'); return app.services.tokens.issue(i, confirm); } } });
+    const p = pair();
+    const s = await svc.startSignIn(OHR, { deviceId: 'd', challenge: p.challenge }, NOW);
+    const out = await svc.callback({ code: idp('idp-uri'), state: s.body.state }, s.setCookie.split(';')[0], NOW);
+    const code = out.location.split('#code=')[1]!;
+    lines.length = 0;
+    await expect(svc.exchange({ code, verifier: p.verifier }, NOW)).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'Sign-in refused' });
+    expect(lines.map((l) => (JSON.parse(l) as { reason?: string }).reason)).toEqual(['exchange_stale']);
+    expect(await sessions()).toBe(before);
+    expect((await ex(code, p.verifier)).status).toBe(401);
+  });
+
   it('the session carries the roles the account holds when it is written (T-1889)', async () => {
     const party = await staffer('tal', OHR, 'staff', 'idp-tal');
     const svc = mk({ tokens: { issue: async (i) => { await app.services.identity.setUserRoles(party, ['member', 'org_finance']); return app.services.tokens.issue(i); } } });
