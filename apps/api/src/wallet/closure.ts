@@ -337,6 +337,10 @@ export class ClosureService {
    *    session refresh takes the account row and then the session row too, and what ends a session alone takes no other row, so no two cross.
    *    The one-time code is taken in a statement of its own before, and the provider is asked before or after, never inside.
    *    A link start clears stale flows on its own: the flow rows (`skip locked`), then the `ops.case` rows of their revokes, nothing else.
+   *  - removing a passkey (`auth/member-passkeys.ts`, T-1744): `identity.user_account` `for update`, the member's passkey rows, then the session
+   *    rows, the step-up rows of the member's other sessions, the one device row, and the audit chain last.
+   *  - signing one device out (`auth/member-devices.ts`, T-1745): `identity.user_account` `for update`, the session rows of the device, its
+   *    device row, and the audit chain last.
    *  - a session issue, a session refresh, adding a device (`auth/tokens.ts`, `auth/passkeys.ts`) and an assistant approval
    *    (`oauth/consent.ts`): `identity.user_account` `for share` first, then the session, passkey and device rows, or the `agent.grant` row and
    *    then the authorization request (the approval also reads the session and the recovery hold). None of them takes the user row again in a stronger mode.
@@ -353,6 +357,9 @@ export class ClosureService {
    *    guard's row lock if any (an `ops.transfer` row), then the `ops.account_balance` rows in account-id order. The ledger core NEVER takes
    *    `identity.user_account` (a source guard in closure-balance-race.test.ts fails on it). A caller's guard may take it, but only `for share`
    *    and before the balance rows: T-1351 adds exactly that to the load credit journals (`load`, `load_hold`, `load_release`; load-closed.ts).
+   *  - a ledger correction (`approvals/ledger-correction.ts`, T-1998) is such a posting: the `ops.transfer` row of the transfer its first journal
+   *    belongs to, then the `card-hold:` advisory lock when that journal is a card hold's, then the balance rows. It takes no user row, and nothing
+   *    that holds a card hold's lock waits for a transfer row.
    *  - a load credit journal takes the member's `identity.user_account` `for share` (its guard), THEN the `ops.account_balance` rows in account-id
    *    order; this closure takes the user row `for update`, THEN the balance rows `for share` in account-id order. Both take the user row first, so
    *    they cannot cross. The debit side (`partner_settlement`) is a system account no closure locks. The three then lock

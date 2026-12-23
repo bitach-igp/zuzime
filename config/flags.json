@@ -130,7 +130,7 @@
     "defaultProd": false,
     "owner": "Ezra",
     "gates": "Member transfers",
-    "turnOnTrigger": "Bank approves book transfers; T-1969 is merged"
+    "turnOnTrigger": "Bank approves book transfers; T-1998 is merged"
   },
   {
     "key": "p2p.scanCode",
@@ -158,7 +158,7 @@
     "defaultProd": false,
     "owner": "Ezra",
     "gates": "ILS payouts",
-    "turnOnTrigger": "Nium contract + KYB; T-1969 is merged"
+    "turnOnTrigger": "Nium contract + KYB; T-1998 is merged"
   },
   {
     "key": "institutions.money",

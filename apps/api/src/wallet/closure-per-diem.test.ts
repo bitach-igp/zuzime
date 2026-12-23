@@ -140,7 +140,8 @@ describe('TST-WAL-010: an open per-diem blocks the closure', () => {
     expect(c).toHaveLength(1);
     expect(c[0]).toMatchObject({ status: 'open', severity: 'medium', payload: { partyId: m.partyId, why: 'account_open' } });
     const text = JSON.stringify(c[0]!.payload);
-    expect(text).not.toContain('2500');
+    // An id is random hex and may hold these digits by chance: the amount is looked for in the rest.
+    expect(text.replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, 'id')).not.toContain('2500');
     expect(text).not.toContain('d:');
     expect(Object.keys(c[0]!.payload).sort()).toEqual(['enrolmentIds', 'partyId', 'why']);
   });

@@ -8,6 +8,8 @@ export interface Authenticator {
   create(options: unknown): Promise<unknown>;
   /** Assertion ceremony (navigator.credentials.get). */
   get(options: unknown): Promise<unknown>;
+  /** Whether this platform has passkeys at all (T-1747). Absent: only a ceremony tells. */
+  supported?(): boolean;
 }
 
 /** The member dismissed the system sheet. Shared by every authenticator. */
@@ -28,27 +30,39 @@ export class NoPasskey extends Error {
   }
 }
 
+/** The authenticator holds a passkey of this account already, so it makes no second one (T-1747). */
+export class PasskeyExists extends Error {
+  readonly code = 'PASSKEY_EXISTS';
+  constructor() {
+    super('This authenticator already has a passkey for the account');
+    this.name = 'PasskeyExists';
+  }
+}
+
 /**
  * The platform authenticator through the browser's WebAuthn (T-0033): options arrive as WebAuthn JSON
  * and responses leave as `PublicKeyCredential.toJSON()`. A dismissed prompt is a cancel; a browser
  * without WebAuthn has no passkey. The native app uses `nativeAuthenticator` (src/native-passkeys.ts) instead.
  */
 export function webAuthnAuthenticator(credentials: CredentialsContainer | undefined = globalThis.navigator?.credentials): Authenticator {
-  const ceremony = async (run: (c: CredentialsContainer) => Promise<Credential | null>): Promise<unknown> => {
+  const supported = () => credentials !== undefined && typeof PublicKeyCredential !== 'undefined';
+  const ceremony = async (kind: 'create' | 'get', run: (c: CredentialsContainer) => Promise<Credential | null>): Promise<unknown> => {
     if (!credentials || typeof PublicKeyCredential === 'undefined') throw new NoPasskey();
     let credential: Credential | null;
     try {
       credential = await run(credentials);
     } catch (e) {
       if (e instanceof DOMException && (e.name === 'NotAllowedError' || e.name === 'AbortError')) throw new PasskeyCancelled();
+      if (kind === 'create' && e instanceof DOMException && e.name === 'InvalidStateError') throw new PasskeyExists();
       throw e;
     }
     if (!credential) throw new PasskeyCancelled();
     return (credential as PublicKeyCredential).toJSON();
   };
   return {
-    create: (options) => ceremony((c) => c.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options as PublicKeyCredentialCreationOptionsJSON) })),
-    get: (options) => ceremony((c) => c.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options as PublicKeyCredentialRequestOptionsJSON) })),
+    supported,
+    create: (options) => ceremony('create', (c) => c.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options as PublicKeyCredentialCreationOptionsJSON) })),
+    get: (options) => ceremony('get', (c) => c.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options as PublicKeyCredentialRequestOptionsJSON) })),
   };
 }
 

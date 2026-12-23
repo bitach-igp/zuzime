@@ -512,6 +512,31 @@ describe('T-0540: a payout that waits has its funds reserved (REQ-PO-001, REQ-WA
     expect(await purse(party)).toEqual({ available: 500_000n, holds: 0n });
   });
 
+  it('POST /payouts, the money spent between the request and the journal: 201 with the payout failed, the payer told once, and the key answers the same again (T-2000)', async () => {
+    await signInAgain();
+    const { accounts, ledger, payouts } = app.services;
+    const [wallet, partner] = [await accounts.memberAccount(member, 'wallet', 'ILS'), await accounts.systemAccount('partner_settlement', 'ILS')];
+    const held = await available();
+    const move = (key: string, minor: bigint) => ledger.post({ idempotencyKey: key, kind: 'adjustment', postings: [{ accountId: wallet, currency: 'ILS', amountMinor: minor }, { accountId: partner, currency: 'ILS', amountMinor: -minor }] });
+    const approved = payouts.approved.bind(payouts);
+    vi.spyOn(payouts, 'approved').mockImplementationOnce(async (...a) => {
+      const yes = await approved(...a);
+      await move('po-gone-spend', held - 99_999n);
+      return yes;
+    });
+    const asked = vi.spyOn(sim(), 'createPayout');
+    const before = notifySim().sent.length;
+    const r = await payout({}, 'po-gone-1');
+    expect([r.status, r.body]).toEqual([201, { id: expect.any(String), state: 'failed', amount: { minor: '100000', currency: 'ILS' } }]);
+    expect(await app.services.transfers.byKey('po-gone-1')).toMatchObject({ state: 'failed', failureCode: 'INSUFFICIENT_FUNDS' });
+    await move('po-gone-back', 99_999n - held);
+    expect(await payout({}, 'po-gone-1')).toMatchObject({ body: r.body });
+    expect(asked).not.toHaveBeenCalled();
+    expect(await journals(settleKey('po-gone-1'))).toBe(0);
+    expect(await available()).toBe(held);
+    expect(notifySim().sent.slice(before).map((n) => [n.template, n.data])).toEqual([['money.payout_failed', { amount: '\u20aa1,000.00', reason: 'INSUFFICIENT_FUNDS', transferId: (r.body as PayoutView).id }]]);
+  });
+
   it('a payout that goes straight to the rail reserves nothing and posts from the wallet as before', async () => {
     const party = await newMember(500_000n);
     const key = `po-res-4-${party}`;
@@ -1509,4 +1534,167 @@ describe.each(['member', 'institution'] as const)('a %s payout ends once, and it
       expect((await l.row()).state, `before statement ${k}`).toBe(l.asked.length ? 'pending' : 'failed');
     }
   }, 60_000);
+
+  // T-2000: a payout that did not wait takes its money from the purse, or from the institution's account, only while it is there.
+  describe('takes its money only while it is there (T-2000)', () => {
+    type Payout = Awaited<ReturnType<typeof start>>;
+    const purseOf = (l: Payout) => (who === 'institution' ? app.services.accounts.institutionAccount(l.party, 'ILS') : app.services.accounts.memberAccount(l.party, 'wallet', 'ILS'));
+    /** Spends what the payer holds above `minor`, or adds what is missing up to it. */
+    const holdJust = async (l: Payout, minor: bigint): Promise<void> => {
+      const more = minor - ((await l.balances())[l.own] ?? 0n);
+      if (more === 0n) return;
+      const partner = await app.services.accounts.systemAccount('partner_settlement', 'ILS');
+      await app.services.ledger.post({ idempotencyKey: `t2000-${uuidv7()}`, kind: 'adjustment', postings: [{ accountId: partner, currency: 'ILS', amountMinor: more }, { accountId: await purseOf(l), currency: 'ILS', amountMinor: -more }] });
+    };
+    const ended = async (l: Payout) => (await app.services.transfers.history((await l.row()).id)).filter((e) => e.to === 'failed').length;
+
+    it('money that leaves before any statement of the payout: it is sent with it, or fails with INSUFFICIENT_FUNDS with no journal and no call to the rail', async () => {
+      const seen = new Set<string>();
+      for (let k = 1; ; k += 1) {
+        const l = await start('unsent');
+        const p = oneProcess({ waitBefore: k, meanwhile: () => holdJust(l, l.amount - 1n) });
+        const run = (await l.act.run(l.service(p.base))) as Awaited<ReturnType<typeof runPayout>>;
+        if (!p.reached()) break;
+        const row = await l.row();
+        seen.add(row.state);
+        const failed = row.state === 'failed';
+        expect([row.state, row.failureCode, await l.journalKeys(), l.asked.length], `before statement ${k}`).toEqual(failed ? ['failed', 'INSUFFICIENT_FUNDS', [], 0] : ['submitted', undefined, ['settle'], 1]);
+        expect(await l.balances(), `before statement ${k}`).toEqual({ [l.own]: l.amount - 1n });
+        // The run answers the payout as it stands, not an error; again, it is the same answer and nothing more happens.
+        expect(run.transfer).toMatchObject({ id: row.id, state: row.state });
+        const before = await l.all();
+        await l.act.run(l.service());
+        await l.sweep();
+        expect(await l.all(), `before statement ${k}: again`).toEqual(before);
+      }
+      expect([...seen].sort()).toEqual(['failed', 'submitted']);
+    }, 60_000);
+
+    it('money that leaves before any statement of the reserve: it is reserved, or the payout fails with INSUFFICIENT_FUNDS and nothing is reserved', async () => {
+      const seen = new Set<string>();
+      for (let k = 1; ; k += 1) {
+        const l = await start('cooling');
+        const p = oneProcess({ waitBefore: k, meanwhile: () => holdJust(l, l.amount - 1n) });
+        await l.act.run(l.service(p.base));
+        if (!p.reached()) break;
+        const row = await l.row();
+        seen.add(row.state);
+        const failed = row.state === 'failed';
+        expect([row.state, row.failureCode, await l.journalKeys()], `before statement ${k}`).toEqual(failed ? ['failed', 'INSUFFICIENT_FUNDS', []] : ['pending_hold', undefined, ['reserve']]);
+        expect(await l.balances(), `before statement ${k}`).toEqual({ [l.own]: l.amount - 1n, ...(failed ? {} : { [who === 'institution' ? 'payout_reserve' : 'pending']: l.amount }) });
+      }
+      expect([...seen].sort()).toEqual(['failed', 'pending_hold']);
+    }, 60_000);
+
+    it('it ends as one whose reserve finds no money ends: the same state, code and view', async () => {
+      const [straight, waiting] = [await start('unsent'), await start('cooling')];
+      const out = [];
+      for (const l of [straight, waiting]) {
+        await holdJust(l, l.amount - 1n);
+        const { transfer, waiting: why } = (await l.act.run(l.service())) as Awaited<ReturnType<typeof runPayout>>;
+        const view = await l.service().payouts.view(transfer);
+        out.push({ state: transfer.state, code: transfer.failureCode, reversal: transfer.reversalJournalId, why, view: { ...view, id: '', amount: '' }, keys: await l.journalKeys(), asked: l.asked });
+      }
+      expect(out[0]).toEqual(out[1]);
+      expect(out[0]).toMatchObject({ state: 'failed', code: 'INSUFFICIENT_FUNDS', reversal: undefined, why: undefined, view: { state: 'failed' }, keys: [], asked: [] });
+    });
+
+    it('exactly the amount pays out, and one agora less does not', async () => {
+      for (const [held, state] of [['amount', 'submitted'], ['less', 'failed']] as const) {
+        const l = await start('unsent');
+        await holdJust(l, held === 'amount' ? l.amount : l.amount - 1n);
+        await l.act.run(l.service());
+        expect((await l.row()).state).toBe(state);
+        expect(await l.balances()).toEqual(held === 'amount' ? {} : { [l.own]: l.amount - 1n });
+      }
+    });
+
+    it('a repeat after the payout itself emptied the purse answers its journal: one journal, not failed', async () => {
+      const l = await start('unsent');
+      await holdJust(l, l.amount);
+      const read = await l.row();
+      await l.act.run(l.service());
+      const journals = await l.journalKeys();
+      // A run that read the payout before it was sent, and one that comes after.
+      for (const t of [read, await l.row()]) expect((await l.service().payouts.submit(t, l.input, l.key, T0)).transfer.state).toBe('submitted');
+      await l.act.run(l.service());
+      expect(await l.journalKeys()).toEqual(journals);
+      expect(journals).toEqual(['settle']);
+      expect(await l.balances()).toEqual({});
+      expect(await l.act.settled(l.service())).toMatchObject({ state: 'settled' });
+    });
+
+    it('a payout whose own reserve emptied the purse before any statement is sent from the reserve', async () => {
+      let raced = 0;
+      for (let k = 1; ; k += 1) {
+        const l = await start('unsent');
+        await holdJust(l, l.amount);
+        const t = await l.row();
+        const p = oneProcess({ waitBefore: k, meanwhile: () => l.service().payouts.reserve(t, l.input, T0) });
+        await l.service(p.base).payouts.submit(t, l.input, l.key, T0);
+        if (!p.reached()) break;
+        const keys = await l.journalKeys();
+        if (keys.includes('reserve')) raced += 1;
+        expect(keys, `before statement ${k}`).toContain('settle');
+        expect((await l.row()).state, `before statement ${k}`).toBe('submitted');
+        expect(await l.balances(), `before statement ${k}`).toEqual({});
+        expect(l.asked).toEqual([l.key]);
+      }
+      expect(raced).toBeGreaterThan(2);
+    }, 60_000);
+
+    it('another run that sends the payout while this one finds no money: it is sent, or it failed, never both', async () => {
+      const seen = new Set<string>();
+      for (let k = 1; ; k += 1) {
+        const l = await start('unsent');
+        await holdJust(l, l.amount - 1n);
+        const t = await l.row();
+        const p = oneProcess({ waitBefore: k, meanwhile: async () => {
+          await holdJust(l, l.amount);
+          await l.service().payouts.submit(t, l.input, l.key, T0);
+        } });
+        await l.service(p.base).payouts.submit(t, l.input, l.key, T0);
+        if (!p.reached()) break;
+        const { state } = await l.row();
+        seen.add(state);
+        expect([state, await l.journalKeys(), await l.balances()], `before statement ${k}`).toEqual(state === 'failed' ? ['failed', [], { [l.own]: l.amount }] : ['submitted', ['settle'], {}]);
+        expect(l.asked.length > 0, `before statement ${k}`).toBe(state === 'submitted');
+      }
+      expect([...seen].sort()).toEqual(['failed', 'submitted']);
+    }, 60_000);
+
+    it.each(['cancel', 'fail'] as const)('a payout that ended (%s) before its money left keeps the end it has', async (event) => {
+      const l = await start('unsent');
+      const read = await l.row();
+      await app.services.transfers.apply(read.id, event, T0, event === 'fail' ? { failureCode: 'PAYOUT_FAILED' } : {});
+      await holdJust(l, 0n);
+      const before = await l.all();
+      const sent = notifySim().sent.length;
+      expect(await l.service().payouts.submit(read, l.input, l.key, T0)).toMatchObject({ transfer: { state: event === 'fail' ? 'failed' : 'cancelled' } });
+      expect(await l.all()).toEqual(before);
+      expect(notifySim().sent.length).toBe(sent);
+    });
+
+    it('one that waited is sent from its reserve with nothing left in the purse', async () => {
+      const l = await start('reserved');
+      await holdJust(l, 0n);
+      await l.act.send(l.service());
+      expect(await l.journalKeys()).toEqual(['reserve', 'settle']);
+      expect(await l.balances()).toEqual({});
+      expect(l.asked).toEqual([l.key]);
+    });
+
+    it('it fails once, however many runs find no money', async () => {
+      for (let k = 1; ; k += 1) {
+        const l = await start('unsent');
+        await holdJust(l, 0n);
+        const p = oneProcess({ waitBefore: k, meanwhile: () => told(l.act.run(l.service())) });
+        await told(l.act.run(l.service(p.base)));
+        if (!p.reached()) break;
+        expect(await l.row(), `before statement ${k}`).toMatchObject({ state: 'failed', failureCode: 'INSUFFICIENT_FUNDS' });
+        expect(await ended(l), `before statement ${k}`).toBe(1);
+        expect([await l.journalKeys(), await l.balances(), l.asked]).toEqual([[], {}, []]);
+      }
+    }, 60_000);
+  });
 });

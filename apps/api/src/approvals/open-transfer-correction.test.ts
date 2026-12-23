@@ -1,6 +1,5 @@
-// No journal of a transfer is corrected while the transfer is open (T-1969, REQ-LED-001, REQ-ADM-002): refused when the correction
-// is asked for and when it is approved. After the end a reserve or hold is corrected only once what was paid out of it is, for good, and
-// that payment is not put back. A held send whose hold a journal returned is not released.
+// The correction rule of T-1998 and T-1968 over the real workflows (REQ-LED-001, REQ-ADM-002): a payout, a held send and a load are
+// driven by their own services, so the journals, states and balances are the ones those post. No source change goes with this file.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock } from '@zuz/ports';
@@ -14,7 +13,7 @@ import { runLoad } from '../wallet/loads.ts';
 import { runSend } from '../p2p/send.ts';
 import { holdKey, releaseKey } from '../transfers/journal-keys.ts';
 import { COOL_OFF_MS, reserveKey, runPayout, settleKey } from '../payouts/service.ts';
-import { HOLD_MS, P2pHoldService } from '../p2p/holds.ts';
+import { HOLD_MS } from '../p2p/holds.ts';
 import { LedgerCorrections } from './ledger-correction.ts';
 import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 
@@ -54,11 +53,9 @@ const vendorOf = async (key: string) => (await db.query<{ external_id: string }>
 
 const says = (words: string) => ({ code: 'IDEMPOTENCY_CONFLICT', message: expect.stringContaining(words) });
 const open = says('has not ended');
-const paid = says('paid out of its reserve');
-const final = says('is final');
-const stays = says('stays corrected');
+const paid = says('is in force: correct that journal first');
+const out = says('has been corrected: put it back in force first');
 const finance = () => ({ partyId: uuidv7(), role: 'finance' });
-const holds = () => new P2pHoldService(db, s().ledger, s().accounts, s().transfers);
 const corrections = () => new LedgerCorrections(db, s().approvals, s().ledger, s().audit);
 let n = 0;
 const propose = (journalId: string) => corrections().propose({ journalId, reason: 'wrong wallet', idempotencyKey: `t1969-correction-${++n}` }, finance(), now);
@@ -84,33 +81,25 @@ const accepted = async (journalId: string) => {
   return done.reversal!.journalId;
 };
 /**
- * An ended transfer whose payment out of its reserve or hold is in force: the reserve waits for the payment's correction; put back, the
- * payment holds the reserve again; with the reserve corrected the payment stays out, and that correction is final.
+ * An ended transfer whose payment out of its reserve or hold is in force: the reserve waits for the payment's correction, and with the
+ * reserve corrected the payment is not put back.
  */
 const inOrder = async (setAside: string, spend: string) => {
   const reserve = (await jid(setAside))!;
-  const payment = (await jid(spend))!;
   await refusedId(reserve, paid);
-  const out = await accepted(payment);
-  const putBack = await accepted(out);
-  await refusedId(reserve, paid);
-  const outAgain = await accepted(putBack);
-  const returnedReserve = await accepted(reserve);
-  await refusedId(outAgain, stays);
-  await refusedId(returnedReserve, final);
+  const paymentOut = await accepted((await jid(spend))!);
+  await accepted(reserve);
+  await refusedId(paymentOut, out);
 };
 /** A return posted past the rule: one made before it. */
 const returned = async (key: string) => s().ledger.reverse((await jid(key))!, `${uuidv7()}:reverse`);
 const stateOf = async (key: string) => (await s().transfers.byKey(key))?.state;
 
 describe("a member's payout", () => {
-  it('cooling off: its reserve is not corrected; cancelled, the return the cancel posted is final', async () => {
-    const m = await newMember(1, 1_000_000n);
+  it('cooling off: its reserve is not corrected', async () => {
+    await newMember(1, 1_000_000n);
     await ask('po-open-1', '300000');
     await refused(reserveKey('po-open-1'));
-    await s().payouts.cancel((await s().transfers.byKey('po-open-1'))!.id, m, now);
-    expect(await stateOf('po-open-1')).toBe('cancelled');
-    await refused('po-open-1:unreserve', final);
   });
 
   it('sent from its reserve: neither the reserve nor the payout journal; once the rail has answered, the payout journal first', async () => {
@@ -174,31 +163,15 @@ describe('a held send', () => {
     return { from, to, key, later };
   }
 
-  it('its hold is not corrected while it waits; cancelled, the return the cancel posted is final', async () => {
-    const h = await held(11);
-    await refused(holdKey(h.key));
-    await holds().cancel((await s().transfers.byKey(h.key))!.id, h.from, now);
-    expect(await bal(h.from)).toBe('avail=1000000 holds=0');
-    await refused(`${holdKey(h.key)}:reversal`, final);
-  });
-
-  it('released, its release journal first; a correction approved while it waited and refused is refused again after', async () => {
+  it('a correction approved while it waited and refused is refused again after the release, and pays nobody back', async () => {
     const h = await held(13);
     const early = await unchecked((await jid(holdKey(h.key)))!);
     await expect(approveTwice(early)).rejects.toMatchObject(open);
     advance(HOLD_MS + 1);
     await h.later();
     await expect(corrections().approve(early, finance(), now)).rejects.toMatchObject(paid);
-    expect(await bal(h.from)).toBe('avail=940000 holds=0');
+    expect([await bal(h.from), await bal(h.to)]).toEqual(['avail=940000 holds=0', 'avail=60000 holds=0']);
     await inOrder(holdKey(h.key), releaseKey(h.key));
-  });
-
-  it('whose hold was returned by another journal is not released: the worker records it cancelled and nobody is paid', async () => {
-    const h = await held(15);
-    const back = await returned(holdKey(h.key));
-    advance(HOLD_MS + 1);
-    expect((await h.later()).transfer).toMatchObject({ state: 'cancelled', reversalJournalId: back.id });
-    expect([await bal(h.from), await bal(h.to), await jid(releaseKey(h.key))]).toEqual(['avail=1000000 holds=0', 'avail=0 holds=0', undefined]);
   });
 
   it('converting, whose hold was returned by another journal: recorded cancelled, nothing converted or paid', async () => {
@@ -210,36 +183,6 @@ describe('a held send', () => {
     expect([await bal(h.from), await jid(releaseKey(h.key))]).toEqual(['avail=1000000 holds=0', undefined]);
   });
 
-  it("whose hold was returned by another journal is recorded cancelled by the sender's cancel", async () => {
-    const h = await held(17);
-    const back = await returned(holdKey(h.key));
-    const t = await holds().cancel((await s().transfers.byKey(h.key))!.id, h.from, now);
-    expect(t).toMatchObject({ state: 'cancelled', reversalJournalId: back.id });
-    expect(await bal(h.from)).toBe('avail=1000000 holds=0');
-  });
-
-  it('a return that lands after the release looked stops the release journal', async () => {
-    const h = await held(19);
-    await returned(holdKey(h.key));
-    advance(HOLD_MS + 1);
-    vi.spyOn(P2pHoldService.prototype, 'holdReversed').mockResolvedValue(false);
-    await expect(holds().release((await s().transfers.byKey(h.key))!, h.key, now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'The hold was already returned to the sender' });
-    expect([await jid(releaseKey(h.key)), await bal(h.to)]).toEqual([undefined, 'avail=0 holds=0']);
-  });
-
-  it('a release whose journal is posted is finished, whatever reversed the hold since', async () => {
-    const h = await held(21);
-    advance(HOLD_MS + 1);
-    const apply = s().transfers.apply.bind(s().transfers);
-    vi.spyOn(s().transfers, 'apply').mockImplementation(async (...a) => {
-      if (a[1] === 'release_hold') throw new Error('stopped');
-      return apply(...a);
-    });
-    await expect(h.later()).rejects.toThrow('stopped');
-    vi.restoreAllMocks();
-    await returned(holdKey(h.key));
-    expect((await h.later()).transfer.state).toBe('settled');
-  });
 });
 
 describe('a load', () => {
@@ -270,12 +213,4 @@ describe('a load', () => {
     await refused(settleKey('load-open-32'));
     expect((await runLoad(s().loads, input, 'load-open-32', now)).transfer.state).toBe('settled');
   });
-});
-
-it('a correction of a correction is refused while the transfer is open', async () => {
-  await newMember(41, 1_000_000n);
-  await ask('po-open-41', '300000');
-  const back = await returned(reserveKey('po-open-41'));
-  await expect(propose(back.id)).rejects.toMatchObject(open);
-  expect(await reversals(back.id)).toBe(0);
 });

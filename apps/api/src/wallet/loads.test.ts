@@ -2803,6 +2803,42 @@ describe.each([
     await l.expectEnd('settled', 'the settle');
   });
 
+  it('a return of a load whose journal was corrected under another key posts nothing more (T-1998)', async () => {
+    // A settled load, by card and by a released hold: the return is for a person.
+    for (const method of ['card', 'ach'] as const) {
+      const l = start(method);
+      await l.run(l.service());
+      if (method === 'ach') {
+        l.vendor.status = 'succeeded';
+        await l.release(l.service());
+      }
+      await l.expectEnd('settled', method);
+      const t = await l.row();
+      for (const step of method === 'card' ? [settleKey] : [releaseKey, holdKey]) {
+        const id = (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [step(l.key)])).rows[0]!.id;
+        await app.services.ledger.reverse(id, `approval-${step(l.key)}:reverse`);
+      }
+      const keys = await l.posted();
+      l.vendor.status = 'failed';
+      const svc = l.service();
+      const loadId = (await svc.vendorLoadOf(t.id))!;
+      for (let i = 0; i < 2; i += 1) expect((await svc.applyVendorLoad(loadId, DUE))!.state).toBe('settled');
+      await expect(svc.fail(t, 'RETURNED', DUE)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await l.posted()).toEqual(keys);
+      expect(await l.net()).toEqual({});
+      expect(await l.purse()).toEqual({ available: 0n, holds: 0n });
+      expect((await db.query<{ kind: string }>(`select kind from ops.case where dedupe_key = $1`, [`load-returned:${t.id}`])).rows).toEqual([{ kind: 'load_returned_after_release' }]);
+    }
+    // A load still held: the failure is recorded over the correction.
+    const h = start('ach');
+    await h.run(h.service());
+    await app.services.ledger.reverse((await h.row()).journalId!, `approval-${h.key}:reverse`);
+    await h.hook(h.service(), 'failed');
+    expect(await h.row()).toMatchObject({ state: 'failed', failureCode: 'RETURNED' });
+    expect(await h.posted()).toHaveLength(2);
+    expect(await h.net()).toEqual({});
+  });
+
   it('a suspense booking of a load refused MEMBER_CLOSED stays when a return that looked before it is recorded after it', async () => {
     const l = start('ach');
     await enrol(l);

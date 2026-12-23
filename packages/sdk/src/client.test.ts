@@ -152,6 +152,28 @@ describe('step-up when asked (TST-AUTH-006)', () => {
     expect(operationHeaders).not.toHaveProperty('post /auth/sign-out');
   });
 
+  it('removing a passkey always steps up, names it by its hint, and sends no idempotency key and no body (T-1744)', async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 204 }));
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'tok', getStepUpToken: () => 'su-secret-1', newIdempotencyKey: () => 'generated-key' });
+    await expect(api.delete('/me/passkeys/{credentialId}', { path: { credentialId: 'AbC-_9' } })).resolves.toBeUndefined();
+    expect(calls[0]!.url).toBe('https://api.zuz.example/v1/me/passkeys/AbC-_9');
+    expect(headersOf(calls[0]!)).toEqual({ accept: 'application/json, application/problem+json', authorization: 'Bearer tok', 'x-step-up': 'su-secret-1' });
+    expect(calls[0]!.init.body).toBeUndefined();
+    expect(operationHeaders['delete /me/passkeys/{credentialId}']).toEqual({ idempotency: false, stepUp: true });
+    expect(operationHeaders).not.toHaveProperty('get /me/passkeys');
+  });
+
+  it('signing a device out always steps up, sends its id as one path segment, and no idempotency key and no body (T-1745)', async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 204 }));
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'tok', getStepUpToken: () => 'su-secret-1', newIdempotencyKey: () => 'generated-key' });
+    await expect(api.delete('/me/devices/{deviceId}', { path: { deviceId: 'a/b?c#d %2E' } })).resolves.toBeUndefined();
+    expect(calls[0]!.url).toBe('https://api.zuz.example/v1/me/devices/a%2Fb%3Fc%23d%20%252E');
+    expect(headersOf(calls[0]!)).toEqual({ accept: 'application/json, application/problem+json', authorization: 'Bearer tok', 'x-step-up': 'su-secret-1' });
+    expect(calls[0]!.init.body).toBeUndefined();
+    expect(operationHeaders['delete /me/devices/{deviceId}']).toEqual({ idempotency: false, stepUp: true });
+    expect(operationHeaders).not.toHaveProperty('get /me/devices');
+  });
+
   it('stepUp: true with no getStepUpToken on a when-asked operation rejects before any fetch', async () => {
     const { api, calls } = setup({ withToken: false });
     await expect(api.post('/cards/{id}/status', { path: { id: ID }, body: { status: 'active' }, stepUp: true })).rejects.toThrow(/step-up/);
