@@ -17,7 +17,7 @@ import { P2pHoldService } from '../p2p/holds.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
-import { holdKey, settleKey } from '../transfers/journal-keys.ts';
+import { holdKey, releaseKey, settleKey } from '../transfers/journal-keys.ts';
 import type { TransferKind } from '../transfers/service.ts';
 import type { TransferEvent, TransferState } from '../transfers/state-machine.ts';
 import { LedgerCorrections } from './ledger-correction.ts';
@@ -113,6 +113,13 @@ run('a correction and a step of its transfer take turns on real Postgres', { tim
   type Name = keyof typeof STEPS;
   const NAMES = Object.keys(STEPS) as Name[];
 
+  /** The execution of a correction of `journalId` that both approvers have approved and nobody has executed. */
+  async function approved(journalId: string, subject: string) {
+    const approvals = new ApprovalService(owner);
+    const { id } = await approvals.request({ kind: 'ledger_correction', subject: `ledger-correction:${subject}`, scope: 'platform', requestedBy: finance(), payload: { journalId, reason: 'posted twice' } }, NOW);
+    for (let i = 0; i < 2; i += 1) await approvals.decide(id, finance(), 'approve', NOW, { expectedKind: 'ledger_correction' });
+    return Object.assign((db: Database) => new LedgerCorrections(db, new ApprovalService(db), new PostgresLedger(db), new AuditService(db)).approve(id, finance(), NOW), { id });
+  }
   /** A transfer with its journal posted, and a correction of that journal both approvers have approved and nobody has executed. */
   async function flow(name: Name) {
     const s = STEPS[name];
@@ -125,11 +132,8 @@ run('a correction and a step of its transfer take turns on real Postgres', { tim
     const recipient = await accounts.memberAccount(to, 'wallet', 'ILS');
     const j = await ledger.post({ idempotencyKey: s.journal(key), kind: s.kind, transferId: t.id, postings: [{ accountId: wallet, currency: 'ILS', amountMinor: AMOUNT }, { accountId: other, currency: 'ILS', amountMinor: -AMOUNT }] });
     for (const e of s.events) await transfers.apply(t.id, e, NOW, e === 'hold' ? { journalId: j.id, holdReleasesAt: NOW } : {});
-    const approvals = new ApprovalService(owner);
-    const req = await approvals.request({ kind: 'ledger_correction', subject: `ledger-correction:${key}`, scope: 'platform', requestedBy: finance(), payload: { journalId: j.id, reason: 'posted twice' } }, NOW);
-    for (let i = 0; i < 2; i += 1) await approvals.decide(req.id, finance(), 'approve', NOW, { expectedKind: 'ledger_correction' });
+    const correct = await approved(j.id, key);
     const f: Flow = { id: t.id, key, from, journalId: j.id };
-    const correct = (db: Database) => new LedgerCorrections(db, new ApprovalService(db), new PostgresLedger(db), new AuditService(db)).approve(req.id, finance(), NOW);
     const step = (db: Database) => s.act(db, f);
     const reversals = async () => (await owner.query<{ key: string }>('select idempotency_key as key from ledger.journal where reverses_id = $1', [j.id])).rows.map((r) => r.key);
     /** The step's end is recorded, and the transfer's journals sum to it: the money is back once (by either side) or with the recipient once. */
@@ -139,9 +143,9 @@ run('a correction and a step of its transfer take turns on real Postgres', { tim
       const net = new Map((await owner.query<{ a: string; n: string }>('select p.account_id as a, sum(p.amount_minor)::text as n from ledger.posting p join ledger.journal j on j.id = p.journal_id where j.transfer_id = $1 group by 1 having sum(p.amount_minor) <> 0', [t.id])).rows.map((r) => [r.a, BigInt(r.n)]));
       expect(net).toEqual(back ? new Map() : new Map([[wallet, AMOUNT], [recipient, -AMOUNT]]));
       expect(await reversals()).toHaveLength(back ? 1 : 0);
-      if (corrected) expect(await reversals()).toEqual([`${req.id}:reverse`]);
+      if (corrected) expect(await reversals()).toEqual([`${correct.id}:reverse`]);
     };
-    return { correct, step, reversals, expectOneEnd };
+    return { ...f, correct, step, expectOneEnd };
   }
   const REFUSED = { status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } };
   const refusedWith = (words: string) => ({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT', message: expect.stringContaining(words) } });
@@ -171,7 +175,12 @@ run('a correction and a step of its transfer take turns on real Postgres', { tim
     expect(step!.status).toBe('fulfilled');
     // The settle ends the transfer, so the correction that follows it is accepted; a return has ended it before, and has reversed the journal.
     if (name === 'settle') expect(correction!.status).toBe('fulfilled');
-    else expect(correction).toMatchObject(refusedWith(name === 'return' ? 'already reversed' : 'has not ended'));
+    else {
+      expect(correction).toMatchObject(REFUSED);
+      // The state of a release, a cancel or a failure is a second transaction: the correction gets the row between the two, or after both.
+      const ended = name === 'release' ? 'correct that journal first' : 'already reversed';
+      expect((correction as PromiseRejectedResult).reason.message).toMatch(new RegExp(name === 'return' ? ended : `has not ended|${ended}`));
+    }
     await f.expectOneEnd(name === 'settle');
   });
 
@@ -191,10 +200,24 @@ run('a correction and a step of its transfer take turns on real Postgres', { tim
       const [step, ...corrections] = await Promise.allSettled([f.step(side(appDb, 't1998-free')), f.correct(side(appDb, 't1998-free')), f.correct(side(appDb, 't1998-free'))]);
       expect(step!.status).toBe('fulfilled');
       for (const c of corrections) if (c.status === 'rejected') expect(c).toMatchObject(REFUSED);
-      const corrected = corrections.some((c) => c.status === 'fulfilled');
-      // An execution that came after the release had settled the send reverses the hold beside it: each journal is then there once.
-      if (name === 'release' && corrected) expect(await f.reversals()).toHaveLength(1);
-      else await f.expectOneEnd(corrected);
+      // The hold is not corrected while its release stands, whichever of the two came first.
+      if (name === 'release') for (const c of corrections) expect(c.status).toBe('rejected');
+      await f.expectOneEnd(corrections.some((c) => c.status === 'fulfilled'));
     }
+  });
+
+  it.each(['the hold is corrected', 'the release is put back'] as const)('a correction of a hold and one that puts its release back in force take turns: %s first, and the other is refused', async (order) => {
+    const f = await flow('release');
+    await f.step(owner);
+    await expect(f.correct(appDb)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: expect.stringContaining('correct that journal first') });
+    await f.expectOneEnd(false);
+    const release = (await owner.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [releaseKey(f.key)])).rows[0]!.id;
+    const out = await new PostgresLedger(owner).reverse(release, `${f.key}:out`);
+    const back = await approved(out.id, `${f.key}-back`);
+    const holdFirst = order === 'the hold is corrected';
+    const [won, lost] = await (holdFirst ? turns(f.correct, back) : turns(back, f.correct));
+    expect(won!.status).toBe('fulfilled');
+    expect(lost).toMatchObject(refusedWith(holdFirst ? 'has been corrected' : 'correct that journal first'));
+    await f.expectOneEnd(holdFirst);
   });
 });
