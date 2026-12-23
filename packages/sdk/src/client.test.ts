@@ -120,6 +120,15 @@ describe('step-up when asked (TST-AUTH-006)', () => {
     expect(asked()).toBe(0);
   });
 
+  it('replacing a closed virtual card always steps up and sends the key the caller kept (T-1777)', async () => {
+    const { api, calls, asked } = setup();
+    await api.post('/cards/virtual', { idempotencyKey: 'replace-key-1' });
+    expect(operationHeaders['post /cards/virtual']).toEqual({ idempotency: true, stepUp: true });
+    expect(asked()).toBe(1);
+    expect(headersOf(calls[0]!)).toMatchObject({ 'x-step-up': 'su-secret-1', 'idempotency-key': 'replace-key-1' });
+    expect(calls[0]!.init.body).toBeUndefined();
+  });
+
   it('passkey registration sends x-step-up only when asked, and no idempotency key (T-1740)', async () => {
     const { api, calls, asked } = setup();
     await api.post('/auth/passkeys/register', { body: { deviceId: 'd-1', purpose: 'register' } });

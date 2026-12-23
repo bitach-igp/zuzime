@@ -24,6 +24,7 @@ Verdicts: `ok` (the screen's own code was read in full), `skimmed` (only its but
 | `/(tabs)/home` | `app/(tabs)/home.tsx` | Incident banner (text only), identity banner, frozen-card banner, assistant proposals banner, hero actions, purses, quick actions, recent activity | Hero, identity banner and quick actions show only for capabilities that are `ok` (the hero also while a purse holds money); the add-money prompt and the recent-activity block need the wallet `ok` (rows already loaded still show); banners show only when their condition holds (T-1696) | ok |
 | Home settings: Receive in | `home-receive-in` to `/settings/currency` | Row | Currency screen | ok |
 | Home settings: Appearance | `home-appearance` to `/settings/appearance` | Row | Appearance screen | ok |
+| Home settings: Sign-in methods | `home-sign-in-methods` to `/settings/sign-in-methods` | Row, shown only when the sign-in methods read answers (T-1920) | Sign-in methods screen | ok |
 | Home settings: Your name | `home-your-name` to `/settings/name` | Row | Name screen | ok |
 | Home settings: Profile | `home-profile` to `/settings/profile` | Row, shown only when the profile read answers | Profile settings | ok |
 | Home settings: Referral | `home-referral` to `/settings/referral` | Row, shown only when `referral.mine` answers | Referral screen | ok |
@@ -39,6 +40,7 @@ Verdicts: `ok` (the screen's own code was read in full), `skimmed` (only its but
 | `/settings/legal` | `app/settings/legal.tsx` | Per-document expand, open on the web, accept again | Each document row opens its body or its web page; a pending item shows its own row | skimmed |
 | `/settings/appearance` | `app/settings/appearance.tsx` | Light, dark, system | Applies and shows a notice | skimmed |
 | `/settings/name` | `app/settings/name.tsx` | First and last name, Save | Saves, shows a notice | skimmed |
+| `/settings/sign-in-methods` | `app/settings/sign-in-methods.tsx` | Add and Remove for Apple and Google, confirm yes / no, Try again | Add opens the phone's browser and comes back here; Remove asks first; with the feature off and nothing linked a line says so, with no button (T-1920) | ok |
 | `/settings/currency` | `app/settings/currency.tsx` | Receive-in currency options | Saves, shows a notice | skimmed |
 | `/settings/close` | `app/settings/close.tsx` | Check, refund, confirm, step-up | Blocked state names what is blocking; closed state ends the session (T-1260) | fixed in T-1260 |
 | `/pay/request-link` | `app/pay/request-link.tsx` | Amount, currency, note, Create, Again, Cancel link | Reached from the intent choice and the Pay tab when request links are on; "unavailable" shows a notice | skimmed |
