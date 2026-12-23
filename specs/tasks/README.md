@@ -1263,6 +1263,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1893](T-1893.md) | INS | The two consoles read typed amounts with the shared strict reader (after T-1892, T-1799; reviewer-money) | REQ-INS-008, REQ-PO-001 | phase 1 · BUILT 2026-12-22 (#1304) |
 | [T-1894](T-1894.md) | ADM | The second approval of a money setting and its effect are one transaction (after T-1502; reviewer-money) | REQ-ADM-001, REQ-ADM-003, REQ-INS-008 | phase 1 · BUILT 2026-12-22 (#1315) |
 | [T-1895](T-1895.md) | AGT | An approved proposal's answer says where its money is (after T-1868; reviewer-money) | REQ-AGT-006, REQ-PAY-003 | phase 1 · READY 2026-12-22 (build-ready) |
+| [T-1896](T-1896.md) | INS | The staff invite page names the institution and the role before a person accepts (after T-1802, T-1803; reviewer-money) | REQ-INS-020 | phase 1 · BUILT 2026-12-23 (#1391). |
 | [T-1904](T-1904.md) | FIX | A mobile development build works from a clean clone: the dev client is in the repository, every build profile pins Node, and no build can fetch an over-the-air update (reviewer-money) | — | phase 1 · CODED 2026-12-22; not yet merged. |
 | [T-1905](T-1905.md) | PAY | A bank call made under a claim uses its own bounded database connections, may take as long as the bank client allows, and survives a lost connection (after T-1284, T-0659; reviewer-money) | REQ-PAY-001, REQ-PAY-005 | phase 1 · CODED 2026-12-22 (not yet merged). |
 | [T-1906](T-1906.md) | PAY | A replay is answered only to the member who made the operation (after T-1731; reviewer-money) | REQ-PAY-005, REQ-PO-002 | fix · CODED 2026-12-22 (#1286); the review is owed. Was: SLICED 2026-12-22 |
@@ -1290,6 +1291,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1993](T-1993.md) | PAY | Calls that arrive together under one key get one answer (after T-1752, T-1885; reviewer-money) | REQ-PAY-004, REQ-PAY-005 | fix · BUILT 2026-12-23 (#1377). |
 | [T-1994](T-1994.md) | PAY | A held send ends once: released or cancelled (after T-1993; reviewer-money) | REQ-PAY-003, REQ-LED-001 | fix · BUILT 2026-12-23 (#1387). |
 | [T-1992](T-1992.md) | NOT | A webhook delivery keeps its place when its signing secret cannot be read (after T-1823, T-1826; reviewer-money) | REQ-NOT-002 | phase 1 · BUILT 2026-12-23 (#1374). |
+| [T-1996](T-1996.md) | WAL | A load's hold, release and failure take turns (reviewer-money) | REQ-WAL-002, REQ-WAL-003, REQ-LED-001 | fix · BUILT 2026-12-23 (#1393). |
 | [T-1995](T-1995.md) | NOT | Each request to a text, push or mail provider has a time limit (before T-1853; reviewer-money) | REQ-NOT-001 | fix · BUILT 2026-12-23 (#1384). |
 | [T-1991](T-1991.md) | AUTH | A recovery ends the member's assistants (after T-1865, T-1917; reviewer-money) | REQ-AUTH-003, REQ-AGT-008, REQ-AGT-011 | fix · BUILT 2026-12-23 (#1372). |
 | [T-1933](T-1933.md) | APP | The Send button can pay from the member's per-diem: a source on the amount step, and the bank's answer on the confirm sheet (after T-1937, T-1948; reviewer-money) | REQ-PAY-001, REQ-PAY-003, REQ-PAY-005, REQ-PAY-006 | later · READY 2026-12-23 (build-ready). |

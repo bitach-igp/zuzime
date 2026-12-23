@@ -4936,6 +4936,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/staff-invites/{token}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * What a staff invite is for, before it is accepted
+         * @description REQ-INS-020 (T-1896). Any signed-in person holding the link: the institution, the role offered and the invite's end, and never an address, a person's id or who sent it. Writes nothing. It answers as accepting would: an unknown token 404; expired, taken by someone else, or staff of another institution 409 with a `reason`. The person who accepted the invite still sees it.
+         */
+        readonly get: operations["getStaffInvite"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/staff-invites/{token}/accept": {
         readonly parameters: {
             readonly query?: never;
@@ -7599,6 +7619,14 @@ export interface components {
             /** Format: date-time */
             readonly sentAt: string;
         };
+        readonly StaffInvitePreview: {
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /** @description The institution's name: data, shown as plain text, never as markup */
+            readonly institutionName: string;
+            /** @enum {string} */
+            readonly role: "staff" | "finance" | "admin";
+        };
         readonly StaffInviteRequest: {
             readonly displayName: string;
             /** Format: email */
@@ -7963,6 +7991,18 @@ export interface components {
             };
             content: {
                 readonly "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
+        /** @description IDEMPOTENCY_CONFLICT. `reason` says why this person cannot accept the invite: `expired`, `accepted` (by someone else, or by this person before they were removed) or `other_institution` (they are staff of another one). A 409 of an accept may carry no `reason` when the person's membership changed while it was under way. */
+        readonly StaffInviteRefused: {
+            headers: {
+                readonly [name: string]: unknown;
+            };
+            content: {
+                readonly "application/problem+json": components["schemas"]["Problem"] & {
+                    /** @enum {string} */
+                    readonly reason?: "expired" | "accepted" | "other_institution";
+                };
             };
         };
     };
@@ -15954,6 +15994,30 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly getStaffInvite: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly token: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The invite */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffInvitePreview"];
+                };
+            };
+            readonly 409: components["responses"]["StaffInviteRefused"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly acceptStaffInvite: {
         readonly parameters: {
             readonly query?: never;
@@ -15974,6 +16038,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["StaffChange"];
                 };
             };
+            readonly 409: components["responses"]["StaffInviteRefused"];
             readonly default: components["responses"]["Problem"];
         };
     };
