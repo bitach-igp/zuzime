@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ApiError } from '@zuz/sdk';
+import { mobileTheme } from '@zuz/tokens';
 import { ApiProvider, type Account, type Api, type Transaction, type Transfer } from '../../src/api.ts';
 import { NowProvider } from '../../src/clock.ts';
 import { COPY, intlLocale, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
@@ -159,8 +160,8 @@ describe.each(['en', 'he'] as const)('TransactionView held payment (T-1749) (%s)
   it('a card row is as it was: its kind as the title and everything the merchant sent under the merchant heading', async () => {
     await mount(locale, [CARD]);
     expect(screen.getByRole('heading').textContent).toBe(copy['tx.kind.card']);
-    expect(screen.getByTestId('tx-counterparty').textContent).toBe('Café Nimrod');
-    expect(screen.getByTestId('tx-untrusted').textContent).toBe(`${copy['tx.details']}merchant: Nimrodnote: table 4`);
+    expect(screen.getByTestId('tx-counterparty').textContent).toBe('\u2068Café Nimrod\u2069');
+    expect(screen.getByTestId('tx-untrusted').textContent).toBe(`${copy['tx.details']}merchant: \u2068Nimrod\u2069note: \u2068table 4\u2069`);
     for (const id of ['tx-hold', 'tx-cancel', 'tx-note', 'tx-word', 'tx-stale']) expect(screen.queryByTestId(id), id).toBeNull();
   });
 });
@@ -201,5 +202,64 @@ describe.each(['en', 'he'] as const)('WalletView rows (T-1749) (%s)', (locale) =
       expect(said).toContain(COPY[locale][`tx.member.${direction}`]);
     }
     expect(row.querySelector('i')).toBeNull();
+  });
+});
+
+describe.each(['en', 'he'] as const)('TransactionView in the app\'s look (T-1951) (%s)', (locale) => {
+  const copy = COPY[locale];
+  const icons = (el: Element) => Array.from(el.querySelectorAll('img')).map((i) => /([a-z0-9-]+)\.png$/.exec(i.getAttribute('src') ?? '')?.[1]);
+  const at = new Date(2026, 10, 10, 21, 5);
+  const shown = () => screen.getByTestId('screen-tx').textContent ?? '';
+
+  it('shows the row\'s icon and its signed amount in title1, and keeps the state badge', async () => {
+    await mount(locale, [{ ...CARD, mcc: '5814' }]);
+    expect(icons(screen.getByTestId('tx-summary'))).toEqual(['coffee']);
+    const amount = screen.getByTestId('tx-amount');
+    expect(amount.textContent).toBe(locale === 'he' ? '\u2066−12.00 ₪\u2069' : '\u2066−₪12.00\u2069');
+    expect(parseFloat(getComputedStyle(amount).fontSize)).toBe(mobileTheme.light.typography.title1.fontSize);
+    expect(getComputedStyle(amount).whiteSpace).toBe('nowrap');
+    expect(screen.getByTestId('tx-summary').textContent).toContain(copy['tx.state.settled']);
+  });
+
+  it('writes when in the rows\' 24-hour form, with the day and the year', async () => {
+    await mount(locale, [{ ...CARD, at: at.toISOString() }]);
+    expect(shown()).toContain(`${at.toLocaleDateString(intlLocale(locale), { day: 'numeric', month: 'long', year: 'numeric' })}, 21:05`);
+  });
+
+  it('a kind, a state and a direction this build does not know get the rows\' general words, never "done", and no amount', async () => {
+    await mount(locale, [{ ...CARD, kind: 'crypto', state: 'on_review', direction: 'sideways' } as unknown as Transaction]);
+    expect(screen.getByRole('heading').textContent).toBe(copy['tx.title']);
+    expect(shown()).toContain(copy['tx.state.unknown']);
+    expect(shown()).not.toContain(copy['tx.state.settled']);
+    expect(screen.queryByTestId('tx-amount')).toBeNull();
+    for (const id of ['tx-hold', 'tx-cancel']) expect(screen.queryByTestId(id), id).toBeNull();
+  });
+
+  it('a payment between members of an unknown direction says it is a transfer', async () => {
+    await mount(locale, [{ ...ENDED, direction: 'sideways' } as unknown as Transaction]);
+    expect(screen.getByRole('heading').textContent).toBe(copy['tx.kind.p2p']);
+  });
+
+  it.each([
+    ['a currency', { amount: { minor: '5', currency: 'EUR' } }],
+    ['an amount', { amount: { minor: 'much', currency: 'ILS' } }],
+  ])('%s it cannot read leaves the screen without an amount', async (_what, over) => {
+    await mount(locale, [{ ...CARD, ...over } as unknown as Transaction]);
+    expect(screen.queryByTestId('tx-amount')).toBeNull();
+    expect(screen.getByTestId('tx-counterparty')).toBeTruthy();
+  });
+
+  it('a time it cannot read is left out, with its label', async () => {
+    await mount(locale, [{ ...CARD, at: 'soon' }]);
+    expect(shown()).not.toContain(copy['tx.when']);
+    expect(shown()).not.toMatch(/Invalid|NaN/);
+    expect(screen.getByTestId('tx-counterparty')).toBeTruthy();
+  });
+
+  it('a merchant\'s name and details lose their direction controls, and a decline code stays left to right', async () => {
+    await mount(locale, [{ ...CARD, state: 'reversed', counterparty: 'Shop\u202E\n1', untrusted: { declineReason: 'X_\u202E9' } }]);
+    expect(screen.getByTestId('tx-counterparty').textContent).toBe('\u2068Shop 1\u2069');
+    expect(screen.getByTestId('tx-declined').textContent).toContain(copy['tx.declined.other'].replace('{code}', '\u2066X_9\u2069'));
+    expect(screen.getByTestId('tx-untrusted').textContent).toContain('declineReason: \u2068X_9\u2069');
   });
 });
