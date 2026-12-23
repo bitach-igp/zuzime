@@ -2377,6 +2377,16 @@ describe('every screen has a way out (T-1943)', () => {
     expect(screen.getByTestId('signin-passkey')).toBeTruthy();
   });
 
+  // T-1949: these three keep no header back, so each draws its own way out while it loads and after a failed read.
+  it.each(['invite', 'join', 'link'])('(auth)/%s offers "Not now" while loading and after an error, and it leads Home', async (name) => {
+    for (const state of ['loading', 'error'] as const) {
+      const { router } = await mountRoute(`(auth)/${name}`, state, { params: { token: 'tok-1234567890abcdef' } });
+      fireEvent.click(screen.getByTestId(`${name}-leave`));
+      expect(router.history, state).toEqual(['/(tabs)/home']);
+      cleanup();
+    }
+  });
+
   it('signed out, the identity check has no header back', async () => {
     await mountRoute('(auth)/kyc', 'error', { signedIn: false });
     expect(screen.queryByTestId('screen-back')).toBeNull();

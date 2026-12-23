@@ -1379,7 +1379,7 @@ const he: Record<CopyKey, string> = {
   'signin.signup.title': 'יצירת חשבון',
   'signin.signup.subtitle': 'נשלח קוד בן 6 ספרות לאימות הטלפון, ואז נגדיר מפתח גישה.',
   'signin.phone.label': 'מספר טלפון',
-  'signin.phone.helper': 'בפורמט בינלאומי, לדוגמה +972 50 123 4567',
+  'signin.phone.helper': 'בפורמט בינלאומי, לדוגמה \u200E+972 50 123 4567',
   'signin.phone.invalid': 'הזינו מספר בפורמט בינלאומי שמתחיל ב־+.',
   'signin.referral.label': 'קוד הפניה (לא חובה)',
   'signin.referral.helper': 'אם קיבלתם קוד מאדם, הזינו אותו. אפשר להירשם גם בלעדיו.',

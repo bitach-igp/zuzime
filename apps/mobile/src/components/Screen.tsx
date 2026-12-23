@@ -18,7 +18,7 @@ export const BottomTakenContext = createContext(false);
 export const AboveContext = createContext(0);
 
 /** `writing`, for `BLOCK_MS` at most: a call that never answers does not hold the member, as for a send (T-1957). */
-function useHeld(writing: boolean): boolean {
+export function useHeld(writing: boolean): boolean {
   const [waited, setWaited] = useState(false);
   useEffect(() => {
     if (!writing) return;

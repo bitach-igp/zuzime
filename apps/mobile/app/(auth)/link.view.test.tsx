@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
 // T-1373 TST-WAL-015, TST-INS-030 at the screen, in English and Hebrew: both sentences render as text (a name with markup shows
 // literally), Accept calls accept once, and no amount, account or card text appears.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import type { FundingLinkApi } from '../../src/api.ts';
+import type { FunderApi, FundingLinkApi, InvitesApi } from '../../src/api.ts';
 import { COPY, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { createInviteModel } from './invite.model.ts';
+import { InviteView } from './invite.tsx';
+import { createJoinModel } from './join.model.ts';
+import { JoinView } from './join.tsx';
 import { createLinkModel } from './link.model.ts';
 import { LinkView } from './link.tsx';
 
@@ -97,5 +101,102 @@ describe('LinkView', () => {
     expect(screen.queryByTestId('link-accept')).toBeNull();
     fireEvent.click(screen.getByTestId('link-verify'));
     expect(router.current()).toBe('/kyc');
+  });
+});
+
+// T-1949: a member can stand on these three screens with no control that leads away. Each such state now offers "Not now".
+describe.each(['en', 'he'] as const)('invitations have a way out that changes nothing (T-1949, %s)', (locale) => {
+  const HOME = '/(tabs)/home';
+  const never = <T,>() => new Promise<T>(() => undefined);
+  const offline = <T,>() => Promise.reject<T>(new TypeError('offline'));
+  type Read = <T>(open: T) => Promise<T>;
+  const loading: Read = () => never();
+  const failed: Read = () => offline();
+  const opened: Read = async (value) => value;
+  type Screen = 'invite' | 'join' | 'link';
+
+  function build(name: Screen, read: Read, signedIn: boolean, accept: () => Promise<never>) {
+    const writes: string[] = [];
+    const router = memoryRouter(HOME);
+    router.push(`/(auth)/${name}`);
+    const taken = () => (writes.push(name), accept());
+    const token = 'tok-1234567890abcdef';
+    const view =
+      name === 'invite' ? (
+        <InviteView model={createInviteModel({ api: { preview: () => read({ status: 'open', institutionName: 'Yeshiva', memberName: 'Dana' }), accept: taken } as unknown as InvitesApi, router, token, signedIn: () => signedIn })} />
+      ) : name === 'join' ? (
+        <JoinView model={createJoinModel({ api: { joinPreview: () => read({ status: 'open', funderName: 'Ben', planName: 'Plan', price: { minor: '100', currency: 'USD' }, termMonths: 12 }), joinAccept: taken } as unknown as FunderApi, router, token, signedIn: () => signedIn })} />
+      ) : (
+        <LinkView model={createLinkModel({ api: { preview: () => read(from({ funderName: 'Ben' })), accept: taken } as unknown as FundingLinkApi, router, token, signedIn: () => signedIn, newKey: () => 'key-0123456789' })} />
+      );
+    render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={router}>{view}</RouterProvider>
+      </LocaleProvider>,
+    );
+    return { router, writes };
+  }
+
+  it.each([
+    ['invite', 'loading', loading, true],
+    ['invite', 'error', failed, true],
+    ['invite', 'open', opened, true],
+    ['invite', 'open, signed out', opened, false],
+    ['join', 'loading', loading, true],
+    ['join', 'error', failed, true],
+    ['join', 'open', opened, true],
+    ['join', 'sign-in asked, signed out', opened, false],
+    ['link', 'loading', loading, true],
+    ['link', 'error', failed, true],
+    ['link', 'open', opened, true],
+    ['link', 'sign-in asked, signed out', opened, false],
+  ] as const)('%s, %s: "Not now" goes Home, leaves nothing behind and writes nothing', async (name, _state, read, signedIn) => {
+    const { router, writes } = build(name, read, signedIn, never);
+    await settle();
+    const leave = screen.getByTestId(`${name}-leave`);
+    expect(leave.textContent).toBe(COPY[locale]['common.notNow']);
+    fireEvent.click(leave);
+    expect(router.history).toEqual([HOME]);
+    expect(writes).toEqual([]);
+  });
+
+  it.each(['invite', 'join', 'link'] as const)('%s: while the acceptance is out it waits, for 30 seconds at most', async (name) => {
+    vi.useFakeTimers();
+    try {
+      const { writes } = build(name, opened, true, never);
+      await settle();
+      fireEvent.click(screen.getByTestId(`${name}-accept`));
+      await settle();
+      expect(writes).toEqual([name]);
+      expect(screen.getByTestId(`${name}-leave`).getAttribute('aria-disabled')).toBe('true');
+      await act(async () => void vi.advanceTimersByTime(30_000));
+      expect(screen.getByTestId(`${name}-leave`).getAttribute('aria-disabled')).not.toBe('true');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('a link that needs verification or is off (T-1949)', () => {
+  it('the verify state offers "Not now" as well', async () => {
+    const { router } = mount('en', from({ kind: 'from_institution', institutionName: 'Yeshiva', memberName: 'Dana E.', needsVerification: true }));
+    await settle();
+    fireEvent.click(screen.getByTestId('link-leave'));
+    expect(router.current()).toBe('/(tabs)/home');
+  });
+
+  it('a funder invite while membership billing is off has a way out', async () => {
+    const router = memoryRouter('/(auth)/join');
+    render(
+      <LocaleProvider value="en">
+        <RouterProvider value={router}>
+          <JoinView model={createJoinModel({ api: {} as FunderApi, router, token: 'tok-1234567890abcdef', signedIn: () => true, capabilities: async () => ({ features: {} }) })} />
+        </RouterProvider>
+      </LocaleProvider>,
+    );
+    await settle();
+    expect(screen.getByTestId('screen-join-off')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('join-leave'));
+    expect(router.current()).toBe('/(tabs)/home');
   });
 });
