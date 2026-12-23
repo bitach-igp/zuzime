@@ -19,6 +19,8 @@ export interface OtpInputProps {
 }
 
 export const OTP_LENGTH = 6;
+/** A box's resting line, as a text field's (T-1941). The border tokens are whole points. */
+const REST_BORDER = 1.5;
 
 /**
  * The code after a change. The input has no maxLength, because the platforms cut a paste before its
@@ -70,7 +72,7 @@ export function OtpInput({ value, onChange, label, error, disabled = false, busy
     <View style={{ gap: th.space[2] }}>
       {/* The input carries the label, so a screen reader meets one element. */}
       <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden>
-        <Txt variant="caption" tone="secondary">
+        <Txt variant="label" style={{ paddingStart: th.space[1] }}>
           {label}
         </Txt>
       </View>
@@ -84,10 +86,10 @@ export function OtpInput({ value, onChange, label, error, disabled = false, busy
                 flexBasis: boxWidth,
                 flexShrink: 1,
                 minWidth: 0,
-                minHeight: 56,
-                borderRadius: th.radius.md,
-                backgroundColor: th.color.bg.sunken,
-                borderWidth: error ? th.borderWidth.error : i === value.length ? th.borderWidth.focus : th.borderWidth.input,
+                minHeight: th.size.field,
+                borderRadius: th.radius.tile,
+                backgroundColor: th.color.bg.surface,
+                borderWidth: error ? th.borderWidth.error : i === value.length ? th.borderWidth.focus : REST_BORDER,
                 borderColor: error ? th.color.status.danger : i === value.length ? th.color.border.focus : th.color.border.strong,
                 alignItems: 'center',
                 justifyContent: 'center',

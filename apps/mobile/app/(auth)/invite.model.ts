@@ -20,13 +20,20 @@ export interface InviteModel {
   store: Store<InviteState>;
   load(): Promise<void>;
   accept(): Promise<void>;
+  /** The member has left the screen (T-1949): an answer still out may settle, and takes them nowhere. */
+  leave(): void;
 }
 
 export function createInviteModel(deps: { api: InvitesApi; router: Router; token: string | undefined; signedIn: () => boolean; homeHref?: string }): InviteModel {
   const store = createStore<InviteState>({ mode: deps.token ? 'loading' : 'error', token: deps.token ?? '', busy: false, ...(deps.token ? {} : { error: 'invite.invalid' as CopyKey }) });
+  let left = false;
   return {
     store,
+    leave() {
+      left = true;
+    },
     async load() {
+      left = false;
       if (!deps.token) return;
       store.patch({ mode: 'loading', error: undefined });
       try {
@@ -45,7 +52,7 @@ export function createInviteModel(deps: { api: InvitesApi; router: Router; token
         // The token itself is the idempotency key: a double tap or retry accepts once.
         await deps.api.accept(s.token, `invite:${s.token}`);
         store.patch({ mode: 'done', busy: false });
-        deps.router.replace(deps.homeHref ?? '/');
+        if (!left) deps.router.replace(deps.homeHref ?? '/');
       } catch (e) {
         if (errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' }) || errorIs(e, { status: 409 })) return store.patch({ mode: 'accepted', busy: false });
         // Expired, or taken by someone else since the preview: the link is no use either way.
