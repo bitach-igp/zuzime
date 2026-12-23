@@ -39,6 +39,7 @@ export const KIND: Record<string, TransactionKind> = {
   p2p_release: 'p2p',
   fx: 'fx',
   payout: 'payout',
+  refund_hold: 'payout',
   refund: 'payout',
   addon: 'addon',
   esim: 'addon',

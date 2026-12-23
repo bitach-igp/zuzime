@@ -187,6 +187,27 @@ describe('TST-WAL-010: an open per-diem blocks the closure', () => {
     expect((await app.services.accounts.purses(m.partyId)).find((p) => p.currency === 'USD')!.available.minor).toBe(3_000n);
   });
 
+  it('a refund sent before the per-diem was opened reaches its end at the next Close, asked under its own key; no new refund begins and the account stays open (T-2011)', async () => {
+    const m = await member();
+    const first = await load(m, 3_000n);
+    host.simulators.funding.loseNextRefundAnswer();
+    expect((await close(m)).status).toBe(503);
+    const key = refundKey(m.partyId, first.transfer.id);
+    expect((await app.services.transfers.byKey(key))!.state).toBe('submitted');
+    await load(m, 1_000n);
+    await perDiem(m, { cents: 100n });
+    const refund = vi.spyOn(host.simulators.funding, 'refund');
+    expect((await close(m)).body).toMatchObject({ state: 'blocked', blockedReason: 'PER_DIEM_OPEN', refunds: [{ state: 'settled' }] });
+    expect(refund.mock.calls.map((c) => c[1])).toEqual([key]);
+    refund.mockRestore();
+    expect((await app.services.transfers.byKey(key))!.state).toBe('settled');
+    expect(await journals(refundSettleKey(key))).toBe(1);
+    expect(await refundCount(m)).toBe(1);
+    const usd = (await app.services.accounts.purses(m.partyId)).find((p) => p.currency === 'USD')!;
+    expect([usd.available.minor, usd.holds.minor]).toEqual([1_000n, 0n]);
+    expect(await userStatus(m)).toBe('active');
+  });
+
   it('a resolved case is reopened by the next POST while the member is still blocked', async () => {
     const m = await member();
     await perDiem(m, { cents: 100n });
