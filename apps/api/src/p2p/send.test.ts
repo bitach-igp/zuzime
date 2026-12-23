@@ -5,7 +5,7 @@
 // first ₪600 to a new counterparty holds two hours with cancel (T-0506). TST-PAY-006: a send to a member who
 // receives in the other currency converts at the club rate with their plan markup, once, at the start (T-0515).
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { money, uuidv7 } from '@zuz/domain';
+import { money, uuidv7, type Money } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice, type NotifySimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -14,6 +14,7 @@ import { createApp, type App } from '../app.ts';
 import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import type { Transfer } from '../transfers/service.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { HOLD_MS, holdKey, releaseKey } from './holds.ts';
 import { claimRequest, payKey, REQUEST_TTL_MS } from './requests.ts';
@@ -98,7 +99,7 @@ describe('POST /transfers', () => {
 
     const sent = notifySim().sent.slice(before);
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ channel: 'sms', to: b.phone, template: RECEIVED_TEMPLATE, category: 'money', data: { amount: '5000', currency: 'ILS', transferId: t.id } });
+    expect(sent[0]).toMatchObject({ channel: 'sms', to: b.phone, template: RECEIVED_TEMPLATE, category: 'money', data: { amount: '₪50.00', transferId: t.id } });
     expect(JSON.stringify(sent[0])).not.toContain('קפה');
     expect(elapsed).toBeLessThan(5_000);
   });
@@ -238,7 +239,7 @@ describe('TST-PAY-006: the receiving currency', () => {
     expect(t.conversion).toMatchObject({ received: money(36_722n, 'ILS'), rateVersion: 1, rateScaled: 3_700_000n, markupBps: 75n });
     const sent = notifySim().sent.slice(before);
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ to: b.phone, template: RECEIVED_TEMPLATE, data: { amount: '36722', currency: 'ILS', transferId: t.id } });
+    expect(sent[0]).toMatchObject({ to: b.phone, template: RECEIVED_TEMPLATE, data: { amount: '₪367.22', transferId: t.id } });
     // A replay answers the same priced transfer and moves nothing more.
     expect((await send(a, { toPartyId: b.partyId, amount: usd('10000') }, 'xccy-send-1')).body).toEqual(r.body);
     expect(await available(b.partyId, 'ILS')).toBe(36_722n);
@@ -334,7 +335,7 @@ describe('TST-PAY-006: the receiving currency', () => {
     expect(await metadataOf(releaseKey('xccy-hold-1'))).toMatchObject({ fx_rate_version: 1, fx_markup_bps: 75, rate: '3.700000', received: ils('73445') });
     const sent = notifySim().sent.slice(before).filter((n) => n.data['transferId'] === released.id);
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ to: c.phone, data: { amount: '73445', currency: 'ILS' } });
+    expect(sent[0]).toMatchObject({ to: c.phone, data: { amount: '₪734.45' } });
     expect((await app.services.transfers.history(released.id)).map((e) => e.to)).toEqual(['created', 'submitted', 'pending_hold', 'pending', 'settled']);
   });
 });
@@ -755,5 +756,43 @@ describe('T-1845: the money received text is in the recipient\'s language (REQ-N
     expect((await send(a, body, key)).status).toBeLessThan(300);
     await app.services.p2p.notify((await app.services.transfers.byKey(key))!, key, NOW);
     expect(toldTo(b).map((n) => n.locale)).toEqual(['en']);
+  });
+});
+
+describe('T-1848: the money received text carries the amount as text (REQ-NOT-001)', () => {
+  let seq = 0;
+  const texts = { en: { ILS: '\u20aa1,234.50', USD: '$1,234.50', converted: '\u20aa367.22' }, he: { ILS: '\u20671,234.50 \u20aa\u2069', USD: '\u20671,234.50 $\u2069', converted: '\u2067367.22 \u20aa\u2069' } } as const;
+  /** A settled send as the workflow leaves it, told to its recipient. */
+  async function told(language: 'en' | 'he', amount: Money, received?: Money) {
+    const [a, b] = [await register(`+97250189${String(1000 + seq++)}`), await register(`+97250189${String(1000 + seq++)}`)];
+    await new PostgresPreferenceStore(db).set(b.partyId, { language }, new Date());
+    const t = { id: uuidv7(NOW), fromPartyId: a.partyId, toPartyId: b.partyId, amount, ...(received ? { conversion: { received } } : {}) } as unknown as Transfer;
+    await app.services.p2p.notify(t, `amount-notice-${seq}`, NOW);
+    const sent = notifySim().sent.filter((n) => n.to === b.phone);
+    expect(sent).toHaveLength(1);
+    return { data: sent[0]!.data, id: t.id };
+  }
+
+  it.each(['en', 'he'] as const)('the text carries the formatted amount and no minor units (%s)', async (language) => {
+    for (const currency of ['ILS', 'USD'] as const) {
+      const { data, id } = await told(language, money(123_450n, currency));
+      expect(data).toEqual({ amount: texts[language][currency], transferId: id });
+    }
+  });
+
+  it.each(['en', 'he'] as const)('a converted payment shows the amount received, in its own currency (%s)', async (language) => {
+    const { data, id } = await told(language, money(10_000n, 'USD'), money(36_722n, 'ILS'));
+    expect(data).toEqual({ amount: texts[language].converted, transferId: id });
+  });
+
+  it('a notice that cannot be made leaves the settled send as its answer', async () => {
+    const [a, b] = [await register(`+97250189${String(1000 + seq++)}`), await register(`+97250189${String(1000 + seq++)}`)];
+    await fund(a, 10_000n);
+    const p2p = app.services.p2p;
+    const negative = Object.assign(Object.create(p2p) as typeof p2p, { notify: (t: Transfer, key: string, now: Date) => p2p.notify({ ...t, amount: money(-1n, 'ILS') }, key, now) });
+    const r = await runSend(negative, { fromPartyId: a.partyId, toPartyId: b.partyId, amount: money(5_000n, 'ILS') }, `amount-negative-${seq}`, NOW);
+    expect(r).toMatchObject({ notified: false, transfer: { state: 'settled' } });
+    expect(await available(b.partyId)).toBe(5_000n);
+    expect(notifySim().sent.filter((n) => n.to === b.phone)).toEqual([]);
   });
 });

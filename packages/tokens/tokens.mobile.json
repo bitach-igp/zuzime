@@ -1,0 +1,115 @@
+{
+  "$description": "T-1938: only what differs in the member app or exists only there; merged over tokens.json (a token is replaced whole). The website and the consoles never read this file.",
+  "color": {
+    "bg": {
+      "canvas": { "$value": "#F3F6FC", "$extensions": { "club.zuz.modes": { "dark": "#010235" } } },
+      "surface": { "$value": "#FFFFFF", "$extensions": { "club.zuz.modes": { "dark": "#0E1655" } } }
+    },
+    "text": {
+      "primary": { "$value": "#0A1236", "$extensions": { "club.zuz.modes": { "dark": "#EEF1F7" } } },
+      "secondary": { "$value": "#56627A", "$extensions": { "club.zuz.modes": { "dark": "#A9B4D0" } } },
+      "disabled": { "$value": "#8A94A6", "$extensions": { "club.zuz.modes": { "dark": "#6B7894" } } }
+    },
+    "action": {
+      "primary": { "$value": "#0558F5", "$description": "Both values are fixed by REQ-UX-001 for the member app", "$extensions": { "club.zuz.modes": { "dark": "#04F7E8" } } },
+      "primaryHover": { "$value": "#0344C4", "$extensions": { "club.zuz.modes": { "dark": "#7FFBF3" } } },
+      "primarySubtle": { "$value": "#DCE8FF", "$extensions": { "club.zuz.modes": { "dark": "#16246F" } } },
+      "onSubtle": { "$value": "#0344C4", "$description": "Text on action.primarySubtle", "$extensions": { "club.zuz.modes": { "dark": "#04F7E8" } } }
+    },
+    "status": {
+      "success": { "$value": "#146B3C", "$extensions": { "club.zuz.modes": { "dark": "#6BE0A0" } } },
+      "danger": { "$value": "#B3261E", "$extensions": { "club.zuz.modes": { "dark": "#FF8A80" } } }
+    },
+    "border": {
+      "default": { "$value": "#E3E9F3", "$extensions": { "club.zuz.modes": { "dark": "#1F2A6B" } } },
+      "strong": { "$value": "#858FA2", "$extensions": { "club.zuz.modes": { "dark": "#6B7894" } } },
+      "focus": { "$value": "#0558F5", "$extensions": { "club.zuz.modes": { "dark": "#04F7E8" } } }
+    },
+    "icon": {
+      "muted": { "$value": "#7C88A0", "$description": "Chevrons", "$extensions": { "club.zuz.modes": { "dark": "#6B7894" } } }
+    },
+    "tint": {
+      "blue": {
+        "fill": { "$value": "#DCE8FF", "$extensions": { "club.zuz.modes": { "dark": "#16246F" } } },
+        "ink": { "$value": "#0344C4", "$extensions": { "club.zuz.modes": { "dark": "#8FB8FF" } } }
+      },
+      "green": {
+        "fill": { "$value": "#DDF5E7", "$extensions": { "club.zuz.modes": { "dark": "#0F3A45" } } },
+        "ink": { "$value": "#146B3C", "$extensions": { "club.zuz.modes": { "dark": "#6BE0A0" } } }
+      },
+      "orange": {
+        "fill": { "$value": "#FFEBD6", "$extensions": { "club.zuz.modes": { "dark": "#3A2440" } } },
+        "ink": { "$value": "#9A4E00", "$extensions": { "club.zuz.modes": { "dark": "#FFA24A" } } }
+      },
+      "pink": {
+        "fill": { "$value": "#FFE0F3", "$extensions": { "club.zuz.modes": { "dark": "#3B1C5C" } } },
+        "ink": { "$value": "#A3006C", "$extensions": { "club.zuz.modes": { "dark": "#FF8AD6" } } }
+      }
+    },
+    "segment": {
+      "track": { "$value": "#E1E8F5", "$extensions": { "club.zuz.modes": { "dark": "#0E1655" } } },
+      "thumb": { "$value": "#FFFFFF", "$extensions": { "club.zuz.modes": { "dark": "#24358F" } } },
+      "text": { "$value": "#4A566E", "$extensions": { "club.zuz.modes": { "dark": "#A9B4D0" } } }
+    },
+    "avatar": {
+      "fill": { "$value": "#010235", "$extensions": { "club.zuz.modes": { "dark": "#16246F" } } },
+      "ink": { "$value": "#04F7E8", "$extensions": { "club.zuz.modes": { "dark": "#04F7E8" } } }
+    },
+    "hero": {
+      "start": { "$value": "#010235", "$extensions": { "club.zuz.modes": { "dark": "#111C7A" } } },
+      "mid": { "$value": "#14208A", "$extensions": { "club.zuz.modes": { "dark": "#1B2FB0" } } },
+      "end": { "$value": "#0558F5", "$extensions": { "club.zuz.modes": { "dark": "#0558F5" } } },
+      "text": { "$value": "#FFFFFF" },
+      "label": { "$value": "#C9D6FF" },
+      "accent": { "$value": "#04F7E8" },
+      "panel": { "$value": "#0102358C" }
+    }
+  },
+  "radius": {
+    "md": { "$value": { "value": 18, "unit": "px" } },
+    "lg": { "$value": { "value": 24, "unit": "px" } },
+    "xl": { "$value": { "value": 28, "unit": "px" } },
+    "button": { "$value": { "value": 20, "unit": "px" } },
+    "segment": { "$value": { "value": 16, "unit": "px" } },
+    "segmentThumb": { "$value": { "value": 12, "unit": "px" } },
+    "tile": { "$value": { "value": 14, "unit": "px" } },
+    "tileSm": { "$value": { "value": 12, "unit": "px" } }
+  },
+  "layout": {
+    "gutter": { "mobile": { "$value": "{space.5}", "$description": "Screen gutter on mobile" } },
+    "sectionGap": { "$value": "{space.5}", "$description": "Section gap" }
+  },
+  "size": {
+    "$type": "dimension",
+    "touch": { "$value": { "value": 44, "unit": "px" } },
+    "field": { "$value": { "value": 56, "unit": "px" } },
+    "button": { "$value": { "value": 58, "unit": "px" } },
+    "action": { "$value": { "value": 58, "unit": "px" } },
+    "row": { "$value": { "value": 56, "unit": "px" } },
+    "rowTwoLine": { "$value": { "value": 62, "unit": "px" } },
+    "tile": { "$value": { "value": 40, "unit": "px" } },
+    "tileSm": { "$value": { "value": 36, "unit": "px" } },
+    "avatar": { "$value": { "value": 44, "unit": "px" } },
+    "avatarLg": { "$value": { "value": 60, "unit": "px" } }
+  },
+  "typography": {
+    "title1": { "$value": { "fontFamily": "{font.family.latin}", "fontSize": { "value": 26, "unit": "px" }, "lineHeight": { "value": 32, "unit": "px" }, "fontWeight": "{font.weight.bold}", "letterSpacing": { "value": -0.02, "unit": "em" } } },
+    "title2": { "$value": { "fontFamily": "{font.family.latin}", "fontSize": { "value": 20, "unit": "px" }, "lineHeight": { "value": 26, "unit": "px" }, "fontWeight": "{font.weight.bold}", "letterSpacing": { "value": -0.01, "unit": "em" } } },
+    "section": { "$value": { "fontFamily": "{font.family.latin}", "fontSize": { "value": 18, "unit": "px" }, "lineHeight": { "value": 24, "unit": "px" }, "fontWeight": "{font.weight.bold}", "letterSpacing": { "value": -0.01, "unit": "em" } } },
+    "button": { "$value": { "fontFamily": "{font.family.latin}", "fontSize": { "value": 17, "unit": "px" }, "lineHeight": { "value": 24, "unit": "px" }, "fontWeight": "{font.weight.bold}" } },
+    "body": { "$value": { "fontFamily": "{font.family.latin}", "fontSize": { "value": 16, "unit": "px" }, "lineHeight": { "value": 22, "unit": "px" }, "fontWeight": "{font.weight.regular}" } },
+    "rowTitle": { "$value": { "fontFamily": "{font.family.latin}", "fontSize": { "value": 15, "unit": "px" }, "lineHeight": { "value": 20, "unit": "px" }, "fontWeight": "{font.weight.semibold}" } },
+    "label": { "$value": { "fontFamily": "{font.family.latin}", "fontSize": { "value": 14, "unit": "px" }, "lineHeight": { "value": 20, "unit": "px" }, "fontWeight": "{font.weight.semibold}" } },
+    "caption": { "$value": { "fontFamily": "{font.family.latin}", "fontSize": { "value": 13, "unit": "px" }, "lineHeight": { "value": 18, "unit": "px" }, "fontWeight": "{font.weight.medium}" } },
+    "micro": { "$value": { "fontFamily": "{font.family.latin}", "fontSize": { "value": 12, "unit": "px" }, "lineHeight": { "value": 16, "unit": "px" }, "fontWeight": "{font.weight.semibold}" } },
+    "moneyHero": { "$value": { "fontFamily": "{font.family.latin}", "fontSize": { "value": 44, "unit": "px" }, "lineHeight": { "value": 52, "unit": "px" }, "fontWeight": "{font.weight.bold}", "letterSpacing": { "value": -0.03, "unit": "em" }, "fontFeatureSettings": "tnum" } },
+    "moneyEntry": { "$value": { "fontFamily": "{font.family.latin}", "fontSize": { "value": 68, "unit": "px" }, "lineHeight": { "value": 76, "unit": "px" }, "fontWeight": "{font.weight.bold}", "letterSpacing": { "value": -0.04, "unit": "em" }, "fontFeatureSettings": "tnum" } }
+  },
+  "glow": {
+    "$type": "boxShadow",
+    "$description": "Box-shadow strings (React Native 0.88 and react-native-web take them; Android draws from API 28).",
+    "action": { "$value": "0 2px 8px rgba(10, 18, 54, 0.08)" },
+    "button": { "$value": "0 12px 24px -12px rgba(5, 88, 245, 0.7)" },
+    "hero": { "$value": "0 18px 36px -16px rgba(5, 60, 200, 0.55)" }
+  }
+}
