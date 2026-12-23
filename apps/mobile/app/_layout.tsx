@@ -38,6 +38,7 @@ import { createPerDiemSends, PerDiemSendsProvider, type PerDiemSends, type WebLo
 import { secureInstallIdStore, secureSession } from '../src/secure-session.ts';
 import { createSeenStore, SeenStoreProvider } from '../src/seen-store.ts';
 import { spentFlows } from '../src/spent-flows.ts';
+import { unansweredAsks } from '../src/unanswered-asks.ts';
 import type { IntentSeenStore } from './intent.model.ts';
 import { withPush, type PushRegistrar } from '../src/push.ts';
 import { createSessionRefresher, sdkRefresh } from '../src/session-refresh.ts';
@@ -158,6 +159,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
       entry?.dismiss();
       // Only on leaving a signed-in session (T-1769): a launch that is still restoring keeps the pending payment.
       pendingLoad.clear();
+      unansweredAsks.clear();
       forgetNotificationSaves();
       deps.perDiemSends.dropIntents();
     }
