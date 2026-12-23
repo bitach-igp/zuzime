@@ -183,7 +183,7 @@ function summaryOf(r: Row): string {
       case LOAD_UNKNOWN_CASE:
         return ['held load unknown at the provider', amountText(p['amount']), loadWord(p['state']), uuidText(p['transferId'])];
       case LOAD_RETURNED_CASE:
-        return ['returned by the provider', amountText(p['amount']), codeText(p['failureCode']), loadWord(p['stage']), uuidText(p['transferId'])];
+        return ['load and credit disagree', amountText(p['amount']), codeText(p['failureCode']), loadWord(p['stage']), uuidText(p['transferId'])];
       case LOAD_PAID_TWICE_CASE:
         return ['paid more than once', amountText(p['amount']), paymentsText(p['paymentIds']), loadWord(p['state']), uuidText(p['transferId'])];
       case LOAD_PAID_AFTER_EXPIRY_CASE:

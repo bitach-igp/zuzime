@@ -452,7 +452,7 @@ describe('load cases in the ops queue (T-1765)', () => {
   const TEN: LoadCase[] = [
     { kind: LOAD_CREDIT_REFUSED_CASE, key: (t) => creditCaseKey(t.id), open: (t) => openCreditCase(db, t, 'ld_1', 'NO_ACCOUNT', 2, LATER), summary: (t) => `credit refused · USD 2500 · NO_ACCOUNT · attempt 2 · ${t.id}`, same: true },
     { kind: LOAD_UNKNOWN_CASE, key: (t) => unknownLoadKey(t.id), open: (t) => openUnknownLoadCase(db, { ...t, state: 'pending_hold' }, 'ld_1', LATER), summary: (t) => `held load unknown at the provider · USD 2500 · pending hold · ${t.id}`, same: true },
-    { kind: LOAD_RETURNED_CASE, key: (t) => returnedCaseKey(t.id), open: (t) => openReturnedCase(db, t, 'ld_1', 'RETURNED', 'after_release', LATER), summary: (t) => `returned by the provider · USD 2500 · RETURNED · after release · ${t.id}`, same: true },
+    { kind: LOAD_RETURNED_CASE, key: (t) => returnedCaseKey(t.id), open: (t) => openReturnedCase(db, t, 'ld_1', 'RETURNED', 'after_release', LATER), summary: (t) => `load and credit disagree · USD 2500 · RETURNED · after release · ${t.id}`, same: true },
     { kind: LOAD_PAID_TWICE_CASE, key: (t) => paidTwiceKey(t.id), open: (t) => openPaidTwiceCase(db, t, 'ld_1', ['p:1', 'p:2'], LATER), summary: (t) => `paid more than once · USD 2500 · 2 payments · submitted · ${t.id}`, same: false, other: { report: (t) => openPaidTwiceCase(db, t, 'ld_1', ['p:1', 'p:3'], LATER), reopens: true } },
     { kind: LOAD_PAID_AFTER_EXPIRY_CASE, key: (t) => paidAfterExpiryKey(t.id), open: (t) => openPaidAfterExpiryCase(db, t, 'ld_1', 'on_hold', LATER, ['p:1']), summary: (t) => `payment after the page expired · USD 2500 · on hold · 1 payment · ${t.id}`, same: false, other: { report: (t) => openPaidAfterExpiryCase(db, t, 'ld_1', 'succeeded', LATER, ['p:1']), reopens: true } },
     { kind: LOAD_PAID_AFTER_FAILURE_CASE, key: (t) => paidAfterFailureKey(t.id), open: (t) => openPaidAfterFailureCase(db, { ...t, failureCode: 'VENDOR_FAILED' }, 'ld_1', 'succeeded', ['p:1'], LATER), summary: (t) => `payment on an ended load · USD 2500 · VENDOR_FAILED · succeeded · 1 payment · ${t.id}`, same: false, other: { report: (t) => openPaidAfterFailureCase(db, t, 'ld_1', 'succeeded', ['p:2'], LATER), reopens: true } },
@@ -472,6 +472,13 @@ describe('load cases in the ops queue (T-1765)', () => {
   it('names ten kinds, each once in the queue', () => {
     expect(TEN.map((k) => k.kind).sort()).toEqual(['load_account_conflict', 'load_credit_refused', 'load_member_closed', 'load_member_closed_refund_failed', 'load_member_closed_returned', 'load_paid_after_expiry', 'load_paid_after_failure', 'load_paid_twice', 'load_returned_after_release', 'load_unknown']);
     for (const k of TEN) expect(OPS_CASE_KINDS.filter((x) => x === k.kind), k.kind).toHaveLength(1);
+  });
+
+  it('a load refused for a closed member after a credit began is not summed up as returned', async () => {
+    const t = await newLoad();
+    await openReturnedCase(db, t, 'ld_1', 'MEMBER_CLOSED', 'before_journal', LATER);
+    const { id } = await caseBy(returnedCaseKey(t.id));
+    expect((await list(SUPPORT)).find((c) => c.id === id)?.summary).toBe(`load and credit disagree · USD 2500 · MEMBER_CLOSED · before journal · ${t.id}`);
   });
 
   it.each(TEN)('$kind: listed with its summary, found by kind, read, assigned, resolved and dismissed; a decision writes the case and its audit row only', async (k) => {

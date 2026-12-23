@@ -68,7 +68,8 @@ export async function creditCase(db: SqlClient, transferId: string): Promise<{ o
 }
 
 /**
- * The vendor took the money back (a return, a refund, a cancel) after the member's wallet was credited (T-0742): one case for people,
+ * The vendor took the money back (a return, a refund, a cancel) after the member's wallet was credited (T-0742), or the load was refused for a
+ * closed member after a credit began (`MEMBER_CLOSED`: the vendor returned nothing): one case for people,
  * `load_returned_after_release`, high, per transfer. It moves nothing: no journal, no state change, no debit of the wallet (who bears
  * the loss is the owner's to decide). A resolved or dismissed case is reopened by a later report; an open one is left alone. The
  * payload holds ids, the amount and the code only. `stage` is `after_release` (the vendor read a settled load failed) or `before_journal` (our records show a credit began and no journal posted; the load is failed and its hold reversed).

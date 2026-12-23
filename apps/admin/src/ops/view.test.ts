@@ -200,5 +200,9 @@ describe('T-0931 ops queue model', () => {
     for (const k of ['load_member_closed', 'load_account_conflict'] as const) expect(KIND_WORDS[k].hint, k).toContain('is not reopened');
     expect(KIND_WORDS.load_account_conflict.hint).toContain('decide it only once the account link is corrected');
     expect(KIND_WORDS.load_credit_refused.hint).toContain('RUN-12');
+    // A refusal for a closed member opens this kind too, and then nothing was returned: the label claims no return and the hint tells the two apart.
+    expect(KIND_WORDS.load_returned_after_release.label).not.toMatch(/return/i);
+    expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/MEMBER_CLOSED: the provider reported no return/);
+    expect(KIND_WORDS.load_returned_after_release.hint).toContain('Any other code: the provider reported');
   });
 });
