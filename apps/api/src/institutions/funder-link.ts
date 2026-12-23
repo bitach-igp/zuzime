@@ -10,7 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import type { NotifyPort } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
-import { LINK_BASE_URL, LINK_INVITE_TTL_MS } from '../billing/funding-link-invites.ts';
+import { LINK_INVITE_TTL_MS } from '../billing/funding-link-invites.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import { FUNDER_LINK_FLAG, FundingLinks } from '../billing/funding-links.ts';
 import { sha256Url } from '../crypto/hash.ts';
@@ -19,6 +19,7 @@ import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler } from '../http.ts';
 import type { StaffOf } from './ach.ts';
 import { contactLanguage } from '../notify/language.ts';
+import type { WebLinks } from '../web-links.ts';
 
 export interface FunderLinkSent {
   status: 'sent';
@@ -39,6 +40,7 @@ export interface FunderLinkDeps {
   flags: FeatureFlags;
   audit: Pick<AuditService, 'record'>;
   staffOf: StaffOf;
+  webLinks: Pick<WebLinks, 'requireMemberApp' | 'funderLink'>;
 }
 
 const DAY_MS = 24 * 3_600_000;
@@ -65,6 +67,7 @@ export class InstitutionFunderLink {
     const replay = await this.byKey(this.d.db, staffParty, key);
     if (replay) return this.answer(replay, staffParty, target);
 
+    this.d.webLinks.requireMemberApp();
     const token = randomBytes(24).toString('base64url');
     let out: { sent: FunderLinkSent; mail?: { to: string; memberName: string; institutionName: string; inviteId: string } };
     try {
@@ -77,7 +80,7 @@ export class InstitutionFunderLink {
     }
     if (out.mail) {
       await this.d.notify.send(
-        { channel: 'email', to: out.mail.to, template: 'funder.link_signup', locale: contactLanguage(out.mail.to), data: { memberName: out.mail.memberName, institutionName: out.mail.institutionName, inviteUrl: `${LINK_BASE_URL}${token}` }, category: 'service' },
+        { channel: 'email', to: out.mail.to, template: 'funder.link_signup', locale: contactLanguage(out.mail.to), data: { memberName: out.mail.memberName, institutionName: out.mail.institutionName, inviteUrl: this.d.webLinks.funderLink(token) }, category: 'service' },
         `funding-link-invite:${out.mail.inviteId}:1`,
       );
     }

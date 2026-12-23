@@ -12,10 +12,9 @@ import type { KycTier, NotifyPort } from '@zuz/ports';
 import { isPgError, PG, type Database } from '../db.ts';
 import { ok, requireIdempotencyKey, requirePrincipal, route, type Handler } from '../http.ts';
 import { contactLanguage } from '../notify/language.ts';
+import type { WebLinks } from '../web-links.ts';
 
 const INVITE_TTL_MS = 30 * 86_400_000;
-/** The member app's invite screen (M04) reads the token from the query (T-0626). */
-const INVITE_BASE_URL = 'https://app.zuz.example/invite?token=';
 
 export interface Funnel {
   invited: number;
@@ -62,14 +61,17 @@ export class InviteService {
   private readonly db: Database;
   private readonly notify: NotifyPort;
   private readonly identity: IdentityCheck;
+  private readonly webLinks: Pick<WebLinks, 'requireMemberApp' | 'studentInvite'>;
   constructor(
     db: Database,
     notify: NotifyPort,
     identity: IdentityCheck,
+    webLinks: Pick<WebLinks, 'requireMemberApp' | 'studentInvite'>,
   ) {
     this.db = db;
     this.notify = notify;
     this.identity = identity;
+    this.webLinks = webLinks;
   }
 
   /** Sends an invite for every member of the import that has none yet. */
@@ -181,6 +183,7 @@ export class InviteService {
     for (const r of rows.rows) {
       const to = r.funder_email ?? r.funder_phone;
       if (!to) continue;
+      this.webLinks.requireMemberApp(); // before the earlier link is ended
       await this.db.query(`update org.invite set status = 'expired' where member_id = $1 and status = 'sent'`, [r.id]);
       await this.send(r.id, r.funder_email ? 'email' : 'sms', to, r.member_name, 'institution.invite_reminder', now);
       sent += 1;
@@ -189,6 +192,7 @@ export class InviteService {
   }
 
   private async send(memberId: string, channel: 'email' | 'sms', to: string, memberName: string, template: string, now: Date): Promise<void> {
+    this.webLinks.requireMemberApp();
     const token = randomBytes(24).toString('base64url');
     const key = `invite:${memberId}:${template}:${now.getTime()}`;
     try {
@@ -197,7 +201,7 @@ export class InviteService {
       if (isPgError(e, PG.UNIQUE_VIOLATION)) return;
       throw e;
     }
-    await this.notify.send({ channel, to, template, locale: contactLanguage(to), data: { memberName, inviteUrl: `${INVITE_BASE_URL}${token}` }, category: 'service' }, key);
+    await this.notify.send({ channel, to, template, locale: contactLanguage(to), data: { memberName, inviteUrl: this.webLinks.studentInvite(token) }, category: 'service' }, key);
   }
 }
 

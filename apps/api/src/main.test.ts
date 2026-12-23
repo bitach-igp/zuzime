@@ -30,6 +30,12 @@ vi.mock('./pg.ts', async (importOriginal) => {
   return { ...original, createPgDatabase: vi.fn(original.createPgDatabase) };
 });
 
+// The same for the app: the real one is built, and a test can read the options it was given (T-1803).
+vi.mock('./app.ts', async (importOriginal) => {
+  const original = await importOriginal<{ createApp: typeof createApp }>();
+  return { ...original, createApp: vi.fn(original.createApp) };
+});
+
 const API_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 /** Migrating a fresh PGlite takes seconds, and well over vitest's 10 s hook default when every package tests at once. */
 const MIGRATED_PGLITE_MS = 60_000;
@@ -437,6 +443,38 @@ describe('simulators in production (T-0043)', () => {
     } finally {
       await api.shutdown();
     }
+  });
+
+  // T-1803 (REQ-INS-002, REQ-INS-020): the links in a message need their origin in production; the boot says which key is not usable.
+  it('in production a boot line names each web origin key that is not a bare https origin, and never a value; elsewhere, and for jit, there is none', async () => {
+    const linesOf = async (e: Record<string, string>): Promise<string> => {
+      await new Promise((r) => setTimeout(r, 250));
+      const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+      try {
+        // The simulated auth port refuses this boot later on; the line is written before that.
+        await main({ ...env, ...PROD_STAFF, ...e, PORT: String(await freePort()) }).then((api) => api.shutdown(), () => undefined);
+        return write.mock.calls.map((c) => String(c[0])).filter((l) => /MEMBER_APP_URL|CONSOLE_WEB_ORIGIN/.test(l)).join('');
+      } finally {
+        write.mockRestore();
+      }
+    };
+    const none = await linesOf({ APP_ENV: 'prod' });
+    expect(none).toContain('MEMBER_APP_URL');
+    expect(none).toContain('CONSOLE_WEB_ORIGIN');
+    const pathed = await linesOf({ APP_ENV: 'prod', MEMBER_APP_URL: 'https://app.example.com/members', CONSOLE_WEB_ORIGIN: 'https://console.example.com' });
+    expect(pathed).toContain('MEMBER_APP_URL');
+    expect(pathed).not.toMatch(/CONSOLE_WEB_ORIGIN|example\.com/);
+    expect(await linesOf({ APP_ENV: 'prod', MEMBER_APP_URL: 'https://app.example.com/', CONSOLE_WEB_ORIGIN: 'https://console.example.com' })).toBe('');
+    expect(await linesOf({ APP_ENV: 'prod', SERVICE_ROLE: 'jit' })).toBe('');
+    expect(await linesOf({ APP_ENV: 'test' })).toBe('');
+  });
+
+  it('both web origins reach the app (T-1803)', async () => {
+    await new Promise((r) => setTimeout(r, 250));
+    vi.mocked(createApp).mockClear();
+    const api = await main({ ...env, MEMBER_APP_URL: 'https://app.example.com', CONSOLE_WEB_ORIGIN: 'https://console.example.com', PORT: String(await freePort()) });
+    await api.shutdown();
+    expect(vi.mocked(createApp).mock.calls.map(([o]) => o.webOrigins)).toEqual([{ memberApp: 'https://app.example.com', console: 'https://console.example.com' }]);
   });
 
   it('refuses to start while a simulator port has a flag on, naming both, and listens on nothing', async () => {
