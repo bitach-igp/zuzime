@@ -50,7 +50,7 @@ export interface WebhookStore {
   addEndpoint(endpoint: StoredEndpoint): Promise<StoredEndpoint>;
   endpoint(endpointId: string): Promise<StoredEndpoint | undefined>;
   /**
-   * False when there is no such endpoint. An inactive endpoint's deliveries are never claimed, and its open ones end with it:
+   * False when there is no such endpoint. An inactive endpoint's deliveries are never claimed, and those stored before the call end with it:
    * none is due again, whatever a claim of theirs writes later.
    */
   deactivateEndpoint(endpointId: string): Promise<boolean>;

@@ -22,7 +22,7 @@ secret could not be read. No request was made and nothing is lost: each keeps it
 - One count now and then can be a single slow or refused read. A count that rises run after run means the secret store does not answer the worker: check its status, and
   the worker role's permission to read the webhook secrets.
 - A small steady count while other deliveries go out means one endpoint's stored secret cannot be read. It is tried every minute until it can.
-- A staff replay answers 503 meanwhile and records nothing: repeat it once the count is back at zero.
+- A staff replay answers 503 meanwhile and records nothing: repeat it once deferrals stop.
 - When reads work again the deferred deliveries go out by themselves, at most 20 a run. There is nothing to replay.
 
 ## Crowded: events we missed
