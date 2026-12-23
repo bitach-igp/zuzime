@@ -35,6 +35,7 @@ import { PreferenceService, preferenceHandlers } from './me/preferences.ts';
 import { notificationPreferenceHandlers } from './notify/preference-handlers.ts';
 import { HelpCases } from './help/cases.ts';
 import { helpCaseHandlers } from './help/handlers.ts';
+import { NoticeGate } from './notify/gate.ts';
 import { PostgresPreferenceStore } from './notify/preferences.ts';
 import { RecipientProfileService, recipientProfileHandlers } from './identity/recipient-profile.ts';
 import { ReferralService, referralHandlers } from './referral/referral.ts';
@@ -302,6 +303,9 @@ function buildServices(o: AppOptions) {
   const authPort = o.registry.resolve<AuthPort>('auth', o.market);
   const billingPort = o.registry.resolve<BillingPort>('billing', o.market);
   const notifyPort = o.registry.resolve<NotifyPort>('notify', o.market);
+  // T-1853: the notices of sends, payouts, payment requests and claimable invites go to a member through the gate. Security messages, sign-in codes and
+  // messages to people without an account use the port.
+  const noticeGate = new NoticeGate({ db: o.db, identity, port: notifyPort, clock: clock.now });
   const eventsPort = o.registry.resolve<EventsPort>('events', o.market);
 
   const tokens = new TokenService(identity, o.signingKey, { issuer: o.issuer, audience: o.issuer, clock });
@@ -445,7 +449,7 @@ function buildServices(o: AppOptions) {
   const displayNames = new DisplayNameService(o.db, pii);
   // The opt-out list (T-1135) is asked before any invite text and written by the compliance staff route and, later, the STOP handler.
   const phoneOptOuts = new PhoneOptOutService({ db: o.db, pii, audit });
-  const recipientInvites = new RecipientInviteService({ db: o.db, pii, identity, kyc, names: displayNames, notify: notifyPort, optOuts: phoneOptOuts, ...(o.invitesPerPhone !== undefined ? { invitesPerPhone: o.invitesPerPhone } : {}) });
+  const recipientInvites = new RecipientInviteService({ db: o.db, pii, identity, kyc, names: displayNames, notify: notifyPort, noticeGate, optOuts: phoneOptOuts, ...(o.invitesPerPhone !== undefined ? { invitesPerPhone: o.invitesPerPhone } : {}) });
   webhooks.bind('kyc', {
     verifier: kyc.webhookVerifier(),
     process: async (e) => {
@@ -487,7 +491,7 @@ function buildServices(o: AppOptions) {
   const consent = new ConsentService(o.db, audit, oauthConfig, identity);
   const tokenEndpoint = new TokenEndpoint(o.db, o.signingKey, oauthConfig);
   // A send to a member who receives in the other currency prices at the club rate with their plan's markup (REQ-PAY-006).
-  const p2p = new P2pSendService({ db: o.db, ledger, accounts, transfers, limits: p2pLimits, holds: p2pHolds, kyc, identity, notify: notifyPort, preferences, rates, markups: fx, flags, pii, ...(o.recipientContextThresholds ? { contextThresholds: o.recipientContextThresholds } : {}), ...(o.sendWizardOrganizations ? { wizardOrganizations: o.sendWizardOrganizations } : {}) });
+  const p2p = new P2pSendService({ db: o.db, ledger, accounts, transfers, limits: p2pLimits, holds: p2pHolds, kyc, identity, noticeGate, preferences, rates, markups: fx, flags, pii, ...(o.recipientContextThresholds ? { contextThresholds: o.recipientContextThresholds } : {}), ...(o.sendWizardOrganizations ? { wizardOrganizations: o.sendWizardOrganizations } : {}) });
   // The one per-diem send service (T-1926): the worker's sweep asks it `mayStart`. With no `member-account` binding it has no port and starts nothing.
   const perDiemSendHome = perDiemHome({ banking: usBanking, kyb: kybGate, provider: accountBinding?.provider ?? 'none' });
   const perDiemSends = new PerDiemSendService({ db: o.db, flags, market: o.market, transfers, port: accountBinding ? o.registry.resolve<MemberAccountPort>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemSendHome, recipients: new PerDiemRecipients({ db: o.db, provider: accountBinding?.provider ?? 'none', homeOf: perDiemSendHome, identity, kyc }), limits: p2pLimits, identity, kyc, preferences, displayNames, pii, ...(o.recipientContextThresholds ? { contextThresholds: o.recipientContextThresholds } : {}), ...(o.sendWizardOrganizations ? { wizardOrganizations: o.sendWizardOrganizations } : {}) });
@@ -496,12 +500,12 @@ function buildServices(o: AppOptions) {
   // An approved agent intent runs the member's own send or load (T-1008, T-1009), so the intents come after them, and the JIT after the intents.
   const intents = new IntentService(o.db, transfers, stepUp, { p2p, loads, cards }, flags, undefined, identity);
   const jit = new JitService({ db: o.db, port: cardIssuing, ledger, accounts, memberships, entitlements, plans, flags, intents, fx: { rates, markups: fx } });
-  const requests = new PaymentRequestService(o.db, p2p, identity, displayNames, new PaymentRequestNotices({ db: o.db, notify: notifyPort, identity, optOuts: phoneOptOuts }));
+  const requests = new PaymentRequestService(o.db, p2p, identity, displayNames, new PaymentRequestNotices({ db: o.db, noticeGate, identity, optOuts: phoneOptOuts }));
   // A request link (T-1109) asks for money before the payer has joined; claiming it makes an ordinary request.
   const requestLinks = new RequestLinkService({ db: o.db, requests, identity, kyc, names: displayNames });
   // Payouts (REQ-PO-001/002): the rail's status webhooks land on /hooks/payout; settled and failed are applied once (SEQ-09).
   const collections = new CollectionsService(o.db, ledger, accounts, transfers, flags);
-  const payouts = new PayoutService({ db: o.db, port: o.registry.resolve<PayoutPort>('payout', o.market), ledger, accounts, transfers, approvals, identity, notify: notifyPort, flags, provider: o.registry.bindingFor('payout', o.market)?.provider ?? 'simulator', kyb: kybGate, payoutAccounts });
+  const payouts = new PayoutService({ db: o.db, port: o.registry.resolve<PayoutPort>('payout', o.market), ledger, accounts, transfers, approvals, noticeGate, flags, provider: o.registry.bindingFor('payout', o.market)?.provider ?? 'simulator', kyb: kybGate, payoutAccounts });
   webhooks.bind(PAYOUT_PROVIDER, { verifier: payouts.webhookVerifier(), process: (e) => payouts.applyWebhook(e, clock.now()).then(() => undefined) });
   // The bank feed (T-0618): bound only where a bank is (ADR-006 decides which); the manual record stays the fallback.
   const planCatalogue = new PlanCatalogue(o.db, plans, approvals, audit);
@@ -525,7 +529,7 @@ function buildServices(o: AppOptions) {
   // webhook-replay job never marks an event the job applied as failed.
   const billingMode = o.registry.bindingFor('billing', o.market)?.mode;
   if (billingMode && billingMode !== 'sim') webhooks.bind(BILLING_WEBHOOK_PROVIDER, { verifier: billingWebhookVerifier(billingPort, flags), process: stripeEventProcessor(inbound) });
-  return { webLinks, staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, revoker, memberSocialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, helpCases, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
+  return { webLinks, staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, revoker, memberSocialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, noticeGate, helpCases, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
 }
 
 /** T-0043: in prod, the reason a flag cannot be turned on (its port is a simulator), else undefined. */

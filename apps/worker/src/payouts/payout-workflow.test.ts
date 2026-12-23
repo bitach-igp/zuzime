@@ -15,6 +15,7 @@ import { PostgresLedger } from '@zuz/api/ledger/post';
 import { COOL_OFF_MS, PayoutService, settleKey } from '@zuz/api/payouts/service';
 import { TransferService } from '@zuz/api/transfers/service';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
+import { NoticeGate } from '@zuz/api/notify/gate';
 import { PayoutWorkflow } from './payout-workflow.ts';
 
 let db: TestDatabase;
@@ -46,7 +47,7 @@ beforeAll(async () => {
   accounts = new AccountService(db, ledger);
   transfers = new TransferService(db);
   approvals = new ApprovalService(db);
-  payouts = new PayoutService({ db, port: new PayoutSimulator(clock), ledger, accounts, transfers, approvals, identity, notify: new NotifySimulator(), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db, approvals, new AuditService(db))), payoutAccounts: new PayoutAccounts(db, new AuditService(db)) });
+  payouts = new PayoutService({ db, port: new PayoutSimulator(clock), ledger, accounts, transfers, approvals, noticeGate: new NoticeGate({ db, identity, port: new NotifySimulator(), clock: () => clock.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db, approvals, new AuditService(db))), payoutAccounts: new PayoutAccounts(db, new AuditService(db)) });
   wf = new PayoutWorkflow(payouts, () => clock.now());
   // The sweep tests need a member payout that waits for a second approver, which a request no longer lets in (T-0545): they skip that one refusal.
   vi.spyOn(payouts as unknown as { refuseUnapprovable: () => void }, 'refuseUnapprovable').mockImplementation(() => undefined);
@@ -165,7 +166,7 @@ describe('T-0541: a payout hit by a rail outage is retried, not stranded (F10)',
     a2 = new AccountService(db2, l2);
     t2 = new TransferService(db2);
     const ap = new ApprovalService(db2);
-    p2 = new PayoutService({ db: db2, port, ledger: l2, accounts: a2, transfers: t2, approvals: ap, identity, notify: new NotifySimulator(), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db2, ap, new AuditService(db2))), payoutAccounts: new PayoutAccounts(db2, new AuditService(db2)) });
+    p2 = new PayoutService({ db: db2, port, ledger: l2, accounts: a2, transfers: t2, approvals: ap, noticeGate: new NoticeGate({ db: db2, identity, port: new NotifySimulator(), clock: () => clock.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db2, ap, new AuditService(db2))), payoutAccounts: new PayoutAccounts(db2, new AuditService(db2)) });
     wf2 = new PayoutWorkflow(p2, () => c2.now());
   }, 60_000);
   afterAll(async () => db2.close());

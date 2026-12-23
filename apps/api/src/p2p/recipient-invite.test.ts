@@ -311,6 +311,61 @@ describe('T-1104 the state machine and the flag', () => {
   });
 });
 
+describe('T-1853 the notice to the sender goes through the notice gate (REQ-NOT-001, TST-NOT-001)', () => {
+  const NIGHT = new Date('2026-11-11T00:00:00Z'); // 02:00 in Israel
+  const MORNING = new Date('2026-11-11T05:00:00Z'); // 07:00
+  const toldAt = async (id: string) => (await db.query<{ at: Date | null }>('select sender_told_at as at from ops.recipient_invite where id = $1', [id])).rows[0]!.at;
+  const queued = (partyId: string) => count(`select count(*) as n from notify.queued_notice where party_id = '${partyId}' and state = 'queued'`);
+
+  it.each([['sent', '+15555550221', '+972501110070', T0], ['queued', '+15555550222', '+972501110071', NIGHT]] as const)('the sender is told once whether sent or queued (%s)', async (how, phone, inviteePhone, at) => {
+    const [sender, invitee] = [mk(phone), mk(inviteePhone)];
+    await member(sender);
+    now = at;
+    const calls = vi.spyOn(sim(), 'send');
+    const inv = (await invite(sender, { phone: invitee.phone })).body as RecipientInviteView;
+    await join(invitee);
+    // Marked at once in both cases, so neither the list, the claim nor the hook tells again.
+    expect(await toldAt(inv.id)).toEqual(at);
+    expect(texts(sender.phone, 'p2p.invite_claimable')).toHaveLength(how === 'sent' ? 1 : 0);
+    expect(await queued(sender.id)).toBe(how === 'sent' ? 0 : 1);
+    const gate = vi.spyOn(app.services.noticeGate, 'send');
+    await list(sender);
+    await app.services.recipientInvites.onIdentityApproved(invitee.id, now);
+    expect(gate).not.toHaveBeenCalled();
+    now = MORNING;
+    await app.services.noticeGate.release(now, 50);
+    await app.services.noticeGate.release(new Date(now.getTime() + DAY), 50);
+    expect(calls.mock.calls.filter(([n]) => n.template === 'p2p.invite_claimable')).toEqual([[{ channel: 'sms', to: sender.phone, template: 'p2p.invite_claimable', locale: 'en', data: { inviteId: inv.id }, category: 'service' }, `invite:${inv.id}:claimable`]]);
+  });
+
+  it('the invite text itself is not queued: it goes at once at 02:00, to a person with no preferences to read', async () => {
+    const sender = mk('+15555550223');
+    await member(sender);
+    now = NIGHT;
+    const gate = vi.spyOn(app.services.noticeGate, 'send');
+    const before = await count('select count(*) as n from notify.queued_notice');
+    expect((await invite(sender, { phone: '+972501110072' })).status).toBe(201);
+    expect(texts('+972501110072')).toMatchObject([{ template: 'p2p.invite' }]);
+    expect(gate).not.toHaveBeenCalled();
+    expect(await count('select count(*) as n from notify.queued_notice')).toBe(before);
+  });
+
+  it('a sender who turned service messages off is not told, and the invite is claimable; turning them on again tells them once', async () => {
+    const [sender, invitee] = [mk('+15555550224'), mk('+972501110073')];
+    await member(sender);
+    await new PostgresPreferenceStore(db).set(sender.id, { optOut: ['service'] }, T0);
+    const inv = (await invite(sender, { phone: invitee.phone })).body as RecipientInviteView;
+    await join(invitee);
+    expect((await list(sender)).find((i) => i.id === inv.id)?.status).toBe('claimable');
+    expect(texts(sender.phone)).toEqual([]);
+    expect(await toldAt(inv.id)).toBeNull();
+    await new PostgresPreferenceStore(db).set(sender.id, { optOut: [] }, T0);
+    for (let i = 0; i < 2; i += 1) await list(sender);
+    expect(texts(sender.phone)).toHaveLength(1);
+    expect(await toldAt(inv.id)).toEqual(now);
+  });
+});
+
 describe('T-1104 review round 1', () => {
   const unavailable = () => new NotifyError('PROVIDER_UNAVAILABLE', 'Simulated channel outage');
 
@@ -323,7 +378,7 @@ describe('T-1104 review round 1', () => {
     const cards = vi.spyOn(app.services.cards, 'onKycDecision');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const told0 = texts(S4.phone, 'p2p.invite_claimable').length;
-    const send = vi.spyOn(sim(), 'send').mockRejectedValue(unavailable());
+    const send = vi.spyOn(app.services.noticeGate, 'send').mockRejectedValue(unavailable());
     const hook = { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt-${invitee.id}`, sessionId: kyc.sessionId, status: 'approved' }), now };
     expect((await dispatch(app, hook)).status).toBeLessThan(300);
     expect((await dispatch(app, hook)).status).toBeLessThan(300); // a replay does not re-run the decision
@@ -345,8 +400,9 @@ describe('T-1104 review round 1', () => {
     const a = (await invite(S5, { phone: invitee.phone })).body as RecipientInviteView;
     const b = (await invite(S6, { phone: invitee.phone })).body as RecipientInviteView;
     await join(invitee, false);
-    const real = sim().send.bind(sim());
-    vi.spyOn(sim(), 'send').mockImplementation(async (n, k) => (n.to === S5.phone ? Promise.reject(unavailable()) : real(n, k)));
+    const gate = app.services.noticeGate;
+    const real = gate.send.bind(gate);
+    vi.spyOn(gate, 'send').mockImplementation(async (partyId, ...rest) => (partyId === S5.id ? Promise.reject(unavailable()) : real(partyId, ...rest)));
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const kyc = await app.services.kyc.start(invitee.id, 'T1', `kyc-join-${invitee.id}`, now);
     const r = await dispatch(app, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt-${invitee.id}`, sessionId: kyc.sessionId, status: 'approved' }), now });
