@@ -3,13 +3,15 @@
 // threshold, the worker loads the difference to the target through the ordinary LoadWorkflow, at most
 // once per 24 hours whatever the outcome: the attempt is claimed by stamping last_attempt_at before the
 // pull, and the load's key derives from that stamp, so a rerun inside the window neither loads twice
-// nor retries a failure. Setting the rule needs a fresh step-up: it authorises money to move later.
+// nor retries a failure. The next attempt waits for the end of the last one's load (T-2024), so a load whose answer
+// was lost is settled or failed by the load sweep before another is made. Setting the rule needs a fresh step-up: it authorises money to move later.
 import { DomainError, fromWire, money, toWire, type Currency, type Money } from '@zuz/domain';
 import type { FundingMethod, Market } from '@zuz/ports';
 import { uuidv7 } from '@zuz/domain';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import type { AccountService } from '../ledger/accounts.ts';
+import { TERMINAL_STATES } from '../transfers/state-machine.ts';
 import { requireWalletOn } from './flag.ts';
 import { LOAD_METHODS, runLoad, type LoadRun, type LoadService } from './loads.ts';
 
@@ -30,6 +32,9 @@ export interface AutoReloadRule {
   updatedAt: string;
 }
 
+/** The key of an attempt's load: the stamp of the attempt names it. */
+const attemptKey = (ruleId: string, attemptAt: string): string => `auto-reload:${ruleId}:${Date.parse(attemptAt)}`;
+
 /** The OpenAPI `AutoReloadRule`. */
 export interface AutoReloadView {
   accountId: string;
@@ -44,6 +49,7 @@ export interface AutoReloadView {
   nextEligibleAt?: string;
 }
 
+/** `in_window`: the 24 hours, or the load of the last attempt, has not ended. */
 export type AttemptOutcome = 'loaded' | 'failed' | 'above_threshold' | 'in_window' | 'disabled';
 
 export interface Attempt {
@@ -126,7 +132,8 @@ export class AutoReloadService {
 
   /**
    * One evaluation of a rule: below the threshold, claim the attempt (the 24 h window starts now,
-   * whatever follows) and load target − available. A claim that another run already made is respected.
+   * whatever follows) and load target − available. A claim that another run already made is respected. While the
+   * load of the last attempt has no end nothing is claimed, whatever the rule says now: it may have charged already.
    */
   async attempt(rule: AutoReloadRule, now: Date): Promise<Attempt> {
     const purse = (await this.accounts.purses(rule.partyId)).find((p) => p.currency === rule.currency)!;
@@ -134,14 +141,16 @@ export class AutoReloadService {
     if (!rule.enabled) return { rule, outcome: 'disabled', available };
     if (rule.lastAttemptAt && Date.parse(rule.lastAttemptAt) > now.getTime() - WINDOW_MS) return { rule, outcome: 'in_window', available };
     if (available.minor >= rule.threshold.minor) return { rule, outcome: 'above_threshold', available };
+    if (rule.lastAttemptAt && (await this.unended(attemptKey(rule.id, rule.lastAttemptAt)))) return { rule, outcome: 'in_window', available };
+    // Only over the attempt just looked at.
     const claimed = await this.db.query<Row>(
-      `update ops.auto_reload set last_attempt_at = $2, updated_at = $2 where id = $1 and enabled and (last_attempt_at is null or last_attempt_at <= $3) returning *`,
-      [rule.id, now, new Date(now.getTime() - WINDOW_MS)],
+      `update ops.auto_reload set last_attempt_at = $2, updated_at = $2 where id = $1 and enabled and (last_attempt_at is null or last_attempt_at <= $3) and last_attempt_at is not distinct from $4::timestamptz returning *`,
+      [rule.id, now, new Date(now.getTime() - WINDOW_MS), rule.lastAttemptAt ?? null],
     );
     if (!claimed.rows[0]) return { rule, outcome: 'in_window', available };
     const current = toRule(claimed.rows[0]);
     const amount = money(rule.target.minor - available.minor, rule.currency);
-    const key = `auto-reload:${rule.id}:${Date.parse(current.lastAttemptAt!)}`;
+    const key = attemptKey(rule.id, current.lastAttemptAt!);
     let run: LoadRun;
     try {
       run = await runLoad(this.loads, { payerPartyId: rule.partyId, memberPartyId: rule.partyId, method: rule.method, amount, paymentMethodId: rule.paymentMethodId }, key, now);
@@ -152,6 +161,12 @@ export class AutoReloadService {
     }
     await this.db.query(`update ops.auto_reload set last_transfer_id = $2, updated_at = $3 where id = $1`, [rule.id, run.transfer.id, now]);
     return { rule: { ...current, lastTransferId: run.transfer.id }, outcome: run.transfer.state === 'failed' ? 'failed' : 'loaded', available, run };
+  }
+
+  /** The load under this key was sent to the vendor and has not ended. None, or one still `created`, was never sent. */
+  private async unended(key: string): Promise<boolean> {
+    const r = await this.db.query('select 1 from ops.transfer where idempotency_key = $1 and not (state = any($2::text[]))', [key, ['created', ...TERMINAL_STATES]]);
+    return r.rows.length > 0;
   }
 
   async byAccount(accountId: string): Promise<AutoReloadRule | undefined> {
