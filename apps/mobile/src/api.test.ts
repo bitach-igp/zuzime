@@ -702,6 +702,57 @@ describe('the conversion close binding (T-1962)', () => {
   });
 });
 
+describe('T-1966 the caller\'s conversions', () => {
+  const item = { id: 't-1', createdAt: '2026-11-01T09:00:00.000Z', from: { minor: '10000', currency: 'USD' }, state: 'processing', setAside: true };
+  const wire = (body: unknown) => {
+    const seen: string[] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      seen.push(`${init?.method ?? 'GET'} ${new URL(url).pathname}`);
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    return { api, seen };
+  };
+
+  it('a read over the time limit is aborted and thrown', async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | null | undefined;
+      const fetch = ((_: URL, init?: RequestInit) => ((signal = init?.signal), new Promise<Response>(() => undefined))) as typeof globalThis.fetch;
+      const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+      const reading = api.fx.conversions().then(() => 'answered', (e: Error) => e.message);
+      await vi.advanceTimersByTimeAsync(SEND_CALL_TIMEOUT_MS);
+      expect(await reading).toBe('The call took too long');
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reads GET /fx/conversions and hands over its items', async () => {
+    const items = [item, { ...item, id: 't-2', state: 'converted', setAside: false, total: { minor: '37000', currency: 'ILS' } }, { ...item, id: 't-3', state: 'not_converted' }];
+    const w = wire({ items });
+    expect(await w.api.fx.conversions()).toEqual(items);
+    expect(w.seen).toEqual(['GET /v1/fx/conversions']);
+    expect(await wire({ items: [] }).api.fx.conversions()).toEqual([]);
+  });
+
+  it.each([
+    ['no items', {}],
+    ['items that are no list', { items: 'none' }],
+    ['a null item', { items: [null] }],
+    ['no id', { items: [{ ...item, id: '' }] }],
+    ['no time', { items: [{ ...item, createdAt: 'soon' }] }],
+    ['an unknown state', { items: [{ ...item, state: 'done' }] }],
+    ['no word about what is set aside', { items: [{ ...item, setAside: undefined }] }],
+    ['no amount paid', { items: [{ ...item, from: undefined }] }],
+    ['an amount that is none', { items: [{ ...item, from: { minor: '1.5', currency: 'USD' } }] }],
+    ['a total that is none', { items: [{ ...item, total: { minor: '1', currency: 'EUR' } }] }],
+  ])('%s is no answer, not an empty list', async (_n, body) => {
+    await expect(wire(body).api.fx.conversions()).rejects.toThrow('could not be read');
+  });
+});
+
 // T-1900 (REQ-PAY-005): settling the key of a per-diem send that got no answer.
 describe('closeSendKey binding (T-1900)', () => {
   const SEND = { id: 's1', state: 'pending', amount: { minor: '100', currency: 'USD' }, createdAt: '2026-12-23T10:00:00.000Z' };

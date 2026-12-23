@@ -798,6 +798,132 @@ describe('T-1848: the money received text carries the amount as text (REQ-NOT-00
   });
 });
 
+describe('T-1853: the money received text goes through the notice gate (REQ-NOT-001, TST-NOT-001)', () => {
+  const NIGHT = new Date('2026-11-10T00:00:00Z'); // 02:00 in Israel
+  const MORNING = new Date('2026-11-10T05:00:00Z'); // 07:00
+  let at = NIGHT;
+  let night: App;
+  let seq = 0;
+  beforeAll(async () => {
+    night = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', identity: app.services.identity, clock: () => at, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'p2p.enabled': true }) });
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    at = NIGHT;
+    // A text no test of this block waits for any more is not left for the next one.
+    await db.query(`update notify.queued_notice set state = 'dropped', data = '{}', amount_minor = null, currency = null, done_at = now() where state = 'queued'`);
+  });
+  async function pair() {
+    const [a, b] = [await register(`+97250185${String(1000 + seq++)}`), await register(`+97250185${String(1000 + seq++)}`)];
+    await fund(a, 10_000n);
+    return { a, b };
+  }
+  const freshKey = () => `gate-send-${++seq}`;
+  const pay = (a: Member, b: Member, key: string) => night.services.p2p.send(a.partyId, { toPartyId: b.partyId, amount: ils('1000') }, key, at);
+  /** The calls made to the port: the simulator answers a repeated key by itself. */
+  const port = () => vi.spyOn(notifySim(), 'send');
+  const queued = async (m: Member) => (await db.query<{ state: string; release_at: Date; idempotency_key: string; amount_minor: string }>(`select state, release_at, idempotency_key, amount_minor::text from notify.queued_notice where party_id = $1`, [m.partyId])).rows;
+  const release = (now: Date) => night.services.noticeGate.release((at = now), 50);
+
+  it('money received at 02:00 is told by text after quiet hours end, once', async () => {
+    const { a, b } = await pair();
+    const calls = port();
+    const key = freshKey();
+    expect(await pay(a, b, key)).toMatchObject({ state: 'settled' });
+    expect(await available(b.partyId)).toBe(1_000n);
+    expect(calls).not.toHaveBeenCalled();
+    expect(await queued(b)).toEqual([{ state: 'queued', release_at: MORNING, idempotency_key: `${key}:notify`, amount_minor: '1000' }]);
+    expect(await release(new Date(MORNING.getTime() - 1))).toEqual([]);
+    expect(await release(MORNING)).toMatchObject([{ template: RECEIVED_TEMPLATE, outcome: 'sent' }]);
+    expect(await release(new Date(MORNING.getTime() + 86_400_000))).toEqual([]);
+    const { id } = (await app.services.transfers.byKey(key))!;
+    expect(calls.mock.calls).toEqual([[{ channel: 'sms', to: b.phone, template: RECEIVED_TEMPLATE, locale: 'en', data: { transferId: id, amount: '\u20aa10.00' }, category: 'money' }, `${key}:notify`]]);
+  });
+
+  it('a recipient who turned money messages off is not told and the payment is unchanged', async () => {
+    const { a, b } = await pair();
+    await new PostgresPreferenceStore(db).set(b.partyId, { optOut: ['money'] }, NOW);
+    const calls = port();
+    for (const now of [NIGHT, NOW]) {
+      at = now;
+      const run = await runSend(night.services.p2p, { fromPartyId: a.partyId, toPartyId: b.partyId, amount: money(1_000n, 'ILS') }, freshKey(), now);
+      expect(run).toMatchObject({ notified: false, transfer: { state: 'settled' } });
+    }
+    expect([await available(a.partyId), await available(b.partyId)]).toEqual([8_000n, 2_000n]);
+    expect(calls).not.toHaveBeenCalled();
+    expect(await queued(b)).toEqual([]);
+  });
+
+  it.each([['at noon', NOW], ['at 02:00', NIGHT]] as const)('a replayed send tells once (%s)', async (_when, now) => {
+    const { a, b } = await pair();
+    const calls = port();
+    const key = freshKey();
+    at = now;
+    for (let i = 0; i < 3; i += 1) expect(await pay(a, b, key)).toMatchObject({ state: 'settled' });
+    // The step itself again, as a run that did not record its end would do.
+    const t = (await app.services.transfers.byKey(key))!;
+    expect(await night.services.p2p.notify(t, key, at)).toBe(true);
+    await release(new Date(NOW.getTime() + 60_000));
+    expect(await night.services.p2p.notify(t, key, at)).toBe(true);
+    expect(calls).toHaveBeenCalledTimes(1);
+    expect(await queued(b)).toMatchObject([{ state: 'sent' }]);
+  });
+
+  it('a gate failure leaves the payment settled, and is one line with the template and nothing else', async () => {
+    const { a, b } = await pair();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const gate = vi.spyOn(night.services.noticeGate, 'send').mockRejectedValue(new Error(`no route to ${b.phone}`));
+    const key = freshKey();
+    const run = await runSend(night.services.p2p, { fromPartyId: a.partyId, toPartyId: b.partyId, amount: money(1_000n, 'ILS') }, key, at);
+    expect(run).toMatchObject({ notified: false, replayed: false, transfer: { state: 'settled' } });
+    expect(await pay(a, b, key)).toMatchObject({ state: 'settled' });
+    expect([await available(a.partyId), await available(b.partyId)]).toEqual([9_000n, 1_000n]);
+    expect(gate).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls).toEqual([[JSON.stringify({ level: 'warn', event: 'notice_not_sent', template: RECEIVED_TEMPLATE })]]);
+  });
+
+  it('the money has moved, and no transaction is open, when the gate is asked', async () => {
+    const { a, b } = await pair();
+    let open = 0;
+    const transaction = db.transaction.bind(db);
+    vi.spyOn(db, 'transaction').mockImplementation(async (fn) => {
+      open += 1;
+      try {
+        return await transaction(fn);
+      } finally {
+        open -= 1;
+      }
+    });
+    const seen: unknown[] = [];
+    vi.spyOn(night.services.noticeGate, 'send').mockImplementation(async () => {
+      seen.push([open, await available(b.partyId)]);
+      return { action: 'sent' };
+    });
+    await pay(a, b, freshKey());
+    expect(seen).toEqual([[0, 1_000n]]);
+  });
+
+  it('a text the provider did not take is told by a later release, once', async () => {
+    const { a, b } = await pair();
+    at = NOW;
+    const calls = port().mockRejectedValueOnce(new Error('down'));
+    expect(await pay(a, b, freshKey())).toMatchObject({ state: 'settled' });
+    expect(await queued(b)).toMatchObject([{ state: 'queued' }]);
+    expect(await release(new Date(NOW.getTime() + 5 * 60_000))).toMatchObject([{ outcome: 'sent' }]);
+    expect(await release(new Date(NOW.getTime() + 86_400_000))).toEqual([]);
+    expect(calls).toHaveBeenCalledTimes(2);
+  });
+
+  it('an Idempotency-Key of any characters still tells the recipient, once', async () => {
+    const { a, b } = await pair();
+    at = NOW;
+    const calls = port();
+    for (const key of [`noa@example.com/${++seq}`, `+972501234567-${++seq}`]) for (let i = 0; i < 2; i += 1) expect(await pay(a, b, key)).toMatchObject({ state: 'settled' });
+    expect(calls).toHaveBeenCalledTimes(2);
+    for (const [, key] of calls.mock.calls) expect(key).toMatch(/^transfer\.[0-9a-f-]{36}:notify$/);
+  });
+});
+
 describe('one answer per key (T-1993, REQ-PAY-005)', () => {
   type Answer = Awaited<ReturnType<P2pSendService['send']>>;
   type Step = 'eligible' | 'begin' | 'submit' | 'shouldHold' | 'post' | 'hold' | 'settle';
@@ -1151,7 +1277,7 @@ describe('one answer per key (T-1993, REQ-PAY-005)', () => {
     const states = ['created', 'submitted', 'pending'] as const;
     let reads = 0;
     const t = { id: uuidv7(NOW), amount: money(1n, 'ILS') } as unknown as Transfer;
-    const fake: SendActivities = { begin: async () => ({ ...t, state: states[reads++ % 3]! }), submit: no, post: no, settle: no, hold: no, release: no, notify: async () => {}, shouldHold: async () => false };
+    const fake: SendActivities = { begin: async () => ({ ...t, state: states[reads++ % 3]! }), submit: no, post: no, settle: no, hold: no, release: no, notify: async () => true, shouldHold: async () => false };
     await expect(runSend(fake, { fromPartyId: 'a', toPartyId: 'b', amount: t.amount }, 'bounded-key', NOW)).rejects.toBe(refusal);
     expect(no.mock.calls.length).toBeLessThanOrEqual(5);
   });
