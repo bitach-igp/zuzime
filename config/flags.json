@@ -284,7 +284,7 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "Member per-diem accounts inside an institution's home chapter (ADR-019)",
-    "turnOnTrigger": "Crowded confirms the per-diem API in writing; the partner bank i3 approves the structure (T-1114); counsel has answered T-0759"
+    "turnOnTrigger": "Crowded confirms the per-diem API in writing; the partner bank i3 approves the structure (T-1114); counsel has answered T-0759; T-2040 is merged"
   },
   {
     "key": "wallet.funderLink",
