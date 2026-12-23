@@ -49,7 +49,7 @@ The SMS statement is built by the same module, so it takes effect with `ses_enab
    the request with a use-case description (transactional one-time codes, receipts and statements to members who signed up).
 5. **Bind the adapter**: `provider_notify_email = "ses"`, `ses_region`, `ses_from` (an address under the identity's domain),
    `ses_templates`, and `ses_configuration_set = "zuz-<env>"` (the module's `configuration_set_name`; another name is denied by the
-   policy). When `staff_alert_email` is set, merge the three `zuz_staff.*` templates from "Zuz staff mails" below into `ses_templates`. Same for SMS: `provider_notify_sms = "eum-sms"` with `eum_region`, `eum_origination_identity`, `eum_sms_templates`.
+   policy). `tools/notify-copy.mjs` prints the map, the three `zuz_staff.*` templates of "Zuz staff mails" included ("The template maps" below). Same for SMS: `provider_notify_sms = "eum-sms"` with `eum_region`, `eum_origination_identity`, `eum_sms_templates`.
 6. **DMARC**: read the aggregate reports for two clean weeks, then raise `dmarc_policy` as in `docs/setup/domain.md`.
 
 ## Prod's shared identity and number
@@ -141,11 +141,34 @@ which way the money went. There is no `currency` key: do not put a sign or a cur
 
 `apps/api/src/notify/amount-scan.test.ts` holds the data keys of this table to the senders in the source.
 
+## The template maps (T-1850)
+
+The words of every SMS, push notice and email are in `config/notify-copy.json`, and those of the staff mails are in the next section. The tool below makes the map of
+one binding from them. It reads those two files, writes none and calls no service.
+
+```sh
+node tools/notify-copy.mjs --target ses       # SES_TEMPLATES      -> ses_templates
+node tools/notify-copy.mjs --target eum-sms   # EUM_SMS_TEMPLATES  -> eum_sms_templates
+node tools/notify-copy.mjs --target expo      # EXPO_TEMPLATES
+node tools/notify-copy.mjs --list             # template, channel and bytes of each
+```
+
+- Standard output is the JSON value and nothing else, so it can go straight to a file. The size goes to standard error.
+- The configuration takes at most 8192 bytes for the SES map and for the SMS map. Over that the tool prints no map and exits 1: shorten the copy.
+- While the file has its review mark, the tool says on standard error that the text is a draft. Bind the words in an environment that members use only when the mark is gone.
+- An email's `html` is a fragment: the SES adapter puts it in a document with the language and the direction, and escapes every value for HTML. A value may stand in
+  text or be the whole of a quoted `href`, never part of a tag name, a style or a script, and an `href` takes only `inviteUrl`, a link the service builds.
+- In the copy, `<bdi>` holds a name, `<p dir="auto">` the words a member wrote, and `<span dir="ltr">` an id, a code or a phone number, so each reads in its own direction.
+- Postmark keeps its templates at Postmark, so this file is not its map (`POSTMARK_TEMPLATES` holds aliases). There, write a value as `{{key}}`, which Postmark escapes in
+  an HTML body, never as `{{{key}}}`.
+
+`apps/api/src/notify/copy.test.ts` holds the copy to the senders in the source, and `tools/notify-copy.test.mjs` the maps to the configuration.
+
 ## Zuz staff mails (T-1627)
 
 Three mails go to `STAFF_ALERT_EMAIL` through the notify port: `zuz_staff.sign_in_failures`, `zuz_staff.suspended` and
 `zuz_staff.founding_issued`. Under SES a send whose template name is missing from `ses_templates` fails, so merge this block into
-the map (step 5). The `he` copy is the English copy on purpose: the mailbox is the security lead's and the console has no Hebrew.
+the map (step 5); `tools/notify-copy.mjs` does. The `he` copy is the English copy on purpose: the mailbox is the security lead's and the console has no Hebrew.
 The text part is optional and left out to keep the block small. Placeholders are only the data keys each send passes (ids, a display name, a time); no member data, no address, no code. The values
 are HTML-escaped in `html`. The block is checked by `apps/api/src/staff-mail-templates.test.ts` against the sends in the source, and a
 process with `STAFF_ALERT_EMAIL` set refuses to boot when its email binding's map lacks any of the three names (for Postmark, the same
