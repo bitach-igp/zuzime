@@ -968,6 +968,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/institutions/{id}/staff/{partyId}/sso-unlink": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * End a staff member's single sign-on link and all their sessions
+         * @description REQ-AUTH-008, REQ-ADM-004 (T-1816). Admin staff only; audited. Ends the member's live link to the institution's identity provider, then every session they have, on every device. Their staff role is unchanged and they can still sign in with their passkey; removing them is removeAdminInstitutionStaff. Safe to repeat: when the link was ended before, the sessions are ended again and `unlinked` is false, and a repeat that ends sessions is audited too, with its own reason. A member who never had a link at this institution answers 404. It works whether `auth.orgSso` is on or off.
+         */
+        readonly post: operations["unlinkAdminInstitutionStaffSso"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/kyb/checks/{id}/dispose": {
         readonly parameters: {
             readonly query?: never;
@@ -2780,6 +2800,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/institutions/{id}/allowance-schedules/{scheduleId}/stop": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Stop an allowance schedule; it starts no run again
+         * @description REQ-INS-003 (T-1811). The institution's finance staff only: other staff answer 403; another institution, and a schedule that is not this institution's, 404. No body, no Idempotency-Key and no step-up: it only ends payments, and stopping a stopped schedule answers the same. The schedule leaves the list and the dashboard's upcoming runs; its runs and payments stay in the history, and a run that waits for its second approver is refused from then on. While a run of the schedule is `running` it answers 409 `IDEMPOTENCY_CONFLICT` with `reason: run_in_progress`. Behind `institutions.money`.
+         */
+        readonly post: operations["stopAllowanceSchedule"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/institutions/{id}/cohorts": {
         readonly parameters: {
             readonly query?: never;
@@ -4303,7 +4343,7 @@ export interface paths {
         };
         /**
          * The consent screen's view of an assistant's authorization request
-         * @description REQ-AGT-010 (T-1015, ADR-009). The member's bearer, behind `mcp.enabled`. The first member to open a pending request claims it; anyone else gets NOT_FOUND. A decided or expired request answers IDEMPOTENCY_CONFLICT. The client's name and home page come from its own metadata document: shown as text.
+         * @description REQ-AGT-010 (T-1015, ADR-009). The member's bearer, behind `mcp.enabled`. The first member to open a pending request claims it; anyone else gets NOT_FOUND. A decided or expired request answers IDEMPOTENCY_CONFLICT. The client's name and home page come from its own metadata document: shown as text. `client.host` is where that document was read.
          */
         readonly get: operations["getAgentConsent"];
         readonly put?: never;
@@ -5588,6 +5628,8 @@ export interface components {
         readonly AgentConsent: {
             /** @description From the client's own metadata document; shown as text, never followed without the member's tap. */
             readonly client: {
+                /** @description The host of the client id, where the metadata document was read */
+                readonly host: string;
                 /** Format: uri */
                 readonly id: string;
                 readonly name: string;
@@ -5612,6 +5654,8 @@ export interface components {
             readonly redirect: string;
         };
         readonly AgentGrant: {
+            /** @description The host of the client id, where the assistant's metadata document was read */
+            readonly clientHost?: string;
             /** Format: uri */
             readonly clientId: string;
             readonly clientName: string;
@@ -5722,6 +5766,12 @@ export interface components {
             };
             /** @description Staff-entered text */
             readonly name: string;
+        };
+        readonly AllowanceScheduleStopped: {
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly status: "stopped";
         };
         readonly ApplicationAddress: {
             readonly city: string;
@@ -6539,6 +6589,8 @@ export interface components {
             readonly phoneMasked?: string;
             /** @enum {string} */
             readonly role: "staff" | "finance" | "admin";
+            /** @description Whether they have a live single sign-on link at this institution. In the staff list only */
+            readonly ssoLinked?: boolean;
         };
         readonly InstitutionStatement: {
             readonly closing: components["schemas"]["Money"];
@@ -6906,6 +6958,8 @@ export interface components {
                 readonly clientId?: string;
                 /** Format: uuid */
                 readonly grantId: string;
+                /** @description The host of the client id, where the assistant's metadata document was read */
+                readonly host?: string;
             };
             /** @description limit_change only: what approving would do, as structured fields from the stored proposal and the member's own card. Everything the assistant wrote stays in `untrusted`. Absent when the stored proposal names no known change or no card of this member, and while it waits on a card that is closed: it cannot be approved then. */
             readonly change?: {
@@ -7995,6 +8049,12 @@ export interface components {
             readonly challenge: components["schemas"]["StaffSsoChallenge"];
             readonly deviceId: components["schemas"]["DeviceId"];
         };
+        readonly StaffSsoUnlinked: {
+            /** @description The sessions this call ended */
+            readonly sessionsRevoked: number;
+            /** @description true: this call ended the link; false: it was ended before */
+            readonly unlinked: boolean;
+        };
         readonly StaffStepUpRequest: {
             /** @description The authenticator's assertion; omit to receive options */
             readonly response?: Record<string, never>;
@@ -8260,6 +8320,18 @@ export interface components {
         };
     };
     responses: {
+        /** @description IDEMPOTENCY_CONFLICT with `reason` `run_in_progress` while a run of the schedule is paying. */
+        readonly AllowanceStopRefused: {
+            headers: {
+                readonly [name: string]: unknown;
+            };
+            content: {
+                readonly "application/problem+json": components["schemas"]["Problem"] & {
+                    /** @enum {string} */
+                    readonly reason?: "run_in_progress";
+                };
+            };
+        };
         /** @description RFC 9457 problem details */
         readonly Problem: {
             headers: {
@@ -9927,6 +9999,40 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["InstitutionStaffMember"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly unlinkAdminInstitutionStaffSso: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+                readonly partyId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The link is ended, now or before, and the sessions with it */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffSsoUnlinked"];
                 };
             };
             readonly 401: components["responses"]["Problem"];
@@ -12815,6 +12921,31 @@ export interface operations {
                     readonly "application/json": components["schemas"]["AllowanceSchedule"];
                 };
             };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly stopAllowanceSchedule: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+                readonly scheduleId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Stopped, now or before */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AllowanceScheduleStopped"];
+                };
+            };
+            readonly 409: components["responses"]["AllowanceStopRefused"];
             readonly default: components["responses"]["Problem"];
         };
     };
