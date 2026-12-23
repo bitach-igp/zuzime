@@ -306,9 +306,6 @@ function buildServices(o: AppOptions) {
   const authPort = o.registry.resolve<AuthPort>('auth', o.market);
   const billingPort = o.registry.resolve<BillingPort>('billing', o.market);
   const notifyPort = o.registry.resolve<NotifyPort>('notify', o.market);
-  // T-1853: the notices of sends, payouts, payment requests and claimable invites go to a member through the gate. Security messages, sign-in codes and
-  // messages to people without an account use the port.
-  const noticeGate = new NoticeGate({ db: o.db, identity, port: notifyPort, clock: clock.now });
   const eventsPort = o.registry.resolve<EventsPort>('events', o.market);
 
   const tokens = new TokenService(identity, o.signingKey, { issuer: o.issuer, audience: o.issuer, clock });
@@ -450,8 +447,11 @@ function buildServices(o: AppOptions) {
   const invites = new InviteService(o.db, notifyPort, kyc, webLinks);
   // Someone invited to receive (T-1104) who has now passed T1 makes the sender's invite claimable and tells the sender; idempotent too.
   const displayNames = new DisplayNameService(o.db, pii);
-  // The opt-out list (T-1135) is asked before any invite text and written by the compliance staff route and, later, the STOP handler.
+  // The opt-out list (T-1135) is asked before any invite text and by the gate, and is written by the compliance staff route and, later, the STOP handler.
   const phoneOptOuts = new PhoneOptOutService({ db: o.db, pii, audit });
+  // T-1853: the notices of sends, payouts, payment requests and claimable invites go to a member through the gate. Security messages, sign-in codes and
+  // messages to people without an account use the port.
+  const noticeGate = new NoticeGate({ db: o.db, identity, port: notifyPort, optOuts: phoneOptOuts, clock: clock.now });
   const recipientInvites = new RecipientInviteService({ db: o.db, pii, identity, kyc, names: displayNames, notify: notifyPort, noticeGate, optOuts: phoneOptOuts, ...(o.invitesPerPhone !== undefined ? { invitesPerPhone: o.invitesPerPhone } : {}) });
   webhooks.bind('kyc', {
     verifier: kyc.webhookVerifier(),
