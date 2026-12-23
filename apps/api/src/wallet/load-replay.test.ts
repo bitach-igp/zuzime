@@ -1,7 +1,7 @@
 // TST-WAL-002, TST-WAL-003 (T-1421, REQ-WAL-002, REQ-WAL-003): a load key reused for another payer, member, amount or method family is
 // refused IDEMPOTENCY_CONFLICT in `begin`; a replay of a linked load reads it (`getLoad`) and never calls `createLoad` again.
 // Over the funding simulator and CrowdedFunding over FakeCrowded, behind a small wrapping port (spies, an outage, a wrong amount).
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CrowdedClient, CrowdedFunding, CrowdedMemberAccounts, FakeCrowded, InMemoryKeyLedger } from '@zuz/adapters';
 import { money, uuidv7, type Money } from '@zuz/domain';
 import { FundingError, FundingSimulator, fixedClock, type FundingPort, type Load as VendorLoad } from '@zuz/ports';
@@ -9,11 +9,14 @@ import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
+import type { Database } from '../db.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { getMarker } from '../ops/workflow-marker.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
+import { perDiemPayer, type HostedPayer } from './load-payer.ts';
 import { LoadService, runLoad, settleKey, type LoadInput } from './loads.ts';
+import { PERDIEM_ACCOUNT_REF, PERDIEM_OWNER_REF } from './member-accounts.ts';
 
 const T = new Date('2026-11-03T10:00:00Z');
 const MAC_KEY = 'test-only-mac-key-not-a-secret-0123456789';
@@ -246,5 +249,114 @@ describe.each(['sim', 'crowded'] as const)('R6: a key reused for another load is
       expect((await r.run(mi, 'rp-r6-f2-0002')).transfer).toMatchObject({ id: made.id, state: 'settled' });
       expect(await family(made)).toBe('card');
     });
+  });
+});
+
+describe('the enrolment a key was begun with (T-1780): a replay names it or none', () => {
+  // Its own key space: each rig's simulator counts its load ids from one.
+  const PROVIDER = 'simulator-enrolment';
+  const CONFLICT = { code: 'IDEMPOTENCY_CONFLICT', message: 'This Idempotency-Key already names another load' };
+  const PIN = 'load_hosted_enrolment';
+  let r: Rig;
+  let n = 0;
+  beforeAll(async () => {
+    r = await rig('sim');
+  }, 30_000);
+  beforeEach(() => {
+    r.port.createLoad.mockClear();
+    r.port.getLoad.mockClear();
+  });
+
+  /** A payer enrolled, with an owner and an account, at two institutions. */
+  const payer = async () => {
+    const party = await r.member();
+    const enrol = async () => {
+      const [inst, id, owner] = [uuidv7(T), uuidv7(T), `o:pin${n}:ct_${n}`];
+      await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'US')`, [inst]);
+      await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, 'active')`, [id, inst, party]);
+      await linkRef(db, { entityType: PERDIEM_OWNER_REF, entityId: id, provider: PROVIDER, externalId: owner });
+      await linkRef(db, { entityType: PERDIEM_ACCOUNT_REF, entityId: id, provider: PROVIDER, externalId: `d:pin${n}:ac_${n++}` });
+      return { id, owner };
+    };
+    return { party, a: await enrol(), b: await enrol() };
+  };
+  const source = (): HostedPayer => perDiemPayer({ db, provider: PROVIDER, homeOf: async () => 'home' });
+  const service = (hostedPayer: HostedPayer = source(), over: Database = db) =>
+    new LoadService({ db: over, port: r.port, ledger: r.s.ledger, accounts: r.s.accounts, transfers: r.s.transfers, memberships: r.s.memberships, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true }), provider: PROVIDER, hostedPayer });
+  const ask = (svc: LoadService, party: string, key: string, enrolmentId?: string) =>
+    svc.request(party, { memberPartyId: party, amount: { minor: '10000', currency: 'USD' }, method: 'hosted', consent: true, ...(enrolmentId ? { enrolmentId } : {}) }, key, T, { payerIp: HOSTED.payerIp });
+  const pinOf = async (key: string) => getMarker(db, PIN, (await r.s.transfers.byKey(key))!.id);
+
+  it('the same id and none replay one load; the other id, or an unknown one, is one 409 and the pin stays', async () => {
+    const p = await payer();
+    const key = 'rp-pin-replay-1';
+    const first = await ask(service(), p.party, key, p.b.id);
+    expect(await ask(service(), p.party, key, p.b.id)).toEqual(first);
+    expect(await ask(service(), p.party, key)).toEqual(first);
+    r.port.getLoad.mockClear();
+    const before = await r.state(first.id);
+    const refusals: unknown[] = [];
+    for (const id of [p.a.id, uuidv7(T), (await payer()).a.id]) refusals.push(await ask(service(), p.party, key, id).then(() => undefined, (e: { code: string; message: string; extra: unknown }) => ({ code: e.code, message: e.message, extra: e.extra })));
+    expect(refusals).toStrictEqual([1, 2, 3].map(() => ({ ...CONFLICT, extra: {} })));
+    expect(r.port.createLoad).toHaveBeenCalledTimes(1);
+    expect(r.port.createLoad.mock.calls[0]![0]).toMatchObject({ customerId: p.b.owner });
+    expect(r.port.getLoad).not.toHaveBeenCalled();
+    expect(await r.state(first.id)).toEqual(before);
+    expect(await pinOf(key)).toBe(p.b.id);
+  });
+
+  it('a load that has ended answers its own id and refuses the other', async () => {
+    const p = await payer();
+    const key = 'rp-pin-ended-1';
+    const { id } = await ask(service(), p.party, key, p.a.id);
+    r.inner.payHosted!((await service().vendorLoadOf(id))!, 'card');
+    expect(await ask(service(), p.party, key, p.a.id)).toMatchObject({ id, state: 'settled' });
+    await expect(ask(service(), p.party, key, p.b.id)).rejects.toMatchObject(CONFLICT);
+    expect(await ask(service(), p.party, key, p.a.id)).toMatchObject({ id, state: 'settled' });
+    expect(await r.journals(key)).toBe(1);
+  });
+
+  it('an enrolment closed after its load began still replays, by its id and by none', async () => {
+    const p = await payer();
+    const key = 'rp-pin-closed-1';
+    const first = await ask(service(), p.party, key, p.a.id);
+    await db.query(`update org.member set status = 'removed' where id = $1`, [p.a.id]);
+    expect(await ask(service(), p.party, key, p.a.id)).toEqual(first);
+    expect(await ask(service(), p.party, key)).toEqual(first);
+    expect(r.port.createLoad).toHaveBeenCalledTimes(1);
+    await expect(ask(service(), p.party, 'rp-pin-closed-2', p.a.id)).rejects.toMatchObject({ code: 'VALIDATION_FAILED', extra: { field: 'enrolmentId' } });
+  });
+
+  // Both requests are admitted before either pins, and then each side in turn pins first.
+  it.each(['a', 'b'] as const)('two requests at once with one key and different ids: one load, one 409, one provider call (%s pins first)', async (wins) => {
+    const p = await payer();
+    const key = `rp-pin-race-${wins}`;
+    const loses = wins === 'a' ? 'b' : 'a';
+    let arrived = 0;
+    let open!: () => void;
+    const both = new Promise<void>((done) => (open = done));
+    let pinned!: () => void;
+    const winnerPinned = new Promise<void>((done) => (pinned = done));
+    /** The database as one request sees it: it waits before its pin until the other is there too, and the loser until the winner has pinned. */
+    const side = (who: 'a' | 'b'): Database => ({
+      transaction: (fn) => db.transaction(fn),
+      query: async (sql, params) => {
+        if (!sql.startsWith('insert into ops.workflow_marker') || params?.[0] !== PIN) return db.query(sql, params);
+        if (++arrived === 2) open();
+        await both;
+        if (who === loses) await winnerPinned;
+        const out = await db.query(sql, params);
+        if (who === wins) pinned();
+        return out as never;
+      },
+    });
+    const run = (who: 'a' | 'b') => ask(service(source(), side(who)), p.party, key, p[who].id);
+    const [won, lost] = await Promise.allSettled([run(wins), run(loses)]);
+    expect(won).toMatchObject({ status: 'fulfilled', value: { state: 'requires_action' } });
+    expect(lost).toMatchObject({ status: 'rejected', reason: CONFLICT });
+    expect(r.port.createLoad).toHaveBeenCalledTimes(1);
+    expect(r.port.createLoad.mock.calls[0]![0]).toMatchObject({ customerId: p[wins].owner });
+    expect(await pinOf(key)).toBe(p[wins].id);
+    expect(await r.count(`select count(*) as n from ops.transfer where from_party_id = '${p.party}'`)).toBe(1);
   });
 });
