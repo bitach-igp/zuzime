@@ -2,6 +2,7 @@
 // identity.device). The interface is what the Postgres implementation must satisfy; the in-memory
 // implementation backs unit tests and the preview simulators. PII fields are kept to what REQ-AUTH
 // needs (constitution art. 9); the phone is stored once, as E.164.
+import { credentialIdHint } from '../admin/staff-passkeys.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import type { SqlClient } from '../db.ts';
 
@@ -24,6 +25,18 @@ export interface StoredPasskey {
   deviceName: string;
   createdAt: string;
   lastUsedAt?: string;
+}
+
+/** What `removePasskey` did (T-1744). Only `removed` wrote anything. */
+export type PasskeyRemoval = { outcome: 'removed'; passkey: StoredPasskey } | { outcome: 'not_found' | 'ambiguous' | 'last' };
+
+/** Judges a removal over ALL of the member's passkeys, one decision for both repositories: the hint names exactly one, and it is not the only one. */
+export function judgePasskeyRemoval(own: readonly StoredPasskey[], hint: string): PasskeyRemoval {
+  const named = own.filter((p) => credentialIdHint(p.credentialId) === hint);
+  const passkey = named[0];
+  if (!passkey) return { outcome: 'not_found' };
+  if (named.length > 1) return { outcome: 'ambiguous' };
+  return own.length === 1 ? { outcome: 'last' } : { outcome: 'removed', passkey };
 }
 
 export interface Device {
@@ -206,6 +219,12 @@ export interface IdentityRepository {
   /** Compare-and-set: writes only when the counter rises (or stays 0 for synced passkeys). `true` when the row changed. */
   updatePasskeyCounter(credentialId: string, counter: number, usedAt: string): Promise<boolean>;
   removePasskeys(partyId: string): Promise<void>;
+  /**
+   * Removes the member's own passkey whose credential id ends with `hint` (`credentialIdHint`), never the last (T-1744), and answers what
+   * happened. The account row is locked `for update` and then the member's passkey rows, until the surrounding transaction ends, so of two
+   * removals racing on two passkeys the second counts one.
+   */
+  removePasskey(partyId: string, hint: string): Promise<PasskeyRemoval>;
 
   upsertDevice(d: Device): Promise<{ isNew: boolean }>;
   listDevices(partyId: string): Promise<readonly Device[]>;
@@ -449,6 +468,11 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   }
   async removePasskeys(partyId: string) {
     for (const [id, p] of this.passkeys) if (p.partyId === partyId) this.del(this.passkeys, id);
+  }
+  async removePasskey(partyId: string, hint: string) {
+    const removal = judgePasskeyRemoval([...this.passkeys.values()].filter((p) => p.partyId === partyId), hint);
+    if (removal.outcome === 'removed') this.del(this.passkeys, removal.passkey.credentialId);
+    return removal;
   }
 
   async upsertDevice(d: Device) {
