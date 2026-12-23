@@ -3,6 +3,7 @@
 // to offers the same payment again. The app is the real pay screens over `memoryRouter`, built again from the address at every move, as
 // the root navigator builds them.
 import { useReducer, type ReactElement } from 'react';
+import { ApiError } from '@zuz/sdk';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as ReactNative from 'react-native';
@@ -64,7 +65,7 @@ function fakeApi(opts: { answer?: Answer; scanOn?: boolean } = {}) {
         sends.push(key);
         const answer = opts.answer ?? 'settled';
         if (answer === 'none') throw new Error('network');
-        if (answer === 'refused') throw Object.assign(new Error('x'), { code: 'LIMIT_EXCEEDED', status: 422 });
+        if (answer === 'refused') throw new ApiError(422, { type: 'about:blank', title: 'LIMIT_EXCEEDED', status: 422, code: 'LIMIT_EXCEEDED' });
         if (answer === 'waits') await new Promise<void>((r) => (release = r));
         return { id: 't-1', state: answer === 'held' ? 'pending_hold' : 'settled', amount: i.amount, ...(answer === 'held' ? { holdReleasesAt: '2026-11-11T09:00:00Z' } : {}) };
       },
@@ -79,7 +80,7 @@ function fakeApi(opts: { answer?: Answer; scanOn?: boolean } = {}) {
   return { api, sends, requests, splits, release: () => release() };
 }
 
-function app(api: Api, opts: { start?: string; locale?: Locale; scan?: string; context?: ReturnType<typeof createStore<unknown>> } = {}) {
+function app(api: Api, opts: { start?: string; locale?: Locale; scan?: string; context?: ReturnType<typeof createStore<unknown>>; me?: string } = {}) {
   const memory = memoryRouter(opts.start ?? '/pay/recipient');
   const seen: string[] = [memory.current()];
   let redraw = (): void => undefined;
@@ -92,7 +93,7 @@ function app(api: Api, opts: { start?: string; locale?: Locale; scan?: string; c
   };
   const router: Router = { push: (h) => move(() => memory.push(h)), replace: (h) => move(() => memory.replace(h)), back: () => move(() => memory.back()), finish: (h) => move(() => memory.finish(h)) };
   const session = memorySession('device-1');
-  session.signIn({ accessToken: `x.${btoa(JSON.stringify({ sub: ME }))}.y`, refreshToken: 'rt', accessExpiresAt: '2030-01-01T00:00:00Z' });
+  session.signIn({ accessToken: `x.${btoa(JSON.stringify({ sub: opts.me ?? ME }))}.y`, refreshToken: 'rt', accessExpiresAt: '2030-01-01T00:00:00Z' });
   const device = fakeDevice({}, undefined, opts.scan ? { scan: { status: 'granted', payload: opts.scan } } : {});
   const opener = { openURL: async () => undefined, openSettings: async () => undefined };
   const pages: Record<string, () => ReactElement> = { '/pay': PayHomeScreen, '/pay/recipient': RecipientScreen, '/pay/amount': AmountScreen, '/pay/confirm': ConfirmScreen, '/pay/request': RequestScreen, '/pay/split': SplitScreen };
@@ -261,6 +262,54 @@ describe.each(['en', 'he'] as const)('after a payment (%s)', (locale) => {
     await click('amount-continue');
     await click('confirm-send');
     expect(fake.sends).toHaveLength(2);
+  });
+});
+
+describe.each(['en', 'he'] as const)('a store that cannot be read, and another member (%s)', (locale) => {
+  const throwing = { getItem: (): string | null => { throw new Error('locked'); }, setItem: () => { throw new Error('locked'); } };
+
+  it('a throwing store does not block a send; after a reload the old address is empty and says what to do', async () => {
+    spentFlows.bind(throwing);
+    const fake = fakeApi();
+    const first = app(fake.api, { locale });
+    await toConfirm();
+    const confirmAt = first.memory.current();
+    await click('confirm-send');
+    expect(fake.sends).toHaveLength(1);
+    first.unmount();
+    spentFlows.bind(throwing);
+    const second = app(fake.api, { locale, start: confirmAt });
+    await settle();
+    expect(screen.queryByTestId('confirm-send')).toBeNull();
+    expect(screen.getByTestId('confirm-nothing').textContent).toBe(COPY[locale]['pay.unchecked']);
+    await act(async () => second.router.push(confirmAt.replace('/pay/confirm', '/pay/amount')));
+    await settle();
+    expect(amountShown()).toBe('');
+    expect(screen.getByTestId('amount-unchecked').textContent).toBe(COPY[locale]['pay.unchecked']);
+    type('amount-input', '50');
+    expect(screen.queryByTestId('amount-unchecked')).toBeNull();
+    await click('amount-continue');
+    await click('confirm-send');
+    expect(fake.sends).toHaveLength(2);
+  });
+
+  it('another member of this browser finds no amount at the first member\'s address, sent or not', async () => {
+    for (const sent of [false, true]) {
+      spentFlows.bind(storage);
+      const fake = fakeApi();
+      const first = app(fake.api, { locale });
+      await toConfirm();
+      const confirmAt = first.memory.current();
+      if (sent) await click('confirm-send');
+      first.unmount();
+      const second = app(fake.api, { locale, start: confirmAt, me: '33333333-3333-7333-8333-333333333333' });
+      await settle();
+      expect(screen.queryByTestId('confirm-send'), String(sent)).toBeNull();
+      await act(async () => second.router.push(confirmAt.replace('/pay/confirm', '/pay/amount')));
+      await settle();
+      expect(amountShown()).toBe('');
+      second.unmount();
+    }
   });
 });
 

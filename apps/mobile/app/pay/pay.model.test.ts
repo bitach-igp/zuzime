@@ -13,7 +13,8 @@ import { ApiError, createClient, type ApiProblem } from '@zuz/sdk';
 import type { Account, LastRecipientAnswer, MoneyWire, PaidPaymentRequest, PayApi, PaymentRequest, Split, Transfer, TransferPreview } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
-import { createSpentFlows } from '../../src/spent-flows.ts';
+import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
+import { createSpentFlows, type SpentFlows } from '../../src/spent-flows.ts';
 import { available, buildQr, convertedTo, createPayModel, CONTEXT_CATEGORIES, createWhoHandoff, defaultPurse, inboxView, parseAmount, parseQr, partyIdOf, problemFor, purseOptions, recipientLabel, splitPreview, whoStepsOf, QUALIFICATION_BASES, WHO_NAME_MAX, WHO_STEPS, type PayDeps } from './pay.model.ts';
 
 const ME = '11111111-1111-7111-8111-111111111111';
@@ -2170,6 +2171,12 @@ describe('the spent pass (T-1957)', () => {
   }
   const flowOf = (address: string) => new URLSearchParams(address.split('?')[1]).get('flow')!;
   const filled = { recipient: BOB, amountText: '50', currency: 'ILS' as const, note: 'rent' };
+  /** An address of this run: its pass was issued to the member. */
+  const pass = (spent: SpentFlows, me = ME) => {
+    const flow = uuidv7();
+    spent.issue(me, flow);
+    return flow;
+  };
 
   it('the address carries the id, and the id is spent when the send leaves', async () => {
     const seen: string[] = [];
@@ -2189,22 +2196,28 @@ describe('the spent pass (T-1957)', () => {
 
   it('an address whose pass is spent, old, missing or malformed starts without its amount and note', () => {
     const spent = createSpentFlows(memoryStorage(), now);
-    const used = uuidv7();
+    const used = pass(spent);
     spent.mark(ME, used);
     spent.answered(ME, used);
     for (const flow of [used, uuidv7(new Date(Date.now() - 25 * HOUR)), undefined, 'nonsense']) {
       const s = setup({}, { ...filled, ...(flow ? { flow } : {}) }, spent).model.store.get();
       expect([s.amountText, s.note, s.unanswered], String(flow)).toEqual(['', '', false]);
     }
-    const s = setup({}, { ...filled, flow: uuidv7() }, spent).model.store.get();
+    const s = setup({}, { ...filled, flow: pass(spent) }, spent).model.store.get();
     expect([s.amountText, s.note]).toEqual(['50', 'rent']);
   });
 
   it('a record that cannot be read gives an empty amount; one that cannot be written still sends once', async () => {
     const unread = createSpentFlows({ getItem: () => { throw new Error('locked'); }, setItem: () => undefined }, now);
-    expect(setup({}, { ...filled, flow: uuidv7() }, unread).model.store.get().amountText).toBe('');
+    const s = setup({}, { ...filled, flow: uuidv7() }, unread).model.store.get();
+    expect([s.amountText, s.unchecked]).toEqual(['', true]);
+    // Issued in this run and not sent: the store that throws does not block it.
+    const issued = setup({}, { ...filled, flow: pass(unread) }, unread);
+    expect([issued.model.store.get().amountText, issued.model.store.get().unchecked]).toEqual(['50', false]);
+    await issued.model.send();
+    expect(issued.sends).toHaveLength(1);
     const unwritten = createSpentFlows({ getItem: () => null, setItem: () => { throw new Error('full'); } }, now);
-    const flow = uuidv7();
+    const flow = pass(unwritten);
     const t = setup({}, { ...filled, flow }, unwritten);
     await t.model.send();
     await t.model.send();
@@ -2212,37 +2225,84 @@ describe('the spent pass (T-1957)', () => {
     expect(setup({}, { ...filled, flow }, unwritten).model.store.get().amountText).toBe('');
   });
 
-  it('a definite refusal takes the id off; no answer, a timeout, a 5xx or a 409 keeps it', async () => {
-    const cases: [unknown, 'free' | 'unanswered'][] = [
-      [problem('LIMIT_EXCEEDED', 422), 'free'],
-      [problem('INSUFFICIENT_FUNDS', 422), 'free'],
-      [problem('STEP_UP_REQUIRED', 401), 'free'],
-      [problem('RATE_LIMITED', 429), 'free'],
-      [refusal('IDEMPOTENCY_CONFLICT', 409, { reason: 'start_new_send' }), 'free'],
-      [new Error('network'), 'unanswered'],
-      [problem('TIMEOUT', 408), 'unanswered'],
-      [problem('PROVIDER_UNAVAILABLE', 503), 'unanswered'],
-      [problem('IDEMPOTENCY_CONFLICT', 409), 'unanswered'],
+  it('only the answer api.ts calls a refusal takes the id off, or the conflict marked start_new_send', async () => {
+    const html = (status: number) => new ApiError(status, { type: 'about:blank', title: 'Unexpected response', status, code: 'VALIDATION_FAILED' });
+    const cases: [string, unknown, 'free' | 'unanswered'][] = [
+      ['limit', refusal('LIMIT_EXCEEDED', 422), 'free'],
+      ['funds', refusal('INSUFFICIENT_FUNDS', 422), 'free'],
+      ['step-up', refusal('STEP_UP_REQUIRED', 401), 'free'],
+      ['rate', refusal('RATE_LIMITED', 429), 'free'],
+      ['restart', refusal('IDEMPOTENCY_CONFLICT', 409, { reason: 'start_new_send' }), 'free'],
+      ['network', new Error('network'), 'unanswered'],
+      ['408', refusal('VALIDATION_FAILED', 408), 'unanswered'],
+      ['499', refusal('VALIDATION_FAILED', 499), 'unanswered'],
+      ['a proxy page', html(403), 'unanswered'],
+      ['not from the API', problem('LIMIT_EXCEEDED', 422), 'unanswered'],
+      ['503', refusal('PROVIDER_UNAVAILABLE', 503), 'unanswered'],
+      ['still running', refusal('IDEMPOTENCY_CONFLICT', 409), 'unanswered'],
     ];
-    for (const [error, want] of cases) {
-      const flow = uuidv7();
-      const t = setup({ fail: () => error }, { ...filled, flow });
+    for (const [name, error, want] of cases) {
+      const spent = createSpentFlows(memoryStorage(), now);
+      const flow = pass(spent);
+      const t = setup({ fail: () => error }, { ...filled, flow }, spent);
       await t.model.send();
-      expect(t.spent.check(ME, flow), String((error as Error).message)).toBe(want);
+      expect(spent.check(ME, flow), name).toBe(want);
     }
-    const flow = uuidv7();
-    const failed = setup({ failed: {} }, { ...filled, flow });
+    const spent = createSpentFlows(memoryStorage(), now);
+    const flow = pass(spent);
+    const failed = setup({ failed: {} }, { ...filled, flow }, spent);
     await failed.model.send();
-    expect(failed.spent.check(ME, flow)).toBe('free');
+    expect(spent.check(ME, flow)).toBe('free');
   });
 
   it('a refusal of a retry says nothing about the first try: the id stays', async () => {
-    let n = 0;
-    const flow = uuidv7();
-    const t = setup({ fail: () => (++n === 1 ? new Error('network') : problem('RATE_LIMITED', 429)) }, { ...filled, flow });
-    await t.model.send();
-    await t.model.send();
-    expect(t.spent.check(ME, flow)).toBe('unanswered');
+    for (const second of [refusal('RATE_LIMITED', 429), new PasskeyCancelled(), new NoPasskey()]) {
+      let n = 0;
+      const spent = createSpentFlows(memoryStorage(), now);
+      const flow = pass(spent);
+      const t = setup({ fail: () => (++n === 1 ? new Error('network') : second) }, { ...filled, flow }, spent);
+      await t.model.send();
+      await t.model.send();
+      expect(spent.check(ME, flow)).toBe('unanswered');
+      expect(t.model.store.get().error?.key).not.toBe('pay.send.notSent');
+    }
+  });
+
+  it('a passkey cancelled or missing at the step-up: nothing left, the id comes off and the sheet stays filled', async () => {
+    for (const e of [new PasskeyCancelled(), new NoPasskey()]) {
+      const spent = createSpentFlows(memoryStorage(), now);
+      const flow = pass(spent);
+      const t = setup({ fail: () => e }, { ...filled, flow }, spent);
+      await t.model.send();
+      const s = t.model.store.get();
+      expect([spent.check(ME, flow), s.amountText, s.note, s.busy, s.error?.key]).toEqual(['free', '50', 'rent', false, 'pay.send.notSent']);
+    }
+  });
+
+  it('two sheets on one address: after the first is told "failed" and the second sends, the first sends nothing', async () => {
+    for (const first of ['failed', 'refused', 'passkey'] as const) {
+      const spent = createSpentFlows(memoryStorage(), now);
+      const flow = pass(spent);
+      let n = 0;
+      const a = setup(first === 'failed' ? { failed: {} } : { fail: () => (++n === 1 ? (first === 'refused' ? refusal('LIMIT_EXCEEDED', 422) : new PasskeyCancelled()) : undefined) }, { ...filled, flow }, spent);
+      const b = setup({}, { ...filled, flow }, spent);
+      await a.model.send();
+      await b.model.send();
+      expect(b.sends).toHaveLength(1);
+      const tried = a.sends.length;
+      await a.model.send();
+      expect([a.sends.length, a.model.store.get().amountText], first).toEqual([tried, '']);
+    }
+  });
+
+  it('an address of another member of this browser starts empty, before and after a reload', () => {
+    const storage = memoryStorage();
+    const spent = createSpentFlows(storage, now);
+    const flow = pass(spent, BOB);
+    for (const of of [spent, createSpentFlows(storage, now)]) {
+      const s = setup({}, { ...filled, recipient: CAL, flow }, of).model.store.get();
+      expect([s.amountText, s.note]).toEqual(['', '']);
+    }
   });
 
   it('typing after a spent pass starts a new id; the note of an unanswered one is said', async () => {
@@ -2259,15 +2319,17 @@ describe('the spent pass (T-1957)', () => {
   });
 
   it('retyping before anything left keeps the pass, so an earlier address of it is spent with it', () => {
-    const t = setup({}, { ...filled, flow: uuidv7() });
+    const spent = createSpentFlows(memoryStorage(), now);
+    const t = setup({}, { ...filled, flow: pass(spent) }, spent);
     const before = t.model.store.get().flow;
     t.model.setAmount('70');
     expect(t.model.store.get().flow).toBe(before);
   });
 
   it('a sheet built before the pass was spent elsewhere sends nothing', async () => {
-    const flow = uuidv7();
-    const t = setup({}, { ...filled, flow });
+    const spent = createSpentFlows(memoryStorage(), now);
+    const flow = pass(spent);
+    const t = setup({}, { ...filled, flow }, spent);
     t.spent.mark(ME, flow);
     await t.model.send();
     expect([t.sends.length, t.model.store.get().amountText]).toEqual([0, '']);

@@ -24,6 +24,7 @@ describe('spent flows', () => {
     const c = clock();
     const s = createSpentFlows(memoryStore(), c.now);
     const id = c.id();
+    s.issue(ME, id);
     expect(s.check(ME, id)).toBe('free');
     s.mark(ME, id);
     expect(s.check(ME, id)).toBe('unanswered');
@@ -43,7 +44,7 @@ describe('spent flows', () => {
     store.writes.length = 0;
     expect(again.check(ME, id)).toBe('unanswered');
     expect([...new Set(store.reads)]).toEqual([`zuz.spentFlows.${ME}`]);
-    expect(again.check(OTHER, id)).toBe('free');
+    expect(again.check(OTHER, id)).toBe('stale');
     again.mark(OTHER, c.id());
     expect(store.writes).toEqual([`zuz.spentFlows.${OTHER}`]);
     expect(again.check(ME, id)).toBe('unanswered');
@@ -66,6 +67,7 @@ describe('spent flows', () => {
     const s = createSpentFlows(store, c.now);
     const id = c.id();
     const unused = c.id();
+    s.issue(ME, unused);
     s.mark(ME, id);
     c.tick(24 * HOUR);
     expect([s.check(ME, id), s.check(ME, unused)]).toEqual(['unanswered', 'free']);
@@ -91,7 +93,9 @@ describe('spent flows', () => {
     expect(s.check(ME, before)).toBe('stale');
     expect(s.check(ME, ids[1]!)).toBe('unanswered');
     c.tick(1000);
-    expect(s.check(ME, c.id())).toBe('free');
+    const later = c.id();
+    s.issue(ME, later);
+    expect(s.check(ME, later)).toBe('free');
   });
 
   it('a missing or malformed id is not good', () => {
@@ -100,12 +104,50 @@ describe('spent flows', () => {
     for (const id of [undefined, '', 'x', '22222222-2222-4222-8222-222222222222']) expect(s.check(ME, id), String(id)).toBe('stale');
   });
 
-  it('a store that throws on read, or no store, or no member: nothing is good', () => {
+  it('an id is good only for the member it was issued to, in the run that issued it', () => {
     const c = clock();
-    const throwing = createSpentFlows({ getItem: () => { throw new Error('locked'); }, setItem: () => undefined }, c.now);
-    expect(throwing.check(ME, c.id())).toBe('stale');
-    expect(createSpentFlows(undefined, c.now).check(ME, c.id())).toBe('stale');
+    const store = memoryStore();
+    const s = createSpentFlows(store, c.now);
+    const id = c.id();
+    expect(s.check(ME, id), 'never issued').toBe('stale');
+    s.issue(ME, id);
+    expect([s.check(ME, id), s.check(OTHER, id)]).toEqual(['free', 'stale']);
+    expect(createSpentFlows(store, c.now).check(ME, id), 'after a reload').toBe('stale');
+    s.mark(ME, id);
+    expect([s.check(ME, id), s.check(OTHER, id)]).toEqual(['unanswered', 'stale']);
+  });
+
+  it('a store that throws, or none: an id issued in this run and not marked is good; any other cannot be checked', () => {
+    const c = clock();
+    const throwing = { getItem: () => { throw new Error('locked'); }, setItem: () => { throw new Error('locked'); } };
+    for (const store of [throwing, undefined]) {
+      const s = createSpentFlows(store, c.now);
+      const id = c.id();
+      s.issue(ME, id);
+      expect([s.check(ME, id), s.check(OTHER, id), s.check(ME, c.id())]).toEqual(['free', 'stale', 'unreadable']);
+      s.mark(ME, id);
+      expect(s.check(ME, id)).toBe('unanswered');
+      s.answered(ME, id);
+      expect(s.check(ME, id)).toBe('answered');
+      s.release(ME, id);
+      expect(s.check(ME, id)).toBe('free');
+      expect(createSpentFlows(store, c.now).check(ME, id), 'after a reload').toBe('unreadable');
+    }
     expect(createSpentFlows(memoryStore(), c.now).check('', c.id())).toBe('stale');
+  });
+
+  it('a read that fails at the mark leaves a line at that moment, so no earlier id comes free', () => {
+    const c = clock();
+    const store = memoryStore();
+    const earlier = c.id();
+    createSpentFlows(store, c.now).mark(ME, earlier);
+    c.tick(1000);
+    let fails = true;
+    const s = createSpentFlows({ getItem: (k) => { if (fails) throw new Error('locked'); return store.getItem(k); }, setItem: store.setItem }, c.now);
+    s.mark(ME, c.id());
+    fails = false;
+    expect((JSON.parse(store.items.get(`zuz.spentFlows.${ME}`)!) as { line: number }).line).toBe(c.now().getTime());
+    expect(s.check(ME, earlier)).not.toBe('free');
   });
 
   it('a damaged record is not good, and is replaced: earlier ids stay spent, a later pass works', () => {
@@ -115,10 +157,12 @@ describe('spent flows', () => {
       store.items.set(`zuz.spentFlows.${ME}`, damaged);
       const s = createSpentFlows(store, c.now);
       const old = c.id();
-      expect(s.check(ME, old), damaged).toBe('stale');
+      expect(s.check(ME, old), damaged).toBe('unreadable');
       c.tick(1000);
       expect(s.check(ME, old), damaged).toBe('stale');
-      expect(s.check(ME, c.id()), damaged).toBe('free');
+      const later = c.id();
+      s.issue(ME, later);
+      expect(s.check(ME, later), damaged).toBe('free');
     }
   });
 
@@ -138,6 +182,7 @@ describe('spent flows', () => {
     for (const setItem of [() => { throw new Error('full'); }, () => undefined]) {
       const s = createSpentFlows({ getItem: () => null, setItem }, c.now);
       const id = c.id();
+      s.issue(ME, id);
       expect(() => s.mark(ME, id)).not.toThrow();
       expect(s.check(ME, id)).toBe('unanswered');
       s.release(ME, id);

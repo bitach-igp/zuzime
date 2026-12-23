@@ -11,11 +11,12 @@
 // money in it; M15 shows what the recipient receives from the server's preview (T-0518), which prices
 // exactly as the send does, and the sent sheet shows both amounts from the transfer itself.
 import { format, fromWire, isUuidShape, money, parseMajor, toDecimal, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
-import { errorIs, problemMoney, problemOf, type Account, type LastRecipientAnswer, type LastRecipientContext, type MoneyWire, type PayApi, type PaymentRequest, type QualificationBasis, type RecipientCategory, type SendOrganization, type Split, type Transfer, type TransferPreview } from '../../src/api.ts';
+import { definiteRefusal, errorIs, problemMoney, problemOf, type Account, type LastRecipientAnswer, type LastRecipientContext, type MoneyWire, type PayApi, type PaymentRequest, type QualificationBasis, type RecipientCategory, type SendOrganization, type Split, type Transfer, type TransferPreview } from '../../src/api.ts';
 import type { Camera, Contacts } from '../../src/device.ts';
 import { intlLocale, t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { href, type Router } from '../../src/navigation.ts';
+import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { toE164 } from '../../src/phone.ts';
 import type { SpentFlows } from '../../src/spent-flows.ts';
 
@@ -175,6 +176,8 @@ export interface PayState {
   flow: string;
   /** T-1957: the address this screen opened from belongs to a payment that got no answer. */
   unanswered: boolean;
+  /** T-1957: the record of the last payments could not be read for the address this screen opened from. */
+  unchecked: boolean;
   /** T-1957: the request was sent; typing the person or the amount again clears it. */
   sent: boolean;
   error?: Problem | undefined;
@@ -203,12 +206,13 @@ export interface PayDeps {
   locale?: Locale;
 }
 
-/** A refusal that says the server did nothing: a 4xx other than a timeout or a conflict, and the one conflict it marks `start_new_send`. */
-function definiteRefusal(e: unknown): boolean {
-  const status = (e as { status?: unknown } | null)?.status;
-  if (status === 409) return problemOf(e)?.['reason'] === 'start_new_send';
-  return typeof status === 'number' && status >= 400 && status < 500 && status !== 408;
+/** The server did nothing: api.ts's definite refusal, where of the conflicts only `start_new_send` counts (any other may still be running). */
+function refused(e: unknown): boolean {
+  const p = definiteRefusal(e);
+  return p !== undefined && (!errorIs(e, { status: 409 }) || p['reason'] === 'start_new_send');
 }
+/** The step-up is taken before the request is sent, so with no passkey answer nothing left the phone. */
+const noStepUp = (e: unknown): boolean => e instanceof PasskeyCancelled || e instanceof NoPasskey;
 
 export const QR_SCHEME = 'zuz://pay';
 export const NOTE_MAX = 140;
@@ -432,7 +436,11 @@ export interface PayModel {
 
 export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'recipient' | 'amountText' | 'note' | 'currency' | 'flow'>> = {}): PayModel {
   const locale = deps.locale ?? 'en';
-  const newFlow = () => uuidv7(deps.now());
+  const newFlow = () => {
+    const id = uuidv7(deps.now());
+    deps.spent?.issue(deps.me, id);
+    return id;
+  };
   // T-1957: an address with an amount is believed only while its pass has not left the phone.
   const openedAs = deps.spent && initial.flow !== undefined ? deps.spent.check(deps.me, initial.flow) : 'stale';
   const dropped = deps.spent !== undefined && !!initial.amountText && openedAs !== 'free';
@@ -446,6 +454,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     note: dropped ? '' : (initial.note ?? ''),
     flow: initial.flow ?? newFlow(),
     unanswered: openedAs === 'unanswered',
+    unchecked: openedAs === 'unreadable',
     sent: false,
     busy: false,
     canScan: false,
@@ -579,10 +588,20 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     unknown.delete(flow);
     deps.spent?.answered(deps.me, flow);
   };
+  /** Nothing of the pass is out: this model is checked again like any other before it sends under the id. */
+  const release = (flow: string) => {
+    unknown.delete(flow);
+    marked.delete(flow);
+    deps.spent?.release(deps.me, flow);
+  };
   /** A refusal takes the id off, unless an earlier try under it got no answer: the refusal says nothing about that one. */
-  const failed = (flow: string, e: unknown) => {
-    if (definiteRefusal(e) && !unknown.has(flow)) deps.spent?.release(deps.me, flow);
-    else unknown.add(flow);
+  const failed = (flow: string, e: unknown): boolean => {
+    if ((noStepUp(e) || refused(e)) && !unknown.has(flow)) {
+      release(flow);
+      return true;
+    }
+    unknown.add(flow);
+    return false;
   };
   /** Where M13 goes on: the `who` step while the wizard is on (asked once), else M14 as ever. */
   const afterRecipient = async (): Promise<'/pay/who' | '/pay/amount'> => {
@@ -656,7 +675,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     setAmount(v) {
       amountFromCode = false;
       renew();
-      store.patch({ amountText: v, sent: false, unanswered: false, error: undefined });
+      store.patch({ amountText: v, sent: false, unanswered: false, unchecked: false, error: undefined });
     },
     setNote(v) {
       store.patch({ note: v.slice(0, NOTE_MAX), error: undefined });
@@ -787,7 +806,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         if (parsed.to === deps.me) return store.patch({ error: { key: 'pay.recipient.self' } });
         const mine = lookup;
         // A scanned code is a new pass, whatever the last one did.
-        store.patch({ flow: newFlow(), sent: false, unanswered: false });
+        store.patch({ flow: newFlow(), sent: false, unanswered: false, unchecked: false });
         // The amount is this code's or none: the screens that scan have no amount field, so one already here was not typed for this member.
         store.patch({ recipient: parsed.to, amountText: parsed.amount ? toDecimal(parsed.amount.minor) : '', ...(parsed.amount ? { currency: parsed.amount.currency } : {}) });
         amountFromCode = parsed.amount !== undefined;
@@ -903,8 +922,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         const t = await deps.pay.send({ toPartyId: s.recipient.trim(), amount: toWire(amount), ...(s.note ? { note: s.note } : {}), ...(wizard ? { recipientContext: { recipientName: w.name.trim(), category: c.category!, israelConnection: text, qualificationBasis: w.basis!, organizationId: w.organizationId! } } : withContext ? { recipientContext: { category: c.category!, ...(text ? { israelConnection: text } : {}) } } : {}) }, key);
         // T-1283: a 201 can answer a failed transfer (a retry under the kept key after a timeout): never "sent". The key is spent either way.
         if (t.state === 'failed') {
-          unknown.delete(flow);
-          deps.spent?.release(deps.me, flow);
+          release(flow);
           return store.patch({ busy: false, result: undefined, needsStepUp: false, confirmKey: undefined, error: { key: t.failureCode === 'RESTART_REQUIRED' ? 'pay.send.restart' : 'pay.send.failed' } });
         }
         answered(flow);
@@ -914,7 +932,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         store.patch({ busy: false, result: t, needsStepUp: false, confirmKey: undefined, ...(t.state === 'pending_hold' ? {} : { notice }) });
         await this.load().catch(() => undefined);
       } catch (e) {
-        failed(flow, e);
+        if (failed(flow, e) && noStepUp(e)) return store.patch({ busy: false, error: { key: 'pay.send.notSent' } });
         // A refusal about the context names its field (never the text): this is the member's to fill, not a generic failure.
         const field = errorIs(e, { code: 'VALIDATION_FAILED' }) ? problemOf(e)?.['field'] : undefined;
         if (typeof field === 'string' && field.startsWith('recipientContext')) {

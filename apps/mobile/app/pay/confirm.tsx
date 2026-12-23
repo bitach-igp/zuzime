@@ -60,7 +60,7 @@ export function ConfirmView({ model }: { model: PayModel }) {
         )
       }
     >
-      {nothing ? <Banner tone="info" body={t(s.unanswered ? 'pay.amount.unanswered' : 'pay.confirm.nothing', locale)} testID="confirm-nothing" /> : null}
+      {nothing ? <Banner tone="info" body={t(s.unanswered ? 'pay.amount.unanswered' : s.unchecked ? 'pay.unchecked' : 'pay.confirm.nothing', locale)} testID="confirm-nothing" /> : null}
       {s.needsStepUp ? <Banner tone="info" body={t('pay.confirm.stepUp', locale)} testID="confirm-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="confirm-error" /> : null}
       {s.error?.key === 'pay.who.refused' ? <Button label={t('pay.who.back', locale)} variant="secondary" onPress={model.backToWho} testID="confirm-back-to-who" /> : null}

@@ -2,15 +2,23 @@
 // pay screen opened from an address whose id is not good starts without its amount, so going back, going forward, a reload or an old
 // link never offers the same payment again.
 //
+// An id is good only for the member it was issued to, in the run that issued it: the run keeps that in memory, so another member of this
+// device finds nothing filled, and after a reload nothing is offered. A store that cannot be read does not stop an id of this run.
+//
 // One record for each member on this device: ids, the time each was kept and whether it was answered. No amount, name, person or note.
 // At most 20 ids, each for 24 hours. Sign-out does not touch it: the same member signing in again must still find it. Nothing here sends.
 import { isUuidShape, uuidv7Time } from '@zuz/domain';
 import type { InstallIdStore } from './session.ts';
 
-/** `stale`: the id cannot be trusted (missing, malformed, too old, behind the line, or the record cannot be read). */
-export type FlowCheck = 'free' | 'unanswered' | 'answered' | 'stale';
+/**
+ * `stale`: the id cannot be trusted (missing, malformed, too old, behind the line, or not issued to this member in this run).
+ * `unreadable`: the record cannot be read, so what became of an id from an earlier run is not known.
+ */
+export type FlowCheck = 'free' | 'unanswered' | 'answered' | 'stale' | 'unreadable';
 
 export interface SpentFlows {
+  /** A new pass of `partyId` in this run. */
+  issue(partyId: string, id: string): void;
   check(partyId: string, id: string | undefined): FlowCheck;
   /** Call just before the first byte of a send or a request. */
   mark(partyId: string, id: string): void;
@@ -41,8 +49,10 @@ function parse(text: string): Kept | undefined {
   }
 }
 
-/** `store`: the secure store on a phone, the browser's storage on web; with none, no id is good. */
+/** `store`: the secure store on a phone, the browser's storage on web; with none, only an id of this run is good. */
 export function createSpentFlows(store: InstallIdStore | undefined, now: () => Date = () => new Date()): SpentFlows {
+  /** The ids of this run: whose each is, and what this run did with it. */
+  const run = new Map<string, { party: string; state?: 'unanswered' | 'answered' | undefined }>();
   /** Records the store would not take, for this run. */
   const unsaved = new Map<string, Kept>();
   const nameOf = (partyId: string): string | undefined => (PARTY.test(partyId) ? `zuz.spentFlows.${partyId}` : undefined);
@@ -79,35 +89,50 @@ export function createSpentFlows(store: InstallIdStore | undefined, now: () => D
     const name = nameOf(partyId);
     if (!name) return;
     const at = now().getTime();
-    // The second read is the line a damaged record was just replaced by.
-    const kept = read(name) ?? read(name) ?? unsaved.get(name) ?? { line: 0, items: [] };
+    // The second read is the line a damaged record was just replaced by. With no record to read, what was spent before is not known:
+    // the line is this moment.
+    const kept = read(name) ?? read(name) ?? { line: at, items: unsaved.get(name)?.items ?? [] };
     const items = edit(kept.items.filter((i) => at - i[1] <= MAX_AGE_MS));
     const dropped = items.splice(0, Math.max(0, items.length - MAX_IDS));
     put(name, { line: Math.max(kept.line, ...dropped.map((i) => i[1])), items });
   };
 
   return {
+    issue: (partyId, id) => void run.set(id, { party: partyId }),
     check(partyId, id) {
       const name = nameOf(partyId);
       if (!name || id === undefined || !isUuidShape(id) || id[14] !== '7') return 'stale';
       const made = uuidv7Time(id);
       if (now().getTime() - made > MAX_AGE_MS) return 'stale';
+      const here = run.get(id);
+      if (here && here.party !== partyId) return 'stale';
       const kept = read(name);
-      if (!kept) return 'stale';
+      // With no record to read, what this run knows of its own ids decides.
+      if (!kept) return here ? (here.state ?? 'free') : 'unreadable';
       const item = kept.items.find((i) => i[0] === id);
       if (item) return item[2] === 1 ? 'answered' : 'unanswered';
-      return made <= kept.line ? 'stale' : 'free';
+      return here && made > kept.line ? (here.state ?? 'free') : 'stale';
     },
-    mark: (partyId, id) => change(partyId, (items) => [...items.filter((i) => i[0] !== id), [id, now().getTime(), 0]]),
-    answered: (partyId, id) => change(partyId, (items) => items.map((i): Item => (i[0] === id ? [i[0], i[1], 1] : i))),
-    release: (partyId, id) => change(partyId, (items) => items.filter((i) => i[0] !== id)),
+    mark(partyId, id) {
+      run.set(id, { party: partyId, state: 'unanswered' });
+      change(partyId, (items) => [...items.filter((i) => i[0] !== id), [id, now().getTime(), 0]]);
+    },
+    answered(partyId, id) {
+      run.set(id, { party: partyId, state: 'answered' });
+      change(partyId, (items) => items.map((i): Item => (i[0] === id ? [i[0], i[1], 1] : i)));
+    },
+    release(partyId, id) {
+      run.set(id, { party: partyId });
+      change(partyId, (items) => items.filter((i) => i[0] !== id));
+    },
   };
 }
 
 let bound = createSpentFlows(undefined);
-/** The app's one record. The root layout binds it to this platform's store, as it binds `pendingLoad`; unbound, no id is good. */
+/** The app's one record. The root layout binds it to this platform's store, as it binds `pendingLoad`; unbound, only an id of this run is good. */
 export const spentFlows: SpentFlows & { bind(store: InstallIdStore | undefined, now?: () => Date): void } = {
   bind: (store, now) => void (bound = createSpentFlows(store, now)),
+  issue: (p, id) => bound.issue(p, id),
   check: (p, id) => bound.check(p, id),
   mark: (p, id) => bound.mark(p, id),
   answered: (p, id) => bound.answered(p, id),

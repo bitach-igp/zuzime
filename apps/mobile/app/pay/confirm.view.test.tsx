@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { ApiError } from '@zuz/sdk';
 import type { PayApi } from '../../src/api.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
+import { PasskeyCancelled } from '../../src/passkeys.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { ConfirmView } from './confirm.tsx';
 import { createPayModel, createWhoHandoff, QUALIFICATION_BASES } from './pay.model.ts';
@@ -169,7 +170,7 @@ describe.each(['en', 'he'] as const)('WhoView steps 4 and 5 (%s)', (locale) => {
 
 // T-1957: every end of the sheet has its own way out, and a sheet with nothing to send offers no send.
 describe.each(['en', 'he'] as const)('the ends of the sheet (%s)', (locale) => {
-  async function sheet(answer: 'settled' | 'pending_hold' | 'refused', initial: Parameters<typeof createPayModel>[1] = { recipient: BOB, amountText: '50', currency: 'ILS' }) {
+  async function sheet(answer: 'settled' | 'pending_hold' | 'refused' | 'cancelled-passkey', initial: Parameters<typeof createPayModel>[1] = { recipient: BOB, amountText: '50', currency: 'ILS' }) {
     const unused = async () => {
       throw new Error('not used');
     };
@@ -180,6 +181,7 @@ describe.each(['en', 'he'] as const)('the ends of the sheet (%s)', (locale) => {
       resolveRecipient: async () => ({ partyId: BOB, canReceive: true }),
       preview: async (i) => ({ amount: i.amount, received: i.amount }),
       send: async (input) => {
+        if (answer === 'cancelled-passkey') throw new PasskeyCancelled();
         if (answer === 'refused') throw new ApiError(422, { type: 'about:blank', title: 'LIMIT_EXCEEDED', status: 422, code: 'LIMIT_EXCEEDED' });
         return { id: 't-1', state: answer, amount: input.amount };
       },
@@ -230,6 +232,14 @@ describe.each(['en', 'he'] as const)('the ends of the sheet (%s)', (locale) => {
     await sheet('refused');
     await press('confirm-send');
     expect(screen.getByTestId('confirm-send')).toBeTruthy();
+    expect(screen.queryByTestId('flow-done')).toBeNull();
+  });
+
+  it('a cancelled passkey: says nothing was sent, and the sheet stays filled', async () => {
+    await sheet('cancelled-passkey');
+    await press('confirm-send');
+    expect(screen.getByTestId('confirm-error').textContent).toBe(COPY[locale]['pay.send.notSent']);
+    expect(screen.getByTestId('confirm-send').textContent).toContain('50');
     expect(screen.queryByTestId('flow-done')).toBeNull();
   });
 
