@@ -20,7 +20,7 @@ import { OpenerProvider } from './linking.ts';
 import { createOpenSends } from './open-send.ts';
 import { createPerDiemSends, PerDiemSendsProvider } from './per-diem-send.ts';
 import { memoryRouter, ParamsProvider, RouterProvider, type Router } from './navigation.ts';
-import { FlowEndContext } from './flow-end.ts';
+import { FlowEndContext, useFlowEnd } from './flow-end.ts';
 import { createStore } from './model.ts';
 import { memorySession, SessionProvider } from './session.ts';
 import { spentFlows } from './spent-flows.ts';
@@ -412,5 +412,26 @@ describe('the way out', () => {
     await click('flow-done');
     expect(it.memory.history).toEqual([HOME]);
     expect(fake.splits).toHaveLength(1);
+  });
+});
+
+describe('leaving either way says so (T-1949)', () => {
+  it('the phone\'s back and the returned function both run `onEnd` before going', async () => {
+    const onEnd = vi.fn();
+    const router = memoryRouter('/(auth)/invite');
+    let leave!: () => void;
+    function Page() {
+      leave = useFlowEnd({ href: HOME, onEnd });
+      return null;
+    }
+    render(
+      <RouterProvider value={router}>
+        <Page />
+      </RouterProvider>,
+    );
+    await act(async () => void phone.listeners.at(-1)!());
+    expect([onEnd.mock.calls.length, router.current()]).toEqual([1, HOME]);
+    act(() => leave());
+    expect(onEnd).toHaveBeenCalledTimes(2);
   });
 });

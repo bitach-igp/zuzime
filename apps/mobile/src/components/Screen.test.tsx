@@ -244,6 +244,17 @@ describe('the card, the empty state and the skeleton (T-1943)', () => {
     expect([screen.getByTestId('c').children.length, getComputedStyle(rows).gap || '0px']).toEqual([2, '0px']);
   });
 
+  it('the empty state has an icon in its circle: a default one, or the screen\'s own (T-1949)', () => {
+    show(
+      <>
+        <EmptyState title="t" body="b" />
+        <EmptyState title="u" body="b" icon="lock" />
+      </>,
+    );
+    const icon = (title: string) => Array.from(screen.getByText(title).parentElement!.firstElementChild!.querySelectorAll('img')).map((i) => /([a-z0-9-]+)\.png$/.exec(i.getAttribute('src') ?? '')?.[1]);
+    expect([icon('t'), icon('u')]).toEqual([['file-text'], ['lock']]);
+  });
+
   it('the empty state keeps its circle, in the blue tint; the skeleton keeps its role and takes the new radius', () => {
     show(
       <>
