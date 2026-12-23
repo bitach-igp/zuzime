@@ -30,6 +30,8 @@ export interface NameModel {
   setFirstName(v: string): void;
   setLastName(v: string): void;
   save(): Promise<void>;
+  /** What the error banner offers: a failed save is saved again with what is typed; a failed load is loaded again. */
+  retry(): Promise<void>;
 }
 
 const tidy = (v: string): string => v.normalize('NFC').replace(/\s+/g, ' ').trim();
@@ -55,7 +57,7 @@ export function preview(firstName: string, lastName: string): string | undefined
 export function createNameModel(deps: { displayName: DisplayNameApi }): NameModel {
   const store = createStore<NameState>({ status: 'idle', firstName: '', lastName: '', saving: false, problems: [] });
   const shown = (d: DisplayName) => d.displayName;
-  return {
+  const model: NameModel = {
     store,
     async load() {
       store.patch({ status: 'loading', error: undefined });
@@ -81,11 +83,21 @@ export function createNameModel(deps: { displayName: DisplayNameApi }): NameMode
       store.patch({ saving: true, error: undefined, notice: undefined });
       try {
         const d = await deps.displayName.set(tidy(s.firstName), tidy(s.lastName) || undefined);
-        store.patch({ saving: false, current: shown(d), firstName: d.firstName ?? '', lastName: d.lastInitial ?? '', notice: 'name.saved' });
+        const now = store.get();
+        // A field typed in while the save was on its way keeps what was typed.
+        store.patch({
+          saving: false,
+          current: shown(d),
+          ...(now.firstName === s.firstName ? { firstName: d.firstName ?? '' } : {}),
+          ...(now.lastName === s.lastName ? { lastName: d.lastInitial ?? '' } : {}),
+          notice: 'name.saved',
+        });
       } catch (e) {
         if (errorIs(e, { code: 'VALIDATION_FAILED' })) return store.patch({ saving: false, problems: [problemOf(e)?.['field'] === 'lastName' ? 'lastName' : 'firstName'] });
         store.patch({ saving: false, error: 'name.saveFailed' });
       }
     },
+    retry: () => (store.get().error === 'name.saveFailed' ? model.save() : model.load()),
   };
+  return model;
 }

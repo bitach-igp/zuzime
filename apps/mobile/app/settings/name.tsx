@@ -21,7 +21,7 @@ export function NameView({ model }: { model: NameModel }) {
     <Screen title={t('name.title', locale)} subtitle={t('name.subtitle', locale)} testID="screen-name">
       {s.status === 'loading' || s.status === 'idle' ? <Skeleton /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="name-notice" /> : null}
-      {s.error ? <Banner tone="danger" body={t(s.error, locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="name-error" /> : null}
+      {s.error ? <Banner tone="danger" body={t(s.error, locale)} action={{ label: t('common.retry', locale), onPress: () => void model.retry() }} testID="name-error" /> : null}
       {s.status === 'ready' ? (
         <Card>
           {/* Member text, shown as written. */}
