@@ -137,3 +137,45 @@ DELETE /per-diem/{id}/funder removed the success response with the status `204`
 
 # T-1916 (REQ-AUTH-004): signing in with Apple or Google goes through the browser, in three new operations (startSocialSignIn, socialCallback, exchangeSocialSignIn), so signInWithSocial, which took an id token from the app, is removed. No client calls it: neither the mobile app nor a console has a call, and its flag `auth.social.enabled` is off.
 POST /auth/social/sign-in api path removed without deprecation
+
+# T-1765 (REQ-ADM-005): the cases the wallet load code opens join the ops queue, so OpsCaseKind gains `load_credit_refused`, `load_unknown`, `load_returned_after_release`, `load_paid_twice`, `load_paid_after_expiry`, `load_paid_after_failure`, `load_member_closed`, `load_member_closed_refund_failed`, `load_member_closed_returned`, `load_account_conflict`. OpsCase is read only by the admin console, which is ours (ADR-013), ships with the API and gains the kinds' words in the same change.
+GET /admin/cases added the new `load_credit_refused` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `load_credit_refused` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `load_credit_refused` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `load_credit_refused` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `load_unknown` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `load_unknown` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `load_unknown` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `load_unknown` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `load_returned_after_release` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `load_returned_after_release` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `load_returned_after_release` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `load_returned_after_release` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `load_paid_twice` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `load_paid_twice` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `load_paid_twice` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `load_paid_twice` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `load_paid_after_expiry` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `load_paid_after_expiry` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `load_paid_after_expiry` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `load_paid_after_expiry` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `load_paid_after_failure` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `load_paid_after_failure` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `load_paid_after_failure` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `load_paid_after_failure` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `load_member_closed` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `load_member_closed` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `load_member_closed` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `load_member_closed` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `load_member_closed_refund_failed` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `load_member_closed_refund_failed` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `load_member_closed_refund_failed` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `load_member_closed_refund_failed` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `load_member_closed_returned` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `load_member_closed_returned` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `load_member_closed_returned` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `load_member_closed_returned` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `load_account_conflict` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `load_account_conflict` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `load_account_conflict` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `load_account_conflict` enum value to the `kind` response property for the response status `200`
