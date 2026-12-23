@@ -119,6 +119,7 @@ const BOTH = { also: 'admin' as const };
 const actions: Action[] = [
   { name: 'createFeeItems', inst: IL, role: 'finance', call: fees },
   { name: 'createAllowanceSchedule', inst: IL, role: 'finance', call: newSchedule },
+  at('stopAllowanceSchedule', IL, 'finance', 'POST', () => `/institutions/${IL}/allowance-schedules/${uuidv7(NOW)}/stop`),
   { name: 'runAllowance', inst: IL, role: 'finance', call: allowance, gone: 403 },
   at('listInstitutionAchPulls', US, 'finance', 'GET', () => `/institutions/${US}/ach-pulls`),
   at('createInstitutionAchPull', US, 'finance', 'POST', () => `/institutions/${US}/ach-pulls`, { amount: DOLLAR, paymentMethodId: 'pm_bank' }),
@@ -249,6 +250,7 @@ describe('a write that moves or orders money reads the row again before it write
   const writes: [string, 'flag' | 'stepUp'][] = [
     ['createFeeItems', 'flag'],
     ['createAllowanceSchedule', 'stepUp'],
+    ['stopAllowanceSchedule', 'flag'],
     ['runAllowance', 'stepUp'],
     ['createInstitutionAchPull', 'stepUp'],
     ['createInstitutionPayout', 'stepUp'],
@@ -318,7 +320,7 @@ const READS_THE_ROW = [
   'getInstitutionStatement', 'exportInstitutionStatement', 'getInstitutionTeam', 'createStaffInvite', 'updateInstitutionStaff', 'approveStaffGrant', 'createInstitutionUsBanking', 'getInstitutionUsBanking',
   'quoteInstitutionUsFunding', 'createInstitutionUsFunding', 'listInstitutionUsFunding', 'approveInstitutionUsFunding', 'cancelInstitutionUsFunding', 'collectFeeBatchInUs',
   'createWebhookEndpoint', 'listWebhookEndpoints', 'updateWebhookEndpoint', 'deleteWebhookEndpoint', 'listWebhookDeliveries', 'listCollections', 'exportCollections',
-  'listAllowanceSchedules', 'createAllowanceSchedule', 'listAllowanceRuns', 'runAllowance', 'listInstitutionPayouts', 'createInstitutionPayout', 'getInstitutionPayoutAccount',
+  'listAllowanceSchedules', 'createAllowanceSchedule', 'stopAllowanceSchedule', 'listAllowanceRuns', 'runAllowance', 'listInstitutionPayouts', 'createInstitutionPayout', 'getInstitutionPayoutAccount',
   'listInstitutionAchPulls', 'createInstitutionAchPull', 'approvePayout', 'rejectPayout',
 ];
 /** These ask for no institution role on the token and read the row themselves. */
