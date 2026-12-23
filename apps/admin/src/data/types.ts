@@ -194,6 +194,8 @@ export interface OpsCase {
   /** What opened the case, as the job wrote it; may quote a remitter's text, which is data. */
   payload: Record<string, unknown>;
   openedAt: string;
+  /** Opaque: another one whenever the case's facts change (T-2001). */
+  version: string;
   assignedTo?: string | undefined;
   assignedAt?: string | undefined;
   decidedBy?: string | undefined;
@@ -523,8 +525,11 @@ export interface AdminData {
   getOpsCase(id: string): Promise<OpsCase | undefined>;
   /** Ops or finance take a case; it moves to investigating. */
   assignOpsCase(id: string, by: AdminActor, now: Date): Promise<OpsCase>;
-  /** Resolved or dismissed with a note, final. A suspense credit resolves only through its deposit (T-0631). */
-  decideOpsCase(id: string, decision: 'resolved' | 'dismissed', note: string, by: AdminActor, now: Date): Promise<OpsCase>;
+  /**
+   * Resolved or dismissed with a note, final. A suspense credit resolves only through its deposit (T-0631). `version` is the one the case was
+   * read with; a case that has another one now is refused: CONFLICT with field `case_changed` (T-2001).
+   */
+  decideOpsCase(id: string, decision: 'resolved' | 'dismissed', note: string, version: string, by: AdminActor, now: Date): Promise<OpsCase>;
 
   /** An institution's KYB record (T-0926); `by` decides whether they proposed the pending high-risk approval. */
   getKyb(institutionId: string, by: AdminActor): Promise<KybView | undefined>;
