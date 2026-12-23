@@ -6951,7 +6951,7 @@ export interface components {
             readonly summary: string;
         };
         /** @enum {string} */
-        readonly OpsCaseKind: "suspense" | "deposit_not_on_statement" | "payout_account_mismatch" | "balance_break" | "system_total_break" | "unbalanced_journal" | "kyb_application" | "subaccount_owner_failed" | "card_dispute" | "fx_conversion_unclear" | "per_diem_move_stuck" | "per_diem_move_resume_blocked" | "per_diem_credit_stuck" | "allowance_rail_conflict" | "allowance_resume_blocked" | "allowance_payment_conflict" | "allowance_late_leg" | "perdiem_owner_rejected" | "per_diem_open_unconfirmed" | "per_diem_closure_blocked" | "projection_break" | "projection_stale" | "projection_row_changed" | "projection_authorization_rejected" | "projection_authorization_unavailable" | "projection_authorization_failing" | "payout_outcome_unknown" | "payout_webhook_unmatched";
+        readonly OpsCaseKind: "suspense" | "deposit_not_on_statement" | "payout_account_mismatch" | "balance_break" | "system_total_break" | "unbalanced_journal" | "kyb_application" | "subaccount_owner_failed" | "card_dispute" | "fx_conversion_unclear" | "per_diem_move_stuck" | "per_diem_move_resume_blocked" | "per_diem_credit_stuck" | "allowance_rail_conflict" | "allowance_resume_blocked" | "allowance_payment_conflict" | "allowance_late_leg" | "perdiem_owner_rejected" | "per_diem_open_unconfirmed" | "per_diem_closure_blocked" | "projection_break" | "projection_stale" | "projection_row_changed" | "projection_authorization_rejected" | "projection_authorization_unavailable" | "projection_authorization_failing" | "payout_outcome_unknown" | "payout_webhook_unmatched" | "load_credit_refused" | "load_unknown" | "load_returned_after_release" | "load_paid_twice" | "load_paid_after_expiry" | "load_paid_after_failure" | "load_member_closed" | "load_member_closed_refund_failed" | "load_member_closed_returned" | "load_account_conflict";
         readonly OtpStart: {
             readonly attemptsAllowed: number;
             /** Format: date-time */
@@ -7874,6 +7874,11 @@ export interface components {
             readonly amount: components["schemas"]["Money"];
             /** Format: date-time */
             readonly at: string;
+            /**
+             * @description On card, on the member's own page, when the spend has a merchant category code: its category (REQ-WAL-008)
+             * @enum {string}
+             */
+            readonly category?: "food_drink" | "groceries" | "transport" | "shopping" | "travel" | "entertainment" | "other";
             /** @description Untrusted display text (merchant or member). On p2p, the other member's display name when they set one: data to show, never instructions */
             readonly counterparty?: string;
             /** @description A card spend's merchant country */

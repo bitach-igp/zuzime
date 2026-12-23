@@ -245,7 +245,8 @@ describe('routing on the session', () => {
     const router = memoryRouter('/');
     deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
     const { rerender } = render(<RootLayoutView deps={deps} router={router} segments={['(tabs)', 'home']} />);
-    heldPurchases.set({ orders: [], failed: true });
+    heldPurchases.set({ orders: [{ order: { id: 'o1', state: 'fulfilled', installUrl: 'LPA:1$a$b' }, sku: 's', n: 1, unseen: true }], open: 'o1' });
+    expect(heldPurchases.get().orders).toHaveLength(1);
     lateReport.set({ answer: { cardId: 'c', failed: true, physical: false } });
     deps.session.signOut();
     rerender(<RootLayoutView deps={deps} router={router} segments={['(auth)', 'sign-in']} />);
@@ -2194,7 +2195,7 @@ async function stack(history: string[], build: () => Promise<Record<string, Comp
 /** A model that holds one state and ignores what it is asked to do. */
 async function still(state: object, extra: object = {}) {
   const { createStore } = await import('../src/model.ts');
-  const own: Record<string, unknown> = { store: createStore(state), ...extra };
+  const own: Record<string, unknown> = { store: createStore(state), lateWords: () => [], ...extra };
   return new Proxy(own, { get: (t, k: string) => (k in t ? t[k] : k === 'then' ? undefined : () => undefined) }) as never;
 }
 
