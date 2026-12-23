@@ -52,7 +52,11 @@
 // receipt record stays the first push's, so its owed SMS also goes if that receipt fails). A push 'suppressed' as opted out is an answer for every channel: marked, no SMS; a push 'suppressed' as
 // channel_not_allowed (the member's money allow-list has no push) goes on to the SMS, which meets the same gate, so a list with no SMS either ends suppressed there and the
 // row is marked; neither case is counted failed. A push whose send THROWS keeps T-1224's behaviour for a thrown send: counted failed, row unmarked,
-// retried next run; it does not fall back. The push carries what the SMS carries (template, amount and currency, locale en, category money) and nothing more.
+// retried next run; it does not fall back. The push carries what the SMS carries (template, amount and currency, locale, category money) and nothing more.
+//
+// T-1846, the language. A notice is in its member's language, read by one bounded query per page (of accounts, or of receipts that hold none), when the first of
+// its members needs it, and English when that read fails or is late. The receipt record stores it, so the SMS owed for a failed push is in the language of
+// the push. A row left unmarked (deferred, or a send that threw) stores no plan: a later run uses the language of that moment. The language is in no key.
 //
 // T-1646, push token hygiene at send time. (1) A device is a candidate only when its `lastSeenAt` is within PUSH_DEVICE_MAX_AGE_DAYS of the run's `now`
 // (inclusive); a member whose only tokens are older goes by SMS as a member with no token does, and nothing is cleared for age. (2) A push answered `failed`
@@ -99,10 +103,11 @@
 // overlapping unless a lock is lost with a dropped connection, a risk the job header already accepts. (a) is the window T-1613 has between its send and its claim marker; closing both
 // needs a claim before the send or a store the adapters share.
 import { createHash } from 'node:crypto';
-import { isMemberAccountPort, type MemberAccountPort, type MemberAccountTransaction, type Delivery, type NotifyPort, type NotifyService } from '@zuz/ports';
+import { isMemberAccountPort, type MemberAccountPort, type MemberAccountTransaction, type Delivery, type NoticeLanguage, type NotifyPort, type NotifyService } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
+import { asLanguage, memberLanguagesWithin } from '../notify/language.ts';
 import { findByClaim, getMarkers, putMarker } from '../ops/workflow-marker.ts';
 import { PROJECTION_ACCOUNT_REF, PROJECTION_ENTRY_REF } from '../ledger/projection.ts';
 import { PER_DIEM_FLAG, PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
@@ -236,7 +241,12 @@ interface ReceiptRecord {
   amount: string;
   currency: string;
   template: 'wallet.perdiem.debit' | 'wallet.perdiem.credit';
+  /** Absent in a record written before T-1846. */
+  locale?: NoticeLanguage;
 }
+
+/** The language of one of a page's members. */
+type LanguageOf = (partyId: string) => Promise<NoticeLanguage>;
 
 /** The record, or `undefined` for a value this code did not write. */
 function parseReceipt(value: string): ReceiptRecord | undefined {
@@ -247,7 +257,8 @@ function parseReceipt(value: string): ReceiptRecord | undefined {
     if (typeof messageId !== 'string' || typeof deviceId !== 'string' || typeof partyId !== 'string' || typeof tokenHash !== 'string' || typeof currency !== 'string') return undefined;
     if (typeof amount !== 'string' || !/^\d+$/.test(amount)) return undefined;
     if (template !== DEBIT_TEMPLATE && template !== CREDIT_TEMPLATE) return undefined;
-    return { messageId, deviceId, partyId, tokenHash, amount, currency, template };
+    const locale = asLanguage(v.locale);
+    return { messageId, deviceId, partyId, tokenHash, amount, currency, template, ...(locale ? { locale } : {}) };
   } catch {
     return undefined;
   }
@@ -283,13 +294,14 @@ export class PerDiemNotices {
          order by r.entity_id limit ${PAGE}`,
         [PERDIEM_ACCOUNT_REF, this.d.provider, after],
       );
-      for (const a of page.rows) await this.account(port, a.entity_id, a.external_id, a.member_party_id, from, to, now, out);
+      const languageOf = this.languages(page.rows.map((a) => a.member_party_id));
+      for (const a of page.rows) await this.account(port, a.entity_id, a.external_id, a.member_party_id, from, to, now, out, languageOf);
       if (page.rows.length < PAGE) return out;
       after = page.rows[page.rows.length - 1]!.entity_id;
     }
   }
 
-  private async account(port: MemberAccountPort, enrolmentId: string, accountRef: string, partyId: string, from: string, to: string, now: Date, out: PerDiemNoticeSweep): Promise<void> {
+  private async account(port: MemberAccountPort, enrolmentId: string, accountRef: string, partyId: string, from: string, to: string, now: Date, out: PerDiemNoticeSweep, languageOf: LanguageOf): Promise<void> {
     const rows: MemberAccountTransaction[] = [];
     try {
       for await (const row of port.transactions({ accountRef, from, to })) rows.push(row);
@@ -307,11 +319,25 @@ export class PerDiemNotices {
       const h = noticeHash(this.d.provider, row.transactionRef);
       if ((await findByClaim(this.d.db, NOTICE_MARKER_KIND, h)) !== undefined) continue;
       reach ??= await this.reachOf(partyId, now);
-      const told = await this.tell(out, partyId, reach, row.kind, row.amount.minor.toString(), row.amount.currency, h);
+      const told = await this.tell(out, partyId, reach, row.kind, row.amount.minor.toString(), row.amount.currency, h, await languageOf(partyId));
       if (typeof told === 'string') continue;
       const won = await putMarker(this.d.db, { kind: NOTICE_MARKER_KIND, subjectId: noticeSubjectId(h), value: enrolmentId, claim: h });
       if (won && told.delivered) out.sent += 1;
     }
+  }
+
+  /** One query for all of `partyIds`, made when the first of them is asked for; none when nobody is. */
+  private languages(partyIds: readonly string[]): LanguageOf {
+    let read: Promise<Map<string, NoticeLanguage>> | undefined;
+    return async (partyId) => (await (read ??= memberLanguagesWithin(this.d.db, [...new Set(partyIds)]))).get(partyId) ?? 'en';
+  }
+
+  /** `languages` for the members of the receipts that store none. */
+  private receiptLanguages(rows: readonly { value: string }[]): LanguageOf {
+    return this.languages(rows.flatMap((r) => {
+      const receipt = parseReceipt(r.value);
+      return receipt && !receipt.locale ? [receipt.partyId] : [];
+    }));
   }
 
   private async reachOf(partyId: string, now: Date): Promise<Reach> {
@@ -328,12 +354,12 @@ export class PerDiemNotices {
    * (T-1613). `'deferred'` (the SMS waits for quiet hours to end; a push never does) and `'threw'` (a send threw, counted as failed): leave the row unmarked for a later run; otherwise the row is answered and
    * the caller marks it, `delivered` saying whether a channel took it (a permanent failure is counted, once).
    */
-  private async tell(out: PerDiemNoticeSweep, partyId: string, reach: Reach, kind: 'credit' | 'debit', amount: string, currency: string, h: string): Promise<{ delivered: boolean } | 'deferred' | 'threw'> {
+  private async tell(out: PerDiemNoticeSweep, partyId: string, reach: Reach, kind: 'credit' | 'debit', amount: string, currency: string, h: string, locale: NoticeLanguage): Promise<{ delivered: boolean } | 'deferred' | 'threw'> {
     const template = kind === 'debit' ? DEBIT_TEMPLATE : CREDIT_TEMPLATE;
     let pushFailed = false;
     if (reach.push) {
       try {
-        const o = await this.d.notify.send(partyId, { channel: 'push', to: reach.push.token, template, locale: 'en', data: { amount, currency }, category: 'money' }, pushNoticeKey(h, reach.push.token));
+        const o = await this.d.notify.send(partyId, { channel: 'push', to: reach.push.token, template, locale, data: { amount, currency }, category: 'money' }, pushNoticeKey(h, reach.push.token));
         if (o.action === 'deferred') {
           out.deferred += 1;
           return 'deferred';
@@ -342,7 +368,7 @@ export class PerDiemNotices {
         // 'channel_not_allowed': the member's allow-list leaves push out, which is no push to use; the SMS below goes through the same gate (an allow-list without SMS ends suppressed there).
         if (o.action === 'sent' && o.delivery.status !== 'failed') {
           // Accepted: never followed by an SMS. A `queued` ticket is accepted, not delivered: its receipt is recorded for a later run (T-1647).
-          if (o.delivery.status === 'queued') await this.recordReceipt(partyId, reach.push, o.delivery.messageId, template, amount, currency, h);
+          if (o.delivery.status === 'queued') await this.recordReceipt(partyId, reach.push, o.delivery.messageId, template, amount, currency, h, locale);
           return { delivered: true };
         }
         if (o.action === 'sent') {
@@ -358,7 +384,7 @@ export class PerDiemNotices {
     let smsFailed = false;
     if (reach.phone) {
       try {
-        const o = await this.d.notify.send(partyId, { channel: 'sms', to: reach.phone, template, locale: 'en', data: { amount, currency }, category: 'money' }, noticeKey(h));
+        const o = await this.d.notify.send(partyId, { channel: 'sms', to: reach.phone, template, locale, data: { amount, currency }, category: 'money' }, noticeKey(h));
         if (o.action === 'deferred') {
           out.deferred += 1;
           return 'deferred';
@@ -394,8 +420,8 @@ export class PerDiemNotices {
    * T-1647: the record a later run reads the push's receipt by. Written right after the push was accepted and before the notice marker. A write that throws is swallowed, so
    * the notice is still told and marked: the push went, and only its receipt follow-up is lost. No token, no phone and no error text is kept.
    */
-  private async recordReceipt(partyId: string, push: { token: string; deviceId: string }, messageId: string, template: string, amount: string, currency: string, h: string): Promise<void> {
-    const value = JSON.stringify({ messageId, deviceId: push.deviceId, partyId, tokenHash: sha256Hex(push.token), amount, currency, template });
+  private async recordReceipt(partyId: string, push: { token: string; deviceId: string }, messageId: string, template: string, amount: string, currency: string, h: string, locale: NoticeLanguage): Promise<void> {
+    const value = JSON.stringify({ messageId, deviceId: push.deviceId, partyId, tokenHash: sha256Hex(push.token), amount, currency, template, locale });
     try {
       await putMarker(this.d.db, { kind: RECEIPT_MARKER_KIND, subjectId: noticeSubjectId(h), value, claim: h });
     } catch {
@@ -422,7 +448,8 @@ export class PerDiemNotices {
       `${unresolved} and r.created_at > $4 and r.created_at <= $5 order by r.created_at, r.subject_id limit ${RECEIPT_PAGE}`,
       [...kinds, oldest, youngest],
     );
-    for (const r of due.rows) await this.readReceipt(r.subject_id, r.value, r.claim, out);
+    const languageOf = this.receiptLanguages(due.rows);
+    for (const r of due.rows) await this.readReceipt(r.subject_id, r.value, r.claim, out, languageOf);
 
     // Past the maximum age and still unresolved: not read again. The done marker (value `expired`, claim `h`) is what makes it counted once.
     const stale = await this.d.db.query<{ subject_id: string; value: string; claim: string }>(
@@ -432,7 +459,7 @@ export class PerDiemNotices {
     for (const r of stale.rows) if (await putMarker(this.d.db, { kind: RECEIPT_DONE_KIND, subjectId: r.subject_id, value: 'expired', claim: r.claim })) out.receiptExpired += 1;
   }
 
-  private async readReceipt(subjectId: string, value: string, h: string, out: PerDiemNoticeSweep): Promise<void> {
+  private async readReceipt(subjectId: string, value: string, h: string, out: PerDiemNoticeSweep, languageOf: LanguageOf): Promise<void> {
     const receipt = parseReceipt(value);
     if (!receipt) return; // not a receipt this code wrote: left alone until its age expires it
     let delivery: Delivery;
@@ -447,7 +474,7 @@ export class PerDiemNotices {
     if (delivery.status === 'failed') {
       const code = delivery.failureCode ?? 'UNKNOWN';
       await putMarker(this.d.db, { kind: RECEIPT_FAILED_KIND, subjectId, value: code });
-      await this.fallback(subjectId, value, h, code, out);
+      await this.fallback(subjectId, value, h, code, out, languageOf);
       return;
     }
     // `sent`: one overlapping run wins this attempt (primary key (kind, subject, seq)); the done marker is written once (claim `h`).
@@ -474,7 +501,8 @@ export class PerDiemNotices {
        ) owed order by tries, created_at, subject_id limit ${RECEIPT_PAGE}`,
       [RECEIPT_MARKER_KIND, RECEIPT_FAILED_KIND, RECEIPT_DONE_KIND, RECEIPT_TRY_KIND],
     );
-    for (const r of owed.rows) await this.fallback(r.subject_id, r.value, r.claim, r.code, out);
+    const languageOf = this.receiptLanguages(owed.rows);
+    for (const r of owed.rows) await this.fallback(r.subject_id, r.value, r.claim, r.code, out, languageOf);
   }
 
   /** Whether the owed SMS of this receipt is answered: the fallback's done marker, or a `sent` one. */
@@ -487,7 +515,7 @@ export class PerDiemNotices {
    * T-1647 part B: one owed SMS, see the header. Only the run that wins an attempt acts; it re-reads the answer first, clears the refused token, sends under `noticeKey(h)` and writes the
    * done marker AFTER the SMS is answered. A deferral or a throw writes none, so a later run tries again.
    */
-  private async fallback(subjectId: string, value: string, h: string, code: string, out: PerDiemNoticeSweep): Promise<void> {
+  private async fallback(subjectId: string, value: string, h: string, code: string, out: PerDiemNoticeSweep, languageOf: LanguageOf): Promise<void> {
     const receipt = parseReceipt(value);
     const answer = (v: string) => putMarker(this.d.db, { kind: RECEIPT_DONE_KIND, subjectId, seq: 1, value: v, claim: fallbackClaim(h) });
     if (!receipt) {
@@ -511,7 +539,8 @@ export class PerDiemNotices {
       if (!phone) {
         outcome = 'no_phone';
       } else {
-        const o = await this.d.notify.send(receipt.partyId, { channel: 'sms', to: phone, template: receipt.template, locale: 'en', data: { amount: receipt.amount, currency: receipt.currency }, category: 'money' }, noticeKey(h));
+        const locale = receipt.locale ?? (await languageOf(receipt.partyId));
+        const o = await this.d.notify.send(receipt.partyId, { channel: 'sms', to: phone, template: receipt.template, locale, data: { amount: receipt.amount, currency: receipt.currency }, category: 'money' }, noticeKey(h));
         if (o.action === 'deferred') {
           out.deferred += 1; // quiet hours: no done marker, the receipt stays owed and a later run tries again
           return;
@@ -549,13 +578,14 @@ export class PerDiemNotices {
     let after = '00000000-0000-0000-0000-000000000000';
     for (;;) {
       const page = await this.d.db.query<{ id: string; subject_id: string; member_party_id: string }>(projectionAccountsSql(PAGE), [PROJECTION_ACCOUNT_REF, this.d.provider, after]);
-      for (const a of page.rows) await this.projectedAccount(a.id, a.subject_id, a.member_party_id, from, now, out);
+      const languageOf = this.languages(page.rows.map((a) => a.member_party_id));
+      for (const a of page.rows) await this.projectedAccount(a.id, a.subject_id, a.member_party_id, from, now, out, languageOf);
       if (page.rows.length < PAGE) return out;
       after = page.rows[page.rows.length - 1]!.id;
     }
   }
 
-  private async projectedAccount(accountId: string, enrolmentId: string, partyId: string, from: Date, now: Date, out: PerDiemNoticeSweep): Promise<void> {
+  private async projectedAccount(accountId: string, enrolmentId: string, partyId: string, from: Date, now: Date, out: PerDiemNoticeSweep, languageOf: LanguageOf): Promise<void> {
     // The claims are computed in SQL (sha256 is built in) so that an entry already claimed, by either source, never takes a place in the page.
     const rows = (
       await this.d.db.query<{ id: string; direction: 'credit' | 'debit'; amount_minor: string | bigint; currency: string; external_id: string; malformed: boolean; tries: string | number }>(
@@ -575,7 +605,7 @@ export class PerDiemNotices {
       // The bank path's claim for the same bank row: the entry's key is '<accountRef>|<transactionRef>' and an account ref never holds '|'.
       const legacy = noticeHash(this.d.provider, row.external_id.slice(row.external_id.indexOf('|') + 1));
       reach ??= await this.reachOf(partyId, now);
-      const told = await this.tell(out, partyId, reach, row.direction, BigInt(row.amount_minor).toString(), row.currency, h);
+      const told = await this.tell(out, partyId, reach, row.direction, BigInt(row.amount_minor).toString(), row.currency, h, await languageOf(partyId));
       if (told === 'threw') {
         const tries = Number(row.tries);
         if (tries < TRIES_RECORDED) await putMarker(this.d.db, { kind: TRY_MARKER_KIND, subjectId: row.id, seq: tries, value: enrolmentId });
