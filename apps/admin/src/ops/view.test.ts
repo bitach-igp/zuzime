@@ -1,12 +1,18 @@
 // T-0931 A12 Ops queue (TST-ADM-005, TST-INS-015 at the screen): each kind in plain words and in the queue's order;
 // support acts on nothing, a decided case offers nothing, a suspense credit is never offered Resolve and only
 // finance record it; the note is 1 to 500 characters; a suspense case prefills the deposit form with its credit
-// in bigint, and a payload that is not a credit prefills nothing; the filter ignores what it does not know.
-import { describe, expect, it } from 'vitest';
+// in bigint, and a payload that is not a credit prefills nothing; the filter ignores what it does not know. A decision
+// carries the version of the case on the screen, and a case that changed since is shown as it is now (T-2001).
+import { renderToStaticMarkup } from 'react-dom/server';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { money } from '@zuz/domain';
-import type { OpsCase } from '../data/types.ts';
+import { AdminDataError, type AdminActor, type AdminData, type OpsCase } from '../data/types.ts';
 import { memoryAdminData } from '../data/memory.ts';
 import { actionsFor, depositPrefill, errorWords, filterFrom, groupByKind, KIND_WORDS, KINDS, parseNote, reasonWords } from './view.ts';
+
+const held = vi.hoisted(() => ({ data: undefined as unknown as AdminData, actor: undefined as unknown as AdminActor }));
+vi.mock('../data/index.ts', () => ({ getAdminData: async () => held.data }));
+vi.mock('../ui/actor.ts', async (orig) => ({ ...(await orig<Record<string, unknown>>()), currentActor: async () => held.actor }));
 
 const suspense = (over: Partial<OpsCase> = {}): OpsCase => ({
   id: 'case-s',
@@ -16,6 +22,7 @@ const suspense = (over: Partial<OpsCase> = {}): OpsCase => ({
   summary: 'ILS 5,000.00 by masav, no payment reference',
   payload: { reason: 'no_reference', provider: 'bank', creditId: 'c-1', rail: 'masav', amount: { minor: '9007199254740993', currency: 'ILS' }, bankReference: 'MSV-1', valueDate: '2026-11-09', remitterReference: '<a href="x">pay</a>' },
   openedAt: '2026-11-10T06:00:00Z',
+  version: 'a1'.repeat(16),
   ...over,
 });
 const OPS = { subject: 'ops-1', roles: ['admin', 'ops'] };
@@ -119,7 +126,7 @@ describe('T-0931 ops queue model', () => {
     const [c] = await data.listOpsCases({ kind: 'suspense' }, FIN);
     const prefill = depositPrefill(c!)!;
     const inst = (await data.listInstitutions())[0]!.id;
-    await expect(data.decideOpsCase(c!.id, 'resolved', 'it is theirs', OPS, now)).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(data.decideOpsCase(c!.id, 'resolved', 'it is theirs', c!.version, OPS, now)).rejects.toMatchObject({ code: 'INVALID' });
     const first = await data.recordDeposit(inst, { ...prefill, key: 'k-1' }, FIN, now);
     expect((await data.getOpsCase(c!.id))!.payload).toMatchObject({ depositId: first.id });
     await data.decideDeposit(first.id, 'reject', { subject: 'fin-2', roles: ['finance'] }, 'Wrong institution', now);
@@ -206,5 +213,65 @@ describe('T-0931 ops queue model', () => {
     expect(KIND_WORDS.load_returned_after_release.hint).toContain('Any other code: the provider reported');
     // The case does not follow what happens later, so the hint asks for today's state before anyone pays.
     expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/Before anyone repays the payer, check .*wallet.*other cases.*suspense.*already repaid by a return or by our own refund/);
+  });
+});
+
+describe('T-2001: a decision counts for the case on the screen', () => {
+  const NOW = new Date('2026-11-10T09:00:00Z');
+  let id: string;
+  beforeEach(async () => {
+    held.data = memoryAdminData();
+    held.actor = OPS;
+    id = (await held.data.listOpsCases({ kind: 'suspense' }, OPS))[0]!.id;
+  });
+  const page = async (searchParams: Record<string, string> = {}) => {
+    const { default: Page } = await import('../../app/ops/[caseId]/page.tsx');
+    return renderToStaticMarkup(await Page({ params: Promise.resolve({ caseId: id }), searchParams: Promise.resolve(searchParams) }));
+  };
+  const shownVersion = (html: string) => /<input(?=[^>]*type="hidden")(?=[^>]*name="version")[^>]*value="([^"]*)"/.exec(html)?.[1];
+  const post = async (fields: Record<string, string>) => {
+    const { POST } = await import('../../app/ops/[caseId]/actions/route.ts');
+    const r = await POST(new Request('https://admin.example/x', { method: 'POST', body: new URLSearchParams(fields) }), { params: Promise.resolve({ caseId: id }) });
+    return new URL(r.headers.get('location')!, 'https://admin.example').searchParams;
+  };
+  const decide = (version: string | undefined) => post({ action: 'decide', decision: 'dismissed', note: 'Returned to the sender', ...(version === undefined ? {} : { version }) });
+  /** Finance record the credit: the case names its deposit from then on. */
+  const record = async () => held.data.recordDeposit((await held.data.listInstitutions())[0]!.id, { ...depositPrefill((await held.data.getOpsCase(id))!)!, key: 'k-1' }, FIN, NOW);
+
+  it('the page carries the version it shows and the decision sends it', async () => {
+    const { version } = (await held.data.getOpsCase(id))!;
+    expect(shownVersion(await page())).toBe(version);
+    const sent = vi.spyOn(held.data, 'decideOpsCase');
+    expect((await decide(version)).get('done')).toBe('dismissed');
+    expect(sent.mock.calls[0]!.slice(0, 4)).toEqual([id, 'dismissed', 'Returned to the sender', version]);
+  });
+
+  it('a case that changed since is not decided: the page says so, shows the new facts and carries the new version, which is taken', async () => {
+    const old = shownVersion(await page());
+    const deposit = await record();
+    const back = await decide(old);
+    expect([...back]).toEqual([['error', 'case_changed']]);
+    expect(await held.data.getOpsCase(id)).toMatchObject({ status: 'investigating' });
+    const html = await page({ error: back.get('error')! });
+    expect(html).toContain(errorWords('case_changed'));
+    expect(errorWords('case_changed')).toMatch(/changed since you opened it/);
+    expect(html).toContain(`<dt>depositId</dt><dd>${deposit.id}</dd>`);
+    const now = shownVersion(html);
+    expect(now).not.toBe(old);
+    expect((await decide(now)).get('done')).toBe('dismissed');
+  });
+
+  it('a form without a version decides nothing; other conflicts keep their own words', async () => {
+    const sent = vi.spyOn(held.data, 'decideOpsCase');
+    expect((await decide(undefined)).get('error')).toBe('version_missing');
+    expect(sent).not.toHaveBeenCalled();
+    expect(errorWords('version_missing')).toMatch(/Nothing changed/);
+    sent.mockRejectedValue(new AdminDataError('CONFLICT', 'This case is already resolved'));
+    expect((await decide('a1'.repeat(16))).get('error')).toBe('CONFLICT');
+  });
+
+  it('assigning a case keeps its version', async () => {
+    const { version } = (await held.data.getOpsCase(id))!;
+    expect((await held.data.assignOpsCase(id, OPS, NOW)).version).toBe(version);
   });
 });

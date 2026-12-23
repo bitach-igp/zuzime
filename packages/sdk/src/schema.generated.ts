@@ -407,7 +407,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Resolve or dismiss an ops case with a note; final
-         * @description REQ-ADM-005 (T-0930). Ops or finance staff; support answers 403. A decided case answers 409. A suspense credit is resolved only by recording it against an institution (T-0631), so resolving one here answers 422 `resolve_through_deposit`; it may be dismissed when the money went back to its sender. Resolving a `per_diem_open_unconfirmed` case records that the bank has no account for the attempt (T-1338, REQ-WAL-010); it answers 409 when the account now exists or the open was retried or answered, and the case stays open. Audited.
+         * @description REQ-ADM-005 (T-0930). Ops or finance staff; support answers 403. A decided case answers 409. A suspense credit is resolved only by recording it against an institution (T-0631), so resolving one here answers 422 `resolve_through_deposit`; it may be dismissed when the money went back to its sender. Resolving a `per_diem_open_unconfirmed` case records that the bank has no account for the attempt (T-1338, REQ-WAL-010); it answers 409 when the account now exists or the open was retried or answered, and the case stays open. With a `version`, the decision is taken only while the case still has it; otherwise 409 with reason `case_changed` and nothing is written: read the case again, then decide (T-2001). Audited.
          */
         readonly post: operations["decideAdminCase"];
         readonly delete?: never;
@@ -6868,6 +6868,8 @@ export interface components {
             readonly status: "open" | "investigating" | "resolved" | "dismissed";
             /** @description One line built from the payload's own fields */
             readonly summary: string;
+            /** @description Opaque; changes whenever the payload or the opening time changes, and only then */
+            readonly version: string;
         };
         /** @enum {string} */
         readonly OpsCaseKind: "suspense" | "deposit_not_on_statement" | "payout_account_mismatch" | "balance_break" | "system_total_break" | "unbalanced_journal" | "kyb_application" | "subaccount_owner_failed" | "card_dispute" | "fx_conversion_unclear" | "per_diem_move_stuck" | "per_diem_move_resume_blocked" | "per_diem_credit_stuck" | "allowance_rail_conflict" | "allowance_resume_blocked" | "allowance_payment_conflict" | "allowance_late_leg" | "perdiem_owner_rejected" | "per_diem_open_unconfirmed" | "per_diem_closure_blocked" | "projection_break" | "projection_stale" | "projection_row_changed" | "projection_authorization_rejected" | "projection_authorization_unavailable" | "projection_authorization_failing" | "payout_outcome_unknown" | "payout_webhook_unmatched" | "load_credit_refused" | "load_unknown" | "load_returned_after_release" | "load_paid_twice" | "load_paid_after_expiry" | "load_paid_after_failure" | "load_member_closed" | "load_member_closed_refund_failed" | "load_member_closed_returned" | "load_account_conflict";
@@ -8616,6 +8618,8 @@ export interface operations {
                     /** @enum {string} */
                     readonly decision: "resolved" | "dismissed";
                     readonly note: string;
+                    /** @description The version of the case as the person read it */
+                    readonly version?: string;
                 };
             };
         };
