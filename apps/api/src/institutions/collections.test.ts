@@ -16,6 +16,7 @@ import { runLoad } from '../wallet/loads.ts';
 import { feeKey, receiptNumber, type FeeItemView, type Receipt } from './collections.ts';
 import { sheetCells, unzipStored, type ExportFile } from './export.ts';
 import { signedUp } from '../test-accounts.ts';
+import { decideKyb } from '../test-institution.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -195,5 +196,46 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers paying a fee item (T-18
     expect((await dispatch(app, { method: 'GET', url: '/v1/fee-items', headers: held, rawBody: '', now: NOW })).status).toBe(200);
     expect((await payAt(until)).status).toBe(200);
     expect(await payAt(before)).toMatchObject(refusal);
+  });
+});
+
+describe('TST-INS-023: the owed rows say which batch a fee came from and whether its payment page was made (T-1813)', () => {
+  const US_INST = uuidv7(NOW);
+  const BATCH = uuidv7(NOW);
+  const [collected, waiting, single] = [uuidv7(NOW), uuidv7(NOW), uuidv7(NOW)];
+  const staff = uuidv7(NOW);
+  let token = '';
+  let us: App;
+  const read = async () => (await dispatch(app, { method: 'GET', url: `/v1/institutions/${US_INST}/collections?month=2026-11`, headers: { authorization: `Bearer ${token}` }, rawBody: '', now: NOW })).body as { owed: Record<string, unknown>[]; owedTotal: unknown };
+
+  beforeAll(async () => {
+    const host = new SimulatorHost();
+    us = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'institutions.usBanking': true }) });
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Collecting School', 'IL')`, [US_INST]);
+    await decideKyb(db, US_INST);
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [staff, US_INST]);
+    token = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, staff, ['org_finance']), deviceId: 'web', roles: ['org_finance'] })).accessToken;
+    await db.query(`insert into org.fee_batch (id, idempotency_key, institution_id, description, amount_minor, currency, due_at, member_count, request_hash, created_by, created_at) values ($1, 'batch-t1813', $2, 'Tuition', 25000, 'USD', '2026-12-01', 2, 'h', $3, $4)`, [BATCH, US_INST, staff, NOW]);
+    for (const [id, batch, due] of [[collected, BATCH, '2026-12-01'], [waiting, BATCH, '2026-12-02'], [single, null, '2026-12-03']] as const) {
+      await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at, batch_id) values ($1, $2, $3, 'Tuition', 25000, 'USD', 'due', $4, $5)`, [id, US_INST, member, due, batch]);
+    }
+    await us.services.usBanking.link(US_INST, staff, { holder: 'institution', usEntity: { legalName: 'American Friends of Collecting School', ein: '12-3456789' } }, 'link-t1813-01', '198.51.100.4', NOW);
+    host.simulators['institution-banking'].decide((await db.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'institution_us_banking' and entity_id = $1`, [US_INST])).rows[0]!.external_id);
+    await us.services.usBanking.read(US_INST, NOW);
+  }, 60_000);
+
+  it('a batch fee names its batch, a single fee does not, a fee with a payment page says so, and the totals stay as they were', async () => {
+    const total = [{ minor: '75000', currency: 'USD' }];
+    const before = await read();
+    expect(before.owed.map((o) => [o['feeItemId'], o['batchId'], o['usCollection']])).toEqual([[collected, BATCH, undefined], [waiting, BATCH, undefined], [single, undefined, undefined]]);
+    expect(before.owedTotal).toEqual(total);
+    await us.services.usCollections.collect(US_INST, BATCH, { funders: [{ feeItemId: collected, name: 'Funder', email: 'funder@example.org', mobile: '+14155550100' }] }, staff, NOW);
+    // Asked for, with no page answered yet: not one that was made.
+    await db.query('insert into org.fee_us_collect (fee_item_id, institution_id, batch_id, requested_by, created_at) values ($1, $2, $3, $4, $5)', [waiting, US_INST, BATCH, staff, NOW]);
+    const after = await read();
+    expect(after.owed.map((o) => ('usCollection' in o ? [o['feeItemId'], o['usCollection']] : o['feeItemId']))).toEqual([[collected, true], waiting, single]);
+    expect(after.owed.map((o) => 'batchId' in o)).toEqual([true, true, false]);
+    expect(after.owedTotal).toEqual(total);
+    expect(JSON.stringify(after)).not.toContain('funder@example.org');
   });
 });

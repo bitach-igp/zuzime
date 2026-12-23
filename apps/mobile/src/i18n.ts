@@ -821,6 +821,8 @@ const en = {
   'close.title': 'Close account',
   'close.entry': 'Close account',
   'close.entry.hint': 'Deletes your account. Any balance is refunded first.',
+  'signOut.entry': 'Sign out',
+  'signOut.ask': 'Sign out of this device?',
   'close.subtitle': 'What is left in your purses goes back where it came from before the account closes.',
   'close.balance': '{currency} purse: {amount}',
   'close.refundTo': '{amount} goes back to the card or account it was loaded from.',
@@ -1107,6 +1109,7 @@ const en = {
   'tx.state.pending': 'Pending',
   'tx.state.settled': 'Completed',
   'tx.state.reversed': 'Reversed',
+  'tx.state.unknown': 'Status unknown',
   'tx.counterparty': 'With',
   'tx.when': 'When',
   'tx.declined.title': 'Declined',
@@ -1118,6 +1121,10 @@ const en = {
   'tx.declined.CHANNEL_BLOCKED': 'This way of paying (online or ATM) is off on your card.',
   'tx.declined.AGENT_NOT_ALLOWED': 'An assistant tried to pay and is not allowed to.',
   'tx.declined.other': 'The purchase was declined ({code}).',
+  'tx.category': 'Category',
+  'tx.country': 'Country',
+  'tx.country.IL': 'Israel',
+  'tx.country.US': 'United States',
   'tx.details': 'Details from the merchant',
   'tx.member.out': 'Payment to a Zuz member',
   'tx.member.in': 'Payment from a Zuz member',
@@ -1344,6 +1351,10 @@ const en = {
   'pay.amount.member': 'Zuz member',
   'pay.amount.change': 'Change',
   'pay.amount.requestInstead': 'Request it instead',
+  'pay.request.currency': 'Currency',
+  'pay.request.sentTo': 'You asked {name} for {amount}. The request is payable for 14 days.',
+  'pay.request.sentAmount': 'Request for {amount} sent. It is payable for 14 days.',
+  'pay.request.recipientGone': 'That member cannot be asked to pay right now.',
 } as const;
 
 export type CopyKey = keyof typeof en;
@@ -2227,6 +2238,10 @@ const he: Record<CopyKey, string> = {
   'close.title': 'סגירת החשבון',
   'close.entry': 'סגירת החשבון',
   'close.entry.hint': 'מוחק את החשבון שלכם. כל יתרה מוחזרת קודם.',
+  // DRAFT, unreviewed (T-1743): joins the open Hebrew copy review.
+  'signOut.entry': 'התנתקות',
+  // DRAFT, unreviewed (T-1743): joins the open Hebrew copy review.
+  'signOut.ask': 'להתנתק מהמכשיר הזה?',
   'close.subtitle': 'מה שנשאר בארנקים חוזר למקום שממנו הגיע לפני שהחשבון נסגר.',
   'close.balance': 'ארנק {currency}: {amount}',
   'close.refundTo': '{amount} חוזר לכרטיס או לחשבון שממנו נטען.',
@@ -2561,6 +2576,7 @@ const he: Record<CopyKey, string> = {
   'tx.state.pending': 'בהמתנה',
   'tx.state.settled': 'הושלם',
   'tx.state.reversed': 'בוטל',
+  'tx.state.unknown': 'מצב לא ידוע',
   'tx.counterparty': 'עם',
   'tx.when': 'מתי',
   'tx.declined.title': 'נדחה',
@@ -2572,6 +2588,12 @@ const he: Record<CopyKey, string> = {
   'tx.declined.CHANNEL_BLOCKED': 'דרך התשלום הזו (אונליין או כספומט) כבויה בכרטיס.',
   'tx.declined.AGENT_NOT_ALLOWED': 'עוזר ניסה לשלם ואינו מורשה.',
   'tx.declined.other': 'הרכישה נדחתה ({code}).',
+  // DRAFT, unreviewed (T-1773): joins the open Hebrew copy review.
+  'tx.category': 'קטגוריה',
+  // DRAFT, unreviewed (T-1773): joins the open Hebrew copy review.
+  'tx.country': 'מדינה',
+  'tx.country.IL': 'ישראל',
+  'tx.country.US': 'ארצות הברית',
   'tx.details': 'פרטים מהעסק',
   // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
   'tx.member.out': 'תשלום לחבר בזוז',
@@ -2806,6 +2828,14 @@ const he: Record<CopyKey, string> = {
   'pay.amount.member': 'חבר בזוז',
   'pay.amount.change': 'שינוי',
   'pay.amount.requestInstead': 'לבקש במקום זאת',
+  // DRAFT, unreviewed (T-1948): joins the open Hebrew copy review.
+  'pay.request.currency': 'מטבע',
+  // DRAFT, unreviewed (T-1948): joins the open Hebrew copy review.
+  'pay.request.sentTo': 'נשלחה אל {name} בקשה על {amount}. אפשר לשלם אותה במשך 14 ימים.',
+  // DRAFT, unreviewed (T-1948): joins the open Hebrew copy review.
+  'pay.request.sentAmount': 'הבקשה על {amount} נשלחה. אפשר לשלם אותה במשך 14 ימים.',
+  // DRAFT, unreviewed (T-1948): joins the open Hebrew copy review.
+  'pay.request.recipientGone': 'כרגע אי אפשר לבקש מהחבר הזה לשלם.',
 };
 
 const maps: Record<Locale, Record<CopyKey, string>> = { en, he };
