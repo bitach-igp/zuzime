@@ -6,10 +6,11 @@
 //  - exchange: the code, the app's verifier and the device give the token pair. The code is taken first and stays spent.
 // Only a member already linked to the subject comes in: no account is made, and no address is read or matched. The link is read again in the
 // transaction that writes the session, under the account row (T-1889). The provider is asked with no transaction open and for a bounded time.
+// A flow of mode `link` (T-1918) takes the same start and callback and ends in social-link-handlers.ts instead of the exchange.
 // No code, state, nonce, verifier, subject or token reaches a log line or an error.
 import { randomBytes } from 'node:crypto';
 import { DomainError, uuidv7 } from '@zuz/domain';
-import { FederatedIdPError, type FederatedIdPPort, type FederatedProvider } from '@zuz/ports';
+import { FederatedIdPError, type FederatedIdentity, type FederatedIdPPort, type FederatedProvider } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import { clientIp, rateBucketOf } from '../client-ip.ts';
 import { ok, route, type Handler, type HttpRequest } from '../http.ts';
@@ -19,13 +20,11 @@ import { recordSignIn } from './passkeys.ts';
 import type { CeremonyRateLimiter } from './rate-limit.ts';
 import type { IdentityRepository, SocialFlow } from './repository.ts';
 import type { SocialLinks } from './social-links.ts';
-import { SOCIAL_FLAG, SOCIAL_PROVIDERS } from './social.ts';
+import { inTime, SOCIAL_FLAG, SOCIAL_PROVIDERS, type SocialTokenRevoker } from './social.ts';
 import type { TokenPair, TokenService } from './tokens.ts';
 
 /** The one address the browser is sent on to: fixed, never from a request. */
 export const SOCIAL_APP_ADDRESS = 'zuz://auth/social';
-/** How long a provider call may take before it counts as an outage. */
-export const PROVIDER_WAIT_MS = 10_000;
 const CALLBACK_BUCKET = 'identity.auth_rate_bucket.social_callback';
 
 /** 256 random bits; a code and an S256 challenge both have this form. */
@@ -57,9 +56,11 @@ export interface SocialFlowsDeps {
   /** The same durable sink the passkey service emits to (T-1127), so a new device notifies the same way. */
   events: AuthEventSink;
   links: Pick<SocialLinks, 'sealFlowToken'>;
+  /** Revokes the Apple token of a link flow the callback could not finish (T-1918). Read at the time of use. */
+  revoker: () => Pick<SocialTokenRevoker, 'revokeFlow'>;
   /** The redirect address registered at both providers, from configuration. Undefined: not configured, so every operation is FEATURE_OFF. */
   callbackUrl: string | undefined;
-  /** Default `PROVIDER_WAIT_MS`. */
+  /** Default `PROVIDER_WAIT_MS` (social.ts). */
   providerWaitMs?: number;
 }
 
@@ -85,18 +86,19 @@ export class SocialFlows {
     return this.d.callbackUrl !== undefined && (await this.d.flags.isOn(SOCIAL_FLAG)) ? this.d.callbackUrl : undefined;
   }
 
-  async start(input: { provider: FederatedProvider; deviceId: string; challenge: string }): Promise<{ url: string; expiresAt: string }> {
+  /** With `link`, a flow that ends in a link for that member and session instead of a sign-in; the step-up is the caller's part (T-1918). */
+  async start(input: { provider: FederatedProvider; deviceId: string; challenge: string }, link?: { partyId: string; sessionId: string }): Promise<{ url: string; expiresAt: string }> {
     const redirectUri = await this.requireOn();
     const [state, nonce] = [mint(), mint()];
     let url: string;
     try {
-      url = (await this.bounded(() => this.d.port().authorizationUrl(input.provider, { state, nonce, redirectUri }))).url;
+      url = (await inTime(() => this.d.port().authorizationUrl(input.provider, { state, nonce, redirectUri }), this.d.providerWaitMs)).url;
     } catch (e) {
       if (e instanceof FederatedIdPError) throw new DomainError('PROVIDER_UNAVAILABLE', 'Sign-in with this provider is unavailable; use your passkey');
       throw e;
     }
     const now = this.d.clock.now();
-    return { url, expiresAt: await this.d.identity.saveSocialFlow({ ...input, flowId: uuidv7(now), state, nonce, mode: 'sign_in' }, now.toISOString()) };
+    return { url, expiresAt: await this.d.identity.saveSocialFlow({ ...input, ...link, flowId: uuidv7(now), state, nonce, mode: link ? 'link' : 'sign_in' }, now.toISOString()) };
   }
 
   /** The whole Location of the 302. Never throws once the feature is on. */
@@ -121,16 +123,35 @@ export class SocialFlows {
     if (!providerCode || providerCode.length > 2048) return 'error=refused';
     let identity;
     try {
-      identity = await this.bounded(() => this.d.port().exchangeCode(flow.provider, { code: providerCode, nonce: flow.nonce, redirectUri }));
+      identity = await inTime(
+        () => this.d.port().exchangeCode(flow.provider, { code: providerCode, nonce: flow.nonce, redirectUri }),
+        this.d.providerWaitMs,
+        (late) => void this.revokeUnkept(flow, this.sealedOf(flow, late)),
+      );
     } catch (e) {
       // A declined code, a bad id token and a wrong nonce all read the same.
       if (e instanceof FederatedIdPError) return e.code === 'PROVIDER_UNAVAILABLE' ? 'error=unavailable' : 'error=refused';
       throw e;
     }
     const code = mint();
-    // A link keeps the Apple token, sealed, for the revoke when it ends; a sign-in keeps none.
-    const sealed = flow.mode === 'link' && flow.provider === 'apple' && identity.refreshToken ? { refreshTokenSealed: this.d.links.sealFlowToken(identity.refreshToken) } : {};
-    return (await this.d.identity.saveSocialCode(flow.flowId, { code, subject: identity.subject, ...sealed }, this.now())) ? `code=${code}` : 'error=refused';
+    const sealed = this.sealedOf(flow, identity);
+    let kept = false;
+    try {
+      kept = await this.d.identity.saveSocialCode(flow.flowId, { code, subject: identity.subject, ...(sealed ? { refreshTokenSealed: sealed } : {}) }, this.now());
+    } finally {
+      if (!kept) await this.revokeUnkept(flow, sealed);
+    }
+    return kept ? `code=${code}` : 'error=refused';
+  }
+
+  /** A link keeps the Apple token, sealed, for the revoke when it ends; a sign-in keeps none. */
+  private sealedOf(flow: SocialFlow, identity: FederatedIdentity): Uint8Array | undefined {
+    return flow.mode === 'link' && flow.provider === 'apple' && identity.refreshToken ? this.d.links.sealFlowToken(identity.refreshToken) : undefined;
+  }
+
+  /** The token of a link flow that ended before its answer could be kept (T-1918). Never throws. */
+  private async revokeUnkept(flow: SocialFlow, sealed: Uint8Array | undefined): Promise<void> {
+    if (sealed && flow.partyId) await this.d.revoker().revokeFlow({ partyId: flow.partyId, refreshTokenSealed: sealed }, this.d.clock.now());
   }
 
   /**
@@ -160,22 +181,9 @@ export class SocialFlows {
   private now(): string {
     return this.d.clock.now().toISOString();
   }
-
-  /** `call`, or an outage once the time is up. The call itself is not cancelled: its late answer is dropped. */
-  private async bounded<T>(call: () => Promise<T>): Promise<T> {
-    let timer: NodeJS.Timeout | undefined;
-    const late = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new FederatedIdPError('PROVIDER_UNAVAILABLE', 'The provider did not answer in time')), this.d.providerWaitMs ?? PROVIDER_WAIT_MS);
-    });
-    try {
-      return await Promise.race([call(), late]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
 }
 
-const bodyOf = (req: HttpRequest): Record<string, unknown> => (typeof req.body === 'object' && req.body !== null ? (req.body as Record<string, unknown>) : {});
+export const bodyOf = (req: HttpRequest): Record<string, unknown> => (typeof req.body === 'object' && req.body !== null ? (req.body as Record<string, unknown>) : {});
 const deviceIdOf = (v: unknown): string => {
   if (typeof v !== 'string' || v.length < 1 || v.length > 128 || CONTROL.test(v) || !isWellFormed(v)) throw bad('deviceId is required: 1 to 128 characters, without control characters');
   return v;
@@ -184,6 +192,14 @@ const matching = (v: unknown, form: RegExp, message: string): string => {
   if (typeof v !== 'string' || !form.test(v)) throw bad(message);
   return v;
 };
+export const providerOf = (v: unknown): FederatedProvider => {
+  const provider = SOCIAL_PROVIDERS.find((p) => p === v);
+  if (!provider) throw bad('provider must be apple or google');
+  return provider;
+};
+export const challengeOf = (v: unknown): string => matching(v, TOKEN_256, 'challenge must be the 43-character base64url SHA-256 of the verifier');
+export const codeOf = (v: unknown): string => matching(v, TOKEN_256, 'code is required: 43 characters');
+export const verifierOf = (v: unknown): string => matching(v, VERIFIER, 'verifier is required: 43 to 128 unreserved characters');
 
 export function socialHandlers(social: SocialFlows, rate: CeremonyRateLimiter): Record<string, Handler> {
   return {
@@ -192,9 +208,7 @@ export function socialHandlers(social: SocialFlows, rate: CeremonyRateLimiter): 
       await social.requireOn();
       await rate.check(req);
       const b = bodyOf(req);
-      const provider = SOCIAL_PROVIDERS.find((p) => p === b['provider']);
-      if (!provider) throw bad('provider must be apple or google');
-      return ok(await social.start({ provider, deviceId: deviceIdOf(b['deviceId']), challenge: matching(b['challenge'], TOKEN_256, 'challenge must be the 43-character base64url SHA-256 of the verifier') }));
+      return ok(await social.start({ provider: providerOf(b['provider']), deviceId: deviceIdOf(b['deviceId']), challenge: challengeOf(b['challenge']) }));
     }),
     socialCallback: route(async (req) => {
       await social.requireOn();
@@ -207,13 +221,7 @@ export function socialHandlers(social: SocialFlows, rate: CeremonyRateLimiter): 
       await social.requireOn();
       await rate.check(req);
       const b = bodyOf(req);
-      return ok(
-        await social.exchange({
-          code: matching(b['code'], TOKEN_256, 'code is required: 43 characters'),
-          verifier: matching(b['verifier'], VERIFIER, 'verifier is required: 43 to 128 unreserved characters'),
-          deviceId: deviceIdOf(b['deviceId']),
-        }),
-      );
+      return ok(await social.exchange({ code: codeOf(b['code']), verifier: verifierOf(b['verifier']), deviceId: deviceIdOf(b['deviceId']) }));
     }),
   };
 }
