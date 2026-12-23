@@ -4,6 +4,7 @@ import { useEffect, useMemo } from 'react';
 import { Platform, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { useApi } from '../../src/api.ts';
 import { Avatar, Button, Card, ListRow, Screen, SectionTitle, Txt } from '../../src/components/index.ts';
+import { useSignOutRow } from '../../src/components/SignOutRow.tsx';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
@@ -32,6 +33,7 @@ export function SettingsView({ model }: { model: SettingsModel }) {
   const th = useTheme();
   // Read on each opening: a value changed on a screen behind a row is right on return.
   useEffect(() => model.load(), [model]);
+  const signOutRow = useSignOutRow(model, { name: 'smartphone', tint: 'orange', small: true });
   return (
     <Screen title={t('settings.title', locale)} testID="screen-settings">
       <NameButton name={s.name} read={s.nameRead} onPress={() => router.push(model.nameHref)} />
@@ -50,6 +52,8 @@ export function SettingsView({ model }: { model: SettingsModel }) {
                 testID={r.id}
               />
             ))}
+            {/* It acts where the other rows open a screen, and App always shows, so it waits for no read (T-1743). */}
+            {g.key === 'settings.group.app' ? signOutRow : null}
           </Card>
         </View>
       ))}
