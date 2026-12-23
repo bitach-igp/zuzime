@@ -5780,6 +5780,11 @@ export interface components {
             /** @description Fee items still due, whatever month they fall due in, the oldest first (T-0611). No spend detail, consented or not (REQ-INS-005). */
             readonly owed: readonly {
                 readonly amount: components["schemas"]["Money"];
+                /**
+                 * Format: uuid
+                 * @description The batch the fee was billed in; absent on a fee made outside a batch
+                 */
+                readonly batchId?: string;
                 /** @description Staff-entered text */
                 readonly description: string;
                 /** Format: date */
@@ -5788,6 +5793,11 @@ export interface components {
                 readonly feeItemId: string;
                 /** @description Roster name; untrusted display text */
                 readonly memberName: string;
+                /**
+                 * @description Present when a payment page was already made for the fee (collectFeeBatchInUs)
+                 * @enum {boolean}
+                 */
+                readonly usCollection?: true;
             }[];
             readonly owedTotal: readonly components["schemas"]["Money"][];
             readonly total: readonly components["schemas"]["Money"][];

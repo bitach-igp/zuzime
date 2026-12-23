@@ -9177,6 +9177,8 @@ components:
               description: { type: string, description: Staff-entered text }
               amount: { $ref: "#/components/schemas/Money" }
               dueAt: { type: string, format: date }
+              batchId: { type: string, format: uuid, description: The batch the fee was billed in; absent on a fee made outside a batch }
+              usCollection: { type: boolean, enum: [true], description: Present when a payment page was already made for the fee (collectFeeBatchInUs) }
         owedTotal: { type: array, items: { $ref: "#/components/schemas/Money" } }
     ExportFile:
       type: object
