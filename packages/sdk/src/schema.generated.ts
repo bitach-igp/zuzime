@@ -3747,7 +3747,7 @@ export interface paths {
         };
         /**
          * My signed-in devices
-         * @description REQ-AUTH-007 (T-1745). Access token only, no step-up. The caller's devices with a live session, the last seen first: the id that `removeMyDevice` takes, the name typed with the newest passkey registered on the device (none when it has no passkey), when it was first seen and last signed in, and whether it is the device that asks. Never the push token. An assistant the member connected is not a device and is not listed.
+         * @description REQ-AUTH-007 (T-1745). Access token only, no step-up. The caller's devices with a live session, the last seen first: the id that `removeMyDevice` takes, the name typed with the newest passkey registered on the device (none when it has no passkey), when it was first and last seen, and whether it is the device that asks. Never the push token. An assistant the member connected is not a device and is not listed.
          */
         readonly get: operations["listMyDevices"];
         readonly put?: never;
@@ -6851,7 +6851,7 @@ export interface components {
             readonly firstSeenAt: string;
             /**
              * Format: date-time
-             * @description The last sign-in on the device; a refresh does not change it
+             * @description The last sign-in on the device or the last passkey registered there; a refresh does not change it
              */
             readonly lastSeenAt: string;
             /** @description Typed by the member; untrusted text, shown as text */

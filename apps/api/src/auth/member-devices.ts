@@ -21,7 +21,7 @@ export interface MemberDeviceView {
   /** The name typed with the newest passkey registered on the device: untrusted text. */
   name?: string;
   firstSeenAt: string;
-  /** The last sign-in there; a refresh does not change it. */
+  /** The last sign-in there, or the last passkey registered there; a refresh does not change it. */
   lastSeenAt: string;
   /** The device that asks. */
   current: boolean;
@@ -50,7 +50,9 @@ export class MemberDevices {
 
   /** The devices with a live session, the last seen first. */
   async list(p: Principal, now: Date): Promise<MemberDeviceView[]> {
-    const live = new Set((await this.identity.listSessions(p.partyId)).filter((s) => isLive(s, now)).map((s) => s.deviceId));
+    const sessions = await this.identity.listSessions(p.partyId);
+    const asks = sessions.find((s) => s.sessionId === p.sessionId)?.deviceId;
+    const live = new Set(sessions.filter((s) => isLive(s, now)).map((s) => s.deviceId));
     const newestLast = [...(await this.identity.listPasskeys(p.partyId))].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
     const names = new Map(newestLast.map((k) => [k.deviceId, k.deviceName]));
     const devices = (await this.identity.listDevices(p.partyId)).filter((d) => live.has(d.deviceId));
@@ -58,14 +60,14 @@ export class MemberDevices {
       .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))
       .map((d) => {
         const name = names.get(d.deviceId);
-        return { deviceId: pathId(d.deviceId), ...(name ? { name } : {}), firstSeenAt: d.firstSeenAt, lastSeenAt: d.lastSeenAt, current: d.deviceId === p.deviceId };
+        return { deviceId: pathId(d.deviceId), ...(name ? { name } : {}), firstSeenAt: d.firstSeenAt, lastSeenAt: d.lastSeenAt, current: d.deviceId === asks };
       });
   }
 
   /**
    * The caller has checked the step-up. One transaction: every session of the caller on the device, the push token of the caller's own row for
    * it, and the audit row. The account and the caller's session are read under the account lock, so a sign-out, a recovery or a closure that
-   * committed first refuses this one.
+   * committed first refuses this one. The device that asks is the one of the stored session, whose text is the text the list answers.
    */
   async signOut(p: Principal, id: string, now: Date): Promise<void> {
     const { partyId } = p;
@@ -73,8 +75,9 @@ export class MemberDevices {
       const found = await tx.findUser(partyId);
       const user = found && (await tx.lockUserByPhone(found.phone));
       const sessions = await tx.listSessions(partyId);
-      if (!user || user.partyId !== partyId || user.status === 'closed' || !sessions.some((s) => s.sessionId === p.sessionId && !s.revokedAt)) throw new DomainError('UNAUTHENTICATED', 'Session ended');
-      if (id === pathId(p.deviceId)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Use Sign out for this device');
+      const own = sessions.find((s) => s.sessionId === p.sessionId && !s.revokedAt);
+      if (!user || user.partyId !== partyId || user.status === 'closed' || !own) throw new DomainError('UNAUTHENTICATED', 'Session ended');
+      if (id === pathId(own.deviceId)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Use Sign out for this device');
       // Compared here and never sent to the database: the path is any text at all.
       const named = new Set(sessions.filter((s) => isLive(s, now) && pathId(s.deviceId) === id).map((s) => s.deviceId));
       if (named.size === 0) throw new DomainError('NOT_FOUND', 'Device not found');

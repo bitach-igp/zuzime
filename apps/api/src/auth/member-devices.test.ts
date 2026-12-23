@@ -256,6 +256,15 @@ describe("a member's devices (T-1745, REQ-AUTH-007)", () => {
       expect((await remove(m.phone, m.tablet.deviceId)).status).toBe(204);
     });
 
+    it('knows the device that asks by its stored id, also when the database stored the text it chose with a replacement character', async () => {
+      const m = await member();
+      const s = await signedIn(m.phone, m.phone.passkey, 'half\ud800');
+      const own = (await items(s)).find((d) => d.current);
+      expect(own?.deviceId).toBe('half\ufffd');
+      expect(await remove(s, 'half\ufffd')).toMatchObject(answer(409, 'IDEMPOTENCY_CONFLICT'));
+      expect(await alive(s)).toBe(true);
+    });
+
     it('takes back each id the list gives, whatever text the device chose', async () => {
       const m = await member();
       for (const deviceId of ['a/b', '../me', 'a?b=c#d', '%2F', '100%', 'a b+c', 'line\nbreak', 'טלפון 📱', '.', '..', 'x'.repeat(128)]) {
