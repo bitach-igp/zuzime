@@ -1,7 +1,7 @@
 // T-1365 TST-CRD-005 the funder's controls drop every pending idempotency key on any success: a key that timed out but
 // landed is never replayed after a later change, so a stale freeze key cannot answer `frozen` over a live card.
 import { describe, expect, it } from 'vitest';
-import type { Card, CardControlsPatch, CardsApi } from '../../src/api.ts';
+import type { Card, CardControlsPatch, CardsApi, FunderCardsApi } from '../../src/api.ts';
 import { createControlsModel } from './controls.model.ts';
 
 const CARD = {
@@ -29,8 +29,8 @@ function setup() {
     if (fault) throw fault.err;
     return answer;
   };
-  const cards: Pick<CardsApi, 'getCard' | 'updateControls' | 'setStatus'> = {
-    getCard: async () => card,
+  const cards: Pick<CardsApi, 'updateControls' | 'setStatus'> & FunderCardsApi = {
+    funderControls: async () => card,
     async setStatus(_id, status, key) {
       return once(key, () => (card = { ...card, status } as Card));
     },

@@ -230,6 +230,12 @@ describe('errors (T-1252, TST-AUTH-001)', () => {
     }
   });
 
+  it('a passkey that is already on the phone is told apart, and only when one is being made (T-1747)', async () => {
+    const { module } = fakeModule({ throws: libError('CredentialAlreadyExists') });
+    await expect(run(module, 'create')).rejects.toMatchObject({ code: 'PASSKEY_EXISTS' });
+    await expect(run(module, 'get')).rejects.not.toHaveProperty('code');
+  });
+
   it('isSupported() === false is NoPasskey and the ceremony is never started', async () => {
     const { module, calls } = fakeModule({ supported: false });
     await expect(run(module, 'get')).rejects.toMatchObject({ code: 'NO_PASSKEY' });

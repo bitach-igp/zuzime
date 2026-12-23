@@ -839,3 +839,83 @@ describe('the options for a further passkey (T-2016)', () => {
     });
   }
 });
+
+// TST-AUTH-001 and TST-AUTH-006: a credential id that is stored keeps its account, its key and its counter, whoever sends it again.
+describe('a stored passkey keeps its account (T-2017)', () => {
+  let db: TestDatabase;
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  beforeAll(async () => {
+    db = await createTestDatabase();
+  });
+  afterAll(async () => db.close());
+
+  const taken = { code: 'IDEMPOTENCY_CONFLICT', message: 'That passkey is already on your account' };
+  const kinds: [string, () => InMemoryIdentityRepository | PostgresIdentityRepository][] = [
+    ['in memory', () => new InMemoryIdentityRepository()],
+    ['Postgres (PGlite)', () => new PostgresIdentityRepository(db, pii)],
+  ];
+  let seq = 0;
+
+  for (const [name, make] of kinds) {
+    describe(name, () => {
+      async function stack() {
+        const clock = fixedClock() as AdvanceableClock;
+        const repo = make();
+        const port = new AuthSimulator(clock);
+        const otp = new OtpService(port, repo, clock);
+        const tokens = new TokenService(repo, await generateSigningKey(), { issuer: 'https://api.zuz.example', audience: 'https://api.zuz.example', clock });
+        const events = new MemoryAuthEvents();
+        const passkeys = new PasskeyService(port, repo, tokens, clock, otp, undefined, events);
+        const newPhone = () => `+97250${String(5_000_000 + ++seq)}`;
+        const member = await registerUser({ otp, passkeys }, newPhone());
+        return { repo, otp, passkeys, events, newPhone, device: member.device, principal: await tokens.verifyAccess(member.tokens.accessToken) };
+      }
+
+      it('a sign-up with a stored credential id writes no account, and the same OTP session then signs up with a new one', async () => {
+        const s = await stack();
+        const phone = s.newPhone();
+        const { otpId } = await s.otp.start({ phone, locale: 'en' });
+        const otpSessionToken = (await s.otp.verify({ otpId, code: SIM_OTP_CODE, purpose: 'register' })).otpSessionToken!;
+        const input = { otpSessionToken, deviceId: 'pixel-1', deviceName: 'Pixel' };
+        const signUp = async (device: SimPasskeyDevice) => s.passkeys.register({ ...input, response: await device.register((await s.passkeys.register(input)).options!) });
+        const stored = await s.repo.findPasskey(s.device.credentialId);
+
+        await expect(signUp(s.device)).rejects.toMatchObject(taken);
+        expect(await s.repo.findUserByPhone(phone)).toBeUndefined();
+        expect(await s.repo.findPasskey(s.device.credentialId)).toEqual(stored);
+        expect((await s.repo.findOtpSession(otpSessionToken))?.purpose).toBe('register');
+
+        const done = await signUp(new SimPasskeyDevice());
+        expect(done.tokens?.accessToken).toBeTruthy();
+        const user = (await s.repo.findUserByPhone(phone))!;
+        expect((await s.repo.listPasskeys(user.partyId)).map((p) => p.credentialId)).toEqual([done.credentialId]);
+      });
+
+      it('two further registrations of one credential id at the same moment: one is stored, the other gets the 409 and writes no device', async () => {
+        const s = await stack();
+        const device = new SimPasskeyDevice();
+        const begin = async (deviceId: string) => {
+          const input = { principal: s.principal, deviceId, deviceName: deviceId };
+          return { ...input, response: await device.register((await s.passkeys.register(input)).options!) };
+        };
+        const inputs = [await begin('pixel-1'), await begin('mac-1')];
+        // Neither writes before both have looked for the credential.
+        let waiting = 0;
+        let release!: () => void;
+        const both = new Promise<void>((r) => (release = r));
+        s.events.emit = async () => {
+          if (++waiting === inputs.length) release();
+          await both;
+        };
+        const outs = await Promise.allSettled(inputs.map((i) => s.passkeys.register(i)));
+        expect(waiting).toBe(2);
+        const lost = outs.filter((o): o is PromiseRejectedResult => o.status === 'rejected');
+        expect(lost.map((o) => o.reason)).toEqual([expect.objectContaining(taken)]);
+        const won = inputs[outs.findIndex((o) => o.status === 'fulfilled')]!;
+        const row = await s.repo.findPasskey(device.credentialId);
+        expect([row?.deviceId, row?.publicKey]).toEqual([won.deviceId, won.response.publicKey]);
+        expect((await s.repo.listDevices(s.principal.partyId)).map((d) => d.deviceId).sort()).toEqual(['iphone-1', won.deviceId].sort());
+      });
+    });
+  }
+});

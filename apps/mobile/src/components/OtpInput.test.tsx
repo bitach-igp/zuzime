@@ -4,6 +4,8 @@
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { mobileTheme } from '@zuz/tokens';
+import { ThemeOverrideProvider } from '../theme.ts';
 import { codeFrom, OtpInput } from './OtpInput.tsx';
 
 afterEach(cleanup);
@@ -149,5 +151,31 @@ describe('layout and accessibility', () => {
   it('announces the error', () => {
     render(<Harness error="Wrong code" />);
     expect(screen.getByRole('alert').textContent).toBe('Wrong code');
+  });
+});
+
+describe('the boxes look as the fields do (T-1949, TST-UX-001)', () => {
+  const rgb = (hex: string) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(', ')})`;
+  const boxes = () =>
+    Array.from((input().previousElementSibling as HTMLElement).children).map((box) => {
+      const s = getComputedStyle(box);
+      return [s.backgroundColor, s.borderTopLeftRadius, s.borderTopWidth, s.borderTopColor];
+    });
+
+  it.each(['light', 'dark'] as const)('%s: surface fill, radius 14, a strong line; the box for the next digit has the focus line', (mode) => {
+    const th = mobileTheme[mode];
+    render(
+      <ThemeOverrideProvider value={mode}>
+        <Harness start="12" />
+      </ThemeOverrideProvider>,
+    );
+    const rest = [rgb(th.color.bg.surface), '14px', '1.5px', rgb(th.color.border.strong)];
+    expect(boxes()).toEqual([rest, rest, [rgb(th.color.bg.surface), '14px', '2px', rgb(th.color.border.focus)], rest, rest, rest]);
+  });
+
+  it('every box takes the danger line on an error', () => {
+    render(<Harness error="Wrong code" />);
+    const th = mobileTheme.light;
+    expect(boxes()).toEqual(Array.from({ length: 6 }, () => [rgb(th.color.bg.surface), '14px', `${th.borderWidth.error}px`, rgb(th.color.status.danger)]));
   });
 });

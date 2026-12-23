@@ -317,6 +317,30 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
     expect(await rows(to)).toEqual([]);
   });
 
+  it("a closure's refund is one payout row out from the moment it is set aside; given back, a reversal row in; the rows add up at every point (T-2011)", async () => {
+    const funding = host.simulators.funding;
+    const slow = (who: Person, minor: bigint) => runLoad(il.services.loads, { payerPartyId: who.partyId, memberPartyId: who.partyId, method: 'card', amount: money(minor, 'ILS'), paymentMethodId: 'pm_slowrefund' }, key('load'), now);
+    const adds = async (who: Person, left: bigint) => expect(await sums(who.wallet.ILS, 'ILS', 2)).toEqual({ rows: left, balance: left });
+    for (const outcome of ['succeeded', 'failed'] as const) {
+      const who = await person();
+      await slow(who, 7_000n);
+      tick();
+      expect((await il.services.closure.close(who.partyId, now)).state).toBe('refunding');
+      const under = ['payout out 7000 settled', 'load in 7000 settled'];
+      expect(brief(await rows(who))).toEqual(under);
+      await adds(who, 0n);
+      // Money that came in meanwhile keeps the account open.
+      await load(who, 600n, 'ILS');
+      under.unshift('load in 600 settled');
+      const refund = (await store.query<{ id: string }>(`select x.external_id as id from ops.external_ref x join ops.transfer t on t.id = x.entity_id where x.entity_type = 'refund' and t.from_party_id = $1`, [who.partyId])).rows[0]!.id;
+      funding.settleRefund(refund, outcome);
+      tick();
+      expect((await il.services.closure.status(who.partyId, now)).state).toBe(outcome === 'failed' ? 'blocked' : 'open');
+      expect(brief(await rows(who))).toEqual(outcome === 'failed' ? ['reversal in 7000 settled', ...under] : under);
+      await adds(who, outcome === 'failed' ? 7_600n : 600n);
+    }
+  });
+
   describe('P2P rows (T-1748, REQ-WAL-008, REQ-PAY-003)', () => {
     const HOURS = 3_600_000;
     /** What the member's own route answers for one of their purses. */
@@ -869,6 +893,8 @@ describe('every journal kind the code posts is placed (TST-WAL-008, T-1891)', ()
     const placed = [...Object.keys(KIND), ...FOLDED, ...OFF_WALLET];
     expect([...posted].filter(([kind]) => !placed.includes(kind))).toEqual([]);
     expect(new Set(placed).size).toBe(placed.length);
+    // The set-aside of a closure's refund has the word of the refund (T-2011).
+    expect([posted.has('refund_hold'), KIND['refund_hold']]).toEqual([true, KIND['refund']]);
     expect([...posted.keys()]).toEqual(expect.arrayContaining(['load', 'load_release', 'p2p_release', 'auth_hold', 'card_clearing', 'auth_release', 'reversal']));
   });
 });

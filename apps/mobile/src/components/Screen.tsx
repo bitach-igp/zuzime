@@ -1,5 +1,6 @@
 // Screen scaffold: canvas background, 20 gutters, scrolls, keyboard-safe, optional pinned footer, inside the phone's safe areas. The
 // header (T-1943) is a back button when the layout gives one (`useBack`), the title beside it and an optional `headerEnd` at the far side.
+// A long word of the title gets smaller with large text and is never broken inside itself, as in a row (T-1954).
 import { Children, createContext, isValidElement, useContext, useEffect, useState, type ReactNode } from 'react';
 import { Keyboard, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, useWindowDimensions, View, type ViewStyle } from 'react-native';
 import { BLOCK_MS } from '../flow-end.ts';
@@ -8,7 +9,8 @@ import { useInsets } from '../insets';
 import { useBack } from '../navigation.ts';
 import { useTheme } from '../theme.ts';
 import { Icon } from './Icon.tsx';
-import { ListRow } from './ListRow.tsx';
+import type { IconName } from './icons.generated.ts';
+import { ListRow, Words } from './ListRow.tsx';
 import { scaledLineHeight, Txt } from './Txt.tsx';
 
 /** True where something above the screen, or below it (the tab bar), already keeps clear of that edge: the screen then does not. */
@@ -18,7 +20,7 @@ export const BottomTakenContext = createContext(false);
 export const AboveContext = createContext(0);
 
 /** `writing`, for `BLOCK_MS` at most: a call that never answers does not hold the member, as for a send (T-1957). */
-function useHeld(writing: boolean): boolean {
+export function useHeld(writing: boolean): boolean {
   const [waited, setWaited] = useState(false);
   useEffect(() => {
     if (!writing) return;
@@ -76,13 +78,15 @@ export function Screen({ title, subtitle, titleTestID, headerEnd, children, foot
   const taken = useContext(BottomTakenContext);
   const keyboard = useKeyboardOpen();
   const bottom = taken || keyboard ? 0 : insets.bottom;
-  const { fontScale } = useWindowDimensions();
+  const { width, fontScale } = useWindowDimensions();
   const held = useHeld(writing);
   const off = back !== undefined && (back.off || held);
   const gutter = th.layout.gutter.mobile;
   // The title's first line and the 44-point button share a middle, whichever is the higher with the text size.
   const line = scaledLineHeight(th.typography.title1.lineHeight, fontScale);
   const beside = back !== undefined || headerEnd !== undefined;
+  // The points the title has: less the gutters and the button on either side of it (T-1954).
+  const room = width - 2 * gutter - (back ? th.size.touch - th.space[3] + th.space[2] : 0) - (headerEnd !== undefined ? th.size.touch + th.space[2] : 0);
   // On native the row mirrors with I18nManager. react-native-web needs `dir`, which also turns `marginStart` to the right side.
   const webDirection: object = Platform.OS === 'web' ? { dir: locale === 'he' ? 'rtl' : 'ltr' } : {};
   const canvas: ViewStyle = { backgroundColor: th.color.bg.canvas };
@@ -110,9 +114,7 @@ export function Screen({ title, subtitle, titleTestID, headerEnd, children, foot
               </Pressable>
             ) : null}
             <View style={[styles.title, { paddingTop: beside ? Math.max(0, (th.size.touch - line) / 2) : 0 }]}>
-              <Txt variant="title1" accessibilityRole="header" testID={titleTestID}>
-                {title}
-              </Txt>
+              <Words text={title} room={room} variant="title1" accessibilityRole="header" testID={titleTestID} />
             </View>
             {headerEnd !== undefined ? <View style={[styles.middle, { minHeight: th.size.touch, marginTop: Math.max(0, (line - th.size.touch) / 2) }]}>{headerEnd}</View> : null}
           </View>
@@ -164,11 +166,14 @@ export function Card({ children, testID }: { children: ReactNode; testID?: strin
   );
 }
 
-export function EmptyState({ title, body, action }: { title: string; body: string; action?: ReactNode }) {
+/** An icon in a tinted circle (the screen's own, or a sheet of paper), then what is empty and what to do (T-1949). */
+export function EmptyState({ title, body, action, icon = 'file-text' }: { title: string; body: string; action?: ReactNode; icon?: IconName }) {
   const th = useTheme();
   return (
     <View style={{ alignItems: 'center', gap: th.space[3], paddingVertical: th.space[8] }} accessibilityRole="summary">
-      <View accessibilityElementsHidden style={{ width: 120, height: 120, borderRadius: th.radius.full, backgroundColor: th.color.tint.blue.fill }} />
+      <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden style={{ width: 120, height: 120, borderRadius: th.radius.full, backgroundColor: th.color.tint.blue.fill, alignItems: 'center', justifyContent: 'center' }}>
+        <Icon name={icon} size={th.icon.size.lg} color={th.color.tint.blue.ink} />
+      </View>
       <Txt variant="title2" style={{ textAlign: 'center' }}>
         {title}
       </Txt>

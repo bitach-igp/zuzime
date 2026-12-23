@@ -81,7 +81,8 @@ export class ReconJob {
     //   each pointing at an `ops.transfer`; what we booked against the partner is the net of the transfer's postings on partner_settlement
     //   (+ for a charge, - for a refund; a held load whose hold was reversed nets to zero and is not ours). Only transfers with a journal
     //   on the Israel business day are expected on that day's statement, but a statement row we know from another day is still compared
-    //   (a charge settling a minute either side of midnight is a match, not a pair of breaks);
+    //   (a charge settling a minute either side of midnight is a match, not a pair of breaks). The set-aside of a refund is no such journal:
+    //   it moves the member's own money before the partner is asked, and the refund may be paid on a later day (T-2011);
     // - a `journal` ref pointing straight at a journal, whose positive postings are the amount (the original shape, kept for callers that write it).
     const { from, to } = businessDayWindow(statementDate);
     const ids = partnerTxns.map((t) => t.externalId);
@@ -92,7 +93,7 @@ export class ReconJob {
     const funding = await this.db.query<Ours>(
       `with cand as (
          select r.external_id, r.entity_id,
-                exists (select 1 from ledger.journal w where w.transfer_id = r.entity_id and w.effective_at >= $2 and w.effective_at < $3) as in_window
+                exists (select 1 from ledger.journal w where w.transfer_id = r.entity_id and w.kind <> 'refund_hold' and w.effective_at >= $2 and w.effective_at < $3) as in_window
            from ops.external_ref r
            join ops.transfer t on t.id = r.entity_id and t.kind in ('load', 'refund')
           where r.entity_type in ('transfer', 'refund') and r.provider = $1
