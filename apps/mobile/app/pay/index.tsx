@@ -184,11 +184,11 @@ export function PayHomeView({ model, me }: { model: PayModel; me: string }) {
         ))}
       </Card>
       <Card>
-        <ListRow title={t('pay.home.request', locale)} onPress={() => router.push('/pay/request')} testID="pay-request" />
-        <ListRow title={t('pay.home.split', locale)} onPress={() => router.push('/pay/split')} testID="pay-split" />
-        {s.canScan ? <ListRow title={t('pay.home.scan', locale)} onPress={() => void model.scan()} testID="pay-scan" /> : null}
-        <ListRow title={t('pay.home.myCode', locale)} onPress={() => router.push('/pay/qr')} testID="pay-qr" />
-        <ListRow title={t('pay.home.inbox', locale)} {...(owed ? { trailing: t('pay.home.inboxOwed', locale, { n: owed }) } : {})} onPress={() => router.push('/pay/inbox')} testID="pay-inbox" last />
+        <ListRow title={t('pay.home.request', locale)} icon={{ name: 'arrow-down-left', tint: 'green' }} onPress={() => router.push('/pay/request')} testID="pay-request" />
+        <ListRow title={t('pay.home.split', locale)} icon={{ name: 'users', tint: 'pink' }} onPress={() => router.push('/pay/split')} testID="pay-split" />
+        {s.canScan ? <ListRow title={t('pay.home.scan', locale)} icon={{ name: 'scan-line', tint: 'blue' }} onPress={() => void model.scan()} testID="pay-scan" /> : null}
+        <ListRow title={t('pay.home.myCode', locale)} icon={{ name: 'qr-code', tint: 'blue' }} onPress={() => router.push('/pay/qr')} testID="pay-qr" />
+        <ListRow title={t('pay.home.inbox', locale)} icon={{ name: 'bell', tint: 'orange' }} {...(owed ? { value: t('pay.home.inboxOwed', locale, { n: owed }) } : {})} onPress={() => router.push('/pay/inbox')} testID="pay-inbox" last />
       </Card>
     </Screen>
   );

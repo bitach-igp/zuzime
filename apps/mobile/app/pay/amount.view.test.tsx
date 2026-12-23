@@ -336,7 +336,13 @@ describe.each(['en', 'he'] as const)('M14 the note (TST-PAY-001, %s)', (locale) 
     act(() => void note().focus());
     expect(shown()).toHaveLength(1);
     act(() => void note().blur());
-    expect(shown()).toHaveLength(0);
+    // T-1952: the line keeps its place, unseen, so that nothing under it moves while a button is pressed.
+    expect(shown()).toHaveLength(1);
+    expect(shown()[0]!.style.opacity).toBe('0');
+    expect(shown()[0]!.getAttribute('aria-hidden')).toBe('true');
+    act(() => void note().focus());
+    expect(shown()[0]!.style.opacity).toBe('');
+    act(() => void note().blur());
     fireEvent.change(note(), { target: { value: 'x' } });
     expect(shown()).toHaveLength(1);
     expect(described()).toBe(help);

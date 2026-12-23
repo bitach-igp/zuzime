@@ -85,8 +85,10 @@ describe.each(['en', 'he'] as const)('WhoView send again notice (%s, T-1392)', (
     // The prefilled text is the value of the field and nowhere else on the screen.
     expect(screen.queryByText('Avi Cohen')).toBeNull();
     expect(screen.queryByText('Camp in the north')).toBeNull();
-    expect(screen.getByTestId('who-category-camper').textContent).toContain('✓');
-    expect(screen.getByTestId('who-basis-volunteering').textContent).toContain('✓');
+    expect(screen.getByTestId('who-category-camper').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('who-basis-volunteering').getAttribute('aria-pressed')).toBe('true');
+    // T-1952: the mark is an icon, not a character in the row.
+    expect(screen.getByTestId('screen-pay-who').textContent).not.toContain('✓');
     // All five are answered, so Next is open, but only the sender's tap moves on.
     expect(disabled()).toBe(false);
   });

@@ -5,10 +5,15 @@
 // resolved them ("Avi E.", or "a Zuz member"), never by id. T-1185: the context block is left out when the wizard's `who` step collected it.
 // T-1186: with the wizard on the old context card never shows (the `who` screen asks all five), the sheet gives a one-line summary of the steps, and a conflict on the key shows a calm notice.
 import { useEffect, useState } from 'react';
+import { Platform, useWindowDimensions, View } from 'react-native';
+import { amountSize } from '../../src/components/AmountEntry.tsx';
+import { PersonRow } from '../../src/components/PersonRow.tsx';
+import { scaledLineHeight } from '../../src/components/Txt.tsx';
 import { Banner, Button, Card, ListRow, Screen, TextField, Txt } from '../../src/components/index.ts';
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { t, useLocale, type CopyKey } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { useTheme } from '../../src/theme.ts';
 import { PerDiemNotice, usePayModel } from './index.tsx';
 import { CONTEXT_CATEGORIES, CONTEXT_CONNECTION_MAX, convertedTo, formatMoney, fromPerDiem, oneStop, parseAmount, recipientLabel, type PayModel } from './pay.model.ts';
 
@@ -39,7 +44,7 @@ export function ConfirmView({ model }: { model: PayModel }) {
   const held = s.result?.state === 'pending_hold';
   const done = s.result !== undefined && !held;
   const orgName = s.who.organizations.items.find((o) => o.id === s.who.organizationId)?.name;
-  const summary = s.who.enabled && s.who.collected && s.context.category !== undefined && s.who.basis !== undefined ? [s.who.name.trim(), t(`profile.category.${s.context.category}`, locale), t(`pay.basis.${s.who.basis}`, locale), orgName, amount].filter((x): x is string => !!x).join(' · ') : undefined;
+  const summary = s.who.enabled && s.who.collected && s.context.category !== undefined && s.who.basis !== undefined ? [s.who.name.trim(), t(`profile.category.${s.context.category}`, locale), t(`pay.basis.${s.who.basis}`, locale), orgName, amount].filter((x): x is string => !!x) : undefined;
   const orgs = s.who.organizations;
   const orgBlocked = s.who.enabled && s.who.collected && !done && !held && (orgs.status === 'failed' || (orgs.status === 'ready' && orgs.items.length === 0));
   const account = fromPerDiem(s);
@@ -100,42 +105,12 @@ export function ConfirmView({ model }: { model: PayModel }) {
         )
       }
     >
-      <PerDiemNotice model={model} />
-      {stopped && awaited ? <Banner tone="info" body={t('pay.perDiem.stillPending', locale)} testID="confirm-still-pending" /> : null}
-      {row ? (
-        <Txt tone="secondary" testID="confirm-source">
-          {t('pay.perDiem.from', locale, { institution: `\u2068${row.institutionName}\u2069` })}
-        </Txt>
-      ) : null}
-      {account && !row && !sourceProblem && !over && !ended && !nothing && s.result === undefined ? (
-        <Txt tone="secondary" testID="confirm-source">
-          {t('pay.perDiem.asking', locale)}
-        </Txt>
-      ) : null}
-      {sourceProblem ? (
+      {nothing ? null : (
         <>
-          <Banner tone="warning" body={t(sourceProblem, locale)} testID={`confirm-source-${s.perDiemList === 'failed' ? 'failed' : !row ? 'gone' : row.reach === 'failed' ? 'unchecked' : 'unreachable'}`} />
-          {failedRead ? <Button label={t('pay.perDiem.retry', locale)} variant="secondary" onPress={() => void model.loadPerDiems()} testID="confirm-source-retry" /> : null}
-          <Button label={t('pay.perDiem.chooseSource', locale)} variant="secondary" onPress={model.chooseSource} testID="confirm-source-choose" />
+          <PersonRow name={s.recipientName} testID="confirm-person" changeTestID="confirm-change" />
+          <HeroAmount text={amount} />
         </>
-      ) : null}
-      {nothing ? <Banner tone="info" body={t(s.unanswered ? 'pay.amount.unanswered' : s.unchecked ? 'pay.unchecked' : 'pay.confirm.nothing', locale)} testID="confirm-nothing" /> : null}
-      {s.needsStepUp ? <Banner tone="info" body={t('pay.confirm.stepUp', locale)} testID="confirm-stepup" /> : null}
-      {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="confirm-error" /> : null}
-      {s.error?.key === 'pay.who.refused' ? <Button label={t('pay.who.back', locale)} variant="secondary" onPress={model.backToWho} testID="confirm-back-to-who" /> : null}
-      {orgBlocked ? (
-        <>
-          <Banner tone="warning" body={t(orgs.status === 'failed' ? 'pay.org.failed' : 'pay.org.empty', locale)} testID="confirm-org-unavailable" />
-          <Button label={t('pay.org.retry', locale)} variant="secondary" onPress={() => void model.loadOrganizations()} testID="confirm-org-retry" />
-        </>
-      ) : null}
-      {summary && !done && !held ? (
-        <Txt variant="caption" tone="secondary" testID="confirm-summary">
-          {summary}
-        </Txt>
-      ) : null}
-      {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="confirm-notice" /> : null}
-      {held && s.result?.holdReleasesAt ? <Banner tone="warning" body={t('pay.hold.banner', locale, { until: new Date(s.result.holdReleasesAt).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US') })} testID="confirm-hold" /> : null}
+      )}
       {willReceive ? (
         <Card testID="confirm-receives">
           <Txt variant="headline">{t('pay.confirm.receives', locale, { received: formatMoney(willReceive, locale) })}</Txt>
@@ -158,6 +133,38 @@ export function ConfirmView({ model }: { model: PayModel }) {
           <Txt variant="headline">{formatMoney(received, locale)}</Txt>
         </Card>
       ) : null}
+      {row ? (
+        <Txt tone="secondary" testID="confirm-source">
+          {t('pay.perDiem.from', locale, { institution: `\u2068${row.institutionName}\u2069` })}
+        </Txt>
+      ) : null}
+      {account && !row && !sourceProblem && !over && !ended && !nothing && s.result === undefined ? (
+        <Txt tone="secondary" testID="confirm-source">
+          {t('pay.perDiem.asking', locale)}
+        </Txt>
+      ) : null}
+      {summary && !done && !held ? <Labels items={summary} testID="confirm-summary" /> : null}
+      <PerDiemNotice model={model} />
+      {stopped && awaited ? <Banner tone="info" body={t('pay.perDiem.stillPending', locale)} testID="confirm-still-pending" /> : null}
+      {sourceProblem ? (
+        <>
+          <Banner tone="warning" body={t(sourceProblem, locale)} testID={`confirm-source-${s.perDiemList === 'failed' ? 'failed' : !row ? 'gone' : row.reach === 'failed' ? 'unchecked' : 'unreachable'}`} />
+          {failedRead ? <Button label={t('pay.perDiem.retry', locale)} variant="secondary" onPress={() => void model.loadPerDiems()} testID="confirm-source-retry" /> : null}
+          <Button label={t('pay.perDiem.chooseSource', locale)} variant="secondary" onPress={model.chooseSource} testID="confirm-source-choose" />
+        </>
+      ) : null}
+      {nothing ? <Banner tone="info" body={t(s.unanswered ? 'pay.amount.unanswered' : s.unchecked ? 'pay.unchecked' : 'pay.confirm.nothing', locale)} testID="confirm-nothing" /> : null}
+      {s.needsStepUp ? <Banner tone="info" body={t('pay.confirm.stepUp', locale)} testID="confirm-stepup" /> : null}
+      {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="confirm-error" /> : null}
+      {s.error?.key === 'pay.who.refused' ? <Button label={t('pay.who.back', locale)} variant="secondary" onPress={model.backToWho} testID="confirm-back-to-who" /> : null}
+      {orgBlocked ? (
+        <>
+          <Banner tone="warning" body={t(orgs.status === 'failed' ? 'pay.org.failed' : 'pay.org.empty', locale)} testID="confirm-org-unavailable" />
+          <Button label={t('pay.org.retry', locale)} variant="secondary" onPress={() => void model.loadOrganizations()} testID="confirm-org-retry" />
+        </>
+      ) : null}
+      {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="confirm-notice" /> : null}
+      {held && s.result?.holdReleasesAt ? <Banner tone="warning" body={t('pay.hold.banner', locale, { until: new Date(s.result.holdReleasesAt).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US') })} testID="confirm-hold" /> : null}
       {s.context.enabled && !s.who.enabled && !done && !held ? (
         <Card testID="confirm-context">
           <Txt variant="headline">{t('pay.context.title', locale)}</Txt>
@@ -168,7 +175,7 @@ export function ConfirmView({ model }: { model: PayModel }) {
             {t('pay.context.category', locale)}
           </Txt>
           {CONTEXT_CATEGORIES.map((c, i) => (
-            <ListRow key={c} title={t(`profile.category.${c}`, locale)} {...(s.context.category === c ? { trailing: '✓' } : {})} onPress={() => model.setContextCategory(c)} accessibilityState={{ selected: s.context.category === c }} accessibilityLabel={t(`profile.category.${c}`, locale)} testID={`context-category-${c}`} last={i === CONTEXT_CATEGORIES.length - 1} />
+            <ListRow key={c} title={t(`profile.category.${c}`, locale)} selected={s.context.category === c} onPress={() => model.setContextCategory(c)} accessibilityLabel={t(`profile.category.${c}`, locale)} testID={`context-category-${c}`} last={i === CONTEXT_CATEGORIES.length - 1} />
           ))}
           {s.context.problem === 'category' ? (
             <Txt variant="caption" tone="danger" accessibilityRole="alert" accessibilityLiveRegion="polite">
@@ -191,5 +198,38 @@ export function ConfirmView({ model }: { model: PayModel }) {
         </Card>
       ) : null}
     </Screen>
+  );
+}
+
+/** The amount the sheet is about, large, and on one line whatever its length and the text size: a number is never broken. */
+function HeroAmount({ text }: { text: string }) {
+  const th = useTheme();
+  const { width, fontScale } = useWindowDimensions();
+  const type = th.typography.moneyHero;
+  const size = amountSize(text, type.fontSize, width - 2 * th.layout.gutter.mobile, fontScale);
+  return (
+    <Txt variant="moneyHero" testID="confirm-amount" style={[{ textAlign: 'center', fontSize: size, lineHeight: scaledLineHeight(Math.ceil((size * type.lineHeight) / type.fontSize), fontScale), letterSpacing: (size * type.letterSpacing) / type.fontSize }, ONE_LINE]}>
+      {text}
+    </Txt>
+  );
+}
+const ONE_LINE = Platform.OS === 'web' ? ({ whiteSpace: 'nowrap' } as object) : null;
+
+/** What the member said on the steps before, each answer a label of its own; they wrap as a line of them. */
+function Labels({ items, testID }: { items: readonly string[]; testID: string }) {
+  const th = useTheme();
+  const locale = useLocale();
+  // On native the row mirrors with I18nManager; react-native-web needs the direction.
+  const webDirection = Platform.OS === 'web' ? { direction: locale === 'he' ? ('rtl' as const) : ('ltr' as const) } : null;
+  return (
+    <View testID={testID} style={[{ flexDirection: 'row', flexWrap: 'wrap', gap: th.space[2] }, webDirection]}>
+      {items.map((x, i) => (
+        <View key={i} style={{ flexShrink: 1, maxWidth: '100%', backgroundColor: th.color.bg.surface, borderRadius: th.radius.md, paddingHorizontal: th.space[3], paddingVertical: th.space[1] }}>
+          <Txt variant="caption" tone="secondary">
+            {x}
+          </Txt>
+        </View>
+      ))}
+    </View>
   );
 }

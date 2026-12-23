@@ -139,3 +139,19 @@ describe.each(['en', 'he'] as const)('InboxView who is asking (T-1751, REQ-PAY-0
     expect(text.split(by.replace('{name}', '')).length - 1).toBe(2);
   });
 });
+
+describe.each(['en', 'he'] as const)('accept and decline say who and how much (%s, T-1952, TST-UX-001)', (locale) => {
+  it('names each button, so two requests are told apart', async () => {
+    const big = { ...row('big', BOB), requesterName: 'Dana L.', amount: { minor: '9900', currency: 'ILS' as const } };
+    await mount(locale, [{ ...row('owed', BOB), requesterName: 'Avi E.' }, big]);
+    for (const [id, r] of [['owed', { ...row('owed', BOB), requesterName: 'Avi E.' }], ['big', big]] as const) {
+      const amount = formatMoney(r.amount, locale);
+      const name = (kind: string) => screen.getByTestId(`inbox-${kind}-${id}`).getAttribute('aria-label');
+      expect(name('pay')).toBe(`${COPY[locale]['pay.inbox.pay'].replace('{amount}', amount)}. ${askLine(r, locale)}`);
+      expect(name('decline')).toBe(`${COPY[locale]['pay.inbox.decline']}. ${askLine(r, locale)}`);
+      // What is seen stays short.
+      expect(screen.getByTestId(`inbox-decline-${id}`).textContent).toBe(COPY[locale]['pay.inbox.decline']);
+    }
+    expect(screen.getByRole('heading', { name: COPY[locale]['pay.inbox.owed'] })).toBeTruthy();
+  });
+});
