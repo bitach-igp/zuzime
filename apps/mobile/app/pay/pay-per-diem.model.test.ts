@@ -95,7 +95,7 @@ const lines = (s: PayState, locale: 'en' | 'he' = 'en') => {
   const kept = s.lock && 'kept' in s.lock ? s.lock.kept : undefined;
   if (!kept) return [];
   const send = kept.outcome.kind === 'sent' ? (s.diemNow?.[kept.outcome.send.id] ?? kept.outcome.send) : undefined;
-  return diemLines(kept.outcome, send, locale).map((l) => t(l.key, locale, l.vars));
+  return diemLines(kept.outcome, send, locale, false).map((l) => t(l.key, locale, l.vars));
 };
 const keptId = (s: PayState) => (s.lock && 'kept' in s.lock ? s.lock.kept?.id : undefined);
 /** A sheet for one per-diem send of $50, opened. */
@@ -302,7 +302,7 @@ describe('with a key open (TST-PAY-005)', () => {
     w.world.close = refusal('IDEMPOTENCY_CONFLICT', 409, { reason: 'other_operation' });
     await w.m.diemCheck();
     for (const locale of ['en', 'he'] as const) expect(lines(w.m.store.get(), locale)).toEqual([COPY[locale]['pay.perDiem.lookFirst']]);
-    expect(diemLines({ kind: 'one_settled' }, undefined, 'en').map((l) => l.key)).toEqual(['pay.perDiem.oneSettled']);
+    expect(diemLines({ kind: 'one_settled' }, undefined, 'en', false).map((l) => l.key)).toEqual(['pay.perDiem.oneSettled']);
     expect(COPY.en['pay.perDiem.oneSettled']).not.toMatch(/nothing was sent/i);
   });
 
@@ -369,7 +369,7 @@ describe('every other answer of the service (T-1738 item 6)', () => {
 
 describe('the bank’s answer (REQ-PAY-003)', () => {
   it.each(['en', 'he'] as const)('each state has its line, and only settled says sent (%s)', (locale) => {
-    const say = (state: string, extra: Partial<PerDiemSend> = {}) => diemLines({ kind: 'sent', send: sendOf(state, extra) }, sendOf(state, extra), locale).map((l) => t(l.key, locale, l.vars)).join(' ');
+    const say = (state: string, extra: Partial<PerDiemSend> = {}) => diemLines({ kind: 'sent', send: sendOf(state, extra) }, sendOf(state, extra), locale, false).map((l) => t(l.key, locale, l.vars)).join(' ');
     const key = { settled: 'pay.perDiem.settled', pending: 'pay.perDiem.pending', held: 'pay.perDiem.held', failed: 'pay.perDiem.failed', returned: 'pay.perDiem.returned', in_review: 'pay.perDiem.inReview', cancelled: 'pay.perDiem.cancelled' } as const;
     for (const [state, k] of Object.entries(key)) expect(say(state, { holdReleasesAt: '2026-12-24T09:00:00Z' })).toContain(COPY[locale][k].split('{')[0]);
     expect(say('something_new')).toBe(say('pending'));
@@ -378,11 +378,11 @@ describe('the bank’s answer (REQ-PAY-003)', () => {
   });
 
   it.each(['INSUFFICIENT_FUNDS', 'SENDER_ACCOUNT_UNAVAILABLE', 'RECIPIENT_UNAVAILABLE', 'NOT_SENT', 'RECOVERY_HOLD'] as const)('%s has its own words', (code) => {
-    expect(diemLines({ kind: 'sent', send: sendOf('failed') }, sendOf('failed', { failureCode: code }), 'en').map((l) => l.key)).toEqual([`pay.perDiem.failed.${code}`]);
+    expect(diemLines({ kind: 'sent', send: sendOf('failed') }, sendOf('failed', { failureCode: code }), 'en', false).map((l) => l.key)).toEqual([`pay.perDiem.failed.${code}`]);
   });
 
   it('a cancelled send carries the recovery words when it has that code, and lookFirst is added', () => {
-    expect(diemLines({ kind: 'sent', send: sendOf('cancelled'), lookFirst: true }, sendOf('cancelled', { failureCode: 'RECOVERY_HOLD' }), 'en').map((l) => l.key)).toEqual(['pay.perDiem.failed.RECOVERY_HOLD', 'pay.perDiem.lookFirst']);
+    expect(diemLines({ kind: 'sent', send: sendOf('cancelled'), lookFirst: true }, sendOf('cancelled', { failureCode: 'RECOVERY_HOLD' }), 'en', false).map((l) => l.key)).toEqual(['pay.perDiem.failed.RECOVERY_HOLD', 'pay.perDiem.lookFirst']);
   });
 
   it('a 422 usd_only says this member does not receive dollars', async () => {
@@ -685,7 +685,7 @@ describe('after a key is settled (review 4)', () => {
     ['unavailable', refusal('PROVIDER_UNAVAILABLE', 503), 'pay.perDiem.refused.unavailable'],
   ] as const)('a per-diem refusal (%s) has its own words', (_n, error, key) => {
     for (const locale of ['en', 'he'] as const) {
-      const said = diemLines({ kind: 'nothing_sent', problem: error.problem }, undefined, locale).map((l) => t(l.key, locale, l.vars));
+      const said = diemLines({ kind: 'nothing_sent', problem: error.problem }, undefined, locale, false).map((l) => t(l.key, locale, l.vars));
       expect(said[0]).toBe((COPY[locale] as Record<string, string>)[key]);
       expect(said.join(' ')).not.toMatch(/purse|request|ארנק|הבקשה/i);
     }
