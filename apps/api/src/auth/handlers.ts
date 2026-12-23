@@ -1,10 +1,10 @@
 // HTTP handlers for the auth operations in contracts/openapi.yaml (startOtp, verifyOtp,
-// registerPasskey, authenticatePasskey, refreshToken, stepUp) plus the bearer middleware every
+// registerPasskey, authenticatePasskey, refreshToken, signOut, stepUp) plus the bearer middleware every
 // other module uses. Handlers are pure functions over HttpRequest; see ../http.ts.
 import { DomainError } from '@zuz/domain';
 import type { PasskeyAuthenticationResponse, PasskeyRegistrationResponse } from '@zuz/ports';
 import { clientIp, rateBucketOf } from '../client-ip.ts';
-import { created, ok, requirePrincipal, route, type Handler, type HttpRequest, type Principal } from '../http.ts';
+import { created, noContent, ok, requirePrincipal, route, type Handler, type HttpRequest, type Principal } from '../http.ts';
 import type { CeremonyRateLimiter } from './rate-limit.ts';
 import type { OtpService } from './otp.ts';
 import type { PasskeyService } from './passkeys.ts';
@@ -15,6 +15,8 @@ import type { TokenService } from './tokens.ts';
 /** The per-address bucket and limit of `startOtp` (T-1692). */
 const OTP_START_BUCKET = 'identity.auth_rate_bucket.otp_start';
 const OTP_STARTS_PER_MINUTE = 10;
+/** The per-address bucket of `signOut` (T-1742): its own, so signing out and signing in never use up each other's calls. */
+const SIGN_OUT_BUCKET = 'identity.auth_rate_bucket.sign_out';
 
 export interface AuthDeps {
   otp: OtpService;
@@ -22,7 +24,7 @@ export interface AuthDeps {
   recovery: RecoveryService;
   tokens: TokenService;
   stepUp: StepUpService;
-  /** The per-address limit shared by registerPasskey, authenticatePasskey and stepUp (T-1229); `startOtp` counts in its own bucket through `checkKey`. */
+  /** The per-address limit shared by registerPasskey, authenticatePasskey and stepUp (T-1229); `startOtp` and `signOut` count in buckets of their own through `checkKey`. */
   ceremonyRate: CeremonyRateLimiter;
 }
 
@@ -95,6 +97,14 @@ export function authHandlers(deps: AuthDeps): Record<string, Handler> {
 
   const refreshToken: Handler<{ deviceId: string }> = async (req) => ok(await deps.tokens.refresh(bearerToken(req), deviceIdOf(req.body)));
 
+  /** T-1742: one answer whatever the token is; the member and the device come from the stored session, never from the request. */
+  const signOut: Handler = async (req) => {
+    const address = clientIp(req);
+    if (address !== undefined) await deps.ceremonyRate.checkKey(rateBucketOf(address), SIGN_OUT_BUCKET, req.now, 'Too many sign-outs from this network; try again in a minute');
+    await deps.tokens.signOut(bearerToken(req));
+    return noContent();
+  };
+
   const stepUp: Handler<{ response?: PasskeyAuthenticationResponse }> = async (req) => {
     await deps.ceremonyRate.check(req);
     const principal = requirePrincipal(req);
@@ -108,6 +118,7 @@ export function authHandlers(deps: AuthDeps): Record<string, Handler> {
     registerPasskey: route(registerPasskey as Handler),
     authenticatePasskey: route(authenticatePasskey as Handler),
     refreshToken: route(refreshToken as Handler),
+    signOut: route(signOut),
     stepUp: route(stepUp as Handler),
   };
 }

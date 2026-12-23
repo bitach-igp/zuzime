@@ -539,3 +539,128 @@ describe('adding a passkey to a signed-in account carries a step-up (T-1740, REQ
     expect(await written()).toEqual(before);
   });
 });
+
+describe('POST /auth/sign-out (T-1742)', () => {
+  const NOW = new Date('2026-12-07T10:00:10.000Z');
+  const PATH = '/v1/auth/sign-out';
+  const LIMIT = 5;
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  let db: TestDatabase;
+  let app: App;
+  let now = NOW;
+  let phoneSeq = 0;
+
+  beforeAll(async () => {
+    db = await createTestDatabase();
+    app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, pii, identity: new PostgresIdentityRepository(db, pii), authCeremonyRatePerMinute: LIMIT });
+  }, 60_000);
+  afterAll(async () => db.close());
+
+  const send = (method: string, url: string, o: { bearer?: string; body?: unknown; ip?: string } = {}) =>
+    dispatch(app, { method, url, headers: { ...(o.bearer !== undefined ? { authorization: `Bearer ${o.bearer}` } : {}), ...(o.body !== undefined ? { 'content-type': 'application/json' } : {}), ...(o.ip ? { 'x-forwarded-for': o.ip } : {}) }, rawBody: o.body === undefined ? '' : JSON.stringify(o.body), now });
+  const unknown = () => `rt_${randomBytes(32).toString('base64url')}`;
+
+  /** A member signed in on two devices, each with a push token registered over the API. */
+  async function signedIn() {
+    const { otpId } = await app.services.otp.start({ phone: `+97250175${String(1000 + ++phoneSeq)}`, locale: 'en' });
+    const otpSessionToken = (await app.services.otp.verify({ otpId, code: SIM_OTP_CODE, purpose: 'register' })).otpSessionToken!;
+    const device = new SimPasskeyDevice();
+    const [phone, tablet] = [`phone-${phoneSeq}`, `tablet-${phoneSeq}`];
+    const r1 = await app.services.passkeys.register({ otpSessionToken, deviceId: phone, deviceName: 'Phone' });
+    const mine = (await app.services.passkeys.register({ otpSessionToken, deviceId: phone, deviceName: 'Phone', response: await device.register(r1.options!) })).tokens!;
+    const a1 = await app.services.passkeys.authenticate({ deviceId: tablet });
+    const other = (await app.services.passkeys.authenticate({ deviceId: tablet, response: await device.authenticate(a1.options!) })).tokens!;
+    for (const [t, name] of [[mine, 'phone'], [other, 'tablet']] as const) expect((await send('POST', '/v1/me/push-token', { bearer: t.accessToken, body: { pushToken: `ExponentPushToken[${name}]` } })).status).toBe(204);
+    const { partyId } = await app.services.tokens.verifyAccess(mine.accessToken);
+    const push = async () => Object.fromEntries((await app.services.identity.listDevices(partyId)).map((d) => [d.deviceId === phone ? 'phone' : 'tablet', d.pushToken]));
+    return { device, phone, mine, other, push };
+  }
+
+  it('204 without a body; then the access token and the refresh token of the device answer 401, and its push token is gone', async () => {
+    const m = await signedIn();
+    expect((await send('GET', '/v1/me/capabilities', { bearer: m.mine.accessToken })).status).toBe(200);
+    const res = await send('POST', PATH, { bearer: m.mine.refreshToken });
+    expect(res.status).toBe(204);
+    expect(res.body).toBeUndefined();
+    expect(await send('GET', '/v1/me/capabilities', { bearer: m.mine.accessToken })).toMatchObject({ status: 401, body: { code: 'UNAUTHENTICATED' } });
+    expect(await send('POST', '/v1/auth/token/refresh', { bearer: m.mine.refreshToken, body: { deviceId: m.phone } })).toMatchObject({ status: 401, body: { code: 'UNAUTHENTICATED' } });
+    expect((await send('GET', '/v1/me/capabilities', { bearer: m.other.accessToken })).status).toBe(200);
+    expect(await m.push()).toEqual({ phone: undefined, tablet: 'ExponentPushToken[tablet]' });
+  });
+
+  it('a step-up of the ended session no longer opens an operation that needs one', async () => {
+    const m = await signedIn();
+    const bearer = m.mine.accessToken;
+    const s1 = await send('POST', '/v1/auth/step-up', { bearer, body: {} });
+    const s2 = await send('POST', '/v1/auth/step-up', { bearer, body: { response: await m.device.authenticate((s1.body as { options: PasskeyAuthenticationOptions }).options) } });
+    const { stepUpToken } = s2.body as { stepUpToken: string };
+    const addPasskey = () => dispatch(app, { method: 'POST', url: '/v1/auth/passkeys/register', headers: { 'content-type': 'application/json', authorization: `Bearer ${bearer}`, 'x-step-up': stepUpToken }, rawBody: JSON.stringify({ deviceId: 'another' }), now });
+    expect((await addPasskey()).status).toBe(200);
+    await send('POST', PATH, { bearer: m.mine.refreshToken });
+    expect((await addPasskey()).status).toBe(401);
+  });
+
+  it('works when the access token is past its expiry', async () => {
+    const m = await signedIn();
+    try {
+      now = new Date(NOW.getTime() + 11 * 60_000);
+      expect((await send('GET', '/v1/me/capabilities', { bearer: m.mine.accessToken })).status).toBe(401);
+      expect((await send('POST', PATH, { bearer: m.mine.refreshToken })).status).toBe(204);
+      expect((await send('POST', '/v1/auth/token/refresh', { bearer: m.mine.refreshToken, body: { deviceId: m.phone } })).status).toBe(401);
+    } finally {
+      now = NOW;
+    }
+  });
+
+  it('a missing and a malformed Authorization header are 401', async () => {
+    expect(await send('POST', PATH)).toMatchObject({ status: 401, body: { code: 'UNAUTHENTICATED' } });
+    const basic = await dispatch(app, { method: 'POST', url: PATH, headers: { authorization: 'Basic abc' }, rawBody: '', now });
+    expect(basic).toMatchObject({ status: 401, body: { code: 'UNAUTHENTICATED' } });
+  });
+
+  it('takes the member and the device from the session alone, whatever the body names', async () => {
+    const m = await signedIn();
+    const { partyId } = await app.services.tokens.verifyAccess(m.mine.accessToken);
+    expect((await send('POST', PATH, { bearer: m.mine.refreshToken, body: { deviceId: m.phone.replace('phone', 'tablet'), partyId } })).status).toBe(204);
+    expect((await send('GET', '/v1/me/capabilities', { bearer: m.mine.accessToken })).status).toBe(401);
+    expect((await send('GET', '/v1/me/capabilities', { bearer: m.other.accessToken })).status).toBe(200);
+  });
+
+  it('over HTTP a current, a rotated, an ended and an unknown token get one answer, and no token is in a log line', async () => {
+    const m = await signedIn();
+    const rotated = await app.services.tokens.refresh(m.other.refreshToken, m.phone.replace('phone', 'tablet'));
+    const lines: string[] = [];
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((k) => vi.spyOn(console, k).mockImplementation((...a: unknown[]) => void lines.push(a.map(String).join(' '))));
+    const server = createServer(app, { log: createLogger({ service: 'api', market: 'IL', write: (l) => lines.push(l) }) });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const answer = async (token: string) => {
+        const res = await fetch(`${base}${PATH}`, { method: 'POST', headers: { authorization: `Bearer ${token}` } });
+        // Set per request, whatever the token.
+        const headers = Object.fromEntries([...res.headers].filter(([k]) => !['date', 'x-request-id', 'x-trace-id'].includes(k)));
+        return { status: res.status, body: await res.text(), headers, names: [...res.headers.keys()].sort() };
+      };
+      const tokens = { current: m.mine.refreshToken, rotated: m.other.refreshToken, ended: rotated.refreshToken, repeated: m.mine.refreshToken, unknown: unknown(), short: 'x' };
+      const known = await answer(tokens.current);
+      expect(known).toMatchObject({ status: 204, body: '' });
+      for (const [name, token] of Object.entries(tokens).slice(1)) expect(await answer(token), name).toEqual(known);
+      expect((await send('GET', '/v1/me/capabilities', { bearer: rotated.accessToken })).status).toBe(401);
+      expect(lines.filter((l) => l.includes('signOut')).length).toBe(6);
+      for (const t of Object.values(tokens).filter((x) => x.length > 1)) expect(lines.join('\n')).not.toContain(t.slice(3));
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      for (const s of spies) s.mockRestore();
+    }
+  });
+
+  it('counts per address in a bucket of its own: past the limit 429 for any token and nothing ends; sign-ins are not counted with it', async () => {
+    const m = await signedIn();
+    const ip = '203.0.113.60';
+    for (let i = 0; i < LIMIT; i++) expect((await send('POST', PATH, { bearer: unknown(), ip })).status).toBe(204);
+    for (const bearer of [unknown(), m.mine.refreshToken]) expect(await send('POST', PATH, { bearer, ip })).toMatchObject({ status: 429, body: { code: 'RATE_LIMITED', retryAfterSeconds: 50 } });
+    expect((await send('GET', '/v1/me/capabilities', { bearer: m.mine.accessToken })).status).toBe(200);
+    for (let i = 0; i < LIMIT; i++) expect((await send('POST', '/v1/auth/passkeys/authenticate', { body: { deviceId: `d-${i}` }, ip })).status).toBe(200);
+    expect((await send('POST', PATH, { bearer: m.mine.refreshToken, ip: '203.0.113.61' })).status).toBe(204);
+  });
+});
