@@ -165,6 +165,22 @@ describe('GET /fx/conversions', () => {
     expect(await itemOf('ls-stranded')).toMatchObject({ state: 'not_converted', setAside: false });
   });
 
+  it('reads any reversal of the reserve as its return, a ledger correction included', async () => {
+    const correct = async (key: string) => {
+      const { id } = (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [reserveKey(key)])).rows[0]!;
+      await app.services.ledger.reverse(id, `${uuidv7(now)}:reverse`, { effectiveAt: now });
+    };
+    await stranded('ls-corrected');
+    await correct('ls-corrected');
+    expect(await itemOf('ls-corrected')).toMatchObject({ state: 'not_converted', setAside: false });
+    await reserved('ls-corrected-open');
+    await correct('ls-corrected-open');
+    expect(await itemOf('ls-corrected-open')).toMatchObject({ state: 'processing', setAside: false });
+    // Ended here, so that no later sweep of this file replays a conversion whose reserve was taken back.
+    const open = (await app.services.transfers.byKey('ls-corrected-open'))!;
+    await app.services.transfers.apply(open.id, 'fail', now, { failureCode: 'QUOTE_EXPIRED' });
+  });
+
   it('lists a conversion without its quote without the amount to receive, and takes the earliest of two quotes of one key', async () => {
     tick();
     const bare = await app.services.transfers.create({ idempotencyKey: 'ls-noquote', kind: 'fx', fromPartyId: member, toPartyId: member, amount: money(700n, 'USD') }, now);
@@ -256,6 +272,7 @@ describe('the sweep ends a conversion left `created` (T-1966)', () => {
     // Last, so that the vendor's own quote is still live when the run replays it.
     await reserved(`sw-hedged-${how.length}`);
     const first = (await app.services.transfers.byKey(`sw-first-${how.length}`))!;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     // The hedged one's vendor answers now: the replay in the same run settles it.
     const swept = await at(
       'fail',
@@ -266,11 +283,43 @@ describe('the sweep ends a conversion left `created` (T-1966)', () => {
       },
       () => sweep(),
     );
+    expect(warn.mock.calls.map((c) => (JSON.parse(String(c[0])) as { transferId: string }).transferId)).toEqual(how === 'submitted' ? [] : [first.id]);
+    warn.mockRestore();
     expect(swept.map((t) => t.id)).not.toContain(first.id);
     expect(await stateOf(`sw-first-${how.length}`)).toBe(how === 'submitted' ? 'submitted' : 'created');
     expect(await stateOf(`sw-second-${how.length}`)).toBe('failed');
     expect(await stateOf(`sw-hedged-${how.length}`)).toBe('settled');
     expect(await journals(unreserveKey(`sw-strand-${how.length}`))).toBe(1);
+  });
+
+  it('skips a stale submitted one that throws, logs it, and the rest of the run still happens', async () => {
+    await sweep(); // nothing left over
+    // Submitted with nothing reserved and never asked of the vendor: what the first step of the sweep fails.
+    const submitted = async (key: string) => {
+      tick();
+      const t = await app.services.transfers.create({ idempotencyKey: key, kind: 'fx', fromPartyId: member, toPartyId: member, amount: money(100n, 'USD') }, now);
+      await app.services.transfers.apply(t.id, 'submit', now);
+      return t.id;
+    };
+    const broken = await submitted('sw-broken');
+    await submitted('sw-after');
+    await stranded('sw-broken-strand');
+    await created('sw-broken-created');
+    await reserved('sw-broken-hedged');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const swept = await at(
+      'fail',
+      async () => {
+        throw new Error('database gone for one row');
+      },
+      () => sweep(),
+    );
+    const logged = warn.mock.calls.map((c) => JSON.parse(String(c[0])) as object);
+    warn.mockRestore();
+    expect(logged).toEqual([{ level: 'warn', event: 'fx_sweep_row_failed', transferId: broken, error: 'Error' }]);
+    expect(swept.map((t) => t.id)).not.toContain(broken);
+    expect([await stateOf('sw-broken'), await stateOf('sw-after'), await stateOf('sw-broken-created'), await stateOf('sw-broken-hedged')]).toEqual(['submitted', 'failed', 'failed', 'settled']);
+    expect(await journals(unreserveKey('sw-broken-strand'))).toBe(1);
   });
 
   it('takes at most `limit` of them a run, the oldest first', async () => {

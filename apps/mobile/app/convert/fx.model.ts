@@ -155,6 +155,8 @@ export function createFxModel(deps: FxDeps): FxModel {
   let listed = 0;
   const loadConversions = async (): Promise<void> => {
     const read = ++listed;
+    // A retry shows the skeleton again, not the line it is answering.
+    if (store.get().listFailed) store.patch({ listFailed: false });
     try {
       const conversions = await deps.fx.conversions();
       if (read === listed) store.patch({ conversions, listFailed: false });

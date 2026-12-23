@@ -828,7 +828,7 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
       convert: (quoteId, idempotencyKey) => client.post('/fx/conversions', { body: { quoteId }, idempotencyKey }),
       closeKey: (key, partyId) => closeFxKey(session, extras, key, partyId),
       conversions: async () => {
-        const answer = (await client.get('/fx/conversions')) as { items?: unknown } | null | undefined;
+        const answer = (await within((signal) => client.get('/fx/conversions', { signal }))) as { items?: unknown } | null | undefined;
         if (!Array.isArray(answer?.items) || !answer.items.every(isFxListItem)) throw new Error('The answer could not be read');
         return answer.items;
       },

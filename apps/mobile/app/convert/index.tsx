@@ -82,7 +82,7 @@ export function ConvertView({ model }: { model: FxModel }) {
     <Button label={t('fx.getQuote', locale)} onPress={() => void model.getQuote()} loading={s.busy} disabled={!s.amountText.trim()} testID="fx-quote" />
   );
   return (
-    <Screen writing={s.converting === true} title={t('fx.title', locale)} subtitle={t('fx.subtitle', locale)} testID="screen-convert" footer={footer}>
+    <Screen title={t('fx.title', locale)} subtitle={t('fx.subtitle', locale)} testID="screen-convert" footer={footer}>
       {s.needsStepUp ? <Banner tone="info" body={t('fx.stepUp', locale)} testID="fx-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fx-error" /> : null}
       {s.notice ? <Banner tone={s.result ? 'success' : 'warning'} body={t(s.notice.key, locale, s.notice.vars)} testID="fx-notice" /> : null}
@@ -91,6 +91,7 @@ export function ConvertView({ model }: { model: FxModel }) {
       ))}
       {open ? <Banner tone="warning" body={t(open === 'this' ? 'fx.noAnswer' : 'fx.noAnswer.other', locale)} testID="fx-unanswered" /> : null}
       {s.listFailed ? <Banner tone="warning" body={t('fx.list.failed', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.loadConversions() }} testID="fx-list-failed" /> : null}
+      {s.conversions === undefined && !s.listFailed ? <Skeleton testID="fx-list-loading" lines={2} /> : null}
       {s.conversions?.length ? (
         <Card testID="fx-list">
           <SectionTitle title={t('fx.list.title', locale)} small />

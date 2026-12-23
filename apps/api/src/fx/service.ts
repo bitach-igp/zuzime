@@ -72,7 +72,7 @@ export interface FxQuoteView {
   expiresAt: string;
 }
 
-/** What a close answers (T-1965): `closed` when nothing was or ever will be converted under the key. */
+/** One conversion of the caller's list (T-1966). */
 export interface FxConversionListItem {
   id: string;
   createdAt: string;
@@ -82,6 +82,7 @@ export interface FxConversionListItem {
   total?: ReturnType<typeof toWire>;
 }
 
+/** What a close answers (T-1965): `closed` when nothing was or ever will be converted under the key. */
 export type FxCloseAnswer = { closed: true } | { closed: false; conversion?: FxConversionView };
 
 /** The OpenAPI `FxConversion`. */
@@ -437,7 +438,7 @@ export class FxService {
   /**
    * GET /fx/conversions (T-1966): every unfinished conversion of the member, then the newest FINISHED_LISTED finished ones, newest first in
    * each. One statement, so a state and its journals are read together. `setAside` is what the ledger says: the reserve posted, and neither
-   * returned nor paid out. The amount to receive is the one of the quote the key spent (as `spentQuoteId`), absent without one.
+   * reversed (under any key, as a ledger correction does) nor paid out. The amount to receive is the one of the quote the key spent (as `spentQuoteId`), absent without one.
    */
   async list(partyId: string): Promise<{ items: FxConversionListItem[] }> {
     const r = await this.d.db.query<{ id: string; state: string; amount_minor: string; currency: Currency; created_at: string | Date; set_aside: boolean; total_minor: string | null; to_currency: Currency | null }>(
@@ -449,8 +450,8 @@ export class FxService {
            where from_party_id = $1 and kind = 'fx' and state in ('settled', 'failed', 'cancelled', 'reversed') order by created_at desc, id desc limit $2)
        )
        select m.id, m.state, m.amount_minor::text, m.currency, m.created_at, q.total_minor::text, q.to_currency,
-              exists (select 1 from ledger.journal j where j.idempotency_key = m.idempotency_key || ':reserve')
-              and not exists (select 1 from ledger.journal j where j.idempotency_key = m.idempotency_key || ':unreserve')
+              exists (select 1 from ledger.journal j where j.idempotency_key = m.idempotency_key || ':reserve'
+                        and not exists (select 1 from ledger.journal r where r.reverses_id = j.id))
               and not exists (select 1 from ledger.journal j where j.idempotency_key = m.idempotency_key || ':settle') as set_aside
          from mine m
          left join lateral (select total_minor, to_currency from ops.fx_quote where party_id = $1 and spent_key = m.idempotency_key order by spent_at, id limit 1) q on true
@@ -486,10 +487,14 @@ export class FxService {
     );
     const out: Transfer[] = [];
     for (const row of r.rows) {
-      const t = await this.d.transfers.get(row.id);
-      if (t?.state !== 'submitted') continue;
-      const closed = await this.close(t, 'QUOTE_EXPIRED', 'stale conversion: its quote expired', now, 0);
-      if (closed) out.push(closed);
+      try {
+        const t = await this.d.transfers.get(row.id);
+        if (t?.state !== 'submitted') continue;
+        const closed = await this.close(t, 'QUOTE_EXPIRED', 'stale conversion: its quote expired', now, 0);
+        if (closed) out.push(closed);
+      } catch (e) {
+        warnSweepRow(row.id, e);
+      }
     }
     const unsubmitted = await this.d.db.query<{ id: string }>(
       `select t.id from ops.transfer t where t.kind = 'fx' and t.state = 'created' and t.updated_at <= $1 order by t.updated_at limit $2`,
@@ -498,8 +503,9 @@ export class FxService {
     for (const row of unsubmitted.rows) {
       try {
         out.push(await this.failCreated(row.id, 'stale conversion: never submitted', now));
-      } catch {
-        // Moved on, or a database error on this row: the next run looks again.
+      } catch (e) {
+        // One that moved on is left to whoever moved it; anything else is logged, and the next run looks again.
+        if (!(e instanceof MovedOn)) warnSweepRow(row.id, e);
       }
     }
     // Hedged replay (T-1235): a bounded page after the cursor, so every hedged row is replayed within ceil(n / hedgedPerRun) runs whatever
@@ -922,6 +928,9 @@ const lockFxKey = async (tx: SqlClient, key: string): Promise<void> => {
 const isKeyClosed = async (db: SqlClient, partyId: string, key: string): Promise<boolean> => (await getMarker(db, FX_CLOSED_KEY_KIND, closedKeySubject(partyId, key))) !== undefined;
 
 const startNewConversion = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was closed; start a new conversion', { reason: 'start_new_conversion' });
+
+/** One row of the sweep failed and the run goes on (T-1966): the error's name only, never its message. */
+const warnSweepRow = (transferId: string, e: unknown): void => console.warn(JSON.stringify({ level: 'warn', event: 'fx_sweep_row_failed', transferId, error: e instanceof Error ? e.name : 'unknown' }));
 
 /** The key already names a conversion of another quote, or another operation (T-1234). */
 function otherQuote(quoteId: string): DomainError {

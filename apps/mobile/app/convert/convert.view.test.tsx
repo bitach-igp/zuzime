@@ -407,9 +407,22 @@ describe('M11 the list of conversions (T-1966)', () => {
     expect(text('fx-item-q')).not.toContain(c['fx.list.received'].split('{')[0]);
   });
 
+  it.each(['en', 'he'] as const)('shows a skeleton while the first read is out, and again while a retry is (%s)', async (locale) => {
+    let answer!: (how: 'fail' | 'none') => void;
+    await open(() => new Promise((resolve, reject) => (answer = (how) => (how === 'fail' ? reject(new Error('The call took too long')) : resolve([])))), locale);
+    expect(screen.getByTestId('fx-list-loading')).toBeTruthy();
+    expect(screen.getByTestId('fx-amount')).toBeTruthy();
+    await act(async () => answer('fail'));
+    expect([screen.queryByTestId('fx-list-loading'), screen.queryByTestId('fx-list-failed') !== null]).toEqual([null, true]);
+    await act(async () => void fireEvent.click(screen.getByRole('button', { name: COPY[locale]['common.retry'] })));
+    expect([screen.queryByTestId('fx-list-loading') !== null, screen.queryByTestId('fx-list-failed')]).toEqual([true, null]);
+    await act(async () => answer('none'));
+    expect([screen.queryByTestId('fx-list-loading'), screen.queryByTestId('fx-list')]).toEqual([null, null]);
+  });
+
   it.each(['en', 'he'] as const)('with none there is no list and no failure (%s)', async (locale) => {
     await open(async () => [], locale);
-    expect([screen.queryByTestId('fx-list'), screen.queryByTestId('fx-list-failed'), screen.queryByTestId('screen-convert') !== null]).toEqual([null, null, true]);
+    expect([screen.queryByTestId('fx-list'), screen.queryByTestId('fx-list-loading'), screen.queryByTestId('fx-list-failed'), screen.queryByTestId('screen-convert') !== null]).toEqual([null, null, null, true]);
   });
 
   it.each(['en', 'he'] as const)('a failed read says so and offers to try again (%s)', async (locale) => {

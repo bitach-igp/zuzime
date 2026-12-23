@@ -714,6 +714,21 @@ describe('T-1966 the caller\'s conversions', () => {
     return { api, seen };
   };
 
+  it('a read over the time limit is aborted and thrown', async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | null | undefined;
+      const fetch = ((_: URL, init?: RequestInit) => ((signal = init?.signal), new Promise<Response>(() => undefined))) as typeof globalThis.fetch;
+      const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+      const reading = api.fx.conversions().then(() => 'answered', (e: Error) => e.message);
+      await vi.advanceTimersByTimeAsync(SEND_CALL_TIMEOUT_MS);
+      expect(await reading).toBe('The call took too long');
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('reads GET /fx/conversions and hands over its items', async () => {
     const items = [item, { ...item, id: 't-2', state: 'converted', setAside: false, total: { minor: '37000', currency: 'ILS' } }, { ...item, id: 't-3', state: 'not_converted' }];
     const w = wire({ items });
