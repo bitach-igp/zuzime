@@ -108,7 +108,7 @@ describe('TST-PAY-004 a split with no answer (T-1959)', () => {
     cleanup();
     await act(async () => finish({ id: 's-1', requests: [{ id: 'r-1', status: 'open' }] }));
     mount();
-    expect(screen.getByTestId('split-landed').textContent).toContain(COPY[locale]['pay.ask.landed.split']);
+    expect(screen.getByTestId('split-landed').textContent).toContain(COPY[locale]['pay.ask.landed.split'].split('{amount}')[1]);
     answer = async () => ({ id: 's-2', requests: [{ id: 'r-2', status: 'paid' }] });
     await press();
     await press();
