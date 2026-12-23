@@ -751,7 +751,7 @@ describe('the accounts list answers nested, wallets before checking (T-1665)', (
 
 describe('a payment page whose answer was lost (T-2002)', () => {
   const dana = { name: 'Dana Ben David Levi', email: 'dana@example.com', mobile: '+12125550123' };
-  async function lostPage(respond?: (path: string, method: string) => Response | undefined) {
+  async function lostPage(respond?: (path: string, method: string) => Response | undefined, rewrite?: (path: string, method: string, res: Response) => Promise<Response>) {
     const fake = new FakeCrowded({ token: TOKEN, pageSize: 2 });
     let lose = false;
     const posts: string[] = [];
@@ -762,7 +762,7 @@ describe('a payment page whose answer was lost (T-2002)', () => {
       if (instead) return instead;
       const res = await fake.fetch(input, init);
       if (lose && init?.method === 'POST' && path.endsWith('/intents')) throw new TypeError('fetch failed');
-      return res;
+      return rewrite ? rewrite(path, String(init?.method), res) : res;
     };
     const adapter = new CrowdedInstitutionBankingAdapter({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch }), payer: { ip: '203.0.113.9', consented: true } });
     const entityRef = fake.seedChapter();
@@ -783,8 +783,8 @@ describe('a payment page whose answer was lost (T-2002)', () => {
     expect(found.strays).toEqual([]);
     expect(h.posts).toEqual([]);
     expect(h.fake.count('intents')).toBe(4);
-    // It is the key's page from now on: another contact under the key is a conflict.
-    await expect(h.find({ ...dana, name: 'Dana Levi' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    // A read binds nothing: the key is still free, and the page is a stray for another contact.
+    expect((await h.find({ ...dana, name: 'Dana Levi' })).strays).toHaveLength(4);
   });
 
   it('is a stray for a funder whose name or email differs', async () => {
@@ -796,13 +796,41 @@ describe('a payment page whose answer was lost (T-2002)', () => {
     }
   });
 
-  it('a list in a shape we do not know, or an item without an id, is PROVIDER_UNAVAILABLE and never "none"', async () => {
-    for (const data of [{}, null, 'none', [{ email: 'dana@example.com' }]]) {
-      let on = false;
-      const h = await lostPage((path, method) => (on && method === 'GET' && path.endsWith('/intents') ? new Response(JSON.stringify({ data }), { status: 200 }) : undefined));
-      on = true;
-      await expect(h.find()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
-    }
+  /** The list route answers as `change` rewrites the fake's answer, page by page (the first page is 0). */
+  async function changedList(change: (body: { data: Record<string, unknown>[]; meta: { pagination: { total?: unknown } } }, page: number) => unknown) {
+    let on = false;
+    let page = 0;
+    const h = await lostPage(undefined, async (path, method, res) => (on && method === 'GET' && path.endsWith('/intents') ? new Response(JSON.stringify(change((await res.json()) as never, page++)), { status: 200 }) : res));
+    on = true;
+    return h;
+  }
+
+  it.each([
+    ['the first page has another shape', (b: object, n: number) => (n === 0 ? { data: {} } : b)],
+    ['the first page has no data', (b: object, n: number) => (n === 0 ? {} : b)],
+    ['the second page has another shape', (b: object, n: number) => (n === 1 ? { data: { id: 'x' } } : b)],
+    ['the second page is empty', (b: { data: unknown[] }, n: number) => (n === 1 ? { ...b, data: [] } : b)],
+    ['a page is given twice', (b: { data: unknown[]; meta: object }, n: number) => (n === 1 ? { ...b, data: b.data.slice(0, 1).concat(b.data.slice(0, 1)) } : b)],
+    ['the total counts more than is listed', (b: { data: unknown[] }) => ({ ...b, meta: { pagination: { total: 9 } } })],
+    ['there is no total', (b: { data: unknown[] }) => ({ ...b, meta: {} })],
+    ['an item has no id', (b: { data: Record<string, unknown>[] }) => ({ ...b, data: b.data.map((i) => ({ ...i, id: undefined })) })],
+    ['an item is not an object', (b: { data: unknown[] }) => ({ ...b, data: b.data.map(() => 'x') })],
+  ])('a list that is not whole is incomplete, never "none": %s', async (_name, change) => {
+    const h = await changedList(change as never);
+    const found = await h.find({ ...dana, name: 'Someone Else', email: 'else@example.com' });
+    expect(found.page).toBeUndefined();
+    expect(found.incomplete).toBe(true);
+    expect(h.posts).toEqual([]);
+  });
+
+  it('a whole list, flat or nested, is not incomplete; a list whose page address is not https gives no page', async () => {
+    const nested = await changedList((b) => ({ data: { data: b.data, meta: b.meta } }));
+    expect((await nested.find()).page?.paymentUrl).toMatch(/^https:/);
+    const other = await nested.find({ ...dana, email: 'other@example.com' });
+    expect([other.strays.length, other.incomplete]).toEqual([4, undefined]);
+    const bad = await (await changedList((b) => ({ ...b, data: b.data.map((i) => ({ ...i, paymentUrl: 'http://pay.example/x' })) }))).find();
+    expect(bad.page).toBeUndefined();
+    expect(bad.strays).toHaveLength(4);
   });
 
   it('a 409 on a collection or an intent create is PROVIDER_UNAVAILABLE; a key reused with another contact stays IDEMPOTENCY_CONFLICT', async () => {

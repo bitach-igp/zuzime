@@ -22,6 +22,8 @@ type Method = 'createCollection' | 'createPaymentPage' | 'findPaymentPage';
 /** Runs around the next call of one port method, once. */
 interface Hook {
   before?: () => Promise<void> | void;
+  /** Answers in the provider's place; it may still ask it. */
+  instead?: (ask: (input: Record<string, unknown>) => Promise<unknown>, input: Record<string, unknown>) => Promise<unknown>;
   after?: () => Promise<void> | void;
 }
 interface World {
@@ -34,6 +36,10 @@ interface World {
   pages(): number;
   fake?: FakeCrowded;
   intentStatus: { next?: number };
+  /** Crowded only: runs once when the next page's POST is about to leave, after the adapter found no remembered key. */
+  onPost(h: () => Promise<void>): void;
+  /** The funder pays a page, and the provider's payments are read again. */
+  pay(intentRef: string): Promise<{ marked: number; cases: number }>;
 }
 
 const deferred = () => {
@@ -46,6 +52,8 @@ async function world(kind: 'simulator' | 'crowded'): Promise<World> {
   const calls: World['calls'] = { createCollection: 0, createPaymentPage: 0, findPaymentPage: 0 };
   const hooks = new Map<Method, Hook>();
   let lose = false;
+  let onPost: (() => Promise<void>) | undefined;
+  let pay: (intentRef: string) => unknown;
   let loseNextPage = (): void => {
     lose = true;
   };
@@ -61,6 +69,7 @@ async function world(kind: 'simulator' | 'crowded'): Promise<World> {
     entityRef = (await sim.createEntity({ holder: 'institution', institutionId: INST, legalName: 'Friends', ein: '12-3456789', idempotencyKey: 'key-entity-0001' })).entityRef;
     sim.decide(entityRef);
     inner = sim;
+    pay = (r) => sim.pay(r);
     pages = () => (Reflect.get(sim, 'intents') as Map<string, unknown>).size;
   } else {
     const f = new FakeCrowded({ token: 'crowded_test_token_not_a_secret', pageSize: 2 });
@@ -73,6 +82,11 @@ async function world(kind: 'simulator' | 'crowded'): Promise<World> {
         delete intentStatus.next;
         return new Response(JSON.stringify({ message: 'Conflict' }), { status });
       }
+      if (post && onPost) {
+        const h = onPost;
+        onPost = undefined;
+        await h();
+      }
       const res = await f.fetch(input, init);
       if (post && lose) {
         lose = false;
@@ -83,6 +97,7 @@ async function world(kind: 'simulator' | 'crowded'): Promise<World> {
     inner = new CrowdedInstitutionBankingAdapter({ client: new CrowdedClient({ baseUrl: 'https://sandbox.fake.invalid/api/v1', token: 'crowded_test_token_not_a_secret', fetch }), ledger: new PostgresVendorKeyLedger(db, PROVIDER), payer: { ip: '203.0.113.9', consented: true } });
     pages = () => f.count('intents');
     fake = f;
+    pay = (r) => f.pay(r);
   }
   const port = new Proxy(inner, {
     get(target, name) {
@@ -95,7 +110,8 @@ async function world(kind: 'simulator' | 'crowded'): Promise<World> {
         const h = hooks.get(m);
         hooks.delete(m);
         await h?.before?.();
-        const out = (await (v as (i: unknown) => unknown).call(target, input)) as unknown;
+        const ask = async (i: Record<string, unknown>): Promise<unknown> => (v as (i: unknown) => unknown).call(target, i);
+        const out = await (h?.instead ? h.instead(ask, input) : ask(input));
         await h?.after?.();
         return out;
       };
@@ -110,7 +126,15 @@ async function world(kind: 'simulator' | 'crowded'): Promise<World> {
     registry,
     usBanking: { account: async () => ({ status: 'approved', ref: entityRef, provider: PROVIDER, market: 'IL' }) } as never,
   });
-  return { svc, calls, hook: (m, h) => void hooks.set(m, h), loseNextPage: () => loseNextPage(), pages, ...(fake ? { fake } : {}), intentStatus };
+  return { svc, calls, hook: (m, h) => void hooks.set(m, h), loseNextPage: () => loseNextPage(), pages, ...(fake ? { fake } : {}), intentStatus,
+    onPost: (h) => {
+      onPost = h;
+    },
+    pay: async (r) => {
+      pay(r);
+      return svc.reconcileEntity(inner, entityRef, new Date(0), NOW, PROVIDER);
+    },
+  };
 }
 let seed = 0;
 
@@ -128,6 +152,8 @@ const links = async (fee: string) => (await db.query<{ external_id: string }>(`s
 const cases = async (fee: string) => (await db.query<{ payload: Record<string, unknown> }>(`select payload from ops.case where kind = 'us_fee_collection' and payload->>'feeItemId' = $1`, [fee])).rows.map((r) => r.payload);
 /** The claims of these subjects were made longer ago than any request takes. */
 const age = (...subjects: string[]) => db.query(`update ops.workflow_marker set created_at = created_at - interval '10 minutes' where subject_id = any($1::uuid[])`, [subjects]);
+const audits = async (batch: string) => (await db.query<{ payload: Record<string, unknown> }>(`select payload from audit.entry where action = 'institution.us_fee_collection.create' and payload->>'batchId' = $1 order by seq`, [batch])).rows.map((r) => r.payload);
+const feeStatus = async (fee: string) => (await db.query<{ status: string }>('select status from org.fee_item where id = $1', [fee])).rows[0]!.status;
 const stop = () => {
   throw new Error('stopped');
 };
@@ -328,6 +354,157 @@ describe.each(['simulator', 'crowded'] as const)('T-2002 one payment page for on
     for (let n = 0; n < 2; n++) await expect(svc.collect(INST, batch, { funders: [{ feeItemId: fees[1]!, ...c }] }, STAFF, NOW)).rejects.toMatchObject({ ...BUSY, extra: { feeItemId: fees[1] } });
     expect(await links(fees[1]!)).toEqual([]);
     expect(await cases(fees[1]!)).toEqual([{ feeItemId: fees[1], institutionId: INST, reason: 'page_not_linked', intentRefs: [intentRef] }]);
+  });
+
+  it('a list that is not whole is never read as "none": no page is made, one case however often it is repeated, and a whole list then settles it', async () => {
+    const { batch, fees } = await batchOf(1);
+    const f = { feeItemId: fees[0]!, ...contact() };
+    w.hook('createPaymentPage', { before: stop });
+    await expect(collect(w, batch, [f])).rejects.toThrow('stopped');
+    await age(fees[0]!);
+    for (let n = 0; n < 2; n++) {
+      w.hook('findPaymentPage', { instead: async () => ({ strays: [], incomplete: true }) });
+      await expect(collect(w, batch, [f])).rejects.toMatchObject({ ...BUSY, extra: { feeItemId: fees[0] } });
+    }
+    expect(w.calls.createPaymentPage).toBe(1);
+    expect(await cases(fees[0]!)).toEqual([{ feeItemId: fees[0], institutionId: INST, reason: 'page_unclear', intentRefs: [] }]);
+    await collect(w, batch, [f]);
+    expect(w.pages()).toBe(1);
+  });
+
+  it('a linked page the provider no longer lists: 503, no new page, and one case that names it, however often it is repeated', async () => {
+    const { batch, fees } = await batchOf(1);
+    const f = { feeItemId: fees[0]!, ...contact() };
+    await collect(w, batch, [f]);
+    const [own] = await links(fees[0]!);
+    for (let n = 0; n < 3; n++) {
+      w.hook('findPaymentPage', {
+        instead: async (_ask, input) => {
+          expect(input['own']).toBe(own); // only the linked page is asked for, also when the funder has another one
+          return { strays: [] };
+        },
+      });
+      await expect(collect(w, batch, [f])).rejects.toMatchObject({ ...BUSY, extra: { feeItemId: fees[0] } });
+    }
+    expect(w.calls.createPaymentPage).toBe(1);
+    expect(await cases(fees[0]!)).toEqual([{ feeItemId: fees[0], institutionId: INST, reason: 'page_unclear', intentRefs: await links(fees[0]!) }]);
+  });
+
+  describe('another fee is claimed after the other fees\' pages were read and before the provider\'s list is', () => {
+    /** The first fee's claim aged out with nothing made; `during` runs when its repeat is about to read the list. */
+    async function between(during: (batch: string, other: string) => Promise<void> | void) {
+      const { batch, fees } = await batchOf(2);
+      const f = { feeItemId: fees[0]!, ...contact() };
+      w.hook('createPaymentPage', { before: stop });
+      await expect(collect(w, batch, [f])).rejects.toThrow('stopped');
+      await age(fees[0]!);
+      w.hook('findPaymentPage', { before: () => during(batch, fees[1]!) });
+      return { batch, a: fees[0]!, b: fees[1]!, f };
+    }
+
+    it('and linked: its page is no stray, so there is no case and the first fee gets a page of its own', async () => {
+      const s = await between(async (batch, other) => void (await collect(w, batch, [{ feeItemId: other, ...contact('Payer Two') }])));
+      await collect(w, s.batch, [s.f]);
+      expect(await cases(s.a)).toEqual([]);
+      expect(w.pages()).toBe(2);
+      expect(await links(s.a)).not.toEqual(await links(s.b));
+    });
+
+    it('and linked, with the same name and email: its page is not taken for the first fee', async () => {
+      const s = await between(async (batch, other) => void (await collect(w, batch, [{ feeItemId: other, ...contact() }])));
+      await expect(collect(w, s.batch, [s.f])).rejects.toMatchObject({ ...BUSY, extra: { feeItemId: s.a } });
+      expect(await links(s.a)).toEqual([]);
+      expect(await links(s.b)).toHaveLength(1);
+      expect(await cases(s.a)).toEqual([]);
+      // The provider that keeps one page per contact answers the other fee's page again, whatever is asked here (its own card).
+      if (kind === 'crowded') return;
+      await collect(w, s.batch, [s.f]);
+      expect(w.pages()).toBe(2);
+      expect(await links(s.a)).not.toEqual(await links(s.b));
+    });
+
+    it.each([['the same name and email', 'Dana Levi'], ['another contact', 'Payer Two']])('and its page is made but not linked yet, with %s: nothing is taken and no case is opened', async (_name, name) => {
+      const go = deferred();
+      let other: Promise<unknown> | undefined;
+      const s = await between(async (batch, b) => {
+        const at = deferred();
+        w.hook('createPaymentPage', { after: () => (at.release(), go.wait) });
+        other = collect(w, batch, [{ feeItemId: b, ...contact(name) }]);
+        await at.wait;
+      });
+      await expect(collect(w, s.batch, [s.f])).rejects.toMatchObject(BUSY);
+      expect(await cases(s.a)).toEqual([]);
+      expect(await links(s.a)).toEqual([]);
+      go.release();
+      await other;
+      expect(await links(s.b)).toHaveLength(1);
+      expect(await cases(s.b)).toEqual([]);
+      expect(w.pages()).toBe(1);
+    });
+  });
+
+  it('a request that comes back after its claim aged out while a second one finished: one address is shown, its own page is not, and a payment on that page marks nothing', async () => {
+    const { batch, fees } = await batchOf(1);
+    const [at, go] = [deferred(), deferred()];
+    let late: { intentRef: string; paymentUrl: string } | undefined;
+    // The provider makes the late request's page as one that never heard of the second: under no key they share.
+    w.hook('createPaymentPage', {
+      instead: async (ask, input) => {
+        at.release();
+        await go.wait;
+        late = (await ask({ ...input, idempotencyKey: `late-${fees[0]}` })) as typeof late;
+        return late;
+      },
+    });
+    const first = collect(w, batch, [{ feeItemId: fees[0]!, ...contact('Payer One') }]);
+    await at.wait;
+    await age(fees[0]!);
+    const shown = (await collect(w, batch, [{ feeItemId: fees[0]!, ...contact('Payer Two') }])).items[0]!.paymentUrl;
+    const [linked] = await links(fees[0]!);
+    go.release();
+    const e = await first.catch((x: unknown) => x);
+    expect(e).toMatchObject({ ...BUSY, extra: { feeItemId: fees[0] } });
+    expect(late!.paymentUrl).not.toBe(shown);
+    expect(JSON.stringify(e)).not.toContain(late!.paymentUrl);
+    expect(await links(fees[0]!)).toEqual([linked]);
+    expect(await cases(fees[0]!)).toEqual([{ feeItemId: fees[0], institutionId: INST, reason: 'page_not_linked', intentRefs: [late!.intentRef] }]);
+    // Nothing here knows that page, so a payment on it marks no fee paid; the nightly reconciliation opens `payment_without_page` for it (apps/worker).
+    expect(await w.pay(late!.intentRef)).toEqual({ marked: 0, cases: 0 });
+    expect(await feeStatus(fees[0]!)).toBe('due');
+    expect(await w.pay(linked!)).toEqual({ marked: 1, cases: 0 });
+    expect(await feeStatus(fees[0]!)).toBe('paid');
+  });
+
+  it.runIf(kind === 'crowded')('the same, held on the wire after the key was looked up: the late request answers no address', async () => {
+    const { batch, fees } = await batchOf(1);
+    const [at, go] = [deferred(), deferred()];
+    w.onPost(() => (at.release(), go.wait));
+    const first = collect(w, batch, [{ feeItemId: fees[0]!, ...contact('Payer One') }]);
+    await at.wait;
+    await age(fees[0]!);
+    const f = { feeItemId: fees[0]!, ...contact('Payer Two') };
+    const shown = (await collect(w, batch, [f])).items[0]!.paymentUrl;
+    go.release();
+    await expect(first).rejects.toMatchObject(BUSY);
+    expect(w.pages()).toBe(2);
+    expect(await links(fees[0]!)).toHaveLength(1);
+    expect((await collect(w, batch, [f])).items[0]!.paymentUrl).toBe(shown);
+  });
+
+  it('a request that answers 503 after pages were linked writes one audit row that says how many, and says so in the answer; one that linked none writes no row', async () => {
+    const { batch, fees } = await batchOf(3);
+    const all = fees.map((id, i) => ({ feeItemId: id, ...contact(`Payer ${i}`) }));
+    w.hook('createPaymentPage', { before: stop });
+    await expect(collect(w, batch, [all[2]!])).rejects.toThrow('stopped');
+    await expect(collect(w, batch, [all[2]!])).rejects.toMatchObject({ ...BUSY, extra: { feeItemId: fees[2], linked: 0 } });
+    expect(await audits(batch)).toEqual([]);
+    await expect(collect(w, batch, all)).rejects.toMatchObject({ ...BUSY, extra: { feeItemId: fees[2], linked: 2 } });
+    expect(await audits(batch)).toEqual([{ batchId: batch, items: 3, linked: 2 }]);
+    // The provider stops answering part of the way through: the pages made before that are in the audit too.
+    const second = await batchOf(2);
+    w.hook('createPaymentPage', { after: () => w.hook('createPaymentPage', { before: () => Promise.reject(new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'down')) }) });
+    await expect(collect(w, second.batch, second.fees.map((id, i) => ({ feeItemId: id, ...contact(`Payer ${i}`) })))).rejects.toMatchObject(BUSY);
+    expect(await audits(second.batch)).toEqual([{ batchId: second.batch, items: 2, linked: 1 }]);
   });
 
   it.runIf(kind === 'crowded')('a linked fee whose remembered key is gone: the page is read from the list, another contact is refused, and nothing is made', async () => {

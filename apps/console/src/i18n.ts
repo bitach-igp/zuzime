@@ -591,7 +591,9 @@ const en = {
   'usCollect.refused.forbidden': 'Only finance staff and admins of this institution can do that.',
   'usCollect.refused.signed_out': 'Your session ended. Sign in again.',
   'usCollect.refused.try_again': 'The request was refused. Try again in a minute.',
-  'usCollect.unknown': 'We could not confirm whether the payment pages were made. Stay on this page, wait a minute and press “Make the payment pages” again without changing anything: it is the same request.',
+  'usCollect.unknown': 'We could not confirm whether the payment pages were made. Stay on this page, wait five minutes and press “Make the payment pages” again without changing anything: it is the same request.',
+  'usCollect.waiting': "The payment page for {member}'s fee ({description}) is not ready yet. Wait five minutes and press “Make the payment pages” again with the same details. If it is still not ready, contact Zuz support.",
+  'usCollect.waiting.others': "The payment page for {member}'s fee ({description}) is not ready yet. Pages for the other fees were made: they are shown when you press “Make the payment pages” again. Wait five minutes and press it with the same details, or leave that row blank to see the others now. If it is still not ready, contact Zuz support.",
 } as const;
 
 export type CopyKey = keyof typeof en;
@@ -1189,7 +1191,9 @@ const he: Record<CopyKey, string> = {
   'usCollect.refused.forbidden': 'רק אנשי הכספים והמנהלים של המוסד יכולים לעשות זאת.',
   'usCollect.refused.signed_out': 'החיבור שלכם הסתיים. היכנסו שוב.',
   'usCollect.refused.try_again': 'הבקשה נדחתה. נסו שוב בעוד דקה.',
-  'usCollect.unknown': 'לא הצלחנו לברר אם דפי התשלום נוצרו. הישארו בדף, המתינו דקה ולחצו שוב על ״יצירת דפי התשלום״ בלי לשנות דבר: זו אותה בקשה.',
+  'usCollect.unknown': 'לא הצלחנו לברר אם דפי התשלום נוצרו. הישארו בדף, המתינו חמש דקות ולחצו שוב על ״יצירת דפי התשלום״ בלי לשנות דבר: זו אותה בקשה.',
+  'usCollect.waiting': 'דף התשלום לחיוב של {member} ({description}) עדיין לא מוכן. המתינו חמש דקות ולחצו שוב על ״יצירת דפי התשלום״ עם אותם הפרטים. אם הוא עדיין לא מוכן, פנו לתמיכה של זוז.',
+  'usCollect.waiting.others': 'דף התשלום לחיוב של {member} ({description}) עדיין לא מוכן. דפים לשאר החיובים נוצרו, והם יוצגו כשתלחצו שוב על ״יצירת דפי התשלום״. המתינו חמש דקות ולחצו עם אותם הפרטים, או השאירו את השורה ריקה כדי לראות את השאר עכשיו. אם הדף עדיין לא מוכן, פנו לתמיכה של זוז.',
 };
 
 export const COPY: Record<Locale, Record<CopyKey, string>> = { en, he };

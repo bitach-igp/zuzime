@@ -131,9 +131,15 @@ export function institutionBankingContract<P extends InstitutionBankingPort>(nam
       expect(await find(4, 'key-page-0004', refs.slice(1))).toEqual({ strays: [refs[0]] });
       expect(await find(4, 'key-page-0004', refs)).toEqual({ strays: [] });
       expect(await find(2, 'key-page-0005', refs)).toEqual({ strays: [] });
-      // A page made under a key whose answer was lost: found by the funder, and from then on the key's page.
+      // A page made under a key whose answer was lost is found by the funder. The read binds nothing: the caller decides whose page it is.
       expect(await find(2, 'key-page-0006', refs.slice(0, 2))).toEqual({ page: pages[2], strays: [] });
-      expect(await port.createPaymentPage({ collectionRef, funder: funder(2), idempotencyKey: 'key-page-0006' })).toEqual(pages[2]);
+      expect(await find(4, 'key-page-0006', refs.slice(1))).toEqual({ strays: [refs[0]] });
+      // With `own` only that page is an answer, also when another one of the same funder is listed.
+      const own = (key: string, n: number, ownRef: string) => port.findPaymentPage({ collectionRef, funder: funder(n), idempotencyKey: key, taken: [], own: ownRef });
+      expect(await own('key-page-0007', 1, refs[1]!)).toEqual({ page: pages[1], strays: [] });
+      expect((await own('key-page-0007', 1, refs[2]!)).page).toBeUndefined();
+      // It wins over what the key remembers of another page.
+      expect(await own('key-page-0001', 2, refs[2]!)).toEqual({ page: pages[2], strays: [] });
     });
 
     it('sends one ACH per key, cancels only before it is sent, and reports its status', async () => {

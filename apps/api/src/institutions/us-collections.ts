@@ -12,8 +12,12 @@
 //   - an end marker, written when it is certain that this claim made nothing (a refusal, or a read);
 //   - age: after CLAIM_MS its own provider calls have long timed out, so the next request takes the next number. That is safe because it does not create
 //     blindly: it first reads what the provider holds (`findPaymentPage`; a collection is looked up by its title, which carries the batch id, inside the
-//     adapter's create). A page found is linked, none found lets one be made, and a page that cannot be told to be this fee's opens one case and makes none.
-// While another fee of the batch is out at the provider nothing is resolved, since a page not linked yet may be that fee's.
+//     adapter's create). A page found is linked, none found lets one be made; a page that cannot be told to be this fee's, a list that is not whole and a
+//     linked page that is no longer listed open one case and make none.
+// While another fee of the batch is out at the provider nothing is resolved, since a page not linked yet may be that fee's; this is looked at before the
+// provider's list is read and again after it.
+// A request that comes back after its claim aged out finds the fee linked by a later one: the first link stands, and its own page is not answered. A payment
+// on a page that is not linked marks nothing; the nightly reconciliation opens `payment_without_page` for it (T-0654).
 //
 // Paid comes from the provider, never from an event body: the T-0649 `collected` hint (and the nightly sweep, T-0654) re-read the entity's
 // payments through the port, and `reconcileEntity` records each one. `org.fee_external_payment` is insert-only and unique on the provider's
@@ -140,15 +144,22 @@ export class UsCollections {
     const collectionRef = await this.collectionOf(port, acct.ref, provider, batchId, batch.description, amount);
     const out: UsCollectionView['items'] = [];
     let waiting: string | undefined;
-    for (const f of funders) {
-      const item = items.find((i) => i.id === f.feeItemId)!;
-      const paymentUrl = await this.pageOf(port, provider, collectionRef, batchId, item, f, now);
-      if (paymentUrl === undefined) waiting ??= f.feeItemId;
-      else out.push({ feeItemId: f.feeItemId, status: item.status === 'paid' ? 'paid' : 'collecting', paymentUrl });
+    const audit = (reason: string, payload: Record<string, unknown>) => this.d.audit.record({ actorId, actorRole: 'org_finance', action: 'institution.us_fee_collection.create', subject: institutionId, reason, payload: { batchId, items: funders.length, ...payload } }, now);
+    try {
+      for (const f of funders) {
+        const item = items.find((i) => i.id === f.feeItemId)!;
+        const paymentUrl = await this.pageOf(port, provider, collectionRef, batchId, item, f, now);
+        if (paymentUrl === undefined) waiting ??= f.feeItemId;
+        else out.push({ feeItemId: f.feeItemId, status: item.status === 'paid' ? 'paid' : 'collecting', paymentUrl });
+      }
+      // The other fees have their pages, linked: a repeat answers them and asks only for what is missing.
+      if (waiting !== undefined) throw new DomainError('PROVIDER_UNAVAILABLE', 'A payment page is not ready yet: try again shortly', { feeItemId: waiting, linked: out.length });
+    } catch (e) {
+      // The answer carries no pages, and the pages are there: `linked` counts the fees of this request that have one.
+      if (out.length > 0) await audit('Fee batch partly collected in the US', { linked: out.length });
+      throw e;
     }
-    // The other fees have their pages, linked: a repeat answers them and asks only for what is missing.
-    if (waiting !== undefined) throw new DomainError('PROVIDER_UNAVAILABLE', 'A payment page is not ready yet: try again shortly', { feeItemId: waiting });
-    await this.d.audit.record({ actorId, actorRole: 'org_finance', action: 'institution.us_fee_collection.create', subject: institutionId, reason: 'Fee batch collected in the US', payload: { batchId, items: funders.length } }, now);
+    await audit('Fee batch collected in the US', {});
     return { batchId, items: out };
   }
 
@@ -170,18 +181,24 @@ export class UsCollections {
     let page: { intentRef: string; paymentUrl: string } | undefined;
     if (!claim || claim.unsettled) {
       if (claim && (await this.othersOut(batchId, item.id, provider))) return void (await end());
-      const found = await port.findPaymentPage({ ...input, taken: await this.pagesOfOthers(batchId, item.id, provider) }).catch(async (e: unknown) => {
+      const found = await port.findPaymentPage({ ...input, taken: await this.pagesOfOthers(batchId, item.id, provider), ...(linked === undefined ? {} : { own: linked }) }).catch(async (e: unknown) => {
         await end(); // a read makes nothing; the claim it was to settle stays unsettled
         return refused(e);
       });
       page = found.page;
-      if (!page && linked !== undefined) {
-        if (found.strays.includes(linked)) throw otherContact();
-        return undefined; // the provider does not list the page it answered before
-      }
-      if (!page && found.strays.length > 0) {
-        await this.pageCase(item, 'page_unclear', found.strays, now);
-        return void (await end());
+      if (!page && linked !== undefined && found.strays.includes(linked)) throw otherContact();
+      if (linked === undefined || !page) {
+        // Another fee may have been claimed since its page was looked for in `taken`, and the list may show that page. So both are read again, the claims
+        // first: a fee that is linked in between is no longer out, and its page is then in the second answer.
+        if (await this.othersOut(batchId, item.id, provider)) return void (await end());
+        const theirs = await this.pagesOfOthers(batchId, item.id, provider);
+        if (page && theirs.includes(page.intentRef)) return void (await end());
+        const strays = found.strays.filter((s) => !theirs.includes(s));
+        // Not known to be none: a page here could be a second one. A linked page the provider does not list is the same question for a person.
+        if (!page && (linked !== undefined || found.incomplete || strays.length > 0)) {
+          await this.pageCase(item, 'page_unclear', linked === undefined ? strays : [linked], now);
+          return void (await end());
+        }
       }
     }
     page ??= await port.createPaymentPage(input).catch(async (e: unknown) => {

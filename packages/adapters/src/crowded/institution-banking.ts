@@ -20,7 +20,8 @@
 //   quota a 429; T-0696). So it too is looked up by its exact name `Institution <id>` under the same parent, before the
 //   post and again after one that ends unknown, claimed like a collection, and a 429 is a quota error, never retried.
 // - An intent create takes no key either, and its answer can be lost. `findPaymentPage` (T-2002) resolves that by a read: the key ledger, else the
-//   collection's own intents (`GET .../intents`, whose items carry the contact's name and email). The caller keeps two creates for one key apart. A 409
+//   collection's own intents (`GET .../intents`, whose items carry the contact's name and email); a list that is malformed or shorter than its `total` is
+//   `incomplete`, never "none". The caller keeps two creates for one key apart. A 409
 //   on a collection or an intent create does not say what Crowded holds: it is PROVIDER_UNAVAILABLE, never our IDEMPOTENCY_CONFLICT.
 // - A payment intent needs the payer's IP and consent. The port carries neither, and an adapter must not assert
 //   consent for someone: the caller supplies `payer` explicitly, or createPaymentPage refuses.
@@ -417,34 +418,52 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
         const requestedAmount = toCents(fromCents(isRecord(col.data) ? col.data['requestedAmount'] : undefined));
         const { firstName, lastName } = splitName(f.name);
         const d = await this.keyless(`/chapters/${chapterId}/collections/${collectionId}/intents`, { firstName, lastName, email: f.email, mobile, requestedAmount, payerIp: payer.ip, userConsented: payer.consented });
-        return { intentRef: ref(chapterId!, collectionId!, str(d['id'])), paymentUrl: pageUrl(d) };
+        return { intentRef: ref(chapterId!, collectionId!, str(d['id'])), paymentUrl: pageUrl(d) ?? noPage() };
       }),
     );
   }
 
-  async findPaymentPage(input: { collectionRef: string; funder: Funder; idempotencyKey: string; taken: readonly string[] }): Promise<FoundPaymentPage> {
+  async findPaymentPage(input: { collectionRef: string; funder: Funder; idempotencyKey: string; taken: readonly string[]; own?: string }): Promise<FoundPaymentPage> {
     const [chapterId, collectionId] = parseRef(input.collectionRef, 2);
-    const { taken, ...body } = input;
+    const { taken, own, ...body } = input;
     return this.call(async () => {
-      const prior = await this.remembered<{ intentRef: string; paymentUrl: string }>('intent', input.idempotencyKey, body);
-      if (prior) return { page: prior.result, strays: [] };
-      const path = `/chapters/${chapterId}/collections/${collectionId}/intents`;
-      // `list` reads an answer of another shape as an empty one, and here "none" lets a page be made: the shape is checked first.
-      const head = (await this.c.get(path, { 'pagination[limit]': 1 })).data;
-      if (!Array.isArray(head) && !(isRecord(head) && Array.isArray(head['data']))) throw new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'Crowded gave no list of payment pages');
-      const strays = new Set<string>();
-      let mine: { intentRef: string; paymentUrl: string } | undefined;
-      for await (const item of this.c.list(path)) {
-        const i = isRecord(item) ? item : {};
-        const intentRef = ref(chapterId!, collectionId!, str(i['id']));
+      const known = (await this.ledger.get(`intent:${input.idempotencyKey}`))?.result as { intentRef: string } | undefined;
+      if (known && (own === undefined || known.intentRef === own)) return { page: (await this.remembered<{ intentRef: string; paymentUrl: string }>('intent', input.idempotencyKey, body))!.result, strays: [] };
+      const { intents, whole } = await this.intentsOf(`/chapters/${chapterId}/collections/${collectionId}/intents`);
+      const strays: string[] = [];
+      for (const [id, i] of intents) {
+        const intentRef = ref(chapterId!, collectionId!, id);
         if (taken.includes(intentRef)) continue;
-        if (!mine && isFunder(i, input.funder)) mine = { intentRef, paymentUrl: pageUrl(i) };
-        else strays.add(intentRef);
+        const url = pageUrl(i);
+        if (url !== undefined && (own === undefined || intentRef === own) && isFunder(i, input.funder)) return { page: { intentRef, paymentUrl: url }, strays: [] };
+        strays.push(intentRef);
       }
-      if (!mine) return { strays: [...strays] };
-      await this.remember('intent', input.idempotencyKey, body, mine);
-      return { page: mine, strays: [] };
+      return { strays, ...(whole ? {} : { incomplete: true as const }) };
     });
+  }
+
+  /**
+   * Every intent of a collection by its id, and whether the list was whole: every page an array of objects with an id (flat or nested, as `CrowdedClient.list`
+   * reads them), and as many different ones as `total` says. That client reads another shape as an empty page, and here "none" lets a page be made.
+   */
+  private async intentsOf(path: string): Promise<{ intents: Map<string, Record<string, unknown>>; whole: boolean }> {
+    const intents = new Map<string, Record<string, unknown>>();
+    for (let offset = 0; ; ) {
+      const r = await this.c.get(path, { 'pagination[limit]': 100, 'pagination[offset]': offset });
+      const body = isRecord(r.data) ? r.data : { data: r.data, meta: r.meta };
+      const meta = isRecord(body['meta']) ? body['meta'] : r.meta;
+      const total = isRecord(meta['pagination']) ? meta['pagination']['total'] : undefined;
+      const items = body['data'];
+      if (!Array.isArray(items) || typeof total !== 'number') return { intents, whole: false };
+      for (const i of items as unknown[]) {
+        const id = isRecord(i) ? i['id'] : undefined;
+        if (!isRecord(i) || (typeof id !== 'number' && (typeof id !== 'string' || id === ''))) return { intents, whole: false };
+        intents.set(String(id), i);
+      }
+      offset += items.length;
+      if (offset >= total) return { intents, whole: intents.size >= total };
+      if (items.length === 0) return { intents, whole: false };
+    }
   }
 
   async *collectPayments(input: { entityRef: string; since: Date }): AsyncIterable<CollectedPayment> {
@@ -619,11 +638,14 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
 /** SHA-256 of a request: the only thing of it the ledger keeps. */
 const digestOf = (body: unknown): string => createHash('sha256').update(JSON.stringify(body, bigintJson)).digest('hex');
 
-function pageUrl(intent: Record<string, unknown>): string {
+/** The address of an intent's payment page, when it is an https one. */
+function pageUrl(intent: Record<string, unknown>): string | undefined {
   const url = intent['paymentUrl'];
-  if (typeof url !== 'string' || !/^https:\/\//.test(url)) throw new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'Crowded gave no payment page');
-  return url;
+  return typeof url === 'string' && /^https:\/\//.test(url) ? url : undefined;
 }
+const noPage = (): never => {
+  throw new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'Crowded gave no payment page');
+};
 
 /** An intent is this funder's when its contact has the name and the email we send for them. */
 function isFunder(intent: Record<string, unknown>, f: Funder): boolean {

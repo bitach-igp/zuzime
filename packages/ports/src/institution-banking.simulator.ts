@@ -212,17 +212,14 @@ export class InstitutionBankingSimulator implements InstitutionBankingPort {
     this.loseNext = true;
   }
 
-  async findPaymentPage(input: { collectionRef: string; funder: Funder; idempotencyKey: string; taken: readonly string[] }): Promise<FoundPaymentPage> {
-    const { taken, ...body } = input;
-    const prior = this.remembered<{ intentRef: string; paymentUrl: string }>('intent', input.idempotencyKey, body);
-    if (prior) return { page: prior.result, strays: [] };
+  async findPaymentPage(input: { collectionRef: string; funder: Funder; idempotencyKey: string; taken: readonly string[]; own?: string }): Promise<FoundPaymentPage> {
+    const { taken, own, ...body } = input;
+    const known = this.keyed.get(`intent:${input.idempotencyKey}`)?.result as { intentRef: string } | undefined;
+    if (known && (own === undefined || known.intentRef === own)) return { page: this.remembered<{ intentRef: string; paymentUrl: string }>('intent', input.idempotencyKey, body)!.result, strays: [] };
     if (!this.collections.has(input.collectionRef)) fail('NOT_FOUND', `Unknown collection ${input.collectionRef}`);
     const free = [...this.intents.values()].filter((i) => i.collectionRef === input.collectionRef && !taken.includes(i.intentRef));
-    const mine = free.find((i) => i.funder.name.toLowerCase() === input.funder.name.toLowerCase() && i.funder.email.toLowerCase() === input.funder.email.toLowerCase());
-    if (!mine) return { strays: free.map((i) => i.intentRef) };
-    const page = pageOf(mine.intentRef);
-    this.remember('intent', input.idempotencyKey, body, page);
-    return { page, strays: [] };
+    const mine = free.find((i) => (own === undefined || i.intentRef === own) && i.funder.name.toLowerCase() === input.funder.name.toLowerCase() && i.funder.email.toLowerCase() === input.funder.email.toLowerCase());
+    return mine ? { page: pageOf(mine.intentRef), strays: [] } : { strays: free.map((i) => i.intentRef) };
   }
 
   /** Control hook: the funder pays the page; the payment settles as the funder's fixture says. Answers the signed webhook batch. */

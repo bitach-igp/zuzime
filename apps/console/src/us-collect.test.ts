@@ -149,6 +149,9 @@ describe('what an answer reads as (TST-INS-023, T-1813)', () => {
     // The bank's answer could not be read: a conflict that names no fee.
     ['a conflict that names no fee', problem(409, 'IDEMPOTENCY_CONFLICT'), { kind: 'unknown' }],
     ['the provider is not available', problem(503, 'PROVIDER_UNAVAILABLE'), { kind: 'unknown' }],
+    // One fee's page is not ready, and whether the others' are made.
+    ['one fee has no page yet', problem(503, 'PROVIDER_UNAVAILABLE', { feeItemId: B, linked: 0 }), { kind: 'unknown', waiting: { feeItemId: B, others: false } }],
+    ['one fee has no page yet, others do', problem(503, 'PROVIDER_UNAVAILABLE', { feeItemId: B, linked: 2 }), { kind: 'unknown', waiting: { feeItemId: B, others: true } }],
     // The SDK gives a gateway's page the code VALIDATION_FAILED: the status decides.
     ['a gateway answered', problem(502, 'VALIDATION_FAILED'), { kind: 'unknown' }],
     ['a request timeout', problem(408, 'VALIDATION_FAILED'), { kind: 'unknown' }],
@@ -165,6 +168,16 @@ describe('what an answer reads as (TST-INS-023, T-1813)', () => {
     expect(noteOf({ kind: 'refused', why: 'contact', feeItemId: B }, rows)).toEqual({ key: 'usCollect.refused.contact', vars: { member: 'Ari', description: 'Trip' } });
     expect(noteOf({ kind: 'refused', why: 'not_due', feeItemId: C }, rows)).toEqual({ key: 'usCollect.refused.invalid', vars: {} });
     expect(noteOf({ kind: 'unknown' }, rows)).toEqual({ key: 'usCollect.unknown', vars: {} });
+    expect(noteOf({ kind: 'unknown', waiting: { feeItemId: B, others: false } }, rows)).toEqual({ key: 'usCollect.waiting', vars: { member: 'Ari', description: 'Trip' } });
+    expect(noteOf({ kind: 'unknown', waiting: { feeItemId: B, others: true } }, rows)).toEqual({ key: 'usCollect.waiting.others', vars: { member: 'Ari', description: 'Trip' } });
+    expect(noteOf({ kind: 'unknown', waiting: { feeItemId: C, others: true } }, rows)).toEqual({ key: 'usCollect.unknown', vars: {} });
+  });
+
+  it('no sentence about pages that may be out promises less than the five minutes a request keeps its fee', () => {
+    for (const key of ['usCollect.unknown', 'usCollect.waiting', 'usCollect.waiting.others'] as const) {
+      expect(COPY.en[key]).toContain('five minutes');
+      expect(COPY.he[key]).toContain('חמש דקות');
+    }
   });
 
   it('a payment page is a link only when it is https', () => {
@@ -380,6 +393,19 @@ describe('the form (TST-INS-023, T-1813)', () => {
     expect(calls(COLLECT).map((c) => (JSON.parse(c.body!) as { funders: { feeItemId: string }[] }).funders.map((f) => f.feeItemId))).toEqual([[A, B], [A]]);
     expect(screen.getByTestId(`us-page-${A}`)).toBeTruthy();
     expect(note()).toBe(COPY.en['usCollect.done']);
+  });
+
+  it('a fee whose page is not ready is named; the same press again is the same request, and pages made for the others are shown with it', async () => {
+    replies[COLLECT] = [failed(503, 'PROVIDER_UNAVAILABLE', { feeItemId: B, linked: 1 }), made()];
+    show();
+    fill(A);
+    fill(B, { ...contact, email: 'ari@funder.example' });
+    await press();
+    expect(note()).toBe("The payment page for Ari's fee (Tuition <b>) is not ready yet. Pages for the other fees were made: they are shown when you press “Make the payment pages” again. Wait five minutes and press it with the same details, or leave that row blank to see the others now. If it is still not ready, contact Zuz support.");
+    await press();
+    const c = calls(COLLECT);
+    expect(c[1]!.headers['idempotency-key']).toBe(c[0]!.headers['idempotency-key']);
+    expect(c[1]!.body).toBe(c[0]!.body);
   });
 
   it('the development server does not print the arguments of a server action, which hold the contacts', () => {
