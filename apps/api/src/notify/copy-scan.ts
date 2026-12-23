@@ -309,7 +309,8 @@ export function notices(file: string, source: string, constants: ReadonlyMap<str
     }
     return ts.isExpression(at) && unwrap(at) !== at && givenToGate(at);
   };
-  const throughGate = (at: ts.Node, literals: readonly ts.ObjectLiteralExpression[]) => (ts.isCallExpression(at) ? isGateSend(at) : givenToGate(at)) && !literals.some((l) => prop(l, 'to') || prop(l, 'locale'));
+  /** A message is the gate's when every literal it is made of goes there only: a part that is also sent another way is not. */
+  const throughGate = (at: ts.Node, literals: readonly ts.ObjectLiteralExpression[]) => (!ts.isCallExpression(at) || isGateSend(at)) && literals.every(givenToGate) && !literals.some((l) => prop(l, 'to') || prop(l, 'locale'));
 
   /** Whether a message is the gate's and gives it an amount: the notice then has the key `amount`. */
   const gateAmount = (literals: readonly ts.ObjectLiteralExpression[]) => literals.some((l) => prop(l, 'amount')) && !literals.some((l) => prop(l, 'locale'));

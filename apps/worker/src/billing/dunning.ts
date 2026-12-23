@@ -152,7 +152,8 @@ export class DunningService {
    * One push for each event. One the provider did not take is thrown, so the event stays pending and is applied again with its notice, under the next key (an
    * adapter keeps a failure it answered). After the gate's own number of tries the event is applied and one line says the notice was not sent; a pause or a
    * resume by hand, which is done by then and is not applied again, says so at once. The count stays when a try is taken, so an event that is applied again
-   * after it asks under the key that was taken.
+   * after it asks under the key that was taken. The count is kept in this process only, as an adapter keeps its keys: after a stop between the push and the
+   * commit another process can push again, and so can the next try when the provider took the push and its answer was lost.
    */
   private async tell(m: Membership, template: string, data: Record<string, string>, now: Date, eventId?: string): Promise<void> {
     const key = `${template}:${m.id}:${eventId ?? uuidv7()}`;

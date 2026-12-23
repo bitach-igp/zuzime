@@ -2,7 +2,7 @@
 // trigger one notification each per eSIM, a push through NoticeGate (T-1854), which finds the member's devices and language and asks their preferences.
 // Given usage 81%, one push. Polling is per fulfilled order; each threshold fires once.
 // A threshold is marked as told after the gate has answered: a push was sent, or it will not go, because the member has no device or turned service messages
-// off. A push the provider did not take leaves no mark, so the next poll asks again. The key names the order and the threshold. A process that stops between
+// off, or because the provider refused it for good. A push that failed in a way that can pass leaves no mark, so the next poll asks again. The key names the order and the threshold. A process that stops between
 // the push and its mark can repeat it from a new process, since an adapter remembers keys only while its process lives.
 import { NotifyError, type EsimPort, type Market } from '@zuz/ports';
 import type { Database } from '@zuz/api/db';

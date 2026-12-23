@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 import { ROOT, sends, sendsOf, sourceFiles, type Send } from './copy-scan.ts';
 
 const REASONS = {
-  contact: 'a person without an account: there are no choices to read',
+  contact: 'an invitation to the contact it names, whose choices are not known: the contact may or may not be a member',
   staff: 'the staff mailbox or the help desk',
   plan: "keeps its own stored plan and sweep, and asks the member's preferences itself",
   once: 'sent at once: a security alert, an emergency message or a sign-in code',
@@ -98,6 +98,8 @@ describe('REQ-NOT-001: a notice to a member goes through the gate', () => {
       `const noticeGate = this.d.notify;\nnoticeGate.send(partyId, { channel: 'sms', to, locale, ${MONEY} }, key);`,
       // One of its two uses is not the gate's.
       `const n = { channel: 'sms', ${MONEY} };\nnoticeGate.send(partyId, n, key, now);\nout.send(n, key);`,
+      // One part of it, spread into two messages, goes both ways.
+      `const base = { ${MONEY} };\nnoticeGate.send(partyId, { channel: 'sms', ...base }, key, now);\nout.send({ channel: 'sms', to, locale, ...base }, key);`,
       // What holds it cannot be read.
       `this.d.out.send(partyId, { channel: 'sms', ${MONEY} }, key, now);`,
     ];
