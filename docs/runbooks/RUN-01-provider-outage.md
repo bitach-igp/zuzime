@@ -21,9 +21,10 @@ The payout sweep runs every minute and finishes what stopped (T-2005). By itself
 - goes on with a payout whose request or run stopped, once it has not changed for 5 minutes. A payout with no money set aside (a member's, or an institution's whose requester's approval was not recorded) goes on for 24 hours, then fails and the member is told;
 - asks the bank again under the same key while there is no answer, for 30 minutes, and never more than 12 hours after the first call;
 - finishes an ending that began, and tells the payer of a failure once;
+- reads the bank's status of a payout the bank has (T-2020): first once the payout has not changed for 10 minutes, then every 10 minutes in the first hour after its payout journal and each hour after that. A final answer ends the payout as a status message would. Staff work from the case and ask for no status message for it;
 - asks the bank for nothing more in that minute after three outages in a row; endings, reserves and notices that are due still go.
 
-With `payouts.nium` off, the sweep sends no payout that was not sent before: it waits, one past its cooling-off with its money set aside, and the member can still cancel that one. It goes when the flag is on again. The flag does not hold back a payout that was sent (it is asked for again, recorded or held), a reserve that is due, an ending that began, an approval that ran out, or a notice.
+With `payouts.nium` off, the sweep sends no payout that was not sent before: it waits, one past its cooling-off with its money set aside, and the member can still cancel that one. It goes when the flag is on again. The flag does not hold back a payout that was sent (it is asked for again, recorded or held), a reserve that is due, an ending that began, an approval that ran out, a read of its status, or a notice.
 
 A `payout_outcome_unknown` case names its reason:
 
@@ -31,8 +32,11 @@ A `payout_outcome_unknown` case names its reason:
 |---|---|---|
 | `no_answer` | the bank gave no answer for 30 minutes after the first call | ops asks the bank, as below |
 | `refused_later` | the bank refused the payee on a later call; an earlier one may have been taken | ops asks the bank, as below |
-| `other_provider` | the payout was asked of a provider that is no longer the bound one | ops asks the provider the case names, as below |
+| `other_provider` | the payout was asked of a provider that is no longer the bound one. A case with a `reference` is one that provider has, and it is not read until that provider is bound again | without a `reference`, ops asks the provider the case names, as below; with one, the engineer has that provider bound again or finance has its answer in writing, and the case stays open |
 | `too_old_to_ask` | the first call is more than 12 hours old with no answer recorded, so it is not repeated | ops asks the bank, as below |
+| `not_final` | the bank has the payout and it is not final 5 days after its payout journal | ops asks the bank for the status by the `reference`; when it is final there, the next read records it |
+| `unknown_reference` | the bank does not know the `reference`, 24 hours after the payout journal | finance and the engineer compare the reference, the payout's key and the amount with the bank; nothing is sent or returned by hand |
+| `answer_differs` | the bank answered about another payout id, amount or currency | the same as `unknown_reference` |
 | `stopped` | the payout still fails with an error 24 hours after its last step, or after its cooling-off or approval; it has its own case, next to one for another reason | the engineer, with the transfer's id and the error code in the case |
 
 For `stopped`, the sweep keeps trying and the payout goes on by itself once the error is gone. Steps 4, 5 and 7 apply to it as well.
