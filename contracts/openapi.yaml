@@ -884,7 +884,7 @@ paths:
       description: >-
         REQ-AGT-010 (T-1015, ADR-009). The member's bearer, behind `mcp.enabled`. The first member to open a pending request
         claims it; anyone else gets NOT_FOUND. A decided or expired request answers IDEMPOTENCY_CONFLICT. The client's name
-        and home page come from its own metadata document: shown as text.
+        and home page come from its own metadata document: shown as text. `client.host` is where that document was read.
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "200":
@@ -8861,11 +8861,12 @@ components:
         client:
           type: object
           description: From the client's own metadata document; shown as text, never followed without the member's tap.
-          required: [id, name]
+          required: [id, name, host]
           properties:
             id: { type: string, format: uri }
             name: { type: string }
             uri: { type: string, format: uri }
+            host: { type: string, description: "The host of the client id, where the metadata document was read" }
         scopes:
           type: array
           items:
@@ -9661,6 +9662,7 @@ components:
         id: { type: string, format: uuid }
         clientName: { type: string }
         clientId: { type: string, format: uri }
+        clientHost: { type: string, description: "The host of the client id, where the assistant's metadata document was read" }
         scopes: { type: array, items: { type: string } }
         createdAt: { type: string, format: date-time }
         lastUsedAt: { type: string, format: date-time }
@@ -9704,6 +9706,7 @@ components:
           properties:
             grantId: { type: string, format: uuid }
             clientId: { type: string, description: The assistant client's registered id }
+            host: { type: string, description: "The host of the client id, where the assistant's metadata document was read" }
         createdAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
         decidedAt: { type: string, format: date-time }
