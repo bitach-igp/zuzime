@@ -217,6 +217,22 @@ describe('cancel a held payment (T-1749, REQ-PAY-003)', () => {
     expect(h.calls).toHaveLength(1);
   });
 
+  it('while the rows are loaded again they stay out of date and no cancel is offered; a second tap loads nothing more', async () => {
+    const h = setup({ answers: [() => Promise.reject(refusal(409, 'IDEMPOTENCY_CONFLICT'))], rows: [undefined, undefined, held()] });
+    h.model.open();
+    await h.model.confirm();
+    for (const [loads, after] of [[2, { stale: true, failed: false }], [3, { stale: false, failed: true }]] as const) {
+      const again = h.model.reload();
+      expect(h.model.store.get()).toMatchObject({ busy: true, stale: true });
+      expect(h.offered()).toBe(false);
+      await h.model.reload();
+      await again;
+      expect(h.loads).toHaveLength(loads);
+      expect(h.model.store.get()).toMatchObject({ busy: false, word: undefined, ...after });
+    }
+    expect(h.offered()).toBe(true);
+  });
+
   it('when the rows cannot be loaded after a cancel, the cancel is still said and no second one is offered', async () => {
     const h = setup({ rows: [undefined] });
     h.model.open();

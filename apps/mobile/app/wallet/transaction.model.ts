@@ -66,16 +66,17 @@ export function createHoldModel(deps: HoldDeps): HoldModel {
   };
   const row = () => deps.home.transaction(deps.id);
 
-  const reload = async (): Promise<void> => {
-    store.patch({ busy: true, failed: false, stale: false });
+  /** Rows that were out of date stay so until the server has answered. */
+  const load = async (): Promise<void> => {
+    store.patch({ busy: true, failed: false });
     const tx = await deps.home.reloadRow(deps.id);
     const s = store.get();
     if (!tx) store.patch({ busy: false, stale: true });
     else if (s.word || !owed) store.patch({ busy: false, stale: s.word !== undefined && onHold(tx) });
     else if (!onHold(tx)) {
       owed = false;
-      store.patch({ busy: false, word: tx.state === 'reversed' ? 'cancelled' : 'gone' });
-    } else store.patch({ busy: false, ...(s.passed ? { stale: true } : { failed: true }) });
+      store.patch({ busy: false, stale: false, word: tx.state === 'reversed' ? 'cancelled' : 'gone' });
+    } else store.patch({ busy: false, ...(s.passed ? { stale: true } : { stale: false, failed: true }) });
     await due();
   };
 
@@ -84,7 +85,7 @@ export function createHoldModel(deps: HoldDeps): HoldModel {
     const s = store.get();
     if (s.busy || s.passed || !tx || !onHold(tx) || !over(tx)) return;
     store.patch({ passed: true, confirming: undefined });
-    await reload();
+    await load();
   };
 
   return {
@@ -99,7 +100,7 @@ export function createHoldModel(deps: HoldDeps): HoldModel {
     async keep() {
       if (store.get().busy) return;
       store.patch({ confirming: undefined, failed: false });
-      if (owed) await reload();
+      if (owed) await load();
     },
     async confirm() {
       const { busy, confirming: key } = store.get();
@@ -112,12 +113,12 @@ export function createHoldModel(deps: HoldDeps): HoldModel {
         await deps.asks.send(ask, () => key, (k) => deps.pay.cancelTransfer(tx.transferId, k), (answer) => answer?.state === 'cancelled');
         owed = false;
         store.patch({ confirming: undefined, word: 'cancelled' });
-        await reload();
+        await load();
       } catch (e) {
         if (errorIs(e, { status: 409 })) {
           owed = true;
           store.patch({ confirming: undefined });
-          return reload();
+          return load();
         }
         owed = deps.asks.keyOf(ask) !== undefined;
         store.patch({ busy: false, failed: true });
@@ -125,6 +126,8 @@ export function createHoldModel(deps: HoldDeps): HoldModel {
       }
     },
     due,
-    reload,
+    async reload() {
+      if (!store.get().busy) await load();
+    },
   };
 }
