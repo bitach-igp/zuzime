@@ -185,7 +185,7 @@ export class JitService {
     // the decision is a TIMEOUT decline.
     const pending = row.pending_id ?? (await this.d.accounts.findMemberAccount(card.party_id, 'pending', currency));
 
-    // One read for both windows, daily first (T-0774); either answers LIMIT_EXCEEDED. Nothing is read when no limit applies.
+    // One read for both windows, daily first (T-0774); either answers LIMIT_EXCEEDED. No hold is read when no limit applies.
     // The limits come from the card before when this one replaced it, and so do the holds counted under them (T-1777).
     const replaced = await replacedCards(this.d.db, row.workflow_id ?? '', now);
     if (await firstSpendLimitHit(this.d.db, { cardId: card.id, replaced, pendingAccount: pending, now, amount: req.amount, ...(controls.dailyLimit ? { dailyLimit: controls.dailyLimit } : {}), ...(controls.monthlyLimit ? { monthlyLimit: controls.monthlyLimit } : {}) })) return done(decline('LIMIT_EXCEEDED'));
@@ -317,7 +317,7 @@ const CLOSE_MARGIN_MS = 86_400_000;
 /**
  * The cards that the card of this workflow replaced, back to those closed a day before the start of the UTC month: an older one holds
  * nothing that a limit or the per-minute rule still counts. Each is named by the next one's workflow id; a card that replaced none costs no
- * query. `updated_at` of a closed card is when it was closed: nothing writes to it after that.
+ * query. `updated_at` of a closed card is when it was closed, or when a second close at the same time ended.
  */
 export async function replacedCards(db: SqlClient, workflowId: string, now: Date): Promise<string[]> {
   const first = replacedCardId(workflowId);
