@@ -13,12 +13,13 @@ import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
+import type { SqlClient } from '../db.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { dispatch } from '../server.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { REQUEST_DECLINED_TEMPLATE, REQUEST_RECEIVED_TEMPLATE, REQUEST_TEXTS_PER_DAY } from './request-notices.ts';
 import { payKey, REQUEST_TTL_MS } from './requests.ts';
-import { runSend, settleKey } from './send.ts';
+import { RECEIVED_TEMPLATE, runSend, settleKey } from './send.ts';
 
 const ownerUrl = process.env['TEST_PG_URL'];
 const appUrl = process.env['TEST_PG_URL_APP'];
@@ -28,7 +29,7 @@ const WAIT_MS = 10_000;
 const rnd = () => randomBytes(6).toString('hex');
 const phone = () => `+9725${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
 
-run('one outcome per payment request on real Postgres', () => {
+run('one outcome per payment request on real Postgres', { timeout: 40_000 }, () => {
   let owner: PgDatabase;
   let appDb: PgDatabase;
   let seed: App;
@@ -82,13 +83,16 @@ run('one outcome per payment request on real Postgres', () => {
   }
 
   /** Parks `first`, then `second`, behind a held lock on the request row, releases it and returns both results. */
-  async function overlap(requestId: string, first: () => Promise<unknown>, second: () => Promise<unknown>): Promise<[PromiseSettledResult<unknown>, PromiseSettledResult<unknown>]> {
+  const overlap = (requestId: string, first: () => Promise<unknown>, second: () => Promise<unknown>) =>
+    behind((tx) => tx.query('select 1 from ops.payment_request where id = $1 for update', [requestId]), first, second);
+  /** The same behind any lock `lock` takes. */
+  async function behind(lock: (tx: SqlClient) => Promise<unknown>, first: () => Promise<unknown>, second: () => Promise<unknown>): Promise<[PromiseSettledResult<unknown>, PromiseSettledResult<unknown>]> {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     let locked!: () => void;
     const got = new Promise<void>((r) => (locked = r));
     const holder = owner.transaction(async (tx) => {
-      await tx.query('select 1 from ops.payment_request where id = $1 for update', [requestId]);
+      await lock(tx);
       locked();
       await gate;
     });
@@ -348,7 +352,7 @@ run('one outcome per payment request on real Postgres', () => {
     expect((await under(key)).map((x) => x.requester_party_id)).toEqual([a, a, a]);
   });
 
-  it('a refusal for funds and a post of the same send key give one outcome: failed with no journal, or posted with one', async () => {
+  it('a refusal for funds and a post of the same send key give one outcome: posted with one journal, and both runs answer it (T-1993)', async () => {
     const [a, b] = [await member(), await member()];
     await fund(b, 1_000n);
     const p2p = sut.services.p2p;
@@ -401,11 +405,33 @@ run('one outcome per payment request on real Postgres', () => {
     }
     const [r1, r2] = await Promise.allSettled([first, second]);
     spy.mockRestore();
-    expect(r1).toMatchObject({ status: 'rejected', reason: { code: 'INSUFFICIENT_FUNDS' } });
-    expect(r2).toMatchObject({ status: 'fulfilled' });
+    for (const r of [r1, r2]) expect(r).toMatchObject({ status: 'fulfilled', value: { transfer: { state: 'settled', idempotencyKey: key } } });
     expect((await sut.services.transfers.byKey(key))!.state).toBe('settled');
     expect((await owner.query<{ n: number }>(`select count(*)::int as n from ledger.journal where idempotency_key = $1`, [settleKey(key)])).rows[0]).toEqual({ n: 1 });
     expect(await available(b)).toBe(6_000n);
     expect(await available(a)).toBe(5_000n);
+  });
+
+  it.each([
+    ['submit', 'created', '5000'],
+    ['post', 'submitted', '5000'],
+    ['submit', 'created', '60000'],
+    ['hold', 'submitted', '60000'],
+  ] as const)('two pays at once, both waiting at the %s of a %s transfer of %s, answer the one transfer (T-1993)', async (_step, state, minor) => {
+    const [a, b] = [await member(), await member()];
+    await fund(b, BigInt(minor));
+    const { requests, p2p } = sut.services;
+    const { id } = await requests.create(a, { payerPartyId: b, amount: { minor, currency: 'ILS' } }, `t1993-${rnd()}`, NOW);
+    const begun = await p2p.begin({ fromPartyId: b, toPartyId: a, amount: money(BigInt(minor), 'ILS') }, payKey(id), NOW);
+    if (state === 'submitted') await p2p.submit(begun, NOW);
+    const texts = port();
+    const results = await behind((tx) => tx.query('select 1 from ops.transfer where id = $1 for update', [begun.id]), pay(b, id), pay(b, id));
+    const end = minor === '5000' ? 'settled' : 'pending_hold';
+    for (const r of results) expect(r).toMatchObject({ status: 'fulfilled', value: { status: 'paid', transferId: begun.id, transfer: { id: begun.id, state: end } } });
+    expect((results[0] as PromiseFulfilledResult<unknown>).value).toEqual((results[1] as PromiseFulfilledResult<unknown>).value);
+    expect(await journals(id)).toBe(1);
+    expect(await unbalanced(id)).toBe(0);
+    expect(await available(b)).toBe(0n);
+    expect(texts(RECEIVED_TEMPLATE)).toBe(end === 'settled' ? 1 : 0);
   });
 });

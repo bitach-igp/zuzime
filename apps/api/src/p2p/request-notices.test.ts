@@ -415,10 +415,10 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
       expect(rest.flatMap((m) => texts(m))).toHaveLength(1);
     });
 
-    it('a key shaped like that of a claimed link counts as any other', async () => {
+    it('a key shaped like that of a claimed link is refused and tells nobody (T-1993)', async () => {
       const [a, b] = await pair();
-      for (let i = 0; i <= REQUEST_TEXTS_PER_DAY; i += 1) await ask(a, b, '100', `request-link:${uuidv7(T0)}:claim`);
-      expect(texts(b)).toHaveLength(REQUEST_TEXTS_PER_DAY);
+      await expect(app.services.requests.create(a.id, { payerPartyId: b.id, amount: { minor: '100', currency: 'ILS' } }, `request-link:${uuidv7(T0)}:claim`, now)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+      expect(texts(b)).toEqual([]);
     });
 
     it('the count is read after the lock of the requester', async () => {
