@@ -52,6 +52,7 @@
     {"key": "name", "persona": "dana", "route": "/settings/name", "wait": "screen-name"},
     {"key": "profile", "persona": "dana", "route": "/settings/profile", "wait": "screen-profile-settings"},
     {"key": "sign-in-methods", "persona": "dana", "route": "/settings/sign-in-methods", "wait": "screen-sign-in-methods"},
+    {"key": "passkeys", "persona": "dana", "route": "/settings/passkeys", "wait": "screen-passkeys"},
     {"key": "qualification", "persona": "dana", "route": "/settings/qualification", "wait": "screen-qualification"},
     {"key": "notifications", "persona": "dana", "route": "/settings/notifications", "wait": "screen-notifications"},
     {"key": "funding-links", "persona": "dana", "route": "/settings/funding-links", "wait": "screen-funding-links"},
