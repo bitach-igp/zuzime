@@ -21,6 +21,7 @@ import * as index from './index.ts';
 import { ListRow } from './ListRow.tsx';
 import { SectionTitle } from './SectionTitle.tsx';
 import { Toggle } from './Toggle.tsx';
+import { Txt } from './Txt.tsx';
 
 afterEach(() => {
   cleanup();
@@ -434,5 +435,13 @@ describe('TST-UX-001 a large amount beside an icon (T-1947)', () => {
     phone.width = 320;
     show(row(AMOUNTS[0]!));
     expect(css(screen.getByText(AMOUNTS[0]!)).fontSize).toBe('15px');
+  });
+});
+
+describe('a text with its own cap on the text size (T-1951)', () => {
+  it('says the cap on the web, for the screenshot tool to hold', () => {
+    show(<><Txt maxFontSizeMultiplier={1.3}>capped</Txt><Txt>free</Txt></>);
+    expect(screen.getByText('capped').getAttribute('data-font-cap')).toBe('1.3');
+    expect(screen.getByText('free').getAttribute('data-font-cap')).toBeNull();
   });
 });

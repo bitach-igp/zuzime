@@ -16,7 +16,8 @@ export const AREAS: readonly Area[] = [
   { code: 'A02', label: 'Compliance queues', href: '/compliance', roles: ['finance', 'compliance', 'admin'] },
   // COMPLAINT_ROLES
   { code: 'A03', label: 'Ops queues', href: '/compliance/complaints', roles: ['support', 'ops', 'finance', 'compliance', 'admin'] },
-  { code: 'A04', label: 'Ledger explorer', href: '/ledger' },
+  // getAdminLedgerJournal and listAdminLedgerJournals ask requireStaff(req, 'finance') (T-1808, T-1809).
+  { code: 'A04', label: 'Ledger explorer', href: '/ledger', roles: ['finance'] },
   { code: 'A05', label: 'Catalogue and pricing', href: '/catalogue' },
   { code: 'A06', label: 'Plans and niches', href: '/plans' },
   { code: 'A07', label: 'Providers and flags', href: '/providers' },
