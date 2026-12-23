@@ -389,6 +389,7 @@ describe('T-1204 static probes (source, everywhere)', () => {
       'referral-code': ['referral/referral.ts'],
       'request-link': ['p2p/request-link.ts'],
       'request-text': ['p2p/request-notices.ts'], // one per requester, never nested: the only lock its transaction takes, after the request is committed (T-1752)
+      'split-key': ['p2p/requests.ts'], // one per key, never nested: the only lock a split's transaction takes; released before any request-text lock (T-1961)
       'webhook-attempt': ['events/store.ts'], // per message and endpoint: a claim takes one for each delivery after its row lock; a replay takes only this one (T-1823)
     });
   });

@@ -134,7 +134,7 @@ paths:
         tokens, step-ups and refresh tokens, and the device's push token is cleared. The member's other devices and connected assistants
         stay, as does any other member who uses the device. 204 for a current or rotated token, an unknown one, one whose session has
         already ended (a session begun on the device since then stays) and a repeated call, so a retry is harmless and no Idempotency-Key
-        is needed. Errors: 401 UNAUTHENTICATED without a bearer token; 429 RATE_LIMITED past a per-address limit of its own, with
+        is needed. Errors: 401 UNAUTHENTICATED without a bearer token, or with an access token that does not verify; 429 RATE_LIMITED past a per-address limit of its own, with
         `retryAfterSeconds`.
       security: [{ refresh: [] }]
       responses:

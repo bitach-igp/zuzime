@@ -8,6 +8,7 @@ import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, TextField,
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams } from '../../src/navigation.ts';
+import { useFlowEnd } from '../../src/flow-end.ts';
 import { useTheme } from '../../src/theme.ts';
 import { createFunderInviteModel, stateKey, type ContactKind, type FunderInviteModel } from './invite.model.ts';
 
@@ -25,6 +26,9 @@ export function FunderInviteView({ model }: { model: FunderInviteModel }) {
   const locale = useLocale();
   const th = useTheme();
   useEffect(() => void model.load(), [model]);
+  // Sent ends the flow (T-1958): "Done" takes the place of Send until something is typed again.
+  const sent = s.notice === 'funder.invite.sent';
+  const leave = useFlowEnd(sent ? { href: '/funder/family' } : {});
 
   if (s.mode === 'loading') {
     return (
@@ -41,8 +45,13 @@ export function FunderInviteView({ model }: { model: FunderInviteModel }) {
     );
   }
   const problem = (key: 'funder.invite.name.invalid' | 'funder.invite.phone.invalid' | 'funder.invite.email.invalid') => (s.problems.includes(key) ? { error: t(key, locale) } : {});
+  const footer = sent ? (
+    <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" />
+  ) : (
+    <Button label={t('funder.invite.send', locale)} onPress={() => void model.send()} disabled={s.busy} testID="funder-invite-send" />
+  );
   return (
-    <Screen title={t('funder.invite.title', locale)} subtitle={t('funder.invite.subtitle', locale)} testID="screen-funder-invite" footer={<Button label={t('funder.invite.send', locale)} onPress={() => void model.send()} disabled={s.busy} testID="funder-invite-send" />}>
+    <Screen title={t('funder.invite.title', locale)} subtitle={t('funder.invite.subtitle', locale)} testID="screen-funder-invite" footer={footer}>
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="funder-invite-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="funder-invite-notice" /> : null}
       <TextField label={t('funder.invite.name', locale)} value={s.form.memberName} onChangeText={(memberName) => model.setForm({ memberName })} autoComplete="name" testID="funder-invite-name" {...problem('funder.invite.name.invalid')} />

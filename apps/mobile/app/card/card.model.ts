@@ -80,10 +80,13 @@ export const EMPTY_ADDRESS: AddressForm = { name: '', line1: '', line2: '', city
 export const unsettledOrder = createStore<{ key?: string | undefined }>({});
 const clearKey = (): void => unsettledOrder.set({ key: undefined });
 let signOuts = 0;
-/** For a sign-out: an answer that arrives after it stores no key. */
+/** The answer to a lost report that came after its screen had closed (T-1958): the card screen says it. Held in memory only. */
+export const lateReport = createStore<{ answer?: { cardId: string; failed: boolean; physical: boolean } | undefined }>({});
+/** For a sign-out: an answer that arrives after it stores no key and no report. */
 export const forgetUnsettledOrder = (): void => {
   signOuts += 1;
   clearKey();
+  lateReport.set({});
 };
 const dropKey = (key: string) => {
   if (unsettledOrder.get().key === key) clearKey();
@@ -214,6 +217,8 @@ export function createCardModel(deps: CardDeps): CardModel {
   const store = createStore<CardState>({ mode: 'loading', cards: [], busy: false, needsStepUp: false, address: EMPTY_ADDRESS, physicalOn: false, earlier: false, last4: '' });
   /** Moves on each close: an answer asked for before it is dropped. */
   let screen = 0;
+  /** The newest read of the cards: an older one that answers after it is dropped. */
+  let reads = 0;
   const replace = (card: Card) => store.set((s) => ({ ...s, cards: s.cards.some((c) => c.id === card.id) ? s.cards.map((c) => (c.id === card.id ? card : c)) : [card, ...s.cards], selectedId: card.id, mode: 'ready' }));
   const selected = () => {
     const s = store.get();
@@ -267,6 +272,7 @@ export function createCardModel(deps: CardDeps): CardModel {
     selected,
     async load() {
       const asked = screen;
+      const read = ++reads;
       store.patch({ mode: 'loading', error: undefined });
       try {
         const [{ items }, physicalOn] = await Promise.all([
@@ -276,14 +282,14 @@ export function createCardModel(deps: CardDeps): CardModel {
             .then((c) => c.features['card.physical'] === true)
             .catch(() => false),
         ]);
-        if (asked !== screen) return;
+        if (asked !== screen || read !== reads) return;
         const open = items.filter((c) => c.status !== 'closed');
         // A physical card that is there ends any order still waiting.
         if (holdsPhysical(items)) clearKey();
         const earlier = unsettledOrder.get().key !== undefined && store.get().orderKey === undefined;
         store.patch({ mode: open.length ? 'ready' : 'none', cards: [...items], selectedId: primaryCard(open)?.id, physicalOn, earlier });
       } catch (e) {
-        if (asked !== screen) return;
+        if (asked !== screen || read !== reads) return;
         store.patch({ mode: 'error', error: errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic' });
       }
     },
@@ -305,12 +311,18 @@ export function createCardModel(deps: CardDeps): CardModel {
     async reportLost(reason) {
       const card = selected();
       if (!card || card.status === 'closed' || store.get().busy) return;
+      const asked = screen;
+      const signedIn = signOuts;
+      lateReport.set({});
       await act(() => deps.cards.setStatus(card.id, 'closed', deps.newKey(), reason), 'card.lost.done');
       const after = store.get();
-      if (after.error || after.needsStepUp) return;
+      const failed = Boolean(after.error || after.needsStepUp);
+      if (asked !== screen && signedIn === signOuts) lateReport.set({ answer: { cardId: card.id, failed, physical: card.type === 'physical' } });
+      if (failed) return;
       const stillOpen = after.cards.filter((c) => c.status !== 'closed');
       store.patch({ closed: after.cards.find((c) => c.id === card.id), selectedId: primaryCard(stillOpen)?.id, mode: stillOpen.length ? 'ready' : 'none' });
-      if (card.type === 'physical' && after.physicalOn) deps.router.push(deps.physicalHref ?? '/card/physical');
+      // The order screen takes the report's place (T-1958), so back leads to the card screen. A member who has left is not moved.
+      if (card.type === 'physical' && after.physicalOn && asked === screen) deps.router.replace(deps.physicalHref ?? '/card/physical');
     },
     setToggle(key, value) {
       return patchControls({ [key]: value });

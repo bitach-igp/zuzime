@@ -12,7 +12,7 @@ import { type HttpRequest, type HttpResponse } from '../http.ts';
 import { createServer, dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { makeRequest } from '../test-http.ts';
-import { authHandlers, bearerMiddleware } from './handlers.ts';
+import { authHandlers, bearerMiddleware, SIGN_OUTS_PER_MINUTE } from './handlers.ts';
 import { InMemoryIdentityRepository } from './repository.ts';
 import { OtpService } from './otp.ts';
 import { PasskeyService } from './passkeys.ts';
@@ -657,7 +657,7 @@ describe('POST /auth/sign-out (T-1742)', () => {
   it('counts per address in a bucket of its own: past the limit 429 for any token and nothing ends; sign-ins are not counted with it', async () => {
     const m = await signedIn();
     const ip = '203.0.113.60';
-    for (let i = 0; i < LIMIT; i++) expect((await send('POST', PATH, { bearer: unknown(), ip })).status).toBe(204);
+    for (let i = 0; i < SIGN_OUTS_PER_MINUTE; i++) expect((await send('POST', PATH, { bearer: unknown(), ip })).status).toBe(204);
     for (const bearer of [unknown(), m.mine.refreshToken]) expect(await send('POST', PATH, { bearer, ip })).toMatchObject({ status: 429, body: { code: 'RATE_LIMITED', retryAfterSeconds: 50 } });
     expect((await send('GET', '/v1/me/capabilities', { bearer: m.mine.accessToken })).status).toBe(200);
     for (let i = 0; i < LIMIT; i++) expect((await send('POST', '/v1/auth/passkeys/authenticate', { body: { deviceId: `d-${i}` }, ip })).status).toBe(200);

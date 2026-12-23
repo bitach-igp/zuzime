@@ -138,6 +138,19 @@ export interface SocialApi {
   exchange(input: { code: string; verifier: string }): Promise<Schemas['SocialSignInSession']>;
 }
 
+export type SignInMethods = Schemas['SignInMethods'];
+/** T-1920 (REQ-AUTH-013): Apple and Google as ways into the signed-in member's account. */
+export interface SignInMethodsApi {
+  /** FEATURE_OFF 404 while the feature is off, except to a member who still has a link: then `canLink` is false. */
+  list(): Promise<SignInMethods>;
+  /** Takes a passkey step-up. The provider's address, for this member, session and device. */
+  start(input: { provider: SocialProvider; challenge: string }): Promise<Schemas['SocialSignInStart']>;
+  /** Makes the link: no step-up, and the code is good once. */
+  complete(input: { code: string; verifier: string }): Promise<SignInMethods>;
+  /** Takes a passkey step-up. A provider that is not linked is a success too. */
+  remove(provider: SocialProvider): Promise<void>;
+}
+
 export interface ClubApi {
   listCatalogue(): Promise<{ items: readonly CatalogueItem[] }>;
   createAddonOrder(input: { sku: string }, idempotencyKey: string): Promise<AddonOrder>;
@@ -594,6 +607,7 @@ export interface Api {
   agent: AgentApi;
   auth: AuthApi;
   social: SocialApi;
+  signInMethods: SignInMethodsApi;
   club: ClubApi;
   help: HelpApi;
   kyc: KycApi;
@@ -665,6 +679,12 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
       providers: () => client.get('/auth/social/providers'),
       start: ({ provider, challenge }) => client.post('/auth/social/start', { body: { provider, deviceId: session.deviceId(), challenge } }),
       exchange: ({ code, verifier }) => client.post('/auth/social/exchange', { body: { code, verifier, deviceId: session.deviceId() } }),
+    },
+    signInMethods: {
+      list: () => client.get('/me/sign-in-methods'),
+      start: ({ provider, challenge }) => client.post('/me/social-links', { body: { provider, challenge } }),
+      complete: ({ code, verifier }) => client.post('/me/social-links/complete', { body: { code, verifier } }),
+      remove: (provider) => client.delete('/me/social-links/{provider}', { path: { provider } }),
     },
     club: {
       listCatalogue: () => client.get('/catalogue'),
