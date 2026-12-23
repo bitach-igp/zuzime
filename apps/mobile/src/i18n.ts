@@ -495,6 +495,8 @@ const en = {
   'pay.inbox.title': 'Requests',
   'pay.inbox.owed': 'You owe',
   'pay.inbox.asked': 'You asked',
+  'pay.inbox.asks': '{name} asks for {amount}',
+  'pay.inbox.askedBy': 'Asked by {name}',
   'pay.inbox.empty.title': 'No requests',
   'pay.inbox.empty.body': 'Requests you send or receive show up here for 14 days.',
   'pay.inbox.pay': 'Pay {amount}',
@@ -873,7 +875,7 @@ const en = {
   'connect.gone': 'This request has expired or was already answered. Go back to the assistant and start again.',
   'connect.revokeLater': 'You can disconnect it any time in Settings, Assistants.',
   'name.title': 'Your name',
-  'name.subtitle': 'People who pay you see your first name and the first letter of your last name.',
+  'name.subtitle': 'People who pay you, or whom you ask to pay, see your first name and the first letter of your last name.',
   'name.first': 'First name',
   'name.last': 'Last name',
   'name.lastHelper': 'Only its first letter is kept. Clear it to show your first name alone.',
@@ -1779,6 +1781,10 @@ const he: Record<CopyKey, string> = {
   'pay.inbox.title': 'בקשות',
   'pay.inbox.owed': 'אתם חייבים',
   'pay.inbox.asked': 'ביקשתם',
+  // DRAFT, unreviewed (T-1751): joins the open Hebrew copy review.
+  'pay.inbox.asks': 'בקשה מאת {name}: {amount}',
+  // DRAFT, unreviewed (T-1751): joins the open Hebrew copy review.
+  'pay.inbox.askedBy': 'לבקשת {name}',
   'pay.inbox.empty.title': 'אין בקשות',
   'pay.inbox.empty.body': 'בקשות שאתם שולחים או מקבלים מופיעות כאן במשך 14 ימים.',
   'pay.inbox.pay': 'תשלום {amount}',
@@ -2183,7 +2189,8 @@ const he: Record<CopyKey, string> = {
   'connect.gone': 'הבקשה פגה או שכבר נענתה. חזרו לעוזר והתחילו מחדש.',
   'connect.revokeLater': 'אפשר לנתק בכל עת בהגדרות, עוזרים.',
   'name.title': 'השם שלכם',
-  'name.subtitle': 'מי שמשלם לכם רואה את השם הפרטי ואת האות הראשונה של שם המשפחה.',
+  // DRAFT, unreviewed (T-1751): joins the open Hebrew copy review.
+  'name.subtitle': 'מי שמשלם לכם, או שביקשתם ממנו לשלם, רואה את השם הפרטי ואת האות הראשונה של שם המשפחה.',
   'name.first': 'שם פרטי',
   'name.last': 'שם משפחה',
   'name.lastHelper': 'נשמרת רק האות הראשונה. מחיקה תשאיר את השם הפרטי בלבד.',

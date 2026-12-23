@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 // T-1750 (REQ-PAY-004): the inbox rendered in English and Hebrew. Cancel sits on open rows the member asked for, asks before any call,
-// and is not in the history.
+// and is not in the history. T-1751 (REQ-PAY-008): a request to pay says who is asking, as plain text.
 import { afterEach, describe, expect, it } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { PayApi, PaymentRequest } from '../../src/api.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { InboxView } from './inbox.tsx';
-import { createPayModel, formatMoney } from './pay.model.ts';
+import { askLine, createPayModel, formatMoney } from './pay.model.ts';
 
 afterEach(cleanup);
 const ME = '11111111-1111-7111-8111-111111111111';
@@ -88,5 +88,54 @@ describe.each(['en', 'he'] as const)('InboxView cancel request (%s)', (locale) =
     expect(screen.queryByTestId('inbox-asked')).toBeNull();
     expect(screen.getByTestId('inbox-history').textContent).toContain(COPY[locale]['pay.inbox.status.cancelled']);
     expect(screen.queryByTestId('inbox-cancel-asked')).toBeNull();
+  });
+});
+
+describe.each(['en', 'he'] as const)('InboxView who is asking (T-1751, REQ-PAY-008) (%s)', (locale) => {
+  const MARKUP = '<b>Avi</b> {amount} $& &amp;';
+  const amount = formatMoney({ minor: '700', currency: 'ILS' }, locale);
+  const plain = (v: string | null) => (v ?? '').replace(/[\u2068\u2069]/g, '');
+  const cardText = () => plain(screen.getByTestId('inbox-owed-owed').textContent);
+
+  it('the owed card names who asks and the amount, or a Zuz member when no name is set', async () => {
+    await mount(locale, [{ ...row('owed', BOB), requesterName: 'Avi E.' }]);
+    expect(cardText()).toContain(locale === 'en' ? `Avi E. asks for ${amount}` : `בקשה מאת Avi E.: ${amount}`);
+    cleanup();
+    await mount(locale, [row('owed', BOB)]);
+    expect(cardText()).toContain(locale === 'en' ? `A Zuz member asks for ${amount}` : `בקשה מאת חבר בזוז: ${amount}`);
+  });
+
+  it('shows a name and a note with markup as written, as text', async () => {
+    await mount(locale, [{ ...row('owed', BOB), requesterName: MARKUP, note: '<i>dinner</i>' }]);
+    const card = screen.getByTestId('inbox-owed-owed');
+    expect(cardText()).toContain(MARKUP);
+    expect(cardText()).toContain('<i>dinner</i>');
+    expect(cardText()).toContain(amount);
+    expect(card.querySelector('b, i')).toBeNull();
+  });
+
+  it('a long name is whole and wraps, with the whole amount after it in the same text', async () => {
+    const long = `${'א'.repeat(40)} ב.`;
+    const r = { ...row('owed', BOB), requesterName: long };
+    await mount(locale, [r]);
+    const line = screen.getByText(askLine(r, locale));
+    expect(plain(line.textContent)).toContain(long);
+    expect(plain(line.textContent).endsWith(amount)).toBe(true);
+    const style = getComputedStyle(line);
+    expect(style.whiteSpace).toBe('pre-wrap');
+    expect(style.getPropertyValue('-webkit-line-clamp')).toBe('none');
+  });
+
+  it('keeps the name in the history of a request paid or declined, beside the note, and adds none where there is none', async () => {
+    const by = COPY[locale]['pay.inbox.askedBy'];
+    await mount(locale, [
+      { ...row('paid', BOB, 'paid'), requesterName: 'Avi E.', note: 'coffee' },
+      { ...row('declined', BOB, 'declined'), requesterName: 'Dana L.' },
+      row('mine', ME, 'paid'),
+    ]);
+    const text = plain(screen.getByTestId('inbox-history').textContent);
+    expect(text).toContain(`${by.replace('{name}', 'Avi E.')}\ncoffee`);
+    expect(text).toContain(by.replace('{name}', 'Dana L.'));
+    expect(text.split(by.replace('{name}', '')).length - 1).toBe(2);
   });
 });
