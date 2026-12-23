@@ -3,7 +3,7 @@
 // locked for the member, who sees the reason in M21; "Hand back" releases a key to the member. A retry of the same
 // change keeps its Idempotency-Key, so a timeout or a passkey prompt never turns one tap into two changes; a new change
 // takes a new key. Freezing needs no passkey; unfreezing does, as it does for the member.
-import { errorIs, type Card, type CardControlsPatch, type CardsApi } from '../../src/api.ts';
+import { errorIs, type CardControlsPatch, type CardsApi, type FunderCard, type FunderCardsApi } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { needsPasskey } from '../card/card.model.ts';
@@ -28,7 +28,7 @@ export type Country = (typeof COUNTRIES)[number];
 
 export interface ControlsState {
   mode: 'loading' | 'ready' | 'error';
-  card?: Card | undefined;
+  card?: FunderCard | undefined;
   busy: boolean;
   needsStepUp: boolean;
   notice?: CopyKey | undefined;
@@ -36,12 +36,12 @@ export interface ControlsState {
 }
 
 export interface ControlsDeps {
-  cards: Pick<CardsApi, 'getCard' | 'updateControls' | 'setStatus'>;
+  cards: Pick<CardsApi, 'updateControls' | 'setStatus'> & FunderCardsApi;
   newKey: () => string;
 }
 
 /** Whether every code of a category is refused; one missing code lets the category through. */
-export const isBlocked = (card: Card, c: Blockable): boolean => BLOCKABLE[c].every((m) => card.controls.blockedMccs.includes(m));
+export const isBlocked = (card: FunderCard, c: Blockable): boolean => BLOCKABLE[c].every((m) => card.controls.blockedMccs.includes(m));
 
 /** The refused codes with one category added or taken away; codes the member refused on their own stay. */
 export function withCategory(blocked: readonly string[], c: Blockable, block: boolean): string[] {
@@ -93,7 +93,7 @@ export function createControlsModel(deps: ControlsDeps, cardId: string): Control
     return k;
   };
 
-  const run = async (change: string, call: (key: string) => Promise<Card>, notice: CopyKey) => {
+  const run = async (change: string, call: (key: string) => Promise<FunderCard>, notice: CopyKey) => {
     if (store.get().busy) return;
     if (last !== change) pending.clear();
     last = change;
@@ -119,7 +119,7 @@ export function createControlsModel(deps: ControlsDeps, cardId: string): Control
     async load() {
       store.patch({ mode: 'loading', error: undefined });
       try {
-        store.patch({ mode: 'ready', card: await deps.cards.getCard(cardId) });
+        store.patch({ mode: 'ready', card: await deps.cards.funderControls(cardId) });
       } catch (e) {
         store.patch({ mode: 'error', error: refusal(e) });
       }
