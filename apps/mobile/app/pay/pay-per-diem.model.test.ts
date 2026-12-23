@@ -7,7 +7,7 @@ import type { MyPerDiem, PayApi, PerDiemApi, PerDiemSend, PerDiemSendApi } from 
 import { COPY, t } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { createOpenSends } from '../../src/open-send.ts';
-import { createPerDiemSends, type PerDiemSends, type SendOutcome } from '../../src/per-diem-send.ts';
+import { createPerDiemSends, SendBlocked, type PerDiemSends, type SendOutcome } from '../../src/per-diem-send.ts';
 import { memorySession } from '../../src/session.ts';
 import { createSpentFlows } from '../../src/spent-flows.ts';
 import { createUnansweredAsks } from '../../src/unanswered-asks.ts';
@@ -793,5 +793,16 @@ describe('words (review 5)', () => {
 
   it('Hebrew has one word for per-diem', () => {
     expect(Object.entries(COPY.he).filter(([, v]) => /אש[״"]ל|דמי היום|דמי יום|דמי ה?כלכלה/.test(v)).map(([k]) => k)).toEqual([]);
+  });
+});
+
+describe('the purse while another tab has a press out (T-1974)', () => {
+  it.each(['send', 'payRequest'] as const)('%s makes no call and says another payment is under way', async (press) => {
+    const base = setup();
+    const sends = { ...base.sends, pass: async () => Promise.reject(new SendBlocked('busy')) } as PerDiemSends;
+    const w = setup({}, { amountText: '5', currency: 'ILS' }, { perDiem: { api: base.perDiemApi, sends } });
+    await open(w.m);
+    await (press === 'send' ? w.m.send() : w.m.payRequest('r'));
+    expect([w.m.store.get().error?.key, w.m.store.get().busy, w.named('pay.send').length + w.named('pay.request').length]).toEqual(['pay.perDiem.busy', false, 0]);
   });
 });

@@ -863,7 +863,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   let figureTyped = false;
   /** A purse send or a paid request: not made while a per-diem key of this member is open. */
   const guarded = <T>(call: () => Promise<T>): Promise<T> => (deps.perDiem ? deps.perDiem.sends.pass(call) : call());
-  const blocked: Problem = { key: 'pay.perDiem.blocked' };
+  /** Why a purse send or a paid request was not made: another tab's press is over in a moment, a key or an answer waits for the member. */
+  const blockedBy = (e: SendBlocked): Problem => ({ key: e.why === 'busy' ? 'pay.perDiem.busy' : 'pay.perDiem.blocked' });
   const refreshRequests = async () => {
     const mine = ++requestsRead;
     const { items } = await deps.pay.listRequests();
@@ -1509,7 +1510,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         askAgain();
         if (e instanceof SendBlocked) {
           if (!unknown.has(flow)) release(flow);
-          return store.patch({ busy: false, error: blocked });
+          return store.patch({ busy: false, error: blockedBy(e) });
         }
         if (failed(flow, e) && noStepUp(e)) return store.patch({ busy: false, error: { key: 'pay.send.notSent' } });
         // A refusal about the context names its field (never the text): this is the member's to fill, not a generic failure.
@@ -1638,7 +1639,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         store.patch({ busy: false, needsStepUp: false, result: paid.transfer, notice: paid.transfer.state === 'pending_hold' ? undefined : { key: 'pay.confirm.sent' } });
         await this.load().catch(() => undefined);
       } catch (e) {
-        if (e instanceof SendBlocked) return store.patch({ busy: false, error: blocked });
+        if (e instanceof SendBlocked) return store.patch({ busy: false, error: blockedBy(e) });
         fail(e);
       }
     },
