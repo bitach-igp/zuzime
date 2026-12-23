@@ -7,7 +7,7 @@
 import { useEffect, useState } from 'react';
 import { Banner, Button, Card, ListRow, Screen, TextField, Txt } from '../../src/components/index.ts';
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
-import { t, useLocale } from '../../src/i18n.ts';
+import { t, useLocale, type CopyKey } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { PerDiemNotice, usePayModel } from './index.tsx';
 import { CONTEXT_CATEGORIES, CONTEXT_CONNECTION_MAX, convertedTo, formatMoney, fromPerDiem, parseAmount, recipientLabel, type PayModel } from './pay.model.ts';
@@ -62,9 +62,12 @@ export function ConfirmView({ model }: { model: PayModel }) {
   const leave = useFlowEnd(s.busy ? { href: FLOW_HOME, blocked: true } : s.result !== undefined || over || nothing ? { href: FLOW_HOME } : {});
   // Done closes the answer shown with it, when this sheet's send made it.
   const close = async () => {
-    if (over && kept && !(await model.diemDismiss(kept.id))) return;
+    if (over && kept && kept.outcome === s.diemMine && !(await model.diemDismiss(kept.id))) return;
     leave();
   };
+  // The source that cannot pay is said where it would be named, with the ways on. Nothing else is tried.
+  const sourceProblem: CopyKey | undefined =
+    !account || over || nothing || s.result !== undefined ? undefined : row?.reach === 'no' ? 'pay.perDiem.cannotPay' : row ? undefined : s.perDiemList === 'failed' ? 'pay.perDiem.listFailed' : s.perDiemList === 'ready' ? 'pay.perDiem.gone' : undefined;
   const doneButton = <Button label={t('common.done', locale)} onPress={() => void close()} testID="flow-done" />;
   const willReceive = done ? undefined : convertedTo(s.preview);
   const received = done ? convertedTo(s.result) : undefined;
@@ -82,16 +85,34 @@ export function ConfirmView({ model }: { model: PayModel }) {
         ) : done || over || nothing ? (
           doneButton
         ) : (
-          <Button label={t('pay.confirm.send', locale, { amount })} onPress={() => void model.send()} loading={s.busy} disabled={account && (kept !== undefined || s.perDiemList !== 'ready')} testID="confirm-send" />
+          <Button label={t('pay.confirm.send', locale, { amount })} onPress={() => void model.send()} loading={s.busy} disabled={account && (kept !== undefined || s.perDiemList !== 'ready' || !row || row.reach === 'no')} testID="confirm-send" />
         )
       }
     >
-      <PerDiemNotice model={model} {...(over && kept?.outcome.kind !== 'nothing_sent' ? { onDismissed: leave } : {})} />
+      <PerDiemNotice
+        model={model}
+        onDismissed={(outcome) => {
+          // Only this sheet's own send ends the sheet; after another payment's, this one is still to be sent.
+          if (outcome === model.store.get().diemMine && outcome.kind !== 'nothing_sent') leave();
+        }}
+      />
       {stopped && awaited ? <Banner tone="info" body={t('pay.perDiem.stillPending', locale)} testID="confirm-still-pending" /> : null}
       {row ? (
         <Txt tone="secondary" testID="confirm-source">
           {t('pay.perDiem.from', locale, { institution: `\u2068${row.institutionName}\u2069` })}
         </Txt>
+      ) : null}
+      {account && !row && !sourceProblem && !over && !nothing && s.result === undefined ? (
+        <Txt tone="secondary" testID="confirm-source">
+          {t('pay.perDiem.asking', locale)}
+        </Txt>
+      ) : null}
+      {sourceProblem ? (
+        <>
+          <Banner tone="warning" body={t(sourceProblem, locale)} testID={`confirm-source-${s.perDiemList === 'failed' ? 'failed' : row ? 'unreachable' : 'gone'}`} />
+          {s.perDiemList === 'failed' ? <Button label={t('pay.perDiem.retry', locale)} variant="secondary" onPress={() => void model.loadPerDiems()} testID="confirm-source-retry" /> : null}
+          <Button label={t('pay.perDiem.chooseSource', locale)} variant="secondary" onPress={model.chooseSource} testID="confirm-source-choose" />
+        </>
       ) : null}
       {nothing ? <Banner tone="info" body={t(s.unanswered ? 'pay.amount.unanswered' : s.unchecked ? 'pay.unchecked' : 'pay.confirm.nothing', locale)} testID="confirm-nothing" /> : null}
       {s.needsStepUp ? <Banner tone="info" body={t('pay.confirm.stepUp', locale)} testID="confirm-stepup" /> : null}

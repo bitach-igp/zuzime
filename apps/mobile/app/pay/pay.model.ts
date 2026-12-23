@@ -157,6 +157,10 @@ export interface PayState {
   lock?: SendLock | undefined;
   /** A per-diem send of this sheet left and was heard of: the sheet sends nothing more. */
   diemOver?: boolean | undefined;
+  /** This sheet's send has no answer yet, or a later press could not tell which send it settled. */
+  diemOut?: boolean | undefined;
+  /** The outcome of this sheet's own send; any other kept outcome is another payment's. */
+  diemMine?: FinalOutcome | undefined;
   /** What the last press led to, when nothing else on the screen says it. */
   diemSaid?: Problem | undefined;
   /** Sends under way that the member is asked to confirm this is not. */
@@ -239,6 +243,19 @@ export interface PayDeps {
 }
 
 const sharedNames = new Map<string, string>();
+
+/**
+ * T-1933: for each run's send service and member, the passes whose per-diem send has no answer, so that the screen that settles the
+ * key can say so for them. `unsure`: a check settled one of several keys, and which one is not known.
+ */
+const passesOut = new WeakMap<PerDiemSends, Map<string, { flows: Set<string>; unsure: boolean }>>();
+function passesOf(sends: PerDiemSends, me: string): { flows: Set<string>; unsure: boolean } {
+  let members = passesOut.get(sends);
+  if (!members) passesOut.set(sends, (members = new Map()));
+  let out = members.get(me);
+  if (!out) members.set(me, (out = { flows: new Set(), unsure: false }));
+  return out;
+}
 
 /** The server did nothing: api.ts's definite refusal, where of the conflicts only `start_new_send` counts (any other may still be running). */
 function refused(e: unknown): boolean {
@@ -434,6 +451,14 @@ const FAILURES = ['INSUFFICIENT_FUNDS', 'SENDER_ACCOUNT_UNAVAILABLE', 'RECIPIENT
 /** A problem of the per-diem as copy. */
 function diemProblem(p: ConstructorParameters<typeof ApiError>[1], locale: Locale): Problem {
   if (p.status === 422 && p['reason'] === 'usd_only') return { key: 'pay.perDiem.usdOnly' };
+  // The words of a purse or of a request are not a per-diem's.
+  if (p.code === 'INSUFFICIENT_FUNDS') {
+    const m = problemMoney(new ApiError(p.status, p), 'available');
+    return m ? { key: 'pay.perDiem.refused.funds', vars: { available: format(m, intlLocale(locale)) } } : { key: 'pay.perDiem.refused.fundsNoAmount' };
+  }
+  if (p.status === 409) return { key: 'pay.perDiem.refused.conflict' };
+  if (p.code === 'NOT_FOUND') return { key: 'pay.perDiem.cannotPay' };
+  if (p.code === 'PROVIDER_UNAVAILABLE') return { key: 'pay.perDiem.refused.unavailable' };
   const words = problemFor(new ApiError(p.status, p), locale);
   return words === 'stepUp' ? { key: 'common.error.generic' } : words;
 }
@@ -563,6 +588,8 @@ export interface PayModel {
   diemClear(): Promise<void>;
   /** "This is another payment", for the sends shown. */
   diemConfirm(): Promise<void>;
+  /** The amount step for this address, to choose what pays when the source in it cannot be used. */
+  chooseSource(): void;
   /** The member dismissed the kept outcome. False: it stays shown. */
   diemDismiss(id: number): Promise<boolean>;
   diemCancel(sendId: string): Promise<void>;
@@ -570,6 +597,15 @@ export interface PayModel {
   diemAsk(sendId: string): Promise<void>;
   /** A screen that read a recipient's name itself. */
   knowName(memberId: string, name: string): void;
+}
+
+/**
+ * What a screen's address says of the pass: `to`, `amount`, `currency`, `note`, `flow` (T-1957) and `from`, the per-diem (T-1933).
+ * The app writes its own currency into the address of every step, so it says something only beside an amount or a per-diem: a code or
+ * an amount the member typed for a purse fixes it, a default does not.
+ */
+export function seedFromAddress(params: Readonly<Record<string, string | undefined>>): NonNullable<Parameters<typeof createPayModel>[1]> {
+  return { ...(params['flow'] ? { flow: params['flow'] } : {}), ...(params['to'] ? { recipient: params['to'] } : {}), ...(params['amount'] ? { amountText: params['amount'] } : {}), ...(params['note'] ? { note: params['note'] } : {}), ...((params['currency'] === 'USD' || params['currency'] === 'ILS') && (params['amount']?.trim() || params['from']) ? { currency: params['currency'] } : {}), ...(params['from'] ? { source: params['from'] } : {}) };
 }
 
 export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'recipient' | 'amountText' | 'note' | 'currency' | 'flow' | 'source'>> = {}): PayModel {
@@ -812,7 +848,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     if (!store.get().who.loaded) await model.loadContext();
     return store.get().who.enabled ? '/pay/who' : '/pay/amount';
   };
-  // An explicit currency (the URL, a scanned code, the member's tap) is kept; otherwise M14 picks a purse with money.
+  // A currency fixed by a code, the member's tap or an amount typed for it is kept; otherwise M14 picks a purse with money.
   let pinned = initial.currency !== undefined || initial.source !== undefined;
   /** A purse send or a paid request: not made while a per-diem key of this member is open. */
   const guarded = <T>(call: () => Promise<T>): Promise<T> => (deps.perDiem ? deps.perDiem.sends.pass(call) : call());
@@ -879,25 +915,56 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   /** The enrolment each send this model started came from. */
   const sentFrom = new Map<string, string>();
   const cancelKeys = new Map<string, string>();
+  /** The reads of sends, numbered as they are asked: an older answer never replaces a newer one. */
+  let sendRead = 0;
+  const shownRead = new Map<string, number>();
   /** What "this is another payment" goes on with, and the ids already confirmed. */
   let goOn: ((seen: readonly string[]) => Promise<void>) | undefined;
   let seen: string[] = [];
 
+  type Press = 'send' | 'retry' | 'check' | 'clear';
+  /**
+   * The passes a settled key answers for, when this press says which. A send and "Try again" carry the one intent this run holds; a
+   * check names no key, so it speaks for them only once no key is left open. Answers whether this screen's own send is what was settled.
+   */
+  const settled = (o: FinalOutcome, how: Press, sends: PerDiemSends): boolean => {
+    const s = store.get();
+    const out = passesOf(sends, deps.me);
+    const closed = sends.refresh().state !== 'locked';
+    const mine = how === 'send' || (!!s.diemOut && (how === 'retry' || (closed && !out.unsure)));
+    if (how !== 'send' && how !== 'retry' && !closed) {
+      out.unsure = true;
+      return mine;
+    }
+    // After a restart only the address of a per-diem sheet still says which pass it was.
+    const flows = new Set(out.flows);
+    if (openedAs === 'unanswered' && fromPerDiem(s)) flows.add(s.flow);
+    for (const f of flows) (o.kind === 'nothing_sent' && !out.unsure ? release : answered)(f);
+    if (flows.has(s.flow)) store.patch({ unanswered: false });
+    out.flows.clear();
+    out.unsure = false;
+    return mine;
+  };
+
   /** `flow`: the pass a press of send marked; the other presses have none. */
-  const heard = (o: SendOutcome, flow?: string) => {
+  const heard = (o: SendOutcome, how: Press, sends: PerDiemSends, flow?: string) => {
     /** Nothing of this press left the device. */
     const free = () => void (flow !== undefined && release(flow));
     const said = (key: CopyKey) => (free(), store.patch({ busy: false, diemSaid: { key } }));
     switch (o.kind) {
       case 'sent':
       case 'look':
-      case 'one_settled':
+      case 'one_settled': {
         if (flow !== undefined) answered(flow);
+        // An older send's answer changes nothing of this sheet: its payment is still unsent.
+        if (!settled(o, how, sends)) return store.patch({ busy: false });
         if (o.kind === 'sent') handoff.clear();
-        return store.patch({ busy: false, diemOver: true });
+        return store.patch({ busy: false, diemOver: true, diemOut: false, diemMine: o });
+      }
       case 'nothing_sent': {
         free();
-        store.patch({ busy: false, diemOver: false });
+        if (!settled(o, how, sends)) return store.patch({ busy: false });
+        store.patch({ busy: false, diemOver: false, diemOut: false, diemMine: o });
         // A refused field of the context is the member's to fill, as on a purse send.
         const field = o.problem?.['field'];
         if (typeof field !== 'string' || !field.startsWith('recipientContext')) return;
@@ -910,8 +977,12 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         return store.set((cur) => ({ ...cur, context: { ...cur.context, enabled: true, required: cur.context.required || field === 'recipientContext', problem } }));
       }
       case 'no_answer':
-      case 'refused':
-        return store.patch({ busy: false, diemOver: true, ...(o.kind === 'refused' ? { diemSaid: diemProblem(o.problem, locale) } : {}) });
+      case 'refused': {
+        const words = o.kind === 'refused' ? { diemSaid: diemProblem(o.problem, locale) } : {};
+        if (how !== 'send' || flow === undefined) return store.patch({ busy: false, ...words });
+        passesOf(sends, deps.me).flows.add(flow);
+        return store.patch({ busy: false, diemOver: true, diemOut: true, ...words });
+      }
       case 'confirm':
         free();
         return store.patch({ busy: false, diemOthers: o.sends });
@@ -934,11 +1005,12 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     }
   };
 
-  const diemPress = async (call: (sends: PerDiemSends) => Promise<SendOutcome>, flow?: string): Promise<void> => {
+  const diemPress = async (how: Press, call: (sends: PerDiemSends) => Promise<SendOutcome>, flow?: string): Promise<void> => {
     if (!deps.perDiem) return;
+    const { sends } = deps.perDiem;
     store.patch({ busy: true, error: undefined, notice: undefined, diemSaid: undefined, diemOthers: undefined });
     try {
-      heard(await call(deps.perDiem.sends), flow);
+      heard(await call(sends), how, sends, flow);
     } catch (e) {
       fail(e);
     }
@@ -947,7 +1019,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   const sendFromPerDiem = (enrolmentId: string, body: Parameters<PerDiemSends['send']>[0]['body']): Promise<void> => {
     goOn = async (confirmed) => {
       const flow = leaving();
-      await diemPress(async (sends) => {
+      await diemPress('send', async (sends) => {
         const o = await sends.send({ enrolmentId, body }, confirmed);
         if (o.kind === 'sent') sentFrom.set(o.send.id, enrolmentId);
         return o;
@@ -968,7 +1040,16 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     }
     return undefined;
   };
-  const sendNow = (send: PerDiemSend) => store.set((s) => ({ ...s, busy: false, diemNow: { ...s.diemNow, [send.id]: send } }));
+  const showSend = (send: PerDiemSend, asked: number) => {
+    if (asked < (shownRead.get(send.id) ?? 0)) return;
+    shownRead.set(send.id, asked);
+    store.set((s) => ({ ...s, diemNow: { ...s.diemNow, [send.id]: send } }));
+  };
+  /** The answer of a press: the screen is free again. */
+  const sendNow = (send: PerDiemSend, asked = ++sendRead) => {
+    showSend(send, asked);
+    store.patch({ busy: false });
+  };
 
   const model: PayModel = {
     store,
@@ -1020,10 +1101,11 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       pinned = true;
       store.patch({ source: enrolmentId, currency: 'USD', error: undefined, preview: undefined });
     },
-    diemRetry: () => diemPress((sends) => sends.retry()),
-    diemCheck: () => diemPress((sends) => sends.checkAndStop()),
+    chooseSource: () => deps.router.push(href('/pay/amount', flowParams())),
+    diemRetry: () => diemPress('retry', (sends) => sends.retry()),
+    diemCheck: () => diemPress('check', (sends) => sends.checkAndStop()),
     diemClear() {
-      goOn = (confirmed) => diemPress((sends) => sends.clearUnreadable(confirmed));
+      goOn = (confirmed) => diemPress('clear', (sends) => sends.clearUnreadable(confirmed));
       return goOn(seen);
     },
     async diemConfirm() {
@@ -1050,10 +1132,10 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         sendNow(await api.cancelSend(enrolmentId, sendId, key));
       } catch (e) {
         // No longer held: the send says what it is now.
+        const asked = ++sendRead;
         const now = errorIs(e, { status: 409 }) && enrolmentId ? await api.getSend(enrolmentId, sendId).catch(() => undefined) : undefined;
-        if (now) return sendNow(now);
-        const words = problemFor(e, locale);
-        store.patch({ busy: false, diemSaid: words === 'stepUp' ? { key: 'common.error.generic' } : words });
+        if (now) return sendNow(now, asked);
+        store.patch({ busy: false, diemSaid: e instanceof ApiError ? diemProblem(e.problem, locale) : { key: 'common.error.generic' } });
       }
     },
     async diemAsk(sendId) {
@@ -1061,8 +1143,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       try {
         const enrolmentId = await enrolmentOf(sendId);
         if (!enrolmentId) return;
-        const now = await deps.perDiem.api.getSend(enrolmentId, sendId);
-        store.set((s) => ({ ...s, diemNow: { ...s.diemNow, [sendId]: now } }));
+        const asked = ++sendRead;
+        showSend(await deps.perDiem.api.getSend(enrolmentId, sendId), asked);
       } catch {
         // Quiet: what is shown stays.
       }
@@ -1139,7 +1221,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       // Leaving to fix it: the refusal has been read.
       const lock = store.get().lock;
       const kept = lock && lock.state !== 'signed_out' ? lock.kept : undefined;
-      if (kept?.outcome.kind === 'nothing_sent') void model.diemDismiss(kept.id);
+      if (kept?.outcome.kind === 'nothing_sent' && kept.outcome === store.get().diemMine) void model.diemDismiss(kept.id);
       deps.router.push(href('/pay/who', flowParams()));
     },
     setQualificationBasis(b) {

@@ -51,7 +51,11 @@ export function AmountView({ model }: { model: PayModel }) {
     .map((c) => ({ currency: c, spoken: `${t(c === 'USD' ? 'pay.amount.dollars' : 'pay.amount.shekels', locale)}, ${spoken(formatMoney(of(c), locale))}` }));
   // With a per-diem, what pays is a list; without one, the step is as it was.
   const accounts: PerDiemRow[] = s.perDiems ?? [];
-  const listed = accounts.length > 0;
+  // A per-diem in the address is shown as the source whether or not the list can be read: what is shown is what pays.
+  const account = fromPerDiem(s);
+  const chosen = account ? accounts.find((a) => a.enrolmentId.toLowerCase() === s.source!.toLowerCase()) : undefined;
+  const listed = account || accounts.length > 0;
+  const unusable = account && chosen?.reach !== 'yes';
   const unchosen = listed && s.source === undefined;
   const amountError = s.error && isAmountProblem(s.error.key) ? s.error : undefined;
   const otherError = amountError ? person : (s.error ?? person);
@@ -91,10 +95,20 @@ export function AmountView({ model }: { model: PayModel }) {
             <Txt variant="caption" tone="secondary">
               {t('pay.amount.purse', locale)}
             </Txt>
+            {account && !chosen ? (
+              s.perDiemList === 'failed' ? (
+                <Banner tone="warning" body={t('pay.perDiem.listFailed', locale)} testID="amount-source-failed" />
+              ) : s.perDiemList === 'ready' ? (
+                <Banner tone="warning" body={t('pay.perDiem.gone', locale)} testID="amount-source-gone" />
+              ) : (
+                <Txt tone="secondary">{t('pay.perDiem.asking', locale)}</Txt>
+              )
+            ) : null}
+            {account && (s.perDiemList === 'failed' || chosen?.reach === 'failed') ? <Button label={t('pay.perDiem.retry', locale)} variant="secondary" onPress={() => void model.loadPerDiems()} testID="amount-source-retry" /> : null}
             {accounts.map((a) => {
               const reason = a.reach === 'yes' ? undefined : t(REASON[a.reach], locale);
               const off = a.reach !== 'yes' || s.busy;
-              return <ListRow key={a.enrolmentId} title={t('pay.perDiem.row', locale, { institution: `\u2068${a.institutionName}\u2069` })} {...(reason ? { subtitle: reason } : {})} icon={{ name: 'landmark', tint: 'blue' }} selected={s.source === a.enrolmentId} accessibilityState={{ disabled: off }} {...(off ? {} : { onPress: () => model.setSource(a.enrolmentId) })} testID={`amount-source-${a.enrolmentId}`} />;
+              return <ListRow key={a.enrolmentId} title={t('pay.perDiem.row', locale, { institution: `\u2068${a.institutionName}\u2069` })} {...(reason ? { subtitle: reason } : {})} icon={{ name: 'landmark', tint: 'blue' }} selected={chosen === a} accessibilityState={{ disabled: off }} {...(off ? {} : { onPress: () => model.setSource(a.enrolmentId) })} testID={`amount-source-${a.enrolmentId}`} />;
             })}
             {purses.map((p) => (
               <ListRow key={p.currency} title={t(p.currency === 'USD' ? 'pay.amount.dollars' : 'pay.amount.shekels', locale)} value={spoken(formatMoney(p.available, locale))} icon={{ name: 'credit-card', tint: 'green' }} selected={s.source === 'purse' && s.currency === p.currency} accessibilityState={{ disabled: s.busy }} {...(s.busy ? {} : { onPress: () => model.setCurrency(p.currency) })} testID={`amount-purse-${p.currency}`} />
@@ -104,7 +118,7 @@ export function AmountView({ model }: { model: PayModel }) {
       </View>
       <NoteField value={s.note} onChangeText={unlessOut(model.setNote)} editable={!s.busy} testID="amount-note" />
       <View style={{ gap: th.space[3] }}>
-        <Button label={t('common.continue', locale)} onPress={model.goConfirm} disabled={empty || unchosen} testID="amount-continue" />
+        <Button label={t('common.continue', locale)} onPress={model.goConfirm} disabled={empty || unchosen || unusable} testID="amount-continue" />
         <Button label={t('pay.amount.requestInstead', locale)} variant="secondary" onPress={requestInstead} disabled={empty} testID="amount-request" />
       </View>
     </Screen>

@@ -11,7 +11,7 @@ import { createPerDiemSends, type PerDiemSends, type SendOutcome } from '../../s
 import { memorySession } from '../../src/session.ts';
 import { createSpentFlows } from '../../src/spent-flows.ts';
 import { createUnansweredAsks } from '../../src/unanswered-asks.ts';
-import { createPayModel, createWhoHandoff, diemLines, type PayDeps, type PayState } from './pay.model.ts';
+import { createPayModel, createWhoHandoff, diemLines, seedFromAddress, type PayDeps, type PayState } from './pay.model.ts';
 
 const ME = '11111111-1111-7111-8111-111111111111';
 const BOB = '22222222-2222-7222-8222-222222222222';
@@ -506,5 +506,185 @@ describe('the low notes of the #1404 review', () => {
     answer();
     await out;
     expect([w.m.store.get().who.organizations.items, w.m.store.get().who.organizationId, written]).toEqual([[], undefined, []]);
+  });
+});
+
+/** A screen's model as `usePayModel` makes it: from the address the step before pushed. */
+function screenAt(w: ReturnType<typeof setup>, address: string, extra: Partial<PayDeps> = {}) {
+  const router = memoryRouter(address);
+  const params = Object.fromEntries(new URLSearchParams(address.split('?')[1] ?? ''));
+  const m = createPayModel({ pay: w.pay, router, newKey: () => 'k', now: () => new Date(), me: ME, perDiem: { api: w.perDiemApi, sends: w.sends }, names: new Map(), ...extra }, seedFromAddress(params));
+  m.diemOpen();
+  return { m, router };
+}
+
+describe('the source through the addresses of the flow (review 1)', () => {
+  const wizard = { whoHandoff: createWhoHandoff(), capabilities: async () => ({ features: { 'phase1.recipientContext': true, 'phase1.sendWizard': true } }) };
+  async function toAmount(w: ReturnType<typeof setup>, extra: Partial<PayDeps> = {}) {
+    const recipient = screenAt(w, '/pay/recipient', extra);
+    recipient.m.setRecipient(BOB);
+    await recipient.m.goAmount();
+    const amount = screenAt(w, recipient.router.current(), extra);
+    await open(amount.m);
+    return { amount, from: recipient.router.current() };
+  }
+
+  it('the recipient step leads to an amount step with the per-diem preselected, the wallet second', async () => {
+    const w = setup();
+    const { amount, from } = await toAmount(w);
+    expect(from).toContain('currency=ILS');
+    expect([amount.m.store.get().source, amount.m.store.get().currency]).toEqual([E1, 'USD']);
+  });
+
+  it('one that cannot reach the person leaves nothing preselected', async () => {
+    const w = setup({ reach: { [E1]: 'no' } });
+    const { amount } = await toAmount(w);
+    expect(amount.m.store.get().source).toBeUndefined();
+  });
+
+  it('through the who step, and back to it from the sheet of a purse send', async () => {
+    const w = setup();
+    const recipient = screenAt(w, '/pay/recipient', wizard);
+    recipient.m.setRecipient(BOB);
+    await recipient.m.goAmount();
+    expect(recipient.router.current()).toContain('/pay/who?');
+    const who = screenAt(w, recipient.router.current(), wizard);
+    await who.m.loadContext();
+    who.m.setWhoName('Bob');
+    who.m.setContextCategory('other');
+    who.m.setContextConnection('here');
+    who.m.setQualificationBasis('other');
+    (w.pay as { organizations: unknown }).organizations = async () => ({ items: [{ id: 'o', name: 'O' }] });
+    await who.m.loadOrganizations();
+    who.m.goWhoNext();
+    const amount = screenAt(w, who.router.current(), wizard);
+    await open(amount.m);
+    expect(amount.m.store.get().source).toBe(E1);
+    // A purse the member tapped, with an amount typed for it, is still the choice after going back.
+    amount.m.setCurrency('ILS');
+    amount.m.setAmount('5');
+    amount.m.goConfirm();
+    const sheetAt = screenAt(w, amount.router.current(), wizard);
+    await sheetAt.m.loadContext();
+    sheetAt.m.backToWho();
+    const whoAgain = screenAt(w, sheetAt.router.current(), wizard);
+    await whoAgain.m.loadContext();
+    await whoAgain.m.loadOrganizations();
+    whoAgain.m.goWhoNext();
+    const back = screenAt(w, whoAgain.router.current(), wizard);
+    await open(back.m);
+    expect([back.m.store.get().source, back.m.store.get().currency]).toEqual(['purse', 'ILS']);
+  });
+});
+
+describe('an older send and this sheet (review 3)', () => {
+  /** A lost $50 to Cal, then a sheet for $50 to Bob. */
+  async function older(over: Partial<World> = {}) {
+    const w = setup({ send: lost(), ...over }, { amountText: '50', source: E1, recipient: CAL });
+    await open(w.m);
+    await w.m.send();
+    const bob = w.make({ amountText: '50', source: E1 });
+    await open(bob);
+    return { w, bob };
+  }
+
+  it.each(['diemRetry', 'diemCheck'] as const)('%s settles it, and this payment stays unsent and sendable', async (press) => {
+    const { w, bob } = await older();
+    w.world.send = sendOf('settled');
+    w.world.close = { closed: false, send: sendOf('settled') };
+    await bob[press]();
+    expect([bob.store.get().diemOver ?? false, bob.store.get().diemMine]).toEqual([false, undefined]);
+    await bob.diemDismiss(keptId(bob.store.get())!);
+    await bob.send();
+    expect(w.named('diem.send').at(-1)!.args[1]).toMatchObject({ toPartyId: BOB });
+    expect(bob.store.get().diemOver).toBe(true);
+    expect(bob.store.get().diemMine).toBeDefined();
+  });
+
+  it('this sheet’s own send, settled by Try again, is this sheet’s', async () => {
+    const w = await sheet({ send: lost() });
+    await w.m.send();
+    w.world.send = sendOf('settled');
+    await w.m.diemRetry();
+    const s = w.m.store.get();
+    expect([s.diemOver, s.lock && 'kept' in s.lock && s.lock.kept?.outcome === s.diemMine]).toEqual([true, true]);
+  });
+
+  it('with a second key open, a check does not say which was settled, and the sheet sends nothing more', async () => {
+    const w = await sheet({ send: lost() });
+    await w.m.send();
+    // Another tab's key, on the record beside this run's.
+    w.items.set(`zuz.openSend.${ME}`, 'another-tab-key');
+    w.world.close = { closed: false, send: sendOf('settled') };
+    await w.m.diemCheck();
+    expect([w.m.store.get().diemMine, w.m.store.get().diemOver]).toEqual([undefined, true]);
+    w.world.close = { closed: true };
+    await w.m.diemCheck();
+    expect(w.m.store.get().diemOver).toBe(true);
+  });
+});
+
+describe('after a key is settled (review 4)', () => {
+  const flows = () => {
+    const saved = new Map<string, string>();
+    const spent = createSpentFlows({ getItem: (k) => saved.get(k) ?? null, setItem: (k, v) => void saved.set(k, v) });
+    const flow = uuidv7();
+    spent.issue(ME, flow);
+    return { spent, flow };
+  };
+
+  it.each([
+    ['Try again', 'diemRetry', 'answered'],
+    ['Check and stop, sent', 'diemCheck', 'answered'],
+    ['Check and stop, nothing sent', 'diemCheck', 'free'],
+  ] as const)('%s on another screen: the pass no longer says it got no answer', async (name, press, after) => {
+    const { spent, flow } = flows();
+    const w = setup({ send: lost() }, { amountText: '50', source: E1, flow }, { spent });
+    await open(w.m);
+    await w.m.send();
+    const home = w.make({});
+    w.world.send = sendOf('settled');
+    w.world.close = name.endsWith('nothing sent') ? { closed: true } : { closed: false, send: sendOf('settled') };
+    await home[press]();
+    expect(spent.check(ME, flow)).toBe(after);
+  });
+
+  it('after a restart, a check on the sheet of the address takes the words away', async () => {
+    const { spent, flow } = flows();
+    spent.mark(ME, flow);
+    const w = setup({ close: { closed: false, send: sendOf('settled') } }, { source: E1, amountText: '50', flow }, { spent });
+    w.items.set(`zuz.openSend.${ME}`, 'key-from-before');
+    await open(w.m);
+    expect(w.m.store.get().unanswered).toBe(true);
+    await w.m.diemCheck();
+    expect([w.m.store.get().unanswered, spent.check(ME, flow)]).toEqual([false, 'answered']);
+  });
+
+  it('a slower read never overwrites a newer state', async () => {
+    const w = await sheet({ send: sendOf('held') });
+    await w.m.send();
+    let slow!: (s: PerDiemSend) => void;
+    const get = w.perDiemApi.getSend;
+    w.perDiemApi.getSend = () => new Promise<PerDiemSend>((r) => (slow = r));
+    const asking = w.m.diemAsk('s1');
+    await tick();
+    w.perDiemApi.getSend = get;
+    await w.m.diemCancel('s1');
+    slow(sendOf('held'));
+    await asking;
+    expect(w.m.store.get().diemNow?.['s1']?.state).toBe('cancelled');
+  });
+
+  it.each([
+    ['insufficient', refusal('INSUFFICIENT_FUNDS', 422), 'pay.perDiem.refused.fundsNoAmount'],
+    ['conflict', refusal('IDEMPOTENCY_CONFLICT', 409), 'pay.perDiem.refused.conflict'],
+    ['not found', refusal('NOT_FOUND', 404), 'pay.perDiem.cannotPay'],
+    ['unavailable', refusal('PROVIDER_UNAVAILABLE', 503), 'pay.perDiem.refused.unavailable'],
+  ] as const)('a per-diem refusal (%s) has its own words', (_n, error, key) => {
+    for (const locale of ['en', 'he'] as const) {
+      const said = diemLines({ kind: 'nothing_sent', problem: error.problem }, undefined, locale).map((l) => t(l.key, locale, l.vars));
+      expect(said[0]).toBe((COPY[locale] as Record<string, string>)[key]);
+      expect(said.join(' ')).not.toMatch(/purse|request|ארנק|הבקשה/i);
+    }
   });
 });

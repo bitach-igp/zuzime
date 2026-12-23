@@ -7,7 +7,7 @@ import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
-import { usePayModel } from './index.tsx';
+import { PerDiemNotice, usePayModel } from './index.tsx';
 import { formatMoney, parseAmount, splitPreview, type PayModel } from './pay.model.ts';
 
 export default function SplitScreen() {
@@ -33,6 +33,7 @@ export function SplitView({ model }: { model: PayModel }) {
   const toInbox = { label: t('pay.ask.check', locale), onPress: () => router.push('/pay/inbox') };
   return (
     <Screen writing={s.busy} title={t('pay.split.title', locale)} testID="screen-pay-split" footer={made ? <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" /> : <Button label={t('pay.split.action', locale, { n })} onPress={() => void model.createSplit()} loading={s.busy} disabled={!preview} testID="split-create" />}>
+      <PerDiemNotice model={model} />
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} {...(s.error.key.startsWith('pay.ask.') ? { action: toInbox } : {})} testID="split-error" /> : null}
       {late.map((w) => <Banner key={w.id} tone="warning" body={problemWords(w, locale)} action={toInbox} testID={w.word === 'made' ? 'split-landed' : 'split-refused'} />)}
       {unanswered ? <Banner tone={s.heldBack ? 'warning' : 'info'} body={t(model.sameAsk('split') ? 'pay.ask.unanswered' : 'pay.ask.unanswered.other', locale)} action={toInbox} testID="split-unanswered" /> : null}

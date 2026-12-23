@@ -15,7 +15,7 @@ import { t, useLocale, type CopyKey } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
 import { useTheme } from '../../src/theme.ts';
-import { usePayModel } from './index.tsx';
+import { PerDiemNotice, usePayModel } from './index.tsx';
 import { formatMoney, isMemberId, parseAmount, purseOptions, type PayModel } from './pay.model.ts';
 import { useRequestLinksOn } from './request-link.tsx';
 
@@ -89,6 +89,7 @@ export function RequestView({ model }: { model: PayModel }) {
   const toInbox = { label: t('pay.ask.check', locale), onPress: () => router.push('/pay/inbox') };
   return (
     <Screen fill writing={s.busy} title={t('pay.request.title', locale)} testID="screen-pay-request" footer={s.sent ? <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" /> : <Button label={t('pay.request.action', locale)} onPress={send} loading={s.busy} disabled={!s.recipient.trim() || !s.amountText.trim()} testID="request-send" />}>
+      <PerDiemNotice model={model} />
       {error ? <Banner tone="danger" body={problemWords(error, locale)} {...(error.key.startsWith('pay.ask.') ? { action: toInbox } : {})} testID="request-error" /> : null}
       {!s.error && !s.sent && person.problem ? <Banner tone="danger" body={t(person.problem, locale)} testID="request-person-problem" /> : null}
       {late.map((w) => <Banner key={w.id} tone="warning" body={problemWords(w, locale)} action={toInbox} testID={w.word === 'made' ? 'request-landed' : 'request-refused'} />)}

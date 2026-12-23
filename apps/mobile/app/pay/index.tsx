@@ -11,38 +11,30 @@ import { t, useLocale } from '../../src/i18n.ts';
 import { useOpener } from '../../src/linking.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
-import { usePerDiemSends, type PerDiemSends } from '../../src/per-diem-send.ts';
+import { usePerDiemSends, type FinalOutcome, type Kept } from '../../src/per-diem-send.ts';
 import { useSession } from '../../src/session.ts';
 import { spentFlows } from '../../src/spent-flows.ts';
-import { available, createPayModel, diemLines, formatMoney, fromPerDiem, inboxView, partyIdOf, type PayModel, type Problem } from './pay.model.ts';
+import { available, createPayModel, diemLines, formatMoney, fromPerDiem, inboxView, partyIdOf, seedFromAddress, type PayModel, type Problem } from './pay.model.ts';
 
 /** How long a passkey sheet may be out before the screen says what else can be done. */
 export const PASSKEY_WAIT_MS = 8000;
 
-/** The app's one per-diem send service; a screen mounted without the root layout has none. */
-function useSendsIfAny(): PerDiemSends | undefined {
-  try {
-    return usePerDiemSends();
-  } catch {
-    return undefined;
-  }
-}
-
 /** One model per screen, seeded from the URL (`to`, `amount`, `currency`, `note`, and the pass's id `flow`, T-1957). */
 export function usePayModel(): PayModel {
+  // Without the service this throws: a screen is never drawn with the lock silently off.
+  const sends = usePerDiemSends();
   const api = useApi();
   const router = useRouter();
   const device = useDevice();
   const session = useSession();
   const locale = useLocale();
   const now = useNow();
-  const sends = useSendsIfAny();
   const params = useParams();
   return useMemo(
     () =>
       createPayModel(
-        { pay: api.pay, router, newKey: uuidv7, now, me: partyIdOf(session.accessToken()) ?? '', member: () => partyIdOf(session.accessToken()) ?? '', camera: device.camera, contacts: device.contacts, capabilities: () => api.club.getCapabilities(), inviteRecipient: ({ phone }) => api.recipientInvites.create({ phone }), inviteAvailable: () => surfaceOn(() => api.recipientInvites.list()), spent: spentFlows, locale, ...(sends ? { perDiem: { api: api.perDiem, sends } } : {}) },
-        { ...(params['flow'] ? { flow: params['flow'] } : {}), ...(params['to'] ? { recipient: params['to'] } : {}), ...(params['amount'] ? { amountText: params['amount'] } : {}), ...(params['note'] ? { note: params['note'] } : {}), ...(params['currency'] === 'USD' || params['currency'] === 'ILS' ? { currency: params['currency'] } : {}), ...(params['from'] ? { source: params['from'] } : {}) },
+        { pay: api.pay, router, newKey: uuidv7, now, me: partyIdOf(session.accessToken()) ?? '', member: () => partyIdOf(session.accessToken()) ?? '', camera: device.camera, contacts: device.contacts, capabilities: () => api.club.getCapabilities(), inviteRecipient: ({ phone }) => api.recipientInvites.create({ phone }), inviteAvailable: () => surfaceOn(() => api.recipientInvites.list()), spent: spentFlows, locale, perDiem: { api: api.perDiem, sends } },
+        seedFromAddress(params),
       ),
     [api, router, device, session, locale, now, sends, params],
   );
@@ -68,7 +60,7 @@ function AccessOffBanner({ body, testID }: { body: string; testID: string }) {
  * T-1933: what the per-diem service holds, on every pay screen: an outcome nobody has dismissed, the lock and its ways out, and after a
  * press what else it led to. `onDismissed` hears that the kept outcome was closed.
  */
-export function PerDiemNotice({ model, onDismissed }: { model: PayModel; onDismissed?: () => void }) {
+export function PerDiemNotice({ model, onDismissed }: { model: PayModel; onDismissed?: (outcome: FinalOutcome) => void }) {
   const s = useStore(model.store);
   const locale = useLocale();
   useEffect(() => model.diemOpen(), [model]);
@@ -86,16 +78,25 @@ export function PerDiemNotice({ model, onDismissed }: { model: PayModel; onDismi
   const send = kept?.outcome.kind === 'sent' ? (s.diemNow?.[kept.outcome.send.id] ?? kept.outcome.send) : undefined;
   // A record that cannot be used holds up only a per-diem: it is said where one can be chosen.
   const offered = fromPerDiem(s) || !!s.perDiems?.length;
-  const dismiss = async (id: number) => {
-    if (await model.diemDismiss(id)) onDismissed?.();
+  const dismiss = async ({ id, outcome }: Kept) => {
+    if (await model.diemDismiss(id)) onDismissed?.(outcome);
   };
+  // An outcome that is not this screen's own send says so first, with what is known of it.
+  const whose = ((): Problem | undefined => {
+    if (!kept || kept.outcome === s.diemMine) return undefined;
+    if (!send) return kept.outcome.kind === 'look' && !s.diemOut ? { key: 'pay.perDiem.earlierUnknown' } : undefined;
+    const amount = `\u2068${formatMoney(send.amount, locale)}\u2069`;
+    // With this sheet's own send still unknown, it cannot be called earlier.
+    if (s.diemOut) return { key: 'pay.perDiem.aPayment', vars: { amount } };
+    return send.recipientName ? { key: 'pay.perDiem.earlierTo', vars: { amount, name: `\u2068${send.recipientName}\u2069` } } : { key: 'pay.perDiem.earlier', vars: { amount } };
+  })();
   return (
     <>
       {kept ? (
         <>
-          <Banner tone={send?.state === 'settled' ? 'success' : 'warning'} body={diemLines(kept.outcome, send, locale).map((l) => t(l.key, locale, l.vars)).join(' ')} testID="diem-kept" />
+          <Banner tone={send?.state === 'settled' ? 'success' : 'warning'} body={[...(whose ? [whose] : []), ...diemLines(kept.outcome, send, locale)].map((l) => t(l.key, locale, l.vars)).join(' ')} testID="diem-kept" />
           {send?.state === 'held' ? <Button label={t('pay.perDiem.cancel', locale)} variant="destructive" onPress={() => void model.diemCancel(send.id)} loading={s.busy} testID="diem-cancel" /> : null}
-          <Button label={t('pay.perDiem.dismiss', locale)} variant="secondary" onPress={() => void dismiss(kept.id)} testID="diem-dismiss" />
+          <Button label={t('pay.perDiem.dismiss', locale)} variant="secondary" onPress={() => void dismiss(kept)} testID="diem-dismiss" />
         </>
       ) : null}
       {lock.state === 'locked' ? (
