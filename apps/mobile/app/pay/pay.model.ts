@@ -845,6 +845,14 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     marked.delete(flow);
     deps.spent?.release(deps.me, flow);
   };
+  /** T-1957: this pass has left from somewhere else. The sheet is emptied, and sends nothing. */
+  const paidElsewhere = (): boolean => {
+    const { flow } = store.get();
+    const elsewhere = marked.has(flow) ? undefined : deps.spent?.check(deps.me, flow);
+    if (elsewhere !== 'answered' && elsewhere !== 'unanswered') return false;
+    store.patch({ amountText: '', note: '', unanswered: elsewhere === 'unanswered', error: undefined });
+    return true;
+  };
   /** A refusal takes the id off, unless an earlier try under it got no answer: the refusal says nothing about that one. */
   const failed = (flow: string, e: unknown): boolean => {
     if ((noStepUp(e) || refused(e)) && !unknown.has(flow)) {
@@ -935,6 +943,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   const shownRead = new Map<string, number>();
   /** What "this is another payment" goes on with, and the ids already confirmed. */
   let goOn: ((seen: readonly string[]) => Promise<void>) | undefined;
+  /** `goOn` sends a payment; otherwise it clears the record. */
+  let goOnPays = false;
   let seen: string[] = [];
 
   type Press = 'send' | 'retry' | 'check' | 'clear';
@@ -958,6 +968,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     if (earlier) answered(s.flow);
     if (earlier || out.flows.has(s.flow)) store.patch({ unanswered: false });
     out.flows.clear();
+    // With its pass: a later check may be of a key this run never sent.
+    out.amount = undefined;
     out.unsure = false;
     return mine;
   };
@@ -1041,6 +1053,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   };
 
   const sendFromPerDiem = (enrolmentId: string, body: Parameters<PerDiemSends['send']>[0]['body']): Promise<void> => {
+    goOnPays = true;
     goOn = async (confirmed) => {
       const flow = leaving();
       await diemPress('send', async (sends) => {
@@ -1131,12 +1144,14 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     diemRetry: () => diemPress('retry', (sends) => sends.retry()),
     diemCheck: () => diemPress('check', (sends) => sends.checkAndStop()),
     diemClear() {
+      goOnPays = false;
       goOn = (confirmed) => diemPress('clear', (sends) => sends.clearUnreadable(confirmed));
       return goOn(seen);
     },
     async diemConfirm() {
       const others = store.get().diemOthers;
       if (!others || !goOn || store.get().busy) return;
+      if (goOnPays && paidElsewhere()) return store.patch({ diemOthers: undefined });
       seen = [...seen, ...others.map((x) => x.id)];
       await goOn(seen);
     },
@@ -1463,8 +1478,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         if (!row) return store.patch({ error: { key: 'pay.perDiem.gone' } });
       }
       // T-1957: a sheet built before this pass left from somewhere else.
-      const elsewhere = marked.has(s.flow) ? undefined : deps.spent?.check(deps.me, s.flow);
-      if (elsewhere === 'answered' || elsewhere === 'unanswered') return store.patch({ amountText: '', note: '', unanswered: elsewhere === 'unanswered', error: undefined });
+      if (paidElsewhere()) return;
       if (!recipientOk()) return;
       const amount = amountOrProblem();
       if (!amount) return;

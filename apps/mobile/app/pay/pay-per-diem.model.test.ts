@@ -11,7 +11,7 @@ import { createPerDiemSends, SendBlocked, type PerDiemSends, type SendOutcome } 
 import { memorySession } from '../../src/session.ts';
 import { createSpentFlows } from '../../src/spent-flows.ts';
 import { createUnansweredAsks } from '../../src/unanswered-asks.ts';
-import { createPayModel, createWhoHandoff, diemLines, seedFromAddress, type PayDeps, type PayState } from './pay.model.ts';
+import { amountOf, createPayModel, createWhoHandoff, diemLines, seedFromAddress, type PayDeps, type PayState } from './pay.model.ts';
 
 const ME = '11111111-1111-7111-8111-111111111111';
 const BOB = '22222222-2222-7222-8222-222222222222';
@@ -833,5 +833,48 @@ describe('a purse call that does not end, and one that was not made (T-1974)', (
   it('the words for a taken lock say a payment is still being made and what to do', () => {
     expect(COPY.en['pay.perDiem.busy']).toMatch(/still being made.*close that tab.*activity/i);
     expect(COPY.en['pay.perDiem.dismissBusy']).toMatch(/still being made.*close that tab/i);
+  });
+});
+
+describe('the third review of #1420', () => {
+  it('a check of a key another tab sent gives no amount of an earlier payment of this tab', async () => {
+    const w = await sheet({ send: lost() });
+    await w.m.send();
+    w.world.send = sendOf('settled');
+    await w.m.diemRetry();
+    await w.m.diemDismiss(keptId(w.m.store.get())!);
+    // The other tab, with its own service over the same record, loses a payment of $700.
+    w.restart();
+    const other = w.make({ recipient: CAL, amountText: '700', source: E1 });
+    await open(other);
+    w.world.send = lost();
+    await other.send();
+    expect(w.named('diem.send')).toHaveLength(3);
+    await w.m.diemCheck();
+    const kept = w.m.store.get().lock;
+    const outcome = kept && 'kept' in kept ? kept.kept?.outcome : undefined;
+    expect(outcome?.kind).toBe('nothing_sent');
+    expect(amountOf(outcome!)).toBeUndefined();
+  });
+
+  it('"Yes, this is another payment" sends nothing when the pass was paid in another tab', async () => {
+    const saved = new Map<string, string>();
+    const spent = createSpentFlows({ getItem: (k) => saved.get(k) ?? null, setItem: (k, v) => void saved.set(k, v) });
+    const flow = uuidv7();
+    spent.issue(ME, flow);
+    const bob = { amountText: '50', source: E1, flow };
+    const w = setup({ under: [sendOf('held', { id: 'old', recipientName: 'Cal' })] }, bob, { spent });
+    await open(w.m);
+    await w.m.send();
+    expect(w.m.store.get().diemOthers).toHaveLength(1);
+    const duplicate = w.make(bob);
+    await open(duplicate);
+    w.world.under = [];
+    await duplicate.send();
+    expect(w.named('diem.send')).toHaveLength(1);
+    await duplicate.diemDismiss(keptId(duplicate.store.get())!);
+    await w.m.diemConfirm();
+    expect(w.named('diem.send')).toHaveLength(1);
+    expect([w.m.store.get().amountText, w.m.store.get().diemOthers]).toEqual(['', undefined]);
   });
 });
