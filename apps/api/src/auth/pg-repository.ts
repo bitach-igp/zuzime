@@ -9,8 +9,8 @@ import { sha256Url } from '../crypto/hash.ts';
 import type { PiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { entityOf, linkRef, refOf } from '../ops/external-ref.ts';
-import { SOCIAL_CODE_TTL_MS, SOCIAL_FLOW_KEEP_MS, SOCIAL_MAX_WRONG_VERIFIERS, SOCIAL_STATE_TTL_MS } from './repository.ts';
-import type { Ceremony, CeremonyKind, Device, FederatedLinkInput, FederatedLinkProvider, FederatedLinkResult, FlowToken, IdentityRepository, OtpRecord, OtpSession, Restriction, SessionFamily, SocialCodeClaim, SocialCodeInput, SocialCodeTaken, SocialFlow, SocialFlowInput, SocialFlowMode, StepUpRecord, StoredPasskey, UserAccount, UserStatus } from './repository.ts';
+import { judgePasskeyRemoval, SOCIAL_CODE_TTL_MS, SOCIAL_FLOW_KEEP_MS, SOCIAL_MAX_WRONG_VERIFIERS, SOCIAL_STATE_TTL_MS } from './repository.ts';
+import type { Ceremony, CeremonyKind, Device, FederatedLinkInput, FederatedLinkProvider, FederatedLinkResult, FlowToken, IdentityRepository, OtpRecord, OtpSession, PasskeyRemoval, Restriction, SessionFamily, SocialCodeClaim, SocialCodeInput, SocialCodeTaken, SocialFlow, SocialFlowInput, SocialFlowMode, StepUpRecord, StoredPasskey, UserAccount, UserStatus } from './repository.ts';
 
 /** Column names double as the cipher's context, so a sealed value only opens where it was written. */
 const COL = {
@@ -169,6 +169,16 @@ export class PostgresIdentityRepository implements IdentityRepository {
 
   async removePasskeys(partyId: string): Promise<void> {
     await this.db.query(`delete from identity.passkey where party_id = $1`, [partyId]);
+  }
+
+  async removePasskey(partyId: string, hint: string): Promise<PasskeyRemoval> {
+    return this.db.transaction(async (tx) => {
+      await tx.query(`select 1 from identity.user_account where party_id = $1 for update`, [partyId]);
+      const own = await tx.query<PasskeyRow>(`select * from identity.passkey where party_id = $1 order by created_at, credential_id for update`, [partyId]);
+      const removal = judgePasskeyRemoval(own.rows.map((row) => this.passkey(row)), hint);
+      if (removal.outcome === 'removed') await tx.query(`delete from identity.passkey where credential_id = $1 and party_id = $2`, [removal.passkey.credentialId, partyId]);
+      return removal;
+    });
   }
 
   // ---- devices ----
@@ -334,6 +344,11 @@ export class PostgresIdentityRepository implements IdentityRepository {
 
   async deleteStepUp(sessionId: string): Promise<void> {
     await this.db.query(`delete from identity.step_up_token where session_id = $1`, [sessionId]);
+  }
+
+  async deleteOtherStepUps(partyId: string, sessionId: string, now: string): Promise<void> {
+    // The key is text (staff sessions share the table), a member's session id a uuid.
+    await this.db.query(`delete from identity.step_up_token t using identity.session s where s.party_id = $1 and t.session_id = s.session_id::text and t.session_id <> $2 and t.expires_at >= $3`, [partyId, sessionId, now]);
   }
 
   // ---- Apple and Google links (T-0694) ----
