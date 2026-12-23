@@ -1,5 +1,6 @@
 export { Txt } from './Txt.tsx';
 export { Button } from './Button.tsx';
+export { ProviderButton, type ProviderButtonProps } from './ProviderButton.tsx';
 export { TextField } from './TextField.tsx';
 export { OtpInput, OTP_LENGTH } from './OtpInput.tsx';
 export { Banner } from './Banner.tsx';

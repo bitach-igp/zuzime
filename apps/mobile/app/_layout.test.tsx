@@ -489,6 +489,34 @@ describe('the scanner sheet is the phone\'s alone (T-1922)', () => {
   });
 });
 
+describe('the sign-in browser is the phone\'s alone (T-1919, TST-AUTH-004)', () => {
+  const browserSignIn = { run: async () => ({ status: 'cancelled' as const }), end: () => undefined };
+
+  /** What a screen under the layout is given. */
+  async function given(native: NativeBindings | undefined) {
+    const { createRootDeps, RootLayoutView } = await layoutFor('preview');
+    const { useBrowserSignIn } = await import('../src/browser-sign-in.ts');
+    const seen: unknown[] = [];
+    const Probe = () => (seen.push(useBrowserSignIn()), null);
+    const deps = createRootDeps(config, native ? { native } : {});
+    render(<RootLayoutView deps={deps} router={memoryRouter()} segments={['(auth)', 'sign-in']}><Probe /></RootLayoutView>);
+    await act(async () => {});
+    return { deps, seen: seen.at(-1) };
+  }
+
+  it('the web build has no browser binding', async () => {
+    const { nativeBindings } = await import('../src/native-bindings.ts');
+    const { deps, seen } = await given(nativeBindings());
+    expect('browserSignIn' in deps).toBe(false);
+    expect(seen).toBeUndefined();
+  });
+
+  it('a phone gives its own to the screens', async () => {
+    const { seen } = await given({ ...fakeNativeStore(), passkey: fakePasskey().passkey, browserSignIn });
+    expect(seen).toBe(browserSignIn);
+  });
+});
+
 describe('the layout provides the seen store (T-1758)', () => {
   async function provided(platform: Parameters<Awaited<ReturnType<typeof layoutFor>>['createRootDeps']>[1]) {
     const { RootLayoutView, createRootDeps } = await layoutFor('preview');

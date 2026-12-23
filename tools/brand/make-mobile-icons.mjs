@@ -1,12 +1,12 @@
 // The member app's icons (T-1939): the Lucide shapes in tools/brand/lucide, listed in mobile-icons.json, drawn white on
-// transparent at 24 points for 1x, 2x and 3x by the Chromium that apps/demo's Playwright brings, so the app can tint them
+// transparent at 24 points for 1x, 2x and 3x (and the 3x again as `name.web.png`) by the Chromium that apps/demo's Playwright brings, so the app can tint them
 // with no SVG package. Also writes the map of imports the Icon component reads. Run by hand, not in a build:
 //   node tools/brand/make-mobile-icons.mjs
 // The same Chromium gives the same bytes; after a Chromium upgrade, edge pixels may differ.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { crc32, deflateSync } from 'node:zlib';
+import { deflateSync } from 'node:zlib';
 import { demoRequire, ROOT } from '../screenshots/lib.mjs';
 
 const POINTS = 24;
@@ -15,6 +15,16 @@ const SCALES = [
   [2, '@2x'],
   [3, '@3x'],
 ];
+
+/** PNG's chunk checksum. `zlib.crc32` is only in Node 22.2 and later, and the repository takes any Node 22. */
+function crc32(bytes) {
+  let crc = ~0;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+  }
+  return ~crc >>> 0;
+}
 
 /** The generated module: one import per icon. Metro picks the @2x and @3x files by the screen's density. */
 export function mapSource(names) {
@@ -69,11 +79,12 @@ async function main() {
   const icons = JSON.parse(fs.readFileSync(path.join(ROOT, 'tools/brand/mobile-icons.json'), 'utf8'));
   const shapes = path.join(ROOT, 'tools/brand/lucide');
   const out = path.join(ROOT, 'apps/mobile/assets/icons');
-  fs.rmSync(out, { recursive: true, force: true });
-  fs.mkdirSync(out, { recursive: true });
   const { chromium } = demoRequire('@playwright/test');
+  // Before the old files are removed, so a machine with no browser keeps them.
   const browser = await chromium.launch({ args: ['--disable-gpu'] });
   try {
+    fs.rmSync(out, { recursive: true, force: true });
+    fs.mkdirSync(out, { recursive: true });
     const page = await browser.newPage();
     for (const { name, lucide, stroke } of icons) {
       const source = fs.readFileSync(path.join(shapes, `${lucide}.svg`), 'utf8');
@@ -96,7 +107,10 @@ async function main() {
         // Only the alpha carries the shape: every pixel is white, so no dark fringe appears when the image is scaled.
         const rgba = Buffer.from(data);
         for (let p = 0; p < rgba.length; p += 4) rgba.fill(255, p, p + 3);
-        fs.writeFileSync(path.join(out, `${name}${suffix}.png`), encodePng(px, rgba));
+        const png = encodePng(px, rgba);
+        fs.writeFileSync(path.join(out, `${name}${suffix}.png`), png);
+        // A web build gets one file per image: Metro takes this one there, and only there.
+        if (scale === 3) fs.writeFileSync(path.join(out, `${name}.web.png`), png);
       }
     }
   } finally {

@@ -20,10 +20,12 @@ vi.mock('expo-router', () => ({}));
 vi.mock('expo-camera', () => ({ Camera: {}, CameraView: () => null }));
 vi.mock('expo-clipboard', () => ({}));
 vi.mock('expo-constants', () => ({ default: {} }));
+vi.mock('expo-crypto', () => ({}));
 vi.mock('expo-device', () => ({ modelName: 'phone', osVersion: '1', deviceType: 1, DeviceType: { PHONE: 1 } }));
 vi.mock('expo-location', () => ({}));
 vi.mock('expo-notifications', () => ({}));
 vi.mock('expo-secure-store', () => ({}));
+vi.mock('expo-web-browser', () => ({}));
 vi.mock('react-native-passkey', () => ({ Passkey: {} }));
 vi.mock('../modules/contact-picker/index.ts', () => ({ default: {} }));
 vi.mock('./components/ScannerSheet.tsx', () => ({ ScannerSheet: () => null }));
@@ -79,6 +81,11 @@ describe('the phone build (TST-APP-1931)', () => {
     const { nativeBindings } = await import('./native-bindings.native.ts');
     const native = nativeBindings()!;
     expect(appLocale(native.language)).toBe(expected);
+  });
+
+  it('has the sign-in browser (T-1919)', async () => {
+    const { nativeBindings } = await import('./native-bindings.native.ts');
+    expect(nativeBindings()?.browserSignIn?.run).toBeTypeOf('function');
   });
 
   /** A phone's bindings as far as `createRootDeps` reads them at start. */

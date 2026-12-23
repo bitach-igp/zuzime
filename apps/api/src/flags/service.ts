@@ -1,9 +1,9 @@
 // Feature flags (T-0905, REQ-ADM-002, ADR-005 shape): config/flags.json is the registry;
 // ops.flag_state holds environment overrides. Flipping a money flag (or any flag, in prod) needs
-// an approved two-person request; the flip writes the state and the audit entry in one
-// transaction. Unknown flag → off. Reads are cached per request, not across requests. A flip to off
+// an approved two-person request; the approval that completes it, the state and the audit entry are
+// one transaction (T-1990). Unknown flag → off. Reads are cached per request, not across requests. A flip to off
 // may carry an incident (T-0911): member-facing copy that GET /status shows while the kill switch holds.
-import { DomainError } from '@zuz/domain';
+import { DomainError, isUuidShape } from '@zuz/domain';
 import type { Database, SqlClient } from '../db.ts';
 import type { ApprovalRequest, ApprovalService } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
@@ -63,6 +63,9 @@ export async function assertProdSimulatorsSafe(appEnv: string, registry: Provide
   assertAuthNotSimulated((port) => registry.bindingFor(port, market)?.mode, market); // T-1176: auth has no flag
 }
 
+/** One change of a flag at a time, held to the end of the transaction. An advisory lock, as a flag at its registry default has no row to lock. */
+const lockFlag = (tx: SqlClient, key: string) => tx.query(`select pg_advisory_xact_lock(hashtextextended('flag-state:' || $1, 0))`, [key]);
+
 export class FlagService implements FeatureFlags {
   private readonly registry = new Map(loadRegistry().map((r) => [r.key, r]));
 
@@ -108,19 +111,21 @@ export class FlagService implements FeatureFlags {
     });
   }
 
-  /** Step 1: an admin proposes a flip. Money flags need a second admin (REQ-ADM-002). */
+  /** Step 1: an admin proposes a flip. Money flags need a second admin (REQ-ADM-002). The request and the proposer's decision are one transaction. */
   async propose(key: string, value: boolean, by: { partyId: string; role: string }, reason: string, now: Date, incidentInput?: unknown) {
     if (!this.registry.has(key)) throw new DomainError('NOT_FOUND', `Unknown flag ${key}; flags live only in config/flags.json`);
     if (by.role !== 'admin') throw new DomainError('FORBIDDEN', 'Only admins change flags');
     const incident = parseIncident(value, incidentInput);
     this.assertCanTurnOn(key, value);
-    const current = await this.isOn(key);
-    if (current === value) throw new DomainError('IDEMPOTENCY_CONFLICT', `Flag ${key} is already ${value}`);
-    const req = await this.approvals.request({ kind: 'flag_flip', subject: await this.subject(key, value, now), scope: 'platform', requestedBy: by, payload: { key, from: current, to: value, reason, ...(incident ? { incident } : {}) } }, now);
-    if (req.status !== 'pending' && req.status !== 'awaiting_second_approval') throw new DomainError('IDEMPOTENCY_CONFLICT', `A flip of ${key} from its current state was already ${req.status} today`);
-    const afterFirst = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'flag_flip', reason }) : req;
-    if (afterFirst.status === 'approved') await this.flip(key, value, afterFirst.id, by, reason, now);
-    return afterFirst;
+    return this.db.transaction(async (tx) => {
+      const current = await this.isOn(key, { db: tx });
+      if (current === value) throw new DomainError('IDEMPOTENCY_CONFLICT', `Flag ${key} is already ${value}`);
+      const req = await this.approvals.request({ kind: 'flag_flip', subject: await this.subject(key, value, now, tx), scope: 'platform', requestedBy: by, payload: { key, from: current, to: value, reason, ...(incident ? { incident } : {}) } }, now, { tx });
+      if (req.status !== 'pending' && req.status !== 'awaiting_second_approval') throw new DomainError('IDEMPOTENCY_CONFLICT', `A flip of ${key} from its current state was already ${req.status} today`);
+      const afterFirst = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'flag_flip', reason, tx }) : req;
+      if (afterFirst.status === 'approved') await this.flip(tx, afterFirst, by, now);
+      return afterFirst;
+    });
   }
 
   /** The open proposal to flip `key` to `value` from its current state, if one is waiting for a second admin. */
@@ -135,9 +140,14 @@ export class FlagService implements FeatureFlags {
    * is a fresh request. Keyed on the day alone, an on → off → on day handed the second "on" the morning's
    * already-approved request, and one admin flipped the flag.
    */
-  private async subject(key: string, value: boolean, now: Date): Promise<string> {
-    const since = (await this.db.query<{ changed_at: string | Date }>('select changed_at from ops.flag_state where key = $1', [key])).rows[0]?.changed_at;
-    return `${key}:${value}:${since ? new Date(since).toISOString() : 'default'}:${now.toISOString().slice(0, 10)}`;
+  private async subject(key: string, value: boolean, now: Date, db: SqlClient = this.db): Promise<string> {
+    return `${await this.fromState(key, value, db)}${now.toISOString().slice(0, 10)}`;
+  }
+
+  /** The part of a subject that names the flip and the state it starts from; the day follows it. */
+  private async fromState(key: string, value: boolean, db: SqlClient): Promise<string> {
+    const since = (await db.query<{ changed_at: string | Date }>('select changed_at from ops.flag_state where key = $1', [key])).rows[0]?.changed_at;
+    return `${key}:${value}:${since ? new Date(since).toISOString() : 'default'}:`;
   }
 
   /** Flags held off by an approved flip that carried an incident, with when the switch happened. */
@@ -148,28 +158,43 @@ export class FlagService implements FeatureFlags {
     return r.rows.filter((x) => x.payload.incident).map((x) => ({ key: x.key, title: x.payload.incident!.title, body: x.payload.incident!.body, since: new Date(x.changed_at).toISOString() }));
   }
 
-  /** Step 2: a second, distinct admin approves; the flip happens only then. */
+  /**
+   * Step 2: a second, distinct admin approves; the flip happens only then. The decision, the state and its audit entry are one
+   * transaction. Lock order: the request's row, the flag's lock, the audit chain.
+   */
   async approve(requestId: string, by: { partyId: string; role: string }, now: Date) {
-    const req = await this.approvals.decide(requestId, by, 'approve', now, { expectedKind: 'flag_flip' });
-    if (req.status === 'approved') {
-      const p = req.payload as { key: string; to: boolean; reason: string };
-      await this.flip(p.key, p.to, req.id, by, p.reason, now);
-    }
-    return req;
+    const pre = isUuidShape(requestId) ? await this.approvals.get(requestId) : undefined;
+    if (!pre || pre.kind !== 'flag_flip') throw new DomainError('NOT_FOUND', 'Approval request not found');
+    await this.refuseExpired(pre, now);
+    return this.db.transaction(async (tx) => {
+      const req = await this.approvals.decide(requestId, by, 'approve', now, { expectedKind: 'flag_flip', tx });
+      if (req.status === 'approved') await this.flip(tx, req, by, now);
+      return req;
+    });
   }
 
-  private async flip(key: string, value: boolean, approvalId: string, by: { partyId: string; role: string }, reason: string, now: Date): Promise<void> {
-    this.assertCanTurnOn(key, value);
-    if (!(await this.approvals.isApproved('flag_flip', (await this.approvals.get(approvalId))!.subject))) throw new DomainError('FORBIDDEN', 'Flip needs an approved request');
-    await this.db.transaction(async (tx) => {
-      const txDb = { query: tx.query, transaction: async <T>(fn: (c: typeof tx) => Promise<T>) => fn(tx) };
-      const before = await txDb.query<{ value: boolean }>('select value from ops.flag_state where key = $1', [key]);
-      const entry = await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'flag.flip', subject: key, reason, before: { value: before.rows[0]?.value ?? this.registry.get(key)!.defaultProd }, after: { value }, payload: { approvalId } }, now, txDb);
-      await txDb.query(
-        `insert into ops.flag_state (key, value, changed_at, approval_id, audit_id) values ($1, $2, $3, $4, $5)
-         on conflict (key) do update set value = excluded.value, changed_at = excluded.changed_at, approval_id = excluded.approval_id, audit_id = excluded.audit_id`,
-        [key, value, now, approvalId, entry.id],
-      );
-    });
+  /** A request past its time is marked expired on the service's own connection, so the mark stays when the refusal is answered. */
+  private async refuseExpired(req: ApprovalRequest, now: Date): Promise<void> {
+    if ((req.status === 'pending' || req.status === 'awaiting_second_approval') && Date.parse(req.expiresAt) <= now.getTime()) {
+      await this.approvals.expire(req.id, now);
+      throw new DomainError('IDEMPOTENCY_CONFLICT', 'Request expired');
+    }
+  }
+
+  /** Applies a request whose approval was completed on `tx`. A refusal here rolls that decision back, so the request stays open. */
+  private async flip(tx: SqlClient, req: ApprovalRequest, by: { partyId: string; role: string }, now: Date): Promise<void> {
+    const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
+    const { key, from, to, reason } = req.payload as { key: string; from: boolean; to: boolean; reason: string };
+    this.assertCanTurnOn(key, to);
+    await lockFlag(tx, key);
+    // The request holds for the state it was made from: the value, and the last change its subject names.
+    const before = await this.isOn(key, { db: tx });
+    if (before !== from || !req.subject.startsWith(await this.fromState(key, to, tx))) throw new DomainError('IDEMPOTENCY_CONFLICT', `Flag ${key} has changed since this request was made; propose the change again`);
+    const entry = await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'flag.flip', subject: key, reason, before: { value: before }, after: { value: to }, payload: { approvalId: req.id } }, now, txDb);
+    await tx.query(
+      `insert into ops.flag_state (key, value, changed_at, approval_id, audit_id) values ($1, $2, $3, $4, $5)
+       on conflict (key) do update set value = excluded.value, changed_at = excluded.changed_at, approval_id = excluded.approval_id, audit_id = excluded.audit_id`,
+      [key, to, now, req.id, entry.id],
+    );
   }
 }
