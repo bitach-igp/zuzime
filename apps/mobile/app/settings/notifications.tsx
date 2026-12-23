@@ -38,7 +38,7 @@ export function NotificationsView({ model }: { model: NotificationsModel }) {
   };
 
   return (
-    <Screen title={t('notifications.title', locale)} testID="screen-notifications">
+    <Screen writing={s.busy.length > 0} title={t('notifications.title', locale)} testID="screen-notifications">
       {s.status === 'loading' || s.status === 'idle' ? <Skeleton /> : null}
       {s.status === 'error' ? <Banner tone="danger" body={t('common.error.generic', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="notifications-load-error" /> : null}
       {p && s.error ? <Banner tone="danger" body={t(s.error, locale)} {...(s.error === 'notifications.unconfirmed' ? { action: { label: t('common.retry', locale), onPress: () => void model.load() } } : {})} testID="notifications-error" /> : null}

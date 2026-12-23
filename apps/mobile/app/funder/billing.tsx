@@ -49,7 +49,7 @@ export function BillingView({ model }: { model: BillingModel }) {
     );
   }
   return (
-    <Screen title={t('billing.title', locale)} testID="screen-billing">
+    <Screen writing={s.busy} title={t('billing.title', locale)} testID="screen-billing">
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="billing-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="billing-notice" /> : null}
       {s.rows.map((r) => (
