@@ -199,6 +199,8 @@ export interface CardsApi {
   setStatus(id: string, status: 'frozen' | 'active' | 'closed', idempotencyKey: string, reason?: 'lost' | 'stolen' | 'damaged' | 'other'): Promise<Card>;
   updateControls(id: string, patch: CardControlsPatch, idempotencyKey: string): Promise<Card>;
   orderPhysical(shipTo: ShipTo, idempotencyKey: string): Promise<Card>;
+  /** T-1777: a new virtual card in place of the one closed last. The same key answers the same card. */
+  replaceVirtual(idempotencyKey: string): Promise<Card>;
   activate(id: string, last4: string, idempotencyKey: string): Promise<Card>;
   detailsToken(id: string): Promise<{ token: string; expiresAt: string }>;
   startProvisioning(id: string, wallet: 'apple' | 'google', deviceId: string, clientData: Record<string, string>, idempotencyKey: string): Promise<ProvisioningPayload>;
@@ -741,6 +743,7 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
       setStatus: (id, status, idempotencyKey, reason) => client.post('/cards/{id}/status', { path: { id }, body: { status, ...(reason ? { reason } : {}) }, idempotencyKey, ...(status === 'frozen' ? {} : { stepUp: true as const }) }),
       updateControls: (id, patch, idempotencyKey) => client.patch('/cards/{id}/controls', { path: { id }, body: patch, idempotencyKey }),
       orderPhysical: (shipTo, idempotencyKey) => client.post('/cards/physical', { body: { shipTo }, idempotencyKey }),
+      replaceVirtual: (idempotencyKey) => client.post('/cards/virtual', { idempotencyKey, stepUp: true as const }),
       activate: (id, last4, idempotencyKey) => client.post('/cards/{id}/activate', { path: { id }, body: { last4 }, idempotencyKey }),
       detailsToken: (id) => client.post('/cards/{id}/details-token', { path: { id } }),
       startProvisioning: (id, wallet, deviceId, clientData, idempotencyKey) => client.post('/cards/{id}/provisioning/{wallet}', { path: { id, wallet }, body: { deviceId, clientData }, idempotencyKey }),
