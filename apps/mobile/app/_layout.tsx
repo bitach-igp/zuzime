@@ -365,7 +365,7 @@ function Chrome({ signedIn, segments, router, tabs, children }: { signedIn: bool
       <TabBar
         testID="tab-bar"
         active={active}
-        items={tabs.map((x) => ({ key: x.key, label: t(x.label, locale), glyph: x.glyph }))}
+        items={tabs.map((x) => ({ key: x.key, label: t(x.label, locale), icon: x.icon }))}
         onSelect={(key) => {
           const tab = tabs.find((x) => x.key === key);
           if (tab) router.replace(tab.href);
