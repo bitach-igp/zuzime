@@ -52,7 +52,7 @@ export function CloseView({ model }: { model: CloseModel }) {
     ) : undefined;
 
   return (
-    <Screen title={t('close.title', locale)} subtitle={t('close.subtitle', locale)} testID="screen-close" {...(footer ? { footer } : {})}>
+    <Screen writing={s.busy} title={t('close.title', locale)} subtitle={t('close.subtitle', locale)} testID="screen-close" {...(footer ? { footer } : {})}>
       {s.needsStepUp ? <Banner tone="info" body={t('close.stepUp', locale)} testID="close-stepup" /> : null}
       {s.notice ? <Banner tone="info" body={t(s.notice.key, locale, s.notice.vars)} testID="close-notice" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="close-error" /> : null}

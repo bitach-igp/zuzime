@@ -56,7 +56,7 @@ export function AutoReloadView({ model }: { model: AutoReloadModel }) {
   );
 
   return (
-    <Screen title={t('reload.title', locale)} subtitle={t('reload.subtitle', locale)} testID="screen-auto-reload" footer={footer}>
+    <Screen writing={s.busy} title={t('reload.title', locale)} subtitle={t('reload.subtitle', locale)} testID="screen-auto-reload" footer={footer}>
       {s.needsStepUp ? <Banner tone="info" body={t('reload.stepUp', locale)} testID="reload-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="reload-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="reload-notice" /> : null}

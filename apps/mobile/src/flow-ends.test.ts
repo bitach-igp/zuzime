@@ -36,6 +36,20 @@ const SHARED_MODULE_ONLY = [
   'wallet/index', 'wallet/transaction',
 ];
 
+/**
+ * T-1943: the header's back waits while the screen says `writing`. A writing screen says so, or is named here with the reason it need
+ * not. A name with `blocked` holds through its flow end instead.
+ */
+const HOLDS_BY_FLOW_END = ['pay/confirm', 'convert/index', 'card/lost', 'club/esim'];
+const NEVER_HOLDS = [
+  // No header back: a tab's first screen, or an (auth) screen.
+  'pay/index', 'card/index', '(auth)/sign-in', '(auth)/consent', '(auth)/profile', '(auth)/invite', '(auth)/join', '(auth)/link',
+  // The identity check goes Home as its own buttons do (T-1957).
+  '(auth)/kyc',
+  // Its writes are made on other screens.
+  'pay/amount', 'club/esim/install',
+];
+
 /** The operations of `sdkApi` that are not a read: the method names the models call on their `api` or `deps`. */
 function writing(): Set<string> {
   const source = read('src/api.ts');
@@ -87,6 +101,16 @@ describe('every writing screen has a decided way out (T-1958)', () => {
     expect(listed.filter((s) => !screens.includes(s))).toEqual([]);
     expect(listed.filter((s) => !writesFrom(`app/${s}.tsx`))).toEqual([]);
     expect(listed.filter((s, i) => listed.indexOf(s) !== i)).toEqual([]);
+  });
+
+  it('each writing screen with a back button says when its write is out (T-1943)', () => {
+    // `card/index` has no back button, yet shares its model; `(auth)/profile` draws Settings' profile screen too.
+    const drawnBy = (s: string) => [...modules(`app/${s}.tsx`)].filter((f) => f.endsWith('.tsx'));
+    const all = [...new Set([...ENDS.flatMap((e) => e.split(':')), ...ORDINARY_BACK])];
+    const says = (s: string) => drawnBy(s).some((f) => /<Screen\b[^\n]*?\swriting=\{|\n\s+writing=\{/.test(read(f)));
+    expect(all.filter((s) => !HOLDS_BY_FLOW_END.includes(s) && !NEVER_HOLDS.includes(s) && !says(s))).toEqual([]);
+    expect(HOLDS_BY_FLOW_END.filter((s) => !/useFlowEnd\([^\n]*blocked: true/.test(read(`app/${s}.tsx`)))).toEqual([]);
+    expect([...HOLDS_BY_FLOW_END, ...NEVER_HOLDS].filter((s) => !all.includes(s))).toEqual([]);
   });
 
   it('each flow with an end asks for it on its last screen', () => {

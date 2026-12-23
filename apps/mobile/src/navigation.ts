@@ -123,10 +123,8 @@ export function backParent(segments: readonly string[], signedIn: boolean): Href
 
 /** The header's back button: the root layout decides it, `Screen` draws it. */
 export interface Back {
-  /** A call the screen must not be left during: the button is there and does nothing. */
+  /** A finished flow's send is on its way (T-1957): the button is there and does nothing. */
   off: boolean;
-  /** The screen has said where it leads (T-1957), so a busy button of its own does not turn this one off. */
-  ended: boolean;
   press(): void;
 }
 

@@ -22,7 +22,7 @@ export function AssistantsView({ model }: { model: GrantsModel }) {
   const th = useTheme();
   useEffect(() => void model.load(), [model]);
   return (
-    <Screen title={t('grants.title', locale)} subtitle={t('grants.subtitle', locale)} testID="screen-assistants">
+    <Screen writing={s.grants.some((g) => g.revoking)} title={t('grants.title', locale)} subtitle={t('grants.subtitle', locale)} testID="screen-assistants">
       {s.status === 'loading' || s.status === 'idle' ? <Skeleton /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="grants-notice" /> : null}
       {s.error ? <Banner tone={s.error === 'grants.rateLimited' ? 'warning' : 'danger'} body={t(s.error, locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="grants-error" /> : null}

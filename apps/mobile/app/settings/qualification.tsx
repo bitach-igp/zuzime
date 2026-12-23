@@ -23,7 +23,7 @@ export function QualificationView({ model }: { model: QualificationModel }) {
   useEffect(() => void model.load(), [model]);
   const q = s.phase === 'ready' ? s.standing : undefined;
   return (
-    <Screen title={t('qualification.title', locale)} testID="screen-qualification">
+    <Screen writing={s.busy} title={t('qualification.title', locale)} testID="screen-qualification">
       {s.phase === 'loading' ? <Skeleton /> : null}
       {s.phase === 'off' ? <Banner tone="info" body={t('qualification.unavailable', locale)} testID="qualification-unavailable" /> : null}
       {s.phase === 'error' ? <Banner tone="danger" body={t('common.error.generic', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="qualification-load-error" /> : null}

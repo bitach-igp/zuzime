@@ -42,7 +42,7 @@ export function CardControlsView({ model }: { model: CardModel }) {
   }
   const rows = controlRows(card, locale);
   return (
-    <Screen title={t('card.controls.title', locale)} subtitle={`${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}`} testID="screen-card-controls">
+    <Screen writing={s.busy} title={t('card.controls.title', locale)} subtitle={`${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}`} testID="screen-card-controls">
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="controls-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} /> : null}
       <Card>

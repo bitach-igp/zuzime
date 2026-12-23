@@ -232,7 +232,7 @@ export interface StatusApi {
   get(): Promise<ServiceStatus>;
 }
 
-/** The name others see when they pay the member (T-0531): "Avi E.". Only the first name and last initial are kept. */
+/** The name others see when they pay the member or are paid by them (T-0531): "Avi E.". Only the first name and last initial are kept. */
 export interface DisplayNameApi {
   get(): Promise<DisplayName>;
   set(firstName: string, lastName?: string): Promise<DisplayName>;

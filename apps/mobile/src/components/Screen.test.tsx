@@ -10,11 +10,11 @@ import { LocaleProvider, type Locale } from '../i18n.ts';
 import { BackContext, type Back } from '../navigation.ts';
 import { Button } from './Button.tsx';
 import { ListRow } from './ListRow.tsx';
-import { BottomTakenContext, Card, EmptyState, Screen, Skeleton, TopTakenContext } from './Screen.tsx';
+import { AboveContext, BottomTakenContext, Card, EmptyState, Screen, Skeleton, TopTakenContext } from './Screen.tsx';
 import { TabBar } from './TabBar.tsx';
 import { Txt } from './Txt.tsx';
 
-const phone = vi.hoisted(() => ({ os: 'web', fontScale: 1, top: 0, bottom: 0, behavior: undefined as string | undefined, labels: [] as { text: unknown; max: unknown }[] }));
+const phone = vi.hoisted(() => ({ os: 'web', fontScale: 1, top: 0, bottom: 0, behavior: undefined as string | undefined, offset: undefined as number | undefined, keys: new Map<string, () => void>(), labels: [] as { text: unknown; max: unknown }[] }));
 vi.mock('react-native', async (orig) => {
   const real = await orig<typeof ReactNative>();
   const { createElement, forwardRef } = await import('react');
@@ -22,8 +22,14 @@ vi.mock('react-native', async (orig) => {
     ...real,
     Platform: { ...real.Platform, get OS() { return phone.os; } },
     useWindowDimensions: () => ({ width: 320, height: 640, scale: 2, fontScale: phone.fontScale }),
-    KeyboardAvoidingView: forwardRef(({ behavior, ...rest }: ReactNative.KeyboardAvoidingViewProps, ref) => {
+    Keyboard: {
+      ...real.Keyboard,
+      isVisible: () => false,
+      addListener: (name: string, run: () => void) => (phone.keys.set(name, run), { remove: () => void phone.keys.delete(name) }),
+    },
+    KeyboardAvoidingView: forwardRef(({ behavior, keyboardVerticalOffset, ...rest }: ReactNative.KeyboardAvoidingViewProps, ref) => {
       phone.behavior = behavior;
+      phone.offset = keyboardVerticalOffset;
       return createElement(real.View, { ...rest, ref: ref as never });
     }),
     Text: forwardRef((props: ReactNative.TextProps, ref) => {
@@ -34,13 +40,16 @@ vi.mock('react-native', async (orig) => {
 });
 vi.mock('../insets', () => ({ useInsets: () => ({ top: phone.top, bottom: phone.bottom }) }));
 
-beforeEach(() => Object.assign(phone, { os: 'web', fontScale: 1, top: 0, bottom: 0, behavior: undefined, labels: [] }));
+beforeEach(() => {
+  Object.assign(phone, { os: 'web', fontScale: 1, top: 0, bottom: 0, behavior: undefined, offset: undefined, labels: [] });
+  phone.keys.clear();
+});
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
 });
 
-const back = (over: Partial<Back> = {}): Back => ({ off: false, ended: false, press: vi.fn(), ...over });
+const back = (over: Partial<Back> = {}): Back => ({ off: false, press: vi.fn(), ...over });
 const show = (node: ReactNode, value?: Back, locale: Locale = 'en') =>
   render(
     <LocaleProvider value={locale}>
@@ -90,38 +99,40 @@ describe('the header (T-1943)', () => {
   });
 
   it('is off when the flow says so, and then a press does nothing', () => {
-    const value = back({ off: true, ended: true });
+    const value = back({ off: true });
     show(<Screen title="t">{null}</Screen>, value);
     expect(off(button())).toBe(true);
     fireEvent.click(button());
     expect(value.press).not.toHaveBeenCalled();
   });
 
-  it('is off while a button of the screen waits for its call, for 30 seconds at most', () => {
+  it('is off while the screen says a write is out, for 30 seconds at most, and again for the next write', () => {
     vi.useFakeTimers();
-    for (const where of ['footer', 'body'] as const) {
-      const value = back();
-      const buy = (busy: boolean) => <Button label="Buy" onPress={() => undefined} loading={busy} />;
-      const node = (busy: boolean) => (where === 'footer' ? <Screen title="t" footer={<>{buy(busy)}</>}>{null}</Screen> : <Screen title="t">{[<Card key="c">{buy(busy)}</Card>]}</Screen>);
-      const view = show(node(true), value);
-      const again = (busy: boolean) => view.rerender(<LocaleProvider value="en"><BackContext.Provider value={value}>{node(busy)}</BackContext.Provider></LocaleProvider>);
-      expect(off(button()), where).toBe(true);
-      fireEvent.click(button());
-      expect(value.press).not.toHaveBeenCalled();
-      act(() => void vi.advanceTimersByTime(29_999));
-      expect(off(button()), where).toBe(true);
-      act(() => void vi.advanceTimersByTime(1));
-      expect(off(button()), where).toBe(false);
-      again(false);
-      expect(off(button()), where).toBe(false);
-      again(true);
-      expect(off(button()), `${where}: a second call holds again`).toBe(true);
-      cleanup();
-    }
+    const value = back();
+    const node = (writing: boolean) => (
+      <LocaleProvider value="en">
+        <BackContext.Provider value={value}>
+          <Screen title="t" writing={writing}>{null}</Screen>
+        </BackContext.Provider>
+      </LocaleProvider>
+    );
+    const view = render(node(true));
+    expect(off(button())).toBe(true);
+    fireEvent.click(button());
+    expect(value.press).not.toHaveBeenCalled();
+    act(() => void vi.advanceTimersByTime(29_999));
+    expect(off(button())).toBe(true);
+    act(() => void vi.advanceTimersByTime(1));
+    expect(off(button())).toBe(false);
+    view.rerender(node(false));
+    expect(off(button())).toBe(false);
+    view.rerender(node(true));
+    expect(off(button()), 'a second write holds again').toBe(true);
   });
 
-  it('leaves a finished or declared flow to say for itself: a busy button does not turn its way out off', () => {
-    show(<Screen title="t" footer={<Button label="Check" onPress={() => undefined} loading />}>{null}</Screen>, back({ ended: true }));
+  it('a button that waits says nothing of a write by itself: a read behind it leaves back on', () => {
+    const load = <Button label="Load more" onPress={() => undefined} loading />;
+    show(<Screen title="t" footer={load}>{load}</Screen>, back());
     expect(off(button())).toBe(false);
   });
 });
@@ -178,6 +189,36 @@ describe('the keyboard does not cover the pinned button (T-1943)', () => {
     phone.os = os;
     show(<Screen title="t" footer={<Txt>go</Txt>}>{null}</Screen>);
     expect(phone.behavior).toBe(behavior);
+  });
+});
+
+describe('an open keyboard (T-1943)', () => {
+  beforeEach(() => Object.assign(phone, { bottom: 34 }));
+
+  it.each([['ios', 'keyboardWillShow', 'keyboardWillHide'], ['android', 'keyboardDidShow', 'keyboardDidHide']] as const)('covers the home bar, so on %s the inset goes while it is open', (os, shows, hides) => {
+    phone.os = os;
+    for (const footer of [<Txt key="f" testID="foot">f</Txt>, undefined]) {
+      show(<Screen title="t" {...(footer ? { footer } : {})}>{null}</Screen>);
+      expect(paddings('paddingBottom', 34)).toEqual([54]);
+      act(() => phone.keys.get(shows)!());
+      expect(paddings('paddingBottom', 34)).toEqual([]);
+      act(() => phone.keys.get(hides)!());
+      expect(paddings('paddingBottom', 34)).toEqual([54]);
+      cleanup();
+      expect(phone.keys.size).toBe(0);
+    }
+  });
+
+  it('is measured from the screen\'s own top: what sits above the screen is added back', () => {
+    show(<Screen title="t">{null}</Screen>);
+    expect(phone.offset).toBe(0);
+    cleanup();
+    show(
+      <AboveContext.Provider value={61}>
+        <Screen title="t">{null}</Screen>
+      </AboveContext.Provider>,
+    );
+    expect(phone.offset).toBe(61);
   });
 });
 

@@ -46,7 +46,7 @@ export function CasesView({ model }: { model: CasesModel }) {
   }, [model]);
   const length = messageLength(s.text);
   return (
-    <Screen title={t('helpCases.title', locale)} testID="screen-help-cases">
+    <Screen writing={s.sending} title={t('helpCases.title', locale)} testID="screen-help-cases">
       {s.loadError ? <Banner tone="danger" body={t(s.loadError, locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="cases-load-error" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="cases-error" /> : null}
       {s.status === 'loading' ? <Skeleton /> : null}
