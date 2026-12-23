@@ -694,23 +694,34 @@ A member closes their account. Whatever remains is refunded to where it came fro
 - Refunds go against the member's settled loads, newest first, each up to what that load gave
   (`apps/api/src/wallet/closure.ts:61-71`, `:200-217`), through the funding provider
   (`apps/api/src/wallet/closure.ts:100`).
-- The journal posts only when the provider confirms (`apps/api/src/wallet/closure.ts:110-133`). The
-  account closes when every purse reads zero, and the audit chain records it
-  (`apps/api/src/wallet/closure.ts:164-171`).
+- The amount is set aside before the provider is asked (T-2011): it moves from the member's `wallet` to the
+  member's own `pending`, only while the wallet holds it (`ClosureService.setAside`,
+  `apps/api/src/wallet/closure.ts`). The member sees it leave `available` and stand in `holds`. A wallet that does
+  not hold the amount ends the refund `cancelled`: nothing is posted and the provider is not asked. A later Close
+  refunds the same load under the key with a number, `closure:{partyId}:{loadTransferId}:2`.
+- The `refund` journal posts only when the provider confirms, from the amount set aside. When the provider refuses
+  or fails the refund, the amount goes back to the wallet once and the refund is `failed`, final for that load. While
+  the answer is not known the amount stays aside, and the next Close asks again with the same key. A refund that was
+  submitted before T-2011 has no set-aside: it is paid from the `wallet`.
+- The account closes when every purse reads zero, the amounts set aside included, and the audit chain records it
+  (`ClosureService.settle`).
 - Money with no load behind it (received by transfer) cannot be refunded here; the closure reports
   `NO_REFUND_SOURCE` (`apps/api/src/wallet/closure.ts:6-7`, `:177`).
 
 | Journal kind | Key | Dr | Cr | Currency |
 |---|---|---|---|---|
-| `refund` | `closure:{partyId}:{loadTransferId}:settle` | member `wallet` | `partner_settlement` | purse currency |
-| `refund`, converted load | same | member `wallet` (purse) | `fx_position` | purse currency |
+| `refund_hold` | `closure:{partyId}:{loadTransferId}:hold` | member `wallet` | member `pending` | purse currency |
+| `refund` | `closure:{partyId}:{loadTransferId}:settle` | member `pending` | `partner_settlement` | purse currency |
+| `refund`, converted load | same | member `pending` (purse) | `fx_position` | purse currency |
 | | | `fx_position` | `partner_settlement` | instrument currency |
+| `reversal` (refused or failed) | `closure:{partyId}:{loadTransferId}:hold:reversal` | member `pending` | member `wallet` | purse currency |
 
-Source: `apps/api/src/wallet/closure.ts:45`, `:46`, `:120-135`, `:146-164`.
+Source: `apps/api/src/wallet/closure.ts`, `setAside`, `applyRefund`, `giveBack` and `refundLegs`.
 
 Tests: TST-WAL-005 (`apps/api/src/wallet/closure.test.ts:60`, `:96`, `:104`, `:121`, `:140`, `:158`).
 Example: closing with $30.00 refunds it to the load's source and closes once the refund posts
-(`apps/api/src/wallet/closure.test.ts:60`).
+(`apps/api/src/wallet/closure.test.ts:60`). The set-aside: the block "a refund's amount is set aside first" in the same
+file, and on real Postgres `apps/api/src/wallet/closure-refund.pg.test.ts`.
 
 Gap found: refundable loads were matched by the load's own currency, so a load that converted into the
 other purse (flow 3) left its credited balance with `NO_REFUND_SOURCE`.
@@ -742,7 +753,7 @@ Mistakes are fixed by a new reversing journal, never by editing one.
 - `reverse()` posts the original postings negated, kind `reversal`, once per journal
   (`apps/api/src/ledger/post.ts:89-94`; `db/migrations/ledger/0001_init.sql:24`).
 - The flows above use it for an ACH return (flow 2), a cancelled hold (flow 6), a failed payout
-  (flow 13) and a failed add-on (flow 16).
+  (flow 13), a failed add-on (flow 16) and the amount set aside for a refused closure refund (flow 17).
 - A ledger correction is an approval kind that always needs two people
   (`apps/api/src/approvals/service.ts:8`, `:52`). The nightly proof never fixes anything itself
   (`apps/worker/src/ledger/balance-proof.ts:4`).
