@@ -1344,3 +1344,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2015](T-2015.md) | INS | Every further payment of a US fee opens one case, whichever way the fee was paid first (after T-2003; reviewer-money) | REQ-INS-023, REQ-ADM-005 | phase 1 · BUILT 2026-12-23 (#1429). |
 | [T-2016](T-2016.md) | AUTH | The options for a further passkey list the account's passkeys and carry a readable name (after T-1740, T-1744; before T-1747; reviewer-money) | REQ-AUTH-006 | phase 1 · BUILT 2026-12-23 (#1428). |
 | [T-1968](T-1968.md) | FX | A conversion's reserve that a ledger correction returned counts as returned everywhere (after T-1966; reviewer-money) | REQ-FX-001, REQ-LED-001 | phase 1 · CODED 2026-12-23 (#1414); the review is owed. Was: READY |
+| [T-2021](T-2021.md) | CRD | Two runs that record one virtual card at once answer the same row (after T-1777; reviewer-money) | REQ-CRD-001 | phase 1 · READY 2026-12-23 (build-ready). |

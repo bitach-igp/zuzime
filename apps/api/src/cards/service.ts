@@ -152,14 +152,17 @@ export class CardService {
   private async record(partyId: string, card: Card, workflowId: string, now: Date, set: Pick<Row, 'controls' | 'locked_by_funder'>): Promise<Row> {
     // The authorisation path only reads accounts (T-0413): the member's holds accounts exist before the card does.
     await provisionPendingAccounts(this.db, partyId);
-    const r = await this.db.query<Row>(
+    // No constraint is named: of two runs at once, one can meet the other's row on the issuer's card id before it does on the workflow (T-2021).
+    await this.db.query(
       `insert into cards.card (id, party_id, processor, processor_card_id, cardholder_id, type, status, last4, currency, controls, locked_by_funder, workflow_id, issued_at, updated_at)
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $13, $11, $12, $12)
-       on conflict (workflow_id) do update set updated_at = cards.card.updated_at
-       returning *`,
+       on conflict do nothing`,
       [uuidv7(now), partyId, this.processor, card.cardId, card.cardholderId, card.type, card.status, card.last4, card.currency, JSON.stringify(set.controls), workflowId, now, set.locked_by_funder],
     );
-    return r.rows[0]!;
+    // The row of this workflow: ours, or the one the other run wrote.
+    const r = await this.db.query<Row>(`select * from cards.card where workflow_id = $1`, [workflowId]);
+    if (!r.rows[0]) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The card could not be recorded; check your cards');
+    return r.rows[0];
   }
 
   // ---- the workflow body, for the API-side trigger (the worker runs the same steps) -----------------
