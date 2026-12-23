@@ -1233,7 +1233,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1849](T-1849.md) | NOT | The words of every SMS and push notice, in English and Hebrew, in one checked file (after T-1847, T-1848, T-1627; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-23 (#1375). |
 | [T-1850](T-1850.md) | NOT | Email copy in the same file, and a tool that writes the template maps from it (after T-1849; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-23 (#1386). |
 | [T-1851](T-1851.md) | NOT | A stored queue for notices in quiet hours, behind one gate that applies a member's preferences (after T-1842, T-1848, T-1910; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1367). |
-| [T-1852](T-1852.md) | NOT | The worker releases queued notices every minute (after T-1851; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
+| [T-1852](T-1852.md) | NOT | The worker releases queued notices every minute (after T-1851; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-23 (#1380). |
 | [T-1853](T-1853.md) | NOT | The payment, payout and invite-ready notices go through the gate (after T-1852; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1854](T-1854.md) | NOT | The eSIM usage and billing notices go through the gate, and a scan keeps every member notice behind it (after T-1853; reviewer-money) | REQ-NOT-001, REQ-ESIM-003 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1855](T-1855.md) | NOT | Tapping a notice opens the screen it is about (after T-1255, T-1256, T-1837; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
