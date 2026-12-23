@@ -201,7 +201,7 @@ export class PasskeyService {
       if (isPgError(e, PG.UNIQUE_VIOLATION) && (e.constraint === PHONE_UNIQUE || e.detail?.includes('(phone_index)') === true)) throw phoneTaken();
       throw e;
     }
-    const tokens = await this.tokens.issue({ partyId, deviceId: input.deviceId }, (tx) => requirePasskey(tx, cred.credentialId));
+    const tokens = await this.tokens.issue({ partyId, deviceId: input.deviceId }, (tx) => requirePasskey(tx, cred.credentialId, partyId));
     return { credentialId: cred.credentialId, tokens };
   }
 
@@ -233,14 +233,14 @@ export class PasskeyService {
     if (!(await this.repo.updatePasskeyCounter(stored.credentialId, result.newCounter, now.toISOString()))) throw new DomainError('UNAUTHENTICATED', 'Passkey assertion rejected');
 
     await recordSignIn(this.repo, this.events, user.partyId, input.deviceId, now.toISOString());
-    const tokens = await this.tokens.issue({ partyId: user.partyId, deviceId: input.deviceId }, (tx) => requirePasskey(tx, stored.credentialId));
+    const tokens = await this.tokens.issue({ partyId: user.partyId, deviceId: input.deviceId }, (tx) => requirePasskey(tx, stored.credentialId, user.partyId));
     return { tokens, recovery };
   }
 }
 
-/** `TokenService.issue`'s confirm for a passkey (T-1889): the credential the session rests on is still stored, else no session. */
-export async function requirePasskey(tx: Pick<IdentityRepository, 'findPasskey'>, credentialId: string): Promise<void> {
-  if (!(await tx.findPasskey(credentialId))) throw new DomainError('UNAUTHENTICATED', 'Unknown passkey');
+/** The passkey that a session (`TokenService.issue`'s confirm, T-1889) or a step-up rests on is stored for this account (T-2009), else neither. */
+export async function requirePasskey(tx: Pick<IdentityRepository, 'findPasskey'>, credentialId: string, partyId: string): Promise<void> {
+  if ((await tx.findPasskey(credentialId))?.partyId !== partyId) throw new DomainError('UNAUTHENTICATED', 'Unknown passkey');
 }
 
 /**

@@ -10,6 +10,9 @@
 // a correction of that reversal is refused, and so is one that would put the settlement back in force. Lock order: the transfer's row, then
 // the hold's lock when the journal is also a card hold's (the card steps post no transfer id today; both rules apply to one that has both),
 // then the balance rows.
+// The journals of a load (T-2013) are not corrected while a refund of that load is under way or once it was made (wallet/load-refunds.ts). The
+// load's row is the turn: a correction holds it and only reads the refund, never waiting for the refund's row; the create of a closure's refund
+// takes the load's row, and its submit the refund's row, then the load's. Each looks there at what the other committed.
 // Finance lists every correction with its state (T-1808).
 import { DomainError, isUuidShape, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
@@ -23,6 +26,7 @@ import { holdKey, releaseKey, settleKey } from '../transfers/journal-keys.ts';
 import type { TransferKind } from '../transfers/service.ts';
 import { TERMINAL_STATES, type TransferState } from '../transfers/state-machine.ts';
 import { iso } from '../dates.ts';
+import { refundOfLoad } from '../wallet/load-refunds.ts';
 import type { ApprovalRequest, ApprovalService, ApprovalStatus, Approver } from './service.ts';
 
 const subjectOf = (key: string) => `ledger-correction:${key}`;
@@ -36,7 +40,7 @@ const refuse = (message: string): never => {
  * A journal is in force while no journal in force reverses it. `reverses_id` is unique, so the corrections of a journal form one
  * line, and the journal is in force when that line is of even length.
  */
-async function inForce(db: SqlClient, journalId: string): Promise<boolean> {
+export async function inForce(db: SqlClient, journalId: string): Promise<boolean> {
   const r = await db.query<{ in_force: boolean }>(
     `with recursive line(id, n) as (select $1::uuid, 0 union all select j.id, l.n + 1 from line l join ledger.journal j on j.reverses_id = l.id)
      select max(n) % 2 = 0 as in_force from line`,
@@ -96,14 +100,15 @@ async function postedStep(db: SqlClient, steps: Steps, workflowId: string, stand
  * The transfer the first journal belongs to has ended, and a settle or a release is never in force while the hold or the reserve it pays from
  * is not (T-1998): the later journal is corrected first and put back in force last. For a conversion (T-1968) a reserve that any journal has
  * reversed is returned for good: neither it nor its settlement is put back in force. A transfer id that names no row refuses nothing: every
- * step that posts for a transfer reads its row first, so there is none to take turns with.
+ * step that posts for a transfer reads its row first, so there is none to take turns with. A load that is being refunded or was refunded keeps its
+ * journals (T-2013).
  */
 const transferRule = (root: FirstJournal, transferId: string): Rule => ({
   lock: async (tx) => {
     await tx.query('select 1 from ops.transfer where id = $1 for update', [transferId]);
   },
   require: async (at) => {
-    const t = (await at.query<{ state: TransferState; key: string; kind: TransferKind }>('select state, idempotency_key as key, kind from ops.transfer where id = $1', [transferId])).rows[0];
+    const t = (await at.query<{ state: TransferState; key: string; kind: TransferKind; member: string | null }>('select state, idempotency_key as key, kind, to_party_id as member from ops.transfer where id = $1', [transferId])).rows[0];
     if (!t) return;
     const conversion = t.kind === 'fx';
     // A correction at an even depth takes the first journal out of force, one at an odd depth puts it back.
@@ -112,6 +117,9 @@ const transferRule = (root: FirstJournal, transferId: string): Rule => ({
     const over = stepOf(OVER, t.key, root.key);
     if (conversion && aside && root.depth > 0) refuse('The correction of a conversion reserve is final');
     if (!TERMINAL_STATES.has(t.state)) refuse(`The transfer of this journal is ${t.state} and has not ended: wait for its end, then correct the journal`);
+    const refund = t.kind === 'load' ? await refundOfLoad(at, { id: transferId, partyId: t.member }) : undefined;
+    if (refund && TERMINAL_STATES.has(refund.state)) refuse(`A refund of this load was made (${refund.id}): its journals stay as they are`);
+    if (refund) refuse(`A refund of this load is under way (${refund.id}): wait for its end`);
     if (aside && !putsBack) {
       const paid = await postedStep(at, OVER, t.key, true);
       if (paid && conversion) refuse('This conversion was paid out of its reserve: correct its settlement first, then the reserve');
@@ -293,8 +301,8 @@ export class LedgerCorrections {
     const existing = await this.db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [key]);
     if (existing.rowCount && existing.rowCount > 0) return;
     // The rules are read and the reversal posted in one transaction, under the locks of the rules. A refusal posts nothing and leaves the
-    // request approved with no reversal. No rule reads anything this key writes, so a second execution waiting for a lock finds the
-    // first reversal.
+    // request approved with no reversal. A second execution that waited for a lock finds the first reversal, or is refused by a rule that reads
+    // what the first one posted: either way there is one reversal.
     const rules = (await rulesFor(this.db, journalId)) ?? [];
     const guard = async (tx: SqlClient): Promise<void> => {
       for (const rule of rules) await rule.lock(tx);
