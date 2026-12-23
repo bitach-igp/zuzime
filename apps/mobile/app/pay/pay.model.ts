@@ -163,6 +163,8 @@ export interface PayState {
   diemMine?: FinalOutcome | undefined;
   /** What the last press led to, when nothing else on the screen says it. */
   diemSaid?: Problem | undefined;
+  /** A purse send or a paid request of this screen is out. */
+  paying?: boolean | undefined;
   /** Sends under way that the member is asked to confirm this is not. */
   diemOthers?: readonly PerDiemSend[] | undefined;
   /** A send as last read, newer than the kept outcome that holds it. */
@@ -862,9 +864,10 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   /** The member typed the figure here: by itself it fixes no source, and its currency never changes under it. */
   let figureTyped = false;
   /** A purse send or a paid request: not made while a per-diem key of this member is open. */
-  const guarded = <T>(call: () => Promise<T>): Promise<T> => (deps.perDiem ? deps.perDiem.sends.pass(call) : call());
+  /** `paying` while the call is out: it has no time limit, and a passkey sheet may never come back. */
+  const guarded = <T>(call: () => Promise<T>): Promise<T> => (deps.perDiem ? deps.perDiem.sends.pass(() => (store.patch({ paying: true }), call())).finally(() => store.patch({ paying: false })) : call());
   /** Why a purse send or a paid request was not made: another tab's press is over in a moment, a key or an answer waits for the member. */
-  const blockedBy = (e: SendBlocked): Problem => ({ key: e.why === 'busy' ? 'pay.perDiem.busy' : 'pay.perDiem.blocked' });
+  const blockedBy = (e: SendBlocked): Problem => ({ key: e.why === 'busy' ? 'pay.perDiem.busy' : e.why === 'signed_out' ? 'pay.perDiem.signedOut' : 'pay.perDiem.blocked' });
   const refreshRequests = async () => {
     const mine = ++requestsRead;
     const { items } = await deps.pay.listRequests();

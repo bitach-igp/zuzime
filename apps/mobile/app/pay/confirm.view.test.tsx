@@ -5,12 +5,13 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { ApiError } from '@zuz/sdk';
 import type { PayApi, PerDiemApi, PerDiemSendApi } from '../../src/api.ts';
 import { createOpenSends } from '../../src/open-send.ts';
-import { createPerDiemSends, type PerDiemSends } from '../../src/per-diem-send.ts';
+import { createPerDiemSends, type PerDiemSends, type WebLocks } from '../../src/per-diem-send.ts';
 import { memorySession } from '../../src/session.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { PasskeyCancelled } from '../../src/passkeys.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { ConfirmView } from './confirm.tsx';
+import { InboxView } from './inbox.tsx';
 import { PASSKEY_WAIT_MS } from './index.tsx';
 import { createPayModel, createWhoHandoff, formatMoney, QUALIFICATION_BASES } from './pay.model.ts';
 import { WhoView } from './who.tsx';
@@ -294,10 +295,10 @@ function diemWorld(over: { list?: 'ok' | 'none' | 'off' | 'fails'; send?: object
   const items = new Map<string, string>();
   const store = { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => void items.set(k, v) };
   /** A run of the app over the same device. */
-  const run = () => {
+  const run = (locks: 'one_screen' | WebLocks = 'one_screen') => {
     const session = memorySession('d');
     session.signIn({ accessToken: jwt(ME), refreshToken: 'r', accessExpiresAt: '2099-01-01T00:00:00Z' });
-    return createPerDiemSends({ api, openSends: createOpenSends(store), session, locks: 'one_screen' });
+    return createPerDiemSends({ api, openSends: createOpenSends(store), session, locks });
   };
   return { world, calls, api, run, items };
 }
@@ -599,5 +600,53 @@ describe.each(['en', 'he'] as const)('M15 what an answer offers (T-1933 review 5
     const d = diemWorld({ reach: 'waits' });
     await diemSheet(locale, {}, { d, sends: d.run() });
     expect(screen.getByTestId('confirm-send').getAttribute('aria-disabled')).toBe('true');
+  });
+});
+
+describe.each(['en', 'he'] as const)('a purse call that does not end (T-1974, %s)', (locale) => {
+  const copy = COPY[locale] as Record<string, string>;
+  const ask = { id: 'r1', status: 'open', requesterPartyId: BOB, payerPartyId: ME, amount: { minor: '500', currency: 'ILS' }, createdAt: '2026-12-23T00:00:00Z', expiresAt: '2026-12-30T00:00:00Z' };
+  const never = () => new Promise(() => undefined);
+  function mount(page: 'confirm' | 'inbox', sends: PerDiemSends, d: ReturnType<typeof diemWorld>) {
+    const pay = { listAccounts: async () => ({ items: [{ id: 'a', currency: 'ILS', settled: { minor: '20000', currency: 'ILS' }, holds: { minor: '0', currency: 'ILS' }, available: { minor: '20000', currency: 'ILS' } }] }), listRequests: async () => ({ items: [ask] }), resolveRecipient: async () => ({ partyId: BOB, canReceive: true }), preview: async (i: { amount: unknown }) => ({ amount: i.amount }), send: never, payRequest: never } as unknown as PayApi;
+    const router = memoryRouter('/pay');
+    const model = createPayModel({ pay, router, newKey: () => 'k-1', now: () => new Date(), me: ME, perDiem: { api: d.api, sends }, names: new Map() }, { recipient: BOB, amountText: '5', currency: 'ILS' });
+    render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={router}>{page === 'confirm' ? <ConfirmView model={model} /> : <InboxView model={model} me={ME} />}</RouterProvider>
+      </LocaleProvider>,
+    );
+  }
+
+  it.each([
+    ['confirm', 'confirm-send', 'confirm-error'],
+    ['inbox', 'inbox-pay-r1', 'inbox-error'],
+  ] as const)('on the %s screen says what to do after a while, and a second tab is told why it waits', async (page, button, error) => {
+    vi.useFakeTimers();
+    const d = diemWorld();
+    // Two tabs over one browser lock.
+    const held = new Set<string>();
+    const locks: WebLocks = {
+      async request(name, _o, callback) {
+        if (held.has(name)) return callback(null);
+        held.add(name);
+        try {
+          return await callback({ name });
+        } finally {
+          held.delete(name);
+        }
+      },
+    };
+    mount(page, d.run(locks), d);
+    await act(async () => undefined);
+    await press(button);
+    expect(screen.queryByTestId('pay-still-paying')).toBeNull();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(PASSKEY_WAIT_MS)));
+    expect(screen.getByTestId('pay-still-paying').textContent).toBe(copy['pay.perDiem.stillPaying']);
+    cleanup();
+    mount(page, d.run(locks), d);
+    await act(async () => undefined);
+    await press(button);
+    expect(screen.getByTestId(error).textContent).toBe(copy['pay.perDiem.busy']);
   });
 });

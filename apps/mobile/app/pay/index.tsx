@@ -73,6 +73,14 @@ export function PerDiemNotice({ model }: { model: PayModel }) {
     const timer = setTimeout(() => setSlow(true), PASSKEY_WAIT_MS);
     return () => clearTimeout(timer);
   }, [waiting]);
+  // A purse send or a paid request holds the same lock. After the same wait, what to do; the call itself is left alone.
+  const [long, setLong] = useState(false);
+  useEffect(() => {
+    setLong(false);
+    if (!s.paying) return;
+    const timer = setTimeout(() => setLong(true), PASSKEY_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [s.paying]);
   if (!lock) return null;
   const kept = lock.kept;
   const send = kept?.outcome.kind === 'sent' ? (s.diemNow?.[kept.outcome.send.id] ?? kept.outcome.send) : undefined;
@@ -120,6 +128,7 @@ export function PerDiemNotice({ model }: { model: PayModel }) {
       ) : null}
       {lock.state === 'unwritable' && offered ? <Banner tone="warning" body={t('pay.perDiem.unwritable', locale)} testID="diem-unwritable" /> : null}
       {waiting && slow ? <Banner tone="info" body={t('pay.perDiem.stillAsking', locale)} testID="diem-still-asking" /> : null}
+      {s.paying && long ? <Banner tone="info" body={t('pay.perDiem.stillPaying', locale)} testID="pay-still-paying" /> : null}
       {s.diemSaid ? <Banner tone="warning" body={t(s.diemSaid.key, locale, s.diemSaid.vars)} testID="diem-said" /> : null}
       {s.diemOthers ? (
         <Card testID="diem-others">

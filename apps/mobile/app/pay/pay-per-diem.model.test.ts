@@ -806,3 +806,32 @@ describe('the purse while another tab has a press out (T-1974)', () => {
     expect([w.m.store.get().error?.key, w.m.store.get().busy, w.named('pay.send').length + w.named('pay.request').length]).toEqual(['pay.perDiem.busy', false, 0]);
   });
 });
+
+describe('a purse call that does not end, and one that was not made (T-1974)', () => {
+  it('says the member was signed out, not that a per-diem waits', async () => {
+    const base = setup();
+    const sends = { ...base.sends, pass: async () => Promise.reject(new SendBlocked('signed_out')) } as PerDiemSends;
+    const w = setup({}, { amountText: '5', currency: 'ILS' }, { perDiem: { api: base.perDiemApi, sends } });
+    await open(w.m);
+    await w.m.send();
+    expect(w.m.store.get().error?.key).toBe('pay.perDiem.signedOut');
+  });
+
+  it('is marked as out only while it is, so a screen can say what to do', async () => {
+    const w = setup({}, { amountText: '5', currency: 'ILS' });
+    let done!: () => void;
+    (w.pay as { send: unknown }).send = () => new Promise((r) => (done = () => r({ id: 't', state: 'settled', amount: { minor: '500', currency: 'ILS' } })));
+    await open(w.m);
+    const out = w.m.send();
+    await tick();
+    expect(w.m.store.get().paying).toBe(true);
+    done();
+    await out;
+    expect(w.m.store.get().paying).toBe(false);
+  });
+
+  it('the words for a taken lock say a payment is still being made and what to do', () => {
+    expect(COPY.en['pay.perDiem.busy']).toMatch(/still being made.*close that tab.*activity/i);
+    expect(COPY.en['pay.perDiem.dismissBusy']).toMatch(/still being made.*close that tab/i);
+  });
+});
