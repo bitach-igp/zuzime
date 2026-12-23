@@ -15,6 +15,7 @@ import type { AuditService } from '../audit/service.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { SqlClient } from '../db.ts';
+import { memberLanguageWithin } from '../notify/language.ts';
 import { refOf } from '../ops/external-ref.ts';
 
 import { PER_DIEM_FLAG } from '../wallet/member-accounts.ts';
@@ -95,7 +96,8 @@ async function notice(d: PerDiemCardServiceDeps, metrics: Metrics, partyId: stri
   try {
     const phone = (await d.identity.findUser(partyId))?.phone;
     if (!phone) throw new Error('no phone');
-    await d.notify.send({ channel: 'sms', to: phone, template, locale: 'en', data: {}, category: 'security' }, `${portKey}:notify`);
+    const locale = await memberLanguageWithin(d.db, partyId);
+    await d.notify.send({ channel: 'sms', to: phone, template, locale, data: {}, category: 'security' }, `${portKey}:notify`);
   } catch {
     metrics.providerError('notify');
   }

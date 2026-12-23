@@ -18,11 +18,6 @@ const ALLOWED: readonly Allowed[] = [
   { template: 'zuz_staff.suspended', card: 'T-1845' },
   { template: 'zuz_staff.founding_issued', card: 'T-1845' },
   { template: 'institution.admin_none', card: 'T-1845' },
-  // Security and per-diem senders.
-  { file: 'apps/api/src/wallet/per-diem-notices.ts', count: 3, card: 'T-1846' },
-  { file: 'apps/api/src/cards/per-diem-card.ts', count: 1, card: 'T-1846' },
-  { file: 'apps/api/src/auth/auth-events.ts', count: 1, card: 'T-1846' },
-  { file: 'apps/api/src/auth/recovery.ts', count: 1, card: 'T-1846' },
   // Invites to people without an account.
   { file: 'apps/api/src/institutions/invites.ts', count: 1, card: 'T-1847' },
   { file: 'apps/api/src/institutions/team.ts', count: 1, card: 'T-1847' },
