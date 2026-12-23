@@ -228,7 +228,7 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "Remote MCP, read-only",
-    "turnOnTrigger": "Pentest of /mcp passed"
+    "turnOnTrigger": "Pentest of /mcp passed; T-1971 is merged"
   },
   {
     "key": "mcp.write.enabled",

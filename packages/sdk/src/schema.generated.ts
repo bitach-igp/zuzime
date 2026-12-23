@@ -4299,7 +4299,7 @@ export interface paths {
         };
         /**
          * The consent screen's view of an assistant's authorization request
-         * @description REQ-AGT-010 (T-1015, ADR-009). The member's bearer, behind `mcp.enabled`. The first member to open a pending request claims it; anyone else gets NOT_FOUND. A decided or expired request answers IDEMPOTENCY_CONFLICT. The client's name and home page come from its own metadata document: shown as text.
+         * @description REQ-AGT-010 (T-1015, ADR-009). The member's bearer, behind `mcp.enabled`. The first member to open a pending request claims it; anyone else gets NOT_FOUND. A decided or expired request answers IDEMPOTENCY_CONFLICT. The client's name and home page come from its own metadata document: shown as text. `client.host` is where that document was read.
          */
         readonly get: operations["getAgentConsent"];
         readonly put?: never;
@@ -5584,6 +5584,8 @@ export interface components {
         readonly AgentConsent: {
             /** @description From the client's own metadata document; shown as text, never followed without the member's tap. */
             readonly client: {
+                /** @description The host of the client id */
+                readonly host: string;
                 /** Format: uri */
                 readonly id: string;
                 readonly name: string;

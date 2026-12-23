@@ -10,7 +10,7 @@ import { createConnectModel } from './connect.model.ts';
 
 afterEach(cleanup);
 
-async function mount(locale: Locale, client = { name: 'Helper', uri: 'https://helper.test/a' }) {
+async function mount(locale: Locale, client: { name: string; uri?: string; host: string } = { name: 'Helper', uri: 'https://helper.test/a', host: 'id.helper.test' }) {
   const calls: unknown[] = [];
   const agent = {
     consent: async () => ({ client, scopes: [{ scope: 'balances:read', tier: 'T0' }, { scope: 'card:freeze', tier: 'T1' }, { scope: 'p2p:propose', tier: 'T2' }] }),
@@ -49,8 +49,14 @@ describe.each(['en', 'he'] as const)('the consent screen (T-1951) (%s)', (locale
   });
 
   it('writes the assistant\'s name and address as their own runs, without direction controls; the address left to right', async () => {
-    await mount(locale, { name: 'Bank\n\u202Elmth.\u2069', uri: 'https://x.test/\u202Egnp' });
+    await mount(locale, { name: 'Bank\n\u202Elmth.\u2069', uri: 'https://x.test/\u202Egnp', host: 'x.test' });
     expect(screen.getByTestId('connect-who').textContent).toContain(copy['connect.asks'].replace('{name}', '\u2068Bank lmth.\u2069'));
     expect(screen.getByTestId('connect-uri').textContent).toBe('\u2066https://x.test/gnp\u2069');
+  });
+
+  it('T-1971: says the name and address are the assistant\'s own words, and gives its host on its own line', async () => {
+    await mount(locale);
+    expect(screen.getByTestId('connect-own-words').textContent).toBe(copy['connect.ownWords']);
+    expect(screen.getByTestId('connect-host').textContent).toBe(copy['connect.host'].replace('{host}', '\u2066id.helper.test\u2069'));
   });
 });

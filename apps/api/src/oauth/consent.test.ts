@@ -68,7 +68,7 @@ describe('TST-AGT-010: consent (T-1015)', () => {
   it('reads the client and each scope with its tier; another member then sees 404', async () => {
     const id = await requested();
     const view = await call(people.dana, 'GET', `/oauth/requests/${id}`);
-    expect(view.body).toEqual({ id, client: { id: CLIENT, name: 'Trip Planner', uri: 'https://assistant.example' }, scopes: [{ scope: 'balances:read', tier: 'T0' }, { scope: 'transactions:read', tier: 'T0' }, { scope: 'card:freeze', tier: 'T1' }], expiresAt: new Date(NOW.getTime() + 10 * 60_000).toISOString() });
+    expect(view.body).toEqual({ id, client: { id: CLIENT, name: 'Trip Planner', uri: 'https://assistant.example', host: new URL(CLIENT).host }, scopes: [{ scope: 'balances:read', tier: 'T0' }, { scope: 'transactions:read', tier: 'T0' }, { scope: 'card:freeze', tier: 'T1' }], expiresAt: new Date(NOW.getTime() + 10 * 60_000).toISOString() });
     expect((await call(people.avi, 'GET', `/oauth/requests/${id}`)).status).toBe(404);
     expect((await call({ access: people.avi.access, stepUp: people.avi.stepUp }, 'POST', `/oauth/requests/${id}/approve`, { scopes: ['balances:read'] })).status).toBe(404);
   });

@@ -10,7 +10,7 @@ import { createConnectModel, groups, SCOPE_WORDS } from './connect.model.ts';
 
 const REQ: AgentConsent = {
   id: 'req-1',
-  client: { id: 'https://assistant.example/client.json', name: 'Trip Planner', uri: 'https://assistant.example' },
+  client: { id: 'https://assistant.example/client.json', name: 'Trip Planner', uri: 'https://assistant.example', host: 'assistant.example' },
   scopes: [
     { scope: 'balances:read', tier: 'T0' },
     { scope: 'transactions:read', tier: 'T0' },

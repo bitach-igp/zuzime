@@ -26,8 +26,8 @@ export const codeHash = sha256Buf;
 
 export interface ConsentView {
   id: string;
-  /** The client's own words from its metadata document: shown as text. */
-  client: { id: string; name: string; uri?: string };
+  /** `name` and `uri` are the client's own words from its metadata document, shown as text; `host` is where that document was read from. */
+  client: { id: string; name: string; uri?: string; host: string };
   scopes: { scope: string; tier: ScopeTier }[];
   expiresAt: string;
 }
@@ -60,7 +60,7 @@ export class ConsentService {
 
   async view(id: string, partyId: string, now: Date): Promise<ConsentView> {
     const r = await this.open(id, partyId, now);
-    return { id: r.id, client: { id: r.client_id, name: r.client_name, ...(r.client_uri ? { uri: r.client_uri } : {}) }, scopes: r.scopes.map((scope) => ({ scope, tier: SCOPES[scope]! })), expiresAt: new Date(r.expires_at).toISOString() };
+    return { id: r.id, client: { id: r.client_id, name: r.client_name, ...(r.client_uri ? { uri: r.client_uri } : {}), host: new URL(r.client_id).host }, scopes: r.scopes.map((scope) => ({ scope, tier: SCOPES[scope]! })), expiresAt: new Date(r.expires_at).toISOString() };
   }
 
   async approve(id: string, member: Pick<Principal, 'partyId' | 'sessionId'>, kept: unknown, now: Date): Promise<{ redirect: string }> {

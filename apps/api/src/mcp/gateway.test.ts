@@ -207,6 +207,51 @@ describe('CIMD registration with SSRF guard (TST-AGT-003)', () => {
     await expect(new CimdRegistry(db, async () => ['93.184.216.34'], fetcher({ [url]: { body: JSON.stringify({ client_id: url, client_name: 'x', redirect_uris: ['http://insecure'] }) } })).register(url)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
   });
 
+  const client = 'https://named.example/client';
+  const served = (extra: Record<string, unknown>) => new CimdRegistry(db, async () => ['93.184.216.34'], fetcher({ [client]: { body: JSON.stringify({ client_id: client, client_name: 'Assistant', redirect_uris: ['https://named.example/cb'], ...extra }) } }), () => now);
+  const fresh = () => db.query('delete from agent.client where client_id = $1', [client]);
+
+  it('T-1971: refuses a name that is not one bounded line of visible text', async () => {
+    await fresh();
+    const names = ['', '   ', '\u200B\u200D', '\u3164', 'a'.repeat(81), 'two\nlines', 'two\rlines', 'a\tb', 'a\u0000b', 'a\u007Fb', 'a\u0085b', 'a\u2028b', 'a\u2029b', 'a\u202Eb', 'a\u2066b', 'a\u200Fb', 'a\u061Cb', 'a\uD800b', 42, null, ['x']];
+    for (const client_name of names) await expect(served({ client_name }).register(client), JSON.stringify(client_name)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+  });
+
+  it('T-1971: keeps a name at the bound, in any script, emoji included', async () => {
+    for (const client_name of ['a'.repeat(80), 'עוזר טיולים', 'Trip 👩‍💻 Planner']) {
+      await fresh();
+      expect((await served({ client_name }).register(client)).client_name).toBe(client_name);
+    }
+  });
+
+  it('T-1971: refuses a home page that is not a bounded https address without credentials', async () => {
+    await fresh();
+    const uris = ['', 'http://named.example', 'javascript:alert(1)', 'data:text/html,x', 'https:named.example', 'https:///named.example', ' https://named.example', 'https://named.example ', 'https://named.example/a b', 'https://named.example/\nx', 'https://named.example/\u202Ex', 'https://nàmed.example', 'https://u:p@named.example', 'https://u@named.example', 'https://@named.example', 'https://evil.example\\@named.example', 'https://evil.example\\.named.example', 'https://[', `https://named.example/${'a'.repeat(179)}`, 42, null, ['https://named.example']];
+    for (const client_uri of uris) await expect(served({ client_uri }).register(client), JSON.stringify(client_uri)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+  });
+
+  it('T-1971: keeps a home page at the bound, and needs none', async () => {
+    const client_uri = `https://named.example/${'a'.repeat(178)}`;
+    expect(client_uri).toHaveLength(200);
+    await fresh();
+    expect((await served({ client_uri }).register(client)).client_uri).toBe(client_uri);
+    await fresh();
+    expect(await served({}).register(client)).not.toHaveProperty('client_uri');
+  });
+
+  it('T-1971: a cached document outside the bounds is read again', async () => {
+    await fresh();
+    await served({}).register(client);
+    for (const bad of [{ client_name: 'a\u202Eb' }, { client_uri: 'http://named.example' }]) {
+      await db.query('update agent.client set metadata = metadata || $2::jsonb where client_id = $1', [client, JSON.stringify(bad)]);
+      expect(await served({}).register(client)).toMatchObject({ client_name: 'Assistant' });
+      await db.query('update agent.client set metadata = metadata || $2::jsonb where client_id = $1', [client, JSON.stringify(bad)]);
+      await expect(served(bad).register(client)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+      await fresh();
+      await served({}).register(client);
+    }
+  });
+
   it('accepts https and loopback http redirect URIs, as native clients use (RFC 8252, T-1017), and nothing else', () => {
     expect(['https://a.example/cb', 'http://127.0.0.1:53123/callback', 'http://localhost:4010/cb', 'http://[::1]:8080/cb'].map(allowedRedirectUri)).toEqual([true, true, true, true]);
     expect(['http://insecure', 'http://10.0.0.1/cb', 'http://localhost.evil.example/cb', 'https://a.example/cb#frag', 'https://u:p@a.example/cb', 'javascript:alert(1)', 42].map(allowedRedirectUri)).toEqual([false, false, false, false, false, false, false]);

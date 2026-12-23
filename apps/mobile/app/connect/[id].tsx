@@ -1,7 +1,8 @@
 // "Connect an assistant" (T-1017): who is asking, each scope in plain words grouped by what it allows, and
 // Connect (passkey) or Not now. The assistant's name and home page are its own words: shown as text, and the
 // home page is not a link. See connect.model.ts. T-1951: a kept scope is a selected row, each tier's title stands over its rows, and
-// the assistant's words are their own runs without direction controls, the address left to right.
+// the assistant's words are their own runs without direction controls, the address left to right. T-1971: the
+// card says that they are its own words, and gives its host apart from them.
 import { useEffect, useMemo } from 'react';
 import { Linking, Platform, View } from 'react-native';
 import { useApi } from '../../src/api.ts';
@@ -56,6 +57,13 @@ export function ConnectView({ model }: { model: ConnectModel }) {
               <Txt tone="secondary" testID="connect-uri">
                 {`\u2066${oneLine(r.client.uri)}\u2069`}
               </Txt>
+            ) : null}
+            <Txt tone="secondary" testID="connect-own-words">
+              {t('connect.ownWords', locale)}
+            </Txt>
+            {/* T-1971: not the assistant's words: where its details were read from. */}
+            {r.client.host ? (
+              <Txt testID="connect-host">{t('connect.host', locale, { host: `\u2066${oneLine(r.client.host)}\u2069` })}</Txt>
             ) : null}
           </Card>
           {groups(r).map((g) => (
