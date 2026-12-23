@@ -302,6 +302,28 @@ describe('TST-UX-001 SegmentedControl', () => {
     expect(key('Tab')).toBe(true);
   });
 
+  // The browser's own shortcuts (back, forward, a tab) keep these keys.
+  it.each(['altKey', 'ctrlKey', 'metaKey'] as const)('leaves the arrows and Space alone while %s is held', (held) => {
+    show(<Three start="b" />);
+    screen.getByTestId('b').focus();
+    for (const name of ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' ']) {
+      expect(fireEvent.keyDown(document.activeElement!, { key: name, [held]: true }), name).toBe(true);
+      expect(checked(), name).toEqual([false, true, false]);
+      expect(document.activeElement, name).toBe(radios()[1]);
+    }
+  });
+
+  it('switched off it says so, is faded, and neither a press nor a key chooses', () => {
+    const onChange = vi.fn();
+    show(<SegmentedControl label="Currency" options={OPTIONS} value="USD" onChange={onChange} disabled />);
+    fireEvent.click(screen.getByTestId('ils'));
+    screen.getByTestId('usd').focus();
+    fireEvent.keyDown(screen.getByTestId('usd'), { key: 'ArrowRight' });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getAllByRole('radio').map((r) => r.getAttribute('aria-disabled'))).toEqual(['true', 'true']);
+    expect(css(screen.getByRole('radiogroup')).opacity).toBe('0.4');
+  });
+
   it('turns left and right round in Hebrew, where the row runs the other way', () => {
     show(<Three start="a" />, 'light', 'he');
     screen.getByTestId('a').focus();
