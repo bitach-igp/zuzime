@@ -143,6 +143,7 @@ const en = {
   'install.oneTap.hint': 'Opens the phone eSIM setup sheet.',
   'install.qr.title': 'Or scan this code from another device',
   'install.qr.hint': 'Open Settings, choose Add eSIM and scan.',
+  'install.qr.label': 'QR code for your eSIM',
   'install.manual.title': 'Install by code',
   'install.manual.hint': 'Your phone needs iOS 17.4 or newer for one-tap install. Use the code below in Settings.',
   'install.lpa.label': 'Activation code',
@@ -569,6 +570,9 @@ const en = {
   'pay.qr.body': 'Show this to get paid. Add an amount to ask for a fixed sum.',
   'pay.qr.label': 'Your Zuz pay code',
   'pay.qr.amount': 'Amount (optional)',
+  'qr.unavailable': 'This code cannot be shown as a picture.',
+  'qr.copy': 'Copy code',
+  'qr.copied': 'Copied',
   'fund.title': 'Add money',
   'fund.subtitle': 'A one-time payment in dollars or shekels.',
   'fund.unavailable': 'Adding money is not available here.',
@@ -761,6 +765,7 @@ const en = {
   'fund.receipt.processingTitle': 'Payment being confirmed',
   'fund.receipt.paid': 'You paid {paid}',
   'fund.receipt.credited': '{credited} in the purse',
+  'fund.receipt.toCredit': '{credited} goes to the purse once confirmed',
   'fund.receipt.rate': 'At club rate version {version}',
   'fund.receipt.held': 'On hold until {date}. It becomes available then.',
   'fund.receipt.processing': 'Your bank is confirming it. The money appears once it does.',
@@ -887,6 +892,7 @@ const en = {
   'fx.wasConverted': 'Your earlier conversion went through and you received {total}. Get a new quote only to convert again.',
   'fx.processing': 'Your earlier conversion is still being processed. Try again shortly.',
   'fx.list.title': 'Your conversions',
+  'fx.list.earlier': 'Earlier conversions',
   'fx.list.processing': 'Being processed',
   'fx.list.converted': 'Converted',
   'fx.list.notConverted': 'Not converted',
@@ -1554,9 +1560,11 @@ const he: Record<CopyKey, string> = {
 
   'checkout.title': 'אישור ה־eSIM',
   'checkout.price': 'מחיר',
-  'checkout.credit': 'הופעל זיכוי של {n} {unit}',
+  // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
+  // The figure and its unit stay together in the right-to-left line.
+  'checkout.credit': 'הופעל זיכוי של \u2068{n} {unit}\u2069',
   // DRAFT, unreviewed (T-1972): joins the open Hebrew copy review.
-  'checkout.credit.unstated': 'יש לכם זיכוי של {n} {unit}. הוא מופעל בעת הקנייה, כך שהחיוב עשוי להיות נמוך מהסכום הזה.',
+  'checkout.credit.unstated': 'יש לכם זיכוי של \u2068{n} {unit}\u2069. הוא מופעל בעת הקנייה, כך שהחיוב עשוי להיות נמוך מהסכום הזה.',
   'checkout.total': 'סה"כ',
   'checkout.buy': 'קבלת eSIM',
   'checkout.buyFree': 'קבלת eSIM בחינם',
@@ -1568,6 +1576,8 @@ const he: Record<CopyKey, string> = {
   'install.oneTap.hint': 'פותח את מסך הגדרת ה־eSIM של הטלפון.',
   'install.qr.title': 'או סרקו את הקוד ממכשיר אחר',
   'install.qr.hint': 'פתחו הגדרות, בחרו הוספת eSIM וסרקו.',
+  // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
+  'install.qr.label': 'קוד QR ל־eSIM שלכם',
   'install.manual.title': 'התקנה עם קוד',
   'install.manual.hint': 'התקנה בלחיצה אחת דורשת iOS 17.4 ומעלה. השתמשו בקוד שלמטה בהגדרות.',
   'install.lpa.label': 'קוד הפעלה',
@@ -2053,6 +2063,12 @@ const he: Record<CopyKey, string> = {
   'pay.qr.body': 'הציגו אותו כדי לקבל תשלום. הוסיפו סכום כדי לבקש סכום קבוע.',
   'pay.qr.label': 'קוד התשלום שלכם בזוז',
   'pay.qr.amount': 'סכום (לא חובה)',
+  // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
+  'qr.unavailable': 'אי אפשר להציג את הקוד הזה כתמונה.',
+  // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
+  'qr.copy': 'העתקת הקוד',
+  // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
+  'qr.copied': 'הועתק',
   'fund.title': 'הוספת כסף',
   'fund.subtitle': 'תשלום חד־פעמי, בדולרים או בשקלים.',
   'fund.unavailable': 'לא ניתן להוסיף כאן כסף.',
@@ -2250,6 +2266,8 @@ const he: Record<CopyKey, string> = {
   'fund.receipt.processingTitle': 'התשלום ממתין לאישור',
   'fund.receipt.paid': 'שילמתם {paid}',
   'fund.receipt.credited': '{credited} בארנק',
+  // DRAFT, unreviewed (T-1953): joins the open Hebrew copy review.
+  'fund.receipt.toCredit': '{credited} ייכנסו לארנק לאחר האישור',
   'fund.receipt.rate': 'לפי גרסת שער מועדון {version}',
   'fund.receipt.held': 'בהמתנה עד {date}. הכסף יהיה זמין אז.',
   'fund.receipt.processing': 'הבנק מאשר את התשלום. הכסף יופיע לאחר האישור.',
@@ -2380,6 +2398,8 @@ const he: Record<CopyKey, string> = {
   // DRAFT, unreviewed (T-1966): joins the open Hebrew copy review.
   'fx.processing': 'ההמרה הקודמת עדיין בטיפול. נסו שוב בעוד זמן קצר.',
   'fx.list.title': 'ההמרות שלכם',
+  // DRAFT, unreviewed (T-1953): joins the open Hebrew copy review.
+  'fx.list.earlier': 'המרות קודמות',
   'fx.list.processing': 'בטיפול',
   'fx.list.converted': 'הומר',
   'fx.list.notConverted': 'לא הומר',

@@ -10,7 +10,7 @@ import { useSession } from '../../src/session.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { useNow } from '../../src/clock.ts';
-import { Banner, Button, Card, ListRow, Screen, Skeleton, TextField, Toggle, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, ListRow, Screen, SegmentedControl, Skeleton, TextField, Toggle, Txt } from '../../src/components/index.ts';
 import { t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useOpener } from '../../src/linking.ts';
@@ -48,12 +48,13 @@ export default function AddMoneyScreen() {
 
 const dateText = (iso: string, locale: Locale): string => new Date(iso).toLocaleDateString(locale === 'he' ? 'he-IL' : 'en-US', { weekday: 'short', day: 'numeric', month: 'short' });
 
-function Choice<T extends string>({ options, value, label, onChoose, testID }: { options: readonly T[]; value: T; label: (o: T) => string; onChoose: (o: T) => void; testID: string }) {
-  const th = useTheme();
+/** Two or three choices side by side; more are rows, the chosen one spoken as selected. */
+function Choice<T extends string>({ name, options, value, label, onChoose, testID }: { name: string; options: readonly T[]; value: T; label: (o: T) => string; onChoose: (o: T) => void; testID: string }) {
+  if (options.length <= 3) return <SegmentedControl plainNames label={name} value={value} onChange={onChoose} options={options.map((o) => ({ value: o, label: label(o), testID: `${testID}-${o}` }))} />;
   return (
-    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: th.space[2] }}>
+    <View>
       {options.map((o) => (
-        <Button key={o} label={label(o)} variant={o === value ? 'primary' : 'secondary'} onPress={() => onChoose(o)} testID={`${testID}-${o}`} />
+        <ListRow key={o} title={label(o)} selected={o === value} onPress={() => onChoose(o)} testID={`${testID}-${o}`} />
       ))}
     </View>
   );
@@ -125,7 +126,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
   ) : !s.method ? undefined : needsQuote ? (
     <Button label={t('fund.quote.get', locale)} onPress={() => void model.requote()} loading={s.busy} disabled={!s.amountText.trim()} testID="fund-quote" />
   ) : (
-    <Button label={t('fund.confirm', locale, { amount })} onPress={() => void model.confirm()} loading={s.busy} disabled={!amount || !s.memberPartyId || (s.method === 'hosted' && !s.consent) || institutionNeeded(s)} testID="fund-confirm" />
+    <Button label={t('fund.confirm', locale, { amount })} onPress={() => void model.confirm()} loading={s.busy} disabled={!amount || !s.memberPartyId || (s.method === 'hosted' && !s.consent) || institutionNeeded(s)} wholeNumbers testID="fund-confirm" />
   );
 
   return (
@@ -134,7 +135,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fund-error" /> : null}
       {s.notice ? <Banner tone="warning" body={t(s.notice.key, locale, s.notice.vars)} testID="fund-notice" /> : null}
 
-      {s.held && !s.receipt && (s.held.restored || s.held.unknown || !s.pending) ? <Banner tone="info" body={t('fund.continuing', locale, { amount: fmt(s.held.amount, locale) })} testID="fund-continuing" /> : null}
+      {s.held && !s.receipt && (s.held.restored || s.held.unknown || !s.pending) ? <Banner tone="info" body={t('fund.continuing', locale, { amount: fmt(s.held.amount, locale) })} wholeNumbers testID="fund-continuing" /> : null}
 
       {s.pending?.expired ? (
         <Card testID="fund-hosted-pending">
@@ -151,7 +152,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
         <Card testID="fund-receipt">
           <Txt variant="title2">{t(s.receipt.state === 'processing' ? 'fund.receipt.processingTitle' : 'fund.receipt.title', locale)}</Txt>
           <Txt testID="fund-receipt-paid">{t('fund.receipt.paid', locale, { paid: fmt(s.receipt.paid, locale) })}</Txt>
-          <Txt testID="fund-receipt-credited">{t('fund.receipt.credited', locale, { credited: fmt(s.receipt.credited, locale) })}</Txt>
+          <Txt testID="fund-receipt-credited">{t(s.receipt.state === 'processing' ? 'fund.receipt.toCredit' : 'fund.receipt.credited', locale, { credited: fmt(s.receipt.credited, locale) })}</Txt>
           {s.receipt.rateVersion !== undefined ? <Txt tone="secondary">{t('fund.receipt.rate', locale, { version: s.receipt.rateVersion })}</Txt> : null}
           {s.receipt.state === 'on_hold' && s.receipt.holdUntil ? <Banner tone="warning" body={t('fund.receipt.held', locale, { date: dateText(s.receipt.holdUntil, locale) })} testID="fund-receipt-hold" /> : null}
           {s.receipt.state === 'processing' ? <Banner tone="info" body={t('fund.receipt.processing', locale)} testID="fund-receipt-processing" /> : null}
@@ -161,7 +162,11 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
           {s.members.length > 1 ? (
             <Card>
               <Txt variant="caption" tone="secondary">{t('fund.member.label', locale)}</Txt>
-              <Choice options={s.members.map((m) => m.partyId)} value={s.memberPartyId ?? ''} label={(id) => { const m = s.members.find((x) => x.partyId === id); return m?.self ? t('fund.member.self', locale) : (m?.name ?? id); }} onChoose={model.setMember} testID="fund-member" />
+              <View>
+                {s.members.map((m) => (
+                  <ListRow key={m.partyId} title={m.self ? t('fund.member.self', locale) : (m.name ?? m.partyId)} selected={m.partyId === s.memberPartyId} onPress={() => model.setMember(m.partyId)} testID={`fund-member-${m.partyId}`} />
+                ))}
+              </View>
             </Card>
           ) : s.members.length === 0 ? (
             <Banner tone="info" body={t('fund.member.none', locale)} testID="fund-no-member" />
@@ -173,9 +178,9 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
               <Card>
                 <TextField label={t('fund.amount.label', locale)} value={s.amountText} onChangeText={model.setAmount} keyboardType="decimal-pad" testID="fund-amount" {...(amountProblem ? { error: t(amountProblem, locale) } : {})} />
                 <Txt variant="caption" tone="secondary">{t('fund.currency.label', locale)}</Txt>
-                <Choice options={CURRENCIES} value={s.currency} label={(c) => c} onChoose={(c) => void model.setCurrency(c)} testID="fund-currency" />
+                <Choice name={t('fund.currency.label', locale)} options={CURRENCIES} value={s.currency} label={(c) => c} onChoose={(c) => void model.setCurrency(c)} testID="fund-currency" />
                 <Txt variant="caption" tone="secondary">{t('fund.purse.label', locale)}</Txt>
-                <Choice options={CURRENCIES} value={s.purse} label={(c) => t(`fund.purse.${c}`, locale)} onChoose={(c) => void model.setPurse(c)} testID="fund-purse" />
+                <Choice name={t('fund.purse.label', locale)} options={CURRENCIES} value={s.purse} label={(c) => t(`fund.purse.${c}`, locale)} onChoose={(c) => void model.setPurse(c)} testID="fund-purse" />
               </Card>
               {s.quote ? (
                 <Card testID="fund-quote-card">
@@ -190,7 +195,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
                 {offered.length === 1 ? (
                   <Txt testID="fund-method-only">{t(`fund.method.${s.method}`, locale)}</Txt>
                 ) : (
-                  <Choice options={offered} value={s.method} label={(m) => t(`fund.method.${m}`, locale)} onChoose={model.setMethod} testID="fund-method" />
+                  <Choice name={t('fund.method.label', locale)} options={offered} value={s.method} label={(m) => t(`fund.method.${m}`, locale)} onChoose={model.setMethod} testID="fund-method" />
                 )}
                 {s.method === 'ach' ? <Banner tone="warning" body={t('fund.ach.notice', locale)} testID="fund-ach-notice" /> : null}
                 {s.method === 'hosted' ? (

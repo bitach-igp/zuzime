@@ -18,7 +18,7 @@ import { SessionProvider, memorySession } from '../../src/session.ts';
 import { NowProvider } from '../../src/clock.ts';
 import { pendingLoad } from '../../src/pending-load.ts';
 import { createPendingLoadStore, type PendingLoadStore } from '../../src/pending-load.ts';
-import { createAddMoneyModel } from './add-money.model.ts';
+import { createAddMoneyModel, fmt } from './add-money.model.ts';
 import AddMoneyScreen, { AddMoneyView } from './add-money.tsx';
 
 const NOW = new Date('2026-11-01T09:00:00Z');
@@ -599,5 +599,74 @@ describe('TST-WAL-002 the choice of institution on the screen (T-1781)', () => {
     await act(async () => m.setMethod('card'));
     expect(screen.queryByTestId('fund-institutions')).toBeNull();
     expect(disabled('fund-confirm')).toBe(false);
+  });
+});
+
+/** The names of the chosen options of the radio groups on the screen, and how many options each has. */
+const groups = () => screen.queryAllByRole('radiogroup').map((g) => Array.from(g.querySelectorAll('[role="radio"]')).map((r) => `${r.getAttribute('data-testid')}${r.getAttribute('aria-checked') === 'true' ? '*' : ''}`));
+
+describe('P07 the look of adding money (T-1953, TST-UX-001)', () => {
+  const settled: Load = { id: 'l1', amount: { minor: '2500', currency: 'USD' }, state: 'settled' };
+
+  it.each(['en', 'he'] as const)('a processing receipt says where the money goes once confirmed, never that it is in the purse (%s)', async (locale) => {
+    const model = mount({ id: 'l1', amount: { minor: '2500', currency: 'USD' }, state: 'requires_action', clientSecret: 's' }, { locale });
+    await screen.findByTestId('fund-amount');
+    await act(async () => model.setAmount('25'));
+    await act(async () => model.confirm());
+    const line = screen.getByTestId('fund-receipt-credited').textContent!;
+    const amount = fmt({ minor: 2500n, currency: 'USD' }, locale);
+    expect(line).toBe(COPY[locale]['fund.receipt.toCredit'].replace('{credited}', amount));
+    expect(line).not.toBe(COPY[locale]['fund.receipt.credited'].replace('{credited}', amount));
+  });
+
+  it('a settled receipt says the money is in the purse', async () => {
+    const model = mount(settled);
+    await screen.findByTestId('fund-amount');
+    await act(async () => model.setAmount('25'));
+    await act(async () => model.confirm());
+    expect(screen.getByTestId('fund-receipt-credited').textContent).toBe(COPY.en['fund.receipt.credited'].replace('{credited}', '$25.00'));
+  });
+
+  const CHOICES = [
+    ['fund-currency-USD*', 'fund-currency-ILS'],
+    ['fund-purse-USD*', 'fund-purse-ILS'],
+  ];
+
+  it('the currency, the purse and up to three methods are segmented controls', async () => {
+    mount(settled);
+    await screen.findByTestId('fund-method-card');
+    expect(groups()).toEqual([...CHOICES, ['fund-method-card*', 'fund-method-apple_pay', 'fund-method-google_pay']]);
+  });
+
+  it('more than three methods are rows, the chosen one spoken as selected', async () => {
+    const model = mount(settled, { ach: true });
+    await screen.findByTestId('fund-method-ach');
+    await act(async () => model.setMethod('card'));
+    expect(groups()).toEqual(CHOICES);
+    const chosen = () => ['card', 'apple_pay', 'google_pay', 'ach', 'hosted'].filter((m) => screen.getByTestId(`fund-method-${m}`).getAttribute('aria-pressed') === 'true');
+    expect(chosen()).toEqual(['card']);
+    await act(async () => void fireEvent.click(screen.getByTestId('fund-method-ach')));
+    expect(chosen()).toEqual(['ach']);
+  });
+
+  it('on a phone too, each segment keeps the name its button had', async () => {
+    phone.os = 'android';
+    try {
+      mount(settled);
+      await screen.findByTestId('fund-method-card');
+      const name = (id: string) => screen.getByTestId(id).getAttribute('aria-label');
+      expect(['fund-currency-USD', 'fund-purse-ILS', 'fund-method-card'].map(name)).toEqual(['USD', COPY.en['fund.purse.ILS'], COPY.en['fund.method.card']]);
+    } finally {
+      phone.os = 'web';
+    }
+  });
+
+  it('the member is chosen on rows, spoken as selected', async () => {
+    mount(settled, { members: [{ partyId: 'p1', self: true }, { partyId: 'p2', self: false, name: 'Noa' }] });
+    const row = (id: string) => screen.getByTestId(`fund-member-${id}`).getAttribute('aria-pressed');
+    await screen.findByTestId('fund-member-p2');
+    expect([row('p1'), row('p2')]).toEqual(['true', 'false']);
+    await act(async () => void fireEvent.click(screen.getByTestId('fund-member-p2')));
+    expect([row('p1'), row('p2')]).toEqual(['false', 'true']);
   });
 });
