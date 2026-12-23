@@ -3,7 +3,7 @@
 // fetches a fresh one on its own. One amount keeps one convert key until its answer is known (T-1962): a
 // repeat at the live quote sends it again, and no other quote is asked for that amount before it is closed.
 import { format, fromWire, money, parseMajor, toWire, type Currency, type Money } from '@zuz/domain';
-import { definiteRefusal, errorIs, isConversion, problemMoney, type Account, type FxApi, type FxCloseApi, type FxConversion } from '../../src/api.ts';
+import { definiteRefusal, errorIs, isConversion, problemMoney, type Account, type FxApi, type FxCloseApi, type FxConversion, type FxListApi, type FxListItem } from '../../src/api.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { createAskGate, unansweredAsks, type Ask, type UnansweredAsks } from '../../src/unanswered-asks.ts';
@@ -30,10 +30,13 @@ export interface FxState {
   result?: FxConversion | undefined;
   error?: Problem | undefined;
   notice?: Problem | undefined;
+  /** The server's list (T-1966); absent until it is read, and after a read that failed. */
+  conversions?: readonly FxListItem[] | undefined;
+  listFailed?: boolean;
 }
 
 export interface FxDeps {
-  fx: FxApi & FxCloseApi;
+  fx: FxApi & FxCloseApi & FxListApi;
   accounts: () => Promise<{ items: readonly Account[] }>;
   newKey: () => string;
   now: () => Date;
@@ -85,6 +88,8 @@ export function problemFor(e: unknown, locale: Locale): Problem | 'stepUp' | 'ex
 export interface FxModel {
   store: Store<FxState>;
   load(): Promise<void>;
+  /** Reads the list of conversions again; a failure is in the state, never thrown. */
+  loadConversions(): Promise<void>;
   setFrom(c: Currency): void;
   swap(): void;
   setAmount(v: string): void;
@@ -146,6 +151,17 @@ export function createFxModel(deps: FxDeps): FxModel {
     }
     return gate.press(ask);
   };
+  /** Moves with each read of the list: only the latest one is shown. */
+  let listed = 0;
+  const loadConversions = async (): Promise<void> => {
+    const read = ++listed;
+    try {
+      const conversions = await deps.fx.conversions();
+      if (read === listed) store.patch({ conversions, listFailed: false });
+    } catch {
+      if (read === listed) store.patch({ conversions: undefined, listFailed: true });
+    }
+  };
   const refreshAccounts = () =>
     deps.accounts().then(
       ({ items }) => store.patch({ accounts: [...items] }),
@@ -163,6 +179,7 @@ export function createFxModel(deps: FxDeps): FxModel {
     };
     try {
       const answer = await deps.fx.closeKey(key, ask.member);
+      void loadConversions();
       const here = still();
       if (answer.closed) {
         answered('fx.late.nothing', here);
@@ -178,6 +195,7 @@ export function createFxModel(deps: FxDeps): FxModel {
       }
       store.patch({ busy: false, ...(here ? { notice: { key: 'fx.processing' } } : {}) });
     } catch (e) {
+      void loadConversions();
       if ((definiteRefusal(e) as { reason?: unknown } | undefined)?.reason === 'other_operation') {
         answered('fx.late.unconfirmed', current());
         gate.pause();
@@ -226,8 +244,11 @@ export function createFxModel(deps: FxDeps): FxModel {
   };
   return {
     store,
+    loadConversions,
     async load() {
       store.patch({ mode: 'loading', error: undefined });
+      // Beside the balances: a list that does not answer holds nothing up.
+      void loadConversions();
       try {
         const { items } = await deps.accounts();
         store.patch({ mode: 'ready', accounts: [...items] });
@@ -289,6 +310,7 @@ export function createFxModel(deps: FxDeps): FxModel {
         await this.load().catch(() => undefined);
       } catch (e) {
         store.patch({ busy: false, converting: false });
+        void loadConversions();
         // A screen that was left asks for nothing more: the next one reads the key.
         if (!current()) return;
         const p = problemFor(e, locale);
