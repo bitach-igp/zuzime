@@ -32,6 +32,10 @@ export interface PayoutPort {
    * PayoutWorkflow repeats an unanswered call for up to 12 hours. An adapter proves its vendor's window before it is bound to a market.
    */
   createPayout(input: { payee: Payee; amount: Money; reference: string }, idempotencyKey: string): Promise<Payout>;
+  /**
+   * The payout as it stands: the same id and amount, with the status, and the reason of a failure, its last status message gave; before its first
+   * message it is not final. It MUST answer for as long as a payout can still change: the PayoutWorkflow reads an open payout until it ends.
+   */
   getPayout(payoutId: string): Promise<Payout>;
   /**
    * Status webhooks (processing / settled / failed). Duplicate ids return the same event. `idempotencyKey` is the key `createPayout` was

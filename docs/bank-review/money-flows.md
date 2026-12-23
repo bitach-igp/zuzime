@@ -551,6 +551,11 @@ the API's member payout, which no recording shows.
   once. The rail is asked again under the same key only within 12 hours of the `payout` journal and never once it has given a
   reference; after that a person asks the bank, with the money still on the journal. A payout that still fails with an error a day after
   its last step is put in front of a person. With `payouts.nium` off the sweep sends no payout that was not sent before.
+- A payout the bank has is also read by the worker until it ends, when no message tells its end (T-2020,
+  `apps/api/src/payouts/follow.ts`), with the flag off too. A final status of this payout, amount and currency books as a message's
+  does: settled posts nothing more, failed posts the two reversals below. No other answer posts or returns anything. One not
+  final after 5 days, unknown to the bank or at a provider that is not bound after 24 hours, or answered with other figures, is
+  put in front of a person, and the money stays on the journal.
 
 | Journal kind | Key | Dr | Cr | Currency |
 |---|---|---|---|---|
@@ -574,7 +579,8 @@ it is above 500,000, so a second finance member approves it; the `payout` journa
 Tests: TST-PO-001 (`apps/api/src/payouts/service.test.ts:75`; `apps/api/src/payouts/iban.test.ts:9-29`),
 TST-PO-002 (`apps/api/src/payouts/service.test.ts:90`, `:129`, `:150`, `:175`;
 `apps/worker/src/payouts/payout-workflow.test.ts:51`, `:88`), a payout that stopped
-(`apps/api/src/payouts/stopped.test.ts`, `apps/api/src/payouts/stopped.pg.test.ts`), institution payouts
+(`apps/api/src/payouts/stopped.test.ts`, `apps/api/src/payouts/stopped.pg.test.ts`), a payout read to its end
+(`apps/api/src/payouts/follow.test.ts`, `apps/api/src/payouts/follow.pg.test.ts`), institution payouts
 (`apps/api/src/payouts/handlers.test.ts:85`, `:99`, `:116`, `:128`, `:146`), and the recording's own asserts
 (`apps/demo/src/record/rec-13-14.spec.ts`).
 

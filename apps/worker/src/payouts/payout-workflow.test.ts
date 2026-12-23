@@ -559,3 +559,122 @@ describe('T-2005: the order of a sweep, and what stops it (TST-PO-002)', () => {
     expect(await wf3.sweep()).toMatchObject({ attempted: 1, submitted: 1, notices: 1 });
   });
 });
+
+describe('T-2020: the sweep reads the payouts the bank has (TST-PO-002)', () => {
+  let db4: TestDatabase;
+  let p4: PayoutService;
+  let t4: TransferService;
+  let a4: AccountService;
+  let l4: PostgresLedger;
+  let wf4: PayoutWorkflow;
+  let n = 0;
+  const pushes = new NotifySimulator();
+  const c4 = fixedClock('2026-12-15T09:00:00Z') as AdvanceableClock;
+  /** What a read answers for a payout, by the payee's reference of the request; `processing` until then. */
+  const rail = { down: false, failed: new Set<string>(), made: new Map<string, string>(), calls: [] as string[] };
+
+  async function member(): Promise<{ party: string; key: string; ask: () => Promise<unknown>; told: () => string[] }> {
+    const party = uuidv7(c4.now());
+    const key = `po-t2020-${++n}`;
+    await identity.createUser({ partyId: party, phone: `+97250400${1000 + n}`, status: 'active', roles: ['member'], createdAt: c4.now().toISOString() });
+    await identity.upsertDevice({ partyId: party, deviceId: 'd1', firstSeenAt: c4.now().toISOString(), lastSeenAt: c4.now().toISOString(), pushToken: `ExponentPushToken[${party}]` });
+    const [wallet, partner] = [await a4.memberAccount(party, 'wallet', 'ILS'), await a4.systemAccount('partner_settlement', 'ILS')];
+    await l4.post({ idempotencyKey: `credit-${party}`, kind: 'load', postings: [{ accountId: partner, currency: 'ILS', amountMinor: 100_000n }, { accountId: wallet, currency: 'ILS', amountMinor: -100_000n }] });
+    return {
+      party,
+      key,
+      ask: () => p4.request(party, { payee: { iban: IL, name: 'Yeshivat Example' }, amount: { minor: '50000', currency: 'ILS' }, reference: 'tuition' }, key, c4.now()),
+      told: () => pushes.sent.filter((m) => m.to === `ExponentPushToken[${party}]`).map((m) => m.template),
+    };
+  }
+
+  beforeAll(async () => {
+    db4 = await createTestDatabase();
+    const sim = new PayoutSimulator(c4);
+    const port: PayoutPort = {
+      validatePayee: (x) => sim.validatePayee(x),
+      createPayout: async (x, k) => {
+        rail.calls.push(`send ${k}`);
+        if (rail.down) throw new PayoutError('PROVIDER_UNAVAILABLE', 'rail down');
+        const made = await sim.createPayout(x, k);
+        rail.made.set(made.payoutId, k);
+        return made;
+      },
+      getPayout: async (id) => {
+        const key = rail.made.get(id)!;
+        rail.calls.push(`read ${key}`);
+        if (rail.down) throw new PayoutError('PROVIDER_UNAVAILABLE', 'rail down');
+        const p = await sim.getPayout(id);
+        return rail.failed.has(key) ? { ...p, status: 'failed', failureReason: 'ACCOUNT_CLOSED' } : p;
+      },
+      parseWebhook: (h, b) => sim.parseWebhook(h, b),
+    };
+    l4 = new PostgresLedger(db4);
+    a4 = new AccountService(db4, l4);
+    t4 = new TransferService(db4);
+    const ap = new ApprovalService(db4);
+    p4 = new PayoutService({ db: db4, port, ledger: l4, accounts: a4, transfers: t4, approvals: ap, noticeGate: new NoticeGate({ db: db4, identity, port: pushes, optOuts: { isOptedOut: async () => false }, clock: () => c4.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db4, ap, new AuditService(db4))), payoutAccounts: new PayoutAccounts(db4, new AuditService(db4)) });
+    wf4 = new PayoutWorkflow(p4, () => c4.now());
+  }, 60_000);
+  afterEach(() => vi.restoreAllMocks());
+  afterAll(async () => db4.close());
+
+  it('resumes what stopped, then reads, then tells: a failure found by a read is told of in that run, once, and the report carries the counts', async () => {
+    const [sent, stopped] = [await member(), await member()];
+    await sent.ask();
+    const stop = vi.spyOn(l4, 'postNoOverdraft').mockRejectedValueOnce(new Error('stopped'));
+    await expect(stopped.ask()).rejects.toThrow('stopped');
+    stop.mockRestore();
+    rail.failed.add(sent.key);
+    c4.advance(10 * 60_000);
+    rail.calls.length = 0;
+    const order: string[] = [];
+    const [resume, tell] = [p4.resume.bind(p4), p4.failedToBeTold.bind(p4)];
+    vi.spyOn(p4, 'resume').mockImplementation((...a) => (order.push('resume'), resume(...a)));
+    vi.spyOn(p4, 'failedToBeTold').mockImplementation((...a) => (order.push(`notices after ${rail.calls.length} calls`), tell(...a)));
+    expect(await wf4.sweep()).toMatchObject({ attempted: 1, submitted: 1, read: 1, ended: 1, cases: 0, errors: [] });
+    expect([order, rail.calls]).toEqual([['resume', 'notices after 2 calls'], [`send ${stopped.key}`, `read ${sent.key}`]]);
+    expect((await t4.byKey(sent.key))!.state).toBe('failed');
+    expect(sent.told()).toEqual(['money.payout_failed']);
+    c4.advance(6 * 60_000);
+    await wf4.sweep();
+    expect(sent.told()).toEqual(['money.payout_failed']);
+    // The other, sent by the first run, is read once it has been 10 minutes; end it so that it is not read by the next test.
+    rail.failed.add(stopped.key);
+    c4.advance(10 * 60_000);
+    expect(await wf4.sweep()).toMatchObject({ read: 1, ended: 1 });
+  });
+
+  it('a notice the run of the read did not take goes with the next run, once', async () => {
+    const x = await member();
+    await x.ask();
+    rail.failed.add(x.key);
+    c4.advance(10 * 60_000);
+    vi.spyOn(p4, 'tellFailed').mockRejectedValueOnce(new Error('stopped'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(await wf4.sweep()).toMatchObject({ read: 1, ended: 1 });
+    expect(x.told()).toEqual([]);
+    c4.advance(6 * 60_000);
+    expect(await wf4.sweep()).toMatchObject({ notices: 1, errors: [] });
+    expect(await wf4.sweep()).toMatchObject({ notices: 0 });
+    expect(x.told()).toEqual(['money.payout_failed']);
+  });
+
+  it('outages of the sends count with those of the reads: after three in a row the rail is not read', async () => {
+    const sent = await member();
+    await sent.ask();
+    c4.advance(10 * 60_000);
+    const waiting = [await member(), await member(), await member()];
+    rail.down = true;
+    for (const w of waiting) await expect(w.ask()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    c4.advance(6 * 60_000);
+    rail.calls.length = 0;
+    expect(await wf4.sweep()).toMatchObject({ attempted: 3, read: 0, ended: 0 });
+    expect(rail.calls).toEqual(waiting.map((w) => `send ${w.key}`));
+    rail.down = false;
+    c4.advance(6 * 60_000);
+    rail.calls.length = 0;
+    expect(await wf4.sweep()).toMatchObject({ attempted: 3, submitted: 3, read: 1, errors: [] });
+    expect(rail.calls.at(-1)).toBe(`read ${sent.key}`);
+  });
+});
