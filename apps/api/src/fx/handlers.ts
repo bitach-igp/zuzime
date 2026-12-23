@@ -1,6 +1,7 @@
 // /fx/* (T-0509, REQ-FX-001/002): a quote needs only the key; converting at it needs the fresh step-up
 // too (REQ-AUTH-006) and respects the recovery hold (no FX for 24 h after a recovery sign-in). Closing a
-// conversion key (T-1965) moves nothing, so it needs only the bearer: no step-up, hold or flag.
+// conversion key (T-1965) moves nothing, so it needs only the bearer: no step-up, hold or flag. Listing the
+// caller's conversions (T-1966) reads only: the bearer, flag on or off.
 import type { CeremonyRateLimiter } from '../auth/rate-limit.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
@@ -25,6 +26,7 @@ export function fxHandlers(fx: FxService, stepUp: StepUpService, closeRate: Pick
       const key = requireIdempotencyKey(req);
       return created(await fx.convert(p.partyId, req.body, key, req.now));
     }),
+    listFxConversions: route(async (req) => ok(await fx.list(requirePrincipal(req).partyId))),
     closeFxConversionKey: route(async (req) => {
       const p = requirePrincipal(req);
       const key = requireIdempotencyKey(req);

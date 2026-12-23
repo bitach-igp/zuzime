@@ -279,6 +279,41 @@ export function isConversion(v: unknown): v is FxConversion {
   return typeof c?.conversionId === 'string' && c.conversionId !== '' && typeof c.status === 'string' && c.status !== '' && amount(c.from) && amount(c.total);
 }
 
+/** One of the caller's conversions as the server lists it (T-1966). */
+export interface FxListItem {
+  id: string;
+  createdAt: string;
+  from: MoneyWire;
+  state: 'processing' | 'converted' | 'not_converted';
+  /** The server's word that the amount is reserved, neither returned nor paid out. */
+  setAside: boolean;
+  total?: MoneyWire;
+}
+
+/** T-1966 (REQ-FX-001/002): the recent and in-flight conversions, unfinished first. */
+export interface FxListApi {
+  /** Throws on an answer it cannot read: a list that failed is never an empty one. */
+  conversions(): Promise<readonly FxListItem[]>;
+}
+
+function isFxListItem(v: unknown): v is FxListItem {
+  const c = v as Partial<Record<keyof FxListItem, unknown>> | null | undefined;
+  const amount = (m: unknown) => {
+    const a = m as { minor?: unknown; currency?: unknown } | null | undefined;
+    return typeof a?.minor === 'string' && /^\d+$/.test(a.minor) && (a.currency === 'USD' || a.currency === 'ILS');
+  };
+  return (
+    typeof c?.id === 'string' &&
+    c.id !== '' &&
+    typeof c.createdAt === 'string' &&
+    !Number.isNaN(Date.parse(c.createdAt)) &&
+    (c.state === 'processing' || c.state === 'converted' || c.state === 'not_converted') &&
+    typeof c.setAside === 'boolean' &&
+    amount(c.from) &&
+    (c.total === undefined || amount(c.total))
+  );
+}
+
 /** M11 convert (T-0509): a 30 s quote and the conversion at it. */
 export interface FxApi {
   quote(input: { from: MoneyWire; to: 'USD' | 'ILS' }, idempotencyKey: string): Promise<FxQuote>;
@@ -655,7 +690,7 @@ export interface Api {
   displayName: DisplayNameApi;
   status: StatusApi;
   wallet: WalletApi;
-  fx: FxApi & FxCloseApi;
+  fx: FxApi & FxCloseApi & FxListApi;
   fund: FundApi;
   payouts: PayoutsApi;
   reload: AutoReloadApi;
@@ -792,6 +827,11 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
       quote: (input, idempotencyKey) => client.post('/fx/quotes', { body: input, idempotencyKey }),
       convert: (quoteId, idempotencyKey) => client.post('/fx/conversions', { body: { quoteId }, idempotencyKey }),
       closeKey: (key, partyId) => closeFxKey(session, extras, key, partyId),
+      conversions: async () => {
+        const answer = (await within((signal) => client.get('/fx/conversions', { signal }))) as { items?: unknown } | null | undefined;
+        if (!Array.isArray(answer?.items) || !answer.items.every(isFxListItem)) throw new Error('The answer could not be read');
+        return answer.items;
+      },
     },
     payouts: {
       create: (input, idempotencyKey) => client.post('/payouts', { body: input, idempotencyKey, stepUp: true as const }),
