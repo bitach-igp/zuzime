@@ -213,12 +213,12 @@ describe('CIMD registration with SSRF guard (TST-AGT-003)', () => {
 
   it('T-1971: refuses a name that is not one bounded line of visible text', async () => {
     await fresh();
-    const names = ['', '   ', '\u200B\u200D', '\u3164', 'a'.repeat(81), 'two\nlines', 'two\rlines', 'a\tb', 'a\u0000b', 'a\u007Fb', 'a\u0085b', 'a\u2028b', 'a\u2029b', 'a\u202Eb', 'a\u2066b', 'a\u200Fb', 'a\u061Cb', 'a\uD800b', 42, null, ['x']];
+    const names = ['', '   ', '\u200B\u200D', '\u3164', '\u2800', '\uFFF9', '\uFFFA\uFFFB', 'a\u2800', 'Bank\uFFF9', '...', '\u{1F389}', 'a\u0301\u0301\u0301', 'a\u0301\u034F\u0301\u0301', 'a'.repeat(81), 'two\nlines', 'two\rlines', 'a\tb', 'a\u0000b', 'a\u007Fb', 'a\u0085b', 'a\u2028b', 'a\u2029b', 'a\u202Eb', 'a\u2066b', 'a\u200Fb', 'a\u061Cb', 'a\uD800b', 42, null, ['x']];
     for (const client_name of names) await expect(served({ client_name }).register(client), JSON.stringify(client_name)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
   });
 
   it('T-1971: keeps a name at the bound, in any script, emoji included', async () => {
-    for (const client_name of ['a'.repeat(80), 'עוזר טיולים', 'Trip 👩‍💻 Planner']) {
+    for (const client_name of ['a'.repeat(80), 'עוזר טיולים', 'Trip 👩‍💻 Planner', '7', 'e\u0301\u0302 x', 'בָּ']) {
       await fresh();
       expect((await served({ client_name }).register(client)).client_name).toBe(client_name);
     }

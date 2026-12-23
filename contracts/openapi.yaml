@@ -8781,7 +8781,7 @@ components:
             id: { type: string, format: uri }
             name: { type: string }
             uri: { type: string, format: uri }
-            host: { type: string, description: The host of the client id, where the metadata document was read }
+            host: { type: string, description: "The host of the client id, where the metadata document was read" }
         scopes:
           type: array
           items:
@@ -9571,6 +9571,7 @@ components:
         id: { type: string, format: uuid }
         clientName: { type: string }
         clientId: { type: string, format: uri }
+        clientHost: { type: string, description: "The host of the client id, where the assistant's metadata document was read" }
         scopes: { type: array, items: { type: string } }
         createdAt: { type: string, format: date-time }
         lastUsedAt: { type: string, format: date-time }
@@ -9614,6 +9615,7 @@ components:
           properties:
             grantId: { type: string, format: uuid }
             clientId: { type: string, description: The assistant client's registered id }
+            host: { type: string, description: "The host of the client id, where the assistant's metadata document was read" }
         createdAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
         decidedAt: { type: string, format: date-time }

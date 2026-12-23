@@ -29,7 +29,7 @@ const people: Record<'dana' | 'avi', { partyId: string; access: string; stepUp: 
 
 const resolve: Resolver = async () => ['93.184.216.34'];
 const fetchDoc: Fetcher = async (url) => {
-  const body = JSON.stringify({ client_id: url, client_name: 'Trip Planner', client_uri: 'https://assistant.example', redirect_uris: [REDIRECT] });
+  const body = JSON.stringify({ client_id: url, client_name: 'Trip Planner', client_uri: 'https://home.tripplanner.example/about', redirect_uris: [REDIRECT] });
   return { status: 200, headers: { get: () => null }, text: async () => body };
 };
 
@@ -68,7 +68,7 @@ describe('TST-AGT-010: consent (T-1015)', () => {
   it('reads the client and each scope with its tier; another member then sees 404', async () => {
     const id = await requested();
     const view = await call(people.dana, 'GET', `/oauth/requests/${id}`);
-    expect(view.body).toEqual({ id, client: { id: CLIENT, name: 'Trip Planner', uri: 'https://assistant.example', host: new URL(CLIENT).host }, scopes: [{ scope: 'balances:read', tier: 'T0' }, { scope: 'transactions:read', tier: 'T0' }, { scope: 'card:freeze', tier: 'T1' }], expiresAt: new Date(NOW.getTime() + 10 * 60_000).toISOString() });
+    expect(view.body).toEqual({ id, client: { id: CLIENT, name: 'Trip Planner', uri: 'https://home.tripplanner.example/about', host: 'assistant.example' }, scopes: [{ scope: 'balances:read', tier: 'T0' }, { scope: 'transactions:read', tier: 'T0' }, { scope: 'card:freeze', tier: 'T1' }], expiresAt: new Date(NOW.getTime() + 10 * 60_000).toISOString() });
     expect((await call(people.avi, 'GET', `/oauth/requests/${id}`)).status).toBe(404);
     expect((await call({ access: people.avi.access, stepUp: people.avi.stepUp }, 'POST', `/oauth/requests/${id}/approve`, { scopes: ['balances:read'] })).status).toBe(404);
   });
@@ -100,6 +100,21 @@ describe('TST-AGT-010: consent (T-1015)', () => {
     await call(people.dana, 'POST', `/oauth/requests/${id}/approve`, { scopes: ['esim:read'] });
     const after = (await db.query<{ id: string; scopes: string[] }>(`select id, scopes from agent.grant where party_id = $1 and client_id = $2 and status = 'active'`, [people.dana.partyId, CLIENT])).rows;
     expect(after).toEqual([{ id: before[0]!.id, scopes: ['esim:read'] }]);
+  });
+
+  it('T-1971: a pending request over stored metadata that may not be shown is neither shown nor approved, and can be denied', async () => {
+    const id = await requested();
+    const kept = (await db.query<{ metadata: unknown; name: string }>('select metadata, name from agent.client where client_id = $1', [CLIENT])).rows[0]!;
+    try {
+      for (const [name, extra] of [['a\u202Eb', {}], ['\u2800', {}], ['Trip Planner', { client_uri: 'http://home.tripplanner.example' }]] as const) {
+        await db.query('update agent.client set name = $2, metadata = metadata || $3::jsonb where client_id = $1', [CLIENT, name, JSON.stringify(extra)]);
+        expect((await call(people.dana, 'GET', `/oauth/requests/${id}`)).body).toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+        expect((await call(people.dana, 'POST', `/oauth/requests/${id}/approve`, { scopes: ['balances:read'] })).body).toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+      }
+      expect((await call(people.dana, 'POST', `/oauth/requests/${id}/deny`)).status).toBe(200);
+    } finally {
+      await db.query('update agent.client set name = $2, metadata = $3 where client_id = $1', [CLIENT, kept.name, JSON.stringify(kept.metadata)]);
+    }
   });
 
   it('deny answers access_denied with the state; an expired request answers 409; nonsense ids answer 404', async () => {
@@ -159,6 +174,7 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers an assistant grant (T-1
   it('in the hold a grant\'s scopes cannot be raised, while viewing, denying and revoking stay open', async () => {
     const grant = async () => (await db.query<{ id: string; scopes: string[]; status: string }>('select id, scopes, status from agent.grant where party_id = $1', [noa.partyId])).rows[0]!;
     const held = await grant();
+    expect((await call(noa, 'GET', '/agent-grants')).body).toMatchObject({ items: [{ clientName: 'Trip Planner', clientHost: 'assistant.example' }] });
     const id = await requested('balances:read esim:read');
     expect((await call(noa, 'GET', `/oauth/requests/${id}`)).status).toBe(200);
     expect((await call(noa, 'POST', `/oauth/requests/${id}/approve`, { scopes: ['balances:read', 'esim:read'] })).body).toMatchObject({ code: 'RECOVERY_HOLD' });

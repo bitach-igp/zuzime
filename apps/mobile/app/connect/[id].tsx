@@ -38,7 +38,8 @@ export function ConnectView({ model }: { model: ConnectModel }) {
       footer={
         s.mode === 'ready' ? (
           <>
-            <Button label={t('connect.connect', locale)} onPress={() => void model.connect()} loading={s.busy} testID="connect-approve" />
+            {/* T-1971: without the host there is no telling where the assistant comes from, so there is nothing to approve. */}
+            {r?.client.host ? <Button label={t('connect.connect', locale)} onPress={() => void model.connect()} loading={s.busy} testID="connect-approve" /> : null}
             <Button label={t('connect.decline', locale)} variant="tertiary" onPress={() => void model.decline()} disabled={s.busy} testID="connect-decline" />
           </>
         ) : undefined
@@ -48,23 +49,25 @@ export function ConnectView({ model }: { model: ConnectModel }) {
       {s.mode === 'gone' ? <Banner tone="warning" body={t('connect.gone', locale)} testID="connect-gone" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="connect-error" /> : null}
       {s.needsStepUp ? <Banner tone="info" body={t('connect.stepUp', locale)} testID="connect-stepup" /> : null}
+      {s.mode === 'ready' && r && !r.client.host ? <Banner tone="warning" body={t('connect.noHost', locale)} testID="connect-no-host" /> : null}
       {s.mode === 'ready' && r ? (
         <>
           <Card testID="connect-who">
+            {/* T-1971: first on the card, so that nothing the assistant says can push it off the screen: where its details were read. */}
+            {r.client.host ? (
+              <Txt testID="connect-host">{t('connect.host', locale, { host: `\u2066${oneLine(r.client.host)}\u2069` })}</Txt>
+            ) : null}
             {/* The assistant's own words, shown as text. */}
             <Txt variant="headline">{t('connect.asks', locale, { name: isolate(oneLine(r.client.name)) })}</Txt>
             {r.client.uri ? (
-              <Txt tone="secondary" testID="connect-uri">
+              // Two lines at most, its start kept: the one clamped text in the app (components/rtl.test.tsx).
+              <Txt tone="secondary" numberOfLines={2} testID="connect-uri">
                 {`\u2066${oneLine(r.client.uri)}\u2069`}
               </Txt>
             ) : null}
             <Txt tone="secondary" testID="connect-own-words">
               {t('connect.ownWords', locale)}
             </Txt>
-            {/* T-1971: not the assistant's words: where its details were read from. */}
-            {r.client.host ? (
-              <Txt testID="connect-host">{t('connect.host', locale, { host: `\u2066${oneLine(r.client.host)}\u2069` })}</Txt>
-            ) : null}
           </Card>
           {groups(r).map((g) => (
             <View key={g.tier} testID={`connect-tier-${g.tier}`} style={{ gap: th.space[2] }}>

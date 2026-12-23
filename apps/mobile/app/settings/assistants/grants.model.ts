@@ -8,6 +8,7 @@ import { createStore, type Store } from '../../../src/model.ts';
 export interface GrantRow {
   id: string;
   clientName: string;
+  clientHost?: string;
   clientId: string;
   scopes: readonly string[];
   createdAt: string;
@@ -37,7 +38,7 @@ export function relativeTime(iso: string | undefined, now: Date): { key: CopyKey
   return { key: 'time.daysAgo', vars: { n: Math.floor(ms / 86_400_000) } };
 }
 
-const row = (g: AgentGrant): GrantRow => ({ id: g.id, clientName: g.clientName, clientId: g.clientId, scopes: g.scopes, createdAt: g.createdAt, ...(g.lastUsedAt ? { lastUsedAt: g.lastUsedAt } : {}), revoking: false });
+const row = (g: AgentGrant): GrantRow => ({ id: g.id, clientName: g.clientName, ...(g.clientHost ? { clientHost: g.clientHost } : {}), clientId: g.clientId, scopes: g.scopes, createdAt: g.createdAt, ...(g.lastUsedAt ? { lastUsedAt: g.lastUsedAt } : {}), revoking: false });
 
 export interface GrantsModel {
   store: Store<GrantsState>;

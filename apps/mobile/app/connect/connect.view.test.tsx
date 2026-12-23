@@ -10,7 +10,7 @@ import { createConnectModel } from './connect.model.ts';
 
 afterEach(cleanup);
 
-async function mount(locale: Locale, client: { name: string; uri?: string; host: string } = { name: 'Helper', uri: 'https://helper.test/a', host: 'id.helper.test' }) {
+async function mount(locale: Locale, client: { name: string; uri?: string; host?: string } = { name: 'Helper', uri: 'https://helper.test/a', host: 'id.helper.test' }) {
   const calls: unknown[] = [];
   const agent = {
     consent: async () => ({ client, scopes: [{ scope: 'balances:read', tier: 'T0' }, { scope: 'card:freeze', tier: 'T1' }, { scope: 'p2p:propose', tier: 'T2' }] }),
@@ -52,6 +52,22 @@ describe.each(['en', 'he'] as const)('the consent screen (T-1951) (%s)', (locale
     await mount(locale, { name: 'Bank\n\u202Elmth.\u2069', uri: 'https://x.test/\u202Egnp', host: 'x.test' });
     expect(screen.getByTestId('connect-who').textContent).toContain(copy['connect.asks'].replace('{name}', '\u2068Bank lmth.\u2069'));
     expect(screen.getByTestId('connect-uri').textContent).toBe('\u2066https://x.test/gnp\u2069');
+  });
+
+  it('T-1971: the host comes first on the card, above the name and the address', async () => {
+    await mount(locale);
+    const card = screen.getByTestId('connect-who').textContent ?? '';
+    expect(card.indexOf('id.helper.test')).toBeGreaterThanOrEqual(0);
+    expect(card.indexOf('id.helper.test')).toBeLessThan(card.indexOf('Helper'));
+    expect(card.startsWith(copy['connect.host'].replace('{host}', '\u2066id.helper.test\u2069'))).toBe(true);
+  });
+
+  it('T-1971: a server that gives no host offers no Connect', async () => {
+    const calls = await mount(locale, { name: 'Helper' });
+    expect(screen.queryByTestId('connect-approve')).toBeNull();
+    expect(screen.getByTestId('connect-no-host').textContent).toContain(copy['connect.noHost']);
+    expect(screen.getByTestId('connect-decline')).toBeTruthy();
+    expect(calls).toEqual([]);
   });
 
   it('T-1971: says the name and address are the assistant\'s own words, and gives its host on its own line', async () => {

@@ -5588,7 +5588,7 @@ export interface components {
         readonly AgentConsent: {
             /** @description From the client's own metadata document; shown as text, never followed without the member's tap. */
             readonly client: {
-                /** @description The host of the client id */
+                /** @description The host of the client id, where the metadata document was read */
                 readonly host: string;
                 /** Format: uri */
                 readonly id: string;
@@ -5614,6 +5614,8 @@ export interface components {
             readonly redirect: string;
         };
         readonly AgentGrant: {
+            /** @description The host of the client id, where the assistant's metadata document was read */
+            readonly clientHost?: string;
             /** Format: uri */
             readonly clientId: string;
             readonly clientName: string;
@@ -6908,6 +6910,8 @@ export interface components {
                 readonly clientId?: string;
                 /** Format: uuid */
                 readonly grantId: string;
+                /** @description The host of the client id, where the assistant's metadata document was read */
+                readonly host?: string;
             };
             /** @description limit_change only: what approving would do, as structured fields from the stored proposal and the member's own card. Everything the assistant wrote stays in `untrusted`. Absent when the stored proposal names no known change or no card of this member, and while it waits on a card that is closed: it cannot be approved then. */
             readonly change?: {

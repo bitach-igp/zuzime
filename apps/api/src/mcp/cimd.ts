@@ -126,11 +126,17 @@ export function allowedRedirectUri(v: unknown): boolean {
   return u.protocol === 'https:' || (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname));
 }
 
+/** The host of a client id, where its metadata was read (T-1971); none for an id that is not a URL. */
+export const clientHost = (clientId: string): string | undefined => (URL.canParse(clientId) ? new URL(clientId).host : undefined);
+
 /** T-1971: an assistant's name is its own words on the consent screen: one bounded line of visible text. */
 function allowedClientName(v: unknown): v is string {
   if (typeof v !== 'string' || v.length > CLIENT_NAME_MAX) return false;
-  if (/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(v)) return false;
-  return v.replace(/[\p{White_Space}\p{Default_Ignorable_Code_Point}]/gu, '') !== '';
+  // U+2800 and U+FFF9 to U+FFFB look blank without being spaces.
+  if (/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}\u2800\uFFF9-\uFFFB]/u.test(v)) return false;
+  // Judged without the characters that are never drawn: something to read, and no pile of marks on one character.
+  const seen = v.replace(/\p{Default_Ignorable_Code_Point}/gu, '');
+  return /[\p{L}\p{N}]/u.test(seen) && !/\p{M}{3}/u.test(seen);
 }
 
 /** T-1971: its home page is shown as written: a bounded https address in printable ASCII, with a host and no credentials. */
@@ -141,7 +147,8 @@ function allowedClientUri(v: unknown): v is string {
   return URL.canParse(v);
 }
 
-const showable = (m: Partial<ClientMetadata>): boolean => allowedClientName(m.client_name) && (m.client_uri === undefined || allowedClientUri(m.client_uri));
+/** Whether what a metadata document says of itself may be shown to a member (T-1971). */
+export const showable = (m: Partial<ClientMetadata>): boolean => allowedClientName(m.client_name) && (m.client_uri === undefined || allowedClientUri(m.client_uri));
 
 function parseMetadata(text: string, clientId: string): ClientMetadata {
   let doc: Partial<ClientMetadata>;
