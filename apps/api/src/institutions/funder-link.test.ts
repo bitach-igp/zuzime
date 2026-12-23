@@ -1,7 +1,7 @@
 // TST-INS-030 the institution sends the roster's parent email one sealed sign-up link per enrolment (T-1370, REQ-INS-030, REQ-WAL-015):
 // `POST /institutions/{id}/members/{memberId}/funder-link`, behind `wallet.funderLink`, for the institution's finance staff and admins. The
 // address is the roster's and is never returned, stored (a hash only) or audited; keys are scoped to the sending staff party.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey, type SigningKey } from '../auth/tokens.ts';
@@ -237,5 +237,30 @@ describe('the institution sends the roster parent a sign-up link (TST-INS-030, T
     expect([r.status, body(r)['code']]).toEqual([404, 'FEATURE_OFF']);
     expect(mails()).toHaveLength(sent0);
     expect(await inviteRows(m.id)).toHaveLength(0);
+  });
+});
+
+describe('REQ-NOT-001: the language of a sign-up link follows the address it goes to (T-1847)', () => {
+
+  // The link goes by email only (the roster's parent email), so there is no phone case.
+  it('an email gets English, a +972 phone on the same roster row notwithstanding', async () => {
+    const m = await enrol('Lang Roster', { email: 'lang@example.com' });
+    await db.query(`update org.roster_row set funder_phone = '+972501110004' where import_id = $1 and row_number = $2`, [importId, rowNo]);
+    expect((await post(app, 'fin', m.id, 'lang-sends-0001')).status).toBe(201);
+    expect(mails().filter((n) => n.to === 'lang@example.com').map((n) => [n.channel, n.locale])).toEqual([['email', 'en']]);
+  });
+
+  it('the send makes no lookup of an account by contact', async () => {
+    const m = await enrol('Quiet Roster', { email: 'quiet@example.com' });
+    const byPhone = vi.spyOn(app.services.identity, 'findUserByPhone');
+    const queries = vi.spyOn(db, 'query');
+    const logs = (['log', 'info', 'warn', 'error'] as const).map((x) => vi.spyOn(console, x));
+    const r = await post(app, 'fin', m.id, 'lang-sends-0002');
+    expect(r.status).toBe(201);
+    expect(byPhone).not.toHaveBeenCalled();
+    expect(queries.mock.calls.map(([sql]) => sql).filter((sql) => /identity\.user_account|notify\.preference|legal\.consent/.test(sql))).toEqual([]);
+    const audit = (await db.query(`select * from audit.entry where action = 'institution.funder_link.sent'`)).rows;
+    expect(JSON.stringify([r.body, audit, logs.flatMap((l) => l.mock.calls)])).not.toMatch(/locale|language|"he"|"en"|hebrew|english/i);
+    vi.restoreAllMocks();
   });
 });
