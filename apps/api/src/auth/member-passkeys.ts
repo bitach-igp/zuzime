@@ -4,8 +4,9 @@
 // Lock order of a removal, that of closure.ts: `identity.user_account` `for update`, the member's passkey rows (both in `removePasskey`), then
 // the session rows, the step-up rows of the member's other sessions, the row of the passkey's device, and the audit chain last. A sign-out, a
 // recovery, a closure and an erasure take the account row `for update` first too; a session issue or refresh, adding a passkey and linking
-// Apple or Google share it first. The counter write of a sign-in or a step-up locks one passkey row and nothing after it: behind a removal it
-// finds no row, and the ceremony is refused. Whatever else writes a member's step-up row does so in a statement of its own.
+// Apple or Google share it first. So does a step-up (T-2009): it then takes one passkey row, its own step-up row, and last the expired step-up
+// rows nobody holds. The counter write of a sign-in locks one passkey row and nothing after it: behind a removal it finds no row, and the
+// ceremony is refused.
 import { DomainError } from '@zuz/domain';
 import { credentialIdHint } from '../admin/staff-passkeys.ts';
 import type { AuditService } from '../audit/service.ts';

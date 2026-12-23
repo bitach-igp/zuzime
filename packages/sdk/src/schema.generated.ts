@@ -2101,7 +2101,7 @@ export interface paths {
         };
         /**
          * The funder's read of a paid-for member's card, for the controls screen
-         * @description REQ-CRD-005 (T-1973). The funder of the owner's membership only, while it is active, past_due or paused. Anyone else, the owner (who reads getCard) and a former funder included, answers 404 NOT_FOUND alike. No card type, limits, agent setting, wallet token, shipping, spend or balance.
+         * @description REQ-CRD-005 (T-1973). The funder of the owner's membership only, while it is active, past_due or paused. Anyone else, the owner (who reads getCard, a member who funds themselves included) and a former funder included, answers 404 NOT_FOUND alike. No card type, limits, agent setting, wallet token, shipping, spend or balance.
          */
         readonly get: operations["getFunderCardControls"];
         readonly put?: never;
@@ -2111,7 +2111,7 @@ export interface paths {
         readonly head?: never;
         /**
          * Change card controls; funder-set controls are locked for members
-         * @description REQ-CRD-004/005. Idempotent. The answer to the funder carries an empty `tokens`.
+         * @description REQ-CRD-004/005. Idempotent. The owner of the card, or the funder of the owner's membership while it is active, past_due or paused (404 otherwise); a member who funds themselves is the owner. The owner is answered Card, the funder FunderCard. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`.
          */
         readonly patch: operations["updateCardControls"];
         readonly trace?: never;
@@ -2167,7 +2167,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Freeze, unfreeze or close (lost or stolen) a card
-         * @description REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder may freeze and unfreeze the member's card; the answer to the funder carries an empty `tokens` and no `shipping`. Idempotent.
+         * @description REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder of the owner's membership may freeze and unfreeze while it is active, past_due or paused (404 otherwise) and is answered FunderCard; a member who funds themselves is the owner. Closing is the owner's. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. Idempotent.
          */
         readonly post: operations["setCardStatus"];
         readonly delete?: never;
@@ -5953,7 +5953,7 @@ export interface components {
             readonly last4: string;
             /** @description Control keys the funder set; disabled for the member with a reason (REQ-CRD-005) */
             readonly lockedByFunder: readonly string[];
-            /** @description Physical cards only; read from the processor, never stored here */
+            /** @description Physical cards only; read from the processor, never stored here. Absent from a change's answer when the processor could not be read after the change. */
             readonly shipping?: {
                 /** Format: date-time */
                 readonly activatedAt?: string;
@@ -11913,13 +11913,13 @@ export interface operations {
             };
         };
         readonly responses: {
-            /** @description Card */
+            /** @description The card after the change; Card for the owner, FunderCard for the funder */
             readonly 200: {
                 headers: {
                     readonly [name: string]: unknown;
                 };
                 content: {
-                    readonly "application/json": components["schemas"]["Card"];
+                    readonly "application/json": components["schemas"]["Card"] | components["schemas"]["FunderCard"];
                 };
             };
             readonly default: components["responses"]["Problem"];
@@ -12021,13 +12021,13 @@ export interface operations {
             };
         };
         readonly responses: {
-            /** @description The card after the change */
+            /** @description The card after the change; Card for the owner, FunderCard for the funder */
             readonly 200: {
                 headers: {
                     readonly [name: string]: unknown;
                 };
                 content: {
-                    readonly "application/json": components["schemas"]["Card"];
+                    readonly "application/json": components["schemas"]["Card"] | components["schemas"]["FunderCard"];
                 };
             };
             readonly default: components["responses"]["Problem"];
