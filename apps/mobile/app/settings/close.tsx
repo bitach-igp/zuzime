@@ -1,6 +1,6 @@
 // M34 close account (T-0526): each purse's balance and where its refund goes, then "Refund … and close"
 // (or "Close account" when there is nothing to refund), with a passkey. While refunds are on their way it
-// shows them; a block says why. Reached from the "Close account" row, the last row of the settings card on Home (T-1260).
+// shows them; a block says why. Reached from "Close account", the last control of Settings (T-1945).
 import { useEffect, useMemo } from 'react';
 import { fromWire, uuidv7 } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';

@@ -1,10 +1,7 @@
 // T-1945 (REQ-UX-001, REQ-UX-003, TST-UX-001): the Settings page's reads and its rows.
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { t, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, type Router } from '../../src/navigation.ts';
-import { createHomeModel, type HomeModel } from '../(tabs)/home.model.ts';
 import { createSettingsModel, settingsGroups, type SettingsDeps, type SettingsState } from './settings.model.ts';
 
 const never = <T>() => new Promise<T>(() => undefined);
@@ -183,43 +180,25 @@ describe('TST-UX-001 the values (T-1945)', () => {
 });
 
 describe('TST-UX-001 where the rows lead (T-1945)', () => {
-  const HOME: readonly [string, (m: HomeModel) => void][] = [
-    ['home-receive-in', (m) => m.goReceiveIn()],
-    ['home-funding-links', (m) => m.goFundingLinks()],
-    ['home-profile', (m) => m.goProfile()],
-    ['home-qualification', (m) => m.goQualification()],
-    ['home-appearance', (m) => m.goAppearance()],
-    ['home-notifications', (m) => m.goNotifications()],
-    ['home-sign-in-methods', (m) => m.goSignInMethods()],
-    ['home-referral', (m) => m.goReferral()],
-    ['home-your-name', (m) => m.goName()],
-    ['home-close', (m) => m.goClose()],
-  ];
-  const homeSource = readFileSync(fileURLToPath(new URL('../(tabs)/home.tsx', import.meta.url)), 'utf8');
-
-  it('each row opens the address Home’s row opens today', async () => {
-    const router = memoryRouter();
-    const home = createHomeModel({ router, now: () => new Date() } as never);
+  it('each row opens its screen', async () => {
     const model = await loaded();
-    const s = model.store.get();
-    const hrefs = new Map<string, string>(groups(s).flatMap((g) => g.rows.map((r) => [r.id, r.href] as const)));
+    const hrefs = new Map<string, string>(groups(model.store.get()).flatMap((g) => g.rows.map((r) => [r.id, r.href] as const)));
     hrefs.set('home-your-name', model.nameHref);
     hrefs.set('home-close', model.closeHref);
-    for (const [id, go] of HOME) {
-      go(home);
-      expect(hrefs.get(id), id).toBe(router.current());
-    }
-    // These three are written into Home's screen, not its model.
-    for (const id of ['home-family', 'home-funder-entry']) expect(homeSource, id).toMatch(new RegExp(`router\\.push\\('${hrefs.get(id)}'\\)\\}[^>]*testID="${id}"`));
-    expect(homeSource).toMatch(/router\.push\(LEGAL_SETTINGS_HREF\)\} testID="home-legal"/);
-    expect(hrefs.get('home-legal')).toBe('/settings/legal');
-  });
-
-  it('the page has every row that Home’s settings card has', () => {
-    const card = /<Card testID="home-settings">([\s\S]*?)<\/Card>/.exec(homeSource)?.[1] ?? '';
-    const inCard = [...card.matchAll(/testID=["{`']+([a-z-]+)/g)].map((m) => m[1]!);
-    expect(inCard.length).toBeGreaterThanOrEqual(11);
-    expect((card.match(/<(ListRow|Button)\b/g) ?? []).length).toBe(inCard.length);
-    expect(inCard.filter((id) => ![...ALL, 'home-your-name', 'home-close'].includes(id))).toEqual([]);
+    expect(Object.fromEntries(hrefs)).toEqual({
+      'home-receive-in': '/settings/currency',
+      'home-funding-links': '/settings/funding-links',
+      'home-profile': '/settings/profile',
+      'home-qualification': '/settings/qualification',
+      'home-appearance': '/settings/appearance',
+      'home-notifications': '/settings/notifications',
+      'home-sign-in-methods': '/settings/sign-in-methods',
+      'home-referral': '/settings/referral',
+      'home-family': '/funder/family',
+      'home-funder-entry': '/funder/plans',
+      'home-legal': '/settings/legal',
+      'home-your-name': '/settings/name',
+      'home-close': '/settings/close',
+    });
   });
 });

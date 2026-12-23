@@ -1,4 +1,4 @@
-// The Sign out row and its question (T-1743, REQ-AUTH-007), one for Home and Settings. A tap asks once in place; the question is a polite
+// The Sign out row and its question (T-1743, REQ-AUTH-007), on the Settings page. A tap asks once in place; the question is a polite
 // live region, as the app's other messages are. Confirming clears the phone in the same tap and leaves nothing but sign-in on the stack.
 import { useState, type ReactElement } from 'react';
 import { t, useLocale } from '../i18n.ts';

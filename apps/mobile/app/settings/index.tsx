@@ -1,4 +1,4 @@
-// Settings (T-1945, REQ-UX-001, REQ-UX-003): the member's name, then every row of Home's settings card in groups with its current
+// Settings (T-1945, REQ-UX-001, REQ-UX-003): the member's name, then every row Home's settings card had, in groups with its current
 // value, and Close account apart at the end. The test ids keep their `home-` start. See settings.model.ts for the reads.
 import { useEffect, useMemo } from 'react';
 import { Platform, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
