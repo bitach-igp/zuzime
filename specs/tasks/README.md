@@ -1294,7 +1294,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1996](T-1996.md) | WAL | A load's hold, release and failure take turns (reviewer-money) | REQ-WAL-002, REQ-WAL-003, REQ-LED-001 | fix · BUILT 2026-12-23 (#1393). |
 | [T-2001](T-2001.md) | ADM | A decision on an ops case counts for the case as the person read it (reviewer-money) | REQ-ADM-005 | fix · BUILT 2026-12-23 (#1411). |
 | [T-2002](T-2002.md) | INS | One payment page for one US fee, also when two requests overlap (reviewer-money) | REQ-INS-022, REQ-INS-023 | fix · BUILT 2026-12-23 (#1412). |
-| [T-2003](T-2003.md) | ADM | The US fee and US funding cases in the ops queue, a scan of the case kinds in the source, and the owner of a club account in the contract (after T-1765, T-2001, T-2002; reviewer-money) | REQ-ADM-005, REQ-INS-022, REQ-INS-023, REQ-LED-001 | phase 1 · READY 2026-12-23 (build-ready). |
+| [T-2003](T-2003.md) | ADM | The US fee and US funding cases in the ops queue, a scan of the case kinds in the source, and the owner of a club account in the contract (after T-1765, T-2001, T-2002; reviewer-money) | REQ-ADM-005, REQ-INS-022, REQ-INS-023, REQ-LED-001 | phase 1 · BUILT 2026-12-23 (#1427). |
 | [T-2001](T-2001.md) | ADM | A decision on an ops case counts for the case as the person read it (reviewer-money) | REQ-ADM-005 | fix · BUILT 2026-12-23 (#1411). |
 | [T-1999](T-1999.md) | WAL | A load of a closed member is refunded or left with the credit, never both (after T-1996; reviewer-money) | REQ-WAL-002, REQ-WAL-003, REQ-LED-001 | fix · BUILT 2026-12-23 (#1410). |
 | [T-1995](T-1995.md) | NOT | Each request to a text, push or mail provider has a time limit (before T-1853; reviewer-money) | REQ-NOT-001 | fix · BUILT 2026-12-23 (#1384). |
