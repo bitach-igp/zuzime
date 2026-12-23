@@ -28,13 +28,13 @@ const ORDINARY_BACK = [
   'settings/funding-links', 'settings/sign-in-methods', 'settings/qualification', 'settings/referral', 'settings/profile', 'help/cases', 'funder/plans',
   // A held payment is cancelled in place (T-1749).
   'wallet/transaction',
-  // Signing in and what is owed before the app: the guard moves the member on.
-  '(auth)/sign-in', '(auth)/consent', '(auth)/profile',
+  // Signing in, what is owed before the app and signing out (T-1743): the guard moves the member on.
+  '(auth)/sign-in', '(auth)/consent', '(auth)/profile', 'settings/index',
 ];
 
 /** No writing button of its own: it reaches a write only through a module it shares with a screen above. */
 const SHARED_MODULE_ONLY = [
-  '(tabs)/home', 'club/esim/usage', 'funder/member', 'help/index', 'intent', 'pay/qr', 'pay/who', 'payout/index', 'settings/index', 'settings/legal',
+  '(tabs)/home', 'club/esim/usage', 'funder/member', 'help/index', 'intent', 'pay/qr', 'pay/who', 'payout/index', 'settings/legal',
   'wallet/index',
 ];
 
@@ -46,6 +46,8 @@ const HOLDS_BY_FLOW_END = ['pay/confirm', 'convert/index', 'card/lost', 'club/es
 const NEVER_HOLDS = [
   // No header back: a tab's first screen, or an (auth) screen.
   'pay/index', 'card/index', '(auth)/sign-in', '(auth)/consent', '(auth)/profile', '(auth)/invite', '(auth)/join', '(auth)/link',
+  // Signing out clears the phone in the same tap and waits for nothing (T-1743).
+  'settings/index',
   // The identity check goes Home as its own buttons do (T-1957).
   '(auth)/kyc',
   // Its writes are made on other screens.

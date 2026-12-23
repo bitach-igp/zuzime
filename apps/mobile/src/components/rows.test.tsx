@@ -119,7 +119,7 @@ describe('TST-UX-001 ListRow', () => {
         <ListRow title="b" subtitle="c" testID="two" />
       </div>,
     );
-    const inner = (id: string) => css(id === 'one' ? screen.getByTestId(id).firstElementChild! : screen.getByTestId(id).firstElementChild!);
+    const inner = (id: string) => css(screen.getByTestId(id).firstElementChild!);
     expect([inner('one').minHeight, inner('two').minHeight]).toEqual([`${light.size.row}px`, `${light.size.rowTwoLine}px`]);
     expect(['', 'auto']).toContain(inner('one').height);
     expect(screen.getByTestId('rows').children).toHaveLength(2);
@@ -241,7 +241,18 @@ describe('TST-UX-001 SectionTitle', () => {
     expect(onPress).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['en', 'he'] as const)('puts the action at the far edge in either direction, by growth and not by a side margin (%s)', (locale) => {
+    show(<SectionTitle title="Recent activity" action={{ label: 'See all', onPress: nothing, testID: 'all' }} />, 'light', locale);
+    const action = css(screen.getByTestId('all'));
+    // A side margin is resolved by the app's direction on a phone but not by a browser's `direction`, which left it beside the title.
+    expect([action.marginLeft, action.marginRight, action.getPropertyValue('margin-inline-start')]).not.toContain('auto');
+    expect(action.flexGrow).toBe('1');
+    expect(action.alignItems).toBe('flex-end');
+    expect(Number(css(screen.getByRole('heading')).flexGrow)).toBeGreaterThanOrEqual(100);
+  });
+
   it('is small and secondary for a group of rows, with no action', () => {
+
     show(<SectionTitle title="Money" small />);
     const heading = css(screen.getByRole('heading', { name: 'Money' }));
     expect([heading.fontSize, heading.fontWeight, heading.color]).toEqual(['14px', '600', rgb(light.color.text.secondary)]);
@@ -380,5 +391,48 @@ describe('TST-UX-001 a row never breaks a word (T-1946)', () => {
     Object.defineProperties(title, { clientWidth: { configurable: true, value: 172 }, scrollWidth: { configurable: true, value: 215 } });
     checks.forEach((check) => check());
     expect(title.style.fontSize).toBe(`${Math.floor((16 * 172) / 215)}px`);
+  });
+});
+
+describe('TST-UX-001 a large amount beside an icon (T-1947)', () => {
+  const AMOUNTS = ['\u2066+$99,999,999.99\u2069', '\u2066−99,999,999.99 ₪\u2069'];
+  const row = (amount: string) => <ListRow title="a" subtitle="b" icon={{ name: 'gift', tint: 'blue' }} trailing={amount} onPress={nothing} />;
+
+  it.each(AMOUNTS)('gets smaller under the title with large text on a narrow phone, never broken: %s', (amount) => {
+    phone.width = 320;
+    phone.fontScale = 2;
+    show(row(amount), 'light', 'he');
+    const text = screen.getByText(amount);
+    expect(parseFloat(css(text).fontSize)).toBeLessThan(15);
+    expect(css(text).overflowWrap).toBe('normal');
+  });
+
+  it.each(AMOUNTS)('is one line: no break after its sign or before its symbol: %s', (amount) => {
+    phone.width = 320;
+    phone.fontScale = 2;
+    show(row(amount));
+    expect(css(screen.getByText(amount)).whiteSpace).toBe('nowrap');
+  });
+
+  it.each([
+    ['\u2066−₪99,999.99\u2069', false],
+    ['\u2066−₪100,000.00\u2069', true],
+    ['\u2066−100,000.00 ₪\u2069', true],
+  ])('a long one moves under the title at any width and size: %s %s', (amount, under) => {
+    show(row(amount));
+    const text = screen.getByText(amount);
+    expect(text.parentElement === screen.getByText('a').parentElement).toBe(under);
+    expect(css(text).whiteSpace).toBe('nowrap');
+  });
+
+  it('a long trailing word that is no amount stays where it was', () => {
+    show(<ListRow title="a" trailing="Waiting for review" />);
+    expect(screen.getByText('Waiting for review').parentElement).not.toBe(screen.getByText('a').parentElement);
+  });
+
+  it('keeps the usual size where it fits', () => {
+    phone.width = 320;
+    show(row(AMOUNTS[0]!));
+    expect(css(screen.getByText(AMOUNTS[0]!)).fontSize).toBe('15px');
   });
 });
