@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 // T-1955: the family and membership screens in the new look, over their real models and a fake API.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type * as ReactNative from 'react-native';
+import { mobileTheme } from '@zuz/tokens';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
@@ -16,7 +18,13 @@ import { MemberView } from './member.tsx';
 import { createPlansModel } from './plans.model.ts';
 import { FunderPlansView } from './plans.tsx';
 
-afterEach(cleanup);
+const phone = vi.hoisted(() => ({ width: 390, fontScale: 1 }));
+vi.mock('react-native', async (orig) => ({ ...(await orig<typeof ReactNative>()), useWindowDimensions: () => ({ width: phone.width, height: 844, scale: 1, fontScale: phone.fontScale }) }));
+
+afterEach(() => {
+  cleanup();
+  Object.assign(phone, { width: 390, fontScale: 1 });
+});
 
 type Deps<F extends (deps: never, ...rest: never[]) => unknown> = Parameters<F>[0];
 const usd = (minor: string) => ({ currency: 'USD' as const, minor });
@@ -135,6 +143,22 @@ describe('people in the family and on the bill (T-1955)', () => {
     const billing = createBillingModel({ funder: { memberships: async () => rows }, newKey: () => 'k' } as unknown as Deps<typeof createBillingModel>);
     await mount(<BillingView model={billing} />);
     expect(id('billing-person-m1-avatar').textContent).toBe('N');
+  });
+});
+
+describe('a balance on a narrow phone with large text (T-1955)', () => {
+  it.each([
+    [320, 2, true],
+    [390, 1, false],
+  ] as const)('%i wide, text x%i: it is made to fit, never broken inside the number (smaller: %s)', async (width, fontScale, smaller) => {
+    Object.assign(phone, { width, fontScale });
+    const rich = { ...household, members: [{ ...household.members[0]!, balances: [usd('123456')] }] };
+    const family = createFamilyModel({ funder: { household: async () => rich, resend: async () => undefined }, router: memoryRouter() } as unknown as Deps<typeof createFamilyModel>);
+    await mount(<FamilyView model={family} />);
+    const size = parseFloat(getComputedStyle(screen.getAllByTestId(/^family-balance-/)[0]!).fontSize);
+    expect(size < mobileTheme.light.typography.title1.fontSize).toBe(smaller);
+    // Small enough for the card's line at that text size.
+    if (smaller) expect(size * fontScale * '$1,234.56'.length * 0.55).toBeLessThanOrEqual(width - 2 * mobileTheme.light.layout.gutter.mobile - 2 * mobileTheme.light.space[4]);
   });
 });
 

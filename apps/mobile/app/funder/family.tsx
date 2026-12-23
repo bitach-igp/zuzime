@@ -1,14 +1,36 @@
 // P05 family dashboard (T-0535): a card per member the funder pays for, balance in dollars first with shekels one tap
 // away, last spend and the membership's state, Add money; invited members with Send again; empty offers an invite.
 import { useEffect, useMemo } from 'react';
+import { Platform, useWindowDimensions, type TextStyle } from 'react-native';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, EmptyState, Screen, Skeleton, Txt } from '../../src/components/index.ts';
 import { Person } from '../../src/components/Person.tsx';
+import { scaledLineHeight } from '../../src/components/Txt.tsx';
+import { fitFontSize } from '../../src/fit-text.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
+import { useTheme } from '../../src/theme.ts';
+import { useWholeWords, WHOLE_WORDS } from '../../src/whole-words.ts';
 import { fmt } from './plans.model.ts';
 import { createFamilyModel, statusKey, type FamilyModel } from './family.model.ts';
+
+/** For a browser; a plain object, so that it is written on the element and wins over react-native-web's own wrapping. */
+const ONE_LINE = { whiteSpace: 'nowrap' } as TextStyle;
+
+/** An amount on its card's line: smaller as far as it takes to stay whole, never broken inside the number. */
+function Balance({ text, testID }: { text: string; testID: string }) {
+  const th = useTheme();
+  const ref = useWholeWords();
+  const { width, fontScale } = useWindowDimensions();
+  const type = th.typography.title1;
+  const size = fitFontSize({ text, base: type.fontSize, width: width - 2 * th.layout.gutter.mobile - 2 * th.space[4], fontScale, min: 1 });
+  return (
+    <Txt ref={ref} variant="title1" tabular testID={testID} style={[{ fontSize: size, lineHeight: scaledLineHeight(Math.ceil((size * type.lineHeight) / type.fontSize), fontScale) }, WHOLE_WORDS, Platform.OS === 'web' ? ONE_LINE : null]}>
+      {text}
+    </Txt>
+  );
+}
 
 export default function FamilyScreen() {
   const api = useApi();
@@ -64,9 +86,7 @@ export function FamilyView({ model, openBilling }: { model: FamilyModel; openBil
           <Card key={m.partyId} testID={`family-member-${m.partyId}`}>
             {/* The member's own display name, shown as written. */}
             <Person name={m.name} title={m.name} testID={`family-person-${m.partyId}`} />
-            <Txt variant="title1" tabular testID={`family-balance-${m.partyId}`}>
-              {fmt(m.balances[s.shown], locale)}
-            </Txt>
+            <Balance text={fmt(m.balances[s.shown], locale)} testID={`family-balance-${m.partyId}`} />
             {status ? <Txt tone="secondary">{t(status, locale)}</Txt> : null}
             <Txt tone="secondary">{m.lastSpend ? t('family.lastSpend', locale, { amount: fmt(m.lastSpend.amount, locale), date: new Date(m.lastSpend.at).toLocaleDateString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short' }) }) : t('family.noSpend', locale)}</Txt>
             <Button label={t('family.addMoney', locale)} variant="secondary" onPress={() => model.addMoney(m.partyId)} testID={`family-add-${m.partyId}`} />
