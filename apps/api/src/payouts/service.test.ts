@@ -1045,6 +1045,29 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
       expect(calls).not.toHaveBeenCalled();
     });
 
+    it('a payer who turned money messages off is not looked for again once the payout is held (T-2007)', async () => {
+      const { partyId, t } = await atRail('en');
+      await new PostgresPreferenceStore(db).set(partyId, { optOut: ['money'] }, now);
+      const gate = vi.spyOn(app.services.noticeGate, 'send');
+      await (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+      expect(gate).toHaveBeenCalledTimes(1);
+      expect((await app.services.payouts.toBeTold(1000)).map((x) => x.id)).not.toContain(t.id);
+      expect(await app.services.payouts.tellHeld(t, now)).toBe(false);
+      expect(gate).toHaveBeenCalledTimes(1);
+    });
+
+    it('a held payout is told to each device at once at 02:00, once, and is not stored (T-2007)', async () => {
+      const { partyId, t } = await atRail('en');
+      await app.services.identity.upsertDevice({ partyId, deviceId: 'second', firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: 'ExponentPushToken[second-held]' });
+      const devices = await app.services.identity.listDevices(partyId);
+      const calls = vi.spyOn(notifySim(), 'send');
+      now = atNight();
+      for (let i = 0; i < 2; i += 1) await (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+      expect(devices).toHaveLength(2);
+      expect(calls.mock.calls.map(([m, k]) => [m.to, m.template, k])).toEqual(devices.map((d) => [d.pushToken, 'money.payout_checking', `${t.idempotencyKey}:checking:${d.deviceId}`]));
+      expect((await db.query('select 1 from notify.queued_notice where party_id = $1', [partyId])).rows).toEqual([]);
+    });
+
     it('a gate that fails is one line with the template and nothing else, and the payout ends once', async () => {
       const { partyId, t } = await atRail('en');
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
