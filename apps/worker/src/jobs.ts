@@ -14,6 +14,7 @@ import type { Database } from '@zuz/api/db';
 import { PostgresAllowanceActivities } from '@zuz/api/institutions/allowance/activities';
 import { US_BANKING_FLAG } from '@zuz/api/institutions/us-banking';
 import { SocialTokenRevoker } from '@zuz/api/auth/social';
+import { NoticeGate } from '@zuz/api/notify/gate';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { NOTIFY_INTENTS_CYCLE_MS, NotifyIntentsJob } from '@zuz/api/intents/notices';
 import { perDiemHome } from '@zuz/api/wallet/per-diem-home';
@@ -65,6 +66,10 @@ import { RELEASE_CYCLE_MS as ACH_RELEASE_CYCLE_MS, ReleaseHoldsJob } from './wal
 export const WEBHOOK_REPLAY_CYCLE_MS = 60_000;
 /** The outbox drain (T-0687): messages reach the event sink within seconds; the claim is `skip locked`, so two workers never share a row. */
 export const OUTBOX_PUBLISH_CYCLE_MS = 10_000;
+/** Queued notices (T-1852): one that waited for the end of quiet hours goes out within a minute of it. */
+export const NOTICE_RELEASE_CYCLE_MS = 60_000;
+/** The most notices one run takes; the next run goes on with the rest. */
+export const NOTICE_RELEASE_BATCH = 200;
 /** Transaction monitoring looks back over its rule windows each run; hourly keeps alerts same-hour. */
 export const MONITORING_CYCLE_MS = 60 * 60_000;
 /** eSIM usage: the 20% and 3-day thresholds move slowly; hourly is ahead of either. */
@@ -227,6 +232,19 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   // Proposal notices (T-1872): one notice per member for the assistant proposals waiting on them, inside per-member limits.
   // In quiet hours a push goes at once; an SMS waits for the end of them, and so does a member whose attempt failed.
   const intentNotices = new NotifyIntentsJob({ db, flags: s.flags, identity: s.identity, port: () => (registry.bindingFor('notify', market) ? registry.resolve<NotifyPort>('notify', market) : undefined), clock });
+  // Queued notices (T-1852): what `NoticeGate` stored for the end of quiet hours. A stored notice carries no market, so the job is the club's: any worker releases
+  // any notice, through its own market's `notify` binding, read when the run starts. A notice that fails stays queued and is counted; a run that cannot read the
+  // queue throws. The gate starts no notice after a minute, so with a slow provider a run ends then, after the send it is in.
+  const releaseNotices = async () => {
+    const gate = new NoticeGate({ db, identity: s.identity, port: registry.resolve<NotifyPort>('notify', market), clock });
+    const report = { sent: 0, dropped: 0, moved: 0, failed: 0 };
+    for (const { id, template, outcome } of await gate.release(clock(), NOTICE_RELEASE_BATCH)) {
+      report[outcome] += 1;
+      // The id, the template and the outcome only: never the party, an address or the data.
+      console.log(JSON.stringify({ level: 'info', event: 'notice_released', noticeId: id, template, outcome }));
+    }
+    return report;
+  };
   // Founding-code alert (T-1503): one mail to STAFF_ALERT_EMAIL per founding invite the bootstrap issued, then `announced_at`.
   const foundingAlert = new FoundingAlertJob({ db, notify: registry.resolve<NotifyPort>('notify', market), alertTo: () => staffAlertEmail?.trim() || undefined, clock });
   const monitoring = new MonitoringJob(db, s.flags, clock);
@@ -394,6 +412,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'auto-reload', scope: 'market', everyMs: AUTO_RELOAD_CYCLE_MS, run: () => autoReload.run() },
     { name: 'agent-expire-intents', scope: 'club', everyMs: EXPIRE_INTENTS_CYCLE_MS, run: () => intents.run() },
     { name: 'agent-notify-intents', scope: 'club', everyMs: NOTIFY_INTENTS_CYCLE_MS, run: () => intentNotices.run() },
+    { name: 'notice-release', scope: 'club', everyMs: NOTICE_RELEASE_CYCLE_MS, run: releaseNotices },
     { name: 'monitoring', scope: 'club', everyMs: MONITORING_CYCLE_MS, run: () => monitoring.run() },
     { name: 'card-release-holds', scope: 'club', everyMs: CARD_HOLD_RELEASE_CYCLE_MS, run: () => cardHolds.run() },
     { name: 'directory-drift', scope: 'market', everyMs: DRIFT_CYCLE_MS, run: () => drift.run() },
