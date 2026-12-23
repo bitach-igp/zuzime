@@ -1114,6 +1114,10 @@ const en = {
   'tx.declined.CHANNEL_BLOCKED': 'This way of paying (online or ATM) is off on your card.',
   'tx.declined.AGENT_NOT_ALLOWED': 'An assistant tried to pay and is not allowed to.',
   'tx.declined.other': 'The purchase was declined ({code}).',
+  'tx.category': 'Category',
+  'tx.country': 'Country',
+  'tx.country.IL': 'Israel',
+  'tx.country.US': 'United States',
   'tx.details': 'Details from the merchant',
   'tx.member.out': 'Payment to a Zuz member',
   'tx.member.in': 'Payment from a Zuz member',
@@ -2564,6 +2568,12 @@ const he: Record<CopyKey, string> = {
   'tx.declined.CHANNEL_BLOCKED': 'דרך התשלום הזו (אונליין או כספומט) כבויה בכרטיס.',
   'tx.declined.AGENT_NOT_ALLOWED': 'עוזר ניסה לשלם ואינו מורשה.',
   'tx.declined.other': 'הרכישה נדחתה ({code}).',
+  // DRAFT, unreviewed (T-1773): joins the open Hebrew copy review.
+  'tx.category': 'קטגוריה',
+  // DRAFT, unreviewed (T-1773): joins the open Hebrew copy review.
+  'tx.country': 'מדינה',
+  'tx.country.IL': 'ישראל',
+  'tx.country.US': 'ארצות הברית',
   'tx.details': 'פרטים מהעסק',
   // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
   'tx.member.out': 'תשלום לחבר בזוז',
