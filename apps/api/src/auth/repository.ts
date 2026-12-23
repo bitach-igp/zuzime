@@ -160,6 +160,12 @@ export interface SocialCodeTaken {
   refreshTokenSealed?: Uint8Array;
 }
 
+/** The sealed Apple token of a link flow that was removed before it became a link (T-1918). */
+export interface FlowToken {
+  partyId: string;
+  refreshTokenSealed: Uint8Array;
+}
+
 export interface IdentityRepository {
   findUserByPhone(phone: string): Promise<UserAccount | undefined>;
   findUser(partyId: string): Promise<UserAccount | undefined>;
@@ -268,7 +274,7 @@ export interface IdentityRepository {
 
   /**
    * Stores a started flow and answers when its state expires (`SOCIAL_STATE_TTL_MS` after `now`). Also removes the flows more than
-   * `SOCIAL_FLOW_KEEP_MS` past their expiry (T-1914).
+   * `SOCIAL_FLOW_KEEP_MS` past their expiry (T-1914), but none that holds a token: `takeStaleFlowTokens` removes those.
    */
   saveSocialFlow(flow: SocialFlowInput, now: string): Promise<string>;
   /** Hands the unexpired flow of this state to exactly one caller; anything else answers undefined and changes nothing. */
@@ -283,8 +289,13 @@ export interface IdentityRepository {
   takeSocialCode(claim: SocialCodeClaim, now: string): Promise<SocialCodeTaken | undefined>;
   /** Removes a flow that is finished with without an exchange (a refused or cancelled callback). */
   dropSocialFlow(flowId: string): Promise<void>;
-  /** Removes every flow of the member (their link flows; a sign-in flow names no member), so none can finish afterwards (T-1917). */
-  dropSocialFlows(partyId: string): Promise<void>;
+  /**
+   * Removes every flow of the member (their link flows; a sign-in flow names no member), so none can finish afterwards (T-1917), and
+   * answers the tokens they held, which the caller revokes (T-1918).
+   */
+  dropSocialFlows(partyId: string): Promise<readonly FlowToken[]>;
+  /** Removes up to `limit` flows that hold a token and whose code has expired, whoever's, each for exactly one caller, who revokes it (T-1918). */
+  takeStaleFlowTokens(now: string, limit: number): Promise<readonly FlowToken[]>;
 
   /** The member linked to this IdP subject, if any. */
   findSocialLink(provider: FederatedLinkProvider, subject: string): Promise<string | undefined>;
@@ -549,7 +560,7 @@ export class InMemoryIdentityRepository implements IdentityRepository {
 
   async saveSocialFlow(flow: SocialFlowInput, now: string) {
     const cutoff = Date.parse(now) - SOCIAL_FLOW_KEEP_MS;
-    for (const [id, row] of this.socialFlows) if (Date.parse(row.flow.expiresAt) < cutoff) this.del(this.socialFlows, id);
+    for (const [id, row] of this.socialFlows) if (Date.parse(row.flow.expiresAt) < cutoff && !row.code?.refreshTokenSealed) this.del(this.socialFlows, id);
     const { state, ...rest } = flow;
     const expiresAt = new Date(Date.parse(now) + SOCIAL_STATE_TTL_MS).toISOString();
     this.put(this.socialFlows, flow.flowId, { flow: { ...rest, expiresAt }, stateHash: sha256Url(state), stateTaken: false, wrong: 0 });
@@ -598,7 +609,14 @@ export class InMemoryIdentityRepository implements IdentityRepository {
     this.del(this.socialFlows, flowId);
   }
   async dropSocialFlows(partyId: string) {
-    for (const [id, row] of this.socialFlows) if (row.flow.partyId === partyId) this.del(this.socialFlows, id);
+    return this.removeFlows([...this.socialFlows.values()].filter((row) => row.flow.partyId === partyId));
+  }
+  async takeStaleFlowTokens(now: string, limit: number) {
+    return this.removeFlows([...this.socialFlows.values()].filter((row) => row.code?.refreshTokenSealed && row.code.expiresAt <= now).slice(0, limit));
+  }
+  private removeFlows(rows: readonly SocialFlowRow[]): FlowToken[] {
+    for (const row of rows) this.del(this.socialFlows, row.flow.flowId);
+    return rows.flatMap((row) => (row.flow.partyId && row.code?.refreshTokenSealed ? [{ partyId: row.flow.partyId, refreshTokenSealed: row.code.refreshTokenSealed }] : []));
   }
 
   async findSocialLink(provider: FederatedLinkProvider, subject: string) {

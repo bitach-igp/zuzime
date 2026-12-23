@@ -327,7 +327,12 @@ export class ClosureService {
    *
    * Lock order (every path takes its locks left to right):
    *  - account recovery (`auth/recovery.ts`): its `identity.otp_session` row, then `identity.user_account` `for update`, then that member's
-   *    session and passkey rows, Apple and Google link, token and flow rows, the new `ops.case` row of the revoke, and the device rows (T-1917).
+   *    session and passkey rows, Apple and Google link, token and flow rows, the new `ops.case` row of each revoke, and the device rows (T-1917).
+   *  - linking Apple or Google (`auth/social-link-handlers.ts`, T-1918): `identity.user_account` `for share`, the `identity.session` row `for
+   *    share`, then the link and token rows and the new `ops.auth_event` row. Its removal is the same with the account row `for update`. The
+   *    session refresh takes the account row and then the session row too, and what ends a session alone takes no other row, so no two cross.
+   *    The one-time code is taken in a statement of its own before, and the provider is asked before or after, never inside.
+   *    A link start clears stale flows on its own: the flow rows (`skip locked`), then the `ops.case` rows of their revokes, nothing else.
    *  - a session issue, a session refresh, adding a device (`auth/tokens.ts`, `auth/passkeys.ts`) and an assistant approval
    *    (`oauth/consent.ts`): `identity.user_account` `for share` first, then the session, passkey and device rows, or the `agent.grant` row and
    *    then the authorization request (the approval also reads the session and the recovery hold). None of them takes the user row again in a stronger mode.
