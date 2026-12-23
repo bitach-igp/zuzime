@@ -2325,6 +2325,25 @@ paths:
               schema: { $ref: "#/components/schemas/FxQuote" }
         default: { $ref: "#/components/responses/Problem" }
   /fx/conversions:
+    get:
+      operationId: listFxConversions
+      summary: The caller's recent and in-flight conversions
+      description: >-
+        REQ-FX-001, REQ-FX-002 (T-1966). Every unfinished conversion of the caller, then the newest 20 finished ones, newest first in each
+        group. Needs only the bearer and answers whether fx.enabled is on or off; it moves nothing.
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: Unfinished first
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/FxConversionListItem" } }
+        default: { $ref: "#/components/responses/Problem" }
     post:
       operationId: convert
       summary: Convert at a locked quote
@@ -8573,6 +8592,16 @@ components:
         from: { $ref: "#/components/schemas/Money" }
         total: { $ref: "#/components/schemas/Money" }
         status: { type: string, enum: [settled, failed] }
+    FxConversionListItem:
+      type: object
+      required: [id, createdAt, from, state, setAside]
+      properties:
+        id: { type: string, description: The transfer of the conversion }
+        createdAt: { type: string, format: date-time }
+        from: { $ref: "#/components/schemas/Money", description: The amount paid }
+        state: { type: string, enum: [processing, converted, not_converted] }
+        setAside: { type: boolean, description: True only while the amount is reserved and neither returned nor paid out }
+        total: { $ref: "#/components/schemas/Money", description: "The amount to receive, from the quote; absent when no quote carries the conversion" }
     CapabilityState:
       type: string
       enum: [ok, degraded, "off"]

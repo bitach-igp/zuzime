@@ -2443,7 +2443,11 @@ export interface paths {
             readonly path?: never;
             readonly cookie?: never;
         };
-        readonly get?: never;
+        /**
+         * The caller's recent and in-flight conversions
+         * @description REQ-FX-001, REQ-FX-002 (T-1966). Every unfinished conversion of the caller, then the newest 20 finished ones, newest first in each group. Needs only the bearer and answers whether fx.enabled is on or off; it moves nothing.
+         */
+        readonly get: operations["listFxConversions"];
         readonly put?: never;
         /**
          * Convert at a locked quote
@@ -6123,6 +6127,20 @@ export interface components {
             /** @enum {string} */
             readonly status: "settled" | "failed";
             readonly total: components["schemas"]["Money"];
+        };
+        readonly FxConversionListItem: {
+            /** Format: date-time */
+            readonly createdAt: string;
+            /** @description The amount paid */
+            readonly from: components["schemas"]["Money"];
+            /** @description The transfer of the conversion */
+            readonly id: string;
+            /** @description True only while the amount is reserved and neither returned nor paid out */
+            readonly setAside: boolean;
+            /** @enum {string} */
+            readonly state: "processing" | "converted" | "not_converted";
+            /** @description The amount to receive, from the quote; absent when no quote carries the conversion */
+            readonly total?: components["schemas"]["Money"];
         };
         readonly FxQuote: {
             /** Format: date-time */
@@ -12034,6 +12052,29 @@ export interface operations {
                 content?: never;
             };
             readonly 404: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listFxConversions: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Unfinished first */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["FxConversionListItem"][];
+                    };
+                };
+            };
             readonly default: components["responses"]["Problem"];
         };
     };
