@@ -53,6 +53,8 @@ describe('the EMF line', () => {
     metrics.put({ 'zuz_staff.sign_in_failures': 1 });
     metrics.deliveryEventsCertUnavailable('ses');
     metrics.authOtpCeilingRefused();
+    metrics.put({ 'webhook.delivery_succeeded': 1, 'webhook.delivery_failed': 1, 'webhook.delivery_exhausted': 1, 'webhook.delivery_unrecorded': 1 });
+    metrics.put({ 'webhook.claim_failed': 1 });
     const emitted = lines.flatMap((l) => (JSON.parse(l) as { _aws: { CloudWatchMetrics: { Metrics: { Name: string }[] }[] } })._aws.CloudWatchMetrics[0]!.Metrics.map((m) => m.Name));
     expect(emitted.sort()).toEqual(Object.keys(METRIC_DEFS).sort());
     expect(JSON.parse(lines[6]!)).toMatchObject({ state: 'pending', market: 'US', 'transfer.stuck': 600 });

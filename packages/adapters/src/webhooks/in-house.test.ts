@@ -319,7 +319,13 @@ describe('InHouseEvents: sending and delivering', () => {
     await h.endpoint('fail');
     await h.send('send-c1');
     await h.send('send-c2');
-    vi.spyOn(h.store, 'recordDelivery').mockRejectedValueOnce(new Error('store down'));
+    const record = h.store.recordDelivery.bind(h.store);
+    let refused = false;
+    vi.spyOn(h.store, 'recordDelivery').mockImplementation(async (claim, attempt) => {
+      if (refused || attempt.status !== 'succeeded') return record(claim, attempt);
+      refused = true;
+      throw new Error('store down');
+    });
     expect(await h.run()).toEqual({ succeeded: 1, failed: 2, exhausted: 0, unrecorded: 1 });
   });
 
