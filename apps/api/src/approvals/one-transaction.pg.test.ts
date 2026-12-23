@@ -1,4 +1,4 @@
-// T-1894, T-1940 (REQ-ADM-001, REQ-ADM-002, REQ-ADM-003, REQ-INS-008) on real Postgres, two connections as `club_app`: the second
+// T-1894, T-1990 (REQ-ADM-001, REQ-ADM-002, REQ-ADM-003, REQ-INS-008) on real Postgres, two connections as `club_app`: the second
 // approval of a money setting, a flag or a KYB decision and its effect are one transaction, and so is each proposal. Each race holds side A inside its transaction after a marked statement, sees side B's
 // own backend blocked by it (T-1433 `waitForLockWait`), then releases A. PGlite is one connection and cannot show any of it. Runs only
 // when TEST_PG_URL (owner) and TEST_PG_URL_APP (club_app) name a migrated Postgres (CI's `postgres` job).
@@ -137,7 +137,7 @@ run('T-1894 an approval and its effect on two real connections', () => {
   /** A flag request names its day: each run starts from a day of its own, so it meets no request of an earlier run on the same database. */
   let day = Date.now() + randomInt(1, 36_500) * 86_400_000;
   const now = (days = 0): Date => new Date(day + days * 86_400_000);
-  const proposeFlag = async (value: boolean, days = 0): Promise<string> => (await services(app).flags.propose(FLAG, value, person('admin'), 'T-1940', now(days))).id;
+  const proposeFlag = async (value: boolean, days = 0): Promise<string> => (await services(app).flags.propose(FLAG, value, person('admin'), 'T-1990', now(days))).id;
   const flagAudits = (requests: string[]) => count(`audit.entry where action = 'flag.flip' and payload->>'approvalId' = any($1::text[])`, [requests]);
   const flagRow = async () => (await owner.query<{ value: boolean; approval_id: string }>('select value, approval_id from ops.flag_state where key = $1', [FLAG])).rows;
 
@@ -145,7 +145,7 @@ run('T-1894 an approval and its effect on two real connections', () => {
   async function cleared(): Promise<string> {
     const inst = uuidv7();
     const party = uuidv7();
-    await owner.query(`insert into org.institution (id, name, market) values ($1, 'T-1940 institution', 'IL')`, [inst]);
+    await owner.query(`insert into org.institution (id, name, market) values ($1, 'T-1990 institution', 'IL')`, [inst]);
     await owner.query(`insert into identity.kyc_session (session_id, party_id, tier, market, provider, status, started_at, expires_at, decided_at) values ($1, $2, 'T2', 'IL', 'simulator', 'approved', $3, $3::timestamptz + interval '1 day', $3)`, [`kyc-${party}`, party, NOW]);
     const { kyb } = services(app);
     const chair = (await kyb.addPerson(inst, { fullName: 'Rav Chair', roles: ['control'], partyId: party }, `t1940-${party}`, person('compliance'), NOW)).id;
@@ -282,7 +282,7 @@ run('T-1894 an approval and its effect on two real connections', () => {
     expect(audit.rows).toEqual([{ from: '0', to: '500000' }, { from: '500000', to: '700000' }]);
   }, 20_000);
 
-  describe('T-1940', () => {
+  describe('T-1990', () => {
     it.each(['at its registry default', 'changed before'] as const)('two requests for one flag at once, the flag %s: the second waits, finds the flag changed, and stays undecided', async (from) => {
       await resetFlag();
       day += 30 * 86_400_000;
@@ -338,7 +338,7 @@ run('T-1894 an approval and its effect on two real connections', () => {
     it('one proposal sent twice at once: the second waits, answers the same request and writes nothing', async () => {
       const inst = await institution();
       const [by, key] = [person('admin'), `t1940-${uuidv7()}`];
-      const propose = (s: Services) => s.credit.propose({ idempotencyKey: key, institutionId: inst, limit: { minor: '500000', currency: 'ILS' }, reason: 'T-1940 line' }, by, NOW);
+      const propose = (s: Services) => s.credit.propose({ idempotencyKey: key, institutionId: inst, limit: { minor: '500000', currency: 'ILS' }, reason: 'T-1990 line' }, by, NOW);
       const [a, b] = await race('insert into ops.approval_request', 'insert into ops.approval_request', propose, propose);
       if (a.status !== 'fulfilled' || b.status !== 'fulfilled') throw new Error('both answer the request');
       expect(b.value).toMatchObject({ id: a.value.id, status: 'awaiting_second_approval', approvals: 1 });
@@ -348,7 +348,7 @@ run('T-1894 an approval and its effect on two real connections', () => {
 
     it('two manual rates proposed at once are numbered one after the other', async () => {
       await freshPortRate();
-      const propose = (s: Services) => s.rates.propose('USD/ILS', 3_800_000n, person('finance'), 'T-1940 fixing', NOW);
+      const propose = (s: Services) => s.rates.propose('USD/ILS', 3_800_000n, person('finance'), 'T-1990 fixing', NOW);
       const [a, b] = await race('insert into ops.fx_rate', 'ops.fx_rate', propose, propose);
       if (a.status !== 'fulfilled' || b.status !== 'fulfilled') throw new Error('both are proposed');
       expect(b.value.rate.version).toBe(a.value.rate.version + 1);
@@ -356,7 +356,7 @@ run('T-1894 an approval and its effect on two real connections', () => {
 
     it.each(['a new plan', 'a plan with a version'] as const)('two versions of %s proposed at once are numbered one after the other', async (which) => {
       const planCode = `club-t1940-${randomBytes(4).toString('hex')}`;
-      const propose = (s: Services) => s.plans.propose(parseVersion({ planCode, name: 'T-1940', market: 'IL', price: { minor: '18000', currency: 'ILS' }, termMonths: 10, reason: 'T-1940 price' }, NOW), person('finance'), NOW);
+      const propose = (s: Services) => s.plans.propose(parseVersion({ planCode, name: 'T-1990', market: 'IL', price: { minor: '18000', currency: 'ILS' }, termMonths: 10, reason: 'T-1990 price' }, NOW), person('finance'), NOW);
       const start = which === 'a new plan' ? 0 : (await propose(services(app))).version.version;
       const out = await race('insert into billing.plan_version', 'billing.plan', propose, propose);
       expect(out.map((o) => (o.status === 'fulfilled' ? o.value.version.version : o.reason))).toEqual([start + 1, start + 2]);

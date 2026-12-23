@@ -277,7 +277,7 @@ describe('a hit counts until it is disposed of (T-1888, REQ-INS-011)', () => {
   });
 });
 
-describe('a KYB decision is written whole (T-1940)', () => {
+describe('a KYB decision is written whole (T-1990)', () => {
   const approvals = () => new ApprovalService(db);
   const reviewer = () => ({ partyId: uuidv7(), role: 'compliance' });
   let keys = 0;
@@ -300,7 +300,7 @@ describe('a KYB decision is written whole (T-1940)', () => {
   const open = { request: 'awaiting_second_approval', approvals: 1, ...none };
   const done = { request: 'approved', approvals: 2, kyb: 'approved', decisions: 1, audit: 1 };
 
-  describe('the approval and its effect are one (T-1940)', () => {
+  describe('the approval and its effect are one (T-1990)', () => {
     it.each(['audit.entry', 'org.kyb_decision'])('a failing write of %s leaves the request open and the institution as it was; the same reviewer then approves it once', async (table) => {
       const { inst } = await readyAmuta();
       const req = await propose(inst);
@@ -422,7 +422,7 @@ describe('a KYB decision is written whole (T-1940)', () => {
     });
   });
 
-  describe('a proposal is written whole (T-1940)', () => {
+  describe('a proposal is written whole (T-1990)', () => {
     it.each(['ops.approval_request', 'ops.approval_decision', 'audit.entry'])('a failing write of %s leaves nothing of a high-risk proposal, and the same call then succeeds', async (table) => {
       const { inst } = await readyAmuta();
       const k = key();

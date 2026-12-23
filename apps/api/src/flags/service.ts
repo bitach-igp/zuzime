@@ -1,7 +1,7 @@
 // Feature flags (T-0905, REQ-ADM-002, ADR-005 shape): config/flags.json is the registry;
 // ops.flag_state holds environment overrides. Flipping a money flag (or any flag, in prod) needs
 // an approved two-person request; the approval that completes it, the state and the audit entry are
-// one transaction (T-1940). Unknown flag → off. Reads are cached per request, not across requests. A flip to off
+// one transaction (T-1990). Unknown flag → off. Reads are cached per request, not across requests. A flip to off
 // may carry an incident (T-0911): member-facing copy that GET /status shows while the kill switch holds.
 import { DomainError, isUuidShape } from '@zuz/domain';
 import type { Database, SqlClient } from '../db.ts';

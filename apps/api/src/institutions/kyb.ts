@@ -4,7 +4,7 @@
 // - the disposition of each screening hit;
 // - the decisions.
 // All of it is insert-only; the current state is the latest row. An institution with no decision is
-// `needs_more_info`. A decision, the approval that completes it and its audit entry are one transaction (T-1940).
+// `needs_more_info`. A decision, the approval that completes it and its audit entry are one transaction (T-1990).
 //
 // An approval (`approved` or `approved_with_limits`) is refused, with every blocking reason listed, unless:
 // - the registry and identifier checks are clear;

@@ -53,7 +53,7 @@ export class PlanService {
     this.db = db;
   }
 
-  /** With `db` a caller's transaction (T-1940), the plan commits or rolls back with it. */
+  /** With `db` a caller's transaction (T-1990), the plan commits or rolls back with it. */
   async ensurePlan(code: string, name: string, db: SqlClient = this.db): Promise<void> {
     await db.query('insert into billing.plan (code, name) values ($1, $2) on conflict (code) do nothing', [code, name]);
   }

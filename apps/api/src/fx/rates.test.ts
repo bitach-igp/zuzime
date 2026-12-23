@@ -388,7 +388,7 @@ describe('the approval and its effect are one (T-1894)', () => {
   });
 });
 
-describe('a proposal is written whole (T-1940)', () => {
+describe('a proposal is written whole (T-1990)', () => {
   async function failing(event: 'insert' | 'update', table: string, work: () => Promise<void>): Promise<void> {
     await db.query(`create or replace function public.t1940_fail() returns trigger language plpgsql as $$ begin raise exception 't1940 injected'; end $$`);
     await db.query(`create trigger t1940_fail before ${event} on ${table} for each row execute function public.t1940_fail()`);
@@ -401,7 +401,7 @@ describe('a proposal is written whole (T-1940)', () => {
 
   it.each([['insert', 'ops.fx_rate'], ['insert', 'ops.approval_request'], ['update', 'ops.fx_rate'], ['insert', 'ops.approval_decision']] as const)('a failing %s on %s leaves nothing of the proposal, and the same call then succeeds', async (event, table) => {
     const by = { partyId: uuidv7(NOW), role: 'finance', subject: 'auth0|t1940' };
-    const propose = () => rates.propose('USD/ILS', 3_750_000n, by, 'T-1940 fixing', NOW);
+    const propose = () => rates.propose('USD/ILS', 3_750_000n, by, 'T-1990 fixing', NOW);
     const left = async () => (await db.query<{ rates: number; requests: number; decisions: number }>(`select (select count(*)::int from ops.fx_rate) as rates, (select count(*)::int from ops.approval_request) as requests, (select count(*)::int from ops.approval_decision) as decisions`)).rows[0]!;
     const before = await left();
     await failing(event, table, async () => expect(propose()).rejects.toThrow('t1940 injected'));

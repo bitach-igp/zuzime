@@ -194,7 +194,7 @@ describe('the approval and its effect are one (T-1894)', () => {
   });
 });
 
-describe('a proposal is written whole (T-1940)', () => {
+describe('a proposal is written whole (T-1990)', () => {
   async function failing(event: 'insert' | 'update', table: string, work: () => Promise<void>): Promise<void> {
     await db.query(`create or replace function public.t1940_fail() returns trigger language plpgsql as $$ begin raise exception 't1940 injected'; end $$`);
     await db.query(`create trigger t1940_fail before ${event} on ${table} for each row execute function public.t1940_fail()`);

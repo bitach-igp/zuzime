@@ -214,7 +214,7 @@ describe('webhooks.outbound on the events port (T-1820)', () => {
   });
 });
 
-describe('a flag change is written whole (T-1940)', () => {
+describe('a flag change is written whole (T-1990)', () => {
   const T0 = new Date('2026-11-03T10:00:00Z');
   const at = (hours: number): Date => new Date(T0.getTime() + hours * 3_600_000);
   const admin = () => ({ partyId: uuidv7(), role: 'admin' });
@@ -238,11 +238,11 @@ describe('a flag change is written whole (T-1940)', () => {
   const open = { request: 'awaiting_second_approval', decisions: 1, audit: 0 };
   const done = { request: 'approved', decisions: 2, audit: 1 };
   /** Two admins change the flag. */
-  const change = async (key: string, value: boolean, when: Date) => flags.approve((await flags.propose(key, value, admin(), 'T-1940', when)).id, admin(), when);
+  const change = async (key: string, value: boolean, when: Date) => flags.approve((await flags.propose(key, value, admin(), 'T-1990', when)).id, admin(), when);
 
-  describe('the approval and its effect are one (T-1940)', () => {
+  describe('the approval and its effect are one (T-1990)', () => {
     it.each([['esim.holafly', 'audit.entry', true], ['insurance.coverGenius', 'ops.flag_state', true], ['esim.holafly', 'ops.flag_state', false], ['ui.hebrew', 'audit.entry', false]] as const)('%s: a failing write of %s leaves the request open and the flag as it was; the same admin then switches it to %s once', async (key, table, to) => {
-      const req = await flags.propose(key, to, admin(), 'T-1940', T0);
+      const req = await flags.propose(key, to, admin(), 'T-1990', T0);
       const by = admin();
       await failing(table, async () => expect(flags.approve(req.id, by, T0)).rejects.toThrow('t1940 injected'));
       expect(await state(key, req.id)).toEqual({ on: !to, ...open });
@@ -274,7 +274,7 @@ describe('a flag change is written whole (T-1940)', () => {
     });
 
     it('a request that names another value than the one in force is refused and stays undecided', async () => {
-      const req = await flags.propose('us.openbanking1033', true, admin(), 'T-1940', T0);
+      const req = await flags.propose('us.openbanking1033', true, admin(), 'T-1990', T0);
       await db.query(`update ops.approval_request set payload = jsonb_set(payload, '{from}', 'true') where id = $1`, [req.id]);
       await expect(flags.approve(req.id, admin(), T0)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
       expect(await state('us.openbanking1033', req.id)).toEqual({ on: false, ...open });
@@ -295,17 +295,17 @@ describe('a flag change is written whole (T-1940)', () => {
 
     it('a simulator port at the approval refuses the switch-on, undecided, and never a switch-off', async () => {
       const guarded = new FlagService(db, approvals(), audit, (key) => `Flag ${key} cannot go on: its port is still a simulator`);
-      const on = await flags.propose('kyc.mdl', true, admin(), 'T-1940', T0);
+      const on = await flags.propose('kyc.mdl', true, admin(), 'T-1990', T0);
       await expect(guarded.approve(on.id, admin(), T0)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
       expect(await state('kyc.mdl', on.id)).toEqual({ on: false, ...open });
       await flags.approve(on.id, admin(), T0);
-      const off = await guarded.propose('kyc.mdl', false, admin(), 'T-1940', at(1));
+      const off = await guarded.propose('kyc.mdl', false, admin(), 'T-1990', at(1));
       await guarded.approve(off.id, admin(), at(1));
       expect(await state('kyc.mdl', off.id)).toEqual({ on: false, ...done });
     });
 
     it('a request past its time is refused and reads as expired; another kind of request is not touched', async () => {
-      const req = await flags.propose('growth.referral', true, admin(), 'T-1940', T0);
+      const req = await flags.propose('growth.referral', true, admin(), 'T-1990', T0);
       await expect(flags.approve(req.id, admin(), at(8 * 24))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'Request expired' });
       expect(await state('growth.referral', req.id)).toEqual({ on: false, ...open, request: 'expired' });
       const other = await approvals().request({ kind: 'credit_limit', subject: 't1940:flags-credit', scope: 'platform', requestedBy: admin(), payload: {} }, T0);
@@ -317,7 +317,7 @@ describe('a flag change is written whole (T-1940)', () => {
       const key = 'funding.rtp';
       const service = approvals();
       const own = new FlagService(db, service, audit);
-      const { id } = await service.request({ kind: 'flag_flip', subject: `${key}:true:default:2026-11-03`, scope: 'platform', requestedBy: admin(), payload: { key, from: false, to: true, reason: 'T-1940' } }, T0);
+      const { id } = await service.request({ kind: 'flag_flip', subject: `${key}:true:default:2026-11-03`, scope: 'platform', requestedBy: admin(), payload: { key, from: false, to: true, reason: 'T-1990' } }, T0);
       expect((await own.approve(id, admin(), T0)).status).toBe('awaiting_second_approval');
       expect(await state(key, id)).toEqual({ on: false, ...open });
       // The proposer read the request before the other decision was recorded.
@@ -327,18 +327,18 @@ describe('a flag change is written whole (T-1940)', () => {
     });
   });
 
-  describe('a proposal is written whole (T-1940)', () => {
+  describe('a proposal is written whole (T-1990)', () => {
     it.each(['ops.approval_request', 'ops.approval_decision'])('a failing write of %s leaves no request and no decision, and the same call then succeeds', async (table) => {
       const by = admin();
       const key = 'auth.orgSso';
       const when = table === 'ops.approval_request' ? T0 : at(24);
       const left = async () => (await db.query(`select 1 from ops.approval_request where subject like $1`, [`${key}:true:default:${when.toISOString().slice(0, 10)}`])).rows.length;
-      await failing(table, async () => expect(flags.propose(key, true, by, 'T-1940', when)).rejects.toThrow('t1940 injected'));
+      await failing(table, async () => expect(flags.propose(key, true, by, 'T-1990', when)).rejects.toThrow('t1940 injected'));
       expect(await left()).toBe(0);
-      const req = await flags.propose(key, true, by, 'T-1940', when);
+      const req = await flags.propose(key, true, by, 'T-1990', when);
       expect(req).toMatchObject({ status: 'awaiting_second_approval', approvals: 1 });
       // A repeat answers the same request, with no second decision; so does another admin's proposal of the same change.
-      for (const who of [by, admin()]) expect(await flags.propose(key, true, who, 'T-1940', when)).toMatchObject({ id: req.id, approvals: 1 });
+      for (const who of [by, admin()]) expect(await flags.propose(key, true, who, 'T-1990', when)).toMatchObject({ id: req.id, approvals: 1 });
       expect([await left(), await decisions(req.id)]).toEqual([1, 1]);
     });
   });
