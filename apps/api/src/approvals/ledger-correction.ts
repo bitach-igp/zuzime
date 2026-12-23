@@ -3,6 +3,7 @@
 // the key `{approvalId}:reverse`. The ledger stays insert-only: the reversal is a new journal linked by reverses_id.
 // On a card hold (T-1899) a correction never leaves the pending account below what is held: the hold is corrected while its clearing
 // or release is out of force, that correction is final, and a clearing or release stays out of force once its hold is corrected.
+// Finance lists every correction with its state (T-1808).
 import { DomainError, isUuidShape, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
 import type { AuditService } from '../audit/service.ts';
@@ -10,7 +11,8 @@ import { CLEARING_JOURNAL_KIND, lockHold } from '../cards/settlement.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
-import type { ApprovalRequest, ApprovalService, Approver } from './service.ts';
+import { iso } from '../dates.ts';
+import type { ApprovalRequest, ApprovalService, ApprovalStatus, Approver } from './service.ts';
 
 const subjectOf = (key: string) => `ledger-correction:${key}`;
 const reverseKey = (approvalId: string) => `${approvalId}:reverse`;
@@ -95,6 +97,41 @@ export interface LedgerCorrection {
   reversal?: { journalId: string; effectiveAt: string; totals: { currency: Currency; minor: bigint }[] };
 }
 
+const PAGE = 50;
+const STATUSES: readonly ApprovalStatus[] = ['pending', 'awaiting_second_approval', 'approved', 'rejected', 'expired'];
+
+/** The part of an approval request a correction is made of. */
+type Shown = Pick<ApprovalRequest, 'id' | 'payload' | 'status' | 'approvals' | 'required' | 'requestedBy' | 'expiresAt'>;
+
+interface ListRow {
+  id: string;
+  payload: Record<string, unknown>;
+  status: ApprovalStatus;
+  approvals: number;
+  required: number;
+  requested_by: string;
+  expires_at: string | Date;
+  created_at: string | Date;
+}
+
+/** Requests are ordered by when they were made, then by id. The cursor also names its status filter, so it is good for that one only. */
+interface Place {
+  at: string;
+  id: string;
+}
+const encodeCursor = (status: ApprovalStatus | undefined, p: Place): string => Buffer.from(JSON.stringify({ status: status ?? 'any', at: p.at, id: p.id })).toString('base64url');
+function decodeCursor(raw: string | undefined, status: ApprovalStatus | undefined): Place | undefined {
+  if (!raw) return undefined;
+  try {
+    const { at, id } = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { at?: unknown; id?: unknown };
+    // Exactly the shapes `encodeCursor` is given: an ISO instant in the years 1000 to 9999 and a uuid.
+    if (typeof at === 'string' && typeof id === 'string' && /^[1-9]\d{3}-/.test(at) && iso(at) === at && isUuidShape(id) && encodeCursor(status, { at, id }) === raw) return { at, id };
+  } catch {
+    // fall through
+  }
+  throw new DomainError('VALIDATION_FAILED', 'cursor is not one this API gave out for this filter');
+}
+
 export class LedgerCorrections {
   private readonly db: Database;
   private readonly approvals: ApprovalService;
@@ -154,6 +191,25 @@ export class LedgerCorrections {
     return this.view(await this.mine(approvalId));
   }
 
+  /** Every correction, newest first. An open request past its time is `expired`, whether or not that is written yet; a read writes nothing. */
+  async list(status: ApprovalStatus | undefined, cursor: string | undefined, now: Date): Promise<{ items: LedgerCorrection[]; nextCursor?: string }> {
+    const after = decodeCursor(cursor, status);
+    const r = await this.db.query<ListRow>(
+      `select t.* from (
+         select r.id, r.payload, r.required, r.requested_by, r.expires_at, r.created_at,
+                case when r.status in ('pending', 'awaiting_second_approval') and r.expires_at <= $1 then 'expired' else r.status end as status,
+                (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = 'approve') as approvals
+           from ops.approval_request r where r.kind = 'ledger_correction') t
+        where ($2::text is null or t.status = $2) and ($3::timestamptz is null or (t.created_at, t.id) < ($3::timestamptz, $4::uuid))
+        order by t.created_at desc, t.id desc limit ${PAGE + 1}`,
+      [now, status ?? null, after?.at ?? null, after?.id ?? null],
+    );
+    const rows = r.rows.slice(0, PAGE);
+    const items = await this.shown(rows.map((x) => ({ id: x.id, payload: x.payload, status: x.status, approvals: x.approvals, required: x.required, requestedBy: x.requested_by, expiresAt: iso(x.expires_at) })));
+    const last = r.rows.length > PAGE ? rows.at(-1) : undefined;
+    return { items, ...(last ? { nextCursor: encodeCursor(status, { at: iso(last.created_at), id: last.id }) } : {}) };
+  }
+
   private async mine(id: string): Promise<ApprovalRequest> {
     const req = isUuidShape(id) ? await this.approvals.get(id) : undefined;
     if (!req || req.kind !== 'ledger_correction') throw new DomainError('NOT_FOUND', 'Ledger correction not found');
@@ -179,15 +235,22 @@ export class LedgerCorrections {
   }
 
   private async view(req: ApprovalRequest): Promise<LedgerCorrection> {
-    const { journalId, reason } = req.payload as { journalId: string; reason: string };
-    const fresh = (await this.approvals.get(req.id)) ?? req;
-    const rev = await this.db.query<{ id: string; effective_at: string | Date }>('select id, effective_at from ledger.journal where idempotency_key = $1', [reverseKey(req.id)]);
-    let reversal: LedgerCorrection['reversal'];
-    if (rev.rows[0]) {
-      const t = await this.db.query<{ currency: Currency; minor: string }>('select currency, sum(amount_minor)::text as minor from ledger.posting where journal_id = $1 group by currency order by currency', [rev.rows[0].id]);
-      reversal = { journalId: rev.rows[0].id, effectiveAt: new Date(rev.rows[0].effective_at).toISOString(), totals: t.rows.map((x) => ({ currency: x.currency, minor: BigInt(x.minor) })) };
-    }
-    return { id: fresh.id, journalId, reason, status: fresh.status, approvals: fresh.approvals, required: fresh.required, requestedBy: fresh.requestedBy, expiresAt: fresh.expiresAt, ...(reversal ? { reversal } : {}) };
+    return (await this.shown([(await this.approvals.get(req.id)) ?? req]))[0]!;
+  }
+
+  /** The requests as corrections, in their order, each with its reversing journal once that is posted. */
+  private async shown(requests: readonly Shown[]): Promise<LedgerCorrection[]> {
+    const r = await this.db.query<{ key: string; id: string; effective_at: string | Date; currency: Currency; minor: string }>(
+      `select j.idempotency_key as key, j.id, j.effective_at, p.currency, sum(p.amount_minor)::text as minor
+         from ledger.journal j join ledger.posting p on p.journal_id = j.id where j.idempotency_key = any($1::text[]) group by j.id, p.currency order by p.currency`,
+      [requests.map((q) => reverseKey(q.id))],
+    );
+    return requests.map((q) => {
+      const { journalId, reason } = q.payload as { journalId: string; reason: string };
+      const legs = r.rows.filter((x) => x.key === reverseKey(q.id));
+      const reversal = legs[0] && { journalId: legs[0].id, effectiveAt: iso(legs[0].effective_at), totals: legs.map((x) => ({ currency: x.currency, minor: BigInt(x.minor) })) };
+      return { id: q.id, journalId, reason, status: q.status, approvals: q.approvals, required: q.required, requestedBy: q.requestedBy, expiresAt: q.expiresAt, ...(reversal ? { reversal } : {}) };
+    });
   }
 }
 
@@ -201,6 +264,14 @@ const financeActor = (req: HttpRequest) => {
 
 export function ledgerCorrectionHandlers(svc: LedgerCorrections): Record<string, Handler> {
   return {
+    listAdminLedgerCorrections: route(async (req) => {
+      requireStaff(req, 'finance');
+      const status = req.query['status'];
+      const known = STATUSES.find((x) => x === status);
+      if (status !== undefined && !known) throw new DomainError('VALIDATION_FAILED', `status must be one of ${STATUSES.join(', ')}`);
+      const page = await svc.list(known, req.query['cursor'], req.now);
+      return ok({ ...page, items: page.items.map(correctionBody) });
+    }),
     proposeAdminLedgerCorrection: route(async (req) => {
       const by = financeActor(req);
       const key = requireIdempotencyKey(req);

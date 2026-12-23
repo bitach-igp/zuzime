@@ -1,11 +1,22 @@
-// M14 amount: the purse to pay from (each with what is available), the sum and an optional note (member
-// text, sent as written). The balance check here is a courtesy; the server's answer on confirm counts.
-import { useEffect } from 'react';
-import { Banner, Button, Card, ListRow, Screen, TextField, Txt } from '../../src/components/index.ts';
-import { t, useLocale } from '../../src/i18n.ts';
+// M14 amount (T-1948): who it goes to, the purse to pay from, a large amount with what is available under it, and an optional note
+// (member text, sent as written). Nothing is sent from this step: Continue opens the confirm sheet, and "Request it instead" opens the
+// request screen with the same four values. The balance check here is a courtesy; the server's answer on confirm counts.
+import { useEffect, useState } from 'react';
+import { View } from 'react-native';
+import type { Currency } from '@zuz/domain';
+import { AmountEntry, isAmountProblem, problemWords } from '../../src/components/AmountEntry.tsx';
+import { NoteField } from '../../src/components/NoteField.tsx';
+import { PersonRow } from '../../src/components/PersonRow.tsx';
+import { Banner, Button, Screen } from '../../src/components/index.ts';
+import { t, useLocale, type CopyKey } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { href, useRouter } from '../../src/navigation.ts';
+import { useTheme } from '../../src/theme.ts';
 import { usePayModel } from './index.tsx';
-import { formatMoney, purseOptions, type PayModel } from './pay.model.ts';
+import { formatMoney, purseOptions, type PayModel, type Problem } from './pay.model.ts';
+
+/** What the lookup of the name can say, as the confirm sheet shows it. Typing clears the model's copy, so the screen keeps its own. */
+const ABOUT_PERSON: readonly CopyKey[] = ['pay.confirm.recipientGone', 'pay.confirm.unverified'];
 
 export default function AmountScreen() {
   return <AmountView model={usePayModel()} />;
@@ -14,33 +25,65 @@ export default function AmountScreen() {
 export function AmountView({ model }: { model: PayModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
-  useEffect(() => void model.load(), [model]);
+  const router = useRouter();
+  const th = useTheme();
+  const [person, setPerson] = useState<Problem>();
+  useEffect(() => {
+    let left = false;
+    setPerson(undefined);
+    void model.load();
+    void Promise.resolve(model.resolveRecipient()).then(() => {
+      const e = model.store.get().error;
+      if (!left && e && ABOUT_PERSON.includes(e.key)) setPerson(e);
+    });
+    return () => void (left = true);
+  }, [model]);
   const purses = purseOptions(s.accounts);
+  const spoken = (amount: string) => t('pay.amount.purseAvailable', locale, { available: `\u2068${amount}\u2069` });
+  const of = (currency: Currency) => purses.find((p) => p.currency === currency)?.available ?? { minor: 0n, currency };
+  // Dollars first, as the design has them. The currency of the address is offered too when the member holds only the other one,
+  // or there would be no way off it.
+  const offered = (['USD', 'ILS'] as const)
+    .filter((c) => purses.some((p) => p.currency === c) || (purses.length > 0 && c === s.currency))
+    .map((c) => ({ currency: c, spoken: `${t(c === 'USD' ? 'pay.amount.dollars' : 'pay.amount.shekels', locale)}, ${spoken(formatMoney(of(c), locale))}` }));
+  const amountError = s.error && isAmountProblem(s.error.key) ? s.error : undefined;
+  const otherError = amountError ? person : (s.error ?? person);
+  const empty = !s.amountText.trim();
+  // Nothing on the screen changes under a write that is out.
+  const unlessOut =
+    <A,>(change: (a: A) => void) =>
+    (a: A) => {
+      if (!model.store.get().busy) change(a);
+    };
+  const requestInstead = () => router.push(href('/pay/request', { to: s.recipient.trim(), amount: s.amountText, currency: s.currency, ...(s.note ? { note: s.note } : {}), flow: s.flow }));
   return (
-    <Screen title={t('pay.amount.title', locale)} testID="screen-pay-amount" footer={<Button label={t('common.continue', locale)} onPress={model.goConfirm} disabled={!s.amountText.trim()} testID="amount-continue" />}>
-      {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="amount-error" /> : null}
+    <Screen fill title={t('pay.amount.title', locale)} testID="screen-pay-amount">
+      {otherError ? <Banner tone="danger" body={problemWords(otherError, locale)} testID="amount-problem" /> : null}
       {s.unanswered ? <Banner tone="warning" body={t('pay.amount.unanswered', locale)} testID="amount-unanswered" /> : null}
       {s.unchecked ? <Banner tone="warning" body={t('pay.unchecked', locale)} testID="amount-unchecked" /> : null}
-      {purses.length ? (
-        <Card testID="amount-purses">
-          <Txt variant="caption" tone="secondary">
-            {t('pay.amount.purse', locale)}
-          </Txt>
-          {purses.map((p, i) => (
-            <ListRow
-              key={p.currency}
-              title={t(p.currency === 'ILS' ? 'currency.ils' : 'currency.usd', locale)}
-              subtitle={t('pay.amount.purseAvailable', locale, { available: formatMoney(p.available, locale) })}
-              {...(s.currency === p.currency ? { trailing: '✓' } : {})}
-              onPress={() => model.setCurrency(p.currency)}
-              testID={`amount-purse-${p.currency}`}
-              last={i === purses.length - 1}
-            />
-          ))}
-        </Card>
-      ) : null}
-      <TextField label={t('pay.amount.label', locale)} value={s.amountText} onChangeText={model.setAmount} keyboardType="decimal-pad" testID="amount-input" />
-      <TextField label={t('pay.amount.note', locale)} helper={t('pay.amount.noteHelper', locale)} value={s.note} onChangeText={model.setNote} maxLength={140} testID="amount-note" />
+      <PersonRow name={s.recipientName} onChange={s.busy ? undefined : () => router.push('/pay/recipient')} testID="amount-person" changeTestID="amount-change" />
+      <View style={{ flexGrow: 1, justifyContent: 'center', paddingVertical: th.space[3] }}>
+        <AmountEntry
+          currency={s.currency}
+          value={s.amountText}
+          onChangeText={model.setAmount}
+          locked={s.busy}
+          purses={offered}
+          onCurrency={model.setCurrency}
+          groupLabel={t('pay.amount.purse', locale)}
+          testPrefix="amount"
+          testID="amount-input"
+          note={s.mode === 'ready' ? spoken(formatMoney(of(s.currency), locale)) : undefined}
+          problem={amountError ? problemWords(amountError, locale) : undefined}
+          problemTestID="amount-error"
+          autoFocus
+        />
+      </View>
+      <NoteField value={s.note} onChangeText={unlessOut(model.setNote)} editable={!s.busy} testID="amount-note" />
+      <View style={{ gap: th.space[3] }}>
+        <Button label={t('common.continue', locale)} onPress={model.goConfirm} disabled={empty} testID="amount-continue" />
+        <Button label={t('pay.amount.requestInstead', locale)} variant="secondary" onPress={requestInstead} disabled={empty} testID="amount-request" />
+      </View>
     </Screen>
   );
 }
