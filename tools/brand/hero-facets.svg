@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="350" height="216" viewBox="0 0 350 216">
+  <!-- The balance card's facets (T-1944). make-hero-facets.mjs reads polygon (points, fill, fill-opacity) and path (d with
+       M and line points only, stroke, stroke-opacity, stroke-width), drawn in the order written. Nothing else is drawn. -->
+  <polygon points="350,0 350,216 214,216 278,84" fill="#04F7E8" fill-opacity="0.16"/>
+  <polygon points="350,0 278,84 196,0" fill="#FFFFFF" fill-opacity="0.07"/>
+  <path d="M196 0 278 84 214 216M278 84 350 0" fill="none" stroke="#04F7E8" stroke-opacity="0.45" stroke-width="1"/>
+</svg>
