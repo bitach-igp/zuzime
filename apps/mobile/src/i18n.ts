@@ -38,6 +38,11 @@ const en = {
   'signin.error.locked': 'This account is locked for now. Try again later or contact support.',
   'signin.error.rateLimited': 'Too many attempts. Wait a minute and try again.',
   'signin.error.phoneUnsupported': "We can't send a code to this phone number. Try a different number.",
+  'signin.social.apple': 'Continue with Apple',
+  'signin.social.google': 'Continue with Google',
+  'signin.social.notLinked': 'No member is linked to this Apple or Google account. Sign in with your passkey first, then you can add it in Settings.',
+  'signin.social.refused': 'This sign-in was not accepted. Try again, or sign in with your passkey.',
+  'signin.social.unavailable': 'Signing in with Apple or Google is unavailable right now. Sign in with your passkey.',
 
   'verify.title': 'Enter the code',
   'verify.subtitle': 'We sent a 6-digit code to {phone}.',
@@ -490,6 +495,8 @@ const en = {
   'pay.inbox.title': 'Requests',
   'pay.inbox.owed': 'You owe',
   'pay.inbox.asked': 'You asked',
+  'pay.inbox.asks': '{name} asks for {amount}',
+  'pay.inbox.askedBy': 'Asked by {name}',
   'pay.inbox.empty.title': 'No requests',
   'pay.inbox.empty.body': 'Requests you send or receive show up here for 14 days.',
   'pay.inbox.pay': 'Pay {amount}',
@@ -868,7 +875,7 @@ const en = {
   'connect.gone': 'This request has expired or was already answered. Go back to the assistant and start again.',
   'connect.revokeLater': 'You can disconnect it any time in Settings, Assistants.',
   'name.title': 'Your name',
-  'name.subtitle': 'People who pay you see your first name and the first letter of your last name.',
+  'name.subtitle': 'People who pay you, or whom you ask to pay, see your first name and the first letter of your last name.',
   'name.first': 'First name',
   'name.last': 'Last name',
   'name.lastHelper': 'Only its first letter is kept. Clear it to show your first name alone.',
@@ -1265,6 +1272,16 @@ const he: Record<CopyKey, string> = {
   'signin.error.locked': 'החשבון נעול כרגע. נסו מאוחר יותר או פנו לתמיכה.',
   'signin.error.rateLimited': 'יותר מדי ניסיונות. המתינו דקה ונסו שוב.',
   'signin.error.phoneUnsupported': 'לא ניתן לשלוח קוד למספר הטלפון הזה. נסו מספר אחר.',
+  // DRAFT, unreviewed (T-1919): joins the open Hebrew copy review.
+  'signin.social.apple': 'המשך עם Apple',
+  // DRAFT, unreviewed (T-1919): joins the open Hebrew copy review.
+  'signin.social.google': 'המשך עם Google',
+  // DRAFT, unreviewed (T-1919): joins the open Hebrew copy review.
+  'signin.social.notLinked': 'אין חבר שמקושר לחשבון Apple או Google הזה. היכנסו קודם עם מפתח הגישה, ואז אפשר להוסיף אותו בהגדרות.',
+  // DRAFT, unreviewed (T-1919): joins the open Hebrew copy review.
+  'signin.social.refused': 'הכניסה הזו לא התקבלה. נסו שוב, או היכנסו עם מפתח הגישה.',
+  // DRAFT, unreviewed (T-1919): joins the open Hebrew copy review.
+  'signin.social.unavailable': 'הכניסה עם Apple או Google לא זמינה כרגע. היכנסו עם מפתח הגישה.',
 
   'verify.title': 'הזינו את הקוד',
   'verify.subtitle': 'שלחנו קוד בן 6 ספרות אל {phone}.',
@@ -1764,6 +1781,10 @@ const he: Record<CopyKey, string> = {
   'pay.inbox.title': 'בקשות',
   'pay.inbox.owed': 'אתם חייבים',
   'pay.inbox.asked': 'ביקשתם',
+  // DRAFT, unreviewed (T-1751): joins the open Hebrew copy review.
+  'pay.inbox.asks': 'בקשה מאת {name}: {amount}',
+  // DRAFT, unreviewed (T-1751): joins the open Hebrew copy review.
+  'pay.inbox.askedBy': 'לבקשת {name}',
   'pay.inbox.empty.title': 'אין בקשות',
   'pay.inbox.empty.body': 'בקשות שאתם שולחים או מקבלים מופיעות כאן במשך 14 ימים.',
   'pay.inbox.pay': 'תשלום {amount}',
@@ -2168,7 +2189,8 @@ const he: Record<CopyKey, string> = {
   'connect.gone': 'הבקשה פגה או שכבר נענתה. חזרו לעוזר והתחילו מחדש.',
   'connect.revokeLater': 'אפשר לנתק בכל עת בהגדרות, עוזרים.',
   'name.title': 'השם שלכם',
-  'name.subtitle': 'מי שמשלם לכם רואה את השם הפרטי ואת האות הראשונה של שם המשפחה.',
+  // DRAFT, unreviewed (T-1751): joins the open Hebrew copy review.
+  'name.subtitle': 'מי שמשלם לכם, או שביקשתם ממנו לשלם, רואה את השם הפרטי ואת האות הראשונה של שם המשפחה.',
   'name.first': 'שם פרטי',
   'name.last': 'שם משפחה',
   'name.lastHelper': 'נשמרת רק האות הראשונה. מחיקה תשאיר את השם הפרטי בלבד.',

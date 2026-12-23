@@ -13,7 +13,7 @@ import { ApiError, createClient, type ApiProblem } from '@zuz/sdk';
 import type { Account, LastRecipientAnswer, MoneyWire, PaidPaymentRequest, PayApi, PaymentRequest, Split, Transfer, TransferPreview } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
-import { available, buildQr, convertedTo, createPayModel, CONTEXT_CATEGORIES, createWhoHandoff, defaultPurse, inboxView, parseAmount, parseQr, partyIdOf, problemFor, purseOptions, recipientLabel, splitPreview, whoStepsOf, QUALIFICATION_BASES, WHO_NAME_MAX, WHO_STEPS, type PayDeps } from './pay.model.ts';
+import { askedByLine, askLine, available, buildQr, convertedTo, createPayModel, CONTEXT_CATEGORIES, createWhoHandoff, defaultPurse, formatMoney, inboxView, parseAmount, parseQr, partyIdOf, problemFor, purseOptions, recipientLabel, splitPreview, whoStepsOf, QUALIFICATION_BASES, WHO_NAME_MAX, WHO_STEPS, type PayDeps } from './pay.model.ts';
 
 const ME = '11111111-1111-7111-8111-111111111111';
 const BOB = '22222222-2222-7222-8222-222222222222';
@@ -960,6 +960,51 @@ describe('requests, splits and the inbox (M16–M18)', () => {
     await m.declineRequest('r-asked');
     expect(declined).toEqual(['r-asked:decline-request-r-asked']);
     expect(inboxView(m.store.get().requests, ME).history.map((r) => r.id).sort()).toEqual(['r-asked', 'r-owed']);
+  });
+});
+
+describe('who is asking (T-1751, REQ-PAY-008)', () => {
+  const req = (requesterName?: string): PaymentRequest => ({ id: 'r-owed', requesterPartyId: BOB, payerPartyId: ME, amount: ils('5000'), ...(requesterName !== undefined ? { requesterName } : {}), status: 'open', createdAt: NOW.toISOString(), expiresAt: NOW.toISOString() });
+  const FSI = '\u2068';
+  const PDI = '\u2069';
+  const own = (v: string) => `${FSI}${v}${PDI}`;
+  const en = formatMoney(ils('5000'), 'en');
+  const he = formatMoney(ils('5000'), 'he');
+
+  it('names the requester, or a Zuz member, in both languages', () => {
+    expect(askLine(req('Avi E.'), 'en')).toBe(`${own('Avi E.')} asks for ${own(en)}`);
+    expect(askLine(req(), 'en')).toBe(`${own('A Zuz member')} asks for ${own(en)}`);
+    expect(askLine(req('Avi E.'), 'he')).toBe(`בקשה מאת ${own('Avi E.')}: ${own(he)}`);
+    expect(askLine(req(), 'he')).toBe(`בקשה מאת ${own('חבר בזוז')}: ${own(he)}`);
+    expect(askLine(req(' '), 'en')).toBe(askLine(req(), 'en'));
+  });
+
+  it('a name in the other writing direction keeps the amount readable: each is its own run, and the name cannot end its run', () => {
+    expect(askLine(req('אבי כ.'), 'en')).toBe(`${own('אבי כ.')} asks for ${own(en)}`);
+    // Direction controls in a name are dropped, so exactly the two runs of the sentence are left, one after the other.
+    for (const name of [`אבי${PDI}`, `${FSI}אבי`, '\u202eאבי', '\u2067אבי\u200f', 'אבי\n']) {
+      const line = askLine(req(name), 'en');
+      expect(line.replace(/[^\p{Cc}\p{Cf}]/gu, '')).toBe(FSI + PDI + FSI + PDI);
+      expect(line.endsWith(` asks for ${own(en)}`)).toBe(true);
+    }
+  });
+
+  it('a name with markup or a placeholder is shown as written', () => {
+    for (const name of ['<b>Avi</b>', '{amount}', '$& $1', '&amp;']) expect(askLine(req(name), 'en')).toBe(`${own(name)} asks for ${own(en)}`);
+  });
+
+  it('the history line is there only with a name', () => {
+    expect(askedByLine(req('Avi E.'), 'en')).toBe(`Asked by ${own('Avi E.')}`);
+    expect(askedByLine(req('Avi E.'), 'he')).toBe(`לבקשת ${own('Avi E.')}`);
+    expect(askedByLine(req(), 'en')).toBeUndefined();
+  });
+
+  it.each(['paid', 'declined'] as const)('a request %s keeps the name in the history', async (status) => {
+    const { api } = fakePay({ requests: [req('Avi E.')] });
+    const { m } = model(api);
+    await m.load();
+    await (status === 'paid' ? m.payRequest('r-owed') : m.declineRequest('r-owed'));
+    expect(inboxView(m.store.get().requests, ME).history).toEqual([expect.objectContaining({ id: 'r-owed', status, requesterName: 'Avi E.' })]);
   });
 });
 
