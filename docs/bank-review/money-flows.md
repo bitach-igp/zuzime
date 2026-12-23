@@ -547,6 +547,10 @@ the API's member payout, which no recording shows.
   journal and returns what was reserved (`:490-497`, `:420-423`). A rail outage keeps the money on the journal for a
   retry with the same key; a payee the rail rejects reverses it and the reserve at once (`:461-472`). A payout whose
   approval is rejected or lapses fails and returns the reserve (`:321-333`).
+- A payout whose run stopped is finished by the worker (T-2005, `PayoutService.resume`): every step has its key, so each journal below posts
+  once. The rail is asked again under the same key only within 12 hours of the `payout` journal and never once it has given a
+  reference; after that a person asks the bank, with the money still on the journal. A payout that still fails with an error a day after
+  its last step is put in front of a person. With `payouts.nium` off the sweep sends no payout that was not sent before.
 
 | Journal kind | Key | Dr | Cr | Currency |
 |---|---|---|---|---|
@@ -569,7 +573,8 @@ it is above 500,000, so a second finance member approves it; the `payout` journa
 
 Tests: TST-PO-001 (`apps/api/src/payouts/service.test.ts:75`; `apps/api/src/payouts/iban.test.ts:9-29`),
 TST-PO-002 (`apps/api/src/payouts/service.test.ts:90`, `:129`, `:150`, `:175`;
-`apps/worker/src/payouts/payout-workflow.test.ts:51`, `:88`), institution payouts
+`apps/worker/src/payouts/payout-workflow.test.ts:51`, `:88`), a payout that stopped
+(`apps/api/src/payouts/stopped.test.ts`, `apps/api/src/payouts/stopped.pg.test.ts`), institution payouts
 (`apps/api/src/payouts/handlers.test.ts:85`, `:99`, `:116`, `:128`, `:146`), and the recording's own asserts
 (`apps/demo/src/record/rec-13-14.spec.ts`).
 
@@ -656,30 +661,34 @@ A member buys an add-on from the club catalogue with their purse.
 
 | SEQ | REQ | Flag | Recording |
 |---|---|---|---|
-| SEQ-10 | REQ-MKT-001, REQ-ESIM-002, REQ-INSR-001 | none in the order path (see Open) | [REC-16 add-on purchase](https://github.com/bitach-igp/zuzime/releases/download/bank-review-recordings-2026-10-30/REC-16-addon-purchase.webm) |
+| SEQ-10 | REQ-MKT-001, REQ-ESIM-002, REQ-INSR-001 | the flag of the item's provider: `esim.airalo`, `esim.holafly`, `insurance.coverGenius` or `concierge.partner` | [REC-16 add-on purchase](https://github.com/bitach-igp/zuzime/releases/download/bank-review-recordings-2026-10-30/REC-16-addon-purchase.webm) |
 
-- The order is keyed by the member's Idempotency-Key (`apps/api/src/addons/orders.ts:93-114`;
-  `apps/api/src/app.ts:184-190`).
-- Insurance is refused unless the member acknowledged the disclosures (`apps/api/src/addons/orders.ts:98`).
+- The order is keyed by the member's Idempotency-Key (`apps/api/src/addons/orders.ts:135-191`;
+  `apps/api/src/addons/handlers.ts:22-29`).
+- The catalogue lists, and a new order buys, only an item whose provider's flag is on: one rule for both
+  (`apps/api/src/addons/provider-flag.ts`; `apps/api/src/addons/handlers.ts:14-21`; `apps/api/src/addons/orders.ts:142`).
+  An order whose flag is off is refused before an order row, a credit use or a journal exists. An order already paid
+  is answered, finished and refunded whatever the flag; one not yet charged waits in `created` while the flag is off
+  (`apps/api/src/addons/orders.ts:194-195`).
+- An eSIM order is for one eSIM (`apps/api/src/addons/orders.ts:143`).
+- Insurance is refused unless the member acknowledged the disclosures (`apps/api/src/addons/orders.ts:144`).
 - A fulfilment failure after the charge reverses the charge and restores any data credit
-  (`apps/api/src/addons/orders.ts:156-164`).
+  (`apps/api/src/addons/orders.ts:308-315`).
 
 | Journal kind | Key | Postings | Currency |
 |---|---|---|---|
 | `addon` | `addon:{orderId}:charge` | Dr member `wallet` (price); Cr `addon_payable` (cost); Cr `fee_income` (price − cost; a debit when a member credit makes the club pay part of the cost) | price currency |
 | `reversal` (on failure) | `addon:{orderId}:refund` | the charge postings negated | price currency |
 
-Source: `apps/api/src/addons/orders.ts:1-7`, `:121-138`, `:161`. Example: a $25.00 eSIM costing $20.00
+Source: `apps/api/src/addons/orders.ts:1-14`, `:239-282`, `:312`. Example: a $25.00 eSIM costing $20.00
 posts `addon_payable` $20.00 (2,000 cents) and `fee_income` $5.00 (500 cents)
-(`apps/api/src/addons/orders.test.ts:75`).
+(`apps/api/src/addons/orders.test.ts:84`).
 
-Tests: TST-MKT-001 (`apps/api/src/addons/orders.test.ts:75`), TST-ESIM-002 (`apps/api/src/addons/orders.test.ts:89`),
-the SEQ-10 compensation (`apps/api/src/addons/orders.test.ts:108`), REQ-INSR-001 (`apps/api/src/addons/orders.test.ts:125`).
+Tests: TST-MKT-001 (`apps/api/src/addons/orders.test.ts:84`), TST-ESIM-002 (`apps/api/src/addons/orders.test.ts:98`),
+the SEQ-10 compensation (`apps/api/src/addons/orders.test.ts:117`), REQ-INSR-001 (`apps/api/src/addons/orders.test.ts:134`),
+the flags and one eSIM per order (`apps/api/src/addons/orders.test.ts:545-630`, `apps/api/src/addons/handlers.test.ts`).
 
-Open: the order endpoint checks no flag (`apps/api/src/app.ts:184-190`), although `esim.airalo` and
-`insurance.coverGenius` exist and are off (`config/flags.json:45`, `:59`). Orders also create no
-`ops.transfer` row (`apps/api/src/addons/orders.ts:106`), so the monitoring job does not see them. The
-engineering lead decides both.
+The four flags are off by default (`config/flags.json:52`, `:59`, `:66`, `:73`).
 
 ## 17. Account closure refunds
 

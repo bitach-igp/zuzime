@@ -183,7 +183,9 @@ describe('TST-PO-002: cooling off, approval, settlement and reversal', () => {
     // A second member cannot approve; finance can.
     await expect(app.services.approvals.decide(req.id, { partyId: member, role: 'member' }, 'approve', now, { expectedKind: 'payout' })).rejects.toMatchObject({ code: expect.stringMatching(/FORBIDDEN|IDEMPOTENCY_CONFLICT/) });
     await app.services.approvals.decide(req.id, { partyId: '00000000-0000-7000-8000-00000000f1a1', role: 'finance' }, 'approve', now, { expectedKind: 'payout', reason: 'checked with the yeshiva' });
-    const due = await app.services.payouts.resumable(now);
+    // The request that made it may still be running: it is taken five minutes on (T-2005).
+    expect(await app.services.payouts.resumable(now)).toEqual([]);
+    const due = await app.services.payouts.resumable(new Date(now.getTime() + RETRY_AFTER_MS));
     expect(due.map((t) => t.id)).toEqual([id]);
     const run = await runPayout(app.services.payouts, await app.services.payouts.inputFor(due[0]!), 'po-big-1', now);
     expect(run.transfer.state).toBe('submitted');
@@ -981,7 +983,7 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
 
   it.each(['en', 'he'] as const)('the text carries the formatted amount and no minor units (%s)', async (language) => {
     const { t, told } = await atRail(language);
-    await (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+    await (app.services.payouts as unknown as { hold(t: unknown, reason: string, now: Date): Promise<unknown> }).hold(t, 'no_answer', now);
     expect(told('money.payout_checking')).toEqual([{ amount: text[language], transferId: t.id }]);
     expect((await hook(sim().nextWebhook((await vendorPayoutOf(t.id))!))).status).toBe(200);
     expect(told('money.payout_failed')).toEqual([{ amount: text[language], reason: 'ACCOUNT_CLOSED', transferId: t.id }]);
@@ -990,7 +992,7 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
   it('a notice that throws leaves the hold in place', async () => {
     const { t } = await atRail('en');
     const down = vi.spyOn(notifySim(), 'send').mockRejectedValue(new Error('no channel'));
-    await (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+    await (app.services.payouts as unknown as { hold(t: unknown, reason: string, now: Date): Promise<unknown> }).hold(t, 'no_answer', now);
     expect(down).toHaveBeenCalledTimes(1);
     expect(await app.services.payouts.isHeld(t)).toBe(true);
   });
@@ -1039,7 +1041,7 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
       const { partyId, t } = await atRail('en');
       await new PostgresPreferenceStore(db).set(partyId, { optOut: ['money'] }, now);
       const calls = vi.spyOn(notifySim(), 'send');
-      await (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+      await (app.services.payouts as unknown as { hold(t: unknown, reason: string, now: Date): Promise<unknown> }).hold(t, 'no_answer', now);
       expect(await app.services.payouts.fail(t, 'ACCOUNT_CLOSED', now)).toMatchObject({ state: 'failed' });
       expect(await purseOf(partyId)).toBe(200_000n);
       expect(calls).not.toHaveBeenCalled();
@@ -1049,7 +1051,7 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
       const { partyId, t } = await atRail('en');
       await new PostgresPreferenceStore(db).set(partyId, { optOut: ['money'] }, now);
       const gate = vi.spyOn(app.services.noticeGate, 'send');
-      await (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+      await (app.services.payouts as unknown as { hold(t: unknown, reason: string, now: Date): Promise<unknown> }).hold(t, 'no_answer', now);
       expect(gate).toHaveBeenCalledTimes(1);
       expect((await app.services.payouts.toBeTold(1000)).map((x) => x.id)).not.toContain(t.id);
       expect(await app.services.payouts.tellHeld(t, now)).toBe(false);
@@ -1062,7 +1064,7 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
       const devices = await app.services.identity.listDevices(partyId);
       const calls = vi.spyOn(notifySim(), 'send');
       now = atNight();
-      for (let i = 0; i < 2; i += 1) await (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+      for (let i = 0; i < 2; i += 1) await (app.services.payouts as unknown as { hold(t: unknown, reason: string, now: Date): Promise<unknown> }).hold(t, 'no_answer', now);
       expect(devices).toHaveLength(2);
       expect(calls.mock.calls.map(([m, k]) => [m.to, m.template, k])).toEqual(devices.map((d) => [d.pushToken, 'money.payout_checking', `${t.idempotencyKey}:checking:${d.deviceId}`]));
       expect((await db.query('select 1 from notify.queued_notice where party_id = $1', [partyId])).rows).toEqual([]);
@@ -1072,7 +1074,7 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
       const { partyId, t } = await atRail('en');
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const gate = vi.spyOn(app.services.noticeGate, 'send').mockRejectedValue(new Error(`no route for ${partyId}`));
-      await (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+      await (app.services.payouts as unknown as { hold(t: unknown, reason: string, now: Date): Promise<unknown> }).hold(t, 'no_answer', now);
       expect(await app.services.payouts.isHeld(t)).toBe(true);
       for (let i = 0; i < 2; i += 1) expect(await app.services.payouts.fail(t, 'ACCOUNT_CLOSED', now)).toMatchObject({ state: 'failed' });
       expect(await purseOf(partyId)).toBe(200_000n);
@@ -1284,10 +1286,10 @@ describe.each(['member', 'institution'] as const)('a %s payout ends once, and it
   const both: Pair[] = [
     ['asking', 'run', 'approve', ['settled', 'failed']],
     ['asking', 'approve', 'run', ['settled', 'failed']],
-    ['asking', 'approve', 'expire', ['settled', 'failed']],
+    ['asking', 'approve', 'expire', ['settled', 'failed', 'held']],
     ['short', 'run', 'approve', ['settled', 'failed']],
     ['waiting', 'expire', 'approve', ['failed', 'settled']],
-    ['waiting', 'approve', 'expire', ['failed', 'settled']],
+    ['waiting', 'approve', 'expire', ['failed', 'settled', 'held']],
     ['waiting', 'expire', 'reject', ['failed']],
     ['waiting', 'reject', 'expire', ['failed']],
     ['reserved', 'send', 'failed', ['failed', 'settled']],
@@ -1330,6 +1332,11 @@ describe.each(['member', 'institution'] as const)('a %s payout ends once, and it
     if (over(await l.row())) await l.ends(`${note}: swept`, !stopped);
     for (const m of msgs) await told(l.act[m](l.service()));
     await l.sweep();
+    // An attempt with no answer recorded is not repeated a week later (T-2005): the payout is held for a person, with its money on its journals.
+    if (!over(await l.row()) && !l.asked.length && (await l.service().payouts.isHeld(await l.row()))) {
+      expect((await l.journalKeys()).filter((k) => k !== 'reserve'), note).toEqual(['settle']);
+      return 'held';
+    }
     // Whatever the two messages left with the rail is paid.
     if (!over(await l.row())) await l.act.settled(l.service());
     const end = await l.ends(note);

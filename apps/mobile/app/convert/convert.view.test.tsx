@@ -484,3 +484,21 @@ describe('M11 the look of converting (T-1953, TST-UX-001)', () => {
     expect(screen.getByRole('button', { name: `${COPY[locale]['fx.swap']} ${arrow} USD` })).toBeTruthy();
   });
 });
+
+describe('M11 an amount still set aside is unfinished (T-2032)', () => {
+  const usd = { minor: '100000', currency: 'USD' };
+  const row = (id: string, state: FxListItem['state'], setAside: boolean): FxListItem => ({ id, createdAt: '2026-11-01T09:00:00Z', from: { minor: '10000', currency: 'USD' }, state, setAside });
+
+  it.each(['en', 'he'] as const)('it stands above the form, whatever its state (%s)', async (locale) => {
+    const fx = { conversions: async () => [row('s', 'not_converted', true), row('d', 'converted', true), row('n', 'not_converted', false)] } as unknown as FxApi & FxCloseApi & FxListApi;
+    const model = createFxModel({ fx, accounts: async () => ({ items: [{ id: 'a', currency: 'USD', settled: usd, holds: { minor: '0', currency: 'USD' }, available: usd }] as never }), newKey: () => 'k', now: () => new Date(0), locale });
+    render(
+      <LocaleProvider value={locale}>
+        <ConvertView model={model} />
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    const before = (a: string, b: string) => Boolean(screen.getByTestId(a).compareDocumentPosition(screen.getByTestId(b)) & Node.DOCUMENT_POSITION_FOLLOWING);
+    expect([before('fx-item-s', 'fx-amount'), before('fx-item-d', 'fx-amount'), before('fx-amount', 'fx-item-n')]).toEqual([true, true, true]);
+  });
+});

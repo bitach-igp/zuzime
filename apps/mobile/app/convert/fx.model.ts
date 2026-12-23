@@ -244,6 +244,13 @@ export function createFxModel(deps: FxDeps): FxModel {
       return false;
     }
   };
+  /** The quote ran out: it goes, the words say so, and "here is a fresh one" is said only once a fresh one stands there. */
+  const quoteAgain = async (): Promise<void> => {
+    clearQuote();
+    store.patch({ notice: { key: 'fx.ranOut' } });
+    // A closed unanswered key has words of its own, which stay.
+    if ((await fetchQuote()) && store.get().notice?.key === 'fx.ranOut') store.patch({ notice: { key: 'fx.expired' } });
+  };
   return {
     store,
     loadConversions,
@@ -281,7 +288,9 @@ export function createFxModel(deps: FxDeps): FxModel {
       const s = store.get();
       if (!s.quote) return;
       const left = secondsLeft(s.quote, deps.now());
-      if (left === 0) store.patch({ quote: undefined, convertKey: undefined, secondsLeft: 0, notice: { key: 'fx.expired' } });
+      // Nothing is said about the rate over a conversion that is being sent, or was sent and got no answer.
+      const sent = s.converting || (quotedFor !== undefined && asks.keyOf(quotedFor) !== undefined);
+      if (left === 0) store.patch({ quote: undefined, convertKey: undefined, secondsLeft: 0, ...(sent ? {} : { notice: { key: 'fx.ranOut' } }) });
       else if (left !== s.secondsLeft) store.patch({ secondsLeft: left });
     },
     async confirm() {
@@ -290,8 +299,7 @@ export function createFxModel(deps: FxDeps): FxModel {
       // Only the quote for what is typed now, by this member, is ever converted.
       if (!quotedFor || !sameAsTyped(quotedFor)) return clearQuote();
       if (secondsLeft(s.quote, deps.now()) === 0) {
-        store.patch({ notice: { key: 'fx.expired' } });
-        await fetchQuote();
+        await quoteAgain();
         return;
       }
       const ask = quotedFor;
@@ -324,12 +332,7 @@ export function createFxModel(deps: FxDeps): FxModel {
           gate.pause();
           return;
         }
-        if (p === 'expired') {
-          store.patch({ notice: { key: 'fx.expired' } });
-          clearQuote();
-          await fetchQuote();
-          return;
-        }
+        if (p === 'expired') return quoteAgain();
         // The key names another quote: this one is of no more use, and the next quote closes the key first.
         if (errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' }) && definiteRefusal(e)) return clearQuote();
         // With no answer and the key open, the screen's own line says what to do.
