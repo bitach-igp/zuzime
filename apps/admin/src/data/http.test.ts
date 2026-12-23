@@ -1,5 +1,6 @@
 // httpAdminData (T-0906, ADR-013): every call carries a fresh 5-minute staff token for the acting
 // admin, responses map to the console's shapes, and API problems become AdminDataError codes.
+import fs from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair, jwtVerify } from 'jose';
 import { money } from '@zuz/domain';
@@ -11,7 +12,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { memoryAdminData } from './memory.ts';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError } from './types.ts';
+import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -1433,5 +1434,143 @@ describe('the ledger reads (T-1809)', () => {
     const support = { subject: 's', roles: ['support', 'admin'] };
     await expect(mem.listLedgerJournals(by, undefined, support)).rejects.toMatchObject({ code: 'FORBIDDEN' });
     await expect(mem.getLedgerJournal(reversed.id, support)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+});
+
+describe('the ledger corrections (T-1810)', () => {
+  const ID = '01932e5a-0000-7000-8000-0000000f0001';
+  const JOURNAL = '01932e5a-0000-7000-8000-0000000e0001';
+  const WHO = { subject: 'fin-1', roles: ['finance'] };
+  const NOW = new Date('2026-12-23T09:00:00Z');
+  const row = { id: ID, journalId: JOURNAL, reason: 'Loaded twice', status: 'awaiting_second_approval', approvals: 1, required: 2, requestedBy: 'fin-1', expiresAt: '2026-12-30T09:00:00.000Z' };
+  const executed = { ...row, status: 'approved', approvals: 2, reversal: { journalId: ANOTHER, effectiveAt: '2026-12-23T09:00:00.000Z', totals: [{ currency: 'USD', minor: '0' }] } };
+  const input = { journalId: JOURNAL, reason: 'Loaded twice', key: 'form-key-1' };
+  const calls: { method: string; path: string; body: unknown; idem: string | null; stepUp: string | null; timed: boolean }[] = [];
+  let answer: () => Promise<Response> = async () => Response.json(row);
+
+  const make = async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    calls.length = 0;
+    return httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => WHO,
+      stepUpToken: async () => 'su',
+      fetch: async (url, init) => {
+        const h = new Headers(init?.headers);
+        const u = new URL(String(url));
+        calls.push({ method: init?.method ?? 'GET', path: u.pathname.replace(/^\/v1/, '') + u.search, body: init?.body ? JSON.parse(String(init.body)) : undefined, idem: h.get('idempotency-key'), stepUp: h.get('x-step-up'), timed: init?.signal instanceof AbortSignal });
+        return answer();
+      },
+    });
+  };
+  const writes = (data: AdminData) => [() => data.proposeLedgerCorrection(input, WHO, NOW), () => data.approveLedgerCorrection(ID, WHO, NOW), () => data.rejectLedgerCorrection(ID, 'No', WHO, NOW)];
+
+  it('lists, proposes with the attempt key, approves and rejects, each write with the step-up', async () => {
+    const data = await make();
+    answer = async () => Response.json({ items: [row, executed], nextCursor: 'c1' });
+    const reversal = { journalId: ANOTHER, effectiveAt: '2026-12-23T09:00:00.000Z' };
+    expect(await data.listLedgerCorrections({ status: 'approved', cursor: 'c0' }, WHO)).toEqual({ items: [row, { ...executed, reversal }], nextCursor: 'c1' });
+    await data.listLedgerCorrections({}, WHO);
+    answer = async () => Response.json(row, { status: 201 });
+    expect(await data.proposeLedgerCorrection(input, WHO, NOW)).toEqual(row);
+    answer = async () => Response.json(executed);
+    expect((await data.approveLedgerCorrection(ID, WHO, NOW)).reversal).toEqual(reversal);
+    answer = async () => Response.json({ ...row, status: 'rejected' });
+    expect((await data.rejectLedgerCorrection(ID, 'No', WHO, NOW)).status).toBe('rejected');
+    expect(calls).toEqual([
+      { method: 'GET', path: '/admin/ledger-corrections?status=approved&cursor=c0', body: undefined, idem: null, stepUp: null, timed: false },
+      { method: 'GET', path: '/admin/ledger-corrections', body: undefined, idem: null, stepUp: null, timed: false },
+      { method: 'POST', path: '/admin/ledger-corrections', body: { journalId: JOURNAL, reason: 'Loaded twice' }, idem: 'form-key-1', stepUp: 'su', timed: true },
+      { method: 'POST', path: `/admin/ledger-corrections/${ID}/approve`, body: undefined, idem: null, stepUp: 'su', timed: true },
+      { method: 'POST', path: `/admin/ledger-corrections/${ID}/reject`, body: { reason: 'No' }, idem: null, stepUp: 'su', timed: true },
+    ]);
+  });
+
+  it('tells the refusals of the approval apart from those of the posting, whose line is kept as the API wrote it', async () => {
+    const data = await make();
+    const line = 'The transfer of this journal is processing and has not ended: wait for its end, then correct the journal';
+    for (const [status, code, detail, mapped] of [
+      [409, 'IDEMPOTENCY_CONFLICT', line, { code: 'CONFLICT', field: undefined, message: line }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'Journal already reversed', { code: 'CONFLICT', field: 'reversed' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'This person already decided', { code: 'SAME_APPROVER' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'Request already approved', { code: 'CONFLICT', field: 'decided' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'Request already rejected', { code: 'CONFLICT', field: 'decided' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'Request expired', { code: 'CONFLICT', field: 'decided' }],
+      [403, 'FORBIDDEN', 'The proposer cannot approve their own ledger correction', { code: 'FORBIDDEN', field: 'own' }],
+      [403, 'FORBIDDEN', 'Only a finance user other than the proposer can complete this correction', { code: 'FORBIDDEN', field: 'own' }],
+      [403, 'FORBIDDEN', 'Needs one of: finance', { code: 'FORBIDDEN', field: undefined }],
+      [401, 'UNAUTHENTICATED', 'Sign in', { code: 'FORBIDDEN', field: 'session' }],
+      [404, 'NOT_FOUND', 'Ledger correction not found', { code: 'NOT_FOUND' }],
+      [422, 'VALIDATION_FAILED', 'A reason is required', { code: 'INVALID' }],
+      [429, 'RATE_LIMITED', 'slow', { code: 'CONFLICT', field: 'rate' }],
+    ] as const) {
+      answer = async () => problemOf(status, code, detail);
+      for (const write of writes(data)) {
+        const e = await write().catch((x: unknown) => x);
+        expect(e, detail).toMatchObject(mapped);
+        expect(e, detail).not.toBeInstanceOf(LedgerCorrectionOutcomeUnknownError);
+      }
+    }
+    answer = async () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
+    for (const write of writes(data)) await expect(write()).rejects.toBeInstanceOf(StepUpRequiredError);
+  });
+
+  it('reads the texts the API writes: every conflict of a decision is one of them, so any other comes from the posting', () => {
+    const src = (f: string) => fs.readFileSync(new URL(`../../../api/src/${f}`, import.meta.url), 'utf8');
+    const decisions = src('approvals/service.ts');
+    const said = [...decisions.matchAll(/DomainError\('IDEMPOTENCY_CONFLICT', (['`])(.*?)\1/g)].map((m) => m[2]);
+    expect(decisions.match(/'IDEMPOTENCY_CONFLICT'/g)).toHaveLength(said.length);
+    expect(new Set(said)).toEqual(new Set(['Request already ${r.status}', 'Request expired', 'This person already decided']));
+    expect(decisions).toContain("'The proposer cannot approve their own ledger correction'");
+    expect(src('approvals/ledger-correction.ts')).toContain("'Only a finance user other than the proposer can complete this correction'");
+    for (const f of ['approvals/ledger-correction.ts', 'ledger/post.ts']) expect(src(f), f).toContain("'Journal already reversed'");
+  });
+
+  it('a write with no clear answer has an unknown outcome, and a list with none is unavailable', async () => {
+    const data = await make();
+    for (const a of [async () => Promise.reject(new TypeError('fetch failed')), async () => problemOf(500, 'INTERNAL', 'x'), async () => new Response('<html></html>', { status: 504 }), async () => new Response('<html></html>', { status: 403 }), async () => new Response('<html>', { status: 200 }), async () => Response.json({}), async () => Response.json({ items: [{}] })]) {
+      answer = a;
+      for (const write of writes(data)) await expect(write()).rejects.toBeInstanceOf(LedgerCorrectionOutcomeUnknownError);
+      await expect(data.listLedgerCorrections({}, WHO)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    }
+    answer = async () => problemOf(403, 'FORBIDDEN', 'Needs one of: finance');
+    await expect(data.listLedgerCorrections({}, WHO)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    answer = async () => problemOf(422, 'VALIDATION_FAILED', 'cursor');
+    await expect(data.listLedgerCorrections({ cursor: 'x' }, WHO)).rejects.toMatchObject({ code: 'INVALID' });
+  });
+
+  it('the memory binding posts one reversal at the second other approval, none at the first', async () => {
+    const mem = memoryAdminData();
+    const [ann, ben, cat] = ['fin-a', 'fin-b', 'fin-c'].map((subject) => ({ subject, roles: ['finance'] }));
+    const target = (await mem.listLedgerJournals({ by: 'partyId', id: NOA }, undefined, WHO)).items.find((j) => !j.reversedById && !j.reversesId)!;
+    const made = await mem.proposeLedgerCorrection({ journalId: target.id, reason: 'Loaded twice', key: 'form-key-1' }, ann!, NOW);
+    expect(made).toMatchObject({ status: 'awaiting_second_approval', approvals: 0, required: 2, requestedBy: 'fin-a' });
+    expect(await mem.proposeLedgerCorrection({ journalId: target.id, reason: 'Again', key: 'form-key-1' }, ann!, NOW)).toEqual(made);
+    const other = await mem.proposeLedgerCorrection({ journalId: target.id, reason: 'Same one', key: 'form-key-2' }, ann!, NOW);
+    await expect(mem.approveLedgerCorrection(made.id, ann!, NOW)).rejects.toMatchObject({ code: 'FORBIDDEN', field: 'own' });
+    const first = await mem.approveLedgerCorrection(made.id, ben!, NOW);
+    expect([first.approvals, first.status, first.reversal]).toEqual([1, 'awaiting_second_approval', undefined]);
+    expect((await mem.getLedgerJournal(target.id, WHO)).reversedById).toBeUndefined();
+    await expect(mem.approveLedgerCorrection(made.id, ben!, NOW)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    const second = await mem.approveLedgerCorrection(made.id, cat!, NOW);
+    expect([second.approvals, second.status]).toEqual([2, 'approved']);
+    const reversal = await mem.getLedgerJournal(second.reversal!.journalId, WHO);
+    expect(reversal.reversesId).toBe(target.id);
+    expect(reversal.postings.map((p) => [p.accountId, p.amount.minor])).toEqual(target.postings.map((p) => [p.accountId, -p.amount.minor]));
+    expect((await mem.getLedgerJournal(target.id, WHO)).reversedById).toBe(reversal.id);
+    expect(await mem.approveLedgerCorrection(made.id, ben!, NOW)).toEqual(second);
+
+    // A second correction of the same journal is approved and posts nothing.
+    await mem.approveLedgerCorrection(other.id, ben!, NOW);
+    await expect(mem.approveLedgerCorrection(other.id, cat!, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: 'reversed' });
+    const listed = (await mem.listLedgerCorrections({ status: 'approved' }, WHO)).items;
+    expect(listed.map((c) => [c.id, c.reversal?.journalId])).toEqual([[other.id, undefined], [made.id, reversal.id]]);
+    await expect(mem.proposeLedgerCorrection({ journalId: target.id, reason: 'r', key: 'form-key-3' }, ann!, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: 'reversed' });
+
+    const third = await mem.proposeLedgerCorrection({ journalId: reversal.id, reason: 'r', key: 'form-key-4' }, ann!, NOW);
+    expect((await mem.rejectLedgerCorrection(third.id, 'Withdrawn', ann!, NOW)).status).toBe('rejected');
+    await expect(mem.approveLedgerCorrection(third.id, ben!, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: 'decided' });
+    await expect(mem.listLedgerCorrections({}, { subject: 's', roles: ['admin'] })).rejects.toMatchObject({ code: 'FORBIDDEN' });
   });
 });

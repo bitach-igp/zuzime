@@ -1,10 +1,12 @@
 // One ledger journal (T-1809, REQ-LED-001): its kind, times and links, each posting with its account's owner and signed amount, and the
-// sum per currency, which is zero in every journal; one that is not shows a red line. Read only, for Zuz finance. The kind and the
-// account types are shown as text.
+// sum per currency, which is zero in every journal; one that is not shows a red line. The kind and the account types are shown as text.
+// Finance proposes the reversal of a journal here, unless it is already reversed (T-1810). For Zuz finance.
+import { randomUUID } from 'node:crypto';
 import { isUuidShape } from '@zuz/domain';
 import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../src/data/index.ts';
 import { AdminDataError, type LedgerJournal } from '../../../src/data/types.ts';
+import { canPropose, CORRECTIONS_ACTION, CORRECTIONS_HREF, REASON_MAX } from '../../../src/ledger/corrections.ts';
 import { at, journalHref, ledgerErrorWords, listHref, ownerOf, signed, sumsOf, unbalanced, type Owner } from '../../../src/ledger/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 
@@ -27,9 +29,10 @@ function OwnerCell({ owner }: { owner: Owner }) {
 export default async function JournalPage({ params }: { params: Promise<{ journalId: string }> }) {
   const { journalId } = await params;
   if (!isUuidShape(journalId)) notFound();
+  const actor = await currentActor();
   let j: LedgerJournal;
   try {
-    j = await (await getAdminData()).getLedgerJournal(journalId, await currentActor());
+    j = await (await getAdminData()).getLedgerJournal(journalId, actor);
   } catch (e) {
     if (!(e instanceof AdminDataError)) throw e;
     if (e.code === 'NOT_FOUND') notFound();
@@ -113,6 +116,25 @@ export default async function JournalPage({ params }: { params: Promise<{ journa
           ))}
         </tfoot>
       </table>
+      {canPropose(j, actor) ? (
+        <form method="post" action={CORRECTIONS_ACTION} className="card" aria-label="Propose a reversal">
+          <h2>Propose a reversal</h2>
+          <p className="muted">
+            Two other finance people approve it, and then one new journal is posted that cancels every amount above. This journal stays as it is. <a href={CORRECTIONS_HREF}>Look at the list of corrections</a> first: one may already be waiting for it.
+          </p>
+          <input type="hidden" name="action" value="propose" />
+          <input type="hidden" name="journalId" value={j.id} />
+          <input type="hidden" name="key" value={randomUUID()} />
+          <label>
+            Reason
+            <br />
+            <input name="reason" dir="auto" size={60} maxLength={REASON_MAX} required />
+          </label>{' '}
+          <button type="submit" className="primary">
+            Propose a reversal
+          </button>
+        </form>
+      ) : null}
     </>
   );
 }

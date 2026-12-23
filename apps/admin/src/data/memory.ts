@@ -4,7 +4,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
+import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -675,7 +675,7 @@ export function memoryAdminData(): AdminData {
 
     ...memoryTeam(log),
     ...memoryLegal(log),
-    ...memoryLedger(customers[0]!.partyId, customers[1]!.partyId),
+    ...memoryLedger(customers[0]!.partyId, customers[1]!.partyId, log),
 
     async staffAudit(staffId, by) {
       requireAuditReader(by);
@@ -1018,7 +1018,12 @@ function memoryFx(log: (actor: AdminActor, action: string, subject: string, now:
 }
 
 // The ledger explorer (T-1809): a gift between two members with its reversal, and enough loads for a second page. Newest first.
-function memoryLedger(noa: string, dana: string): Pick<AdminData, 'getLedgerJournal' | 'listLedgerJournals'> {
+// Its corrections (T-1810): the proposer never approves, the second other approval posts the reversal, and one is waiting for its second.
+function memoryLedger(
+  noa: string,
+  dana: string,
+  log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void,
+): Pick<AdminData, 'getLedgerJournal' | 'listLedgerJournals' | 'listLedgerCorrections' | 'proposeLedgerCorrection' | 'approveLedgerCorrection' | 'rejectLedgerCorrection'> {
   const PAGE = 50;
   const uuid = (tail: string) => `01932e5a-0000-7000-8000-${tail.padStart(12, '0')}`;
   const leg = (account: string, accountType: string, ownerPartyId: string, minor: bigint): LedgerPosting => ({ accountId: uuid(account), accountType, ownerPartyId, amount: money(minor, 'ILS') });
@@ -1037,7 +1042,67 @@ function memoryLedger(noa: string, dana: string): Pick<AdminData, 'getLedgerJour
   const requireFinance = (by: AdminActor) => {
     if (!by.roles.includes('finance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz finance reads the ledger');
   };
+  type Correction = { row: LedgerCorrectionRow; key: string; approvers: string[] };
+  const week = 7 * 86_400_000;
+  const corrections: Correction[] = [
+    { key: 'seed', approvers: ['fin-3'], row: { id: uuid('f0001'), journalId: uuid('e3000'), reason: 'The bank file listed this load twice', status: 'awaiting_second_approval', approvals: 1, required: 2, requestedBy: 'fin-2', expiresAt: new Date(Date.now() + week).toISOString() } },
+  ];
+  const shown = ({ row }: Correction, now: Date): LedgerCorrectionRow => structuredClone(row.status === 'awaiting_second_approval' && row.expiresAt <= now.toISOString() ? { ...row, status: 'expired' } : row);
+  const decidable = (id: string, by: AdminActor, now: Date): Correction => {
+    requireFinance(by);
+    const c = corrections.find((x) => x.row.id === id);
+    if (!c) throw new AdminDataError('NOT_FOUND', 'Ledger correction not found');
+    const { status } = shown(c, now);
+    if (status === 'rejected' || status === 'expired') throw new AdminDataError('CONFLICT', `Request ${status}`, 'decided');
+    return c;
+  };
+  const post = ({ row }: Correction, by: AdminActor, now: Date): void => {
+    if (row.reversal) return;
+    const target = journals.find((j) => j.id === row.journalId)!;
+    if (target.reversedById) throw new AdminDataError('CONFLICT', 'Journal already reversed', 'reversed');
+    const at = now.toISOString();
+    const id = uuid(`e5${String(journals.length).padStart(3, '0')}`);
+    journals.unshift({ id, kind: 'reversal', effectiveAt: at, createdAt: at, ...(target.transferId ? { transferId: target.transferId } : {}), reversesId: target.id, postings: target.postings.map((p) => ({ ...p, amount: money(-p.amount.minor, p.amount.currency) })) });
+    target.reversedById = id;
+    row.reversal = { journalId: id, effectiveAt: at };
+    log(by, 'ledger_correction.execute', target.id, now, row.reason);
+  };
   return {
+    async listLedgerCorrections({ status, cursor }, by) {
+      requireFinance(by);
+      if (cursor) throw new AdminDataError('INVALID', 'The cursor is not one of this list');
+      return { items: corrections.map((c) => shown(c, new Date())).filter((c) => !status || c.status === status) };
+    },
+    async proposeLedgerCorrection({ journalId, reason, key }, by, now) {
+      requireFinance(by);
+      const again = corrections.find((c) => c.key === key);
+      if (again) return shown(again, now);
+      const target = journals.find((j) => j.id === journalId.toLowerCase());
+      if (!target) throw new AdminDataError('NOT_FOUND', 'Journal not found');
+      if (target.reversedById) throw new AdminDataError('CONFLICT', 'Journal already reversed', 'reversed');
+      const made: Correction = { key, approvers: [], row: { id: uuid(`f${String(corrections.length + 1).padStart(4, '0')}`), journalId: target.id, reason, status: 'awaiting_second_approval', approvals: 0, required: 2, requestedBy: by.subject, expiresAt: new Date(now.getTime() + week).toISOString() } };
+      corrections.unshift(made);
+      return shown(made, now);
+    },
+    async approveLedgerCorrection(id, by, now) {
+      const c = decidable(id, by, now);
+      if (c.row.requestedBy === by.subject) throw new AdminDataError('FORBIDDEN', 'The proposer cannot approve their own ledger correction', 'own');
+      if (c.row.status !== 'approved') {
+        if (c.approvers.includes(by.subject)) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
+        c.approvers.push(by.subject);
+        c.row.approvals = c.approvers.length;
+        if (c.row.approvals >= c.row.required) c.row.status = 'approved';
+      }
+      if (c.row.status === 'approved') post(c, by, now);
+      return shown(c, now);
+    },
+    async rejectLedgerCorrection(id, _reason, by, now) {
+      const c = decidable(id, by, now);
+      if (c.row.status === 'approved') throw new AdminDataError('CONFLICT', 'Request already approved', 'decided');
+      if (c.approvers.includes(by.subject)) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
+      c.row.status = 'rejected';
+      return shown(c, now);
+    },
     async getLedgerJournal(id, by) {
       requireFinance(by);
       const j = journals.find((x) => x.id === id.toLowerCase());
