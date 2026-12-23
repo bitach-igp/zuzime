@@ -199,6 +199,22 @@ describe('routing on the session', () => {
     expect(unanswered.get().items).toEqual([]);
   });
 
+  it('signing out forgets the answer to an eSIM purchase and to a lost-card report (T-1958)', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { latePurchase } = await import('./club/esim.model.ts');
+    const { lateReport } = await import('./card/card.model.ts');
+    const deps = createRootDeps(config);
+    const router = memoryRouter('/');
+    deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+    const { rerender } = render(<RootLayoutView deps={deps} router={router} segments={['(tabs)', 'home']} />);
+    latePurchase.set({ failed: true });
+    lateReport.set({ answer: { cardId: 'c', failed: true, physical: false } });
+    deps.session.signOut();
+    rerender(<RootLayoutView deps={deps} router={router} segments={['(auth)', 'sign-in']} />);
+    expect(latePurchase.get()).toEqual({});
+    expect(lateReport.get()).toEqual({});
+  });
+
   it('signing out drops the pending payment, so the next member finds none; a launch still restoring keeps it (T-1769)', async () => {
     const { RootLayoutView, createRootDeps } = await layoutFor('preview');
     const { pendingLoad } = await import('../src/pending-load.ts');

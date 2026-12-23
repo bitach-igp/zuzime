@@ -7,6 +7,7 @@ import { useNow } from '../../src/clock.ts';
 import { Banner, Button, Card, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
 import { onward, t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { available, createFxModel, fmt, markupPercent, other, type FxModel } from './fx.model.ts';
 
 export function useFxModel(): FxModel {
@@ -29,7 +30,10 @@ export function ConvertView({ model }: { model: FxModel }) {
     const id = setInterval(() => model.tick(), 1000);
     return () => clearInterval(id);
   }, [model, s.quote]);
-  if (s.mode === 'loading') {
+  // A result ends the flow (T-1958). The balances are read again behind it, which never takes the way out away.
+  // While the conversion is out, back waits for its answer.
+  const leave = useFlowEnd(s.converting ? { href: FLOW_HOME, blocked: true } : s.result ? { href: FLOW_HOME } : {});
+  if (s.mode === 'loading' && !s.result) {
     return (
       <Screen title={t('fx.title', locale)} testID="screen-convert">
         <Skeleton />
@@ -37,7 +41,10 @@ export function ConvertView({ model }: { model: FxModel }) {
     );
   }
   const footer = s.result ? (
-    <Button label={t('fx.again', locale)} variant="secondary" onPress={model.reset} testID="fx-again" />
+    <>
+      <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" />
+      <Button label={t('fx.again', locale)} variant="secondary" onPress={model.reset} testID="fx-again" />
+    </>
   ) : s.quote ? (
     <Button label={t('fx.confirm', locale)} onPress={() => void model.confirm()} loading={s.busy} testID="fx-confirm" />
   ) : (
@@ -48,13 +55,15 @@ export function ConvertView({ model }: { model: FxModel }) {
       {s.needsStepUp ? <Banner tone="info" body={t('fx.stepUp', locale)} testID="fx-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fx-error" /> : null}
       {s.notice ? <Banner tone={s.result ? 'success' : 'warning'} body={t(s.notice.key, locale, s.notice.vars)} testID="fx-notice" /> : null}
-      <Card>
-        <Txt variant="caption" tone="secondary">
-          {t('fx.from', locale)}: {s.from} · {t('pay.home.balance', locale)} {fmt(available(s.accounts, s.from), locale)}
-        </Txt>
-        <Button label={`${t('fx.swap', locale)} ${onward(locale).arrow} ${other(s.from)}`} variant="tertiary" onPress={model.swap} testID="fx-swap" />
-        <TextField label={t('fx.amount.label', locale)} value={s.amountText} onChangeText={model.setAmount} keyboardType="decimal-pad" testID="fx-amount" />
-      </Card>
+      {s.result ? null : (
+        <Card>
+          <Txt variant="caption" tone="secondary">
+            {t('fx.from', locale)}: {s.from} · {t('pay.home.balance', locale)} {fmt(available(s.accounts, s.from), locale)}
+          </Txt>
+          <Button label={`${t('fx.swap', locale)} ${onward(locale).arrow} ${other(s.from)}`} variant="tertiary" onPress={model.swap} testID="fx-swap" />
+          <TextField label={t('fx.amount.label', locale)} value={s.amountText} onChangeText={model.setAmount} keyboardType="decimal-pad" testID="fx-amount" />
+        </Card>
+      )}
       {s.quote ? (
         <Card testID="fx-quote-card">
           <Txt variant="title2">{t('fx.total', locale, { total: fmt(s.quote.total, locale) })}</Txt>

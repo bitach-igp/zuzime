@@ -63,6 +63,10 @@ describe('the operation list', () => {
 });
 
 describe('legal.consentRequired', () => {
+  it('both operations that make a card for a member are gated (T-1777)', () => {
+    expect(CONSENT_GATED_OPERATIONS).toEqual(expect.arrayContaining(['orderPhysicalCard', 'replaceVirtualCard']));
+  });
+
   it('flag on with no document published: not blocked', async () => {
     expect(code(await post(noDocs, members['ava']!.noDocsToken, '/transfers', {}))).not.toBe('CONSENT_REQUIRED');
   });
