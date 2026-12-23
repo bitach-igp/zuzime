@@ -2,7 +2,8 @@
 // the member has never paid waits two hours, during which the sender may cancel. The hold reserves the
 // money: wallet → pending on the sender's side under `{key}:hold`, so it cannot be spent twice while it
 // waits. A cancel reverses that journal; the release, by the worker when the two hours pass, posts
-// pending(sender) → wallet(recipient) under `{key}:release` and the send settles as any other.
+// pending(sender) → wallet(recipient) under `{key}:release` and the send settles as any other. Only one of
+// the two journals is ever posted (T-1994): each is posted under the lock of the transfer's row (`endsOnce`).
 import { DomainError, type Currency, type Money } from '@zuz/domain';
 import type { Database, SqlClient } from '../db.ts';
 import type { AccountService } from '../ledger/accounts.ts';
@@ -18,6 +19,8 @@ export const HOLD_THRESHOLD_MINOR: Readonly<Record<Currency, bigint>> = { ILS: 5
 export const HOLD_JOURNAL_KIND = 'p2p_hold';
 export const RELEASE_JOURNAL_KIND = 'p2p_release';
 export { holdKey, releaseKey };
+/** The journal that returns a hold to the sender. */
+const returnKey = (workflowId: string): string => `${holdKey(workflowId)}:reversal`;
 
 export class P2pHoldService {
   private readonly db: Database;
@@ -100,7 +103,21 @@ export class P2pHoldService {
 
   /** True when the hold's money was already returned to the sender (a cancel that reversed it and died before the cancel was recorded). */
   async holdReversed(workflowId: string): Promise<boolean> {
-    return (await this.db.query(`select 1 from ledger.journal where idempotency_key = $1`, [`${holdKey(workflowId)}:reversal`])).rows.length > 0;
+    return (await this.db.query(`select 1 from ledger.journal where idempotency_key = $1`, [returnKey(workflowId)])).rows.length > 0;
+  }
+
+  /**
+   * The guard of the journal that ends a hold, in its posting transaction (T-1994): under the lock of the transfer's row the send is still
+   * held and the other end's journal is not posted. A `pending` send has its release journal, which answers before this guard. Lock order: the
+   * transfer's row, then the balance rows; no other lock is taken.
+   */
+  endsOnce(transfer: Transfer, end: 'release' | 'cancel'): (tx: SqlClient) => Promise<void> {
+    return async (tx) => {
+      const state = (await tx.query<{ state: string }>('select state from ops.transfer where id = $1 for update', [transfer.id])).rows[0]?.state;
+      const other = end === 'release' ? returnKey(transfer.idempotencyKey) : releaseKey(transfer.idempotencyKey);
+      if ((await tx.query('select 1 from ledger.journal where idempotency_key = $1', [other])).rows.length > 0) throw new DomainError('IDEMPOTENCY_CONFLICT', end === 'release' ? 'The hold was already returned to the sender' : 'The hold was already released to the recipient');
+      if (state !== 'pending_hold') throw new DomainError('IDEMPOTENCY_CONFLICT', `Cannot ${end} a transfer that is ${state ?? 'missing'}`);
+    };
   }
 
   /** The two hours passed: the reserved money goes to the recipient and the send settles. */
@@ -122,19 +139,29 @@ export class P2pHoldService {
         { accountId: to, currency, amountMinor: -transfer.amount.minor },
       ],
       metadata: { workflowId, heldUntil: transfer.holdReleasesAt },
-    });
+    }, this.endsOnce(transfer, 'release'));
     // A pending row already left its hold (a release that died before it settled): the journal above is the one already posted, and only the settle is left.
     const released = transfer.state === 'pending' ? transfer : await this.transfers.apply(transfer.id, 'release_hold', now, { reason: 'hold expired' });
     return this.transfers.apply(released.id, 'settle', now, { journalId: journal.id });
   }
 
-  /** The sender takes it back while it waits: the hold journal is reversed and the transfer cancelled. Idempotent. */
+  /**
+   * The sender takes it back while it waits: the hold journal is reversed and the transfer cancelled, carrying both journals. Idempotent: a
+   * hold already returned is only recorded, and a cancel that another run recorded meanwhile is the answer.
+   */
   async cancel(transferId: string, partyId: string, now: Date): Promise<Transfer> {
     const t = await this.transfers.get(transferId);
     if (!t || !isLedgerSend(t) || t.fromPartyId !== partyId) throw new DomainError('NOT_FOUND', 'Transfer not found');
     if (t.state === 'cancelled') return t;
     if (t.state !== 'pending_hold') throw new DomainError('IDEMPOTENCY_CONFLICT', `Cannot cancel a transfer that is ${t.state}`);
-    if (t.journalId) await this.ledger.reverse(t.journalId, `${holdKey(t.idempotencyKey)}:reversal`);
-    return this.transfers.apply(t.id, 'cancel', now, { reason: 'member cancelled' });
+    const guard = this.endsOnce(t, 'cancel');
+    try {
+      const returned = t.journalId ? await this.ledger.reverse(t.journalId, returnKey(t.idempotencyKey), { guard }) : undefined;
+      return await this.transfers.apply(t.id, 'cancel', now, { reason: 'member cancelled', guard, ...(returned ? { reversalJournalId: returned.id } : {}) });
+    } catch (e) {
+      const found = await this.transfers.get(t.id);
+      if (found?.state === 'cancelled') return found;
+      throw e;
+    }
   }
 }
