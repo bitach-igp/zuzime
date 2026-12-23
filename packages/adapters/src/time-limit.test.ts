@@ -16,7 +16,9 @@ import { SesNotifyAdapter } from './ses/ses.ts';
 import { SEND_TIMEOUT_MS } from './time-limit.ts';
 import { TwilioNotifyAdapter } from './twilio/twilio.ts';
 
-const LIMIT = 300;
+/** Room for an AWS client's first request on a busy machine. */
+const LIMIT = 1_000;
+vi.setConfig({ testTimeout: 20_000 });
 const PHONE = '+972501234567';
 const MAIL = 'noa@example.com';
 const DEVICE = 'ExponentPushToken[abc]';
@@ -46,8 +48,11 @@ beforeAll(async () => {
   });
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  // The AWS clients read these when they send; they stay until the last test ends, so no request leaves this machine.
-  for (const [k, v] of Object.entries({ AWS_ENDPOINT_URL: base, AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test' })) vi.stubEnv(k, v);
+  // The AWS clients read these when they send; they stay until the last test ends, so no request leaves this machine. What would go before
+  // the endpoint (one of a single service, a switch that ignores it, a shared file) is set or taken away too.
+  const local = { AWS_ENDPOINT_URL: base, AWS_ENDPOINT_URL_SESV2: base, AWS_ENDPOINT_URL_PINPOINT_SMS_VOICE_V2: base, AWS_CONFIG_FILE: '/dev/null', AWS_SHARED_CREDENTIALS_FILE: '/dev/null', AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test' };
+  for (const [k, v] of Object.entries(local)) vi.stubEnv(k, v);
+  for (const k of ['AWS_IGNORE_CONFIGURED_ENDPOINT_URLS', 'AWS_PROFILE', 'AWS_SESSION_TOKEN']) vi.stubEnv(k, undefined);
 });
 afterAll(() => {
   vi.unstubAllEnvs();

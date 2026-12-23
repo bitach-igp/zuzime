@@ -6,7 +6,8 @@
 
 /**
  * How long one request may take, the reading of its answer included. It is under the ten seconds the API gives its open requests at a
- * shutdown (`DRAIN_MS` in apps/api/src/main.ts), so a request that waits on a provider still gets its answer.
+ * shutdown (`DRAIN_MS` in apps/api/src/main.ts), so a call that waits on one provider request can still answer; one that makes several in
+ * turn may not.
  */
 export const SEND_TIMEOUT_MS = 8_000;
 
