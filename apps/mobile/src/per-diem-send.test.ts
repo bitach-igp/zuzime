@@ -1275,7 +1275,6 @@ describe('TST-PAY-005 I: the purse and the browser lock (T-1974)', () => {
       const w = world();
       const session = memorySession('device-1');
       session.signIn(tokens(MEMBER));
-      let sends!: PerDiemSends;
       const locks = {
         request: (name: string, _o: unknown, callback: (lock: unknown) => Promise<unknown>) => {
           session.signOut();
@@ -1284,7 +1283,7 @@ describe('TST-PAY-005 I: the purse and the browser lock (T-1974)', () => {
           return answer(() => callback({ name }));
         },
       } as unknown as WebLocks;
-      sends = createPerDiemSends({ api: w.api, openSends: createOpenSends(w.d.store), session, locks });
+      const sends: PerDiemSends = createPerDiemSends({ api: w.api, openSends: createOpenSends(w.d.store), session, locks });
       const paid = vi.fn(run);
       await expect(sends.pass(paid)).rejects.toMatchObject({ why: 'signed_out' });
       expect(paid).not.toHaveBeenCalled();
