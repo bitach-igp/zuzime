@@ -66,7 +66,7 @@ import { RELEASE_CYCLE_MS as ACH_RELEASE_CYCLE_MS, ReleaseHoldsJob } from './wal
 export const WEBHOOK_REPLAY_CYCLE_MS = 60_000;
 /** The outbox drain (T-0687): messages reach the event sink within seconds; the claim is `skip locked`, so two workers never share a row. */
 export const OUTBOX_PUBLISH_CYCLE_MS = 10_000;
-/** Queued notices (T-1852): one that waited for the end of quiet hours goes out within a minute of it. */
+/** Queued notices (T-1852): the first run after the end of quiet hours starts within a minute of it. */
 export const NOTICE_RELEASE_CYCLE_MS = 60_000;
 /** The most notices one run takes; the next run goes on with the rest. */
 export const NOTICE_RELEASE_BATCH = 200;
@@ -232,7 +232,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   // Proposal notices (T-1872): one notice per member for the assistant proposals waiting on them, inside per-member limits.
   // In quiet hours a push goes at once; an SMS waits for the end of them, and so does a member whose attempt failed.
   const intentNotices = new NotifyIntentsJob({ db, flags: s.flags, identity: s.identity, port: () => (registry.bindingFor('notify', market) ? registry.resolve<NotifyPort>('notify', market) : undefined), clock });
-  // Queued notices (T-1852): what `NoticeGate` stored for the end of quiet hours. A stored notice carries no market, so the job is the club's: any worker releases
+  // Queued notices (T-1852): what `NoticeGate` stored for the end of quiet hours, and a text the provider did not take the first time. A stored notice carries no market, so the job is the club's: any worker releases
   // any notice, through its own market's `notify` binding, read when the run starts. A notice that fails stays queued and is counted; a run that cannot read the
   // queue throws. The gate starts no notice after a minute, so with a slow provider a run ends then, after the send it is in.
   const releaseNotices = async () => {

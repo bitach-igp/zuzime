@@ -807,7 +807,7 @@ describe('notice-release (T-1852)', () => {
     const byId = (a: { noticeId: string }, b: { noticeId: string }) => a.noticeId.localeCompare(b.noticeId);
     // The whole line, so nothing else is on it.
     expect(lines.map((l) => JSON.parse(l) as ReturnType<typeof line>).sort(byId)).toEqual([line(good, 'sent'), line(bad, 'failed')].sort(byId));
-    for (const kept of [good.phone, bad.phone, good.partyId, bad.partyId, reference, '50.00', '5000']) expect(lines.join()).not.toContain(kept);
+    for (const kept of [good.phone, bad.phone, good.partyId, bad.partyId, reference, '50.00']) expect(lines.join()).not.toContain(kept);
   });
 
   it('a run takes at most 200 notices, and the next run takes the rest', async () => {

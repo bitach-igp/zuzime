@@ -51,7 +51,7 @@ their own flag checks.
 | `auto-reload` | `wallet/auto-reload-job` | 15 min |
 | `agent-expire-intents` | `agent/expire-intents` | 15 min |
 | `agent-notify-intents` | `apps/api` `intents/notices` (tells a member that assistant proposals are waiting: template `agent.intent`, push, else SMS; in quiet hours a push goes at once, while an SMS waits for the end of them, and so does everything for a member whose attempt failed; per member at most one attempt per 10 min, 10 attempts and 3 SMS per 24 h; T-1872) | 1 min |
-| `notice-release` | `apps/api` `notify/gate` (sends the notices that waited for the end of quiet hours, at most 200 a run; the queue has no market, so any worker releases any notice through its own market's `notify` binding; one log line per notice with its id, template and outcome; T-1852) | 1 min |
+| `notice-release` | `apps/api` `notify/gate` (sends the notices that waited for the end of quiet hours and the texts to be tried again, at most 200 a run; the queue has no market, so any worker releases any notice through its own market's `notify` binding; a log line names a notice's id, template and outcome; T-1852) | 1 min |
 | `monitoring` | `monitoring/job` | 1 h |
 | `card-release-holds` | `cards/release-holds` | 1 h |
 | `esim-usage` | `esim/usage` | 1 h |
