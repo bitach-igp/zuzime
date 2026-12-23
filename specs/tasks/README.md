@@ -1158,7 +1158,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1778](T-1778.md) | CRD | The app offers a new virtual card after one is closed (after T-1777, T-1772; reviewer-money) | REQ-CRD-001, REQ-CRD-004, REQ-CRD-011 | phase 1 · BUILT 2026-12-23 (#1396) |
 | [T-1779](T-1779.md) | CRD | The full delivery address of a physical card reaches the issuing port, and nowhere else (reviewer-money) | REQ-CRD-009, REQ-CRD-010 | phase 1 · BUILT 2026-12-22 (#1255) |
 | [T-1927](T-1927.md) | CRD | A member has one physical card order at a time (after T-1779; reviewer-money) | REQ-CRD-009, REQ-CRD-010 | phase 1 · BUILT 2026-12-22 (#1323) |
-| [T-1780](T-1780.md) | WAL | A payer enrolled at more than one institution names the one a payment-page load goes through: optional `enrolmentId` on `POST /loads` (reviewer-money) | REQ-WAL-002, REQ-WAL-003 | phase 1 · READY 2026-12-22 (build-ready) |
+| [T-1780](T-1780.md) | WAL | A payer enrolled at more than one institution names the one a payment-page load goes through: optional `enrolmentId` on `POST /loads` (reviewer-money) | REQ-WAL-002, REQ-WAL-003 | phase 1 · BUILT 2026-12-23 (#1406) |
 | [T-1781](T-1781.md) | WAL | Add money lets a member enrolled at more than one institution choose the one to pay into (after T-1780, T-1770; reviewer-money) | REQ-WAL-002, REQ-WAL-003 | phase 1 · READY 2026-12-22 (build-ready) |
 | [T-1782](T-1782.md) | WAL | Tell the member when a bank load is released, returned or fails: the notice sweep (reviewer-money) | REQ-WAL-003, REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1281) |
 | [T-1783](T-1783.md) | WAL | The worker sends the load notices after each load sweep (after T-1782; reviewer-money) | REQ-WAL-003, REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1301) |
