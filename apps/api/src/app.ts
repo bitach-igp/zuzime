@@ -164,6 +164,7 @@ import { LedgerCorrections, ledgerCorrectionHandlers } from './approvals/ledger-
 import { ApprovalService } from './approvals/service.ts';
 import { AuditService } from './audit/service.ts';
 import { simulatorFlagViolations } from './config.ts';
+import { webLinks as webLinksOf, type WebOrigins } from './web-links.ts';
 import { FlagService } from './flags/service.ts';
 import { CROWDED_PROVIDER, CrowdedWebhook, projectionAccountLookup, projectionHint, refuseAllVerifier, subAccountChapters, type CrowdedHandlers, type CrowdedWebhookDeps } from './webhooks/crowded.ts';
 import { INTENT_STATES, IntentService, type IntentStatus } from './intents/service.ts';
@@ -232,6 +233,8 @@ export interface AppOptions {
   usCollectionCounterpartyRef?: string;
   /** The one web origin that may read the public request-link preview from a browser (T-1109, CORS). Unset: no CORS header. */
   requestLinkWebOrigin?: string;
+  /** Where the member app and the console are served (T-1803): the links in invites are built on them. While `appEnv` is `prod`, a send whose origin is unset or not a bare https origin answers PROVIDER_UNAVAILABLE; elsewhere the example hosts stand in for an unset one. */
+  webOrigins?: WebOrigins;
   /** The release tag of the image this process runs (T-0095, IMAGE_TAG): `GET /status` answers it in `x-zuz-version`. Unset: no header. */
   imageTag?: string;
   /** Distinct senders one phone may be texted for in a rolling 7 days (T-1135). Unset: INVITES_PER_PHONE (3). main.ts passes the validated INVITES_PER_PHONE config. */
@@ -358,7 +361,8 @@ function buildServices(o: AppOptions) {
   // Every institution money capability waits on its KYB decision (T-0621, ADR-017).
   const kybGate = new KybGate(institutionKyb);
   const applications = new InstitutionApplications({ db: o.db, identity, flags, audit, kyb: institutionKyb });
-  const team = new InstitutionTeam({ db: o.db, identity, approvals, audit, notify: notifyPort });
+  const webLinks = webLinksOf({ ...o.webOrigins, production: o.appEnv === 'prod' });
+  const team = new InstitutionTeam({ db: o.db, identity, approvals, audit, notify: notifyPort, webLinks });
   const usBanking = new InstitutionUsBanking({ db: o.db, flags, audit, kyb: kybGate, registry: o.registry, platformEntityRef: () => o.usBankingPlatformEntityRef });
   // Crowded sends batches signed over the raw bytes: its own route stores them; the router only replays the unprocessed ones.
   // An application event is re-read through the port and its current status reaches the US-banking link (T-0650).
@@ -436,7 +440,7 @@ function buildServices(o: AppOptions) {
   // and a T2 approval issues the virtual card while card.virtual is on (REQ-CRD-001). A processor failure
   // leaves the event unprocessed so replay retries it; both steps are idempotent.
   // A roster member who accepted their invite before passing KYC becomes active on that approval (T-0626).
-  const invites = new InviteService(o.db, notifyPort, kyc);
+  const invites = new InviteService(o.db, notifyPort, kyc, webLinks);
   // Someone invited to receive (T-1104) who has now passed T1 makes the sender's invite claimable and tells the sender; idempotent too.
   const displayNames = new DisplayNameService(o.db, pii);
   // The opt-out list (T-1135) is asked before any invite text and written by the compliance staff route and, later, the STOP handler.
@@ -501,11 +505,16 @@ function buildServices(o: AppOptions) {
   webhooks.bind(PAYOUT_PROVIDER, { verifier: payouts.webhookVerifier(), process: (e) => payouts.applyWebhook(e, clock.now()).then(() => undefined) });
   // The bank feed (T-0618): bound only where a bank is (ADR-006 decides which); the manual record stays the fallback.
   const planCatalogue = new PlanCatalogue(o.db, plans, approvals, audit);
-  const funderInvites = new FunderInvites({ db: o.db, plans, memberships, billing: billingPort, kyc, notify: notifyPort, flags, displayNames });
+  const funderInvites = new FunderInvites({ db: o.db, plans, memberships, billing: billingPort, kyc, notify: notifyPort, flags, displayNames, webLinks });
   // One stateless `FundingLinks` (db, flags) serves the invite service, the per-diem funder service and the /funding-links routes.
   const fundingLinks = new FundingLinks({ db: o.db, flags });
+<<<<<<< HEAD
   const fundingLinkInvites = new FundingLinkInvites({ db: o.db, notify: notifyPort, flags, displayNames, links: fundingLinks, kyc, audit, rate: new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: o.fundingInviteRatePerMinute ?? 5 }) });
   const transactions = new TransactionService(o.db, flags, identity, displayNames);
+=======
+  const fundingLinkInvites = new FundingLinkInvites({ db: o.db, webLinks, notify: notifyPort, flags, displayNames, links: fundingLinks, kyc, audit, rate: new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: o.fundingInviteRatePerMinute ?? 5 }) });
+  const transactions = new TransactionService(o.db, flags);
+>>>>>>> origin/main
   const households = new HouseholdService({ db: o.db, accounts, displayNames, invites: funderInvites, flags, transactions, cards });
   const deposits = new InstitutionDeposits({ db: o.db, ledger, accounts, transfers, approvals, audit, flags, kyb: kybGate });
   if (o.registry.bindingFor('bank', o.market)) webhooks.bind(BANK_PROVIDER, { verifier: bankCreditVerifier(o.registry.resolve<BankPort>('bank', o.market)), process: (e) => deposits.applyBankEvent(e, clock.now()).then(() => undefined) });
@@ -521,7 +530,7 @@ function buildServices(o: AppOptions) {
   // webhook-replay job never marks an event the job applied as failed.
   const billingMode = o.registry.bindingFor('billing', o.market)?.mode;
   if (billingMode && billingMode !== 'sim') webhooks.bind(BILLING_WEBHOOK_PROVIDER, { verifier: billingWebhookVerifier(billingPort, flags), process: stripeEventProcessor(inbound) });
-  return { staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, revoker, memberSocialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, helpCases, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
+  return { webLinks, staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, revoker, memberSocialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, helpCases, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
 }
 
 /** T-0043: in prod, the reason a flag cannot be turned on (its port is a simulator), else undefined. */
@@ -575,7 +584,7 @@ export function createApp(o: AppOptions): App {
     ...perDiemFunderHandlers(new PerDiemFunderService({ db: o.db, flags: s.flags, links: s.fundingLinks, kyc: s.kyc, displayNames: s.displayNames, audit: s.audit, provider: accountBinding?.provider }), s.stepUp),
     ...memberAccountHandlers({ db: o.db, service: memberAccounts, stepUp: s.stepUp, staffOf, audit: s.audit }),
     // T-1370: the institution sends the roster's parent one sealed sign-up link (T-1369 accepts it).
-    ...funderLinkHandlers(new InstitutionFunderLink({ db: o.db, notify: o.registry.resolve<NotifyPort>('notify', o.market), flags: s.flags, audit: s.audit, staffOf })),
+    ...funderLinkHandlers(new InstitutionFunderLink({ db: o.db, webLinks: s.webLinks, notify: o.registry.resolve<NotifyPort>('notify', o.market), flags: s.flags, audit: s.audit, staffOf })),
     ...walletHandlers(s.loads, s.stepUp, s.flags, s.autoReload, s.closure),
     ...p2pHandlers(s.p2p, s.stepUp, s.flags, s.requests, s.recipients, o.sendWizardOrganizations, s.lastRecipientContext),
     ...recipientInviteHandlers(s.recipientInvites, s.flags),
@@ -635,7 +644,7 @@ export function createApp(o: AppOptions): App {
       const order = await s.orders.create({ idempotencyKey: requireIdempotencyKey(req), memberPartyId: p.partyId, membership, sku: b.sku, ...(b.quantity !== undefined ? { quantity: b.quantity } : {}), ...(b.disclosuresAcknowledged !== undefined ? { disclosuresAcknowledged: b.disclosuresAcknowledged } : {}) }, req.now);
       return { status: 201, body: { id: order.id, sku: order.sku, state: order.state, price: toWire(order.price), creditApplied: toWire(order.credit), ...(order.fulfilment ? { fulfilment: order.fulfilment } : {}) } };
     }),
-    importRoster: importRosterHandler({ roster: s.roster, staffOf, onCommitted: (importId, now) => s.invites.fanOut(importId, now) }),
+    importRoster: importRosterHandler({ roster: s.roster, staffOf, beforeCommit: s.webLinks.requireMemberApp, onCommitted: (importId, now) => s.invites.fanOut(importId, now) }),
     ...inviteHandlers(s.invites),
     ...collectionsHandlers(s.collections, s.stepUp, staffOf),
     ...achPullHandlers(new InstitutionAch({ db: o.db, loads: s.loads, transfers: s.transfers, accounts: s.accounts, flags: s.flags, kyb: s.kybGate, audit: s.audit }), s.stepUp, staffOf),

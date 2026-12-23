@@ -468,10 +468,18 @@ describe('the app icon and the splash screen are set and their files are the rig
   it('every file under assets is a referenced one, and each is under 1 MB', () => {
     const referenced = [expo.icon, expo.splash?.image, expo.android?.adaptiveIcon?.foregroundImage].map((r) => path.basename(r ?? ''));
     const dir = path.resolve(here, '../assets');
-    // `icons/` is not app art: tools/mobile-icons.test.mjs holds its files to their list (T-1939).
-    const files = readdirSync(dir).filter((f) => f !== 'README.md' && f !== 'icons');
+    // `icons/` is not app art: tools/mobile-icons.test.mjs holds its files to their list (T-1939). Nor is `hero/`, the balance
+    // card's facets, which BalanceHero.test.tsx holds to their script (T-1944).
+    const files = readdirSync(dir).filter((f) => f !== 'README.md' && f !== 'icons' && f !== 'hero');
     expect(files.sort()).toEqual([...referenced].sort());
     for (const f of files) expect(statSync(path.join(dir, f)).size, f).toBeLessThan(1_000_000);
+  });
+
+  it('assets/hero holds the four facets files and nothing else, small ones (T-1944)', () => {
+    const dir = path.resolve(here, '../assets/hero');
+    const files = readdirSync(dir).sort();
+    expect(files).toEqual(['facets.png', 'facets.web.png', 'facets@2x.png', 'facets@3x.png']);
+    expect(files.reduce((sum, f) => sum + statSync(path.join(dir, f)).size, 0)).toBeLessThan(50_000);
   });
 });
 

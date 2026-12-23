@@ -29,7 +29,7 @@ export function useHomeModel(): HomeModel {
   const session = useSession();
   const account = partyIdOf(session.accessToken());
   const seen = useSeenStore();
-  return useMemo(() => createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, referral: api.referral, qualification: api.qualification, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale }), [api, router, now, locale, account, seen]);
+  return useMemo(() => createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, referral: api.referral, qualification: api.qualification, signInMethods: api.signInMethods, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale }), [api, router, now, locale, account, seen]);
 }
 
 export default function HomeScreen() {
@@ -87,7 +87,7 @@ export function HomeView({ model }: { model: HomeModel }) {
                   currency: p.currency,
                   available: p.available,
                   ...(p.hasHolds ? { holds: p.holds, holdsText: t('home.purse.holds', locale, { amount: fmt(p.holds, locale) }) } : {}),
-                  availableLabel: `${t('home.purse.available', locale)} · ${p.currency}`,
+                  availableLabel: t(`home.purse.available.${p.currency}`, locale),
                   seeAllLabel: t('home.seeAll', locale),
                   onOpen: () => model.goWallet(p.accountId),
                 })),
@@ -128,6 +128,7 @@ export function HomeView({ model }: { model: HomeModel }) {
         <ListRow title={t('home.receiveIn', locale)} onPress={model.goReceiveIn} testID="home-receive-in" />
         <ListRow title={t('home.appearance', locale)} onPress={model.goAppearance} testID="home-appearance" />
         <ListRow title={t('notifications.title', locale)} onPress={model.goNotifications} testID="home-notifications" />
+        {s.signInMethodsAvailable ? <ListRow title={t('signInMethods.title', locale)} onPress={model.goSignInMethods} testID="home-sign-in-methods" /> : null}
         {/* Member text, shown as written. */}
         <ListRow title={t('home.yourName', locale)} subtitle={s.displayName ?? t('home.yourName.notSet', locale)} onPress={model.goName} testID="home-your-name" />
         {s.profileAvailable ? <ListRow title={t('profile.entry', locale)} subtitle={t('profile.entry.hint', locale)} onPress={model.goProfile} testID="home-profile" /> : null}
