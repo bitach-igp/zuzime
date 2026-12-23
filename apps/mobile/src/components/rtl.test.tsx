@@ -28,7 +28,6 @@ const PHYSICAL = /\b(margin|padding|border)(Left|Right)\w*\b|[{,\s](left|right)\
 /** Fixed sizes on purely decorative shapes that never hold text, each with its reason. */
 const DECORATIVE_FIXED = new Map<string, string>([
   ['src/components/Screen.tsx', 'the 120 × 120 empty-state illustration placeholder'],
-  ['src/components/QrCode.tsx', 'the 160 × 160 QR placeholder'],
   ['app/club/esim/usage.tsx', 'the 12-point usage meter bar'],
 ]);
 

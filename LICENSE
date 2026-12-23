@@ -27,8 +27,8 @@ below. It is visible on GitHub, but it is not open source.
 
 6. Third-party components. Some files and dependencies come from others and keep their
    own licences, which are listed in their own files (for example under
-   .claude/skills/*/LICENSE and in the licence information of each package
-   dependency). This notice does not relicense them, and ZuZ LLC does not claim to own them.
+   .claude/skills/*/LICENSE, apps/mobile/src/vendor/qrcodegen/LICENSE and in the
+   licence information of each package dependency). This notice does not relicense them, and ZuZ LLC does not claim to own them.
 
 7. No warranty. The software is provided "as is", without warranty of any kind,
    express or implied, including fitness for a particular purpose. To the extent the

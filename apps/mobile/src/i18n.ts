@@ -139,6 +139,7 @@ const en = {
   'install.oneTap.hint': 'Opens the phone eSIM setup sheet.',
   'install.qr.title': 'Or scan this code from another device',
   'install.qr.hint': 'Open Settings, choose Add eSIM and scan.',
+  'install.qr.label': 'QR code for your eSIM',
   'install.manual.title': 'Install by code',
   'install.manual.hint': 'Your phone needs iOS 17.4 or newer for one-tap install. Use the code below in Settings.',
   'install.lpa.label': 'Activation code',
@@ -563,6 +564,9 @@ const en = {
   'pay.qr.body': 'Show this to get paid. Add an amount to ask for a fixed sum.',
   'pay.qr.label': 'Your Zuz pay code',
   'pay.qr.amount': 'Amount (optional)',
+  'qr.unavailable': 'This code cannot be shown as a picture.',
+  'qr.copy': 'Copy code',
+  'qr.copied': 'Copied',
   'fund.title': 'Add money',
   'fund.subtitle': 'A one-time payment in dollars or shekels.',
   'fund.unavailable': 'Adding money is not available here.',
@@ -1532,7 +1536,9 @@ const he: Record<CopyKey, string> = {
 
   'checkout.title': 'אישור ה־eSIM',
   'checkout.price': 'מחיר',
-  'checkout.credit': 'הופעל זיכוי של {n} {unit}',
+  // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
+  // The figure and its unit stay together in the right-to-left line.
+  'checkout.credit': 'הופעל זיכוי של \u2068{n} {unit}\u2069',
   'checkout.total': 'סה"כ',
   'checkout.buy': 'קבלת eSIM',
   'checkout.buyFree': 'קבלת eSIM בחינם',
@@ -1544,6 +1550,8 @@ const he: Record<CopyKey, string> = {
   'install.oneTap.hint': 'פותח את מסך הגדרת ה־eSIM של הטלפון.',
   'install.qr.title': 'או סרקו את הקוד ממכשיר אחר',
   'install.qr.hint': 'פתחו הגדרות, בחרו הוספת eSIM וסרקו.',
+  // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
+  'install.qr.label': 'קוד QR ל־eSIM שלכם',
   'install.manual.title': 'התקנה עם קוד',
   'install.manual.hint': 'התקנה בלחיצה אחת דורשת iOS 17.4 ומעלה. השתמשו בקוד שלמטה בהגדרות.',
   'install.lpa.label': 'קוד הפעלה',
@@ -2025,6 +2033,12 @@ const he: Record<CopyKey, string> = {
   'pay.qr.body': 'הציגו אותו כדי לקבל תשלום. הוסיפו סכום כדי לבקש סכום קבוע.',
   'pay.qr.label': 'קוד התשלום שלכם בזוז',
   'pay.qr.amount': 'סכום (לא חובה)',
+  // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
+  'qr.unavailable': 'אי אפשר להציג את הקוד הזה כתמונה.',
+  // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
+  'qr.copy': 'העתקת הקוד',
+  // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
+  'qr.copied': 'הועתק',
   'fund.title': 'הוספת כסף',
   'fund.subtitle': 'תשלום חד־פעמי, בדולרים או בשקלים.',
   'fund.unavailable': 'לא ניתן להוסיף כאן כסף.',

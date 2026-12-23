@@ -1056,14 +1056,20 @@ describe('M25 the add-on tiles (T-1950, TST-UX-001)', () => {
 describe('M27 the activation code box (T-1950)', () => {
   const payload = 'LPA:1$smdp.example.com$ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 
+  // T-2023: the quiet zone is now the drawn square's own light margin (QrCode.test.tsx), not padding of the box.
   it('at 320 wide and 200% text it stays inside its card, keeps the quiet zone, and the code under it wraps', () => {
     phone.width = 320;
     phone.fontScale = 2;
     render(<QrCode payload={payload} label="code" />);
     const box = getComputedStyle(screen.getByTestId('qr'));
     expect(box.maxWidth).toBe('100%');
-    expect(box.paddingLeft).toBe('16px');
-    expect(box.paddingRight).toBe('16px');
+    const square = screen.getByTestId('qr-image');
+    const runs = Array.from(square.children).map((el) => getComputedStyle(el));
+    const module = Math.min(...runs.map((r) => Number.parseFloat(r.height)));
+    expect(Math.min(...runs.map((r) => Number.parseFloat(r.left)))).toBe(4 * module);
+    expect(getComputedStyle(square).backgroundColor).toBe('rgb(255, 255, 255)');
+    // Less the gutters and the card's sides.
+    expect(Number.parseFloat(getComputedStyle(square).width)).toBeLessThanOrEqual(320 - 40 - 32);
     const text = getComputedStyle(screen.getByText(payload));
     expect(text.wordWrap || text.overflowWrap).toBe('break-word');
     expect(text.whiteSpace).not.toBe('nowrap');
