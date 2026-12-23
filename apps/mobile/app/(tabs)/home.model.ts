@@ -308,7 +308,7 @@ export function signedAmount(tx: Transaction): Money {
 export const isolate = (v: string): string => v.split('\n').map((line) => `\u2068${line}\u2069`).join('\n');
 
 /** The name on a row, the other member's or a merchant's, as one line without direction controls; undefined when there is none. */
-export function memberName(tx: Transaction): string | undefined {
+export function memberName(tx: Pick<Transaction, 'counterparty'>): string | undefined {
   const name = (tx.counterparty ?? '').replace(/[\r\n\t\u2028\u2029]+/g, ' ').replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
   return name ? isolate(name) : undefined;
 }
