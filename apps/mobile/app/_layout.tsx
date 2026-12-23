@@ -11,7 +11,7 @@ import { Linking, Pressable, StyleSheet, View } from 'react-native';
 import { Slot, useGlobalSearchParams, useRootNavigationState, useRouter as useExpoRouter, useSegments, type Href as ExpoHref } from 'expo-router';
 import { uuidv7 } from '@zuz/domain';
 import { createClient } from '@zuz/sdk';
-import { ApiProvider, sdkApi, subjectOf, surfaceOn, type Api, type Capabilities, type SavedPaymentMethod, type ServiceStatus } from '../src/api.ts';
+import { ApiProvider, SEND_CALL_TIMEOUT_MS, sdkApi, subjectOf, surfaceOn, type Api, type Capabilities, type SavedPaymentMethod, type ServiceStatus } from '../src/api.ts';
 import { Banner, Skeleton, TabBar, Txt } from '../src/components/index.ts';
 import { type Now } from '../src/clock.ts';
 import { buildEnv, parseMobileConfig, type AppEnv, type MobileConfig } from '../src/config.ts';
@@ -482,21 +482,35 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   let persona = platform.persona;
   const authenticator = chooseAuthenticator(() => persona, platform.credentials, platform.native, config.appEnv);
   // Every money call carries a fresh passkey step-up (REQ-AUTH-006): the client asks for one just before
-  // it sends, and this build's authenticator signs the challenge.
+  // it sends, and this build's authenticator signs the challenge. `limitMs` cuts off either of the two requests, never the passkey sheet.
+  const stepUp = async (limitMs?: number): Promise<string> => {
+    const limited = async <T,>(request: (signal?: AbortSignal) => Promise<T>): Promise<T> => {
+      if (limitMs === undefined) return request();
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), limitMs);
+      try {
+        return await request(abort.signal);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const { options } = await limited((signal) => client.post('/auth/step-up', { body: {}, ...(signal ? { signal } : {}) }));
+    const response = (await authenticator.get(options)) as Record<string, never>;
+    const { stepUpToken } = await limited((signal) => client.post('/auth/step-up', { body: { response }, ...(signal ? { signal } : {}) }));
+    if (!stepUpToken) throw new Error('Step-up returned no token');
+    return stepUpToken;
+  };
   const client: ReturnType<typeof createClient> = createClient({
     baseUrl: config.apiUrl,
     getAccessToken: refresher ? async () => (await refresher.accessToken()) ?? session.otpSession() : () => session.accessToken() ?? session.otpSession(),
-    getStepUpToken: async () => {
-      const { options } = await client.post('/auth/step-up', { body: {} });
-      const response = (await authenticator.get(options)) as Record<string, never>;
-      const { stepUpToken } = await client.post('/auth/step-up', { body: { response } });
-      if (!stepUpToken) throw new Error('Step-up returned no token');
-      return stepUpToken;
-    },
+    getStepUpToken: () => stepUp(),
     ...(platform.fetch ? { fetch: platform.fetch } : {}),
   });
-  const clientFor = (accessToken: string) => createClient({ baseUrl: config.apiUrl, getAccessToken: () => accessToken, ...(platform.fetch ? { fetch: platform.fetch } : {}) });
-  const api = sdkApi(client, session, { esim: { usage: unbound }, clientFor, ...(refresher ? { renew: () => refresher.accessToken() } : {}), ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
+  // A client that sends the given access token, and the step-up token taken for it, and no other.
+  const clientFor = (accessToken: string, stepUpToken?: string) =>
+    createClient({ baseUrl: config.apiUrl, getAccessToken: () => accessToken, ...(stepUpToken ? { getStepUpToken: () => stepUpToken } : {}), ...(platform.fetch ? { fetch: platform.fetch } : {}) });
+  // A per-diem send takes its step-up before it pins the token (T-1738), and a step-up that never answers must not hold the send for ever.
+  const api = sdkApi(client, session, { esim: { usage: unbound }, clientFor, stepUp: () => stepUp(SEND_CALL_TIMEOUT_MS), ...(refresher ? { renew: () => refresher.accessToken() } : {}), ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
   const opener: Opener = { openURL: (url) => Linking.openURL(url).then(() => undefined), openSettings: () => Linking.openSettings() };
   return {
     api,
