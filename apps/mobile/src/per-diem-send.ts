@@ -42,7 +42,11 @@ export interface Kept {
 /** What one press led to. */
 export type SendOutcome =
   | { kind: 'sent'; send: PerDiemSend; lookFirst?: true }
-  /** Said only when no key is open. `lookFirst`: the record had moved on, or on web may have, so look at the activity list first. */
+  /**
+   * Said only when no key is open. `lookFirst`: another payment may have been made, so look at the activity list first. On web it is
+   * on every answer with no money sent, this one and a `sent` whose send ended unpaid; on a phone, where the record had moved on or
+   * the key was found on it.
+   */
   | { kind: 'nothing_sent'; problem?: ApiProblem; lookFirst?: true }
   /** One key is settled with nothing sent under it, and another is still unanswered. */
   | { kind: 'one_settled' }
@@ -121,6 +125,8 @@ interface Held {
   unanswered: boolean;
   /** A retry found the record no longer holding this key and wrote it back. */
   moved?: true;
+  /** Read off the record, not made by this run: it may have been answered for, and paid around, without being written off. */
+  found?: true;
 }
 interface Member {
   open: Map<string, Held>;
@@ -135,6 +141,8 @@ interface Member {
 
 /** A send in one of these states is over. Any other, an unknown one included, is under way. */
 const ENDED: ReadonlySet<string> = new Set(['settled', 'returned', 'failed', 'cancelled']);
+/** A send in one of these states took no money. */
+const UNPAID: ReadonlySet<string> = new Set(['returned', 'failed', 'cancelled']);
 
 const sameIntent = (a: SendIntent, b: SendIntent): boolean =>
   a.enrolmentId.toLowerCase() === b.enrolmentId.toLowerCase() &&
@@ -181,7 +189,7 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
     if (record.state !== 'open') return record;
     const { key } = record;
     if (!m.done.has(key)) {
-      if (!m.open.has(key)) m.open.set(key, { key, unanswered: true });
+      if (!m.open.has(key)) m.open.set(key, { key, unanswered: true, found: true });
     } else if (locked && !m.kept.some((k) => k.key === key)) {
       openSends.settle(partyId, key);
       record = openSends.open(partyId);
@@ -266,6 +274,9 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
   const final = (partyId: string, outcome: FinalOutcome, key?: string): FinalOutcome => {
     const m = member(partyId);
     let said = outcome;
+    // Tabs share only the record, and a purse request with no answer can land at any time: on web no tab can tell that nothing was
+    // paid in this send's place.
+    if (locks !== 'one_screen' && (said.kind === 'nothing_sent' || (said.kind === 'sent' && UNPAID.has(said.send.state)))) said = { ...said, lookFirst: true };
     if (m.open.size === 0) {
       if (m.moved && (said.kind === 'sent' || said.kind === 'nothing_sent')) said = { ...said, lookFirst: true };
       m.moved = false;
@@ -377,12 +388,12 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
         try {
           const answer = await api.closeSendKey(held.key, partyId);
           if (answer.closed) {
-            // On web another tab may have stopped this key already. Where it could not write the record, nothing here says so, and
-            // the member may have paid from the purse since: a plain "nothing was sent" is for a phone, which has no other tab.
-            if (locks !== 'one_screen') m.moved = true;
+            // A run before this one may have stopped it and failed to write it off.
+            if (held.found) m.moved = true;
             return nothing(partyId, held.key);
           }
-          return answered(partyId, held.key, { kind: 'sent', send: answer.send });
+          const doubt = held.found === true && UNPAID.has(answer.send.state);
+          return answered(partyId, held.key, { kind: 'sent', send: answer.send, ...(doubt ? { lookFirst: true as const } : {}) });
         } catch (e) {
           const problem = definiteRefusal(e);
           if (problem && otherOperation(problem)) return answered(partyId, held.key, { kind: 'look' });
