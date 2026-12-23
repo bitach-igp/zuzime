@@ -129,3 +129,98 @@ describe('saving a card holds the way back; reading another market does not (T-1
     expect(model.store.get().savingCard).toBe(false);
   });
 });
+
+describe('the plans shown are those of the market chosen (T-1955)', () => {
+  const kyc: Pick<KycApi, 'status'> = { status: async () => ({ status: 'approved', approvedTier: 'T1' }) as Awaited<ReturnType<KycApi['status']>> };
+  /** Every read after the first waits until the test answers it. */
+  function held() {
+    const reads: { market: string; answer: () => void; fail: (code: string) => void }[] = [];
+    const pushed: string[] = [];
+    let first = true;
+    const plans: FunderApi['plans'] = (market) => {
+      const items = { items: [market === 'US' ? US : IL] };
+      if (first) {
+        first = false;
+        return Promise.resolve(items);
+      }
+      return new Promise((resolve, reject) => reads.push({ market: market!, answer: () => resolve(items), fail: (code) => reject(Object.assign(new Error(code), { code })) }));
+    };
+    const model = createPlansModel({ funder: { plans, setupSheet: async () => ({ clientSecret: 'seti_cus_1_secret_sim', wallets: { applePay: false, googlePay: false } }) }, kyc, sheet: { present: async () => 'completed' }, router: { push: (h) => void pushed.push(h), replace: () => undefined, back: () => undefined } });
+    return { model, reads, pushed };
+  }
+  const shown = (t: ReturnType<typeof held>) => ({ market: t.model.store.get().market, plans: t.model.store.get().plans.map((p) => p.planCode), chosen: t.model.store.get().chosen, busy: t.model.store.get().busy, error: t.model.store.get().error, mode: t.model.store.get().mode });
+  const us = { market: 'US', plans: ['demo-club-us'], chosen: 'demo-club-us', busy: false, error: undefined, mode: 'ready' };
+
+  it('while a market is read no plan of the other one is shown or can be taken on', async () => {
+    const t = held();
+    await t.model.load();
+    await t.model.saveCard();
+    const switching = t.model.setMarket('IL');
+    expect(shown(t)).toEqual({ market: 'IL', plans: [], chosen: undefined, busy: true, error: undefined, mode: 'ready' });
+    t.model.next();
+    expect(t.pushed).toEqual([]);
+    t.reads[0]!.answer();
+    await switching;
+    expect(shown(t)).toEqual({ market: 'IL', plans: ['demo-club-il'], chosen: 'demo-club-il', busy: false, error: undefined, mode: 'ready' });
+  });
+
+  it.each(['answer', 'INTERNAL', 'FEATURE_OFF'])('Israel then United States: a late Israel %s changes nothing', async (late) => {
+    const t = held();
+    await t.model.load();
+    const il = t.model.setMarket('IL');
+    const back = t.model.setMarket('US');
+    t.reads[1]!.answer();
+    await back;
+    expect(shown(t)).toEqual(us);
+    if (late === 'answer') t.reads[0]!.answer();
+    else t.reads[0]!.fail(late);
+    await il;
+    expect(shown(t)).toEqual(us);
+  });
+
+  it('a late answer while the newer read is still out leaves it busy', async () => {
+    const t = held();
+    await t.model.load();
+    const il = t.model.setMarket('IL');
+    const back = t.model.setMarket('US');
+    t.reads[0]!.answer();
+    await il;
+    expect(shown(t)).toMatchObject({ market: 'US', plans: [], busy: true });
+    t.reads[1]!.answer();
+    await back;
+    expect(shown(t)).toEqual(us);
+  });
+
+  it('a switch while a card is being saved changes nothing, and no second save starts', async () => {
+    let finish!: (outcome: 'completed') => void;
+    let sheets = 0;
+    const markets: string[] = [];
+    const model = createPlansModel({
+      funder: { plans: async (market) => (markets.push(market!), { items: [market === 'US' ? US : IL] }), setupSheet: async () => (sheets++, { clientSecret: 'seti_cus_1_secret_sim', wallets: { applePay: false, googlePay: false } }) },
+      kyc,
+      sheet: { present: () => new Promise((done) => (finish = done)) },
+      router: { push: () => undefined, replace: () => undefined, back: () => undefined },
+    });
+    await model.load();
+    const saving = model.saveCard();
+    await model.setMarket('IL');
+    await model.saveCard();
+    expect(model.store.get()).toMatchObject({ market: 'US', chosen: 'demo-club-us', busy: true, savingCard: true });
+    finish('completed');
+    await saving;
+    expect(model.store.get()).toMatchObject({ busy: false, cardSaved: true });
+    expect({ sheets, markets }).toEqual({ sheets: 1, markets: ['US'] });
+  });
+
+  it('a failed switch keeps none of the old market’s plans, and Continue goes nowhere', async () => {
+    const t = held();
+    await t.model.load();
+    await t.model.saveCard();
+    const switching = t.model.setMarket('IL');
+    t.reads[0]!.fail('INTERNAL');
+    await switching;
+    expect(shown(t)).toEqual({ market: 'IL', plans: [], chosen: undefined, busy: false, error: 'common.error.generic', mode: 'ready' });
+    t.model.next();
+    expect(t.pushed).toEqual([]);
+  });
+});

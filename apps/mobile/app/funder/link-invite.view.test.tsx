@@ -98,3 +98,19 @@ describe('LinkInviteView (T-1375, TST-WAL-015)', () => {
     expect(router.current()).toBe('/kyc');
   });
 });
+
+describe('the new look (T-1955, TST-UX-001)', () => {
+  it('an open invite is an avatar and a name, and the way to reach them is one choice of two', async () => {
+    mount('en');
+    await settle();
+    expect(screen.getByTestId('link-invite-row-i1-avatar')).toBeTruthy();
+    const phone = screen.getByTestId('link-invite-kind-phone');
+    const email = screen.getByTestId('link-invite-kind-email');
+    expect([phone.getAttribute('role'), phone.getAttribute('aria-checked'), email.getAttribute('aria-checked')]).toEqual(['radio', 'true', 'false']);
+    expect(email.getAttribute('aria-label')).toBe(COPY.en['funder.invite.kind.email']);
+    fireEvent.click(email);
+    await settle();
+    expect(email.getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByTestId('link-invite-email')).toBeTruthy();
+  });
+});
