@@ -309,6 +309,39 @@ describe.each(['en', 'he'] as const)('M14 "Request it instead" (TST-PAY-004, %s)
   });
 });
 
+describe.each(['en', 'he'] as const)('M14 the note (TST-PAY-001, %s)', (locale) => {
+  const help = COPY[locale]['pay.amount.noteHelper'];
+  const note = () => screen.getByTestId('amount-note');
+  const shown = () => screen.queryAllByText(help).filter((e) => !e.closest('#amount-note-help'));
+  const described = () => document.getElementById(note().getAttribute('aria-describedby') ?? '')?.textContent;
+
+  it('says who sees it only while it has focus or text, and a screen reader always has it', async () => {
+    await mount({ locale });
+    expect(shown()).toHaveLength(0);
+    expect(described()).toBe(help);
+    act(() => void note().focus());
+    expect(shown()).toHaveLength(1);
+    act(() => void note().blur());
+    expect(shown()).toHaveLength(0);
+    fireEvent.change(note(), { target: { value: 'x' } });
+    expect(shown()).toHaveLength(1);
+    expect(described()).toBe(help);
+  });
+});
+
+describe('M14 while a write is out (T-1948)', () => {
+  it('neither the amount, the currency, the note nor the person can be changed', async () => {
+    const t = await mount({ initial: { amountText: '50', currency: 'USD' } });
+    act(() => t.model.store.patch({ busy: true }));
+    await press('amount-purse-ILS');
+    type('7');
+    fireEvent.change(screen.getByTestId('amount-note'), { target: { value: 'other' } });
+    const s = t.model.store.get();
+    expect([s.currency, s.amountText, s.note]).toEqual(['USD', '50', '']);
+    expect(screen.queryByTestId('amount-change')).toBeNull();
+  });
+});
+
 describe('M14 the layout (T-1948)', () => {
   it('fills the screen so that the buttons sit at the bottom when there is room, and scroll with it when there is not', async () => {
     await mount();

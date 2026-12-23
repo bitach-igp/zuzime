@@ -93,17 +93,28 @@ describe('the size', () => {
     }
   });
 
-  it('never goes under 28 points on the screen, whatever the text size', () => {
-    for (const fontScale of [1, 1.35, 2, 3]) expect(amountSize(`$${'9'.repeat(25)}`, base, 276, fontScale) * Math.min(fontScale, 2)).toBeGreaterThanOrEqual(28);
+  // Nothing is ever hidden: past the sizes above it goes on shrinking instead of scrolling a digit out of sight.
+  it.each([1, 2])('the whole of 25 digits, and of a pasted 32, fits 320 wide at text size %i', (fontScale) => {
+    window(320, fontScale);
+    for (const digits of [25, 32]) {
+      const long = '9'.repeat(digits);
+      show({ value: long });
+      expect(size() * fontScale * 0.67 * (digits + 1)).toBeLessThanOrEqual(276);
+      expect(screen.getByTestId('amount-row').textContent).toContain(long);
+      cleanup();
+    }
   });
+});
 
-  it('is the one input, on one line, however long: nothing draws the digits twice where they could wrap', () => {
-    window(320, 2);
-    const long = '9'.repeat(25);
-    show({ value: long });
-    expect(input().tagName).toBe('INPUT');
-    expect(input().value).toBe(long);
-    expect(screen.getByTestId('amount-row').textContent).not.toContain('99');
+describe('locked', () => {
+  it('neither takes typing nor a choice', () => {
+    const onChangeText = vi.fn();
+    const onCurrency = vi.fn();
+    show({ locked: true, onChangeText, onCurrency, value: '5', purses: [{ currency: 'USD' }, { currency: 'ILS' }] });
+    fireEvent.change(input(), { target: { value: '7' } });
+    fireEvent.click(screen.getByTestId('amount-purse-ILS'));
+    expect([onChangeText.mock.calls, onCurrency.mock.calls]).toEqual([[], []]);
+    expect(input().hasAttribute('readonly')).toBe(true);
   });
 });
 

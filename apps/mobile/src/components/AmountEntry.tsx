@@ -1,6 +1,7 @@
 // The large amount of the send and request screens (T-1948): the currency control when there are two purses, one input with the
 // currency sign before it, and a line under it where an amount problem takes its place. What is typed is passed on as typed.
-// The size follows the width and the phone's text size (`fitFontSize`); the input is one line, so a number is never broken.
+// The size follows the width and the phone's text size (`fitFontSize`), as small as the whole amount needs: the input is one line, so
+// a number is never broken, and no digit is scrolled out of sight.
 import { useEffect, useRef, type ComponentRef } from 'react';
 import { AccessibilityInfo, Platform, Pressable, StyleSheet, TextInput, useWindowDimensions, View } from 'react-native';
 import type { Currency } from '@zuz/domain';
@@ -10,8 +11,6 @@ import { useTheme } from '../theme.ts';
 import { SegmentedControl } from './SegmentedControl.tsx';
 import { MAX_FONT_SCALE, scaledLineHeight, Txt } from './Txt.tsx';
 
-/** A long amount shrinks to stay on one line down to this many points on the screen. */
-const LEAST = 28;
 /** Room beside the digits for the caret. */
 const CARET = 2;
 const SIGN: Record<Currency, string> = { USD: '$', ILS: '₪' };
@@ -26,7 +25,7 @@ export const problemWords = (p: { key: CopyKey; vars?: Record<string, string | n
 
 /** The size, before the phone's text size is applied, at which the sign and the amount fit `width`. */
 export const amountSize = (text: string, base: number, width: number, fontScale: number): number =>
-  fitFontSize({ text, base, width, fontScale, min: Math.ceil(LEAST / Math.min(Math.max(fontScale, 1), MAX_FONT_SCALE)) });
+  fitFontSize({ text, base, width, fontScale, min: 1 });
 
 export interface AmountEntryProps {
   currency: Currency;
@@ -45,11 +44,13 @@ export interface AmountEntryProps {
   /** Takes the line's place, in the danger colour, and is announced. */
   problem?: string | undefined;
   problemTestID?: string;
+  /** A write is out: neither the amount nor the currency can be changed. */
+  locked?: boolean;
   /** Focus on opening, when there is no amount yet. */
   autoFocus?: boolean;
 }
 
-export function AmountEntry({ currency, value, onChangeText, purses, onCurrency, groupLabel, testPrefix, testID, note, problem, problemTestID, autoFocus = false }: AmountEntryProps) {
+export function AmountEntry({ currency, value, onChangeText, purses, onCurrency, groupLabel, testPrefix, testID, note, problem, problemTestID, autoFocus = false, locked = false }: AmountEntryProps) {
   const th = useTheme();
   const locale = useLocale();
   const { width, fontScale } = useWindowDimensions();
@@ -58,10 +59,7 @@ export function AmountEntry({ currency, value, onChangeText, purses, onCurrency,
   const type = th.typography.moneyEntry;
   const sign = SIGN[currency];
   const room = width - 2 * th.layout.gutter.mobile - 2 * CARET;
-  const shown = `${sign}${value || '0'}`;
-  const size = amountSize(shown, type.fontSize, room, fontScale);
-  // Too long even at the smallest size: the input takes the row and scrolls inside it.
-  const long = fitFontSize({ text: shown, base: type.fontSize, width: room, fontScale, min: 1 }) < size;
+  const size = amountSize(`${sign}${value || '0'}`, type.fontSize, room, fontScale);
   const digits = { fontSize: size, lineHeight: scaledLineHeight(Math.ceil((size * type.lineHeight) / type.fontSize), fontScale), letterSpacing: (size * type.letterSpacing) / type.fontSize };
 
   // iOS reads no live region.
@@ -76,6 +74,7 @@ export function AmountEntry({ currency, value, onChangeText, purses, onCurrency,
           label={groupLabel}
           value={currency}
           onChange={onCurrency}
+          disabled={locked}
           options={purses.map((p) => ({ value: p.currency, label: name(p.currency), ...(p.spoken ? { accessibilityLabel: p.spoken } : {}), testID: `${testPrefix}-purse-${p.currency}` }))}
         />
       ) : null}
@@ -86,11 +85,11 @@ export function AmountEntry({ currency, value, onChangeText, purses, onCurrency,
             {sign}
           </Txt>
         </View>
-        <View style={[styles.amount, long ? styles.rest : null]}>
+        <View style={styles.amount}>
           {/* Unseen: it gives the input the width of what is typed. */}
           <View aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
             <Txt variant="moneyEntry" style={[digits, styles.unseen]}>
-              {long ? '0' : value || '0'}
+              {value || '0'}
             </Txt>
           </View>
           <TextInput
@@ -98,7 +97,10 @@ export function AmountEntry({ currency, value, onChangeText, purses, onCurrency,
             accessibilityLabel={`${t('pay.amount.label', locale)}, ${name(currency)}`}
             testID={testID}
             value={value}
-            onChangeText={onChangeText}
+            onChangeText={(text) => {
+              if (!locked) onChangeText(text);
+            }}
+            editable={!locked}
             autoFocus={autoFocus && value === ''}
             keyboardType="decimal-pad"
             placeholder="0"
@@ -140,7 +142,6 @@ const styles = StyleSheet.create({
   block: { alignSelf: 'stretch', alignItems: 'center' },
   row: { alignSelf: 'stretch', flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
   amount: { flexShrink: 1, minWidth: 0, overflow: 'hidden', paddingHorizontal: CARET },
-  rest: { flex: 1 },
   unseen: { color: 'transparent' },
   input: { position: 'absolute', top: 0, bottom: 0, start: 0, end: 0, width: '100%', padding: 0, borderWidth: 0, textAlign: 'center', writingDirection: 'ltr', backgroundColor: 'transparent', outlineStyle: 'solid', outlineWidth: 0 },
   line: { textAlign: 'center' },

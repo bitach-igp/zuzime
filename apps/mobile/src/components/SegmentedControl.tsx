@@ -21,6 +21,8 @@ export interface SegmentedControlProps<V extends string> {
   onChange(value: V): void;
   /** What is being chosen; read by a screen reader, not drawn. */
   label: string;
+  /** No choice can be made: faded, and says so. */
+  disabled?: boolean;
 }
 
 /** What react-native-web hands `onKeyDown`, which React Native's own types do not have. */
@@ -33,7 +35,7 @@ interface WebKey {
   currentTarget: { parentElement: { querySelectorAll(selector: string): ArrayLike<{ focus(): void }> } | null };
 }
 
-export function SegmentedControl<V extends string>({ options, value, onChange, label }: SegmentedControlProps<V>) {
+export function SegmentedControl<V extends string>({ options, value, onChange, label, disabled = false }: SegmentedControlProps<V>) {
   const th = useTheme();
   const locale = useLocale();
   const web = Platform.OS === 'web';
@@ -41,7 +43,7 @@ export function SegmentedControl<V extends string>({ options, value, onChange, l
   const tabStop = options.some((o) => o.value === value) ? value : options[0]?.value;
   const onKey = (from: number) => (e: WebKey) => {
     // With one of these held the key is the browser's: back, forward, a tab.
-    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (disabled || e.altKey || e.ctrlKey || e.metaKey) return;
     const onward = isRtl(locale) ? 'ArrowLeft' : 'ArrowRight';
     const back = isRtl(locale) ? 'ArrowRight' : 'ArrowLeft';
     const step = e.key === onward || e.key === 'ArrowDown' ? 1 : e.key === back || e.key === 'ArrowUp' ? -1 : 0;
@@ -57,7 +59,7 @@ export function SegmentedControl<V extends string>({ options, value, onChange, l
     <View
       accessibilityRole="radiogroup"
       {...(web ? { accessibilityLabel: label } : {})}
-      style={[styles.track, { backgroundColor: th.color.segment.track, borderRadius: th.radius.segment, padding: th.space[1], gap: th.space[1] }, webDirection]}
+      style={[styles.track, { backgroundColor: th.color.segment.track, borderRadius: th.radius.segment, padding: th.space[1], gap: th.space[1], opacity: disabled ? 0.4 : 1 }, webDirection]}
     >
       {options.map((o, i) => {
         const on = o.value === value;
@@ -68,8 +70,10 @@ export function SegmentedControl<V extends string>({ options, value, onChange, l
             accessibilityRole="radio"
             accessibilityLabel={web ? name : `${label}, ${name}`}
             {...(web ? ({ tabIndex: o.value === tabStop ? 0 : -1, onKeyDown: onKey(i) } as object) : {})}
-            accessibilityState={{ checked: on }}
+            accessibilityState={{ checked: on, disabled }}
             aria-checked={on}
+            aria-disabled={disabled}
+            disabled={disabled}
             onPress={() => {
               if (!on) onChange(o.value);
             }}
