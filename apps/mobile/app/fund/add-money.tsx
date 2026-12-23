@@ -104,7 +104,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
   );
 
   return (
-    <Screen title={t('fund.title', locale)} subtitle={t('fund.subtitle', locale)} testID="screen-add-money" footer={footer}>
+    <Screen writing={s.sending === true} title={t('fund.title', locale)} subtitle={t('fund.subtitle', locale)} testID="screen-add-money" footer={footer}>
       {s.needsStepUp ? <Banner tone="info" body={t('fund.stepUp', locale)} testID="fund-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fund-error" /> : null}
       {s.notice ? <Banner tone="warning" body={t(s.notice.key, locale, s.notice.vars)} testID="fund-notice" /> : null}

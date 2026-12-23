@@ -2,7 +2,11 @@
 // T-0033: the root layout routes on the session, and the authenticator is chosen by the build alone: a
 // development build signs as a picked demo persona, every other build uses the platform's WebAuthn even
 // when the API sends the simulator's options. The config refuses plain http anywhere but localhost.
-import { useEffect } from 'react';
+import { useEffect, type ComponentType } from 'react';
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthSimulator, type PasskeyAuthenticationOptions, type PasskeyRegistrationOptions } from '@zuz/ports';
@@ -10,7 +14,7 @@ import type * as ReactNative from 'react-native';
 import type * as SessionRefresh from '../src/session-refresh.ts';
 import { COPY } from '../src/i18n.ts';
 import { fakeDevice } from '../src/device.ts';
-import { memoryRouter } from '../src/navigation.ts';
+import { memoryRouter, TABS } from '../src/navigation.ts';
 import { memorySession } from '../src/session.ts';
 import type { NativeBindings } from '../src/native-bindings.ts';
 import type { PushRegistrar, PushSource } from '../src/push.ts';
@@ -18,7 +22,20 @@ import type { SecureKeyStore } from '../src/secure-session.ts';
 
 // The phone's light or dark setting, which react-native-web reads once at load: a test sets it here instead.
 const phone = vi.hoisted(() => ({ scheme: 'light' as 'light' | 'dark' }));
-vi.mock('react-native', async (orig) => ({ ...(await orig<typeof ReactNative>()), useColorScheme: () => phone.scheme }));
+/** How far down the screen the keyboard code is told the screen starts (T-1943). */
+const keyboard = vi.hoisted(() => ({ offset: undefined as number | undefined }));
+vi.mock('react-native', async (orig) => {
+  const real = await orig<typeof ReactNative>();
+  const { createElement } = await import('react');
+  return {
+    ...real,
+    useColorScheme: () => phone.scheme,
+    KeyboardAvoidingView: ({ behavior: _behavior, keyboardVerticalOffset, ...rest }: ReactNative.KeyboardAvoidingViewProps) => {
+      keyboard.offset = keyboardVerticalOffset;
+      return createElement(real.View, rest);
+    },
+  };
+});
 /** A stand-in for the native passkey module: records the calls, answers a canned credential. */
 function fakePasskey() {
   const calls: { method: string; arg: unknown }[] = [];
@@ -48,6 +65,9 @@ vi.mock('../src/session-refresh.ts', async (orig) => {
   return { ...real, createSessionRefresher: (o: Parameters<typeof real.createSessionRefresher>[0]) => (nav.rejectRestore ? { restore: () => Promise.reject(new Error('boom')), accessToken: async () => undefined } : real.createSessionRefresher(o)) };
 });
 vi.mock('../src/native-bindings', () => ({ nativeBindings: () => nav.native }));
+/** The phone's safe areas (T-1943): zeros, as on web, unless a test gives a notch and a home bar. */
+const safe = vi.hoisted(() => ({ top: 0, bottom: 0 }));
+vi.mock('../src/insets', () => ({ useInsets: () => ({ ...safe }) }));
 vi.mock('expo-router', () => ({ Slot: () => {
     if (nav.useApi) nav.api = nav.useApi() as never;
     return null;
@@ -140,9 +160,10 @@ describe('after a flow (T-1957)', () => {
     const { RootLayoutView, createRootDeps } = await layoutFor('preview');
     const { deps } = withTabReads(withStoredAppearance(createRootDeps(config)), { card: 'ok', p2p: 'ok' });
     deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+    // The bar is on the first screen of a tab only (T-1943), so the screens behind are in the history alone.
     const router = memoryRouter('/pay/amount');
-    router.push('/pay/confirm');
-    render(<RootLayoutView deps={deps} router={router} segments={['pay', 'confirm']} />);
+    router.push('/pay');
+    render(<RootLayoutView deps={deps} router={router} segments={['pay']} />);
     await act(async () => undefined);
     fireEvent.click(screen.getByRole('tab', { name: new RegExp(COPY_EN['tabs.card']) }));
     expect(router.history).toEqual(['/card']);
@@ -2195,5 +2216,583 @@ describe('the push token follows the session on a phone (T-1255)', () => {
       expect(router.current()).toBe('/(auth)/sign-in');
       unmount();
     }
+  });
+});
+
+// T-1943 (TST-UX-001): no screen is left without a way out. Every route under app/ is named here with its way, so a new screen
+// fails until someone decides it: `tab` is the first screen of a tab (the tab bar), `back` is the header's button, and `own` is a
+// screen with no header back and no tab bar, on purpose, which the member leaves by the buttons it draws itself.
+type WayOut = 'tab' | 'back' | 'own';
+const WAYS: Record<string, WayOut> = {
+  '(tabs)/home': 'tab', 'card/index': 'tab', 'club/index': 'tab', 'pay/index': 'tab', 'help/index': 'tab',
+  '(auth)/kyc': 'back',
+  'card/activate': 'back', 'card/controls': 'back', 'card/lost': 'back', 'card/physical': 'back',
+  'club/esim': 'back', 'club/esim/install': 'back', 'club/esim/usage': 'back',
+  'connect/[id]': 'back', 'convert/index': 'back', 'fund/add-money': 'back', 'fund/auto-reload': 'back',
+  'funder/billing': 'back', 'funder/controls': 'back', 'funder/family': 'back', 'funder/invite': 'back', 'funder/link-invite': 'back', 'funder/member': 'back', 'funder/plans': 'back',
+  'help/case': 'back', 'help/cases': 'back', 'help/emergency': 'back',
+  'pay/amount': 'back', 'pay/confirm': 'back', 'pay/inbox': 'back', 'pay/qr': 'back', 'pay/recipient': 'back', 'pay/request': 'back', 'pay/request-link': 'back', 'pay/split': 'back', 'pay/who': 'back',
+  'payout/[id]': 'back', 'payout/index': 'back', 'payout/new': 'back',
+  'per-diem/fee-authorization': 'back', 'per-diem/index': 'back',
+  'settings/appearance': 'back', 'settings/assistants/index': 'back', 'settings/assistants/proposal': 'back', 'settings/close': 'back', 'settings/currency': 'back',
+  'settings/funding-links': 'back', 'settings/legal': 'back', 'settings/name': 'back', 'settings/notifications': 'back', 'settings/profile': 'back', 'settings/qualification': 'back', 'settings/referral': 'back', 'settings/sign-in-methods': 'back',
+  'wallet/index': 'back', 'wallet/transaction': 'back',
+  // Signing in, what is owed before the app, links from outside and the first-time choice: the card keeps these without a header back.
+  '(auth)/sign-in': 'own', '(auth)/consent': 'own', '(auth)/profile': 'own', '(auth)/invite': 'own', '(auth)/join': 'own', '(auth)/link': 'own', intent: 'own',
+  // Draws nothing: the guard sends the member on.
+  index: 'own',
+};
+
+const APP = dirname(fileURLToPath(import.meta.url));
+const walk = (dir: string): string[] => readdirSync(join(APP, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name).replace(/\\/g, '/')]));
+const ROUTES = walk('.')
+  .filter((f) => f.endsWith('.tsx') && !f.endsWith('.test.tsx') && !/(^|\/)[_+]/.test(f) && /export default/.test(readFileSync(join(APP, f), 'utf8')))
+  .map((f) => f.slice(0, -'.tsx'.length));
+/** What expo-router's `useSegments` answers for a route file. */
+const segmentsOf = (route: string) => route.split('/').filter((x) => x !== 'index');
+const parentOf = (route: string) => TABS.find((x) => x.root === route.split('/')[0])?.href ?? '/(tabs)/home';
+
+const session = { accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' };
+
+/** An API where every call of a screen is loading, fails or is refused; the layout's own reads answer. */
+type Reads = 'loading' | 'error' | 'refused';
+async function apiFor(state: Reads) {
+  const { ApiError } = await import('@zuz/sdk');
+  const problem = (status: number, code: string) => new ApiError(status, { type: 'about:blank', title: code, status, code } as never);
+  const answer = () =>
+    state === 'loading' ? new Promise(() => undefined) : state === 'error' ? Promise.reject(problem(500, 'INTERNAL')) : Promise.reject(problem(422, 'LIMIT_EXCEEDED'));
+  const group = (): unknown => new Proxy(answer, { get: (_t, k) => (k === 'then' ? undefined : group()) });
+  const fixed: Record<string, unknown> = {
+    status: { get: async () => ({ capabilities: { card: 'ok', fx: 'ok', p2p: 'ok', payouts: 'ok', wallet: 'ok' }, features: {} }) },
+    preferences: { get: async () => ({ receiveCurrency: 'as_sent', theme: 'system' }) },
+  };
+  return new Proxy({}, { get: (_t, k: string) => (k === 'then' ? undefined : (fixed[k] ?? group())) });
+}
+
+async function mountRoute(route: string, state: Reads, opts: { signedIn?: boolean; params?: Record<string, string> } = {}) {
+  const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+  const deps = createRootDeps(config);
+  deps.api = (await apiFor(state)) as typeof deps.api;
+  if (opts.signedIn !== false) deps.session.signIn(session);
+  const segments = segmentsOf(route);
+  const Page = ((await import(/* @vite-ignore */ join(APP, `${route}.tsx`))) as { default: ComponentType }).default;
+  const router = memoryRouter(`/${segments.join('/')}`);
+  const view = render(
+    <RootLayoutView deps={deps} router={router} segments={segments} params={opts.params ?? {}}>
+      <Page />
+    </RootLayoutView>,
+  );
+  await act(async () => undefined);
+  await act(async () => undefined);
+  return { router, view, deps };
+}
+
+describe('every screen has a way out (T-1943)', () => {
+  it('the table names every route, and only routes', () => {
+    expect(Object.keys(WAYS).sort()).toEqual([...ROUTES].sort());
+  });
+
+  describe.each(['loading', 'error', 'refused'] as const)('with its reads %s', (state) => {
+    it.each(Object.entries(WAYS).filter(([, way]) => way === 'back'))('%s has the header back, which leads to its tab or Home with nothing behind', async (route) => {
+      const { router } = await mountRoute(route, state);
+      const back = screen.getByTestId('screen-back');
+      expect(back.getAttribute('aria-label')).toBe(COPY_EN['common.back']);
+      expect(back.getAttribute('aria-disabled')).not.toBe('true');
+      expect(screen.queryByTestId('tab-bar')).toBeNull();
+      // Some screens went on by themselves once their reads answered.
+      const before = router.current();
+      fireEvent.click(back);
+      // A confirm sheet with nothing to send has said it leads Home (T-1957).
+      expect(router.history, before).toEqual([route === 'pay/confirm' ? '/(tabs)/home' : parentOf(route)]);
+    });
+
+    it.each(Object.entries(WAYS).filter(([, way]) => way === 'tab'))('%s has the tab bar and no header back', async (route) => {
+      await mountRoute(route, state);
+      expect(screen.getByTestId('tab-bar')).toBeTruthy();
+      expect(screen.queryByTestId('screen-back')).toBeNull();
+    });
+
+    it.each(Object.entries(WAYS).filter(([, way]) => way === 'own'))('%s has neither', async (route) => {
+      await mountRoute(route, state, { signedIn: route !== '(auth)/sign-in' });
+      expect(screen.queryByTestId('tab-bar')).toBeNull();
+      expect(screen.queryByTestId('screen-back')).toBeNull();
+    });
+  });
+
+  // The header is drawn by `Screen`, so a view that returns it in every branch has its way out in every state, the ready ones too.
+  it('every branch of every screen view returns a Screen', () => {
+    const others: string[] = [];
+    for (const route of ROUTES.filter((r) => r !== 'index')) {
+      const source = ts.createSourceFile(route, readFileSync(join(APP, `${route}.tsx`), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+      let views = 0;
+      const returned = (e: ts.Expression | undefined): void => {
+        if (!e) return void others.push(`${route}: nothing`);
+        if (ts.isParenthesizedExpression(e)) return returned(e.expression);
+        if (ts.isConditionalExpression(e)) return (returned(e.whenTrue), returned(e.whenFalse));
+        const tag = ts.isJsxElement(e) ? e.openingElement.tagName.getText() : ts.isJsxSelfClosingElement(e) ? e.tagName.getText() : undefined;
+        // `WithdrawOnly` is the fee authorization's other view; it returns a Screen whenever its mode is chosen.
+        if (tag !== 'Screen' && tag !== 'WithdrawOnly' && !tag?.endsWith('View')) others.push(`${route}: ${e.getText().slice(0, 60)}`);
+      };
+      const returns = (node: ts.Node): void => {
+        if (ts.isReturnStatement(node)) return returned(node.expression);
+        if (!ts.isFunctionLike(node)) ts.forEachChild(node, returns);
+      };
+      for (const s of source.statements) {
+        if (ts.isFunctionDeclaration(s) && s.body && /(View|Screen)$/.test(s.name?.text ?? '') && s.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+          views += 1;
+          ts.forEachChild(s.body, returns);
+        }
+      }
+      expect(views, route).toBeGreaterThan(0);
+    }
+    expect(others).toEqual([]);
+  });
+
+  it('the screens without a header back keep their own buttons', async () => {
+    await mountRoute('intent', 'loading');
+    expect(screen.getByTestId('intent-skip')).toBeTruthy();
+    cleanup();
+    await mountRoute('(auth)/consent', 'error');
+    expect(screen.getByTestId('consent-sign-out')).toBeTruthy();
+    cleanup();
+    await mountRoute('(auth)/sign-in', 'loading', { signedIn: false });
+    expect(screen.getByTestId('signin-passkey')).toBeTruthy();
+  });
+
+  it('signed out, the identity check has no header back', async () => {
+    await mountRoute('(auth)/kyc', 'error', { signedIn: false });
+    expect(screen.queryByTestId('screen-back')).toBeNull();
+  });
+});
+
+/** A screen stack over the memory router: the top address decides what is drawn, as expo-router's Slot does. */
+async function stack(history: string[], build: () => Promise<Record<string, ComponentType>>) {
+  const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+  const { createStore, useStore } = await import('../src/model.ts');
+  const screens = await build();
+  const deps = withTabReads(withStoredAppearance(createRootDeps(config)), { card: 'ok', p2p: 'ok', features: { 'esim.airalo': true } }).deps;
+  deps.session.signIn(session);
+  const router = memoryRouter(history[0]);
+  for (const h of history.slice(1)) router.push(h);
+  const moved = createStore(0);
+  const step =
+    <A extends unknown[]>(go: (...a: A) => void) =>
+    (...a: A) => {
+      go(...a);
+      moved.set((n) => n + 1);
+    };
+  const live = { ...router, push: step(router.push), replace: step(router.replace), back: step(router.back), finish: step(router.finish) };
+  const segments = () => router.current().split('?')[0]!.split('/').filter(Boolean);
+  function App() {
+    useStore(moved);
+    const Page = screens[router.current().split('?')[0]!];
+    return (
+      <RootLayoutView deps={deps} router={live} segments={segments()}>
+        {Page ? <Page /> : null}
+      </RootLayoutView>
+    );
+  }
+  render(<App />);
+  await act(async () => undefined);
+  return { router };
+}
+
+/** A model that holds one state and ignores what it is asked to do. */
+async function still(state: object, extra: object = {}) {
+  const { createStore } = await import('../src/model.ts');
+  const own: Record<string, unknown> = { store: createStore(state), ...extra };
+  return new Proxy(own, { get: (t, k: string) => (k in t ? t[k] : k === 'then' ? undefined : () => undefined) }) as never;
+}
+
+/** T-1959: what the request and split screens also read of the pay model. */
+const asked = async () => ({ asks: (await import('../src/model.ts')).createStore({}), landed: () => false, unanswered: () => false });
+
+const money = (minor: bigint, currency: 'ILS' | 'USD' = 'ILS') => ({ minor, currency });
+const wire = (minor: string, currency = 'ILS') => ({ minor, currency });
+const sheet = (over: object) => ({
+  amountText: '50', currency: 'ILS', recipient: 'r', note: '', busy: false, needsStepUp: false,
+  who: { enabled: false, collected: false, name: '', organizations: { status: 'idle', items: [] } },
+  context: { enabled: false, israelConnection: '' }, ...over,
+});
+
+describe('a finished flow has one way out: Done and the header back are the same (T-1943)', () => {
+  const HOME = '/(tabs)/home';
+  const FLOWS: [name: string, history: string[], done: string | undefined, to: string, page: () => Promise<ComponentType>][] = [
+    ['send, answered', [HOME, '/pay', '/pay/amount', '/pay/confirm'], 'flow-done', HOME, async () => {
+      const { ConfirmView } = await import('./pay/confirm.tsx');
+      const model = await still(sheet({ result: { id: 't', state: 'settled', amount: wire('5000'), received: wire('5000') } }), { loadContext: async () => undefined });
+      return () => <ConfirmView model={model} />;
+    }],
+    ['send, held', [HOME, '/pay/confirm'], 'flow-done', HOME, async () => {
+      const { ConfirmView } = await import('./pay/confirm.tsx');
+      const model = await still(sheet({ result: { id: 't', state: 'pending_hold', amount: wire('5000') } }), { loadContext: async () => undefined });
+      return () => <ConfirmView model={model} />;
+    }],
+    ['send, nothing to send', [HOME, '/pay/confirm'], 'flow-done', HOME, async () => {
+      const { ConfirmView } = await import('./pay/confirm.tsx');
+      const model = await still(sheet({ amountText: '' }), { loadContext: async () => undefined });
+      return () => <ConfirmView model={model} />;
+    }],
+    ['request, sent', [HOME, '/pay', '/pay/request'], 'flow-done', HOME, async () => {
+      const { RequestView } = await import('./pay/request.tsx');
+      const model = await still({ recipient: 'r', amountText: '50', note: '', busy: false, sent: true }, await asked());
+      return () => <RequestView model={model} />;
+    }],
+    ['split, made', [HOME, '/pay', '/pay/split'], 'flow-done', HOME, async () => {
+      const { SplitView } = await import('./pay/split.tsx');
+      const model = await still({ currency: 'ILS', busy: false, split: { totalText: '', participants: [], created: [] } }, await asked());
+      return () => <SplitView model={model} />;
+    }],
+    ['add money, receipt', [HOME, '/fund/add-money'], 'flow-done', HOME, async () => {
+      const { AddMoneyView } = await import('./fund/add-money.tsx');
+      const model = await still({ mode: 'ready', currency: 'USD', purse: 'USD', amountText: '', members: [], busy: false, method: 'card', methods: ['card'], receipt: { paid: money(100n, 'USD'), credited: money(100n, 'USD'), state: 'settled' } });
+      return () => <AddMoneyView model={model} />;
+    }],
+    ['convert, done', [HOME, '/convert'], 'flow-done', HOME, async () => {
+      const { ConvertView } = await import('./convert/index.tsx');
+      const model = await still({ mode: 'ready', from: 'USD', amountText: '', accounts: [], busy: false, result: {} });
+      return () => <ConvertView model={model} />;
+    }],
+    ['card activated', [HOME, '/card', '/card/activate'], 'flow-done', '/card', async () => {
+      const { ActivateCardView } = await import('./card/activate.tsx');
+      const model = await still({ mode: 'ready', busy: false, last4: '', notice: 'card.activate.done' }, { selected: () => undefined });
+      return () => <ActivateCardView model={model} />;
+    }],
+    ['card reported', [HOME, '/card', '/card/lost'], 'flow-done', '/card', async () => {
+      const { LostCardView } = await import('./card/lost.tsx');
+      const model = await still({ mode: 'ready', busy: false, notice: 'card.lost.done' }, { selected: () => undefined });
+      return () => <LostCardView model={model} />;
+    }],
+    ['physical card ordered', [HOME, '/card', '/card/physical'], 'physical-back', '/card', async () => {
+      const { PhysicalCardView } = await import('./card/physical.tsx');
+      const model = await still({ mode: 'ready', busy: false, notice: 'card.physical.ordered', cards: [], address: { country: 'IL' }, physicalOn: true });
+      return () => <PhysicalCardView model={model} />;
+    }],
+    ['account closed', [HOME, '/settings/close'], 'flow-done', HOME, async () => {
+      const { CloseView } = await import('./settings/close.tsx');
+      const model = await still({ closure: { state: 'closed', balances: [], refunds: [] } });
+      return () => <CloseView model={model} />;
+    }],
+    ['eSIM being prepared', [HOME, '/club', '/club/esim/install'], 'flow-done', '/club', async () => {
+      const { EsimInstallView } = await import('./club/esim/install.tsx');
+      const model = await still({ copied: false });
+      return () => <EsimInstallView model={model} />;
+    }],
+    ['eSIM ready to install', [HOME, '/club', '/club/esim/install'], undefined, '/club', async () => {
+      const { EsimInstallView } = await import('./club/esim/install.tsx');
+      const model = await still({ copied: false, install: { lpa: 'LPA:1$a$b', oneTap: false, steps: 'install.lpa.label' } });
+      return () => <EsimInstallView model={model} />;
+    }],
+    ['funder invite, sent', [HOME, '/funder/family', '/funder/invite'], 'flow-done', '/funder/family', async () => {
+      const { FunderInviteView } = await import('./funder/invite.tsx');
+      const model = await still({ mode: 'ready', busy: false, notice: 'funder.invite.sent', problems: [], sent: [], form: { memberName: '', kind: 'phone', contact: '' } });
+      return () => <FunderInviteView model={model} />;
+    }],
+    ['identity check', [HOME, '/(auth)/kyc'], 'kyc-leave', HOME, async () => {
+      const { KycView } = await import('./(auth)/kyc.tsx');
+      const model = await still({ mode: 'error', busy: false, reasons: [] });
+      return () => <KycView model={model} />;
+    }],
+    ['pay-out just asked for', [HOME, '/payout', '/payout/p1?from=new'], 'flow-done', HOME, async () => {
+      const { ParamsProvider } = await import('../src/navigation.ts');
+      const { default: Detail } = await import('./payout/[id].tsx');
+      return () => (
+        <ParamsProvider value={{ id: 'p1', from: 'new' }}>
+          <Detail />
+        </ParamsProvider>
+      );
+    }],
+  ];
+
+  it.each(FLOWS)('%s', async (_name, history, done, to, page) => {
+    const at = history[history.length - 1]!.split('?')[0]!;
+    for (const way of done ? [done, 'screen-back'] : ['screen-back']) {
+      const { router } = await stack(history, async () => ({ [at]: await page() }));
+      expect(screen.queryByTestId('tab-bar')).toBeNull();
+      await act(async () => void fireEvent.click(screen.getByTestId(way)));
+      // Nothing of the flow is behind.
+      expect(router.history, way).toEqual([to]);
+      cleanup();
+    }
+  });
+
+  it('a send on its way turns the header back off', async () => {
+    const { router } = await stack(['/pay', '/pay/amount', '/pay/confirm'], async () => {
+      const { ConfirmView } = await import('./pay/confirm.tsx');
+      const model = await still(sheet({ busy: true }), { loadContext: async () => undefined });
+      return { '/pay/confirm': () => <ConfirmView model={model} /> };
+    });
+    const back = screen.getByTestId('screen-back');
+    expect(back.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(back);
+    expect(router.history).toEqual(['/pay', '/pay/amount', '/pay/confirm']);
+  });
+
+  it('leaving the confirm sheet with the header back goes one step back and closes the sheet, as the phone\'s back does', async () => {
+    const closeConfirm = vi.fn();
+    const { router } = await stack(['/pay', '/pay/amount', '/pay/confirm'], async () => {
+      const { ConfirmView } = await import('./pay/confirm.tsx');
+      const model = await still(sheet({}), { loadContext: async () => undefined, closeConfirm });
+      return { '/pay/confirm': () => <ConfirmView model={model} /> };
+    });
+    expect(closeConfirm).not.toHaveBeenCalled();
+    await act(async () => void fireEvent.click(screen.getByTestId('screen-back')));
+    expect(router.history).toEqual(['/pay', '/pay/amount']);
+    expect(closeConfirm).toHaveBeenCalledTimes(1);
+  });
+});
+
+// T-1943: back waits while a write is out, and only then. Every writing screen with a back button is mounted as it stands when ready
+// (and empty, where it has such a state), then in each of its writes, then in each read behind a button that also waits.
+type Patch = Record<string, unknown>;
+interface Held {
+  view: () => Promise<ComponentType<{ model: never }>>;
+  ready: Patch;
+  empty?: Patch;
+  extra?: () => Promise<object> | object;
+  writes: Record<string, Patch>;
+  reads?: Record<string, Patch>;
+  props?: Record<string, unknown>;
+}
+const card = { id: 'c', type: 'virtual', status: 'active', last4: '0003', controls: { atm: true, online: true, agentPurchases: { mode: 'off' }, blockedMccs: [] }, lockedByFunder: [], tokens: [] };
+const cardModel = { selected: () => card };
+const inviteForm = { memberName: '', kind: 'phone', contact: '+972' };
+const view = <T,>(load: () => Promise<T>, name: keyof T) => async () => (await load())[name] as ComponentType<{ model: never }>;
+const payForm = { currency: 'ILS', amountText: '50', recipient: 'r', note: '', busy: false };
+
+const HELD: [route: string, at: string, screen: Held][] = [
+  ['pay/confirm', '/pay/confirm', { view: view(() => import('./pay/confirm.tsx'), 'ConfirmView'), ready: sheet({}), extra: () => ({ loadContext: async () => undefined }), writes: { 'a send': { busy: true } } }],
+  ['pay/recipient', '/pay/recipient', { view: view(() => import('./pay/recipient.tsx'), 'RecipientView'), ready: { ...payForm, canInvite: true }, writes: { 'an invite': { busy: true } } }],
+  ['pay/request', '/pay/request', { view: view(() => import('./pay/request.tsx'), 'RequestView'), ready: payForm, extra: asked, writes: { 'a request': { busy: true } } }],
+  ['pay/split', '/pay/split', { view: view(() => import('./pay/split.tsx'), 'SplitView'), ready: { ...payForm, split: { totalText: '10', participants: ['p'] } }, extra: asked, writes: { 'a split': { busy: true } } }],
+  ['pay/inbox', '/pay/inbox', { view: view(() => import('./pay/inbox.tsx'), 'InboxView'), ready: { mode: 'ready', busy: false, requests: [{ id: 'q', status: 'open', payerPartyId: 'm', requesterPartyId: 'o', amount: wire('100'), expiresAt: '2026-11-02T00:00:00Z' }] }, empty: { requests: [] }, props: { me: 'm' }, writes: { 'paying, declining or cancelling a request': { busy: true } } }],
+  ['pay/request-link', '/pay/request-link', { view: view(() => import('./pay/request-link.tsx'), 'RequestLinkView'), ready: { loaded: true, off: false, links: [], currency: 'ILS', amountText: '1', note: '', busy: false }, writes: { 'making or cancelling a link': { busy: true } } }],
+  ['fund/add-money', '/fund/add-money', {
+    view: view(() => import('./fund/add-money.tsx'), 'AddMoneyView'),
+    ready: { mode: 'ready', currency: 'USD', purse: 'USD', amountText: '1', members: [], busy: false, sending: false, method: 'card', methods: ['card'] },
+    writes: { 'a load on its way': { busy: true, sending: true } },
+    reads: { 'a quote': { busy: true }, 'a pending payment being checked': { busy: true, pending: { url: 'https://pay.example' } }, 'a held payment being checked': { busy: true, held: { amount: money(100n, 'USD'), restored: true } } },
+  }],
+  ['fund/auto-reload', '/fund/auto-reload', { view: view(() => import('./fund/auto-reload.tsx'), 'AutoReloadView'), ready: { mode: 'ready', purse: 'USD', accounts: [], thresholdText: '', targetText: '', method: 'card', savedMethods: [], enabled: false, busy: false }, writes: { 'saving the rule': { busy: true } } }],
+  ['convert/index', '/convert', { view: view(() => import('./convert/index.tsx'), 'ConvertView'), ready: { mode: 'ready', from: 'USD', amountText: '1', accounts: [], busy: false }, writes: { 'a conversion': { busy: true, converting: true } }, reads: { 'a quote': { busy: true } } }],
+  ['payout/new', '/payout/new', { view: view(() => import('./payout/new.tsx'), 'NewPayoutView'), ready: { mode: 'ready', form: { holderName: '', iban: '', amountText: '', reference: '' }, errors: {}, busy: false, review: { holderName: 'n', iban: 'i', reference: 'r', amount: money(100n) } }, extra: () => ({ warnings: () => [] }), writes: { 'a payout': { busy: true } } }],
+  ['card/activate', '/card/activate', { view: view(() => import('./card/activate.tsx'), 'ActivateCardView'), ready: { mode: 'ready', cards: [card], last4: '0003', busy: false }, extra: () => cardModel, writes: { 'an activation': { busy: true } } }],
+  ['card/controls', '/card/controls', { view: view(() => import('./card/controls.tsx'), 'CardControlsView'), ready: { mode: 'ready', cards: [card], busy: false }, extra: () => cardModel, writes: { 'a control': { busy: true } } }],
+  ['card/lost', '/card/lost', { view: view(() => import('./card/lost.tsx'), 'LostCardView'), ready: { mode: 'ready', cards: [card], busy: false }, extra: () => cardModel, writes: { 'a report or a freeze': { busy: true } } }],
+  ['card/physical', '/card/physical', {
+    view: view(() => import('./card/physical.tsx'), 'PhysicalCardView'),
+    ready: { mode: 'ready', physicalOn: true, cards: [], busy: false, address: { name: '', line1: '', line2: '', city: '', region: '', postalCode: '', country: 'IL' } },
+    writes: { 'an order': { busy: true, orderKey: 'k' } },
+    reads: { 'the cards read again': { busy: true, error: 'card.physical.unread' } },
+  }],
+  ['club/esim', '/club/esim', { view: view(() => import('./club/esim.tsx'), 'EsimPlansView'), ready: { status: 'ready', plans: [], busy: false, checkout: { plan: { sku: 's', title: 'p', price: money(100n, 'USD') }, total: money(100n, 'USD'), creditApplied: false } }, writes: { 'a purchase': { busy: true } } }],
+  ['funder/billing', '/funder/billing', { view: view(() => import('./funder/billing.tsx'), 'BillingView'), ready: { mode: 'ready', rows: [], busy: false }, empty: { mode: 'empty' }, writes: { 'a cancellation': { busy: true } } }],
+  ['funder/controls', '/funder/controls', { view: view(() => import('./funder/controls.tsx'), 'FunderControlsView'), ready: { mode: 'ready', card, busy: false }, writes: { 'a control': { busy: true } } }],
+  ['funder/family', '/funder/family', { view: view(() => import('./funder/family.tsx'), 'FamilyView'), ready: { mode: 'ready', shown: 'USD', members: [], invited: [{ inviteId: 'i', name: 'n' }], busy: false }, empty: { mode: 'empty' }, writes: { 'a resend': { busy: true } } }],
+  ['funder/invite', '/funder/invite', { view: view(() => import('./funder/invite.tsx'), 'FunderInviteView'), ready: { mode: 'ready', form: inviteForm, sent: [], busy: false, problems: [] }, writes: { 'an invite sent, resent or cancelled': { busy: true } } }],
+  ['funder/link-invite', '/funder/link-invite', { view: view(() => import('./funder/link-invite.tsx'), 'LinkInviteView'), ready: { mode: 'ready', form: inviteForm, open: [], busy: false, problems: [], needsVerify: false }, writes: { 'an invite sent or cancelled': { busy: true } } }],
+  ['funder/plans', '/funder/plans', { view: view(() => import('./funder/plans.tsx'), 'FunderPlansView'), ready: { mode: 'ready', market: 'US', plans: [], verified: true, cardSaved: false, busy: false, savingCard: false }, writes: { 'saving a card': { busy: true, savingCard: true } }, reads: { 'another market being read': { busy: true } } }],
+  ['help/case', '/help/case', { view: view(() => import('./help/case.tsx'), 'CaseView'), ready: { status: 'ready', thread: { kind: 'help', state: 'open', messages: [] }, writable: true, text: 'a', sending: false }, extra: () => ({ canReply: () => true }), writes: { 'a reply': { sending: true } } }],
+  ['help/cases', '/help/cases', { view: view(() => import('./help/cases.tsx'), 'CasesView'), ready: { status: 'ready', items: [], writable: true, form: true, kind: 'help', text: 'a', sending: false, loadingMore: false }, empty: { form: false }, writes: { 'a new request': { sending: true } }, reads: { 'load more': { form: false, nextCursor: 'n', loadingMore: true } } }],
+  ['per-diem/index', '/per-diem', {
+    view: view(() => import('./per-diem/index.tsx'), 'PerDiemView'),
+    ready: { mode: 'ready', month: '2026-11', canNext: false, truncated: false, card: 'active', rows: [], busy: false, needsStepUp: false, funderBusy: false, funderNeedsStepUp: false, account: { balance: money(0n), available: money(0n) }, totals: { in: money(0n), out: money(0n) } },
+    writes: { 'freezing the card': { busy: true }, 'naming or removing the funder': { funderBusy: true } },
+  }],
+  ['per-diem/fee-authorization', '/per-diem/fee-authorization', { view: view(() => import('./per-diem/fee-authorization.tsx'), 'FeeAuthorizationView'), ready: { mode: 'ready', shown: 'en', agreed: false, busy: false, placeholder: false, canAuthorize: false, confirmingRevoke: false, changed: false }, writes: { 'a grant or a revocation': { busy: true } } }],
+  ['settings/appearance', '/settings/appearance', { view: view(() => import('./settings/appearance.tsx'), 'AppearanceView'), ready: { status: 'ready', theme: 'system', saving: false }, writes: { 'saving the choice': { saving: true } } }],
+  ['settings/currency', '/settings/currency', { view: view(() => import('./settings/currency.tsx'), 'CurrencyView'), ready: { status: 'ready', receiveCurrency: 'as_sent', saving: false }, writes: { 'saving the choice': { saving: true } } }],
+  ['settings/name', '/settings/name', { view: view(() => import('./settings/name.tsx'), 'NameView'), ready: { status: 'ready', firstName: 'A', lastName: 'B', saving: false, problems: [] }, writes: { 'saving the name': { saving: true } } }],
+  ['settings/notifications', '/settings/notifications', { view: view(() => import('./settings/notifications.tsx'), 'NotificationsView'), ready: { status: 'ready', busy: [], prefs: { effectiveLanguage: 'en', quietHours: null, optOut: [] } }, writes: { 'saving a choice': { busy: ['quiet'] } } }],
+  ['settings/qualification', '/settings/qualification', { view: view(() => import('./settings/qualification.tsx'), 'QualificationView'), ready: { phase: 'ready', standing: { status: null }, busy: false, needsProfile: false, failed: false }, writes: { 'asking for a review': { busy: true } } }],
+  ['settings/referral', '/settings/referral', { view: view(() => import('./settings/referral.tsx'), 'ReferralView'), ready: { status: 'ready', code: null, signUps: 0, verified: 0, firstTransfer: 0, confirming: false, busy: false }, writes: { 'making or replacing a code': { busy: true } } }],
+  ['settings/profile', '/settings/profile', { view: view(() => import('./(auth)/profile.tsx'), 'ProfileView'), ready: { mode: 'ready', program: '', israelConnection: '', busy: false, canSkip: false }, extra: () => ({ canContinue: () => true }), props: { context: 'settings' }, writes: { 'saving the profile': { busy: true } } }],
+  ['settings/close', '/settings/close', { view: view(() => import('./settings/close.tsx'), 'CloseView'), ready: { mode: 'ready', busy: false, needsStepUp: false, closure: { state: 'open', balances: [], refunds: [] } }, writes: { 'closing the account': { busy: true } } }],
+  ['settings/funding-links', '/settings/funding-links', { view: view(() => import('./settings/funding-links.tsx'), 'FundingLinksView'), ready: { mode: 'ready', funders: [], funded: [] }, writes: { 'ending a link': { busy: 'l' } } }],
+  ['settings/sign-in-methods', '/settings/sign-in-methods', { view: view(() => import('./settings/sign-in-methods.tsx'), 'SignInMethodsView'), ready: { mode: 'ready', methods: [], busy: false, hasBrowser: true }, writes: { 'adding or removing a method': { busy: true } }, reads: { 'the provider\'s page open, which leaving ends': { adding: 'google', methods: [{ provider: 'google', linked: false }] } } }],
+  ['settings/assistants/index', '/settings/assistants', { view: view(() => import('./settings/assistants/index.tsx'), 'AssistantsView'), ready: { status: 'ready', grants: [] }, writes: { 'revoking a grant': { grants: [{ id: 'g', clientName: 'c', clientId: 'x', scopes: [], createdAt: '2026-11-01T00:00:00Z', revoking: true }] } } }],
+  ['settings/assistants/proposal', '/settings/assistants/proposal', { view: view(() => import('./settings/assistants/proposal.tsx'), 'ProposalView'), ready: { mode: 'ready', items: [], busy: false, needsStepUp: false }, extra: () => ({ load: async () => undefined }), writes: { 'approving or declining': { busy: true } } }],
+  ['connect/[id]', '/connect/x', { view: view(() => import('./connect/[id].tsx'), 'ConnectView'), ready: { mode: 'ready', busy: false, needsStepUp: false, kept: [], request: { client: { name: 'n' }, scopes: [] } }, writes: { 'connecting or declining': { busy: true } } }],
+];
+
+async function mountHeld(at: string, held: Held, patch: Patch) {
+  let model: never;
+  const out = await stack(['/(tabs)/home', at], async () => {
+    const View = await held.view();
+    model = await still({ ...held.ready, ...patch }, (await held.extra?.()) ?? {});
+    return { [at]: () => <View model={model} {...held.props} /> };
+  });
+  return out.router;
+}
+const off = () => screen.getByTestId('screen-back').getAttribute('aria-disabled') === 'true';
+
+describe('back waits while a write is out, and only then (T-1943)', () => {
+  it.each(HELD)('%s: on when ready, off during each write, on during each read', async (_route, at, held) => {
+    for (const [name, patch] of [['ready', {}], ...(held.empty ? [['empty', held.empty] as const] : []), ...Object.entries(held.reads ?? {})] as const) {
+      await mountHeld(at, held, patch);
+      expect(off(), name).toBe(false);
+      cleanup();
+    }
+    for (const [name, patch] of Object.entries(held.writes)) {
+      const router = await mountHeld(at, held, patch);
+      expect(off(), name).toBe(true);
+      fireEvent.click(screen.getByTestId('screen-back'));
+      expect(router.history, name).toEqual(['/(tabs)/home', at]);
+      cleanup();
+    }
+  });
+
+  /** The real screen over an API that answers these reads and leaves the rest out. */
+  async function mountData(route: string, groups: Record<string, unknown>, params: Record<string, string> = {}) {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const deps = withTabReads(withStoredAppearance(createRootDeps(config)), { card: 'ok', p2p: 'ok', features: {} }).deps;
+    deps.api = { ...deps.api, ...groups } as typeof deps.api;
+    deps.session.signIn(session);
+    const Page = ((await import(/* @vite-ignore */ join(APP, `${route}.tsx`))) as { default: ComponentType }).default;
+    const segments = segmentsOf(route);
+    render(
+      <RootLayoutView deps={deps} router={memoryRouter(`/${segments.join('/')}`)} segments={segments} params={params}>
+        <Page />
+      </RootLayoutView>,
+    );
+    await act(async () => undefined);
+  }
+  const payout = { id: 'p', amount: wire('100'), state: 'scheduled', cancellable: true, createdAt: '2026-11-01T00:00:00Z', payee: { name: 'n', ibanLast4: '0000' }, reference: 'r' };
+  const never = () => new Promise(() => undefined);
+
+  it('payout/[id]: a cancel on its way holds back', async () => {
+    await mountData('payout/[id]', { payouts: { get: async () => payout, cancel: never } }, { id: 'p' });
+    expect(off()).toBe(false);
+    await act(async () => void fireEvent.click(screen.getByTestId('payout-cancel')));
+    expect(off()).toBe(false);
+    await act(async () => void fireEvent.click(screen.getByTestId('payout-cancel-yes')));
+    expect(off()).toBe(true);
+  });
+
+  it('wallet/transaction: taking back a payment on hold holds back until it is answered, and the rows read again do not', async () => {
+    const row = { id: 'row', kind: 'p2p', direction: 'out', amount: wire('100'), at: '2026-11-01T00:00:00Z', state: 'pending', transferId: 't', holdReleasesAt: '2999-01-01T00:00:00Z' };
+    let answer!: (v: unknown) => void;
+    let reading = false;
+    const wallet = {
+      listAccounts: () => (reading ? never() : Promise.resolve({ items: [{ id: 'a', currency: 'ILS', settled: wire('100'), holds: wire('100'), available: wire('0') }] })),
+      listTransactions: () => (reading ? never() : Promise.resolve({ items: [row] })),
+    };
+    const none = new Proxy({}, { get: () => () => Promise.reject(new Error('off')) });
+    const others = Object.fromEntries(['kyc', 'cards', 'status', 'proposals', 'displayName', 'recipientProfile', 'referral', 'qualification', 'perDiem', 'signInMethods'].map((k) => [k, none]));
+    await mountData('wallet/transaction', { ...others, wallet, pay: { cancelTransfer: () => new Promise((r) => (answer = r)) } }, { id: 'row', account: 'a' });
+    await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+    expect(off()).toBe(false);
+    await act(async () => void fireEvent.click(screen.getByTestId('tx-cancel')));
+    expect(off()).toBe(false);
+    await act(async () => void fireEvent.click(screen.getByTestId('tx-cancel-yes')));
+    expect(off()).toBe(true);
+    reading = true;
+    await act(async () => answer({ id: 't', state: 'cancelled' }));
+    expect(off()).toBe(false);
+  });
+
+  it('payout/index and wallet: load more holds nothing, and an empty list has its way out', async () => {
+    let calls = 0;
+    await mountData('payout/index', { payouts: { list: () => (calls++ ? never() : Promise.resolve({ items: [payout], nextCursor: 'n' })) } });
+    await act(async () => void fireEvent.click(screen.getByTestId('payout-more')));
+    expect([calls, off()]).toEqual([2, false]);
+    cleanup();
+    await mountData('payout/index', { payouts: { list: async () => ({ items: [] }) } });
+    expect(off()).toBe(false);
+    cleanup();
+    await stack(['/(tabs)/home', '/wallet'], async () => {
+      const { WalletView } = await import('./wallet/index.tsx');
+      const model = await still({ mode: 'ready', accounts: [], transactions: {}, cursors: { a: 'n' }, busy: true, query: '', filter: 'all' }, { load: async () => undefined, groups: () => [] });
+      return { '/wallet': () => <WalletView model={model} accountId="a" /> };
+    });
+    expect(off()).toBe(false);
+  });
+});
+
+describe('the back button and the phone (T-1943)', () => {
+  afterEach(() => Object.assign(safe, { top: 0, bottom: 0 }));
+
+  it('the app asks expo-router whether anything is behind', async () => {
+    const { bindRouter } = await layoutFor('preview');
+    for (const behind of [true, false]) expect(bindRouter({ canGoBack: () => behind } as never).canGoBack()).toBe(behind);
+  });
+
+  it('the tab bar is on a tab\'s first screen only', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const deps = withTabReads(withStoredAppearance(createRootDeps(config)), { card: 'ok', p2p: 'ok', features: { 'esim.airalo': true } }).deps;
+    deps.session.signIn(session);
+    for (const [segments, shown] of [[['(tabs)', 'home'], true], [['card'], true], [['club'], true], [['pay'], true], [['help'], true], [['card', 'controls'], false], [['pay', 'amount'], false], [['help', 'cases'], false]] as const) {
+      render(<RootLayoutView deps={deps} router={memoryRouter('/')} segments={segments} />);
+      await act(async () => undefined);
+      expect(screen.queryByTestId('tab-bar') !== null, segments.join('/')).toBe(shown);
+      cleanup();
+    }
+  });
+
+  it('the screen above the tab bar is told so: the home bar is padded once, by the bar', async () => {
+    Object.assign(safe, { top: 47, bottom: 34 });
+    await mountRoute('help/index', 'loading');
+    expect(getComputedStyle(screen.getByTestId('tab-bar')).paddingBottom).toBe('34px');
+    expect(Array.from(document.body.querySelectorAll('div')).filter((el) => parseFloat(getComputedStyle(el).paddingBottom) >= 34)).toEqual([screen.getByTestId('tab-bar')]);
+  });
+
+  it('under a notice the keyboard is measured from the screen\'s own top', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { Screen } = await import('../src/components/Screen.tsx');
+    const deps = withStoredAppearance(createRootDeps(config));
+    deps.session.signIn(session);
+    let receive: (url: string) => void = () => undefined;
+    deps.linkBase = 'https://links.example';
+    deps.urls = { initial: async () => undefined, subscribe: (l) => ((receive = l), () => undefined) };
+    deps.scrubUrl = () => undefined;
+    deps.api = { ...deps.api, kyc: { ...deps.api.kyc, status: async () => ({ tier: 'T1', status: 'pending' }) } } as typeof deps.api;
+    render(
+      <RootLayoutView deps={deps} router={memoryRouter('/')} segments={['help', 'cases']}>
+        <Screen title="t">x</Screen>
+      </RootLayoutView>,
+    );
+    await act(async () => undefined);
+    const layout = (height: number) => {
+      const top = screen.getByTestId('screen-top') as HTMLElement & { __reactLayoutHandler: (e: unknown) => void };
+      act(() => top.__reactLayoutHandler({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height } } }));
+    };
+    layout(0);
+    expect(keyboard.offset).toBe(0);
+    await act(async () => receive(`https://links.example/r#${'a'.repeat(43)}`));
+    layout(61);
+    expect(keyboard.offset).toBe(61);
+    await act(async () => void fireEvent.click(screen.getByText(COPY_EN['pay.link.dismiss'])));
+    expect(keyboard.offset).toBe(0);
+  });
+
+  it('the link notice and the held frame sit under the top inset, and the screen under a notice does not add it again', async () => {
+    Object.assign(safe, { top: 47, bottom: 34 });
+    const tops = () => Array.from(document.body.querySelectorAll('div')).map((el) => parseFloat(getComputedStyle(el).paddingTop) || 0).filter((v) => v >= 47);
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { Screen } = await import('../src/components/Screen.tsx');
+    const deps = withStoredAppearance(createRootDeps(config));
+    let answer: (v: unknown) => void = () => undefined;
+    deps.api = { ...deps.api, preferences: { ...deps.api.preferences, get: () => new Promise((r) => (answer = r as (v: unknown) => void)) } } as typeof deps.api;
+    let receive: (url: string) => void = () => undefined;
+    deps.linkBase = 'https://links.example';
+    deps.urls = { initial: async () => undefined, subscribe: (l) => ((receive = l), () => undefined) };
+    deps.scrubUrl = () => undefined;
+    // An identity check that is not approved: the tapped link waits, and says so.
+    deps.api = { ...deps.api, kyc: { ...deps.api.kyc, status: async () => ({ tier: 'T1', status: 'pending' }) } } as typeof deps.api;
+    deps.session.signIn(session);
+    const view = () => (
+      <RootLayoutView deps={deps} router={memoryRouter('/')} segments={['help', 'cases']}>
+        <Screen title="t">x</Screen>
+      </RootLayoutView>
+    );
+    render(view());
+    await act(async () => undefined);
+    expect(getComputedStyle(screen.getByTestId('appearance-held')).paddingTop).toBe('47px');
+    await act(async () => answer({ theme: 'system' }));
+    // With no notice the screen takes the top itself (its 20 and the 47).
+    expect(tops()).toEqual([67]);
+    await act(async () => receive(`https://links.example/r#${'a'.repeat(43)}`));
+    expect(screen.getByTestId('link-notice')).toBeTruthy();
+    expect(tops()).toEqual([47]);
   });
 });

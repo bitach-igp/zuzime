@@ -57,6 +57,7 @@ export function FunderPlansView({ model }: { model: PlansModel }) {
   }
   return (
     <Screen
+      writing={s.savingCard === true}
       title={t('funder.plans.title', locale)}
       subtitle={t('funder.plans.subtitle', locale)}
       testID="screen-funder-plans"
