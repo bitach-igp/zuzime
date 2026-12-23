@@ -163,6 +163,10 @@ export interface FundingPort {
    * relying on that window (T-1416). An outage on the read or the lookup is `PROVIDER_UNAVAILABLE`, with no refund request
    * sent and nothing refused.
    *
+   * A `FundingError` other than `PROVIDER_UNAVAILABLE` means that this refund was not made and will not be: the caller gives the
+   * money back on it (T-2011). Any answer that leaves this open (no answer, one that cannot be read, a request with the same key
+   * still in progress, credentials the vendor does not accept) is `PROVIDER_UNAVAILABLE`, and the same key is asked again.
+   *
    * Callers: `apps/api` asks only for a load its own records hold live and settled (T-1396's sendGate and no-ref gate;
    * ClosureService reads settled loads), and may re-ask with the same key after `PROVIDER_UNAVAILABLE`. The refusal covers what
    * the vendor knows before we do.
