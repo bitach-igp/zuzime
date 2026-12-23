@@ -2,12 +2,12 @@
 // claim and the conditional writes atomic here.
 import { randomUUID } from 'node:crypto';
 import type { DeliveryAttempt, EventsTx } from '@zuz/ports';
-import { ROTATION_KEY_MEMORY_MS, ROTATION_KEYS_KEPT, type ClaimedDelivery, type Ladder, type NewAttempt, type RotatedSecret, type StoredEndpoint, type StoredMessage, type WebhookSecret, type WebhookSecretStore, type WebhookStore } from './types.ts';
+import { ROTATION_KEY_MEMORY_MS, ROTATION_KEYS_KEPT, type ClaimedDelivery, type ClaimRef, type Ladder, type NewAttempt, type RotatedSecret, type StoredEndpoint, type StoredMessage, type WebhookSecret, type WebhookSecretStore, type WebhookStore } from './types.ts';
 
 interface Delivery {
   messageId: string;
   endpointId: string;
-  /** Absent once the delivery has ended. */
+  /** Absent once the delivery has ended, as every delivery of an inactive endpoint has. */
   dueAt?: number;
   position: number;
   /** The latest claim's entry in the list, until its outcome is written. */
@@ -22,6 +22,8 @@ export class MemoryWebhookStore implements WebhookStore {
   private readonly messages = new Map<string, StoredMessage>();
   private readonly deliveries: Delivery[] = [];
   private readonly log: DeliveryAttempt[] = [];
+  /** Entries of `log` whose claim made no request: they keep their number and are not listed. */
+  private readonly handedBack = new Set<DeliveryAttempt>();
   private readonly replays = new Map<string, DeliveryAttempt>();
 
   async addEndpoint(endpoint: StoredEndpoint): Promise<StoredEndpoint> {
@@ -37,6 +39,7 @@ export class MemoryWebhookStore implements WebhookStore {
   async deactivateEndpoint(endpointId: string): Promise<boolean> {
     const found = this.endpoints.get(endpointId);
     if (found) found.active = false;
+    for (const d of this.deliveries) if (d.endpointId === endpointId) delete d.dueAt;
     return found !== undefined;
   }
 
@@ -56,7 +59,7 @@ export class MemoryWebhookStore implements WebhookStore {
 
   async claimDue(limit: number, now: Date, ladder: Ladder): Promise<ClaimedDelivery[]> {
     const at = now.getTime();
-    const due = this.deliveries.filter((d) => d.dueAt !== undefined && d.dueAt <= at && this.endpoints.get(d.endpointId)?.active);
+    const due = this.deliveries.filter((d) => d.dueAt !== undefined && d.dueAt <= at);
     return due
       .sort((a, b) => a.dueAt! - b.dueAt! || byText(a.messageId, b.messageId) || byText(a.endpointId, b.endpointId))
       .slice(0, limit)
@@ -67,19 +70,30 @@ export class MemoryWebhookStore implements WebhookStore {
         const wait = ladder.retryAfterMs[d.position - 1];
         if (wait !== undefined && at + ladder.leaseMs + wait < Date.parse(giveUpAt)) d.dueAt = at + ladder.leaseMs + wait;
         else delete d.dueAt;
-        return { messageId: d.messageId, endpointId: d.endpointId, position: d.position, giveUpAt, body: this.messages.get(d.messageId)!.body };
+        return { messageId: d.messageId, endpointId: d.endpointId, attemptId: d.listed.attemptId, position: d.position, giveUpAt, body: this.messages.get(d.messageId)!.body };
       });
   }
 
-  async recordDelivery(claim: Pick<ClaimedDelivery, 'messageId' | 'endpointId' | 'position'>, attempt: NewAttempt): Promise<DeliveryAttempt | undefined> {
+  async recordDelivery(claim: ClaimRef, attempt: NewAttempt): Promise<DeliveryAttempt | undefined> {
     const d = this.delivery(claim);
-    if (!d?.listed || d.position !== claim.position) return undefined;
-    if (attempt.status === 'failed' && attempt.nextRetryAt) d.dueAt = Date.parse(attempt.nextRetryAt);
+    if (!d?.listed || d.listed.attemptId !== claim.attemptId) return undefined;
+    if (attempt.status === 'failed' && attempt.nextRetryAt && this.endpoints.get(d.endpointId)?.active) d.dueAt = Date.parse(attempt.nextRetryAt);
     else delete d.dueAt;
     const stored = { ...attempt, attemptId: d.listed.attemptId, attemptNumber: d.listed.attemptNumber };
     this.log[this.log.indexOf(d.listed)] = stored;
     delete d.listed;
     return { ...stored };
+  }
+
+  async giveBack(claim: ClaimRef, dueAt: Date): Promise<boolean> {
+    const d = this.delivery(claim);
+    if (!d?.listed || d.listed.attemptId !== claim.attemptId || !this.endpoints.get(d.endpointId)?.active) return false;
+    if (d.position === 1) delete d.giveUpAt;
+    d.position -= 1;
+    d.dueAt = dueAt.getTime();
+    this.handedBack.add(d.listed);
+    delete d.listed;
+    return true;
   }
 
   async replayed(key: string): Promise<DeliveryAttempt | undefined> {
@@ -93,7 +107,7 @@ export class MemoryWebhookStore implements WebhookStore {
   }
 
   async attempts(messageId: string): Promise<DeliveryAttempt[]> {
-    return this.log.filter((a) => a.messageId === messageId).map((a) => ({ ...a }));
+    return this.log.filter((a) => a.messageId === messageId && !this.handedBack.has(a)).map((a) => ({ ...a }));
   }
 
   private delivery(of: { messageId: string; endpointId: string }): Delivery | undefined {
