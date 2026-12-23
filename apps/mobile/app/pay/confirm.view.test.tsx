@@ -407,7 +407,7 @@ describe.each(['en', 'he'] as const)('M15 from a per-diem (T-1933, %s)', (locale
     await diemSheet(locale, {}, { d: t.d, sends: t.d.run() });
     expect(screen.queryByTestId('diem-retry')).toBeNull();
     await press('diem-check');
-    expect(screen.getByTestId('diem-kept').textContent).toBe(`${copy['pay.perDiem.earlierUnknown']} ${copy['pay.perDiem.nothing']}`);
+    expect(screen.getByTestId('diem-kept').textContent).toBe(`${copy['pay.perDiem.earlierUnknown']} ${copy['pay.perDiem.nothing']} ${copy['pay.perDiem.lookFirst']}`);
     await press('diem-dismiss');
     expect(screen.queryByTestId('diem-kept')).toBeNull();
   });
@@ -418,6 +418,65 @@ describe.each(['en', 'he'] as const)('M15 from a per-diem (T-1933, %s)', (locale
     const hex = mobileTheme.light.color.action.primary;
     const primary = `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(', ')})`;
     expect(['diem-retry', 'diem-check', 'flow-done'].map((id) => getComputedStyle(screen.getByTestId(id)).backgroundColor === primary)).toEqual([false, false, true]);
+  });
+
+  /** A browser tab: it shares only the record with the others, so it can vouch for no payment made beside it (T-2031). */
+  const web: WebLocks = { request: (name, _o, callback) => callback({ name }) };
+  /** The kept banner after the send is read again and has changed. */
+  const readAgain = async () => {
+    await act(async () => void (await vi.advanceTimersByTimeAsync(3000)));
+    return screen.getByTestId('diem-kept').textContent!;
+  };
+  const tabSheet = async (locks: 'one_screen' | WebLocks, over: Parameters<typeof diemWorld>[0]) => {
+    vi.useFakeTimers();
+    const d = diemWorld(over);
+    await diemSheet(locale, {}, { d, sends: d.run(locks) });
+    return d;
+  };
+  const triedAgain = async (state: string) => {
+    const d = await tabSheet(web, { send: 'lost', get: sendAt(state) });
+    await press('confirm-send');
+    d.world.send = sendAt('pending');
+    await press('diem-retry');
+    expect(screen.getByTestId('diem-kept').textContent).not.toContain(copy['pay.perDiem.lookFirst']);
+    return d;
+  };
+
+  it.each([
+    ['failed', 'pay.perDiem.failed'],
+    ['returned', 'pay.perDiem.returned'],
+  ] as const)('web: a pending send later read as %s asks to look first', async (state, key) => {
+    await triedAgain(state);
+    const line = await readAgain();
+    expect(line).toContain(copy[key].split('{amount}').at(-1)!);
+    expect(line).toContain(copy['pay.perDiem.lookFirst']);
+  });
+
+  it('web: a held send cancelled from the sheet asks to look first', async () => {
+    await tabSheet(web, { send: sendAt('held', { holdReleasesAt: '2026-12-24T09:00:00Z' }), get: sendAt('cancelled') });
+    await press('confirm-send');
+    await press('diem-cancel');
+    const line = screen.getByTestId('diem-kept').textContent!;
+    expect(line).toContain(copy['pay.perDiem.cancelled']);
+    expect(line).toContain(copy['pay.perDiem.lookFirst']);
+  });
+
+  it('a phone, its own send: a pending one later read as failed is said plainly', async () => {
+    await tabSheet('one_screen', { send: sendAt('pending'), get: sendAt('failed') });
+    await press('confirm-send');
+    const line = await readAgain();
+    expect(line).toContain(copy['pay.perDiem.failed']);
+    expect(line).not.toContain(copy['pay.perDiem.lookFirst']);
+  });
+
+  it('a phone, a key found on the record: a pending send later read as failed asks to look first', async () => {
+    const d = await tabSheet('one_screen', { send: 'lost', get: sendAt('failed') });
+    await press('confirm-send');
+    cleanup();
+    d.world.close = { closed: false, send: sendAt('pending') };
+    await diemSheet(locale, {}, { d, sends: d.run() });
+    await press('diem-check');
+    expect(await readAgain()).toContain(copy['pay.perDiem.lookFirst']);
   });
 
   it('a kept outcome is shown when the sheet opens, holds the button, and is closed only by the member', async () => {

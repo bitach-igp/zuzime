@@ -90,7 +90,7 @@ export function PerDiemNotice({ model }: { model: PayModel }) {
   // An outcome that is not this screen's own send says so first, with what is known of it.
   const lines = ((): Problem[] => {
     if (!kept) return [];
-    const said = diemLines(kept.outcome, send, locale);
+    const said = diemLines(kept.outcome, send, locale, model.diemDoubts(kept.outcome));
     if (own) return said;
     const money = send?.amount ?? amountOf(kept.outcome);
     if (!money) return s.diemOut ? said : [{ key: 'pay.perDiem.earlierUnknown' }, ...said];

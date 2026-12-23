@@ -18,6 +18,7 @@ import { Avatar } from './Avatar.tsx';
 import { Banner, type BannerTone } from './Banner.tsx';
 import { IconTile, type TileTint } from './IconTile.tsx';
 import * as index from './index.ts';
+import { Button } from './Button.tsx';
 import { ListRow } from './ListRow.tsx';
 import { SectionTitle } from './SectionTitle.tsx';
 import { Toggle } from './Toggle.tsx';
@@ -479,5 +480,29 @@ describe('a text with its own cap on the text size (T-1951)', () => {
     show(<><Txt maxFontSizeMultiplier={1.3}>capped</Txt><Txt>free</Txt></>);
     expect(screen.getByText('capped').getAttribute('data-font-cap')).toBe('1.3');
     expect(screen.getByText('free').getAttribute('data-font-cap')).toBeNull();
+  });
+});
+
+describe('the shared wholeNumbers option of Button and Banner (T-1954, T-2032)', () => {
+  const AMOUNT = '$99,999,999,999,999.99';
+  const both = (on: boolean) => (
+    <>
+      <Button label={`Add ${AMOUNT}`} onPress={nothing} {...(on ? { wholeNumbers: true } : {})} />
+      <Banner tone="info" body={`Adding ${AMOUNT}`} {...(on ? { wholeNumbers: true } : {})} />
+    </>
+  );
+  const lines = () => [screen.getByText(`Add ${AMOUNT}`), screen.getByText(`Adding ${AMOUNT}`)];
+
+  it('with large text makes a line with a long amount smaller and never breaks its number; without it nothing changes', () => {
+    phone.width = 320;
+    phone.fontScale = 2;
+    show(both(false));
+    const plain = lines().map((el) => parseFloat(css(el).fontSize));
+    cleanup();
+    show(both(true));
+    for (const [i, el] of lines().entries()) {
+      expect(parseFloat(css(el).fontSize)).toBeLessThan(plain[i]!);
+      expect(el.style.overflowWrap || el.style.wordWrap).toBe('normal');
+    }
   });
 });

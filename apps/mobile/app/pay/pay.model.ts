@@ -474,13 +474,19 @@ function diemProblem(p: ConstructorParameters<typeof ApiError>[1], locale: Local
   return words === 'stepUp' ? { key: 'common.error.generic' } : words;
 }
 
-/** The lines for a kept outcome; `send` is the send as last read. An unknown state reads as `pending`. */
-export function diemLines(outcome: FinalOutcome, send: PerDiemSend | undefined, locale: Locale): Problem[] {
+/** A send in one of these states took no money. */
+const UNPAID: ReadonlySet<string> = new Set(['failed', 'returned', 'cancelled']);
+
+/**
+ * The lines for a kept outcome; `send` is the send as last read, and may have ended since the outcome came. `doubt`: the service
+ * cannot tell that nothing was paid in its place (`PerDiemSends.doubts`). An unknown state reads as `pending`.
+ */
+export function diemLines(outcome: FinalOutcome, send: PerDiemSend | undefined, locale: Locale, doubt: boolean): Problem[] {
   const look: Problem = { key: 'pay.perDiem.lookFirst' };
   if (outcome.kind === 'look') return [look];
   if (outcome.kind === 'one_settled') return [{ key: 'pay.perDiem.oneSettled' }];
-  const after = outcome.lookFirst ? [look] : [];
   if (outcome.kind === 'nothing_sent') {
+    const after = outcome.lookFirst ? [look] : [];
     const p = outcome.problem;
     if (!p) return [{ key: 'pay.perDiem.nothing' }, ...after];
     const field = typeof p['field'] === 'string' && p['field'].startsWith('recipientContext');
@@ -508,7 +514,7 @@ export function diemLines(outcome: FinalOutcome, send: PerDiemSend | undefined, 
         return { key: 'pay.perDiem.pending', vars: { amount } };
     }
   })();
-  return [line, ...after];
+  return [line, ...(outcome.lookFirst || (doubt && UNPAID.has(s.state)) ? [look] : [])];
 }
 
 export interface PayModel {
@@ -603,6 +609,8 @@ export interface PayModel {
   chooseSource(): void;
   /** The member dismissed the kept outcome. False: it stays shown. */
   diemDismiss(id: number): Promise<boolean>;
+  /** `PerDiemSends.doubts`, for the lines of a kept outcome. */
+  diemDoubts(outcome: FinalOutcome): boolean;
   diemCancel(sendId: string): Promise<void>;
   /** Reads a send again. */
   diemAsk(sendId: string): Promise<void>;
@@ -1160,6 +1168,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       store.patch({ diemSaid: taken ? undefined : { key: 'pay.perDiem.dismissBusy' } });
       return taken;
     },
+    diemDoubts: (outcome) => deps.perDiem?.sends.doubts(outcome) ?? true,
     async diemCancel(sendId) {
       if (!deps.perDiem || store.get().busy) return;
       const { api } = deps.perDiem;

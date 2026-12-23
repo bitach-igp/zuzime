@@ -10,7 +10,7 @@ import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { dispatch } from '../server.ts';
-import { EntitlementService } from '../billing/entitlements.ts';
+import { EntitlementService, type MembershipRef } from '../billing/entitlements.ts';
 import { MembershipService } from '../billing/memberships.ts';
 import { PlanService } from '../billing/plans.ts';
 import { AccountService } from '../ledger/accounts.ts';
@@ -27,6 +27,9 @@ let accounts: AccountService;
 let orders: AddonOrderService;
 let memberships: MembershipService;
 let entitlements: EntitlementService;
+/** The add-on flags that are on; a test that switches one puts it back. */
+const on = new Set(['esim.airalo', 'insurance.coverGenius']);
+const flags = { isOn: async (key: string): Promise<boolean> => on.has(key) };
 const now = new Date('2026-11-01T10:00:00Z');
 
 beforeAll(async () => {
@@ -36,7 +39,7 @@ beforeAll(async () => {
   const plans = new PlanService(db);
   entitlements = new EntitlementService(db, plans);
   memberships = new MembershipService(db, plans, new BillingSimulator());
-  orders = new AddonOrderService(db, ledger, accounts, new CreditService(entitlements));
+  orders = new AddonOrderService(db, ledger, accounts, new CreditService(entitlements), flags);
   await plans.ensurePlan('club', 'Club');
   await plans.createVersion({ planCode: 'club', price: money(4_900n, 'USD'), termMonths: 10, entitlements: { 'esim.dataGb': { limit: '5', unit: 'gb', period: 'month' } }, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
   await db.query(`insert into addons.catalogue_item (sku, kind, provider, vendor_sku, title, attributes, cost_minor, price_minor, currency, synced_at) values
@@ -138,7 +141,7 @@ describe('addon_order lifecycle (REQ-MKT-001)', () => {
 
   it('records the market of the API that placed the order; the database refuses an order without one (T-0027)', async () => {
     const { memberPartyId } = await member(false);
-    const us = await new AddonOrderService(db, ledger, accounts, new CreditService(entitlements), 'US').create({ idempotencyKey: 'o-market-us', memberPartyId, sku: 'esim:airalo:IL-5GB-30D' }, now);
+    const us = await new AddonOrderService(db, ledger, accounts, new CreditService(entitlements), flags, 'US').create({ idempotencyKey: 'o-market-us', memberPartyId, sku: 'esim:airalo:IL-5GB-30D' }, now);
     const il = await orders.create({ idempotencyKey: 'o-market-il', memberPartyId, sku: 'esim:airalo:IL-5GB-30D' }, now);
     const r = await db.query<{ id: string; market: string }>('select id, market from addons.addon_order where id = any($1)', [[us.id, il.id]]);
     expect(Object.fromEntries(r.rows.map((x) => [x.id, x.market]))).toEqual({ [us.id]: 'US', [il.id]: 'IL' });
@@ -185,9 +188,11 @@ describe('a funds check, a validated quantity and a request-bound key (T-0542, F
   });
 
   it('a key finds its order only for the same member, sku and quantity; anything else is IDEMPOTENCY_CONFLICT', async () => {
+    const sku = 'insurance:cover-genius:gadget'; // a kind that may be ordered more than once in one order
+    const disclosuresAcknowledged = true;
     const a = await member(false);
     const b = await member(false);
-    const first = await orders.create({ idempotencyKey: 'f-4-key', memberPartyId: a.memberPartyId, sku, quantity: 2 }, now);
+    const first = await orders.create({ idempotencyKey: 'f-4-key', memberPartyId: a.memberPartyId, sku, quantity: 2, disclosuresAcknowledged }, now);
     expect((await orders.create({ idempotencyKey: 'f-4-key', memberPartyId: a.memberPartyId, sku, quantity: 2 }, now)).id).toBe(first.id);
     await expect(orders.create({ idempotencyKey: 'f-4-key', memberPartyId: b.memberPartyId, sku, quantity: 2 }, now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     await expect(orders.create({ idempotencyKey: 'f-4-key', memberPartyId: a.memberPartyId, sku: 'esim:airalo:IL-10GB-30D', quantity: 2 }, now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
@@ -282,8 +287,8 @@ describe('replays, races and a re-checked charge (T-0548, follow-up of T-0542)',
 
   it('the top quantity, 10, orders and is priced for ten', async () => {
     const { memberPartyId } = await member(false, 50_000n);
-    const o = await orders.create({ idempotencyKey: 'r-4-ten', memberPartyId, sku, quantity: 10 }, now);
-    expect(o).toMatchObject({ state: 'charged', quantity: 10, price: money(25_000n, 'USD') });
+    const o = await orders.create({ idempotencyKey: 'r-4-ten', memberPartyId, sku: 'insurance:cover-genius:gadget', quantity: 10, disclosuresAcknowledged: true }, now);
+    expect(o).toMatchObject({ state: 'charged', quantity: 10, price: money(4_990n, 'USD') });
   });
 
   it('a refused order leaves nothing for the vendor: no row, no event queued for it', async () => {
@@ -514,6 +519,116 @@ describe('an order is charged only what the wallet holds (T-2012)', () => {
   });
 });
 
+describe('a new order follows the flag of its item, and an eSIM order is for one eSIM (T-1830)', () => {
+  const sku = 'esim:airalo:IL-10GB-30D'; // $39.99, $20.00 after the monthly credit
+  afterEach(() => {
+    vi.restoreAllMocks();
+    on.add('esim.airalo');
+  });
+  const read = async (m: { memberPartyId: string; membership?: MembershipRef | undefined; wallet: string }) => ({
+    orders: (await db.query<{ state: string }>('select state from addons.addon_order where member_party_id = $1 order by id', [m.memberPartyId])).rows.map((r) => r.state),
+    journals: (await db.query<{ k: string }>(`select j.idempotency_key as k from ledger.journal j join addons.addon_order o on j.idempotency_key like 'addon:' || o.id || ':%' where o.member_party_id = $1 order by j.id`, [m.memberPartyId])).rows.map((r) => r.k.split(':')[2]),
+    credit: (await entitlements.can(m.membership!, 'esim.dataGb', 1n, now)).remaining,
+    wallet: -(await ledger.balance(m.wallet, 'USD')),
+  });
+  const untouched = { orders: [], journals: [], credit: 5n, wallet: 10_000n };
+  /** An order whose request stopped before (`charge`) or after (`transition`) its charge journal. */
+  async function stopped(key: string, at: 'charge' | 'transition') {
+    const m = await member();
+    const order = () => orders.create({ idempotencyKey: key, memberPartyId: m.memberPartyId, membership: m.membership, sku }, now);
+    const stop = vi.spyOn(orders, at).mockRejectedValueOnce(new Error('stopped'));
+    await expect(order()).rejects.toThrow('stopped');
+    stop.mockRestore();
+    return { ...m, order };
+  }
+
+  it('a new order for an item whose flag is off is FEATURE_OFF and leaves nothing', async () => {
+    const m = await member();
+    on.delete('esim.airalo');
+    await expect(orders.create({ idempotencyKey: 't1830-off', memberPartyId: m.memberPartyId, membership: m.membership, sku }, now)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+    expect(await read(m)).toEqual(untouched);
+  });
+
+  it('a created order replayed with the flag off is not charged, and is charged once when it is on again', async () => {
+    const r = await stopped('t1830-created', 'charge');
+    on.delete('esim.airalo');
+    const waiting = await r.order();
+    expect(waiting).toMatchObject({ state: 'created' });
+    expect(await r.order()).toEqual(waiting);
+    expect(await read(r)).toEqual({ orders: ['created'], journals: [], credit: 0n, wallet: 10_000n });
+    on.add('esim.airalo');
+    expect(await r.order()).toMatchObject({ id: waiting.id, state: 'charged' });
+    expect(await r.order()).toMatchObject({ id: waiting.id, state: 'charged' });
+    expect(await read(r)).toEqual({ orders: ['charged'], journals: ['charge'], credit: 0n, wallet: 8_000n });
+  });
+
+  it('a created order whose charge is posted moves to charged with the flag off, and nothing more is posted', async () => {
+    const r = await stopped('t1830-posted', 'transition');
+    expect(await read(r)).toEqual({ orders: ['created'], journals: ['charge'], credit: 0n, wallet: 8_000n });
+    on.delete('esim.airalo');
+    expect(await r.order()).toMatchObject({ state: 'charged' });
+    expect(await read(r)).toEqual({ orders: ['charged'], journals: ['charge'], credit: 0n, wallet: 8_000n });
+  });
+
+  it('a paid order is replayed, read, fulfilled or refunded with the flag off, and its key still names one request', async () => {
+    const [a, b] = [await member(), await member()];
+    const order = (m: typeof a, key: string, item = sku) => orders.create({ idempotencyKey: key, memberPartyId: m.memberPartyId, membership: m.membership, sku: item }, now);
+    const [first, second] = [await order(a, 't1830-paid-a'), await order(b, 't1830-paid-b')];
+    on.delete('esim.airalo');
+    expect(await order(a, 't1830-paid-a')).toEqual(first);
+    expect(await orders.get(first.id)).toEqual(first);
+    await expect(order(a, 't1830-paid-a', 'esim:airalo:IL-5GB-30D')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await orders.transition(first.id, 'fulfilling', now);
+    expect(await orders.transition(first.id, 'fulfilled', now)).toMatchObject({ state: 'fulfilled' });
+    await orders.transition(second.id, 'failed', now, { failureCode: 'PROVIDER_UNAVAILABLE' });
+    expect(await orders.refund(second.id, now, 'vendor outage')).toMatchObject({ state: 'refunded' });
+    expect(await read(b)).toEqual({ orders: ['refunded'], journals: ['charge', 'refund'], credit: 5n, wallet: 10_000n });
+  });
+
+  it('a flag that cannot be read sells nothing, and an order that was paid is still answered', async () => {
+    const [m, paid] = [await member(), await member()];
+    const buy = (x: typeof m, key: string) => orders.create({ idempotencyKey: key, memberPartyId: x.memberPartyId, membership: x.membership, sku }, now);
+    const first = await buy(paid, 't1830-unread-paid');
+    const [waiting, posted] = [await stopped('t1830-unread-created', 'charge'), await stopped('t1830-unread-posted', 'transition')];
+    vi.spyOn(flags, 'isOn').mockRejectedValue(new Error('flags unavailable'));
+    await expect(buy(m, 't1830-unread-new')).rejects.toThrow('flags unavailable');
+    await expect(waiting.order()).rejects.toThrow('flags unavailable');
+    expect(await buy(paid, 't1830-unread-paid')).toEqual(first);
+    expect(await posted.order()).toMatchObject({ state: 'charged' });
+    expect(await read(m)).toEqual(untouched);
+    expect(await read(waiting)).toMatchObject({ orders: ['created'], journals: [], wallet: 10_000n });
+  });
+
+  it('an eSIM order of two is VALIDATION_FAILED and leaves nothing', async () => {
+    const m = await member();
+    const input = { idempotencyKey: 't1830-two', memberPartyId: m.memberPartyId, membership: m.membership, sku };
+    await expect(orders.create({ ...input, quantity: 2 }, now)).rejects.toMatchObject({ code: 'VALIDATION_FAILED', message: 'One eSIM per order' });
+    expect(await read(m)).toEqual(untouched);
+    expect(await orders.create({ ...input, quantity: 1 }, now)).toMatchObject({ state: 'charged', quantity: 1 }); // the key was not used up
+  });
+
+  it('an insurance order of two is unchanged', async () => {
+    const m = await member();
+    const o = await orders.create({ idempotencyKey: 't1830-insurance', memberPartyId: m.memberPartyId, sku: 'insurance:cover-genius:gadget', quantity: 2, disclosuresAcknowledged: true }, now);
+    expect(o).toMatchObject({ state: 'charged', quantity: 2, price: money(998n, 'USD'), cost: money(800n, 'USD') });
+    expect(await read(m)).toEqual({ orders: ['charged'], journals: ['charge'], credit: 5n, wallet: 9_002n });
+  });
+
+  it('an eSIM order of two that already exists is answered on replay', async () => {
+    const m = await member();
+    const id = uuidv7(now);
+    await db.query(
+      `insert into addons.addon_order (id, idempotency_key, member_party_id, sku, kind, provider, quantity, state, cost_minor, price_minor, list_price_minor, currency, market) values ($1, 't1830-old-two', $2, $3, 'esim', 'airalo', 2, 'charged', 6400, 7998, 7998, 'USD', 'IL')`,
+      [id, m.memberPartyId, sku],
+    );
+    for (const flag of ['on', 'off']) {
+      if (flag === 'off') on.delete('esim.airalo');
+      expect(await orders.create({ idempotencyKey: 't1830-old-two', memberPartyId: m.memberPartyId, membership: m.membership, sku, quantity: 2 }, now)).toMatchObject({ id, state: 'charged', quantity: 2 });
+    }
+    expect(await read(m)).toEqual({ ...untouched, orders: ['charged'] });
+  });
+});
+
 describe('POST /addon-orders needs a step-up like every money route (T-0542)', () => {
   const T = new Date('2026-11-10T09:00:00Z');
   let app: App;
@@ -522,7 +637,7 @@ describe('POST /addon-orders needs a step-up like every money route (T-0542)', (
   let partyId = '';
 
   beforeAll(async () => {
-    app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags: new StaticFlags(undefined, { 'wallet.enabled': true }) });
+    app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'esim.airalo': true }) });
     const s = app.services;
     const started = await s.otp.start({ phone: '+972501000042', locale: 'he' });
     const verified = await s.otp.verify({ otpId: started.otpId, code: SIM_OTP_CODE, purpose: 'register' });
@@ -566,8 +681,7 @@ describe('POST /addon-orders needs a step-up like every money route (T-0542)', (
     // Spend whatever the wallet holds on $25 eSIMs (however many earlier tests ordered), then there is nothing left.
     const left = (await accounts.purses(partyId)).find((p) => p.currency === 'USD')!.available.minor;
     expect(left >= 2_500n && left <= 25_000n).toBe(true);
-    const drain = await order({ sku: 'esim:airalo:IL-5GB-30D', quantity: Number(left / 2_500n) }, 'http-3-drain-wallet', { 'x-step-up': stepUp });
-    expect(drain.status).toBe(201);
+    for (let i = 0n; i < left / 2_500n; i += 1n) expect((await order({ sku: 'esim:airalo:IL-5GB-30D' }, `http-3-drain-wallet-${i}`, { 'x-step-up': stepUp })).status).toBe(201);
     const r = await order({ sku: 'esim:airalo:IL-5GB-30D' }, 'http-3-empty-wallet', { 'x-step-up': stepUp });
     expect(r.body).toMatchObject({ status: 422, code: 'INSUFFICIENT_FUNDS' });
   });

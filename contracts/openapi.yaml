@@ -3163,7 +3163,9 @@ paths:
     get:
       operationId: listCatalogue
       summary: Add-ons the member can buy (eSIM, insurance, …) with prices from price rules
-      description: REQ-MKT-002.
+      description: >-
+        REQ-MKT-001, REQ-MKT-002 (T-1830). Lists an item only while the flag of its provider is on, the same rule createAddonOrder
+        applies; with every add-on flag off the list is empty.
       parameters: [{ $ref: "#/components/parameters/Cursor" }, { $ref: "#/components/parameters/Limit" }]
       responses:
         "200":
@@ -3181,7 +3183,9 @@ paths:
         the AddonWorkflow keyed by the Idempotency-Key, which names one request: the same member, sku and quantity, otherwise
         IDEMPOTENCY_CONFLICT (409). The wallet must hold the price after credit, otherwise INSUFFICIENT_FUNDS (422): nothing is
         charged and no credit is spent, and once an order was made a replay of the key answers the same. The quantity is a whole
-        number from 1 to 10, otherwise VALIDATION_FAILED (422).
+        number from 1 to 10, and 1 for an eSIM, otherwise VALIDATION_FAILED (422). A new order for an item whose provider's flag is off
+        answers FEATURE_OFF (404) and leaves nothing. A replay is answered with its order whatever the flag; while the flag is off it
+        charges nothing, so an order not yet charged is answered as created.
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
         - { $ref: "#/components/parameters/StepUp" }
@@ -5594,6 +5598,33 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ApprovalRequest" }
         "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/webhook-deliveries:
+    get:
+      operationId: listAdminWebhookDeliveries
+      tags: [admin]
+      summary: Outbound webhook messages of every institution, with the attempts per endpoint
+      description: >-
+        REQ-NOT-002 (T-1828), behind webhooks.outbound. Staff token with the admin role. Newest first, 25 a page, optionally of
+        one institution, one event type or both; an institution that does not exist lists nothing. Payloads and signing secrets are
+        not shown. A message lists the endpoints it was tried on, so one with no attempt yet lists none. When the attempts
+        cannot be read the call answers PROVIDER_UNAVAILABLE.
+      security: [{ staff: [] }]
+      parameters:
+        - { name: institutionId, in: query, required: false, schema: { type: string, format: uuid } }
+        - { name: eventType, in: query, required: false, schema: { $ref: "#/components/schemas/WebhookEventType" } }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: A page of messages
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/AdminWebhookDelivery" } }
+                  nextCursor: { type: string }
         default: { $ref: "#/components/responses/Problem" }
   /admin/webhook-deliveries/{id}/replay:
     post:
@@ -8124,6 +8155,25 @@ components:
         eventType: { type: string }
         sentAt: { type: string, format: date-time }
         attempts: { type: array, items: { $ref: "#/components/schemas/WebhookAttempt" } }
+    AdminWebhookDelivery:
+      type: object
+      required: [messageId, institutionId, institutionName, eventType, sentAt, endpoints]
+      properties:
+        messageId: { type: string }
+        institutionId: { type: string, format: uuid }
+        institutionName: { type: string, description: "The institution's name: data, shown as plain text, never as markup" }
+        eventType: { type: string }
+        sentAt: { type: string, format: date-time }
+        endpoints:
+          type: array
+          items:
+            type: object
+            required: [endpointId, active, attempts]
+            properties:
+              endpointId: { type: string }
+              url: { type: string, description: "The endpoint's address, origin and path only: a query string or fragment is left out. Data, shown as plain text. Absent when the endpoint is not on record for this institution." }
+              active: { type: boolean, description: "True while the endpoint is a live one of the message's institution. Only such an endpoint takes a replay." }
+              attempts: { type: array, items: { $ref: "#/components/schemas/WebhookAttempt" } }
     StaffInvite:
       type: object
       required: [id, role, channel, sentAt, expiresAt]

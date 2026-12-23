@@ -11,6 +11,7 @@ import { authHandlers, bearerMiddleware } from './auth/handlers.ts';
 import { CeremonyRateLimiter } from './auth/rate-limit.ts';
 import { adminHandlers } from './admin/handlers.ts';
 import { fxAdminHandlers } from './fx/admin.ts';
+import { addonHandlers } from './addons/handlers.ts';
 import { PriceRules, priceRuleHandlers } from './addons/price-rules.ts';
 import { LegalService } from './legal/service.ts';
 import { legalHandlers } from './legal/routes.ts';
@@ -349,7 +350,7 @@ function buildServices(o: AppOptions) {
   const staffStepUpGuard = staffAuthServices?.stepUp ?? new StaffStepUpService({ repo: staffTeamRepo, identity, port: noStaffPort, audit, clock, limiter: new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: 10, bucketContext: 'identity.auth_rate_bucket.staff' }) });
   const socialLinks = new SocialLinks({ identity, pii, clock });
   const social = new SocialFlows({ flags, port: () => o.registry.resolve<FederatedIdPPort>('federated-idp', o.market), identity, tokens, clock, events: authEvents, links: socialLinks, revoker: () => revoker, callbackUrl: o.social?.callbackUrl });
-  const orders = new AddonOrderService(o.db, ledger, accounts, new CreditService(entitlements), o.market);
+  const orders = new AddonOrderService(o.db, ledger, accounts, new CreditService(entitlements), flags, o.market);
   const roster = new RosterService(o.db);
   const inbound = new InboundEventStore(o.db, o.market);
   const webhooks = new WebhookRouter(inbound);
@@ -637,19 +638,7 @@ export function createApp(o: AppOptions): App {
       const p = requirePrincipal(req);
       return ok(membershipBody(await s.memberships.cancel(req.params['id'] ?? '', p.partyId, requireIdempotencyKey(req))));
     }),
-    listCatalogue: route(async (req) => {
-      requirePrincipal(req);
-      const r = await o.db.query<{ sku: string; kind: string; title: string; price_minor: string; currency: 'USD' | 'ILS'; attributes: Record<string, unknown> }>(`select sku, kind, title, price_minor::text as price_minor, currency, attributes from addons.catalogue_item where active order by kind, sku limit 100`);
-      return ok({ items: r.rows.map((x) => ({ sku: x.sku, kind: x.kind, title: x.title, price: { minor: x.price_minor, currency: x.currency }, ...(x.attributes['disclosures'] ? { disclosures: x.attributes['disclosures'] } : {}) })) });
-    }),
-    createAddonOrder: route(async (req) => {
-      const p = requirePrincipal(req);
-      await requireStepUp(s.stepUp, req);
-      const b = req.body as { sku: string; quantity?: number; disclosuresAcknowledged?: boolean };
-      const membership = await s.memberships.forMember(p.partyId);
-      const order = await s.orders.create({ idempotencyKey: requireIdempotencyKey(req), memberPartyId: p.partyId, membership, sku: b.sku, ...(b.quantity !== undefined ? { quantity: b.quantity } : {}), ...(b.disclosuresAcknowledged !== undefined ? { disclosuresAcknowledged: b.disclosuresAcknowledged } : {}) }, req.now);
-      return { status: 201, body: { id: order.id, sku: order.sku, state: order.state, price: toWire(order.price), creditApplied: toWire(order.credit), ...(order.fulfilment ? { fulfilment: order.fulfilment } : {}) } };
-    }),
+    ...addonHandlers({ db: o.db, orders: s.orders, memberships: s.memberships, stepUp: s.stepUp, flags: s.flags }),
     importRoster: importRosterHandler({ roster: s.roster, staffOf, beforeCommit: s.webLinks.requireMemberApp, onCommitted: (importId, now) => s.invites.fanOut(importId, now) }),
     ...inviteHandlers(s.invites),
     ...collectionsHandlers(s.collections, s.stepUp, staffOf),
