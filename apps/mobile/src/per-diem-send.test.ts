@@ -166,18 +166,28 @@ async function lostSend(w: World = world(), o: Parameters<World['tab']>[0] = {})
   return { w, t, key };
 }
 
+/** The state, `+` when the way on is offered, `!` while an outcome waits to be seen. */
 const shown = (sends: PerDiemSends): string => {
   const s = sends.refresh();
-  if (s.state === 'locked') return s.retry ? 'locked+' : 'locked';
-  if (s.state === 'unreadable') return s.clearable ? 'unreadable+' : 'unreadable';
-  return s.state;
+  const unseen = 'kept' in s && s.kept ? '!' : '';
+  if (s.state === 'locked') return (s.retry ? 'locked+' : 'locked') + unseen;
+  if (s.state === 'unreadable') return (s.clearable ? 'unreadable+' : 'unreadable') + unseen;
+  return s.state + unseen;
 };
+const kept = (sends: PerDiemSends) => {
+  const s = sends.refresh();
+  return 'kept' in s ? s.kept : undefined;
+};
+/** The screen showed every outcome and the member dismissed it. */
+async function seen(t: { sends: PerDiemSends }) {
+  for (let k = kept(t.sends); k; k = kept(t.sends)) expect(await t.sends.acknowledge(k.id)).toBe(true);
+}
 
 afterEach(() => vi.useRealTimers());
 
 // ------------------------------------------------------------------ the state table: every state against every event
 
-const EVENTS = ['send/201', 'send/4xx', 'send/lost', 'send/passkey', 'same/201', 'retry/201', 'retry/4xx', 'retry/lost', 'retry/passkey', 'stop/send', 'stop/closed', 'stop/other', 'stop/429', 'stop/404', 'stop/lost', 'purse', 'clear', 'signOutIn'] as const;
+const EVENTS = ['send/201', 'send/4xx', 'send/lost', 'send/passkey', 'same/201', 'retry/201', 'retry/4xx', 'retry/lost', 'retry/passkey', 'stop/send', 'stop/closed', 'stop/other', 'stop/429', 'stop/404', 'stop/lost', 'purse', 'clear', 'signOutIn', 'ack'] as const;
 type Event = (typeof EVENTS)[number];
 
 const STATES: Record<string, () => Promise<{ w: World; t: Tab }>> = {
@@ -222,7 +232,20 @@ const STATES: Record<string, () => Promise<{ w: World; t: Tab }>> = {
   },
   'settled, the record not written': async () => {
     const s = await lostSend();
+    s.w.answer.close = 'send';
+    expect((await s.t.sends.checkAndStop()).kind).toBe('sent');
     s.w.d.fault.write = true;
+    await seen(s.t);
+    return s;
+  },
+  'an outcome not yet seen': async () => {
+    const s = await lostSend();
+    expect((await s.t.sends.retry()).kind).toBe('sent');
+    return s;
+  },
+  'an outcome not yet seen, another key open': async () => {
+    const s = await lostSend();
+    s.w.d.items.set(RECORD, 'key-of-another-tab');
     s.w.answer.close = 'send';
     expect((await s.t.sends.checkAndStop()).kind).toBe('sent');
     return s;
@@ -270,6 +293,10 @@ async function apply(w: World, t: Tab, event: Event): Promise<string> {
     w.answer.close = answer as CloseAnswer;
     outcome = t.sends.checkAndStop();
   } else if (op === 'clear') outcome = t.sends.clearUnreadable();
+  else if (op === 'ack') {
+    const k = kept(t.sends);
+    kind = k ? ((await t.sends.acknowledge(k.id)) ? 'acked' : 'not_acked') : 'nothing_to_ack';
+  }
   else if (op === 'purse') kind = await t.sends.pass(async () => 'passed').catch((e: unknown) => `blocked:${(e as { why: string }).why}`);
   else {
     t.session.signOut();
@@ -289,44 +316,47 @@ const RETRIES = ['retry/201', 'retry/4xx', 'retry/lost', 'retry/passkey'] as con
 const STOPS = ['stop/send', 'stop/closed', 'stop/other', 'stop/429', 'stop/404', 'stop/lost'] as const;
 
 const FREE: Row = {
-  'send/201': 'sent>free/send',
-  'send/4xx': 'nothing_sent>free/send',
+  'send/201': 'sent>free!/send',
+  'send/4xx': 'nothing_sent>free!/send',
   'send/lost': 'no_answer>locked+/send',
-  'send/passkey': 'nothing_sent>free/send',
-  'same/201': 'sent>free/send',
+  'send/passkey': 'nothing_sent>free!/send',
+  'same/201': 'sent>free!/send',
   ...calls({}, [...RETRIES, ...STOPS], 'nothing_to_do>free'),
   purse: 'passed>free',
   clear: 'nothing_to_do>free',
   signOutIn: '->free',
+  ack: 'nothing_to_ack>free',
 };
 const KEPT: Row = {
   ...calls({}, SENDS, 'locked>locked+'),
-  'same/201': 'sent>free/send',
-  'retry/201': 'sent>free/send',
+  'same/201': 'sent>free!/send',
+  'retry/201': 'sent>free!/send',
   'retry/4xx': 'refused>locked+/send',
   'retry/lost': 'no_answer>locked+/send',
   'retry/passkey': 'locked>locked+/send',
-  'stop/send': 'sent>free/close',
-  'stop/closed': 'nothing_sent>free/close',
-  'stop/other': 'look>free/close',
+  'stop/send': 'sent>free!/close',
+  'stop/closed': 'nothing_sent>free!/close',
+  'stop/other': 'look>free!/close',
   'stop/429': 'wait>locked+/close',
   'stop/404': 'refused>locked+/close',
   'stop/lost': 'no_answer>locked+/close',
   purse: 'blocked:locked>locked+',
   clear: 'locked>locked+',
   signOutIn: '->locked',
+  ack: 'nothing_to_ack>locked+',
 };
 const FOUND: Row = {
   ...calls({}, [...SENDS, 'same/201', ...RETRIES], 'locked>locked'),
-  'stop/send': 'sent>free/close',
-  'stop/closed': 'nothing_sent>free/close',
-  'stop/other': 'look>free/close',
+  'stop/send': 'sent>free!/close',
+  'stop/closed': 'nothing_sent>free!/close',
+  'stop/other': 'look>free!/close',
   'stop/429': 'wait>locked/close',
   'stop/404': 'refused>locked/close',
   'stop/lost': 'no_answer>locked/close',
   purse: 'blocked:locked>locked',
   clear: 'locked>locked',
   signOutIn: '->locked',
+  ack: 'nothing_to_ack>locked',
 };
 
 const TABLE: Record<keyof typeof STATES, Row> = {
@@ -338,9 +368,9 @@ const TABLE: Record<keyof typeof STATES, Row> = {
   'open, found after a restart': FOUND,
   'two keys: one kept, another on the record': {
     ...FOUND,
-    'stop/send': 'sent>locked/close',
-    'stop/closed': 'one_settled>locked/close',
-    'stop/other': 'look>locked/close',
+    'stop/send': 'sent>locked!/close',
+    'stop/closed': 'one_settled>locked!/close',
+    'stop/other': 'look>locked!/close',
   },
   'unreadable, clearable': {
     ...calls({}, [...SENDS, 'same/201'], 'unreadable>unreadable+'),
@@ -348,27 +378,50 @@ const TABLE: Record<keyof typeof STATES, Row> = {
     purse: 'passed>unreadable+',
     clear: 'cleared>free',
     signOutIn: '->unreadable+',
+    ack: 'nothing_to_ack>unreadable+',
   },
   'unreadable, the store down': {
     ...calls({}, [...SENDS, 'same/201'], 'unreadable>unreadable'),
     ...calls({}, [...RETRIES, ...STOPS, 'clear'], 'nothing_to_do>unreadable'),
     purse: 'passed>unreadable',
     signOutIn: '->unreadable',
+    ack: 'nothing_to_ack>unreadable',
   },
   'settled, the record not written': {
     ...calls({}, [...SENDS, 'same/201'], 'unwritable>unwritable'),
     ...calls({}, [...RETRIES, ...STOPS, 'clear'], 'nothing_to_do>unwritable'),
     purse: 'passed>unwritable',
     signOutIn: '->unwritable',
+    ack: 'nothing_to_ack>unwritable',
   },
-  'a call out in this tab': { all: 'busy>busy', purse: 'blocked:busy>busy', signOutIn: '->busy' },
-  'a call out in another tab': { all: 'busy>locked', purse: 'blocked:locked>locked', signOutIn: '->locked' },
-  'signed out': { all: 'signed_out>signed_out', purse: 'blocked:signed_out>signed_out', signOutIn: '->locked' },
+  'an outcome not yet seen': {
+    ...calls({}, [...SENDS, 'same/201'], 'unseen>free!'),
+    ...calls({}, [...RETRIES, ...STOPS, 'clear'], 'nothing_to_do>free!'),
+    purse: 'blocked:unseen>free!',
+    signOutIn: '->free!',
+    ack: 'acked>free',
+  },
+  'an outcome not yet seen, another key open': {
+    ...calls({}, [...SENDS, 'same/201', ...RETRIES, 'clear'], 'locked>locked!'),
+    'stop/send': 'sent>free!/close',
+    'stop/closed': 'nothing_sent>free!/close',
+    'stop/other': 'look>free!/close',
+    'stop/429': 'wait>locked!/close',
+    'stop/404': 'refused>locked!/close',
+    'stop/lost': 'no_answer>locked!/close',
+    purse: 'blocked:locked>locked!',
+    signOutIn: '->locked!',
+    ack: 'acked>locked',
+  },
+  'a call out in this tab': { all: 'busy>busy', purse: 'blocked:busy>busy', signOutIn: '->busy', ack: 'nothing_to_ack>busy' },
+  'a call out in another tab': { all: 'busy>locked', purse: 'blocked:locked>locked', signOutIn: '->locked', ack: 'nothing_to_ack>locked' },
+  'signed out': { all: 'signed_out>signed_out', purse: 'blocked:signed_out>signed_out', signOutIn: '->locked', ack: 'nothing_to_ack>signed_out' },
   'no browser locks, free': {
     ...calls({}, [...SENDS, 'same/201', ...RETRIES, 'clear'], 'no_locks>free'),
     ...calls({}, STOPS, 'nothing_to_do>free'),
     purse: 'passed>free',
     signOutIn: '->free',
+    ack: 'nothing_to_ack>free',
   },
   'no browser locks, a key found': { ...FOUND, ...calls({}, [...SENDS, 'same/201', ...RETRIES, 'clear'], 'no_locks>locked') },
 };
@@ -389,12 +442,14 @@ describe('TST-PAY-005 one key for one intent (T-1937)', () => {
   it('writes the key before the call and sends the party read at the start', async () => {
     const w = world();
     const t = w.tab();
-    const seen: (string | undefined)[] = [];
+    const seen_: (string | undefined)[] = [];
     const real = w.api.send;
-    w.api.send = async (...a) => (seen.push(w.d.items.get(RECORD)), real(...a));
+    w.api.send = async (...a) => (seen_.push(w.d.items.get(RECORD)), real(...a));
     await t.sends.send(A());
-    expect(seen).toEqual([w.moneyCalls()[0]!.key]);
+    expect(seen_).toEqual([w.moneyCalls()[0]!.key]);
     expect(w.moneyCalls()[0]).toMatchObject({ partyId: MEMBER, enrolmentId: 'e1', body: A().body });
+    expect(w.d.items.get(RECORD)).toBe(seen_[0]);
+    await seen(t);
     expect(w.d.items.get(RECORD)).toBe('none');
   });
 
@@ -404,6 +459,7 @@ describe('TST-PAY-005 one key for one intent (T-1937)', () => {
     w.answer.send = '4xx';
     expect(await t.sends.send(A())).toMatchObject({ kind: 'nothing_sent', problem: { code: 'LIMIT_EXCEEDED' } });
     w.answer.send = '201';
+    await seen(t);
     await t.sends.send(changed);
     const [first, second] = w.moneyCalls();
     expect(second!.key).not.toBe(first!.key);
@@ -484,13 +540,15 @@ describe('TST-PAY-005 one key for one intent (T-1937)', () => {
       throw refusal(409, 'IDEMPOTENCY_CONFLICT', { reason: 'other_operation' });
     };
     expect((await t.sends.retry()).kind).toBe('look');
-    expect(shown(t.sends)).toBe('free');
+    expect(shown(t.sends)).toBe('free!');
   });
 
   it.each(['held', 'pending', 'in_review', 'settled', 'returned', 'failed', 'cancelled'])('a 201 to the retry in state %s settles the key', async (state) => {
     const { w, t } = await lostSend();
     w.api.send = async () => sendOf(state);
     expect(await t.sends.retry()).toMatchObject({ kind: 'sent', send: { state } });
+    expect(shown(t.sends)).toBe('free!');
+    await seen(t);
     expect(shown(t.sends)).toBe('free');
     expect(w.d.items.get(RECORD)).toBe('none');
   });
@@ -499,12 +557,13 @@ describe('TST-PAY-005 one key for one intent (T-1937)', () => {
     const { w, t } = await lostSend();
     w.api.closeSendKey = async () => ({ closed: false, send: sendOf(state) });
     expect(await t.sends.checkAndStop()).toMatchObject({ kind: 'sent', send: { state } });
-    expect(shown(t.sends)).toBe('free');
+    expect(shown(t.sends)).toBe('free!');
   });
 
   it('after "closed" the next send has a new key', async () => {
     const { w, t, key } = await lostSend();
     expect(await t.sends.checkAndStop()).toEqual({ kind: 'nothing_sent' });
+    await seen(t);
     await t.sends.send(A());
     expect(w.moneyCalls().at(-1)!.key).not.toBe(key);
   });
@@ -531,7 +590,7 @@ describe('TST-PAY-005 restart, sign-out and two devices (T-1937)', () => {
     await tick();
     expect(w.moneyCalls()).toHaveLength(made);
     expect((await t.sends.checkAndStop()).kind).toBe('nothing_sent');
-    expect(shown(t.sends)).toBe('free');
+    expect(shown(t.sends)).toBe('free!');
   });
 
   it('the same with the app closed while the call was in flight', async () => {
@@ -579,7 +638,7 @@ describe('TST-PAY-005 restart, sign-out and two devices (T-1937)', () => {
     expect(await t.sends.send(A())).toEqual({ kind: 'nothing_sent' });
     expect(w.moneyCalls()).toEqual([]);
     expect(read.mock.calls.length).toBeGreaterThan(2);
-    expect(shown(t.sends)).toBe('free');
+    expect(shown(t.sends)).toBe('free!');
   });
 
   it('a second device over an empty store is not locked, and its send has its own key', async () => {
@@ -750,6 +809,7 @@ describe('TST-PAY-005 keys are settled one by one (T-1937)', () => {
     const { w, t: a, key: k1 } = await lostSend();
     const b = w.tab();
     expect((await b.sends.checkAndStop()).kind).toBe('nothing_sent');
+    await seen(b);
     w.answer.send = 'lost';
     await b.sends.send(B());
     const k2 = w.moneyCalls().at(-1)!.key!;
@@ -761,9 +821,11 @@ describe('TST-PAY-005 keys are settled one by one (T-1937)', () => {
     const { w, a, k1, k2 } = await twoKeys();
     expect(shown(a.sends)).toBe('locked');
     expect((await a.sends.checkAndStop()).kind).toBe('one_settled');
-    expect(shown(a.sends)).toBe('locked');
+    expect(shown(a.sends)).toBe('locked!');
     expect(w.d.items.get(RECORD)).toBe(k2);
-    expect((await a.sends.checkAndStop()).kind).toBe('nothing_sent');
+    await seen(a);
+    expect(await a.sends.checkAndStop()).toEqual({ kind: 'nothing_sent', lookFirst: true });
+    await seen(a);
     expect(w.moneyCalls().filter((c) => c.op === 'close').map((c) => c.key)).toEqual([k1, k1, k2]);
     expect(shown(a.sends)).toBe('free');
   });
@@ -789,7 +851,9 @@ describe('TST-PAY-005 keys are settled one by one (T-1937)', () => {
     const { w, t: a } = await lostSend();
     const b = w.tab();
     await b.sends.checkAndStop();
+    await seen(b);
     await b.sends.send(A());
+    await seen(b);
     expect(await a.sends.checkAndStop()).toEqual({ kind: 'nothing_sent', lookFirst: true });
   });
 
@@ -797,7 +861,9 @@ describe('TST-PAY-005 keys are settled one by one (T-1937)', () => {
     const { w, t: a } = await lostSend();
     const b = w.tab();
     await b.sends.checkAndStop();
+    await seen(b);
     await b.sends.send(A());
+    await seen(b);
     w.answer.send = '4xx';
     expect((await a.sends.retry()).kind).toBe('refused');
     expect(await a.sends.checkAndStop()).toEqual({ kind: 'nothing_sent', lookFirst: true });
@@ -817,6 +883,7 @@ describe('TST-PAY-005 "Check and stop" needs no write', () => {
     const { w, t, key } = await lostSend();
     w.d.fault[how] = true;
     expect((await t.sends.checkAndStop()).kind).toBe('nothing_sent');
+    await seen(t);
     expect(shown(t.sends)).toBe('unwritable');
     await expect(t.sends.pass(async () => 'ok')).resolves.toBe('ok');
     expect((await t.sends.send(B())).kind).toBe('unwritable');
@@ -826,6 +893,7 @@ describe('TST-PAY-005 "Check and stop" needs no write', () => {
     const next = w.tab();
     expect(shown(next.sends)).toBe('locked');
     expect((await next.sends.checkAndStop()).kind).toBe('nothing_sent');
+    await seen(next);
     await expect(next.sends.pass(async () => 'ok')).resolves.toBe('ok');
   });
 
@@ -833,12 +901,15 @@ describe('TST-PAY-005 "Check and stop" needs no write', () => {
     const { w, t, key } = await lostSend();
     w.d.fault.write = true;
     await t.sends.checkAndStop();
+    await seen(t);
     w.d.fault.write = false;
     // A read holds no browser lock, so it writes nothing: another tab may be writing.
     expect(shown(t.sends)).toBe('unwritable');
     await expect(t.sends.pass(async () => 'ok')).resolves.toBe('ok');
     expect(w.d.items.get(RECORD)).toBe(key);
     expect((await t.sends.send(B())).kind).toBe('sent');
+    expect(w.d.items.get(RECORD)).toBe(w.moneyCalls().at(-1)!.key);
+    await seen(t);
     expect(w.d.items.get(RECORD)).toBe('none');
   });
 
@@ -887,6 +958,7 @@ describe('TST-PAY-005 F and G: earlier unanswered calls', () => {
     w.answer.send = 'passkey';
     expect(await t.sends.send(A())).toEqual({ kind: 'nothing_sent' });
     expect(w.d.items.get(RECORD)).toBe('none');
+    await seen(t);
     w.answer.send = 'lost';
     await t.sends.send(A());
     w.answer.send = 'passkey';
@@ -900,6 +972,120 @@ describe('TST-PAY-005 F and G: earlier unanswered calls', () => {
     expect((await t.sends.send(A())).kind).toBe('refused');
     expect((await t.sends.retry()).kind).toBe('refused');
     expect(w.d.items.get(RECORD)).toBe(key);
+  });
+});
+
+// ------------------------------------------------------------------ an outcome is kept until a screen has shown it
+
+describe('TST-PAY-005 an outcome is kept until it is acknowledged (T-1937)', () => {
+  it('the sheet closed while the send was out: the next opening shows "sent" and starts no second send', async () => {
+    const w = world();
+    const t = w.tab();
+    let answer!: (s: PerDiemSend) => void;
+    const real = w.api.send;
+    w.api.send = (...a) => (void real(...a), new Promise((r) => (answer = r)));
+    void t.sends.send(A()); // the screen that pressed is gone before the answer
+    await tick();
+    answer(sendOf('pending'));
+    await tick();
+    expect(kept(t.sends)).toMatchObject({ outcome: { kind: 'sent', send: { id: 's1' } } });
+    expect(await t.sends.send(A())).toMatchObject({ kind: 'unseen', kept: { outcome: { kind: 'sent' } } });
+    await expect(t.sends.pass(async () => 1)).rejects.toMatchObject({ why: 'unseen' });
+    expect(w.moneyCalls()).toHaveLength(1);
+    await seen(t);
+    w.api.send = real;
+    expect((await t.sends.send(A())).kind).toBe('sent');
+    expect(w.moneyCalls()[1]!.key).not.toBe(w.moneyCalls()[0]!.key);
+  });
+
+  it.each([
+    ['send', 'sent'],
+    ['closed', 'nothing_sent'],
+    ['other', 'look'],
+  ] as const)('what "Check and stop" found (%s) is kept too, across a sign-out, until it is acknowledged', async (close, kind) => {
+    const { w, t } = await lostSend();
+    w.answer.close = close;
+    await t.sends.checkAndStop();
+    t.session.signOut();
+    t.sends.dropIntents();
+    expect(t.sends.store.get()).toEqual({ state: 'signed_out' });
+    t.session.signIn(tokens(OTHER));
+    expect(kept(t.sends)).toBeUndefined();
+    t.session.signOut();
+    t.session.signIn(tokens(MEMBER, 2));
+    expect(kept(t.sends)).toMatchObject({ outcome: { kind } });
+    expect((await t.sends.send(A())).kind).toBe('unseen');
+  });
+
+  it('a wrong or stale id acknowledges nothing', async () => {
+    const { t } = await lostSend();
+    await t.sends.retry();
+    const first = kept(t.sends)!;
+    expect(await t.sends.acknowledge(first.id + 1)).toBe(false);
+    expect(kept(t.sends)).toEqual(first);
+    expect(await t.sends.acknowledge(first.id)).toBe(true);
+    expect(await t.sends.acknowledge(first.id)).toBe(false);
+  });
+
+  it('two outcomes wait in turn: a later one does not replace an earlier "sent"', async () => {
+    const { w, t } = await lostSend();
+    w.d.items.set(RECORD, 'key-of-another-tab');
+    w.answer.close = 'send';
+    await t.sends.checkAndStop();
+    w.answer.close = 'closed';
+    await t.sends.checkAndStop();
+    expect(kept(t.sends)).toMatchObject({ outcome: { kind: 'sent' } });
+    await t.sends.acknowledge(kept(t.sends)!.id);
+    expect(kept(t.sends)).toMatchObject({ outcome: { kind: 'nothing_sent', lookFirst: true } });
+  });
+
+  it('a "sent" that follows a moved record asks the member to look as well', async () => {
+    const { w, t } = await lostSend();
+    w.d.items.set(RECORD, 'key-of-another-tab');
+    await t.sends.checkAndStop();
+    w.answer.close = 'send';
+    expect(await t.sends.checkAndStop()).toMatchObject({ kind: 'sent', lookFirst: true });
+  });
+
+  it('a restart before it is acknowledged: the key is still on the record, and "Check and stop" answers it again', async () => {
+    const { w, t, key } = await lostSend();
+    await t.sends.retry();
+    expect(w.d.items.get(RECORD)).toBe(key);
+    const next = w.tab();
+    expect(shown(next.sends)).toBe('locked');
+    w.answer.close = 'send';
+    expect((await next.sends.checkAndStop()).kind).toBe('sent');
+  });
+
+  it('a read, a press and a second tab do not write a kept key off; the acknowledgement does, under the lock', async () => {
+    const { w, t, key } = await lostSend();
+    await t.sends.retry();
+    shown(t.sends);
+    await t.sends.send(B());
+    await t.sends.checkAndStop();
+    expect(w.d.items.get(RECORD)).toBe(key);
+    const k = kept(t.sends)!;
+    w.locks.held.set(`zuz.perDiemSend.${MEMBER}`, 99);
+    expect(await t.sends.acknowledge(k.id)).toBe(false);
+    expect(kept(t.sends)).toEqual(k);
+    w.locks.held.clear();
+    expect(await t.sends.acknowledge(k.id)).toBe(true);
+    expect(w.d.items.get(RECORD)).toBe('none');
+  });
+
+  it('clearing an unreadable record stops when the member changed during the reads', async () => {
+    const w = world();
+    w.d.items.set(RECORD, 'x y');
+    const t = w.tab();
+    const real = w.api.sends;
+    w.api.sends = async (e) => {
+      t.session.signOut();
+      t.sends.dropIntents();
+      t.session.signIn(tokens(OTHER));
+      return real(e);
+    };
+    expect((await t.sends.clearUnreadable()).kind).toBe('signed_out');
+    expect(w.d.items.get(RECORD)).toBe('x y');
   });
 });
 
@@ -950,6 +1136,7 @@ describe('TST-PAY-005 D: the member changes (T-1937)', () => {
     const b = built(() => OK);
     const settle = vi.spyOn(b.openSends, 'settle');
     await b.sends.send(A());
+    await seen(b);
     expect(settle.mock.calls.map((c) => c[0])).toEqual([MEMBER]);
   });
 });
@@ -1019,14 +1206,15 @@ describe('TST-PAY-005 I: two tabs on web', () => {
 
 type How = 'answer' | 'refuse' | 'passkey' | 'answer lost' | 'request late' | 'request lost';
 
-/** The server's side of the contract: a key is recorded once, replayed for ever, or closed for good. `paid` is member and intent. */
+/** The server's side of the contract: a key is recorded once, replayed for ever, or closed for good. A payment is member and intent. */
 function countingServer() {
   const recorded = new Map<string, string>();
   const closed = new Set<string>();
-  /** Requests that left the app and have not reached the server; a request may arrive after the app gave up on it. */
+  /** Requests that left the app and have not reached the server; one may arrive after the app gave up on it. */
   const late: { key: string; paid: string }[] = [];
   /** Requests whose answer the app is still waiting for. */
   const waiting: ((how: How) => void)[] = [];
+  const count = (paid: string) => [...recorded.values()].filter((p) => p === paid).length;
   const record = (key: string, paid: string) => {
     if (closed.has(key)) return false;
     if (!recorded.has(key)) recorded.set(key, paid);
@@ -1062,105 +1250,212 @@ function countingServer() {
     const r = late.shift();
     if (r) record(r.key, r.paid);
   };
-  const neverTwice = () => {
-    const paid = [...recorded.values()];
-    expect(new Set(paid).size, `paid twice: ${paid.join()}`).toBe(paid.length);
-  };
-  return { api, waiting, late, arrive, recorded, neverTwice };
+  /** Could still turn into a payment. */
+  const live = (key: string) => !closed.has(key) && !recorded.has(key) && late.some((r) => r.key === key);
+  return { api, waiting, late, arrive, record, recorded, count, live };
 }
 
+/** How the answer comes, for a press that is answered before anything else happens; absent: it waits. */
+const HOW = fc.constantFrom<How>('answer', 'answer', 'answer', 'answer lost', 'answer lost', 'request late', 'request lost', 'refuse', 'passkey');
+const tab = fc.nat(1);
+const now = fc.option(HOW, { nil: undefined, freq: 3 });
+/** The member dismisses what the press led to, once it is there. */
+const dismiss = fc.boolean();
 const step = fc.oneof(
-  { weight: 6, arbitrary: fc.record({ do: fc.constant('send' as const), tab: fc.nat(1), intent: fc.nat(1) }) },
-  { weight: 2, arbitrary: fc.record({ do: fc.constant('retry' as const), tab: fc.nat(1) }) },
-  { weight: 4, arbitrary: fc.record({ do: fc.constant('stop' as const), tab: fc.nat(1) }) },
-  { weight: 8, arbitrary: fc.record({ do: fc.constant('deliver' as const), how: fc.constantFrom<How>('answer', 'answer', 'refuse', 'passkey', 'answer lost', 'request late', 'request lost') }) },
+  { weight: 8, arbitrary: fc.record({ do: fc.constant('send' as const), tab, intent: fc.nat(1), how: now, dismiss }) },
+  { weight: 2, arbitrary: fc.record({ do: fc.constant('retry' as const), tab, how: now, dismiss }) },
+  { weight: 6, arbitrary: fc.record({ do: fc.constant('stop' as const), tab, how: now, dismiss }) },
+  { weight: 3, arbitrary: fc.record({ do: fc.constant('deliver' as const), how: HOW }) },
   { weight: 1, arbitrary: fc.record({ do: fc.constant('arrive' as const) }) },
-  { weight: 1, arbitrary: fc.record({ do: fc.constant('restart' as const), tab: fc.nat(1) }) },
-  { weight: 1, arbitrary: fc.record({ do: fc.constant('sign' as const), tab: fc.nat(1), other: fc.boolean() }) },
+  { weight: 3, arbitrary: fc.record({ do: fc.constant('close' as const), tab }) },
+  { weight: 3, arbitrary: fc.record({ do: fc.constant('open' as const), tab }) },
+  { weight: 2, arbitrary: fc.record({ do: fc.constant('purse' as const), tab, intent: fc.nat(1) }) },
+  { weight: 1, arbitrary: fc.record({ do: fc.constant('clear' as const), tab }) },
+  { weight: 1, arbitrary: fc.record({ do: fc.constant('garble' as const) }) },
+  { weight: 1, arbitrary: fc.record({ do: fc.constant('restart' as const), tab }) },
+  { weight: 1, arbitrary: fc.record({ do: fc.constant('sign' as const), tab, other: fc.boolean() }) },
   { weight: 1, arbitrary: fc.record({ do: fc.constant('fault' as const), fault: fc.constantFrom('write' as const, 'drop' as const, 'read' as const), on: fc.boolean() }) },
 );
+/** Two tabs that only press send and "Check and stop": the long exchanges that the wide mix seldom reaches. */
+const ANSWERS = fc.constantFrom<How>('answer', 'answer lost', 'request lost');
+const exchange = fc.oneof(
+  fc.record({ do: fc.constant('send' as const), tab, intent: fc.nat(1), how: ANSWERS, dismiss: fc.constant(true) }),
+  fc.record({ do: fc.constant('stop' as const), tab, how: fc.constant<How>('answer'), dismiss: fc.constant(true) }),
+);
+type Step = typeof step extends fc.Arbitrary<infer S> ? S : never;
+
+/** Microtasks only: nothing in the fake world waits on a timer. */
+const flush = async () => {
+  for (let i = 0; i < 40; i++) await null;
+};
 
 /**
- * A member wants each intent paid once: they press send for it until the app says it was sent (or asks them to look at the activity
- * list, and they see it there). Lost and garbled records are left out: a key that is gone from the device cannot be protected by it.
+ * Each tab is its own screen and its own memory of what the member was told there. A tab that pressed send for an intent is OWED the
+ * truth about it: until that tab is told "sent" or "look", it must not start a second payment for the intent while the first can
+ * still happen or has happened, and it must not be told a plain "nothing was sent" while the intent has been paid since its press.
+ * A screen may close before the answer, and then hears nothing. Lost and garbled KEYS are left out, and a restart forgets what only
+ * memory could show: the record on the device is all a new run has.
  */
-describe('TST-PAY-005 any order of taps, answers, restarts, sign-outs, tabs and store faults (T-1937)', () => {
-  it('never pays one intent twice, and never leaves the member without a way out', { timeout: 120_000 }, async () => {
-    const AMOUNTS = ['2500', '900'];
-    await fc.assert(
-      fc.asyncProperty(fc.array(step, { maxLength: 60, size: 'max' }), async (steps) => {
-        const d = device();
-        d.items.set(RECORD, 'none');
-        d.items.set(`zuz.openSend.${OTHER}`, 'none');
-        const locks = browserLocks();
-        const server = countingServer();
-        /** Member and intent the member knows are paid. */
-        const done = new Set<string>();
-        const load = () => {
-          const session = memorySession('device-1');
-          session.signIn(tokens(MEMBER));
-          const handle = locks.tab();
-          const dead = { is: false };
-          // As api.ts: an answer after a change of member does not count; a closed page hears nothing.
-          const heard = <T,>(call: Promise<T>) => {
-            const generation = session.generation();
-            return new Promise<T>((resolve, reject) => {
-              const same = () => session.generation() === generation;
-              call.then(
-                (v) => !dead.is && (same() ? resolve(v) : reject(lost())),
-                (e: unknown) => !dead.is && reject(same() ? e : lost()),
-              );
-            });
-          };
-          const api = { ...server.api, send: (...a: Parameters<typeof server.api.send>) => heard(server.api.send(...a)), closeSendKey: (key: string) => heard(server.api.closeSendKey(key)) };
-          const sends = createPerDiemSends({ api, openSends: createOpenSends(d.store), session, locks: handle });
-          return { sends, session, close: handle.close, dead };
-        };
-        const tabs = [load(), load()];
-        const watch = (member: string, out: Promise<SendOutcome>) =>
-          void out.then((o) => {
-            if (o.kind === 'sent') done.add(server.recorded.get(o.send.id)!);
-            // "Look first": the activity list shows what was recorded.
-            if (o.kind === 'look' || (o.kind === 'nothing_sent' && o.lookFirst)) for (const paid of server.recorded.values()) if (paid.startsWith(member)) done.add(paid);
-          });
-        const who = (t: (typeof tabs)[number]) => (t.session.accessToken() === jwt(OTHER) ? OTHER : MEMBER);
-        for (const s of steps) {
-          if (s.do === 'send' && !done.has(`${who(tabs[s.tab]!)}:${AMOUNTS[s.intent]}`)) watch(who(tabs[s.tab]!), tabs[s.tab]!.sends.send(intent(AMOUNTS[s.intent]!), [...server.recorded.keys()]));
-          if (s.do === 'retry') watch(who(tabs[s.tab]!), tabs[s.tab]!.sends.retry());
-          if (s.do === 'stop') watch(who(tabs[s.tab]!), tabs[s.tab]!.sends.checkAndStop());
-          if (s.do === 'deliver') server.waiting.shift()?.(s.how);
-          if (s.do === 'arrive') server.arrive();
-          if (s.do === 'restart') {
-            tabs[s.tab]!.dead.is = true;
-            tabs[s.tab]!.close();
-            tabs[s.tab] = load();
-          }
-          if (s.do === 'sign') {
-            tabs[s.tab]!.session.signOut();
-            tabs[s.tab]!.sends.dropIntents();
-            tabs[s.tab]!.session.signIn(tokens(s.other ? OTHER : MEMBER));
-          }
-          if (s.do === 'fault') d.fault[s.fault] = s.on;
-          await tick();
-          server.neverTwice();
+async function play(steps: readonly Step[]) {
+  const AMOUNTS = ['2500', '900'];
+  const d = device();
+  const locks = browserLocks();
+  const server = countingServer();
+  let purses = 0;
+  // Collected, not thrown where they happen: the service catches what its calls throw.
+  const broken: string[] = [];
+  const load = () => {
+    const session = memorySession('device-1');
+    session.signIn(tokens(MEMBER));
+    const handle = locks.tab();
+    const dead = { is: false };
+    /** What this tab pressed for and was not yet told about: payments of the intent before the press, and the key. */
+    const owed = new Map<string, { base: number; key: string }>();
+    const pay = (paid: string, key: string) => {
+      const o = owed.get(paid);
+      if (o?.key === key) return;
+      if (o) {
+        if (server.count(paid) !== o.base) broken.push(`a second payment of ${paid}, unwarned`);
+        if (server.live(o.key)) broken.push(`a second key for ${paid} while the first can still arrive`);
+      }
+      owed.set(paid, { base: server.count(paid), key });
+    };
+    // As api.ts: an answer after a change of member does not count; a closed page hears nothing.
+    const heard = <T,>(call: Promise<T>) => {
+      const generation = session.generation();
+      return new Promise<T>((resolve, reject) => {
+        const same = () => session.generation() === generation;
+        call.then(
+          (v) => !dead.is && (same() ? resolve(v) : reject(lost())),
+          (e: unknown) => !dead.is && reject(same() ? e : lost()),
+        );
+      });
+    };
+    const api = {
+      ...server.api,
+      send: (...a: Parameters<typeof server.api.send>) => (pay(`${a[3]}:${a[1].amount.minor}`, a[2]), heard(server.api.send(...a))),
+      closeSendKey: (key: string) => heard(server.api.closeSendKey(key)),
+    };
+    const sends = createPerDiemSends({ api, openSends: createOpenSends(d.store), session, locks: handle });
+    return { sends, session, close: handle.close, dead, owed, pay, screen: 1, open: true, confirmed: new Set<string>() };
+  };
+  type Tab = ReturnType<typeof load>;
+  const tabs: Tab[] = [load(), load()];
+  const who = (t: Tab) => (t.session.accessToken() === jwt(OTHER) ? OTHER : MEMBER);
+  const all = (t: Tab, member: string) => [...t.owed.keys()].filter((p) => p.startsWith(member)).forEach((p) => t.owed.delete(p));
+  /** The member reads an outcome or a list on this tab's screen. */
+  const learn = (t: Tab, member: string, o: SendOutcome) => {
+    if (o.kind === 'sent') t.owed.delete(server.recorded.get(o.send.id)!);
+    if (o.kind === 'look' || ((o.kind === 'sent' || o.kind === 'nothing_sent') && o.lookFirst)) all(t, member);
+    if (o.kind === 'unseen') learn(t, member, o.kept.outcome);
+    if (o.kind === 'confirm')
+      for (const s of o.sends) {
+        t.confirmed.add(s.id);
+        t.owed.delete(server.recorded.get(s.id)!);
+      }
+  };
+  /** An open screen shows what the service keeps, and the member dismisses it. */
+  const look = async (t: Tab) => {
+    for (let i = 0; i < 6; i++) {
+      const k = kept(t.sends);
+      if (!k) return;
+      learn(t, who(t), k.outcome);
+      await t.sends.acknowledge(k.id);
+      await flush();
+    }
+  };
+  const press = (t: Tab, out: (member: string) => Promise<SendOutcome>) => {
+    t.open = true;
+    const member = who(t);
+    const screen = t.screen;
+    void out(member).then((o) => {
+      // Told when it happens, whether or not anyone reads it: "nothing was sent" must be true of what this tab pressed for.
+      if (o.kind === 'nothing_sent' && !o.lookFirst)
+        for (const [paid, was] of t.owed) {
+          if (!paid.startsWith(member)) continue;
+          if (server.count(paid) !== was.base) broken.push(`told nothing was sent after ${paid} was paid`);
+          else if (!server.live(was.key)) t.owed.delete(paid); // told, and true: the member may send it again
         }
-        // The way out: with the store and the network back, "Check and stop" ends every lock.
-        d.fault.write = d.fault.drop = d.fault.read = false;
-        while (server.waiting.length) server.waiting.shift()!('request lost');
-        await tick();
-        tabs.forEach((t) => t.close());
-        const last = load();
-        for (let i = 0; i < 3 && last.sends.refresh().state !== 'free'; i++) {
-          const out = last.sends.checkAndStop();
-          await tick();
-          server.waiting.shift()?.('answer');
-          await out;
-        }
-        expect(last.sends.refresh().state).toBe('free');
-        while (server.late.length) server.arrive();
-        server.neverTwice();
-      }),
-      { numRuns: 600 },
-    );
+      if (t.open && t.screen === screen) learn(t, member, o);
+    });
+  };
+  const deliver = async (how: How) => {
+    server.waiting.shift()?.(how);
+    await flush();
+  };
+  for (const s of steps) {
+    const t = 'tab' in s ? tabs[s.tab]! : undefined;
+    const before = server.waiting.length;
+    if (s.do === 'send') press(t!, () => t!.sends.send(intent(AMOUNTS[s.intent]!), [...t!.confirmed]));
+    if (s.do === 'retry') press(t!, () => t!.sends.retry());
+    if (s.do === 'stop') press(t!, () => t!.sends.checkAndStop());
+    if (s.do === 'clear') press(t!, () => t!.sends.clearUnreadable([...t!.confirmed]));
+    await flush();
+    if ((s.do === 'send' || s.do === 'retry' || s.do === 'stop') && s.how && server.waiting.length > before) {
+      server.waiting.pop()!(s.how);
+      await flush();
+    }
+    if ('dismiss' in s && s.dismiss && t!.open) await look(t!);
+    if (s.do === 'purse') {
+      const paid = `${who(t!)}:${AMOUNTS[s.intent]}`;
+      await t!.sends
+        .pass(async () => {
+          const key = `purse-${++purses}`;
+          t!.pay(paid, key);
+          server.record(key, paid);
+          t!.owed.delete(paid); // the purse answers at once here, and the member sees it
+        })
+        .catch(() => undefined);
+    }
+    if (s.do === 'deliver') await deliver(s.how);
+    if (s.do === 'arrive') server.arrive();
+    if (s.do === 'close') {
+      t!.open = false;
+      t!.screen++;
+    }
+    if (s.do === 'open') {
+      t!.open = true;
+      await look(t!);
+    }
+    if (s.do === 'garble' && [undefined, 'none'].includes(d.items.get(RECORD))) d.items.set(RECORD, 'x y');
+    if (s.do === 'restart') {
+      t!.dead.is = true;
+      t!.close();
+      const next = load();
+      // A new run reads its record at once, as the layout does, and can show only what that leads to. With the store down, nothing.
+      next.sends.refresh();
+      if (!d.fault.read) for (const [paid, was] of t!.owed) if (d.items.get(`zuz.openSend.${paid.split(':')[0]}`) === was.key && server.recorded.has(was.key)) next.owed.set(paid, was);
+      tabs[s.tab] = next;
+    }
+    if (s.do === 'sign') {
+      t!.session.signOut();
+      t!.sends.dropIntents();
+      t!.session.signIn(tokens(s.other ? OTHER : MEMBER));
+    }
+    if (s.do === 'fault') d.fault[s.fault] = s.on;
+    await flush();
+    expect(broken).toEqual([]);
+  }
+  // The way out: with the store and the network back, "Check and stop" ends every lock.
+  d.fault.write = d.fault.drop = d.fault.read = false;
+  while (server.waiting.length) await deliver('request lost');
+  tabs.forEach((t) => t.close());
+  const last = load();
+  for (let i = 0; i < 3 && last.sends.refresh().state === 'locked'; i++) {
+    void last.sends.checkAndStop();
+    await flush();
+    await deliver('answer');
+    await look(last);
+  }
+  expect(['free', 'unreadable']).toContain(last.sends.refresh().state);
+}
+
+describe('TST-PAY-005 any order of taps, answers, closed screens, restarts, sign-outs, tabs and store faults (T-1937)', () => {
+  it('never starts an unwarned second payment, and never leaves the member without a way out', { timeout: 240_000 }, async () => {
+    await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 30, size: 'max' }), play), { numRuns: 4000 });
+  });
+
+  it('nor when two tabs take turns closing and sending', { timeout: 240_000 }, async () => {
+    await fc.assert(fc.asyncProperty(fc.array(exchange, { minLength: 8, maxLength: 16, size: 'max' }), play), { numRuns: 20_000 });
   });
 });

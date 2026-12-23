@@ -1296,3 +1296,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1931](T-1931.md) | FIX | A link reaches the app through its allowlist, and a phone's language chooses the app's (after T-1930, T-1256; reviewer-money) | — | phase 1 · CODED 2026-12-23; not yet merged. |
 | [T-1936](T-1936.md) | FIX | "Your name" keeps the letter of the last name when it is saved again (after T-0532; reviewer) | REQ-PAY-008 | phase 1 · CODED 2026-12-23; not yet merged. |
 | [T-1937](T-1937.md) | APP | A per-diem send from the app: the key kept through every outcome, and the lock (after T-1738, T-1900; reviewer-money) | REQ-PAY-001, REQ-PAY-003, REQ-PAY-005 | later · CODED 2026-12-23; not yet merged. |
+| [T-1960](T-1960.md) | APP | A send to the same person for the same amount as a recent one is shown first and confirmed (after T-1933, T-1937; reviewer-money) | REQ-PAY-001, REQ-PAY-005 | phase 1 · READY 2026-12-23 (build-ready). |
+| [T-1961](T-1961.md) | PAY | A split is made whole or not at all, once per key (after T-0507; reviewer-money) | REQ-PAY-004, REQ-PAY-005 | phase 1 · READY 2026-12-23 (build-ready). |

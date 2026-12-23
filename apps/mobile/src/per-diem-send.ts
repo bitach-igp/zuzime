@@ -3,6 +3,9 @@
 //
 // A key is open from the moment it is written until THIS run has an answer for it. Memory and the device's record are both read:
 // a key this run saw stays open here when the record loses it, and another tab's key is held beside it, never over it.
+//
+// What a press led to is kept here until a screen acknowledges it, since that screen may be gone when the answer comes: no new send
+// starts meanwhile. A "sent" or "look" key also stays on the record until then, so a new run is locked and asks the server again.
 import { createContext, useContext } from 'react';
 import { uuidv7 } from '@zuz/domain';
 import type { ApiProblem, Schemas } from '@zuz/sdk';
@@ -17,9 +20,9 @@ export interface SendIntent {
   body: Schemas['TransferRequest'];
 }
 
-/** What a screen shows before anything is pressed. */
-export type SendLock =
-  | { state: 'signed_out' }
+/** What a screen shows before anything is pressed. `kept`: the oldest outcome no screen has acknowledged yet; show it. */
+export type SendLock = { state: 'signed_out' } | (Standing & { kept?: Kept });
+type Standing =
   | { state: 'free' }
   | { state: 'busy' }
   /** A send got no answer: no other money from this device. `retry`: "Try again" is offered beside "Check and stop". */
@@ -29,9 +32,16 @@ export type SendLock =
   /** The server answered, and the record still holds the key: no per-diem send until it can be written; the club purse is free. */
   | { state: 'unwritable' };
 
+/** The outcomes that settle a key, or say nothing was sent: kept until acknowledged. */
+export type FinalOutcome = Extract<SendOutcome, { kind: 'sent' | 'nothing_sent' | 'one_settled' | 'look' }>;
+export interface Kept {
+  id: number;
+  outcome: FinalOutcome;
+}
+
 /** What one press led to. */
 export type SendOutcome =
-  | { kind: 'sent'; send: PerDiemSend }
+  | { kind: 'sent'; send: PerDiemSend; lookFirst?: true }
   /** Said only when no key is open. `lookFirst`: the record had moved on, so the activity list is worth a look before sending. */
   | { kind: 'nothing_sent'; problem?: ApiProblem; lookFirst?: true }
   /** One key is settled with nothing sent under it, and another is still unanswered. */
@@ -45,6 +55,8 @@ export type SendOutcome =
   | { kind: 'wait' }
   /** Refused, or not tried, because a key is open. */
   | { kind: 'locked' }
+  /** No new send before the member has seen this. */
+  | { kind: 'unseen'; kept: Kept }
   /** Sends under way that the member has not confirmed: show them, then call again with their ids. */
   | { kind: 'confirm'; sends: readonly PerDiemSend[] }
   | { kind: 'check_failed' }
@@ -58,8 +70,8 @@ export type SendOutcome =
 
 /** `pass` rejects with this, and makes no call. */
 export class SendBlocked extends Error {
-  readonly why: 'locked' | 'busy' | 'signed_out';
-  constructor(why: 'locked' | 'busy' | 'signed_out') {
+  readonly why: 'locked' | 'unseen' | 'busy' | 'signed_out';
+  constructor(why: 'locked' | 'unseen' | 'busy' | 'signed_out') {
     super('No money can be sent from this device now');
     this.name = 'SendBlocked';
     this.why = why;
@@ -82,7 +94,9 @@ export interface PerDiemSends {
   /** "Check and stop", for ONE open key each press. It needs a signed-in member and a connection, and no write. */
   checkAndStop(): Promise<SendOutcome>;
   clearUnreadable(seen?: readonly string[]): Promise<SendOutcome>;
-  /** A purse send or paying a request: made only while no key of this member is open, else it rejects with `SendBlocked`. */
+  /** The screen showed `kept` and the member dismissed it. False when it could not be done now, or nothing has that id. */
+  acknowledge(id: number): Promise<boolean>;
+  /** A purse send or paying a request: made only with no key of this member open and no outcome unseen, else it rejects with `SendBlocked`. */
   pass<T>(call: () => Promise<T>): Promise<T>;
   /** On sign-out: the typed intents go, the keys stay. */
   dropIntents(): void;
@@ -110,6 +124,10 @@ interface Member {
   /** Keys the server has answered for in this run, whether or not the record could be written. */
   done: Set<string>;
   busy: boolean;
+  /** Not acknowledged, oldest first. `key`: still on the record until then. */
+  kept: (Kept & { key?: string })[];
+  /** A key was settled after the record had moved on; said with the answer that leaves no key open. */
+  moved: boolean;
 }
 
 /** A send in one of these states is over. Any other, an unknown one included, is under way. */
@@ -140,12 +158,13 @@ async function inTime<T>(read: Promise<T>): Promise<T> {
 export function createPerDiemSends({ api, openSends, session, locks, newKey = () => uuidv7() }: PerDiemSendsOptions): PerDiemSends {
   const members = new Map<string, Member>();
   const store = createStore<SendLock>({ state: 'signed_out' });
+  let outcomes = 0;
   /** Counts `dropIntents`: a press made before a sign-out starts nothing after it. */
   let signOuts = 0;
   const who = (): string | undefined => subjectOf(session.accessToken());
   const member = (partyId: string): Member => {
     let m = members.get(partyId);
-    if (!m) members.set(partyId, (m = { open: new Map(), done: new Set(), busy: false }));
+    if (!m) members.set(partyId, (m = { open: new Map(), done: new Set(), busy: false, kept: [], moved: false }));
     return m;
   };
 
@@ -159,7 +178,7 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
     if (record.state !== 'open') return record;
     if (!m.done.has(record.key)) {
       if (!m.open.has(record.key)) m.open.set(record.key, { key: record.key, unanswered: true });
-    } else if (locked) {
+    } else if (locked && !m.kept.some((k) => k.key === record.key)) {
       openSends.settle(partyId, record.key);
       record = openSends.open(partyId);
     }
@@ -169,15 +188,21 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
   /** `remember` writes nothing over another key, so a retry is offered only while the record does not hold one. */
   const retryable = (m: Member, record: OpenSend): boolean => [...m.open.values()].some((h) => h.intent && !(record.state === 'open' && record.key !== h.key));
 
-  const view = (): SendLock => {
-    const partyId = who();
-    if (!partyId) return { state: 'signed_out' };
+  const standing = (partyId: string): Standing => {
     const m = member(partyId);
     if (m.busy) return { state: 'busy' };
     const record = sync(partyId);
     if (m.open.size > 0) return { state: 'locked', retry: retryable(m, record) };
     if (record.state === 'unreadable') return { state: 'unreadable', clearable: record.clearable };
-    return record.state === 'open' ? { state: 'unwritable' } : { state: 'free' };
+    // A key on the record that waits for its acknowledgement is as it should be.
+    return record.state === 'open' && !m.kept.some((k) => k.key === record.key) ? { state: 'unwritable' } : { state: 'free' };
+  };
+  const view = (): SendLock => {
+    const partyId = who();
+    if (!partyId) return { state: 'signed_out' };
+    const now = standing(partyId);
+    const first = member(partyId).kept[0];
+    return first ? { ...now, kept: { id: first.id, outcome: first.outcome } } : now;
   };
   const refresh = (): SendLock => {
     const next = view();
@@ -218,23 +243,47 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
     return withoutLocks === 'run' ? work() : { kind: 'no_locks' };
   }
 
-  /** The server has answered for this key. True when the record no longer held it: another tab moved on, or it was lost. */
-  const settle = (partyId: string, key: string): boolean => {
+  /**
+   * The server has answered for this key. It is written off the record now, or with `hold` when its outcome is acknowledged.
+   * True when the record no longer held it: another tab moved on, or it was lost.
+   */
+  const settle = (partyId: string, key: string, hold?: 'hold'): boolean => {
     const m = member(partyId);
     const record = openSends.open(partyId);
     const moved = m.open.get(key)?.moved === true || !(record.state === 'open' && record.key === key);
     m.open.delete(key);
     m.done.add(key);
-    openSends.settle(partyId, key);
+    if (!hold) openSends.settle(partyId, key);
+    if (moved) m.moved = true;
     return moved;
+  };
+
+  /** Keeps what a press led to until a screen acknowledges it. */
+  const final = (partyId: string, outcome: FinalOutcome, key?: string): FinalOutcome => {
+    const m = member(partyId);
+    let said = outcome;
+    if (m.open.size === 0) {
+      if (m.moved && (said.kind === 'sent' || said.kind === 'nothing_sent')) said = { ...said, lookFirst: true };
+      m.moved = false;
+    }
+    m.kept.push({ id: ++outcomes, outcome: said, ...(key ? { key } : {}) });
+    return said;
   };
 
   /** Nothing was sent under `key`. That is all there is to say only when no other key is open. */
   const nothing = (partyId: string, key: string, problem?: ApiProblem): SendOutcome => {
-    const moved = settle(partyId, key);
+    settle(partyId, key);
     sync(partyId, true);
-    if (member(partyId).open.size > 0) return { kind: 'one_settled' };
-    return { kind: 'nothing_sent', ...(problem ? { problem } : {}), ...(moved ? { lookFirst: true as const } : {}) };
+    if (member(partyId).open.size > 0) return final(partyId, { kind: 'one_settled' });
+    return final(partyId, { kind: 'nothing_sent', ...(problem ? { problem } : {}) });
+  };
+
+  /** A send, or another operation, holds the key: it stays on the record until the member has seen that. */
+  const answered = (partyId: string, key: string, outcome: FinalOutcome): SendOutcome => {
+    settle(partyId, key, 'hold');
+    // Not `locked`: the outcome is not yet among the kept ones, which is what holds the key on the record.
+    sync(partyId);
+    return final(partyId, outcome, key);
   };
 
   async function call(partyId: string, held: Held & { intent: SendIntent }): Promise<SendOutcome> {
@@ -243,22 +292,22 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
     if (held.unanswered && !(before.state === 'open' && before.key === held.key)) held.moved = true;
     // On the device before the call, or there is no call.
     if (!openSends.remember(partyId, held.key)) {
-      if (!held.unanswered) settle(partyId, held.key);
+      // Never sent: written off should part of it have landed.
+      if (!held.unanswered) {
+        m.done.add(held.key);
+        openSends.settle(partyId, held.key);
+      }
       sync(partyId, true);
-      return held.unanswered || m.open.size > 0 ? { kind: 'locked' } : { kind: 'nothing_sent' };
+      return held.unanswered || m.open.size > 0 ? { kind: 'locked' } : final(partyId, { kind: 'nothing_sent' });
     }
     m.open.set(held.key, held);
     try {
       const send = await api.send(held.intent.enrolmentId, held.intent.body, held.key, partyId);
-      settle(partyId, held.key);
-      return { kind: 'sent', send };
+      return answered(partyId, held.key, { kind: 'sent', send });
     } catch (e) {
       if (e instanceof SendNotStarted) return held.unanswered ? { kind: 'locked' } : nothing(partyId, held.key);
       const problem = definiteRefusal(e);
-      if (problem && otherOperation(problem)) {
-        settle(partyId, held.key);
-        return { kind: 'look' };
-      }
+      if (problem && otherOperation(problem)) return answered(partyId, held.key, { kind: 'look' });
       if (problem && !held.unanswered) return nothing(partyId, held.key, problem);
       held.unanswered = true;
       return problem ? { kind: 'refused', problem } : { kind: 'no_answer' };
@@ -292,6 +341,8 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
           const same = open.find((h) => h.intent && sameIntent(h.intent, pressed));
           return same ? call(partyId, same as Held & { intent: SendIntent }) : { kind: 'locked' };
         }
+        const unseen = member(partyId).kept[0];
+        if (unseen) return { kind: 'unseen', kept: { id: unseen.id, outcome: unseen.outcome } };
         if (record.state === 'unreadable') return { kind: 'unreadable', clearable: record.clearable };
         if (record.state === 'open') return { kind: 'unwritable' };
         if (record.state === 'absent') {
@@ -322,14 +373,10 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
         try {
           const answer = await api.closeSendKey(held.key, partyId);
           if (answer.closed) return nothing(partyId, held.key);
-          settle(partyId, held.key);
-          return { kind: 'sent', send: answer.send };
+          return answered(partyId, held.key, { kind: 'sent', send: answer.send });
         } catch (e) {
           const problem = definiteRefusal(e);
-          if (problem && otherOperation(problem)) {
-            settle(partyId, held.key);
-            return { kind: 'look' };
-          }
+          if (problem && otherOperation(problem)) return answered(partyId, held.key, { kind: 'look' });
           // Kept, and behind any other key, which the next press asks about.
           m.open.delete(held.key);
           m.open.set(held.key, held);
@@ -340,16 +387,34 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
     },
 
     clearUnreadable(seen = []) {
+      const before = signOuts;
       return press('refuse', async (partyId) => {
         const record = sync(partyId, true);
         if (member(partyId).open.size > 0) return { kind: 'locked' };
         if (record.state !== 'unreadable' || !record.clearable) return { kind: 'nothing_to_do' };
         const stop = await underWay(seen);
         if (stop) return stop;
+        if (signOuts !== before || who() !== partyId) return { kind: 'signed_out' };
         openSends.clearUnreadable(partyId);
         const after = sync(partyId, true);
         return after.state === 'unreadable' ? { kind: 'unreadable', clearable: after.clearable } : { kind: 'cleared' };
       });
+    },
+
+    async acknowledge(id) {
+      let taken = false;
+      // It writes the record, so it takes the lock; with no locks no send can be writing it.
+      await press('run', async (partyId) => {
+        const m = member(partyId);
+        const at = m.kept.findIndex((k) => k.id === id);
+        if (at >= 0) {
+          m.kept.splice(at, 1);
+          sync(partyId, true);
+          taken = true;
+        }
+        return { kind: 'nothing_to_do' };
+      });
+      return taken;
     },
 
     async pass(run) {
@@ -360,6 +425,7 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
       sync(partyId);
       refresh();
       if (m.open.size > 0) throw new SendBlocked('locked');
+      if (m.kept.length > 0) throw new SendBlocked('unseen');
       return run();
     },
 
