@@ -12,7 +12,7 @@ const SAMPLES = 4;
 
 /** The shapes of the drawing, in order: a test of "is this point inside", a colour and an opacity. */
 function shapes(svg) {
-  return [...svg.replace(/<!--[\s\S]*?-->/g, '').matchAll(/<(polygon|path)\s([^>]*?)\/?>/g)].map(([, tag, attributes]) => {
+  return [...svg.matchAll(/<(polygon|path)\s([^>]*?)\/?>/g)].map(([, tag, attributes]) => {
     const a = Object.fromEntries([...attributes.matchAll(/([\w-]+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
     const colour = a[tag === 'polygon' ? 'fill' : 'stroke'];
     const rgb = [1, 3, 5].map((i) => parseInt(colour.slice(i, i + 2), 16));
