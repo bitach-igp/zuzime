@@ -1191,7 +1191,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1807](T-1807.md) | FEAT | Institution console: finance or an admin cancels a parent's open sign-up link (after T-1385, T-1376; reviewer) | REQ-INS-030 | later · BUILT 2026-12-22 (#1275). |
 | [T-1808](T-1808.md) | API | Finance reads ledger journals by id, transfer, party or account, and lists the ledger corrections (after T-0685; reviewer-money) | REQ-LED-001, REQ-ADM-002 | later · BUILT 2026-12-23 (#1408). |
 | [T-1809](T-1809.md) | FEAT | Admin console: the ledger explorer finds a journal and shows its postings (after T-1808, T-0926; reviewer-money) | REQ-LED-001 | later · BUILT 2026-12-23 (#1418). |
-| [T-1810](T-1810.md) | FEAT | Admin console: a ledger correction is proposed, approved by two others and followed to its reversal (after T-1809, T-1495; reviewer-money) | REQ-LED-001, REQ-ADM-002 | later · READY 2026-12-22 (build-ready). |
+| [T-1810](T-1810.md) | FEAT | Admin console: a ledger correction is proposed, approved by two others and followed to its reversal (after T-1809, T-1495; reviewer-money) | REQ-LED-001, REQ-ADM-002 | later · BUILT 2026-12-23 (#1433). |
 | [T-1811](T-1811.md) | API | Finance stops an allowance schedule (after T-0627; reviewer-money) | REQ-INS-003 | later · READY 2026-12-22 (build-ready). |
 | [T-1812](T-1812.md) | FEAT | Institution console: finance stops an allowance schedule from its page (after T-1811, T-0610; reviewer) | REQ-INS-003 | later · READY 2026-12-22 (build-ready). |
 | [T-1813](T-1813.md) | FEAT | Institution console: "Collect in the US" for a USD fee batch, with one payment page for each funder (after T-0652, T-0629; reviewer-money) | REQ-INS-023, REQ-INS-006 | later · BUILT 2026-12-23 (#1407). |
@@ -1349,4 +1349,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2015](T-2015.md) | INS | Every further payment of a US fee opens one case, whichever way the fee was paid first (after T-2003; reviewer-money) | REQ-INS-023, REQ-ADM-005 | phase 1 · BUILT 2026-12-23 (#1429). |
 | [T-2018](T-2018.md) | INS | A US fee payment that is returned after it was recorded opens one case and stands no longer (after T-2003, T-2015; reviewer-money) | REQ-INS-023, REQ-INS-026, REQ-ADM-005 | phase 1 · BUILT 2026-12-23 (#1434). |
 | [T-2016](T-2016.md) | AUTH | The options for a further passkey list the account's passkeys and carry a readable name (after T-1740, T-1744; before T-1747; reviewer-money) | REQ-AUTH-006 | phase 1 · BUILT 2026-12-23 (#1428). |
+| [T-2017](T-2017.md) | AUTH | A stored passkey keeps its account (after T-2016; reviewer-money) | REQ-AUTH-001, REQ-AUTH-003, REQ-AUTH-006 | phase 1 · BUILT 2026-12-23 (#1432). |
 | [T-1972](T-1972.md) | UX | The eSIM usage read and two card paths: what is shown, and where Back leads (after T-1950; reviewer-money) | REQ-ESIM-001, REQ-CRD-001, REQ-CRD-005, REQ-UX-001 | phase 1 · READY 2026-12-23 (build-ready). |

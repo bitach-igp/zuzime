@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -380,6 +380,30 @@ const ledgerRead = async <T>(read: () => Promise<T>): Promise<T> => {
   }
 };
 
+/** A ledger correction (T-1810). An answer without its id, journal and state cannot be read. */
+const ledgerCorrection = (c: Schemas['LedgerCorrection']): LedgerCorrectionRow => {
+  if (!c?.id || !c.journalId || !c.status) throw new Error('The answer was not a correction');
+  return { id: c.id, journalId: c.journalId, reason: c.reason, status: c.status, approvals: c.approvals, required: c.required, requestedBy: c.requestedBy, expiresAt: c.expiresAt, ...(c.reversal ? { reversal: { journalId: c.reversal.journalId, effectiveAt: c.reversal.effectiveAt } } : {}) };
+};
+/** The API's texts that are answered in words of their own (`approvals/service.ts`, `approvals/ledger-correction.ts`). */
+const CORRECTION_OWN = ['The proposer cannot approve their own ledger correction', 'Only a finance user other than the proposer can complete this correction'];
+const CORRECTION_CONFLICTS: Record<string, string> = { 'Request already approved': 'decided', 'Request already rejected': 'decided', 'Request expired': 'decided', 'Journal already reversed': 'reversed' };
+/** A correction write. Only the API's own refusal says what happened. */
+const correctionWrite = async (write: (signal: AbortSignal) => Promise<Schemas['LedgerCorrection']>): Promise<LedgerCorrectionRow> => {
+  try {
+    return ledgerCorrection(await write(AbortSignal.timeout(CREATE_TIMEOUT_MS)));
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new LedgerCorrectionOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+    if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
+    if (e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
+    const detail = e.problem.detail ?? '';
+    if (CORRECTION_OWN.includes(detail)) throw new AdminDataError('FORBIDDEN', e.message, 'own');
+    if (detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
+    if (Object.hasOwn(CORRECTION_CONFLICTS, detail)) throw new AdminDataError('CONFLICT', e.message, CORRECTION_CONFLICTS[detail]);
+    return mapError(e);
+  }
+};
+
 const restrictedLogs = new WeakSet<object>();
 const restricted = <T extends object>(log: T): T => (restrictedLogs.add(log), log);
 /** True when `auditLog()` came back empty because the API answered 403: the log is "not shown to your role", not "nothing happened". */
@@ -718,6 +742,21 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
         const r = await client.get('/admin/ledger/journals', { query: { [filter.by]: filter.id, ...(cursor ? { cursor } : {}) } });
         return { items: r.items.map(ledgerJournal), ...(r.nextCursor ? { nextCursor: r.nextCursor } : {}) };
       });
+    },
+    async listLedgerCorrections({ status, cursor }) {
+      return ledgerRead(async () => {
+        const r = await client.get('/admin/ledger-corrections', { query: { ...(status ? { status } : {}), ...(cursor ? { cursor } : {}) } });
+        return { items: r.items.map(ledgerCorrection), ...(r.nextCursor ? { nextCursor: r.nextCursor } : {}) };
+      });
+    },
+    async proposeLedgerCorrection({ journalId, reason, key }) {
+      return correctionWrite((signal) => client.post('/admin/ledger-corrections', { body: { journalId, reason }, idempotencyKey: key, signal }));
+    },
+    async approveLedgerCorrection(id) {
+      return correctionWrite((signal) => client.post('/admin/ledger-corrections/{id}/approve', { path: { id }, signal }));
+    },
+    async rejectLedgerCorrection(id, reason) {
+      return correctionWrite((signal) => client.post('/admin/ledger-corrections/{id}/reject', { path: { id }, body: { reason }, signal }));
     },
     async listFxRates() {
       // No answer at all is "not available" too, so the page keeps the message about the write before it.
