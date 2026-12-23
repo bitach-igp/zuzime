@@ -564,7 +564,7 @@ export class P2pSendService implements SendActivities {
 
   async notify(transfer: Transfer, workflowId: string, _now: Date): Promise<void> {
     const recipient = await this.d.identity.findUser(transfer.toPartyId!);
-    if (!recipient) return;
+    if (!recipient || recipient.status === 'closed') return;
     // The amount received and the transfer id only: the sender's name and the note are not for an SMS.
     const received = transfer.conversion?.received ?? transfer.amount;
     const locale = await memberLanguage(this.d.db, transfer.toPartyId!);

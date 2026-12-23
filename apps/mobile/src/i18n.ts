@@ -7,6 +7,12 @@ export type Locale = 'en' | 'he';
 const en = {
   'common.retry': 'Try again',
   'common.back': 'Back',
+  'common.done': 'Done',
+  'common.notNow': 'Not now',
+  'pay.amount.unanswered': 'We did not get an answer about your last payment. Check your activity before you send again.',
+  'pay.confirm.nothing': 'There is nothing to send here.',
+  'pay.unchecked': 'We could not check your last payment on this device. Check your activity, then start the payment again if it is not there.',
+  'pay.send.notSent': 'Your passkey was not confirmed, so nothing was sent. You can try again.',
   'common.cancel': 'Cancel',
   'common.continue': 'Continue',
   'common.loading': 'Loading',
@@ -1234,6 +1240,35 @@ const en = {
   'payout.cancel.no': 'Keep it',
   'payout.cancel.unknown': 'We did not get an answer, so we do not know if this payout was cancelled.',
   'payout.cancel.moved': 'This payout has moved on and can no longer be cancelled.',
+  // The new screens of the redesign (T-1942; used by T-1944 to T-1948).
+  'home.action.add': 'Add',
+  'home.action.send': 'Send',
+  'home.action.requests': 'Request',
+  'home.action.convert': 'Convert',
+  'home.purse.available.ILS': 'Shekels available',
+  'home.purse.available.USD': 'Dollars available',
+  'home.openSettings': 'Settings',
+  'settings.title': 'Settings',
+  'settings.edit': 'Edit',
+  'settings.name.hint': 'The name people see when they pay you',
+  'settings.name.none': 'Add your name',
+  'settings.group.money': 'Money',
+  'settings.group.you': 'About you',
+  'settings.group.app': 'App',
+  'settings.group.more': 'More',
+  'settings.value.ILS': 'Shekels',
+  'settings.value.USD': 'Dollars',
+  'settings.value.as_sent': 'As sent',
+  'settings.qualification.pending': 'In review',
+  'settings.qualification.verified': 'Approved',
+  'settings.qualification.needs_more': 'More needed',
+  'settings.qualification.rejected': 'Not approved',
+  'tx.when.stateAndTime': '{state} · {when}',
+  'pay.amount.dollars': 'Dollars',
+  'pay.amount.shekels': 'Shekels',
+  'pay.amount.member': 'Zuz member',
+  'pay.amount.change': 'Change',
+  'pay.amount.requestInstead': 'Request it instead',
 } as const;
 
 export type CopyKey = keyof typeof en;
@@ -1241,6 +1276,12 @@ export type CopyKey = keyof typeof en;
 const he: Record<CopyKey, string> = {
   'common.retry': 'נסו שוב',
   'common.back': 'חזרה',
+  'common.done': 'סיום',
+  'common.notNow': 'לא עכשיו',
+  'pay.amount.unanswered': 'לא קיבלנו תשובה על התשלום האחרון. בדקו את הפעילות לפני שתשלחו שוב.',
+  'pay.confirm.nothing': 'אין כאן מה לשלוח.',
+  'pay.unchecked': 'לא הצלחנו לבדוק את התשלום האחרון במכשיר הזה. בדקו את הפעילות, ואם הוא לא מופיע שם, התחילו את התשלום מחדש.',
+  'pay.send.notSent': 'מפתח הגישה לא אושר, ולכן לא נשלח דבר. אפשר לנסות שוב.',
   'common.cancel': 'ביטול',
   'common.continue': 'המשך',
   'common.loading': 'טוען',
@@ -2549,6 +2590,35 @@ const he: Record<CopyKey, string> = {
   'payout.cancel.no': 'להשאיר',
   'payout.cancel.unknown': 'לא קיבלנו תשובה, ולכן איננו יודעים אם המשיכה בוטלה.',
   'payout.cancel.moved': 'המשיכה התקדמה ואי אפשר עוד לבטל אותה.',
+  // The new screens of the redesign (T-1942; used by T-1944 to T-1948).
+  'home.action.add': 'הוספה',
+  'home.action.send': 'שליחה',
+  'home.action.requests': 'בקשה',
+  'home.action.convert': 'המרה',
+  'home.purse.available.ILS': 'שקלים זמינים',
+  'home.purse.available.USD': 'דולרים זמינים',
+  'home.openSettings': 'הגדרות',
+  'settings.title': 'הגדרות',
+  'settings.edit': 'עריכה',
+  'settings.name.hint': 'השם שאנשים רואים כשהם משלמים לכם',
+  'settings.name.none': 'הוסיפו את השם שלכם',
+  'settings.group.money': 'כסף',
+  'settings.group.you': 'עליכם',
+  'settings.group.app': 'האפליקציה',
+  'settings.group.more': 'עוד',
+  'settings.value.ILS': 'שקלים',
+  'settings.value.USD': 'דולרים',
+  'settings.value.as_sent': 'כפי שנשלח',
+  'settings.qualification.pending': 'בבדיקה',
+  'settings.qualification.verified': 'אושר',
+  'settings.qualification.needs_more': 'נדרש מידע נוסף',
+  'settings.qualification.rejected': 'לא אושר',
+  'tx.when.stateAndTime': '{state} · {when}',
+  'pay.amount.dollars': 'דולרים',
+  'pay.amount.shekels': 'שקלים',
+  'pay.amount.member': 'חבר בזוז',
+  'pay.amount.change': 'שינוי',
+  'pay.amount.requestInstead': 'לבקש במקום זאת',
 };
 
 const maps: Record<Locale, Record<CopyKey, string>> = { en, he };
@@ -2592,3 +2662,12 @@ export const intlLocale = (locale: Locale): 'en-US' | 'he-IL' => (locale === 'he
 export const LocaleContext = createContext<Locale>('en');
 export const LocaleProvider = LocaleContext.Provider;
 export const useLocale = (): Locale => useContext(LocaleContext);
+
+/**
+ * The letter an avatar shows for a name (T-1942): its first whole character in upper case, so that a mark, a skin
+ * tone, a flag or a joined emoji is not cut off. Empty for a name with nothing to show. The name is member text.
+ */
+export function initialOf(name: string): string {
+  const first = /^(?:[\u{1F1E6}-\u{1F1FF}]{2}|.\p{M}*[\u{1F3FB}-\u{1F3FF}]?(?:\u200D.\p{M}*[\u{1F3FB}-\u{1F3FF}]?)*)/u.exec(name.replace(/^[\s\p{Cf}]+/u, ''));
+  return first ? first[0].toUpperCase() : '';
+}

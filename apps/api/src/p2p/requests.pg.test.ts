@@ -5,9 +5,9 @@
 // under test) both name a migrated Postgres 16. "Waiting" is observed in `pg_stat_activity` (bounded), never slept for.
 // Every party and key is random per run.
 import { randomBytes } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money } from '@zuz/domain';
-import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
+import { SIM_OTP_CODE, SimPasskeyDevice, type NotifySimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -16,6 +16,7 @@ import { createApp, type App } from '../app.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { dispatch } from '../server.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
+import { REQUEST_DECLINED_TEMPLATE, REQUEST_RECEIVED_TEMPLATE, REQUEST_TEXTS_PER_DAY } from './request-notices.ts';
 import { payKey, REQUEST_TTL_MS } from './requests.ts';
 import { runSend, settleKey } from './send.ts';
 
@@ -32,6 +33,7 @@ run('one outcome per payment request on real Postgres', () => {
   let appDb: PgDatabase;
   let seed: App;
   let sut: App;
+  let sim: NotifySimulator;
 
   async function member(): Promise<string> {
     const s = seed.services;
@@ -59,10 +61,12 @@ run('one outcome per payment request on real Postgres', () => {
     expect((await appDb.query<{ u: string }>('select current_user as u')).rows[0]!.u).toBe('club_app');
     const host = new SimulatorHost();
     freshSimulatorIds([host]);
+    sim = host.simulators.notify as NotifySimulator;
     const common = { identity: new InMemoryIdentityRepository(), registry: host.registry, market: 'IL' as const, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'p2p.enabled': true }) };
     seed = createApp({ ...common, db: owner });
     sut = createApp({ ...common, db: appDb });
   }, 90_000);
+  afterEach(() => vi.restoreAllMocks());
   afterAll(async () => { await owner.close(); await appDb.close(); });
 
   /** Polls until at least `n` club_app backends wait on a lock. */
@@ -160,6 +164,36 @@ run('one outcome per payment request on real Postgres', () => {
     expect(await unbalanced(id)).toBe(0);
     expect(await available(b)).toBe(15_000n);
     expect(await available(a)).toBe(5_000n);
+  });
+
+  /** The calls made to the port, not what the simulator keeps: it answers a repeated key by itself. */
+  function port() {
+    const send = vi.spyOn(sim, 'send');
+    return (template: string) => send.mock.calls.filter(([x]) => x.template === template).length;
+  }
+  const ask = (a: string, b: string, key = `t1752-${rnd()}`) => sut.services.requests.create(a, { payerPartyId: b, amount: { minor: '100', currency: 'ILS' } }, key, NOW);
+
+  it('creates at once each send their text up to the limit of the requester, and none past it (T-1752)', async () => {
+    const [a, b] = [await member(), await member()];
+    const texts = port();
+    const first = await Promise.all(Array.from({ length: 15 }, () => ask(a, b)));
+    expect(texts(REQUEST_RECEIVED_TEMPLATE)).toBe(15);
+    const second = await Promise.all(Array.from({ length: 10 }, () => ask(a, b)));
+    expect(new Set([...first, ...second].map((r) => r.id)).size).toBe(25);
+    expect(texts(REQUEST_RECEIVED_TEMPLATE)).toBe(REQUEST_TEXTS_PER_DAY);
+  });
+
+  it('creates at once under one key are one request and one text; declines at once are one text (T-1752)', async () => {
+    const [a, b] = [await member(), await member()];
+    const texts = port();
+    const key = `t1752-${rnd()}`;
+    const ids = [...new Set((await Promise.all([1, 2, 3, 4].map(() => ask(a, b, key)))).map((r) => r.id))];
+    expect(ids).toHaveLength(1);
+    expect(texts(REQUEST_RECEIVED_TEMPLATE)).toBe(1);
+    const decline = () => sut.services.requests.decline(b, ids[0]!, NOW);
+    const [first, second] = await overlap(ids[0]!, decline, decline);
+    for (const r of [first, second]) expect(r).toMatchObject({ status: 'fulfilled', value: { status: 'declined' } });
+    expect(texts(REQUEST_DECLINED_TEMPLATE)).toBe(1);
   });
 
   it('a refusal for funds and a post of the same send key give one outcome: failed with no journal, or posted with one', async () => {

@@ -5,7 +5,8 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { ApiError } from '@zuz/sdk';
 import type { PayApi } from '../../src/api.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
-import { memoryRouter } from '../../src/navigation.ts';
+import { PasskeyCancelled } from '../../src/passkeys.ts';
+import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { ConfirmView } from './confirm.tsx';
 import { createPayModel, createWhoHandoff, QUALIFICATION_BASES } from './pay.model.ts';
 import { WhoView } from './who.tsx';
@@ -164,5 +165,89 @@ describe.each(['en', 'he'] as const)('WhoView steps 4 and 5 (%s)', (locale) => {
     expect(sent).toHaveLength(1);
     expect(sent[0]!.key).toBe('k-1');
     expect((sent[0]!.body as { recipientContext: unknown }).recipientContext).toEqual({ recipientName: 'Avi', category: 'camper', israelConnection: 'Camp', qualificationBasis: 'volunteering', organizationId: ORG_A });
+  });
+});
+
+// T-1957: every end of the sheet has its own way out, and a sheet with nothing to send offers no send.
+describe.each(['en', 'he'] as const)('the ends of the sheet (%s)', (locale) => {
+  async function sheet(answer: 'settled' | 'pending_hold' | 'refused' | 'cancelled-passkey', initial: Parameters<typeof createPayModel>[1] = { recipient: BOB, amountText: '50', currency: 'ILS' }) {
+    const unused = async () => {
+      throw new Error('not used');
+    };
+    const api: PayApi = {
+      organizations: unused,
+      listAccounts: async () => ({ items: [{ id: 'a', currency: 'ILS', settled: { minor: '20000', currency: 'ILS' }, holds: { minor: '0', currency: 'ILS' }, available: { minor: '20000', currency: 'ILS' } }] }),
+      listRequests: async () => ({ items: [] }),
+      resolveRecipient: async () => ({ partyId: BOB, canReceive: true }),
+      preview: async (i) => ({ amount: i.amount, received: i.amount }),
+      send: async (input) => {
+        if (answer === 'cancelled-passkey') throw new PasskeyCancelled();
+        if (answer === 'refused') throw new ApiError(422, { type: 'about:blank', title: 'LIMIT_EXCEEDED', status: 422, code: 'LIMIT_EXCEEDED' });
+        return { id: 't-1', state: answer, amount: input.amount };
+      },
+      cancelTransfer: async () => ({ id: 't-1', state: 'cancelled', amount: { minor: '5000', currency: 'ILS' } }),
+      createRequest: unused,
+      createSplit: unused,
+      payRequest: unused,
+      declineRequest: unused,
+      cancelRequest: unused,
+    };
+    const router = memoryRouter('/pay/amount');
+    router.push('/pay/confirm');
+    const model = createPayModel({ pay: api, router, newKey: () => 'k-1', now: () => new Date(), me: ME, locale }, initial);
+    render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={router}>
+          <ConfirmView model={model} />
+        </RouterProvider>
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    return { router };
+  }
+  const press = async (id: string) => act(async () => void fireEvent.click(screen.getByTestId(id)));
+  const done = () => screen.getByTestId('flow-done');
+
+  it('sent: Done alone, to Home', async () => {
+    const { router } = await sheet('settled');
+    expect(screen.queryByTestId('flow-done')).toBeNull();
+    await press('confirm-send');
+    expect(done().textContent).toBe(COPY[locale]['common.done']);
+    expect(screen.queryByTestId('confirm-send')).toBeNull();
+    await press('flow-done');
+    expect(router.history).toEqual(['/(tabs)/home']);
+  });
+
+  it('held: Done and Cancel; cancelled: Done', async () => {
+    const { router } = await sheet('pending_hold');
+    await press('confirm-send');
+    expect(done()).toBeTruthy();
+    await press('confirm-cancel-hold');
+    expect(screen.queryByTestId('confirm-cancel-hold')).toBeNull();
+    await press('flow-done');
+    expect(router.history).toEqual(['/(tabs)/home']);
+  });
+
+  it('refused: stays, with Send and no Done', async () => {
+    await sheet('refused');
+    await press('confirm-send');
+    expect(screen.getByTestId('confirm-send')).toBeTruthy();
+    expect(screen.queryByTestId('flow-done')).toBeNull();
+  });
+
+  it('a cancelled passkey: says nothing was sent, and the sheet stays filled', async () => {
+    await sheet('cancelled-passkey');
+    await press('confirm-send');
+    expect(screen.getByTestId('confirm-error').textContent).toBe(COPY[locale]['pay.send.notSent']);
+    expect(screen.getByTestId('confirm-send').textContent).toContain('50');
+    expect(screen.queryByTestId('flow-done')).toBeNull();
+  });
+
+  it('nothing to send: says so, offers no send, and Done leaves', async () => {
+    const { router } = await sheet('settled', { recipient: BOB, currency: 'ILS' });
+    expect(screen.queryByTestId('confirm-send')).toBeNull();
+    expect(screen.getByTestId('confirm-nothing').textContent).toBe(COPY[locale]['pay.confirm.nothing']);
+    await press('flow-done');
+    expect(router.history).toEqual(['/(tabs)/home']);
   });
 });
