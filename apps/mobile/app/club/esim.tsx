@@ -12,7 +12,7 @@ import { useStore } from '../../src/model.ts';
 import { unansweredAsks } from '../../src/unanswered-asks.ts';
 import { useRouter } from '../../src/navigation.ts';
 import { useFlowEnd } from '../../src/flow-end.ts';
-import { createEsimModel, heldPurchases, type EsimModel, type HeldOrder } from './esim.model.ts';
+import { createEsimModel, creditCover, heldPurchases, type EsimModel, type HeldOrder } from './esim.model.ts';
 import { uuidv7 } from '@zuz/domain';
 
 export function useEsimModel(): EsimModel {
@@ -78,7 +78,7 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
         testID="screen-esim-checkout"
         footer={
           <>
-            <Button label={t(c.creditApplied ? 'checkout.buyFree' : 'checkout.buy', locale)} onPress={() => void model.buy()} loading={s.busy} testID="esim-buy" />
+            <Button label={t(c.creditApplied && c.total.minor === 0n ? 'checkout.buyFree' : 'checkout.buy', locale)} onPress={() => void model.buy()} loading={s.busy} testID="esim-buy" />
             <Button label={t('common.back', locale)} variant="tertiary" onPress={model.clearSelection} disabled={s.busy} />
           </>
         }
@@ -87,9 +87,14 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
         {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
         <Card>
           <ListRow title={t('checkout.price', locale)} trailing={format(c.plan.price, intlLocale(locale))} />
-          {c.creditApplied ? <ListRow title={t('checkout.credit', locale, { n: c.plan.dataGb ?? '', unit: s.credit?.unit ?? 'GB' })} trailing={`-${format(c.plan.price, intlLocale(locale))}`} /> : null}
+          {c.credit ? <ListRow title={t('checkout.credit', locale, { n: c.units ?? '', unit: s.credit?.unit ?? 'GB' })} trailing={`-${format(c.credit, intlLocale(locale))}`} /> : null}
           <ListRow title={t('checkout.total', locale)} trailing={format(c.total, intlLocale(locale))} last />
         </Card>
+        {c.unstated !== undefined ? (
+          <Txt tone="secondary" testID="checkout-credit-unstated">
+            {t('checkout.credit.unstated', locale, { n: c.unstated, unit: s.credit?.unit ?? 'GB' })}
+          </Txt>
+        ) : null}
         {s.busy ? <Txt tone="secondary">{t('checkout.buying', locale)}</Txt> : null}
       </Screen>
     );
@@ -111,18 +116,22 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
       {s.status === 'ready' && s.credit && s.credit.remaining > 0 ? <Badge label={t('esim.credit.left', locale, { n: s.credit.remaining, unit: s.credit.unit })} tone="success" /> : null}
       {s.status === 'ready' ? (
         <Card>
-          {s.plans.map((p, i) => (
-            <ListRow
-              key={p.sku}
-              title={p.title}
-              icon={{ name: 'smartphone', tint: 'blue' }}
-              subtitle={[p.dataGb ? t('esim.row.data', locale, { gb: p.dataGb }) : undefined, p.days ? t('esim.row.days', locale, { days: p.days }) : undefined, p.covered ? t('esim.credit.badge', locale) : undefined].filter(Boolean).join(' · ')}
-              trailing={p.covered && (s.credit?.remaining ?? 0) > 0 ? t('checkout.buyFree', locale) : format(p.price, intlLocale(locale))}
-              onPress={() => model.select(p.sku)}
-              testID={`plan-${p.sku}`}
-              last={i === s.plans.length - 1}
-            />
-          ))}
+          {s.plans.map((p, i) => {
+            const cover = creditCover(p, s.credit?.remaining ?? 0);
+            const covered = cover ? t(cover.whole ? 'esim.credit.badge' : 'esim.credit.part', locale) : undefined;
+            return (
+              <ListRow
+                key={p.sku}
+                title={p.title}
+                icon={{ name: 'smartphone', tint: 'blue' }}
+                subtitle={[p.dataGb ? t('esim.row.data', locale, { gb: p.dataGb }) : undefined, p.days ? t('esim.row.days', locale, { days: p.days }) : undefined, covered].filter(Boolean).join(' · ')}
+                trailing={cover?.whole ? t('esim.row.free', locale) : format(p.price, intlLocale(locale))}
+                onPress={() => model.select(p.sku)}
+                testID={`plan-${p.sku}`}
+                last={i === s.plans.length - 1}
+              />
+            );
+          })}
         </Card>
       ) : null}
     </Screen>

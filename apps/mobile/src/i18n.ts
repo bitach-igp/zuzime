@@ -94,6 +94,7 @@ const en = {
   'hub.subtitle': 'What is included, and extras.',
   'hub.entitlements': 'Included this month',
   'hub.entitlement.left': '{n} {unit} left',
+  'unit.calls': 'calls',
   'hub.entitlement.resets': 'Resets {date}',
   'hub.addons': 'Add-ons',
   'hub.addon.esim': 'eSIM data',
@@ -117,6 +118,8 @@ const en = {
   'esim.unconfirmed': 'We could not confirm your eSIM purchase. Contact support before you buy again.',
   'esim.full': 'Too many eSIM purchases are still waiting for an answer. Choose one of those plans to finish it.',
   'esim.credit.badge': 'Covered by your credit',
+  'esim.credit.part': 'Partly covered by your credit',
+  'esim.row.free': 'Free',
   'esim.credit.left': '{n} {unit} credit left this month',
   'esim.notCapable.title': 'This phone cannot use an eSIM',
   'esim.notCapable.body': 'eSIM needs a phone with eSIM support and an unlocked carrier. You can still buy for another device.',
@@ -128,6 +131,7 @@ const en = {
   'checkout.title': 'Confirm your eSIM',
   'checkout.price': 'Price',
   'checkout.credit': '{n} {unit} credit applied',
+  'checkout.credit.unstated': 'You have {n} {unit} of credit. It is applied when you buy, so you may be charged less than this total.',
   'checkout.total': 'Total',
   'checkout.buy': 'Get eSIM',
   'checkout.buyFree': 'Get eSIM for free',
@@ -296,6 +300,8 @@ const en = {
   'kyc.refresh': 'Check again',
   'kyc.unavailable': 'Identity verification is unavailable right now. Try again in a few minutes.',
   'card.title': 'Your card',
+  'card.onlyClosed.title': 'You have no open card',
+  'card.onlyClosed.body': 'Your card is closed. If you need a new one, see Help.',
   'card.none.title': 'No card yet',
   'card.none.body': 'Verify your identity and your virtual card is issued within a minute.',
   'card.none.action': 'Verify identity',
@@ -1499,6 +1505,8 @@ const he: Record<CopyKey, string> = {
   'hub.subtitle': 'מה כלול, ותוספות.',
   'hub.entitlements': 'כלול החודש',
   'hub.entitlement.left': 'נותרו {n} {unit}',
+  // DRAFT, unreviewed (T-1972): joins the open Hebrew copy review.
+  'unit.calls': 'שיחות',
   'hub.entitlement.resets': 'מתחדש {date}',
   'hub.addons': 'תוספות',
   'hub.addon.esim': 'חבילות eSIM',
@@ -1522,17 +1530,24 @@ const he: Record<CopyKey, string> = {
   'esim.unconfirmed': 'לא הצלחנו לאשר את רכישת ה-eSIM. פנו לתמיכה לפני שתקנו שוב.',
   'esim.full': 'יותר מדי רכישות eSIM עדיין מחכות לתשובה. בחרו אחת מהחבילות האלה כדי להשלים אותה.',
   'esim.credit.badge': 'מכוסה בזיכוי שלכם',
+  // DRAFT, unreviewed (T-1972): joins the open Hebrew copy review.
+  'esim.credit.part': 'מכוסה בחלקו בזיכוי שלכם',
+  // DRAFT, unreviewed (T-1972): joins the open Hebrew copy review.
+  'esim.row.free': 'חינם',
   'esim.credit.left': 'נותרו {n} {unit} זיכוי החודש',
   'esim.notCapable.title': 'הטלפון הזה לא תומך ב־eSIM',
   'esim.notCapable.body': 'eSIM דורש טלפון תומך ומפעיל לא נעול. אפשר לקנות למכשיר אחר.',
   'esim.empty.title': 'אין חבילות כרגע',
   'esim.empty.body': 'אין כרגע חבילות eSIM להצגה.',
-  'esim.row.data': '{gb} GB',
+  // Left to right and apart, so the figure stays beside its unit in a Hebrew line (T-1972).
+  'esim.row.data': '\u2066{gb} GB\u2069',
   'esim.row.days': '{days} ימים',
 
   'checkout.title': 'אישור ה־eSIM',
   'checkout.price': 'מחיר',
   'checkout.credit': 'הופעל זיכוי של {n} {unit}',
+  // DRAFT, unreviewed (T-1972): joins the open Hebrew copy review.
+  'checkout.credit.unstated': 'יש לכם זיכוי של {n} {unit}. הוא מופעל בעת הקנייה, כך שהחיוב עשוי להיות נמוך מהסכום הזה.',
   'checkout.total': 'סה"כ',
   'checkout.buy': 'קבלת eSIM',
   'checkout.buyFree': 'קבלת eSIM בחינם',
@@ -1736,6 +1751,10 @@ const he: Record<CopyKey, string> = {
   'kyc.refresh': 'לבדוק שוב',
   'kyc.unavailable': 'אימות הזהות לא זמין כרגע. נסו שוב בעוד כמה דקות.',
   'card.title': 'הכרטיס שלכם',
+  // DRAFT, unreviewed (T-1972): joins the open Hebrew copy review.
+  'card.onlyClosed.title': 'אין לכם כרטיס פתוח',
+  // DRAFT, unreviewed (T-1972): joins the open Hebrew copy review.
+  'card.onlyClosed.body': 'הכרטיס שלכם סגור. אם אתם צריכים כרטיס חדש, פנו לעזרה.',
   'card.none.title': 'אין כרטיס עדיין',
   'card.none.body': 'אמתו את הזהות והכרטיס הווירטואלי מונפק בתוך דקה.',
   'card.none.action': 'אימות זהות',
@@ -2976,7 +2995,7 @@ export function t(key: CopyKey, locale: Locale, vars: Record<string, string | nu
 }
 
 /** A data unit as it is written. The server says `gb`; any other unit stays as sent. */
-export const unitName = (unit: string): string => (unit === 'gb' ? 'GB' : unit);
+export const unitName = (unit: string, locale: Locale = 'en'): string => (unit === 'gb' ? 'GB' : unit === 'calls' ? t('unit.calls', locale) : unit);
 
 export const isRtl = (locale: Locale): boolean => locale === 'he';
 
