@@ -4,8 +4,9 @@
 import type { SqlClient } from '../db.ts';
 import type { TransferState } from '../transfers/state-machine.ts';
 
+export const CLOSURE_REFUND_PREFIX = 'closure:';
 /** What every refund key of a member's closure begins with. */
-export const closureRefundPrefix = (partyId: string): string => `closure:${partyId}:`;
+export const closureRefundPrefix = (partyId: string): string => `${CLOSURE_REFUND_PREFIX}${partyId}:`;
 /** The key of a closure's refund of a load. A later refund of the same load adds a number: `:2`, `:3`. */
 export const refundKey = (partyId: string, loadTransferId: string): string => `${closureRefundPrefix(partyId)}${loadTransferId}`;
 /** The load a closure's refund is of: the third part of its key, numbered or not. */
@@ -14,6 +15,12 @@ export const loadOfRefund = (key: string): string => key.split(':')[2]!;
 export const CLOSED_REFUND_PREFIX = 'closed-load:';
 /** The key of the refund of a closed member's load; its prefix never matches the closure's. */
 export const closedRefundKey = (loadTransferId: string): string => `${CLOSED_REFUND_PREFIX}${loadTransferId}`;
+
+/** Why a closure's refund that is still under way is in front of a person (T-2014): never sent, sent with no answer kept, or not ended by the provider. */
+export const STUCK_REFUND_REASONS = ['refund_not_sent', 'refund_unlinked', 'refund_stuck'] as const;
+export type StuckRefundReason = (typeof STUCK_REFUND_REASONS)[number];
+/** The key of the case of a refund, one for each reason: the nightly `refund-recon` and the worker's sweep (refund-follow.ts) open the same one. */
+export const refundCaseKey = (market: string, refundTransferId: string, reason: string): string => `refund-recon:${market}:${refundTransferId}:${reason}`;
 
 export interface LoadRefund {
   id: string;

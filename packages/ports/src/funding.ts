@@ -167,9 +167,11 @@ export interface FundingPort {
    * money back on it (T-2011). Any answer that leaves this open (no answer, one that cannot be read, a request with the same key
    * still in progress, credentials the vendor does not accept) is `PROVIDER_UNAVAILABLE`, and the same key is asked again.
    *
-   * Callers: `apps/api` asks only for a load its own records hold live and settled (T-1396's sendGate and no-ref gate;
-   * ClosureService reads settled loads), and may re-ask with the same key after `PROVIDER_UNAVAILABLE`. The refusal covers what
-   * the vendor knows before we do.
+   * Callers: `apps/api` asks for the first time only for a load its own records hold live and settled (T-1396's sendGate and
+   * no-ref gate; ClosureService reads settled loads), and may re-ask with the same key after `PROVIDER_UNAVAILABLE`. The worker's
+   * sweep (`followRefunds`, T-2014) re-asks with the same key for as long as the refund is under way, days after the first
+   * request, also for a closed member's load that our records hold failed since. The refusal covers what the vendor knows before
+   * we do.
    */
   refund(input: { loadId: string; amount: Money }, idempotencyKey: string): Promise<Refund>;
   getRefund(refundId: string): Promise<Refund>;
