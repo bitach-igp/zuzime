@@ -126,6 +126,17 @@ describe('TST-UX-001 the Settings page (T-1945)', () => {
       }
     });
 
+    it(`${locale}: Passkeys and devices opens its screen, whether the reads answer, fail or wait (T-1746)`, async () => {
+      for (const mode of ['on', 'down', 'waits'] as const) {
+        const { router } = await mount({ locale, api: api(mode) });
+        expect(label('home-passkeys'), mode).toBe(t('passkeys.title', locale));
+        await press('home-passkeys');
+        expect(router.current(), mode).toBe('/settings/passkeys');
+        expect(controls().at(-1)?.getAttribute('data-testid'), mode).toBe('home-close');
+        cleanup();
+      }
+    });
+
     it(`${locale}: with no name the button says to add one`, async () => {
       await mount({ locale, api: api('on', null) });
       expect(screen.getByTestId('home-your-name').textContent).toContain(t('settings.name.none', locale));
@@ -169,7 +180,7 @@ describe('TST-UX-001 the Settings page (T-1945)', () => {
       const box = el.getAttribute('data-testid') === 'home-close' || el.getAttribute('data-testid') === 'home-your-name' ? el : el.firstElementChild!;
       expect(parseFloat(getComputedStyle(box).minHeight), el.getAttribute('data-testid')!).toBeGreaterThanOrEqual(mobileTheme.light.size.touch);
     }
-    expect(controls().length).toBe(14);
+    expect(controls().length).toBe(15);
   });
 
   it('a change of appearance shows without reading again, and a row opens its screen', async () => {
@@ -210,7 +221,7 @@ describe('TST-UX-001 the Settings page (T-1945)', () => {
           const row = screen.getByTestId('home-sign-out');
           expect(label('home-sign-out'), mode).toBe(t('signOut.entry', locale));
           const card = row.parentElement!;
-          expect(Array.from(card.children, (e) => e.getAttribute('data-testid')), mode).toEqual(['home-appearance', 'home-notifications', ...(mode === 'on' ? ['home-sign-in-methods'] : []), 'home-sign-out']);
+          expect(Array.from(card.children, (e) => e.getAttribute('data-testid')), mode).toEqual(['home-appearance', 'home-notifications', ...(mode === 'on' ? ['home-sign-in-methods'] : []), 'home-passkeys', 'home-sign-out']);
           expect(card.parentElement!.textContent, mode).toContain(t('settings.group.app', locale));
           expect(icons.get('home-sign-out'), mode).toEqual({ name: 'smartphone', tint: 'orange', small: true });
           expect(controls().at(-1)?.getAttribute('data-testid'), mode).toBe('home-close');

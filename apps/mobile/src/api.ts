@@ -152,6 +152,20 @@ export interface SignInMethodsApi {
   remove(provider: SocialProvider): Promise<void>;
 }
 
+export type MemberPasskey = Schemas['MemberPasskey'];
+export type MemberDevice = Schemas['MemberDevice'];
+/** T-1746 (REQ-AUTH-006, REQ-AUTH-007): the signed-in member's own passkeys and signed-in devices. */
+export interface PasskeysAndDevicesApi {
+  /** Newest first. */
+  passkeys(): Promise<{ items: readonly MemberPasskey[] }>;
+  /** Takes a passkey step-up. By the `credentialIdHint` of the list; a 409 keeps the last one, and one whose hint another shares. */
+  removePasskey(hint: string): Promise<void>;
+  /** The last seen first. */
+  devices(): Promise<{ items: readonly MemberDevice[] }>;
+  /** Takes a passkey step-up. `deviceId` is the list's own, as given: the client encodes it as one path segment. A 409 keeps the device that asks. */
+  removeDevice(deviceId: string): Promise<void>;
+}
+
 export interface ClubApi {
   listCatalogue(): Promise<{ items: readonly CatalogueItem[] }>;
   createAddonOrder(input: { sku: string }, idempotencyKey: string): Promise<AddonOrder>;
@@ -680,6 +694,7 @@ export interface Api {
   auth: AuthApi;
   social: SocialApi;
   signInMethods: SignInMethodsApi;
+  passkeysAndDevices: PasskeysAndDevicesApi;
   club: ClubApi;
   help: HelpApi;
   kyc: KycApi;
@@ -759,6 +774,12 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
       start: ({ provider, challenge }) => client.post('/me/social-links', { body: { provider, challenge } }),
       complete: ({ code, verifier }) => client.post('/me/social-links/complete', { body: { code, verifier } }),
       remove: (provider) => client.delete('/me/social-links/{provider}', { path: { provider } }),
+    },
+    passkeysAndDevices: {
+      passkeys: () => client.get('/me/passkeys'),
+      removePasskey: (hint) => client.delete('/me/passkeys/{credentialId}', { path: { credentialId: hint } }),
+      devices: () => client.get('/me/devices'),
+      removeDevice: (deviceId) => client.delete('/me/devices/{deviceId}', { path: { deviceId } }),
     },
     club: {
       listCatalogue: () => client.get('/catalogue'),
