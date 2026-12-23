@@ -148,7 +148,7 @@ export class PaymentRequestService {
     return view(await this.insert({ key, requester: requesterPartyId, payer, amount, note, now }));
   }
 
-  /** POST /splits: one request per other participant. Idempotent by key (the split id is derived from it). */
+  /** POST /splits: one request per other participant, all or none, once per key (T-1961). */
   async split(requesterPartyId: string, body: unknown, key: string, now: Date): Promise<SplitView> {
     const b = (body ?? {}) as { total?: unknown; participants?: unknown; note?: unknown };
     const total = parseAmount(b.total);
@@ -164,15 +164,27 @@ export class PaymentRequestService {
     const note = parseNote(b.note);
     const share = splitShares(total, others.length + 1);
     if (share.minor <= 0n) throw new DomainError('VALIDATION_FAILED', 'The total is too small to split');
-    const existing = await this.bySplitKey(key);
-    if (existing.length > 0) {
-      if (existing[0]!.requesterPartyId !== requesterPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
-      return { id: existing[0]!.splitId!, total: toWire(total), share: toWire(existing[0]!.amount), requests: existing.map(view) };
-    }
-    const splitId = uuidv7(now);
-    const requests: PaymentRequest[] = [];
-    for (const [i, payer] of others.entries()) requests.push(await this.insert({ key: `${key}:${i}`, requester: requesterPartyId, payer, amount: share, note, now, splitId }));
-    return { id: splitId, total: toWire(total), share: toWire(share), requests: requests.map(view) };
+    return this.db.transaction(async (tx) => {
+      // One split per key (T-1961). The lock comes first and is held to the commit, so a second call with the key waits and then
+      // reads the first one's rows: a fresh statement under READ COMMITTED. A stronger level would keep an older snapshot.
+      const lock = await tx.query<{ level: string }>(`select current_setting('transaction_isolation') as level from (select pg_advisory_xact_lock(hashtextextended('split-key:' || $1::text, 0))) l`, [key]);
+      if (lock.rows[0]?.level !== 'read committed') throw new Error('a split needs READ COMMITTED');
+      // A repeat answers what is stored and adds nothing: the first body is not kept, so it cannot be told from a changed one.
+      const existing = await this.bySplitKey(tx, key);
+      if (existing.length > 0) {
+        if (existing[0]!.requesterPartyId !== requesterPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+        return { id: existing[0]!.splitId!, total: toWire(total), share: toWire(existing[0]!.amount), requests: existing.map(view) };
+      }
+      const splitId = uuidv7(now);
+      const requests: PaymentRequest[] = [];
+      for (const [i, payer] of others.entries()) {
+        const made = await this.insert({ key: `${key}:${i}`, requester: requesterPartyId, payer, amount: share, note, now, splitId }, tx);
+        // `insert` answers the row already under the key when there is one. A split never takes a row it did not make.
+        if (made.splitId !== splitId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+        requests.push(made);
+      }
+      return { id: splitId, total: toWire(total), share: toWire(share), requests: requests.map(view) };
+    });
   }
 
   /**
@@ -301,9 +313,11 @@ export class PaymentRequestService {
     return r.rows[0] ? toRequest(r.rows[0]) : undefined;
   }
 
-  private async bySplitKey(key: string): Promise<PaymentRequest[]> {
-    const r = await this.db.query<Row>(`select * from ops.payment_request where idempotency_key like $1 and split_id is not null order by idempotency_key`, [`${key.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')}:%`]);
-    return r.rows.map(toRequest);
+  /** The requests of the split under this key, in the order they were made: `{key}:{index}` and nothing longer. */
+  private async bySplitKey(tx: SqlClient, key: string): Promise<PaymentRequest[]> {
+    const r = await tx.query<Row>(`select * from ops.payment_request where idempotency_key like $1 and split_id is not null`, [`${key.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')}:%`]);
+    const index = (row: Row): string => row.idempotency_key.slice(key.length + 1);
+    return r.rows.filter((row) => /^[0-9]+$/.test(index(row))).sort((a, b) => Number(index(a)) - Number(index(b))).map(toRequest);
   }
 
   /** `open` to the given state, and the row as it then stands (another answer may have got there first). */

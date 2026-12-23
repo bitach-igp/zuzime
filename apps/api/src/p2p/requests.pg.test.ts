@@ -6,7 +6,7 @@
 // Every party and key is random per run.
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { money } from '@zuz/domain';
+import { money, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
@@ -160,6 +160,47 @@ run('one outcome per payment request on real Postgres', () => {
     expect(await unbalanced(id)).toBe(0);
     expect(await available(b)).toBe(15_000n);
     expect(await available(a)).toBe(5_000n);
+  });
+
+  // T-1961. An owner transaction holds an uncommitted row under the split's first request key, so the first call is parked at its
+  // insert; the second is started behind it, and the owner rolls back.
+  it('two concurrent splits with one key make one split, one request for each other participant, and both answer it', async () => {
+    const [a, b, c] = [await member(), await member(), await member()];
+    const key = `t1961-${rnd()}`;
+    const body = { total: { minor: '9000', currency: 'ILS' }, participants: [b, c] };
+    const call = () => sut.services.requests.split(a, body, key, NOW);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let locked!: () => void;
+    const got = new Promise<void>((r) => (locked = r));
+    const holder = owner.transaction(async (tx) => {
+      await tx.query(
+        `insert into ops.payment_request (id, idempotency_key, requester_party_id, payer_party_id, amount_minor, currency, status, created_at, expires_at, updated_at)
+         values ($1, $2, $3, $4, 1, 'ILS', 'open', $5, $5, $5)`,
+        [uuidv7(NOW), `${key}:0`, a, b, NOW],
+      );
+      locked();
+      await gate;
+      throw new Error('roll back');
+    });
+    holder.catch(() => undefined);
+    await got;
+    const calls: ReturnType<typeof call>[] = [];
+    try {
+      for (const n of [1, 2]) {
+        calls.push(call());
+        calls[n - 1]!.catch(() => undefined);
+        await waitForWaiters(n);
+      }
+    } finally {
+      release();
+      await holder.catch(() => undefined);
+    }
+    const [first, second] = await Promise.all(calls);
+    expect(second).toEqual(first);
+    expect(first!.requests.map((x) => x.payerPartyId)).toEqual([b, c]);
+    const stored = await owner.query<{ split_id: string; payer_party_id: string }>('select split_id, payer_party_id from ops.payment_request where requester_party_id = $1 order by idempotency_key', [a]);
+    expect(stored.rows).toEqual([b, c].map((p) => ({ split_id: first!.id, payer_party_id: p })));
   });
 
   it('a refusal for funds and a post of the same send key give one outcome: failed with no journal, or posted with one', async () => {
