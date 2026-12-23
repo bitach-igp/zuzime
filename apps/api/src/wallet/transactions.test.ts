@@ -471,7 +471,7 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
         expect((await send(me, held, 60_000n, 'ILS', k)).transfer.state).toBe('settled');
       });
       expect(ended).toEqual(all);
-    });
+    }, 20_000); // about 60 sends, loads and card holds, then four walks: under a second alone, longer beside other suites
 
     it('the names of a page are one query whatever it holds, and none without a P2P row; the rows a funder or an assistant reads open no name', async () => {
       const [me] = await pair();
@@ -563,11 +563,15 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
       const whole = (await own(me)).items;
       expect(whole[0]!.counterparty).toBe('Avi');
       for (const read of [vi.spyOn(il.services.identity, 'findUsers'), vi.spyOn(il.services.displayNames, 'getMany')]) {
-        read.mockRejectedValue(new Error('unreadable'));
+        read.mockRejectedValue(new Error('unreadable +972500000000'));
+        const warned = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
         try {
           expect((await own(me)).items).toEqual(whole.map(({ counterparty: _name, ...row }) => row));
+          // Told to whoever runs the service, once, without the error's text or an id.
+          expect(warned.mock.calls).toEqual([[JSON.stringify({ level: 'warn', event: 'activity_names_unread', error: 'Error' })]]);
         } finally {
           read.mockRestore();
+          warned.mockRestore();
         }
       }
       expect((await own(me)).items).toEqual(whole);

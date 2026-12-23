@@ -17,6 +17,8 @@ const OTP_START_BUCKET = 'identity.auth_rate_bucket.otp_start';
 const OTP_STARTS_PER_MINUTE = 10;
 /** The per-address bucket of `signOut` (T-1742): its own, so signing out and signing in never use up each other's calls. */
 const SIGN_OUT_BUCKET = 'identity.auth_rate_bucket.sign_out';
+/** A sign-out sends nothing and costs one lookup, and many members can share one address: the limit is wider than that of a sign-in. */
+export const SIGN_OUTS_PER_MINUTE = 300;
 
 export interface AuthDeps {
   otp: OtpService;
@@ -100,7 +102,7 @@ export function authHandlers(deps: AuthDeps): Record<string, Handler> {
   /** T-1742: one answer whatever the token is; the member and the device come from the stored session, never from the request. */
   const signOut: Handler = async (req) => {
     const address = clientIp(req);
-    if (address !== undefined) await deps.ceremonyRate.checkKey(rateBucketOf(address), SIGN_OUT_BUCKET, req.now, 'Too many sign-outs from this network; try again in a minute');
+    if (address !== undefined) await deps.ceremonyRate.checkKey(rateBucketOf(address), SIGN_OUT_BUCKET, req.now, 'Too many sign-outs from this network; try again in a minute', undefined, SIGN_OUTS_PER_MINUTE);
     await deps.tokens.signOut(bearerToken(req));
     return noContent();
   };
