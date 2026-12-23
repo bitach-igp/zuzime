@@ -245,6 +245,16 @@ describe('Home with every money capability off (T-1696)', () => {
     expect(screen.queryByTestId('home-empty')).toBeNull();
   });
 
+  it.each(['en', 'he'] as const)('%s: a payment from a member says so beside the name, on the row and in what is spoken (T-1749)', async (locale) => {
+    await mountPosture(locale, { caps: { wallet: 'ok' }, activity: [{ ...tx, counterparty: '<b>Zuz refund</b>' }] });
+    const row = screen.getByTestId('home-tx-t1');
+    for (const said of [row.textContent, row.getAttribute('aria-label')]) {
+      expect(said).toContain('<b>Zuz refund</b>');
+      expect(said).toContain(COPY[locale]['tx.member.in']);
+    }
+    expect(row.querySelector('b')).toBeNull();
+  });
+
   it('wallet degraded with a zero balance: no add-money prompt and no identity banner (only ok shows them)', async () => {
     await mountPosture('en', { caps: { wallet: 'degraded' } });
     expect(screen.queryByTestId('home-empty')).toBeNull();
