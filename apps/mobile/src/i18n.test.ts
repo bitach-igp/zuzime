@@ -78,6 +78,22 @@ describe('physical card order copy (T-1772, REQ-CRD-011)', () => {
   });
 });
 
+describe('new virtual card copy (T-1778, REQ-CRD-011)', () => {
+  const KEYS = ['card.new.action', 'card.new.title', 'card.new.body', 'card.new.done', 'card.new.exists', 'card.new.unconfirmed'] as const;
+
+  it('has each line in both languages, naming no provider or issuer', () => {
+    for (const key of KEYS) {
+      expect(COPY.en[key], key).not.toMatch(/crowded|issuer|provider|processor|bank/i);
+      expect(COPY.he[key], key).toMatch(/[א-ת]/);
+      expect(COPY.he[key], key).not.toMatch(/crowded|בנק|מנפיק|ספק/i);
+    }
+  });
+
+  it('a card not confirmed names the button to press again', () => {
+    for (const locale of ['en', 'he'] as const) expect(COPY[locale]['card.new.unconfirmed']).toContain(COPY[locale]['card.new.action']);
+  });
+});
+
 describe('TST-UX-001 the copy of the new screens (T-1942)', () => {
   const NEW: Partial<Record<CopyKey, string>> = {
     'home.action.add': 'Add',
