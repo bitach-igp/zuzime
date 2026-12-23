@@ -12,9 +12,10 @@
 // the posting commits and T-1345's re-read then sees the credit and does not close. The plain read stays as the early exit that keeps a closed
 // member from a vendor credit. The lock lasts only for the posting transaction, which makes no vendor call.
 //
-// The `load` and `load_hold` journals also lock the load's own `ops.transfer` row `for update`, after this guard and before the balance rows (T-1460:
-// `settle` and `hold` in loads.ts), so an expiry of a lapsed hosted page and a late settle or hold take turns on that row; `raceLost` opens
-// `load_paid_after_expiry` when a closed member's late payment finds the row failed `PAGE_EXPIRED`.
+// The three journals also lock the load's own `ops.transfer` row `for update`, after this guard and before the balance rows (T-1460, T-1996:
+// `settle`, `hold` and `release` in loads.ts; the reversals of a failure lock it too, with no user row), so an expiry of a lapsed hosted page and a
+// late settle or hold take turns on that row; `raceLost` opens `load_paid_after_expiry` when a closed member's late payment finds the row failed
+// `PAGE_EXPIRED`.
 //
 // Lock order of the closed-load refund and a vendor return (T-1396): a transaction that locks both rows takes the REFUND transfer's row first
 // (`TransferService.apply`'s own `for update`), THEN the LOAD transfer's row (the guard). `refundGuard` on the create locks the load row and inserts

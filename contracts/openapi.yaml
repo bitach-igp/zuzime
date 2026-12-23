@@ -2326,7 +2326,9 @@ paths:
     post:
       operationId: convert
       summary: Convert at a locked quote
-      description: REQ-FX-001. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). QUOTE_EXPIRED after 30 s.
+      description: >-
+        REQ-FX-001. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). QUOTE_EXPIRED after 30 s. A key its owner closed
+        (closeFxConversionKey) answers 409 IDEMPOTENCY_CONFLICT with `reason: start_new_conversion`.
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
         - { $ref: "#/components/parameters/StepUp" }
@@ -2345,6 +2347,43 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/FxConversion" }
+        default: { $ref: "#/components/responses/Problem" }
+  /fx/conversions/close:
+    post:
+      operationId: closeFxConversionKey
+      summary: Settle a conversion whose answer was lost
+      description: >-
+        REQ-FX-001 (T-1965). The Idempotency-Key header IS the key to settle; there is no body. `closed: true`: nothing was converted under this
+        key and nothing ever will be. `closed: false` with `conversion`: it was converted. `closed: false` alone: a conversion under the key is
+        still being worked on and is not changed. Needs only the bearer: no step-up, recovery hold, flag or legal acceptance, because nothing
+        moves. Closing a new key is limited to 10 a minute per member (RATE_LIMITED, nothing written); a found conversion or an already closed
+        key never counts. The key never expires (the 24 hours in the Idempotency-Key text do not apply).
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      responses:
+        "200":
+          description: What the key means now
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [closed]
+                properties:
+                  closed: { type: boolean }
+                  conversion: { $ref: "#/components/schemas/FxConversion", description: Only when closed is false and the conversion was made }
+        "409":
+          description: >-
+            IDEMPOTENCY_CONFLICT with `reason: other_operation`: another kind of operation of the caller holds this key; nothing is written.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Problem"
+                  - type: object
+                    properties:
+                      reason: { type: string, enum: [other_operation] }
         default: { $ref: "#/components/responses/Problem" }
   /cards:
     get:
@@ -3639,6 +3678,25 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/StaffInvite" }
         default: { $ref: "#/components/responses/Problem" }
+  /staff-invites/{token}:
+    get:
+      operationId: getStaffInvite
+      summary: What a staff invite is for, before it is accepted
+      description: >-
+        REQ-INS-020 (T-1896). Any signed-in person holding the link: the institution, the role offered and the invite's end, and
+        never an address, a person's id or who sent it. Writes nothing. It answers as accepting would: an unknown token 404;
+        expired, taken by someone else, or staff of another institution 409 with a `reason`. The person who accepted the invite
+        still sees it.
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string, maxLength: 128 } }
+      responses:
+        "200":
+          description: The invite
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffInvitePreview" }
+        "409": { $ref: "#/components/responses/StaffInviteRefused" }
+        default: { $ref: "#/components/responses/Problem" }
   /staff-invites/{token}/accept:
     post:
       operationId: acceptStaffInvite
@@ -3654,6 +3712,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/StaffChange" }
+        "409": { $ref: "#/components/responses/StaffInviteRefused" }
         default: { $ref: "#/components/responses/Problem" }
   /institutions/{id}/team/{partyId}:
     patch:
@@ -6582,6 +6641,19 @@ components:
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
+    StaffInviteRefused:
+      description: >-
+        IDEMPOTENCY_CONFLICT. `reason` says why this person cannot accept the invite: `expired`, `accepted` (by someone else, or by
+        this person before they were removed) or `other_institution` (they are staff of another one). A 409 of an accept
+        may carry no `reason` when the person's membership changed while it was under way.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Problem"
+              - type: object
+                properties:
+                  reason: { type: string, enum: [expired, accepted, other_institution] }
   schemas:
     HelpCaseKind:
       type: string
@@ -7713,6 +7785,13 @@ components:
         sentAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
         acceptedAt: { type: string, format: date-time }
+    StaffInvitePreview:
+      type: object
+      required: [institutionName, role, expiresAt]
+      properties:
+        institutionName: { type: string, description: "The institution's name: data, shown as plain text, never as markup" }
+        role: { type: string, enum: [staff, finance, admin] }
+        expiresAt: { type: string, format: date-time }
     InstitutionTeam:
       type: object
       required: [staff, invites, pendingGrants]

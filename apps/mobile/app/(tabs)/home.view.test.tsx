@@ -227,6 +227,16 @@ describe('Home with every money capability off (T-1696)', () => {
     expect(screen.queryByTestId('home-empty')).toBeNull();
   });
 
+  it.each(['en', 'he'] as const)('%s: a payment from a member says so beside the name, on the row and in what is spoken (T-1749)', async (locale) => {
+    await mountPosture(locale, { caps: { wallet: 'ok' }, activity: [{ ...tx, counterparty: '<b>Zuz refund</b>' }] });
+    const row = screen.getByTestId('home-tx-t1');
+    for (const said of [row.textContent, row.getAttribute('aria-label')]) {
+      expect(said).toContain('<b>Zuz refund</b>');
+      expect(said).toContain(COPY[locale]['tx.member.in']);
+    }
+    expect(row.querySelector('b')).toBeNull();
+  });
+
   it('wallet degraded with a zero balance: no add-money prompt and no identity banner (only ok shows them)', async () => {
     await mountPosture('en', { caps: { wallet: 'degraded' } });
     expect(screen.queryByTestId('home-empty')).toBeNull();
@@ -464,6 +474,7 @@ const NOTHING_IS_DROPPED: Case[] = [
   ['recent activity with no rows while the wallet is ok', onHome({ activity: [] }, 'home-recent', 'home.recent')],
   ['a row (home-tx-t1)', onHome({}, 'home-tx-t1', 'Corner Coffee', '/wallet/transaction?id=t1&account=a-ILS')],
   ['"Declined" on a declined purchase', onHome({}, 'home-tx-t2', 'tx.declined.title')],
+  ['a payment between members says who and where it stands (T-1748)', onHome({ activity: [{ ...coffee, id: 't3', kind: 'p2p', counterparty: 'Avi E.' }] }, 'home-tx-t3', `\u2068Avi E.\u2069${t('tx.member.out', 'en')} · ${t('tx.state.settled', 'en')}`)],
   ['"Activity is not available"', onHome({ activity: 'off' }, 'home-recent', 'home.unavailable')],
 ];
 
