@@ -145,6 +145,7 @@ describe("an institution's payout", () => {
     await s().payouts.decide((await s().transfers.byKey('po-inst-open'))!.id, id, finance() as { partyId: string; role: 'finance' }, 'approve', now);
     expect(await jid(settleKey('po-inst-open'))).toBeDefined();
     await refused(reserveKey('po-inst-open'));
+    await refused(settleKey('po-inst-open'));
   });
 });
 
