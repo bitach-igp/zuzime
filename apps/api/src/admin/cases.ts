@@ -21,6 +21,9 @@ import { RESUME_BLOCKED_CASE as ALLOWANCE_RESUME_BLOCKED_CASE } from '../institu
 import { PAYMENT_CONFLICT_CASE, LATE_LEG_CASE } from '../institutions/allowance/activities.ts';
 import { OWNER_REJECTED_CASE, OPEN_SETTLE_MS, openAttemptCreatedAt, PERDIEM_ACCOUNT_REF, PERDIEM_OPEN_BANK_ANSWERED, PERDIEM_OPEN_OUTCOME, PERDIEM_OPEN_REPLAY, PERDIEM_OPEN_UNCONFIRMED_CASE } from '../wallet/member-accounts.ts';
 import { PER_DIEM_CLOSURE_CASE } from '../wallet/closure.ts';
+import { LOAD_ACCOUNT_CONFLICT_CASE } from '../wallet/load-accounts.ts';
+import { LOAD_CREDIT_REFUSED_CASE, LOAD_PAID_AFTER_EXPIRY_CASE, LOAD_PAID_AFTER_FAILURE_CASE, LOAD_PAID_TWICE_CASE, LOAD_RETURNED_CASE, LOAD_UNKNOWN_CASE } from '../wallet/load-cases.ts';
+import { CLOSED_CASE, CLOSED_REFUND_FAILED_CASE, CLOSED_RETURNED_CASE } from '../wallet/load-closed.ts';
 import { PROJECTION_BREAK_CASE, PROJECTION_ROW_CHANGED_CASE, PROJECTION_STALE_CASE } from '../ledger/projection.ts';
 import { PROJECTION_AUTHORIZATION_FAILING_CASE, PROJECTION_AUTHORIZATION_REJECTED_CASE, PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE } from '../ledger/projection-cards.ts';
 
@@ -42,6 +45,10 @@ export const OPS_CASE_KINDS = [
   PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE,
   // T-1468: a card whose sweep has thrown four runs in a row (account id, runs and an error class only).
   PROJECTION_AUTHORIZATION_FAILING_CASE,
+  // T-1765: the cases the wallet load code opens. A decision writes the case and its audit row only. The load reads two of them back: once
+  // LOAD_CREDIT_REFUSED_CASE or LOAD_UNKNOWN_CASE is decided, resolved or dismissed alike, its next check asks the provider again.
+  LOAD_CREDIT_REFUSED_CASE, LOAD_UNKNOWN_CASE, LOAD_RETURNED_CASE, LOAD_PAID_TWICE_CASE, LOAD_PAID_AFTER_EXPIRY_CASE, LOAD_PAID_AFTER_FAILURE_CASE,
+  CLOSED_CASE, CLOSED_REFUND_FAILED_CASE, CLOSED_RETURNED_CASE, LOAD_ACCOUNT_CONFLICT_CASE,
 ] as const;
 export type OpsCaseKind = (typeof OPS_CASE_KINDS)[number];
 export type CaseStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
@@ -115,6 +122,21 @@ const money = (v: unknown): string => {
   const m = v as { minor?: unknown; currency?: unknown } | undefined;
   return typeof m?.minor === 'string' && typeof m.currency === 'string' ? `${m.currency} ${m.minor}` : '';
 };
+/** The words the load cases' payloads use for a stage and for a load's, a refund's or the provider's state (T-1765); any other word is not echoed. */
+const LOAD_WORDS: ReadonlySet<string> = new Set([
+  'after_release', 'before_journal', 'after_credit', 'awaiting_vendor', 'refund', 'before_refusal', 'after_refusal',
+  'created', 'submitted', 'pending', 'pending_hold', 'settled', 'failed', 'reversed', 'cancelled', 'none',
+  'requires_action', 'processing', 'on_hold', 'succeeded',
+]);
+const loadWord = (v: unknown): string => (typeof v === 'string' && LOAD_WORDS.has(v) ? spaced(v) : '');
+/** A reason or failure code: one word of letters, digits and underscores. A sentence, such as an error message, is not echoed. */
+const codeText = (v: unknown): string => (typeof v === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(v) ? v : '');
+/** An amount whose figure is minor units and whose currency is one of ours; anything else is not echoed. */
+const amountText = (v: unknown): string => {
+  const m = v as { minor?: unknown; currency?: unknown } | null | undefined;
+  return minorText(m?.minor) && (m?.currency === 'USD' || m?.currency === 'ILS') ? `${m.currency} ${minorText(m.minor)}` : '';
+};
+const paymentsText = (v: unknown): string => (Array.isArray(v) && v.length > 0 ? `${v.length} payment${v.length === 1 ? '' : 's'}` : '');
 
 function summaryOf(r: Row): string {
   const p = r.payload;
@@ -156,6 +178,26 @@ function summaryOf(r: Row): string {
         return ['authorization listing unavailable', typeof p['runs'] === 'number' && Number.isInteger(p['runs']) && p['runs'] >= 1 && p['runs'] <= 9999 ? `${p['runs']} runs` : '', uuidText(p['accountId']), isoText(p['gridStart']) ? `week of ${isoText(p['gridStart'])}` : ''];
       case PROJECTION_AUTHORIZATION_FAILING_CASE:
         return ['authorization sweep failing', typeof p['runs'] === 'number' && Number.isInteger(p['runs']) && p['runs'] >= 1 && p['runs'] <= 9999 ? `${p['runs']} runs` : '', uuidText(p['accountId']), errorClassText(p['errorClass'])];
+      case LOAD_CREDIT_REFUSED_CASE:
+        return ['credit refused', amountText(p['amount']), codeText(p['reasonCode']), typeof p['attempt'] === 'number' && Number.isInteger(p['attempt']) && p['attempt'] >= 1 ? `attempt ${p['attempt']}` : '', uuidText(p['transferId'])];
+      case LOAD_UNKNOWN_CASE:
+        return ['held load unknown at the provider', amountText(p['amount']), loadWord(p['state']), uuidText(p['transferId'])];
+      case LOAD_RETURNED_CASE:
+        return ['returned by the provider', amountText(p['amount']), codeText(p['failureCode']), loadWord(p['stage']), uuidText(p['transferId'])];
+      case LOAD_PAID_TWICE_CASE:
+        return ['paid more than once', amountText(p['amount']), paymentsText(p['paymentIds']), loadWord(p['state']), uuidText(p['transferId'])];
+      case LOAD_PAID_AFTER_EXPIRY_CASE:
+        return ['payment after the page expired', amountText(p['amount']), loadWord(p['vendorStatus']), paymentsText(p['paymentIds']), uuidText(p['transferId'])];
+      case LOAD_PAID_AFTER_FAILURE_CASE:
+        return ['payment on an ended load', amountText(p['amount']), codeText(p['failureCode']), loadWord(p['vendorStatus']), paymentsText(p['paymentIds']), uuidText(p['transferId'])];
+      case CLOSED_CASE:
+        return ['load for a closed member', loadWord(p['stage']), uuidText(p['transferId'])];
+      case CLOSED_REFUND_FAILED_CASE:
+        return ['closed member refund not done', codeText(p['failureCode']), loadWord(p['loadState']) ? `load ${loadWord(p['loadState'])}` : '', uuidText(p['loadTransferId'])];
+      case CLOSED_RETURNED_CASE:
+        return ['closed member load returned', codeText(p['failureCode']), loadWord(p['refundState']) ? `refund ${loadWord(p['refundState'])}` : '', loadWord(p['stage']), uuidText(p['transferId'])];
+      case LOAD_ACCOUNT_CONFLICT_CASE:
+        return ['funding account conflict', codeText(p['code']), uuidText(p['partyId'])];
       default:
         return [str(p['summary']) || str(p['reason']).replace(/_/g, ' ')];
     }

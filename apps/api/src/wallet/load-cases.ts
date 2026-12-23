@@ -7,6 +7,14 @@ import type { Load as VendorLoad } from '@zuz/ports';
 import type { SqlClient } from '../db.ts';
 import type { Transfer } from '../transfers/service.ts';
 
+/** The kinds this file opens (T-1765), one constant each: the ops queue lists them by these names. */
+export const LOAD_UNKNOWN_CASE = 'load_unknown';
+export const LOAD_CREDIT_REFUSED_CASE = 'load_credit_refused';
+export const LOAD_RETURNED_CASE = 'load_returned_after_release';
+export const LOAD_PAID_AFTER_EXPIRY_CASE = 'load_paid_after_expiry';
+export const LOAD_PAID_AFTER_FAILURE_CASE = 'load_paid_after_failure';
+export const LOAD_PAID_TWICE_CASE = 'load_paid_twice';
+
 export const unknownLoadKey = (transferId: string): string => `load-unknown:${transferId}`;
 export const creditCaseKey = (transferId: string): string => `load-credit:${transferId}`;
 /** The one case per transfer for money the vendor holds that a return or reversal now contradicts (T-0742). */
@@ -67,7 +75,7 @@ export async function creditCase(db: SqlClient, transferId: string): Promise<{ o
  */
 export async function openReturnedCase(db: SqlClient, transfer: Transfer, loadId: string, failureCode: string, stage: 'after_release' | 'before_journal', now: Date): Promise<void> {
   await reopenableCase(db, {
-    kind: 'load_returned_after_release', dedupeKey: returnedCaseKey(transfer.id), severity: 'high', now,
+    kind: LOAD_RETURNED_CASE, dedupeKey: returnedCaseKey(transfer.id), severity: 'high', now,
     payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, failureCode, reasonCode: failureCode, stage },
   });
 }
@@ -75,7 +83,7 @@ export async function openReturnedCase(db: SqlClient, transfer: Transfer, loadId
 /** A resolved or dismissed case is reopened by the next refusal (the earlier decision is kept in the payload); an open one is left alone. True when a row was inserted or reopened. */
 export async function openCreditCase(db: SqlClient, transfer: Transfer, loadId: string, reasonCode: string, attempt: number, now: Date): Promise<boolean> {
   return reopenableCase(db, {
-    kind: 'load_credit_refused', dedupeKey: creditCaseKey(transfer.id), severity: 'high', now,
+    kind: LOAD_CREDIT_REFUSED_CASE, dedupeKey: creditCaseKey(transfer.id), severity: 'high', now,
     payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, reasonCode, attempt },
   });
 }
@@ -86,7 +94,7 @@ export async function openCreditCase(db: SqlClient, transfer: Transfer, loadId: 
  */
 export async function openUnknownLoadCase(db: SqlClient, transfer: Transfer, loadId: string, now: Date): Promise<void> {
   await reopenableCase(db, {
-    kind: 'load_unknown', dedupeKey: unknownLoadKey(transfer.id), severity: 'high', now,
+    kind: LOAD_UNKNOWN_CASE, dedupeKey: unknownLoadKey(transfer.id), severity: 'high', now,
     payload: { transferId: transfer.id, loadId, state: transfer.state, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency } },
   });
 }
@@ -128,7 +136,7 @@ export async function upsertPaymentCase(db: SqlClient, c: ReopenableCase & { pay
              || case when excluded.payload ? 'vendorStatus' then jsonb_build_object('vendorStatus', excluded.payload->'vendorStatus') else '{}'::jsonb end
          end
        where not (coalesce(excluded.payload->'paymentIds', '[]'::jsonb) <@ coalesce(ops.case.payload->'paymentIds', '[]'::jsonb))
-          or (excluded.kind = 'load_paid_after_expiry' and ${decided} and ops.case.payload->>'vendorStatus' is distinct from excluded.payload->>'vendorStatus')`,
+          or (excluded.kind = '${LOAD_PAID_AFTER_EXPIRY_CASE}' and ${decided} and ops.case.payload->>'vendorStatus' is distinct from excluded.payload->>'vendorStatus')`,
     [uuidv7(c.now), c.kind, c.dedupeKey, c.severity, { ...c.payload, paymentIds: ids }, c.now],
   );
 }
@@ -140,7 +148,7 @@ export async function upsertPaymentCase(db: SqlClient, c: ReopenableCase & { pay
  */
 export async function openPaidTwiceCase(db: SqlClient, transfer: Transfer, loadId: string | undefined, paymentIds: readonly string[], now: Date): Promise<void> {
   await upsertPaymentCase(db, {
-    kind: 'load_paid_twice', dedupeKey: paidTwiceKey(transfer.id), severity: 'high', now, paymentIds,
+    kind: LOAD_PAID_TWICE_CASE, dedupeKey: paidTwiceKey(transfer.id), severity: 'high', now, paymentIds,
     payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, state: transfer.state },
   });
 }
@@ -152,7 +160,7 @@ export async function openPaidTwiceCase(db: SqlClient, transfer: Transfer, loadI
  */
 export async function openPaidAfterExpiryCase(db: SqlClient, transfer: Transfer, loadId: string | undefined, vendorStatus: string, now: Date, paymentIds: readonly string[] = []): Promise<void> {
   await upsertPaymentCase(db, {
-    kind: 'load_paid_after_expiry', dedupeKey: paidAfterExpiryKey(transfer.id), severity: 'high', now, paymentIds,
+    kind: LOAD_PAID_AFTER_EXPIRY_CASE, dedupeKey: paidAfterExpiryKey(transfer.id), severity: 'high', now, paymentIds,
     payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, vendorStatus, failureCode: PAGE_EXPIRED },
   });
 }
@@ -163,7 +171,7 @@ export async function openPaidAfterExpiryCase(db: SqlClient, transfer: Transfer,
  */
 export async function openPaidAfterFailureCase(db: SqlClient, transfer: Transfer, loadId: string | undefined, vendorStatus: string, paymentIds: readonly string[], now: Date): Promise<void> {
   await upsertPaymentCase(db, {
-    kind: 'load_paid_after_failure', dedupeKey: paidAfterFailureKey(transfer.id), severity: 'high', now, paymentIds,
+    kind: LOAD_PAID_AFTER_FAILURE_CASE, dedupeKey: paidAfterFailureKey(transfer.id), severity: 'high', now, paymentIds,
     payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, vendorStatus, failureCode: transfer.failureCode },
   });
 }
