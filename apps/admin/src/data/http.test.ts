@@ -1425,7 +1425,8 @@ describe('the ledger reads (T-1809)', () => {
     const reversed = await mem.getLedgerJournal(reversal.reversesId!, WHO);
     expect(reversed.reversedById).toBe(reversal.id);
     expect(reversal.postings.map((p) => [p.accountId, p.amount.minor])).toEqual(reversed.postings.map((p) => [p.accountId, -p.amount.minor]));
-    expect((await mem.listLedgerJournals({ by: 'transferId', id: reversed.transferId! }, undefined, WHO)).items.map((j) => j.id)).toContain(reversed.id);
+    expect((await mem.listLedgerJournals({ by: 'transferId', id: reversed.transferId! }, undefined, WHO)).items.map((j) => j.id)).toEqual([reversal.id, reversed.id]);
+    expect(await mem.listLedgerJournals(by, '', WHO)).toEqual(first);
     expect((await mem.listLedgerJournals({ by: 'accountId', id: reversed.postings[0]!.accountId }, undefined, WHO)).items.length).toBeGreaterThan(0);
     await expect(mem.listLedgerJournals({ by: 'accountId', id: NOA }, first.nextCursor, WHO)).rejects.toMatchObject({ code: 'INVALID' });
     await expect(mem.getLedgerJournal(NOA, WHO)).rejects.toMatchObject({ code: 'NOT_FOUND' });

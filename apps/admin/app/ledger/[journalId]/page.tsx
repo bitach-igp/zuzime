@@ -9,7 +9,6 @@ import { at, journalHref, ledgerErrorWords, listHref, ownerOf, signed, sumsOf, u
 import { currentActor } from '../../../src/ui/actor.ts';
 
 function OwnerCell({ owner }: { owner: Owner }) {
-  if (owner.kind === 'none') return <span className="muted">The API names no owner</span>;
   if (owner.kind === 'club') return <>The club</>;
   const member = `/customers/${encodeURIComponent(owner.id)}`;
   const institution = `/institutions/${encodeURIComponent(owner.id)}`;

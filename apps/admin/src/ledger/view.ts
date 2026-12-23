@@ -49,14 +49,13 @@ export function sumsOf(j: LedgerJournal): Money[] {
 /** The sums that are not zero. Every journal balances in each currency, so one of these is a fault to report. */
 export const unbalanced = (j: LedgerJournal): Money[] => sumsOf(j).filter((m) => m.minor !== 0n);
 
-/** The owner id the API gives the club's own accounts (`SYSTEM_OWNER` in apps/api/src/ledger/accounts.ts): no page shows it. */
+/** The owner id of the club's own accounts (`SYSTEM_OWNER` in apps/api/src/ledger/accounts.ts); an absent owner is the club too. No page shows it. */
 export const CLUB_OWNER = '00000000-0000-7000-8000-000000000000';
-export type Owner = { kind: 'none' } | { kind: 'club' } | { kind: 'member' | 'institution' | 'either'; id: string };
+export type Owner = { kind: 'club' } | { kind: 'member' | 'institution' | 'either'; id: string };
 /** Whose account it is, as far as the API says: a pending account may be a member's or an institution's. */
 export function ownerOf(p: LedgerPosting): Owner {
   const id = p.ownerPartyId;
-  if (id === undefined) return { kind: 'none' };
-  if (id === CLUB_OWNER) return { kind: 'club' };
+  if (id === undefined || id === CLUB_OWNER) return { kind: 'club' };
   if (p.accountType === 'wallet') return { kind: 'member', id };
   return { kind: p.accountType === 'institution_master' || p.accountType === 'payout_reserve' ? 'institution' : 'either', id };
 }

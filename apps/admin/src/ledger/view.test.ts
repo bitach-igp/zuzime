@@ -75,8 +75,8 @@ describe('the owner of an account', () => {
     expect(ownerOf(posting(1n, { accountType: 'pending' }))).toEqual({ kind: 'either', id: NOA });
   });
 
-  it('is not guessed when the API names none', () => {
-    expect(ownerOf(posting(1n, { ownerPartyId: undefined }))).toEqual({ kind: 'none' });
+  it('is the club when the answer has no owner, whatever the account type', () => {
+    for (const accountType of ['partner_settlement', 'pending', 'wallet']) expect(ownerOf(posting(1n, { accountType, ownerPartyId: undefined }))).toEqual({ kind: 'club' });
   });
 });
 
@@ -200,10 +200,10 @@ describe('the journal page', () => {
     expect(line).not.toContain('ILS');
   });
 
-  it('says so when the API names no owner, and links an institution to its own page', async () => {
+  it('names the club when the answer has no owner, and links an institution to its own page', async () => {
     holds(journal({ postings: [posting(5n, { ownerPartyId: undefined }), posting(-5n, { accountType: 'institution_master', ownerPartyId: YESHIVA })] }));
     const html = await open(ID);
-    expect(html).toContain('The API names no owner');
+    expect(html).toContain('The club');
     expect(html).toContain(`href="/institutions/${YESHIVA}"`);
     expect(html).not.toContain('/customers/');
   });

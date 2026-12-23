@@ -1026,7 +1026,7 @@ function memoryLedger(noa: string, dana: string): Pick<AdminData, 'getLedgerJour
   const gift = uuid('e0001');
   const reversal = uuid('e0002');
   const journals: LedgerJournal[] = [
-    { id: reversal, kind: 'reversal', effectiveAt: '2026-11-02T10:00:00Z', createdAt: '2026-11-02T10:00:00Z', reversesId: gift, postings: between(-5_000n) },
+    { id: reversal, kind: 'reversal', effectiveAt: '2026-11-02T10:00:00Z', createdAt: '2026-11-02T10:00:00Z', transferId: uuid('e2001'), reversesId: gift, postings: between(-5_000n) },
     { id: gift, kind: 'p2p', effectiveAt: '2026-11-01T09:00:00Z', createdAt: '2026-11-01T09:00:00Z', transferId: uuid('e2001'), reversedById: reversal, postings: between(5_000n) },
     ...Array.from({ length: 52 }, (_, i): LedgerJournal => {
       const at = new Date(Date.parse(T0) - i * 3_600_000).toISOString();
@@ -1049,8 +1049,8 @@ function memoryLedger(noa: string, dana: string): Pick<AdminData, 'getLedgerJour
       const id = filter.id.toLowerCase();
       const found = journals.filter((j) => (filter.by === 'transferId' ? j.transferId === id : j.postings.some((p) => (filter.by === 'partyId' ? p.ownerPartyId : p.accountId) === id)));
       const cursorAt = (n: number) => `${filter.by}.${id}.${n}`;
-      const from = cursor === undefined ? 0 : Number(cursor.split('.')[2]);
-      if (cursor !== undefined && !(Number.isInteger(from) && cursor === cursorAt(from))) throw new AdminDataError('INVALID', 'The cursor is not one of this list');
+      const from = cursor ? Number(cursor.split('.')[2]) : 0;
+      if (cursor && !(Number.isInteger(from) && cursor === cursorAt(from))) throw new AdminDataError('INVALID', 'The cursor is not one of this list');
       return { items: structuredClone(found.slice(from, from + PAGE)), ...(found.length > from + PAGE ? { nextCursor: cursorAt(from + PAGE) } : {}) };
     },
   };
