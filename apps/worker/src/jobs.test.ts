@@ -158,7 +158,7 @@ describe('buildJobs (T-0022)', () => {
   });
 
   it('the outbox drain answers its own counts beside the webhook deliveries, none of them on the simulator (T-1826)', () => {
-    expect(results.get('outbox-publish')).toEqual({ published: 0, failed: 0, delivered: 0, retried: 0, exhausted: 0, unrecorded: 0 });
+    expect(results.get('outbox-publish')).toEqual({ published: 0, failed: 0, delivered: 0, retried: 0, exhausted: 0, unrecorded: 0, deferred: 0 });
   });
 
   it('asks the market\'s vendors for what config/catalogue.json lists', () => {

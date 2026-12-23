@@ -1,0 +1,450 @@
+{
+  "review": "DRAFT, unreviewed (T-1849): joins the open Hebrew copy review.",
+  "staffMails": [
+    "zuz_staff.founding_issued",
+    "zuz_staff.sign_in_failures",
+    "zuz_staff.suspended"
+  ],
+  "templates": {
+    "agent.intent": {
+      "push": {
+        "title": {
+          "en": "Your assistant has a proposal",
+          "he": "לעוזר שלכם יש הצעה"
+        },
+        "body": {
+          "en": "A proposal from your assistant is waiting. Nothing happens unless you approve it in the app.",
+          "he": "הצעה של העוזר ממתינה לכם. דבר לא יקרה בלי אישור שלכם באפליקציה."
+        }
+      },
+      "sms": {
+        "en": "Zuz: a proposal from your assistant is waiting. Nothing happens unless you approve it in the app.",
+        "he": "זוז: הצעה של העוזר ממתינה לכם. דבר לא יקרה בלי אישור שלכם באפליקציה."
+      }
+    },
+    "auth.otp": {
+      "sms": {
+        "en": "Your Zuz code is {{code}}. It works for 5 minutes. Do not share it with anyone. Did not ask for it? Ignore this message.",
+        "he": "קוד זוז: {{code}}. תקף ל־5 דקות. אל תמסרו אותו לאיש. לא ביקשתם? התעלמו."
+      }
+    },
+    "billing.paused": {
+      "push": {
+        "title": {
+          "en": "Membership paused",
+          "he": "החברות מושהית"
+        },
+        "body": {
+          "en": "The membership you pay for is paused. Open the app to see the details.",
+          "he": "החברות שאתם משלמים עליה מושהית. הפרטים באפליקציה."
+        }
+      }
+    },
+    "billing.payment_failed": {
+      "push": {
+        "title": {
+          "en": "Membership payment did not go through",
+          "he": "התשלום על החברות לא עבר"
+        },
+        "body": {
+          "en": "The last payment for the membership you pay for did not go through. Update your card in the app to keep it running.",
+          "he": "התשלום האחרון על החברות שאתם משלמים עליה לא עבר. עדכנו את הכרטיס באפליקציה כדי שהיא תמשיך."
+        }
+      }
+    },
+    "billing.resumed": {
+      "push": {
+        "title": {
+          "en": "Membership active again",
+          "he": "החברות פעילה שוב"
+        },
+        "body": {
+          "en": "The membership you pay for is active again.",
+          "he": "החברות שאתם משלמים עליה פעילה שוב."
+        }
+      }
+    },
+    "billing.term_complete": {
+      "push": {
+        "title": {
+          "en": "Membership payments complete",
+          "he": "התשלומים על החברות הושלמו"
+        },
+        "body": {
+          "en": "You have made the last payment for the membership you pay for. It ends when the paid period does, and you will not be charged again.",
+          "he": "שילמתם את התשלום האחרון על החברות שאתם משלמים עליה. היא תסתיים בסוף התקופה ששולמה, ולא תחויבו שוב."
+        }
+      }
+    },
+    "card.perdiem.frozen": {
+      "sms": {
+        "en": "Zuz: your per-diem card is frozen. Payments with it are declined. If this was not you, contact support from Help in the app right away.",
+        "he": "זוז: כרטיס דמי הכלכלה שלכם מוקפא. תשלומים בו נדחים. אם זה לא הייתם אתם, פנו מיד לתמיכה במסך העזרה באפליקציה."
+      }
+    },
+    "card.perdiem.unfrozen": {
+      "sms": {
+        "en": "Zuz: your per-diem card is unfrozen and can be used again. If this was not you, freeze it in the app and contact support right away.",
+        "he": "זוז: ההקפאה של כרטיס דמי הכלכלה שלכם בוטלה ואפשר לשלם בו שוב. אם זה לא הייתם אתם, הקפיאו אותו באפליקציה ופנו מיד לתמיכה."
+      }
+    },
+    "concierge.case": {
+      "email": {
+        "en": {
+          "subject": "Zuz help desk: new case {{caseId}}",
+          "html": "<p>A member opened a case.</p><p>Case: <span dir=\"ltr\">{{caseId}}</span><br>Kind: <span dir=\"ltr\">{{kind}}</span><br>Member: <span dir=\"ltr\">{{memberRef}}</span><br>Phone, if given: <span dir=\"ltr\">{{phone}}</span><br>In their words:</p><p dir=\"auto\">{{summary}}</p>"
+        },
+        "he": {
+          "subject": "זוז, תמיכה: פנייה חדשה \u2066{{caseId}}\u2069",
+          "html": "<div dir=\"rtl\"><p>נפתחה פנייה חדשה.</p><p>פנייה: <span dir=\"ltr\">{{caseId}}</span><br>סוג: <span dir=\"ltr\">{{kind}}</span><br>מזהה בזוז: <span dir=\"ltr\">{{memberRef}}</span><br>טלפון, אם נמסר: <span dir=\"ltr\">{{phone}}</span><br>תוכן הפנייה:</p><p dir=\"auto\">{{summary}}</p></div>"
+        }
+      }
+    },
+    "concierge.emergency": {
+      "email": {
+        "en": {
+          "subject": "Urgent, Zuz help desk: case {{caseId}}",
+          "html": "<p>A member asked for urgent help. Handle this case right away.</p><p>Case: <span dir=\"ltr\">{{caseId}}</span><br>Kind: <span dir=\"ltr\">{{kind}}</span><br>Member: <span dir=\"ltr\">{{memberRef}}</span><br>Phone, if given: <span dir=\"ltr\">{{phone}}</span><br>In their words:</p><p dir=\"auto\">{{summary}}</p>"
+        },
+        "he": {
+          "subject": "דחוף, תמיכה של זוז: פנייה \u2066{{caseId}}\u2069",
+          "html": "<div dir=\"rtl\"><p>התקבלה בקשה לעזרה דחופה. טפלו בפנייה מיד.</p><p>פנייה: <span dir=\"ltr\">{{caseId}}</span><br>סוג: <span dir=\"ltr\">{{kind}}</span><br>מזהה בזוז: <span dir=\"ltr\">{{memberRef}}</span><br>טלפון, אם נמסר: <span dir=\"ltr\">{{phone}}</span><br>תוכן הפנייה:</p><p dir=\"auto\">{{summary}}</p></div>"
+        }
+      }
+    },
+    "concierge.message": {
+      "email": {
+        "en": {
+          "subject": "Zuz help desk: new message on case {{caseId}}",
+          "html": "<p>A member wrote on case <span dir=\"ltr\">{{caseId}}</span>:</p><p dir=\"auto\">{{text}}</p>"
+        },
+        "he": {
+          "subject": "זוז, תמיכה: הודעה חדשה בפנייה \u2066{{caseId}}\u2069",
+          "html": "<div dir=\"rtl\"><p>התקבלה הודעה חדשה בפנייה <span dir=\"ltr\">{{caseId}}</span>:</p><p dir=\"auto\">{{text}}</p></div>"
+        }
+      }
+    },
+    "esim.expiring": {
+      "push": {
+        "title": {
+          "en": "Your eSIM plan is about to end",
+          "he": "חבילת ה־eSIM עומדת להסתיים"
+        },
+        "body": {
+          "en": "Days left on your eSIM plan: {{days}}. Top up in the app to stay connected.",
+          "he": "ימים שנותרו לחבילת ה־eSIM שלכם: {{days}}. טענו באפליקציה כדי להישאר מחוברים."
+        }
+      }
+    },
+    "esim.low_data": {
+      "push": {
+        "title": {
+          "en": "Running low on eSIM data",
+          "he": "הנתונים ב־eSIM עומדים להיגמר"
+        },
+        "body": {
+          "en": "Your eSIM has {{leftPct}}% of its data left. Top up in the app to stay connected.",
+          "he": "ב־eSIM שלכם נשארו {{leftPct}}% מהנתונים. טענו באפליקציה כדי להישאר מחוברים."
+        }
+      }
+    },
+    "funder.invite": {
+      "email": {
+        "en": {
+          "subject": "An offer to pay for your Zuz membership",
+          "html": "<p>Someone has offered to pay for your Zuz membership.</p><p><a href=\"{{inviteUrl}}\">See the offer and decide</a></p><p>If you do not accept, nothing happens.</p>"
+        },
+        "he": {
+          "subject": "הצעה לשלם עבורכם על החברות בזוז",
+          "html": "<div dir=\"rtl\"><p>הציעו לשלם עבורכם על החברות בזוז.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהצעה ולהחלטה</a></p><p>אם לא תאשרו, לא יקרה דבר.</p></div>"
+        }
+      },
+      "sms": {
+        "en": "Zuz: someone has offered to pay for your membership. See the offer and decide: {{inviteUrl}}",
+        "he": "זוז: הציעו לשלם עבורכם על החברות. לצפייה והחלטה: {{inviteUrl}}"
+      }
+    },
+    "funder.link_invite": {
+      "email": {
+        "en": {
+          "subject": "An offer of support on Zuz",
+          "html": "<p>Someone would like to support you on Zuz. Accepting moves no money.</p><p><a href=\"{{inviteUrl}}\">See the invite and decide</a></p><p>If you do not accept, nothing happens.</p>"
+        },
+        "he": {
+          "subject": "הצעת תמיכה בזוז",
+          "html": "<div dir=\"rtl\"><p>קיבלתם הצעת תמיכה בזוז. האישור לא מעביר כסף.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהצעה ולהחלטה</a></p><p>אם לא תאשרו, לא יקרה דבר.</p></div>"
+        }
+      },
+      "sms": {
+        "en": "Zuz: someone would like to support you. Accepting moves no money. See the invite and decide: {{inviteUrl}}",
+        "he": "זוז: קיבלתם הצעת תמיכה. האישור לא מעביר כסף. לצפייה: {{inviteUrl}}"
+      }
+    },
+    "funder.link_signup": {
+      "email": {
+        "en": {
+          "subject": "An invite to support a student on Zuz",
+          "html": "<p>You are invited by <bdi>{{institutionName}}</bdi> to join Zuz as a supporter of <bdi>{{memberName}}</bdi>. You need to verify your identity before you accept. Accepting moves no money.</p><p><a href=\"{{inviteUrl}}\">See the invite and decide</a></p>"
+        },
+        "he": {
+          "subject": "הזמנה להצטרף לזוז כתומכים",
+          "html": "<div dir=\"rtl\"><p>קיבלתם הזמנה מאת <bdi>{{institutionName}}</bdi> להצטרף לזוז כתומכים של <bdi>{{memberName}}</bdi>. לפני האישור צריך לאמת את זהותכם. האישור לא מעביר כסף.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהזמנה ולהחלטה</a></p></div>"
+        }
+      }
+    },
+    "institution.admin_none": {
+      "email": {
+        "en": {
+          "subject": "Zuz staff: an institution has no active admin",
+          "html": "<p>The institution <span dir=\"ltr\">{{institutionId}}</span> was left with no active admin: a change in its staff directory removed the last one. The audit log has the event.</p>"
+        },
+        "he": {
+          "subject": "צוות זוז: מוסד בלי מנהל פעיל",
+          "html": "<div dir=\"rtl\"><p>במוסד <span dir=\"ltr\">{{institutionId}}</span> לא נשאר מנהל פעיל: שינוי בספריית הצוות של המוסד הסיר את האחרון. האירוע רשום ביומן הביקורת.</p></div>"
+        }
+      }
+    },
+    "institution.invite": {
+      "email": {
+        "en": {
+          "subject": "A Zuz invite for the student you support",
+          "html": "<p>An institution has invited <bdi>{{memberName}}</bdi> to join Zuz. Please forward this email to them: the link is for the student, not for you.</p><p><a href=\"{{inviteUrl}}\">See the invite</a></p>"
+        },
+        "he": {
+          "subject": "הזמנה לזוז למי שאתם תומכים בו",
+          "html": "<div dir=\"rtl\"><p>התקבלה ממוסד הזמנה להצטרף לזוז עבור <bdi>{{memberName}}</bdi>. העבירו את ההודעה הזו הלאה: הקישור מיועד למי שאתם תומכים בו, ולא לכם.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהזמנה</a></p></div>"
+        }
+      },
+      "sms": {
+        "en": "Zuz: an institution has invited the student you support to join. Please pass on this link: {{inviteUrl}}",
+        "he": "זוז: הזמנה ממוסד למי שאתם תומכים בו. העבירו את הקישור: {{inviteUrl}}"
+      }
+    },
+    "institution.invite_reminder": {
+      "email": {
+        "en": {
+          "subject": "Reminder: a Zuz invite for the student you support",
+          "html": "<p>The invite for <bdi>{{memberName}}</bdi> to join Zuz is still open. Please forward this email to them: it has a new link, for the student and not for you.</p><p><a href=\"{{inviteUrl}}\">See the invite</a></p>"
+        },
+        "he": {
+          "subject": "תזכורת: הזמנה לזוז למי שאתם תומכים בו",
+          "html": "<div dir=\"rtl\"><p>ההזמנה להצטרף לזוז עבור <bdi>{{memberName}}</bdi> עדיין פתוחה. העבירו את ההודעה הזו הלאה: יש בה קישור חדש, למי שאתם תומכים בו ולא לכם.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהזמנה</a></p></div>"
+        }
+      },
+      "sms": {
+        "en": "Zuz reminder: the invite for the student you support is still open. Please pass on this new link: {{inviteUrl}}",
+        "he": "זוז: תזכורת. העבירו את ההזמנה למי שאתם תומכים בו: {{inviteUrl}}"
+      }
+    },
+    "institution.staff_invite": {
+      "email": {
+        "en": {
+          "subject": "An invite to join an institution's team on Zuz",
+          "html": "<p>You are invited to join the team of <bdi>{{institutionName}}</bdi> on Zuz.</p><p><a href=\"{{inviteUrl}}\">See the invite</a></p><p>Did not expect it? Ignore this email.</p>"
+        },
+        "he": {
+          "subject": "הזמנה להצטרף לצוות של מוסד בזוז",
+          "html": "<div dir=\"rtl\"><p>הוזמנתם להצטרף לצוות של <bdi>{{institutionName}}</bdi> בזוז.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהזמנה</a></p><p>לא ציפיתם להזמנה? התעלמו מההודעה.</p></div>"
+        }
+      },
+      "sms": {
+        "en": "Zuz: you are invited to join an institution's team. See the invite: {{inviteUrl}}",
+        "he": "זוז: הוזמנתם להצטרף לצוות של מוסד. לצפייה בהזמנה: {{inviteUrl}}"
+      }
+    },
+    "money.p2p_received": {
+      "sms": {
+        "en": "Zuz: you received {{amount}}. The money is in your wallet.",
+        "he": "זוז: קיבלתם {{amount}}. הכסף בארנק שלכם."
+      }
+    },
+    "money.payout_checking": {
+      "push": {
+        "title": {
+          "en": "Your payout is being checked",
+          "he": "המשיכה שלכם בבדיקה"
+        },
+        "body": {
+          "en": "We do not know yet if your payout of {{amount}} reached the bank. The money stays set aside until we do. Please do not send it again.",
+          "he": "עדיין לא ידוע לנו אם המשיכה של {{amount}} הגיעה לבנק. הכסף נשאר שמור עד שנדע. אל תשלחו אותה שוב."
+        }
+      }
+    },
+    "money.payout_failed": {
+      "push": {
+        "title": {
+          "en": "Your payout did not go through",
+          "he": "המשיכה שלכם לא עברה"
+        },
+        "body": {
+          "en": "Your payout of {{amount}} did not go through. Any money set aside for it is back in your wallet. See your payouts in the app.",
+          "he": "המשיכה של {{amount}} לא עברה. כל סכום שנשמר עבורה חזר לארנק שלכם. הפרטים במשיכות שלכם באפליקציה."
+        }
+      }
+    },
+    "p2p.invite": {
+      "sms": {
+        "en": "Someone wants to send you money with Zuz. Nothing has been sent yet. Not a member yet? Get the Zuz app, sign up with this number and verify your identity.",
+        "he": "רוצים לשלוח לכם כסף דרך זוז. עוד לא נשלח דבר. עוד לא נרשמתם? הורידו את אפליקציית זוז, הירשמו עם המספר הזה ואמתו את זהותכם."
+      }
+    },
+    "p2p.invite_claimable": {
+      "sms": {
+        "en": "Zuz: the person you invited can now receive money. Nothing has been sent yet. Open the app to send it.",
+        "he": "זוז: אפשר עכשיו לשלוח כסף למי שהזמנתם. עוד לא נשלח דבר. פתחו את האפליקציה כדי לשלוח."
+      }
+    },
+    "p2p.request_declined": {
+      "sms": {
+        "en": "Zuz: your request for {{amount}} was declined. No money moved.",
+        "he": "זוז: הבקשה שלכם לקבל {{amount}} נדחתה. לא הועבר כסף."
+      }
+    },
+    "p2p.request_received": {
+      "sms": {
+        "en": "Zuz: you have a request to pay {{amount}}. Nothing is paid unless you approve it in the app. Pay only people you know.",
+        "he": "זוז: קיבלתם בקשה לשלם {{amount}}. דבר לא ישולם בלי אישור שלכם באפליקציה. שלמו רק למי שאתם מכירים."
+      }
+    },
+    "security.account_recovered": {
+      "push": {
+        "title": {
+          "en": "Your account was recovered",
+          "he": "החשבון שלכם שוחזר"
+        },
+        "body": {
+          "en": "Your Zuz account was recovered with a phone code. Sending money is paused for 24 hours. If this was not you, contact support right away.",
+          "he": "החשבון שלכם בזוז שוחזר בעזרת קוד לטלפון. שליחת כסף מושהית ל־24 שעות. אם זה לא הייתם אתם, פנו מיד לתמיכה."
+        }
+      }
+    },
+    "security.new_device_sign_in": {
+      "push": {
+        "title": {
+          "en": "New sign-in to your account",
+          "he": "כניסה חדשה לחשבון שלכם"
+        },
+        "body": {
+          "en": "Your Zuz account was opened on a new device. If this was not you, contact support from Help in the app right away.",
+          "he": "החשבון שלכם בזוז נפתח במכשיר חדש. אם זה לא הייתם אתם, פנו מיד לתמיכה במסך העזרה באפליקציה."
+        }
+      }
+    },
+    "security.passkey_added": {
+      "push": {
+        "title": {
+          "en": "A passkey was added",
+          "he": "נוסף מפתח גישה"
+        },
+        "body": {
+          "en": "A new passkey was added to your Zuz account. If this was not you, contact support from Help in the app right away.",
+          "he": "מפתח גישה חדש נוסף לחשבון שלכם בזוז. אם זה לא הייתם אתם, פנו מיד לתמיכה במסך העזרה באפליקציה."
+        }
+      }
+    },
+    "security.sign_in_method_added": {
+      "push": {
+        "title": {
+          "en": "A way to sign in was added",
+          "he": "נוספה דרך כניסה"
+        },
+        "body": {
+          "en": "A new way to sign in was added to your Zuz account. If this was not you, contact support from Help in the app right away.",
+          "he": "דרך כניסה חדשה נוספה לחשבון שלכם בזוז. אם זה לא הייתם אתם, פנו מיד לתמיכה במסך העזרה באפליקציה."
+        }
+      }
+    },
+    "security.sign_in_method_removed": {
+      "push": {
+        "title": {
+          "en": "A way to sign in was removed",
+          "he": "הוסרה דרך כניסה"
+        },
+        "body": {
+          "en": "A way to sign in was removed from your Zuz account. If this was not you, contact support from Help in the app right away.",
+          "he": "דרך כניסה הוסרה מהחשבון שלכם בזוז. אם זה לא הייתם אתם, פנו מיד לתמיכה במסך העזרה באפליקציה."
+        }
+      }
+    },
+    "wallet.load.failed": {
+      "push": {
+        "title": {
+          "en": "A payment did not go through",
+          "he": "תשלום לא עבר"
+        },
+        "body": {
+          "en": "Your payment of {{amount}} to the wallet did not go through. If money left your bank, contact support in the app.",
+          "he": "התשלום שלכם לארנק על סך {{amount}} לא עבר. אם ירד כסף מחשבון הבנק שלכם, פנו לתמיכה באפליקציה."
+        }
+      },
+      "sms": {
+        "en": "Zuz: your payment of {{amount}} to the wallet did not go through. If money left your bank, contact support in the app.",
+        "he": "זוז: התשלום שלכם לארנק על סך {{amount}} לא עבר. אם ירד כסף מחשבון הבנק שלכם, פנו לתמיכה באפליקציה."
+      }
+    },
+    "wallet.load.released": {
+      "push": {
+        "title": {
+          "en": "Your money is ready to use",
+          "he": "הכסף שלכם זמין"
+        },
+        "body": {
+          "en": "A payment that was on hold has cleared. We added {{amount}} to your wallet.",
+          "he": "תשלום שהיה בהמתנה אושר. הוספנו {{amount}} לארנק שלכם."
+        }
+      },
+      "sms": {
+        "en": "Zuz: a payment that was on hold has cleared. We added {{amount}} to your wallet.",
+        "he": "זוז: תשלום שהיה בהמתנה אושר. הוספנו {{amount}} לארנק שלכם."
+      }
+    },
+    "wallet.load.returned": {
+      "push": {
+        "title": {
+          "en": "A payment was returned",
+          "he": "תשלום הוחזר"
+        },
+        "body": {
+          "en": "Your payment of {{amount}} was returned and was not added to the wallet. Questions? Contact support in the app.",
+          "he": "התשלום שלכם על סך {{amount}} הוחזר, ולא נוסף לארנק. לשאלות, פנו לתמיכה באפליקציה."
+        }
+      },
+      "sms": {
+        "en": "Zuz: your payment of {{amount}} was returned and was not added to the wallet. Questions? Contact support in the app.",
+        "he": "זוז: התשלום שלכם על סך {{amount}} הוחזר, ולא נוסף לארנק. לשאלות, פנו לתמיכה באפליקציה."
+      }
+    },
+    "wallet.perdiem.credit": {
+      "push": {
+        "title": {
+          "en": "Money into your per-diem account",
+          "he": "כסף נכנס לחשבון דמי הכלכלה"
+        },
+        "body": {
+          "en": "Your per-diem account received {{amount}}.",
+          "he": "לחשבון דמי הכלכלה שלכם נכנס סכום של {{amount}}."
+        }
+      },
+      "sms": {
+        "en": "Zuz: your per-diem account received {{amount}}.",
+        "he": "זוז: לחשבון דמי הכלכלה שלכם נכנס סכום של {{amount}}."
+      }
+    },
+    "wallet.perdiem.debit": {
+      "push": {
+        "title": {
+          "en": "Money out of your per-diem account",
+          "he": "כסף יצא מחשבון דמי הכלכלה"
+        },
+        "body": {
+          "en": "An amount of {{amount}} left your per-diem account. If you do not recognise it, contact support in the app.",
+          "he": "מחשבון דמי הכלכלה שלכם יצא סכום של {{amount}}. אם הוא לא מוכר לכם, פנו לתמיכה באפליקציה."
+        }
+      },
+      "sms": {
+        "en": "Zuz: an amount of {{amount}} left your per-diem account. If you do not recognise it, contact support in the app.",
+        "he": "זוז: מחשבון דמי הכלכלה שלכם יצא סכום של {{amount}}. אם הוא לא מוכר לכם, פנו לתמיכה באפליקציה."
+      }
+    }
+  }
+}

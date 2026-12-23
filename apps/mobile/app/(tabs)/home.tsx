@@ -1,25 +1,31 @@
 // M08 home: balances per purse (with the on-hold row when money is reserved), the identity card while
 // verification is unfinished, the frozen-card banner, and recent activity. Merchant text is data.
 // T-0911: the incident banner while a money capability is degraded (text only) and the quick actions
-// for capabilities that are ok.
-import { useEffect, useMemo } from 'react';
-import { LEGAL_SETTINGS_HREF } from '../../src/consent.ts';
+// for capabilities that are ok. T-1946: the greeting is the title, the member's initial beside it opens Settings, and
+// Add, Send, Request and Convert stand in one row under the balance.
+import { useEffect, useMemo, useState } from 'react';
 import { useApi } from '../../src/api.ts';
 import { useNow } from '../../src/clock.ts';
-import { Pressable, StyleSheet, View } from 'react-native';
-import { Banner, BalanceHero, Button, Card, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { Platform, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { Avatar, Banner, BalanceHero, Button, Card, Icon, ListRow, Screen, Skeleton, Txt, type IconName } from '../../src/components/index.ts';
 import { useTheme } from '../../src/theme.ts';
-import { t, useLocale } from '../../src/i18n.ts';
+import { t, useLocale, type CopyKey } from '../../src/i18n.ts';
+import { useWholeWords, WHOLE_WORDS } from '../../src/whole-words.ts';
 import { useStore } from '../../src/model.ts';
 import { useSeenStore } from '../../src/seen-store.ts';
 import { useSession } from '../../src/session.ts';
 import { createIntentGate, createProfileGate } from '../intent.model.ts';
 import { partyIdOf } from '../pay/pay.model.ts';
 import { useRouter } from '../../src/navigation.ts';
-import { createHomeModel, declinedCopy, fmt, frozenCard, greeting, heroActions, heroOf, HERO_ACTIONS, incidentBanner, kycCard, moneyOn, purseRows, quickActions, showBalanceHero, showRecentActivity, signedAmount, walletOn, type HomeModel } from './home.model.ts';
+import { createHomeModel, fmt, frozenCard, greeting, heroActions, heroOf, incidentBanner, kycCard, listActions, moneyOn, purseRows, rowText, showBalanceHero, showRecentActivity, signedAmount, walletOn, type HomeModel, type QuickAction } from './home.model.ts';
 
-/** A short decorative glyph above each quick action's label (hidden from screen readers). */
-const GLYPH: Record<string, string> = { add: '+', send: '↗', convert: '⇄', card: '▭', requests: '≡' };
+/** The short word and the icon of each action in the row; its spoken name is the long one. */
+const FACE: Partial<Record<QuickAction, { word: CopyKey; icon: IconName }>> = {
+  add: { word: 'home.action.add', icon: 'plus' },
+  send: { word: 'home.action.send', icon: 'arrow-up-right' },
+  requests: { word: 'home.action.requests', icon: 'arrow-down-left' },
+  convert: { word: 'home.action.convert', icon: 'arrow-left-right' },
+};
 
 export function useHomeModel(): HomeModel {
   const api = useApi();
@@ -29,7 +35,7 @@ export function useHomeModel(): HomeModel {
   const session = useSession();
   const account = partyIdOf(session.accessToken());
   const seen = useSeenStore();
-  return useMemo(() => createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, referral: api.referral, qualification: api.qualification, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale }), [api, router, now, locale, account, seen]);
+  return useMemo(() => createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, qualification: api.qualification, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale }), [api, router, now, locale, account, seen]);
 }
 
 export default function HomeScreen() {
@@ -41,16 +47,25 @@ export function HomeView({ model }: { model: HomeModel }) {
   const locale = useLocale();
   const router = useRouter();
   useEffect(() => void model.load(), [model]);
+  // The title and the avatar take a name only from a finished load: while loading, or with none, "Hi" and the person icon.
+  const name = s.mode === 'ready' ? s.firstName || s.displayName : undefined;
+  // Member text, shown as written and as its own run, so a name in the other writing direction keeps its order (as T-1751).
+  const hi = greeting(name ? `\u2068${name}\u2069` : undefined);
+  const header = {
+    title: t(hi.key, locale, hi.vars),
+    titleTestID: 'home-greeting',
+    headerEnd: <SettingsButton {...(name ? { name } : {})} onPress={model.goSettings} />,
+  };
   if (s.mode === 'loading') {
     return (
-      <Screen title={t('home.title', locale)} testID="screen-home">
+      <Screen {...header} testID="screen-home">
         <Skeleton />
       </Screen>
     );
   }
   if (s.mode === 'error') {
     return (
-      <Screen title={t('home.title', locale)} testID="screen-home-error" footer={<Button label={t('common.retry', locale)} onPress={() => void model.load()} testID="home-retry" />}>
+      <Screen {...header} testID="screen-home-error" footer={<Button label={t('common.retry', locale)} onPress={() => void model.load()} testID="home-retry" />}>
         <Banner tone="danger" body={t(s.error ?? 'common.error.generic', locale)} />
       </Screen>
     );
@@ -61,22 +76,22 @@ export function HomeView({ model }: { model: HomeModel }) {
   const frozen = frozenCard(s.cards);
   const recent = model.groups().flatMap((g) => g.items).slice(0, 5);
   const incident = incidentBanner(s.service);
-  const actions = quickActions(s.service).filter((q) => !HERO_ACTIONS.includes(q.action));
+  const actions = listActions(s.service);
   const row = heroActions(s.service);
   const hero = heroOf(s.accounts);
   const purses = purseRows(s.accounts);
-  const hi = greeting(s.displayName);
+  const balance = showBalanceHero(s.service, s.accounts);
+  const activity = showRecentActivity(s.service, recent.length);
+  // Every money service off and nothing to show: the two rows about the member keep the page from being a title alone.
+  const bare = !balance && !row.length && !actions.length && !activity && !s.perDiems.length && !s.fundedPerDiems.length && !s.funderAvailable;
   return (
-    <Screen title={t('home.title', locale)} testID="screen-home">
+    <Screen {...header} testID="screen-home">
       {/* Staff-written incident copy, shown as text: no action, no link. */}
       {incident ? <Banner tone="warning" title={incident.title} body={incident.body} testID="home-incident" /> : null}
       {identity ? <Banner tone={identity.tone} title={t('home.kyc.title', locale)} body={t(identity.body, locale)} {...(identity.action ? { action: { label: t('home.kyc.action', locale), onPress: model.goVerify } } : {})} testID="home-kyc" /> : null}
       {frozen ? <Banner tone="danger" body={t('home.card.frozen', locale)} action={{ label: t('home.card.action', locale), onPress: model.goCard }} testID="home-frozen" /> : null}
       {s.proposalsWaiting > 0 ? <Banner tone="info" body={t(s.proposalsWaiting === 1 ? 'home.proposals' : 'home.proposalsMany', locale, { count: s.proposalsWaiting })} action={{ label: t('home.proposals.open', locale), onPress: model.goProposals }} testID="home-proposals" /> : null}
-      <Txt variant="title2" testID="home-greeting">
-        {t(hi.key, locale, hi.vars)}
-      </Txt>
-      {showBalanceHero(s.service, s.accounts) ? (
+      {balance ? (
         <BalanceHero
           label={t('home.hero.label', locale)}
           ils={hero.ils}
@@ -87,7 +102,7 @@ export function HomeView({ model }: { model: HomeModel }) {
                   currency: p.currency,
                   available: p.available,
                   ...(p.hasHolds ? { holds: p.holds, holdsText: t('home.purse.holds', locale, { amount: fmt(p.holds, locale) }) } : {}),
-                  availableLabel: `${t('home.purse.available', locale)} · ${p.currency}`,
+                  availableLabel: t(`home.purse.available.${p.currency}`, locale),
                   seeAllLabel: t('home.seeAll', locale),
                   onOpen: () => model.goWallet(p.accountId),
                 })),
@@ -102,7 +117,9 @@ export function HomeView({ model }: { model: HomeModel }) {
           <Txt tone="secondary">{t('home.empty.body', locale)}</Txt>
         </Card>
       ) : null}
-      {row.length ? <QuickRow items={row.map((q) => ({ key: q.action, label: t(q.label, locale), href: q.href }))} onGo={(href) => router.push(href)} /> : null}
+      {row.length ? (
+        <Actions items={row.map((q) => ({ key: q.action, label: t(q.label, locale), word: t(FACE[q.action]!.word, locale), icon: FACE[q.action]!.icon, href: q.href }))} onGo={(href) => router.push(href)} />
+      ) : null}
       {s.perDiems.length ? (
         <Card testID="home-per-diem">
           {s.perDiems.map((p, i) => (
@@ -124,19 +141,12 @@ export function HomeView({ model }: { model: HomeModel }) {
           ))}
         </Card>
       ) : null}
-      <Card testID="home-settings">
-        <ListRow title={t('home.receiveIn', locale)} onPress={model.goReceiveIn} testID="home-receive-in" />
-        <ListRow title={t('home.appearance', locale)} onPress={model.goAppearance} testID="home-appearance" />
-        <ListRow title={t('notifications.title', locale)} onPress={model.goNotifications} testID="home-notifications" />
-        {/* Member text, shown as written. */}
-        <ListRow title={t('home.yourName', locale)} subtitle={s.displayName ?? t('home.yourName.notSet', locale)} onPress={model.goName} testID="home-your-name" />
-        {s.profileAvailable ? <ListRow title={t('profile.entry', locale)} subtitle={t('profile.entry.hint', locale)} onPress={model.goProfile} testID="home-profile" /> : null}
-        {s.qualificationAvailable ? <ListRow title={t('qualification.entry', locale)} subtitle={t('qualification.entry.hint', locale)} onPress={model.goQualification} testID="home-qualification" /> : null}
-        {s.fundingLinksAvailable ? <ListRow title={t('fundingLinks.title', locale)} onPress={model.goFundingLinks} testID="home-funding-links" /> : null}
-        {s.referralAvailable ? <ListRow title={t('referral.entry', locale)} subtitle={t('referral.entry.hint', locale)} onPress={model.goReferral} testID="home-referral" /> : null}
-        <ListRow title={t('legal.entry', locale)} subtitle={t('legal.entry.hint', locale)} onPress={() => router.push(LEGAL_SETTINGS_HREF)} testID="home-legal" />
-        <ListRow title={t('close.entry', locale)} subtitle={t('close.entry.hint', locale)} onPress={model.goClose} last testID="home-close" />
-      </Card>
+      {bare && (s.profileAvailable || s.qualificationAvailable) ? (
+        <Card testID="home-about">
+          {s.profileAvailable ? <ListRow title={t('profile.entry', locale)} subtitle={t('profile.entry.hint', locale)} onPress={model.goProfile} testID="home-profile" /> : null}
+          {s.qualificationAvailable ? <ListRow title={t('qualification.entry', locale)} subtitle={t('qualification.entry.hint', locale)} onPress={model.goQualification} testID="home-qualification" /> : null}
+        </Card>
+      ) : null}
       {/* Funder mode (decision 1): any signed-in adult may pay for someone's membership (T-0308). */}
       {s.funderAvailable ? (
         <Card testID="home-funder">
@@ -152,17 +162,17 @@ export function HomeView({ model }: { model: HomeModel }) {
           ))}
         </Card>
       ) : null}
-      {showRecentActivity(s.service, recent.length) ? (
+      {activity ? (
         <Card testID="home-recent">
           <Txt variant="headline">{t('home.recent', locale)}</Txt>
           {s.activityUnavailable ? <Txt tone="secondary">{t('home.unavailable', locale)}</Txt> : null}
           {recent.map((tx, i) => {
-            const declined = declinedCopy(tx);
+            const { title, subtitle } = rowText(tx, locale);
             return (
               <ListRow
                 key={tx.id}
-                title={tx.counterparty ?? t(`tx.kind.${tx.kind}`, locale)}
-                subtitle={declined ? t('tx.declined.title', locale) : t(`tx.state.${tx.state}`, locale)}
+                title={title}
+                subtitle={subtitle}
                 trailing={fmt(signedAmount(tx), locale)}
                 onPress={() => router.push(`/wallet/transaction?id=${encodeURIComponent(tx.id)}&account=${encodeURIComponent(s.selectedAccountId ?? '')}`)}
                 last={i === recent.length - 1}
@@ -176,24 +186,83 @@ export function HomeView({ model }: { model: HomeModel }) {
   );
 }
 
-/** The four-up quick-action row under the hero: each a 44-point target with a glyph over its label. */
-function QuickRow({ items, onGo }: { items: readonly { key: string; label: string; href: string }[]; onGo(href: string): void }) {
+/** The member's initial, at the header's end: the way to Settings. */
+function SettingsButton({ name, onPress }: { name?: string; onPress: () => void }) {
   const th = useTheme();
+  const locale = useLocale();
   return (
-    <View style={[styles.row, { gap: th.space[2] }]} testID="home-quick-row">
-      {items.map((q) => (
-        <Pressable key={q.key} accessibilityRole="button" accessibilityLabel={q.label} onPress={() => onGo(q.href)} testID={`home-quick-${q.key}`} style={[styles.item, { minHeight: 44, padding: th.space[2], borderRadius: th.radius.md, backgroundColor: th.color.action.primarySubtle }]}>
-          <Txt variant="callout" tone="action" accessibilityElementsHidden importantForAccessibility="no">
-            {GLYPH[q.key] ?? '•'}
-          </Txt>
-          <Txt variant="micro" tone="action">
-            {q.label}
-          </Txt>
-        </Pressable>
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={t('home.openSettings', locale)}
+      onPress={onPress}
+      testID="home-open-settings"
+      style={({ pressed }) => [styles.middle, { minWidth: th.size.touch, minHeight: th.size.touch, opacity: pressed ? 0.7 : 1 }]}
+    >
+      <Avatar {...(name ? { name } : {})} />
+    </Pressable>
+  );
+}
+
+interface Action {
+  key: string;
+  label: string;
+  word: string;
+  icon: IconName;
+  href: string;
+}
+
+/**
+ * The actions under the balance: four equal columns, filled from the reading start, so fewer keep their size. With large text,
+ * or once a browser draws a word wider than its column, two lines of two. The first shown is filled.
+ */
+function Actions({ items, onGo }: { items: readonly Action[]; onGo(href: string): void }) {
+  const th = useTheme();
+  const locale = useLocale();
+  const { width, fontScale } = useWindowDimensions();
+  const [cramped, setCramped] = useState(false);
+  useEffect(() => setCramped(false), [width, fontScale, locale]);
+  const two = fontScale > 1.3 || cramped;
+  // On native the row mirrors with I18nManager; react-native-web needs the direction.
+  const webDirection = Platform.OS === 'web' ? { direction: locale === 'he' ? ('rtl' as const) : ('ltr' as const) } : null;
+  return (
+    <View style={[styles.row, { marginHorizontal: -th.space[1], rowGap: th.space[3] }, webDirection]} testID="home-quick-row">
+      {items.map((q, i) => (
+        <ActionTile key={q.key} action={q} filled={i === 0} width={two ? '50%' : '25%'} onPress={() => onGo(q.href)} onCramped={() => setCramped(true)} />
       ))}
     </View>
   );
 }
 
-const styles = StyleSheet.create({ row: { flexDirection: 'row', alignSelf: 'stretch' }, item: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 2 } });
+function ActionTile({ action, filled, width, onPress, onCramped }: { action: Action; filled: boolean; width: '25%' | '50%'; onPress: () => void; onCramped: () => void }) {
+  const th = useTheme();
+  const word = useWholeWords(onCramped);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={action.label}
+      onPress={onPress}
+      testID={`home-quick-${action.key}`}
+      style={({ pressed }) => [styles.middle, { width, minHeight: th.size.touch, paddingHorizontal: th.space[1], gap: th.space[2], opacity: pressed ? 0.7 : 1 }]}
+    >
+      <View
+        testID={`home-quick-${action.key}-tile`}
+        style={[
+          styles.middle,
+          { width: th.size.action, height: th.size.action, borderRadius: th.radius.button },
+          filled ? { backgroundColor: th.color.action.primary } : { backgroundColor: th.color.bg.surface, boxShadow: th.glow.action },
+        ]}
+      >
+        <Icon name={action.icon} size={th.icon.size.lg} color={filled ? th.color.text.onAction : th.color.action.primary} />
+      </View>
+      <Txt ref={word} variant="caption" style={[styles.word, { fontWeight: '600' }, WHOLE_WORDS]}>
+        {action.word}
+      </Txt>
+    </Pressable>
+  );
+}
 
+const styles = StyleSheet.create({
+  row: { flexDirection: 'row', flexWrap: 'wrap', alignSelf: 'stretch' },
+  middle: { alignItems: 'center', justifyContent: 'center' },
+  word: { alignSelf: 'stretch', textAlign: 'center' },
+});

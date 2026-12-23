@@ -268,3 +268,41 @@ describe('REQ-NOT-001: the language of a funding-link invite follows the address
     vi.restoreAllMocks();
   });
 });
+
+describe('REQ-WAL-015: a funding-link invite is built on the configured member app origin (T-1803)', () => {
+  const MEMBER_APP = 'https://app.example.com';
+  const PHONE = '+15555550166';
+  // One new invite a minute, so a slot spent by a refusal would show.
+  const prod = (webOrigins?: { memberApp?: string; console?: string }) => {
+    const a = createApp({ db, registry: sim.registry, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, identity: wide.services.identity, flags: new StaticFlags(undefined, { 'wallet.funderLink': true }), fundingInviteRatePerMinute: 1, appEnv: 'prod', ...(webOrigins ? { webOrigins } : {}) });
+    tokens.set(a, tokens.get(wide)!);
+    return a;
+  };
+
+  beforeAll(async () => {
+    const partyId = uuidv7(NOW);
+    people['origin'] = { partyId };
+    tokens.set(wide, { ...tokens.get(wide), origin: (await wide.services.tokens.issue({ partyId: await signedUp(wide.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken });
+    await verify(partyId);
+  });
+
+  it('in production with no member app origin it answers 503 with no invite, no audit row, no message and no send counted; once it is set the same request sends once', async () => {
+    const audits = async () => (await db.query<{ n: number }>('select count(*)::int as n from audit.entry')).rows[0]!.n;
+    const before = await audits();
+    for (const a of [prod(), prod({ console: 'https://console.example.com' })]) {
+      const r = await invite('origin', { phone: PHONE }, 'origin-link-0001', NOW, a);
+      expect([r.status, code(r)]).toEqual([503, 'PROVIDER_UNAVAILABLE']);
+      expect(JSON.stringify(r.body)).not.toMatch(/MEMBER_APP_URL|CONSOLE_WEB_ORIGIN/);
+    }
+    expect([await countFor('origin'), await audits(), sms(PHONE)]).toEqual([0, before, []]);
+
+    const set = prod({ memberApp: MEMBER_APP });
+    const first = await invite('origin', { phone: PHONE }, 'origin-link-0001', NOW, set);
+    expect(first.status).toBe(201);
+    for (const a of [set, prod()]) expect(await invite('origin', { phone: PHONE }, 'origin-link-0001', NOW, a)).toMatchObject({ status: 201, body: first.body });
+    expect(sms(PHONE).map((n) => n.data['inviteUrl'])).toEqual([expect.stringMatching(/^https:\/\/app\.example\.com\/link\?token=[\w-]{32}$/)]);
+    expect(await countFor('origin')).toBe(1);
+    // The minute held one send: the next new one is limited.
+    expect((await invite('origin', { phone: '+15555550167' }, 'origin-link-0002', NOW, set)).status).toBe(429);
+  });
+});

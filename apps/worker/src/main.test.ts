@@ -97,6 +97,16 @@ describe('main (T-0022)', () => {
     expect(lines.map((l) => l.event)).toEqual(['started', 'draining', 'drain_timeout']);
   });
 
+  it('the app the worker builds links to the configured web origins (T-1803)', async () => {
+    let links: string[] = [];
+    const worker = await main({ ...env, MEMBER_APP_URL: 'https://app.example.com', CONSOLE_WEB_ORIGIN: 'https://console.example.com' }, {
+      log: () => undefined,
+      buildJobs: ({ app }) => ((links = [app.services.webLinks.studentInvite('t'), app.services.webLinks.staffInvite('t')]), []),
+    });
+    await worker.shutdown();
+    expect(links).toEqual(['https://app.example.com/invite?token=t', 'https://console.example.com/staff-invite?token=t']);
+  });
+
   it('refuses to start without its configuration, naming what is missing', async () => {
     const { PII_INDEX_KEY: _k, ...partial } = env;
     const err = await main(partial).catch((e: unknown) => e);

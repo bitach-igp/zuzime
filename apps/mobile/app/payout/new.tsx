@@ -41,9 +41,9 @@ export function NewPayoutView({ model }: { model: PayoutModel }) {
     </View>
   );
   const { review, receipt } = s;
-  // Replaced, so Back does not return to a form that was already sent.
+  // Replaced, so Back does not return to a form that was already sent. `from=new` gives that screen its "Done" (T-1958).
   useEffect(() => {
-    if (receipt) router.replace(`/payout/${encodeURIComponent(receipt.id)}`);
+    if (receipt) router.replace(`/payout/${encodeURIComponent(receipt.id)}?from=new`);
   }, [receipt, router]);
 
   const footer =
@@ -57,7 +57,7 @@ export function NewPayoutView({ model }: { model: PayoutModel }) {
     );
 
   return (
-    <Screen title={say('payout.title')} testID="screen-payout-new" footer={footer}>
+    <Screen writing={s.busy} title={say('payout.title')} testID="screen-payout-new" footer={footer}>
       {model.warnings().map((w, i) => (
         <Banner key={i} tone="warning" body={say(w.key, w.vars)} testID={`payout-warning-${i}`} />
       ))}

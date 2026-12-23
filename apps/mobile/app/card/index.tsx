@@ -6,18 +6,22 @@ import { StyleSheet, View } from 'react-native';
 import { uuidv7 } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
 import { Badge, Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { CONSENT_HREF } from '../../src/consent.ts';
 import { useDevice } from '../../src/device.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { href, useRouter } from '../../src/navigation.ts';
+import { useSession } from '../../src/session.ts';
 import { useTheme } from '../../src/theme.ts';
-import { cardArt, createCardModel, orderRowShown, shippingView, statusBanner, type CardModel } from './card.model.ts';
+import { partyIdOf } from '../pay/pay.model.ts';
+import { cardArt, createCardModel, holdsPhysical, lateReport, newCardOffered, orderRowShown, shippingView, statusBanner, type CardModel } from './card.model.ts';
 
 export function useCardModel(): CardModel {
   const api = useApi();
   const router = useRouter();
   const device = useDevice();
-  return useMemo(() => createCardModel({ cards: api.cards, capabilities: () => api.club.getCapabilities(), router, newKey: uuidv7, deviceId: () => `${device.info.platform}:${device.info.osVersion}` }), [api, router, device]);
+  const session = useSession();
+  return useMemo(() => createCardModel({ cards: api.cards, me: partyIdOf(session.accessToken()) ?? '', capabilities: () => api.club.getCapabilities(), router, newKey: uuidv7, deviceId: () => `${device.info.platform}:${device.info.osVersion}` }), [api, router, device, session]);
 }
 
 /** Selects the card named by the `card` route param once the cards have loaded; any other value leaves the default. */
@@ -32,11 +36,58 @@ export default function CardHomeScreen() {
   return <CardHomeView model={useCardModel()} />;
 }
 
+/** T-1778: "Get a new card" while one is offered, and the way to the documents that are owed first. */
+export function NewCardOffer({ model }: { model: CardModel }) {
+  const s = useStore(model.store);
+  const locale = useLocale();
+  const router = useRouter();
+  if (!newCardOffered(s)) return null;
+  return (
+    <>
+      {s.error === 'payout.error.consent' ? <Button label={t('payout.consent.review', locale)} variant="secondary" onPress={() => router.push(href(CONSENT_HREF, { returnTo: '/card' }))} testID="card-consent" /> : null}
+      <Button label={t('card.new.action', locale)} onPress={() => void model.getNewCard()} loading={s.busy} testID="card-new" />
+    </>
+  );
+}
+
 export function CardHomeView({ model }: { model: CardModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
   const router = useRouter();
-  useEffect(() => void model.load(), [model]);
+  // A report answered after its screen closed (T-1958): the cards are read again, and it is said here once.
+  const late = useStore(lateReport).answer;
+  // The same for a new card (T-1778).
+  useStore(model.asks);
+  const landed = model.newCardLanded();
+  useEffect(() => void model.load(), [model, late, landed]);
+  useEffect(
+    () => () => {
+      if (lateReport.get().answer) lateReport.set({});
+      model.newCardSeen();
+      model.close();
+    },
+    [model],
+  );
+  const closed = late !== undefined && (!late.failed || s.cards.some((c) => c.id === late.cardId && c.status === 'closed'));
+  const replacing = closed && late.physical && s.physicalOn && !holdsPhysical(s.cards);
+  const lateBanner = late ? (
+    <Banner
+      tone={closed ? 'success' : 'danger'}
+      body={t(closed ? 'card.lost.done' : 'card.lost.unconfirmed', locale)}
+      {...(replacing ? { action: { label: t('card.lost.replace', locale), onPress: () => router.push('/card/physical') } } : {})}
+      testID="card-late-report"
+    />
+  ) : null;
+  const said = (
+    <>
+      {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="card-stepup" /> : null}
+      {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
+      {s.notice ? <Banner tone="success" body={t(s.notice, locale)} /> : null}
+      {landed && !s.notice && s.cards.some((c) => c.type === 'virtual' && c.status !== 'closed') ? <Banner tone="success" body={t('card.new.done', locale)} testID="card-new-landed" /> : null}
+      {lateBanner}
+    </>
+  );
+  const offered = newCardOffered(s);
   const card = model.selected();
   const banner = card ? statusBanner(card) : undefined;
   const shipping = card ? shippingView(card) : undefined;
@@ -50,9 +101,9 @@ export function CardHomeView({ model }: { model: CardModel }) {
   }
   if (s.mode === 'none' || !card) {
     return (
-      <Screen title={t('card.title', locale)} testID="screen-card-none" footer={<Button label={t('card.none.action', locale)} onPress={model.goVerify} testID="card-verify" />}>
-        {s.notice ? <Banner tone="success" body={t(s.notice, locale)} /> : null}
-        <EmptyState title={t('card.none.title', locale)} body={t('card.none.body', locale)} />
+      <Screen title={t('card.title', locale)} testID="screen-card-none" footer={offered ? <NewCardOffer model={model} /> : <Button label={t('card.none.action', locale)} onPress={model.goVerify} testID="card-verify" />}>
+        {said}
+        <EmptyState title={t(offered ? 'card.new.title' : 'card.none.title', locale)} body={t(offered ? 'card.new.body' : 'card.none.body', locale)} />
       </Screen>
     );
   }
@@ -70,11 +121,10 @@ export function CardHomeView({ model }: { model: CardModel }) {
         ) : undefined
       }
     >
-      {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="card-stepup" /> : null}
-      {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
-      {s.notice ? <Banner tone="success" body={t(s.notice, locale)} /> : null}
+      {said}
       {banner ? <Banner tone={banner.tone} body={t(banner.key, locale)} testID={`card-banner-${card.status}`} /> : null}
       <CardArtView card={card} />
+      <NewCardOffer model={model} />
       <Card>
         <ListRow title={t(`card.status.${card.status}`, locale)} trailing={card.last4} />
         {shipping?.shipped && !shipping.activated ? <ListRow title={t('card.physical.ordered', locale)} {...(shipping.trackingUrl ? { subtitle: shipping.trackingUrl } : {})} /> : null}

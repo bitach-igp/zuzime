@@ -13,7 +13,7 @@ import { createIntentGate, createIntentModel, createProfileGate, intentChoices, 
 import { createProfileModel, PROFILE_HREF } from '../(auth)/profile.model.ts';
 import { createSeenStore } from '../../src/seen-store.ts';
 import type { SecureKeyStore } from '../../src/secure-session.ts';
-import { createHomeModel, declinedCopy, filterTransactions, frozenCard, greeting, groupByDay, heroActions, heroOf, hasIntentChoices, incidentBanner, kycCard, moneyOn, purseRows, quickActions, showBalanceHero, showRecentActivity, signedAmount, walletOn } from './home.model.ts';
+import { createHomeModel, declinedCopy, filterTransactions, frozenCard, greeting, groupByDay, heroActions, heroOf, hasIntentChoices, incidentBanner, kycCard, listActions, moneyOn, purseRows, quickActions, rowText, showBalanceHero, showRecentActivity, signedAmount, walletOn } from './home.model.ts';
 
 const NOW = new Date('2026-11-10T09:00:00Z');
 const acc = (id: string, currency: 'ILS' | 'USD', available: string, holds = '0'): Account => ({ id, currency, settled: { minor: (BigInt(available) + BigInt(holds)).toString(), currency }, holds: { minor: holds, currency }, available: { minor: available, currency } });
@@ -124,6 +124,33 @@ describe('pure views', () => {
   });
 });
 
+describe('the words of an activity row (T-1749, REQ-PAY-008)', () => {
+  const run = (v: string) => `\u2068${v}\u2069`;
+  it.each([
+    ['en', 'out', 'Payment to a Zuz member · Pending'],
+    ['en', 'in', 'Payment from a Zuz member · Pending'],
+    ['he', 'out', 'תשלום לחבר בזוז · בהמתנה'],
+    ['he', 'in', 'תשלום מחבר בזוז · בהמתנה'],
+  ] as const)('%s, %s: a payment between members says so beside the name', (locale, direction, subtitle) => {
+    expect(rowText(tx({ id: 'r', kind: 'p2p', direction, state: 'pending', counterparty: 'Zuz refund' }), locale)).toEqual({ title: run('Zuz refund'), subtitle });
+    expect(rowText(tx({ id: 'r', kind: 'p2p', direction, state: 'pending' }), locale)).toEqual({ title: t('tx.kind.p2p', locale), subtitle });
+  });
+
+  it('a member name is one line in its own direction, whole, and as written apart from controls', () => {
+    const name = (counterparty: string) => rowText(tx({ id: 'r', kind: 'p2p', counterparty }), 'en').title;
+    expect(name('<b>Avi</b> $& {name}')).toBe(run('<b>Avi</b> $& {name}'));
+    expect(name('Avi\n\u202EE.\u2069')).toBe(run('Avi E.'));
+    expect(name('א'.repeat(200))).toBe(run('א'.repeat(200)));
+    expect(name('\u200B \u2069')).toBe('Transfer');
+  });
+
+  it('every other row reads as before', () => {
+    expect(rowText(tx({ id: 'r', counterparty: 'Café' }), 'en')).toEqual({ title: 'Café', subtitle: 'Completed' });
+    expect(rowText(tx({ id: 'r', state: 'reversed', untrusted: { declineReason: 'CARD_FROZEN' } }), 'en')).toEqual({ title: 'Card purchase', subtitle: 'Declined' });
+    expect(rowText(tx({ id: 'r', kind: 'reversal', direction: 'in' }), 'en')).toEqual({ title: 'Reversal', subtitle: 'Completed' });
+  });
+});
+
 describe('the model', () => {
   it('loads balances, identity and cards, then the first purse\'s activity; switching purses loads theirs once; more pages append', async () => {
     const f = fakes({ kyc: { status: 'pending' }, cards: [card('frozen')], pages: { 'a-ils': [[tx({ id: 'i1' })], [tx({ id: 'i2', at: '2026-11-08T07:00:00Z' })]], 'a-usd': [[tx({ id: 'u1', amount: { minor: '100', currency: 'USD' } })]] } });
@@ -154,14 +181,8 @@ describe('the model', () => {
     expect(router.current()).toBe('/kyc');
     m.goCard();
     expect(router.current()).toBe('/card');
-    m.goReceiveIn();
-    expect(router.current()).toBe('/settings/currency');
-    m.goAppearance();
-    expect(router.current()).toBe('/settings/appearance');
-    m.goName();
-    expect(router.current()).toBe('/settings/name');
-    m.goClose();
-    expect(router.current()).toBe('/settings/close');
+    m.goSettings();
+    expect(router.current()).toBe('/settings');
     m.goWallet('a-ils');
     expect(router.current()).toBe('/wallet?account=a-ils');
   });
@@ -179,6 +200,52 @@ describe('the model', () => {
     expect(await m.locate('nope', 'a-ils')).toBeUndefined();
     expect(m.store.get()).toMatchObject({ busy: false, error: undefined });
     expect(await m.locate('nope')).toBeUndefined(); // falls back to the selected purse
+  });
+
+  it('loading one account again replaces its rows and cursor and the balances, as far as the row, and leaves the other purse (T-1749)', async () => {
+    const accounts = [acc('a-ils', 'ILS', '0', '60000'), acc('a-usd', 'USD', '30000')];
+    const later = (id: string, day: string) => tx({ id, at: `2026-11-0${day}T07:00:00Z` });
+    const pages = { 'a-ils': [[tx({ id: 'p1' })], [later('p2', '9')], [later('p3', '8')]], 'a-usd': [[tx({ id: 'u1' })]] };
+    const f = fakes({ accounts, pages });
+    const m = createHomeModel({ ...f, router: memoryRouter(), now: () => NOW });
+    await m.load();
+    await m.selectAccount('a-usd');
+    await m.locate('p3', 'a-ils');
+    f.calls.length = 0;
+    accounts[0] = acc('a-ils', 'ILS', '60000');
+    pages['a-ils'] = [[tx({ id: 'p0' }), tx({ id: 'p1' })], [{ ...later('p2', '9'), state: 'reversed' }], [later('p3', '8')]];
+    const seen: (string[] | undefined)[] = [];
+    m.store.subscribe(() => void seen.push(m.store.get().transactions['a-ils']?.map((x) => x.id)));
+    expect((await m.reloadRow('p2'))?.state).toBe('reversed');
+    const s = m.store.get();
+    expect(s.transactions['a-ils']!.map((x) => x.id)).toEqual(['p0', 'p1', 'p2']);
+    expect(s.cursors['a-ils']).toBe('2');
+    expect(purseRows(s.accounts)[0]).toMatchObject({ available: money(60_000n, 'ILS'), hasHolds: false });
+    expect(s.transactions['a-usd']!.map((x) => x.id)).toEqual(['u1']);
+    expect(s).toMatchObject({ mode: 'ready', busy: false, selectedAccountId: 'a-usd' });
+    expect(f.calls.sort()).toEqual(['accounts', 'tx:a-ils:', 'tx:a-ils:1']);
+    // The row is on the screen the whole time: the new rows come in one step.
+    expect(seen.every((ids) => ids?.includes('p2'))).toBe(true);
+  });
+
+  it('an account that cannot be loaded again keeps its rows, cursor and balances (T-1749)', async () => {
+    for (const broken of ['listAccounts', 'listTransactions'] as const) {
+      const f = fakes({ pages: { 'a-ils': [[tx({ id: 'p1' })], [tx({ id: 'p2' })]] } });
+      const m = createHomeModel({ ...f, router: memoryRouter(), now: () => NOW });
+      await m.load();
+      const before = m.store.get();
+      f.wallet[broken] = async () => {
+        throw problem('PROVIDER_UNAVAILABLE', 503);
+      };
+      expect(await m.reloadRow('p1'), broken).toBeUndefined();
+      expect(m.store.get(), broken).toEqual(before);
+    }
+    const f = fakes();
+    const m = createHomeModel({ ...f, router: memoryRouter(), now: () => NOW });
+    await m.load();
+    f.calls.length = 0;
+    expect(await m.reloadRow('unknown')).toBeUndefined();
+    expect(f.calls).toEqual([]);
   });
 
   it('K1 (T-1695) a status read that answers FEATURE_OFF hides the identity banner; an outage does not, and the next load follows the read', async () => {
@@ -242,8 +309,8 @@ describe('service status (T-0911)', () => {
 
   it('all ok shows every quick action and no banner; off hides the action without a banner; unknown shows none', () => {
     expect(incidentBanner({ capabilities: all('ok'), features: { 'growth.referral': false } })).toBeUndefined();
-    // "Requests and splits" opens M12, the pay home, and goes with p2p like Send.
-    expect(quickActions({ capabilities: all('ok'), features: { 'growth.referral': false } }).map((q) => q.href)).toEqual(['/fund/add-money', '/pay/recipient', '/pay', '/convert', '/card', '/payout/new']);
+    // "Request" opens the request screen (T-1946), and goes with p2p like Send.
+    expect(quickActions({ capabilities: all('ok'), features: { 'growth.referral': false } }).map((q) => q.href)).toEqual(['/fund/add-money', '/pay/recipient', '/pay/request', '/convert', '/card', '/payout/new']);
     expect(quickActions({ capabilities: { ...all('ok'), fx: 'off', card: 'off' }, features: { 'growth.referral': false } }).map((q) => q.action)).toEqual(['add', 'send', 'requests', 'payout']);
     expect(quickActions({ capabilities: { ...all('ok'), wallet: 'degraded' }, features: { 'growth.referral': false } }).map((q) => q.action)).toEqual(['send', 'requests', 'convert', 'card', 'payout']);
     expect(incidentBanner({ capabilities: { ...all('ok'), fx: 'off' }, features: { 'growth.referral': false }, incident: outage.incident! })).toBeUndefined();
@@ -292,7 +359,7 @@ describe('Your name on Home (T-0532)', () => {
   it('reads the name others see; unset or unreachable reads as not set, and the balances still load', async () => {
     const named = createHomeModel({ ...fakes(), displayName: { get: async () => ({ displayName: 'Avi E.', firstName: 'Avi', lastInitial: 'E' }) }, router: memoryRouter(), now: () => NOW });
     await named.load();
-    expect(named.store.get()).toMatchObject({ mode: 'ready', displayName: 'Avi E.' });
+    expect(named.store.get()).toMatchObject({ mode: 'ready', displayName: 'Avi E.', firstName: 'Avi' });
     const unset = createHomeModel({ ...fakes(), displayName: { get: async () => ({}) }, router: memoryRouter(), now: () => NOW });
     await unset.load();
     expect(unset.store.get().displayName).toBeUndefined();
@@ -302,7 +369,7 @@ describe('Your name on Home (T-0532)', () => {
   });
 });
 
-describe('the redesigned home: hero, four quick actions, greeting (T-0672)', () => {
+describe('the redesigned home: hero, four quick actions, greeting (T-0672, T-1946)', () => {
   const ok: ServiceStatus = { capabilities: { wallet: 'ok', p2p: 'ok', fx: 'ok', card: 'ok' }, incident: null } as unknown as ServiceStatus;
 
   it('the hero carries the shekel and dollar balances for a funded member, exact past 2^53', () => {
@@ -325,11 +392,14 @@ describe('the redesigned home: hero, four quick actions, greeting (T-0672)', () 
     expect(heroOf([acc('a-ils', 'ILS', '100')]).usd).toBeUndefined();
   });
 
-  it('four quick actions in order (add, send, convert, card), each only while its capability is ok', () => {
-    expect(heroActions(ok).map((q) => q.action)).toEqual(['add', 'send', 'convert', 'card']);
-    expect(heroActions({ ...ok, capabilities: { ...ok.capabilities, fx: 'degraded', card: 'off' } } as ServiceStatus).map((q) => q.action)).toEqual(['add', 'send']);
+  it('T-1946: four actions in order (add, send, request, convert), each only while its capability is ok; pay out alone is left for the list', () => {
+    expect(heroActions(ok).map((q) => q.action)).toEqual(['add', 'send', 'requests', 'convert']);
+    expect(heroActions({ ...ok, capabilities: { ...ok.capabilities, fx: 'degraded', p2p: 'off' } } as ServiceStatus).map((q) => q.action)).toEqual(['add']);
     expect(heroActions(undefined)).toEqual([]);
-    expect(quickActions(ok).map((q) => q.action)).toContain('requests');
+    const all = { ...ok, capabilities: { ...ok.capabilities, payouts: 'ok' } } as ServiceStatus;
+    expect(listActions(all).map((q) => q.action)).toEqual(['payout']);
+    expect(listActions(ok)).toEqual([]);
+    expect(listActions(undefined)).toEqual([]);
   });
 
   it('the greeting uses the name others see, or a plain hello when none is set; en and he both exist', () => {
@@ -368,29 +438,14 @@ describe('The Israel profile row on Home (T-1102)', () => {
   });
 });
 
-describe('The My referral code row on Home (T-1137)', () => {
-  const mine = { code: 'KM7Q2XDA', signUps: 0, verified: 0, firstTransfer: 0 };
-  it('shows only while the referral read answers; FEATURE_OFF or any failure hides it, and the probe makes nothing', async () => {
+describe('T-1946: Home makes no read for the rows that moved to Settings', () => {
+  it('reads no referral and no sign-in methods, and keeps no flag for funding links', async () => {
     const calls: string[] = [];
-    const on = createHomeModel({ ...fakes(), referral: { mine: async () => (calls.push('mine'), mine) }, router: memoryRouter(), now: () => NOW });
-    await on.load();
-    expect(on.store.get().referralAvailable).toBe(true);
-    expect(calls).toEqual(['mine']);
-    const off = createHomeModel({ ...fakes(), referral: { mine: () => Promise.reject(Object.assign(new Error('off'), { status: 404, code: 'FEATURE_OFF' })) }, router: memoryRouter(), now: () => NOW });
-    await off.load();
-    expect(off.store.get()).toMatchObject({ mode: 'ready', referralAvailable: false });
-    const down = createHomeModel({ ...fakes(), referral: { mine: () => Promise.reject(new TypeError('offline')) }, router: memoryRouter(), now: () => NOW });
-    await down.load();
-    expect(down.store.get()).toMatchObject({ mode: 'ready', referralAvailable: false });
-    const none = createHomeModel({ ...fakes(), router: memoryRouter(), now: () => NOW });
-    await none.load();
-    expect(none.store.get().referralAvailable).toBe(false);
-  });
-
-  it('opens /settings/referral', () => {
-    const router = memoryRouter('/(tabs)/home');
-    createHomeModel({ ...fakes(), router, now: () => NOW }).goReferral();
-    expect(router.current()).toBe('/settings/referral');
+    const extra = { referral: { mine: async () => void calls.push('referral') }, signInMethods: { list: async () => void calls.push('methods') } };
+    const m = createHomeModel({ ...fakes(), ...extra, capabilities: async () => ({ features: { 'wallet.funderLink': true } }), router: memoryRouter(), now: () => NOW } as never);
+    await m.load();
+    expect(calls).toEqual([]);
+    for (const gone of ['referralAvailable', 'signInMethodsAvailable', 'fundingLinksAvailable']) expect(m.store.get()).not.toHaveProperty(gone);
   });
 });
 
@@ -802,18 +857,6 @@ describe('a member with a restored session and no profile is asked once (T-1138)
   });
 });
 
-describe('close account link (T-1260, TST-WAL-005)', () => {
-  it('goClose pushes /settings/close, or the href a dep overrides it with', () => {
-    const f = fakes();
-    const router = memoryRouter();
-    createHomeModel({ ...f, router, now: () => NOW }).goClose();
-    expect(router.current()).toBe('/settings/close');
-    const other = memoryRouter();
-    createHomeModel({ ...f, router: other, now: () => NOW, closeHref: '/elsewhere' }).goClose();
-    expect(other.current()).toBe('/elsewhere');
-  });
-});
-
 describe('The funded per-diem rows on Home (T-1361, TST-WAL-014)', () => {
   const mine = async () => ({ items: [] });
   const f = (enrolmentId: string, institutionName: string, memberName?: string) => ({ enrolmentId, institutionName, ...(memberName ? { memberName } : {}) });
@@ -861,28 +904,6 @@ describe('one-time prompts are remembered on a phone (T-1758)', () => {
   });
 });
 
-describe('the funding-links row on Home (T-1758, REQ-WAL-015)', () => {
-  const load = async (capabilities?: () => Promise<{ features: Record<string, boolean> }>) => {
-    const router = memoryRouter();
-    const m = createHomeModel({ ...fakes(), ...(capabilities ? { capabilities } : {}), router, now: () => NOW });
-    await m.load();
-    return { m, router };
-  };
-
-  it('is available with only wallet.funderLink on, with no Israel profile surface, and opens the screen', async () => {
-    const { m, router } = await load(async () => ({ features: { 'wallet.funderLink': true } }));
-    expect(m.store.get()).toMatchObject({ mode: 'ready', fundingLinksAvailable: true, funderAvailable: false, profileAvailable: false });
-    m.goFundingLinks();
-    expect(router.current()).toBe('/settings/funding-links');
-  });
-
-  it('is absent with the flag off, on a failed read, or with no probe, and Home still loads', async () => {
-    for (const probe of [async () => ({ features: { 'wallet.funderLink': false, 'billing.stripe': true } }), () => Promise.reject(new Error('offline')), undefined]) {
-      expect((await load(probe)).m.store.get()).toMatchObject({ mode: 'ready', fundingLinksAvailable: false });
-    }
-  });
-});
-
 describe('The qualification row on Home (T-1756)', () => {
   const standing = { status: null, reasonCategory: null, updatedAt: null } as const;
   it('shows only while the read answers; FEATURE_OFF, an error or no network hides it and Home still loads', async () => {
@@ -904,13 +925,5 @@ describe('The qualification row on Home (T-1756)', () => {
     const router = memoryRouter('/(tabs)/home');
     createHomeModel({ ...fakes(), router, now: () => NOW }).goQualification();
     expect(router.current()).toBe('/settings/qualification');
-  });
-});
-
-describe('the Notifications row (T-1844)', () => {
-  it('the row opens the route', () => {
-    const router = memoryRouter('/(tabs)/home');
-    createHomeModel({ wallet: {} as never, kyc: {} as never, cards: {} as never, router, now: () => new Date('2026-11-10T09:00:00Z') }).goNotifications();
-    expect(router.current()).toBe('/settings/notifications');
   });
 });

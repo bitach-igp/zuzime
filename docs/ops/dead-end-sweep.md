@@ -21,15 +21,17 @@ Verdicts: `ok` (the screen's own code was read in full), `skimmed` (only its but
 | `/consent` | `app/(auth)/consent.tsx` | Per-document expand and accept, open on the web, Continue, Sign out | Continue goes on to the profile or Intent step; web links open the legal pages on zuzime.com | skimmed |
 | `/profile` (onboarding) | `app/(auth)/profile.tsx` | Category choices, connection, programme, Save, Continue without | Save and "Continue without" both go on; "unavailable" state shows a notice and Continue, not a blank | skimmed |
 | `/intent` | `app/intent.tsx` | One button per choice, Skip | Choices whose capability is off are hidden (T-1113); with none, Home marks it seen and stays on Home before the screen shows, and the screen itself goes Home as a second guard (T-1696) | skimmed |
-| `/(tabs)/home` | `app/(tabs)/home.tsx` | Incident banner (text only), identity banner, frozen-card banner, assistant proposals banner, hero actions, purses, quick actions, recent activity | Hero, identity banner and quick actions show only for capabilities that are `ok` (the hero also while a purse holds money); the add-money prompt and the recent-activity block need the wallet `ok` (rows already loaded still show); banners show only when their condition holds (T-1696) | ok |
-| Home settings: Receive in | `home-receive-in` to `/settings/currency` | Row | Currency screen | ok |
-| Home settings: Appearance | `home-appearance` to `/settings/appearance` | Row | Appearance screen | ok |
-| Home settings: Your name | `home-your-name` to `/settings/name` | Row | Name screen | ok |
-| Home settings: Profile | `home-profile` to `/settings/profile` | Row, shown only when the profile read answers | Profile settings | ok |
-| Home settings: Referral | `home-referral` to `/settings/referral` | Row, shown only when `referral.mine` answers | Referral screen | ok |
-| Home settings: Legal | `home-legal` to `/settings/legal` | Row | Legal screen | ok |
-| Home settings: Close account | `home-close` to `/settings/close` | Row (T-1260) | Close account screen | fixed in T-1260 |
-| Home funder card | `home-family`, `home-funder-entry` | Rows, shown only when `billing.stripe` is on | Hidden in phase 1 | ok |
+| `/(tabs)/home` | `app/(tabs)/home.tsx` | Settings button (the member's initial), incident banner (text only), identity banner, frozen-card banner, assistant proposals banner, purses, Add, Send, Request and Convert, per-diem rows, funder card, Pay out, recent activity | Hero, identity banner and actions show only for capabilities that are `ok` (the hero also while a purse holds money); the add-money prompt and the recent-activity block need the wallet `ok` (rows already loaded still show); banners show only when their condition holds (T-1696); with nothing of these, the profile and qualification rows (T-1946) | ok |
+| Home header: Settings | `home-open-settings` to `/settings` | Button, there while Home loads and when it cannot | Settings page (T-1945) | ok |
+| Settings: Receive in | `home-receive-in` to `/settings/currency` | Row | Currency screen | ok |
+| Settings: Appearance | `home-appearance` to `/settings/appearance` | Row | Appearance screen | ok |
+| Settings: Sign-in methods | `home-sign-in-methods` to `/settings/sign-in-methods` | Row, shown only when the sign-in methods read answers (T-1920) | Sign-in methods screen | ok |
+| Settings: Your name | `home-your-name` to `/settings/name` | Button at the top | Name screen | ok |
+| Settings, and Home with nothing else: Profile | `home-profile` to `/settings/profile` | Row, shown only when the profile read answers | Profile settings | ok |
+| Settings: Referral | `home-referral` to `/settings/referral` | Row, shown only when `referral.mine` answers | Referral screen | ok |
+| Settings: Legal | `home-legal` to `/settings/legal` | Row | Legal screen | ok |
+| Settings: Close account | `home-close` to `/settings/close` | Button at the end (T-1260) | Close account screen | fixed in T-1260 |
+| Home funder card | `home-family`, `home-funder-entry`, on Home and on Settings | Rows, shown only when `billing.stripe` is on | Hidden in phase 1 | ok |
 | Tab bar | `app/_layout.tsx`, `src/navigation.ts` | Home, Help always; Card, Pay, Club only when something behind them is on | A deep link to a hidden tab goes Home | fixed in T-1266 |
 | `/club` | `app/club/index.tsx` | One tile per add-on, entitlement rows | Before: every add-on showed, off ones with a "Coming soon" badge and still opened; entitlement rows printed the raw key. Now: only add-ons whose flag is on appear, entitlement rows use copy per known key (unknown keys are dropped), `open` of an off kind does nothing, and with nothing to show the screen shows an empty state. The tab itself is hidden in phase 1 (T-1266) | fixed here |
 | `/club/esim` | `app/club/esim.tsx` | Plans, retry | Reached only with `esim.airalo` on. Its empty-state copy no longer says "come back soon" | fixed here |
@@ -39,6 +41,7 @@ Verdicts: `ok` (the screen's own code was read in full), `skimmed` (only its but
 | `/settings/legal` | `app/settings/legal.tsx` | Per-document expand, open on the web, accept again | Each document row opens its body or its web page; a pending item shows its own row | skimmed |
 | `/settings/appearance` | `app/settings/appearance.tsx` | Light, dark, system | Applies and shows a notice | skimmed |
 | `/settings/name` | `app/settings/name.tsx` | First and last name, Save | Saves, shows a notice | skimmed |
+| `/settings/sign-in-methods` | `app/settings/sign-in-methods.tsx` | Add and Remove for Apple and Google, confirm yes / no, Try again | Add opens the phone's browser and comes back here; Remove asks first; with the feature off and nothing linked a line says so, with no button (T-1920) | ok |
 | `/settings/currency` | `app/settings/currency.tsx` | Receive-in currency options | Saves, shows a notice | skimmed |
 | `/settings/close` | `app/settings/close.tsx` | Check, refund, confirm, step-up | Blocked state names what is blocking; closed state ends the session (T-1260) | fixed in T-1260 |
 | `/pay/request-link` | `app/pay/request-link.tsx` | Amount, currency, note, Create, Again, Cancel link | Reached from the intent choice and the Pay tab when request links are on; "unavailable" shows a notice | skimmed |

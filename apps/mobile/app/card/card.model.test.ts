@@ -2,11 +2,13 @@
 // physical card with tracking, activation, and freeze-and-replace for a lost card. KYC paths live in
 // (auth)/kyc.model.test.ts.
 import { beforeEach, describe, expect, it } from 'vitest';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { Card, CardsApi, ShipTo } from '../../src/api.ts';
 import { t } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
-import { EMPTY_ADDRESS, addressProblem, cardArt, controlRows, createCardModel, forgetUnsettledOrder, lockedReasons, orderRowShown, primaryCard, shippingView, statusBanner, unsettledOrder } from './card.model.ts';
+import { createUnansweredAsks } from '../../src/unanswered-asks.ts';
+import { EMPTY_ADDRESS, addressProblem, cardArt, controlRows, createCardModel, forgetUnsettledOrder, lockedReasons, newCardOffered, orderRowShown, primaryCard, shippingView, statusBanner, unsettledOrder } from './card.model.ts';
 
 const problem = (code: string, status: number, extra: Record<string, unknown> = {}) => Object.assign(new Error(code), { code, status, ...extra });
 const controls = (over: Partial<Card['controls']> = {}): Card['controls'] => ({ blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' }, ...over });
@@ -50,6 +52,12 @@ function fakeCards(initial: Card[], opts: { stepUpFor?: Set<string>; wrongLast4?
       cards.set(c.id, c);
       return c;
     },
+    async replaceVirtual() {
+      calls.push('replace');
+      const c = virtual({ id: `v${cards.size + 1}`, last4: '0009' });
+      cards.set(c.id, c);
+      return c;
+    },
     async activate(id, last4) {
       calls.push(`activate:${id}:${last4}`);
       stepUpNeeded('activate');
@@ -76,9 +84,9 @@ let minted = 0;
 beforeEach(() => forgetUnsettledOrder());
 const flagOn = async () => ({ features: { 'card.physical': true } });
 const make = (initial: Card[], opts: Parameters<typeof fakeCards>[1] = {}, deviceId = 'iphone-1', capabilities: () => Promise<{ features: Record<string, boolean> }> = flagOn) => {
-  const f = fakeCards(initial, opts);
+  const f = { ...fakeCards(initial, opts), asks: createUnansweredAsks() };
   const router = memoryRouter('/card');
-  const screen = () => createCardModel({ cards: f.api, router, newKey: () => `k${++minted}`, deviceId: () => deviceId, capabilities });
+  const screen = () => createCardModel({ cards: f.api, router, me: 'm1', asks: f.asks, newKey: () => `k${++minted}`, deviceId: () => deviceId, capabilities });
   return { ...f, router, screen, model: screen() };
 };
 
@@ -837,5 +845,260 @@ describe('an order left unconfirmed (T-1772, TST-CRD-009)', () => {
     arrive({ items: [physical()] });
     await pending;
     expect(model.store.get()).toBe(closed);
+  });
+});
+
+describe('after a report, the order screen takes the report\'s place (T-1958)', () => {
+  const reported = async (card: Card, capabilities = flagOn) => {
+    const s = make([card], {}, 'iphone-1', capabilities);
+    await s.model.load();
+    s.router.push('/card/lost');
+    await s.model.reportLost('lost');
+    return s.router.history;
+  };
+
+  it('a physical card: the history is the card screen and the order screen', async () => {
+    expect(await reported(physical({ status: 'active' }))).toEqual(['/card', '/card/physical']);
+  });
+
+  it('a virtual card, or physical cards off: the history does not move', async () => {
+    expect(await reported(virtual())).toEqual(['/card', '/card/lost']);
+    expect(await reported(physical({ status: 'active' }), async () => ({ features: { 'card.physical': false } }))).toEqual(['/card', '/card/lost']);
+  });
+
+  it('a report that asks for the passkey does not move', async () => {
+    const s = make([physical({ status: 'active' })], { stepUpFor: new Set(['status']) });
+    await s.model.load();
+    s.router.push('/card/lost');
+    await s.model.reportLost('lost');
+    expect(s.router.history).toEqual(['/card', '/card/lost']);
+  });
+});
+
+describe('TST-CRD-001 get a new card (T-1778)', () => {
+  const on = async () => ({ features: { 'card.virtual': true, 'card.physical': true } });
+  const closed = (over: Partial<Card> = {}) => virtual({ status: 'closed', ...over });
+  const fresh = (over: Partial<Card> = {}) => virtual({ id: 'v2', last4: '0009', ...over });
+  const refusal = (status: number, code: ApiProblem['code']) => new ApiError(status, { type: 'about:blank', title: code, status, code });
+  const lost = () => new TypeError('Network request failed');
+  type Answer = (land: (c?: Card) => Card) => Promise<Card>;
+  const lands: Answer = async (land) => land();
+  const refuses = (e: unknown): Answer => async () => Promise.reject(e);
+
+  /** A member with these cards on a card screen; each call takes the next answer, and `land` puts the new card in the list. */
+  async function member(cards: Card[], ...answers: Answer[]) {
+    const f = make(cards, {}, 'iphone-1', on);
+    const keys: string[] = [];
+    const land = (c = fresh()) => {
+      f.cards.set(c.id, c);
+      return c;
+    };
+    f.api.replaceVirtual = (key) => {
+      keys.push(key);
+      return answers[keys.length - 1]!(land);
+    };
+    await f.model.load();
+    f.calls.length = 0;
+    return { ...f, keys, land };
+  }
+
+  it.each([
+    [true, [], false],
+    [true, ['closed'], true],
+    [true, ['closed', 'closed'], true],
+    [true, ['inactive'], false],
+    [true, ['active'], false],
+    [true, ['frozen'], false],
+    [true, ['closed', 'inactive'], false],
+    [true, ['closed', 'active'], false],
+    [true, ['closed', 'frozen'], false],
+    [false, ['closed'], false],
+  ] as [boolean, Card['status'][], boolean][])('flag %s, virtual cards %j: button shown %s, whatever physical card is held', async (flag, statuses, shown) => {
+    for (const status of [undefined, 'active', 'closed'] as const) {
+      const cards = [...statuses.map((x, i) => virtual({ id: `v${i}`, status: x })), ...(status ? [physical({ status })] : [])];
+      const { model } = make(cards, {}, 'iphone-1', async () => ({ features: { 'card.virtual': flag } }));
+      await model.load();
+      expect(newCardOffered(model.store.get()), status).toBe(shown);
+    }
+  });
+
+  it('a flag or a card list that could not be read shows no button', async () => {
+    const flags = make([closed()], {}, 'iphone-1', async () => Promise.reject(new Error('down')));
+    await flags.model.load();
+    expect(newCardOffered(flags.model.store.get())).toBe(false);
+    const { model, api } = await member([closed()]);
+    api.listCards = async () => Promise.reject(new Error('down'));
+    await model.load();
+    expect(newCardOffered(model.store.get())).toBe(false);
+  });
+
+  it('without an offer a press sends nothing', async () => {
+    for (const cards of [[], [virtual()], [closed(), virtual({ id: 'v3', status: 'frozen' })]]) {
+      const { model, keys } = await member(cards, lands);
+      await model.getNewCard();
+      expect(keys).toEqual([]);
+    }
+  });
+
+  it('the new card is the one shown, with a notice, and the closed one stays in the list', async () => {
+    const { model, asks } = await member([closed(), physical({ status: 'active' })], lands);
+    await model.getNewCard();
+    expect(model.selected()).toMatchObject({ id: 'v2', status: 'active' });
+    expect(model.store.get()).toMatchObject({ mode: 'ready', busy: false, notice: 'card.new.done', error: undefined });
+    expect(model.store.get().cards.map((c) => c.id).sort()).toEqual(['p1', 'v1', 'v2']);
+    expect(newCardOffered(model.store.get())).toBe(false);
+    expect(asks.open('m1', 'new-card')).toBe(false);
+  });
+
+  it('after a report the new card takes the place of the closed one', async () => {
+    const { model } = await member([virtual()], lands);
+    await model.reportLost('lost');
+    expect(newCardOffered(model.store.get())).toBe(true);
+    await model.getNewCard();
+    expect(model.selected()?.id).toBe('v2');
+    expect(model.store.get()).toMatchObject({ notice: 'card.new.done', closed: undefined });
+  });
+
+  it.each([
+    ['no answer', lost()],
+    ['a 503', refusal(503, 'PROVIDER_UNAVAILABLE')],
+    ['a 429', refusal(429, 'RATE_LIMITED')],
+  ])('after %s it says so, and a second press sends the same key', async (_name, error) => {
+    const { model, keys } = await member([closed()], refuses(error), lands);
+    await model.getNewCard();
+    expect(model.store.get()).toMatchObject({ busy: false, error: 'card.new.unconfirmed', notice: undefined });
+    expect(newCardOffered(model.store.get())).toBe(true);
+    await model.getNewCard();
+    expect(keys).toEqual([keys[0], keys[0]]);
+    expect(model.store.get()).toMatchObject({ error: undefined, notice: 'card.new.done' });
+  });
+
+  it('an answer that is no card keeps the key', async () => {
+    const { model, keys } = await member([closed()], async () => ({}) as Card, lands);
+    await model.getNewCard();
+    expect(model.store.get().error).toBe('card.new.unconfirmed');
+    await model.getNewCard();
+    expect(keys).toEqual([keys[0], keys[0]]);
+  });
+
+  it('the key outlives the screen; a card closed after it has its own, whatever became of the first', async () => {
+    const by = await member([closed()], refuses(lost()), refuses(lost()), lands);
+    const visit = async () => {
+      const model = by.screen();
+      await model.load();
+      await model.getNewCard();
+      model.close();
+    };
+    await visit();
+    await visit();
+    expect(by.keys).toEqual([by.keys[0], by.keys[0]]);
+    by.api.listCards = async () => ({ items: [fresh({ status: 'closed' }), closed()] });
+    await visit();
+    expect(by.keys[2]).not.toBe(by.keys[0]);
+  });
+
+  it('a double press sends one request', async () => {
+    const { model, keys } = await member([closed()], lands);
+    const first = model.getNewCard();
+    expect(model.store.get().busy).toBe(true);
+    await Promise.all([first, model.getNewCard()]);
+    expect(keys).toHaveLength(1);
+  });
+
+  it.each([
+    ['PasskeyCancelled', new PasskeyCancelled()],
+    ['NoPasskey', new NoPasskey()],
+    ['STEP_UP_REQUIRED', refusal(401, 'STEP_UP_REQUIRED')],
+  ])('%s changes nothing but the step-up line, and the button stays', async (_name, error) => {
+    const { model, asks, calls } = await member([closed()], refuses(error), lands);
+    const before = model.store.get();
+    await model.getNewCard();
+    expect(model.store.get()).toEqual({ ...before, needsStepUp: true });
+    expect(newCardOffered(model.store.get())).toBe(true);
+    expect(asks.open('m1', 'new-card')).toBe(false);
+    expect(calls).toEqual([]);
+    await model.getNewCard();
+    expect(model.store.get()).toMatchObject({ needsStepUp: false, notice: 'card.new.done' });
+  });
+
+  describe('a conflict reads the cards again', () => {
+    const conflict = refusal(409, 'IDEMPOTENCY_CONFLICT');
+
+    it('and shows the virtual card that is there, also before a physical one', async () => {
+      const { model, calls } = await member([virtual(), physical({ status: 'active' })], async (land) => {
+        land();
+        throw conflict;
+      });
+      model.select('v1');
+      await model.reportLost('lost');
+      calls.length = 0;
+      await model.getNewCard();
+      expect(calls).toEqual(['list']);
+      expect(model.selected()?.id).toBe('v2');
+      expect(model.store.get()).toMatchObject({ mode: 'ready', busy: false, notice: 'card.new.exists', error: undefined });
+    });
+
+    it('and with none there says that a request is still being settled; the next press has its own key', async () => {
+      const { model, keys } = await member([closed()], refuses(conflict), lands);
+      await model.getNewCard();
+      expect(model.store.get()).toMatchObject({ busy: false, error: 'card.physical.settling' });
+      expect(newCardOffered(model.store.get())).toBe(true);
+      await model.getNewCard();
+      expect(keys[1]).not.toBe(keys[0]);
+    });
+
+    it('and says so when they cannot be read', async () => {
+      const { model, api } = await member([closed()], refuses(conflict));
+      api.listCards = async () => Promise.reject(lost());
+      await model.getNewCard();
+      expect(model.store.get()).toMatchObject({ busy: false, error: 'card.physical.unread' });
+      expect(newCardOffered(model.store.get())).toBe(true);
+    });
+  });
+
+  it('an answer with a card closed since is not told as a new card', async () => {
+    const { model } = await member([closed()], async (land) => land(fresh({ status: 'closed' })));
+    await model.getNewCard();
+    expect(model.store.get()).toMatchObject({ mode: 'none', busy: false, notice: undefined, error: 'card.physical.closed' });
+    expect(newCardOffered(model.store.get())).toBe(true);
+  });
+
+  it('owed documents are said, for the way to the consent screen; missing verification leads to it', async () => {
+    const owed = await member([closed()], refuses(refusal(422, 'CONSENT_REQUIRED')));
+    await owed.model.getNewCard();
+    expect(owed.model.store.get()).toMatchObject({ busy: false, error: 'payout.error.consent' });
+    expect(newCardOffered(owed.model.store.get())).toBe(true);
+    const unverified = await member([closed()], refuses(refusal(403, 'FORBIDDEN')));
+    await unverified.model.getNewCard();
+    expect(unverified.router.current()).toBe('/kyc');
+    expect(unverified.model.store.get().busy).toBe(false);
+  });
+
+  it('switched off since the cards were read: it says so and the button goes', async () => {
+    const { model } = await member([closed()], refuses(refusal(404, 'FEATURE_OFF')));
+    await model.getNewCard();
+    expect(model.store.get()).toMatchObject({ busy: false, error: 'common.error.unavailable', virtualOn: false });
+    expect(newCardOffered(model.store.get())).toBe(false);
+  });
+
+  it.each([
+    ['a card', undefined, true],
+    ['no answer', lost(), false],
+    ['a conflict', refusal(409, 'IDEMPOTENCY_CONFLICT'), false],
+    ['a verification refusal', refusal(403, 'FORBIDDEN'), false],
+  ] as const)('%s after the screen was left writes nothing there; word is left only of a card', async (_name, error, landed) => {
+    let finish!: () => void;
+    const { model, router, calls } = await member([closed()], (land) => new Promise((resolve, reject) => (finish = () => (error ? reject(error) : resolve(land())))));
+    const pending = model.getNewCard();
+    model.close();
+    const left = model.store.get();
+    finish();
+    await pending;
+    expect(model.store.get()).toBe(left);
+    expect(router.current()).toBe('/card');
+    expect(calls).toEqual([]);
+    expect(model.newCardLanded()).toBe(landed);
+    model.newCardSeen();
+    expect(model.newCardLanded()).toBe(false);
   });
 });

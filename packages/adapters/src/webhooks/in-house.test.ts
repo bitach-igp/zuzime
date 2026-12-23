@@ -42,7 +42,8 @@ function harness(o: { transport?: WebhookTransport } = {}) {
   const run = (limit = 100) => port.deliverDue(limit, clock.now());
   const endpoint = (path = 'ok', key = `ep-${path}`) => port.createEndpoint({ institutionId: 'org_1', url: `https://hooks.example/${path}`, eventTypes: ['collection.paid'] }, key);
   const send = (key: string) => port.send({ type: 'collection.paid', institutionId: 'org_1', payload: { collectionItemId: 'body-marker' } }, key);
-  return { clock, requests, control, text, store, secrets, recorded, port, run, endpoint, send };
+  const claim = () => store.claimDue(100, clock.now(), { leaseMs: LEASE_MS, retryAfterMs: RETRY_SCHEDULE_MS, giveUpAfterMs: 72 * 3_600_000 });
+  return { clock, requests, control, text, store, secrets, recorded, port, run, endpoint, send, claim };
 }
 
 const contracted = new WeakMap<object, ReturnType<typeof harness>>();
@@ -69,7 +70,7 @@ eventsContract(
 );
 
 const signature = (secret: string, r: Received) => `v1,${createHmac('sha256', Buffer.from(secret.slice(6), 'base64')).update(`${r.headers['webhook-id']}.${r.headers['webhook-timestamp']}.${r.body}`).digest('base64')}`;
-const NOTHING = { succeeded: 0, failed: 0, exhausted: 0, unrecorded: 0 };
+const NOTHING = { succeeded: 0, failed: 0, exhausted: 0, unrecorded: 0, deferred: 0 };
 /** A promise the test resolves when it likes. */
 function gate() {
   let open!: (status: number) => void;
@@ -326,7 +327,7 @@ describe('InHouseEvents: sending and delivering', () => {
       refused = true;
       throw new Error('store down');
     });
-    expect(await h.run()).toEqual({ succeeded: 1, failed: 2, exhausted: 0, unrecorded: 1 });
+    expect(await h.run()).toEqual({ succeeded: 1, failed: 2, exhausted: 0, unrecorded: 1, deferred: 0 });
   });
 
   it('a delivery whose outcome cannot be written does not stop the others and is claimed again', async () => {
@@ -339,6 +340,145 @@ describe('InHouseEvents: sending and delivering', () => {
     h.clock.advance(LEASE_MS + RETRY_SCHEDULE_MS[0]!);
     expect(await h.run()).toEqual({ ...NOTHING, succeeded: 1 });
     expect(h.requests).toHaveLength(3);
+  });
+});
+
+describe('InHouseEvents: a signing secret that cannot be read (T-1992)', () => {
+  /** One due delivery whose endpoint's secret cannot be read until `answer`. */
+  async function outage(path = 'ok', key = 'send-outage') {
+    const h = harness();
+    const ep = await h.endpoint(path);
+    const { messageId } = await h.send(key);
+    const get = vi.spyOn(h.secrets, 'get').mockRejectedValue(new Error('no answer'));
+    return { ...h, ep, messageId, get, answer: () => get.mockRestore(), statuses: async () => (await h.port.listAttempts(messageId)).map((a) => a.status) };
+  }
+
+  it('an unreadable secret costs no place and no give-up time', async () => {
+    const h = await outage();
+    expect(await h.run()).toEqual({ ...NOTHING, deferred: 1 });
+    expect([h.requests, await h.statuses()]).toEqual([[], []]);
+    h.clock.advance(LEASE_MS - 1);
+    expect(await h.run()).toEqual(NOTHING);
+    h.clock.advance(1);
+    expect(await h.claim()).toMatchObject([{ position: 1, giveUpAt: new Date(h.clock.now().getTime() + 72 * 3_600_000).toISOString() }]);
+  });
+
+  it('a hand-back of a later place keeps the give-up time', async () => {
+    const h = await outage();
+    h.answer();
+    const [first] = await h.claim();
+    vi.spyOn(h.secrets, 'get').mockRejectedValueOnce(new Error('no answer'));
+    h.clock.advance(LEASE_MS + RETRY_SCHEDULE_MS[0]!);
+    expect(await h.run()).toEqual({ ...NOTHING, deferred: 1 });
+    h.clock.advance(LEASE_MS);
+    expect(await h.claim()).toMatchObject([{ position: 2, giveUpAt: first!.giveUpAt }]);
+  });
+
+  it('a delivery in its last place is posted once the store answers', async () => {
+    const h = await outage('fail');
+    h.answer();
+    for (const wait of RETRY_SCHEDULE_MS) {
+      expect(await h.run()).toEqual({ ...NOTHING, failed: 1 });
+      h.clock.advance(wait);
+    }
+    vi.spyOn(h.secrets, 'get').mockRejectedValueOnce(new Error('no answer'));
+    // Its give-up time passes too.
+    h.clock.advance(72 * 3_600_000);
+    expect(await h.run()).toEqual({ ...NOTHING, deferred: 1 });
+    h.clock.advance(LEASE_MS);
+    expect(await h.run()).toEqual({ ...NOTHING, exhausted: 1 });
+    expect(h.requests).toHaveLength(7);
+    expect(await h.statuses()).toEqual([...RETRY_SCHEDULE_MS.map(() => 'failed'), 'exhausted']);
+    h.clock.advance(100 * 3_600_000);
+    expect(await h.run()).toEqual(NOTHING);
+  });
+
+  it('seven outages then an answer: one request, one success', async () => {
+    const h = await outage();
+    for (let i = 0; i < 7; i += 1) {
+      expect(await h.run()).toEqual({ ...NOTHING, deferred: 1 });
+      h.clock.advance(LEASE_MS);
+    }
+    h.answer();
+    expect(await h.run()).toEqual({ ...NOTHING, succeeded: 1 });
+    expect(h.requests).toHaveLength(1);
+    // A number given to a claim that was handed back is not given again.
+    expect(await h.port.listAttempts(h.messageId)).toMatchObject([{ status: 'succeeded', attemptNumber: 8 }]);
+    h.clock.advance(100 * 3_600_000);
+    expect(await h.run()).toEqual(NOTHING);
+  });
+
+  it('a missing secret is a failed attempt', async () => {
+    const h = await outage();
+    h.get.mockResolvedValue(undefined);
+    expect(await h.run()).toEqual({ ...NOTHING, failed: 1 });
+    expect([h.requests, await h.statuses()]).toEqual([[], ['failed']]);
+    h.clock.advance(RETRY_SCHEDULE_MS[0]!);
+    expect(await h.claim()).toMatchObject([{ position: 2 }]);
+  });
+
+  it('one failed read serves the batch', async () => {
+    const h = await outage();
+    h.get.mockImplementation(async (id) => (id === h.ep.endpointId ? Promise.reject(new Error('no answer')) : { current: `whsec_${'A'.repeat(43)}=` }));
+    await h.endpoint('two');
+    for (let i = 0; i < 14; i += 1) await h.send(`send-more-${i}`);
+    expect(await h.run()).toEqual({ ...NOTHING, succeeded: 14, deferred: 15 });
+    expect(h.get.mock.calls.filter(([id]) => id === h.ep.endpointId)).toHaveLength(1);
+    h.clock.advance(LEASE_MS);
+    h.answer();
+    expect(await h.run()).toEqual({ ...NOTHING, succeeded: 15 });
+  });
+
+  it('a replay answers 503, records nothing, and the same key works later', async () => {
+    const h = await outage();
+    await expect(h.port.replay(h.messageId, h.ep.endpointId, 'replay-outage')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', message: 'The webhook secret store is unavailable' });
+    expect([h.requests, await h.statuses()]).toEqual([[], []]);
+    h.answer();
+    expect(await h.port.replay(h.messageId, h.ep.endpointId, 'replay-outage')).toMatchObject({ status: 'succeeded', attemptNumber: 1 });
+    expect(h.requests).toHaveLength(1);
+  });
+
+  it('an endpoint deleted meanwhile is not brought back', async () => {
+    const h = await outage();
+    const giveBack = vi.spyOn(h.store, 'giveBack');
+    h.get.mockImplementationOnce(async (id) => {
+      await h.port.deleteEndpoint(id, 'del-outage');
+      throw new Error('no answer');
+    });
+    expect(await h.run()).toEqual(NOTHING);
+    expect(giveBack).not.toHaveBeenCalled();
+    const next = await outage('two', 'send-outage-2');
+    const [claim] = await next.claim();
+    await next.port.deleteEndpoint(next.ep.endpointId, 'del-outage');
+    expect(await next.store.giveBack(claim!, next.clock.now())).toBe(false);
+    expect(await next.statuses()).toEqual(['pending']);
+  });
+
+  it('a claim that is no longer the latest cannot be handed back', async () => {
+    const h = await outage();
+    const [first] = await h.claim();
+    h.clock.advance(LEASE_MS + RETRY_SCHEDULE_MS[0]!);
+    const [second] = await h.claim();
+    expect(await h.store.giveBack(first!, h.clock.now())).toBe(false);
+    expect(await h.store.giveBack(second!, h.clock.now())).toBe(true);
+    expect(await h.store.giveBack(second!, h.clock.now())).toBe(false);
+    const [third] = await h.claim();
+    expect([second!.position, third!.position]).toEqual([2, 2]);
+    // The place is the same, the claim is not: only the latest one writes.
+    const outcome = { attemptId: 'att_other', messageId: h.messageId, endpointId: h.ep.endpointId, status: 'succeeded' as const, at: h.clock.now().toISOString() };
+    expect(await h.store.giveBack(second!, h.clock.now())).toBe(false);
+    expect(await h.store.recordDelivery(second!, outcome)).toBeUndefined();
+    expect(await h.store.recordDelivery(third!, outcome)).toMatchObject({ attemptId: third!.attemptId, attemptNumber: 3, status: 'succeeded' });
+    expect(await h.store.giveBack(third!, h.clock.now())).toBe(false);
+    expect(await h.statuses()).toEqual(['pending', 'succeeded']);
+  });
+
+  it('a hand-back that cannot be written leaves the claim its place', async () => {
+    const h = await outage();
+    vi.spyOn(h.store, 'giveBack').mockRejectedValueOnce(new Error('store down'));
+    expect(await h.run()).toEqual({ ...NOTHING, unrecorded: 1 });
+    h.clock.advance(LEASE_MS + RETRY_SCHEDULE_MS[0]!);
+    expect(await h.claim()).toMatchObject([{ position: 2 }]);
   });
 });
 
@@ -507,9 +647,11 @@ describe('InHouseEvents: secrets', () => {
     vi.spyOn(h.secrets, 'get').mockRejectedValueOnce(new Error(ep.secret));
     h.clock.advance(5_000);
     await h.run();
-    const kept = JSON.stringify(await h.port.listAttempts(messageId));
+    vi.spyOn(h.secrets, 'get').mockRejectedValueOnce(new Error(ep.secret));
+    const refused: unknown = await h.port.replay(messageId, ep.endpointId, 'replay-quiet').catch((e: unknown) => e);
+    const kept = `${JSON.stringify(await h.port.listAttempts(messageId))} ${String(refused)} ${JSON.stringify(refused)}`;
     for (const marker of [ep.secret, 'body-marker', 'receiver-text-marker']) expect(kept).not.toContain(marker);
-    expect((await h.port.listAttempts(messageId)).map((x) => x.status)).toEqual(['failed', 'failed']);
+    expect((await h.port.listAttempts(messageId)).map((x) => x.status)).toEqual(['failed']);
     expect(h.requests).toHaveLength(1);
     for (const spy of logs) {
       expect(spy).not.toHaveBeenCalled();

@@ -2,6 +2,7 @@
 // Templates are rendered here (title/body per locale); DeviceNotRegistered maps to
 // INVALID_RECIPIENT so the caller drops the token. Receipts back `getDelivery`.
 import { IdempotencyStore, NotifyError, type Delivery, type Notification, type NotifyPort } from '@zuz/ports';
+import { SEND_TIMEOUT_MS, withinLimit } from '../time-limit.ts';
 
 export interface PushTemplate {
   title: Record<'en' | 'he', string>;
@@ -13,6 +14,8 @@ export interface ExpoPushOptions {
   templates: Record<string, PushTemplate>;
   fetch?: typeof fetch;
   baseUrl?: string;
+  /** How long one request may take, its answer read (T-1995). Default `SEND_TIMEOUT_MS`. */
+  timeoutMs?: number;
 }
 
 export const EXPO_TOKEN = /^Expo(nent)?PushToken\[[\w-]+\]$/;
@@ -32,9 +35,14 @@ export function render(template: string, locale: 'en' | 'he', data: Record<strin
   return template.replace(/\{\{(\w+)\}\}/g, (_m, k: string) => data[k] ?? '');
 }
 
+const expoTimeout = (): never => {
+  throw new NotifyError('PROVIDER_UNAVAILABLE', 'Expo push timeout');
+};
+
 export class ExpoPushNotifyAdapter implements NotifyPort {
   private readonly fetchImpl: typeof fetch;
   private readonly base: string;
+  private readonly timeoutMs: number;
   private readonly idem = new IdempotencyStore<Delivery>();
   private readonly receipts = new Map<string, Delivery>();
 
@@ -43,6 +51,7 @@ export class ExpoPushNotifyAdapter implements NotifyPort {
     this.opts = opts;
     this.fetchImpl = opts.fetch ?? globalThis.fetch;
     this.base = opts.baseUrl ?? 'https://exp.host/--/api/v2/push';
+    this.timeoutMs = opts.timeoutMs ?? SEND_TIMEOUT_MS;
   }
 
   async send(n: Notification, idempotencyKey: string): Promise<Delivery> {
@@ -50,13 +59,14 @@ export class ExpoPushNotifyAdapter implements NotifyPort {
     if (!EXPO_TOKEN.test(n.to)) throw new NotifyError('VALIDATION_FAILED', 'Recipient must be an Expo push token');
     const t = this.opts.templates[n.template];
     if (!t) throw new NotifyError('VALIDATION_FAILED', `Unknown template ${n.template}`);
-    return this.idem.run(idempotencyKey, async () => {
+    return this.idem.run(idempotencyKey, () => withinLimit(this.timeoutMs, async (signal): Promise<Delivery> => {
       let res: Response;
       try {
         res = await this.fetchImpl(`${this.base}/send`, {
           method: 'POST',
           headers: this.headers(),
           body: JSON.stringify([{ to: n.to, title: render(t.title[n.locale], n.locale, n.data), body: render(t.body[n.locale], n.locale, n.data), priority: n.category === 'security' || n.category === 'emergency' ? 'high' : 'default', channelId: n.category, data: { template: n.template } }]),
+          signal,
         });
       } catch {
         throw new NotifyError('PROVIDER_UNAVAILABLE', 'Expo push unreachable');
@@ -72,26 +82,28 @@ export class ExpoPushNotifyAdapter implements NotifyPort {
           : { messageId, channel: 'push', status: 'failed', failureCode: ticket.details?.error === 'DeviceNotRegistered' ? 'INVALID_RECIPIENT' : ticket.details?.error === 'MessageRateExceeded' ? 'RATE_LIMITED' : 'PROVIDER_UNAVAILABLE' };
       this.receipts.set(messageId, d);
       return d;
-    });
+    }, expoTimeout));
   }
 
   async getDelivery(messageId: string): Promise<Delivery> {
     const known = this.receipts.get(messageId);
     if (!known) return this.readUnheld(messageId);
     if (known.status !== 'queued') return known;
-    let res: Response;
-    try {
-      res = await this.fetchReceipts(messageId);
-    } catch {
-      return known;
-    }
-    if (!res.ok) return known;
-    const body = (await res.json()) as { data?: Record<string, ExpoReceipt> };
-    const r = body.data?.[messageId];
-    if (!r) return known;
-    const d = fromReceipt(messageId, r);
-    this.receipts.set(messageId, d);
-    return d;
+    return withinLimit(this.timeoutMs, async (signal): Promise<Delivery> => {
+      let res: Response;
+      try {
+        res = await this.fetchReceipts(messageId, signal);
+      } catch {
+        return known;
+      }
+      if (!res.ok) return known;
+      const body = (await res.json()) as { data?: Record<string, ExpoReceipt> };
+      const r = body.data?.[messageId];
+      if (!r) return known;
+      const d = fromReceipt(messageId, r);
+      this.receipts.set(messageId, d);
+      return d;
+    }, () => known);
   }
 
   /**
@@ -102,24 +114,26 @@ export class ExpoPushNotifyAdapter implements NotifyPort {
    */
   private async readUnheld(messageId: string): Promise<Delivery> {
     if (!EXPO_TICKET_ID.test(messageId)) throw new NotifyError('UNKNOWN_MESSAGE', 'Unknown message id');
-    let res: Response;
-    try {
-      res = await this.fetchReceipts(messageId);
-    } catch {
-      throw new NotifyError('PROVIDER_UNAVAILABLE', 'Expo push unreachable');
-    }
-    if (!res.ok) throw new NotifyError('PROVIDER_UNAVAILABLE', `Expo push returned ${res.status}`);
-    let body: { data?: Record<string, ExpoReceipt> };
-    try {
-      body = (await res.json()) as typeof body;
-    } catch {
-      throw new NotifyError('PROVIDER_UNAVAILABLE', 'Expo push returned an unreadable receipt answer');
-    }
-    const r = body.data?.[messageId];
-    if (!r) throw new NotifyError('UNKNOWN_MESSAGE', 'Expo push holds no receipt for this message id');
-    const d = fromReceipt(messageId, r);
-    this.receipts.set(messageId, d);
-    return d;
+    return withinLimit(this.timeoutMs, async (signal): Promise<Delivery> => {
+      let res: Response;
+      try {
+        res = await this.fetchReceipts(messageId, signal);
+      } catch {
+        throw new NotifyError('PROVIDER_UNAVAILABLE', 'Expo push unreachable');
+      }
+      if (!res.ok) throw new NotifyError('PROVIDER_UNAVAILABLE', `Expo push returned ${res.status}`);
+      let body: { data?: Record<string, ExpoReceipt> };
+      try {
+        body = (await res.json()) as typeof body;
+      } catch {
+        throw new NotifyError('PROVIDER_UNAVAILABLE', 'Expo push returned an unreadable receipt answer');
+      }
+      const r = body.data?.[messageId];
+      if (!r) throw new NotifyError('UNKNOWN_MESSAGE', 'Expo push holds no receipt for this message id');
+      const d = fromReceipt(messageId, r);
+      this.receipts.set(messageId, d);
+      return d;
+    }, expoTimeout);
   }
 
   /** T-1670: the headers of every Expo request (send and getReceipts). The access token goes only here, and only when configured. */
@@ -127,8 +141,8 @@ export class ExpoPushNotifyAdapter implements NotifyPort {
     return { 'content-type': 'application/json', accept: 'application/json', ...(this.opts.accessToken ? { authorization: `Bearer ${this.opts.accessToken}` } : {}) };
   }
 
-  private fetchReceipts(messageId: string): Promise<Response> {
-    return this.fetchImpl(`${this.base}/getReceipts`, { method: 'POST', headers: this.headers(), body: JSON.stringify({ ids: [messageId] }) });
+  private fetchReceipts(messageId: string, signal: AbortSignal): Promise<Response> {
+    return this.fetchImpl(`${this.base}/getReceipts`, { method: 'POST', headers: this.headers(), body: JSON.stringify({ ids: [messageId] }), signal });
   }
 }
 

@@ -36,7 +36,7 @@ their own flag checks.
 | Job | Module | Cycle |
 | --- | --- | --- |
 | `card-token-events` | `cards/token-events` | 30 s |
-| `outbox-publish` | `apps/api` `transfers/outbox` (T-0687), then `notify/webhook-delivery`: due outbound webhooks, at most 20 a run and ten at a time with 3 s each, while `webhooks.outbound` is on and `PROVIDER_EVENTS=in-house`; retried on the ladder of REQ-NOT-002 (T-1826) | 10 s |
+| `outbox-publish` | `apps/api` `transfers/outbox` (T-0687), then `notify/webhook-delivery`: due outbound webhooks, at most 20 a run and ten at a time with 3 s each, while `webhooks.outbound` is on and `PROVIDER_EVENTS=in-house`; retried on the ladder of REQ-NOT-002 (T-1826); a delivery whose signing secret cannot be read keeps its place and is due again after a minute (`deferred`, T-1992) | 10 s |
 | `load-sweep` | `wallet/load-workflow` | 1 min |
 | `send-sweep` | `p2p/send-workflow` | 1 min |
 | `payout-sweep` | `payouts/payout-workflow` | 1 min |

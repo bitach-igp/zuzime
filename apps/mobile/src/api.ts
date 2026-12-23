@@ -138,6 +138,19 @@ export interface SocialApi {
   exchange(input: { code: string; verifier: string }): Promise<Schemas['SocialSignInSession']>;
 }
 
+export type SignInMethods = Schemas['SignInMethods'];
+/** T-1920 (REQ-AUTH-013): Apple and Google as ways into the signed-in member's account. */
+export interface SignInMethodsApi {
+  /** FEATURE_OFF 404 while the feature is off, except to a member who still has a link: then `canLink` is false. */
+  list(): Promise<SignInMethods>;
+  /** Takes a passkey step-up. The provider's address, for this member, session and device. */
+  start(input: { provider: SocialProvider; challenge: string }): Promise<Schemas['SocialSignInStart']>;
+  /** Makes the link: no step-up, and the code is good once. */
+  complete(input: { code: string; verifier: string }): Promise<SignInMethods>;
+  /** Takes a passkey step-up. A provider that is not linked is a success too. */
+  remove(provider: SocialProvider): Promise<void>;
+}
+
 export interface ClubApi {
   listCatalogue(): Promise<{ items: readonly CatalogueItem[] }>;
   createAddonOrder(input: { sku: string }, idempotencyKey: string): Promise<AddonOrder>;
@@ -186,6 +199,8 @@ export interface CardsApi {
   setStatus(id: string, status: 'frozen' | 'active' | 'closed', idempotencyKey: string, reason?: 'lost' | 'stolen' | 'damaged' | 'other'): Promise<Card>;
   updateControls(id: string, patch: CardControlsPatch, idempotencyKey: string): Promise<Card>;
   orderPhysical(shipTo: ShipTo, idempotencyKey: string): Promise<Card>;
+  /** T-1777: a new virtual card in place of the one closed last. The same key answers the same card. */
+  replaceVirtual(idempotencyKey: string): Promise<Card>;
   activate(id: string, last4: string, idempotencyKey: string): Promise<Card>;
   detailsToken(id: string): Promise<{ token: string; expiresAt: string }>;
   startProvisioning(id: string, wallet: 'apple' | 'google', deviceId: string, clientData: Record<string, string>, idempotencyKey: string): Promise<ProvisioningPayload>;
@@ -219,7 +234,7 @@ export interface StatusApi {
   get(): Promise<ServiceStatus>;
 }
 
-/** The name others see when they pay the member (T-0531): "Avi E.". Only the first name and last initial are kept. */
+/** The name others see when they pay the member or are paid by them (T-0531): "Avi E.". Only the first name and last initial are kept. */
 export interface DisplayNameApi {
   get(): Promise<DisplayName>;
   set(firstName: string, lastName?: string): Promise<DisplayName>;
@@ -594,6 +609,7 @@ export interface Api {
   agent: AgentApi;
   auth: AuthApi;
   social: SocialApi;
+  signInMethods: SignInMethodsApi;
   club: ClubApi;
   help: HelpApi;
   kyc: KycApi;
@@ -666,6 +682,12 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
       start: ({ provider, challenge }) => client.post('/auth/social/start', { body: { provider, deviceId: session.deviceId(), challenge } }),
       exchange: ({ code, verifier }) => client.post('/auth/social/exchange', { body: { code, verifier, deviceId: session.deviceId() } }),
     },
+    signInMethods: {
+      list: () => client.get('/me/sign-in-methods'),
+      start: ({ provider, challenge }) => client.post('/me/social-links', { body: { provider, challenge } }),
+      complete: ({ code, verifier }) => client.post('/me/social-links/complete', { body: { code, verifier } }),
+      remove: (provider) => client.delete('/me/social-links/{provider}', { path: { provider } }),
+    },
     club: {
       listCatalogue: () => client.get('/catalogue'),
       createAddonOrder: ({ sku }, idempotencyKey) => client.post('/addon-orders', { body: { sku, quantity: 1 }, idempotencyKey }),
@@ -687,6 +709,7 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
       setStatus: (id, status, idempotencyKey, reason) => client.post('/cards/{id}/status', { path: { id }, body: { status, ...(reason ? { reason } : {}) }, idempotencyKey, ...(status === 'frozen' ? {} : { stepUp: true as const }) }),
       updateControls: (id, patch, idempotencyKey) => client.patch('/cards/{id}/controls', { path: { id }, body: patch, idempotencyKey }),
       orderPhysical: (shipTo, idempotencyKey) => client.post('/cards/physical', { body: { shipTo }, idempotencyKey }),
+      replaceVirtual: (idempotencyKey) => client.post('/cards/virtual', { idempotencyKey, stepUp: true as const }),
       activate: (id, last4, idempotencyKey) => client.post('/cards/{id}/activate', { path: { id }, body: { last4 }, idempotencyKey }),
       detailsToken: (id) => client.post('/cards/{id}/details-token', { path: { id } }),
       startProvisioning: (id, wallet, deviceId, clientData, idempotencyKey) => client.post('/cards/{id}/provisioning/{wallet}', { path: { id, wallet }, body: { deviceId, clientData }, idempotencyKey }),

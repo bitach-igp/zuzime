@@ -233,7 +233,7 @@ export const noLock: JobLock = { withLock: async (_job, fn) => ({ ran: true, val
  * the outbox drain's `published` and `failed` (T-0687) and its webhook delivery counts (T-1826) ride the same way, and so do a `skipped` reason word
  * (T-1483) and the class of a `deliveryError`, as `error`. Only those keys are copied, never anything else a result carries.
  */
-const COUNTS = ['vendorReads', 'published', 'failed', 'delivered', 'retried', 'exhausted', 'unrecorded'] as const;
+const COUNTS = ['vendorReads', 'published', 'failed', 'delivered', 'retried', 'exhausted', 'unrecorded', 'deferred'] as const;
 
 function countsOf(value: unknown): Record<string, number | string> {
   const v = typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};

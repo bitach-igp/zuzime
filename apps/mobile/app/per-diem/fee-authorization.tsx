@@ -31,14 +31,14 @@ export function FeeAuthorizationView({ model }: { model: FeeAuthorizationModel }
 
   if (s.mode === 'loading') {
     return (
-      <Screen title={title} testID="screen-fee-auth">
+      <Screen writing={s.busy} title={title} testID="screen-fee-auth">
         <Skeleton />
       </Screen>
     );
   }
   if (s.mode === 'withdrawn') {
     return (
-      <Screen title={title} testID="screen-fee-auth-withdrawn">
+      <Screen writing={s.busy} title={title} testID="screen-fee-auth-withdrawn">
         <EmptyState title={title} body={t('feeAuth.withdrawn', locale)} />
       </Screen>
     );
@@ -47,13 +47,13 @@ export function FeeAuthorizationView({ model }: { model: FeeAuthorizationModel }
   if (s.mode === 'off' || s.mode === 'missing' || !s.agreement) {
     if (s.mode === 'error') {
       return (
-        <Screen title={title} testID="screen-fee-auth-error" footer={<Button label={t('feeAuth.retry', locale)} onPress={() => void model.load()} testID="fee-auth-retry" />}>
+        <Screen writing={s.busy} title={title} testID="screen-fee-auth-error" footer={<Button label={t('feeAuth.retry', locale)} onPress={() => void model.load()} testID="fee-auth-retry" />}>
           <Banner tone="danger" body={t(s.error ?? 'feeAuth.error', locale)} testID="fee-auth-error" />
         </Screen>
       );
     }
     return (
-      <Screen title={title} testID="screen-fee-auth-off">
+      <Screen writing={s.busy} title={title} testID="screen-fee-auth-off">
         <EmptyState title={title} body={t('feeAuth.off', locale)} />
       </Screen>
     );
@@ -65,7 +65,7 @@ export function FeeAuthorizationView({ model }: { model: FeeAuthorizationModel }
   const grantedOn = s.live ? new Date(s.live.grantedAt).toLocaleDateString(intlLocale(locale), { day: 'numeric', month: 'long', year: 'numeric' }) : undefined;
 
   return (
-    <Screen title={title} testID="screen-fee-auth">
+    <Screen writing={s.busy} title={title} testID="screen-fee-auth">
       {s.placeholder ? <Banner tone="warning" body={t('feeAuth.draft', locale)} testID="fee-auth-draft" /> : null}
       {s.changed ? <Banner tone="info" body={t('feeAuth.changed', locale)} testID="fee-auth-changed" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="fee-auth-error" /> : null}
@@ -118,7 +118,7 @@ function WithdrawOnly({ model }: { model: FeeAuthorizationModel }) {
   const feeLine = a.fee.minor === 0n ? t('feeAuth.noFee', locale) : t('feeAuth.fee', locale, { amount: fmt(a.fee, locale) });
   const grantedOn = new Date(s.live.grantedAt).toLocaleDateString(intlLocale(locale), { day: 'numeric', month: 'long', year: 'numeric' });
   return (
-    <Screen title={t('feeAuth.title', locale)} testID="screen-fee-auth">
+    <Screen writing={s.busy} title={t('feeAuth.title', locale)} testID="screen-fee-auth">
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="fee-auth-error" /> : null}
       <Txt tone="secondary">{t('feeAuth.withdrawOnlyIntro', locale)}</Txt>
       <Card>

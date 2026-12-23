@@ -26,6 +26,7 @@ import { PERDIEM_ACCOUNT_REF } from '../wallet/member-accounts.ts';
 import { StaticFlags } from './capabilities.ts';
 import { FundingLinkInvites, type FundingLinkInviteDeps } from './funding-link-invites.ts';
 import { FundingLinks } from './funding-links.ts';
+import { webLinks } from '../web-links.ts';
 
 const url = process.env['TEST_PG_URL'];
 /** CI's `postgres` job sets both: the owner URL (seeds, `pg_stat_activity`) and `club_app`'s (the services under test). */
@@ -116,10 +117,10 @@ run('T-1388 funding-link races (R2 reworked by T-1398) on real Postgres (two con
   const names = { get: async () => ({}), getMany: async () => new Map() };
 
   const invites = (db: Database): FundingLinkInvites =>
-    new FundingLinkInvites({ db, notify, flags, displayNames: names, links: new FundingLinks({ db, flags }), kyc, audit: new AuditService(db), rate: { checkKey: async () => undefined } } satisfies FundingLinkInviteDeps);
+    new FundingLinkInvites({ db, webLinks: webLinks({ production: false }), notify, flags, displayNames: names, links: new FundingLinks({ db, flags }), kyc, audit: new AuditService(db), rate: { checkKey: async () => undefined } } satisfies FundingLinkInviteDeps);
   const perDiem = (db: Database): PerDiemFunderService => new PerDiemFunderService({ db, flags, links: new FundingLinks({ db, flags }), kyc, displayNames: names, audit: new AuditService(db), provider: PROVIDER });
   const funderLink = (db: Database, institutionId: string): InstitutionFunderLink =>
-    new InstitutionFunderLink({ db, notify, flags, audit: new AuditService(db), staffOf: async () => ({ institutionId, role: 'finance' }) });
+    new InstitutionFunderLink({ db, webLinks: webLinks({ production: false }), notify, flags, audit: new AuditService(db), staffOf: async () => ({ institutionId, role: 'finance' }) });
 
   /**
    * Starts `first` (the side named `holder`) and waits until it holds its barrier, then starts `second` (the side named `waiter`) and waits until that side's own

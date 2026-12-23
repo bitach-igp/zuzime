@@ -8,6 +8,7 @@ import { onAppActive } from '../../src/app-active.ts';
 import { pendingLoad } from '../../src/pending-load.ts';
 import { useSession } from '../../src/session.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
+import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { useNow } from '../../src/clock.ts';
 import { Banner, Button, Card, Screen, Skeleton, TextField, Toggle, Txt } from '../../src/components/index.ts';
 import { t, useLocale, type Locale } from '../../src/i18n.ts';
@@ -69,6 +70,9 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
     const id = setInterval(() => model.tick(), 1000);
     return () => clearInterval(id);
   }, [model, s.quote, expiring]);
+  // A receipt ends the flow (T-1958): the way out leaves nothing of it behind. While a payment is pending, back stays ordinary.
+  const done = !s.pending && s.receipt !== undefined;
+  const leave = useFlowEnd(done ? { href: FLOW_HOME } : {});
 
   if (s.mode === 'loading') {
     return (
@@ -86,8 +90,11 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
   const offered = offeredMethods(s);
   const footer = s.pending ? (
     <Button label={t('fund.hosted.check', locale)} onPress={() => void model.checkPending()} loading={s.busy} testID="fund-hosted-check" />
-  ) : s.receipt ? (
-    <Button label={t('fund.again', locale)} variant="secondary" onPress={model.startOver} testID="fund-again" />
+  ) : done ? (
+    <>
+      <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" />
+      <Button label={t('fund.again', locale)} variant="secondary" onPress={model.startOver} testID="fund-again" />
+    </>
   ) : s.held ? (
     <Button label={t('fund.hosted.check', locale)} onPress={() => void model.checkPending()} loading={s.busy} testID="fund-hosted-check" />
   ) : !s.method ? undefined : needsQuote ? (
@@ -97,7 +104,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
   );
 
   return (
-    <Screen title={t('fund.title', locale)} subtitle={t('fund.subtitle', locale)} testID="screen-add-money" footer={footer}>
+    <Screen writing={s.sending === true} title={t('fund.title', locale)} subtitle={t('fund.subtitle', locale)} testID="screen-add-money" footer={footer}>
       {s.needsStepUp ? <Banner tone="info" body={t('fund.stepUp', locale)} testID="fund-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fund-error" /> : null}
       {s.notice ? <Banner tone="warning" body={t(s.notice.key, locale, s.notice.vars)} testID="fund-notice" /> : null}
@@ -117,7 +124,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
         </Card>
       ) : s.receipt ? (
         <Card testID="fund-receipt">
-          <Txt variant="title2">{t('fund.receipt.title', locale)}</Txt>
+          <Txt variant="title2">{t(s.receipt.state === 'processing' ? 'fund.receipt.processingTitle' : 'fund.receipt.title', locale)}</Txt>
           <Txt testID="fund-receipt-paid">{t('fund.receipt.paid', locale, { paid: fmt(s.receipt.paid, locale) })}</Txt>
           <Txt testID="fund-receipt-credited">{t('fund.receipt.credited', locale, { credited: fmt(s.receipt.credited, locale) })}</Txt>
           {s.receipt.rateVersion !== undefined ? <Txt tone="secondary">{t('fund.receipt.rate', locale, { version: s.receipt.rateVersion })}</Txt> : null}

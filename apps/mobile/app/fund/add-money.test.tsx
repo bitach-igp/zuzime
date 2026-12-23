@@ -4,10 +4,13 @@
 // Behaviour lives in add-money.model.test.ts.
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type * as ReactNative from 'react-native';
 import type { FundApi, FundMember, Load } from '../../src/api.ts';
 import { recordingOpener } from '../../src/linking.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { FlowEndContext, type FlowEnd } from '../../src/flow-end.ts';
+import { createStore } from '../../src/model.ts';
 import { ApiProvider, type Api } from '../../src/api.ts';
 import { OpenerProvider } from '../../src/linking.ts';
 import { SessionProvider, memorySession } from '../../src/session.ts';
@@ -44,6 +47,32 @@ function mount(load: Load | (() => Load), opts: { ach?: boolean; locale?: Locale
 }
 
 afterEach(cleanup);
+
+// The phone's own back, which react-native-web does not have. The platform is the web's until a test says otherwise.
+const phone = vi.hoisted(() => ({ os: 'web', listeners: [] as (() => boolean | null | undefined)[] }));
+vi.mock('react-native', async (orig) => {
+  const real = await orig<typeof ReactNative>();
+  return {
+    ...real,
+    Platform: {
+      ...real.Platform,
+      get OS() {
+        return phone.os;
+      },
+    },
+    BackHandler: {
+      addEventListener: (_: string, l: () => boolean) => {
+        phone.listeners.push(l);
+        return { remove: () => void phone.listeners.splice(phone.listeners.indexOf(l), 1) };
+      },
+    },
+  };
+});
+const pressPhoneBack = async () => {
+  let taken = false;
+  await act(async () => void (taken = [...phone.listeners].reverse().some((l) => l() === true)));
+  return taken;
+};
 
 describe('P07 add money screen (T-0524)', () => {
   it('shows the form, then the receipt with what was paid and credited', async () => {
@@ -88,6 +117,20 @@ describe('P07 add money screen (T-0524)', () => {
     await act(async () => model.setAmount('25'));
     await act(async () => model.confirm());
     expect(screen.getByTestId('fund-receipt-processing')).toBeTruthy();
+  });
+
+  it.each(['en', 'he'] as const)('a processing receipt does not say the money was added; a settled one does (%s)', async (locale) => {
+    for (const [state, title] of [['requires_action', 'fund.receipt.processingTitle'], ['settled', 'fund.receipt.title']] as const) {
+      const model = mount({ id: 'l1', amount: { minor: '2500', currency: 'USD' }, state, ...(state === 'requires_action' ? { clientSecret: 's' } : {}) }, { locale });
+      await screen.findByTestId('fund-amount');
+      await act(async () => model.setMethod('card'));
+      await act(async () => model.setAmount('25'));
+      await act(async () => model.confirm());
+      const card = screen.getByTestId('fund-receipt');
+      expect(card.textContent).toContain(COPY[locale][title]);
+      if (state === 'requires_action') expect(card.textContent).not.toContain(COPY[locale]['fund.receipt.title']);
+      cleanup();
+    }
   });
 
   it('links to auto-reload (T-0525)', async () => {
@@ -369,5 +412,109 @@ describe('TST-WAL-002 return and expiry on the screen (T-1770)', () => {
     await to('visible');
     expect(keys).toHaveLength(2);
     pendingLoad.clear();
+  });
+});
+
+describe('TST-WAL-002 the end of adding money (T-1958)', () => {
+  afterEach(() => {
+    phone.os = 'web';
+    phone.listeners.length = 0;
+  });
+  const HOME = '/(tabs)/home';
+  const settled: Load = { id: 'l1', amount: { minor: '5000', currency: 'USD' }, state: 'settled' };
+
+  /** A screen over the given store of pending payments, with something behind it, as the member reaches it. */
+  function open(answer: () => Load, pending: PendingLoadStore, locale: Locale = 'en') {
+    const calls: string[] = [];
+    const router = memoryRouter(HOME);
+    router.push('/fund/add-money');
+    const end = createStore<FlowEnd | undefined>(undefined);
+    const model = createAddMoneyModel({
+      fund: { members: async () => [{ partyId: 'p1', self: true }], createLoad: async (_, key) => (calls.push(key), answer()) },
+      fx: { quote: async () => Promise.reject(new Error('no quote')) },
+      capabilities: async () => ({ features: { 'funding.ach': true } }),
+      paymentSheet: { present: async () => 'completed' as const },
+      opener: recordingOpener(),
+      newKey: () => 'key-00000001',
+      now: () => NOW,
+      pending,
+      partyId: () => 'p1',
+    });
+    const view = render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={router}>
+          <FlowEndContext.Provider value={end}>
+            <AddMoneyView model={model} />
+          </FlowEndContext.Provider>
+        </RouterProvider>
+      </LocaleProvider>,
+    );
+    return { model, router, end, calls, view };
+  }
+  async function receipt(pending = createPendingLoadStore(), locale: Locale = 'en') {
+    const s = open(() => settled, pending, locale);
+    await screen.findByTestId('fund-amount');
+    await act(async () => s.model.setMethod('card'));
+    await act(async () => s.model.setAmount('50'));
+    await act(async () => s.model.confirm());
+    await screen.findByTestId('fund-receipt');
+    return s;
+  }
+
+  it.each(['en', 'he'] as const)('the receipt has Done to Home, and Add again beside it (%s)', async (locale) => {
+    const s = await receipt(createPendingLoadStore(), locale);
+    expect(screen.getByTestId('flow-done').textContent).toBe(COPY[locale]['common.done']);
+    expect(screen.getByTestId('fund-again')).toBeTruthy();
+    expect(s.end.get()).toEqual({ href: HOME, blocked: false });
+    await act(async () => void fireEvent.click(screen.getByTestId('flow-done')));
+    expect(s.router.history).toEqual([HOME]);
+  });
+
+  it("the phone's back on the receipt goes where Done does", async () => {
+    phone.os = 'android';
+    const s = await receipt();
+    expect(await pressPhoneBack()).toBe(true);
+    expect(s.router.history).toEqual([HOME]);
+  });
+
+  it('coming back after the receipt makes no second load', async () => {
+    const pending = createPendingLoadStore();
+    const first = await receipt(pending);
+    first.view.unmount();
+    const again = open(() => settled, pending);
+    await screen.findByTestId('fund-amount');
+    expect(screen.queryByTestId('flow-done')).toBeNull();
+    expect(again.end.get()).toBeUndefined();
+    expect(first.calls.length + again.calls.length).toBe(1);
+  });
+
+  it('Add again returns the form, with ordinary back', async () => {
+    const s = await receipt();
+    await act(async () => void fireEvent.click(screen.getByTestId('fund-again')));
+    expect(screen.getByTestId('fund-amount')).toBeTruthy();
+    expect(screen.queryByTestId('flow-done')).toBeNull();
+    expect(s.end.get()).toBeUndefined();
+  });
+
+  it('a hosted payment being waited for has Check, ordinary back, and is found on return', async () => {
+    phone.os = 'android';
+    const pending = createPendingLoadStore();
+    const page = (): Load => ({ ...settled, state: 'requires_action', action: { type: 'payment_page', url: 'https://pay.simulator.invalid/l1' } });
+    const first = open(page, pending);
+    await screen.findByTestId('fund-amount');
+    await act(async () => first.model.setMethod('hosted'));
+    await act(async () => first.model.setAmount('50'));
+    await act(async () => first.model.setConsent(true));
+    await act(async () => first.model.confirm());
+    expect(screen.getByTestId('fund-hosted-check')).toBeTruthy();
+    expect(screen.queryByTestId('flow-done')).toBeNull();
+    expect(first.end.get()).toBeUndefined();
+    expect(await pressPhoneBack()).toBe(false);
+    first.router.back();
+    expect(first.router.history).toEqual([HOME]);
+    first.view.unmount();
+    const again = open(page, pending);
+    await screen.findByTestId('fund-hosted-pending');
+    expect(again.calls).toEqual(['key-00000001']);
   });
 });
