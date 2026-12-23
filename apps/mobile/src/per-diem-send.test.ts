@@ -1738,7 +1738,7 @@ const nearFixed = fc.tuple(fc.constantFrom(...FIXED.map(([, steps]) => steps)), 
 
 describe('TST-PAY-005 any order of taps, answers, closed screens, restarts, sign-outs, tabs and store faults (T-1937)', () => {
   it('never starts an unwarned second payment, and never leaves the member without a way out', { timeout: 240_000 }, async () => {
-    await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 30, size: 'max' }), play), { numRuns: 4000 });
+    await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 30, size: 'max' }), (steps) => play(steps)), { numRuns: 4000 });
   });
 
   it.each(FIXED)('%s', async (_, steps) => {
@@ -1750,10 +1750,10 @@ describe('TST-PAY-005 any order of taps, answers, closed screens, restarts, sign
   });
 
   it('nor in any order a few steps away from those', { timeout: 240_000 }, async () => {
-    await fc.assert(fc.asyncProperty(nearFixed, play), { numRuns: 5000 });
+    await fc.assert(fc.asyncProperty(nearFixed, (steps) => play(steps)), { numRuns: 5000 });
   });
 
   it('nor when two tabs take turns closing and sending', { timeout: 240_000 }, async () => {
-    await fc.assert(fc.asyncProperty(fc.array(exchange, { minLength: 8, maxLength: 16, size: 'max' }), play), { numRuns: 20_000 });
+    await fc.assert(fc.asyncProperty(fc.array(exchange, { minLength: 8, maxLength: 16, size: 'max' }), (steps) => play(steps)), { numRuns: 20_000 });
   });
 });

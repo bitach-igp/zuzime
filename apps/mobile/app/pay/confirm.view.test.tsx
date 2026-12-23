@@ -399,7 +399,7 @@ describe.each(['en', 'he'] as const)('M15 from a per-diem (T-1933, %s)', (locale
     await diemSheet(locale, {}, { d: t.d, sends: t.d.run() });
     expect(screen.queryByTestId('diem-retry')).toBeNull();
     await press('diem-check');
-    expect(screen.getByTestId('diem-kept').textContent).toBe(`${copy['pay.perDiem.earlierUnknown']} ${copy['pay.perDiem.nothing']}`);
+    expect(screen.getByTestId('diem-kept').textContent).toBe(`${copy['pay.perDiem.earlierUnknown']} ${copy['pay.perDiem.nothing']} ${copy['pay.perDiem.lookFirst']}`);
     await press('diem-dismiss');
     expect(screen.queryByTestId('diem-kept')).toBeNull();
   });
