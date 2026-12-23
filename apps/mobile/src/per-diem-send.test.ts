@@ -562,10 +562,19 @@ describe('TST-PAY-005 one key for one intent (T-1937)', () => {
 
   it('after "closed" the next send has a new key', async () => {
     const { w, t, key } = await lostSend();
-    expect(await t.sends.checkAndStop()).toEqual({ kind: 'nothing_sent' });
+    // On web another tab may have been at this key, so the member is asked to look first (T-1974).
+    expect(await t.sends.checkAndStop()).toEqual({ kind: 'nothing_sent', lookFirst: true });
     await seen(t);
     await t.sends.send(A());
     expect(w.moneyCalls().at(-1)!.key).not.toBe(key);
+  });
+
+  it('a phone has no other tab: "Check and stop" says plainly that nothing was sent', async () => {
+    const w = world();
+    const t = w.tab({ locks: 'phone' });
+    w.answer.send = 'lost';
+    await t.sends.send(A());
+    expect(await t.sends.checkAndStop()).toEqual({ kind: 'nothing_sent' });
   });
 
   it('a failed, refused or lost "Check and stop" can be pressed again', async () => {
@@ -1453,6 +1462,23 @@ async function play(steps: readonly Step[]) {
 describe('TST-PAY-005 any order of taps, answers, closed screens, restarts, sign-outs, tabs and store faults (T-1937)', () => {
   it('never starts an unwarned second payment, and never leaves the member without a way out', { timeout: 240_000 }, async () => {
     await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 30, size: 'max' }), play), { numRuns: 4000 });
+  });
+
+  /** Tab 0 gets no answer; tab 1 stops the key while the store takes no write, then the member pays from the purse. */
+  const unwritten: Step[] = [
+    { do: 'send', tab: 0, intent: 1, how: 'request late', dismiss: false },
+    { do: 'fault', fault: 'write', on: true },
+    { do: 'stop', tab: 1, how: 'answer', dismiss: true },
+    { do: 'purse', tab: 1, intent: 1 },
+  ];
+  const ask: Step = { do: 'stop', tab: 0, how: 'answer', dismiss: false };
+
+  it('a key another tab stopped and could not write off: the first tab is not told plainly that nothing was sent (T-1974)', async () => {
+    await play([...unwritten, ask]);
+  });
+
+  it('nor once the store takes writes again, when nothing on the record says another tab was there (T-1974)', async () => {
+    await play([...unwritten, { do: 'fault', fault: 'write', on: false }, ask]);
   });
 
   it('nor when two tabs take turns closing and sending', { timeout: 240_000 }, async () => {

@@ -42,7 +42,7 @@ export interface Kept {
 /** What one press led to. */
 export type SendOutcome =
   | { kind: 'sent'; send: PerDiemSend; lookFirst?: true }
-  /** Said only when no key is open. `lookFirst`: the record had moved on, so the activity list is worth a look before sending. */
+  /** Said only when no key is open. `lookFirst`: the record had moved on, or on web may have, so look at the activity list first. */
   | { kind: 'nothing_sent'; problem?: ApiProblem; lookFirst?: true }
   /** One key is settled with nothing sent under it, and another is still unanswered. */
   | { kind: 'one_settled' }
@@ -126,7 +126,7 @@ interface Member {
   busy: boolean;
   /** Not acknowledged, oldest first. `key`: still on the record until then. */
   kept: (Kept & { key?: string })[];
-  /** A key was settled after the record had moved on; said with the answer that leaves no key open. */
+  /** A key was settled and the record had moved on, or on web may have; said with the answer that leaves no key open. */
   moved: boolean;
 }
 
@@ -373,7 +373,12 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
         if (!held) return { kind: 'nothing_to_do' };
         try {
           const answer = await api.closeSendKey(held.key, partyId);
-          if (answer.closed) return nothing(partyId, held.key);
+          if (answer.closed) {
+            // On web another tab may have stopped this key already. Where it could not write the record, nothing here says so, and
+            // the member may have paid from the purse since: a plain "nothing was sent" is for a phone, which has no other tab.
+            if (locks !== 'one_screen') m.moved = true;
+            return nothing(partyId, held.key);
+          }
           return answered(partyId, held.key, { kind: 'sent', send: answer.send });
         } catch (e) {
           const problem = definiteRefusal(e);
