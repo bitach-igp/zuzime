@@ -152,7 +152,10 @@ export function createUnansweredAsks(): UnansweredAsks {
   };
   const leave = ({ member, kind, intent, key }: OpenAsk, word?: string) => {
     const { items, landed } = store.get();
-    store.set({ items, landed: [...landed, { member, kind, intent, key, word }].slice(-MAX_OPEN) });
+    // The limit is each kind's own, so that a word of one kind is never pushed out by another's.
+    const ofKind = landed.filter((x) => x.kind === kind);
+    const oldest = ofKind.length >= MAX_OPEN ? ofKind[0] : undefined;
+    store.set({ items, landed: [...landed.filter((x) => x !== oldest), { member, kind, intent, key, word }] });
   };
   const told = (key: string) => {
     const { items, landed } = store.get();

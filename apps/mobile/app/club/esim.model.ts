@@ -140,9 +140,12 @@ let newestScreen = 0;
 export const heldPurchases = createStore<{ orders: readonly HeldOrder[]; open?: string | undefined }>({ orders: [] });
 let purchases = 0;
 let signOuts = 0;
+/** Orders "Installed" has dropped: a late second answer about one does not bring it back. */
+const installedOrders = new Set<string>();
 /** For a sign-out: an answer that arrives after it is not kept. */
 export const forgetEsimPurchase = (): void => {
   signOuts += 1;
+  installedOrders.clear();
   heldPurchases.set({ orders: [] });
 };
 
@@ -302,7 +305,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       const seen = new Set(before.filter((h) => !h.unseen).map((h) => h.n));
       heldPurchases.set({ orders: before });
       const hold = (order: OrderView, unseen: boolean) => {
-        if (signedIn !== signOuts) return;
+        if (signedIn !== signOuts || (unseen && installedOrders.has(order.id))) return;
         const cur = heldPurchases.get();
         const known = cur.orders.find((h) => h.order.id === order.id);
         // Only a new order with its install details takes the place of those seen before it, never of the one the member opened.
@@ -310,7 +313,8 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
         const rest = cur.orders.filter((h) => h.order.id !== order.id && !(replaces && seen.has(h.n) && h.order.id !== cur.open));
         // By the order of asking: an older answer that arrives last never takes a newer order's place.
         const entry = { order, sku, n: known?.n ?? n, unseen: unseen && (known?.unseen ?? true) };
-        heldPurchases.set({ orders: [...rest, entry].sort((a, b) => b.n - a.n), ...(unseen ? { open: cur.open } : {}) });
+        // Answered in front of the member, it is the order the install screen shows, whatever was asked after it.
+        heldPurchases.set({ orders: [...rest, entry].sort((a, b) => b.n - a.n), open: unseen ? cur.open : order.id });
       };
       const plan = s.checkout.plan.title;
       const quoted = checkoutKey;
@@ -382,6 +386,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       // Where the member lands: the usage screen, or the club. Nothing of the purchase stays behind it (T-1958).
       const to = iccid ? href('/club/esim/usage', { iccid }) : '/club';
       const id = store.get().order?.id;
+      if (id) installedOrders.add(id);
       heldPurchases.set({ ...heldPurchases.get(), orders: heldPurchases.get().orders.filter((h) => h.order.id !== id), open: undefined });
       finish(deps.router, '/club');
       if (to !== '/club') deps.router.push(to);
