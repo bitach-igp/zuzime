@@ -1348,3 +1348,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2017](T-2017.md) | AUTH | A stored passkey keeps its account (after T-2016; reviewer-money) | REQ-AUTH-001, REQ-AUTH-003, REQ-AUTH-006 | phase 1 · BUILT 2026-12-23 (#1432). |
 | [T-1968](T-1968.md) | FX | A conversion's reserve that a ledger correction returned counts as returned everywhere (after T-1966; reviewer-money) | REQ-FX-001, REQ-LED-001 | phase 1 · CODED 2026-12-23 (#1414); the review is owed. Was: READY |
 | [T-1972](T-1972.md) | UX | The eSIM usage read and two card paths: what is shown, and where Back leads (after T-1950; reviewer-money) | REQ-ESIM-001, REQ-CRD-001, REQ-CRD-005, REQ-UX-001 | phase 1 · READY 2026-12-23 (build-ready). |
+| [T-2022](T-2022.md) | OPS | The worker's app seals, opens and indexes personal data under the configured keys (after T-0022, T-0024; reviewer-money) | — | phase 1 · READY 2026-12-23 (build-ready). |
