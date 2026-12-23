@@ -176,10 +176,11 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
     const m = member(partyId);
     let record = openSends.open(partyId);
     if (record.state !== 'open') return record;
-    if (!m.done.has(record.key)) {
-      if (!m.open.has(record.key)) m.open.set(record.key, { key: record.key, unanswered: true });
-    } else if (locked && !m.kept.some((k) => k.key === record.key)) {
-      openSends.settle(partyId, record.key);
+    const { key } = record;
+    if (!m.done.has(key)) {
+      if (!m.open.has(key)) m.open.set(key, { key, unanswered: true });
+    } else if (locked && !m.kept.some((k) => k.key === key)) {
+      openSends.settle(partyId, key);
       record = openSends.open(partyId);
     }
     return record;
