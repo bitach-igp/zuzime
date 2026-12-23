@@ -1,9 +1,10 @@
 // How a notice is read from the source (T-1848, T-1849, REQ-NOT-001): each object literal that has `data` beside a `template` or a `locale`, and
-// each message given to `notify.send(`. For tests and tools; nothing in the running service imports it.
+// each message given to `notify.send(` or `noticeGate.send(`. For tests and tools; nothing in the running service imports it.
 // Two readings. `keys` and `problems`: the data of the notice and what `amount-scan.test.ts` refuses in it. `sends`: each template on each channel
 // with the data keys that very call passes, which `copy.test.ts` and `staff-mail-templates.test.ts` hold the copy to.
 // The data is refused when it holds a `currency` key; an amount key that is not a `noticeAmount(` call in the notice's own `locale`; or, under any other key,
 // a value that names minor units, an amount or a currency, or that calls the money format.
+// A notice for the gate (T-1853) has no `locale`, and its `amount` stands beside its data as `Money`: it is read as a data key, since the gate makes the text of it.
 // How it sees data that is not written in the call: a constant is read where it is declared, a spread and both sides of a condition where they stand, a parameter of a
 // private method or of a function the file does not export at every call of it, and a helper of the same file at what it returns. Data it cannot read that way
 // (an imported helper, a parameter of an exported function, a computed key, an object written to after it is built) is refused, not passed.
@@ -65,13 +66,13 @@ export const ELSEWHERE: Readonly<Record<string, readonly string[]>> = {
 type Bound = ReadonlyMap<ts.Node, ts.Expression | undefined>;
 const UNBOUND: Bound = new Map();
 
-/** `notify.send`, whatever holds the port. */
-const isPortSend = (e: ts.Node): boolean => ts.isPropertyAccessExpression(e) && e.name.text === 'send' && /notif(y|ier)\)?$/i.test(e.expression.getText());
+/** `notify.send` or `noticeGate.send`, whatever holds the port or the gate. */
+const isPortSend = (e: ts.Node): boolean => ts.isPropertyAccessExpression(e) && e.name.text === 'send' && /(notif(y|ier)|noticeGate)\)?$/i.test(e.expression.getText());
 
 /** Every notice of one source. `constants` are the string constants other files export, by name. */
 export function notices(file: string, source: string, constants: ReadonlyMap<string, string> = new Map()): Notice[] {
   // Parsing is the slow part, and a source with neither word sends no notice.
-  if (!/\bdata\b/.test(source) && !/notify/i.test(source)) return [];
+  if (!/\bdata\b/.test(source) && !/notify|noticeGate/i.test(source)) return [];
   const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
   const all: ts.Node[] = [];
   const collect = (n: ts.Node): void => {
@@ -287,6 +288,9 @@ export function notices(file: string, source: string, constants: ReadonlyMap<str
     return ts.isObjectLiteralExpression(v) ? [v, ...v.properties.flatMap((p) => (ts.isSpreadAssignment(p) ? literalsOf(p.expression) : []))] : [];
   };
 
+  /** Whether a message is the gate's and gives it an amount: the notice then has the key `amount`. */
+  const gateAmount = (literals: readonly ts.ObjectLiteralExpression[]) => literals.some((l) => prop(l, 'amount')) && !literals.some((l) => prop(l, 'locale'));
+
   const messages: { at: ts.Node; literals: ts.ObjectLiteralExpression[] }[] = [];
   for (const n of all) {
     if (ts.isObjectLiteralExpression(n) && prop(n, 'data') && (prop(n, 'template') || prop(n, 'locale'))) messages.push({ at: n, literals: [n] });
@@ -313,6 +317,7 @@ export function notices(file: string, source: string, constants: ReadonlyMap<str
       if (!channels?.length) out.unread.push(`a channel the scan cannot read: ${channel?.getText() ?? 'none'}`);
       const read = { keys: [] as string[], problems: [] as string[] };
       if (data) judge(data, undefined, read, false, new Set(), bound);
+      if (gateAmount(literals)) read.keys.push('amount');
       // The amount rules are the notice's own; here only data that could not be read matters.
       out.unread.push(...read.problems.filter((p) => p.includes('cannot read')));
       const bare = (k: string) => k.replace('?', '');
@@ -341,6 +346,7 @@ export function notices(file: string, source: string, constants: ReadonlyMap<str
       if (value) judge(value, locale, notice, false, new Set());
       else notice.problems.push('data the scan cannot read');
     }
+    if (gateAmount(literals)) notice.keys.push('amount');
     return [notice];
   });
 }
@@ -360,7 +366,7 @@ export const sourceFiles = (dirs: readonly string[]): string[] => dirs.flatMap(t
 
 /** The sends of one source, and what could not be read. */
 export function sendsOf(file: string, source: string, constants?: ReadonlyMap<string, string>): { sent: Send[]; unread: string[] } {
-  if (!/\btemplate\b/.test(source) && !/notif(y|ier)\)?\.send\(/.test(source)) return { sent: [], unread: [] };
+  if (!/\btemplate\b/.test(source) && !/(notif(y|ier)|noticeGate)\)?\.send\(/.test(source)) return { sent: [], unread: [] };
   const found = notices(file, source, constants);
   return { sent: found.flatMap((n) => n.sends), unread: found.flatMap((n) => n.unread.map((u) => `${n.file}:${n.line} ${u}`)) };
 }

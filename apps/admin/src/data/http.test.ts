@@ -23,8 +23,8 @@ const alert1 = { id: '01932e5a-0000-7000-8000-00000000a001', kind: 'structuring'
 const YESHIVA = '01932e5a-0000-7000-8000-0000000000f1';
 const dep1 = { id: '01932e5a-0000-7000-8000-00000000d001', institutionId: YESHIVA, amount: { minor: '9007199254740993', currency: 'ILS' }, rail: 'masav', bankReference: 'FT2611-ABC', valueDate: '2026-11-09', status: 'pending', approvals: 1, recordedByMe: true, createdAt: '2026-11-10T09:00:00Z' };
 const rule1 = { id: '01932e5a-0000-7000-8000-00000000e001', kind: 'esim', provider: 'simulator', skuPattern: '^IL-', marginBps: 2500, floor: { minor: '0', currency: 'USD' }, roundTo99: true, priority: 10, state: 'proposed', proposedBy: 'zvi', reason: 'Launch margin', createdAt: '2026-11-10T09:00:00Z' };
-const case1 = { id: '01932e5a-0000-7000-8000-0000000c5001', kind: 'suspense', severity: 'high', status: 'open', summary: 'ILS 5,000.00 by masav, no payment reference', payload: { reason: 'no_reference', rail: 'masav', amount: { minor: '500000', currency: 'ILS' }, bankReference: 'MSV-1', valueDate: '2026-11-09', remitterReference: 'see email' }, openedAt: '2026-11-10T06:00:00Z' };
-const case2 = { ...case1, id: '01932e5a-0000-7000-8000-0000000c5002', kind: 'balance_break', summary: 'Balance differs', payload: {} };
+const case1 = { id: '01932e5a-0000-7000-8000-0000000c5001', kind: 'suspense', severity: 'high', status: 'open', summary: 'ILS 5,000.00 by masav, no payment reference', payload: { reason: 'no_reference', rail: 'masav', amount: { minor: '500000', currency: 'ILS' }, bankReference: 'MSV-1', valueDate: '2026-11-09', remitterReference: 'see email' }, openedAt: '2026-11-10T06:00:00Z', version: 'a1'.repeat(16) };
+const case2 = { ...case1, id: '01932e5a-0000-7000-8000-0000000c5002', kind: 'balance_break', summary: 'Balance differs', payload: {}, version: 'b2'.repeat(16) };
 const plan1 = { planCode: 'club-il', name: 'Zuz Israel', version: 2, market: 'IL', price: { minor: '9007199254740993', currency: 'ILS' }, termMonths: 10, entitlements: { 'esim.dataGb': { limit: '5', unit: 'gb', period: 'month' } }, fxMarkupBps: 75, effectiveFrom: '2026-11-10T00:00:00Z', state: 'proposed', offered: false, proposedBy: 'zvi', reason: 'Second year', createdAt: '2026-11-10T09:00:00Z' };
 const ref1 = { code: 'KM7Q2XDA', ambassadorPartyId: NOA, createdAt: '2026-11-28T09:00:00Z', status: 'active' as const, signUps: 12, verified: 7, firstTransfer: 3 };
 const ANOTHER = '01932e5a-0000-7000-8000-00000000a002';
@@ -95,6 +95,7 @@ async function setup(clock?: () => Promise<Date>) {
     if (url.pathname === `/admin/cases/${case1.id}`) return Response.json(case1);
     if (url.pathname === `/admin/cases/${case1.id}/assign`) return Response.json({ ...case1, status: 'investigating', assignedTo: 'zvi', assignedAt: '2026-11-10T09:00:00Z' });
     if (url.pathname === `/admin/cases/${case1.id}/decisions`) return problemOf(422, 'VALIDATION_FAILED', 'resolve_through_deposit');
+    if (url.pathname === `/admin/cases/${case2.id}/decisions` && JSON.parse(String(init?.body)).version !== case2.version) return Response.json({ type: 'about:blank', title: 'Conflict', status: 409, code: 'IDEMPOTENCY_CONFLICT', detail: 'No', ...(JSON.parse(String(init?.body)).version === case1.version ? { reason: 'case_changed' } : {}) }, { status: 409, headers: { 'content-type': 'application/problem+json' } });
     if (url.pathname === `/admin/cases/${case2.id}/decisions`) return Response.json({ ...case2, status: 'resolved', decidedBy: 'zvi', decidedAt: '2026-11-10T09:00:00Z', note: 'Fixed' });
     if (url.pathname.startsWith('/admin/cases/')) return problemOf(404, 'NOT_FOUND', 'Case not found');
     if (url.pathname === '/admin/price-rules' && init?.method === 'POST') return Response.json(rule1, { status: 201 });
@@ -375,10 +376,15 @@ describe('httpAdminData', () => {
     expect(await data.getOpsCase(case1.id)).toMatchObject({ id: case1.id, summary: case1.summary });
     expect(await data.getOpsCase('01932e5a-0000-7000-8000-0000000c5999')).toBeUndefined();
     expect(await data.assignOpsCase(case1.id, zvi, now)).toMatchObject({ status: 'investigating', assignedTo: 'zvi' });
-    await expect(data.decideOpsCase(case1.id, 'resolved', 'theirs', zvi, now)).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(data.decideOpsCase(case1.id, 'resolved', 'theirs', case1.version, zvi, now)).rejects.toMatchObject({ code: 'INVALID' });
     calls.length = 0;
-    expect(await data.decideOpsCase(case2.id, 'resolved', 'Fixed', zvi, now)).toMatchObject({ status: 'resolved', note: 'Fixed' });
-    expect(calls[0]).toMatchObject({ method: 'POST', url: `/admin/cases/${case2.id}/decisions`, body: { decision: 'resolved', note: 'Fixed' } });
+    // The version read with the case is the one sent (T-2001); a case with another one now comes back as `case_changed`, not as a plain conflict.
+    expect(cases.map((c) => c.version)).toEqual([case1.version, case2.version]);
+    expect(await data.decideOpsCase(case2.id, 'resolved', 'Fixed', cases[1]!.version, zvi, now)).toMatchObject({ status: 'resolved', note: 'Fixed' });
+    expect(calls[0]).toMatchObject({ method: 'POST', url: `/admin/cases/${case2.id}/decisions` });
+    expect(calls[0]!.body).toEqual({ decision: 'resolved', note: 'Fixed', version: case2.version });
+    await expect(data.decideOpsCase(case2.id, 'resolved', 'Fixed', case1.version, zvi, now)).rejects.toMatchObject({ code: 'CONFLICT', field: 'case_changed' });
+    await expect(data.decideOpsCase(case2.id, 'resolved', 'Fixed', 'c3'.repeat(16), zvi, now)).rejects.toMatchObject({ code: 'CONFLICT', field: undefined });
     calls.length = 0;
     await data.recordDeposit(YESHIVA, { amount: money(500_000n, 'ILS'), rail: 'masav', bankReference: 'MSV-1', valueDate: '2026-11-09', key: 'form-key-1', caseId: case1.id }, zvi, now);
     expect(calls[0]).toMatchObject({ method: 'POST', body: { caseId: case1.id, amount: { minor: '500000', currency: 'ILS' }, rail: 'masav', bankReference: 'MSV-1', valueDate: '2026-11-09' } });

@@ -2,6 +2,8 @@
 // query can use it. The realistic plan on Postgres 16 with data comes from handoff/done/T-1236-fx-sweep-index.md.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import type { Database } from '../db.ts';
+import { FxService } from '../fx/service.ts';
 
 let db: TestDatabase;
 beforeAll(async () => {
@@ -48,6 +50,36 @@ describe('transfer_fx_sweep_idx (TST-FX-001)', () => {
       );
       const plan = r.rows.map((row) => Object.values(row).join(' ')).join('\n');
       expect(plan).toContain('transfer_fx_sweep_idx');
+    } finally {
+      await db.query('reset enable_seqscan');
+    }
+  });
+});
+
+describe('transfer_fx_created_idx (T-1966, TST-FX-001)', () => {
+  it('is a valid partial btree on (updated_at) for fx rows still created', async () => {
+    const r = await db.query<{ indexdef: string; indisvalid: boolean }>(
+      `select i.indexdef, x.indisvalid
+         from pg_indexes i
+         join pg_index x on x.indexrelid = (i.schemaname || '.' || i.indexname)::regclass
+        where i.schemaname = 'ops' and i.tablename = 'transfer' and i.indexname = 'transfer_fx_created_idx'`,
+    );
+    expect(r.rows).toHaveLength(1);
+    expect(r.rows[0]?.indexdef).toContain('USING btree (updated_at)');
+    expect(r.rows[0]?.indexdef).toContain("WHERE ((kind = 'fx'::text) AND (state = 'created'::text))");
+    expect(r.rows[0]?.indisvalid).toBe(true);
+  });
+
+  it("is named by the plan of the sweep's created query, as voidStale sends it", async () => {
+    let sql = '';
+    const spy: Database = { query: async (text, params) => ((sql ||= text.includes("t.state = 'created'") ? text : ''), db.query(text, params)), transaction: (fn) => db.transaction(fn) };
+    const none = async () => undefined;
+    await new FxService({ db: spy, transfers: { get: none } } as never).voidStale(new Date('2026-11-10T09:00:00Z'));
+    expect(sql).not.toBe('');
+    await db.query('set enable_seqscan = off');
+    try {
+      const r = await db.query<Record<string, string>>(`explain ${sql.replace('$1', "now() - interval '330 seconds'").replace('$2', '100')}`);
+      expect(r.rows.map((row) => Object.values(row).join(' ')).join('\n')).toContain('transfer_fx_created_idx');
     } finally {
       await db.query('reset enable_seqscan');
     }

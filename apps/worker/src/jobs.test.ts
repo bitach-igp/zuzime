@@ -11,6 +11,7 @@ import { loadRegistry, type FeatureFlags } from '@zuz/api/billing/capabilities';
 import { decideKyb } from '@zuz/api/test-institution';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { createPiiCipher } from '@zuz/api/crypto/pii';
+import type { Transfer } from '@zuz/api/transfers/service';
 import { NoticeGate, type GateNotice } from '@zuz/api/notify/gate';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { createRegistry } from '@zuz/api/registry';
@@ -684,6 +685,7 @@ describe('notice-release (T-1852)', () => {
   let sent: (Notification & { by: Market })[] = [];
   let answer: (n: Notification) => void = () => undefined;
   const workers = {} as Record<'IL' | 'US', Job>;
+  let il: ReturnType<typeof createApp>;
   const lines: string[] = [];
 
   const portOf = (by: Market): NotifyPort => ({
@@ -707,6 +709,7 @@ describe('notice-release (T-1852)', () => {
         registry.bind({ capability: 'notify', market: m, provider: `recorder-${m}`, mode: 'sim' });
       }
       const app = createApp({ db: ndb, registry, market, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', identity, clock: () => now });
+      if (market === 'IL') il = app;
       workers[market] = buildJobs({ app, db: ndb, registry, market, clock: () => now, runs: pgRunLog(ndb), catalogue: loadCatalogueConfig() }).find((j) => j.name === 'notice-release')!;
     }
   }, 60_000);
@@ -769,6 +772,22 @@ describe('notice-release (T-1852)', () => {
     now = later(MORNING, 60_000);
     expect(await workers.US.run()).toEqual({ ...NONE, sent: 1 });
     expect(sent).toMatchObject([{ to: all[0]!.phone, by: 'US' }]);
+  });
+
+  it("what the sweeps' own services tell at 02:00 goes through the queue: a text waits for this job, a push does not (T-1853)", async () => {
+    const [recipient, payer] = [await member(), await member()];
+    await identity.upsertDevice({ partyId: payer.partyId, deviceId: 'd1', firstSeenAt: NIGHT.toISOString(), lastSeenAt: NIGHT.toISOString(), pushToken: 'ExponentPushToken[payer]' });
+    now = new Date('2026-11-02T00:00:00Z');
+    const transfer = (o: Partial<Transfer>) => ({ id: uuidv7(now), idempotencyKey: `sweep-${uuidv7()}`, amount: money(5_000n, 'USD'), ...o }) as Transfer;
+    const paid = transfer({ kind: 'p2p', fromPartyId: payer.partyId, toPartyId: recipient.partyId });
+    const failed = transfer({ kind: 'payout', fromPartyId: payer.partyId });
+    await il.services.p2p.notify(paid, paid.idempotencyKey, now);
+    await (il.services.payouts as unknown as { tellPayer(t: Transfer, template: string, step: string, now: Date): Promise<void> }).tellPayer(failed, 'money.payout_failed', 'failed', now);
+    expect(sent.map((n) => [n.to, n.template])).toEqual([['ExponentPushToken[payer]', 'money.payout_failed']]);
+    now = MORNING;
+    expect(await workers.US.run()).toEqual({ ...NONE, sent: 1 });
+    expect(sent.slice(1)).toMatchObject([{ to: recipient.phone, template: 'money.p2p_received', data: { amount: '$50.00', transferId: paid.id } }]);
+    expect(await workers.IL.run()).toEqual(NONE);
   });
 
   it('a run with nothing due sends nothing', async () => {
