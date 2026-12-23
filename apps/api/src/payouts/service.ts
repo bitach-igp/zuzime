@@ -496,10 +496,8 @@ export class PayoutService implements PayoutActivities {
     if (t.kind !== 'payout' || t.fromPartyId !== input.partyId) throw keyTaken();
     if (t.amount.minor !== input.amount.minor || t.amount.currency !== input.amount.currency || (t.note ?? '') !== input.reference) throw keyTaken();
     if (!(await putMarker(this.d.db, { kind: PAYEE_KIND, subjectId: t.id, seq: 0, value: input.payeeId })) && (await getMarker(this.d.db, PAYEE_KIND, t.id)) !== input.payeeId) throw keyTaken();
-    // An institution payout's approval is asked for now, before any cool-off, so it records who asked (T-0628):
-    // the worker's sweep rebuilds the requester from it, and without it named the institution, which let the
-    // person who asked approve their own withdrawal. The request counts as their approval; a cool-off still
-    // keeps a second approver from deciding until it ends.
+    // An institution payout's approval is asked for now, before any cool-off, in the name of the requester recorded with the
+    // transfer (T-2026). The request counts as their approval; a cool-off still keeps a second approver from deciding until it ends.
     // One that has ended is asked for no more.
     if (input.source.kind === 'institution' && !this.d.transfers.isTerminal(t) && (await this.hasRequester(t))) {
       try {

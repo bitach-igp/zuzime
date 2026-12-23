@@ -43,7 +43,7 @@ A `payout_outcome_unknown` case names its reason:
 | `stopped` | the payout still fails with an error 24 hours after its last step, or after its cooling-off or approval; it has its own case, next to one for another reason | the engineer, with the transfer's id and the error code in the case |
 
 For `stopped`, the sweep keeps trying and the payout goes on by itself once the error is gone. Steps 4, 5 and 7 apply to it as well.
-For `not_allowed` the bank does not have the payout: there is nothing to ask it, and steps 2, 3 and 6 do not apply. Nothing else ends it: an institution's approved payout, or a member's that the member does not cancel, keeps its money set aside until the check holds.
+For `not_allowed`, look at the payout first. With a payout journal it has since gone to the bank, and the steps below apply. With none the bank does not have it: there is nothing to ask it, and steps 2, 3 and 6 do not apply. Nothing else ends it: an institution's approved payout, or a member's that the member does not cancel, keeps its money set aside until the check holds.
 
 For every other reason the payout may be at the bank: the member's money MUST stay reserved until the bank's answer is recorded (T-1907).
 1. Open the case and note the transfer id, amount, provider and the payout's key (the transfer's Idempotency-Key). Set the case to being worked.
