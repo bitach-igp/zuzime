@@ -19,7 +19,7 @@ import { PostgresLedger } from '../ledger/post.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
-import { HELD_RECHECK_MS, LoadService, applyVendorState, holdKey, settleKey, type LoadInput } from './loads.ts';
+import { HELD_RECHECK_MS, LoadService, NO_CHARGE_FOUND, applyVendorState, holdKey, settleKey, type LoadInput } from './loads.ts';
 import { honestCreditVendor } from './honest-credit-vendor.ts';
 import { openCreditCase } from './load-cases.ts';
 import { closedKey, closedRefundKey, MemberClosedError, refuseClosed, type ClosedDeps, type ClosedSteps } from './load-closed.ts';
@@ -595,7 +595,7 @@ describe('TST-WAL-005: the journal guard (the closure commits between the vendor
   });
 });
 
-describe('E6: a closed member\'s page paid after expiry (T-1460)', () => {
+describe('E6: a closed member\'s load paid after it failed as unpaid (T-1460, T-2024)', () => {
   it('the late payment goes through refuseClosed: no :closed, settle or refund, the load stays failed PAGE_EXPIRED, one case; a hold read opens no second one', async () => {
     const partyId = await register('+12125550751');
     const p = await pulled(app.services.loads, partyId, { minor: 5_000n });
@@ -617,6 +617,21 @@ describe('E6: a closed member\'s page paid after expiry (T-1460)', () => {
     await app.services.loads.hold(p.transfer, '2026-12-20T00:00:00.000Z', later);
     expect((await cases('load_paid_after_expiry')).filter((c) => c.dedupe_key === `load-paid-after-expiry:${p.transfer.id}`)).toHaveLength(1);
     expect(await journals(closedKey(p.key))).toBe(0);
+  });
+
+  it('a payment on a load that ended NO_CHARGE_FOUND (T-2024): one load_paid_after_failure case with the payment, nothing booked or refunded, the load as it was', async () => {
+    const partyId = await register('+12125550752');
+    const p = await pulled(app.services.loads, partyId, { minor: 5_000n });
+    await app.services.transfers.apply(p.transfer.id, 'fail', NOW, { failureCode: NO_CHARGE_FOUND });
+    expect((await app.services.closure.close(partyId, NOW)).state).toBe('closed');
+    const refund = vi.spyOn(host.simulators.funding, 'refund');
+    const load = { loadId: p.vendorLoadId, method: 'card' as const, amount: money(5_000n, 'USD'), status: 'succeeded' as const };
+    for (let i = 0; i < 2; i += 1) expect(await app.services.loads.settle(p.transfer, load, p.key, NOW)).toMatchObject({ state: 'failed', failureCode: NO_CHARGE_FOUND });
+    const of = async (kind: string) => (await cases(kind)).filter((c) => (c.payload as { transferId?: string }).transferId === p.transfer.id);
+    expect(await of('load_paid_after_failure')).toMatchObject([{ payload: { loadId: p.vendorLoadId, vendorStatus: 'succeeded', failureCode: NO_CHARGE_FOUND, paymentIds: [p.vendorLoadId] } }]);
+    expect(await of('load_paid_after_expiry')).toEqual([]);
+    expect(await count(`select count(*)::int as n from ledger.journal where transfer_id = $1`, [p.transfer.id])).toBe(0);
+    expect(refund).not.toHaveBeenCalled();
   });
 });
 

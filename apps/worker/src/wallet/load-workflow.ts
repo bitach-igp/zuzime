@@ -154,6 +154,7 @@ export class LoadWorkflow {
     // Expiry (T-1460): only on this fresh read, on our clock, after the grace; `undefined` when the load is not expired.
     const lapsed = await this.loads.expireLapsed(t, load, now);
     if (lapsed) return { after: lapsed, expired: true };
+    await this.loads.noteWaitingReload(t, load, now);
     return { after: (await applyVendorState(this.loads, t, load, t.idempotencyKey, now)).transfer, expired: false };
   }
 }

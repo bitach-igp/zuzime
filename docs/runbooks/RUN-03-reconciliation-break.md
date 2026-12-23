@@ -30,11 +30,20 @@ Related: REQ-LED-001, REQ-LED-004; flags `payouts.nium`, `wallet.enabled`; ports
   - the provider cannot be asked for a load by its key;
   - the read by key kept failing, or answered another amount: the errors of `load-sweep` name the transfer;
   - our records name another provider for the load, or none.
-- Everywhere else the worker ends such a load itself: a load the provider has is booked, and one it does not have fails `NO_CHARGE_FOUND` with nothing posted, 30 minutes after it was last asked for.
+- Otherwise the worker looks the load up itself. One the provider does not have fails `NO_CHARGE_FOUND` with nothing posted, 30 minutes after it was last asked for. One the provider has is followed like any other load: booked when it is paid, failed when the provider ended it, and left `submitted` while the provider waits for the payer. For an auto-reload that waits, see the next section.
 - Look the load up in the provider's records by its key.
   - The payment is there, or the provider of the load is no longer the one bound to `funding`: page the on-call engineer with the transfer's id and what the provider shows. Do not post the load by hand while it is `submitted`: the worker may still book it.
   - No payment: nothing is owed. The member's repeat of the same request completes the load. An auto-reload rule starts no new load until this one has ended: page the on-call engineer.
 - A payment found after a load failed `NO_CHARGE_FOUND` opens `load_paid_after_failure`; the wallet is not credited. Agree with finance whether it is refunded or credited.
+- Close the case when the load has ended.
+- Before the account or the provider bound to `funding` is changed, no load may be `submitted` without a provider reference (it has `load_sent` rows in `ops.workflow_marker` and no row in `ops.external_ref`). With new loads stopped, wait until the worker has linked or ended each one.
+
+## An auto-reload that waits at the provider (`auto_reload_waiting`, T-2024)
+- Meaning: a day after an auto-reload made its load, the provider has the load and waits for the payer: the payment was declined or needs a confirmation. The case itself moves no money. It opens once per load. The payload holds the transfer's id, its key, the amount, the member, the provider and the provider's id of the load (`loadId`).
+- The rule starts no new load until this one has ended.
+- Look the load up in the provider's records by `loadId`.
+  - Not paid: cancel the payment there. The worker reads it at a next sweep and fails the load with nothing posted, and the rule can start its next load. Do not fail or post the load by hand.
+  - Paid: the worker books it at a next sweep. If it is still `submitted` an hour later, page the on-call engineer with the transfer's id.
 - Close the case when the load has ended.
 
 ## A refund that stays under way (`refund_not_sent`, `refund_unlinked`, `refund_stuck`, T-2014)

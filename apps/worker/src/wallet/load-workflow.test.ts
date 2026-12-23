@@ -923,9 +923,9 @@ describe('a load whose request got no answer (T-2024, TST-WAL-001, TST-WAL-002)'
     at = new Date(at.getTime() + ms);
     await qdb.query(`update ops.workflow_marker set created_at = created_at - make_interval(secs => $1) where kind = 'load_sent'`, [ms / 1000]);
   };
-  const lost = async (r: Rig, lose: 'request' | 'answer' | undefined, extra: Partial<LoadInput> = {}) => {
+  const lost = async (r: Rig, lose: 'request' | 'answer' | undefined, extra: Partial<LoadInput> = {}, named?: string) => {
     const party = uuidv7(at);
-    const key = `q-${party}`;
+    const key = named ?? `q-${party}`;
     const again = () => r.wf.run(input(party, 10_000n, { paymentMethodId: 'pm_ok', ...extra }), key);
     r.line.lose = lose;
     if (lose) await expect(again()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
@@ -1199,17 +1199,21 @@ describe('a load whose request got no answer (T-2024, TST-WAL-001, TST-WAL-002)'
     expect(await get(recorded.id)).toMatchObject({ state: 'submitted' });
   });
 
-  it('U13: auto-reload, the answer lost: 25 hours later there is one charge in all and the wallet holds it; one that was never made lets the next start', async () => {
-    const r = rig();
+  /** Members with an auto-reload rule, each with the run of its next attempt. */
+  const ruledBy = (r: Rig) => {
     const rules = new AutoReloadService(qdb, qaccounts, r.svc, flags);
     const usd = (minor: string) => ({ minor, currency: 'USD' });
-    const RULE = { threshold: usd('5000'), target: usd('20000'), method: 'card', paymentMethodId: 'pm_saved' };
-    const ruled = async () => {
+    return async () => {
       const party = uuidv7(at);
       const account = (await qaccounts.purses(party)).find((p) => p.currency === 'USD')!.id;
-      await rules.set(party, account, RULE, at);
+      await rules.set(party, account, { threshold: usd('5000'), target: usd('20000'), method: 'card', paymentMethodId: 'pm_saved' }, at);
       return { party, attempt: async () => rules.attempt((await rules.byAccount(account))!, at) };
     };
+  };
+
+  it('U13: auto-reload, the answer lost: 25 hours later there is one charge in all and the wallet holds it; one that was never made lets the next start', async () => {
+    const r = rig();
+    const ruled = ruledBy(r);
     const a = await ruled();
     r.line.lose = 'answer';
     await expect(a.attempt()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
@@ -1230,6 +1234,48 @@ describe('a load whose request got no answer (T-2024, TST-WAL-001, TST-WAL-002)'
     expect(await b.attempt()).toMatchObject({ outcome: 'loaded' });
     expect(r.line.charged.size).toBe(2);
     expect(await wallet(b.party)).toBe(20_000n);
+  });
+
+  it('U15: an auto-reload load whose decline was not heard waits at the provider: one case after a day, and its end there lets the next attempt start', async () => {
+    const r = rig();
+    const a = await ruledBy(r)();
+    /** Where the provider has the load now. */
+    const stands = async (key: string, status: Load['status']) => {
+      const hook = r.line.sim.webhookFor(r.line.charged.get(key)!.loadId, 'failed');
+      await r.line.sim.parseWebhook(hook.headers, JSON.stringify({ ...JSON.parse(hook.rawBody), status }));
+    };
+    r.line.lose = 'answer';
+    await expect(a.attempt()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const key = r.line.asked[0]!;
+    const { id } = (await qtransfers.byKey(key))!;
+    // A member's own load waits for the member, whatever its key.
+    const own = [await lost(r, 'answer'), await lost(r, 'answer', {}, `${key}1`)];
+    for (const k of [key, ...own.map((o) => o.key)]) await stands(k, 'requires_action');
+
+    await pass(UNANSWERED_CASE_AFTER_MS - 1);
+    expect(await r.wf.sweep()).toMatchObject({ attempted: 3, open: 3, errors: [] });
+    expect(await cases(id)).toEqual([]);
+    await pass(1);
+    // One the provider is still working on waits for nobody.
+    await stands(key, 'processing');
+    expect(await r.wf.sweep()).toMatchObject({ open: 3, errors: [] });
+    expect(await cases(id)).toEqual([]);
+    await stands(key, 'requires_action');
+    for (let i = 0; i < 2; i += 1) expect(await r.wf.sweep()).toMatchObject({ open: 3, failed: 0, errors: [] });
+    const loadId = r.line.charged.get(key)!.loadId;
+    expect(await cases(id)).toMatchObject([{ kind: 'recon_break', status: 'open', payload: { reason: 'auto_reload_waiting', provider: r.provider, loadId, idempotencyKey: key, state: 'submitted', amount: { minor: '20000', currency: 'USD' } } }]);
+    for (const o of own) expect(await cases(o.id)).toEqual([]);
+    expect(await a.attempt()).toMatchObject({ outcome: 'in_window' });
+    await qdb.query(`update ops.case set status = 'resolved' where payload->>'transferId' = $1`, [id]);
+    await r.wf.sweep();
+    expect(await cases(id)).toMatchObject([{ status: 'resolved' }]);
+    expect(await get(id)).toMatchObject({ state: 'submitted' });
+
+    await stands(key, 'failed');
+    expect(await r.wf.sweep()).toMatchObject({ failed: 1, errors: [] });
+    expect(await a.attempt()).toMatchObject({ outcome: 'loaded' });
+    expect(await booked(key)).toBe(0);
+    expect(await wallet(a.party)).toBe(20_000n);
   });
 
   it('U14: over any order of lost requests and answers, repeats, sweeps, events and crossings, a key is charged once at most and the wallet holds what was charged', async () => {

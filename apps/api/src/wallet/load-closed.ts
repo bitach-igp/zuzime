@@ -45,7 +45,7 @@ import { openCase } from '../ops/cases.ts';
 import { linkRef, refOf } from '../ops/external-ref.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
-import { openPaidAfterExpiryCase, PAGE_EXPIRED, reopenableCase } from './load-cases.ts';
+import { ENDED_UNPAID, openLateCase, reopenableCase } from './load-cases.ts';
 import { CLOSED_REFUND_PREFIX, closedRefundKey } from './load-refunds.ts';
 import { anyClosed, MEMBER_CLOSED, noneClosed } from './member-closed.ts';
 
@@ -234,14 +234,14 @@ export async function refuseClosed(d: ClosedDeps, steps: ClosedSteps, transfer: 
 
 /**
  * A vendor return got to the load first (a reversal of `:closed` is under way or done, or the load is already failed): it owns the money and
- * nothing is booked or refunded. A load the sweep expired `PAGE_EXPIRED` and the vendor now shows paid opens `load_paid_after_expiry` instead (T-1460). A load that is neither live nor failed (settled, cancelled) has a booking nobody will undo: a case, never silence.
+ * nothing is booked or refunded. A load the sweep failed as unpaid (`ENDED_UNPAID`) and the vendor now shows paid opens its late-payment case instead (T-1460, T-2024). A load that is neither live nor failed (settled, cancelled) has a booking nobody will undo: a case, never silence.
  */
 async function raceLost(d: ClosedDeps, transfer: Transfer, e: ClosedRaceLost, vendor: ClosedVendor, now: Date): Promise<Transfer> {
   const current = (await d.transfers.get(transfer.id)) ?? transfer;
-  // A page the sweep expired was paid after all (T-1460): a case for people and nothing else. Not a vendor return, and no `:closed` journal exists to
+  // A load that ended unpaid was paid after all (T-1460, T-2024): a case for people and nothing else. Not a vendor return, and no `:closed` journal exists to
   // reverse (the expiry refuses a load that has one, and `liveGuard` refused the new one).
-  if (current.state === 'failed' && current.failureCode === PAGE_EXPIRED) {
-    await openPaidAfterExpiryCase(d.db, current, vendor.loadId ?? (await refOf(d.db, 'transfer', transfer.id, d.provider)), vendor.status, now);
+  if (current.state === 'failed' && ENDED_UNPAID.has(current.failureCode)) {
+    await openLateCase(d.db, current, vendor.loadId ?? (await refOf(d.db, 'transfer', transfer.id, d.provider)), vendor.status, [], now);
     return current;
   }
   // A vendor return failed the load after it decided there was nothing to reverse, and this run's `:closed` booking came after: reverse it, once.

@@ -52,7 +52,7 @@ import { anyClosed, MEMBER_CLOSED } from './member-closed.ts';
 import { ClosedRaceLost, closedGuard, closedKey, closedRefundKey, countedRefund, failGuard, isClosedLoad, MemberClosedError, openClosedLateReturnCase, openClosedReturnedCase, refuseClosed, returnGuard, type ClosedVendor } from './load-closed.ts';
 import type { HostedPayer } from './load-payer.ts';
 import { contactRef, ensureFundingAccount, fundingAccountKey, type FundingDetails } from './load-accounts.ts';
-import { livePaymentIds, openPaidAfterExpiryCase, openPaidAfterFailureCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, PAGE_EXPIRED, unknownLoadOpen } from './load-cases.ts';
+import { ENDED_UNPAID, livePaymentIds, NO_CHARGE_FOUND, openLateCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, PAGE_EXPIRED, unknownLoadOpen } from './load-cases.ts';
 import { creditAttemptState, creditKey, creditMayHaveMoved, creditStep, recordCreditBegan, recordCreditOutcome, type CreditOutcome } from './load-credit.ts';
 import { credited, conversionMetadata, eventIdOf, institutionMetadata, journalKind, loadState, mapFundingError } from './load-model.ts';
 import { destination, legs, parse, price } from './load-pricing.ts';
@@ -78,16 +78,16 @@ export type { FundingDetails };
 export const EXPIRY_GRACE_MS = 30 * 60_000;
 /** How long after its expiry the sweep keeps re-reading an expired load, for a payment that came late (T-1460). */
 export const LATE_PAYMENT_WATCH_MS = 7 * 24 * 3_600_000;
-/** The failure code of a load whose request got no answer and that the vendor says was never made (T-2024). */
-export const NO_CHARGE_FOUND = 'NO_CHARGE_FOUND';
+export { NO_CHARGE_FOUND };
 /** "The vendor has no such load" ends a load only when the vendor was last asked for it at least this long before the look (T-2024): a request still on its way may charge. */
 export const SEND_SETTLED_MS = 30 * 60_000;
-/** A load still `submitted` this long after it was made, that nobody can look up, is a case for finance (T-2024). */
+/** A load still `submitted` this long after it was made, that nobody can look up or that auto-reload waits for, is a case for finance (T-2024). */
 export const UNANSWERED_CASE_AFTER_MS = 24 * 3_600_000;
-/** Loads failed on the vendor showing no payment: a payment that comes after all opens a case and posts nothing. */
-const ENDED_UNPAID: ReadonlySet<string | null | undefined> = new Set([PAGE_EXPIRED, NO_CHARGE_FOUND]);
 /** The vendor statuses that mean a payer paid, or is paying, a page we expired. */
 const PAID_STATUSES = new Set<string>(['succeeded', 'on_hold', 'processing']);
+
+/** Still `submitted`, `UNANSWERED_CASE_AFTER_MS` after it was made. */
+const aged = (t: Transfer, now: Date): boolean => t.state === 'submitted' && now.getTime() - Date.parse(t.createdAt) >= UNANSWERED_CASE_AFTER_MS;
 
 /** Thrown inside `failUnpaid`'s guard when a settle, hold or `:closed` journal exists, the row moved or the caller's own check fails: the load is not failed (T-1460). */
 class ExpiryRaceLost extends Error {}
@@ -741,20 +741,13 @@ export class LoadService implements LoadActivities {
   /** The sweep's watch of a load failed as unpaid (and the event path): a read that shows a payment opens the case. Never moves the transfer. */
   async followExpired(t: Transfer, vendor: VendorLoad, now: Date): Promise<void> {
     if (t.state !== 'failed' || !ENDED_UNPAID.has(t.failureCode) || !PAID_STATUSES.has(vendor.status)) return;
-    await this.openLateCase(t, vendor.loadId, vendor.status, livePaymentIds(vendor), now);
-  }
-
-  /** The case of a late payment: `load_paid_after_expiry` for a page that lapsed, `load_paid_after_failure` for a load that was not found (T-2024). */
-  private async openLateCase(t: Transfer, loadId: string | undefined, status: string, ids: readonly string[], now: Date): Promise<void> {
-    if (t.failureCode !== NO_CHARGE_FOUND) return openPaidAfterExpiryCase(this.d.db, t, loadId, status, now, ids);
-    // A vendor that lists no payments has one per load: the load's own id names it for finance.
-    return openPaidAfterFailureCase(this.d.db, t, loadId, status, ids.length || !loadId ? ids : [loadId], now);
+    await openLateCase(this.d.db, t, vendor.loadId, vendor.status, livePaymentIds(vendor), now);
   }
 
   /** A settle or hold found the load failed as unpaid: the case, no journal, and the transfer as it now is. */
   private async lateAfterExpiry(transfer: Transfer, vendor: { loadId?: string | undefined; status: string; ids?: readonly string[] }, now: Date): Promise<Transfer> {
     const current = (await this.d.transfers.get(transfer.id)) ?? transfer;
-    await this.openLateCase(current, vendor.loadId, vendor.status, vendor.ids ?? [], now);
+    await openLateCase(this.d.db, current, vendor.loadId, vendor.status, vendor.ids ?? [], now);
     return current;
   }
 
@@ -801,15 +794,30 @@ export class LoadService implements LoadActivities {
     return { after: failed ?? t };
   }
 
-  /** The one case of a `submitted` load that cannot be looked up, once it is `UNANSWERED_CASE_AFTER_MS` old. It moves nothing. */
+  /** The case of a load that cannot be looked up. */
   private async unanswered(t: Transfer, now: Date): Promise<{ after: Transfer }> {
-    if (t.state === 'submitted' && now.getTime() - Date.parse(t.createdAt) >= UNANSWERED_CASE_AFTER_MS) {
-      await openCase(this.d.db, {
-        kind: 'recon_break', dedupeKey: `load-unanswered:${t.id}`, severity: 'high', now,
-        payload: { provider: this.d.provider, reason: 'load_unanswered', transferId: t.id, idempotencyKey: t.idempotencyKey, state: t.state, amount: toWire(t.amount), payerPartyId: t.fromPartyId, memberPartyId: t.toPartyId, createdAt: t.createdAt },
-      });
-    }
+    await this.openAgedCase(t, 'load_unanswered', `load-unanswered:${t.id}`, now);
     return { after: t };
+  }
+
+  /**
+   * An auto-reload load the vendor's fresh read leaves waiting for the payer (a declined or unconfirmed payment). Nobody is there to confirm it, and the
+   * rule makes no other load until it ends, so a day on finance gets one case. The port has no cancel, so the load is not failed here.
+   */
+  async noteWaitingReload(t: Transfer, vendor: VendorLoad, now: Date): Promise<void> {
+    if (vendor.status !== 'requires_action' || !aged(t, now)) return;
+    // The key `attemptKey` (auto-reload.ts) gives, of a rule of this member: a member names the keys of their own loads.
+    const rule = await this.d.db.query(`select 1 from ops.auto_reload where party_id = $1 and starts_with($2, 'auto-reload:' || id || ':')`, [t.toPartyId, t.idempotencyKey]);
+    if (rule.rows[0]) await this.openAgedCase(t, 'auto_reload_waiting', `auto-reload-waiting:${t.id}`, now, { loadId: vendor.loadId });
+  }
+
+  /** The one case per key of a load `aged` holds for. It moves nothing, and a decided one stays decided. */
+  private async openAgedCase(t: Transfer, reason: string, dedupeKey: string, now: Date, more: Record<string, unknown> = {}): Promise<void> {
+    if (!aged(t, now)) return;
+    await openCase(this.d.db, {
+      kind: 'recon_break', dedupeKey, severity: 'high', now,
+      payload: { provider: this.d.provider, reason, transferId: t.id, idempotencyKey: t.idempotencyKey, state: t.state, amount: toWire(t.amount), payerPartyId: t.fromPartyId, memberPartyId: t.toPartyId, createdAt: t.createdAt, ...more },
+    });
   }
 
   // ---- lookups ----
