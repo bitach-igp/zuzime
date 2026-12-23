@@ -60,7 +60,7 @@ run('a removal and a grant of one person on real Postgres (T-1932)', () => {
     };
     const approvals = new ApprovalService(db);
     const audit = new AuditService(db);
-    const team = new InstitutionTeam({ db, identity, approvals, audit, notify: undefined as never });
+    const team = new InstitutionTeam({ db, identity, approvals, audit, notify: undefined as never, webLinks: undefined as never });
     // Only `remove` is called: the webhook's own parts are never reached.
     const unused = undefined as never;
     const directory = new StaffDeprovisioner({ db, audit, links: new StaffIdpLinks({ db, audit }), team, tokens: { revokeAll: async () => 0 }, metrics: createMetrics({ write: () => undefined }), flags: unused, port: unused, mode: unused, directories: unused, notify: unused, now: () => NOW });

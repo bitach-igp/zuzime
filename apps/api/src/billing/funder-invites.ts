@@ -22,10 +22,9 @@ import type { MembershipService } from './memberships.ts';
 import type { PlanService } from './plans.ts';
 import { iso } from '../dates.ts';
 import { contactLanguage } from '../notify/language.ts';
+import type { WebLinks } from '../web-links.ts';
 
 export const INVITE_TTL_MS = 7 * 86_400_000;
-/** The member app's M04 reads the token from the query (T-0309); institution invites keep `invite?token=`. */
-export const JOIN_BASE_URL = 'https://app.zuz.example/join?token=';
 const PHONE = /^\+[1-9]\d{7,14}$/;
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}\.[a-z]{2,24}$/i;
 
@@ -92,6 +91,7 @@ export interface FunderInviteDeps {
   notify: NotifyPort;
   flags: FeatureFlags;
   displayNames: Pick<DisplayNameService, 'get'>;
+  webLinks: Pick<WebLinks, 'requireMemberApp' | 'funderJoin'>;
 }
 
 /** What M04 shows before the member accepts (T-0307). */
@@ -143,6 +143,7 @@ export class FunderInvites {
       if (e instanceof DomainError && e.code === 'NOT_FOUND') throw new DomainError('VALIDATION_FAILED', `${input.planCode} is not offered`);
       throw e;
     }
+    this.d.webLinks.requireMemberApp();
     // An open invite past its days no longer holds the contact.
     await this.d.db.query(`update billing.funder_invite set status = 'expired' where funder_party_id = $1 and contact = $2 and status = 'open' and expires_at <= $3`, [funderPartyId, input.contact, now]);
     const id = uuidv7(now);
@@ -173,6 +174,7 @@ export class FunderInvites {
   async resend(funderPartyId: string, id: string, now: Date): Promise<FunderInvite> {
     await this.requireOn();
     const r = await this.ownOpen(funderPartyId, id, now);
+    this.d.webLinks.requireMemberApp(); // before the earlier link stops working
     const token = randomBytes(24).toString('base64url');
     const sent = r.sent_count + 1;
     await this.d.db.query(`update billing.funder_invite set token_hash = $2, sent_count = $3, last_sent_at = $4 where id = $1 and status = 'open'`, [id, sha256Url(token), sent, now]);
@@ -221,7 +223,7 @@ export class FunderInvites {
 
   private async send(id: string, input: InviteInput, token: string, attempt: number): Promise<void> {
     await this.d.notify.send(
-      { channel: input.contactKind === 'phone' ? 'sms' : 'email', to: input.contact, template: 'funder.invite', locale: contactLanguage(input.contact), data: { memberName: input.memberName, inviteUrl: `${JOIN_BASE_URL}${token}` }, category: 'service' },
+      { channel: input.contactKind === 'phone' ? 'sms' : 'email', to: input.contact, template: 'funder.invite', locale: contactLanguage(input.contact), data: { memberName: input.memberName, inviteUrl: this.d.webLinks.funderJoin(token) }, category: 'service' },
       `funder-invite:${id}:${attempt}`,
     );
   }

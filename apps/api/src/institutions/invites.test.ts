@@ -13,6 +13,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { InviteService } from './invites.ts';
 import { RosterService } from './roster.ts';
 import { signedUp } from '../test-accounts.ts';
+import { webLinks } from '../web-links.ts';
 
 let db: TestDatabase;
 let roster: RosterService;
@@ -36,7 +37,7 @@ beforeAll(async () => {
   roster = new RosterService(db);
   notify = new NotifySimulator();
   // The service-level rows decide identity by a set; the HTTP rows below go through KYC itself.
-  invites = new InviteService(db, notify, { isApproved: async (partyId) => approved.has(partyId) });
+  invites = new InviteService(db, notify, { isApproved: async (partyId) => approved.has(partyId) }, webLinks({ production: false }));
   institutionId = uuidv7();
   await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [institutionId]);
 }, 60_000);
@@ -190,7 +191,7 @@ describe('REQ-NOT-001: the language of a roster invite follows the address it go
     importId = (await roster.import({ idempotencyKey: 'imp-lang', institutionId: school, csv: rows.join('\n'), mapping, commit: true, createdBy: uuidv7() }, now)).importId;
     // Rows 2 and 3 have a phone only, so their invite goes by SMS; row 1 keeps both and goes by email.
     await db.query('update org.roster_row set funder_email = null where import_id = $1 and row_number > 1', [importId]);
-    service = new InviteService({ query: (sql, args) => (queries.push(sql), db.query(sql, args)), transaction: (fn) => db.transaction(fn) }, outbox, { isApproved });
+    service = new InviteService({ query: (sql, args) => (queries.push(sql), db.query(sql, args)), transaction: (fn) => db.transaction(fn) }, outbox, { isApproved }, webLinks({ production: false }));
     await service.fanOut(importId, now);
   });
 
@@ -215,5 +216,89 @@ describe('REQ-NOT-001: the language of a roster invite follows the address it go
     expect(queries.length).toBeGreaterThan(0);
     expect(queries.filter((sql) => /identity\.|notify\.preference|legal\.consent/.test(sql))).toEqual([]);
     expect(isApproved).not.toHaveBeenCalled();
+  });
+});
+
+describe('REQ-INS-002: a roster invite is built on the configured member app origin (T-1803)', () => {
+  const MEMBER_APP = 'https://app.example.com';
+  const sim = new SimulatorHost();
+  const at = new Date('2026-11-05T09:00:00Z');
+  let school: string;
+  let bearer: string;
+  let unset: App[];
+  let set: App;
+  const file = (n: number, email = (i: number) => `origin${i}@roster.test`) => ['Student,Parent email', ...Array.from({ length: n }, (_, i) => `Origin ${i + 1},${email(i + 1)}`)].join('\n');
+  const load = (a: App, key: string, csvText: string, commit = true, when = at) =>
+    dispatch(a, { method: 'POST', url: `/v1/institutions/${school}/rosters`, headers: { 'content-type': 'application/json', authorization: `Bearer ${bearer}`, 'idempotency-key': key }, rawBody: JSON.stringify({ csv: csvText, mapping: { memberName: 'Student', funderEmail: 'Parent email' }, commit }), now: when });
+  const written = async () =>
+    (await db.query<{ imports: number; rows: number; members: number; invites: number; audits: number }>(
+      `select (select count(*)::int from org.roster_import where institution_id = $1) as imports, (select count(*)::int from org.roster_row r join org.roster_import i on i.id = r.import_id where i.institution_id = $1) as rows,
+              (select count(*)::int from org.member where institution_id = $1) as members, (select count(*)::int from org.invite i join org.member m on m.id = i.member_id where m.institution_id = $1) as invites, (select count(*)::int from audit.entry) as audits`,
+      [school],
+    )).rows[0]!;
+  const statuses = async () => (await db.query<{ status: string }>('select i.status from org.invite i join org.member m on m.id = i.member_id where m.institution_id = $1 order by i.sent_at, i.status', [school])).rows.map((r) => r.status);
+  const mails = () => sim.simulators.notify.sent;
+
+  beforeAll(async () => {
+    const signingKey = await generateSigningKey();
+    const base = { db, registry: sim.registry, market: 'IL' as const, signingKey, issuer: 'https://api.zuz.example', clock: () => at, appEnv: 'prod' as const };
+    set = createApp({ ...base, webOrigins: { memberApp: `${MEMBER_APP}/` } });
+    const shared = { ...base, identity: set.services.identity };
+    // The console's origin does not stand in for the member app's.
+    unset = [createApp(shared), createApp({ ...shared, webOrigins: { console: 'https://console.example.com' } }), createApp({ ...shared, webOrigins: { memberApp: `${MEMBER_APP}/path` } })];
+    school = uuidv7();
+    const staff = uuidv7();
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Origin', 'IL')`, [school]);
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [staff, school]);
+    bearer = (await set.services.tokens.issue({ partyId: await signedUp(set.services.identity, staff, ['org_admin']), deviceId: 'web', roles: ['org_admin'] })).accessToken;
+  });
+
+  it('in production with no member app origin a committing import answers 503 and leaves no import, member, invite, audit row or message', async () => {
+    const before = await written();
+    for (const a of unset) {
+      const r = await load(a, 'origin-roster-1', file(2));
+      expect([r.status, (r.body as { code: string }).code]).toEqual([503, 'PROVIDER_UNAVAILABLE']);
+      expect(JSON.stringify(r.body)).not.toMatch(/MEMBER_APP_URL|CONSOLE_WEB_ORIGIN|example\.com/);
+    }
+    expect(await written()).toEqual(before);
+    expect(before).toMatchObject({ imports: 0, rows: 0, members: 0, invites: 0 });
+    expect(mails()).toEqual([]);
+  });
+
+  it('a check of the file, and a file with a bad row, send nothing and answer as before', async () => {
+    expect((await load(unset[0]!, 'origin-roster-check', file(2), false)).body).toMatchObject({ status: 'validated', rowCount: 2 });
+    expect((await load(unset[0]!, 'origin-roster-bad', file(2, () => 'nobody'))).body).toMatchObject({ status: 'rejected' });
+    expect(mails()).toEqual([]);
+  });
+
+  it('once it is set the same request imports and sends each invite once, and a replay needs no origin', async () => {
+    for (const a of [set, set, unset[0]!]) expect(await load(a, 'origin-roster-1', file(2))).toMatchObject({ status: 200, body: { status: 'committed', rowCount: 2 } });
+    expect(mails().map((n) => n.to)).toEqual(['origin1@roster.test', 'origin2@roster.test']);
+    for (const n of mails()) expect(n.data['inviteUrl']).toMatch(/^https:\/\/app\.example\.com\/invite\?token=[\w-]{32}$/);
+    expect(await written()).toMatchObject({ members: 2, invites: 2 });
+  });
+
+  it('a reminder with no origin refuses before the earlier link is ended; with one it sends', async () => {
+    const sent = mails().length;
+    const when = new Date(at.getTime() + 86_400_000);
+    await expect(unset[0]!.services.invites.remind(school, when)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await statuses()).toEqual(['sent', 'sent']);
+    expect(mails()).toHaveLength(sent);
+    expect(await set.services.invites.remind(school, when)).toEqual({ sent: 2 });
+    expect(mails().slice(sent).map((n) => n.data['inviteUrl'])).toEqual([expect.stringMatching(/^https:\/\/app\.example\.com\/invite\?token=/), expect.stringMatching(/^https:\/\/app\.example\.com\/invite\?token=/)]);
+    // With nobody left to remind there is nothing to send, so nothing to refuse.
+    await db.query(`update org.member set status = 'active' where institution_id = $1`, [school]);
+    expect(await unset[0]!.services.invites.remind(school, when)).toEqual({ sent: 0 });
+  });
+
+  it('a committed import whose invites were not sent yet is refused whole by the fan-out, then sent once', async () => {
+    const imp = await set.services.roster.import({ idempotencyKey: 'origin-roster-2', institutionId: school, csv: file(3, (i) => `later${i}@roster.test`), mapping: { memberName: 'Student', funderEmail: 'Parent email' }, commit: true, createdBy: uuidv7() }, at);
+    const before = await written();
+    const sent = mails().length;
+    await expect(unset[0]!.services.invites.fanOut(imp.importId, at)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await written()).toEqual(before);
+    expect(mails()).toHaveLength(sent);
+    expect(await set.services.invites.fanOut(imp.importId, at)).toEqual({ sent: 3, skipped: 0 });
+    expect(await unset[0]!.services.invites.fanOut(imp.importId, at)).toEqual({ sent: 0, skipped: 3 });
   });
 });
