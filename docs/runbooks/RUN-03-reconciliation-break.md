@@ -25,6 +25,27 @@ Related: REQ-LED-001, REQ-LED-004; flags `payouts.nium`, `wallet.enabled`; ports
 - A `balance_break`: do not touch the cache in production. The fix is in code; the cache is rebuilt only by RUN-08's restore path (`rebuildBalanceCache` under `club_migrator`, money flags off).
 - Close the case with the disposition and the journal id of the correction.
 
+## A load with no answer (`load_unanswered`, T-2024)
+- Meaning: a load was asked of the funding provider, no answer came, and a day later the load is still `submitted` and could not be looked up. The case itself moves no money. The payload holds the transfer's id, its key (`idempotencyKey`), the amount, the payer, the member and the provider bound to `funding` when the case opened. It opens once per load, when:
+  - the provider cannot be asked for a load by its key;
+  - the read by key kept failing, or answered another amount: the errors of `load-sweep` name the transfer;
+  - our records name another provider for the load, or none.
+- Otherwise the worker looks the load up itself. One the provider does not have fails `NO_CHARGE_FOUND` with nothing posted, 30 minutes after it was last asked for. One the provider has is followed like any other load: booked when it is paid, failed when the provider ended it, and left `submitted` while the provider waits for the payer. For an auto-reload that waits, see the next section.
+- Look the load up in the provider's records by its key.
+  - The payment is there, or the provider of the load is no longer the one bound to `funding`: page the on-call engineer with the transfer's id and what the provider shows. Do not post the load by hand while it is `submitted`: the worker may still book it.
+  - No payment: nothing is owed. The member's repeat of the same request completes the load. An auto-reload rule starts no new load until this one has ended: page the on-call engineer.
+- A payment found after a load failed `NO_CHARGE_FOUND` opens `load_paid_after_failure`; the wallet is not credited. Agree with finance whether it is refunded or credited.
+- Close the case when the load has ended.
+- Before the account or the provider bound to `funding` is changed, no load may be `submitted` without a provider reference (it has `load_sent` rows in `ops.workflow_marker` and no row in `ops.external_ref`). With new loads stopped, wait until the worker has linked or ended each one.
+
+## An auto-reload that waits at the provider (`auto_reload_waiting`, T-2024)
+- Meaning: a day after an auto-reload made its load, the provider has the load and waits for the payer: the payment was declined or needs a confirmation. The case itself moves no money. It opens once per load. The payload holds the transfer's id, its key, the amount, the member, the provider and the provider's id of the load (`loadId`).
+- The rule starts no new load until this one has ended.
+- Look the load up in the provider's records by `loadId`.
+  - Not paid: cancel the payment there. The worker reads it at a next sweep and fails the load with nothing posted, and the rule can start its next load. Do not fail or post the load by hand.
+  - Paid: the worker books it at a next sweep. If it is still `submitted` an hour later, page the on-call engineer with the transfer's id.
+- Close the case when the load has ended.
+
 ## A refund that stays under way (`refund_not_sent`, `refund_unlinked`, `refund_stuck`, T-2014)
 - Meaning: the refund of a closing account's load has not ended. The worker asks about it every hour and goes on after the case is opened or decided. A refund has one case. Its payload holds the refund's id, state, key (`idempotencyKey`), amount and time, the load's id, the party's id, the provider that holds the load, and the code of the last error. The reason says how far it came:
   - `refund_not_sent`: `created` for 24 hours. The provider was not asked for it.

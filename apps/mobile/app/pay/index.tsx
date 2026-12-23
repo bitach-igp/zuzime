@@ -116,7 +116,7 @@ export function PerDiemNotice({ model }: { model: PayModel }) {
       {lock.state === 'locked' ? (
         <>
           <Banner tone="warning" body={t('pay.perDiem.locked', locale)} testID="diem-locked" />
-          {lock.retry ? <Button label={t('pay.perDiem.retry', locale)} onPress={() => void model.diemRetry()} loading={s.busy} testID="diem-retry" /> : null}
+          {lock.retry ? <Button label={t('pay.perDiem.retry', locale)} variant="secondary" onPress={() => void model.diemRetry()} loading={s.busy} testID="diem-retry" /> : null}
           <Button label={t('pay.perDiem.check', locale)} variant="secondary" onPress={() => void model.diemCheck()} loading={s.busy} testID="diem-check" />
         </>
       ) : null}
@@ -138,7 +138,7 @@ export function PerDiemNotice({ model }: { model: PayModel }) {
               {o.recipientName ? t('pay.perDiem.other', locale, { amount: `\u2068${formatMoney(o.amount, locale)}\u2069`, name: `\u2068${o.recipientName}\u2069` }) : formatMoney(o.amount, locale)}
             </Txt>
           ))}
-          <Button label={t('pay.perDiem.confirm', locale)} onPress={() => void model.diemConfirm()} loading={s.busy} testID="diem-confirm" />
+          <Button label={t('pay.perDiem.confirm', locale)} variant="secondary" onPress={() => void model.diemConfirm()} loading={s.busy} testID="diem-confirm" />
         </Card>
       ) : null}
     </>
@@ -184,11 +184,11 @@ export function PayHomeView({ model, me }: { model: PayModel; me: string }) {
         ))}
       </Card>
       <Card>
-        <ListRow title={t('pay.home.request', locale)} onPress={() => router.push('/pay/request')} testID="pay-request" />
-        <ListRow title={t('pay.home.split', locale)} onPress={() => router.push('/pay/split')} testID="pay-split" />
-        {s.canScan ? <ListRow title={t('pay.home.scan', locale)} onPress={() => void model.scan()} testID="pay-scan" /> : null}
-        <ListRow title={t('pay.home.myCode', locale)} onPress={() => router.push('/pay/qr')} testID="pay-qr" />
-        <ListRow title={t('pay.home.inbox', locale)} {...(owed ? { trailing: t('pay.home.inboxOwed', locale, { n: owed }) } : {})} onPress={() => router.push('/pay/inbox')} testID="pay-inbox" last />
+        <ListRow title={t('pay.home.request', locale)} icon={{ name: 'arrow-down-left', tint: 'green' }} onPress={() => router.push('/pay/request')} testID="pay-request" />
+        <ListRow title={t('pay.home.split', locale)} icon={{ name: 'users', tint: 'pink' }} onPress={() => router.push('/pay/split')} testID="pay-split" />
+        {s.canScan ? <ListRow title={t('pay.home.scan', locale)} icon={{ name: 'scan-line', tint: 'blue' }} onPress={() => void model.scan()} testID="pay-scan" /> : null}
+        <ListRow title={t('pay.home.myCode', locale)} icon={{ name: 'qr-code', tint: 'blue' }} onPress={() => router.push('/pay/qr')} testID="pay-qr" />
+        <ListRow title={t('pay.home.inbox', locale)} icon={{ name: 'bell', tint: 'orange' }} {...(owed ? { value: t('pay.home.inboxOwed', locale, { n: owed }) } : {})} onPress={() => router.push('/pay/inbox')} testID="pay-inbox" last />
       </Card>
     </Screen>
   );

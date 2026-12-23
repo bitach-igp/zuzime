@@ -3,6 +3,7 @@
 // often the run repeats; a decline fails once; an outage leaves the run resumable; the sweep finishes
 // loads whose webhook never came. Over the API's LoadService, the funding simulator and PGlite.
 import { randomBytes } from 'node:crypto';
+import fc from 'fast-check';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, Secret, uuidv7 } from '@zuz/domain';
 import { BillingSimulator, FundingError, FundingSimulator, fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FundingCreditPort, type FundingPort, type Load, type Refund } from '@zuz/ports';
@@ -18,7 +19,8 @@ import { PlanService } from '@zuz/api/billing/plans';
 import { AccountService } from '@zuz/api/ledger/accounts';
 import { PostgresLedger } from '@zuz/api/ledger/post';
 import { TransferService } from '@zuz/api/transfers/service';
-import { EXPIRY_GRACE_MS, HELD_RECHECK_MS, LATE_PAYMENT_WATCH_MS, LoadService, holdKey, settleKey, type LoadInput } from '@zuz/api/wallet/loads';
+import { AutoReloadService } from '@zuz/api/wallet/auto-reload';
+import { EXPIRY_GRACE_MS, HELD_RECHECK_MS, LATE_PAYMENT_WATCH_MS, LoadService, SEND_SETTLED_MS, UNANSWERED_CASE_AFTER_MS, holdKey, runLoad, settleKey, type LoadInput } from '@zuz/api/wallet/loads';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { CLOSED_REFUND_LIMIT, LoadWorkflow, STALE_AFTER_MS } from './load-workflow.ts';
 
@@ -867,4 +869,473 @@ describe('the sweep takes the least recently asked first (T-1461, TST-WAL-003)',
       expect((await r.sweep(new Date(due.getTime() + 60_000), 5)).reads).toEqual([]);
     });
   });
+});
+
+describe('a load whose request got no answer (T-2024, TST-WAL-001, TST-WAL-002)', () => {
+  const T0 = new Date('2026-12-01T09:00:00Z');
+  const MIN = 60_000;
+  let qdb: TestDatabase;
+  let qaccounts: AccountService;
+  let qtransfers: TransferService;
+  let at = T0;
+  const flags = new StaticFlags(undefined, { 'wallet.enabled': true });
+
+  /** The simulator behind a line that can lose a request before the charge or the answer after it, with a hook at each point where two runs can cross. */
+  class Line implements FundingPort {
+    readonly sim = new FundingSimulator(fixedClock(at.toISOString()));
+    /** Every key a load was asked for, and the key of every charge made. */
+    readonly asked: string[] = [];
+    readonly charged = new Map<string, Load>();
+    lose: 'request' | 'answer' | undefined;
+    beforeCharge: (() => Promise<unknown>) | undefined;
+    afterFind: (() => Promise<unknown>) | undefined;
+    async createLoad(input: Parameters<FundingPort['createLoad']>[0], key: string): Promise<Load> {
+      this.asked.push(key);
+      const [lose, hook] = [this.lose, this.beforeCharge];
+      this.lose = this.beforeCharge = undefined;
+      await hook?.();
+      if (lose === 'request') throw new FundingError('PROVIDER_UNAVAILABLE', 'lost');
+      const l = await this.sim.createLoad(input, key);
+      this.charged.set(key, l);
+      if (lose === 'answer') throw new FundingError('PROVIDER_UNAVAILABLE', 'lost');
+      return l;
+    }
+    async findLoad(customerId: string, key: string): Promise<Load | undefined> {
+      const found = await this.sim.findLoad!(customerId, key);
+      const hook = this.afterFind;
+      this.afterFind = undefined;
+      await hook?.();
+      return found;
+    }
+    getLoad = (id: string) => this.sim.getLoad(id);
+    refund = (i: Parameters<FundingPort['refund']>[0], k: string) => this.sim.refund(i, k);
+    getRefund = (id: string) => this.sim.getRefund(id);
+    parseWebhook = (h: Record<string, string>, b: string) => this.sim.parseWebhook(h, b);
+  }
+
+  const rig = (port: FundingPort = new Line(), provider = `q-${randomBytes(3).toString('hex')}`) => {
+    const svc = new LoadService({ db: qdb, port, ledger: new PostgresLedger(qdb), accounts: qaccounts, transfers: qtransfers, memberships: new MembershipService(qdb, new PlanService(qdb), new BillingSimulator()), flags, provider });
+    return { line: port as Line, provider, svc, wf: new LoadWorkflow(svc, port, () => at) };
+  };
+  type Rig = ReturnType<typeof rig>;
+  /** Time goes on for the service and for the database's record of the requests. */
+  const pass = async (ms: number): Promise<void> => {
+    at = new Date(at.getTime() + ms);
+    await qdb.query(`update ops.workflow_marker set created_at = created_at - make_interval(secs => $1) where kind = 'load_sent'`, [ms / 1000]);
+  };
+  const lost = async (r: Rig, lose: 'request' | 'answer' | undefined, extra: Partial<LoadInput> = {}, named?: string) => {
+    const party = uuidv7(at);
+    const key = named ?? `q-${party}`;
+    const again = () => r.wf.run(input(party, 10_000n, { paymentMethodId: 'pm_ok', ...extra }), key);
+    r.line.lose = lose;
+    if (lose) await expect(again()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    else await again();
+    return { party, key, again, id: (await qtransfers.byKey(key))!.id };
+  };
+  const get = (id: string) => qtransfers.get(id);
+  const wallet = async (party: string) => (await qaccounts.purses(party)).find((p) => p.currency === 'USD')!.available.minor;
+  const booked = async (key: string) => (await qdb.query<{ n: number }>(`select count(*)::int as n from ledger.journal where idempotency_key like $1 || ':%'`, [key])).rows[0]!.n;
+  const cases = async (id: string) => (await qdb.query<{ kind: string; status: string; payload: Record<string, unknown> }>(`select kind, status, payload from ops.case where payload->>'transferId' = $1`, [id])).rows;
+  const notify = async (r: Rig, load: Load) => {
+    const hook = r.line.sim.webhookFor(load.loadId, 'succeeded');
+    const v = await r.svc.webhookVerifier().verify(hook.headers, hook.rawBody, at);
+    return r.svc.applyWebhook({ provider: 'funding', eventId: v.eventId, receivedAt: at.toISOString(), signatureOk: true, payload: v.payload }, at);
+  };
+
+  beforeAll(async () => {
+    qdb = await createTestDatabase();
+    qaccounts = new AccountService(qdb, new PostgresLedger(qdb));
+    qtransfers = new TransferService(qdb);
+  }, 60_000);
+  afterAll(async () => qdb.close());
+  afterEach(async () => {
+    await qdb.query(`update ops.transfer set state = 'cancelled' where state in ('submitted', 'pending_hold', 'failed')`);
+    await qdb.query(`update ops.auto_reload set enabled = false`);
+  });
+
+  it('U1: the answer lost after the charge: the sweep finds the load by its key, links it and settles it once, and asks for no load', async () => {
+    const r = rig();
+    const a = await lost(r, 'answer');
+    expect(await get(a.id)).toMatchObject({ state: 'submitted' });
+    // The event of a load nobody has linked yet is no load of ours.
+    expect(await notify(r, r.line.charged.get(a.key)!)).toBeUndefined();
+    await pass(STALE_AFTER_MS);
+    expect(await r.wf.sweep()).toMatchObject({ attempted: 1, settled: 1, vendorReads: 1, errors: [] });
+    expect(await get(a.id)).toMatchObject({ state: 'settled' });
+    expect(await r.svc.vendorLoadOf(a.id)).toBe(r.line.charged.get(a.key)!.loadId);
+    expect(await notify(r, r.line.charged.get(a.key)!)).toMatchObject({ id: a.id, state: 'settled' });
+    await pass(STALE_AFTER_MS);
+    expect(await r.wf.sweep()).toMatchObject({ attempted: 0 });
+    expect(await a.again()).toMatchObject({ replayed: true, transfer: { state: 'settled' } });
+    expect(r.line.asked).toEqual([a.key]);
+    expect(await booked(a.key)).toBe(1);
+    expect(await wallet(a.party)).toBe(10_000n);
+  });
+
+  it('U2: lost before the charge: nothing is decided until the request is SEND_SETTLED_MS old, then the load fails with no journal and is never sent again', async () => {
+    const r = rig();
+    const a = await lost(r, 'request');
+    await pass(SEND_SETTLED_MS - MIN);
+    expect(await r.wf.sweep()).toMatchObject({ attempted: 1, open: 1, failed: 0, errors: [] });
+    expect(await get(a.id)).toMatchObject({ state: 'submitted' });
+    await pass(MIN);
+    expect(await r.wf.sweep()).toMatchObject({ attempted: 1, open: 0, failed: 1, errors: [] });
+    expect(await get(a.id)).toMatchObject({ state: 'failed', failureCode: 'NO_CHARGE_FOUND' });
+    expect(await a.again()).toMatchObject({ replayed: true, transfer: { id: a.id, state: 'failed' } });
+    expect(r.line.asked).toEqual([a.key]);
+    expect(r.line.charged.size).toBe(0);
+    expect(await booked(a.key)).toBe(0);
+    expect(await wallet(a.party)).toBe(0n);
+    expect(await cases(a.id)).toEqual([]);
+  });
+
+  it('U3: a repeat of the request starts the wait again', async () => {
+    const r = rig();
+    const a = await lost(r, 'request');
+    await pass(SEND_SETTLED_MS - MIN);
+    r.line.lose = 'request';
+    await expect(a.again()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await pass(2 * MIN);
+    expect(await r.wf.sweep()).toMatchObject({ open: 1, failed: 0 });
+    await pass(SEND_SETTLED_MS - 2 * MIN);
+    expect(await r.wf.sweep()).toMatchObject({ open: 0, failed: 1 });
+  });
+
+  it('U4: a repeat that is sent while the sweep reads "none" keeps the load: the sweep decides nothing and the charge is booked once', async () => {
+    const r = rig();
+    const a = await lost(r, 'request');
+    await pass(SEND_SETTLED_MS);
+    // The request is noted and on its way to the charge when the sweep comes to its decision.
+    let repeat: Promise<unknown> = Promise.resolve();
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    r.line.afterFind = () => new Promise<void>((sent) => {
+      r.line.beforeCharge = async () => (sent(), held);
+      repeat = a.again();
+    });
+    expect(await r.wf.sweep()).toMatchObject({ attempted: 1, open: 1, failed: 0, errors: [] });
+    expect(await get(a.id)).toMatchObject({ state: 'submitted' });
+    release();
+    expect(await repeat).toMatchObject({ transfer: { state: 'settled' } });
+    expect(await wallet(a.party)).toBe(10_000n);
+    expect(await booked(a.key)).toBe(1);
+  });
+
+  it('U5: a repeat that finds its load ended between its look and its request charges nothing and answers with the load as it is', async () => {
+    const r = rig();
+    const a = await lost(r, 'request');
+    await pass(SEND_SETTLED_MS);
+    const linked = vi.spyOn(r.svc, 'linkedLoad').mockImplementationOnce(async () => {
+      expect(await r.wf.sweep()).toMatchObject({ failed: 1 });
+      return undefined;
+    });
+    expect(await a.again()).toMatchObject({ replayed: true, transfer: { id: a.id, state: 'failed', failureCode: 'NO_CHARGE_FOUND' } });
+    linked.mockRestore();
+    expect(r.line.asked).toEqual([a.key]);
+    expect(r.line.charged.size).toBe(0);
+  });
+
+  it('U6: an outage of the read decides nothing, and one case opens when it lasts UNANSWERED_CASE_AFTER_MS', async () => {
+    const r = rig();
+    const a = await lost(r, 'request');
+    r.line.findLoad = async () => { throw new FundingError('PROVIDER_UNAVAILABLE', 'down'); };
+    await pass(UNANSWERED_CASE_AFTER_MS - 1);
+    expect(await r.wf.sweep()).toMatchObject({ failed: 0, errors: [{ transferId: a.id, error: 'down' }] });
+    expect(await cases(a.id)).toEqual([]);
+    await pass(1);
+    for (let i = 0; i < 2; i += 1) expect(await r.wf.sweep()).toMatchObject({ failed: 0, errors: [{ transferId: a.id }] });
+    expect(await get(a.id)).toMatchObject({ state: 'submitted' });
+    expect(await cases(a.id)).toMatchObject([{ kind: 'recon_break', payload: { reason: 'load_unanswered', idempotencyKey: a.key, provider: r.provider } }]);
+  });
+
+  it('U7: with a provider that has no findLoad the load stays as it is; one case opens after a day and stays decided', async () => {
+    const vendor = new ScriptedVendor('succeeded');
+    const r = rig(vendor);
+    const party = uuidv7(at);
+    await expect(r.wf.run(input(party, 10_000n, { paymentMethodId: 'pm_outage' }), `q-${party}`)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const t = (await qtransfers.byKey(`q-${party}`))!;
+    await pass(UNANSWERED_CASE_AFTER_MS - 1);
+    expect(await r.wf.sweep()).toMatchObject({ open: 1, vendorReads: 0, errors: [] });
+    expect(await cases(t.id)).toEqual([]);
+    await pass(1);
+    expect(await r.wf.sweep()).toMatchObject({ open: 1, errors: [] });
+    const [opened] = await cases(t.id);
+    expect(opened).toMatchObject({ kind: 'recon_break', status: 'open', payload: { reason: 'load_unanswered', amount: { minor: '10000', currency: 'USD' } } });
+    await qdb.query(`update ops.case set status = 'resolved' where payload->>'transferId' = $1`, [t.id]);
+    await r.wf.sweep();
+    expect(await cases(t.id)).toMatchObject([{ status: 'resolved' }]);
+    expect(await get(t.id)).toMatchObject({ state: 'submitted' });
+    // The member's repeat still completes it.
+    expect(await r.wf.run(input(party, 10_000n), `q-${party}`)).toMatchObject({ transfer: { id: t.id, state: 'settled' } });
+  });
+
+  it('U8: a load asked of one provider is not decided by another, which is not asked for it either', async () => {
+    const [first, second] = [rig(), rig()];
+    const a = await lost(first, 'answer');
+    await pass(UNANSWERED_CASE_AFTER_MS);
+    expect(await second.wf.sweep()).toMatchObject({ open: 1, failed: 0, vendorReads: 0, errors: [] });
+    expect(await cases(a.id)).toMatchObject([{ payload: { reason: 'load_unanswered' } }]);
+    await expect(second.wf.run(input(a.party, 10_000n), a.key)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(second.line.asked).toEqual([]);
+    expect(await first.wf.sweep()).toMatchObject({ settled: 1 });
+    expect(await wallet(a.party)).toBe(10_000n);
+
+    // One linked to the first provider before its requests were noted.
+    const b = await lost(first, 'answer');
+    await qdb.query(`set session_replication_role = replica`);
+    await qdb.query(`delete from ops.workflow_marker where kind = 'load_sent' and subject_id = $1`, [b.id]);
+    await qdb.query(`set session_replication_role = origin`);
+    await first.svc.link((await get(b.id))!, first.line.charged.get(b.key)!);
+    await pass(SEND_SETTLED_MS);
+    expect(await second.wf.sweep()).toMatchObject({ open: 1, failed: 0, vendorReads: 0 });
+    await expect(second.wf.run(input(b.party, 10_000n), b.key)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(second.line.asked).toEqual([]);
+  });
+
+  it('U9: a load our records name no request for is settled when it is found and never failed when it is not', async () => {
+    const r = rig();
+    const [a, b] = [await lost(r, 'answer'), await lost(r, 'request')];
+    await qdb.query(`set session_replication_role = replica`);
+    await qdb.query(`delete from ops.workflow_marker where kind = 'load_sent'`);
+    await qdb.query(`set session_replication_role = origin`);
+    await pass(UNANSWERED_CASE_AFTER_MS);
+    expect(await r.wf.sweep()).toMatchObject({ settled: 1, open: 1, failed: 0, errors: [] });
+    expect(await get(a.id)).toMatchObject({ state: 'settled' });
+    expect(await get(b.id)).toMatchObject({ state: 'submitted' });
+    expect(await cases(b.id)).toMatchObject([{ payload: { reason: 'load_unanswered' } }]);
+  });
+
+  it('U10: a payment that turns up after the load ended opens one case, posts no journal and leaves the load failed', async () => {
+    const r = rig();
+    const a = await lost(r, 'request');
+    await pass(SEND_SETTLED_MS);
+    const stale = (await get(a.id))!;
+    expect(await r.wf.sweep()).toMatchObject({ failed: 1 });
+    const late = await r.line.sim.createLoad({ customerId: a.party, method: 'apple_pay', amount: money(10_000n, 'USD'), paymentMethodId: 'pm_ok' }, a.key);
+    // Watched like an expired page: once per HELD_RECHECK_MS, for LATE_PAYMENT_WATCH_MS.
+    await pass(HELD_RECHECK_MS - 1);
+    expect(await r.wf.sweep()).toMatchObject({ attempted: 0 });
+    await pass(1);
+    expect(await r.wf.sweep()).toMatchObject({ attempted: 1, watched: 1, failed: 0, settled: 0, errors: [] });
+    expect(await cases(a.id)).toMatchObject([{ kind: 'load_paid_after_failure', payload: { loadId: late.loadId, failureCode: 'NO_CHARGE_FOUND', vendorStatus: 'succeeded', paymentIds: [late.loadId] } }]);
+    // Its event, the next watch and a run that still holds the load as submitted all end there.
+    expect(await notify(r, late)).toMatchObject({ state: 'failed' });
+    expect(await r.svc.settle(stale, late, a.key, at)).toMatchObject({ state: 'failed' });
+    await pass(HELD_RECHECK_MS);
+    expect(await r.wf.sweep()).toMatchObject({ watched: 1 });
+    expect(await cases(a.id)).toHaveLength(1);
+    expect(await booked(a.key)).toBe(0);
+    expect(await wallet(a.party)).toBe(0n);
+    await pass(LATE_PAYMENT_WATCH_MS);
+    expect(await r.wf.sweep()).toMatchObject({ attempted: 0 });
+  });
+
+  it('U11: a journal already posted, or a load of another amount, is never failed or booked as this one', async () => {
+    const r = rig();
+    const a = await lost(r, 'request');
+    const [partner, purse] = [await qaccounts.systemAccount('partner_settlement', 'USD'), await qaccounts.memberAccount(a.party, 'wallet', 'USD')];
+    await new PostgresLedger(qdb).post({ idempotencyKey: settleKey(a.key), kind: 'load', postings: [{ accountId: partner, currency: 'USD', amountMinor: 10_000n }, { accountId: purse, currency: 'USD', amountMinor: -10_000n }] });
+    const b = await lost(r, 'request');
+    await r.line.sim.createLoad({ customerId: b.party, method: 'apple_pay', amount: money(9_000n, 'USD'), paymentMethodId: 'pm_ok' }, b.key);
+    await pass(SEND_SETTLED_MS);
+    expect(await r.wf.sweep()).toMatchObject({ failed: 0, settled: 0, open: 1, errors: [{ transferId: b.id }] });
+    expect(await r.svc.vendorLoadOf(b.id)).toBeUndefined();
+    expect(await booked(b.key)).toBe(0);
+    // A vendor load that already belongs to another transfer is not booked twice.
+    const c = await lost(r, 'answer');
+    await r.svc.link((await get(a.id))!, r.line.charged.get(c.key)!);
+    await pass(SEND_SETTLED_MS);
+    expect((await r.wf.sweep()).errors).toContainEqual({ transferId: c.id, error: 'The vendor load is linked to another transfer' });
+    expect(await booked(c.key)).toBe(0);
+  });
+
+  it('U11b: a link written while the sweep looks keeps the load', async () => {
+    const r = rig();
+    const a = await lost(r, 'request');
+    await pass(SEND_SETTLED_MS);
+    r.line.afterFind = async () => r.svc.link((await get(a.id))!, { loadId: 'load_other', method: 'card', amount: money(10_000n, 'USD'), status: 'processing' });
+    expect(await r.wf.sweep()).toMatchObject({ failed: 0, open: 1, errors: [] });
+    expect(await get(a.id)).toMatchObject({ state: 'submitted' });
+  });
+
+  it('U11c: a run that stops between the submit and its request leaves a load the sweep can end', async () => {
+    const r = rig();
+    const pull = vi.spyOn(r.svc, 'pull').mockRejectedValueOnce(new FundingError('PROVIDER_UNAVAILABLE', 'stopped'));
+    const a = await lost(r, 'request');
+    pull.mockRestore();
+    expect(r.line.asked).toEqual([]);
+    await pass(SEND_SETTLED_MS);
+    expect(await r.wf.sweep()).toMatchObject({ failed: 1, errors: [] });
+    expect(await get(a.id)).toMatchObject({ state: 'failed', failureCode: 'NO_CHARGE_FOUND' });
+  });
+
+  it('U11d: a hosted load is looked up under the payer it was made for at the vendor, and goes on as a page the payer has not paid', async () => {
+    const r = rig();
+    const party = uuidv7(at);
+    const key = `q-${party}`;
+    await qdb.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('funding_contact', $1, $2, $3)`, [party, r.provider, `c:${party}`]);
+    r.line.lose = 'answer';
+    await expect(r.wf.run(input(party, 10_000n, { method: 'hosted', hosted: { payerIp: '203.0.113.7', userConsented: true } }), key)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const id = (await qtransfers.byKey(key))!.id;
+    await pass(STALE_AFTER_MS);
+    expect(await r.wf.sweep()).toMatchObject({ open: 1, errors: [] });
+    const loadId = r.line.charged.get(key)!.loadId;
+    expect(await r.svc.vendorLoadOf(id)).toBe(loadId);
+    r.line.sim.payHosted(loadId, 'card');
+    expect(await r.wf.sweep()).toMatchObject({ settled: 1 });
+    expect(await wallet(party)).toBe(10_000n);
+  });
+
+  it('U12: an institution\'s bank pull is followed the same way; a deposit recorded off a statement is not a pull', async () => {
+    const r = rig();
+    const pull: Partial<LoadInput> = { kind: 'deposit', method: 'ach', paymentMethodId: 'pm_bank' };
+    const [a, b] = [await lost(r, 'answer', pull), await lost(r, 'request', pull)];
+    const recorded = await qtransfers.create({ idempotencyKey: `deposit:${uuidv7(at)}`, kind: 'deposit', toPartyId: uuidv7(at), amount: money(500n, 'USD') }, at);
+    await qtransfers.apply(recorded.id, 'submit', at);
+    await pass(SEND_SETTLED_MS);
+    expect(await r.wf.sweep()).toMatchObject({ attempted: 2, held: 1, failed: 1, errors: [] });
+    expect(await get(a.id)).toMatchObject({ kind: 'deposit', state: 'pending_hold' });
+    expect(await get(b.id)).toMatchObject({ kind: 'deposit', state: 'failed', failureCode: 'NO_CHARGE_FOUND' });
+    expect(await get(recorded.id)).toMatchObject({ state: 'submitted' });
+  });
+
+  /** Members with an auto-reload rule, each with the run of its next attempt. */
+  const ruledBy = (r: Rig) => {
+    const rules = new AutoReloadService(qdb, qaccounts, r.svc, flags);
+    const usd = (minor: string) => ({ minor, currency: 'USD' });
+    return async () => {
+      const party = uuidv7(at);
+      const account = (await qaccounts.purses(party)).find((p) => p.currency === 'USD')!.id;
+      await rules.set(party, account, { threshold: usd('5000'), target: usd('20000'), method: 'card', paymentMethodId: 'pm_saved' }, at);
+      return { party, attempt: async () => rules.attempt((await rules.byAccount(account))!, at) };
+    };
+  };
+
+  it('U13: auto-reload, the answer lost: 25 hours later there is one charge in all and the wallet holds it; one that was never made lets the next start', async () => {
+    const r = rig();
+    const ruled = ruledBy(r);
+    const a = await ruled();
+    r.line.lose = 'answer';
+    await expect(a.attempt()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await pass(25 * 60 * MIN);
+    // Before the sweep has been: the load has no end, so no other is made.
+    expect(await a.attempt()).toMatchObject({ outcome: 'in_window' });
+    expect(await r.wf.sweep()).toMatchObject({ settled: 1 });
+    expect(await a.attempt()).toMatchObject({ outcome: 'above_threshold' });
+    expect(r.line.asked).toHaveLength(1);
+    expect(await wallet(a.party)).toBe(20_000n);
+
+    const b = await ruled();
+    r.line.lose = 'request';
+    await expect(b.attempt()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await pass(25 * 60 * MIN);
+    expect(await b.attempt()).toMatchObject({ outcome: 'in_window' });
+    expect(await r.wf.sweep()).toMatchObject({ failed: 1 });
+    expect(await b.attempt()).toMatchObject({ outcome: 'loaded' });
+    expect(r.line.charged.size).toBe(2);
+    expect(await wallet(b.party)).toBe(20_000n);
+  });
+
+  it('U15: an auto-reload load whose decline was not heard waits at the provider: one case after a day, and its end there lets the next attempt start', async () => {
+    const r = rig();
+    const a = await ruledBy(r)();
+    /** Where the provider has the load now. */
+    const stands = async (key: string, status: Load['status']) => {
+      const hook = r.line.sim.webhookFor(r.line.charged.get(key)!.loadId, 'failed');
+      await r.line.sim.parseWebhook(hook.headers, JSON.stringify({ ...JSON.parse(hook.rawBody), status }));
+    };
+    r.line.lose = 'answer';
+    await expect(a.attempt()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const key = r.line.asked[0]!;
+    const { id } = (await qtransfers.byKey(key))!;
+    // A member's own load waits for the member, whatever its key.
+    const own = [await lost(r, 'answer'), await lost(r, 'answer', {}, `${key}1`)];
+    for (const k of [key, ...own.map((o) => o.key)]) await stands(k, 'requires_action');
+
+    await pass(UNANSWERED_CASE_AFTER_MS - 1);
+    expect(await r.wf.sweep()).toMatchObject({ attempted: 3, open: 3, errors: [] });
+    expect(await cases(id)).toEqual([]);
+    await pass(1);
+    // One the provider is still working on waits for nobody.
+    await stands(key, 'processing');
+    expect(await r.wf.sweep()).toMatchObject({ open: 3, errors: [] });
+    expect(await cases(id)).toEqual([]);
+    await stands(key, 'requires_action');
+    for (let i = 0; i < 2; i += 1) expect(await r.wf.sweep()).toMatchObject({ open: 3, failed: 0, errors: [] });
+    const loadId = r.line.charged.get(key)!.loadId;
+    expect(await cases(id)).toMatchObject([{ kind: 'recon_break', status: 'open', payload: { reason: 'auto_reload_waiting', provider: r.provider, loadId, idempotencyKey: key, state: 'submitted', amount: { minor: '20000', currency: 'USD' } } }]);
+    for (const o of own) expect(await cases(o.id)).toEqual([]);
+    expect(await a.attempt()).toMatchObject({ outcome: 'in_window' });
+    await qdb.query(`update ops.case set status = 'resolved' where payload->>'transferId' = $1`, [id]);
+    await r.wf.sweep();
+    expect(await cases(id)).toMatchObject([{ status: 'resolved' }]);
+    expect(await get(id)).toMatchObject({ state: 'submitted' });
+
+    await stands(key, 'failed');
+    expect(await r.wf.sweep()).toMatchObject({ failed: 1, errors: [] });
+    expect(await a.attempt()).toMatchObject({ outcome: 'loaded' });
+    expect(await booked(key)).toBe(0);
+    expect(await wallet(a.party)).toBe(20_000n);
+  });
+
+  it('U14: over any order of lost requests and answers, repeats, sweeps, events and crossings, a key is charged once at most and the wallet holds what was charged', async () => {
+    const SETTLED = 'Cannot settle a transfer that is settled';
+    // Mostly one load, so the steps meet on it.
+    const load = fc.constantFrom(0, 0, 0, 1);
+    const step = fc.record({
+      minutes: fc.constantFrom(0, 11, 31),
+      op: fc.constantFrom('send', 'send in find', 'sweep in send', 'sweep in look', 'sweep', 'event'),
+      load,
+      lose: fc.constantFrom('request' as const, 'request' as const, 'answer' as const, undefined),
+    });
+    let ended = 0;
+    await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 3, maxLength: 7, size: 'max' }), async (steps) => {
+      const r = rig();
+      const loads = [0, 1].map(() => uuidv7(at)).map((party) => ({ party, key: `p-${party}` }));
+      const send = async (i: number, lose?: 'request' | 'answer') => {
+        r.line.lose = lose;
+        try {
+          await runLoad(r.svc, input(loads[i]!.party, 10_000n, { paymentMethodId: 'pm_ok' }), loads[i]!.key, at);
+        } catch (e) {
+          // Of two runs that settle one load the later is told that it is settled; what is booked is checked below.
+          if ((e as { code?: string }).code !== 'PROVIDER_UNAVAILABLE' && (e as Error).message !== SETTLED) throw e;
+        } finally {
+          r.line.lose = undefined;
+        }
+      };
+      const sweep = async () => expect((await r.wf.sweep()).errors.filter((e) => e.error !== SETTLED)).toEqual([]);
+      for (const { minutes, op, load, lose } of steps) {
+        await pass(minutes * MIN);
+        const made = r.line.charged.get(loads[load]!.key);
+        if (op === 'sweep') await sweep();
+        else if (op === 'event') {
+          if (made) await notify(r, made);
+        } else if (op === 'send in find') {
+          r.line.afterFind = () => send(load, lose);
+          await sweep();
+          r.line.afterFind = undefined;
+        } else if (op === 'sweep in send') {
+          r.line.beforeCharge = sweep;
+          await send(load, lose);
+          r.line.beforeCharge = undefined;
+        } else if (op === 'sweep in look') {
+          const spy = vi.spyOn(r.svc, 'linkedLoad').mockImplementationOnce(async (t) => (await sweep(), r.svc.vendorLoadOf(t.id)));
+          await send(load, lose);
+          spy.mockRestore();
+        } else await send(load, lose);
+      }
+      await pass(SEND_SETTLED_MS);
+      await sweep();
+      for (const { party, key } of loads) {
+        const t = await qtransfers.byKey(key);
+        const charge = r.line.charged.get(key);
+        if (t?.state === 'failed') ended += 1;
+        expect(t?.state).toBe(charge ? 'settled' : t && 'failed');
+        expect(await wallet(party)).toBe(charge ? 10_000n : 0n);
+        expect(await booked(key)).toBe(charge ? 1 : 0);
+        expect((await r.line.sim.listSettled({ from: T0.toISOString(), to: at.toISOString() })).entries).toHaveLength(r.line.charged.size);
+      }
+    }), { numRuns: 60, seed: 2024 });
+    expect(ended).toBeGreaterThan(5);
+  }, 60_000);
 });

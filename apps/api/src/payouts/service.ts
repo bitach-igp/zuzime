@@ -22,6 +22,8 @@
 // A payout that stopped is finished by the worker (T-2005): `resumable` lists it and `resume` gives it its turn. The marker of a failure's notice and
 // the case for a person are written under the payout's row, and take no lock after it that another holder of the row could be waiting with.
 //
+// A payout the bank has is also read by the worker until it ends (T-2020, `follow.ts`): a final answer goes through `answer`, the path of a message.
+//
 // `runPayout` is the deterministic body over `PayoutActivities`, so the scheduler (ADR-002) runs it
 // and tests drive it without a vendor; `PayoutService` is both the activities and the HTTP-facing entry.
 import { DomainError, fromWire, money, toWire, type Money } from '@zuz/domain';
@@ -74,9 +76,10 @@ const FAILED_TOLD_KIND = 'payout_failed_told';
 export const HELD_CASE = 'payout_outcome_unknown';
 /**
  * Why a payout is put in front of a person: no answer from the rail for 30 minutes; refused on a later attempt; asked of a provider that is not the bound
- * one; an unanswered attempt too old to repeat; or a payout that keeps failing with an error (`stopped`, T-2005).
+ * one; an unanswered attempt too old to repeat; or a payout that keeps failing with an error (`stopped`, T-2005). Or one the bank has that reading does
+ * not end (T-2020): still not final after days, a reference the provider does not know, or an answer about another payout or amount.
  */
-export type HeldReason = 'no_answer' | 'refused_later' | 'other_provider' | 'too_old_to_ask' | 'stopped';
+export type HeldReason = 'no_answer' | 'refused_later' | 'other_provider' | 'too_old_to_ask' | 'stopped' | 'not_final' | 'unknown_reference' | 'answer_differs';
 /** An error's code as a case may carry it: letters and underscores, or a five-character SQLSTATE; never the error's text. */
 const ERROR_CODE = /^([A-Z_]{1,31}|[0-9A-Z]{5})$/;
 /**
@@ -86,6 +89,8 @@ const ERROR_CODE = /^([A-Z_]{1,31}|[0-9A-Z]{5})$/;
 const ATTEMPT_KIND = 'payout_attempt';
 const REFUSED = 'refused';
 export const UNMATCHED_CASE = 'payout_webhook_unmatched';
+/** Only older rows have this kind (T-1907): nothing opens it, and the ops queue still lists and decides them (T-1766). */
+export const STRANDED_CASE = 'payout_stranded';
 export type PayoutState = 'cooling_off' | 'awaiting_second_approval' | 'submitted' | 'processing' | 'settled' | 'failed' | 'reversed' | 'rejected' | 'cancelled';
 /** A second finance member rejected the payout: the transfer fails with this code before anything moved. */
 export const REJECTED = 'REJECTED';
@@ -373,6 +378,11 @@ export class PayoutService implements PayoutActivities {
     this.d = d;
   }
 
+  /** What the reads of the payouts the bank has work with (`follow.ts`, T-2020). */
+  reads(): Pick<Deps, 'db' | 'port' | 'transfers' | 'provider'> {
+    return this.d;
+  }
+
   async requireOn(): Promise<void> {
     if (!(await this.d.flags.isOn(PAYOUT_FLAG))) throw new DomainError('FEATURE_OFF', 'Payouts are not enabled');
   }
@@ -611,16 +621,17 @@ export class PayoutService implements PayoutActivities {
   }
 
   /**
-   * Opens the payout's case, under its row's lock: one for a hold, whatever its reason, and one of its own for `stopped`, so that neither hides the other.
-   * False, and nothing opened, for a payout that has ended, or whose last step (its row's, a journal's, the end of its cool-off, its approval's decision or
-   * expiry) is younger than `after`. A case that is there already, open or decided, stands.
+   * Opens the payout's case, under its row's lock: one under the payout's key, whatever its reason, and one of its own for `stopped`, so that neither hides
+   * the other. `none`, and nothing opened, for a payout that has ended, or whose last step (its row's, a journal's, the end of its cool-off, its approval's
+   * decision or expiry) is younger than `after`. A case that is there already, open or decided, stands (`there`). `reference`: the rail's id of the payout.
    */
-  private async openHeldCase(transfer: Transfer, reason: HeldReason, now: Date, e?: unknown, after = 0): Promise<boolean> {
+  async openHeldCase(transfer: Transfer, reason: HeldReason, now: Date, about: { error?: unknown; after?: number; reference?: string } = {}): Promise<'opened' | 'there' | 'none'> {
+    const { after = 0, reference } = about;
     const provider = (await this.providerOf(transfer)) ?? this.d.provider;
-    const code = (e as { code?: unknown } | undefined)?.code;
+    const code = (about.error as { code?: unknown } | undefined)?.code;
     return this.d.db.transaction(async (tx) => {
       const { state } = await lockedPayout(tx, transfer);
-      if (state === 'missing' || TERMINAL_STATES.has(state)) return false;
+      if (state === 'missing' || TERMINAL_STATES.has(state)) return 'none';
       if (after > 0) {
         const last = await tx.query<{ at: string | Date }>(
           `select greatest(t.updated_at, t.hold_releases_at, a.decided_at, case when a.expires_at <= $3 then a.expires_at end,
@@ -628,16 +639,16 @@ export class PayoutService implements PayoutActivities {
              from ops.transfer t left join ops.approval_request a on a.kind = 'payout' and a.subject = t.id::text where t.id = $1`,
           [transfer.id, [reserveKey(transfer.idempotencyKey), settleKey(transfer.idempotencyKey)], now],
         );
-        if (now.getTime() - new Date(last.rows[0]!.at).getTime() < after) return false;
+        if (now.getTime() - new Date(last.rows[0]!.at).getTime() < after) return 'none';
       }
-      await openCase(tx, {
+      const opened = await openCase(tx, {
         kind: HELD_CASE,
         dedupeKey: `${HELD_CASE}:${transfer.id}${reason === 'stopped' ? ':stopped' : ''}`,
         severity: 'high',
-        payload: { reason, transferId: transfer.id, amount: toWire(transfer.amount), provider, ...(typeof code === 'string' && ERROR_CODE.test(code) ? { code } : {}), runbook: 'RUN-01', summary: `A payout for a person to check (${reason.replace(/_/g, ' ')})` },
+        payload: { reason, transferId: transfer.id, amount: toWire(transfer.amount), provider, ...(reference ? { reference } : {}), ...(typeof code === 'string' && ERROR_CODE.test(code) ? { code } : {}), runbook: 'RUN-01', summary: `A payout for a person to check (${reason.replace(/_/g, ' ')})` },
         now,
       });
-      return true;
+      return opened ? 'opened' : 'there';
     });
   }
 
@@ -649,7 +660,7 @@ export class PayoutService implements PayoutActivities {
    */
   private async hold(transfer: Transfer, reason: HeldReason, now: Date, e?: unknown): Promise<Transfer> {
     // Ended by the rail's message meanwhile: nothing to hold.
-    if (!(await this.openHeldCase(transfer, reason, now, e))) return (await this.d.transfers.get(transfer.id))!;
+    if ((await this.openHeldCase(transfer, reason, now, { error: e })) === 'none') return (await this.d.transfers.get(transfer.id))!;
     let t = (await this.d.transfers.get(transfer.id))!;
     if (t.state === 'created' || t.state === 'submitted') t = await this.recordSent(t, now, 'held: the outcome at the rail is not known');
     // The same, after the case.
@@ -1365,7 +1376,7 @@ export class PayoutService implements PayoutActivities {
       return await this.goOn(listed, now, askRail);
     } catch (e) {
       // The error is the answer, also when the case could not be written: the next run tries both again.
-      await this.openHeldCase(listed, 'stopped', now, e, STOPPED_AFTER_MS).catch(() => false);
+      await this.openHeldCase(listed, 'stopped', now, { error: e, after: STOPPED_AFTER_MS }).catch(() => 'none');
       throw e;
     }
   }

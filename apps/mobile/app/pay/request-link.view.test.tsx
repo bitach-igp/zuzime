@@ -46,6 +46,16 @@ function mountLinks(locale: Locale, opts: { off?: boolean; existing?: RequestLin
 }
 
 describe('RequestLinkView', () => {
+  it('marks the chosen currency as selected, with no character for it (T-1952)', async () => {
+    mountLinks('en');
+    await act(async () => undefined);
+    const pressed = () => ['ILS', 'USD'].map((c) => screen.getByTestId(`request-link-currency-${c}`).getAttribute('aria-pressed'));
+    expect(pressed()).toEqual(['true', 'false']);
+    fireEvent.click(screen.getByTestId('request-link-currency-USD'));
+    expect(pressed()).toEqual(['false', 'true']);
+    expect(screen.getByTestId('request-link-currency').textContent).not.toContain('✓');
+  });
+
   it('makes a link from an amount and a note, shares amount and link (never the note), lists it and cancels it', async () => {
     const m = mountLinks('en');
     await act(async () => undefined);

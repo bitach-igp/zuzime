@@ -67,7 +67,7 @@ export function WhoView({ model }: { model: PayModel }) {
         <Txt variant="headline">{t('pay.who.category.label', locale)}</Txt>
         {problem('category')}
         {CONTEXT_CATEGORIES.map((c, i) => (
-          <ListRow key={c} title={t(`profile.category.${c}`, locale)} {...(s.context.category === c ? { trailing: '✓' } : {})} onPress={() => model.setContextCategory(c)} accessibilityState={{ selected: s.context.category === c }} accessibilityLabel={t(`profile.category.${c}`, locale)} testID={`who-category-${c}`} last={i === CONTEXT_CATEGORIES.length - 1} />
+          <ListRow key={c} title={t(`profile.category.${c}`, locale)} selected={s.context.category === c} onPress={() => model.setContextCategory(c)} accessibilityLabel={t(`profile.category.${c}`, locale)} testID={`who-category-${c}`} last={i === CONTEXT_CATEGORIES.length - 1} />
         ))}
       </Card>
       <Card testID="who-connection-step">
@@ -92,7 +92,7 @@ export function WhoView({ model }: { model: PayModel }) {
           {t('pay.basis.statement', locale)}
         </Txt>
         {QUALIFICATION_BASES.map((b, i) => (
-          <ListRow key={b} title={t(`pay.basis.${b}`, locale)} {...(s.who.basis === b ? { trailing: '✓' } : {})} onPress={() => model.setQualificationBasis(b)} accessibilityState={{ selected: s.who.basis === b }} accessibilityLabel={t(`pay.basis.${b}`, locale)} testID={`who-basis-${b}`} last={i === QUALIFICATION_BASES.length - 1} />
+          <ListRow key={b} title={t(`pay.basis.${b}`, locale)} selected={s.who.basis === b} onPress={() => model.setQualificationBasis(b)} accessibilityLabel={t(`pay.basis.${b}`, locale)} testID={`who-basis-${b}`} last={i === QUALIFICATION_BASES.length - 1} />
         ))}
         {problem('basis')}
       </Card>
@@ -116,7 +116,7 @@ export function WhoView({ model }: { model: PayModel }) {
           </>
         ) : null}
         {orgs.items.map((o, i) => (
-          <ListRow key={o.id} title={o.name} {...(s.who.organizationId === o.id ? { trailing: '✓' } : {})} onPress={() => model.setOrganization(o.id)} accessibilityState={{ selected: s.who.organizationId === o.id }} accessibilityLabel={o.name} testID={`who-org-${o.id}`} last={i === orgs.items.length - 1} />
+          <ListRow key={o.id} title={o.name} selected={s.who.organizationId === o.id} onPress={() => model.setOrganization(o.id)} accessibilityLabel={o.name} testID={`who-org-${o.id}`} last={i === orgs.items.length - 1} />
         ))}
         {problem('organization')}
       </Card>

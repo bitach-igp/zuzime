@@ -4,7 +4,7 @@
 // T-1921 (REQ-PAY-013, REQ-PAY-014): each button also needs its flag; each state has its words in both languages.
 import { afterEach, describe, expect, it } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import type { PayApi } from '../../src/api.ts';
+import type { PayApi, PaymentRequest } from '../../src/api.ts';
 import type { Camera, Contacts, ContactsResult, ScanResult } from '../../src/device.ts';
 import { OpenerProvider, recordingOpener } from '../../src/linking.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
@@ -30,7 +30,7 @@ const DEVICES: [string, Offered][] = [
   ['both', { camera: CAMERA, contacts: CONTACTS }],
 ];
 
-function mount(locale: Locale, view: 'home' | 'recipient', offered: Offered, features: Record<string, boolean> = ON, opener = recordingOpener()) {
+function mount(locale: Locale, view: 'home' | 'recipient', offered: Offered, features: Record<string, boolean> = ON, opener = recordingOpener(), requests: PaymentRequest[] = []) {
   const unused = async () => {
     throw new Error('not used');
   };
@@ -38,7 +38,7 @@ function mount(locale: Locale, view: 'home' | 'recipient', offered: Offered, fea
     lastRecipientContext: unused,
     organizations: unused,
     listAccounts: async () => ({ items: [] }),
-    listRequests: async () => ({ items: [] }),
+    listRequests: async () => ({ items: requests }),
     resolveRecipient: async () => ({ partyId: BOB, displayName: 'Bob E.', canReceive: true }),
     preview: unused,
     send: unused,
@@ -167,5 +167,25 @@ describe.each(['en', 'he'] as const)('scan and contacts follow the device (T-175
     cleanup();
     await act(async () => answer({ status: 'granted', payload: `zuz://pay?to=${BOB}` }));
     expect(router.current()).toBe('/pay');
+  });
+});
+
+describe.each(['en', 'he'] as const)('pay home in the new look (%s, T-1952, TST-UX-001)', (locale) => {
+  it('gives each row an icon tile', async () => {
+    mount(locale, 'home', { camera: CAMERA });
+    await act(async () => undefined);
+    // The tile's icon and the chevron.
+    for (const id of ['pay-request', 'pay-split', 'pay-scan', 'pay-qr', 'pay-inbox']) expect(screen.getByTestId(id).querySelectorAll('[aria-hidden="true"]'), id).toHaveLength(2);
+    // Nothing waits: the row has its name alone.
+    expect(screen.getByTestId('pay-inbox').getAttribute('aria-label')).toBe(COPY[locale]['pay.home.inbox']);
+  });
+
+  it('says how many requests wait as the row\'s value, which its name then says too', async () => {
+    const owed = { id: 'r', requesterPartyId: BOB, payerPartyId: ME, amount: { minor: '700', currency: 'ILS' }, status: 'open', createdAt: '2026-11-10T09:00:00Z', expiresAt: '2026-11-24T09:00:00Z' };
+    mount(locale, 'home', {}, ON, recordingOpener(), [owed as never]);
+    await act(async () => undefined);
+    const waiting = COPY[locale]['pay.home.inboxOwed'].replace('{n}', '1');
+    expect(screen.getByTestId('pay-inbox').getAttribute('aria-label')).toBe(`${COPY[locale]['pay.home.inbox']}. ${waiting}`);
+    expect(screen.getByText(waiting)).toBeTruthy();
   });
 });

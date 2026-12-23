@@ -60,6 +60,24 @@ export function payoutContract(name: string, make: () => PayoutPort, opts: Payou
       await expect(port.parseWebhook({ 'x-sim-signature': 'forged', 'x-signature': 'forged' }, h2.rawBody)).rejects.toMatchObject({ code: 'BAD_SIGNATURE' });
     });
 
+    it('a read answers the payout with the status its last message gave, and the reason of a failure (REQ-PO-002)', async () => {
+      const port = make();
+      const reads = async (payoutId: string) => {
+        const p = await port.getPayout(payoutId);
+        expect([p.payoutId, p.amount]).toEqual([payoutId, amount]);
+        return p;
+      };
+      for (const [payee, status, key] of [[opts.goodPayee, 'settled', 'po-read-1'], [opts.failingPayee, 'failed', 'po-read-2']] as const) {
+        const made = await port.createPayout({ payee, amount, reference: 'r' }, key);
+        expect(['submitted', 'processing']).toContain((await reads(made.payoutId)).status);
+        const h = await opts.nextWebhook(port, made.payoutId);
+        const said = (await port.parseWebhook(h.headers, h.rawBody)).payout;
+        const read = await reads(made.payoutId);
+        expect([read.status, read.failureReason]).toEqual([status, said.failureReason]);
+        if (status === 'failed') expect(read.failureReason).toBeTruthy();
+      }
+    });
+
     it('a webhook that carries the creation key reports that key', async () => {
       const port = make();
       const made = await port.createPayout({ payee: opts.goodPayee, amount, reference: 'r' }, 'po-key-1');

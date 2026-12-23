@@ -22,6 +22,10 @@ export const returnedCaseKey = (transferId: string): string => `load-returned:${
 
 /** The failure code of a hosted load whose payment page lapsed (T-1460): a transfer failure code, free text like `VENDOR_FAILED`, not an HTTP error. */
 export const PAGE_EXPIRED = 'PAGE_EXPIRED';
+/** The failure code of a load whose request got no answer and that the vendor says was never made (T-2024). */
+export const NO_CHARGE_FOUND = 'NO_CHARGE_FOUND';
+/** Loads failed on the vendor showing no payment: a payment that comes after all opens a case (`openLateCase`) and posts nothing. */
+export const ENDED_UNPAID: ReadonlySet<string | null | undefined> = new Set([PAGE_EXPIRED, NO_CHARGE_FOUND]);
 /** The one case per transfer for a payment that arrived after its page was expired (T-1460). */
 export const paidAfterExpiryKey = (transferId: string): string => `load-paid-after-expiry:${transferId}`;
 
@@ -175,4 +179,11 @@ export async function openPaidAfterFailureCase(db: SqlClient, transfer: Transfer
     kind: LOAD_PAID_AFTER_FAILURE_CASE, dedupeKey: paidAfterFailureKey(transfer.id), severity: 'high', now, paymentIds,
     payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, vendorStatus, failureCode: transfer.failureCode },
   });
+}
+
+/** The case of a payment on a load that ended unpaid (`ENDED_UNPAID`): `load_paid_after_expiry` for a page that lapsed, `load_paid_after_failure` for a load that was not found (T-2024). */
+export async function openLateCase(db: SqlClient, t: Transfer, loadId: string | undefined, status: string, ids: readonly string[], now: Date): Promise<void> {
+  if (t.failureCode !== NO_CHARGE_FOUND) return openPaidAfterExpiryCase(db, t, loadId, status, now, ids);
+  // A vendor that lists no payments has one per load: the load's own id names it for finance.
+  return openPaidAfterFailureCase(db, t, loadId, status, ids.length || !loadId ? ids : [loadId], now);
 }

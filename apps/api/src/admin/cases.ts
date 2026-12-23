@@ -14,8 +14,12 @@ import { requireStaff } from './staff-token.ts';
 import { ok, route, type Handler } from '../http.ts';
 import { iso } from '../dates.ts';
 import { clearMarker, getMarker, putMarker } from '../ops/workflow-marker.ts';
-import { HELD_CASE, UNMATCHED_CASE } from '../payouts/service.ts';
-import { OWNER_FAILED_CASE, ownerKind } from '../wallet/sub-accounts.ts';
+import { HELD_CASE, STRANDED_CASE, UNMATCHED_CASE } from '../payouts/service.ts';
+import { PAIRS, RATE_DEVIATION_CASE } from '../fx/rates.ts';
+import { UNCONFIRMED_CASE as FEE_UNCONFIRMED_CASE } from '../billing/platform-fee-charges.ts';
+import { ORPHAN_SUBSCRIPTION_CASE } from '../billing/memberships.ts';
+import { APPLE_REVOKE_CASE } from '../auth/social.ts';
+import { OWNER_FAILED_CASE, ownerKind, QUOTA_FULL_CASE } from '../wallet/sub-accounts.ts';
 import { STUCK_CASE as MOVE_STUCK_CASE } from '../wallet/per-diem-move.ts';
 import { RESUME_BLOCKED_CASE as MOVE_RESUME_BLOCKED_CASE } from '../wallet/per-diem-move-resume.ts';
 import { STUCK_CASE as CREDIT_STUCK_CASE, RAIL_CASE } from '../wallet/per-diem-credit.ts';
@@ -56,6 +60,9 @@ export const OPS_CASE_KINDS = [
   // T-2003: a US fee whose payment or payment page does not match it, and a US funding request that did not go through. A decision writes the case and its
   // audit row only, and neither is opened again for the same reason.
   US_FEE_CASE, US_FUNDING_CASE,
+  // T-1766: the payout, rate, fee, sub-account, membership and sign-in cases. A decision writes the case and its audit row only. A refused rate
+  // offer and a full quota reopen their decided case; only older rows have STRANDED_CASE.
+  STRANDED_CASE, RATE_DEVIATION_CASE, FEE_UNCONFIRMED_CASE, QUOTA_FULL_CASE, ORPHAN_SUBSCRIPTION_CASE, APPLE_REVOKE_CASE,
 ] as const;
 export type OpsCaseKind = (typeof OPS_CASE_KINDS)[number];
 export type CaseStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
@@ -149,6 +156,10 @@ const amountText = (v: unknown): string => {
   const m = v as { minor?: unknown; currency?: unknown } | null | undefined;
   return minorText(m?.minor) && (m?.currency === 'USD' || m?.currency === 'ILS') ? `${m.currency} ${minorText(m.minor)}` : '';
 };
+/** A rate as `formatRate` writes it; anything else is not echoed. */
+const rateText = (v: unknown): string => (typeof v === 'string' && /^\d{1,12}\.\d{6}$/.test(v) ? v : '');
+/** A count of one or more as the job wrote it; anything else is not echoed. */
+const countOf = (v: unknown): number | undefined => (typeof v === 'number' && Number.isInteger(v) && v >= 1 ? v : undefined);
 /** A fact with the word that says what it is, or nothing when the fact is not echoed. */
 const named = (word: string, text: string): string => (text ? `${word} ${text}` : '');
 const paymentsText = (v: unknown): string => (Array.isArray(v) && v.length > 0 ? `${v.length} payment${v.length === 1 ? '' : 's'}` : '');
@@ -220,6 +231,18 @@ function summaryOf(r: Row): string {
       }
       case US_FUNDING_CASE:
         return ['US funding request', amountText(p['amount']), codeText(p['reason']), named('request', uuidText(p['requestId'])), named('institution', uuidText(p['institutionId']))];
+      case STRANDED_CASE:
+        return ['payout the bank did not take in 30 minutes', uuidText(p['transferId'])];
+      case RATE_DEVIATION_CASE:
+        return ['rate offer refused', PAIRS.find((x) => x === p['pair']) ?? '', named('offered', rateText(p['offeredMid'])), named('active', rateText(p['activeMid'])), minorText(p['movedBps']) ? `moved ${minorText(p['movedBps'])} bp` : ''];
+      case QUOTA_FULL_CASE:
+        return ['sub-account quota full', countOf(p['refused']) ? `${countOf(p['refused'])} refused` : ''];
+      case FEE_UNCONFIRMED_CASE:
+        return ['fee charge not confirmed', codeText(p['reason']), named('answered', amountText(p['answeredAmount'])), named('attempt', uuidText(p['attemptId']))];
+      case ORPHAN_SUBSCRIPTION_CASE:
+        return ['subscription with no membership', codeText(p['reason']), named('subscription', codeText(p['subscriptionId'])), named('member', uuidText(p['memberPartyId']))];
+      case APPLE_REVOKE_CASE:
+        return ['Apple sign-in link end not confirmed', codeText(p['failure']), named('party', uuidText(p['partyId']))];
       default:
         return [str(p['summary']) || str(p['reason']).replace(/_/g, ' ')];
     }
