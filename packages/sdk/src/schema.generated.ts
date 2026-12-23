@@ -1764,6 +1764,46 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/auth/social/callback": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * Apple or Google sends the browser back here; it is redirected on to the app with a one-time code
+         * @description REQ-AUTH-004 (T-1916). Public: the one redirect address registered at both providers, so the caller is a browser and the answer is a redirect, never tokens. Every query parameter is optional on purpose: a missing or malformed one is a refusal like any other. The state is good once. The answer is a 302 to the fixed address `zuz://auth/social`: `?code=` with a one-time code valid 60 seconds, for `exchangeSocialSignIn`; `?error=cancelled` when the person cancelled; `?error=unavailable` for an outage; `?error=refused` for everything else. No address, subject or reason is in it. Not a redirect: 404 FEATURE_OFF while the feature is off or not configured, and 429 RATE_LIMITED past a per-address limit of its own.
+         */
+        readonly get: operations["socialCallback"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/auth/social/exchange": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Redeem the one-time code of a browser sign-in for the token pair
+         * @description REQ-AUTH-004 (T-1916). Public. Takes the code of the callback, the verifier whose S256 challenge was sent at the start, and the same `deviceId`. The code is good once and for 60 seconds, and after 5 wrong verifiers it is dead. The session is the ordinary one: the same token pair and new-device notice as a passkey sign-in, with `restrictedUntil` during the recovery hold, and no step-up. Errors: 401 UNAUTHENTICATED, one answer for an unknown, spent or expired code, a wrong verifier or device and a closed account; 404 NOT_FOUND when the person signed in and no member is linked to that account (no member is created: sign in with a passkey); 404 FEATURE_OFF as for the start; 422 VALIDATION_FAILED for a malformed body; 429 RATE_LIMITED, the limit of the start. No Idempotency-Key: the code is single use by design.
+         */
+        readonly post: operations["exchangeSocialSignIn"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/auth/social/providers": {
         readonly parameters: {
             readonly query?: never;
@@ -1773,7 +1813,7 @@ export interface paths {
         };
         /**
          * The social sign-in providers on offer (Apple and Google together, or none)
-         * @description REQ-AUTH-004 (T-0691). Public. Lists `apple` and `google` together while the flag `auth.social.enabled` is on, and an empty list while it is off, so a client never shows one without the other. Passkeys remain the primary sign-in.
+         * @description REQ-AUTH-004 (T-0691). Public. Lists `apple` and `google` together while the flag `auth.social.enabled` is on and both are configured, and an empty list otherwise, so a client never shows one without the other. Passkeys remain the primary sign-in.
          */
         readonly get: operations["listSocialProviders"];
         readonly put?: never;
@@ -1784,7 +1824,7 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
-    readonly "/auth/social/sign-in": {
+    readonly "/auth/social/start": {
         readonly parameters: {
             readonly query?: never;
             readonly header?: never;
@@ -1794,10 +1834,10 @@ export interface paths {
         readonly get?: never;
         readonly put?: never;
         /**
-         * Sign in with an Apple or Google identity token for a member already linked to it
-         * @description REQ-AUTH-004 (T-0691). Public; no Idempotency-Key because it moves no money and changes no state beyond the device record and a fresh session, like the passkey sign-in. The identity token is verified against the provider (signature, issuer, audience, expiry, and `nonce` as the app sent it); a token that fails answers 401 UNAUTHENTICATED. Answers 404 FEATURE_OFF while `auth.social.enabled` is off. An identity no member is linked to answers 404 NOT_FOUND and creates no member: the person signs in with a passkey (linking from settings is a later card). A success returns the same token pair as a passkey sign-in and records a new device the same way.
+         * Begin a browser sign-in with Apple or Google for a member already linked to it
+         * @description REQ-AUTH-004 (T-1916). Public. The app makes a random verifier, keeps it, and sends its S256 `challenge`. The server mints a one-time state and nonce and answers the provider's address, to open in the system sign-in browser, and when the state expires (10 minutes). No Idempotency-Key: it moves no money and every call starts a flow of its own, so a retry is harmless. Errors: 404 FEATURE_OFF while `auth.social.enabled` is off or the providers are not configured; 422 VALIDATION_FAILED for a bad body; 429 RATE_LIMITED past the per-address limit shared with the passkey ceremonies; 503 PROVIDER_UNAVAILABLE.
          */
-        readonly post: operations["signInWithSocial"];
+        readonly post: operations["startSocialSignIn"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -2970,7 +3010,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Begin an institution staff sign-in through the institution's own IdP
-         * @description REQ-AUTH-008 (T-1120 contract, T-0792 behaviour). Public (no bearer): for a staff member whose IdP identity is already linked. No Idempotency-Key, as for `signInWithSocial`: it moves no money, and every call mints a fresh one-time state, so a retry is harmless. Returns the IdP URL, a one-time `state` (at least 256 bits, single use, 10 minutes at most) and its expiry, and binds the state to the starting browser with an HttpOnly, Secure, SameSite=Lax `__Host-` cookie in `Set-Cookie`. The body carries `challenge`, the base64url SHA-256 of a `verifier` the console generates (S256 only): it is stored with the state, carried to the exchange code, and is what stops login CSRF, because an exchange code is useless without the verifier of the tab that began the flow. The verifier must be at least 256 bits from a CSPRNG (RFC 7636: 32 random octets, base64url). The console keeps it in sessionStorage of the starting tab (memory does not survive the redirect to the IdP and back) and must refuse to call `exchangeStaffSso` when its tab holds no pending verifier. The first sign-in of someone with no link yet is `startStaffSsoLink`, never this operation. Errors: 404 FEATURE_OFF while `auth.orgSso` is off, AND for a malformed institution id, an unknown institution, or one with no SSO record (one answer; with the flag on it still answers 200 for an institution with SSO and FEATURE_OFF for one without, so SSO use can be probed, but the institution UUID is needed, so the risk is low); 422 VALIDATION_FAILED for a bad body; 503 PROVIDER_UNAVAILABLE when the IdP connection is down. Abuse control: this route has NO application-level counter, because a per-institution counter on a public route would let anyone who knows an institution id lock its staff out. Abuse is bounded at the edge: a rate rule per source address on the ALB or WAF for `/v1/institutions/*\/sso/start` and `/v1/sso/*` is a REQUIREMENT before the flag turns on (follow-up card). Each start writes exactly one state row; the marker table is insert-only, so those rows need a purge or TTL path (follow-up card).
+         * @description REQ-AUTH-008 (T-1120 contract, T-0792 behaviour). Public (no bearer): for a staff member whose IdP identity is already linked. No Idempotency-Key, as for `startSocialSignIn`: it moves no money, and every call mints a fresh one-time state, so a retry is harmless. Returns the IdP URL, a one-time `state` (at least 256 bits, single use, 10 minutes at most) and its expiry, and binds the state to the starting browser with an HttpOnly, Secure, SameSite=Lax `__Host-` cookie in `Set-Cookie`. The body carries `challenge`, the base64url SHA-256 of a `verifier` the console generates (S256 only): it is stored with the state, carried to the exchange code, and is what stops login CSRF, because an exchange code is useless without the verifier of the tab that began the flow. The verifier must be at least 256 bits from a CSPRNG (RFC 7636: 32 random octets, base64url). The console keeps it in sessionStorage of the starting tab (memory does not survive the redirect to the IdP and back) and must refuse to call `exchangeStaffSso` when its tab holds no pending verifier. The first sign-in of someone with no link yet is `startStaffSsoLink`, never this operation. Errors: 404 FEATURE_OFF while `auth.orgSso` is off, AND for a malformed institution id, an unknown institution, or one with no SSO record (one answer; with the flag on it still answers 200 for an institution with SSO and FEATURE_OFF for one without, so SSO use can be probed, but the institution UUID is needed, so the risk is low); 422 VALIDATION_FAILED for a bad body; 503 PROVIDER_UNAVAILABLE when the IdP connection is down. Abuse control: this route has NO application-level counter, because a per-institution counter on a public route would let anyone who knows an institution id lock its staff out. Abuse is bounded at the edge: a rate rule per source address on the ALB or WAF for `/v1/institutions/*\/sso/start` and `/v1/sso/*` is a REQUIREMENT before the flag turns on (follow-up card). Each start writes exactly one state row; the marker table is insert-only, so those rows need a purge or TTL path (follow-up card).
          */
         readonly post: operations["startStaffSso"];
         readonly delete?: never;
@@ -7334,16 +7374,30 @@ export interface components {
             /** @description Both providers, or empty */
             readonly providers: readonly components["schemas"]["SocialProvider"][];
         };
-        readonly SocialSignInRequest: {
+        readonly SocialSignInExchangeRequest: {
+            /** @description The one-time code from the callback's redirect */
+            readonly code: string;
             readonly deviceId: components["schemas"]["DeviceId"];
-            /** @description The identity token the provider issued to the app */
-            readonly idToken: string;
-            /** @description The nonce the app sent when it asked the provider for the token */
-            readonly nonce: string;
-            readonly provider: components["schemas"]["SocialProvider"];
+            /** @description The random secret whose challenge was sent at the start */
+            readonly verifier: string;
         };
-        readonly SocialSignInResult: {
+        readonly SocialSignInSession: {
             readonly tokens: components["schemas"]["TokenPair"];
+        };
+        readonly SocialSignInStart: {
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /**
+             * Format: uri
+             * @description The provider's sign-in address for the system browser
+             */
+            readonly url: string;
+        };
+        readonly SocialSignInStartRequest: {
+            /** @description base64url (no padding) of the SHA-256 of the app's verifier (S256) */
+            readonly challenge: string;
+            readonly deviceId: components["schemas"]["DeviceId"];
+            readonly provider: components["schemas"]["SocialProvider"];
         };
         readonly Split: {
             /** Format: uuid */
@@ -10697,6 +10751,60 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly socialCallback: {
+        readonly parameters: {
+            readonly query?: {
+                /** @description The provider's authorization code */
+                readonly code?: string;
+                /** @description Set by a provider that ends the sign-in; never repeated in the answer */
+                readonly error?: string;
+                /** @description The state minted at the start */
+                readonly state?: string;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description To the app, with a one-time code or a plain outcome */
+            readonly 302: {
+                headers: {
+                    readonly "Cache-Control"?: "no-store";
+                    readonly Location?: string;
+                    readonly "Referrer-Policy"?: "no-referrer";
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly exchangeSocialSignIn: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["SocialSignInExchangeRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description A token pair */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["SocialSignInSession"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly listSocialProviders: {
         readonly parameters: {
             readonly query?: never;
@@ -10718,7 +10826,7 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
-    readonly signInWithSocial: {
+    readonly startSocialSignIn: {
         readonly parameters: {
             readonly query?: never;
             readonly header?: never;
@@ -10727,17 +10835,17 @@ export interface operations {
         };
         readonly requestBody: {
             readonly content: {
-                readonly "application/json": components["schemas"]["SocialSignInRequest"];
+                readonly "application/json": components["schemas"]["SocialSignInStartRequest"];
             };
         };
         readonly responses: {
-            /** @description A token pair */
+            /** @description The provider's address and its expiry */
             readonly 200: {
                 headers: {
                     readonly [name: string]: unknown;
                 };
                 content: {
-                    readonly "application/json": components["schemas"]["SocialSignInResult"];
+                    readonly "application/json": components["schemas"]["SocialSignInStart"];
                 };
             };
             readonly default: components["responses"]["Problem"];
