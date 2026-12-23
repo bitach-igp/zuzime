@@ -2,8 +2,8 @@
 // Given a $25 eSIM with $20 cost: addon_payable $20 and fee_income $5.
 // TST-ESIM-002: the monthly data credit applies automatically at checkout. Given a 5 GB credit,
 // when buying 5 GB, the price is $0.
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { money, roundUpTo99, uuidv7 } from '@zuz/domain';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { DomainError, money, roundUpTo99, uuidv7 } from '@zuz/domain';
 import { BillingSimulator, SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
@@ -217,7 +217,7 @@ describe('replays, races and a re-checked charge (T-0548, follow-up of T-0542)',
     expect(await chargeJournal(stuck.id)).toBe(1);
   });
 
-  it('funds that drained between create and charge are re-checked: the charge is refused, the order stays created, nothing posts', async () => {
+  it('funds that drained between create and charge are re-checked: the charge is refused, nothing posts and the order ends refunded (T-2012)', async () => {
     const { memberPartyId, wallet } = await member(false, 2_500n);
     const crash = vi.spyOn(orders, 'charge').mockRejectedValueOnce(new Error('crashed before the charge'));
     await expect(orders.create({ idempotencyKey: 'r-2-drain', memberPartyId, sku }, now)).rejects.toThrow('crashed');
@@ -227,7 +227,7 @@ describe('replays, races and a re-checked charge (T-0548, follow-up of T-0542)',
     const partner = await accounts.systemAccount('partner_settlement', 'USD');
     await ledger.post({ idempotencyKey: 'r-2-spend', kind: 'p2p', postings: [{ accountId: wallet, currency: 'USD', amountMinor: 2_500n }, { accountId: partner, currency: 'USD', amountMinor: -2_500n }] });
     await expect(orders.create({ idempotencyKey: 'r-2-drain', memberPartyId, sku }, now)).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
-    expect((await orders.get(stuck.id))!.state).toBe('created');
+    expect(await orders.get(stuck.id)).toMatchObject({ state: 'refunded', failureCode: 'INSUFFICIENT_FUNDS' });
     expect(await chargeJournal(stuck.id)).toBe(0);
   });
 
@@ -397,6 +397,120 @@ describe('the loser of a same-key create gives its credit back (T-0557, TST-MKT-
     expect((await db.query(`select 1 from billing.entitlement_consumption where idempotency_key = $1`, [`addon:${o.id}:refund`])).rows).toHaveLength(1);
     await expect(orders.refund(o.id, now, 'twice')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect(await used(membership.id)).toBe('0');
+  });
+});
+
+describe('an order is charged only what the wallet holds (T-2012)', () => {
+  const sku = 'esim:airalo:IL-10GB-30D'; // $39.99, $20.00 after the monthly credit
+  let partner = '';
+  beforeAll(async () => {
+    partner = await accounts.systemAccount('partner_settlement', 'USD');
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  /** A member with the monthly credit and exactly the price after it. */
+  async function round(key: string, minor = 2_000n) {
+    const m = await member(true, minor);
+    let moves = 0;
+    /** Into the wallet, or out of it when negative. */
+    const move = (amount: bigint) => ledger.post({ idempotencyKey: `${key}:move-${(moves += 1)}`, kind: 'load', postings: [{ accountId: partner, currency: 'USD', amountMinor: amount }, { accountId: m.wallet, currency: 'USD', amountMinor: -amount }] });
+    const order = (item = sku) => orders.create({ idempotencyKey: key, memberPartyId: m.memberPartyId, membership: m.membership, sku: item }, now);
+    const read = async () => {
+      const o = (await orders.byKey(key))!;
+      const events = await db.query<{ to_state: string }>('select to_state from addons.addon_order_event where order_id = $1 order by id', [o.id]);
+      const journals = await db.query<{ k: string }>('select idempotency_key as k from ledger.journal where idempotency_key like $1 order by id', [`addon:${o.id}:%`]);
+      return {
+        states: events.rows.map((e) => e.to_state),
+        code: o.failureCode,
+        journals: journals.rows.map((j) => j.k.split(':')[2]),
+        credit: (await entitlements.can(m.membership!, 'esim.dataGb', 1n, now)).remaining,
+        wallet: -(await ledger.balance(m.wallet, 'USD')),
+      };
+    };
+    return { ...m, move, order, read };
+  }
+  /** Runs `then` where the charge finds its accounts: past the check of the wallet, before the journal. */
+  function beforeJournal(then: () => Promise<unknown>) {
+    const real = accounts.systemAccount.bind(accounts);
+    vi.spyOn(accounts, 'systemAccount').mockImplementationOnce(async (type, currency) => {
+      await then();
+      return real(type, currency);
+    });
+  }
+  const refused = (wallet = 0n) => ({ states: ['created', 'failed', 'refunded'], code: 'INSUFFICIENT_FUNDS', journals: [], credit: 5n, wallet });
+
+  it('money that leaves between the check and the charge: 422, the order ends refunded, nothing is posted and the credit is back once; a replay answers the same', async () => {
+    const r = await round('t2012-leaves');
+    beforeJournal(() => r.move(-1n));
+    await expect(r.order()).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS', message: 'Not enough in the wallet for this purchase', extra: { available: '1999', currency: 'USD' } });
+    expect(await r.read()).toEqual(refused(1_999n));
+    await expect(r.order()).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    await r.move(50_000n);
+    await expect(r.order()).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    expect(await r.read()).toEqual(refused(51_999n));
+  });
+
+  it.each(['before the credit is back', 'after the credit is back'] as const)('a stop between the two steps, %s, is finished by the replay, once', async (when) => {
+    const r = await round(`t2012-stop-${when.slice(0, 6)}`);
+    beforeJournal(() => r.move(-2_000n));
+    const transition = orders.transition.bind(orders);
+    if (when.startsWith('before')) vi.spyOn(orders, 'refund').mockRejectedValueOnce(new Error('stopped'));
+    else
+      vi.spyOn(orders, 'transition').mockImplementation(async (id, to, at, extra) => {
+        if (to === 'refunded') throw new Error('stopped');
+        return transition(id, to, at, extra);
+      });
+    await expect(r.order()).rejects.toThrow('stopped');
+    vi.restoreAllMocks();
+    expect(await r.read()).toEqual({ ...refused(), states: ['created', 'failed'], credit: when.startsWith('before') ? 0n : 5n });
+    const both = await Promise.allSettled([r.order(), r.order()]);
+    expect(both.map((x) => (x.status === 'rejected' ? (x.reason as { code: string }).code : x.status))).toEqual(['INSUFFICIENT_FUNDS', 'INSUFFICIENT_FUNDS']);
+    expect(await r.read()).toEqual(refused());
+  });
+
+  it('an order already charged answers itself with an empty wallet', async () => {
+    const r = await round('t2012-charged');
+    const first = await r.order();
+    expect(first).toMatchObject({ state: 'charged' });
+    expect(await r.order()).toEqual(first);
+    expect(await r.read()).toEqual({ states: ['created', 'charged'], code: undefined, journals: ['charge'], credit: 0n, wallet: 0n });
+  });
+
+  it('an order with nothing to pay is charged with an empty wallet', async () => {
+    const r = await round('t2012-free', 0n);
+    expect(await r.order('esim:airalo:IL-5GB-30D')).toMatchObject({ state: 'charged', price: money(0n, 'USD') });
+    expect(await r.read()).toMatchObject({ journals: ['charge'], wallet: 0n });
+  });
+
+  it('a shortage found after another request charged the order fails nothing: the order is charged, once', async () => {
+    const r = await round('t2012-other');
+    const real = ledger.postNoOverdraft.bind(ledger);
+    vi.spyOn(ledger, 'postNoOverdraft').mockImplementationOnce(async (input, guard) => {
+      await real(input, guard);
+      throw new DomainError('INSUFFICIENT_FUNDS', 'short', { available: '0', currency: 'USD' });
+    });
+    expect(await r.order()).toMatchObject({ state: 'charged' });
+    expect(await r.read()).toMatchObject({ states: ['created', 'charged'], journals: ['charge'], credit: 0n, wallet: 0n });
+  });
+
+  it('an order that ended while its charge was on the way is not charged, and is answered as it ended', async () => {
+    const r = await round('t2012-ended');
+    beforeJournal(async () => orders.transition((await orders.byKey('t2012-ended'))!.id, 'failed', now, { failureCode: 'PROVIDER_UNAVAILABLE' }));
+    expect(await r.order()).toMatchObject({ state: 'failed', failureCode: 'PROVIDER_UNAVAILABLE' });
+    expect(await r.read()).toMatchObject({ journals: [], wallet: 2_000n });
+  });
+
+  it('a wallet emptied by the same key answers that order, not a shortage', async () => {
+    const r = await round('t2012-twin', 3_999n);
+    // The credit is used already, so both requests see the full price.
+    await entitlements.consume(r.membership!, 'esim.dataGb', 5n, 't2012-twin-used', now);
+    let first: unknown;
+    vi.spyOn(orders, 'byKey').mockImplementationOnce(async () => {
+      first = await r.order();
+      return undefined;
+    });
+    expect(await r.order()).toEqual(first);
+    expect(await r.read()).toMatchObject({ states: ['created', 'charged'], journals: ['charge'], wallet: 0n });
   });
 });
 

@@ -3179,8 +3179,9 @@ paths:
       description: >-
         REQ-MKT-001, REQ-ESIM-001/002, REQ-INSR-001 (T-0542). Needs a fresh step-up (STEP_UP_REQUIRED, 401). Idempotent; starts
         the AddonWorkflow keyed by the Idempotency-Key, which names one request: the same member, sku and quantity, otherwise
-        IDEMPOTENCY_CONFLICT (409). The wallet must hold the price after credit, otherwise INSUFFICIENT_FUNDS (422) and nothing
-        is created or spent. The quantity is a whole number from 1 to 10, otherwise VALIDATION_FAILED (422).
+        IDEMPOTENCY_CONFLICT (409). The wallet must hold the price after credit, otherwise INSUFFICIENT_FUNDS (422): nothing is
+        charged and no credit is spent, and once an order was made a replay of the key answers the same. The quantity is a whole
+        number from 1 to 10, otherwise VALIDATION_FAILED (422).
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
         - { $ref: "#/components/parameters/StepUp" }
