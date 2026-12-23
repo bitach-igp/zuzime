@@ -122,6 +122,8 @@ export interface HomeDeps {
   intent?: Pick<IntentGate, 'shouldShow'> & Partial<Pick<IntentGate, 'markSeen'>>;
   /** T-1138: a member whose Israel profile is unset (flag on) is offered the profile step once, after consent and before the intent choice. Absent: never. */
   profilePrompt?: IntentGate;
+  /** Whether the member this model was made for is still the one signed in (T-1954). */
+  current?: () => boolean;
 }
 
 // ---- pure views -------------------------------------------------------------------------------
@@ -460,8 +462,8 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         // And the funder surface: its rows show only while the flag reads on; an unknown or failed read hides them.
         const features = deps.capabilities ? await deps.capabilities().then((c) => c.features, () => undefined) : undefined;
         const funderAvailable = features?.['billing.stripe'] === true;
-        // A newer load has the screen now: these answers neither replace its own nor move the member (T-1954).
-        if (asked !== loads) return;
+        // A newer load has the screen now, or the member has left: these answers neither replace its own nor move anyone (T-1954).
+        if (asked !== loads || deps.current?.() === false) return;
         const rows = purseRows(accounts.items);
         const chosen = store.get().selectedAccountId;
         const selected = rows.some((r) => r.accountId === chosen) ? chosen : rows[0]?.accountId;

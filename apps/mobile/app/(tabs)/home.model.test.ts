@@ -1262,3 +1262,26 @@ describe('an older load that answers last (T-1954)', () => {
     expect(router.current()).toBe('/');
   });
 });
+
+describe('a load that outlives its member (T-1954)', () => {
+  const unset = { get: async () => ({ category: null, program: null, israelConnection: null, updatedAt: null }) };
+  it.each([
+    ['the profile step', { recipientProfile: unset }],
+    ['the first-time choice', {}],
+  ] as const)('after sign-out or another member it neither moves them nor marks %s as offered', async (_name, extra) => {
+    const f = fakes();
+    let release: (() => void) | undefined;
+    const wallet: WalletApi = { ...f.wallet, listAccounts: () => new Promise((r) => void (release = () => r({ items: [acc('a-ils', 'ILS', '1')] }))) };
+    const router = memoryRouter('/');
+    let mine = true;
+    let marked = 0;
+    const gate = { shouldShow: () => true, markSeen: () => void (marked += 1) };
+    const m = createHomeModel({ ...f, ...(extra as object), wallet, router, now: () => NOW, current: () => mine, intent: gate, profilePrompt: gate });
+    const load = m.load();
+    mine = false;
+    release!();
+    await load;
+    expect(router.current()).toBe('/');
+    expect(marked).toBe(0);
+  });
+});

@@ -50,13 +50,15 @@ export function createGrantsModel(deps: { grants: GrantsApi }): GrantsModel {
   const limited = (e: unknown) => errorIs(e, { code: 'RATE_LIMITED' }) || errorIs(e, { status: 429 });
   /** Revokes with no answer yet: a reload keeps them marked (T-1954). */
   const out = new Set<string>();
+  /** Grants revoked here. A revoked one never comes back, so a list asked before the answer does not bring it back. */
+  const gone = new Set<string>();
   return {
     store,
     async load() {
       store.patch({ status: 'loading', error: undefined });
       try {
         const page = await deps.grants.listAgentGrants();
-        store.patch({ status: 'ready', grants: page.items.map((g) => ({ ...row(g), revoking: out.has(g.id) })) });
+        store.patch({ status: 'ready', grants: page.items.filter((g) => !gone.has(g.id)).map((g) => ({ ...row(g), revoking: out.has(g.id) })) });
       } catch (e) {
         store.patch({ status: 'error', error: limited(e) ? 'grants.rateLimited' : 'common.error.generic' });
       }
@@ -69,6 +71,7 @@ export function createGrantsModel(deps: { grants: GrantsApi }): GrantsModel {
       try {
         await deps.grants.revokeAgentGrant(id);
         out.delete(id);
+        gone.add(id);
         store.set((s) => ({ ...s, notice: 'grants.revoked', grants: s.grants.filter((x) => x.id !== id) }));
       } catch (e) {
         out.delete(id);

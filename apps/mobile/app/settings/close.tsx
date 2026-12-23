@@ -49,7 +49,7 @@ export function CloseView({ model }: { model: CloseModel }) {
   const payout = offersPayout(c, s.payoutsOn === true);
   const footer =
     phase === 'refund_first' ? (
-      <Button label={t('close.refundAndClose', locale, { amounts: amountsText(plan, locale) })} variant="destructive" onPress={() => void model.close()} loading={s.busy} testID="close-refund" />
+      <Button label={t('close.refundAndClose', locale, { amounts: amountsText(plan, locale) })} variant="destructive" onPress={() => void model.close()} loading={s.busy} testID="close-refund" wholeNumbers />
     ) : phase === 'empty' ? (
       <Button label={t('close.close', locale)} variant="destructive" onPress={() => void model.close()} loading={s.busy} testID="close-confirm" />
     ) : phase === 'refunding' ? (
@@ -66,7 +66,7 @@ export function CloseView({ model }: { model: CloseModel }) {
       {phase === 'closed' ? <Banner tone="success" body={t('close.closed', locale)} testID="close-closed" /> : null}
       {phase === 'blocked' && c.blockedReason ? <Banner tone="warning" body={t(blockedBody(c.blockedReason, payout), locale)} testID="close-blocked" /> : null}
       {payout ? <Button label={t('close.payout', locale)} onPress={() => router.push('/payout/new')} testID="close-payout" /> : null}
-      {phase === 'refunding' ? <Banner tone="info" body={t('close.refunding', locale, { amounts: amountsText(c.refunds.map((r) => fromWire(r.amount)), locale) })} testID="close-refunding" /> : null}
+      {phase === 'refunding' ? <Banner tone="info" body={t('close.refunding', locale, { amounts: amountsText(c.refunds.map((r) => fromWire(r.amount)), locale) })} testID="close-refunding" wholeNumbers /> : null}
 
       {phase !== 'closed' ? (
         <Card testID="close-balances">
