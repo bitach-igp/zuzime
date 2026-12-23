@@ -102,7 +102,7 @@ for (const locale of ['en', 'he'] as const) {
     };
     const hintName = say('passkeys.unnamed', { hint: '\u2066bbb222\u2069' });
 
-    it.each([['the name the server stores when none was sent', 'This device'], ['only invisible characters', '\u200B\u2069 \u202E']])('%s is no name, on a passkey and on a device', async (_what, stored) => {
+    it.each([['the name the server stores when none was sent', 'This device'], ['the same with an invisible character', 'This device\u200B '], ['only invisible characters', '\u200B\u2069 \u202E']])('%s is no name, on a passkey and on a device', async (_what, stored) => {
       const { titles, asks } = await calledAs(stored);
       expect(titles).toEqual([hintName, c['devices.unnamed']]);
       expect(asks[0]).toContain(say('passkeys.remove.ask', { name: hintName }));
