@@ -1,7 +1,11 @@
 // The in-house events adapter's records in Postgres (REQ-NOT-002, T-1823); signing secrets are kept elsewhere. Attempts are
-// insert-only: a claim's row is `pending`, and its outcome is a second row under the same number and attempt id.
+// insert-only: a claim's row is `pending`, and its outcome is a second row under the same number and attempt id. A claim that was
+// handed back made no request: its outcome row is `pending` too, which nothing else writes, and the list leaves its number out.
+//
+// Lock order: a claim, an outcome and a hand-back lock the delivery and only read the endpoint; a deletion locks the endpoint and then
+// its deliveries. Whoever holds a delivery never waits for the endpoint, so none of them can deadlock with a deletion.
 import { randomUUID } from 'node:crypto';
-import type { ClaimedDelivery, Ladder, NewAttempt, StoredEndpoint, StoredMessage, WebhookStore } from '@zuz/adapters';
+import type { ClaimedDelivery, ClaimRef, Ladder, NewAttempt, StoredEndpoint, StoredMessage, WebhookStore } from '@zuz/adapters';
 import type { AttemptStatus, DeliveryAttempt, EventsTx, OutboundEventType } from '@zuz/ports';
 import type { Database, SqlClient } from '../db.ts';
 
@@ -76,7 +80,12 @@ export class PostgresWebhookStore implements WebhookStore {
   }
 
   async deactivateEndpoint(endpointId: string): Promise<boolean> {
-    return (await this.db.query('update notify.webhook_endpoint set active = false where endpoint_id = $1', [endpointId])).rowCount > 0;
+    return this.db.transaction(async (tx) => {
+      if ((await tx.query('update notify.webhook_endpoint set active = false where endpoint_id = $1', [endpointId])).rowCount === 0) return false;
+      // Every delivery that has not ended, also one with no next time: a claim's writer that holds it may be giving it one, and is waited for.
+      await tx.query(`update notify.webhook_delivery set next_attempt_at = null where endpoint_id = $1 and status in ('pending', 'failed')`, [endpointId]);
+      return true;
+    });
   }
 
   /** One statement, so the message and its deliveries are written together with or without a caller's transaction. */
@@ -144,34 +153,60 @@ export class PostgresWebhookStore implements WebhookStore {
     const giveUpAt = row.give_up_at === null ? new Date(at + ladder.giveUpAfterMs).toISOString() : iso(row.give_up_at);
     const wait = ladder.retryAfterMs[position - 1];
     const next = wait !== undefined && at + ladder.leaseMs + wait < Date.parse(giveUpAt) ? new Date(at + ladder.leaseMs + wait).toISOString() : null;
+    const attemptId = `att_${randomUUID()}`;
     await lockNumbers(tx, row.message_id, row.endpoint_id);
     await tx.query(
       `insert into notify.webhook_attempt (message_id, endpoint_id, attempt_number, kind, position, attempt_id, status, at)
        values ($1, $2, ${NEXT_NUMBER}, 'claim', $3, $4, 'pending', $5)`,
-      [row.message_id, row.endpoint_id, position, `att_${randomUUID()}`, now.toISOString()],
+      [row.message_id, row.endpoint_id, position, attemptId, now.toISOString()],
     );
     await tx.query(`update notify.webhook_delivery set status = 'pending', position = $3, next_attempt_at = $4, give_up_at = $5 where message_id = $1 and endpoint_id = $2`, [row.message_id, row.endpoint_id, position, next, giveUpAt]);
-    return { messageId: row.message_id, endpointId: row.endpoint_id, position, giveUpAt, body: row.body };
+    return { messageId: row.message_id, endpointId: row.endpoint_id, attemptId, position, giveUpAt, body: row.body };
   }
 
-  async recordDelivery(claim: Pick<ClaimedDelivery, 'messageId' | 'endpointId' | 'position'>, attempt: NewAttempt): Promise<DeliveryAttempt | undefined> {
-    const of = [claim.messageId, claim.endpointId, claim.position];
+  async recordDelivery(claim: ClaimRef, attempt: NewAttempt): Promise<DeliveryAttempt | undefined> {
     return this.db.transaction(async (tx) => {
-      // The row lock keeps a later claim out until the outcome and the move are both written.
-      const latest = await tx.query('select 1 from notify.webhook_delivery where message_id = $1 and endpoint_id = $2 and position = $3 for update', of);
-      if (!latest.rows[0]) return undefined;
-      const kept = await tx.query<AttemptRow>(
-        `insert into notify.webhook_attempt (message_id, endpoint_id, attempt_number, kind, attempt_id, status, response_status, at, next_retry_at)
-         select message_id, endpoint_id, attempt_number, 'outcome', attempt_id, $4::notify.webhook_status, $5::int, $6::timestamptz, $7::timestamptz
-           from notify.webhook_attempt where message_id = $1 and endpoint_id = $2 and kind = 'claim' and position = $3
-         on conflict (message_id, endpoint_id, attempt_number, kind) do nothing
-         returning ${COLUMNS}`,
-        [...of, attempt.status, attempt.responseStatus ?? null, attempt.at, attempt.nextRetryAt ?? null],
+      const kept = await this.writeOutcome(tx, claim, attempt);
+      if (!kept) return undefined;
+      await tx.query(
+        `update notify.webhook_delivery d set status = $3, next_attempt_at = (select $4::timestamptz from notify.webhook_endpoint e where e.endpoint_id = d.endpoint_id and e.active)
+          where message_id = $1 and endpoint_id = $2`,
+        [claim.messageId, claim.endpointId, attempt.status, attempt.status === 'failed' ? (attempt.nextRetryAt ?? null) : null],
       );
-      if (!kept.rows[0]) return undefined;
-      await tx.query('update notify.webhook_delivery set status = $3, next_attempt_at = $4 where message_id = $1 and endpoint_id = $2', [claim.messageId, claim.endpointId, attempt.status, attempt.status === 'failed' ? (attempt.nextRetryAt ?? null) : null]);
-      return attemptOf(kept.rows[0]);
+      return attemptOf(kept);
     });
+  }
+
+  async giveBack(claim: ClaimRef, dueAt: Date): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      if (!(await this.writeOutcome(tx, claim, { status: 'pending', nextRetryAt: dueAt.toISOString() }, 'and exists (select 1 from notify.webhook_endpoint e where e.endpoint_id = $2 and e.active)'))) return false;
+      await tx.query(
+        `update notify.webhook_delivery set position = position - 1, next_attempt_at = $3, give_up_at = case when position > 1 then give_up_at end
+          where message_id = $1 and endpoint_id = $2`,
+        [claim.messageId, claim.endpointId, dueAt.toISOString()],
+      );
+      return true;
+    });
+  }
+
+  /**
+   * The claim's outcome row, only while the claim is the delivery's latest and has none. Locks the delivery to the end of the
+   * transaction, which keeps a later claim out until the outcome and the move are both written.
+   */
+  private async writeOutcome(tx: SqlClient, claim: ClaimRef, o: Pick<NewAttempt, 'status' | 'responseStatus' | 'nextRetryAt'> & { at?: string }, onlyIf = ''): Promise<AttemptRow | undefined> {
+    // A statement of its own: the next one then reads what whoever held the lock has committed.
+    await tx.query('select 1 from notify.webhook_delivery where message_id = $1 and endpoint_id = $2 for update', [claim.messageId, claim.endpointId]);
+    const r = await tx.query<AttemptRow>(
+      `insert into notify.webhook_attempt (message_id, endpoint_id, attempt_number, kind, attempt_id, status, response_status, at, next_retry_at)
+       select message_id, endpoint_id, attempt_number, 'outcome', attempt_id, $4::notify.webhook_status, $5::int, coalesce($6::timestamptz, at), $7::timestamptz
+         from notify.webhook_attempt
+        where message_id = $1 and endpoint_id = $2 and kind = 'claim' and attempt_id = $3
+          and attempt_number = (select max(attempt_number) from notify.webhook_attempt where message_id = $1 and endpoint_id = $2 and kind = 'claim') ${onlyIf}
+       on conflict (message_id, endpoint_id, attempt_number, kind) do nothing
+       returning ${COLUMNS}`,
+      [claim.messageId, claim.endpointId, claim.attemptId, o.status, o.responseStatus ?? null, o.at ?? null, o.nextRetryAt ?? null],
+    );
+    return r.rows[0];
   }
 
   async replayed(key: string): Promise<DeliveryAttempt | undefined> {
@@ -192,7 +227,13 @@ export class PostgresWebhookStore implements WebhookStore {
   }
 
   async attempts(messageId: string): Promise<DeliveryAttempt[]> {
-    const r = await this.db.query<AttemptRow>(`select ${COLUMNS} from notify.webhook_attempt where message_id = $1 order by id`, [messageId]);
+    const r = await this.db.query<AttemptRow>(
+      `select ${COLUMNS} from notify.webhook_attempt a
+        where message_id = $1
+          and not exists (select 1 from notify.webhook_attempt h where h.message_id = a.message_id and h.endpoint_id = a.endpoint_id and h.attempt_number = a.attempt_number and h.kind = 'outcome' and h.status = 'pending')
+        order by id`,
+      [messageId],
+    );
     // An outcome comes after its claim: it takes the claim's place in the list.
     const listed = new Map(r.rows.map((row) => [`${row.attempt_number} ${row.endpoint_id}`, attemptOf(row)]));
     return [...listed.values()];

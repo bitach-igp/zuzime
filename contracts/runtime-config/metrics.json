@@ -108,6 +108,10 @@
     },
     {
       "dimensions": [],
+      "name": "webhook.delivery_deferred"
+    },
+    {
+      "dimensions": [],
       "name": "webhook.delivery_exhausted"
     },
     {

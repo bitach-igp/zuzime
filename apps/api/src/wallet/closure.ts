@@ -327,7 +327,10 @@ export class ClosureService {
    *
    * Lock order (every path takes its locks left to right):
    *  - account recovery (`auth/recovery.ts`): its `identity.otp_session` row, then `identity.user_account` `for update`, then that member's
-   *    session and passkey rows, Apple and Google link, token and flow rows, the new `ops.case` row of each revoke, and the device rows (T-1917).
+   *    session and passkey rows, Apple and Google link, token and flow rows, the new `ops.case` row of each revoke (T-1917), the
+   *    member's `agent.grant` rows (T-1991), and the new passkey and device rows.
+   *  - the assistants' token endpoint (`oauth/token.ts`): the `agent.authorization_request` or `agent.refresh_token` row, then the `agent.grant` row.
+   *    It takes no user row, and a recovery takes no request or token row, so the two cannot cross. A member's own revoke takes one grant row alone.
    *  - linking Apple or Google (`auth/social-link-handlers.ts`, T-1918): `identity.user_account` `for share`, the `identity.session` row `for
    *    share`, then the link and token rows and the new `ops.auth_event` row. Its removal is the same with the account row `for update`. The
    *    session refresh takes the account row and then the session row too, and what ends a session alone takes no other row, so no two cross.
