@@ -3635,6 +3635,25 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/StaffInvite" }
         default: { $ref: "#/components/responses/Problem" }
+  /staff-invites/{token}:
+    get:
+      operationId: getStaffInvite
+      summary: What a staff invite is for, before it is accepted
+      description: >-
+        REQ-INS-020 (T-1896). Any signed-in person holding the link: the institution, the role offered and the invite's end, and
+        never an address, a person's id or who sent it. Writes nothing. It answers as accepting would: an unknown token 404;
+        expired, taken by someone else, or staff of another institution 409 with a `reason`. The person who accepted the invite
+        still sees it.
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string, maxLength: 128 } }
+      responses:
+        "200":
+          description: The invite
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffInvitePreview" }
+        "409": { $ref: "#/components/responses/StaffInviteRefused" }
+        default: { $ref: "#/components/responses/Problem" }
   /staff-invites/{token}/accept:
     post:
       operationId: acceptStaffInvite
@@ -3650,6 +3669,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/StaffChange" }
+        "409": { $ref: "#/components/responses/StaffInviteRefused" }
         default: { $ref: "#/components/responses/Problem" }
   /institutions/{id}/team/{partyId}:
     patch:
@@ -6578,6 +6598,19 @@ components:
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
+    StaffInviteRefused:
+      description: >-
+        IDEMPOTENCY_CONFLICT. `reason` says why this person cannot accept the invite: `expired`, `accepted` (by someone else, or by
+        this person before they were removed) or `other_institution` (they are staff of another one). A 409 for the person's
+        membership changing during the accept carries no `reason`.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Problem"
+              - type: object
+                properties:
+                  reason: { type: string, enum: [expired, accepted, other_institution] }
   schemas:
     HelpCaseKind:
       type: string
@@ -7709,6 +7742,13 @@ components:
         sentAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
         acceptedAt: { type: string, format: date-time }
+    StaffInvitePreview:
+      type: object
+      required: [institutionName, role, expiresAt]
+      properties:
+        institutionName: { type: string, description: "The institution's name: data, shown as plain text, never as markup" }
+        role: { type: string, enum: [staff, finance, admin] }
+        expiresAt: { type: string, format: date-time }
     InstitutionTeam:
       type: object
       required: [staff, invites, pendingGrants]
