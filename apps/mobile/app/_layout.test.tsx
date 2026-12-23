@@ -2436,6 +2436,16 @@ describe('every screen has a way out (T-1943)', () => {
     expect(screen.getByTestId('signin-passkey')).toBeTruthy();
   });
 
+  // T-1949: these three keep no header back, so each draws its own way out while it loads and after a failed read.
+  it.each(['invite', 'join', 'link'])('(auth)/%s offers "Not now" while loading and after an error, and it leads Home', async (name) => {
+    for (const state of ['loading', 'error'] as const) {
+      const { router } = await mountRoute(`(auth)/${name}`, state, { params: { token: 'tok-1234567890abcdef' } });
+      fireEvent.click(screen.getByTestId(`${name}-leave`));
+      expect(router.history, state).toEqual(['/(tabs)/home']);
+      cleanup();
+    }
+  });
+
   it('signed out, the identity check has no header back', async () => {
     await mountRoute('(auth)/kyc', 'error', { signedIn: false });
     expect(screen.queryByTestId('screen-back')).toBeNull();
@@ -2872,5 +2882,84 @@ describe('the back button and the phone (T-1943)', () => {
     await act(async () => receive(`https://links.example/r#${'a'.repeat(43)}`));
     expect(screen.getByTestId('link-notice')).toBeTruthy();
     expect(tops()).toEqual([47]);
+  });
+});
+
+describe('a link that was declined stays declined (T-1949)', () => {
+  const TOKEN = 'tok-1234567890abcdef';
+  const pair = (n: number) => ({ accessToken: `at${n}`, refreshToken: `rt${n}`, accessExpiresAt: '2026-11-01T09:10:00Z' });
+
+  async function onLink(name: string, signedIn: boolean) {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const deps = createRootDeps(config);
+    deps.api = (await apiFor('loading')) as typeof deps.api;
+    if (signedIn) deps.session.signIn(pair(1));
+    const Page = ((await import(/* @vite-ignore */ join(APP, `(auth)/${name}.tsx`))) as { default: ComponentType }).default;
+    const router = memoryRouter(`/(auth)/${name}`);
+    const at = (segments: string[], params: Record<string, string> = {}) => (
+      <RootLayoutView deps={deps} router={router} segments={segments} params={params}>
+        {segments[1] === name ? <Page /> : null}
+      </RootLayoutView>
+    );
+    const view = render(at(['(auth)', name], { token: TOKEN }));
+    const go = async (segments: string[], params?: Record<string, string>) => act(async () => view.rerender(at(segments, params)));
+    /** Signs the next person in from the sign-in screen and answers where they are sent. */
+    const nextSignIn = async (consentOwed: boolean) => {
+      await go(['(auth)', 'sign-in']);
+      if (consentOwed) act(() => deps.consent.set({ pending: true }));
+      // The first redirect after sign-in: this test's segments stay on the sign-in screen, so later ones are not the app's.
+      const replace = vi.spyOn(router, 'replace');
+      deps.session.signIn(pair(2));
+      await go(['(auth)', 'sign-in']);
+      const [first] = replace.mock.calls[0] ?? [];
+      replace.mockRestore();
+      return first;
+    };
+    return { deps, router, go, nextSignIn, link: `/(auth)/${name}?token=${TOKEN}` };
+  }
+  const after = (consentOwed: boolean, to: string) => (consentOwed ? `/(auth)/consent?returnTo=${encodeURIComponent(to)}` : to);
+
+  describe.each(['invite', 'join', 'link'])('(auth)/%s', (name) => {
+    it.each([false, true])('"Not now" signed out: the next sign-in does not open it (consent owed: %s)', async (consentOwed) => {
+      const t = await onLink(name, false);
+      await act(async () => void fireEvent.click(screen.getByTestId(`${name}-leave`)));
+      // The same screen may be drawn again before the address changes: it does not take the link back.
+      await t.go(['(auth)', name], { token: TOKEN });
+      await t.go(['(tabs)', 'home']);
+      expect(await t.nextSignIn(consentOwed)).toBe(after(consentOwed, consentOwed ? '/' : '/(tabs)/home'));
+    });
+
+    it.each([false, true])('not declined, it still comes back after sign-in (consent owed: %s)', async (consentOwed) => {
+      const t = await onLink(name, false);
+      expect(await t.nextSignIn(consentOwed)).toBe(after(consentOwed, t.link));
+    });
+
+    it('declined and then opened again, it is held again', async () => {
+      const t = await onLink(name, false);
+      await act(async () => void fireEvent.click(screen.getByTestId(`${name}-leave`)));
+      await t.go(['(auth)', 'sign-in']);
+      await t.go(['(auth)', name], { token: TOKEN });
+      expect(await t.nextSignIn(false)).toBe(t.link);
+    });
+
+    it('a session that ends on the link screen leaves nothing for the next person', async () => {
+      const t = await onLink(name, true);
+      t.deps.session.signOut();
+      await t.go(['(auth)', name], { token: TOKEN });
+      await t.go(['(auth)', name], { token: TOKEN });
+      expect(await t.nextSignIn(false)).toBe('/(tabs)/home');
+    });
+
+    it('a sign-out from the consent screen drops the link held from before', async () => {
+      const t = await onLink(name, false);
+      await t.go(['(auth)', 'sign-in']);
+      act(() => t.deps.consent.set({ pending: true }));
+      t.deps.session.signIn(pair(1));
+      await t.go(['(auth)', 'consent']);
+      t.deps.session.signOut();
+      act(() => t.deps.consent.set({ pending: false }));
+      await t.go(['(auth)', 'consent']);
+      expect(await t.nextSignIn(false)).toBe('/(tabs)/home');
+    });
   });
 });

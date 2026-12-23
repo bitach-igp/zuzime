@@ -6,7 +6,7 @@
 // Which authenticator is decided by the build alone: `process.env.EXPO_PUBLIC_APP_ENV` is spelled out,
 // so the bundler inlines it and drops the development branch, the demo personas and their seeded
 // passkeys from every other bundle. Nothing the API answers can switch it.
-import { useContext, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
+import { type ComponentType, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Linking, Pressable, StyleSheet, View } from 'react-native';
 import { Slot, useGlobalSearchParams, useRootNavigationState, useRouter as useExpoRouter, useSegments, type Href as ExpoHref } from 'expo-router';
 import { uuidv7 } from '@zuz/domain';
@@ -15,6 +15,7 @@ import { ApiProvider, SEND_CALL_TIMEOUT_MS, sdkApi, subjectOf, surfaceOn, type A
 import { Banner, Skeleton, TabBar, Txt } from '../src/components/index.ts';
 import { BottomTakenContext, AboveContext, TopTakenContext } from '../src/components/Screen.tsx';
 import { FlowEndContext } from '../src/flow-end.ts';
+import { DeclineLinkContext } from '../src/held-link.ts';
 import { BrowserSignInProvider, type BrowserSignIn } from '../src/browser-sign-in.ts';
 import { type Now } from '../src/clock.ts';
 import { buildEnv, parseMobileConfig, type AppEnv, type MobileConfig } from '../src/config.ts';
@@ -150,7 +151,23 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
   const signedIn = deps.session.accessToken() !== undefined;
   // Remembered while signed out, used once after sign-in.
   const resume = useRef<string | undefined>(undefined);
-  if (!signedIn) resume.current = resumable(segments, params) ?? resume.current;
+  // A link that was declined, or whose session ended on it (T-1949): not taken up again for as long as its screen is still there.
+  const offered = resumable(segments, params);
+  const declined = useRef<string | undefined>(undefined);
+  if (offered !== declined.current) declined.current = undefined;
+  const wasSignedIn = useRef(signedIn);
+  if (wasSignedIn.current && !signedIn) {
+    // Whatever ended the session, what was held for it goes with it. Only the token links are kept from being held anew.
+    resume.current = undefined;
+    declined.current = offered?.startsWith('/(auth)/') ? offered : undefined;
+  }
+  if (!signedIn && declined.current === undefined) resume.current = offered ?? resume.current;
+  const decline = useCallback(() => {
+    declined.current = offeredNow.current;
+    resume.current = undefined;
+  }, []);
+  const offeredNow = useRef(offered);
+  offeredNow.current = offered;
   const pendingConsent = useStore(deps.consent).pending;
   const [received, setReceived] = useState(0);
   // Who is signed in, for the request-link entry: a link never passes from one account to another (see `createLinkEntry`).
@@ -159,7 +176,6 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
   accountNow.current = account;
   const entry = useLinkEntry(deps, router, accountNow, () => setReceived((n) => n + 1));
   // Signing out of a signed-in session clears any held link and its notices; one held while signed out waits for the sign-in.
-  const wasSignedIn = useRef(signedIn);
   useEffect(() => {
     if (wasSignedIn.current && !signedIn) {
       entry?.dismiss();
@@ -256,6 +272,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                     <DeviceProvider value={deps.device}>
                      <SupportProvider value={deps.support ?? NO_SUPPORT}>
                       <RouterProvider value={router}>
+                       <DeclineLinkContext.Provider value={decline}>
                         <ParamsProvider value={params}>
                           <View style={{ flex: 1 }}>
                           {/* While held the screen stays mounted (the router's Slot keeps its place and the sign-in redirect lands), but covered, inert and hidden from screen readers. */}
@@ -277,6 +294,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                           {signedIn && ScanSheet ? <ScanSheet /> : null}
                           </View>
                         </ParamsProvider>
+                       </DeclineLinkContext.Provider>
                       </RouterProvider>
                      </SupportProvider>
                     </DeviceProvider>

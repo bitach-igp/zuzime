@@ -45,6 +45,15 @@ describe('IntentView', () => {
     expect(router.current()).toBe('/(tabs)/home');
   });
 
+  it('each choice is a row with its icon on a tint (T-1949)', async () => {
+    mount('en', { get: async () => ({ capabilities: { wallet: 'ok', p2p: 'ok', fx: 'ok', card: 'ok' } }) as ServiceStatus });
+    await act(async () => undefined);
+    const icons = (id: string) => Array.from(screen.getByTestId(id).querySelectorAll('img')).map((i) => /([a-z0-9-]+)\.png$/.exec(i.getAttribute('src') ?? '')?.[1]);
+    expect(['send', 'receive', 'add', 'convert'].map((k) => icons(`intent-${k}`))).toEqual(
+      ['arrow-up-right', 'arrow-down-left', 'plus', 'arrow-left-right'].map((name) => [name, 'chevron-right']),
+    );
+  });
+
   // T-1696: with nothing to choose the screen is left at once for Home and shows no "nothing here" notice, in either language.
   for (const locale of ['en', 'he'] as const) {
     it(`${locale}: zero choices goes Home, with no choices, no empty notice and no unavailable copy`, async () => {
