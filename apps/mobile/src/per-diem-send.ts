@@ -42,7 +42,7 @@ export interface Kept {
 /** What one press led to. */
 export type SendOutcome =
   | { kind: 'sent'; send: PerDiemSend; lookFirst?: true }
-  /** Said only when no key is open. `lookFirst`: the record had moved on, so the activity list is worth a look before sending. */
+  /** Said only when no key is open. `lookFirst`: the record had moved on, or on web may have, so look at the activity list first. */
   | { kind: 'nothing_sent'; problem?: ApiProblem; lookFirst?: true }
   /** One key is settled with nothing sent under it, and another is still unanswered. */
   | { kind: 'one_settled' }
@@ -96,7 +96,10 @@ export interface PerDiemSends {
   clearUnreadable(seen?: readonly string[]): Promise<SendOutcome>;
   /** The screen showed `kept` and the member dismissed it. False when it could not be done now, or nothing has that id. */
   acknowledge(id: number): Promise<boolean>;
-  /** A purse send or paying a request: made only with no key of this member open and no outcome unseen, else it rejects with `SendBlocked`. */
+  /**
+   * A purse send or paying a request: made only with no key of this member open, no outcome unseen and, on web, no press under way in
+   * another tab, else it rejects with `SendBlocked`. It holds the send's browser lock while the call is out.
+   */
   pass<T>(call: () => Promise<T>): Promise<T>;
   /** On sign-out: the typed intents go, the keys stay. */
   dropIntents(): void;
@@ -126,7 +129,7 @@ interface Member {
   busy: boolean;
   /** Not acknowledged, oldest first. `key`: still on the record until then. */
   kept: (Kept & { key?: string })[];
-  /** A key was settled after the record had moved on; said with the answer that leaves no key open. */
+  /** A key was settled and the record had moved on, or on web may have; said with the answer that leaves no key open. */
   moved: boolean;
 }
 
@@ -373,7 +376,12 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
         if (!held) return { kind: 'nothing_to_do' };
         try {
           const answer = await api.closeSendKey(held.key, partyId);
-          if (answer.closed) return nothing(partyId, held.key);
+          if (answer.closed) {
+            // On web another tab may have stopped this key already. Where it could not write the record, nothing here says so, and
+            // the member may have paid from the purse since: a plain "nothing was sent" is for a phone, which has no other tab.
+            if (locks !== 'one_screen') m.moved = true;
+            return nothing(partyId, held.key);
+          }
           return answered(partyId, held.key, { kind: 'sent', send: answer.send });
         } catch (e) {
           const problem = definiteRefusal(e);
@@ -422,11 +430,29 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
       const partyId = who();
       if (!partyId) throw new SendBlocked('signed_out');
       const m = member(partyId);
+      const open = () => {
+        sync(partyId);
+        refresh();
+        if (m.open.size > 0) throw new SendBlocked('locked');
+        if (m.kept.length > 0) throw new SendBlocked('unseen');
+      };
       if (m.busy) throw new SendBlocked('busy');
-      sync(partyId);
-      refresh();
-      if (m.open.size > 0) throw new SendBlocked('locked');
-      if (m.kept.length > 0) throw new SendBlocked('unseen');
+      open();
+      if (locks === 'one_screen' || !locks) return run();
+      // A send's own lock, whatever the record says or whether it can be read: no purse payment runs while another tab has a send
+      // out, and none starts there while this one is. It is held only as long as a press, so a broken store keeps nobody out.
+      let granted = false;
+      try {
+        return await locks.request(`zuz.perDiemSend.${partyId}`, { ifAvailable: true }, async (lock) => {
+          granted = true;
+          if (!lock) throw new SendBlocked('busy');
+          open();
+          return run();
+        });
+      } catch (e) {
+        if (granted) throw e;
+      }
+      // No lock to be had, so no tab can send from a per-diem either.
       return run();
     },
 
