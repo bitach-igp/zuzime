@@ -233,7 +233,8 @@ describe('TST-NOT-001 the emails', () => {
   it('an HTML body has no script, style tag, remote image or tracking link', () => {
     for (const t of bodies) {
       expect(unique(tags(t.text)).filter((tag) => !ALLOWED.includes(tag)), at(t)).toEqual([]);
-      expect(t.text.replace(/<[^>]*>/g, ''), at(t)).not.toMatch(/[<>&]/);
+      // The words between the tags hold no markup and no entity.
+      for (const words of t.text.split(/<[^>]*>/)) expect(words, at(t)).not.toMatch(/[<>&]/);
       // Each element is closed, in order.
       const open: string[] = [];
       for (const tag of tags(t.text)) {
